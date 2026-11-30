@@ -279,8 +279,18 @@ port and PX4's system id, which [`nexus_uav.px4.OffboardClient`](../reference/ap
 | 4560 + N  | TCP      | PX4 → nexus, lockstep HIL: sensors in, actuators back |
 | 14540 + N | UDP      | PX4 → a script's `nexus_uav.px4.OffboardClient`, the offboard link `sim.ports["offboard"]` names |
 | 13280 + N | UDP      | PX4's gimbal manager → the gimbal controller, a MAVLink gimbal device, on a vehicle that carries one |
-| 14550     | UDP      | MAVLink telemetry and commands from PX4 to QGroundControl, every instance |
+| 14550     | UDP      | MAVLink telemetry and commands from PX4 to QGroundControl, every instance, on a vehicle with no serial line to PX4 |
 | 9876      | gRPC     | Rerun recording, which nexus **serves** and the viewer **connects** to |
+
+A vehicle that wires a serial line to PX4, as a companion computer's, gets no link from PX4 to port
+14550. The run stops that link at PX4's boot. The peer on the line is then the one path to a ground
+station, as on a vehicle whose flight controller has no network. The offboard link stays.
+
+PX4 starts the line at 3000000 baud, in the mode and at the data rate its own parameters state.
+The first line reads `MAV_1_MODE` and `MAV_1_RATE`, and the second `MAV_2_MODE` and `MAV_2_RATE`.
+PX4's defaults give the first line onboard mode at 150000 bytes per second. A vehicle whose flight
+controller starts the line another way sets the two in the `nexus:params` of its
+`NexusPx4SitlAPI`, such as `MAV_1_MODE=11` for the low-bandwidth onboard mode.
 
 ## Observability in Rerun
 

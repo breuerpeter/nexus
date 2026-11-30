@@ -8,7 +8,9 @@ context of the toolchain image.
 
 PX4 numbers every link from its instance ``i``: it dials the sim's Hardware In The Loop (HIL)
 server on ``HIL_PORT + i``, streams its offboard link to ``OFFBOARD_PORT + i`` and its
-ground-station link from ``GCS_PORT + i``, and takes ``i + 1`` as its MAVLink system id.
+ground-station link from ``GCS_PORT + i``, and takes ``i + 1`` as its MAVLink system id. The
+ground-station link exists only on a vehicle that wires no serial line to PX4. With a line, as a
+companion computer's, the runner stops that link, and the line is the one path to a ground station.
 
 The base ports below mirror PX4's own numbering at the pinned commit and aren't settings. PX4
 reads none of them: the runner hands it only ``-i``, and no environment variable names a port. So
@@ -25,7 +27,7 @@ HIL_PORT = 4560
 OFFBOARD_PORT = 14540
 """The User Datagram Protocol (UDP) port instance 0 streams its offboard link to, where a script's client listens."""
 GCS_PORT = 18570
-"""The UDP port instance 0 sends its ground-station link from."""
+"""The UDP port instance 0 sends its ground-station link from, on a vehicle that wires no serial line to PX4."""
 
 _PARAM_NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
 
