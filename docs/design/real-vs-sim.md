@@ -42,6 +42,30 @@ Two subtleties don't fit a clean plane split, because they cut *through* a devic
   for the Pilot Pro app and GCS, or as simulated RC. The choice is per scenario, since
   operator-training fidelity depends on it.
 
+## Where a fault originates
+
+A fault originates on the side of the boundary where its cause lives. Each side injects its own
+faults, and nothing maps one side's faults to the other's.
+
+| Cause | Origin | How a test injects it |
+|---|---|---|
+| The physical plane: a rotor that loses power, a sensor that drifts or stops, or a link that degrades | nexus | Nothing yet. The plan is a call from the script that names the signal or the link |
+| The firmware: a driver that stops publishing, a bus that goes down, an allocator that drops a motor | PX4 | PX4's own failure injection, the MAVLink command `MAV_CMD_INJECT_FAILURE`, which a script sends over the offboard link |
+
+- **A physical fault is the simulation's.** PX4 runs unmodified and can't tell the fault from a real
+  one. The fault sits where a part writes its value, so it reaches every reader of that value, a
+  controller that isn't PX4 among them.
+- **A firmware fault is PX4's.** PX4 applies it in its own code and enables it with its
+  `SYS_FAILURE_EN` parameter. On PX4's main branch the sensor faults sit in the driver layer that a
+  real vehicle runs too, so the same test runs on hardware. The PX4 a run pins today applies them in
+  its simulator module.
+- **A test picks the origin by what it asks.** A test of the firmware's reaction, which must also
+  pass on hardware, uses PX4's injection. A test that reproduces a physical fault, such as the one a
+  flight log shows, uses the simulation's.
+
+The simulation's injection takes its shape from PX4's. A fault has an address and a mode. One stage
+applies it where a part writes its value, from a set of active faults held as data.
+
 ## What each app needs
 
 The planes each app exercises differ, which is what makes them incremental milestones rather
