@@ -2,15 +2,15 @@
 
 Trains a **multi-rotor RL hover policy** for the Freefly **Astro Max** on **Isaac Lab over the standalone
 Newton physics backend**. It runs without Kit and headless, with *no Isaac Sim and no PhysX*, and records
-the training as a Rerun `.rrd` showing the swarm of agents learning. The exported policy, `policy.pt` or
-`policy.onnx`, is what the `TrainedPolicyController` example in
+the training as a Rerun `.rrd` showing the swarm of agents learning. The exported policy,
+`policy.pt`, is what the `TrainedPolicyController` example in
 `nexus_uav/examples/controllers/policy/controller.py` loads. Deploy it with
 [`nexus_uav/examples/controllers/policy/goto/flight.py`](../nexus_uav/examples/controllers/policy/goto/flight.py).
 
 This is a **separate `uv` project** with its own virtual environment, so Isaac Lab, a heavy,
-prerelease-pinned stack, stays **out of the core `nexus` environment**. It depends on `nexus`
-via an editable path source, so training and the core's deploy share the same Newton 1.3.0, so a trained
-policy flies the same dynamics it trained on. It follows the Isaac Lab external-project layout: a registered task package under
+prerelease-pinned stack, stays **out of the core `nexus` environment**. It depends on `nexus-uav`
+via an editable path source, so training and deploy share the same Newton 1.3.0 and a trained
+policy flies the dynamics it trained on. It follows the Isaac Lab external-project layout: a registered task package under
 `src/nexus_rl/tasks/direct/<task>/`, holding the env, the config, and `agents/`, and task-agnostic
 runner scripts under `scripts/`.
 
@@ -22,7 +22,7 @@ and run it on Newton. This is that, made to actually learn.
 
 ```
 nexus-rl/
-├── pyproject.toml                         # nexus-rl: deps nexus (path) + isaaclab[all,newton]
+├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab[all,newton]
 ├── config/extension.toml                  # Isaac Lab extension metadata
 ├── src/nexus_rl/tasks/direct/goto/    # the GoTo task: fly to a sampled goal + hold (vehicle-agnostic)
 │   ├── quadcopter_newton.py               # reusable Newton-backend base (kitless; the adaptations below)
@@ -72,8 +72,7 @@ uv run --project nexus-rl python nexus-rl/scripts/rsl_rl/record_demo.py \
 ```
 
 This loads the checkpoints `train.py` saved and replays the policy at a set of iterations. It logs the
-**real Astro Max meshes** for a swarm of agents to a Rerun recording via Newton's `ViewerRerun`, the
-same viewer the framework's `RerunLogger` drives. Scrub `time` to watch the swarm fly. The hover-success
+**real Astro Max meshes** for a swarm of agents to a Rerun recording via Newton's `ViewerRerun`. Scrub `time` to watch the swarm fly. The hover-success
 and mean-distance curves rise over `train_iter`. Upload it next to the other example recordings:
 
 ```bash
@@ -96,8 +95,8 @@ The stock `Isaac-Quadcopter-Direct-v0` is PhysX-only and doesn't learn on Newton
    `NaN` and won't learn. The rate loop's error term *is* the damping. The body inertia, read from the
    model, scales the loop gain, so it transfers unchanged across airframes. The params on the config
    are `omega_max`, `rate_gain`, and `gyro_ff`.
-3. **The plant every run flies**: the articulated vehicle, its rotor joints turned by the Newton motors
-   the USD authors. Physics steps at the core's 4 ms, one solver step each, and the policy acts every
+3. **The plant every run flies**: the articulated vehicle, its rotor joints turned by the motors
+   the USD declares. Physics steps at the core's 4 ms, one solver step each, and the policy acts every
    fifth step, at 50 Hz. Before each solver step, Isaac Lab's post-actuator hook runs the CTBR mixer and
    then the core's rotor chain, `RotorChain` from `nexus_uav.examples._lib`, in the order a run steps
    them. Isaac Lab drives no joint and applies no body wrench.
@@ -113,7 +112,7 @@ The vehicle config, `config/astro_max.py`, supplies the Astro-Max-specific bits:
 Forward Right Down (FRD) frame with `base_body="body_frd"` and `thrust_sign=-1`, and a custom spawner
 `func`. That `func` disables the world→base `PhysicsFixedJoint` the catalog USD bakes in, which would
 otherwise pin the base, so thrust moves nothing. The thrust map, `ct`, `cd`, and `rpm_max`, comes from
-the rotors the USD declares, the propeller schema on each rotor body and its motor's no-load speed, the same
+the rotors the USD declares, each rotor's propeller, its ESC's duty map and its motor's constants, the same
 source the core uses. A
 different vehicle is just another `config/<vehicle>.py`.
 

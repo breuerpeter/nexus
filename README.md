@@ -28,17 +28,17 @@ the full flight stack.
   that order. On a GPU the tick replays as CUDA graphs. On CPU a flight with the Proportional Integral
   Derivative (PID) controller repeats bit for bit, which a CI gate checks.
   [Execution](https://breuerpeter.github.io/nexus/design/execution/)
-- **Components you can swap.** Sensors, estimators, guidance, controllers, and force elements fill
-  fixed roles under one contract. Write your own, declare it in the vehicle's
+- **Components you can swap.** Sensors, estimators, guidance, controllers, command elements, actuators
+  and force elements fill fixed roles under one contract. Write your own, declare it in the vehicle's
   Universal Scene Description (USD) file beside Newton's physics, and the loop runs it as it runs the
   shipped ones.
   [Your own component](https://breuerpeter.github.io/nexus/guide/your-own-component/)
 - **PX4 in lockstep.** PX4 Software In The Loop (SITL) flies the vehicle in MAVLink lockstep with the
   loop. QGroundControl and offboard scripts connect through the run's links.
   [Running SITL flights](https://breuerpeter.github.io/nexus/guide/running/)
-- **RTX sensors from Isaac Sim.** A vehicle that declares a camera or lidar starts an Isaac Sim
-  container beside the loop. It renders each frame at the loop's poses, and the loop never runs inside
-  Isaac Sim. [RTX cameras and lidar](https://breuerpeter.github.io/nexus/guide/running/#rtx-cameras-and-lidar)
+- **RTX sensors in the loop's process.** A vehicle that declares a camera or lidar renders it with
+  ovrtx in the run's own process, at the poses of the tick that asks for the frame. The extra
+  `nexus-uav[rtx]` installs the renderer. [RTX cameras and lidar](https://breuerpeter.github.io/nexus/guide/running/#rtx-cameras-and-lidar)
 - **One vehicle file, three uses.** PX4 flies the vehicle's USD file in CI, Isaac Lab trains a policy on
   the same file, and the design examples take gradients through Newton from it. A catalog pins each
   vehicle and scene by its hash. [Examples](https://breuerpeter.github.io/nexus/examples/)
@@ -47,8 +47,8 @@ the full flight stack.
 
 ## Installation
 
-The framework requires **Python 3.12**, **Linux**, and a **CUDA-capable GPU**. It ships
-on PyPI. Install it with `uv`, which fetches Python 3.12 if the machine lacks it.
+The framework requires **Python 3.12** and **Linux**. It runs on a **CUDA-capable GPU** and, without
+one, on the CPU. It ships on PyPI. Install it with `uv`, which fetches Python 3.12 if the machine lacks it.
 If you don't have `uv`, [install it](https://docs.astral.sh/uv/getting-started/installation/) first:
 
 ```bash
@@ -57,17 +57,9 @@ uv pip install nexus-uav
 ```
 
 Optional extras: `policy` adds PyTorch, `examples` adds jerk-limited trajectories,
-`acados` adds Nonlinear Model Predictive Control (NMPC) code generation, and `all` equals
-`policy` plus `examples`.
-
-For development, clone the repo and sync it:
-
-```bash
-git clone https://github.com/breuerpeter/nexus.git
-cd nexus
-uv sync                 # install the framework
-uv run nexus run --vehicle astro_max_base --scene empty   # fly a vehicle against PX4 SITL
-```
+`acados` adds Nonlinear Model Predictive Control (NMPC) code generation, `rtx` adds the RTX sensors'
+renderer, `replay` adds the replay of a flight's ULog into PX4, `s3` adds the fetch of an asset a
+catalog names by `s3://` URL, and `all` equals `policy` plus `examples`.
 
 ## Quickstart
 
@@ -95,7 +87,7 @@ The full docs, with the design, the guide, the examples and the API reference, a
 
 Contributions are welcome. See [Contributing](https://breuerpeter.github.io/nexus/guide/contributing/)
 for setup and the conventional-commit / pre-commit workflow, and
-[Conventions](https://breuerpeter.github.io/nexus/design/conventions/) for the framework-versus-example rule.
+[Conventions](https://breuerpeter.github.io/nexus/design/conventions/) for the rules on contracts and names.
 
 ## License
 
