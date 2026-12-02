@@ -188,7 +188,9 @@ def test_gesture_arm_recreates_the_edge():
     # A gesture PX4 denies never re-fires until the sticks leave it and come back, so a pump that
     # simply held the gesture would wait out the whole flight on one dead edge.
     p = _gesturing(_pilot())
-    t0 = p._arm_since
+    # A whole second, so each sum below is exact and a phase ends on its limit to the bit. From the arm's own
+    # stamp, a sum that crosses a power of two rounds, and the gap then reads just under its limit.
+    t0 = math.ceil(p._arm_since)
     st = _service(p, now=t0 + 10.0)
     assert p._rc == (0, 0, 0, 1000)
     _service(p, now=t0 + 11.0, state=st)

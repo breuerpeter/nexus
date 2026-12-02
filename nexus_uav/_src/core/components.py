@@ -56,7 +56,8 @@ def run_keywords(cls: type, instance: int) -> dict:
 
 # A component reads only its own schema's attributes, and takes what it needs from another component as a signal.
 # A class that still read another schema's attributes through `siblings` would stand here by its import path,
-# with the issue that removes the read; none does, and `check_siblings` fails every class that declares one.
+# with the issue that removes the read; none does. `check_siblings` fails a class that declares `siblings`, and
+# the build runs it for the command, actuator and force roles alone.
 SIBLINGS_EXEMPT: tuple[str, ...] = ()
 
 

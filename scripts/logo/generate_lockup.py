@@ -11,8 +11,8 @@ font, so the lockup can never drift from the standalone marks::
 
 Both marks render at the *same* width, the wordmark at its native scale, the
 tagline scaled by wordmark_width / tagline_width, stacked with a fixed gap. The
-README and the social card both embed this single file, so this file defines the
-wordmark→tagline spacing once and it stays the same in both places.
+social card embeds this single file, and the banner the README embeds holds its
+markup, so this file defines the wordmark→tagline spacing once for both places.
 
 The *banner*, ``lockup-banner.svg``, is the home-page hero: a wide strip of the
 Astro-snow photo, base64-embedded so it renders inside an ``<img>``, unlike an
