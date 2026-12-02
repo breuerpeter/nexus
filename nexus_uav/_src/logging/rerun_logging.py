@@ -100,7 +100,7 @@ def _default_rrd_path() -> str:
 
 def recording_path(name: str) -> str:
     """Stable path for a named recording, for examples and CI artifacts, under ``recordings/`` in the
-    cache root, which keeps ``.rrd`` files out of the working tree. ``RerunLogger`` creates the parent dir.
+    cache root, which keeps ``.rrd`` files out of the working tree. ``Logger`` creates the parent dir.
     """
     return str(cache_root() / "recordings" / f"{name}.rrd")
 
@@ -359,7 +359,7 @@ class _RerunHandler(rr.LoggingHandler):
 
 def attach_log_handler() -> None:
     """Tee the ``newton`` logger into the active recording; idempotent. Call after
-    the recording exists; ``RerunLogger`` does this for you.
+    the recording exists; ``Logger`` does this for you.
     """
     if not any(isinstance(h, _RerunHandler) for h in logger.handlers):
         logger.addHandler(_RerunHandler(LOG_ENTITY))

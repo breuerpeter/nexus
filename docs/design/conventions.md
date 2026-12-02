@@ -10,8 +10,8 @@ shipped vehicle. [Concepts](concepts.md) defines each term.
 ## Where a contract lives
 
 A contract lives at or below its consumer: in the caller's own package, or lower in the import layers
-`.importlinter` fixes. The [loop](concepts.md#loop) drives `Clock`, `Physics`, `Sensor`, `Controller`,
-`Renderer` and `Recorder`, and the [stages](concepts.md#stage) a command element or a force element states, and sits at
+`.importlinter` fixes. The [loop](concepts.md#loop) drives `Clock`, `Physics` and the
+[stages](concepts.md#stage) every `Component` states, and sits at
 the bottom layer, so those contracts live in `core/`. A contract that sits higher
 than its consumer ends up written twice: once where the consumer can import it, once beside the
 implementations. That's how one role's contract came to exist in two files before this rule.
@@ -26,8 +26,8 @@ example's assembly constructs it. What a scene contributes
 is the scene's. The guidance is a property of the [run](concepts.md#run), not of either, so it stays
 an **argument**: a flight constructs it and hands it to [`Sim`](concepts.md#sim). It holds no controller: it
 writes the setpoint, a [signal](concepts.md#signal) the controller reads. PX4 takes none, because its own
-navigator is its guidance, and no estimator, because its own estimator runs in its peer. The `Renderer` follows from the vehicle: a sensor whose class requires
-the Kit render peer starts it. The clock, the [physics](concepts.md#physics), the
+navigator is its guidance, and no estimator, because its own estimator runs in its peer. The [render stage](concepts.md#render-stage) follows from the vehicle: the build
+makes it for a sensor whose class requires it. The clock, the [physics](concepts.md#physics), the
 [Recorder](concepts.md#recorder), and the [Logger](concepts.md#logger) stay **fixed**: one
 implementation each, configured by settings rather than swapped, so none gets a resolver or a
 published Protocol. Fixed is about publishing no resolver, not
@@ -53,14 +53,17 @@ the peer have a counterpart on the real vehicle?
   `NexusPx4SitlAPI` on its own scope declares it, with the airframe PX4 boots. The run starts it, and
   a run's override layer deactivates that scope to attach to a process started elsewhere.
 - A **required peer** is part of the model that replaces a real component, so the component's class
-  requires it, and no asset names it. The real camera is the component, and the Kit render peer is how
-  its model computes an image. A camera's schema says what the camera is: its resolution and its
-  rate. The class the [component registry](concepts.md#component-registry) maps that schema to states `requires = ("kit",)`, and the build
-  starts the peer once for all the sensors that require it.
+  requires it, and no asset names it. Its `requires` tuple states the peer's name, and the build
+  starts the peer once for all the components that require it. A camera's schema says what the camera is: its
+  resolution and its rate. How its model computes an image belongs to the class. No shipped class requires a
+  peer. The class the [component registry](concepts.md#component-registry) maps a camera's schema to requires
+  `ovrtx`, the name of the [render stage](concepts.md#render-stage). The build makes that stage the same way,
+  once per run, in the loop's process. The Kit render peer keeps its registry entry, `kit`, and no class
+  requires it.
 
-The split is a design choice. A Kit schema on the vehicle would put a renderer into the description
-of a vehicle, and a second renderer would then need a layer on every run to drop it. With a required
-peer, another renderer is another class for the same camera schema, one registry entry.
+The split is a design choice. A renderer schema on the vehicle would put a renderer into the description
+of a vehicle, and a second renderer would then need a layer on every run to drop it. With a class that
+requires its renderer, another renderer is another class for the same camera schema, one registry entry.
 
 ## Who owns an address
 

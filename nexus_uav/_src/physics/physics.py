@@ -2,8 +2,8 @@
 
 Owns the model build + solver + double-buffered step + the settle after
 placing the vehicle. Consumes a per-body Wrench at the shared ``state.body_f`` buffer, which the force
-elements add to before ``step``, and the control inputs the command elements write into the model's
-``newton.Control``; ``step`` steps every Newton actuator the vehicle declares, then the solver.
+elements add to before ``step``, and the joint efforts the actuators add into the model's
+``newton.Control``; ``step`` steps the solver.
 
 **The solver is configurable** via ``cfg["physics"]["solver"]``: ``mujoco``, the default, is the
 high-fidelity contact solver the Software In The Loop (SITL) path uses and the determinism authority
@@ -15,9 +15,8 @@ state_out, control, contacts, dt)`` signature, so only the constructor differs.
 **One class, three regimes**, selected by ``cfg["physics"]``, so the production runtime and the
 standalone Model Predictive Control (MPC) examples drive the same ``reset``, ``clear_forces`` and ``step``:
 
-* *Production*, the default: build the model from ``vehicle_usd`` + ``cfg``, with ground plane, scene,
-  and the USD-authored motors, settle on the ground at ``reset``, contacts on, MuJoCo solver. The SITL
-  path.
+* *Production*, the default: build the model from ``vehicle_usd`` + ``cfg``, with ground plane and scene,
+  settle on the ground at ``reset``, contacts on, MuJoCo solver. The SITL path.
 * *Free articulated*, with ``spawn`` set and contacts optional: the real multi-body vehicle placed in free
   flight at ``spawn['pos']`` with no ground-settle, rotors pre-spun to hover via ``prespin: 'hover'``. The
   regime of the acados, Proportional Integral Derivative (PID) and sampling MPC examples.
@@ -29,10 +28,11 @@ coordinates, ``body_q``, with no joint control; the articulated vehicle uses gen
 coordinates, ``joint_q``, + the joint control buffer. Vehicle USDs follow FRD authoring, body +z down,
 and spawned free they sit upright; see ``docs/design/conventions.md``.
 
-Two device stages, ``clear`` and ``step``: the collide + solver.step + double-buffer ping-pong
-is a static launch over persistent buffers, so it joins a CUDA graph with the command and force stages
-between them. ``step`` first steps the vehicle's motors, :class:`~nexus_uav._src.physics.motors.Motors`,
-into ``control.joint_f``, then the solver.
+Three device stages, ``clear``, ``step`` and ``state``: the collide + solver.step + double-buffer ping-pong
+is a static launch over persistent buffers, so it joins a CUDA graph with the command, actuator and force
+stages between ``clear`` and ``step``. ``state`` writes the plant's outputs once per tick, after the last
+substep. Each actuator's own stage, such as the motor's in ``nexus_uav/_src/vehicle/actuators/motor.py``,
+adds its torque into ``control.joint_f`` before ``step``, which steps the solver.
 """
 
 from __future__ import annotations
@@ -99,8 +99,8 @@ class NewtonPhysics:
             # from any PhysicsScene the USD holds, authored or not, so it is set after the last add.
             builder.gravity = -GRAVITY
             world.derive(builder)
-            # The vehicle USD authors the motors as NewtonActuator prims on the actuator joints, and add_usd
-            # parses them onto model.actuators, which step() steps before the solver. A collapsed single
+            # The model holds no motor: the build fails a NewtonActuator prim, and each actuator component adds
+            # its torque into the control's joint_f in its own stage, before step(). A collapsed single
             # body has no joints, so no motors.
             self.model = builder.finalize()
             if vehicle_usd is not None:

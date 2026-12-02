@@ -1,4 +1,4 @@
-"""The Kit render peer: renders a nexus run's RTX sensors, fed poses over a socket by the host.
+"""The Kit render peer: renders the RTX sensors its setup names, fed poses over a socket by the host.
 
 The host starts this program in the Kit image as ``python.sh serve.py --port <port>``. It listens
 at once, boots Kit while the host builds its side of the run, and serves one connection:
