@@ -67,13 +67,13 @@ can be [CUDA-graph-captured](execution.md).
 
 ## Component interfaces
 
-Each component fills one [role](concepts.md#role), and each role's contract is a narrow, typed
-`Protocol`, light on side effects, so each component is independently testable and
+Each component fills one [role](concepts.md#role), and one contract, `Component`, serves every role.
+The contract is narrow and light on side effects, so each component is independently testable and
 fault-wrappable. Every component states its work as [stages](concepts.md#stage) over the
 [tick](concepts.md#tick), and each stage declares the [signals](concepts.md#signal) it reads and
-writes. The fixed parts, the clock, the [physics](concepts.md#physics), the
-[Recorder](concepts.md#recorder) and the [Logger](concepts.md#logger), keep contracts of their own,
-such as `Clock` and `Physics`, and the Kit render [peer](concepts.md#peer)'s lifecycle rides the `Renderer` contract.
+writes. Of the fixed parts, the clock and the [physics](concepts.md#physics) keep contracts of their
+own, `Clock` and `Physics`. The [Recorder](concepts.md#recorder) and the [Logger](concepts.md#logger)
+are one class each, with no contract apart from the class.
 
 **A sensor's output is a signal of its own type.** No sensor fills a shared bundle, and no reader holds
 a sensor: an estimator or a controller declares the signals it reads, and the loop wires them. Of two
