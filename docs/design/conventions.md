@@ -10,8 +10,8 @@ shipped vehicle. [Concepts](concepts.md) defines each term.
 ## Where a contract lives
 
 A contract lives at or below its consumer: in the caller's own package, or lower in the import layers
-`.importlinter` fixes. The [loop](concepts.md#loop) drives `Clock`, `Physics`, `Sensor`, `Controller`,
-`Renderer` and `Recorder`, and the [stages](concepts.md#stage) a command element or a force element states, and sits at
+`.importlinter` fixes. The [loop](concepts.md#loop) drives `Clock`, `Physics` and the
+[stages](concepts.md#stage) every `Component` states, and sits at
 the bottom layer, so those contracts live in `core/`. A contract that sits higher
 than its consumer ends up written twice: once where the consumer can import it, once beside the
 implementations. That's how one role's contract came to exist in two files before this rule.
