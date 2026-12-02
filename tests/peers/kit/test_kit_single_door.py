@@ -1,7 +1,7 @@
 """Kit boots in two places: the programs in the Kit image, ``nexus_uav/_src/peers/kit/peer-src/``, and the
 three Kit-only asset scripts under ``scripts/assets/``.
 
-The render peer boots Kit to render a run's RTX sensors, and each Kit-only asset script boots it
+The render peer boots Kit to render the sensors its setup names, and each Kit-only asset script boots it
 before its own work and runs from the host with plain Python. A script's traceback must print before
 Kit's teardown, which can end the process outright and eat both the traceback and the exit status,
 so the boot and that order live only in the files that own them. The test checks the rule over the

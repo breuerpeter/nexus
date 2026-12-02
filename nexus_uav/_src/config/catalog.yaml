@@ -12,7 +12,7 @@
 # <base>/assets/policies/<name>-<sha256>.pt. An entry may carry a full `url` instead, which is how a catalog
 # names a blob hosted somewhere else, or a local file. Each vehicle USD declares
 # its rotors: a `NexusEscAPI` ESC, a `NexusMotorAPI` motor and a `NexusPropellerAPI` propeller on each rotor
-# body. The fpv_camera layer adds the FpvCam the Kit render peer renders under the body.
+# body. The fpv_camera layer adds the FpvCam the render stage renders under the body.
 #
 # Each vehicle USD declares PX4 with `NexusPx4API_1` on its controller's scope, the Scope
 # /astro_max/Controller, and the PX4 SITL peer, which the run starts, with `NexusPx4SitlAPI` on a Scope of

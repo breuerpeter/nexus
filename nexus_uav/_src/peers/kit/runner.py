@@ -2,8 +2,8 @@
 
 The container runs NVIDIA's Isaac Sim image as pulled, with no image of nexus's own: the peer
 program in ``peer-src/``, package data beside this module, mounts read-only, and everything else
-the peer needs is a run option. So an RTX run on a fresh machine costs one pull, an edit to the peer
-program takes effect on the next run, and an Isaac upgrade is a one-line pin change. The
+the peer needs is a run option. So the peer's first start on a fresh machine costs one pull, an edit to the
+peer program takes effect on the next start, and an Isaac upgrade is a one-line pin change. The
 container runs through the docker SDK, as PX4 Software In The Loop (SITL) does.
 
 The container runs as the host user and mounts only what the run renders and the caches it writes:
@@ -264,7 +264,7 @@ class KitPeer(ContainerPeer):
         except KitPeerError:
             raise
         except RuntimeError as exc:
-            raise KitPeerError(f"the RTX sensors render in a Kit container, but {exc}") from exc
+            raise KitPeerError(f"the Kit render peer runs in a container, but {exc}") from exc
         except DockerException as exc:
             raise KitPeerError(
                 f"starting the Kit container failed: {getattr(exc, 'explanation', None) or exc}"
