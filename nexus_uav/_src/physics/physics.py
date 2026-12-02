@@ -28,9 +28,10 @@ coordinates, ``body_q``, with no joint control; the articulated vehicle uses gen
 coordinates, ``joint_q``, + the joint control buffer. Vehicle USDs follow FRD authoring, body +z down,
 and spawned free they sit upright; see ``docs/design/conventions.md``.
 
-Two device stages, ``clear`` and ``step``: the collide + solver.step + double-buffer ping-pong
-is a static launch over persistent buffers, so it joins a CUDA graph with the command and force stages
-between them. Each actuator's own stage, such as the motor's in ``nexus_uav/_src/vehicle/actuators/motor.py``,
+Three device stages, ``clear``, ``step`` and ``state``: the collide + solver.step + double-buffer ping-pong
+is a static launch over persistent buffers, so it joins a CUDA graph with the command, actuator and force
+stages between ``clear`` and ``step``. ``state`` writes the plant's outputs once per tick, after the last
+substep. Each actuator's own stage, such as the motor's in ``nexus_uav/_src/vehicle/actuators/motor.py``,
 adds its torque into ``control.joint_f`` before ``step``, which steps the solver.
 """
 
