@@ -30,7 +30,8 @@ the keyword ``clean`` among the run's values: then the peer empties it first. Th
 folder, both public, :mod:`.pins`, which finds every peer's pin the same way, :mod:`.instance`, which claims
 the instance a run numbers its peers' ports from, :mod:`.files`, the files a run's peers read, and
 :mod:`.serial`, the serial link the run makes between two peers. The peers are the
-PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, and the Kit render peer, :mod:`.kit`.
+PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`, and
+the Kit render peer, :mod:`.kit`.
 """
 
 from __future__ import annotations
@@ -38,8 +39,8 @@ from __future__ import annotations
 from typing import ClassVar, Literal, Protocol, runtime_checkable
 
 LABEL = "nexus.peer"
-"""The container label that marks a peer by its kind, its ``name``, ``px4_sitl`` or ``kit``, so a start or a
-runner can find a leftover one."""
+"""The container label that marks a peer by its kind, its ``name``, ``px4_sitl``, ``xrce_agent`` or ``kit``, so
+a start or a runner can find a leftover one."""
 
 
 CLOCKS = ("stepped", "on_request", "free")
