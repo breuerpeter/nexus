@@ -34,9 +34,9 @@ matches the tagline in size and **stroke weight**, with no scaling.
 ## Lockup & hero banner
 
 `generate_lockup.py` stacks the word mark over the tagline into
-`docs/assets/lockup{,-light}.svg`, the mark that the README header and social card
-embed. It then drops the dark lockup onto the Astro-snow photo →
-`docs/assets/lockup-banner.svg`, the home-page hero. The banner mirrors
+`docs/assets/lockup{,-light}.svg`, the mark that the social card
+embeds. It then drops the dark lockup onto the Astro-snow photo →
+`docs/assets/lockup-banner.svg`, the home-page hero and the README header. The banner mirrors
 `nexus-card.yml`, photo + legibility scrim + centred lockup, but is a
 single self-contained SVG. The `.jpg` is base64-embedded so it renders inside an
 `<img>`, because browsers block external refs in sandboxed SVG, while the lockup stays
@@ -66,7 +66,8 @@ Edit the `CONFIG` block at the top of `generate_wordmark.py` and re-run:
 - **`TEXT`**: the word, default `"nexus"`.
 - **`VARIANTS`**: the themes to emit, each `(filename, fill)`.
 
-Every run lays the word mark out from the font, so a change to `TEXT` needs no other edit.
+Every run lays the word mark out from the font. After a change to `TEXT`, re-run
+`generate_lockup.py`, and change `GLYPH` in `generate_favicon.py` when the first letter changes.
 Re-check the letter spacing after one: the mark takes Michroma's own spacing.
 
 ## Preview
