@@ -80,10 +80,10 @@ layers:
 
   # Wordmark + tagline lockup — the single assets/lockup.svg, whose markup the README's banner,
   # assets/lockup-banner.svg, holds too, so the wordmark→tagline spacing is defined once (in the SVG)
-  # and is identical in both places. width:height kept near the lockup's ~4.42:1 (7858x1777) so
-  # nothing is stretched.
-  # Centred in the 1200x630 card: x = (1200-900)/2, y = (630-205)/2.
-  - size: { width: 900, height: 205 }
+  # and is identical in both places. width:height kept at the lockup's ~4.42:1 (7858x1777), which
+  # renders 900x204, so nothing is cropped or stretched.
+  # Centred in the 1200x630 card: x = (1200-900)/2, y = (630-204)/2.
+  - size: { width: 900, height: 204 }
     offset: { x: 150, y: 213 }
     background:
       image: "{{ config.docs_dir }}/assets/lockup.svg"
