@@ -46,7 +46,7 @@ from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_con
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
-from . import check_param, checkout
+from . import GCS_PORT, check_param, checkout
 from .instance import hil_free
 
 IMAGE = "nexus-px4-sitl"
@@ -54,6 +54,9 @@ NAME = checkout.NAME  # the peer's kind: its label, its container's name and its
 _INSTANCE = "nexus.px4.instance"  # the label that carries the container's PX4 instance
 _OWNER = "nexus.owner"  # the label that carries the process that started the container
 IMAGE_DIR = Path(__file__).with_name("image")
+_SERIAL_LINES = (
+    2  # the serial lines PX4 has a mode and a rate parameter for: MAV_1 and MAV_2, since MAV_0 is its radio's
+)
 # Seconds PX4 gets to stop on its own: the logger closes the ULog on the way out, and a forced removal
 # would cut the file where the last write landed.
 STOP_GRACE_S = 10.0
@@ -126,10 +129,16 @@ class Px4Sitl(ContainerPeer):
         log_dir: The run's folder: the peer's files live under ``px4_sitl/`` there, PX4's console as
             ``console.log``, the ``px4_log`` artifact, and its ULog as ``<date>/<time>.ulg``, the ``ulog`` artifact.
         serial: The path of PX4's end of each serial line a peer's prim wires to PX4's, by that prim's name. PX4
-            opens each as ``/dev/serial/<name>`` and starts a MAVLink instance on it in onboard mode, the stream set
-            a companion computer expects, at 3 Mbaud with MAVLink's file transfer, the link stock SITL doesn't start.
-            The instance forwards, as PX4's network links do, so a ground station on the line gets the messages of
-            each device behind PX4, such as a gimbal, once it has sent PX4 a message of its own.
+            opens each as ``/dev/serial/<name>`` and starts a MAVLink instance on it at 3 Mbaud with MAVLink's file
+            transfer, the link stock SITL doesn't start. The instance takes its mode and its data rate from PX4's
+            own parameters for a serial MAVLink instance, as PX4's serial startup on a flight controller does: the
+            first line reads ``MAV_1_MODE`` and ``MAV_1_RATE``, the second ``MAV_2_MODE`` and ``MAV_2_RATE``. A
+            vehicle sets them in ``params`` to match its flight controller. PX4's defaults give the first line
+            onboard mode, the stream set a companion computer expects, at 150000 B/s. The instance forwards, as
+            PX4's network links do, so a ground station on the line gets the messages of each device behind PX4,
+            such as a gimbal, once it has sent PX4 a message of its own. With a line, PX4 stops the ground-station
+            link it sends to port 14550 itself: the line is then the one path to a ground station, as on a vehicle
+            whose flight controller has no network. The offboard link stays.
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
         clean: Whether the run starts clean: the start empties the store of the airframe and the instance, so PX4
@@ -137,8 +146,8 @@ class Px4Sitl(ContainerPeer):
         **run: The run's other values, which the peer needs none of.
 
     Raises:
-        ValueError: The vehicle authors no airframe, or one that holds a path; raised as the build makes the peer,
-            before any peer starts.
+        ValueError: The vehicle authors no airframe, or one that holds a path, or wires more serial lines than PX4
+            has parameters for; raised as the build makes the peer, before any peer starts.
     """
 
     name = NAME
@@ -174,6 +183,11 @@ class Px4Sitl(ContainerPeer):
         self.tree: Path | None = None  # resolved at start, which can fetch it
         self.airframe = airframe
         self.serial = dict(serial)
+        if len(self.serial) > _SERIAL_LINES:
+            raise ValueError(
+                f"{len(self.serial)} serial lines reach PX4, {', '.join(self.serial)}, and PX4 has the parameters of "
+                f"{_SERIAL_LINES} serial MAVLink instances, MAV_1 and MAV_2; wire {_SERIAL_LINES} lines at most"
+            )
         self.clean = clean
         self.params = _params(params)
 
@@ -250,9 +264,16 @@ class Px4Sitl(ContainerPeer):
             # `<airframe>.post` beside the airframe file: a file of this run's, mounted over the tree's copy inside
             # the container, so the host tree keeps nothing of this run's. A bind mount of the device keeps the
             # kernel's lookup of the pseudo-terminal, which a device node made inside the container would lose.
+            # The hook first stops the ground-station link PX4's network startup has just started, by its port: a
+            # flight controller behind a serial line has no link of its own to a ground station. Each line then
+            # starts as PX4's own serial startup starts one, with its mode and rate read from the parameters.
             post = work / "serial.post"
             post.write_text(
-                "".join(f"mavlink start -d /dev/serial/{name} -b 3000000 -m onboard -x -f\n" for name in self.serial)
+                f"mavlink stop -u {GCS_PORT + self.instance}\n"
+                + "".join(
+                    f"mavlink start -d /dev/serial/{name} -b 3000000 -m p:MAV_{i}_MODE -r p:MAV_{i}_RATE -x -f\n"
+                    for i, name in enumerate(self.serial, start=1)
+                )
             )
             # The tree has no `.post` of its own, so this process makes the mount point, and docker makes none as
             # root. The start leaves one already there alone: touching a file another user owns fails.

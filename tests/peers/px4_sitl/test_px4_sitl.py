@@ -133,6 +133,14 @@ def _owned_by(monkeypatch, tree, uid: int, gid: int) -> None:
     )
 
 
+def _post(tree, tmp_path, instance: int = 0) -> pathlib.Path:
+    """Build `tree`'s airframe file for `astro_max`, and return where a run on `instance` writes its `serial.post`."""
+    airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
+    airframes.mkdir(parents=True)
+    (airframes / "80000_none_astro_max").write_text("# the airframe\n")
+    return tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / str(instance) / "serial.post"
+
+
 def _peer(tree, tmp_path, **kw):
     args = {
         "pin": PeerPin(ref=str(tree), source="a test"),
@@ -242,17 +250,75 @@ def test_start_starts_each_serial_line_with_forwarding(daemon, tree, tmp_path, p
     """The PX4 peer starts each serial line with forwarding, so a ground station on the line gets the messages of
     each device behind PX4.
 
-    Given a peer with the serial line `Companion`, when it starts, then the run's `serial.post` holds
-    `mavlink start -d /dev/serial/Companion -b 3000000 -m onboard -x -f`.
+    Given a peer with the serial line `Companion`, when it starts, then the line's `mavlink start` in the run's
+    `serial.post` ends with `-f`.
     """
-    airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
-    airframes.mkdir(parents=True)
-    (airframes / "80000_none_astro_max").write_text("# the airframe\n")
-    post = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / "0" / "serial.post"
+    post = _post(tree, tmp_path)
 
     _peer(tree, tmp_path, serial={"Companion": pty}).start()
 
-    assert post.read_text() == "mavlink start -d /dev/serial/Companion -b 3000000 -m onboard -x -f\n"
+    assert post.read_text().splitlines()[-1].endswith(" -f")
+
+
+def test_start_starts_each_serial_line_in_the_mode_and_at_the_rate_of_px4s_own_parameters(daemon, tree, tmp_path, pty):
+    """A flight controller starts its companion line in the mode and at the data rate its parameters state, so the
+    peer starts each line as PX4's own serial startup does, and a vehicle sets the parameters to match its own.
+
+    Given a peer with the serial lines `Companion` and `Radio`, when it starts, then the run's `serial.post` starts
+    `/dev/serial/Companion` with `-m p:MAV_1_MODE -r p:MAV_1_RATE` and `/dev/serial/Radio` with
+    `-m p:MAV_2_MODE -r p:MAV_2_RATE`, each at 3 Mbaud with file transfer.
+    """
+    post = _post(tree, tmp_path)
+
+    _peer(tree, tmp_path, serial={"Companion": pty, "Radio": pty}).start()
+
+    assert post.read_text().splitlines()[1:] == [
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
+    ]
+
+
+def test_a_third_serial_line_fails_the_peer_naming_the_lines(tree, tmp_path, pty):
+    """PX4 has a mode and a rate parameter for two serial lines, so a third fails as the build makes the peer.
+
+    Given the serial lines `A`, `B` and `C`, when the build makes the peer, then it raises a `ValueError` that names the
+    three lines and `MAV_1 and MAV_2`.
+    """
+    with pytest.raises(ValueError, match=r"A, B, C.*MAV_1 and MAV_2"):
+        _peer(tree, tmp_path, serial={"A": pty, "B": pty, "C": pty})
+
+
+def test_a_peer_with_a_serial_line_stops_px4s_own_ground_station_link_before_it_starts_the_line(
+    daemon, tree, tmp_path, pty
+):
+    """A flight controller behind a companion's line has no link of its own to a ground station, so PX4 stops the
+    one its network startup starts, and the line's router is the one feed on port 14550.
+
+    Given a peer on instance 3 with the serial line `Companion`, when it starts, then the first line of the run's
+    `serial.post` is `mavlink stop -u 18573`, the port PX4 sends that link from, and no line stops another link.
+    """
+    post = _post(tree, tmp_path, instance=3)
+
+    _peer(tree, tmp_path, instance=3, serial={"Companion": pty}).start()
+
+    lines = post.read_text().splitlines()
+    assert lines[0] == "mavlink stop -u 18573"
+    assert [line for line in lines if "stop" in line] == lines[:1]
+
+
+def test_a_peer_with_no_serial_line_leaves_px4s_ground_station_link_alone(daemon, tree, tmp_path):
+    """With no companion, PX4's own link is the one path to a ground station, so the peer mounts no hook over it.
+
+    Given a peer with no serial line, when it starts, then the run writes no `serial.post` and the container mounts
+    nothing at `80000_none_astro_max.post`.
+    """
+    post = _post(tree, tmp_path)
+
+    _peer(tree, tmp_path).start()
+
+    launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert not post.exists()
+    assert not [m for m in launch["mounts"] if m["Target"].endswith(".post")]
 
 
 def test_start_makes_the_post_hooks_mount_point_so_docker_makes_no_root_file_in_the_tree(daemon, tree, tmp_path, pty):
