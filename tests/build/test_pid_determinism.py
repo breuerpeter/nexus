@@ -24,9 +24,11 @@ from tests.usd import sensor_vehicle as sv
 pytestmark = pytest.mark.usefixtures("warp_cpu")  # the build's force_cpu sets the device; the scope puts it back
 
 
-def _run(steps: int, vehicle: str):
+def _run(steps: int, vehicle: str, *, use_mujoco_cpu: bool | None = None):
     cfg = sv.scenario()
     cfg["physics"]["force_cpu"] = True
+    if use_mujoco_cpu is not None:
+        cfg["physics"]["use_mujoco_cpu"] = use_mujoco_cpu
     vehicle_usd, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle(vehicle).set_scene(sv.SCENE))
     orch = build_pid_loop(
         cfg,
@@ -48,12 +50,16 @@ def _run(steps: int, vehicle: str):
     return np.array(q), np.array(qd)
 
 
-def test_pid_loop_is_bit_identical(tmp_path):
+@pytest.mark.parametrize("use_mujoco_cpu", [True, False], ids=["mujoco_cpu", "mujoco_warp"])
+def test_pid_loop_is_bit_identical(tmp_path, use_mujoco_cpu):
     steps = 120
     vehicle = sv.vehicle(tmp_path)
-    q1, qd1 = _run(steps, vehicle)
-    q2, qd2 = _run(steps, vehicle)
+    q1, qd1 = _run(steps, vehicle, use_mujoco_cpu=use_mujoco_cpu)
+    q2, qd2 = _run(steps, vehicle, use_mujoco_cpu=use_mujoco_cpu)
     assert q1.shape[0] == steps and qd1.shape[0] == steps
-    # bit-for-bit the same (max|Δ| == 0) on the Warp CPU backend: the determinism gate
-    assert np.array_equal(q1, q2), f"body_q diverged: max|Δ|={np.abs(q1 - q2).max()}"
-    assert np.array_equal(qd1, qd2), f"body_qd diverged: max|Δ|={np.abs(qd1 - qd2).max()}"
+    assert np.all(np.isfinite(q1)) and np.all(np.isfinite(qd1))
+    # bit-for-bit the same (matching float32 bit patterns) on both CPU MuJoCo-C and CPU mujoco-warp
+    assert np.array_equal(q1.view(np.uint32), q2.view(np.uint32)), f"body_q diverged: max|Δ|={np.abs(q1 - q2).max()}"
+    assert np.array_equal(qd1.view(np.uint32), qd2.view(np.uint32)), (
+        f"body_qd diverged: max|Δ|={np.abs(qd1 - qd2).max()}"
+    )

@@ -5,16 +5,18 @@ description: "The execution model of nexus, a ring of device and host stages tha
 # Execution & determinism
 
 The same [components](concepts.md#component) and the same fixed-order [tick](concepts.md#tick) run on a
-CPU or a CUDA device. **Nothing selects a strategy**, and there is no knob for one. The one
-user-facing control is `--device {auto,cpu,cuda}`, as in
-`nexus run --vehicle astro_max_base --scene empty --device cpu`. The default, `auto`, takes the GPU
-when one is present. The [loop](concepts.md#loop) builds the tick from the stages each component states
-and captures graphs on CUDA.
+CPU or a CUDA device. The one user-facing control is `--device {auto,cpu,cuda}`, as in
+`nexus run --vehicle astro_max_base --scene empty --device cpu`, with no separate execution-strategy knob.
+The default, `auto`, takes the GPU when one is present. The [loop](concepts.md#loop) builds the tick from
+the stages each component states. The chosen device picks both the execution mode and the `mujoco` solver
+backend: captured CUDA graphs with float32 `mujoco-warp` on CUDA, or eager stage execution with native
+float64 `MuJoCo-C` on CPU.
 
 NVIDIA Warp, the GPU compute framework that Newton builds on, uses Just In Time (JIT) compilation to
 turn the Python kernels of the loop and of Newton into C++ and CUDA. Every tick dispatches many such
-kernels: on an NVIDIA GPU they run in parallel across its cores. The same kernels also run on a CPU
-unchanged, but serially, so the CPU is a slower fallback.
+kernels: on an NVIDIA GPU they run in parallel across its cores, and the default `mujoco` solver steps
+float32 `mujoco-warp`. On a CPU device, `--device cpu`, the Warp kernels run serially and the `mujoco`
+solver steps native float64 `MuJoCo-C`, via `use_mujoco_cpu=True`, which is bit-exact across CPU runs.
 
 ## Stages and segments
 
@@ -173,13 +175,14 @@ scenario, a seed, and pinned code, PX4, and parameter versions, a run reproduces
 requires one seeded Random Number Generator (RNG) tree with named sub-streams, fixed-step lockstep,
 deterministic PX4 initialization, and no wall-clock or global RNG in the loop.
 
-**The CPU backend is the bit-exact authority. The GPU is tolerance-gated.** Newton's production
-contact and constraint solve, `mujoco-warp`, accumulates forces with floating-point atomic adds
-whose ordering is race-dependent. So a contact-rich GPU run diverges run-to-run: a perturbation at
-the scale of one Unit In The Last Place (ULP) amplifies chaotically once contacts engage. The Warp
-**CPU backend is single-threaded and bit-exact**, so the CI determinism gate runs there. The gate
-runs a scenario twice and asserts a bit-exact match. GPU runs assert only tolerance-bounded
-agreement.
+**The CPU backend is the bit-exact authority. The GPU is tolerance-gated.** On `--device cuda`, Newton's
+contact and constraint solver steps float32 `mujoco-warp`, which accumulates forces with floating-point
+atomic adds whose ordering is race-dependent. So a contact-rich GPU run diverges run-to-run: a perturbation
+at the scale of one Unit In The Last Place (ULP) amplifies chaotically once contacts engage. On `--device cpu`,
+Newton's `SolverMuJoCo` enables `use_mujoco_cpu=True` and steps native float64 `MuJoCo-C` alongside serial
+Warp CPU kernels, which is bit-exact across CPU runs. The CI determinism gate runs on CPU twice and asserts
+a bit-exact match. Comparisons between float64 `MuJoCo-C` and float32 `mujoco-warp` on CPU against the
+recorded baseline, and GPU CI runs on CUDA `mujoco-warp`, assert tolerance-bounded agreement.
 
 **Deterministic initialization.** Before the steady loop, initialization settles the vehicle at the
 North East Down (NED) origin and samples the sensors once to seed the finite-difference Inertial
