@@ -38,22 +38,11 @@ REQUIRED_ADRS = (
     "004-px4-bridge-strategy.md",
 )
 MAX_AGENTS_LINES, MAX_AGENTS_CHARS = 75, 7500
+MAX_NESTED_AGENTS_LINES, MAX_NESTED_AGENTS_CHARS = 50, 5000
 MAX_ARCH_LINES, MAX_ARCH_CHARS = 115, 10000
 MAX_ADR_LINES, MAX_ADR_CHARS = 45, 4000
 FORBIDDEN_TERMS = ("claude.md", "kitpeer", "cesium", "nexus-kit", "freefly", "isaacsim", "omni.kit")
 PERSONAL_TERMS = ("breuerpeter", "@gmail.com")
-_REPO_ROOT_PREFIXES = (
-    "nexus_uav/",
-    "nexus-rl/",
-    "docs/",
-    "scripts/",
-    "tests/",
-    ".github/",
-    ".vale/",
-    "assets/",
-    "packages/",
-    "./",
-)
 _SHELL_LANGS = {"", "sh", "bash", "zsh", "shell", "console", "fish"}
 _JUST_BOOL_FLAGS = set(
     "-n --dry-run -q --quiet -v --verbose -u --unstable -l --list -g --global-justfile "
@@ -80,7 +69,6 @@ _JUST_ALIAS = re.compile(r"^alias\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:=\s*([A-Za-z_][
 _JUST_VAR = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:=")
 _RECIPE_TOK = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _STATUS_LINE = re.compile(r"^Status:\s+(accepted|proposed|superseded|deprecated)\b", re.IGNORECASE)
-_TODAY_LINE = re.compile(r"\bToday:|\|\s*Today\b")
 
 
 class _MkDocsLoader(yaml.SafeLoader):
@@ -91,16 +79,21 @@ _MkDocsLoader.add_multi_constructor("tag:yaml.org,2002:python/", lambda *_: None
 _MkDocsLoader.add_multi_constructor("!", lambda *_: None)
 
 
-def _tracked_files(repo: Path = REPO, *patterns: str) -> list[str] | None:
+def _clean_git_env() -> dict[str, str]:
     git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     git_env["LC_ALL"] = "C"
+    return git_env
+
+
+def _tracked_files(repo: Path = REPO, *patterns: str) -> list[str] | None:
+    git_env = _clean_git_env()
     try:
         top = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=repo,
             env=git_env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=False,
         )
     except FileNotFoundError:
@@ -111,8 +104,15 @@ def _tracked_files(repo: Path = REPO, *patterns: str) -> list[str] | None:
         raise RuntimeError(f"git rev-parse failed: {top.stderr.strip()}")
     if Path(top.stdout.strip()).resolve() != repo.resolve():
         return None
-    cmd = ["git", "ls-files", *(["--", *patterns] if patterns else [])]
-    return subprocess.run(cmd, cwd=repo, env=git_env, capture_output=True, text=True, check=True).stdout.splitlines()
+    cmd = ["git", "-c", "core.quotePath=false", "ls-files", "-z", *(["--", *patterns] if patterns else [])]
+    out = subprocess.run(cmd, cwd=repo, env=git_env, capture_output=True, encoding="utf-8", check=True).stdout
+    return [p for p in out.split("\0") if p]
+
+
+def _repo_web_url() -> str | None:
+    cfg = yaml.load(MKDOCS_YML.read_text(encoding="utf-8"), Loader=_MkDocsLoader) or {}
+    url = cfg.get("repo_url")
+    return url.rstrip("/") if isinstance(url, str) and url else None
 
 
 def _split_fences(text: str) -> tuple[str, list[str]]:
@@ -145,36 +145,35 @@ def _headings(text: str, level: int) -> list[str]:
     return [f"{prefix} {m.group(1)}" for line in _split_fences(text)[0].splitlines() if (m := pattern.match(line))]
 
 
+def _strip_heading_markdown(heading: str) -> str:
+    """Strip Markdown links and emphasis from a heading while keeping literal underscores inside code spans."""
+    unlinked = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", heading)
+    parts: list[str] = []
+    pos = 0
+    for m in _INLINE_CODE.finditer(unlinked):
+        prose = re.sub(r"[*~]", "", unlinked[pos : m.start()])
+        prose = re.sub(r"(?<!\w)_{1,2}([^_]+)_{1,2}(?!\w)", r"\1", prose)
+        parts.append(prose)
+        parts.append(m.group(1))
+        pos = m.end()
+    tail = re.sub(r"[*~]", "", unlinked[pos:])
+    tail = re.sub(r"(?<!\w)_{1,2}([^_]+)_{1,2}(?!\w)", r"\1", tail)
+    parts.append(tail)
+    return "".join(parts)
+
+
 def _anchors(text: str) -> set[str]:
     counts: dict[str, int] = {}
     out: set[str] = set()
     for line in _split_fences(text)[0].splitlines():
         if m := re.match(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", line):
-            clean = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", m.group(1))
-            clean = re.sub(r"(?<!\w)_+|_+(?!\w)", "", re.sub(r"[`*~]", "", clean))
-            clean = clean.strip().lower().replace("\t", " ")
+            clean = _strip_heading_markdown(m.group(1)).strip().lower().replace("\t", " ")
             clean = re.sub(r"[^\w -]", "", clean)
             base = clean.replace(" ", "-")
             n = counts.get(base, 0)
             counts[base] = n + 1
             out.add(base if n == 0 else f"{base}-{n}")
     return out
-
-
-def _holding_today(text: str) -> str:
-    prose = _split_fences(text)[0]
-    m = re.search(r"^## Holding today(?:[ \t]+#+)?[ \t]*\n(.*?)(?=^## |\Z)", prose, re.MULTILINE | re.DOTALL)
-    return m.group(1).strip() if m else ""
-
-
-def _today_text(text: str) -> str:
-    """Return the Holding today section plus every prose line marked Today before any Planned clause."""
-    prose = _split_fences(text)[0]
-    parts = [_holding_today(text)]
-    for line in prose.splitlines():
-        if _TODAY_LINE.search(line):
-            parts.append(line.split("Planned:", 1)[0])
-    return "\n".join(p for p in parts if p)
 
 
 def _budget_errors(name: str, text: str, max_lines: int, max_chars: int) -> list[str]:
@@ -196,55 +195,42 @@ def _target_exists(base: Path, rel: str, repo: Path, tracked: set[str] | None) -
     return tracked is None or rel_repo in tracked or any(p.startswith(f"{rel_repo}/") for p in tracked)
 
 
-def _missing_links(text: str, base: Path, repo: Path = REPO, tracked: set[str] | None = None) -> list[str]:
+def _missing_links(
+    text: str,
+    base: Path,
+    repo: Path = REPO,
+    tracked: set[str] | None = None,
+    repo_url: str | None = None,
+) -> list[str]:
     prose = _split_fences(text)[0]
     masked = _INLINE_CODE.sub("", prose)
     targets = [m.group(1) or m.group(2) for m in _MD_LINK.finditer(masked)]
     targets += [m.group(1) or m.group(2) for m in _MD_IMAGE.finditer(masked)]
     targets += [m.group(1) or m.group(2) for m in _MD_REF.finditer(prose)]
+    web_re = re.compile(rf"^{re.escape(repo_url)}/(?:blob|tree)/main/(.+)$") if repo_url else None
     missing = set()
     for raw in targets:
-        if "://" in raw or raw.startswith("mailto:"):
+        link_base = base
+        check_raw = raw
+        if web_re and (wm := web_re.match(raw)):
+            check_raw = wm.group(1)
+            link_base = repo
+        elif "://" in raw or raw.startswith("mailto:"):
             continue
-        path_part, _, raw_frag = raw.partition("#")
+        path_part, _, raw_frag = check_raw.partition("#")
         rel = urllib.parse.unquote(path_part.split("?", 1)[0])
         frag = urllib.parse.unquote(raw_frag).lower()
         if not rel:
             if frag and frag not in _anchors(text):
                 missing.add(raw)
             continue
-        if not _target_exists(base, rel, repo, tracked):
+        if not _target_exists(link_base, rel, repo, tracked):
             missing.add(raw)
             continue
-        dest = (base / rel.rstrip("/")).resolve()
+        dest = (link_base / rel.rstrip("/")).resolve()
         if frag and dest.is_file() and dest.suffix.lower() == ".md":
             if frag not in _anchors(dest.read_text(encoding="utf-8")):
                 missing.add(raw)
-    return sorted(missing)
-
-
-def _is_repo_path_token(tok: str, base: Path, repo: Path) -> bool:
-    if not tok or "/" not in tok or "=" in tok or "://" in tok or tok.startswith(("/", "~/", "-")):
-        return False
-    if tok.startswith(_REPO_ROOT_PREFIXES):
-        return True
-    if base.resolve() != repo.resolve():
-        first = tok.split("/", 1)[0]
-        return bool(first) and (base / first).is_dir()
-    return False
-
-
-def _missing_paths(text: str, base: Path, repo: Path = REPO, tracked: set[str] | None = None) -> list[str]:
-    missing = set()
-    for match in _INLINE_CODE.finditer(_split_fences(text)[0]):
-        for raw in match.group(1).split():
-            tok = (raw.split("=", 1)[1] if raw.startswith("-") and "=" in raw else raw).strip(",;:\"'")
-            tok = tok.split("::", 1)[0]
-            if not tok or any(ch in tok for ch in "()[]*<>{}$@&|"):
-                continue
-            if _is_repo_path_token(tok, base, repo):
-                if not (_target_exists(repo, tok, repo, tracked) or _target_exists(base, tok, repo, tracked)):
-                    missing.add(tok)
     return sorted(missing)
 
 
@@ -416,6 +402,11 @@ def test_tracked_agent_docs_and_zero_claude_md() -> None:
 def test_budgets_and_architecture_headings() -> None:
     agents, arch = AGENTS_MD.read_text(encoding="utf-8"), ARCHITECTURE_MD.read_text(encoding="utf-8")
     assert _headings(agents, 1) and _budget_errors("AGENTS.md", agents, MAX_AGENTS_LINES, MAX_AGENTS_CHARS) == []
+    for rel in EXPECTED_AGENT_DOCS:
+        if rel == "AGENTS.md":
+            continue
+        text = (REPO / rel).read_text(encoding="utf-8")
+        assert _budget_errors(rel, text, MAX_NESTED_AGENTS_LINES, MAX_NESTED_AGENTS_CHARS) == []
     assert _headings(arch, 1) and _budget_errors("ARCHITECTURE.md", arch, MAX_ARCH_LINES, MAX_ARCH_CHARS) == []
     assert {"## Holding today", "## Planned target architecture"} <= set(_headings(arch, 2))
 
@@ -431,15 +422,13 @@ def test_decision_records_and_mkdocs_nav_parity() -> None:
     assert _mkdocs_decision_nav(MKDOCS_YML.read_text(encoding="utf-8")) == [f"decisions/{a.name}" for a in adrs]
 
 
-def test_links_and_paths_exist() -> None:
+def test_markdown_links_resolve_across_all_docs() -> None:
     all_tracked = _tracked_files(REPO)
     tracked = set(all_tracked) if all_tracked is not None else None
+    repo_url = _repo_web_url()
     docs = [*(REPO / p for p in EXPECTED_AGENT_DOCS), ARCHITECTURE_MD, README_MD, *sorted(DECISIONS_DIR.glob("*.md"))]
     for doc in docs:
-        assert _missing_links(doc.read_text(encoding="utf-8"), doc.parent, REPO, tracked) == [], str(doc)
-    for doc in [*(REPO / p for p in EXPECTED_AGENT_DOCS), README_MD]:
-        assert _missing_paths(doc.read_text(encoding="utf-8"), doc.parent, REPO, tracked) == [], str(doc)
-    assert _missing_paths(_today_text(ARCHITECTURE_MD.read_text(encoding="utf-8")), REPO, REPO, tracked) == []
+        assert _missing_links(doc.read_text(encoding="utf-8"), doc.parent, REPO, tracked, repo_url) == [], str(doc)
 
 
 def test_just_recipes_and_forbidden_terms() -> None:
@@ -457,37 +446,24 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     fenced = "````md\n```sh\n# hidden\n```\n## Holding today\n````\n  ```sh\n# also hidden\n  ```\n"
     assert _headings(fenced, 1) == [] and _headings(fenced, 2) == []
     assert _headings("## Holding today ##\n## Real # heading ###\n", 2) == ["## Holding today", "## Real # heading"]
-    assert _holding_today("# A\n## Holding today ##\n`docs/a`\n## Planned target architecture\n`docs/b`\n") == "`docs/a`"
     assert not (set(REQUIRED_ADRS) <= {"001-workspace-split.md"})
     assert _mkdocs_decision_nav("nav:\n  - Wrong: other/001.md\n  - Bad: decisions/sub/001.md\n") == [
         "decisions/sub/001.md"
     ]
 
-    # Verify Today-marked paths outside Holding today while skipping Planned clauses.
-    arch_sample = (
-        "## Holding today\n`docs/a.md`\n"
-        "## Planned target architecture\n"
-        "| Row | Today | `nexus-rl/missing.py` |\n"
-        "| Mixed | Today and Wave 2 | Today: `tests/missing_today.py`. Planned: `packages/future.py` |\n"
-    )
-    assert _missing_paths(_today_text(arch_sample), REPO, REPO) == [
-        "docs/a.md",
-        "nexus-rl/missing.py",
-        "tests/missing_today.py",
-    ]
-    real_arch_today = _today_text(ARCHITECTURE_MD.read_text(encoding="utf-8"))
-    assert "nexus-rl/src/nexus_rl/tasks/direct/goto/goto_env.py" in _missing_paths(real_arch_today, tmp_path, tmp_path)
-
-    # GitHub heading slug parity, trailing heading hashes, and percent-encoded fragments.
+    # GitHub heading slug parity, literal underscores inside code spans, trailing hashes, and percent-encoded anchors.
     (tmp_path / "ok.md").write_text(
-        "# Ok #\n## Real section ##\n## The px4_sitl peer\n## Lockup & hero banner\n## Café menu\n",
+        "# Ok #\n## Real section ##\n## The px4_sitl peer\n## `_src`\n## _italic_ note\n"
+        "## Lockup & hero banner\n## Café menu\n",
         encoding="utf-8",
     )
     (tmp_path / "my guide.md").write_text("# Guide\n", encoding="utf-8")
     (tmp_path / "badge.svg").write_text("<svg/>\n", encoding="utf-8")
     doc = (
-        "# Self\nLink [w]( missing.md ), [wrap\ntext](bad.md), [r][id], [g](ok.md#real-section), "
-        "[px4](ok.md#the-px4_sitl-peer), [lockup](ok.md#lockup--hero-banner), "
+        "# Self\nNon-path code tokens `sim/vehicle/sensors/imu` `m/s` `owner/repo` never fail.\n"
+        "Link [w]( missing.md ), [wrap\ntext](bad.md), [r][id], [g](ok.md#real-section), "
+        "[px4](ok.md#the-px4_sitl-peer), [src-ok](ok.md#_src), [src-bad](ok.md#src), "
+        "[ital](ok.md#italic-note), [lockup](ok.md#lockup--hero-banner), "
         "[lockup-bad](ok.md#lockup-hero-banner), [cafe](ok.md#caf%C3%A9-menu), "
         "[bad-anchor](ok.md#nonexistent), [self-bad](#nope), "
         "[ok-space](<my guide.md>), [bad-space](<docs/missing guide.md>), "
@@ -502,20 +478,29 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "missing.md",
         "ok.md#lockup-hero-banner",
         "ok.md#nonexistent",
+        "ok.md#src",
         "ref-missing.md",
     ]
 
-    # Node ID stripping before bracket check and zero false positives on non-path slash tokens.
-    sample_paths = (
-        "`loop.clock` `np.inf` `nexus.registry` `origin/main` `sim/vehicle/sensors/imu` `m/s` `owner/repo` `ci/check` "
-        "`tests/docs/test_agent_docs.py::test_links_and_paths_exist` "
-        "`tests/core/missing.py::test_clock[cpu]` `docs/missing.md` `./missing_root.py`"
+    # Deleting tracked files or directories referenced by Markdown links fails link checks immediately.
+    all_tracked = set(_tracked_files(REPO) or ())
+    repo_url = _repo_web_url()
+    kit_doc = REPO / "nexus_uav/_src/peers/kit/AGENTS.md"
+    without_peer_src = {p for p in all_tracked if not p.startswith("nexus_uav/_src/peers/kit/peer-src/")}
+    assert "peer-src/" in _missing_links(kit_doc.read_text(encoding="utf-8"), kit_doc.parent, REPO, without_peer_src)
+    assert ".importlinter" in _missing_links(
+        AGENTS_MD.read_text(encoding="utf-8"), REPO, REPO, all_tracked - {".importlinter"}
     )
-    assert _missing_paths(sample_paths, REPO, REPO) == [
-        "./missing_root.py",
-        "docs/missing.md",
-        "tests/core/missing.py",
-    ]
+    adr004 = DECISIONS_DIR / "004-px4-bridge-strategy.md"
+    xrce_rel = "nexus_uav/_src/peers/xrce_agent/runner.py"
+    assert any(
+        xrce_rel in m
+        for m in _missing_links(adr004.read_text(encoding="utf-8"), adr004.parent, REPO, all_tracked - {xrce_rel}, repo_url)
+    )
+    goto_rel = "nexus-rl/src/nexus_rl/tasks/direct/goto/goto_env.py"
+    assert goto_rel in _missing_links(
+        ARCHITECTURE_MD.read_text(encoding="utf-8"), REPO, REPO, all_tracked - {goto_rel}, repo_url
+    )
 
     # Justfile parsing and rejection of unknown recipes, unconsumed flags, and assignments.
     jf = 'set shell := ["bash"]\nvar := "a:b"\nalias c := check\n@check:\nlint:\n_h arg="v" *args:\ntest-cpu *args:\n'
@@ -532,10 +517,34 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     _, bad_errs = _check_just_commands(bad_md, recipes, variables)
     assert len(bad_errs) == 6
 
-    # _tracked_files isolates inherited GIT_* variables and surfaces real git errors.
+    # UTF-8 tracked filenames decode cleanly with core.quotePath=false and -z.
+    utf8_repo = tmp_path / "utf8repo"
+    (utf8_repo / "docs").mkdir(parents=True)
+    git_env = {
+        **_clean_git_env(),
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=utf8_repo, env=git_env, check=True)
+    (utf8_repo / "docs" / "café.md").write_text("# Café\n", encoding="utf-8")
+    subprocess.run(["git", "add", "docs/café.md"], cwd=utf8_repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "utf8"], cwd=utf8_repo, env=git_env, check=True)
+    utf8_tracked = _tracked_files(utf8_repo)
+    assert utf8_tracked == ["docs/café.md"]
+    assert _missing_links("[a](docs/caf%C3%A9.md#caf%C3%A9) [b](docs/café.md#café)", utf8_repo, utf8_repo, set(utf8_tracked)) == []
+
+    # _tracked_files isolates all inherited GIT_* variables (including pathspec flags) and surfaces real git errors.
     monkeypatch.setenv("GIT_DIR", str(REPO / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(REPO))
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     assert _tracked_files(tmp_path) is None
+    assert sorted(_tracked_files(REPO, "*AGENTS.md") or ()) == sorted(EXPECTED_AGENT_DOCS)
     monkeypatch.setattr(
         subprocess,
         "run",

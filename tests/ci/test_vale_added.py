@@ -22,10 +22,11 @@ def _load_vale_added():
 
 
 def _clean_git_env() -> dict[str, str]:
-    """Preserve PATH while isolating repository-level git environment variables."""
+    """Preserve PATH while isolating all repository-level git environment variables."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         {
+            "LC_ALL": "C",
             "GIT_AUTHOR_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.com",
             "GIT_COMMITTER_NAME": "Test",
@@ -65,6 +66,9 @@ def test_added_lines_includes_symlink_to_regular_file_typechange(
     _git(tmp_path, "add", "AGENTS.md")
     _git(tmp_path, "commit", "-q", "-m", "replace symlink")
 
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     _isolate_process_git_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     vale_added = _load_vale_added()
@@ -93,8 +97,8 @@ def test_added_lines_ignores_triple_plus_content_inside_hunk(tmp_path: Path, mon
     assert vale_added.added_lines("base") == {"doc.md": {2, 9}}
 
 
-def test_added_lines_handles_diff_noprefix_and_mnemonic_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Repository diff prefix settings never drop typechanged files."""
+def test_added_lines_handles_diff_prefixes_and_dst_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repository diff prefix settings never drop files or change headers."""
     _git(tmp_path, "init", "-q", "-b", "main")
     _git(tmp_path, "config", "diff.noprefix", "true")
     (tmp_path / "target.md").write_text("# Target\n", encoding="utf-8")
@@ -116,3 +120,80 @@ def test_added_lines_handles_diff_noprefix_and_mnemonic_prefix(tmp_path: Path, m
     _git(tmp_path, "config", "diff.noprefix", "false")
     _git(tmp_path, "config", "diff.mnemonicPrefix", "true")
     assert vale_added.added_lines("base") == {"AGENTS.md": {1, 2, 3}}
+
+    _git(tmp_path, "config", "diff.mnemonicPrefix", "false")
+    _git(tmp_path, "config", "diff.dstPrefix", "w/")
+    assert vale_added.added_lines("base") == {"AGENTS.md": {1, 2, 3}}
+
+
+def test_added_lines_handles_utf8_filename_typechange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unicode file paths stay unquoted across symlink-to-file typechanges."""
+    _git(tmp_path, "init", "-q", "-b", "main")
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "target.md").write_text("# Target\n", encoding="utf-8")
+    (docs_dir / "café.md").symlink_to("target.md")
+    _git(tmp_path, "add", "docs/target.md", "docs/café.md")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    _git(tmp_path, "branch", "base")
+
+    (docs_dir / "café.md").unlink()
+    (docs_dir / "café.md").write_text("# Café\n\nBody line.\n", encoding="utf-8")
+    _git(tmp_path, "add", "docs/café.md")
+    _git(tmp_path, "commit", "-q", "-m", "replace utf8 symlink")
+
+    _isolate_process_git_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    vale_added = _load_vale_added()
+    assert vale_added.added_lines("base") == {"docs/café.md": {1, 2, 3}}
+
+
+def test_added_lines_handles_inter_hunk_context_and_blank_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inter-hunk context and blank empty context lines never desync hunk counting."""
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "diff.interHunkContext", "1")
+    _git(tmp_path, "config", "diff.suppressBlankEmpty", "true")
+    (tmp_path / "doc.md").write_text("First line.\n\nThird line.\n", encoding="utf-8")
+    _git(tmp_path, "add", "doc.md")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    _git(tmp_path, "branch", "base")
+
+    (tmp_path / "doc.md").write_text("First updated.\n\nThird updated.\n", encoding="utf-8")
+    _git(tmp_path, "add", "doc.md")
+    _git(tmp_path, "commit", "-q", "-m", "edit around blank line")
+
+    _isolate_process_git_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    vale_added = _load_vale_added()
+    assert vale_added.added_lines("base") == {"doc.md": {1, 3}}
+
+    synthetic = "\n".join(
+        [
+            "diff --git a/doc.md b/doc.md",
+            "--- a/doc.md",
+            "+++ b/doc.md",
+            "@@ -1,3 +1,3 @@",
+            "-First line.",
+            "+First updated.",
+            "",
+            "-Third line.",
+            "+Third updated.",
+            "diff --git a/next.md b/next.md",
+            "--- a/next.md",
+            "+++ b/next.md",
+            "@@ -1 +1 @@",
+            "-Old.",
+            "+New.",
+        ]
+    )
+    assert vale_added._parse_diff(synthetic) == {"doc.md": {1, 2, 3}, "next.md": {1}}
+
+
+def test_parse_diff_fails_closed_on_unrecognized_header() -> None:
+    """An unrecognized diff destination header raises RuntimeError instead of skipping the file."""
+    vale_added = _load_vale_added()
+    bad_diff = "diff --git a/x.md b/x.md\n--- a/x.md\n+++ w/x.md\n@@ -0,0 +1 @@\n+Line.\n"
+    with pytest.raises(RuntimeError, match="unrecognized diff header"):
+        vale_added._parse_diff(bad_diff)

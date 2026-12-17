@@ -1,5 +1,5 @@
 Every example here is a self-contained, **zero-arg** script: its vehicle, scene, and waypoints live
-in the script, and it records its flight `.rrd`. The launcher map is `_EXAMPLES` in `__init__.py`.
+in the script, and it records its flight `.rrd`. The launcher map is `_EXAMPLES` in [`__init__.py`](__init__.py).
 
 - A non-PX4 controller example, `controllers/<name>/`, self-assembles its loop in its own
   `assembly.py`, which passes `estimators=[GroundTruthEstimator()]`, and enters via `Sim._from_loop`.
@@ -19,10 +19,10 @@ in the script, and it records its flight `.rrd`. The launcher map is `_EXAMPLES`
   to plan on.
 - An example's controller has no prim to take a name from, so one that logs, as the MPC examples
   do, names itself with a `name` class attribute.
-- `nexus-rl` imports from `_lib`, `_lib/observation.py` and `_lib/single_body.py`, so a rename
-  there changes `nexus-rl` too.
-- The PX4 examples, `controllers/px4/`, are plain scripts against `nexus_uav.px4.OffboardClient`,
-  with no separate flight driver. CI flies `flight.py` as `px4_sitl`.
-- **Examples CI**: an example dumps its trajectory and stats with `_lib/eval_dump.py`, and
-  `scripts/ci/evaluate_examples.py` scores each example in its `DEFAULT_SET` against
-  `scripts/ci/examples_baselines.json`.
+- [`nexus-rl/`](../../nexus-rl/) imports from [`_lib/`](_lib/), [`_lib/observation.py`](_lib/observation.py) and [`_lib/single_body.py`](_lib/single_body.py), so a rename
+  there changes [`nexus-rl/`](../../nexus-rl/) too.
+- The PX4 examples, [`controllers/px4/`](controllers/px4/), are plain scripts against `nexus_uav.px4.OffboardClient`,
+  with no separate flight driver. CI flies [`flight.py`](controllers/px4/flight.py) as `px4_sitl`.
+- **Examples CI**: an example dumps its trajectory and stats with [`_lib/eval_dump.py`](_lib/eval_dump.py), and
+  [`evaluate_examples.py`](../../scripts/ci/evaluate_examples.py) scores each example in its `DEFAULT_SET` against
+  [`examples_baselines.json`](../../scripts/ci/examples_baselines.json).

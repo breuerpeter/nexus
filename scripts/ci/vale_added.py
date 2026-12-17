@@ -27,27 +27,11 @@ HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _git(*args: str) -> str:
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["git", *args], capture_output=True, encoding="utf-8", check=True).stdout
 
 
-def added_lines(base: str) -> dict[str, set[int]]:
-    """The lines the working tree adds to each Markdown or Python file against the merge base with ``base``, by
-    path: a new or typechanged file's every line, and a changed file's added ones.
-    """
-    merge_base = _git("merge-base", base, "HEAD").strip()
-    diff = _git(
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "diff",
-        "-U0",
-        "--no-color",
-        "--diff-filter=AMRT",
-        merge_base,
-        "--",
-        *(f"*{s}" for s in SUFFIXES),
-    )
+def _parse_diff(diff: str) -> dict[str, set[int]]:
+    """Parse unified diff output into added 1-based line numbers by repository-relative path."""
     lines: dict[str, set[int]] = {}
     path: str | None = None
     old_rem = 0
@@ -58,15 +42,20 @@ def added_lines(base: str) -> dict[str, set[int]]:
                 new_rem -= 1
             elif line.startswith("-"):
                 old_rem -= 1
-            elif line.startswith(" "):
+            elif line.startswith(" ") or line == "":
                 old_rem -= 1
                 new_rem -= 1
             continue
         if line.startswith("diff --git "):
             path = None
         elif line.startswith("+++ "):
-            candidate = line[6:] if line.startswith("+++ b/") else None
-            path = candidate if candidate is not None and Path(candidate).name not in EXCLUDED else None
+            if line == "+++ /dev/null":
+                path = None
+            elif line.startswith("+++ b/"):
+                candidate = line[6:]
+                path = candidate if Path(candidate).name not in EXCLUDED else None
+            else:
+                raise RuntimeError(f"unrecognized diff header: {line!r}")
         elif hunk := HUNK.match(line):
             old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
             new_start = int(hunk.group(3))
@@ -76,13 +65,42 @@ def added_lines(base: str) -> dict[str, set[int]]:
     return {p: ls for p, ls in lines.items() if ls}
 
 
+def added_lines(base: str) -> dict[str, set[int]]:
+    """The lines the working tree adds to each Markdown or Python file against the merge base with ``base``, by
+    path: a new or typechanged file's every line, and a changed file's added ones.
+    """
+    merge_base = _git("merge-base", base, "HEAD").strip()
+    diff = _git(
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.interHunkContext=0",
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--diff-filter=AMRT",
+        merge_base,
+        "--",
+        *(f"*{s}" for s in SUFFIXES),
+    )
+    return _parse_diff(diff)
+
+
 def alerts_on(lines: dict[str, set[int]]) -> list[str]:
     """Vale's alerts on the ``lines`` of each file, one line each: the path, the line and column, the severity, the
     message and the rule.
     """
     if not lines:
         return []
-    run = subprocess.run(["vale", "--output=JSON", *lines], check=False, capture_output=True, text=True)
+    run = subprocess.run(["vale", "--output=JSON", *lines], check=False, capture_output=True, encoding="utf-8")
     if run.returncode not in (0, 1) or not run.stdout.strip():  # 1 is Vale's exit on an error-level alert
         sys.exit(f"vale failed: {run.stderr.strip() or run.stdout.strip()}")
     out = []
