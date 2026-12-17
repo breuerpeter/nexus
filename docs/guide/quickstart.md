@@ -8,7 +8,9 @@ Install nexus and fly your first drone with PX4 in a couple of minutes.
 
 ## Requirements
 
-The framework requires **Python 3.12**, **Linux**, and a **CUDA-capable GPU**.
+The framework requires **Python 3.12** and **Linux**. It runs on a **CUDA-capable GPU** and, without
+one, on the CPU, where a PX4 flight runs slower than real time in the
+[benchmark](../reference/benchmarking.md#real-time-factor-matrix).
 
 ## Install
 
