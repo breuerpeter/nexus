@@ -7,7 +7,7 @@ link ``body_frd`` and the Forward Right Down (FRD) thrust sign, to the vehicle-a
 change. The env reads the thrust map, ct/cd/rpm_max, from the USD; it isn't set here.
 
 The USD is a content-addressed catalog asset, served via CloudFront; pass ``--vehicle_usd`` to the
-train/play scripts to override the resolved path. They mutate ``env_cfg.robot.spawn.usd_path`` after
+train/play scripts to override the resolved path. They mutate ``env_cfg.scene.robot.spawn.usd_path`` after
 loading the registry cfg, the idiomatic Isaac Lab override.
 """
 
@@ -17,7 +17,9 @@ import gymnasium as gym
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import ArticulationCfg
+from isaaclab.sim import schemas
 from isaaclab.utils.configclass import configclass
+from isaaclab_newton.sim.schemas import NewtonArticulationCfg
 
 from ..goto_env import GoToEnvCfg
 
@@ -61,16 +63,8 @@ ASTRO_MAX_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=ASTRO_MAX_USD,
         func=_spawn_astro_max_freeflying,  # turn off the baked world->base fixed joint, so the base is free-flying
-        rigid_props=sim_utils.RigidBodyPropertiesCfg(
-            disable_gravity=False, max_depenetration_velocity=10.0, enable_gyroscopic_forces=True
-        ),
-        articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-            enabled_self_collisions=False,
-            solver_position_iteration_count=4,
-            solver_velocity_iteration_count=0,
-            sleep_threshold=0.005,
-            stabilization_threshold=0.001,
-        ),
+        rigid_props=schemas.UsdPhysicsRigidBodyCfg(),
+        articulation_props=NewtonArticulationCfg(self_collision_enabled=False),
         copy_from_source=False,
     ),
     init_state=ArticulationCfg.InitialStateCfg(
@@ -94,7 +88,7 @@ class AstroMaxGoToEnvCfg(GoToEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()  # the generic GoTo cfg: Newton MJWarp + per-rotor obs/caps
-        self.robot = ASTRO_MAX_CFG.replace(prim_path="/World/envs/env_.*/Robot")
+        self.scene.robot = ASTRO_MAX_CFG
         self.base_body = "body_frd"  # Astro Max base link
         self.thrust_sign = -1.0  # FRD: "up" toward the rotors is body -z
 

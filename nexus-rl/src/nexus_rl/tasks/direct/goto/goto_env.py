@@ -87,7 +87,7 @@ class GoToEnv(QuadcopterNewtonEnv):
 
     def __init__(self, cfg, render_mode=None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
-        declared = rotors(cfg.robot.spawn.usd_path)  # in channel order, so the mixer's columns are the controls'
+        declared = rotors(cfg.scene.robot.spawn.usd_path)  # in channel order, so the mixer's columns are the controls'
         model = NewtonManager.get_model()
         self._chain = RotorChain(model, declared)
         if self._chain.copies != self.num_envs:

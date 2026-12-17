@@ -76,15 +76,15 @@ def _trained() -> np.ndarray:
     """The RL task's answer to `ACTION` from its start with no randomization, after each 20 ms step."""
     import gymnasium as gym
     import nexus_rl  # noqa: F401  registers the task
+    from isaaclab.app.sim_launcher import launch_simulation, validate_launch
     from isaaclab_tasks.utils import load_cfg_from_registry
-    from isaaclab_tasks.utils.sim_launcher import compute_kit_requirements, launch_simulation
 
     cfg = load_cfg_from_registry(TASK, "env_cfg_entry_point")
     cfg.init_randomize = False
     cfg.scene.num_envs = 1
     cfg.sim.device = "cuda:0"
     launcher = {"headless": True, "device": "cuda:0", "enable_cameras": False}
-    compute_kit_requirements(cfg, launcher)
+    validate_launch(cfg, launcher)
     out = []
     with launch_simulation(cfg, launcher):
         env = gym.make(TASK, cfg=cfg, render_mode=None)

@@ -21,9 +21,9 @@ import time
 import gymnasium as gym
 import nexus_rl  # noqa: F401  registers the tasks with gymnasium
 import torch
+from isaaclab.app.sim_launcher import launch_simulation, validate_launch
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import load_cfg_from_registry
-from isaaclab_tasks.utils.sim_launcher import compute_kit_requirements, launch_simulation
 from rsl_rl.runners import OnPolicyRunner
 
 DEFAULT_TASK = "Nexus-AstroMax-GoTo-Direct-v0"
@@ -77,13 +77,14 @@ def main() -> dict:
 
     env_cfg = load_cfg_from_registry(args.task, "env_cfg_entry_point")
     if args.vehicle_usd:  # load a local Universal Scene Description (USD) file instead of the resolved catalog asset
-        env_cfg.robot.spawn.usd_path = args.vehicle_usd
+        env_cfg.scene.robot.spawn.usd_path = args.vehicle_usd
     env_cfg.scene.num_envs = num_envs
     env_cfg.sim.device = "cuda:0"
     env_cfg.seed = args.seed
 
     launcher_args = {"headless": True, "device": "cuda:0", "enable_cameras": False}
-    needs_kit, _, _ = compute_kit_requirements(env_cfg, launcher_args)
+    _, kit_sources = validate_launch(env_cfg, launcher_args)
+    needs_kit = bool(kit_sources)
     rec = {
         "task": args.task,
         "num_envs": num_envs,

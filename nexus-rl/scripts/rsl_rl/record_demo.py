@@ -35,9 +35,9 @@ import nexus_rl  # noqa: F401  registers the tasks with gymnasium
 import rerun as rr
 import rerun.blueprint as rrb
 import torch
+from isaaclab.app.sim_launcher import launch_simulation
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 from isaaclab_tasks.utils import load_cfg_from_registry
-from isaaclab_tasks.utils.sim_launcher import launch_simulation
 from newton.viewer import ViewerRerun
 from rsl_rl.runners import OnPolicyRunner
 
@@ -121,7 +121,7 @@ def main() -> None:
     task = TASK
     env_cfg = load_cfg_from_registry(task, "env_cfg_entry_point")
     if args.vehicle_usd:  # load a local Universal Scene Description (USD) file instead of the resolved catalog asset
-        env_cfg.robot.spawn.usd_path = args.vehicle_usd
+        env_cfg.scene.robot.spawn.usd_path = args.vehicle_usd
     env_cfg.scene.num_envs = num_envs
     env_cfg.sim.device = "cuda:0"
     env_cfg.seed = 42
@@ -141,10 +141,9 @@ def main() -> None:
         # set_world_offsets((0,0,0)) keeps them at their true env-spaced positions, no viewer auto-grid.
         vis = _centered_worlds(u._terrain.env_origins, n_show)
         model = pm.get_model()
-        # No shape_color gamma correction: the unified host env is Newton 1.3, the isaac-lab uv extra,
-        # whose add_usd already stores shape_color in sRGB. ViewerRerun logs it straight through, so the
-        # dark body renders correctly, as the deploy path proves. The old linear→sRGB fixup was for the
-        # container's Newton 1.2.x; applying it here would double-encode and wash the black body to grey.
+        # No shape_color gamma correction: Newton's add_usd already stores shape_color in sRGB. ViewerRerun logs it
+        # straight through, so the dark body renders correctly, as the deploy path proves. The old linear->sRGB fixup
+        # was for Newton 1.2.x; applying it here would double-encode and wash the black body to grey.
         rec = _file_viewer(out)
         rr.send_blueprint(_blueprint(), make_active=True)  # over the viewer's own default: one 3D view
         rec.set_model(model)
