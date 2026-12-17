@@ -344,27 +344,41 @@ class Px4Sitl(ContainerPeer):
 
     def errors(self) -> list[str]:
         """PX4's own error lines so far: each console line that starts with PX4's error tag, such as the
-        line PX4 prints for an airframe its tree lacks; none before PX4 starts or when its console is empty.
+        line PX4 prints for an airframe its tree lacks, plus any container watcher errors; none before PX4 starts or
+        when its console is empty.
 
         The console comes from the container, which stays until the peer's stop, so a PX4 that exits at once
         gives its lines whole before the log pump has written them to ``console.log``. Once the peer's stop has
-        removed the container, the console is that file.
+        removed the container, or if the daemon is unreachable, the console is that file.
         """
-        return [line.strip() for line in self._console().splitlines() if line.startswith("ERROR")]
+        return [*super().errors(), *(line.strip() for line in self._console().splitlines() if line.startswith("ERROR"))]
 
     def _console(self) -> str:
-        """Everything PX4 has printed: from its container while there is one, else from its log file."""
-        from docker.errors import NotFound
+        """Everything PX4 has printed: from its log file whenever populated, else a bounded container log read."""
+        import threading
 
-        if self._container is not None:
-            try:
-                return self._container.logs().decode(errors="replace")
-            except NotFound:
-                pass
+        from docker.errors import DockerException
+
         try:
-            return self.log_path.read_text(errors="replace")
+            text = self.log_path.read_text(errors="replace")
         except FileNotFoundError:
-            return ""
+            text = ""
+        if text or self._container is None or self.lost_reason is not None:
+            return text
+        container = self._container
+        done = threading.Event()
+        out: list[str] = []
+
+        def fetch() -> None:
+            try:
+                out.append(container.logs().decode(errors="replace"))
+            except (DockerException, OSError):
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(target=fetch, daemon=True, name=f"nexus-logs-{self.container}").start()
+        return out[0] if done.wait(timeout=1.0) and out else ""
 
     def artifacts(self) -> dict:
         """The PX4 console log of this run, the ``px4_log`` artifact the PX4 warnings gate reads, and

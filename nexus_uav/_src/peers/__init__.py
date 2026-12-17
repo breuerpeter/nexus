@@ -7,9 +7,9 @@ Universal Scene Description (USD) file declares its peers, and the build starts 
 declares through this contract, and the run stops it. A run's override layer drops a declaration to
 attach to a process started elsewhere, and the build makes the component the same way for both.
 
-The contract is narrow on purpose: start, stop, and whether it's alive. No watchdog, no restart
-policy and no ordering beyond what a peer's own start does. A peer's death reaches the loop through
-its link, so the loop needs nothing more from the peer itself. The run owns every address a peer
+The contract is narrow on purpose: start, stop, and whether it's alive. No restart
+policy and no ordering beyond what a peer's own start does. The loop checks every started
+peer's ``alive`` during setup and on each steady tick, so a peer that exits ends the run at once. The run owns every address a peer
 uses and hands the peer its ports, so two runs on one machine don't collide. The builder builds a
 link's end inside the run from those addresses. A link's end outside the run, such as the client a
 script opens on PX4's offboard link, reads its address from the run's port map, ``sim.ports``.
@@ -50,8 +50,9 @@ class Peer(Protocol):
 
     ``start`` blocks until the process is running, or raises naming why it couldn't start. ``stop``
     is idempotent: a peer that never started, or stopped already, stays stopped. ``alive`` says
-    whether the process still runs; a peer that exited on its own reads dead, and a run waiting on
-    it fails at once. A peer that writes files a reader wants after the run, a console log, names
+    whether the process still runs; the loop calls it on every steady tick, so it must be
+    non-blocking. A peer that exited on its own reads dead, and the run fails at
+    once, both during setup and mid-run. A peer that writes files a reader wants after the run, a console log, names
     them in ``artifacts``, which is optional. A peer that can tell its own error lines from the rest
     of its console, such as the line PX4 prints for an airframe its tree lacks, returns them from
     ``errors``, which is optional too, and a run that fails quotes them in its ``RunError``. A peer that

@@ -63,18 +63,36 @@ class _Container:
         self._daemon = daemon
         self.name = name
         self.labels = dict(labels or {})
-        self.status = "running"
+        self._exited = threading.Event()
+        self._status = "running"
+
+    @property
+    def status(self) -> str:
+        return self._status
+
+    @status.setter
+    def status(self, value: str) -> None:
+        self._status = value
+        if value not in ("created", "running"):
+            self._exited.set()
 
     def reload(self):
         pass
+
+    def wait(self, condition: str = "not-running", timeout: float | None = None):
+        if self._exited.wait(timeout=timeout):
+            return {"StatusCode": 0}
+        raise TimeoutError("still running")
 
     def logs(self, stream=False, **kwargs):
         return iter(()) if stream else b""  # printed nothing, as a stream or whole, as the daemon gives it
 
     def stop(self, timeout=None):
+        self.status = "exited"
         self._daemon.stopped.append(self.name)
 
     def remove(self, force=False):
+        self.status = "removed"
         self._daemon.live.pop(self.name, None)
         self._daemon.removed.append(self.name)
 
@@ -779,7 +797,7 @@ def test_a_fake_px4_whose_link_dies_fails_the_run_as_a_real_peers_death_does(dae
         message = str(exc)
     after = loop.step()
 
-    named = message is not None and "controller (Px4MavlinkController) lost its peer" in message
+    named = message is not None and "px4_sitl exited mid-run" in message
     assert (answered, named, after) == (100, True, False), message
 
 
@@ -1140,3 +1158,55 @@ def test_a_failed_start_closes_the_recording_and_stops_px4(daemon, brief_preroll
     rrds = list((tmp_path / "home" / ".cache" / "nexus" / "logs").glob("*/nexus.rrd"))
     started = [r["name"] for r in daemon.runs if r.get("detach", True)]
     assert ([rows(str(rrd), POSITION) for rrd in rrds], daemon.removed) == ([1], started)
+
+
+def test_px4_peer_errors_surfaces_watch_failure_when_daemon_logs_fail(daemon, run):
+    """When the watcher loses daemon contact, `Px4Sitl.errors()` returns `lost_reason` and reads `console.log`
+    directly without calling `container.logs()` on a potentially hung daemon.
+    """
+    loop = run()
+    (peer,) = [p for p in loop.peers if getattr(p, "name", None) == "px4_sitl"]
+    logs_calls = 0
+    try:
+        peer.log_path.write_text("ERROR [init] Unknown model none_astro_max\n")
+
+        def broken_logs(*args, **kwargs):
+            nonlocal logs_calls
+            logs_calls += 1
+            raise AssertionError("container.logs() must not be called once lost_reason is set")
+
+        peer._container.logs = broken_logs
+        peer._lost_reason = f"monitoring lost: Docker daemon unreachable while watching {peer.container}: daemon gone"
+
+        lines = peer.errors()
+    finally:
+        loop.close()
+
+    assert (
+        logs_calls,
+        any("daemon gone" in line for line in lines),
+        any("Unknown model" in line for line in lines),
+    ) == (0, True, True), lines
+
+
+def test_px4_peer_errors_reads_console_log_directly_when_populated_without_calling_daemon(daemon, run):
+    """When `console.log` is already populated, `Px4Sitl.errors()` reads it directly without calling
+    `container.logs()` on the daemon, even when `lost_reason` is `None`.
+    """
+    loop = run()
+    (peer,) = [p for p in loop.peers if getattr(p, "name", None) == "px4_sitl"]
+    logs_calls = 0
+    try:
+        peer.log_path.write_text("INFO  [px4] booted\nERROR [init] bad param\n")
+
+        def unexpected_logs(*args, **kwargs):
+            nonlocal logs_calls
+            logs_calls += 1
+            raise AssertionError("container.logs() must not be called when console.log is already populated")
+
+        peer._container.logs = unexpected_logs
+        lines = peer.errors()
+    finally:
+        loop.close()
+
+    assert (logs_calls, lines) == (0, ["ERROR [init] bad param"])
