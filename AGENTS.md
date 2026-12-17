@@ -31,15 +31,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.m
 
 ## Commands
 
-Use `justfile` recipes, or run `uvx --from rust-just just check` if `just` isn't installed, or use the matching raw `uv` commands:
+Run verification recipes from [justfile](justfile), or use `uvx --from rust-just just check` if `just` isn't installed:
 
-- `just check`: runs `just lint`, `just imports`, `just vale`, and `uv run pytest tests/docs/test_agent_docs.py -q`.
-- `just lint`: runs `SKIP=vale-added uvx pre-commit run -a` for ruff, typos, heading case, and lock files.
-- `just imports`: runs `uv run lint-imports` against `.importlinter`.
-- `just test-unit`: runs fast CPU unit tests with `uv run --extra policy pytest tests/docs/ tests/suite/ tests/core/ -m "not gpu and not px4_sitl" -q`.
-- `just test-cpu`: runs the full CPU suite with `uv run --extra policy pytest -m "not gpu and not px4_sitl" --ignore=tests/packaging -q`.
-- `just docs-build`: runs `uv run --locked --group docs mkdocs build --strict`.
-- `just vale`: runs `python3 scripts/ci/vale_added.py` after running `vale sync` once.
+- `just check`: runs `just lint`, `just imports`, `just vale`, and agent-doc drift tests.
+- `just lint`: runs pre-commit hooks for ruff, typos, heading case, and lock files without Vale.
+- `just imports`: verifies architectural import boundaries in `.importlinter`.
+- `just test-unit`: runs fast CPU unit and contract tests under `tests/docs/`, `tests/suite/`, and `tests/core/`.
+- `just test-cpu`: runs the full CPU suite while skipping `tests/packaging` locally.
+- `just docs-build`: builds the MkDocs site strictly from `mkdocs.yml`.
+- `just vale`: checks Vale prose rules on lines added by this branch after running `vale sync` once.
 
 ## Guardrails
 
@@ -47,7 +47,7 @@ Use `justfile` recipes, or run `uvx --from rust-just just check` if `just` isn't
 - **Naming:** `nexus-uav` is the PyPI distribution, `nexus_uav` is the Python import, and `nexus` is the project and command. Write `nexus` lowercase in prose and never start a sentence with it.
 - **Commits and releases:** use conventional `type(scope): description` subjects, with scope required in pull-request titles. `release-please` derives releases from conventional commits and updates `pyproject.toml` and lock files: `feat` bumps minor, `fix` bumps patch, and `bump-minor-pre-major` keeps breaking changes minor below `1.0.0`. Prefer clean breaks with no compatibility shims.
 - **Boundaries:** core never imports `nexus_uav.examples`. Generic code never imports PX4. Only the render stage imports `ovrtx` and `ovstage`, enforced by `.importlinter`.
-- **Prose:** `just vale` checks added Markdown and Python lines against `.vale.ini`. Add domain words with no plain rewrite to `.vale/styles/config/vocabularies/Names/accept.txt`.
+- **Prose:** `just vale` checks added Markdown and Python lines against `.vale.ini`. Add domain words with no plain rewrite to `.vale/styles/config/vocabularies/Names/accept.txt`. A Python file starting with a shebang or leading comment defines its acronyms in a `# Acronyms:` comment after that header, because Vale skips a module docstring behind one.
 - **Tests:** `tests/` mirrors `nexus_uav/_src/` plus `ci`, `docs`, `examples`, `packaging`, and `suite`, checked by `tests/suite/test_layout.py`. Mark port tests with `pytest.mark.xdist_group("px4_ports")`, CUDA tests with `gpu`, and real PX4 tests with `px4_sitl`.
 
 ## Operational gotchas

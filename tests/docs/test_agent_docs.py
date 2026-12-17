@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -41,10 +42,27 @@ MAX_ARCH_LINES, MAX_ARCH_CHARS = 115, 10000
 MAX_ADR_LINES, MAX_ADR_CHARS = 45, 4000
 FORBIDDEN_TERMS = ("claude.md", "kitpeer", "cesium", "nexus-kit", "freefly", "isaacsim", "omni.kit")
 PERSONAL_TERMS = ("breuerpeter", "@gmail.com")
-_NON_PATH_PREFIXES = ("origin/", "upstream/")
+_REPO_ROOT_PREFIXES = (
+    "nexus_uav/",
+    "nexus-rl/",
+    "docs/",
+    "scripts/",
+    "tests/",
+    ".github/",
+    ".vale/",
+    "assets/",
+    "packages/",
+    "./",
+)
 _SHELL_LANGS = {"", "sh", "bash", "zsh", "shell", "console", "fish"}
+_JUST_BOOL_FLAGS = set(
+    "-n --dry-run -q --quiet -v --verbose -u --unstable -l --list -g --global-justfile "
+    "--no-dotenv --yes --one --unsorted --summary --check --clear-shell-args --timestamp "
+    "--highlight --no-highlight --no-aliases --explain".split()
+)
 _JUST_VAL_FLAGS = set(
-    "-f --justfile -d --working-directory -E --dotenv-path -e --dotenv-filename --color --shell --shell-arg --chooser".split()
+    "-f --justfile -d --working-directory -E --dotenv-path -e --dotenv-filename --color "
+    "--shell --shell-arg --chooser --list-heading --list-prefix --timestamp-format".split()
 )
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _INLINE_CODE = re.compile(r"`([^`\n]+)`")
@@ -57,10 +75,12 @@ _MD_IMAGE = re.compile(
     re.DOTALL,
 )
 _MD_REF = re.compile(r"^[ ]{0,3}\[[^\]]+\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s]+))", re.MULTILINE)
-_JUST_RECIPE = re.compile(r"^@?([A-Za-z_][A-Za-z0-9_-]*)(?:\s+(?:[^:'\"]|'[^']*'|\"[^\"]*\")*)?:(?!=)")
-_JUST_ALIAS = re.compile(r"^alias\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:=")
+_JUST_RECIPE = re.compile(r"^@?([A-Za-z_][A-Za-z0-9_-]*)((?:\s+(?:[^:'\"]|'[^']*'|\"[^\"]*\")*)?):(?!=)")
+_JUST_ALIAS = re.compile(r"^alias\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:=\s*([A-Za-z_][A-Za-z0-9_-]*)")
+_JUST_VAR = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:=")
 _RECIPE_TOK = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _STATUS_LINE = re.compile(r"^Status:\s+(accepted|proposed|superseded|deprecated)\b", re.IGNORECASE)
+_TODAY_LINE = re.compile(r"\bToday:|\|\s*Today\b")
 
 
 class _MkDocsLoader(yaml.SafeLoader):
@@ -72,7 +92,8 @@ _MkDocsLoader.add_multi_constructor("!", lambda *_: None)
 
 
 def _tracked_files(repo: Path = REPO, *patterns: str) -> list[str] | None:
-    git_env = {**os.environ, "LC_ALL": "C"}
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_env["LC_ALL"] = "C"
     try:
         top = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -119,19 +140,21 @@ def _split_fences(text: str) -> tuple[str, list[str]]:
 
 
 def _headings(text: str, level: int) -> list[str]:
-    prefix = "#" * level + " "
-    return [line for line in _split_fences(text)[0].splitlines() if line.startswith(prefix)]
+    prefix = "#" * level
+    pattern = re.compile(rf"^{prefix}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+    return [f"{prefix} {m.group(1)}" for line in _split_fences(text)[0].splitlines() if (m := pattern.match(line))]
 
 
 def _anchors(text: str) -> set[str]:
     counts: dict[str, int] = {}
     out: set[str] = set()
     for line in _split_fences(text)[0].splitlines():
-        if m := re.match(r"^#{1,6}\s+(.*?)\s*#*$", line):
+        if m := re.match(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", line):
             clean = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", m.group(1))
             clean = re.sub(r"(?<!\w)_+|_+(?!\w)", "", re.sub(r"[`*~]", "", clean))
-            clean = re.sub(r"[^\w\s-]", "", clean.strip().lower())
-            base = re.sub(r"\s+", "-", clean)
+            clean = clean.strip().lower().replace("\t", " ")
+            clean = re.sub(r"[^\w -]", "", clean)
+            base = clean.replace(" ", "-")
             n = counts.get(base, 0)
             counts[base] = n + 1
             out.add(base if n == 0 else f"{base}-{n}")
@@ -140,8 +163,18 @@ def _anchors(text: str) -> set[str]:
 
 def _holding_today(text: str) -> str:
     prose = _split_fences(text)[0]
-    m = re.search(r"^## Holding today\n(.*?)(?=^## |\Z)", prose, re.MULTILINE | re.DOTALL)
+    m = re.search(r"^## Holding today(?:[ \t]+#+)?[ \t]*\n(.*?)(?=^## |\Z)", prose, re.MULTILINE | re.DOTALL)
     return m.group(1).strip() if m else ""
+
+
+def _today_text(text: str) -> str:
+    """Return the Holding today section plus every prose line marked Today before any Planned clause."""
+    prose = _split_fences(text)[0]
+    parts = [_holding_today(text)]
+    for line in prose.splitlines():
+        if _TODAY_LINE.search(line):
+            parts.append(line.split("Planned:", 1)[0])
+    return "\n".join(p for p in parts if p)
 
 
 def _budget_errors(name: str, text: str, max_lines: int, max_chars: int) -> list[str]:
@@ -173,10 +206,11 @@ def _missing_links(text: str, base: Path, repo: Path = REPO, tracked: set[str] |
     for raw in targets:
         if "://" in raw or raw.startswith("mailto:"):
             continue
-        path_part, _, frag = raw.partition("#")
-        rel = path_part.split("?", 1)[0]
+        path_part, _, raw_frag = raw.partition("#")
+        rel = urllib.parse.unquote(path_part.split("?", 1)[0])
+        frag = urllib.parse.unquote(raw_frag).lower()
         if not rel:
-            if frag and frag.lower() not in _anchors(text):
+            if frag and frag not in _anchors(text):
                 missing.add(raw)
             continue
         if not _target_exists(base, rel, repo, tracked):
@@ -184,51 +218,90 @@ def _missing_links(text: str, base: Path, repo: Path = REPO, tracked: set[str] |
             continue
         dest = (base / rel.rstrip("/")).resolve()
         if frag and dest.is_file() and dest.suffix.lower() == ".md":
-            if frag.lower() not in _anchors(dest.read_text(encoding="utf-8")):
+            if frag not in _anchors(dest.read_text(encoding="utf-8")):
                 missing.add(raw)
     return sorted(missing)
+
+
+def _is_repo_path_token(tok: str, base: Path, repo: Path) -> bool:
+    if not tok or "/" not in tok or "=" in tok or "://" in tok or tok.startswith(("/", "~/", "-")):
+        return False
+    if tok.startswith(_REPO_ROOT_PREFIXES):
+        return True
+    if base.resolve() != repo.resolve():
+        first = tok.split("/", 1)[0]
+        return bool(first) and (base / first).is_dir()
+    return False
 
 
 def _missing_paths(text: str, base: Path, repo: Path = REPO, tracked: set[str] | None = None) -> list[str]:
     missing = set()
     for match in _INLINE_CODE.finditer(_split_fences(text)[0]):
         for raw in match.group(1).split():
-            if any(ch in raw for ch in "()[]*<>{}$@&|"):
-                continue
             tok = (raw.split("=", 1)[1] if raw.startswith("-") and "=" in raw else raw).strip(",;:\"'")
             tok = tok.split("::", 1)[0]
-            if (
-                tok
-                and "/" in tok
-                and "=" not in tok
-                and "://" not in tok
-                and not tok.startswith(("/", "~/", "-", *_NON_PATH_PREFIXES))
-            ):
+            if not tok or any(ch in tok for ch in "()[]*<>{}$@&|"):
+                continue
+            if _is_repo_path_token(tok, base, repo):
                 if not (_target_exists(repo, tok, repo, tracked) or _target_exists(base, tok, repo, tracked)):
                     missing.add(tok)
     return sorted(missing)
 
 
-def _justfile_recipes(text: str) -> set[str]:
-    out = set()
+def _parse_justfile(text: str) -> tuple[dict[str, tuple[int, int | None]], set[str]]:
+    """Return recipe arities and defined variable names parsed from a justfile."""
+    recipes: dict[str, tuple[int, int | None]] = {}
+    aliases: dict[str, str] = {}
+    variables: set[str] = set()
     for line in text.splitlines():
         if not line or line[0].isspace() or line.startswith(("#", "[")):
             continue
         if m := _JUST_ALIAS.match(line):
-            out.add(m.group(1))
+            aliases[m.group(1)] = m.group(2)
+        elif m := _JUST_VAR.match(line):
+            variables.add(m.group(1))
         elif (
             line.split(None, 1)[0] not in {"set", "export", "import", "mod"}
             and (m := _JUST_RECIPE.match(line))
             and ":=" not in m.group(0)
         ):
-            out.add(m.group(1))
-    return out
+            name = m.group(1)
+            param_str = m.group(2).strip()
+            min_args, max_args = 0, 0
+            if param_str:
+                try:
+                    params = shlex.split(param_str)
+                except ValueError:
+                    params = param_str.split()
+                for param in params:
+                    clean_param = param.lstrip("$")
+                    if clean_param.startswith("*"):
+                        max_args = None
+                    elif clean_param.startswith("+"):
+                        min_args += 1
+                        max_args = None
+                    elif "=" in clean_param:
+                        if max_args is not None:
+                            max_args += 1
+                    else:
+                        min_args += 1
+                        if max_args is not None:
+                            max_args += 1
+            recipes[name] = (min_args, max_args)
+    for alias_name, target in aliases.items():
+        if target in recipes:
+            recipes[alias_name] = recipes[target]
+    return recipes, variables
 
 
-def _referenced_just_recipes(text: str) -> list[str]:
+def _check_just_commands(
+    text: str, recipes: dict[str, tuple[int, int | None]], variables: set[str]
+) -> tuple[list[str], list[str]]:
+    """Return referenced recipe names and any invalid just invocations found in text."""
     prose, cmds = _split_fences(text)
     cmds += [m.group(1) for m in _INLINE_CODE.finditer(prose)]
-    found = set()
+    referenced: set[str] = set()
+    errors: list[str] = []
     for cmd in cmds:
         for seg in re.split(r"&&|\|\||[;|]", cmd):
             try:
@@ -239,19 +312,83 @@ def _referenced_just_recipes(text: str) -> list[str]:
             if "just" not in args:
                 continue
             i = args.index("just") + 1
+            bad_option = False
             while i < len(args):
                 t = args[i]
+                if t == "--":
+                    i += 1
+                    break
                 if t == "--set":
+                    if i + 2 >= len(args) or args[i + 1] not in variables:
+                        errors.append(f"invalid --set in {seg.strip()!r}")
+                        bad_option = True
+                        break
                     i += 3
                 elif t in _JUST_VAL_FLAGS:
+                    if i + 1 >= len(args):
+                        errors.append(f"missing value for {t!r} in {seg.strip()!r}")
+                        bad_option = True
+                        break
                     i += 2
-                elif t.startswith("-") or "=" in t:
+                elif t.startswith("-") and "=" in t:
+                    if t.split("=", 1)[0] in _JUST_VAL_FLAGS:
+                        i += 1
+                    else:
+                        errors.append(f"unknown just flag {t!r} in {seg.strip()!r}")
+                        bad_option = True
+                        break
+                elif t in _JUST_BOOL_FLAGS:
                     i += 1
-                else:
-                    if _RECIPE_TOK.match(t):
-                        found.add(t)
+                elif t.startswith("-"):
+                    errors.append(f"unknown just flag {t!r} in {seg.strip()!r}")
+                    bad_option = True
                     break
-    return sorted(found)
+                elif "=" in t:
+                    if t.split("=", 1)[0] in variables:
+                        i += 1
+                    else:
+                        errors.append(f"unknown just assignment {t!r} in {seg.strip()!r}")
+                        bad_option = True
+                        break
+                else:
+                    break
+            if bad_option or i >= len(args):
+                continue
+            while i < len(args):
+                recipe = args[i]
+                if not _RECIPE_TOK.match(recipe):
+                    errors.append(f"unexpected just token {recipe!r} in {seg.strip()!r}")
+                    break
+                referenced.add(recipe)
+                if recipe not in recipes:
+                    errors.append(f"unknown just recipe {recipe!r} in {seg.strip()!r}")
+                    break
+                min_args, max_args = recipes[recipe]
+                rest = args[i + 1 :]
+                if max_args is None:
+                    if len(rest) < min_args:
+                        errors.append(f"just recipe {recipe!r} needs {min_args} arg(s) in {seg.strip()!r}")
+                    break
+                if max_args == 0:
+                    if not rest:
+                        break
+                    if rest[0] in recipes and _RECIPE_TOK.match(rest[0]):
+                        i += 1
+                        continue
+                    errors.append(f"unconsumed arguments {rest!r} for {recipe!r} in {seg.strip()!r}")
+                    break
+                if len(rest) < min_args:
+                    errors.append(f"just recipe {recipe!r} needs {min_args} arg(s) in {seg.strip()!r}")
+                    break
+                if len(rest) > max_args:
+                    next_tok = rest[max_args]
+                    if next_tok in recipes and _RECIPE_TOK.match(next_tok):
+                        i += 1 + max_args
+                        continue
+                    errors.append(f"unconsumed arguments {rest[max_args:]!r} for {recipe!r} in {seg.strip()!r}")
+                    break
+                break
+    return sorted(referenced), errors
 
 
 def _mkdocs_decision_nav(text: str) -> list[str]:
@@ -302,13 +439,13 @@ def test_links_and_paths_exist() -> None:
         assert _missing_links(doc.read_text(encoding="utf-8"), doc.parent, REPO, tracked) == [], str(doc)
     for doc in [*(REPO / p for p in EXPECTED_AGENT_DOCS), README_MD]:
         assert _missing_paths(doc.read_text(encoding="utf-8"), doc.parent, REPO, tracked) == [], str(doc)
-    assert _missing_paths(_holding_today(ARCHITECTURE_MD.read_text(encoding="utf-8")), REPO, REPO, tracked) == []
+    assert _missing_paths(_today_text(ARCHITECTURE_MD.read_text(encoding="utf-8")), REPO, REPO, tracked) == []
 
 
 def test_just_recipes_and_forbidden_terms() -> None:
-    defined = _justfile_recipes(JUSTFILE.read_text(encoding="utf-8"))
-    referenced = _referenced_just_recipes(AGENTS_MD.read_text(encoding="utf-8"))
-    assert referenced and set(referenced) <= defined
+    recipes, variables = _parse_justfile(JUSTFILE.read_text(encoding="utf-8"))
+    referenced, errors = _check_just_commands(AGENTS_MD.read_text(encoding="utf-8"), recipes, variables)
+    assert referenced and not errors, errors
     for doc in [AGENTS_MD, ARCHITECTURE_MD, *sorted(DECISIONS_DIR.glob("*.md"))]:
         assert [t for t in FORBIDDEN_TERMS if t in doc.read_text(encoding="utf-8").lower()] == [], str(doc)
     assert [t for t in PERSONAL_TERMS if t in AGENTS_MD.read_text(encoding="utf-8").lower()] == []
@@ -319,18 +456,40 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert _budget_errors("x.md", "x" * 20, 10, 10)
     fenced = "````md\n```sh\n# hidden\n```\n## Holding today\n````\n  ```sh\n# also hidden\n  ```\n"
     assert _headings(fenced, 1) == [] and _headings(fenced, 2) == []
-    assert _holding_today("# A\n## Holding today\n`ok/a`\n## Planned target architecture\n`future/b`\n") == "`ok/a`"
+    assert _headings("## Holding today ##\n## Real # heading ###\n", 2) == ["## Holding today", "## Real # heading"]
+    assert _holding_today("# A\n## Holding today ##\n`docs/a`\n## Planned target architecture\n`docs/b`\n") == "`docs/a`"
     assert not (set(REQUIRED_ADRS) <= {"001-workspace-split.md"})
     assert _mkdocs_decision_nav("nav:\n  - Wrong: other/001.md\n  - Bad: decisions/sub/001.md\n") == [
         "decisions/sub/001.md"
     ]
 
-    (tmp_path / "ok.md").write_text("# Ok\n## Real section\n## The px4_sitl peer\n", encoding="utf-8")
+    # Verify Today-marked paths outside Holding today while skipping Planned clauses.
+    arch_sample = (
+        "## Holding today\n`docs/a.md`\n"
+        "## Planned target architecture\n"
+        "| Row | Today | `nexus-rl/missing.py` |\n"
+        "| Mixed | Today and Wave 2 | Today: `tests/missing_today.py`. Planned: `packages/future.py` |\n"
+    )
+    assert _missing_paths(_today_text(arch_sample), REPO, REPO) == [
+        "docs/a.md",
+        "nexus-rl/missing.py",
+        "tests/missing_today.py",
+    ]
+    real_arch_today = _today_text(ARCHITECTURE_MD.read_text(encoding="utf-8"))
+    assert "nexus-rl/src/nexus_rl/tasks/direct/goto/goto_env.py" in _missing_paths(real_arch_today, tmp_path, tmp_path)
+
+    # GitHub heading slug parity, trailing heading hashes, and percent-encoded fragments.
+    (tmp_path / "ok.md").write_text(
+        "# Ok #\n## Real section ##\n## The px4_sitl peer\n## Lockup & hero banner\n## Café menu\n",
+        encoding="utf-8",
+    )
     (tmp_path / "my guide.md").write_text("# Guide\n", encoding="utf-8")
     (tmp_path / "badge.svg").write_text("<svg/>\n", encoding="utf-8")
     doc = (
         "# Self\nLink [w]( missing.md ), [wrap\ntext](bad.md), [r][id], [g](ok.md#real-section), "
-        "[px4](ok.md#the-px4_sitl-peer), [bad-anchor](ok.md#nonexistent), [self-bad](#nope), "
+        "[px4](ok.md#the-px4_sitl-peer), [lockup](ok.md#lockup--hero-banner), "
+        "[lockup-bad](ok.md#lockup-hero-banner), [cafe](ok.md#caf%C3%A9-menu), "
+        "[bad-anchor](ok.md#nonexistent), [self-bad](#nope), "
         "[ok-space](<my guide.md>), [bad-space](<docs/missing guide.md>), "
         "[![Ok](badge.svg)](https://example.org/), [![Bad](missing-badge.svg)](https://example.org/).\n"
         "[id]:\n  ref-missing.md\n"
@@ -341,21 +500,41 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "docs/missing guide.md",
         "missing-badge.svg",
         "missing.md",
+        "ok.md#lockup-hero-banner",
         "ok.md#nonexistent",
         "ref-missing.md",
     ]
+
+    # Node ID stripping before bracket check and zero false positives on non-path slash tokens.
     sample_paths = (
-        "`loop.clock` `np.inf` `nexus.registry` `origin/main` "
+        "`loop.clock` `np.inf` `nexus.registry` `origin/main` `sim/vehicle/sensors/imu` `m/s` `owner/repo` `ci/check` "
         "`tests/docs/test_agent_docs.py::test_links_and_paths_exist` "
-        "`tests/docs/missing.py::test_foo` `missing/file.py`"
+        "`tests/core/missing.py::test_clock[cpu]` `docs/missing.md` `./missing_root.py`"
     )
-    assert _missing_paths(sample_paths, REPO, REPO) == ["missing/file.py", "tests/docs/missing.py"]
+    assert _missing_paths(sample_paths, REPO, REPO) == [
+        "./missing_root.py",
+        "docs/missing.md",
+        "tests/core/missing.py",
+    ]
 
-    jf = 'set shell := ["bash"]\nvar := "a:b"\nalias c := check\n@check:\n_h arg="v" *args:\n'
-    assert _justfile_recipes(jf) == {"c", "check", "_h"}
-    md = "just one test\n`just --quiet -f x.just check` `just test-cpu tests`\n```bash\njust \\\n  bogus arg\n```\n"
-    assert _referenced_just_recipes(md) == ["bogus", "check", "test-cpu"]
+    # Justfile parsing and rejection of unknown recipes, unconsumed flags, and assignments.
+    jf = 'set shell := ["bash"]\nvar := "a:b"\nalias c := check\n@check:\nlint:\n_h arg="v" *args:\ntest-cpu *args:\n'
+    recipes, variables = _parse_justfile(jf)
+    assert set(recipes) == {"c", "check", "lint", "_h", "test-cpu"}
+    assert variables == {"var"}
+    ok_md = "`just --quiet -f x.just check` `just var=1 check` `just lint check` `just test-cpu -k 'clock or signal'`"
+    ok_refs, ok_errs = _check_just_commands(ok_md, recipes, variables)
+    assert ok_refs == ["check", "lint", "test-cpu"] and ok_errs == []
+    bad_md = (
+        "`just check --maxfail=1` `just lint -q` `just check FOO=1` "
+        "`just --maxfail=1 check` `just NOPE=1 check`\n```bash\njust \\\n  bogus arg\n```\n"
+    )
+    _, bad_errs = _check_just_commands(bad_md, recipes, variables)
+    assert len(bad_errs) == 6
 
+    # _tracked_files isolates inherited GIT_* variables and surfaces real git errors.
+    monkeypatch.setenv("GIT_DIR", str(REPO / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(REPO))
     assert _tracked_files(tmp_path) is None
     monkeypatch.setattr(
         subprocess,

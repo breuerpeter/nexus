@@ -23,7 +23,7 @@ from pathlib import Path
 # The files Vale reads, as .vale.ini scopes them, but the changelog release-please writes, as CI's glob leaves it out.
 SUFFIXES = {".md", ".py"}
 EXCLUDED = {"CHANGELOG.md"}
-HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _git(*args: str) -> str:
@@ -35,17 +35,44 @@ def added_lines(base: str) -> dict[str, set[int]]:
     path: a new or typechanged file's every line, and a changed file's added ones.
     """
     merge_base = _git("merge-base", base, "HEAD").strip()
-    diff = _git("diff", "-U0", "--no-color", "--diff-filter=AMRT", merge_base, "--", *(f"*{s}" for s in SUFFIXES))
+    diff = _git(
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "-U0",
+        "--no-color",
+        "--diff-filter=AMRT",
+        merge_base,
+        "--",
+        *(f"*{s}" for s in SUFFIXES),
+    )
     lines: dict[str, set[int]] = {}
-    path = None
+    path: str | None = None
+    old_rem = 0
+    new_rem = 0
     for line in diff.splitlines():
-        if line.startswith("+++ "):
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("+"):
+                new_rem -= 1
+            elif line.startswith("-"):
+                old_rem -= 1
+            elif line.startswith(" "):
+                old_rem -= 1
+                new_rem -= 1
+            continue
+        if line.startswith("diff --git "):
+            path = None
+        elif line.startswith("+++ "):
             candidate = line[6:] if line.startswith("+++ b/") else None
             path = candidate if candidate is not None and Path(candidate).name not in EXCLUDED else None
-        elif path is not None and (hunk := HUNK.match(line)):
-            start = int(hunk.group(1))
-            count = int(hunk.group(2)) if hunk.group(2) is not None else 1
-            lines.setdefault(path, set()).update(range(start, start + count))
+        elif hunk := HUNK.match(line):
+            old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            new_start = int(hunk.group(3))
+            new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
+            if path is not None and new_rem > 0:
+                lines.setdefault(path, set()).update(range(new_start, new_start + new_rem))
     return {p: ls for p, ls in lines.items() if ls}
 
 
