@@ -32,7 +32,7 @@ makes it for a sensor whose class requires it. The clock, the [physics](concepts
 implementation each, configured by settings rather than swapped, so none gets a resolver or a
 published Protocol. Fixed is about publishing no resolver, not
 about which directory the implementation sits in: `_src/physics/` imports `newton`, which
-`.importlinter` keeps out of `core/`, and only the render stage imports `ovrtx` and `ovstage`.
+`.importlinter` keeps out of `core/`, and only the render stage imports `ovnewton`, `ovrtx` and `ovstage`.
 
 A declared component with no geometry, the controller, the estimator and the guidance, sits on a prim of its own
 under the vehicle's root prim. That prim is a `Scope`, OpenUSD's grouping prim with no transform, as

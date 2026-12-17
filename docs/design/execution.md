@@ -164,8 +164,8 @@ be any language, process, or device, at the cost of a per-tick copy and no captu
 differentiation across that stage. For the current stack there are **three** kinds. The PX4
 controller's `truth` and `exchange` run every tick, and talk to PX4 SITL over its lockstep
 [link](concepts.md#link). The gimbal controller's `gimbal_device` reads its port with no wait every
-tick. The RTX sensors' host stage poses the [render stage](concepts.md#render-stage) from `body_q`
-on the device through DLPack. It steps `ovrtx` once at the sensor's rate and hands back each due
+tick. The RTX sensors' host stage syncs the [render stage](concepts.md#render-stage) from Newton's state
+on the device through `ovnewton`. It steps `ovrtx` once at the sensor's rate and hands back each due
 sensor's output on the tick that asked for it.
 
 ## Determinism
@@ -175,14 +175,16 @@ scenario, a seed, and pinned code, PX4, and parameter versions, a run reproduces
 requires one seeded Random Number Generator (RNG) tree with named sub-streams, fixed-step lockstep,
 deterministic PX4 initialization, and no wall-clock or global RNG in the loop.
 
-**The CPU backend is the bit-exact authority. The GPU is tolerance-gated.** On `--device cuda`, Newton's
-contact and constraint solver steps float32 `mujoco-warp`, which accumulates forces with floating-point
-atomic adds whose ordering is race-dependent. So a contact-rich GPU run diverges run-to-run: a perturbation
-at the scale of one Unit In The Last Place (ULP) amplifies chaotically once contacts engage. On `--device cpu`,
-Newton's `SolverMuJoCo` enables `use_mujoco_cpu=True` and steps native float64 `MuJoCo-C` alongside serial
-Warp CPU kernels, which is bit-exact across CPU runs. The CI determinism gate runs on CPU twice and asserts
-a bit-exact match. Comparisons between float64 `MuJoCo-C` and float32 `mujoco-warp` on CPU against the
-recorded baseline, and GPU CI runs on CUDA `mujoco-warp`, assert tolerance-bounded agreement.
+**The CPU backend is the bit-exact authority. The GPU is tolerance-gated by default, with opt-in run-to-run
+determinism.** On `--device cuda`, Newton's contact and constraint solver steps float32 `mujoco-warp`, which
+normally accumulates forces with race-dependent floating-point atomic adds. Passing
+`deterministic=wp.DeterministicMode.RUN_TO_RUN`, or setting `wp.config.deterministic`, enables Warp 1.20
+deterministic reductions and `mujoco-warp`'s deterministic mode so repeated CUDA runs match bit for bit at the
+cost of extra step latency. On `--device cpu`, Newton's `SolverMuJoCo` enables `use_mujoco_cpu=True` and steps
+native float64 `MuJoCo-C` alongside serial Warp CPU kernels, which is bit-exact across CPU runs. The CI
+determinism gate runs on CPU twice and asserts a bit-exact match. Comparisons between float64 `MuJoCo-C` and
+float32 `mujoco-warp` on CPU against the recorded baseline, and GPU CI runs on CUDA `mujoco-warp`, assert
+tolerance-bounded agreement.
 
 **Deterministic initialization.** Before the steady loop, initialization settles the vehicle at the
 North East Down (NED) origin and samples the sensors once to seed the finite-difference Inertial

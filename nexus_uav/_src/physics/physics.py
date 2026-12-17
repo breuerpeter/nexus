@@ -59,6 +59,26 @@ STABILIZE_MIN_STEPS = 10
 STABILIZE_MAX_STEPS = 10000
 
 
+def _deterministic_mode(value: wp.DeterministicMode | bool | str | None) -> wp.DeterministicMode | None:
+    """Normalize a physics ``deterministic`` setting to :class:`warp.DeterministicMode` or ``None`` (inherit
+    ``wp.config.deterministic``).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return wp.DeterministicMode.RUN_TO_RUN if value else wp.DeterministicMode.NOT_GUARANTEED
+    if isinstance(value, wp.DeterministicMode):
+        return value
+    if isinstance(value, str):
+        key = value.strip().upper().replace("-", "_")
+        if key in wp.DeterministicMode.__members__:
+            return wp.DeterministicMode[key]
+    raise ValueError(
+        f"unknown deterministic mode {value!r} (expected None, bool, wp.DeterministicMode, or "
+        "'not_guaranteed'|'run_to_run'|'gpu_to_gpu')"
+    )
+
+
 def make_solver(
     name: str,
     model,
@@ -66,16 +86,19 @@ def make_solver(
     njmax: int = 224,
     use_mujoco_cpu: bool | None = None,
     use_mujoco_contacts: bool = True,
+    deterministic: wp.DeterministicMode | bool | str | None = None,
 ):
-    """Construct a Newton solver by config name and report whether it needs Newton's ``model.collide()``.
+    """Construct a Newton solver by config name and report whether it needs Newton's collision pipeline.
 
     Returns:
         tuple[newton.solvers.SolverBase, bool]: ``(solver, needs_newton_contacts)``. For ``mujoco``, when
         ``use_mujoco_cpu`` is ``None`` it enables native float64 MuJoCo-C on CPU whenever ``use_mujoco_contacts``
-        is ``True`` (and uses ``mujoco-warp`` when ``use_mujoco_contacts`` is ``False`` or on CUDA), and
-        ``needs_newton_contacts`` is ``not use_mujoco_contacts``.
-        ``semi_implicit`` and ``featherstone`` are the gradient-capable integrators used by the differentiable
-        design-optimization rollout; all expose the same ``step`` signature.
+        is ``True`` (and uses ``mujoco-warp`` when ``use_mujoco_contacts`` is ``False`` or on CUDA),
+        ``deterministic`` configures Warp 1.20 deterministic execution for ``mujoco-warp``
+        (``wp.DeterministicMode.RUN_TO_RUN`` or ``None`` to inherit ``wp.config.deterministic``), and
+        ``needs_newton_contacts`` is ``not use_mujoco_contacts``. ``semi_implicit`` and ``featherstone`` are the
+        gradient-capable integrators used by the differentiable design-optimization rollout; all expose the same
+        ``step`` signature.
     """
     name = (name or "mujoco").lower()
     if name == "mujoco":
@@ -90,11 +113,13 @@ def make_solver(
                 raise ValueError("use_mujoco_cpu=True requires a CPU model")
             if cpu_backend and not mujoco_contacts:
                 raise ValueError("use_mujoco_cpu=True requires use_mujoco_contacts=True")
+        det = _deterministic_mode(deterministic)
         solver = newton.solvers.SolverMuJoCo(
             model,
             njmax=njmax,
             use_mujoco_cpu=cpu_backend,
             use_mujoco_contacts=mujoco_contacts,
+            deterministic=det,
         )
         return solver, not mujoco_contacts
     if name in ("semi_implicit", "semi-implicit", "semiimplicit"):
@@ -113,6 +138,7 @@ class NewtonPhysics:
         cfg: dict,
         njmax: int = 224,
         use_mujoco_cpu: bool | None = None,
+        deterministic: wp.DeterministicMode | bool | str | None = None,
     ):
         self.cfg = cfg
         phys = cfg["physics"]
@@ -135,7 +161,7 @@ class NewtonPhysics:
             vehicle_usd.build(builder)
             # The world's gravity, the one value the inertial measurement unit reports too. add_usd resets the builder's gravity
             # from any PhysicsScene the USD holds, authored or not, so it is set after the last add.
-            builder.gravity = -GRAVITY
+            builder.gravity = (0.0, 0.0, -GRAVITY)
             world.derive(builder)
             # The model holds no motor: the build fails a NewtonActuator prim, and each actuator component adds
             # its torque into the control's joint_f in its own stage, before step(). A collapsed single
@@ -151,6 +177,7 @@ class NewtonPhysics:
         solver_name = phys.get("solver", "mujoco")
         logger.info(f"physics solver: {solver_name}")
         solver_cpu = phys.get("use_mujoco_cpu") if use_mujoco_cpu is None else use_mujoco_cpu
+        self._deterministic = _deterministic_mode(phys.get("deterministic") if deterministic is None else deterministic)
         mujoco_contacts = phys.get("use_mujoco_contacts", True)
         self.solver, self._newton_collide = make_solver(
             solver_name,
@@ -158,6 +185,7 @@ class NewtonPhysics:
             njmax=njmax,
             use_mujoco_cpu=solver_cpu,
             use_mujoco_contacts=mujoco_contacts,
+            deterministic=self._deterministic,
         )
         self.state0 = self.model.state()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
@@ -165,7 +193,14 @@ class NewtonPhysics:
         self.control = self.model.control() if self.articulated else None
         # The plant's outputs, a PoseTwist per body and a struct per joint, which the state stage writes.
         self.outputs = Outputs(self.model, self.state0)
-        self.contacts = self.model.collide(self.state0) if self.contacts_on and self._newton_collide else None
+        self.collision_pipeline = (
+            newton.CollisionPipeline(self.model, deterministic=self._deterministic) if self._newton_collide else None
+        )
+        self.contacts = (
+            self.collision_pipeline.contacts() if self.collision_pipeline is not None and self.contacts_on else None
+        )
+        if self.contacts is not None:
+            self.collision_pipeline.collide(self.state0, self.contacts)
         self.base_index = self._find_base()
         # The base body's label, the leaf of its model label when unique: Sim's default vehicle entity,
         # ``sim[f"vehicle/body/{sim.base_body}"]``, and the Recorder's key for its history.
@@ -231,7 +266,11 @@ class NewtonPhysics:
 
     def step(self, state, dt):
         """Step the solver, which consumes the actuators' ``joint_f`` and the force elements' ``body_f`` in one solve."""
-        contacts = self.model.collide(state) if self.contacts_on and self._newton_collide else None
+        if self.contacts_on and self.collision_pipeline is not None:
+            self.collision_pipeline.collide(state, self.contacts)
+            contacts = self.contacts
+        else:
+            contacts = None
         self.solver.step(state, self.state1, self.control, contacts, dt)
         state.assign(self.state1)
         return state
@@ -284,10 +323,13 @@ class NewtonPhysics:
         start origin, so PX4 establishes lockstep / Global
         Positioning System (GPS) origin at the resting pose, not the start height.
         """
+        if self.collision_pipeline is not None and self.contacts is None:
+            self.contacts = self.collision_pipeline.contacts()
         linear_vel = float("inf")
         for i in range(STABILIZE_MAX_STEPS):
             self.state0.clear_forces()
-            self.contacts = self.model.collide(self.state0) if self._newton_collide else None
+            if self.collision_pipeline is not None:
+                self.collision_pipeline.collide(self.state0, self.contacts)
             self.solver.step(self.state0, self.state1, self.control, self.contacts, self.sim_dt)
             self.state0.assign(self.state1)
             wp.synchronize()

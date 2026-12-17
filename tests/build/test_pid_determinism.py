@@ -24,11 +24,13 @@ from tests.usd import sensor_vehicle as sv
 pytestmark = pytest.mark.usefixtures("warp_cpu")  # the build's force_cpu sets the device; the scope puts it back
 
 
-def _run(steps: int, vehicle: str, *, use_mujoco_cpu: bool | None = None):
+def _run(steps: int, vehicle: str, *, cpu: bool = True, use_mujoco_cpu: bool | None = None, deterministic=None):
     cfg = sv.scenario()
-    cfg["physics"]["force_cpu"] = True
+    cfg["physics"]["force_cpu"] = cpu
     if use_mujoco_cpu is not None:
         cfg["physics"]["use_mujoco_cpu"] = use_mujoco_cpu
+    if deterministic is not None:
+        cfg["physics"]["deterministic"] = deterministic
     vehicle_usd, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle(vehicle).set_scene(sv.SCENE))
     orch = build_pid_loop(
         cfg,
@@ -59,6 +61,26 @@ def test_pid_loop_is_bit_identical(tmp_path, use_mujoco_cpu):
     assert q1.shape[0] == steps and qd1.shape[0] == steps
     assert np.all(np.isfinite(q1)) and np.all(np.isfinite(qd1))
     # bit-for-bit the same (matching float32 bit patterns) on both CPU MuJoCo-C and CPU mujoco-warp
+    assert np.array_equal(q1.view(np.uint32), q2.view(np.uint32)), f"body_q diverged: max|Δ|={np.abs(q1 - q2).max()}"
+    assert np.array_equal(qd1.view(np.uint32), qd2.view(np.uint32)), (
+        f"body_qd diverged: max|Δ|={np.abs(qd1 - qd2).max()}"
+    )
+
+
+@pytest.mark.gpu
+def test_pid_loop_on_cuda_is_bit_identical_in_run_to_run_mode(tmp_path):
+    """On CUDA, enabling ``wp.DeterministicMode.RUN_TO_RUN`` keeps CUDA-graph capture working and repeats
+    bit for bit across runs.
+    """
+    import warp as wp
+
+    steps = 120
+    vehicle = sv.vehicle(tmp_path)
+    with wp.ScopedDevice("cuda:0"):
+        q1, qd1 = _run(steps, vehicle, cpu=False, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        q2, qd2 = _run(steps, vehicle, cpu=False, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    assert q1.shape[0] == steps and qd1.shape[0] == steps
+    assert np.all(np.isfinite(q1)) and np.all(np.isfinite(qd1))
     assert np.array_equal(q1.view(np.uint32), q2.view(np.uint32)), f"body_q diverged: max|Δ|={np.abs(q1 - q2).max()}"
     assert np.array_equal(qd1.view(np.uint32), qd2.view(np.uint32)), (
         f"body_qd diverged: max|Δ|={np.abs(qd1 - qd2).max()}"

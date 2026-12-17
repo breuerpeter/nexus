@@ -52,8 +52,6 @@ class RtxMountedSensor(Component):
     def __init__(self, model, path: str, *, seed: int = 0, rate: float, out: Signal):
         from pxr import Sdf
 
-        from .stage import render_path
-
         bodies = [str(label) for label in model.body_label]
         parent = str(Sdf.Path(path).GetParentPath())
         if parent not in bodies:
@@ -62,11 +60,10 @@ class RtxMountedSensor(Component):
                 "under the body it rides"
             )
         self.body = bodies.index(parent)
-        self.model = model  # the model the render stage binds its bodies from
+        self.model = model  # the model the render stage binds through ovnewton
         self.prim_path = str(path)  # on the vehicle's stage, where the sensor reads its prim at connect
-        # On the render stage, where the renderer draws the prim: the vehicle's root prim, its default prim
-        # by convention, sits at the render stage's vehicle root.
-        self.path = render_path(path, str(Sdf.Path(path).GetPrefixes()[0]))
+        # On the render stage, the vehicle sits at its own root prim, so prim paths match model labels.
+        self.path = str(path)
         self.name = self.path.rsplit("/", 1)[-1].lower()  # for example 'fpvcam' -> sim/vehicle/sensors/fpvcam
         self.rate = due_rule.checked_rate(rate, path)
         self.out = out

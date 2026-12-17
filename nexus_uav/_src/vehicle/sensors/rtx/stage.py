@@ -1,17 +1,17 @@
-"""The render stage: one ovstage and one ovrtx renderer per run, in the loop's process, which every RTX sensor of the
-run requires by the name ``ovrtx``.
+"""The render stage: one ovstage, one ovnewton stage binding and one ovrtx renderer per run, in the loop's process,
+which every RTX sensor of the run requires by the name ``ovrtx``.
 
 The build makes it once for a vehicle that declares an RTX sensor, as it makes a required peer, and its start
-populates the stage from the run's scene and vehicle files, the scene shifted by its start as the physics shifts it.
-The loop hands it to each RTX sensor at ``connect``, where the sensor asks for a render product of its own. At a
-tick where any sensor is due, the first sensor's host stage does the tick's work: a Warp kernel turns ``body_q``
-into world matrices, ovstage takes them through DLPack, the renderer steps every product once with the elapsed sim
-time, and each due sensor takes its output. So a frame shows the poses of the tick that asked for it.
+populates the stage from the run's scene and vehicle files, the scene shifted by its start as the physics shifts it
+and the vehicle referenced at its own root prim so its prim paths match the physics model's labels.
+The loop hands it to each RTX sensor at ``connect``, where the first sensor binds the model through
+``ovnewton.attach_ovstage`` and each sensor asks for a render product of its own. At a tick where any sensor is due,
+the first sensor's host stage does the tick's work: ``StageBinding.update_to_ovstage`` writes the body poses and joint
+states to ovstage on the device, the renderer steps every product once with the elapsed sim time, and each due sensor
+takes its output. So a frame shows the poses of the tick that asked for it.
 
-The stage talks to the renderer through six calls and no other: ``population.open_usd`` and
-``add_usd_reference``, ``write_attribute``, ``advance_write_floor``, ``attach_ovstage``, ``step`` and ``map``.
-ovrtx and ovstage are the extra ``nexus-uav[rtx]``; this module imports them only when a run starts the stage, so
-a run with no RTX sensor loads neither.
+ovnewton, ovstage and ovrtx are the extra ``nexus-uav[rtx]``; this module imports them only when a run starts the
+stage, so a run with no RTX sensor loads none of them.
 """
 
 from __future__ import annotations
@@ -21,15 +21,11 @@ import shutil
 from pathlib import Path
 
 import numpy as np
-import warp as wp
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 
 NAME = "ovrtx"
-# The vehicle's root on the render stage: its own root prim, never under the scene's root, which carries the
-# scene's start shift; the vehicle composes at the world origin.
-VEHICLE_ROOT = "/Vehicle"
 RENDER_MODE = "RealTimePathTracing"
 LIDAR_SCHEMA = "NexusLidarAPI"  # the schema that declares a lidar, on an `OmniLidar` prim
 SCAN_SCHEMA = "OmniSensorGenericLidarCoreAPI"  # what the renderer needs on that prim to scan it
@@ -40,32 +36,6 @@ _VARS = {
     "radiance_depth": (("PtSelfIllumination", "PtSelfIllumination"), ("Depth", "DistanceToImagePlaneSD")),
     "points": (("PointCloud", "PointCloud"),),
 }
-
-
-def render_path(path: str, root: str) -> str:
-    """A vehicle prim's path on the render stage, where the vehicle's root prim sits at ``/Vehicle``."""
-    return VEHICLE_ROOT + str(path)[len(str(root)) :]
-
-
-@wp.kernel(enable_backward=False)
-def body_world_matrices(
-    body_q: wp.array(dtype=wp.transform), bodies: wp.array(dtype=int), out: wp.array(dtype=wp.mat44d)
-):
-    """Each bound body's pose as a row-vector world matrix, as Universal Scene Description (USD) holds one: the
-    transpose of the rotation, and the translation in the last row.
-    """
-    i = wp.tid()
-    xf = body_q[bodies[i]]
-    p = wp.transform_get_translation(xf)
-    r = wp.quat_to_matrix(wp.transform_get_rotation(xf))
-    # fmt: off
-    out[i] = wp.mat44d(
-        wp.float64(r[0, 0]), wp.float64(r[1, 0]), wp.float64(r[2, 0]), wp.float64(0.0),
-        wp.float64(r[0, 1]), wp.float64(r[1, 1]), wp.float64(r[2, 1]), wp.float64(0.0),
-        wp.float64(r[0, 2]), wp.float64(r[1, 2]), wp.float64(r[2, 2]), wp.float64(0.0),
-        wp.float64(p[0]), wp.float64(p[1]), wp.float64(p[2]), wp.float64(1.0),
-    )
-    # fmt: on
 
 
 def applied(prim) -> list[str]:
@@ -148,7 +118,7 @@ class RenderStage:
 
     Args:
         files: The scene description files the run reads; the stage reads its two roots by name instead.
-        vehicle_file: The vehicle's root file, which the stage references at ``/Vehicle``.
+        vehicle_file: The vehicle's root file, referenced at its own default prim at the stage root.
         scene_file: The scene's root file, the stage's root layer; ``None`` renders the vehicle alone.
         scene_start: The scene-frame point the run places at the world origin, which shifts the scene; ``None``
             shifts nothing.
@@ -175,14 +145,12 @@ class RenderStage:
         self.scene_file = str(scene_file) if scene_file else None
         self.scene_start = tuple(float(v) for v in (scene_start or (0.0, 0.0, 0.0)))
         self.vehicle_stage = None  # the vehicle's own stage, which a sensor reads its prim from at connect
-        self._ovrtx = self._ovstage = None
-        self._stage = self._renderer = self._paths = None
+        self._ovnewton = self._ovrtx = self._ovstage = None
+        self._stage = self._renderer = self._paths = self._binding = None
         self._ordinal = 0
+        self._sealed = 0
         self._sensors: list = []
         self._products: dict = {}  # a sensor's product path, by the sensor
-        self._query = self._path_list = None
-        self._bodies: wp.array | None = None
-        self._mats: wp.array | None = None
         self._last_t: float | None = None
         self._last_step = 0.0
         self._warm = False
@@ -194,9 +162,9 @@ class RenderStage:
         create the stage and the renderer, and populate the files.
 
         Raises:
-            ValueError: A lidar's prim lacks the schema the renderer scans with; the message names the prim and the
-                schema.
-            ImportError: ovrtx or ovstage doesn't import; the message names the extra that brings them.
+            ValueError: A lidar's prim lacks the schema the renderer scans with, or the vehicle's default prim
+                collides with the scene's; the message names the prim.
+            ImportError: ovnewton, ovrtx or ovstage doesn't import; the message names the extra that brings them.
         """
         from pxr import Usd
 
@@ -208,18 +176,42 @@ class RenderStage:
                     f"{prim.GetPath()}: the lidar's prim lacks {SCAN_SCHEMA}, which the renderer needs to scan it; "
                     "apply it on the prim"
                 )
+        vehicle_default = self.vehicle_stage.GetDefaultPrim()
+        if not vehicle_default or not vehicle_default.IsValid():
+            raise ValueError(f"{self.vehicle_file}: the vehicle's stage holds no defaultPrim")
+        vehicle_root = str(vehicle_default.GetPath())
+        scene_root = None
+        if self.scene_file:
+            scene_stage = Usd.Stage.Open(self.scene_file)
+            scene_default = scene_stage.GetDefaultPrim()
+            if scene_default and scene_default.IsValid():
+                scene_root = str(scene_default.GetPath())
+                if scene_root == vehicle_root:
+                    raise ValueError(
+                        f"{self.vehicle_file}: vehicle defaultPrim {vehicle_root} collides with scene defaultPrim "
+                        f"{scene_root} in {self.scene_file}"
+                    )
         os.environ.setdefault("OVRTX_SKIP_USD_CHECK", "1")  # ovrtx links its own USD, and this process holds usd-core
         try:
+            import ovnewton
             import ovrtx
             import ovstage
         except ImportError as exc:
-            raise ImportError(f"the RTX sensors render with ovrtx and ovstage; install {EXTRA} ({exc})") from exc
-        from ovstage import population
+            raise ImportError(
+                f"the RTX sensors render with ovnewton, ovrtx and ovstage; install {EXTRA} ({exc})"
+            ) from exc
+        from ovstage import PopulationDomain, population
 
-        self._ovrtx, self._ovstage = ovrtx, ovstage
-        # The driver's shader cache lasts across runs and environments: compiling it takes about five minutes.
-        keep_driver_cache(Path(ovrtx.__file__).parent, cache_root() / NAME / "nv_shadercache")
+        self._ovnewton, self._ovrtx, self._ovstage = ovnewton, ovrtx, ovstage
+        # Opt out of ovrtx's background startup telemetry before creating the first renderer: avoids an
+        # unencrypted startup HTTP post and any resolver hang at interpreter exit when offline.
+        ovrtx.library_telemetry_opt_out()
+        # Keep ovrtx's caches under the shared nexus cache root so shader caches outlast ephemeral venvs.
+        ovrtx_cache = cache_root() / NAME
+        ovrtx_cache.mkdir(parents=True, exist_ok=True)
+        keep_driver_cache(Path(ovrtx.__file__).parent, ovrtx_cache / "nv_shadercache")
         ovrtx.register_schema_paths()
+        ovnewton.register_usd_schemas()
         self._stage = ovstage.Stage(
             f"nexus.{os.getpid()}",
             config=ovstage.StageConfig(
@@ -232,6 +224,8 @@ class RenderStage:
             ovrtx.RendererConfig(
                 log_level="warn",
                 log_file_path=str(self.log_path) if self.log_path is not None else None,
+                cache_root_path=str(ovrtx_cache),
+                enable_crash_reporter=False,
                 keep_system_alive=True,
                 read_gpu_transforms=True,  # halves the step, measured
                 motion_bvh=ovrtx.MotionBvh.DISABLE,  # a frame costs 7 ms, not 17 ms, once the props spin, measured
@@ -239,20 +233,32 @@ class RenderStage:
             )
         )
         self._ordinal = 1
+        descs = (population.Desc(domains=PopulationDomain.RENDERING), ovnewton.population_desc())
         if self.scene_file:
-            population.open_usd(self._stage, self.scene_file, ordinal=self._ordinal)
-        population.add_usd_reference(self._stage, self.vehicle_file, VEHICLE_ROOT)
-        population.apply_usd_changes(self._stage, ordinal=self._ordinal)
+            population.open_usd_with_desc(
+                self._stage, self.scene_file, ordinal=self._ordinal, time=population.DEFAULT_TIME, descs=descs
+            )
+            population.add_usd_reference(self._stage, self.vehicle_file, vehicle_root)
+            population.apply_usd_changes(self._stage, ordinal=self._ordinal)
+        else:
+            population.open_usd_with_desc(
+                self._stage, self.vehicle_file, ordinal=self._ordinal, time=population.DEFAULT_TIME, descs=descs
+            )
         self._stage.advance_write_floor(self._ordinal).wait()
         self._renderer.attach_ovstage(self._stage)
         self._paths = ovstage.PathDictionary(self._stage)
-        self._ordinal = 2
-        if self.scene_file and any(self.scene_start):
-            root = str(Usd.Stage.Open(self.scene_file).GetDefaultPrim().GetPath())
+        self._sealed = self._ordinal
+        if self.scene_file and scene_root is not None and any(self.scene_start):
+            self._ordinal += 1
             shift = np.eye(4)
             shift[3, :3] = [-v for v in self.scene_start]
-            self._write([root], "omni:resetXformStack", np.ones(1, dtype=np.bool_))
-            self._write([root], "omni:xform", self._matrices(shift[None]), semantic=ovstage.AttributeSemantic.MATRIX)
+            self._write([scene_root], "omni:resetXformStack", np.ones(1, dtype=np.bool_))
+            self._write(
+                [scene_root], "omni:xform", self._matrices(shift[None]), semantic=ovstage.AttributeSemantic.MATRIX
+            )
+            self._stage.advance_write_floor(self._ordinal).wait()
+            self._sealed = self._ordinal
+        self._ordinal += 1
         logger.info(f"render stage up: {self.scene_file} + {self.vehicle_file}")
 
     def alive(self) -> bool:
@@ -264,14 +270,13 @@ class RenderStage:
         return {"ovrtx_log": str(self.log_path)} if self.log_path is not None else {}
 
     def stop(self) -> None:
-        """Release the stage and the renderer. Idempotent, and never raises: it runs in teardown."""
+        """Release the stage binding, the stage and the renderer. Idempotent, and never raises: it runs in teardown."""
         if self._renderer is None:
             return
         try:
-            if self._query is not None:
-                self._query.release().wait()
-                self._paths.destroy_path_list(self._path_list)
-            self._paths.destroy()
+            self._binding = None
+            if self._paths is not None:
+                self._paths.destroy()
             self._renderer.detach_ovstage()
             self._stage.destroy()
         except Exception as exc:
@@ -282,14 +287,14 @@ class RenderStage:
 
     # -- the sensors' side ----------------------------------------------------------------------
     def add(self, sensor) -> None:
-        """Author `sensor`'s render product and its frame rate, and bind the model's bodies on the first sensor.
+        """Author `sensor`'s render product and its frame rate, and bind the model via ovnewton on the first sensor.
 
         `sensor` gives ``path``, its prim's path on this stage, ``name``, ``output``, ``width``, ``height``,
         ``rate``, ``model``, ``prim_path``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
         """
         ovstage, population = self._ovstage, self._population()
-        if self._bodies is None:
-            self._bind(sensor.model, str(self.vehicle_stage.GetDefaultPrim().GetPath()))
+        if self._binding is None:
+            self._binding = self._ovnewton.attach_ovstage(self._stage, model=sensor.model, ordinal=self._sealed)
         scope = f"Render_{sensor.name}"
         population.add_usd_reference_from_string(
             self._stage, _product(scope, sensor.path, sensor.output, sensor.width, sensor.height), f"/{scope}"
@@ -298,7 +303,7 @@ class RenderStage:
         product = f"/{scope}/RenderProduct"
         # A reference drops a relationship that targets a prim outside it, so the stage writes the camera's here.
         self._write(
-            [product], "camera", np.array([self._paths.intern_path(sensor.path)], dtype=np.uint64),
+            [product], "camera", np.array([self._paths.intern_path(sensor.path).raw_id], dtype=np.uint64),
             is_array=True, semantic=ovstage.AttributeSemantic.RELATIONSHIP_PATH_ID,
         )  # fmt: skip
         if sensor.output == "points":
@@ -308,7 +313,7 @@ class RenderStage:
                 self._write([sensor.path], "omni:sensor:frameRate", np.array([[float(sensor.rate), 1.0]]))
             # World-frame points, as the lidar has always logged them.
             for attr, value in (("outputFrameOfReference", "WORLD"), ("elementsCoordsType", "CARTESIAN")):
-                token = np.array([self._paths.intern_token(value)], dtype=np.uint64)
+                token = np.array([self._paths.intern_token(value).raw_id], dtype=np.uint64)
                 self._write(
                     [sensor.path], f"omni:sensor:Core:{attr}", token, semantic=ovstage.AttributeSemantic.TOKEN_ID
                 )
@@ -317,8 +322,8 @@ class RenderStage:
         self._sensors.append(sensor)
 
     def tick(self, t, state) -> None:
-        """At a tick where any sensor is due: pose the bodies, step every product once, hand each due sensor its
-        output, stamped with the tick's sim time. A later call at the same sim time returns at once.
+        """At a tick where any sensor is due: sync the state via ovnewton, step every product once, hand each due
+        sensor its output, stamped with the tick's sim time. A later call at the same sim time returns at once.
         """
         now = float(t.sim_time)
         if now == self._last_t:
@@ -329,18 +334,8 @@ class RenderStage:
             return
         if not self._warm:
             self._warm_up()
-        ovstage = self._ovstage
-        wp.launch(
-            body_world_matrices, dim=len(self._bodies), inputs=(state.body_q, self._bodies), outputs=(self._mats,)
-        )
-        device = self._mats.device
         self._ordinal += 1
-        self._stage.write_attribute(
-            self._query, "omni:xform", ordinal=self._ordinal,
-            tensors=ovstage.make_dltensor(self._mats, dtype=_matrix_type(ovstage)), is_array=False,
-            semantic=int(ovstage.AttributeSemantic.MATRIX),
-            cuda_stream=(wp.get_stream(device).cuda_stream or 1) if device.is_cuda else None,
-        ).wait()  # fmt: skip
+        self._binding.update_to_ovstage(state, ordinal=self._ordinal)
         self._stage.advance_write_floor(self._ordinal).wait()
         products = self._renderer.step(
             render_products=set(self._products.values()), delta_time=max(now - self._last_step, 0.0),
@@ -383,21 +378,6 @@ class RenderStage:
         ).wait()
         query.release().wait()
         self._paths.destroy_path_list(listed)
-
-    def _bind(self, model, root: str) -> None:
-        """Pair each model body with its prim on the stage, by label, and pose it as a world matrix from now on. A
-        sensor's prim rides its body through the vehicle's own hierarchy, so the bodies are all the stage poses.
-        """
-        labels = [str(label) for label in model.body_label]
-        pairs = [(i, render_path(label, root)) for i, label in enumerate(labels) if label.startswith(root)]
-        self._bodies = wp.array([i for i, _ in pairs], dtype=int, device=model.device)
-        self._mats = wp.empty(len(pairs), dtype=wp.mat44d, device=model.device)
-        self._path_list = self._paths.create_path_list_from_strings([p for _, p in pairs])
-        self._query = self._stage.query_from_path_list(self._path_list)
-        self._stage.write_attribute(
-            self._query, "omni:resetXformStack", ordinal=self._ordinal,
-            tensors=np.ones(len(pairs), dtype=np.bool_), is_array=False,
-        ).wait()  # fmt: skip
 
     def _warm_up(self) -> None:
         """Commit the stage and step it three times with no sim time passing: the first steps compile shaders, and
@@ -467,4 +447,4 @@ def _matrix_type(ovstage):
     return ovstage.DLDataType(code=ovstage.DLDataTypeCode.kDLFloat, bits=64, lanes=16)
 
 
-__all__ = ["NAME", "VEHICLE_ROOT", "RenderStage", "render_path"]
+__all__ = ["NAME", "RenderStage"]

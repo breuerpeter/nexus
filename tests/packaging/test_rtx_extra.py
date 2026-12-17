@@ -12,17 +12,19 @@ def _name(entry: str) -> str:
     return re.split(r"[\s\[<>=!~;]", entry, maxsplit=1)[0].lower()
 
 
-def test_the_core_names_no_renderer_and_the_rtx_extra_pins_ovrtx_and_ovstage_exactly():
-    """The core dependencies name neither `ovrtx` nor `ovstage`, and the `rtx` extra pins each to one exact version.
+def test_the_core_names_no_renderer_and_the_rtx_extra_pins_ovnewton_ovrtx_and_ovstage_exactly():
+    """The core dependencies name none of `ovnewton`, `ovrtx` or `ovstage`, and the `rtx` extra pins each to one
+    exact version.
 
-    Given `pyproject.toml`, when the test reads its dependencies, then the core list names neither, and the `rtx`
-    extra holds both, each pinned with `==`.
+    Given `pyproject.toml`, when the test reads its dependencies, then the core list names none of the three, and
+    the `rtx` extra holds all three, each pinned with `==`.
     """
     project = tomllib.loads(PYPROJECT.read_text())["project"]
     core = {_name(r) for r in project["dependencies"]}
     rtx = {_name(r): "==" in r for r in project.get("optional-dependencies", {}).get("rtx", [])}
+    names = ("ovnewton", "ovrtx", "ovstage")
 
-    assert (core & {"ovrtx", "ovstage"}, {k: rtx.get(k) for k in ("ovrtx", "ovstage")}) == (
+    assert (core & set(names), {k: rtx.get(k) for k in names}) == (
         set(),
-        {"ovrtx": True, "ovstage": True},
+        dict.fromkeys(names, True),
     )

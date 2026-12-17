@@ -55,7 +55,8 @@ def test_an_rtx_vehicle_without_the_rtx_extra_fails_the_build_naming_the_extra(t
     Given the fixture vehicle with a camera, in a process where `ovrtx` and `ovstage` don't import, when the run
     builds, then the build raises, and the message names `nexus-uav[rtx]`.
     """
-    monkeypatch.setitem(sys.modules, "ovrtx", None)  # an import of a module set to None raises ImportError
+    monkeypatch.setitem(sys.modules, "ovnewton", None)  # an import of a module set to None raises ImportError
+    monkeypatch.setitem(sys.modules, "ovrtx", None)
     monkeypatch.setitem(sys.modules, "ovstage", None)
     message = _build_error(sv.vehicle(tmp_path, CAMERA))
 
@@ -71,15 +72,15 @@ import tests.usd.stand_in.nexus_stand_in
 from tests.usd import sensor_vehicle as sv
 with wp.ScopedDevice("cpu"):
     sv.steps(sv.build(sys.argv[1]), 5)
-print(json.dumps(sorted(m for m in ("ovrtx", "ovstage") if m in sys.modules)))
+print(json.dumps(sorted(m for m in ("ovnewton", "ovrtx", "ovstage") if m in sys.modules)))
 """
 
 
-def test_a_run_of_a_vehicle_with_no_rtx_sensor_imports_neither_ovrtx_nor_ovstage(tmp_path):
-    """A run of a vehicle with no RTX sensor imports neither `ovrtx` nor `ovstage`.
+def test_a_run_of_a_vehicle_with_no_rtx_sensor_imports_none_of_the_rtx_packages(tmp_path):
+    """A run of a vehicle with no RTX sensor imports none of `ovnewton`, `ovrtx` or `ovstage`.
 
-    Given the fixture vehicle with no sensor, when a process of its own builds it and steps 5 ticks, then neither
-    `ovrtx` nor `ovstage` is among the process's modules.
+    Given the fixture vehicle with no sensor, when a process of its own builds it and steps 5 ticks, then none of
+    `ovnewton`, `ovrtx` or `ovstage` is among the process's modules.
     """
     vehicle = sv.vehicle(tmp_path)
     out = subprocess.run(

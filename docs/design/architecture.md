@@ -97,7 +97,7 @@ reorders a quaternion is the PX4 IMU wire, which expects scalar-first `WXYZ`.
 component holds no global state, and a test can construct it standalone. Module boundaries form a
 Directed Acyclic Graph (DAG) with the core at the root, and `import-linter` enforces them in CI. No
 module imports Kit: the contract forbids `omni`, `usdrt`, `isaacsim` and `carb` in every tier, and
-only the render stage imports `ovrtx` and `ovstage`.
+only the render stage imports `ovnewton`, `ovrtx` and `ovstage`.
 
 ## Estimator, guidance, and controllers
 
@@ -287,10 +287,10 @@ exactly what it simulated. Vehicle assets are content-addressed. The
 
 The framework ships as a single **`nexus_uav`** package in one `uv` project. All source lives under
 `nexus_uav/_src/<area>/` and the public API is re-exported from `nexus_uav`. Never import from
-`_src`. Extras isolate the heavy optional dependencies, such as `policy` for Torch, `rtx` for `ovrtx` and
-`ovstage`, and `acados` for the Nonlinear Model Predictive Control (NMPC) example, rather than
+`_src`. Extras isolate the heavy optional dependencies, such as `policy` for Torch, `rtx` for `ovnewton`,
+`ovrtx` and `ovstage`, and `acados` for the Nonlinear Model Predictive Control (NMPC) example, rather than
 separate packages. The PX4 peer's pin and `px4-sitl` Dockerfile ship in the wheel as package data,
 and each machine builds the `px4-sitl` image and the pinned PX4 tree on its first PX4 run. The RL
 trainer is a **separate
 `uv` project**, `nexus-rl`, depending on the framework via an editable
-path, so the prerelease Isaac Lab stack stays out of the core environment.
+path, so the heavy Isaac Lab stack stays out of the core environment.
