@@ -1,11 +1,14 @@
-"""``scripts/assets/scene_root.py`` puts a converted scene layer under one root prim, the default
-prim, with the sky beneath it. A re-root keeps every mesh bound to its material and every shader
-network connected.
+"""``scripts/assets/scene_root.py`` puts a scene layer under one root prim, the default prim, with
+the sky beneath it. A re-root keeps every mesh bound to its material and every shader network
+connected.
 """
 
 import importlib.util
 import pathlib
+import shutil
+import zipfile
 
+import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -28,9 +31,9 @@ def _bound_mesh(stage, mesh_path, material_path):
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
 
 
-def _converted_scan(path, *, up_axis_op=True):
-    """A layer in the shape of the OBJ converter's output: a ``/World`` holding two bound meshes, with
-    the converter's up-axis rotate op on ``/World`` unless ``up_axis_op`` is false.
+def _scene_with_meshes(path, *, up_axis_op=True):
+    """A scene layer with a ``/World`` holding two bound meshes, plus an up-axis rotate op on
+    ``/World`` unless ``up_axis_op`` is false.
     """
     stage = Usd.Stage.CreateNew(str(path))
     world = UsdGeom.Xform.Define(stage, "/World")
@@ -55,13 +58,13 @@ def test_a_rerooted_mesh_stays_bound_to_its_material(tmp_path):
     """A re-rooted mesh stays bound to its material: each mesh's binding targets the same
     ``Material`` prim at its new path, one the stage holds.
     """
-    path = _converted_scan(tmp_path / "scene.usda")
+    path = _scene_with_meshes(tmp_path / "scene.usda")
 
     scene_root.finalize_scene_layer(path)
 
     assert _bindings(path) == {
-        "/Scene/World/site/mesh": ["/Scene/World/Looks/ground"],
-        "/Scene/World/site/mesh1": ["/Scene/World/Looks/box"],
+        "/World/Asset/site/mesh": ["/World/Asset/Looks/ground"],
+        "/World/Asset/site/mesh1": ["/World/Asset/Looks/box"],
     }
 
 
@@ -69,7 +72,7 @@ def test_a_rerooted_material_keeps_its_shader_network_connected(tmp_path):
     """A re-rooted material keeps its shader network connected: every connection resolves to an
     attribute the stage holds.
     """
-    path = _converted_scan(tmp_path / "scene.usda")
+    path = _scene_with_meshes(tmp_path / "scene.usda")
 
     scene_root.finalize_scene_layer(path)
 
@@ -88,7 +91,7 @@ def test_a_clean_single_root_keeps_its_paths_and_bindings(tmp_path):
     """A layer with one transform-free root ``Xform`` keeps its paths and bindings: no prim moves,
     the binding stays, ``/World`` is the default prim and holds the sky.
     """
-    path = _converted_scan(tmp_path / "scene.usda", up_axis_op=False)
+    path = _scene_with_meshes(tmp_path / "scene.usda", up_axis_op=False)
 
     scene_root.finalize_scene_layer(path)
 
@@ -133,3 +136,124 @@ def test_a_splat_typed_root_moves_under_a_fresh_root_xform(tmp_path):
             ("/World/EnvSun", "DistantLight"),
         ],
     )
+
+
+def test_finalize_and_author_origin_keeps_world_root_and_origin_layer_override(tmp_path):
+    """Re-rooting a transformed `/World` keeps `defaultPrim == "World"`, `/World/PhysicsScene`, and `origin_layer()` overrides."""
+    import newton
+
+    from nexus_uav._src.scene import ingest, world
+    from nexus_uav.examples._lib.origin import origin_layer
+
+    author_origin_spec = importlib.util.spec_from_file_location(
+        "author_scene_origin", ROOT / "scripts" / "assets" / "author_scene_origin.py"
+    )
+    # author_scene_origin imports `scene_root` from its sibling directory.
+    import sys
+
+    scripts_dir = str(ROOT / "scripts" / "assets")
+    added = scripts_dir not in sys.path
+    if added:
+        sys.path.insert(0, scripts_dir)
+    try:
+        author_scene_origin = importlib.util.module_from_spec(author_origin_spec)
+        author_origin_spec.loader.exec_module(author_scene_origin)
+    finally:
+        if added:
+            sys.path.remove(scripts_dir)
+
+    raw = pathlib.Path(_scene_with_meshes(tmp_path / "rerooted.usda"))
+    pkg = tmp_path / "rerooted.usdz"
+    with_origin = tmp_path / "with_origin.usdz"
+
+    assert scene_root.main([str(raw), "--out", str(pkg)]) == 0
+    origin_path = author_scene_origin.author(pkg, with_origin, (47.5, -122.2, 12.0))
+
+    reopened = Usd.Stage.Open(str(with_origin))
+    roots = [str(p.GetPath()) for p in reopened.GetPseudoRoot().GetChildren()]
+    assert str(reopened.GetDefaultPrim().GetPath()) == "/World"
+    assert roots == ["/World"]
+    assert origin_path == "/World/PhysicsScene"
+    assert reopened.GetPrimAtPath("/World/PhysicsScene").GetTypeName() == "PhysicsScene"
+    assert not UsdGeom.Xformable(reopened.GetPrimAtPath("/World")).GetOrderedXformOps()
+
+    # Sublayering origin_layer() (`over "World" { over "PhysicsScene" ... }`) must override the origin.
+    override_geo = (37.7942, -122.3954, 10.0)
+    override_path = origin_layer(*override_geo)
+    composed = tmp_path / "composed.usda"
+    composed.write_text(f"#usda 1.0\n(\n    subLayers = [@{override_path}@, @{with_origin}@]\n)\n")
+    builder = newton.ModelBuilder()
+    ingest.add_scene(builder, {"scene_usd_path": str(composed)})
+    assert world.origin(builder) == pytest.approx(override_geo)
+
+
+def test_cli_out_preserves_input_and_is_idempotent(tmp_path):
+    """Packaging with `--out` leaves the input untouched, and repeated packaging or in-place runs succeed."""
+    layer = pathlib.Path(_scene_with_meshes(tmp_path / "raw.usda"))
+    before = layer.read_text()
+    pkg = tmp_path / "raw.usdz"
+
+    assert scene_root.main([str(layer), "--sky", "--out", str(pkg)]) == 0
+    assert layer.read_text() == before
+    assert scene_root.main([str(layer), "--sky", "--out", str(pkg)]) == 0
+    assert layer.read_text() == before
+
+    stage = Usd.Stage.Open(str(pkg))
+    default_prim = stage.GetDefaultPrim()
+    assert str(default_prim.GetPath()) == "/World"
+    assert stage.GetPrimAtPath("/World/EnvSky").IsValid()
+    assert stage.GetPrimAtPath("/World/EnvSun").IsValid()
+    assert stage.GetPrimAtPath("/World/Asset/site/mesh").IsValid()
+
+    # Repeated in-place finalization with sky stays idempotent and creates no duplicate rotate ops.
+    assert scene_root.main([str(layer), "--sky"]) == 0
+    assert scene_root.main([str(layer), "--sky"]) == 0
+    in_place = Usd.Stage.Open(str(layer))
+    assert len(UsdGeom.Xformable(in_place.GetPrimAtPath("/World/EnvSky")).GetOrderedXformOps()) == 1
+    assert len(UsdGeom.Xformable(in_place.GetPrimAtPath("/World/EnvSun")).GetOrderedXformOps()) == 1
+
+    no_sky_layer = _scene_with_meshes(tmp_path / "no_sky.usda", up_axis_op=False)
+    assert scene_root.main([no_sky_layer, "--no-sky"]) == 0
+    no_sky_stage = Usd.Stage.Open(no_sky_layer)
+    assert str(no_sky_stage.GetDefaultPrim().GetPath()) == "/World"
+    assert not no_sky_stage.GetPrimAtPath("/World/EnvSky").IsValid()
+
+
+def test_package_scene_bundles_parent_relative_textures_after_source_deletion(tmp_path):
+    """A scene referencing `@../textures/ground.png@` packages into a self-contained `.usdz` that resolves after deleting the source tree."""
+    src_root = tmp_path / "source"
+    scenes_dir = src_root / "scenes"
+    textures_dir = src_root / "textures"
+    scenes_dir.mkdir(parents=True)
+    textures_dir.mkdir(parents=True)
+    tex_file = textures_dir / "ground.png"
+    tex_file.write_bytes(b"\x89PNG\r\n\x1a\nFAKE_TEXTURE_DATA")
+
+    raw = scenes_dir / "site.usda"
+    stage = Usd.Stage.CreateNew(str(raw))
+    world = UsdGeom.Xform.Define(stage, "/World")
+    world.AddRotateXOp().Set(90.0)
+    _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
+    tex_prim = stage.GetPrimAtPath("/World/Looks/ground/Tex")
+    tex_prim.CreateAttribute("inputs:file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("../textures/ground.png"))
+    stage.Save()
+    before = raw.read_text()
+
+    pkg = tmp_path / "site.usdz"
+    assert scene_root.main([str(raw), "--out", str(pkg)]) == 0
+    assert raw.read_text() == before
+
+    # Delete the entire original source tree (scenes/ and textures/) before inspecting the package.
+    shutil.rmtree(src_root)
+    assert not src_root.exists()
+
+    with zipfile.ZipFile(pkg) as zf:
+        names = zf.namelist()
+    assert names[0] == "site.usda"
+    assert any(name.endswith("ground.png") for name in names)
+
+    opened = Usd.Stage.Open(str(pkg))
+    assert str(opened.GetDefaultPrim().GetPath()) == "/World"
+    packed_tex = opened.GetPrimAtPath("/World/Asset/Looks/ground/Tex").GetAttribute("inputs:file").Get()
+    assert packed_tex.resolvedPath
+    assert packed_tex.resolvedPath.endswith("ground.png]")

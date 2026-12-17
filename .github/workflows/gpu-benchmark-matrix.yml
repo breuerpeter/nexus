@@ -1,10 +1,10 @@
 name: gpu-benchmark-matrix
 
-# The RTF benchmark matrix (scripts/ci/benchmark_matrix.py): ONE PX4 4-waypoint mission across
-# {vehicle × scene × device} on the pinned A10G runner — the physics table plus the RTX table, whose
-# camera renders in the Kit peer the cell starts; an RTX cell pulls NVIDIA's Isaac Sim image on its box, as a
-# user's first RTX run does, and restores the peer's caches from the last run, so Kit boots warm.
-# Cesium cells need the CESIUM_ION_TOKEN secret and are skipped without it. One box per cell: a
+# The RTF benchmark matrix (scripts/ci/benchmark_matrix.py): closed-loop PX4 flights across
+# {vehicle × scene × device} on the pinned A10G runner (the 4-waypoint square, and the power-line
+# inspection on powerline) — the physics table plus the RTX table, whose
+# camera renders in the loop's process through ovrtx (`nexus-uav[rtx]`); an RTX cell restores the
+# ovrtx shader cache so shaders stay warm across runs. One box per cell: a
 # measured flight cannot share a GPU, the RTF being the whole deliverable, nor PX4's fixed ports,
 # so `plan` lists the cells, `cell` flies each on a box of its own through gpu-runner.yml, and
 # `merge` joins their results over the committed matrix. Scheduled + dispatch only, NOT per-push:
@@ -30,8 +30,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The cells to fly, and the cesium cells skipped without the token, as one JSON for the matrix
-  # below and for merge's _meta. No GPU: the listing is a lookup.
+  # The cells to fly, as one JSON for the matrix below and for merge's _meta. No GPU: the listing is a lookup.
   plan:
     runs-on: ubuntu-latest
     permissions: { contents: read }
@@ -42,7 +41,6 @@ jobs:
         with: { persist-credentials: false }
       - id: plan
         env:
-          CESIUM_ION_TOKEN: ${{ secrets.CESIUM_ION_TOKEN }}
           ONLY: ${{ inputs.only }}
         # The assignment carries the listing's exit status, so a rejected `only` or a broken script
         # reds this job with its message, rather than handing the matrix an empty plan.
@@ -61,23 +59,19 @@ jobs:
         cell: ${{ fromJSON(needs.plan.outputs.plan).cells }}
     uses: ./.github/workflows/gpu-runner.yml
     with:
-      # The cell's one cache entry: the PX4 tree and image, and for an RTX cell the Kit peer's caches
-      # too, its shader cache and the home Kit writes its user caches into, so Kit boots warm on its
-      # fresh box; the shader cache is keyed by shader content, so another cell's entry still saves
-      # most compiles. Cesium's request cache holds the tiles a cesium cell streamed, and a restored
-      # one would feed the next cell from disk, so its RTF no longer measures a network stream: it
-      # goes before the entry is saved.
+      # The cell's cache entries: the PX4 tree and image, and for an RTX cell the ovrtx driver's
+      # shader cache too, keyed on pyproject.toml, so an RTX cell starts warm.
       cache-path: |
         ~/.cache/nexus/px4_sitl
         ~/.cache/nexus/ci/px4-sitl.tar
-        ${{ matrix.cell.renders && '~/.cache/nexus/kit' || '' }}
-      cache-name: ${{ matrix.cell.renders && 'px4-kit' || 'px4' }}
+      cache-name: px4
       cache-files: |
         nexus_uav/_src/peers/px4_sitl/pin.ref
         nexus_uav/_src/peers/px4_sitl/checkout.py
         nexus_uav/_src/peers/px4_sitl/image/Dockerfile
-        ${{ matrix.cell.renders && 'nexus_uav/_src/peers/kit/peer-src/*' || '' }}
-      cache-drop: ${{ matrix.cell.renders && '~/.cache/nexus/kit/home/.cache/ov/cesium-request-cache.sqlite*' || '' }}
+      second-cache-path: ${{ matrix.cell.renders && '~/.cache/nexus/ovrtx' || '' }}
+      second-cache-name: ovrtx
+      second-cache-files: ${{ matrix.cell.renders && 'pyproject.toml' || '' }}
       cache-scope: ${{ matrix.cell.tag }}
       command: >-
         bash scripts/ci/px4_image_cache.sh load &&

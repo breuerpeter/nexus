@@ -4,7 +4,7 @@ Each peer ships its pin in its own folder, ``peers/<name>/pin.ref``, with the pi
 installed package that adds a catalog overrides it with a ``nexus.<name>.ref`` of the same form beside
 that catalog, a project's file beside its own catalog overrides a package's, and a variable named for
 the peer overrides them all, for a pin or a local source such as a checkout of your own. The name is the
-peer's folder name, as in ``nexus.px4_sitl.ref`` and ``NEXUS_KIT_REF``. This module reads the value and
+peer's folder name, as in ``nexus.px4_sitl.ref`` and ``NEXUS_PX4_SITL_REF``. This module reads the value and
 its source. The peer states the form the value takes and checks it.
 """
 
@@ -26,7 +26,7 @@ _PEERS = Path(__file__).parent
 class PeerPin(BaseModel):
     """What a peer runs, as the receipt records it: its pin as its source states it, and that source.
 
-    The source is the variable that set it, ``NEXUS_KIT_REF`` for the Kit peer, or the path of the pin file: a
+    The source is the variable that set it, ``NEXUS_PX4_SITL_REF`` for PX4, or the path of the pin file: a
     ``nexus.<name>.ref`` beside a project's or an installed package's catalog, or the one the peer ships in
     its folder. ``commit`` is the checked-out commit of a pin that names a local checkout, else ``None``.
     """
@@ -39,7 +39,7 @@ class PeerPin(BaseModel):
 
 
 def variable(name: str) -> str:
-    """The variable that overrides peer ``name``'s pin: ``NEXUS_KIT_REF`` for ``kit``."""
+    """The variable that overrides peer ``name``'s pin: ``NEXUS_PX4_SITL_REF`` for ``px4_sitl``."""
     return f"NEXUS_{name.upper()}_REF"
 
 

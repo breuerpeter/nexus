@@ -108,18 +108,32 @@ def _thread_scene(cfg: dict, resolved: ResolvedLaunch) -> None:
     cfg["scene_start"] = resolved.tested_config.scene_start
 
 
+def _known_peers(registry: Registry, extra_classes=()) -> list[str]:
+    """Peer names valid for ``nexus.<name>.ref`` pin files: shipped peers, registered peer schemas,
+    and any peers in ``extra_classes``.
+    """
+    registered = {peer for schema, peer in peer_names().items() if schema in registry}
+    return sorted({*pins.shipped(), *registered, *(cls.name for cls in extra_classes)})
+
+
 def resolve_scenario(
     launch: LaunchConfig,
     *,
     catalog: Catalog | None = None,
     cache_dir: str | pathlib.Path | None = None,
+    components: Registry | None = None,
 ) -> tuple[VehicleUsd, ResolvedLaunch, dict]:
     """Resolve *launch* to ``(vehicle_usd, resolved, scenario cfg)``: the shared front half of
     any loop assembly. ``build_from_launch`` builds the vehicle's declarations on it; a
     self-assembled example, with its own controller plus actuator plus physics, starts from this and
     hands the built loop to ``Sim._from_loop``.
+
+    Checks every ``nexus.<name>.ref`` pin file beside discovered catalogs so a stale pin file such
+    as ``nexus.kit.ref`` fails self-assembled runs as loudly as ``build_from_launch``.
     """
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
+    registry = components if components is not None else Registry()
+    pins.check(resolved.tested_config.catalogs, _known_peers(registry))
     cfg = _scenario_from_receipt(resolved.tested_config.runtime)
     _thread_scene(cfg, resolved)
     return vehicle_usd, resolved, cfg
@@ -170,8 +184,7 @@ def build_from_launch(
     # so a stale or broken pin file fails each run, not only the runs of its peer.
     layers = resolved.tested_config.catalogs
     classes = [spec.cls for spec in declared] + list(required.values())
-    registered = {peer for schema, peer in peer_names().items() if schema in registry}
-    pins.check(layers, sorted({*pins.shipped(), *registered, *(cls.name for cls in classes)}))
+    pins.check(layers, _known_peers(registry, classes))
     found = {cls.name: (cls, pins.resolve(cls.name, layers)) for cls in classes}
     peer_pins = {name: cls.check_pin(pin) if pin is not None else None for name, (cls, pin) in found.items()}
     _check_clocks(classes, launch.runtime.rtf)
@@ -287,11 +300,13 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
     from nexus_uav._src.vehicle.sensors.declared import sensor_specs
 
     registry = components if components is not None else Registry()
+    sources = catalog_sources()
     usd = vehicle_usd.cfg["usd_path"]
     specs = [spec for spec in sensor_specs(usd, registry) if spec.cls.requires]
-    if not specs:
+    req_map = _required(specs, registry) if specs else {}
+    pins.check(sources, _known_peers(registry, req_map.values()))
+    if not req_map:
         return {}, []
-    sources = catalog_sources()
     run = {
         "instance": 0,
         "log_dir": run_folder(),
@@ -305,7 +320,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
     started: list = []
     needed = {}
     try:
-        for name, cls in _required(specs, registry).items():
+        for name, cls in req_map.items():
             pin = pins.resolve(cls.name, sources)
             needed[name] = _peer(cls, {}, cls.check_pin(pin) if pin is not None else None, run, None, {})
             _start(needed[name], started)
@@ -326,6 +341,7 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
     Raises:
         RunError: What a class requires couldn't start; the message names it and its error.
     """
+    from nexus_uav._src.config.catalog import catalog_sources
     from nexus_uav._src.core import SeedTree
     from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
 
@@ -333,6 +349,7 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
     usd = vehicle_usd.cfg["usd_path"]
     specs = [spec for spec in sensor_specs(usd, registry) if spec.cls.requires]
     if not specs:
+        pins.check(catalog_sources(), _known_peers(registry))
         return [], {}, []
     sensors = build_sensors(specs, usd_path=usd, model=physics.model, seedtree=SeedTree(cfg.get("seed", 42)))
     needed, started = required(vehicle_usd, cfg, components=registry)

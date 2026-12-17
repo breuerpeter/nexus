@@ -12,7 +12,6 @@ layers =
     nexus_uav._src.cli
     nexus_uav._src.api
     nexus_uav._src.build
-    nexus_uav._src.rendering
     nexus_uav._src.physics : nexus_uav._src.guidance
     nexus_uav._src.scene
     nexus_uav._src.vehicle
@@ -60,8 +59,7 @@ ignore_imports =
     ; the argument parser
     nexus_uav._src.api.args -> nexus_uav._src.peers.px4_sitl
 
-; Every Kit call lives in the Kit render peer's program, peers/kit/peer-src/, package data that no module
-; imports, so Kit stays out of every tier with no exception.
+; Kit stays out of every tier with no exception, so no module can reintroduce it.
 [importlinter:contract:no-kit]
 name = Kit stays out of every tier
 type = forbidden

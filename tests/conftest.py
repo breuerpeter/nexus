@@ -139,13 +139,11 @@ def no_docker(monkeypatch):
     so. Every module that holds the client's name gets the stand-in.
     """
     import nexus_uav._src.peers.containers as containers
-    import nexus_uav._src.peers.kit.runner as kit
 
     def client():
         raise AssertionError("the run asked the docker daemon for a container")
 
     monkeypatch.setattr(containers, "client", client)
-    monkeypatch.setattr(kit, "client", client)
 
 
 def pytest_addoption(parser):

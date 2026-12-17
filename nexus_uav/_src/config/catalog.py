@@ -98,7 +98,7 @@ class Scene(_Base):
     The scene USD is the single authority on its role: a USD that authors ``UsdPhysics``
     collision schemas is simulation geometry for the Newton ``ModelBuilder``, for example the slalom
     pillars; a USD without physics schemas is the visual world, referenced by the renderer,
-    never the builder, since a colliding photogrammetry/splat USD is the known model-build failure.
+    never the builder, so non-physical visual geometry stays out of the physics model.
     Its ``PhysicsScene`` prim authors where it sits on Earth either way, see
     ``nexus_uav._src.scene.world``.
     """
@@ -107,7 +107,7 @@ class Scene(_Base):
     start: tuple[float, float, float] | None = None
     """The scene-frame point placed at the world origin: where the vehicle starts, on the z=0
     physics ground. ``None`` = the scene's own origin. Placement is per-scene catalog data, NOT
-    baked into the asset; ``scripts/assets/spawn_site.py`` suggests a value for a converted scan.
+    baked into the asset; ``scripts/assets/spawn_site.py`` suggests a value for a local scene.
     """
 
 

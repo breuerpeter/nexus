@@ -103,7 +103,7 @@ class _GraphSensor(Component):
 
 
 class _HostSensor(Component):
-    """A sensor whose work is a host stage, as an RTX sensor's frame exchange with the Kit peer is. It
+    """A sensor whose work is a host stage, as an RTX sensor's render is. It
     keeps, per sample, whether the device was under capture at the time.
     """
 

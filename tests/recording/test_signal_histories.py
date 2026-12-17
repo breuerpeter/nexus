@@ -384,7 +384,7 @@ def test_a_signal_with_no_fixed_width_keeps_no_history_and_its_component_logs_it
     """A signal with no fixed width keeps no history, and its component logs it live at the row named after the
     signal.
 
-    Given the fixture vehicle with a camera and a lidar on the Kit fake and a stand-in controller that reads a
+    Given the fixture vehicle with a camera and a lidar on the render stage's fake and a stand-in controller that reads a
     planned reference, when the run steps 5 ticks and ends, then the Recorder holds no history for the camera's
     frame, the lidar's scan or the reference, and the `.rrd` holds the camera's frames at
     `sim/vehicle/sensors/fpvcam/camera`, its frustum at `sim/vehicle/sensors/fpvcam`, and the lidar's points at
@@ -393,8 +393,8 @@ def test_a_signal_with_no_fixed_width_keeps_no_history_and_its_component_logs_it
     """
     from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 
-    kit = RenderStageFake.configured(points=[POINT])
-    rrd = fly_recorded(tmp_path, sv.vehicle(tmp_path, FPVCAM + LIDAR), scene=sv.SCENE, ticks=30, render=kit)
+    render = RenderStageFake.configured(points=[POINT])
+    rrd = fly_recorded(tmp_path, sv.vehicle(tmp_path, FPVCAM + LIDAR), scene=sv.SCENE, ticks=30, render=render)
     rows = rrd_rows(rrd)
     no_history = ("/sim/vehicle/sensors/fpvcam", "/sim/vehicle/sensors/lidar", "/sim/guidance/setpoint")
     framed = sorted({e for e, _, c in rows if "EncodedImage:blob" in c})

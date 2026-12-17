@@ -180,7 +180,7 @@ def test_an_entry_point_whose_package_holds_no_catalog_fails_the_load_naming_bot
     Given an entry point naming a package folder with pin files and no catalog file, when the catalog
     loads, then it fails with that message.
     """
-    install_package("acme_pins", {"nexus.kit.ref": "registry.example/kit:8\n"}, entry="drones")
+    install_package("acme_pins", {"nexus.px4_sitl.ref": "example/px4@" + "a" * 40 + "\n"}, entry="drones")
     _empty_folder(tmp_path, monkeypatch)
 
     with pytest.raises(CatalogError) as caught:

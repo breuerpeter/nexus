@@ -827,7 +827,7 @@ def test_a_vehicle_that_declares_the_px4_sitl_peer_starts_it(daemon, monkeypatch
     """A vehicle that declares the PX4 SITL peer starts it.
 
     Given each vehicle of the bundled catalog and no layer, when the run builds with the PX4 SITL peer
-    sent to its fake, and the Kit peer to its own, then one fake PX4 starts and receives `HIL_SENSOR`
+    sent to its fake, and the render stage to its own, then one fake PX4 starts and receives `HIL_SENSOR`
     over the HIL link as the run steps.
     """
     from nexus_uav._src.config.catalog import load_catalog

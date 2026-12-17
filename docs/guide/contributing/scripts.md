@@ -16,13 +16,12 @@ Every script the repo tracks lives under `scripts/`. None of them ships in the w
 
 ## Assets
 
-[Converting scenes](../convert-scenes.md) covers `obj_to_usd.py`, `site_scan_splat.py`, `spawn_site.py`, `author_scene_origin.py` and `prepare_asset_upload.py`. The scripts below build the assets the catalog ships. Each writes a file that `prepare_asset_upload.py` then hashes for upload, see [Bringing your own assets](../your-own-assets.md).
+[Converting scenes](../convert-scenes.md) covers `scene_root.py`, `spawn_site.py`, `author_scene_origin.py` and `prepare_asset_upload.py`. The scripts below build the assets the catalog ships. Each writes a file that `prepare_asset_upload.py` then hashes for upload, see [Bringing your own assets](../your-own-assets.md).
 
 | Script | What it does | Run |
 |---|---|---|
 | `scripts/assets/author_powerline_scene.py` | Builds the `powerline` scene from Poly Haven assets. | `uv run python scripts/assets/author_powerline_scene.py /tmp/powerline.usdz` |
 | `scripts/assets/author_slalom_scene.py` | Builds the `slalom` scene: three pillars the sampling Model Predictive Control (MPC) example steers around. | `uv run python scripts/assets/author_slalom_scene.py /tmp/slalom.usdz` |
-| `scripts/assets/author_cesium_scene.py` | Builds the `cesium` scene: the Cesium globe with no token. It runs in the Kit image, which it starts itself. | `uv run python scripts/assets/author_cesium_scene.py --out assets/local/cesium.usd` |
 | `scripts/assets/convert_urdf.py` | Converts the Astro Max Unified Robot Description Format (URDF) file to the Universal Scene Description (USD) file the RL example spawns. It needs the full Isaac Sim, so it runs inside an Isaac Lab image. | See below. |
 
 To run `convert_urdf.py`, set `URDF` to the input file and `OUT` to the output folder. `USD_NAME` sets the filename and defaults to the input's stem with `.usda`. The public Isaac Lab image needs no login:

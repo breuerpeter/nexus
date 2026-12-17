@@ -380,7 +380,7 @@ class "NexusSceneAPI" (
 )
 {
     double3 nexus:geodeticOrigin (
-        doc = """The WGS84 point the scene's world origin sits at: latitude, longitude and the altitude over mean sea level. For a streamed globe the altitude is the surface's ellipsoidal height, so the street sits at the world origin.
+        doc = """The WGS84 point the scene's world origin sits at: latitude, longitude and the altitude over mean sea level.
 
         Range: latitude [-90, 90], longitude [-180, 180], altitude any
         Units: degrees, degrees, metres"""

@@ -350,7 +350,7 @@ def _tube(stage, path: str, pts, material, sides: int = 6) -> None:
                 k1 = (k + 1) % sides
                 faces += [(i - 1) * sides + k, (i - 1) * sides + k1, i * sides + k1, i * sides + k]
     mesh = UsdGeom.Mesh.Define(stage, path)
-    mesh.CreateDoubleSidedAttr(True)  # the winding turns inward on some spans, and Kit culls back faces
+    mesh.CreateDoubleSidedAttr(True)  # the winding turns inward on some spans, and the renderer culls back faces
     mesh.CreatePointsAttr(points)
     mesh.CreateFaceVertexCountsAttr([4] * (len(faces) // 4))
     mesh.CreateFaceVertexIndicesAttr(faces)
@@ -455,7 +455,7 @@ def _prop_source(stage, path: str, usd: Path, keep: str | None) -> None:
     """A class prim for a Poly Haven model that many instances share: the part ``keep`` of its set,
     or the whole set, centered on the origin, rendering through its preview surfaces.
 
-    Kit renders a material's MaterialX surface over its UsdPreviewSurface when both are present,
+    The RTX renderer uses a material's MaterialX surface over its UsdPreviewSurface when both are present,
     and Poly Haven's MaterialX foliage draws pale and ghostly, so this cuts the MaterialX output. A
     textured opacity with no threshold renders as see-through blending, not the solid cutout an
     artist draws a needle or leaf card as, so each gets one.
@@ -523,7 +523,7 @@ def _sunset_sky(stage, root: str, hdr: Path) -> None:
     dome.CreateIntensityAttr(SKY_INTENSITY)
     dome.CreateTextureFileAttr(Sdf.AssetPath(str(hdr)))
     dome.CreateTextureFormatAttr(UsdLux.Tokens.latlong)
-    # No turn: Kit maps a lat-long image with the stage's up axis already, and scene_root's 90 degree
+    # No turn: the RTX renderer maps a lat-long image with the stage's up axis already, and scene_root's 90 degree
     # turn, harmless on its plain dome, stands this image's horizon on end.
     az, el = math.radians(SUN_AZIMUTH_DEG), math.radians(SUN_ELEVATION_DEG)
     to_sun = Gf.Vec3d(-math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el))

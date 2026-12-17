@@ -230,7 +230,7 @@ def test_the_writer_names_a_peer_is_made_with_are_the_names_take_hands_it(daemon
 
 def test_a_peer_whose_prim_wires_no_input_is_made_without_its_inputs_writer_names(daemon, tmp_path):
     """The build makes a peer whose prim wires no input without that keyword, as today, so a peer class that takes
-    none, such as PX4's or Kit's, still builds.
+    none, such as PX4's, still builds.
 
     Given a stand-in peer with no `nexus:inputs:*`, when the run builds, then its keywords hold no inputs entry.
     """

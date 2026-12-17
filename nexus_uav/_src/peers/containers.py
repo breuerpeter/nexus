@@ -2,14 +2,13 @@
 
 A peer the flight starts and stops as part of its own lifecycle runs from here, so the ordering a
 runbook used to write as a warning becomes code: PX4 Software In The Loop (SITL) from
-:mod:`nexus_uav._src.peers.px4_sitl.runner`, and the Kit render peer from
-:mod:`nexus_uav._src.peers.kit.runner`.
+:mod:`nexus_uav._src.peers.px4_sitl.runner`, and the Micro XRCE-DDS agent from
+:mod:`nexus_uav._src.peers.xrce_agent.runner`.
 
 The px4-sitl image, PX4's build toolchain, builds on the machine that runs it, from a folder that
 ships in the wheel as package data. Its tag hashes that folder, so a change to the image always
 rebuilds it and a host code change never does. No registry and no login sit between a pip install
-and a first PX4 run. The Kit render peer runs NVIDIA's image as pulled instead, see
-:mod:`nexus_uav._src.peers.kit.runner`.
+and a first PX4 run.
 """
 
 from __future__ import annotations
@@ -211,7 +210,7 @@ def ensure_image(root: Path, name: str, buildargs: Mapping[str, str] | None = No
 
 
 class ContainerPeer(Peer):
-    """A peer whose process is one container, on the ``Peer`` contract: the PX4 SITL and Kit peers subclass it,
+    """A peer whose process is one container, on the ``Peer`` contract: the shipped container peers subclass it,
     and so does a project's.
 
     A subclass states ``name``, the peer's kind, and ``run_options``, what its container runs. The class does the

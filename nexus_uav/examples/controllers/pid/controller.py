@@ -99,7 +99,7 @@ class PidController(Component):
         """Reserve the device buffers before the run starts; ``connect`` runs before any
         CUDA-graph capture. Creating them lazily in the first ``exchange`` put the allocations
         inside the captured graph, graph-owned memory that nothing must ever reference across replays;
-        it read as stable until some other consumer, the Kit renderer, allocated between replays,
+        it read as stable until some other consumer allocated GPU memory between replays,
         then the mixer's buffers silently diverged from the graph's and the flight froze.
         """
         self._ensure_wp()

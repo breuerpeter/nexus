@@ -94,8 +94,8 @@ per tick exchanges the samples of the sensors for the controls of PX4. It names 
 A sensor's class takes the model and its [site](../design/concepts.md#site), the path of the prim
 that declares it. Then come the attributes of its schema as keywords, and `seed`, the noise seed the
 builder derives from the run's seed and the prim. It reads the body it rides, its mount and the world's
-values from the model, as Newton's own sensors do. A sensor whose class requires a peer, as the RTX
-cameras require the Kit render peer, takes the peer's link in `connect`.
+values from the model, as Newton's own sensors do. A sensor whose class requires a peer or in-process
+service, as the RTX cameras require the render stage, takes it in `connect`.
 
 ```python
 class RangeSensor(Component):
@@ -135,7 +135,7 @@ the keyword arguments of the class, as `nexus:airframe` is the PX4 peer's. The r
 them as keywords: `pin`, `instance`, `log_dir`, `files`, the USD files the run reads,
 `cache_dir`, and `clean`, whether the run starts clean. A peer that keeps a store across runs, as a
 companion computer keeps its disk, keeps it under `<name>/` in the [cache root](running.md#the-cache-root) and empties it first when
-`clean` is true. A peer a class requires, as an RTX camera requires `kit`, the registry maps by that
+`clean` is true. A peer or service a class requires, as an RTX camera requires `ovrtx`, the registry maps by that
 name. The class states its `name`, the folder name its pin file takes, and `check_pin`, which fails
 a pin not in its form and returns the pin it checked. It states `clock`, how it keeps time: `stepped`,
 `on_request` or `free`, per [Peer](../design/concepts.md#peer). A run that declares a free-running
@@ -201,8 +201,8 @@ class Radio(ContainerPeer):
 ```
 
 Every peer's files live under a folder named for it in the run's folder, its console as
-`console.log` there. PX4's are under `px4_sitl/`, its `ULog` beside the console, and Kit's under
-`kit/`.
+`console.log` there. PX4's are under `px4_sitl/`, its `ULog` beside the console, and the render
+stage's console is under `ovrtx/`.
 
 ## What an integration exports
 

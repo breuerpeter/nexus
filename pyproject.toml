@@ -37,14 +37,15 @@ dependencies = [
     "pymavlink>=2.4.49",
     "usd-core>=25.5,<26.5",
     "newton-usd-schemas>=0.3.1",
-    "trimesh>=4.6.8",
+    # Newton's USD importer (`ModelBuilder.add_usd`) calls `scipy.spatial.ConvexHull` for
+    # `convex_hull` collision meshes; without it, Newton warns and falls back to bounding boxes.
     "scipy>=1.11.0",
     "rerun-sdk>=0.41.0,<0.42",
     # PX4's flight log into the recording: the converter pulsar runs in the browser, as a wheel. It encodes
     # for one Rerun version, so its own dependency pins rerun-sdk with it.
     "ulog-rrd>=0.2.1,<0.3",
-    # The docker daemon client: the framework starts the PX4 SITL container it flies against and
-    # the Kit render peer (nexus_uav/_src/peers/containers.py). Pure Python over requests/urllib3, which
+    # The docker daemon client: the framework starts container peers such as PX4 SITL
+    # (nexus_uav/_src/peers/containers.py). Pure Python over requests/urllib3, which
     # are already in the tree.
     "docker>=7.1.0",
 ]
@@ -93,7 +94,6 @@ NexusPx4API_1 = "nexus_uav._src.vehicle.controllers.px4:Px4MavlinkController"
 # The peers: a declared one by its schema, a required one by the name a class requires it by.
 NexusPx4SitlAPI = "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"
 NexusXrceAgentAPI = "nexus_uav._src.peers.xrce_agent.runner:XrceAgent"
-kit = "nexus_uav._src.peers.kit.runner:KitPeer"
 ovrtx = "nexus_uav._src.vehicle.sensors.rtx.stage:RenderStage"
 
 [project.urls]
@@ -104,7 +104,7 @@ Issues = "https://github.com/breuerpeter/nexus/issues"
 Changelog = "https://github.com/breuerpeter/nexus/blob/main/CHANGELOG.md"
 
 [tool.uv]
-# The framework is Linux-x86_64 only in practice (CUDA GPU, PX4 SITL, the Kit render peer), so restrict the
+# The framework is Linux-x86_64 only in practice (CUDA GPU, PX4 SITL, ovrtx), so restrict the
 # universal lock to that environment to keep resolution deterministic. (The Isaac Lab newton/warp pin
 # overrides + prerelease + index-strategy moved to nexus-rl, which is the only consumer of isaaclab.)
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

@@ -38,7 +38,7 @@ and temperature are custom attributes of Newton's model at world frequency. The 
 from the scene, and the build derives the field from the origin where the scene authors none. A
 sensor reads them from the model, as it reads its [site](concepts.md#site). One gravity value
 reaches both the physics and the Inertial Measurement Unit (IMU). A **camera is a sensor**: each frame
-the Kit peer renders reaches its reader as a signal, an `Image`, so a vision estimator or controller
+the render stage renders reaches its reader as a signal, an `Image`, so a vision estimator or controller
 reads frames as it reads any sensor.
 
 The framework uses a fixed-order loop. It doesn't use a message bus in the style of ProjectAirSim or
@@ -96,8 +96,8 @@ reorders a quaternion is the PX4 IMU wire, which expects scalar-first `WXYZ`.
 `Recorder`, a seeded Random Number Generator (RNG) sub-stream, the `SeedTree`, and the logger. So a
 component holds no global state, and a test can construct it standalone. Module boundaries form a
 Directed Acyclic Graph (DAG) with the core at the root, and `import-linter` enforces them in CI. No
-module imports Kit: the Kit render peer's program ships as package data that nothing imports, and
-the contract forbids `omni`, `usdrt`, `isaacsim` and `carb` in every tier.
+module imports Kit: the contract forbids `omni`, `usdrt`, `isaacsim` and `carb` in every tier, and
+only the render stage imports `ovrtx` and `ovstage`.
 
 ## Estimator, guidance, and controllers
 
@@ -249,8 +249,8 @@ Observability is cross-cutting, split into a **write** side and a **read** side:
   as `sim/vehicle/sensors/imu` or `sim/guidance/<name>/reference`, on a shared `sim_time` timeline. The
   [logging reference](../reference/api/logging.md#entity-paths) states the rule. It can serve a live
   viewer over gRPC on port `9876` or write a durable `.rrd`. A peer writes under its own root, the
-  name of its folder, so one recording can hold more than one producer. Today the camera sensors log the
-  Kit render peer's frames on the host, under `sim/`. Logging is **output-only**: nothing reads it back
+  name of its folder, so one recording can hold more than one producer. The camera sensors log the
+  render stage's frames on the host, under `sim/`. Logging is **output-only**: nothing reads it back
   into the loop, so it can't perturb determinism. Nothing logs per tick. The Logger writes the
   Recorder's histories in blocks. A component logs live only a value with no fixed width, such as a
   camera's frame or a guidance's markers.
@@ -287,10 +287,9 @@ exactly what it simulated. Vehicle assets are content-addressed. The
 
 The framework ships as a single **`nexus_uav`** package in one `uv` project. All source lives under
 `nexus_uav/_src/<area>/` and the public API is re-exported from `nexus_uav`. Never import from
-`_src`. Extras isolate the heavy optional dependencies, such as `policy` for Torch and `acados` for
-the Nonlinear Model Predictive Control (NMPC) example, rather than separate packages. Neither peer is an extra. The Kit render peer's program
-ships in the wheel as package data and mounts into NVIDIA's Isaac Sim image, which each machine
-pulls on its first RTX run. The PX4 peer's pin and `px4-sitl` Dockerfile ship the same way,
+`_src`. Extras isolate the heavy optional dependencies, such as `policy` for Torch, `rtx` for `ovrtx` and
+`ovstage`, and `acados` for the Nonlinear Model Predictive Control (NMPC) example, rather than
+separate packages. The PX4 peer's pin and `px4-sitl` Dockerfile ship in the wheel as package data,
 and each machine builds the `px4-sitl` image and the pinned PX4 tree on its first PX4 run. The RL
 trainer is a **separate
 `uv` project**, `nexus-rl`, depending on the framework via an editable

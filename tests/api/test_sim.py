@@ -134,8 +134,7 @@ def test_sim_start_raises_if_the_run_ends_before_its_first_tick(monkeypatch):
 def test_sim_px4_spawns_no_sim_thread(monkeypatch):
     """No more daemon: driving PX4 must not start a `newton-sim` thread at any point.
 
-    That's what keeps the Kit thread rule, issue #40, true by construction: nothing left in `Sim` can
-    reach `RtxFrame` from off the thread that built it.
+    Everything in `Sim` runs on the caller's thread, so nothing can reach the loop from a worker thread.
     """
     monkeypatch.setattr(sim_mod, "build_from_launch", lambda launch, **kw: _FakeOrch())
     assert not any(t.name == "newton-sim" for t in threading.enumerate())

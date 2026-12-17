@@ -1,7 +1,6 @@
 """Every peer resolves its pin the same way: the file the peer ships in its folder, a project's
-``nexus.<peer>.ref`` beside its catalog over it, and the peer's variable, ``NEXUS_PX4_SITL_REF`` or
-``NEXUS_KIT_REF``, over both; and
-the run's receipt records each peer's pin and where it came from.
+``nexus.<peer>.ref`` beside its catalog over it, and the peer's variable, such as ``NEXUS_PX4_SITL_REF``, over both.
+The run's receipt records each peer's pin and where it came from.
 
 The docker daemon and the network are the system boundaries. A stand-in daemon records what a run asks
 of it, a git repository in the test's folder stands in for a PX4-Autopilot fork on GitHub, and every
@@ -13,11 +12,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from docker.errors import ImageNotFound, NotFound
+from docker.errors import NotFound
 
 import nexus_uav._src.build.launch as L
 import nexus_uav._src.peers.containers as containers
-import nexus_uav._src.peers.kit.runner as kit_runner
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
@@ -30,29 +28,15 @@ pytestmark = [pytest.mark.xdist_group("px4_ports"), pytest.mark.usefixtures("war
 CAMERA = sv.prim(
     "Cam", "NexusCameraAPI", "int nexus:width = 8\nint nexus:height = 6\nfloat nexus:rate = 25", kind="Camera"
 )
-# A stand-in sensor on the base body whose class requires the Kit peer: no shipped class requires it any more, and
-# the Kit peer's pin resolves as every peer's does until the peer leaves.
-NEEDS_KIT = sv.prim("Own", "StandInSensorAPI")
-
-
-class _NeedsKit(sv.StandInSensor):
-    """A stand-in sensor whose class requires the Kit peer, so a run starts it."""
-
-    requires = ("kit",)
-
 
 FORK = "https://github.com/example/px4.git"  # the PX4 fork a pin names, which the stand-in repository answers for
 
 
 class Daemon:
-    """A stand-in docker daemon: every image exists unless ``held`` names the ones that do, a pull records
-    its image in ``pulls`` and holds it, and a started container records its spec in ``runs``.
-    """
+    """A stand-in docker daemon: every image exists, and a started container records its spec in ``runs``."""
 
     def __init__(self):
         self.runs: list[dict] = []
-        self.pulls: list[str] = []
-        self.held: set[str] | None = None
         daemon = self
 
         class Container:
@@ -69,17 +53,7 @@ class Daemon:
 
         class Images:
             def get(self, tag):
-                if daemon.held is not None and tag not in daemon.held:
-                    raise ImageNotFound(f"no image {tag}")
                 return object()
-
-        class Api:
-            def pull(self, repository, tag=None, stream=False, **kwargs):
-                ref = f"{repository}:{tag}" if tag else repository
-                daemon.pulls.append(ref)
-                if daemon.held is not None:
-                    daemon.held.add(ref)
-                return iter([{"status": f"Downloaded newer image for {ref}"}]) if stream else ""
 
         class Containers:
             def run(self, image, **kwargs):
@@ -93,7 +67,6 @@ class Daemon:
                 return []
 
         self.images = Images()
-        self.api = Api()
         self.containers = Containers()
 
     def started(self) -> list[dict]:
@@ -108,10 +81,9 @@ def daemon(monkeypatch, tmp_path, cut_network):
     """
     d = Daemon()
     monkeypatch.setattr(containers, "client", lambda: d)
-    monkeypatch.setattr(kit_runner, "client", lambda: d)  # the Kit runner holds the name it imported
     monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    for var in ("PX4_DIR", "NEXUS_PX4_SITL_REF", "NEXUS_KIT_REF"):
+    for var in ("PX4_DIR", "NEXUS_PX4_SITL_REF", "NEXUS_XRCE_AGENT_REF"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)  # no project catalog unless a test writes one
     cut_network()
@@ -180,8 +152,6 @@ def _run(
         {"vehicle": sv.vehicle(tmp_path, body, root=root, px4=px4), "scene": sv.SCENE, "runtime": {"device": "cpu"}}
     )
     registry = registry if registry is not None else Registry()
-    if "StandInSensorAPI" not in registry:
-        registry.add("StandInSensorAPI", _NeedsKit)
     for name, cls in (peers or {}).items():
         registry.add(sv.PEER_ROWS[name], cls)
     try:
@@ -243,41 +213,6 @@ def test_a_projects_px4_pin_file_overrides_the_shipped_pin_and_the_receipt_names
     ), outcome["error"]
 
 
-def test_a_kit_run_with_no_project_pin_runs_the_shipped_image_and_records_it(daemon, tmp_path):
-    """A Kit run with no project pin file and no variable runs the image of the Kit peer's shipped pin
-    file, and the receipt records it.
-
-    Given the stand-in daemon and a vehicle with a sensor that requires Kit, when the run starts Kit, then the daemon runs
-    `nvcr.io/nvidia/isaac-sim:6.0.1` and the receipt records it with the shipped file as its source.
-    """
-    outcome = _run(tmp_path, NEEDS_KIT, px4=False)
-
-    assert ([r["image"] for r in daemon.started()], _pin(outcome, "kit")) == (
-        ["nvcr.io/nvidia/isaac-sim:6.0.1"],
-        {"ref": "nvcr.io/nvidia/isaac-sim:6.0.1", "source": str(_shipped("kit")), "commit": None},
-    ), outcome["error"]
-
-
-def test_a_projects_kit_pin_file_overrides_the_kit_image_and_the_receipt_names_it(daemon, tmp_path, monkeypatch):
-    """A `nexus.kit.ref` beside a project catalog overrides the Kit image, and the receipt names that
-    file.
-
-    Given a project catalog with `nexus.kit.ref` naming another image this machine lacks, when the run
-    starts Kit, then the daemon pulls and runs that image, and the receipt records it with the project
-    file as its source.
-    """
-    daemon.held = set()
-    project = _project(tmp_path, monkeypatch, **{"nexus.kit.ref": "registry.example/kit:7\n"})
-
-    outcome = _run(tmp_path, NEEDS_KIT, px4=False)
-
-    assert (daemon.pulls, [r["image"] for r in daemon.started()], _pin(outcome, "kit")) == (
-        ["registry.example/kit:7"],
-        ["registry.example/kit:7"],
-        {"ref": "registry.example/kit:7", "source": str(project / "nexus.kit.ref"), "commit": None},
-    ), outcome["error"]
-
-
 def test_the_px4_variable_beats_a_projects_pin_file_and_the_receipt_names_it(daemon, tmp_path, monkeypatch):
     """`NEXUS_PX4_SITL_REF` set to a `repo@sha` beats a project `nexus.px4_sitl.ref`, and the receipt
     names the variable.
@@ -317,38 +252,22 @@ def test_the_px4_variable_naming_a_checkout_flies_it_and_records_its_head(daemon
     ), outcome["error"]
 
 
-def test_the_kit_variable_naming_a_local_image_runs_it_with_no_pull(daemon, tmp_path, monkeypatch):
-    """`NEXUS_KIT_REF` set to a local image tag runs that image with no pull, and the receipt names the
-    variable.
-
-    Given the stand-in daemon holding a local tag and nothing else, when the run starts Kit, then it runs
-    that tag, pulls nothing, and the receipt records the tag with the variable as its source.
-    """
-    daemon.held = {"nexus-kit:dev"}
-    monkeypatch.setenv("NEXUS_KIT_REF", "nexus-kit:dev")
-
-    outcome = _run(tmp_path, NEEDS_KIT, px4=False)
-
-    assert (daemon.pulls, [r["image"] for r in daemon.started()], _pin(outcome, "kit")) == (
-        [],
-        ["nexus-kit:dev"],
-        {"ref": "nexus-kit:dev", "source": "NEXUS_KIT_REF", "commit": None},
-    ), outcome["error"]
-
-
 def test_a_pin_file_that_names_no_peer_fails_the_run_before_any_peer_starts(daemon, tmp_path, monkeypatch):
     """A `nexus.<name>.ref` beside the catalog that names no peer fails the run before any peer starts,
     naming the file and the peer names it accepts.
 
-    Given a project catalog with `nexus.px4.ref` beside it and a vehicle whose sensor needs Kit, when a
-    run builds, then it raises naming `nexus.px4.ref`, `px4_sitl` and `kit`, and no container starts.
+    Given a project catalog with `nexus.px4.ref` beside it, when a PX4 run builds, then it raises naming
+    `nexus.px4.ref`, `px4_sitl` and `xrce_agent`, and no container starts.
     """
     _project(tmp_path, monkeypatch, **{"nexus.px4.ref": "example/px4@" + "a" * 40 + "\n"})
 
-    outcome = _run(tmp_path, NEEDS_KIT, peers={"px4_sitl": Px4Fake})
+    outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
     message = str(outcome["error"] or "")
-    assert ([s in message for s in ("nexus.px4.ref", "px4_sitl", "kit")], daemon.runs) == ([True, True, True], [])
+    assert ([s in message for s in ("nexus.px4.ref", "px4_sitl", "xrce_agent")], daemon.runs) == (
+        [True, True, True],
+        [],
+    )
 
 
 @pytest.mark.parametrize(
@@ -378,15 +297,15 @@ def test_a_pin_not_in_its_peers_form_fails_the_run_naming_the_source_and_the_for
     assert (isinstance(error, ValueError), named in str(error), "repo@sha" in str(error)) == (True, True, True), error
 
 
-def test_a_run_that_starts_no_kit_peer_records_no_kit_pin(daemon, tmp_path):
-    """A run that starts no Kit peer records no Kit pin.
+def test_a_run_that_starts_no_xrce_agent_peer_records_no_xrce_agent_pin(daemon, tmp_path):
+    """A run that starts no peer of a given kind records no pin for it.
 
-    Given a PX4 run on a vehicle with no sensor that needs Kit, when it builds, then the receipt holds no Kit
-    pin.
+    Given a PX4 run on a vehicle that declares no `xrce_agent` peer, when it builds, then the receipt holds
+    no `xrce_agent` pin.
     """
     outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
-    assert (outcome["error"], _pin(outcome, "kit")) == (None, None)
+    assert (outcome["error"], _pin(outcome, "xrce_agent")) == (None, None)
 
 
 def test_a_px4_pin_naming_a_path_with_no_folder_fails_the_run_before_any_peer_starts(daemon, tmp_path, monkeypatch):
@@ -408,58 +327,63 @@ def test_a_px4_pin_naming_a_path_with_no_folder_fails_the_run_before_any_peer_st
 EMPTY_CATALOG = "vehicles: {}\nscenes: {}\n"  # a package's catalog that adds no entry, beside its pin files
 
 
-def test_an_installed_packages_kit_pin_file_is_the_pin_the_kit_peer_runs(daemon, tmp_path, install_package):
+def test_an_installed_packages_pin_file_is_the_pin_the_peer_runs(daemon, tmp_path, monkeypatch, install_package):
     """A package's pin file is the pin a peer flies when no project pin file or variable sets it.
 
-    Given a package shipping `nexus.kit.ref` naming an image this machine lacks, when a run with no project
-    starts Kit, then the daemon pulls and runs that image, and the receipt records it with the package's file
-    as its source.
+    Given a package shipping `nexus.px4_sitl.ref` naming a commit of another fork, when a PX4 run with no
+    project builds, then the run fetches and flies that commit, and the receipt records it with the package's
+    file as its source.
     """
-    daemon.held = set()
+    sha = _fork(tmp_path, monkeypatch)
     package = install_package(
-        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.kit.ref": "registry.example/kit:8\n"}
+        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": f"example/px4@{sha}\n"}
     )
 
-    outcome = _run(tmp_path, NEEDS_KIT, px4=False)
+    outcome = _run(tmp_path)
 
-    assert (daemon.pulls, [r["image"] for r in daemon.started()], _pin(outcome, "kit")) == (
-        ["registry.example/kit:8"],
-        ["registry.example/kit:8"],
-        {"ref": "registry.example/kit:8", "source": str(package / "nexus.kit.ref"), "commit": None},
+    assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
+        str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
+        {"ref": f"example/px4@{sha}", "source": str(package / "nexus.px4_sitl.ref"), "commit": None},
     ), outcome["error"]
 
 
-def test_a_projects_kit_pin_file_overrides_an_installed_packages(daemon, tmp_path, monkeypatch, install_package):
+def test_a_projects_pin_file_overrides_an_installed_packages(daemon, tmp_path, monkeypatch, install_package):
     """A project's pin file overrides a package's pin file for the same peer.
 
-    Given a package and a project each shipping `nexus.kit.ref`, when a run in the project starts Kit, then
-    the daemon runs the project's image, and the receipt names the project's file.
+    Given a package and a project each shipping `nexus.px4_sitl.ref`, when a PX4 run in the project builds,
+    then it flies the project's commit, and the receipt names the project's file.
     """
-    install_package("acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.kit.ref": "registry.example/kit:8\n"})
-    project = _project(tmp_path, monkeypatch, **{"nexus.kit.ref": "registry.example/kit:7\n"})
+    sha = _fork(tmp_path, monkeypatch)
+    install_package(
+        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": "example/px4@" + "c" * 40 + "\n"}
+    )
+    project = _project(tmp_path, monkeypatch, **{"nexus.px4_sitl.ref": f"example/px4@{sha}\n"})
 
-    outcome = _run(tmp_path, NEEDS_KIT, px4=False)
+    outcome = _run(tmp_path)
 
-    assert ([r["image"] for r in daemon.started()], _pin(outcome, "kit")) == (
-        ["registry.example/kit:7"],
-        {"ref": "registry.example/kit:7", "source": str(project / "nexus.kit.ref"), "commit": None},
+    assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
+        str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
+        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None},
     ), outcome["error"]
 
 
-def test_the_kit_variable_overrides_an_installed_packages_pin_file(daemon, tmp_path, monkeypatch, install_package):
+def test_the_peer_variable_overrides_an_installed_packages_pin_file(daemon, tmp_path, monkeypatch, install_package):
     """The peer's variable overrides a package's pin file.
 
-    Given a package shipping `nexus.kit.ref` and `NEXUS_KIT_REF` set, when a run starts Kit, then the daemon
-    runs the variable's image, and the receipt names the variable.
+    Given a package shipping `nexus.px4_sitl.ref` and `NEXUS_PX4_SITL_REF` set, when a PX4 run builds, then
+    it flies the variable's commit, and the receipt names the variable.
     """
-    install_package("acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.kit.ref": "registry.example/kit:8\n"})
-    monkeypatch.setenv("NEXUS_KIT_REF", "nexus-kit:dev")
+    sha = _fork(tmp_path, monkeypatch)
+    install_package(
+        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": "example/px4@" + "c" * 40 + "\n"}
+    )
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", f"example/px4@{sha}")
 
-    outcome = _run(tmp_path, NEEDS_KIT, px4=False)
+    outcome = _run(tmp_path)
 
-    assert ([r["image"] for r in daemon.started()], _pin(outcome, "kit")) == (
-        ["nexus-kit:dev"],
-        {"ref": "nexus-kit:dev", "source": "NEXUS_KIT_REF", "commit": None},
+    assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
+        str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
+        {"ref": f"example/px4@{sha}", "source": "NEXUS_PX4_SITL_REF", "commit": None},
     ), outcome["error"]
 
 
@@ -489,10 +413,10 @@ def test_an_installed_packages_pin_file_that_names_no_peer_fails_the_run(daemon,
     """
     package = install_package("acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.nosuch.ref": "x\n"})
 
-    outcome = _run(tmp_path, NEEDS_KIT, peers={"px4_sitl": Px4Fake})
+    outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
     message = str(outcome["error"] or "")
-    named = [s in message for s in (str(package / "nexus.nosuch.ref"), "nexus.px4_sitl.ref", "nexus.kit.ref")]
+    named = [s in message for s in (str(package / "nexus.nosuch.ref"), "nexus.px4_sitl.ref", "nexus.xrce_agent.ref")]
     assert (named, daemon.runs) == ([True, True, True], [])
 
 
@@ -533,3 +457,25 @@ def test_a_projects_peer_pin_not_in_the_form_its_peer_states_fails_before_any_pe
     message = str(outcome["error"] or "")
     named = [s in message for s in (str(package / "nexus.radio.ref"), "name@version")]
     assert (named, peer.events, daemon.runs) == ([True, True], [], []), outcome["error"]
+
+
+def test_a_stale_kit_pin_file_fails_self_assembled_runs_too(daemon, tmp_path, monkeypatch):
+    """A stale `nexus.kit.ref` beside a project catalog fails self-assembled runs (`resolve_scenario` and
+    `required_sensors`), not only `build_from_launch`.
+    """
+    from nexus_uav._src.physics import VehicleUsd
+
+    project = _project(tmp_path, monkeypatch, **{"nexus.kit.ref": "nvcr.io/nvidia/isaac-sim:6.0.1\n"})
+    vehicle_path = sv.vehicle(tmp_path, "", px4=False)
+    launch = LaunchConfig.from_dict({"vehicle": vehicle_path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+
+    with pytest.raises(ValueError, match=r"nexus\.kit\.ref") as exc_scenario:
+        L.resolve_scenario(launch)
+    assert "px4_sitl" in str(exc_scenario.value)
+    assert "xrce_agent" in str(exc_scenario.value)
+    assert str(project / "nexus.kit.ref") in str(exc_scenario.value)
+
+    vehicle_usd = VehicleUsd({"usd_path": vehicle_path})
+    with pytest.raises(ValueError, match=r"nexus\.kit\.ref"):
+        L.required_sensors(None, vehicle_usd, {})
+    assert daemon.runs == []

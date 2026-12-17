@@ -100,7 +100,7 @@ class LaunchConfig(_Base):
     """
     scene: str | None = None
     """Name of the static scene to stand up, keyed into the catalog's ``scenes``, or a local
-    scene Universal Scene Description (USD) path (a converted mesh/splat, flown as the visual world).
+    scene Universal Scene Description (USD) path, flown as the visual world.
 
     ``None`` until set; a launch that still names none fails to resolve.
     """

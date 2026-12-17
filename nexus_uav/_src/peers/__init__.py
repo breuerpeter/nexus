@@ -15,10 +15,8 @@ link's end inside the run from those addresses. A link's end outside the run, su
 script opens on PX4's offboard link, reads its address from the run's port map, ``sim.ports``.
 
 Each peer lives in one folder, ``peers/<name>/``, with everything that belongs to its process.
-Its host-side modules sit at the top of the folder, and what crosses into the process sits in a
-subfolder with a fixed name: ``image/``, a docker build context the image tag hashes, and
-``peer-src/``, what the container mounts read-only. The hyphen keeps ``peer-src/`` out of every
-dotted import, so no host module loads the peer's program. Each peer pins what it runs, a commit
+Its host-side modules sit at the top of the folder, and its container build context, when it builds
+an image, sits in ``image/``, which the image tag hashes. Each peer pins what it runs, a commit
 or an image, in ``pin.ref`` at the top of its folder, and its runner offers ``prepare()``, the cold work the
 peer's first start does, a fetch and a build, or an image pull, for a caller that wants it outside a run's
 budget: CI before a flight or a test, or a machine's first setup. Every peer's files live under a folder named for
@@ -30,8 +28,7 @@ the keyword ``clean`` among the run's values: then the peer empties it first. Th
 folder, both public, :mod:`.pins`, which finds every peer's pin the same way, :mod:`.instance`, which claims
 the instance a run numbers its peers' ports from, :mod:`.files`, the files a run's peers read, and
 :mod:`.serial`, the serial link the run makes between two peers. The peers are the
-PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`, and
-the Kit render peer, :mod:`.kit`.
+PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, and the Micro XRCE-DDS agent, :mod:`.xrce_agent`.
 """
 
 from __future__ import annotations
@@ -39,7 +36,7 @@ from __future__ import annotations
 from typing import ClassVar, Literal, Protocol, runtime_checkable
 
 LABEL = "nexus.peer"
-"""The container label that marks a peer by its kind, its ``name``, ``px4_sitl``, ``xrce_agent`` or ``kit``, so
+"""The container label that marks a peer by its kind, its ``name``, such as ``px4_sitl`` or ``xrce_agent``, so
 a start or a runner can find a leftover one."""
 
 
@@ -65,7 +62,7 @@ class Peer(Protocol):
 
     ``clock`` states how the peer keeps time, one of three ways. ``stepped``: a component steps it each
     tick, as PX4 SITL runs on the sim time the lockstep link carries. ``on_request``: it answers a request
-    for a given sim time, as the Kit peer renders the frame a tick asks for. ``free``: it runs on its own
+    for a given sim time, such as an external service called on demand. ``free``: it runs on its own
     wall clock, as a companion computer under an emulator does. Sim time and a free-running peer's clock
     agree only while the run paces at a real-time factor of 1, so the build fails a run that declares one
     at any other factor, before any peer starts, and the loop warns when the live factor falls below 0.95.

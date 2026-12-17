@@ -2,7 +2,7 @@
 
 Real end-to-end on the Warp CPU backend: the tests read the ``.rrd`` a run wrote, and the layout it
 stores, through Rerun's reader. Most read the session's one recorded flight of the shipped camera
-vehicle, which ``tests/conftest.py`` flies against the Kit peer's fake. Skipped if rerun or newton
+vehicle, which ``tests/conftest.py`` flies against the render stage's fake. Skipped if rerun or newton
 are missing.
 """
 

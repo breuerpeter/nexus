@@ -197,7 +197,7 @@ class Sim:
         """
         from nexus_uav._src.diagnostics import diagnostics
 
-        diagnostics.configure(args)  # the shared --profile/--trace/--benchmark flags, process-wide
+        diagnostics.configure(args)  # the shared --profile and --trace flags, process-wide
         kw = {
             "vehicle": args.vehicle,
             "catalog": getattr(args, "catalog", None),
@@ -281,7 +281,7 @@ class Sim:
             RuntimeError: Called outside the ``Sim`` context manager, or the run ended during
                 setup with no error, for example on ``stop()``.
             RunError: The run's setup failed, for example PX4 never dialed in, never answered within the
-                preroll timeout or exited, or the Kit render peer failed to start; the message names the
+                preroll timeout or exited, or the render stage failed to start; the message names the
                 peers' logs and quotes their error lines, and the run's teardown has run.
         """
         if self._orch is None:
@@ -303,7 +303,7 @@ class Sim:
 
         Raises:
             RuntimeError: Called outside the ``Sim`` context manager.
-            RunError: The run's setup failed, or the run lost a peer, PX4 or the Kit render peer, before
+            RunError: The run's setup failed, or the run lost a peer before
                 it ended; the message names the peers' logs and quotes their error lines, and the run's
                 teardown has run and closed the recording.
         """
@@ -323,7 +323,7 @@ class Sim:
 
         Raises:
             RuntimeError: Called outside the ``Sim`` context manager.
-            RunError: The run's setup failed, or the run lost a peer, PX4 or the Kit render peer, before
+            RunError: The run's setup failed, or the run lost a peer before
                 it ended; the message names the peers' logs and quotes their error lines, and the run's
                 teardown has run and closed the recording.
         """

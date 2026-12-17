@@ -10,7 +10,7 @@ Every example runs with zero required args by design: its configuration, the veh
 waypoints, lives in the script, and each records its flight ``.rrd``. Some need an optional extra,
 for example ``--extra acados`` for ``acados_nmpc`` and ``--extra policy`` for ``goto_policy``, or
 take an optional flag, such as ``goto_policy --policy`` and ``px4_sitl --timeout``; the shared
-diagnostics flags ``--profile``, ``--trace``, and ``--benchmark`` work on every example. See each
+diagnostics flags ``--profile`` and ``--trace`` work on every example. See each
 example's module docstring. A vehicle that authors RTX sensors renders them in the example's own
 process, through the render stage the example makes.
 """
@@ -64,7 +64,7 @@ def main() -> None:
         _print_examples()
         sys.exit(1)
 
-    # The cross-cutting diagnostics flags --profile, --trace, and --benchmark belong to the
+    # The cross-cutting diagnostics flags --profile and --trace belong to the
     # launcher, not the example. Configuring them here gives every example the flags without
     # carrying its own, spelled exactly as `nexus run` spells them. argv passes through
     # untouched: an example's own parser, such as px4's --timeout and policy's --policy, uses

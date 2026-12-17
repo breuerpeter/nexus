@@ -1,5 +1,5 @@
 ---
-description: "What nexus is and what it adds to Newton, the component model behind it, and the foundational design decisions: one physics engine, one loop with rendering as a peer, and Universal Scene Description (USD) as the single authority."
+description: "What nexus is and what it adds to Newton, the component model behind it, and the foundational design decisions: one physics engine, one loop with in-process RTX rendering, and Universal Scene Description (USD) as the single authority."
 ---
 
 # Design
@@ -54,14 +54,13 @@ These stances shape everything else and are load-bearing across the codebase:
 - **One physics engine, Newton on Warp.** No second backend. The modularity that matters is the
   flight stack, the sensors, the scene and the peers, not physics engines. One vehicle USD feeds
   every use.
-- **One loop, rendering as a peer.** Every run's loop runs in one process on the host, rendered or
-  not, and it's the authority for CI and determinism. A vehicle that authors RTX sensors renders
-  them in the **Kit render peer**, a container holding Isaac Sim, Cesium worlds, and the peer's own
-  program, which imports no nexus module.
-  The host sends it poses and takes back frames. No nexus module imports Isaac Sim or Omniverse.
+- **One loop, optional in-process RTX rendering.** Every run's loop runs in one process on the host,
+  rendered or not, and it's the authority for CI and determinism. A vehicle that authors RTX sensors
+  renders them in the [render stage](concepts.md#render-stage) through `ovrtx` and `ovstage`, the
+  optional extra `nexus-uav[rtx]`. No nexus module imports Isaac Sim or Omniverse Kit.
 - **Neutral USD is the single vehicle and scene authority.** A vehicle is one OpenUSD model,
   authored once, carrying geometry, mass, rotor joints, motor and propeller parameters, and the
-  whole sensor suite. The loop, the Kit peer and the training app consume it unchanged. The framework
+  whole sensor suite. The loop, the render stage, and the training app consume it unchanged. The framework
   **only ever builds models from USD** and never synthesizes one in code. See
   [Conventions](conventions.md).
 - **RL is a separate consumer.** `nexus-rl` depends on the framework, not the reverse. The

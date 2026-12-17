@@ -792,7 +792,7 @@ def test_build_names_the_fix_when_the_tree_is_missing(monkeypatch, tmp_path):
 
 
 def test_container_user_is_the_trees_owner(daemon, tree, tmp_path, monkeypatch):
-    """Inside the Kit container this process is root, so `os.getuid()` would build the bind-mounted
+    """Inside a container running as root, `os.getuid()` would build the bind-mounted
     host tree as uid 0 and leave its build/ folder root-owned. The tree's own owner is right in both places.
     """
     _owned_by(monkeypatch, tree, 4242, 4343)

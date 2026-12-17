@@ -21,13 +21,12 @@ def test_log_and_view_are_exclusive(monkeypatch):
 
 
 def test_script_is_no_subcommand(monkeypatch, tmp_path):
-    """`script` is no subcommand: `nexus` run with `script scripts/assets/obj_to_usd.py` exits with a usage error.
+    """`script` is no subcommand: `nexus script foo.py` exits with a usage error.
 
-    The Kit-only asset scripts start Kit themselves, so the tool carries no way to run a file in the
-    Kit image. `DOCKER_HOST` points nowhere so that no container can start if the tool still tries.
+    `DOCKER_HOST` points nowhere so that no container can start if the tool still tries.
     """
     monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
-    monkeypatch.setattr("sys.argv", ["nexus", "script", "scripts/assets/obj_to_usd.py"])
+    monkeypatch.setattr("sys.argv", ["nexus", "script", "foo.py"])
     with pytest.raises(SystemExit) as e:
         cli.main()
     assert e.value.code == 2  # argparse's usage error

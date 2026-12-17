@@ -40,8 +40,8 @@ def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--scene", required=True,
-        help="catalog scene NAME (e.g. 'empty' or 'slalom') or a local scene .usdz path (a converted\n"
-        "mesh/splat, flown as the visual world)",
+        help="catalog scene NAME (e.g. 'empty', 'slalom', or 'powerline') or a local scene .usdz path\n"
+        "(flown as the visual world)",
     )  # fmt: skip
     p.add_argument(
         "--solver", default=None, choices=["mujoco", "semi_implicit", "featherstone"],
@@ -72,7 +72,7 @@ def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     )  # fmt: skip
     p.add_argument("--stats-json", default=None, help="write the run's stats dict to this JSON path")
     p.add_argument("--rrd-out", default=None, help="copy the run's .rrd here (e.g. for a docs page)")
-    add_diagnostics_args(p)  # the shared --profile/--trace/--benchmark; Sim.from_args reads them
+    add_diagnostics_args(p)  # the shared --profile and --trace flags; Sim.from_args reads them
     return p
 
 

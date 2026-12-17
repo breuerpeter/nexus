@@ -1,7 +1,7 @@
 """A run's components of one role carry distinct names, since a recorded row's path ends in the name.
 
 Real end-to-end on the Warp CPU backend of the local fixture vehicle in ``tests/usd/sensor_vehicle.py``,
-against the Kit peer's fake. Skipped if rerun or newton are
+against the render stage's fake. Skipped if rerun or newton are
 missing.
 """
 

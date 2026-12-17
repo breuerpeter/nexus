@@ -7,8 +7,8 @@ description: "Differentiable design optimization, Model Predictive Control (MPC)
 Runnable examples on the framework, plus the Isaac Lab RL app, a separate `uv` project. Launch any
 with `uv run -m nexus_uav.examples <name>`, and `--list` shows them all. Each example is zero-arg: its
 configuration lives in the script. Each records an interactive [Rerun](https://rerun.io) `.rrd` of
-its flight and needs a CUDA device. A vehicle that authors RTX sensors renders them in the Kit
-render peer, which the example starts on its own.
+its flight and needs a CUDA device. A vehicle that authors RTX sensors renders them in the
+example's own process, through the render stage.
 
 <div class="grid cards" markdown>
 
