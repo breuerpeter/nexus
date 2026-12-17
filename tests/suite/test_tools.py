@@ -27,7 +27,7 @@ def test_no_tracked_file_names_a_tool_outside_the_lock() -> None:
         [
             "git", "grep", "-I", "-n", "-F",
             "-e", "--with pytest", "-e", "--with pytest-cov", "-e", "uvx --from import-linter",
-            "--", ".github/workflows", "docs", "scripts", "*CLAUDE.md",
+            "--", ".github/workflows", "docs", "scripts", "justfile", "*AGENTS.md", "*CLAUDE.md",
         ],
         check=False,  # git grep exits 1 on no match
         cwd=REPO,

@@ -1,0 +1,32 @@
+# Unified local verification recipes for humans and coding agents.
+
+set positional-arguments
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Run all fast static checks and documentation drift guards.
+check: lint imports vale
+    uv run pytest tests/docs/test_agent_docs.py -q
+
+# Run pre-commit hooks (ruff, typos, heading case, lockfiles) without Vale.
+lint:
+    SKIP=vale-added uvx pre-commit run -a
+
+# Verify architectural import boundaries in .importlinter.
+imports:
+    uv run lint-imports
+
+# Run fast CPU unit and contract tests.
+test-unit *args:
+    uv run --extra policy pytest tests/docs/ tests/suite/ tests/core/ -m "not gpu and not px4_sitl" -q "$@"
+
+# Run the full CPU test suite (skipping packaging locally for uv 0.9.22).
+test-cpu *args:
+    uv run --extra policy pytest -m "not gpu and not px4_sitl" --ignore=tests/packaging -q "$@"
+
+# Build the MkDocs documentation site strictly.
+docs-build:
+    uv run --locked --group docs mkdocs build --strict
+
+# Check Vale prose rules on lines added by this branch.
+vale:
+    python3 scripts/ci/vale_added.py

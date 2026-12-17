@@ -32,19 +32,19 @@ def _git(*args: str) -> str:
 
 def added_lines(base: str) -> dict[str, set[int]]:
     """The lines the working tree adds to each Markdown or Python file against the merge base with ``base``, by
-    path: a new file's every line, and a changed file's added ones.
+    path: a new or typechanged file's every line, and a changed file's added ones.
     """
     merge_base = _git("merge-base", base, "HEAD").strip()
-    diff = _git("diff", "-U0", "--no-color", "--diff-filter=AMR", merge_base, "--", *(f"*{s}" for s in SUFFIXES))
+    diff = _git("diff", "-U0", "--no-color", "--diff-filter=AMRT", merge_base, "--", *(f"*{s}" for s in SUFFIXES))
     lines: dict[str, set[int]] = {}
     path = None
     for line in diff.splitlines():
-        if line.startswith("+++ b/"):
-            path = line[6:]
-            if Path(path).name in EXCLUDED:
-                path = None
+        if line.startswith("+++ "):
+            candidate = line[6:] if line.startswith("+++ b/") else None
+            path = candidate if candidate is not None and Path(candidate).name not in EXCLUDED else None
         elif path is not None and (hunk := HUNK.match(line)):
-            start, count = int(hunk.group(1)), int(hunk.group(2) or 1)
+            start = int(hunk.group(1))
+            count = int(hunk.group(2)) if hunk.group(2) is not None else 1
             lines.setdefault(path, set()).update(range(start, start + count))
     return {p: ls for p, ls in lines.items() if ls}
 
