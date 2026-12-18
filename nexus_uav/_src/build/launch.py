@@ -116,6 +116,39 @@ def _known_peers(registry: Registry, extra_classes=()) -> list[str]:
     return sorted({*pins.shipped(), *registered, *(cls.name for cls in extra_classes)})
 
 
+def _vehicle_peer_classes(usd: str, registry: Registry) -> list[type]:
+    """Peer classes declared on `usd` or required by its declared components that `registry` resolves."""
+    from nexus_uav._src.core.components import is_peer
+    from nexus_uav._src.usd.reader import read_declarations
+
+    classes: list[type] = []
+    for _prim, schema, _kwargs in read_declarations(usd):
+        cls = registry.resolve(schema)
+        if cls is None:
+            continue
+        if is_peer(cls):
+            classes.append(cls)
+            continue
+        for name in getattr(cls, "requires", ()):
+            peer_cls = registry.resolve(name)
+            if peer_cls is not None:
+                classes.append(peer_cls)
+    return classes
+
+
+def _catalog_sources(cfg: dict, catalogs=None):
+    """The catalog sources a self-assembled run loaded: explicit `catalogs`, else `cfg["catalogs"]`
+    threaded by :func:`resolve_scenario`, else the catalogs :func:`catalog_sources` discovers.
+    """
+    from nexus_uav._src.config.catalog import catalog_sources
+
+    if catalogs is not None:
+        return list(catalogs)
+    if "catalogs" in cfg:
+        return list(cfg["catalogs"])
+    return catalog_sources()
+
+
 def resolve_scenario(
     launch: LaunchConfig,
     *,
@@ -128,14 +161,17 @@ def resolve_scenario(
     self-assembled example, with its own controller plus actuator plus physics, starts from this and
     hands the built loop to ``Sim._from_loop``.
 
-    Checks every ``nexus.<name>.ref`` pin file beside discovered catalogs so a stale pin file such
-    as ``nexus.kit.ref`` fails self-assembled runs as loudly as ``build_from_launch``.
+    Checks every ``nexus.<name>.ref`` pin file beside the catalogs this run loaded so a stale pin file
+    fails self-assembled runs as loudly as ``build_from_launch``, and threads those catalog sources into
+    ``cfg["catalogs"]`` for :func:`required_sensors` and :func:`required`.
     """
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
     registry = components if components is not None else Registry()
-    pins.check(resolved.tested_config.catalogs, _known_peers(registry))
+    known = _known_peers(registry, _vehicle_peer_classes(resolved.vehicle_usd_path, registry))
+    pins.check(resolved.tested_config.catalogs, known)
     cfg = _scenario_from_receipt(resolved.tested_config.runtime)
     _thread_scene(cfg, resolved)
+    cfg["catalogs"] = list(resolved.tested_config.catalogs)
     return vehicle_usd, resolved, cfg
 
 
@@ -276,7 +312,7 @@ def build_from_launch(
         raise
 
 
-def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> tuple[dict, list]:
+def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, catalogs=None) -> tuple[dict, list]:
     """What the vehicle's sensors require by name, made and started once as :func:`build_from_launch` does, such
     as the render stage the RTX sensors require, for an assembly that builds its own loop.
 
@@ -288,6 +324,8 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
         cfg: The scenario config, carrying the resolved scene and its start.
         components: The registry that resolves the vehicle's schemas and the names a class requires; ``None`` takes
             the install's.
+        catalogs: Optional catalog sources for pin validation and resolution; defaults to ``cfg["catalogs"]``
+            when set by :func:`resolve_scenario`, else the catalogs discovered from the working directory.
 
     Returns:
         What the sensors require, by name, and what the run started, to stop with it; both empty for a vehicle
@@ -296,15 +334,14 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
     Raises:
         RunError: What a class requires couldn't start; the message names it and its error.
     """
-    from nexus_uav._src.config.catalog import catalog_sources
     from nexus_uav._src.vehicle.sensors.declared import sensor_specs
 
     registry = components if components is not None else Registry()
-    sources = catalog_sources()
+    sources = _catalog_sources(cfg, catalogs)
     usd = vehicle_usd.cfg["usd_path"]
     specs = [spec for spec in sensor_specs(usd, registry) if spec.cls.requires]
     req_map = _required(specs, registry) if specs else {}
-    pins.check(sources, _known_peers(registry, req_map.values()))
+    pins.check(sources, _known_peers(registry, [*_vehicle_peer_classes(usd, registry), *req_map.values()]))
     if not req_map:
         return {}, []
     run = {
@@ -331,7 +368,9 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
     return needed, started
 
 
-def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | None = None) -> tuple[list, dict, list]:
+def required_sensors(
+    physics, vehicle_usd, cfg: dict, *, components: Registry | None = None, catalogs=None
+) -> tuple[list, dict, list]:
     """The sensors the vehicle declares whose class requires something by name, built over `physics`'s model, and
     what they require, made and started by :func:`required`, for an example assembly that builds its own sensors.
 
@@ -341,18 +380,18 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
     Raises:
         RunError: What a class requires couldn't start; the message names it and its error.
     """
-    from nexus_uav._src.config.catalog import catalog_sources
     from nexus_uav._src.core import SeedTree
     from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
 
     registry = components if components is not None else Registry()
+    sources = _catalog_sources(cfg, catalogs)
     usd = vehicle_usd.cfg["usd_path"]
     specs = [spec for spec in sensor_specs(usd, registry) if spec.cls.requires]
     if not specs:
-        pins.check(catalog_sources(), _known_peers(registry))
+        pins.check(sources, _known_peers(registry, _vehicle_peer_classes(usd, registry)))
         return [], {}, []
     sensors = build_sensors(specs, usd_path=usd, model=physics.model, seedtree=SeedTree(cfg.get("seed", 42)))
-    needed, started = required(vehicle_usd, cfg, components=registry)
+    needed, started = required(vehicle_usd, cfg, components=registry, catalogs=sources)
     return sensors, needed, started
 
 

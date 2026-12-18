@@ -107,7 +107,7 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
     ``/<root_name>/Asset``). Sets ``defaultPrim`` to ``/<root_name>`` and authors the sky beneath
     it. Returns the root prim path.
     """
-    from pxr import Sdf, Usd, UsdGeom
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
     stage = Usd.Stage.Open(str(usd_path))
     if stage is None:
@@ -140,6 +140,15 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
         for p in roots:
             if not (editor.ReparentPrim(p, new_root) and editor.ApplyEdits()):
                 raise RuntimeError(f"namespace re-root failed for {usd_path}")
+        # Keep an existing PhysicsScene at /<root_name>/PhysicsScene so override layers such as
+        # origin_layer() keep matching its authored nexus:geodeticOrigin.
+        canonical_scene = f"{root_path}/PhysicsScene"
+        physics_scenes = [p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene)]
+        if len(physics_scenes) == 1 and str(physics_scenes[0].GetPath()) != canonical_scene:
+            if not (
+                editor.MovePrimAtPath(physics_scenes[0].GetPath(), Sdf.Path(canonical_scene)) and editor.ApplyEdits()
+            ):
+                raise RuntimeError(f"namespace PhysicsScene move failed for {usd_path}")
 
     stage.SetDefaultPrim(stage.GetPrimAtPath(root_path))
     if sky:

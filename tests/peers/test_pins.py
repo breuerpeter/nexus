@@ -479,3 +479,77 @@ def test_a_stale_kit_pin_file_fails_self_assembled_runs_too(daemon, tmp_path, mo
     with pytest.raises(ValueError, match=r"nexus\.kit\.ref"):
         L.required_sensors(None, vehicle_usd, {})
     assert daemon.runs == []
+
+
+def test_resolve_scenario_accepts_pin_for_sensor_required_peer(daemon, tmp_path, monkeypatch):
+    """A pin file for a peer required by a sensor class without a peer schema passes
+    `resolve_scenario` and reaches the started peer through `required`.
+    """
+
+    class RadarSensor:
+        requires = ("radar",)
+
+    class RadarPeer:
+        name = "radar"
+        clock = "free"
+
+        def __init__(self, *, pin=None, **kw):
+            self.pin = pin
+            self.started = False
+            self.stopped = False
+
+        @classmethod
+        def check_pin(cls, pin):
+            return pin
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def alive(self):
+            return self.started and not self.stopped
+
+    project = _project(tmp_path, monkeypatch, **{"nexus.radar.ref": "radar@1.0\n"})
+    vehicle_path = sv.vehicle(tmp_path, CAMERA, px4=False)
+    launch = LaunchConfig.from_dict({"vehicle": vehicle_path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+    registry = sv.components(NexusCameraAPI=RadarSensor, radar=RadarPeer)
+
+    vehicle_usd, _resolved, cfg = L.resolve_scenario(launch, components=registry)
+    needed, started = L.required(vehicle_usd, cfg, components=registry)
+    try:
+        assert needed["radar"].started is True
+        assert needed["radar"].pin.ref == "radar@1.0"
+        assert needed["radar"].pin.source == str(project / "nexus.radar.ref")
+    finally:
+        for peer in started:
+            peer.stop()
+
+
+def test_self_assembled_runs_validate_only_their_loaded_catalogs(daemon, tmp_path, monkeypatch):
+    """An explicit catalog or caller-provided `Catalog` ignores unrelated stale pin files in the
+    working directory across `resolve_scenario`, `required_sensors`, and `required`.
+    """
+    from nexus_uav._src.config import Catalog
+
+    # Pollute cwd with a stale pin file that an unrelated run must not see.
+    _project(tmp_path, monkeypatch, **{"nexus.kit.ref": "nvcr.io/nvidia/isaac-sim:6.0.1\n"})
+    vehicle_path = sv.vehicle(tmp_path, "", px4=False)
+
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other_catalog = other_dir / "nexus.catalog.yaml"
+    other_catalog.write_text(EMPTY_CATALOG)
+
+    explicit = LaunchConfig.from_dict(
+        {"vehicle": vehicle_path, "scene": sv.SCENE, "catalog": str(other_catalog), "runtime": {"device": "cpu"}}
+    )
+    vehicle_usd, _resolved, cfg = L.resolve_scenario(explicit)
+    assert L.required_sensors(None, vehicle_usd, cfg) == ([], {}, [])
+    assert L.required(vehicle_usd, cfg) == ({}, [])
+
+    in_memory = LaunchConfig.from_dict({"vehicle": vehicle_path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+    vehicle_usd, _resolved, cfg = L.resolve_scenario(in_memory, catalog=Catalog())
+    assert L.required_sensors(None, vehicle_usd, cfg) == ([], {}, [])
+    assert L.required(vehicle_usd, cfg) == ({}, [])

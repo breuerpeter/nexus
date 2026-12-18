@@ -187,6 +187,49 @@ def test_finalize_and_author_origin_keeps_world_root_and_origin_layer_override(t
     assert world.origin(builder) == pytest.approx(override_geo)
 
 
+@pytest.mark.parametrize("shape", ["transformed-world", "multi-root"])
+def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path, shape):
+    """Normalizing a stage that already carries `/World/PhysicsScene` keeps it at `/World/PhysicsScene` so
+    authored origins survive and `origin_layer()` overrides them.
+    """
+    import newton
+
+    from nexus_uav._src.scene import ingest, world
+    from nexus_uav.examples._lib.origin import origin_layer
+
+    authored_geo = (47.5, -122.2, 12.0)
+    raw = tmp_path / f"{shape}.usda"
+    stage = Usd.Stage.CreateNew(str(raw))
+    root = UsdGeom.Xform.Define(stage, "/World")
+    if shape == "transformed-world":
+        root.AddRotateXOp().Set(90.0)
+    else:
+        UsdGeom.Xform.Define(stage, "/Extra")
+    _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
+    stage.SetDefaultPrim(root.GetPrim())
+    assert scene_root.author_origin(stage, authored_geo) == "/World/PhysicsScene"
+    stage.Save()
+
+    pkg = tmp_path / f"{shape}.usdz"
+    assert scene_root.main([str(raw), "--out", str(pkg)]) == 0
+
+    reopened = Usd.Stage.Open(str(pkg))
+    assert str(reopened.GetDefaultPrim().GetPath()) == "/World"
+    assert not reopened.GetPrimAtPath("/World/Asset/PhysicsScene").IsValid()
+    scene_prim = reopened.GetPrimAtPath("/World/PhysicsScene")
+    assert scene_prim.IsValid()
+    assert scene_prim.GetTypeName() == "PhysicsScene"
+    assert tuple(scene_prim.GetAttribute("nexus:geodeticOrigin").Get()) == pytest.approx(authored_geo)
+
+    override_geo = (37.7942, -122.3954, 10.0)
+    override_path = origin_layer(*override_geo)
+    composed = tmp_path / f"{shape}_composed.usda"
+    composed.write_text(f"#usda 1.0\n(\n    subLayers = [@{override_path}@, @{pkg}@]\n)\n")
+    builder = newton.ModelBuilder()
+    ingest.add_scene(builder, {"scene_usd_path": str(composed)})
+    assert world.origin(builder) == pytest.approx(override_geo)
+
+
 def test_cli_out_preserves_input_and_is_idempotent(tmp_path):
     """Packaging with `--out` leaves the input untouched, and repeated packaging or in-place runs succeed."""
     layer = pathlib.Path(_scene_with_meshes(tmp_path / "raw.usda"))
