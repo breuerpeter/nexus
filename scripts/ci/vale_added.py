@@ -49,7 +49,8 @@ def _parse_diff(diff: str) -> dict[str, set[int]]:
     old_rem = 0
     new_rem = 0
     dst_line = 0
-    for line in diff.splitlines():
+    # Split on LF only: git counts LF-delimited lines, whereas str.splitlines() also splits on \f and U+2028/U+2029.
+    for line in diff.split("\n"):
         if old_rem > 0 or new_rem > 0:
             if line.startswith("+"):
                 if path is not None:

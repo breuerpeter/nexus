@@ -212,6 +212,12 @@ def test_added_lines_handles_inter_hunk_context_and_blank_empty(
     )
     assert vale_added._parse_diff(synthetic) == {"doc.md": {2, 4}, "next.md": {1}}
 
+    # Form feeds and Unicode line separators stay inside their LF-delimited diff line.
+    form_feed = "diff --git a/a.py b/a.py\n--- /dev/null\n+++ b/a.py\n@@ -0,0 +1,2 @@\n+\f\n+# Example.\n"
+    assert vale_added._parse_diff(form_feed) == {"a.py": {1, 2}}
+    unicode_ls = "diff --git a/x.md b/x.md\n--- /dev/null\n+++ b/x.md\n@@ -0,0 +1,3 @@\n+a\u2028\n+b\n+c\n"
+    assert vale_added._parse_diff(unicode_ls) == {"x.md": {1, 2, 3}}
+
 
 def test_parse_diff_fails_closed_on_unrecognized_header() -> None:
     """An unrecognized diff destination header raises RuntimeError instead of skipping the file."""

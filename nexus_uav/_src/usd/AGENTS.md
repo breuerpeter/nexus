@@ -18,4 +18,4 @@ The nexus component schemas: a no-code Universal Scene Description (USD) plugin 
 - After editing [`generatedSchema.usda`](generatedSchema.usda), run `uv run python -m nexus_uav._src.usd.released` to rewrite [`released.json`](released.json) and verify the diff only adds new schemas or attributes.
 - To retire a version, remove its class, type, and `nexus.registry` entry, list it under `NexusRetiredSchemas` in [`plugInfo.json`](plugInfo.json), keep it in [`released.json`](released.json), and land the change as a `feat!` commit.
 - End every attribute doc with `Range:` and `Units:` lines for [`schemas.py`](../../../docs/hooks/schemas.py).
-- [`conformance.usda`](../../../tests/usd/conformance.usda) applies every component and peer schema. Update [`test_plugin.py`](../../../tests/usd/test_plugin.py) and re-run [`author_conformance.py`](../../../tests/usd/author_conformance.py) when adding schemas.
+- [`conformance.usda`](../../../tests/usd/conformance.usda) applies every component and peer schema. Extend and re-run [`author_conformance.py`](../../../tests/usd/author_conformance.py) and update [`test_plugin.py`](../../../tests/usd/test_plugin.py) when adding schemas.
