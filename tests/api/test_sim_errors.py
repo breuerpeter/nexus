@@ -322,3 +322,56 @@ def test_a_wait_past_the_end_of_a_run_by_max_steps_raises_a_timeout(tmp_path):
         error = _raised(lambda: sim.wait_until(lambda: False, 60.0))
 
     assert type(error) is TimeoutError, error
+
+
+def test_a_companion_peer_that_exits_mid_flight_fails_sim_step_immediately_with_run_error(tmp_path, monkeypatch):
+    """A non-lockstep peer whose `alive()` flips to `False` mid-flight fails `sim.step()` at once with `RunError`
+    naming the peer and its error lines, without hanging, and flushes the recording, #357.
+    """
+
+    class _Companion(sv.radio()):
+        made: ClassVar[list] = []
+
+        def __init__(self, **run):
+            super().__init__(**run)
+            self.up = True
+            self.stopped = 0
+            type(self).made.append(self)
+
+        def alive(self) -> bool:
+            return self.up and self.stopped == 0
+
+        def stop(self) -> None:
+            self.stopped += 1
+            super().stop()
+
+        def artifacts(self) -> dict:
+            return {"radio_log": "/runs/radio.log"}
+
+        def errors(self) -> list[str]:
+            return ["ERROR radio link lost"]
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    vehicle = sv.vehicle(tmp_path, root=sv.companion())
+    registry = sv.components(StandInPeerAPI=_Companion)
+
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry, log=True) as sim:
+        sim.start(timeout=5.0)
+        assert sim.step() is True
+        peer = _Companion.made[0]
+        peer.up = False
+        t0 = time.monotonic()
+        error = _raised(sim.step)
+        took = time.monotonic() - t0
+        rrd = sim.artifacts()["rrd"]
+
+    message = str(error or "")
+    assert (
+        _caught_as_run_error(error),
+        "radio" in message,
+        "/runs/radio.log" in message,
+        "ERROR radio link lost" in message,
+        peer.stopped == 1,
+        took < 1.0,
+        rows(rrd, POSITION) > 0,
+    ) == (True, True, True, True, True, True, True), (error, took)

@@ -9,9 +9,10 @@ one CUDA graph, the Real Time Factor (RTF) lever, and the host stages run betwee
 step opens a tick, so every row the tick records describes the state at the tick's time. One partition
 and one loop serve every arrangement: PX4, whose ``exchange`` host stage blocks on its peer, a Model
 Predictive Control (MPC) solver that runs on the host, and a device-native Proportional Integral
-Derivative (PID) law whose whole ring is one graph. On a CPU device the same segments run stage by stage,
-the bit-exact determinism gate. GPU physics is tolerance-gated, not bit-exact, so capture is an RTF optimization
-layered over the same component semantics.
+Derivative (PID) law whose whole ring is one graph. On a CPU device (``--device cpu``) the same segments run
+stage by stage alongside native float64 MuJoCo-C (``use_mujoco_cpu=True``), which is bit-exact across CPU runs.
+On CUDA (``--device cuda``) physics steps float32 ``mujoco-warp`` inside captured graphs and is tolerance-gated,
+so capture is an RTF optimization layered over the same component semantics.
 """
 
 from __future__ import annotations
@@ -579,16 +580,33 @@ class Loop:
         said = [f"\n{_peer_name(peer)}: {line}" for peer in self.peers for line in getattr(peer, "errors", list)()]
         return ("; see " + ", ".join(files) if files else "") + "".join(said)
 
-    def _check_peers_alive(self, names: str) -> None:
-        """Fail the setup at once when a peer the run started has exited, rather than wait out ``preroll_timeout``
-        for a component that waits on it.
+    def _check_peers_alive(self, names: str | None = None, *, confirm: bool = False) -> None:
+        """Fail the run at once when a peer the run started has exited or lost monitoring, during setup or mid-run.
+
+        With ``confirm=True``, calls ``confirm_alive()`` on peers that define it so container watchers perform one
+        bounded fresh check before the run declares clean completion.
 
         Raises:
-            RunError: A peer reads dead; the message names it and ends with the report of every peer.
+            RunError: A peer exited or lost monitoring; the message names it and ends with the report of every peer.
         """
-        dead = [_peer_name(peer) for peer in self.peers if not peer.alive()]
-        if dead:
-            raise RunError(f"{' and '.join(dead)} exited while {names} waited on it{self._peer_report()}")
+        failed = [
+            peer
+            for peer in self.peers
+            if not (
+                peer.confirm_alive() if confirm and callable(getattr(peer, "confirm_alive", None)) else peer.alive()
+            )
+        ]
+        if not failed:
+            return
+        when = f"while {names} waited on it" if names else "mid-run"
+        lost = [_peer_name(peer) for peer in failed if getattr(peer, "lost_reason", None)]
+        exited = [_peer_name(peer) for peer in failed if not getattr(peer, "lost_reason", None)]
+        parts = []
+        if exited:
+            parts.append(f"{' and '.join(exited)} exited {when}")
+        if lost:
+            parts.append(f"monitoring lost for {' and '.join(lost)} {when}")
+        raise RunError(f"{'; '.join(parts)}{self._peer_report()}")
 
     def _links_for(self, component) -> dict:
         """The link of each peer `component` requires, by the peer's name, which its ``connect`` takes.
@@ -737,6 +755,8 @@ class Loop:
         deadline = time.monotonic() + self.preroll_timeout
         while not all(c.attached for c in waiting):
             if time.monotonic() > deadline:
+                if self.peers:
+                    self._check_peers_alive(names, confirm=True)
                 raise RunError(f"{names} did not attach within {self.preroll_timeout}s{self._peer_report()}")
             self._check_peers_alive(names)
             for st in polls:
@@ -780,8 +800,8 @@ class Loop:
         stamps the RTF, so it runs whether the generator runs out or closes early on stop.
 
         Raises:
-            RunError: A peer gave no first answer within ``preroll_timeout``, exited before it, or stopped
-                answering after it.
+            RunError: A peer gave no first answer within ``preroll_timeout``, exited before or during the run,
+                or stopped answering after it.
         """
         count = 0
         t0 = time.monotonic()  # for the end-to-end RTF, sim-time advanced / wall-time, of the live run
@@ -797,6 +817,8 @@ class Loop:
         prof = self._make_profiler("graph" if graphs is not None else "eager")
         try:
             while not self._stop and not tick.done and (self.max_steps is None or count < self.max_steps):
+                if not prerolling and self.peers:
+                    self._check_peers_alive()
                 count += 1
                 prof.tick_begin()
                 if count == warmup_steps:
@@ -812,6 +834,8 @@ class Loop:
                             answered = False
                             if not prerolling:  # the peer stopped answering: the run lost it
                                 count -= 1  # the lost tick didn't advance the sim
+                                if self.peers:
+                                    self._check_peers_alive(confirm=True)
                                 owner = _label(self._owners[id(st)])
                                 raise RunError(
                                     f"{owner} lost its peer: no answer in its {st.name} stage within "
@@ -838,19 +862,28 @@ class Loop:
                 self.clock.throttle()  # no-op unless rtf>0, the interactive real-time throttle
                 prof.mark("log")
                 prof.tick_end()
+                terminal = tick.done or (self.max_steps is not None and count >= self.max_steps)
                 if prerolling:
                     names = " and ".join(_label(c) for c in waiting)
                     if not answered:
                         if time.monotonic() > deadline:
+                            if self.peers:
+                                self._check_peers_alive(names, confirm=True)
                             raise RunError(
                                 f"{names} did not answer within {self.preroll_timeout}s{self._peer_report()}"
                             )
-                        self._check_peers_alive(names)
+                        self._check_peers_alive(names, confirm=terminal)
                         continue  # a preroll tick: the peer is still booting
+                    if self.peers:
+                        self._check_peers_alive(confirm=terminal)
                     prerolling = False
                     tick.timeout = self.exchange_timeout
                     logger.info(f"{names}: lockstep established")
+                elif terminal and self.peers:
+                    self._check_peers_alive(confirm=True)
                 yield  # one control tick complete: step() returns here
+            if count == 0 and not self._stop and self.peers:
+                self._check_peers_alive(confirm=True)
         finally:
             self._record_rtf(count, t0, t_warm, steps_warm)
             prof.close()

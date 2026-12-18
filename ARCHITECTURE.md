@@ -52,7 +52,7 @@ Layer 0: Upstream foundations (zero duplication)
 | Capability | Upstream foundation | Posture | Status | Rationale |
 |---|---|---|---|---|
 | Plugin discovery | `nexus.registry`, `nexus.catalog` | **Own** | Today, Wave 1 | Today: preceding schema and catalog discovery. Planned: `nexus.sinks` in Wave 1 |
-| Rigid-body and flex physics | Newton, `MuJoCo`-Warp, Warp | **Adopt** | Today, Waves 0 to 1 | Today: `NewtonPhysics` on all three solvers. Planned: `use_mujoco_cpu=True` in Wave 0 and generic decoupling in Wave 1 |
+| Rigid-body and flex physics | Newton, `MuJoCo`-Warp, Warp | **Adopt** | Today, Wave 1 | Today: `NewtonPhysics` on all three solvers with `use_mujoco_cpu=True` on CPU. Planned: generic decoupling in Wave 1 |
 | Stage sync | `ovnewton`, `ovstage` | **Adopt** | Wave 1 | Replace custom pose-sync kernels behind `nexus-render-ovrtx` |
 | Photorealistic RTX sensors | `ovrtx`, `ovstage` | **Wrap** | Today, Waves 1 to 2 | Today: in-process color, depth, thermal, and LiDAR. Planned: `RenderBackend` in Wave 1 and 3D Gaussian splats in Wave 2 |
 | Fast batched ray casting | Newton cameras, `warp-optix` | **Wrap** | Wave 2 | Second `RenderBackend` for high-throughput RL and geometric LiDAR |
@@ -69,7 +69,7 @@ Layer 0: Upstream foundations (zero duplication)
 
 Migration proceeds in four incremental waves while keeping `main` green:
 
-- **Wave 0, unblock:** Omniverse Kit retirement and lean agent docs landed. Remaining work enables `use_mujoco_cpu=True` on CPU and upgrades Newton, `ovrtx`, and Isaac Lab.
+- **Wave 0, unblock:** Omniverse Kit retirement, lean agent docs, and `use_mujoco_cpu=True` on CPU landed. Remaining work upgrades Newton, `ovrtx`, and Isaac Lab.
 - **Wave 1, core contracts:** add `RenderBackend` with `StubRenderBackend`, `RecordingSink` with `nexus.sinks`, `FaultTable`, and `LinkFaultRelay`, unify `BuildContext`, decouple `NewtonPhysics` from vehicle modules, lift `shape[0] == 1`, and publish `nexus_core.sdk`.
 - **Wave 2, workspace and CI:** split into the seven-package core `uv` workspace including `nexus-companion`, plus root `nexus-uav` metapackage and separate-lock [`nexus-rl/`](nexus-rl/) with independent dependency graphs, pinned `ty` checks, and three-tier `ci-gate`.
 - **Wave 3, post-split feature tracks:** land upstream PX4 `SimulatorMavlink` patches, the `uORB` sensor-injection fallback over existing `XrceAgent`, native host `Px4Sitl` debugging, and full `nexus-companion` wire-parity peers.

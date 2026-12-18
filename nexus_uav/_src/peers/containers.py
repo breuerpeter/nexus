@@ -17,6 +17,7 @@ import hashlib
 import os
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -126,23 +127,11 @@ def run_container(
     return container
 
 
-def stop_container(name: str, grace: float | None = None) -> None:
-    """Remove the container called ``name``. Idempotent: a container that isn't there counts as success.
-
-    Force-removal is the whole teardown: the container is a child of the daemon, not of this
-    process, so there is no client to signal. With ``grace``, the daemon asks the process to stop
-    first and gives it that many seconds, so one that closes its files on the way out, PX4 and its
-    flight log, gets to.
-
-    Args:
-        name: The container's name.
-        grace: Seconds the process gets to stop on its own before the removal, or ``None`` to remove it
-            at once.
-    """
+def _stop_container_sync(target: str | Any, grace: float | None = None) -> None:
     from docker.errors import APIError, NotFound
 
     try:
-        container = client().containers.get(name)
+        container = client().containers.get(target) if isinstance(target, str) else target
         if grace is not None:
             container.stop(timeout=int(grace))
         container.remove(force=True)
@@ -151,6 +140,46 @@ def stop_container(name: str, grace: float | None = None) -> None:
     except APIError as exc:
         if exc.status_code != 409:  # 409: the daemon is removing it itself, a container that removes itself on exit
             raise
+
+
+def stop_container(target: str | Any, grace: float | None = None, *, timeout: float | None = None) -> None:
+    """Remove the container identified by ``target`` (a container name, ID, or SDK container handle). Idempotent: a
+    container that isn't there counts as success.
+
+    Force-removal is the whole teardown: the container is a child of the daemon, not of this
+    process, so there is no client to signal. With ``grace``, the daemon asks the process to stop
+    first and gives it that many seconds, so one that closes its files on the way out, PX4 and its
+    flight log, gets to. With ``timeout``, bounds the wall-clock wait so a frozen Docker daemon
+    can't hang teardown indefinitely.
+
+    Args:
+        target: The container's name, immutable ID, or container handle.
+        grace: Seconds the process gets to stop on its own before the removal, or ``None`` to remove it
+            at once.
+        timeout: Optional wall-clock bound in seconds on the daemon removal call.
+    """
+    if timeout is None:
+        _stop_container_sync(target, grace)
+        return
+    label = (
+        target if isinstance(target, str) else (getattr(target, "name", None) or getattr(target, "id", repr(target)))
+    )
+    done = threading.Event()
+    failure: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            _stop_container_sync(target, grace)
+        except BaseException as exc:
+            failure.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True, name=f"nexus-stop-{label}").start()
+    if not done.wait(timeout=timeout):
+        raise TimeoutError(f"timed out removing container {label} after {timeout:g}s")
+    if failure:
+        raise failure[0]
 
 
 def _build_files(root: Path) -> list[Path]:
@@ -209,15 +238,82 @@ def ensure_image(root: Path, name: str, buildargs: Mapping[str, str] | None = No
     return tag
 
 
+class _ContainerWatch:
+    """Shared state between a container peer and its background exit watcher thread."""
+
+    __slots__ = (
+        "completed",
+        "cond",
+        "degraded",
+        "exited",
+        "lost_reason",
+        "outage_since",
+        "probe_started",
+        "probe_target",
+        "reload_lock",
+        "started",
+        "stop",
+        "thread",
+    )
+
+    def __init__(self) -> None:
+        self.exited = False
+        self.degraded = False
+        self.lost_reason: str | None = None
+        self.outage_since: float | None = None
+        self.probe_started: float | None = None
+        self.started = 0
+        self.completed = 0
+        self.probe_target = 0
+        self.stop = threading.Event()
+        self.cond = threading.Condition()
+        self.reload_lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+
+    def close(self) -> None:
+        with self.cond:
+            self.stop.set()
+            self.cond.notify_all()
+
+
+_WATCH_WAIT_TIMEOUT = 0.5  # seconds per container.wait() call so stop() exits promptly without leaking sockets
+_WATCH_POLL_INITIAL = 0.05  # seconds before retrying reload() during background polling
+_WATCH_POLL_MAX = 0.5  # upper bound on background reload() backoff, seconds
+
+
+def _daemon_errors() -> tuple[type[BaseException], ...]:
+    """Daemon and transport exceptions treated as transient or persistent monitoring failures."""
+    from docker.errors import DockerException
+    from requests.exceptions import RequestException
+    from urllib3.exceptions import HTTPError as Urllib3HTTPError
+
+    return (DockerException, RequestException, Urllib3HTTPError, OSError)
+
+
+def _is_wait_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` is a bounded ``container.wait(timeout=...)`` read timeout rather than a daemon error."""
+    from requests.exceptions import ConnectionError as RequestsConnectionError
+    from requests.exceptions import ReadTimeout
+    from urllib3.exceptions import ReadTimeoutError
+
+    if isinstance(exc, (ReadTimeout, ReadTimeoutError, TimeoutError)):
+        return True
+    if isinstance(exc, RequestsConnectionError):
+        seen = (*exc.args, exc.__cause__, exc.__context__)
+        return any(isinstance(item, (ReadTimeout, ReadTimeoutError, TimeoutError)) for item in seen if item is not None)
+    return False
+
+
 class ContainerPeer(Peer):
     """A peer whose process is one container, on the ``Peer`` contract: the shipped container peers subclass it,
     and so does a project's.
 
     A subclass states ``name``, the peer's kind, and ``run_options``, what its container runs. The class does the
     rest. ``start`` removes a leftover container of this peer's name, runs the container under that name with the
-    label ``nexus.peer=<name>``, and streams its console into ``console.log`` under the peer's folder. ``stop``
-    removes the container, running or exited, and is idempotent. ``alive`` reads from the daemon whether the
-    container still runs.
+    label ``nexus.peer=<name>``, streams its console into ``console.log`` under the peer's folder, and starts a
+    background watcher thread. ``stop`` signals the watcher, removes the container (running or exited), and is
+    idempotent. The loop calls ``alive`` on every steady tick, so it must be non-blocking, reading the background
+    watcher's state in memory without a daemon round-trip.
 
     The run hands every peer its folder, and the peer's files live under ``<log_dir>/<name>/``, ``dir``: its
     console at ``log_path``, ``console.log`` there, and whatever else it writes. The container's name,
@@ -247,6 +343,14 @@ class ContainerPeer(Peer):
     stop_grace: float | None = None
     """Seconds the process gets to stop on its own at ``stop`` before the removal, for one that closes its files
     on the way out; ``None`` removes it at once."""
+    WATCH_ERROR_TIMEOUT: float = 15.0
+    """Seconds a Docker daemon outage may persist before monitoring fails and sets :attr:`lost_reason`."""
+    WATCH_HEALTH_INTERVAL: float = 5.0
+    """Seconds between periodic ``reload()`` health checks when ``wait()`` returns repeated read timeouts."""
+    WATCH_CONFIRM_TIMEOUT: float = 5.0
+    """Seconds :meth:`confirm_alive` waits to conclusively prove the container still runs at run end."""
+    STOP_TIMEOUT: float = 10.0
+    """Seconds :meth:`stop` waits on the Docker daemon beyond ``stop_grace`` so a frozen daemon can't hang teardown."""
 
     def __init__(self, *, instance: int, log_dir: str | os.PathLike) -> None:
         self.instance = instance
@@ -254,6 +358,175 @@ class ContainerPeer(Peer):
         self.log_path = self.dir / "console.log"
         self.container = f"nexus-{self.name}-{os.getpid()}-{instance}"
         self._container: Container | None = None
+        self._watcher: _ContainerWatch | None = None
+        self._lost_reason: str | None = None
+        self._stopped = False
+
+    @property
+    def lost_reason(self) -> str | None:
+        """Monitoring failure reason after losing daemon contact, else ``None``."""
+        return self._lost_reason
+
+    def _publish_exit(self, watcher: _ContainerWatch, *, poll_id: int | None = None) -> None:
+        with watcher.cond:
+            if watcher is self._watcher and not watcher.stop.is_set():
+                watcher.exited = True
+                if poll_id is not None:
+                    watcher.completed = poll_id
+                watcher.cond.notify_all()
+
+    def _publish_lost(self, watcher: _ContainerWatch, elapsed: float, detail: BaseException | str) -> None:
+        reason = (
+            f"monitoring lost: Docker daemon unreachable for {elapsed:.2f}s while watching {self.container}: {detail}"
+        )
+        with watcher.cond:
+            if watcher is self._watcher and not watcher.stop.is_set() and not watcher.exited:
+                watcher.lost_reason = reason
+                self._lost_reason = reason
+                watcher.exited = True
+                watcher.cond.notify_all()
+
+    def _probe_reload(self, watcher: _ContainerWatch, container: Container) -> tuple[str, BaseException | None]:
+        """Run one serialized ``container.reload()`` while recording ``probe_started`` for hang detection."""
+        from docker.errors import NotFound
+
+        daemon_errors = _daemon_errors()
+        with watcher.reload_lock:
+            with watcher.cond:
+                watcher.probe_started = time.monotonic()
+            try:
+                container.reload()
+                running = container.status in ("created", "running")
+            except NotFound:
+                return "exited", None
+            except daemon_errors as exc:
+                return "error", exc
+            else:
+                return ("running" if running else "exited"), None
+            finally:
+                with watcher.cond:
+                    watcher.probe_started = None
+
+    def _watch(self, container: Container) -> None:
+        """Watch ``container`` for exit on a daemon thread so per-tick ``alive()`` never blocks.
+
+        When ``container`` exposes ``wait()``, loops on bounded ``wait(condition="not-running", timeout=...)`` so
+        ``stop()`` exits promptly without leaking sockets, and checks daemon health via ``reload()`` every
+        ``WATCH_HEALTH_INTERVAL`` seconds of repeated read timeouts. When ``container`` exposes only ``reload()``
+        or ``wait()`` fails for a reason other than a read timeout, polls ``reload()`` on the background thread
+        with bounded backoff. Lightweight stand-ins exposing neither ``wait()`` nor ``reload()`` start no thread.
+        """
+        from docker.errors import NotFound
+
+        if self._watcher is not None:
+            self._watcher.close()
+            self._watcher = None
+        self._lost_reason = None
+        self._stopped = False
+        wait = getattr(container, "wait", None)
+        has_wait = callable(wait)
+        has_reload = callable(getattr(container, "reload", None))
+        if not has_wait and not has_reload:
+            return
+        watcher = _ContainerWatch()
+        self._watcher = watcher
+        daemon_errors = _daemon_errors()
+
+        def watch_loop() -> None:
+            last_health = time.monotonic()
+            if has_wait:
+                while not watcher.stop.is_set():
+                    try:
+                        wait(condition="not-running", timeout=_WATCH_WAIT_TIMEOUT)
+                    except NotFound:
+                        self._publish_exit(watcher)
+                        return
+                    except daemon_errors as exc:
+                        if _is_wait_timeout(exc):
+                            now = time.monotonic()
+                            if not has_reload or now - last_health < self.WATCH_HEALTH_INTERVAL:
+                                continue
+                            kind, _err = self._probe_reload(watcher, container)
+                            if kind == "exited":
+                                self._publish_exit(watcher)
+                                return
+                            if kind == "running":
+                                last_health = time.monotonic()
+                                with watcher.cond:
+                                    if watcher is self._watcher and not watcher.stop.is_set():
+                                        watcher.outage_since = None
+                                continue
+                            with watcher.cond:
+                                if (
+                                    watcher is self._watcher
+                                    and not watcher.stop.is_set()
+                                    and watcher.outage_since is None
+                                ):
+                                    watcher.outage_since = now
+                            break
+                        with watcher.cond:
+                            if watcher is self._watcher and not watcher.stop.is_set() and watcher.outage_since is None:
+                                watcher.outage_since = time.monotonic()
+                        break
+                    else:
+                        self._publish_exit(watcher)
+                        return
+
+            if watcher.stop.is_set() or not has_reload:
+                return
+
+            with watcher.cond:
+                watcher.degraded = True
+            delay = _WATCH_POLL_INITIAL
+            while not watcher.stop.is_set():
+                with watcher.cond:
+                    watcher.started += 1
+                    poll_id = watcher.started
+                kind, err = self._probe_reload(watcher, container)
+                if kind == "exited":
+                    self._publish_exit(watcher, poll_id=poll_id)
+                    return
+                if kind == "error":
+                    now = time.monotonic()
+                    with watcher.cond:
+                        if watcher is not self._watcher or watcher.stop.is_set():
+                            return
+                        if watcher.outage_since is None:
+                            watcher.outage_since = now
+                        elapsed = now - watcher.outage_since
+                    if elapsed >= self.WATCH_ERROR_TIMEOUT:
+                        self._publish_lost(watcher, elapsed, err or "daemon error")
+                        return
+                    remaining = max(0.0, self.WATCH_ERROR_TIMEOUT - elapsed)
+                    with watcher.cond:
+                        probing = watcher.probe_target > watcher.completed
+                        wait_for = min(delay, _WATCH_POLL_INITIAL, remaining) if probing else min(delay, remaining)
+                        if not watcher.stop.is_set():
+                            watcher.cond.wait(timeout=wait_for)
+                    delay = min(delay * 2, _WATCH_POLL_MAX)
+                    continue
+                with watcher.cond:
+                    if watcher is not self._watcher or watcher.stop.is_set():
+                        return
+                    watcher.outage_since = None
+                    watcher.completed = poll_id
+                    probing = watcher.probe_target > watcher.completed
+                    watcher.cond.notify_all()
+                    if probing:
+                        continue  # confirm_alive() arrived during this reload(); run one fresh poll immediately
+                    if not watcher.stop.is_set():
+                        watcher.cond.wait(timeout=delay)
+                delay = min(delay * 2, _WATCH_POLL_MAX)
+
+        def run() -> None:
+            try:
+                watch_loop()
+            except Exception as exc:
+                self._publish_lost(watcher, 0.0, f"watcher crashed ({type(exc).__name__}: {exc})")
+
+        thread = threading.Thread(target=run, daemon=True, name=f"nexus-watch-{self.container}")
+        watcher.thread = thread
+        thread.start()
 
     def run_options(self) -> dict[str, Any]:
         """What the container runs: ``image``, ``command`` and the other keywords of the docker SDK's
@@ -270,25 +543,177 @@ class ContainerPeer(Peer):
             docker.errors.DockerException: The daemon refused the run.
         """
         self.dir.mkdir(parents=True, exist_ok=True)
+        self._lost_reason = None
+        self._stopped = False
         options = self.run_options()
         labels = {**options.pop("labels", {}), LABEL: self.name}  # the peer label last, so no subclass unsets it
         self._container = run_container(name=self.container, log_path=str(self.log_path), labels=labels, **options)
+        self._watch(self._container)
 
     def stop(self) -> None:
-        """Remove the container this peer started, running or exited, after ``stop_grace``. Idempotent."""
+        """Remove the container this peer started, running or exited, after ``stop_grace``. Idempotent.
+
+        Bounds daemon teardown by ``STOP_TIMEOUT`` so a frozen Docker daemon can't block ``RunError`` delivery,
+        and preserves ``self._container`` when removal fails so a later ``stop()`` retries removal.
+        """
         if self._container is None:
             return
-        stop_container(self.container, grace=self.stop_grace)
+        self._stopped = True
+        watcher = self._watcher
+        self._watcher = None
+        if watcher is not None:
+            watcher.close()
+        teardown_timeout = self.STOP_TIMEOUT if self._lost_reason else (self.stop_grace or 0.0) + self.STOP_TIMEOUT
+        stop_timed_out = False
+        # Remove the exact started container handle (bound to its immutable ID on Docker) rather than
+        # re-resolving the reusable container name, so a retry after timeout never kills a newer run's container.
+        container = self._container
+        target = (
+            container
+            if callable(getattr(container, "remove", None))
+            else (getattr(container, "id", None) or self.container)
+        )
+        try:
+            stop_container(target, grace=self.stop_grace, timeout=teardown_timeout)
+        except TimeoutError:
+            stop_timed_out = True
+            raise
+        finally:
+            if watcher is not None and watcher.thread is not None and watcher.thread is not threading.current_thread():
+                join_timeout = 0.05 if stop_timed_out else min(_WATCH_WAIT_TIMEOUT + 0.5, self.STOP_TIMEOUT)
+                watcher.thread.join(timeout=join_timeout)
         self._container = None
 
-    def alive(self) -> bool:
-        """Whether the container still runs; one that exited, or that the daemon no longer holds, reads dead."""
-        from docker.errors import NotFound
+    def errors(self) -> list[str]:
+        """Monitoring errors recorded while watching the container, if any."""
+        return [self._lost_reason] if self._lost_reason else []
 
-        if self._container is None:
+    def alive(self) -> bool:
+        """Whether the container still runs, without blocking the loop.
+
+        The loop calls ``alive()`` during steady ticks, so it reads the background watcher's state in memory
+        without touching the daemon on the caller thread. A container that exited, vanished, lost its watcher
+        thread, or exceeded ``WATCH_ERROR_TIMEOUT`` (including a hung ``reload()`` call) reads dead.
+        """
+        if self._container is None or self._stopped:
             return False
-        try:
-            self._container.reload()
-        except NotFound:
+        watcher = self._watcher
+        if watcher is None:
+            return True
+        if watcher.exited:
             return False
-        return self._container.status in ("created", "running")
+        started = watcher.probe_started
+        if started is not None:
+            since = watcher.outage_since if watcher.outage_since is not None else started
+            elapsed = time.monotonic() - since
+            if elapsed >= self.WATCH_ERROR_TIMEOUT:
+                self._publish_lost(watcher, elapsed, "Docker daemon reload hung")
+                return False
+        thread = watcher.thread
+        if thread is not None and not thread.is_alive() and not watcher.stop.is_set():
+            if watcher.exited:
+                return False
+            self._publish_lost(watcher, 0.0, "watcher thread exited unexpectedly")
+            return False
+        return True
+
+    def confirm_alive(self, timeout: float | None = None) -> bool:
+        """Conclusively confirm liveness before declaring a run cleanly complete, running a bounded ``reload()``.
+
+        Checks container status on both the normal ``wait()`` path (catching a final-tick crash whose ``wait()``
+        delivery lags) and the degraded polling path (waking the watcher out of backoff). Retries brief daemon
+        errors up to ``timeout`` (default :attr:`WATCH_CONFIRM_TIMEOUT`); if confirmation still can't prove the
+        container is running by the deadline, marks monitoring lost and returns ``False`` so a terminal-tick crash
+        can't slip through as a clean exit.
+        """
+        if not self.alive():
+            return False
+        container = self._container
+        watcher = self._watcher
+        if container is None or watcher is None:
+            return True
+        if not callable(getattr(container, "reload", None)):
+            return self.alive()
+
+        confirm_window = self.WATCH_CONFIRM_TIMEOUT if timeout is None else timeout
+        t_start = time.monotonic()
+        deadline = t_start + confirm_window
+        with watcher.cond:
+            if watcher is not self._watcher or watcher.stop.is_set() or watcher.exited:
+                return False
+            degraded = watcher.degraded
+            if degraded:
+                target = watcher.started + 1
+                if target > watcher.probe_target:
+                    watcher.probe_target = target
+                watcher.cond.notify_all()
+
+        if degraded:
+            with watcher.cond:
+                while not watcher.exited and not watcher.stop.is_set() and watcher.completed < target:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    watcher.cond.wait(timeout=remaining)
+                if watcher.exited or watcher.stop.is_set():
+                    return False
+                if watcher.completed >= target:
+                    return True
+            self._publish_lost(
+                watcher,
+                time.monotonic() - t_start,
+                f"confirm_alive could not confirm running within {confirm_window:g}s",
+            )
+            return False
+
+        last_detail: BaseException | str = f"confirm_alive could not confirm running within {confirm_window:g}s"
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._publish_lost(watcher, time.monotonic() - t_start, last_detail)
+                return False
+            outcome: list[tuple[str, BaseException | None]] = []
+
+            def probe(outcome: list[tuple[str, BaseException | None]] = outcome) -> None:
+                kind, err = self._probe_reload(watcher, container)
+                if kind == "exited":
+                    self._publish_exit(watcher)  # publish even if confirm_alive() timed out waiting
+                elif kind == "running":
+                    with watcher.cond:
+                        if watcher is self._watcher and not watcher.stop.is_set():
+                            watcher.outage_since = None
+                with watcher.cond:
+                    outcome.append((kind, err))
+                    watcher.cond.notify_all()
+
+            threading.Thread(target=probe, daemon=True, name=f"nexus-confirm-{self.container}").start()
+            with watcher.cond:
+                while not outcome and not watcher.exited and not watcher.stop.is_set():
+                    wait_left = deadline - time.monotonic()
+                    if wait_left <= 0:
+                        break
+                    watcher.cond.wait(timeout=wait_left)
+                if watcher.exited or watcher.stop.is_set():
+                    return False
+                got = outcome[0] if outcome else None
+            if got is None:
+                self._publish_lost(
+                    watcher,
+                    time.monotonic() - t_start,
+                    f"confirm_alive timed out after {confirm_window:g}s",
+                )
+                return False
+            kind, err = got
+            if kind == "exited":
+                return False
+            if kind == "running":
+                return not watcher.exited and not watcher.stop.is_set()
+            last_detail = err or "daemon error"
+            sleep_for = min(_WATCH_POLL_INITIAL, max(0.0, deadline - time.monotonic()))
+            if sleep_for > 0:
+                with watcher.cond:
+                    if watcher.exited or watcher.stop.is_set():
+                        return False
+                    watcher.cond.wait(timeout=sleep_for)
+                    if watcher.exited or watcher.stop.is_set():
+                        return False

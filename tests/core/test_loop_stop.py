@@ -305,3 +305,273 @@ def test_a_run_ends_when_any_of_its_controllers_ends_it_and_the_error_names_that
         error = exc
 
     assert (type(error), ticks, lost in str(error), kept in str(error)) == (RunError, 2, True, False), error
+
+
+def test_a_peer_that_exits_mid_run_fails_step_with_run_error_and_reaps_cleanly():
+    """A peer whose `alive()` flips from `True` to `False` mid-flight fails the next `step()` with `RunError`,
+    names the dead peer and its report, and runs teardown, #357.
+    """
+
+    class _Companion(_Peer):
+        name = "companion"
+
+        def __init__(self):
+            super().__init__()
+            self.up = True
+
+        def alive(self):
+            return self.up and self.stopped == 0
+
+        def artifacts(self):
+            return {"log": "/runs/companion.log"}
+
+        def errors(self):
+            return ["ERROR companion crashed"]
+
+    peer = _Companion()
+    orch = _orch(peers=[peer])
+
+    assert (orch.step(), orch.step()) == (True, True)
+    peer.up = False
+    with pytest.raises(RunError) as exc:
+        orch.step()
+
+    message = str(exc.value)
+    assert (
+        "companion" in message,
+        "/runs/companion.log" in message,
+        "ERROR companion crashed" in message,
+        peer.stopped,
+        orch.controllers[0].closed,
+    ) == (True, True, True, 1, True), message
+
+
+def test_a_peer_that_exits_during_the_final_tick_fails_with_run_error():
+    """A peer whose `alive()` flips to `False` during a terminal tick (`max_steps=1`) still raises `RunError`
+    before the tick completes, #357.
+    """
+
+    class _Companion(_Peer):
+        name = "companion"
+
+        def __init__(self):
+            super().__init__()
+            self.up = True
+
+        def alive(self):
+            return self.up and self.stopped == 0
+
+    stage_ran = False
+
+    class _KillingSensor(Component):
+        def __init__(self, target: _Companion):
+            self._target = target
+
+        def stages(self):
+            def kill(tick):
+                nonlocal stage_ran
+                if tick.t.step_index == 1:
+                    stage_ran = True
+                    self._target.up = False
+
+            return [Stage("sample", "host", kill)]
+
+    peer = _Companion()
+    orch = _orch(sensors=[_KillingSensor(peer)], peers=[peer], max_steps=1)
+
+    with pytest.raises(RunError, match="companion exited mid-run"):
+        orch.run()
+
+    assert (stage_ran, peer.stopped, orch.controllers[0].closed) == (True, 1, True)
+
+
+def test_steady_loop_calls_peer_alive_once_per_non_terminal_tick():
+    """Steady non-terminal ticks check `peer.alive()` once per tick (not twice), and confirm on the terminal tick."""
+
+    class _CountedPeer(_Peer):
+        name = "companion"
+
+        def __init__(self):
+            super().__init__()
+            self.alive_calls = 0
+            self.confirm_calls = 0
+
+        def alive(self):
+            self.alive_calls += 1
+            return super().alive()
+
+        def confirm_alive(self):
+            self.confirm_calls += 1
+            return super().alive()
+
+    peer = _CountedPeer()
+    _orch(peers=[peer], max_steps=5).run()
+
+    assert (peer.alive_calls, peer.confirm_calls) == (5, 1)
+
+
+def test_host_stage_timeout_names_crashed_peer_before_generic_exchange_error():
+    """When a host stage returns `False` after a peer exited, the loop checks started peers first so the error
+    names the dead peer rather than reporting a generic host-stage timeout.
+    """
+
+    class _Companion(_Peer):
+        name = "radio"
+
+        def __init__(self):
+            super().__init__()
+            self.up = True
+
+        def alive(self):
+            return self.up and self.stopped == 0
+
+    peer = _Companion()
+
+    class _DroppingController(_Controller):
+        def exchange(self, t, timeout):
+            if t.step_index == 2:
+                peer.up = False
+                return None
+            return [0.0, 0.0, 0.0, 0.0]
+
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        actuators=[_Actuator()],
+        sensors=[],
+        controllers=[_DroppingController()],
+        peers=[peer],
+        max_steps=5,
+    )
+
+    with pytest.raises(RunError, match="radio exited mid-run"):
+        loop.run()
+
+
+def test_unanswered_preroll_terminal_tick_confirms_peers():
+    """When preroll hits `max_steps=1` without an answer, the loop still confirms peers before exiting."""
+
+    class _WaitingController(_Controller):
+        def __init__(self):
+            super().__init__()
+            self._attached = False
+
+        @property
+        def attached(self):
+            return self._attached
+
+        def stages(self):
+            def exchange(tick):
+                if not self._attached:
+                    self._attached = True
+                    return False
+                return False
+
+            return [Stage("exchange", "host", exchange)]
+
+    class _ConfirmingPeer(_Peer):
+        name = "radio"
+
+        def __init__(self):
+            super().__init__()
+            self.confirm_calls = 0
+
+        def confirm_alive(self):
+            self.confirm_calls += 1
+            return False
+
+    peer = _ConfirmingPeer()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        actuators=[_Actuator()],
+        sensors=[],
+        controllers=[_WaitingController()],
+        peers=[peer],
+        max_steps=1,
+    )
+
+    with pytest.raises(RunError, match="radio exited"):
+        loop.run()
+    assert peer.confirm_calls == 1
+
+
+def test_steady_host_stage_loss_confirms_peers_before_reporting_generic_timeout():
+    """When a steady host stage returns `False` while cached `alive()` still reads `True`, the loop calls
+    `confirm_alive()` before reporting the generic controller timeout.
+    """
+
+    class _ConfirmingPeer(_Peer):
+        name = "radio"
+
+        def __init__(self):
+            super().__init__()
+            self.confirm_calls = 0
+
+        def alive(self):
+            return True
+
+        def confirm_alive(self):
+            self.confirm_calls += 1
+            return False
+
+    class _DroppingController(_Controller):
+        def exchange(self, t, timeout):
+            return None if t.step_index == 2 else [0.0, 0.0, 0.0, 0.0]
+
+    peer = _ConfirmingPeer()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        actuators=[_Actuator()],
+        sensors=[],
+        controllers=[_DroppingController()],
+        peers=[peer],
+        max_steps=5,
+    )
+
+    with pytest.raises(RunError, match="radio exited mid-run"):
+        loop.run()
+    assert peer.confirm_calls == 1
+
+
+def test_attach_timeout_confirms_peers_before_reporting_generic_attach_error():
+    """When attachment hits `preroll_timeout` while cached `alive()` still reads `True`, `_attach` calls
+    `confirm_alive()` before raising the generic attachment timeout.
+    """
+
+    class _NeverAttachingController(_Controller):
+        attached = False
+
+        def stages(self):
+            return [Stage("attach", "host", lambda tick: True)]
+
+    class _ConfirmingPeer(_Peer):
+        name = "radio"
+
+        def __init__(self):
+            super().__init__()
+            self.confirm_calls = 0
+
+        def alive(self):
+            return True
+
+        def confirm_alive(self):
+            self.confirm_calls += 1
+            return False
+
+    peer = _ConfirmingPeer()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        actuators=[_Actuator()],
+        sensors=[],
+        controllers=[_NeverAttachingController()],
+        peers=[peer],
+        preroll_timeout=0.02,
+        max_steps=5,
+    )
+
+    with pytest.raises(RunError, match="radio exited while"):
+        loop.run()
+    assert peer.confirm_calls == 1

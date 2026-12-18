@@ -68,6 +68,82 @@ _BARO_FIELDS = 0x1A00
 _PX4_ACCEL_MIN = -16 * 9.80665
 _PX4_ACCEL_MAX = 16 * 9.80665 * 32767 / 32768
 
+# Wire bounds for dynamic MAVLink float32 and integer fields in HIL_SENSOR, HIL_GPS and HIL_STATE_QUATERNION so
+# out-of-range values and infinities saturate cleanly. MAVLink reserves UINT16_MAX (65535) as "unknown" for
+# HIL_GPS.vel and cog, so finite ground speed saturates at 65534 while cog carries the explicit 65535 sentinel.
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+_FLOAT32_MIN = -_FLOAT32_MAX
+_UINT8_MAX = 255
+_INT16_MIN = -32768
+_INT16_MAX = 32767
+_UINT16_MAX = 65535
+_UINT16_KNOWN_MAX = _UINT16_MAX - 1
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _clamp_float(
+    value: int | float,
+    lo: float,
+    hi: float,
+    *,
+    field: str = "value",
+    owner: str = "Px4MavlinkController",
+) -> float:
+    """Clamp finite ``value`` inside ``[lo, hi]`` for MAVLink float32 wire packing.
+
+    Raises:
+        RunError: ``value`` is ``NaN`` or ``±inf``; the message names ``owner`` and ``field``.
+    """
+    out = float(value)
+    if not math.isfinite(out):
+        raise RunError(f"{owner}: non-finite wire value for {field}")
+    if out <= lo:
+        return lo
+    if out >= hi:
+        return hi
+    return out
+
+
+def _clamp_int(
+    value: int | float,
+    lo: int,
+    hi: int,
+    *,
+    scale: float = 1.0,
+    field: str = "value",
+    owner: str = "Px4MavlinkController",
+) -> int:
+    """Scale finite ``value`` by ``scale`` and clamp inside integer ``[lo, hi]``.
+
+    Clamps in source units before scaling so large finite values such as ``1e308`` saturate cleanly to ``lo`` or
+    ``hi`` without overflowing ``value * scale`` to infinity.
+
+    Raises:
+        RunError: ``value`` is ``NaN`` or ``±inf``; the message names ``owner`` and ``field``.
+    """
+    if not isinstance(value, int) and not math.isfinite(value):
+        raise RunError(f"{owner}: non-finite wire value for {field}")
+    if scale == 1.0:
+        if value <= lo:
+            return lo
+        if value >= hi:
+            return hi
+        return int(value)
+    src_lo = lo / scale
+    src_hi = hi / scale
+    if value <= src_lo:
+        return lo
+    if value >= src_hi:
+        return hi
+    scaled = float(value) * scale
+    if scaled <= lo:
+        return lo
+    if scaled >= hi:
+        return hi
+    return int(scaled)
+
 
 def _listener(port: int) -> int | None:
     """The process that listens on TCP `port` on this machine, from Linux's `/proc`; `None` when it finds none."""
@@ -216,60 +292,75 @@ class Px4MavlinkController(Component):
             float(x) for x in transform.world_to_body(q, omega_world)
         )  # the body's axes point forward, right and down
 
-    def _new(self, kind: str, sample) -> bool:
-        """Whether `sample` of the sensor `kind` is new: it has a time, and not the time of the last one sent.
-        A new sample becomes the last one sent.
+    def _fresh(self, kind: str, sample) -> float | None:
+        """The sample's timestamp when `sample` of `kind` is new, else ``None``.
+
+        Pure read: ``exchange`` records the timestamp into ``self._sent`` only after every wire payload on the
+        tick validates cleanly, so a bad reading transmits nothing and leaves ``_sent`` untouched.
         """
         t = float(sample.time)
         if math.isnan(t) or t == self._sent[kind]:
-            return False
-        self._sent[kind] = t
-        return True
+            return None
+        return t
+
+    def _owner_label(self) -> str:
+        cls = type(self).__name__
+        return f"{self.name} ({cls})" if self.name and self.name != cls else cls
 
     def exchange(self, t, timeout):
-        time_usec = t.time_usec
+        owner = self._owner_label()
+        time_usec = _clamp_int(t.time_usec, 0, _UINT64_MAX, field="time_usec", owner=owner)
         imu, mag, baro, gps = (signal.read() for signal in (self.imu, self.mag, self.baro, self.gps))
-        acc = [float(x) for x in imu.accel]
-        gyro = [float(x) for x in imu.gyro]
-        field = [float(x) for x in mag.field]
+        # Clamp every wire field that this tick transmits (rejecting non-finite values with RunError) before
+        # calling any MAVLink send so a bad sample emits zero partial packets and leaves _sent untouched.
+        raw_acc = [float(x) for x in imu.accel]
+        clamped_acc = [_clamp_float(a, _PX4_ACCEL_MIN, _PX4_ACCEL_MAX, field="imu.accel", owner=owner) for a in raw_acc]
+        gyro = [_clamp_float(x, _FLOAT32_MIN, _FLOAT32_MAX, field="imu.gyro", owner=owner) for x in imu.gyro]
+        field = [_clamp_float(x, _FLOAT32_MIN, _FLOAT32_MAX, field="mag.field", owner=owner) for x in mag.field]
+        pressure = _clamp_float(baro.pressure, _FLOAT32_MIN, _FLOAT32_MAX, field="baro.pressure", owner=owner)
+        altitude = _clamp_float(baro.altitude, _FLOAT32_MIN, _FLOAT32_MAX, field="baro.altitude", owner=owner)
+        temperature = _clamp_float(baro.temperature, _FLOAT32_MIN, _FLOAT32_MAX, field="baro.temperature", owner=owner)
+
+        updated: dict[str, float] = {}
         fields = 0
         for kind, sample, bits in (("imu", imu, _IMU_FIELDS), ("mag", mag, _MAG_FIELDS), ("baro", baro, _BARO_FIELDS)):
-            if self._new(kind, sample):
+            sample_t = self._fresh(kind, sample)
+            if sample_t is not None:
+                updated[kind] = sample_t
                 fields |= bits
 
-        # HIL_SENSOR every tick, which marks a sensor's fields updated only on a new sample of it, as PX4's Gazebo
-        # Classic bridge does: PX4 publishes a sensor only on a message that marks its fields, so at its rate.
-        self.proto.hil_sensor_send(
-            time_usec,
-            *(min(max(a, _PX4_ACCEL_MIN), _PX4_ACCEL_MAX) for a in acc),
-            *gyro,
-            *field,
-            float(baro.pressure),
-            0.0,
-            float(baro.altitude),
-            float(baro.temperature),
-            fields,
-            0,
-        )
-
-        # HIL_GPS, plus the ground-truth HIL_STATE_QUATERNION, with each new sample of the receiver, so at its rate.
-        if self._new("gps", gps):
-            lat = int(float(gps.lat) * 1e7)
-            lon = int(float(gps.lon) * 1e7)
-            alt = int(float(gps.alt) * 1000)
-            vn, ve, vd = (int(float(v) * 100) for v in gps.velocity)
-            vel = int(float(gps.ground_speed) * 100)
+        gps_args = None
+        state_args = None
+        gps_t = self._fresh("gps", gps)
+        if gps_t is not None:
+            lat = _clamp_int(float(gps.lat), _INT32_MIN, _INT32_MAX, scale=1e7, field="gps.lat", owner=owner)
+            lon = _clamp_int(float(gps.lon), _INT32_MIN, _INT32_MAX, scale=1e7, field="gps.lon", owner=owner)
+            alt = _clamp_int(float(gps.alt), _INT32_MIN, _INT32_MAX, scale=1000.0, field="gps.alt", owner=owner)
+            vn, ve, vd = (
+                _clamp_int(float(v), _INT16_MIN, _INT16_MAX, scale=100.0, field="gps.velocity", owner=owner)
+                for v in gps.velocity
+            )
+            vel = _clamp_int(
+                float(gps.ground_speed), 0, _UINT16_KNOWN_MAX, scale=100.0, field="gps.ground_speed", owner=owner
+            )
             fix_type, eph, epv, sats = int(gps.fix_type), 100, 100, 10
             if self.gps_fix_type < 2:
                 fix_type, eph, sats = 0, 9999, 0
-            self.proto.hil_gps_send(
-                time_usec, fix_type, lat, lon, alt, eph, epv, vel, vn, ve, vd, 65535, sats, id=0, yaw=0
+            fix_type = _clamp_int(fix_type, 0, _UINT8_MAX, field="gps.fix_type", owner=owner)
+            attitude = [
+                _clamp_float(q, _FLOAT32_MIN, _FLOAT32_MAX, field="attitude", owner=owner) for q in self._attitude
+            ]
+            rates = [_clamp_float(r, _FLOAT32_MIN, _FLOAT32_MAX, field="rates", owner=owner) for r in self._rates]
+            xacc_mg, yacc_mg, zacc_mg = (
+                _clamp_int(a, _INT16_MIN, _INT16_MAX, scale=1000.0 / 9.81, field="imu.accel", owner=owner)
+                for a in raw_acc
             )
-            xacc_mg, yacc_mg, zacc_mg = (int(a * 1000 / 9.81) for a in acc)
-            self.proto.hil_state_quaternion_send(
+            # MAVLink unknown sentinel 65535 for cog: course over ground isn't reported.
+            gps_args = (time_usec, fix_type, lat, lon, alt, eph, epv, vel, vn, ve, vd, _UINT16_MAX, sats)
+            state_args = (
                 time_usec,
-                list(self._attitude),
-                *self._rates,
+                attitude,
+                *rates,
                 lat,
                 lon,
                 alt,
@@ -282,6 +373,27 @@ class Px4MavlinkController(Component):
                 yacc_mg,
                 zacc_mg,
             )
+            updated["gps"] = gps_t
+
+        self._sent.update(updated)
+        # HIL_SENSOR every tick, which marks a sensor's fields updated only on a new sample of it, as PX4's Gazebo
+        # Classic bridge does: PX4 publishes a sensor only on a message that marks its fields, so at its rate.
+        self.proto.hil_sensor_send(
+            time_usec,
+            *clamped_acc,
+            *gyro,
+            *field,
+            pressure,
+            0.0,
+            altitude,
+            temperature,
+            fields,
+            0,
+        )
+        # HIL_GPS, plus the ground-truth HIL_STATE_QUATERNION, with each new sample of the receiver, so at its rate.
+        if gps_args is not None:
+            self.proto.hil_gps_send(*gps_args, id=0, yaw=0)
+            self.proto.hil_state_quaternion_send(*state_args)
 
         # Block for actuator controls, the lockstep. None on timeout -> run ends.
         msg = self.mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=timeout)

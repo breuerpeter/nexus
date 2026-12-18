@@ -124,9 +124,12 @@ A [peer](../design/concepts.md#peer) is a process outside the process of the loo
 starts and stops: a container, a virtual machine, or a bare process. It fills the
 [`Peer`](../reference/api/components.md) contract. `start` blocks until the process runs, or raises
 naming why. `stop` is idempotent. `alive` says whether the process still runs, and `artifacts` names
-the files it leaves. The run owns every address a peer uses and hands the peer its ports, so two runs
+the files it leaves. The loop calls `alive` during setup and on every steady tick, so `alive` must be
+non-blocking. Optional `confirm_alive` runs one bounded fresh check on terminal ticks or when a host
+stage reports loss, and optional `lost_reason` separates lost monitoring from a clean exit. The run
+owns every address a peer uses and hands the peer its ports, so two runs
 on one machine never collide. A link that leaves the run shows in `sim.ports`, and the death of a
-peer reaches the loop through its link.
+peer reaches the loop through `alive` or its link.
 
 A vehicle declares a peer with a schema of its own, on a `Scope` of its own under the root prim.
 The registry maps the schema to the peer's class, as it maps a component's. The schema states no
@@ -178,7 +181,8 @@ its `name`, the peer's kind, and `run_options`, what its container runs: the ima
 the other keywords of the docker SDK's `containers.run`. The class does the rest. It removes a
 leftover container of the peer's name, then runs the container under that name with the label
 `nexus.peer=<name>`. It streams the console into `<name>/console.log` in the run's folder. It
-removes the container at `stop`, and reads `alive` from the daemon. A peer that ships its own build
+removes the container at `stop`, and watches container liveness on a background thread so per-tick
+`alive` never blocks the loop. A peer that ships its own build
 context builds its image with `ensure_image`. That tags the image by a hash of the folder, so it
 builds once per machine and again when the folder changes.
 

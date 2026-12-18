@@ -1,7 +1,7 @@
 # Headless CPU testing and label-free CI
 
 Status: accepted.
-Rollout: planned across Waves 0 through 2. Not on `main` yet.
+Rollout: `use_mujoco_cpu=True` and `MuJoCo` contact ownership landed in Wave 0. `StubRenderBackend` and three-tier `ci-gate` remain planned across Waves 1 and 2.
 
 ## Context
 

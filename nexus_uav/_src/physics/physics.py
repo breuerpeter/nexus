@@ -6,11 +6,13 @@ elements add to before ``step``, and the joint efforts the actuators add into th
 ``newton.Control``; ``step`` steps the solver.
 
 **The solver is configurable** via ``cfg["physics"]["solver"]``: ``mujoco``, the default, is the
-high-fidelity contact solver the Software In The Loop (SITL) path uses and the determinism authority
-on CPU; the gradient-capable ``semi_implicit`` / ``featherstone`` integrators stay selectable, though the
-gradient examples step their own recorded rollout of the same vehicle, since ``mujoco-warp`` isn't
-differentiable, see ``nexus_uav/examples/_lib/articulated.py``. All three share the ``solver.step(state_in,
-state_out, control, contacts, dt)`` signature, so only the constructor differs.
+high-fidelity contact solver the Software In The Loop (SITL) path uses. On CPU (``--device cpu``) it steps
+native float64 MuJoCo-C (``use_mujoco_cpu=True``), which is bit-exact across CPU runs and serves as the
+determinism authority; on CUDA (``--device cuda``) it steps float32 ``mujoco-warp``. The gradient-capable
+``semi_implicit`` and ``featherstone`` integrators stay selectable, though the gradient examples step their own
+recorded rollout of the same vehicle, since ``mujoco-warp`` isn't differentiable, see
+``nexus_uav/examples/_lib/articulated.py``. All three share the ``solver.step(state_in, state_out, control,
+contacts, dt)`` signature, so only the constructor differs.
 
 **One class, three regimes**, selected by ``cfg["physics"]``, so the production runtime and the
 standalone Model Predictive Control (MPC) examples drive the same ``reset``, ``clear_forces`` and ``step``:
@@ -57,25 +59,61 @@ STABILIZE_MIN_STEPS = 10
 STABILIZE_MAX_STEPS = 10000
 
 
-def make_solver(name: str, model, *, njmax: int = 224):
-    """Construct a Newton solver by config name: the only solver-specific code.
+def make_solver(
+    name: str,
+    model,
+    *,
+    njmax: int = 224,
+    use_mujoco_cpu: bool | None = None,
+    use_mujoco_contacts: bool = True,
+):
+    """Construct a Newton solver by config name and report whether it needs Newton's ``model.collide()``.
 
-    ``mujoco`` is the default contact solver, for SITL + the CPU determinism authority;
-    ``semi_implicit`` / ``featherstone`` are the gradient-capable integrators used by the
-    differentiable design-optimization rollout. All expose the same ``step`` signature.
+    Returns:
+        tuple[newton.solvers.SolverBase, bool]: ``(solver, needs_newton_contacts)``. For ``mujoco``, when
+        ``use_mujoco_cpu`` is ``None`` it enables native float64 MuJoCo-C on CPU whenever ``use_mujoco_contacts``
+        is ``True`` (and uses ``mujoco-warp`` when ``use_mujoco_contacts`` is ``False`` or on CUDA), and
+        ``needs_newton_contacts`` is ``not use_mujoco_contacts``.
+        ``semi_implicit`` and ``featherstone`` are the gradient-capable integrators used by the differentiable
+        design-optimization rollout; all expose the same ``step`` signature.
     """
     name = (name or "mujoco").lower()
     if name == "mujoco":
-        return newton.solvers.SolverMuJoCo(model, njmax=njmax)
+        mujoco_contacts = bool(use_mujoco_contacts)
+        if use_mujoco_cpu is None:
+            cpu_backend = bool(model.device.is_cpu) and mujoco_contacts
+        else:
+            if isinstance(use_mujoco_cpu, str):
+                raise TypeError(f"use_mujoco_cpu must be a bool or None, got {type(use_mujoco_cpu).__name__}")
+            cpu_backend = bool(use_mujoco_cpu)
+            if cpu_backend and not model.device.is_cpu:
+                raise ValueError("use_mujoco_cpu=True requires a CPU model")
+            if cpu_backend and not mujoco_contacts:
+                raise ValueError("use_mujoco_cpu=True requires use_mujoco_contacts=True")
+        solver = newton.solvers.SolverMuJoCo(
+            model,
+            njmax=njmax,
+            use_mujoco_cpu=cpu_backend,
+            use_mujoco_contacts=mujoco_contacts,
+        )
+        return solver, not mujoco_contacts
     if name in ("semi_implicit", "semi-implicit", "semiimplicit"):
-        return newton.solvers.SolverSemiImplicit(model)
+        return newton.solvers.SolverSemiImplicit(model), True
     if name == "featherstone":
-        return newton.solvers.SolverFeatherstone(model)
+        return newton.solvers.SolverFeatherstone(model), True
     raise ValueError(f"unknown physics solver {name!r} (expected mujoco|semi_implicit|featherstone)")
 
 
 class NewtonPhysics:
-    def __init__(self, *, vehicle_usd=None, model=None, cfg: dict, njmax: int = 224):
+    def __init__(
+        self,
+        *,
+        vehicle_usd=None,
+        model=None,
+        cfg: dict,
+        njmax: int = 224,
+        use_mujoco_cpu: bool | None = None,
+    ):
         self.cfg = cfg
         phys = cfg["physics"]
         self.sim_dt = phys["dt"]
@@ -112,14 +150,22 @@ class NewtonPhysics:
 
         solver_name = phys.get("solver", "mujoco")
         logger.info(f"physics solver: {solver_name}")
-        self.solver = make_solver(solver_name, self.model, njmax=njmax)
+        solver_cpu = phys.get("use_mujoco_cpu") if use_mujoco_cpu is None else use_mujoco_cpu
+        mujoco_contacts = phys.get("use_mujoco_contacts", True)
+        self.solver, self._newton_collide = make_solver(
+            solver_name,
+            self.model,
+            njmax=njmax,
+            use_mujoco_cpu=solver_cpu,
+            use_mujoco_contacts=mujoco_contacts,
+        )
         self.state0 = self.model.state()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
         self.state1 = self.model.state()
         self.control = self.model.control() if self.articulated else None
         # The plant's outputs, a PoseTwist per body and a struct per joint, which the state stage writes.
         self.outputs = Outputs(self.model, self.state0)
-        self.contacts = self.model.collide(self.state0) if self.contacts_on else None
+        self.contacts = self.model.collide(self.state0) if self.contacts_on and self._newton_collide else None
         self.base_index = self._find_base()
         # The base body's label, the leaf of its model label when unique: Sim's default vehicle entity,
         # ``sim[f"vehicle/body/{sim.base_body}"]``, and the Recorder's key for its history.
@@ -185,7 +231,7 @@ class NewtonPhysics:
 
     def step(self, state, dt):
         """Step the solver, which consumes the actuators' ``joint_f`` and the force elements' ``body_f`` in one solve."""
-        contacts = self.model.collide(state) if self.contacts_on else None
+        contacts = self.model.collide(state) if self.contacts_on and self._newton_collide else None
         self.solver.step(state, self.state1, self.control, contacts, dt)
         state.assign(self.state1)
         return state
@@ -241,7 +287,7 @@ class NewtonPhysics:
         linear_vel = float("inf")
         for i in range(STABILIZE_MAX_STEPS):
             self.state0.clear_forces()
-            self.contacts = self.model.collide(self.state0)
+            self.contacts = self.model.collide(self.state0) if self._newton_collide else None
             self.solver.step(self.state0, self.state1, self.control, self.contacts, self.sim_dt)
             self.state0.assign(self.state1)
             wp.synchronize()
