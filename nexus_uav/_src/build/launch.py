@@ -140,13 +140,10 @@ def _catalog_sources(cfg: dict, catalogs=None):
     """The catalog sources a self-assembled run loaded: explicit `catalogs`, else `cfg["catalogs"]`
     threaded by :func:`resolve_scenario`, else the catalogs :func:`catalog_sources` discovers.
     """
-    from nexus_uav._src.config.catalog import catalog_sources
+    from nexus_uav._src.config.catalog import CatalogSource, catalog_sources
 
-    if catalogs is not None:
-        return list(catalogs)
-    if "catalogs" in cfg:
-        return list(cfg["catalogs"])
-    return catalog_sources()
+    raw = catalogs if catalogs is not None else (cfg["catalogs"] if "catalogs" in cfg else catalog_sources())
+    return [item if isinstance(item, CatalogSource) else CatalogSource.model_validate(item) for item in raw]
 
 
 def resolve_scenario(
@@ -162,8 +159,8 @@ def resolve_scenario(
     hands the built loop to ``Sim._from_loop``.
 
     Checks every ``nexus.<name>.ref`` pin file beside the catalogs this run loaded so a stale pin file
-    fails self-assembled runs as loudly as ``build_from_launch``, and threads those catalog sources into
-    ``cfg["catalogs"]`` for :func:`required_sensors` and :func:`required`.
+    fails self-assembled runs as loudly as ``build_from_launch``, and threads those catalog sources as
+    plain dicts into ``cfg["catalogs"]`` for :func:`required_sensors` and :func:`required`.
     """
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
     registry = components if components is not None else Registry()
@@ -171,7 +168,7 @@ def resolve_scenario(
     pins.check(resolved.tested_config.catalogs, known)
     cfg = _scenario_from_receipt(resolved.tested_config.runtime)
     _thread_scene(cfg, resolved)
-    cfg["catalogs"] = list(resolved.tested_config.catalogs)
+    cfg["catalogs"] = [source.model_dump(mode="json") for source in resolved.tested_config.catalogs]
     return vehicle_usd, resolved, cfg
 
 
@@ -344,6 +341,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
     pins.check(sources, _known_peers(registry, [*_vehicle_peer_classes(usd, registry), *req_map.values()]))
     if not req_map:
         return {}, []
+    _check_clocks(list(req_map.values()), cfg.get("physics", {}).get("rtf", 0))
     run = {
         "instance": 0,
         "log_dir": run_folder(),

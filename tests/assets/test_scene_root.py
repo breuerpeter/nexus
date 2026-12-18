@@ -187,12 +187,13 @@ def test_finalize_and_author_origin_keeps_world_root_and_origin_layer_override(t
     assert world.origin(builder) == pytest.approx(override_geo)
 
 
-@pytest.mark.parametrize("shape", ["transformed-world", "multi-root"])
+@pytest.mark.parametrize("shape", ["transformed-world", "multi-root", "clean-root-noncanonical-physics"])
 def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path, shape):
-    """Normalizing a stage that already carries `/World/PhysicsScene` keeps it at `/World/PhysicsScene` so
+    """Normalizing a stage that already carries a `PhysicsScene` canonicalizes it to `/World/PhysicsScene` so
     authored origins survive and `origin_layer()` overrides them.
     """
     import newton
+    from pxr import UsdPhysics
 
     from nexus_uav._src.scene import ingest, world
     from nexus_uav.examples._lib.origin import origin_layer
@@ -203,11 +204,16 @@ def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path,
     root = UsdGeom.Xform.Define(stage, "/World")
     if shape == "transformed-world":
         root.AddRotateXOp().Set(90.0)
-    else:
+    elif shape == "multi-root":
         UsdGeom.Xform.Define(stage, "/Extra")
     _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
     stage.SetDefaultPrim(root.GetPrim())
-    assert scene_root.author_origin(stage, authored_geo) == "/World/PhysicsScene"
+    if shape == "clean-root-noncanonical-physics":
+        phys = UsdPhysics.Scene.Define(stage, "/World/Physics").GetPrim()
+        phys.AddAppliedSchema("NexusSceneAPI")
+        phys.CreateAttribute("nexus:geodeticOrigin", Sdf.ValueTypeNames.Double3).Set(Gf.Vec3d(*authored_geo))
+    else:
+        assert scene_root.author_origin(stage, authored_geo) == "/World/PhysicsScene"
     stage.Save()
 
     pkg = tmp_path / f"{shape}.usdz"
@@ -216,6 +222,7 @@ def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path,
     reopened = Usd.Stage.Open(str(pkg))
     assert str(reopened.GetDefaultPrim().GetPath()) == "/World"
     assert not reopened.GetPrimAtPath("/World/Asset/PhysicsScene").IsValid()
+    assert not reopened.GetPrimAtPath("/World/Physics").IsValid()
     scene_prim = reopened.GetPrimAtPath("/World/PhysicsScene")
     assert scene_prim.IsValid()
     assert scene_prim.GetTypeName() == "PhysicsScene"
@@ -300,3 +307,38 @@ def test_package_scene_bundles_parent_relative_textures_after_source_deletion(tm
     packed_tex = opened.GetPrimAtPath("/World/Asset/Looks/ground/Tex").GetAttribute("inputs:file").Get()
     assert packed_tex.resolvedPath
     assert packed_tex.resolvedPath.endswith("ground.png]")
+
+
+def test_package_scene_normalizes_sublayered_geometry_without_mutating_source(tmp_path):
+    """Packaging a root layer that sublayers `geometry.usda` defining `/Terrain` moves `/Terrain` under `/World`
+    in the output package without touching the source layers, and resolves after deleting the source tree.
+    """
+    src_root = tmp_path / "source"
+    src_root.mkdir()
+    geo = src_root / "geometry.usda"
+    geo_stage = Usd.Stage.CreateNew(str(geo))
+    UsdGeom.Mesh.Define(geo_stage, "/Terrain")
+    geo_stage.Save()
+    geo_before = geo.read_text()
+
+    raw = src_root / "site.usda"
+    stage = Usd.Stage.CreateNew(str(raw))
+    stage.GetRootLayer().subLayerPaths.append("./geometry.usda")
+    _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
+    stage.Save()
+    raw_before = raw.read_text()
+
+    pkg = tmp_path / "site.usdz"
+    assert scene_root.main([str(raw), "--out", str(pkg)]) == 0
+    assert raw.read_text() == raw_before
+    assert geo.read_text() == geo_before
+
+    shutil.rmtree(src_root)
+    assert not src_root.exists()
+
+    opened = Usd.Stage.Open(str(pkg))
+    assert str(opened.GetDefaultPrim().GetPath()) == "/World"
+    assert [str(p.GetPath()) for p in opened.GetPseudoRoot().GetChildren()] == ["/World"]
+    assert opened.GetPrimAtPath("/World/Terrain").IsValid()
+    assert not opened.GetPrimAtPath("/Terrain").IsValid()
+    assert opened.GetPrimAtPath("/World/Asset/site/mesh").IsValid()

@@ -483,15 +483,19 @@ def test_a_stale_kit_pin_file_fails_self_assembled_runs_too(daemon, tmp_path, mo
 
 def test_resolve_scenario_accepts_pin_for_sensor_required_peer(daemon, tmp_path, monkeypatch):
     """A pin file for a peer required by a sensor class without a peer schema passes
-    `resolve_scenario` and reaches the started peer through `required`.
+    `resolve_scenario` and reaches the started peer through `required`, while preserving plain JSON
+    `cfg` data and enforcing peer clock rules.
     """
+    import json
+
+    from nexus_uav._src.core.errors import RunError
 
     class RadarSensor:
         requires = ("radar",)
 
     class RadarPeer:
         name = "radar"
-        clock = "free"
+        clock = "on_request"
 
         def __init__(self, *, pin=None, **kw):
             self.pin = pin
@@ -511,12 +515,16 @@ def test_resolve_scenario_accepts_pin_for_sensor_required_peer(daemon, tmp_path,
         def alive(self):
             return self.started and not self.stopped
 
+    class FreeRadarPeer(RadarPeer):
+        clock = "free"
+
     project = _project(tmp_path, monkeypatch, **{"nexus.radar.ref": "radar@1.0\n"})
     vehicle_path = sv.vehicle(tmp_path, CAMERA, px4=False)
     launch = LaunchConfig.from_dict({"vehicle": vehicle_path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
     registry = sv.components(NexusCameraAPI=RadarSensor, radar=RadarPeer)
 
     vehicle_usd, _resolved, cfg = L.resolve_scenario(launch, components=registry)
+    assert json.loads(json.dumps(cfg))["catalogs"] == cfg["catalogs"]
     needed, started = L.required(vehicle_usd, cfg, components=registry)
     try:
         assert needed["radar"].started is True
@@ -525,6 +533,10 @@ def test_resolve_scenario_accepts_pin_for_sensor_required_peer(daemon, tmp_path,
     finally:
         for peer in started:
             peer.stop()
+
+    free_registry = sv.components(NexusCameraAPI=RadarSensor, radar=FreeRadarPeer)
+    with pytest.raises(RunError, match="real-time factor"):
+        L.required(vehicle_usd, cfg, components=free_registry)
 
 
 def test_self_assembled_runs_validate_only_their_loaded_catalogs(daemon, tmp_path, monkeypatch):

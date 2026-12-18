@@ -678,12 +678,14 @@ def test_atomic_write_keeps_existing_matrix_when_benchmark_out_fails(tmp_path, m
     assert bad_bench_out.is_dir()
 
 
-def test_benchmark_cell_render_evidence_reads_ovrtx_peer_and_image_writes():
-    """`benchmark_cell._render_evidence` reports observed ovrtx backend and emitted camera frame writes."""
+def test_benchmark_cell_render_evidence_reads_ovrtx_peer_and_image_writes(tmp_path):
+    """`benchmark_cell._render_evidence` requires a started `RenderStage` and rejects `RenderStageFake`."""
     import types
 
     import nexus_uav as nx
     from nexus_uav._src.core.signals import HostBuffer, Signal
+    from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+    from nexus_uav._src.vehicle.sensors.rtx.stage import RenderStage
 
     cell_spec = importlib.util.spec_from_file_location("benchmark_cell", ROOT / "scripts" / "ci" / "benchmark_cell.py")
     cell_mod = importlib.util.module_from_spec(cell_spec)
@@ -696,13 +698,29 @@ def test_benchmark_cell_render_evidence_reads_ovrtx_peer_and_image_writes():
     imu_sig.buffer = HostBuffer()
     imu_sig.buffer.writes = 999
 
+    real_stage = RenderStage(vehicle_file=str(tmp_path / "vehicle.usda"), log_dir=tmp_path)
+    real_stage._ovrtx = types.SimpleNamespace()
     ovrtx_sim = types.SimpleNamespace(
-        artifacts=lambda: {"rrd": "/tmp/a.rrd", "ovrtx_log": "/tmp/ovrtx/console.log"},
-        _orch=types.SimpleNamespace(
-            peers=[types.SimpleNamespace(name="ovrtx")], signals={"cam": cam_sig, "imu": imu_sig}
-        ),
+        artifacts=lambda: {"rrd": "/tmp/a.rrd", **real_stage.artifacts()},
+        _orch=types.SimpleNamespace(peers=[real_stage], signals={"cam": cam_sig, "imu": imu_sig}),
     )
     assert cell_mod._render_evidence(ovrtx_sim) == ("ovrtx", 17)
+
+    # An unstarted RenderStage (never loaded ovrtx) reports no render evidence.
+    unstarted = RenderStage(vehicle_file=str(tmp_path / "vehicle.usda"), log_dir=tmp_path)
+    unstarted_sim = types.SimpleNamespace(
+        artifacts=lambda: {"rrd": "/tmp/a.rrd", **unstarted.artifacts()},
+        _orch=types.SimpleNamespace(peers=[unstarted], signals={"cam": cam_sig}),
+    )
+    assert cell_mod._render_evidence(unstarted_sim) == (None, 0)
+
+    # The shipped RenderStageFake shares name='ovrtx' and emits camera frames, but must not count as ovrtx.
+    fake_stage = RenderStageFake(vehicle_file=str(tmp_path / "vehicle.usda"))
+    fake_sim = types.SimpleNamespace(
+        artifacts=lambda: {"rrd": "/tmp/a.rrd"},
+        _orch=types.SimpleNamespace(peers=[fake_stage], signals={"cam": cam_sig, "imu": imu_sig}),
+    )
+    assert cell_mod._render_evidence(fake_sim) == (None, 0)
 
     physics_sim = types.SimpleNamespace(
         artifacts=lambda: {"rrd": "/tmp/a.rrd"},

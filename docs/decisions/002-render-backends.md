@@ -9,7 +9,7 @@ Maintaining the Omniverse Kit container peer carries bespoke bridge code, a heav
 
 ## Decision
 
-Retire the Omniverse Kit render peer and isolate all rendering behind one `RenderBackend` protocol with zero-copy DLPack device tensors:
+Retire the Omniverse Kit renderer and isolate all rendering behind one `RenderBackend` protocol with zero-copy DLPack device tensors:
 
 - `StubRenderBackend` inside `nexus-core`: pure-CPU synthetic test-pattern and wall-clock frames for protocol and streaming tests on standard CPU runners.
 - `nexus-render-optix`: wraps Newton's ray-traced camera sensor and `warp-optix` ray casting for high-throughput multi-environment RL color, depth, and geometric LiDAR.
@@ -19,6 +19,6 @@ All three backends read the same Universal Scene Description (USD) camera and Li
 
 ## Consequences
 
-- Deleting Kit removes its container peer, custom render link, and their ongoing maintenance burden.
+- Deleting Kit removes its container process, custom bridge, and their ongoing maintenance burden.
 - Protocol, camera-control, and video-pipeline tests no longer need a GPU or shader cache.
 - Upstream NVIDIA rendering changes stay confined to single-module adapters rather than leaking into sensors or core loops.

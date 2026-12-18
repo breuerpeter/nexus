@@ -51,3 +51,6 @@ tokens:
   - 'catalogs? (?:in )?layers?'
   - 'CatalogLayer'
   - 'seed (?:rows?|exchanges?)'
+  - 'Kit (?:render )?peers?'
+  - 'render links?'
+  - 'NexusKitPeerAPI'

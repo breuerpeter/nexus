@@ -139,16 +139,24 @@ def _fly_inspection(sim) -> bool:
 
 def _render_evidence(sim) -> tuple[str | None, int]:
     """Observed render backend and emitted camera frame count from the completed run."""
+    from nexus_uav._src.vehicle.sensors.rtx.stage import RenderStage
+
     artifacts = sim.artifacts() or {}
     orch = getattr(sim, "_orch", None)
     peers = getattr(orch, "peers", ()) if orch is not None else ()
-    used_ovrtx = "ovrtx_log" in artifacts or any(getattr(peer, "name", None) == "ovrtx" for peer in peers)
-    renderer = "ovrtx" if used_ovrtx else None
+    used_ovrtx = any(
+        isinstance(peer, RenderStage)
+        and getattr(peer, "_ovrtx", None) is not None
+        and (peer.log_path is None or "ovrtx_log" in artifacts)
+        for peer in peers
+    )
+    if not used_ovrtx:
+        return None, 0
     signals = getattr(orch, "signals", {}) if orch is not None else {}
     rendered_frames = sum(
         int(getattr(signal.buffer, "writes", 0)) for signal in signals.values() if signal.type is nx.Image
     )
-    return renderer, rendered_frames
+    return "ovrtx", rendered_frames
 
 
 def main() -> int:

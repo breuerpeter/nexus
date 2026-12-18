@@ -161,8 +161,9 @@ def main(argv=None) -> None:
 
         lat0, lon0, alt0 = (float(v) for v in args.origin.split(","))
         r_earth = 6371008.8
-        lat = lat0 + math.degrees(y / r_earth)
-        lon = lon0 + math.degrees(x / (r_earth * math.cos(math.radians(lat0))))
+        # World +x is north and +y is west, matching the runtime geodetic convention.
+        lat = lat0 + math.degrees(x / r_earth)
+        lon = lon0 + math.degrees(-y / (r_earth * math.cos(math.radians(lat0))))
         print(
             "scene's origin:       uv run python scripts/assets/author_scene_origin.py "
             f"{args.usd} <out.usdz> --origin {lat:.6f},{lon:.6f},{alt0 + z:.1f}"

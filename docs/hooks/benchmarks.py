@@ -61,9 +61,9 @@ _RTX_RENDERER = "ovrtx"
 
 
 def _is_ovrtx_cell(cell: dict) -> bool:
-    """Whether an RTX cell records an in-process ovrtx run rather than a legacy Kit run."""
+    """Whether an RTX cell records an in-process ovrtx run with observed positive camera frames."""
     frames = cell.get("rendered_frames")
-    has_frames = frames is None or (type(frames) is int and frames > 0)
+    has_frames = type(frames) is int and frames > 0
     return bool(cell.get("renders")) and cell.get("renderer") == _RTX_RENDERER and "kit" not in cell and has_frames
 
 

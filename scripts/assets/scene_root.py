@@ -18,10 +18,9 @@ Every scene asset ships as one self-contained ``.usdz`` whose root layer obeys:
 from __future__ import annotations
 
 import argparse
-import os
-import shutil
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 # The plain lit sky, dome + sun: the values the runtime's _add_sky used to author per run.
@@ -112,7 +111,6 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
     stage = Usd.Stage.Open(str(usd_path))
     if stage is None:
         raise ValueError(f"could not open USD stage: {usd_path}")
-    layer = stage.GetRootLayer()
 
     roots = list(stage.GetPseudoRoot().GetChildren())
     clean_single_root = (
@@ -140,62 +138,47 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
         for p in roots:
             if not (editor.ReparentPrim(p, new_root) and editor.ApplyEdits()):
                 raise RuntimeError(f"namespace re-root failed for {usd_path}")
-        # Keep an existing PhysicsScene at /<root_name>/PhysicsScene so override layers such as
-        # origin_layer() keep matching its authored nexus:geodeticOrigin.
-        canonical_scene = f"{root_path}/PhysicsScene"
-        physics_scenes = [p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene)]
-        if len(physics_scenes) == 1 and str(physics_scenes[0].GetPath()) != canonical_scene:
-            if not (
-                editor.MovePrimAtPath(physics_scenes[0].GetPath(), Sdf.Path(canonical_scene)) and editor.ApplyEdits()
-            ):
-                raise RuntimeError(f"namespace PhysicsScene move failed for {usd_path}")
+
+    # Canonicalize any single existing PhysicsScene to /<root_name>/PhysicsScene regardless of
+    # whether the root needed moving, so override layers such as origin_layer() always match it.
+    canonical_scene = f"{root_path}/PhysicsScene"
+    physics_scenes = [p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene)]
+    if len(physics_scenes) == 1 and str(physics_scenes[0].GetPath()) != canonical_scene:
+        scene_editor = Usd.NamespaceEditor(stage)
+        if not (
+            scene_editor.MovePrimAtPath(physics_scenes[0].GetPath(), Sdf.Path(canonical_scene))
+            and scene_editor.ApplyEdits()
+        ):
+            raise RuntimeError(f"namespace PhysicsScene move failed for {usd_path}")
 
     stage.SetDefaultPrim(stage.GetPrimAtPath(root_path))
     if sky:
         author_sky(stage, root_path)
-    layer.Save()
+    stage.Save()
     return root_path
 
 
 def _package_scene(usd: Path, out: Path, *, root_name: str, sky: bool) -> str:
-    """Normalize a copy of ``usd`` and package it into ``out`` without modifying ``usd``."""
+    """Normalize an isolated copy of ``usd`` and its layer stack, then package it into ``out``."""
     from pxr import Sdf, UsdUtils
 
     src = usd.resolve()
     dest = out.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # Keep the working copy in src.parent so relative asset paths (including ../) resolve in the
-    # original directory context, and pass firstLayerName=src.name for a clean root inside .usdz.
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{src.stem}.", suffix=src.suffix, dir=src.parent)
-        os.close(fd)
-        staged = Path(tmp_name)
-        tmp_ctx = None
-    except OSError:
-        tmp_ctx = tempfile.TemporaryDirectory()
-        staged = Path(tmp_ctx.name) / src.name
-    try:
-        shutil.copy2(src, staged)
-        if tmp_ctx is not None:
-            layer = Sdf.Layer.FindOrOpen(str(staged))
-            if layer is not None:
-
-                def _absolutize(asset_path: str) -> str:
-                    if not asset_path or Path(asset_path).is_absolute() or "://" in asset_path:
-                        return asset_path
-                    candidate = (src.parent / asset_path).resolve()
-                    return str(candidate) if candidate.exists() else asset_path
-
-                UsdUtils.ModifyAssetPaths(layer, _absolutize)
-                layer.Save()
-        root_path = finalize_scene_layer(str(staged), root_name=root_name, sky=sky)
-        if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(str(staged)), str(dest), firstLayerName=src.name):
-            raise RuntimeError(f"usdz packaging failed for {usd}")
-    finally:
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
+    with tempfile.TemporaryDirectory() as tmp:
+        if src.suffix.lower() == ".usdz":
+            with zipfile.ZipFile(src) as package:
+                package.extractall(tmp)
+                first_layer = package.namelist()[0]
+            staged = Path(tmp) / first_layer
         else:
-            staged.unlink(missing_ok=True)
+            if not UsdUtils.LocalizeAsset(Sdf.AssetPath(str(src)), tmp):
+                raise RuntimeError(f"asset localization failed for {usd}")
+            first_layer = src.name
+            staged = Path(tmp) / src.name
+        root_path = finalize_scene_layer(str(staged), root_name=root_name, sky=sky)
+        if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(str(staged)), str(dest), firstLayerName=first_layer):
+            raise RuntimeError(f"usdz packaging failed for {usd}")
     return root_path
 
 
