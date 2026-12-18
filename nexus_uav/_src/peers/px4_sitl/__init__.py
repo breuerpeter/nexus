@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 
 HIL_PORT = 4560
 """The TCP port of instance 0's HIL link: the sim listens, PX4 dials."""
@@ -46,12 +47,50 @@ _SERIAL_RATE_PARAMS = frozenset({"MAV_1_RATE", "MAV_2_RATE"})
 
 
 def _parse_int(name: str, value: object) -> int:
-    """Parse ``value`` as an exact integer string for integer PX4 parameter ``name``."""
+    """Parse ``value`` as an exact integer (accepting integral floats such as ``2.0``) for PX4 parameter ``name``."""
+    if isinstance(value, bool):
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
     raw = str(value).strip()
     try:
-        return int(raw)
-    except ValueError:
+        parsed = Decimal(raw)
+    except InvalidOperation:
         raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer") from None
+    if not parsed.is_finite() or parsed != parsed.to_integral_value():
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
+    return int(parsed)
+
+
+def normalize_param(name: str, value: object) -> str:
+    """Check one PX4 boot parameter and return its canonical string form.
+
+    Integer serial MAVLink parameters (``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_1_RATE`` and ``MAV_2_RATE``) normalize
+    integral floats such as ``2.0`` to ``"2"`` so Universal Scene Description (USD) layers and PX4's
+    ``param set-default`` receive integers.
+    """
+    key = str(name)
+    if not _PARAM_NAME.fullmatch(key):
+        raise ValueError(f"the PX4 parameter name {name!r} isn't 1 to 16 letters, digits and underscores")
+    if isinstance(value, bool):
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a number")
+    try:
+        float(str(value))
+    except ValueError:
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a number") from None
+    if key in _SERIAL_MODE_PARAMS:
+        mode = _parse_int(key, value)
+        if mode not in _MAV_MODES:
+            raise ValueError(
+                f"the value {value!r} of the PX4 parameter {key} isn't a valid MAVLink mode (0..{_MAV_MODES.stop - 1})"
+            )
+        return str(mode)
+    if key in _SERIAL_RATE_PARAMS:
+        rate = _parse_int(key, value)
+        if not 0 <= rate <= _MAV_RATE_MAX:
+            raise ValueError(
+                f"the value {value!r} of the PX4 parameter {key} isn't a valid MAVLink data rate (0..{_MAV_RATE_MAX})"
+            )
+        return str(rate)
+    return str(value).strip()
 
 
 def check_param(name: str, value: object) -> None:
@@ -65,25 +104,7 @@ def check_param(name: str, value: object) -> None:
         ValueError: The name isn't 1 to 16 letters, digits and underscores, the value isn't a number, or a serial
             MAVLink mode or rate parameter is out of range; the message names the entry.
     """
-    key = str(name)
-    if not _PARAM_NAME.fullmatch(key):
-        raise ValueError(f"the PX4 parameter name {name!r} isn't 1 to 16 letters, digits and underscores")
-    try:
-        float(str(value))
-    except ValueError:
-        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a number") from None
-    if key in _SERIAL_MODE_PARAMS:
-        mode = _parse_int(key, value)
-        if mode not in _MAV_MODES:
-            raise ValueError(
-                f"the value {value!r} of the PX4 parameter {key} isn't a valid MAVLink mode (0..{_MAV_MODES.stop - 1})"
-            )
-    elif key in _SERIAL_RATE_PARAMS:
-        rate = _parse_int(key, value)
-        if not 0 <= rate <= _MAV_RATE_MAX:
-            raise ValueError(
-                f"the value {value!r} of the PX4 parameter {key} isn't a valid MAVLink data rate (0..{_MAV_RATE_MAX})"
-            )
+    normalize_param(name, value)
 
 
 def parse_params(authored: Sequence[str] = ()) -> dict[str, str]:
@@ -97,8 +118,7 @@ def parse_params(authored: Sequence[str] = ()) -> dict[str, str]:
         name, sep, value = entry.partition("=")
         if not (sep and name.strip() and value.strip()):
             raise ValueError(f"NexusPx4SitlAPI authors the nexus:params entry {entry!r}, which isn't name=value")
-        check_param(name.strip(), value.strip())
-        params[name.strip()] = value.strip()
+        params[name.strip()] = normalize_param(name.strip(), value.strip())
     return params
 
 

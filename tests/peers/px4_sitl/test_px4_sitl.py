@@ -936,3 +936,59 @@ def test_a_relative_nexus_cache_dir_mounts_the_px4_store_from_an_absolute_path(d
     _peer(tree, tmp_path).start()
 
     assert _store(daemon) == str(work / "cache" / "px4_sitl" / "store" / "astro_max" / "0")
+
+
+def test_strip_gcs_mavlink_handles_multiline_commands_and_rejects_remaining_gcs_refs(tmp_path):
+    """Multi-line ground-station `mavlink start` commands drop cleanly, and unhandled `$udp_gcs_port_local` commands fail."""
+    from nexus_uav._src.peers.px4_sitl.runner import _strip_gcs_mavlink
+
+    multiline = tmp_path / "px4-rc.mavlink"
+    multiline.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        'if [ -n "$iface" ]; then\n'
+        "    mavlink start -x -u $udp_gcs_port_local -r 4000000 -m onboard\n"
+        "else\n"
+        "    mavlink start -x \\\n"
+        "        -u $udp_gcs_port_local -r 4000000 -f\n"
+        "fi\n"
+        "mavlink start -x -u $udp_offboard_port_local -r 4000000 -m onboard -o $udp_offboard_port_remote\n"
+    )
+    filtered = _strip_gcs_mavlink(multiline)
+    assert "udp_gcs_port_local=$((18570+px4_instance))" in filtered
+    assert "$udp_gcs_port_local" not in filtered
+    assert "$udp_offboard_port_local" in filtered
+    filtered_path = tmp_path / "px4-rc.filtered"
+    filtered_path.write_text(filtered)
+    subprocess.run(["sh", "-n", str(filtered_path)], check=True)
+
+    unhandled = tmp_path / "px4-rc.unhandled"
+    unhandled.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "mavlink start -x -u $udp_gcs_port_local -r 4000000\n"
+        "custom_bridge --port $udp_gcs_port_local\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(unhandled)
+
+
+def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions():
+    """Integral float overrides such as `2.0` normalize to integers for Universal Scene Description (USD) and PX4 while fractional values still fail."""
+    import types
+
+    from nexus_uav._src.peers.px4_sitl import parse_params
+    from nexus_uav._src.peers.px4_sitl.replay import log_params
+
+    assert parse_params(["MAV_1_MODE=2.0", "MAV_1_RATE=150000.0"]) == {
+        "MAV_1_MODE": "2",
+        "MAV_1_RATE": "150000",
+    }
+    fake_log = types.SimpleNamespace(initial_parameters={"MPC_XY_VEL_MAX": 5.0})
+    resolved = log_params(fake_log, {"MAV_1_MODE": 2.0, "MAV_1_RATE": 150000.0})
+    assert resolved["MAV_1_MODE"] == 2 and type(resolved["MAV_1_MODE"]) is int
+    assert resolved["MAV_1_RATE"] == 150000 and type(resolved["MAV_1_RATE"]) is int
+    assert resolved["MPC_XY_VEL_MAX"] == 5.0
+
+    with pytest.raises(ValueError, match="MAV_1_MODE"):
+        log_params(fake_log, {"MAV_1_MODE": 2.5})
+    with pytest.raises(ValueError, match="MAV_1_MODE"):
+        parse_params(["MAV_1_MODE=2.5"])

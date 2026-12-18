@@ -54,8 +54,9 @@ NAME = checkout.NAME  # the peer's kind: its label, its container's name and its
 _INSTANCE = "nexus.px4.instance"  # the label that carries the container's PX4 instance
 _OWNER = "nexus.owner"  # the label that carries the process that started the container
 IMAGE_DIR = Path(__file__).with_name("image")
-_GCS_START = re.compile(r'^\s*mavlink\s+start\b.*-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)')
-_GCS_STREAM = re.compile(r'^\s*mavlink\s+stream\b.*-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)')
+_GCS_START = re.compile(r'^\s*mavlink\s+start\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
+_GCS_STREAM = re.compile(r'^\s*mavlink\s+stream\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
+_GCS_PORT_REF = re.compile(r"\$\{?udp_gcs_port_local\}?(?![A-Za-z0-9_])")
 # Seconds PX4 gets to stop on its own: the logger closes the ULog on the way out, and a forced removal
 # would cut the file where the last write landed.
 STOP_GRACE_S = 10.0
@@ -411,23 +412,56 @@ class Px4Sitl(ContainerPeer):
         logger.info(f"Rerun: PX4's flight log {Path(ulog).name} added under {NAME}/logs")
 
 
+def _logical_shell_commands(text: str) -> list[str]:
+    """Group backslash-continued lines into complete shell commands while preserving raw line endings."""
+    commands: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines(keepends=True):
+        current.append(line)
+        if not line.rstrip("\r\n").endswith("\\"):
+            commands.append("".join(current))
+            current = []
+    if current:
+        commands.append("".join(current))
+    return commands
+
+
 def _strip_gcs_mavlink(source: Path) -> str:
     """Return PX4's ``px4-rc.mavlink`` with its stock UDP ground-station link and streams removed.
 
     Raises:
-        RuntimeError: ``source`` is missing or holds no ``mavlink start`` for ``$udp_gcs_port_local``, so suppressing
-            the stock link would silently leak UDP 14550 traffic.
+        RuntimeError: ``source`` is missing, holds no ``mavlink start`` for ``$udp_gcs_port_local``, or retains
+            any unstripped command referencing ``$udp_gcs_port_local``, so suppressing the stock link can never
+            silently leak UDP 14550 traffic.
     """
     if not source.is_file():
         raise RuntimeError(
             f"PX4 tree lacks {source}: cannot suppress PX4's stock UDP ground-station link for a vehicle with serial lines"
         )
-    lines = source.read_text().splitlines(keepends=True)
-    if not any(_GCS_START.match(line) for line in lines):
+    kept: list[str] = []
+    stripped_start = False
+    for raw_cmd in _logical_shell_commands(source.read_text()):
+        joined = re.sub(r"\\\r?\n", " ", raw_cmd)
+        indent = raw_cmd[: len(raw_cmd) - len(raw_cmd.lstrip(" \t"))]
+        if _GCS_START.match(joined):
+            stripped_start = True
+            kept.append(f"{indent}:\n")
+            continue
+        if _GCS_STREAM.match(joined):
+            kept.append(f"{indent}:\n")
+            continue
+        code = joined.split("#", 1)[0]
+        if _GCS_PORT_REF.search(code):
+            raise RuntimeError(
+                f"{source} retains unhandled `$udp_gcs_port_local` command {raw_cmd.strip()!r}: "
+                "cannot guarantee PX4's stock UDP ground-station link is suppressed"
+            )
+        kept.append(raw_cmd)
+    if not stripped_start:
         raise RuntimeError(
             f"{source} has no `mavlink start` for `$udp_gcs_port_local`: cannot suppress PX4's stock UDP ground-station link"
         )
-    return "".join(line for line in lines if not (_GCS_START.match(line) or _GCS_STREAM.match(line)))
+    return "".join(kept)
 
 
 def _storage_root(tree: Path) -> str:

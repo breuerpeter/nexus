@@ -33,7 +33,7 @@ from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.pins import PeerPin
 
-from . import OFFBOARD_PORT, check_param, checkout
+from . import OFFBOARD_PORT, checkout, normalize_param
 
 SKIPPED = {
     "CAL_*": "the real sensors' calibration: PX4 reports the simulated accelerometer, gyro and compass uncalibrated",
@@ -203,8 +203,10 @@ def log_params(log, delta: Mapping[str, float] | None) -> dict[str, float]:
         if not any(fnmatch.fnmatchcase(name, pattern) for pattern in SKIPPED)
     }
     params.update(delta or {})
-    for name, value in params.items():
-        check_param(name, value)
+    for name, value in list(params.items()):
+        normalized = normalize_param(name, value)
+        if normalized != str(value).strip():
+            params[name] = int(normalized)
     # With the sync on, PX4 shifts each incoming timestamp by an offset that drifts once the run is faster than
     # real time. It reads the parameter at boot.
     params["UXRCE_DDS_SYNCT"] = 0

@@ -208,7 +208,7 @@ class _Companion:
                         self.heartbeat = msg
                     self.heartbeats += 1
                 elif kind == "PARAM_VALUE" and msg.param_type == mavutil.mavlink.MAV_PARAM_TYPE_INT32:
-                    if self._system_id is None or msg.get_srcSystem() == self._system_id:
+                    if self._from_autopilot(msg):
                         param_id = (
                             msg.param_id.decode(errors="ignore") if isinstance(msg.param_id, bytes) else msg.param_id
                         ).rstrip("\x00")
@@ -267,7 +267,10 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
         end = _Companion(_end(companion), system_id=system_id)
         try:
             sim.wait_until(lambda: end.heartbeat is not None, sim_timeout=10.0)
-            last_req = -1.0
+            # Clear any unsolicited/cached value and send an explicit request first so the test verifies TX + RX.
+            end.params.pop("MAV_1_MODE", None)
+            end.request_param("MAV_1_MODE", target_system=system_id)
+            last_req = sim.time
 
             def param_replied() -> bool:
                 nonlocal last_req
