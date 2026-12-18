@@ -219,6 +219,31 @@ def test_added_lines_handles_inter_hunk_context_and_blank_empty(
     assert vale_added._parse_diff(unicode_ls) == {"x.md": {1, 2, 3}}
 
 
+def test_added_lines_preserves_bare_cr_and_spaced_filenames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end added_lines preserves bare carriage returns and paths containing spaces."""
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "cr.md").write_bytes(b"old\r text\n")
+    _git(tmp_path, "add", "cr.md")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    _git(tmp_path, "branch", "base")
+
+    (tmp_path / "cr.md").write_bytes(b"Updated line.\n")
+    (tmp_path / "multi_cr.md").write_bytes(b"one\r\r\ntwo\nthree\n")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "my guide.md").write_text("Hello world.\n", encoding="utf-8")
+    _git(tmp_path, "add", "cr.md", "multi_cr.md", "docs/my guide.md")
+    _git(tmp_path, "commit", "-q", "-m", "edit cr and add spaced path")
+
+    _isolate_process_git_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    vale_added = _load_vale_added()
+    assert vale_added.added_lines("base") == {
+        "cr.md": {1},
+        "multi_cr.md": {1, 2, 3},
+        "docs/my guide.md": {1},
+    }
+
+
 def test_parse_diff_fails_closed_on_unrecognized_header() -> None:
     """An unrecognized diff destination header raises RuntimeError instead of skipping the file."""
     vale_added = _load_vale_added()

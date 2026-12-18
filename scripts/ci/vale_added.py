@@ -39,7 +39,8 @@ _STRIPPED_GIT_ENV = frozenset(
 
 def _git(*args: str) -> str:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV}
-    return subprocess.run(["git", *args], env=env, capture_output=True, encoding="utf-8", check=True).stdout
+    # Capture bytes and decode directly so CPython's text-mode universal newlines never turn bare CR into LF.
+    return subprocess.run(["git", *args], env=env, capture_output=True, check=True).stdout.decode("utf-8")
 
 
 def _parse_diff(diff: str) -> dict[str, set[int]]:
@@ -70,7 +71,7 @@ def _parse_diff(diff: str) -> dict[str, set[int]]:
             if line == "+++ /dev/null":
                 path = None
             elif line.startswith("+++ b/"):
-                candidate = line[6:]
+                candidate = line[6:].removesuffix("\t")
                 path = candidate if Path(candidate).name not in EXCLUDED else None
             else:
                 raise RuntimeError(f"unrecognized diff header: {line!r}")
