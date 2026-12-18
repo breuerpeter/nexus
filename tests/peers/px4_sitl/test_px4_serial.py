@@ -10,9 +10,12 @@ of the pin tests and the network cut.
 
 import os
 import select
+import socket
+import struct
 import threading
 import time
 import tty
+from pathlib import Path
 
 import pytest
 
@@ -29,8 +32,9 @@ from pymavlink import mavutil
 import nexus_uav as nx
 import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
-from nexus_uav._src.peers.px4_sitl import checkout
+from nexus_uav._src.peers.px4_sitl import GCS_PORT, checkout
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav.px4 import OffboardClient
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
 
@@ -50,34 +54,118 @@ _NEEDS_TREE = pytest.mark.skipif(
 daemon = pins.daemon
 
 
+@pytest.fixture
+def isolated_px4_store(tmp_path, monkeypatch):
+    """Point PX4 at the pre-fetched tree while isolating its parameter store inside ``tmp_path``."""
+    assert _TREE is not None
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(_TREE))
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+
+
 def _end(companion: type):
     """The path of the companion's end of its serial line `autopilot`, as the build handed it, or `None`."""
     return dict(companion.built[0].get("serial") or {}).get("autopilot") if companion.built else None
 
 
-class _Companion:
-    """The far end of the serial link: a MAVLink peer on the companion's device, as its router would be. It
-    heartbeats as an onboard controller when asked, and its pump thread keeps the first heartbeat PX4 or its
-    fake sends back.
+def _sensors() -> str:
+    """The analytic sensor suite the pinned PX4 airframe flies on."""
+    return (
+        sv.prim("Imu", "NexusImuAPI")
+        + sv.prim("Mag", "NexusMagAPI", "float nexus:rate = 100")
+        + sv.prim("Baro", "NexusBaroAPI", "float nexus:rate = 50")
+        + sv.prim("Gps", "NexusGpsAPI", "float nexus:rate = 30")
+    )
+
+
+class _UdpSniffer:
+    """A pre-bound User Datagram Protocol (UDP) listener on port 14550 that records every raw datagram received across
+    boot and steady state and surfaces any listener or parser error instead of dying quietly.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, port: int = 14550):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock.bind(("0.0.0.0", port))
+        except OSError:
+            self._sock.close()
+            raise
+        self._sock.settimeout(0.05)
+        self._raw: list[tuple[tuple[str, int], bytes]] = []
+        self.error: Exception | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._pump, name="udp-14550-sniffer", daemon=True)
+        self._thread.start()
+
+    @property
+    def alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def raw_packets(self) -> list[tuple[tuple[str, int], bytes]]:
+        with self._lock:
+            return list(self._raw)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._sock.close()
+
+    def _pump(self) -> None:
+        parser = mavutil.mavlink.MAVLink(None)
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(4096)
+            except TimeoutError:
+                continue
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self.error = exc
+                return
+            with self._lock:
+                self._raw.append((addr, data))
+            try:
+                parser.parse_buffer(data)
+            except Exception as exc:
+                self.error = exc
+                return
+
+
+class _Companion:
+    """The far end of the serial link: a MAVLink peer on the companion's device, as its router would be.
+
+    Pass ``system_id`` to filter heartbeats and parameters to ``(system_id, MAV_COMP_ID_AUTOPILOT1)`` so forwarded
+    component messages never skew the autopilot heartbeat count.
+    """
+
+    def __init__(self, path: str, *, system_id: int | None = None):
         self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
         tty.setraw(self.fd)
+        self._system_id = system_id
         self.heartbeat = None
+        self.heartbeats = 0
+        self.params: dict[str, int] = {}
+        self._lock = threading.Lock()
         self._mav = mavutil.mavlink.MAVLink(
             os.fdopen(self.fd, "wb", buffering=0, closefd=False), srcSystem=1, srcComponent=191
         )
         self._parser = mavutil.mavlink.MAVLink(None)
+        self._parser.robust_parsing = True
+        self.error: Exception | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._pump, name="companion-end", daemon=True)
         self._thread.start()
 
     def send_heartbeat(self) -> None:
         """One heartbeat of an onboard controller, as a companion's router sends it."""
-        self._mav.heartbeat_send(
-            mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0
-        )
+        with self._lock:
+            self._mav.heartbeat_send(
+                mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0
+            )
+
+    def request_param(self, name: str, *, target_system: int) -> None:
+        """Send a ``PARAM_REQUEST_READ`` for ``name`` to PX4 over the serial link."""
+        with self._lock:
+            self._mav.param_request_read_send(target_system, mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1, name.encode(), -1)
 
     def wait(self, seconds: float) -> bool:
         """Whether a heartbeat came back within `seconds` of wall time."""
@@ -91,17 +179,40 @@ class _Companion:
         self._thread.join(timeout=2.0)
         os.close(self.fd)
 
+    def _from_autopilot(self, msg) -> bool:
+        if self._system_id is None:
+            return True
+        return (
+            msg.get_srcSystem() == self._system_id and msg.get_srcComponent() == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+        )
+
     def _pump(self) -> None:
         while not self._stop.is_set():
             if not select.select([self.fd], [], [], 0.1)[0]:
                 continue
             try:
                 data = os.read(self.fd, 4096)
-            except OSError:
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self.error = exc
                 return
-            for msg in self._parser.parse_buffer(data) or []:
-                if msg.get_type() == "HEARTBEAT" and self.heartbeat is None:
-                    self.heartbeat = msg
+            try:
+                messages = self._parser.parse_buffer(data) or []
+            except Exception as exc:
+                self.error = exc
+                return
+            for msg in messages:
+                kind = msg.get_type()
+                if kind == "HEARTBEAT" and self._from_autopilot(msg):
+                    if self.heartbeat is None:
+                        self.heartbeat = msg
+                    self.heartbeats += 1
+                elif kind == "PARAM_VALUE" and msg.param_type == mavutil.mavlink.MAV_PARAM_TYPE_INT32:
+                    if self._system_id is None or msg.get_srcSystem() == self._system_id:
+                        param_id = (
+                            msg.param_id.decode(errors="ignore") if isinstance(msg.param_id, bytes) else msg.param_id
+                        ).rstrip("\x00")
+                        self.params[param_id] = struct.unpack("<i", struct.pack("<f", msg.param_value))[0]
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -134,34 +245,138 @@ def test_px4s_fake_answers_heartbeats_on_the_serial_link_as_on_the_hil_link(daem
 
 @pytest.mark.px4_sitl
 @_NEEDS_TREE
-def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(tmp_path):
-    """The pinned PX4 opens a MAVLink instance on its end of the serial link.
+def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(tmp_path, isolated_px4_store):
+    """The pinned PX4 opens a bidirectional MAVLink instance on its serial end and keeps the offboard link alive.
 
-    Given the fixture vehicle that declares a stand-in peer whose prim wires its serial line to the PX4 SITL peer's
-    prim, when the run starts the pinned PX4, then a MAVLink heartbeat from PX4 arrives on the stand-in's end within
-    10 s.
+    Given the fixture vehicle wiring a serial line to PX4, when the pinned PX4 boots, then ``OffboardClient`` connects
+    on ``sim.ports["offboard"]``, and after ``OffboardClient`` closes, a ``PARAM_REQUEST_READ`` for ``MAV_1_MODE`` sent
+    over the serial link receives a matching ``PARAM_VALUE`` reply of 2 (onboard mode) over the same serial link.
     """
     companion = sv.radio()
-    sensors = (
-        sv.prim("Imu", "NexusImuAPI")
-        + sv.prim("Mag", "NexusMagAPI", "float nexus:rate = 100")
-        + sv.prim("Baro", "NexusBaroAPI", "float nexus:rate = 50")
-        + sv.prim("Gps", "NexusGpsAPI", "float nexus:rate = 30")
-    )
-    path = sv.vehicle(tmp_path, sensors, root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+    path = sv.vehicle(tmp_path, _sensors(), root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
 
-    arrived = False
-    with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": companion})) as sim:
+    offboard_connected = False
+    mav_1_mode = None
+    console = ""
+    with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": companion}), clean=True) as sim:
         sim.start(timeout=120.0)
-        if _end(companion):
-            end = _Companion(_end(companion))
-            try:
-                # PX4 keeps lockstep time, so the sim steps while the far end waits for its heartbeat.
-                sim.wait_until(lambda: end.heartbeat is not None, sim_timeout=10.0)
-            except Exception:  # no heartbeat in time: the assertion below says so
-                pass
-            finally:
-                arrived = end.heartbeat is not None
-                end.close()
+        system_id = sim.ports["offboard"]["system_id"]
+        with OffboardClient.connect(sim, 10.0) as client:
+            offboard_connected = client.connected
+        # OffboardClient is now closed: exercise bidirectional RX + TX over the serial link alone.
+        end = _Companion(_end(companion), system_id=system_id)
+        try:
+            sim.wait_until(lambda: end.heartbeat is not None, sim_timeout=10.0)
+            last_req = -1.0
 
-    assert arrived, companion.built
+            def param_replied() -> bool:
+                nonlocal last_req
+                if "MAV_1_MODE" in end.params:
+                    return True
+                if sim.time - last_req >= 0.5:
+                    last_req = sim.time
+                    end.request_param("MAV_1_MODE", target_system=system_id)
+                return False
+
+            sim.wait_until(param_replied, sim_timeout=10.0)
+            mav_1_mode = end.params.get("MAV_1_MODE")
+        finally:
+            end.close()
+        console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+
+    assert end.error is None
+    assert offboard_connected
+    assert mav_1_mode == 2
+    assert "remote port 14550" not in console
+    assert "mode: Onboard, data rate: 150000 B/s on /dev/serial/Companion @ 3000000B" in console
+
+
+@pytest.mark.px4_sitl
+@_NEEDS_TREE
+def test_a_serial_line_omits_px4s_stock_udp_14550_ground_station_link(tmp_path, isolated_px4_store):
+    """A vehicle wiring a serial line never opens PX4's stock UDP 14550 link, leaving zero packets from that PX4
+    instance across both boot and steady state while serial heartbeats stream at ~1 Hz.
+    """
+    try:
+        sniffer = _UdpSniffer(14550)
+    except OSError:
+        pytest.skip("UDP port 14550 is in use by another process")
+
+    companion = sv.radio()
+    path = sv.vehicle(tmp_path, _sensors(), root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+
+    gcs_port = GCS_PORT
+    elapsed = 0.0
+    console = ""
+    try:
+        with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": companion}), clean=True) as sim:
+            sim.start(timeout=120.0)
+            system_id = sim.ports["offboard"]["system_id"]
+            gcs_port = GCS_PORT + (system_id - 1)
+            end = _Companion(_end(companion), system_id=system_id)
+            try:
+                sim.wait_until(lambda: end.heartbeat is not None, sim_timeout=10.0)
+                start_count = end.heartbeats
+                start_t = sim.time
+                sim.wait_until(lambda: end.heartbeats >= start_count + 3, sim_timeout=4.0)
+                elapsed = sim.time - start_t
+            finally:
+                end.close()
+            console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+        assert end.error is None
+        assert sniffer.error is None, f"UDP 14550 sniffer raised: {sniffer.error!r}"
+        assert sniffer.alive, "UDP 14550 sniffer thread died unexpectedly"
+        from_this_px4 = [pkt for pkt in sniffer.raw_packets() if pkt[0][1] == gcs_port]
+    finally:
+        sniffer.close()
+
+    assert "remote port 14550" not in console
+    assert 2.0 <= elapsed <= 3.6, f"expected 3 heartbeats at ~1 Hz in [2.0, 3.6]s sim time, got {elapsed:.3f}s"
+    assert from_this_px4 == [], f"unexpected UDP 14550 packets from port {gcs_port}: {from_this_px4}"
+
+
+@pytest.mark.px4_sitl
+@_NEEDS_TREE
+def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params(tmp_path, isolated_px4_store):
+    """Two concurrent serial lines honor explicit ``nexus:serialSlots`` and custom ``MAV_1`` and ``MAV_2`` boot
+    parameters, and both stream autopilot heartbeats alongside ``OffboardClient``.
+    """
+    peers = sv.radio()
+    px4_prim = sv.prim(
+        "Px4Sitl",
+        "NexusPx4SitlAPI",
+        'string nexus:airframe = "astro_max"\n'
+        'string[] nexus:serialSlots = ["Companion=1", "Radio=2"]\n'
+        'string[] nexus:params = ["MAV_1_MODE=11", "MAV_1_RATE=50000", "MAV_2_MODE=7", "MAV_2_RATE=20000"]',
+        kind="Scope",
+    )
+    root = (
+        px4_prim
+        + sv.companion(name="Radio", autopilot=sv.PX4_PRIM)
+        + sv.companion(name="Companion", autopilot=sv.PX4_PRIM)
+    )
+    path = sv.vehicle(tmp_path, _sensors(), root=root, px4=False)
+
+    offboard_connected = False
+    heartbeats = []
+    console = ""
+    with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": peers}), clean=True) as sim:
+        sim.start(timeout=120.0)
+        system_id = sim.ports["offboard"]["system_id"]
+        ends = [_Companion(built["serial"]["autopilot"], system_id=system_id) for built in peers.built]
+        try:
+            with OffboardClient.connect(sim, 10.0) as client:
+                offboard_connected = client.connected
+                sim.wait_until(lambda: all(end.heartbeat is not None for end in ends), sim_timeout=10.0)
+            heartbeats = [end.heartbeat is not None for end in ends]
+        finally:
+            for end in ends:
+                end.close()
+        console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+
+    assert [end.error for end in ends] == [None, None]
+    assert offboard_connected
+    assert heartbeats == [True, True], peers.built
+    assert "remote port 14550" not in console
+    assert "mode: OnboardLowBandwidth, data rate: 50000 B/s on /dev/serial/Companion @ 3000000B" in console
+    assert "mode: Minimal, data rate: 20000 B/s on /dev/serial/Radio @ 3000000B" in console

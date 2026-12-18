@@ -20,7 +20,7 @@ import select
 import socket
 import threading
 import tty
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 # Set the MAVLink dialect before importing mavutil, as the controller does.
 os.environ.setdefault("MAVLINK20", "1")
@@ -30,7 +30,7 @@ from pymavlink import mavutil
 
 from nexus_uav._src.core.ports import PortMap
 
-from . import HIL_PORT, checkout
+from . import HIL_PORT, bind_serial_slots, checkout, parse_params
 from .instance import hil_free
 
 HOVER = 0.5
@@ -46,6 +46,10 @@ class Px4Fake:
         instance: The run's instance: the fake dials the HIL port ``HIL_PORT + instance`` and speaks
             as system ``instance + 1``, as PX4 does.
         serial: The path of the fake's end of each serial line a peer's prim wires to the fake's, by that prim's name.
+        serial_slots: Explicit slot bindings for wired serial peers, validated with the same rules as
+            :class:`~nexus_uav._src.peers.px4_sitl.runner.Px4Sitl`.
+        params: Boot parameters, validated with the same rules as
+            :class:`~nexus_uav._src.peers.px4_sitl.runner.Px4Sitl`.
         **run: The schema's airframe and the run's other values, its pin and its folder, which the fake
             needs none of.
     """
@@ -55,9 +59,19 @@ class Px4Fake:
     clock = "stepped"
     instance_free = staticmethod(hil_free)
 
-    def __init__(self, *, instance: int, serial: Mapping[str, str] = (), **run) -> None:
+    def __init__(
+        self,
+        *,
+        instance: int,
+        serial: Mapping[str, str] = (),
+        serial_slots: Sequence[str] = (),
+        params: Sequence[str] = (),
+        **run,
+    ) -> None:
         self.instance = instance
-        self.serial = dict(serial)
+        self.serial_slots = bind_serial_slots(serial, serial_slots)
+        self.serial = dict(self.serial_slots.values())
+        self.params = parse_params(params)
         self.received: collections.Counter[str] = collections.Counter()
         """How many of each MAVLink message the fake received, by type."""
         self.last: dict[str, object] = {}

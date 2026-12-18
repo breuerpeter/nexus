@@ -279,8 +279,26 @@ port and PX4's system id, which [`nexus_uav.px4.OffboardClient`](../reference/ap
 | 4560 + N  | TCP      | PX4 → nexus, lockstep HIL: sensors in, actuators back |
 | 14540 + N | UDP      | PX4 → a script's `nexus_uav.px4.OffboardClient`, the offboard link `sim.ports["offboard"]` names |
 | 13280 + N | UDP      | PX4's gimbal manager → the gimbal controller, a MAVLink gimbal device, on a vehicle that carries one |
-| 14550     | UDP      | MAVLink telemetry and commands from PX4 to QGroundControl, every instance |
+| 14550     | UDP      | MAVLink telemetry and commands from PX4 to QGroundControl, every instance, omitted when a vehicle wires a serial line to PX4 |
 | 9876      | gRPC     | Rerun recording, which nexus **serves** and the viewer **connects** to |
+
+When a vehicle wires a serial line to PX4, as a companion computer's, the run mounts a filtered
+`px4-rc.mavlink` over PX4's startup copy. That copy omits the stock UDP ground-station link to
+port 14550. PX4 never opens that link, so zero packets leave it during boot or flight. The offboard
+link on `14540 + N` stays active, and `OffboardClient` on it still sends `MAV_TYPE_GCS` heartbeats
+at 1 Hz. Link-loss tests that expect no ground-station heartbeat must not hold an `OffboardClient`
+open.
+
+PX4 starts up to two serial lines at 3000000 baud, each in the mode and at the data rate of its
+parameter slot: `MAV_1_MODE` and `MAV_1_RATE` for slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for
+slot 2. A single wired peer binds to slot 1 by default. Two wired peers require explicit
+`nexus:serialSlots` on `NexusPx4SitlAPI`, such as `["Companion=1", "Radio=2"]`, so stacking or
+deactivating layers keeps each peer's slot. The peer skips any `nexus:serialSlots` entry whose peer
+is inactive or not wired. On a clean store, PX4 defaults give slot 1 onboard mode and slot 2 normal
+mode, both at 150000 bytes per second. A persisted store keeps earlier writes unless you pass
+`--clean` or `clean=True`. Set `MAV_1_MODE`, `MAV_1_RATE`, `MAV_2_MODE` or `MAV_2_RATE` in
+`nexus:params` to match the flight controller, such as `MAV_1_MODE=11` for low-bandwidth onboard
+mode.
 
 ## Observability in Rerun
 

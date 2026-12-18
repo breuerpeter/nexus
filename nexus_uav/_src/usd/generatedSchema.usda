@@ -354,6 +354,12 @@ class "NexusPx4SitlAPI" (
         Range: PX4 parameter names, each with a value of its type
         Units: none"""
     )
+    string[] nexus:serialSlots = [] (
+        doc = """Which PX4 serial MAVLink parameter slot, 1 or 2, each wired serial peer binds to, each as `NAME=SLOT`, such as `Companion=1` and `Radio=2`. Required when two serial peers wire to PX4 so stacking or deactivating layers keeps each peer's slot. The peer skips entries for inactive or not-wired peers. When empty, one wired serial peer binds to slot 1 (`MAV_1`).
+
+        Range: wired peer prim names, each mapped to slot 1 or 2
+        Units: none"""
+    )
 }
 
 

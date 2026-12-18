@@ -254,6 +254,11 @@
       "fallback": "[]",
       "type": "string[]",
       "units": "none"
+    },
+    "nexus:serialSlots": {
+      "fallback": "[]",
+      "type": "string[]",
+      "units": "none"
     }
   },
   "NexusSceneAPI": {

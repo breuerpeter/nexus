@@ -2,10 +2,10 @@
 :mod:`nexus_uav._src.peers`.
 
 The run hands the peer its instance, ``px4 -i``, and PX4 numbers every link from it with its own
-compiled base ports, which :mod:`nexus_uav._src.peers.px4_sitl` mirrors. This module passes PX4 no
-port. The container runs on host networking, so those are the host's ports, and two runs on one
-machine take two instances. Each run's container carries its own name, so one run's stop never
-touches another's.
+compiled base ports, which :mod:`nexus_uav._src.peers.px4_sitl` mirrors. This module passes PX4
+``PX4_UXRCE_DDS_PORT`` for the Micro XRCE-DDS bridge and no MAVLink port. The container runs on
+host networking, so those are the host's ports, and two runs on one machine take two instances. Each
+run's container carries its own name, so one run's stop never touches another's.
 
 The image is the px4-sitl build toolchain, built on this machine from ``image/`` beside this module,
 package data, and tagged with a hash of that folder. The PX4 tree comes from :mod:`.checkout`: the
@@ -46,7 +46,7 @@ from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_con
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
-from . import check_param, checkout
+from . import bind_serial_slots, checkout, parse_params
 from .instance import hil_free
 
 IMAGE = "nexus-px4-sitl"
@@ -54,6 +54,8 @@ NAME = checkout.NAME  # the peer's kind: its label, its container's name and its
 _INSTANCE = "nexus.px4.instance"  # the label that carries the container's PX4 instance
 _OWNER = "nexus.owner"  # the label that carries the process that started the container
 IMAGE_DIR = Path(__file__).with_name("image")
+_GCS_START = re.compile(r'^\s*mavlink\s+start\b.*-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)')
+_GCS_STREAM = re.compile(r'^\s*mavlink\s+stream\b.*-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)')
 # Seconds PX4 gets to stop on its own: the logger closes the ULog on the way out, and a forced removal
 # would cut the file where the last write landed.
 STOP_GRACE_S = 10.0
@@ -126,10 +128,21 @@ class Px4Sitl(ContainerPeer):
         log_dir: The run's folder: the peer's files live under ``px4_sitl/`` there, PX4's console as
             ``console.log``, the ``px4_log`` artifact, and its ULog as ``<date>/<time>.ulg``, the ``ulog`` artifact.
         serial: The path of PX4's end of each serial line a peer's prim wires to PX4's, by that prim's name. PX4
-            opens each as ``/dev/serial/<name>`` and starts a MAVLink instance on it in onboard mode, the stream set
-            a companion computer expects, at 3 Mbaud with MAVLink's file transfer, the link stock SITL doesn't start.
-            The instance forwards, as PX4's network links do, so a ground station on the line gets the messages of
-            each device behind PX4, such as a gimbal, once it has sent PX4 a message of its own.
+            opens each as ``/dev/serial/<name>`` and starts a MAVLink instance on it at 3 Mbaud with MAVLink's file
+            transfer, the link stock SITL doesn't start. Each instance reads its mode and data rate from PX4's own
+            parameters for its slot: ``MAV_1_MODE`` and ``MAV_1_RATE`` for slot 1, ``MAV_2_MODE`` and ``MAV_2_RATE``
+            for slot 2. A single wired line binds to slot 1 by default; two wired lines require ``serial_slots``. On a
+            clean store, PX4's defaults give slot 1 onboard mode at 150000 B/s and slot 2 normal mode at 150000 B/s; a
+            persisted store keeps prior parameter writes unless ``clean`` is true. Each instance forwards, as PX4's
+            network links do, so a ground station on the line gets the messages of each device behind PX4, such as a
+            gimbal, once it has sent PX4 a message of its own. With a line, the run mounts a filtered
+            ``px4-rc.mavlink`` that omits PX4's stock User Datagram Protocol (UDP) ground-station link to port 14550,
+            so PX4 never opens it. The offboard link stays active, and ``OffboardClient`` on it still sends
+            ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
+        serial_slots: Explicit slot bindings for wired serial peers, each ``name=slot`` with slot ``1`` or ``2``: the
+            ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required when two serial lines wire to PX4 so
+            stacking or deactivating Universal Scene Description (USD) layers never moves a peer between ``MAV_1`` and
+            ``MAV_2``. The peer skips entries for inactive or not-wired peers.
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
         clean: Whether the run starts clean: the start empties the store of the airframe and the instance, so PX4
@@ -137,8 +150,9 @@ class Px4Sitl(ContainerPeer):
         **run: The run's other values, which the peer needs none of.
 
     Raises:
-        ValueError: The vehicle authors no airframe, or one that holds a path; raised as the build makes the peer,
-            before any peer starts.
+        ValueError: The vehicle authors no airframe, one that holds a path, invalid ``params`` or ``serial_slots``,
+            two serial lines without ``serial_slots``, or more than two serial lines; raised as the build makes the
+            peer, before any peer starts.
     """
 
     name = NAME
@@ -154,6 +168,7 @@ class Px4Sitl(ContainerPeer):
         instance: int,
         log_dir: Path,
         serial: Mapping[str, str] = (),
+        serial_slots: Sequence[str] = (),
         clean: bool = False,
         params: Sequence[str] = (),
         **run,
@@ -173,9 +188,10 @@ class Px4Sitl(ContainerPeer):
         self.pin = pin
         self.tree: Path | None = None  # resolved at start, which can fetch it
         self.airframe = airframe
-        self.serial = dict(serial)
+        self.serial_slots = bind_serial_slots(serial, serial_slots)
+        self.serial = dict(self.serial_slots.values())
         self.clean = clean
-        self.params = _params(params)
+        self.params = parse_params(params)
 
     def start(self) -> None:
         """Fetch the PX4 tree, then build the image and the tree if this machine lacks them, then start
@@ -246,13 +262,23 @@ class Px4Sitl(ContainerPeer):
             else:
                 kwargs["environment"].update({f"PX4_PARAM_{k}": v for k, v in self.params.items()})
         if self.serial:
+            # Suppress PX4's stock UDP ground-station link before it ever starts by bind-mounting a run-owned copy of
+            # `px4-rc.mavlink` over the tree's copy with the `$udp_gcs_port_local` link and its streams removed,
+            # leaving the offboard, payload, gimbal and `sihsim` links untouched.
+            mavlink_rc = self.tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "px4-rc.mavlink"
+            filtered = work / "px4-rc.mavlink"
+            filtered.write_text(_strip_gcs_mavlink(mavlink_rc))
+            kwargs["volumes"][str(filtered)] = {"bind": str(mavlink_rc), "mode": "ro"}
             # Each serial link's device, and PX4's own hook for commands after its airframe and its network links,
             # `<airframe>.post` beside the airframe file: a file of this run's, mounted over the tree's copy inside
             # the container, so the host tree keeps nothing of this run's. A bind mount of the device keeps the
             # kernel's lookup of the pseudo-terminal, which a device node made inside the container would lose.
             post = work / "serial.post"
             post.write_text(
-                "".join(f"mavlink start -d /dev/serial/{name} -b 3000000 -m onboard -x -f\n" for name in self.serial)
+                "".join(
+                    f"mavlink start -d /dev/serial/{name} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE -x -f\n"
+                    for slot, (name, _) in self.serial_slots.items()
+                )
             )
             # The tree has no `.post` of its own, so this process makes the mount point, and docker makes none as
             # root. The start leaves one already there alone: touching a file another user owns fails.
@@ -385,21 +411,23 @@ class Px4Sitl(ContainerPeer):
         logger.info(f"Rerun: PX4's flight log {Path(ulog).name} added under {NAME}/logs")
 
 
-def _params(authored: Sequence[str]) -> dict[str, str]:
-    """The boot parameters ``nexus:params`` authors, each ``name=value``, by name.
+def _strip_gcs_mavlink(source: Path) -> str:
+    """Return PX4's ``px4-rc.mavlink`` with its stock UDP ground-station link and streams removed.
 
     Raises:
-        ValueError: An entry isn't ``name=value``, or its name or value isn't one PX4 takes, :func:`check_param`;
-            the message names it.
+        RuntimeError: ``source`` is missing or holds no ``mavlink start`` for ``$udp_gcs_port_local``, so suppressing
+            the stock link would silently leak UDP 14550 traffic.
     """
-    params = {}
-    for entry in authored or ():
-        name, sep, value = entry.partition("=")
-        if not (sep and name.strip() and value.strip()):
-            raise ValueError(f"NexusPx4SitlAPI authors the nexus:params entry {entry!r}, which isn't name=value")
-        check_param(name.strip(), value.strip())
-        params[name.strip()] = value.strip()
-    return params
+    if not source.is_file():
+        raise RuntimeError(
+            f"PX4 tree lacks {source}: cannot suppress PX4's stock UDP ground-station link for a vehicle with serial lines"
+        )
+    lines = source.read_text().splitlines(keepends=True)
+    if not any(_GCS_START.match(line) for line in lines):
+        raise RuntimeError(
+            f"{source} has no `mavlink start` for `$udp_gcs_port_local`: cannot suppress PX4's stock UDP ground-station link"
+        )
+    return "".join(line for line in lines if not (_GCS_START.match(line) or _GCS_STREAM.match(line)))
 
 
 def _storage_root(tree: Path) -> str:
