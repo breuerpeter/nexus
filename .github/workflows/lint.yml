@@ -29,5 +29,5 @@ jobs:
       - run: uvx pre-commit run --all-files --show-diff-on-failure
         env:
           SKIP: vale-added
-      - run: uvx --from rust-just just --summary
-      - run: uvx --from rust-just just imports
+      - run: uvx --from rust-just==1.59.0 just --summary
+      - run: uvx --from rust-just==1.59.0 just imports

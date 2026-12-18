@@ -89,7 +89,7 @@ def _tracked_files(repo: Path = REPO, *patterns: str) -> list[str] | None:
     git_env = _clean_git_env()
     try:
         top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", "-c", "safe.directory=*", "rev-parse", "--show-toplevel"],
             cwd=repo,
             env=git_env,
             capture_output=True,
@@ -104,7 +104,16 @@ def _tracked_files(repo: Path = REPO, *patterns: str) -> list[str] | None:
         raise RuntimeError(f"git rev-parse failed: {top.stderr.strip()}")
     if Path(top.stdout.strip()).resolve() != repo.resolve():
         return None
-    cmd = ["git", "-c", "core.quotePath=false", "ls-files", "-z", *(["--", *patterns] if patterns else [])]
+    cmd = [
+        "git",
+        "-c",
+        "safe.directory=*",
+        "-c",
+        "core.quotePath=false",
+        "ls-files",
+        "-z",
+        *(["--", *patterns] if patterns else []),
+    ]
     out = subprocess.run(cmd, cwd=repo, env=git_env, capture_output=True, encoding="utf-8", check=True).stdout
     return [p for p in out.split("\0") if p]
 
@@ -483,7 +492,12 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     ]
 
     # Deleting tracked files or directories referenced by Markdown links fails link checks immediately.
-    all_tracked = set(_tracked_files(REPO) or ())
+    repo_tracked = _tracked_files(REPO)
+    all_tracked = (
+        set(repo_tracked)
+        if repo_tracked is not None
+        else {p.relative_to(REPO).as_posix() for p in REPO.rglob("*") if p.is_file()}
+    )
     repo_url = _repo_web_url()
     kit_doc = REPO / "nexus_uav/_src/peers/kit/AGENTS.md"
     without_peer_src = {p for p in all_tracked if not p.startswith("nexus_uav/_src/peers/kit/peer-src/")}
@@ -495,7 +509,9 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     xrce_rel = "nexus_uav/_src/peers/xrce_agent/runner.py"
     assert any(
         xrce_rel in m
-        for m in _missing_links(adr004.read_text(encoding="utf-8"), adr004.parent, REPO, all_tracked - {xrce_rel}, repo_url)
+        for m in _missing_links(
+            adr004.read_text(encoding="utf-8"), adr004.parent, REPO, all_tracked - {xrce_rel}, repo_url
+        )
     )
     goto_rel = "nexus-rl/src/nexus_rl/tasks/direct/goto/goto_env.py"
     assert goto_rel in _missing_links(
@@ -517,7 +533,7 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     _, bad_errs = _check_just_commands(bad_md, recipes, variables)
     assert len(bad_errs) == 6
 
-    # UTF-8 tracked filenames decode cleanly with core.quotePath=false and -z.
+    # Unicode tracked filenames and git environment isolation run strictly against a temporary repository.
     utf8_repo = tmp_path / "utf8repo"
     (utf8_repo / "docs").mkdir(parents=True)
     git_env = {
@@ -530,27 +546,35 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "GIT_CONFIG_GLOBAL": os.devnull,
     }
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=utf8_repo, env=git_env, check=True)
+    (utf8_repo / "AGENTS.md").write_text("# Root\n", encoding="utf-8")
+    (utf8_repo / "docs" / "AGENTS.md").write_text("# Docs\n", encoding="utf-8")
     (utf8_repo / "docs" / "café.md").write_text("# Café\n", encoding="utf-8")
-    subprocess.run(["git", "add", "docs/café.md"], cwd=utf8_repo, env=git_env, check=True)
+    subprocess.run(["git", "add", "AGENTS.md", "docs/AGENTS.md", "docs/café.md"], cwd=utf8_repo, env=git_env, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "utf8"], cwd=utf8_repo, env=git_env, check=True)
     utf8_tracked = _tracked_files(utf8_repo)
-    assert utf8_tracked == ["docs/café.md"]
-    assert _missing_links("[a](docs/caf%C3%A9.md#caf%C3%A9) [b](docs/café.md#café)", utf8_repo, utf8_repo, set(utf8_tracked)) == []
+    assert utf8_tracked == ["AGENTS.md", "docs/AGENTS.md", "docs/café.md"]
+    assert (
+        _missing_links(
+            "[a](docs/caf%C3%A9.md#caf%C3%A9) [b](docs/café.md#café)", utf8_repo, utf8_repo, set(utf8_tracked)
+        )
+        == []
+    )
 
-    # _tracked_files isolates all inherited GIT_* variables (including pathspec flags) and surfaces real git errors.
-    monkeypatch.setenv("GIT_DIR", str(REPO / ".git"))
-    monkeypatch.setenv("GIT_WORK_TREE", str(REPO))
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(utf8_repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(utf8_repo))
     monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
     monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    assert _tracked_files(tmp_path) is None
-    assert sorted(_tracked_files(REPO, "*AGENTS.md") or ()) == sorted(EXPECTED_AGENT_DOCS)
+    assert _tracked_files(plain_dir) is None
+    assert sorted(_tracked_files(utf8_repo, "*AGENTS.md") or ()) == ["AGENTS.md", "docs/AGENTS.md"]
     monkeypatch.setattr(
         subprocess,
         "run",
         lambda *a, **k: subprocess.CompletedProcess(a[0], 128, "", "fatal: detected dubious ownership in repository"),
     )
     with pytest.raises(RuntimeError, match="dubious ownership"):
-        _tracked_files(REPO)
+        _tracked_files(utf8_repo)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
-    assert _tracked_files(REPO) is None
+    assert _tracked_files(utf8_repo) is None

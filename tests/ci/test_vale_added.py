@@ -66,13 +66,34 @@ def test_added_lines_includes_symlink_to_regular_file_typechange(
     _git(tmp_path, "add", "AGENTS.md")
     _git(tmp_path, "commit", "-q", "-m", "replace symlink")
 
-    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
-    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     _isolate_process_git_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     vale_added = _load_vale_added()
     assert vale_added.added_lines("base") == {"AGENTS.md": {1, 2, 3}}
+
+
+def test_added_lines_isolates_pathspec_and_diff_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production git invocation ignores inherited pathspec and diff environment overrides."""
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "doc.md").write_text("Unchanged line 1.\nOriginal line 2.\nUnchanged line 3.\n", encoding="utf-8")
+    _git(tmp_path, "add", "doc.md")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    _git(tmp_path, "branch", "base")
+
+    (tmp_path / "doc.md").write_text("Unchanged line 1.\nEdited line 2.\nUnchanged line 3.\n", encoding="utf-8")
+    _git(tmp_path, "add", "doc.md")
+    _git(tmp_path, "commit", "-q", "-m", "edit line 2")
+
+    _isolate_process_git_env(monkeypatch)
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_NOGLOB_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_ICASE_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_DIFF_OPTS", "--unified=1")
+    monkeypatch.setenv("GIT_EXTERNAL_DIFF", "/bin/false")
+    monkeypatch.chdir(tmp_path)
+    vale_added = _load_vale_added()
+    assert vale_added.added_lines("base") == {"doc.md": {2}}
 
 
 def test_added_lines_ignores_triple_plus_content_inside_hunk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -151,7 +172,7 @@ def test_added_lines_handles_utf8_filename_typechange(tmp_path: Path, monkeypatc
 def test_added_lines_handles_inter_hunk_context_and_blank_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Inter-hunk context and blank empty context lines never desync hunk counting."""
+    """Inter-hunk context and blank empty context lines never desync hunk counting or mark unchanged lines."""
     _git(tmp_path, "init", "-q", "-b", "main")
     _git(tmp_path, "config", "diff.interHunkContext", "1")
     _git(tmp_path, "config", "diff.suppressBlankEmpty", "true")
@@ -174,7 +195,8 @@ def test_added_lines_handles_inter_hunk_context_and_blank_empty(
             "diff --git a/doc.md b/doc.md",
             "--- a/doc.md",
             "+++ b/doc.md",
-            "@@ -1,3 +1,3 @@",
+            "@@ -1,4 +1,4 @@",
+            " Unchanged header.",
             "-First line.",
             "+First updated.",
             "",
@@ -188,7 +210,7 @@ def test_added_lines_handles_inter_hunk_context_and_blank_empty(
             "+New.",
         ]
     )
-    assert vale_added._parse_diff(synthetic) == {"doc.md": {1, 2, 3}, "next.md": {1}}
+    assert vale_added._parse_diff(synthetic) == {"doc.md": {2, 4}, "next.md": {1}}
 
 
 def test_parse_diff_fails_closed_on_unrecognized_header() -> None:

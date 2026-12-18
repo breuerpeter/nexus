@@ -15,9 +15,9 @@ lint:
 imports:
     uv run --locked lint-imports
 
-# Run fast CPU unit and contract tests.
+# Run fast CPU unit and contract tests on CPU only.
 test-unit *args:
-    uv run --extra policy pytest tests/docs/ tests/suite/ tests/core/ -m "not gpu and not px4_sitl" -q "$@"
+    CUDA_VISIBLE_DEVICES="" uv run --extra policy pytest tests/docs/ tests/suite/ tests/core/ -m "not gpu and not px4_sitl" -q "$@"
 
 # Run the full CPU test suite on CPU only (skipping packaging locally for uv 0.9.22).
 test-cpu *args:

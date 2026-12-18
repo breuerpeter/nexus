@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -24,10 +25,21 @@ from pathlib import Path
 SUFFIXES = {".md", ".py"}
 EXCLUDED = {"CHANGELOG.md"}
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_STRIPPED_GIT_ENV = frozenset(
+    {
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_DIFF_OPTS",
+        "GIT_EXTERNAL_DIFF",
+    }
+)
 
 
 def _git(*args: str) -> str:
-    return subprocess.run(["git", *args], capture_output=True, encoding="utf-8", check=True).stdout
+    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV}
+    return subprocess.run(["git", *args], env=env, capture_output=True, encoding="utf-8", check=True).stdout
 
 
 def _parse_diff(diff: str) -> dict[str, set[int]]:
@@ -36,13 +48,18 @@ def _parse_diff(diff: str) -> dict[str, set[int]]:
     path: str | None = None
     old_rem = 0
     new_rem = 0
+    dst_line = 0
     for line in diff.splitlines():
         if old_rem > 0 or new_rem > 0:
             if line.startswith("+"):
+                if path is not None:
+                    lines.setdefault(path, set()).add(dst_line)
+                dst_line += 1
                 new_rem -= 1
             elif line.startswith("-"):
                 old_rem -= 1
             elif line.startswith(" ") or line == "":
+                dst_line += 1
                 old_rem -= 1
                 new_rem -= 1
             continue
@@ -58,10 +75,8 @@ def _parse_diff(diff: str) -> dict[str, set[int]]:
                 raise RuntimeError(f"unrecognized diff header: {line!r}")
         elif hunk := HUNK.match(line):
             old_rem = int(hunk.group(2)) if hunk.group(2) is not None else 1
-            new_start = int(hunk.group(3))
+            dst_line = int(hunk.group(3))
             new_rem = int(hunk.group(4)) if hunk.group(4) is not None else 1
-            if path is not None and new_rem > 0:
-                lines.setdefault(path, set()).update(range(new_start, new_start + new_rem))
     return {p: ls for p, ls in lines.items() if ls}
 
 
@@ -84,6 +99,7 @@ def added_lines(base: str) -> dict[str, set[int]]:
         "diff",
         "-U0",
         "--no-color",
+        "--no-ext-diff",
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--diff-filter=AMRT",

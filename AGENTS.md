@@ -3,7 +3,7 @@
 Open source, pluggable aerial robotics and flight-stack simulation built on Newton, Warp, and OpenUSD.
 Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing package boundaries, schemas, or core protocols.
 Settled architecture decision records live under [`docs/decisions/`](docs/decisions/), and current contracts live under [`docs/design/`](docs/design/).
-Native `AGENTS.md` loading requires `Claude Code >= 2.1.336` or `codex-cli >= 0.166.0`.
+Native `AGENTS.md` loading works out of the box on tested baselines `Claude Code 2.1.336` and `codex-cli 0.166.0`.
 
 ## Non-goals and anti-drift rules
 
@@ -32,7 +32,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.m
 
 ## Commands
 
-Run verification recipes from [`justfile`](justfile), or use `uvx --from rust-just just check` if `just` isn't installed:
+Run verification recipes from [`justfile`](justfile), or use `uvx --from rust-just==1.59.0 just check` if `just` isn't installed:
 
 - `just check`: runs `just lint`, `just imports`, `just vale`, and agent-doc drift tests.
 - `just lint`: runs pre-commit hooks for ruff, typos, heading case, and lock files without Vale.
@@ -49,7 +49,7 @@ Run verification recipes from [`justfile`](justfile), or use `uvx --from rust-ju
 - **Commits and releases:** use conventional `type(scope): description` subjects, with scope required in pull-request titles. `release-please` derives releases from conventional commits and updates [`pyproject.toml`](pyproject.toml) and lock files: `feat` bumps minor, `fix` bumps patch, and `bump-minor-pre-major` keeps breaking changes minor below `1.0.0`. Prefer clean breaks with no compatibility shims.
 - **Boundaries:** core never imports `nexus_uav.examples`. Generic code never imports PX4 outside [`px4_sitl/`](nexus_uav/_src/peers/px4_sitl/) and [`controllers/px4/`](nexus_uav/_src/vehicle/controllers/px4/), with one documented exception where [`args.py`](nexus_uav/_src/api/args.py) imports `HIL_PORT` per [`.importlinter`](.importlinter). Only [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) imports `ovrtx` and `ovstage`, enforced by [`.importlinter`](.importlinter).
 - **Prose:** `just vale` checks added Markdown and Python lines against [`.vale.ini`](.vale.ini). Add domain words with no plain rewrite to [`accept.txt`](.vale/styles/config/vocabularies/Names/accept.txt). A Python file starting with a shebang or leading comment defines its acronyms in a `# Acronyms:` comment after that header, because Vale skips a module docstring behind one.
-- **Tests:** [`tests/`](tests/) mirrors [`nexus_uav/_src/`](nexus_uav/_src/) plus `ci`, `docs`, `examples`, `packaging`, and `suite`, checked by [`test_layout.py`](tests/suite/test_layout.py). Mark port tests with `pytest.mark.xdist_group("px4_ports")`, CUDA tests with `gpu`, and real PX4 tests with `px4_sitl`.
+- **Tests:** [`tests/`](tests/) mirrors [`nexus_uav/_src/`](nexus_uav/_src/) plus `ci`, `docs`, `examples`, `packaging`, and `suite`, checked by [`test_layout.py`](tests/suite/test_layout.py). Mark PX4 port tests and tests running a gimbal-controller vehicle, which binds User Datagram Protocol (UDP) 13280, with `pytest.mark.xdist_group("px4_ports")`. Mark CUDA tests with `gpu` and real PX4 tests with `px4_sitl`.
 
 ## Operational gotchas
 
