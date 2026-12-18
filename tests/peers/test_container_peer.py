@@ -1304,6 +1304,10 @@ def test_sim_step_delivers_run_error_within_bound_when_daemon_hangs_on_stop(daem
             if freeze.is_set():
                 release.wait(timeout=10.0)
 
+        def remove(self, force=False):
+            if freeze.is_set():
+                release.wait(timeout=10.0)
+
     def run_freezable(image, **kwargs):
         return _FreezableContainer()
 
@@ -1336,7 +1340,72 @@ def test_sim_step_delivers_run_error_within_bound_when_daemon_hangs_on_stop(daem
     assert elapsed < 1.0, f"Sim.step() + teardown took {elapsed:.2f}s"
 
 
-def test_real_docker_container_kill_mid_run_detected_within_two_seconds(tmp_path):
+def test_retry_stop_after_timeout_targets_original_container_not_reused_name(daemon, tmp_path):
+    """Retrying `stop()` after a timeout removes only the original container handle, never a newer container
+    that reused the same instance name.
+    """
+    removed_ids: list[str] = []
+    first_release = threading.Event()
+    created: list[object] = []
+
+    class _IdContainer:
+        def __init__(self, cid: str, name: str, *, slow: bool = False):
+            self.id = cid
+            self.name = name
+            self.status = "running"
+            self._slow = slow
+
+        def logs(self, stream=False, **kwargs):
+            return iter(()) if stream else b""
+
+        def reload(self):
+            pass
+
+        def wait(self, condition: str = "not-running", timeout: float | None = None):
+            time.sleep(min(timeout or 0.05, 0.05))
+            raise TimeoutError("still running")
+
+        def remove(self, force=False):
+            if self._slow:
+                first_release.wait(timeout=5.0)
+            self.status = "removed"
+            removed_ids.append(self.id)
+
+    def run_id(image, **kwargs):
+        cid = f"cid-{len(created) + 1}"
+        c = _IdContainer(cid, kwargs["name"], slow=(len(created) == 0))
+        created.append(c)
+        return c
+
+    def forbid_name_get(name):
+        raise NotFound(name)
+
+    daemon.containers.run = run_id
+    daemon.containers.get = forbid_name_get
+
+    class _FastTimeoutRadio(_radio()):
+        STOP_TIMEOUT = 0.05
+
+    peer_a = _FastTimeoutRadio(instance=0, log_dir=tmp_path / "a")
+    peer_b = _FastTimeoutRadio(instance=0, log_dir=tmp_path / "b")
+    peer_a.start()
+    try:
+        with pytest.raises(TimeoutError):
+            peer_a.stop()
+        # Original remove finishes in background, then a new run starts under the same reusable name.
+        first_release.set()
+        peer_b.start()
+        # Retrying peer_a.stop() targets cid-1 only and must leave cid-2 running.
+        peer_a.stop()
+        assert created[1].status == "running"
+        assert "cid-2" not in removed_ids
+    finally:
+        first_release.set()
+        peer_b.stop()
+
+
+@pytest.mark.px4_sitl
+def test_real_docker_container_kill_mid_run_detected_within_two_seconds(tmp_path, monkeypatch):
     """Against the real Docker daemon, killing a `ContainerPeer`'s container mid-run flips `alive()` to `False`
     within 2 s and fails a `Loop` run with `exited mid-run`.
     """
@@ -1344,6 +1413,7 @@ def test_real_docker_container_kill_mid_run_detected_within_two_seconds(tmp_path
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.core.schema import SimTime
 
+    monkeypatch.setattr(containers, "_client", None)
     try:
         docker_client = containers.client()
     except RuntimeError as exc:

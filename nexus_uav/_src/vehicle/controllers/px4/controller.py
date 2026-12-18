@@ -91,14 +91,14 @@ def _clamp_float(
     field: str = "value",
     owner: str = "Px4MavlinkController",
 ) -> float:
-    """Clamp ``value`` (including ``±inf``) inside ``[lo, hi]`` for MAVLink float32 wire packing.
+    """Clamp finite ``value`` inside ``[lo, hi]`` for MAVLink float32 wire packing.
 
     Raises:
-        RunError: ``value`` is ``NaN``; the message names ``owner`` and ``field``.
+        RunError: ``value`` is ``NaN`` or ``±inf``; the message names ``owner`` and ``field``.
     """
     out = float(value)
-    if math.isnan(out):
-        raise RunError(f"{owner}: NaN wire value for {field}")
+    if not math.isfinite(out):
+        raise RunError(f"{owner}: non-finite wire value for {field}")
     if out <= lo:
         return lo
     if out >= hi:
@@ -115,16 +115,16 @@ def _clamp_int(
     field: str = "value",
     owner: str = "Px4MavlinkController",
 ) -> int:
-    """Scale ``value`` by ``scale`` and clamp (including ``±inf``) inside integer ``[lo, hi]``.
+    """Scale finite ``value`` by ``scale`` and clamp inside integer ``[lo, hi]``.
 
     Clamps in source units before scaling so large finite values such as ``1e308`` saturate cleanly to ``lo`` or
     ``hi`` without overflowing ``value * scale`` to infinity.
 
     Raises:
-        RunError: ``value`` is ``NaN``; the message names ``owner`` and ``field``.
+        RunError: ``value`` is ``NaN`` or ``±inf``; the message names ``owner`` and ``field``.
     """
-    if not isinstance(value, int) and math.isnan(value):
-        raise RunError(f"{owner}: NaN wire value for {field}")
+    if not isinstance(value, int) and not math.isfinite(value):
+        raise RunError(f"{owner}: non-finite wire value for {field}")
     if scale == 1.0:
         if value <= lo:
             return lo
@@ -311,8 +311,8 @@ class Px4MavlinkController(Component):
         owner = self._owner_label()
         time_usec = _clamp_int(t.time_usec, 0, _UINT64_MAX, field="time_usec", owner=owner)
         imu, mag, baro, gps = (signal.read() for signal in (self.imu, self.mag, self.baro, self.gps))
-        # Clamp every wire field that this tick transmits (rejecting NaN with RunError) before calling any
-        # MAVLink send so a bad sample emits zero partial packets and leaves _sent untouched.
+        # Clamp every wire field that this tick transmits (rejecting non-finite values with RunError) before
+        # calling any MAVLink send so a bad sample emits zero partial packets and leaves _sent untouched.
         raw_acc = [float(x) for x in imu.accel]
         clamped_acc = [_clamp_float(a, _PX4_ACCEL_MIN, _PX4_ACCEL_MAX, field="imu.accel", owner=owner) for a in raw_acc]
         gyro = [_clamp_float(x, _FLOAT32_MIN, _FLOAT32_MAX, field="imu.gyro", owner=owner) for x in imu.gyro]

@@ -494,3 +494,42 @@ def test_unanswered_preroll_terminal_tick_confirms_peers():
     with pytest.raises(RunError, match="radio exited"):
         loop.run()
     assert peer.confirm_calls == 1
+
+
+def test_steady_host_stage_loss_confirms_peers_before_reporting_generic_timeout():
+    """When a steady host stage returns `False` while cached `alive()` still reads `True`, the loop calls
+    `confirm_alive()` before reporting the generic controller timeout.
+    """
+
+    class _ConfirmingPeer(_Peer):
+        name = "radio"
+
+        def __init__(self):
+            super().__init__()
+            self.confirm_calls = 0
+
+        def alive(self):
+            return True
+
+        def confirm_alive(self):
+            self.confirm_calls += 1
+            return False
+
+    class _DroppingController(_Controller):
+        def exchange(self, t, timeout):
+            return None if t.step_index == 2 else [0.0, 0.0, 0.0, 0.0]
+
+    peer = _ConfirmingPeer()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        actuators=[_Actuator()],
+        sensors=[],
+        controllers=[_DroppingController()],
+        peers=[peer],
+        max_steps=5,
+    )
+
+    with pytest.raises(RunError, match="radio exited mid-run"):
+        loop.run()
+    assert peer.confirm_calls == 1

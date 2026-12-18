@@ -52,7 +52,10 @@ class Peer(Protocol):
     is idempotent: a peer that never started, or stopped already, stays stopped. ``alive`` says
     whether the process still runs; the loop calls it on every steady tick, so it must be
     non-blocking. A peer that exited on its own reads dead, and the run fails at
-    once, both during setup and mid-run. A peer that writes files a reader wants after the run, a console log, names
+    once, both during setup and mid-run. Optional ``confirm_alive()`` lets a peer run one bounded
+    fresh liveness check on terminal ticks or when a host stage reports loss, and optional
+    ``lost_reason`` reports lost monitoring separately from a clean process exit. A peer that writes
+    files a reader wants after the run, a console log, names
     them in ``artifacts``, which is optional. A peer that can tell its own error lines from the rest
     of its console, such as the line PX4 prints for an airframe its tree lacks, returns them from
     ``errors``, which is optional too, and a run that fails quotes them in its ``RunError``. A peer that

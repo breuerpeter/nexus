@@ -127,11 +127,11 @@ def run_container(
     return container
 
 
-def _stop_container_sync(name: str, grace: float | None = None) -> None:
+def _stop_container_sync(target: str | Any, grace: float | None = None) -> None:
     from docker.errors import APIError, NotFound
 
     try:
-        container = client().containers.get(name)
+        container = client().containers.get(target) if isinstance(target, str) else target
         if grace is not None:
             container.stop(timeout=int(grace))
         container.remove(force=True)
@@ -142,8 +142,9 @@ def _stop_container_sync(name: str, grace: float | None = None) -> None:
             raise
 
 
-def stop_container(name: str, grace: float | None = None, *, timeout: float | None = None) -> None:
-    """Remove the container called ``name``. Idempotent: a container that isn't there counts as success.
+def stop_container(target: str | Any, grace: float | None = None, *, timeout: float | None = None) -> None:
+    """Remove the container identified by ``target`` (a container name, ID, or SDK container handle). Idempotent: a
+    container that isn't there counts as success.
 
     Force-removal is the whole teardown: the container is a child of the daemon, not of this
     process, so there is no client to signal. With ``grace``, the daemon asks the process to stop
@@ -152,28 +153,31 @@ def stop_container(name: str, grace: float | None = None, *, timeout: float | No
     can't hang teardown indefinitely.
 
     Args:
-        name: The container's name.
+        target: The container's name, immutable ID, or container handle.
         grace: Seconds the process gets to stop on its own before the removal, or ``None`` to remove it
             at once.
         timeout: Optional wall-clock bound in seconds on the daemon removal call.
     """
     if timeout is None:
-        _stop_container_sync(name, grace)
+        _stop_container_sync(target, grace)
         return
+    label = (
+        target if isinstance(target, str) else (getattr(target, "name", None) or getattr(target, "id", repr(target)))
+    )
     done = threading.Event()
     failure: list[BaseException] = []
 
     def run() -> None:
         try:
-            _stop_container_sync(name, grace)
+            _stop_container_sync(target, grace)
         except BaseException as exc:
             failure.append(exc)
         finally:
             done.set()
 
-    threading.Thread(target=run, daemon=True, name=f"nexus-stop-{name}").start()
+    threading.Thread(target=run, daemon=True, name=f"nexus-stop-{label}").start()
     if not done.wait(timeout=timeout):
-        raise TimeoutError(f"timed out removing container {name} after {timeout:g}s")
+        raise TimeoutError(f"timed out removing container {label} after {timeout:g}s")
     if failure:
         raise failure[0]
 
@@ -561,8 +565,16 @@ class ContainerPeer(Peer):
             watcher.close()
         teardown_timeout = self.STOP_TIMEOUT if self._lost_reason else (self.stop_grace or 0.0) + self.STOP_TIMEOUT
         stop_timed_out = False
+        # Remove the exact started container handle (bound to its immutable ID on Docker) rather than
+        # re-resolving the reusable container name, so a retry after timeout never kills a newer run's container.
+        container = self._container
+        target = (
+            container
+            if callable(getattr(container, "remove", None))
+            else (getattr(container, "id", None) or self.container)
+        )
         try:
-            stop_container(self.container, grace=self.stop_grace, timeout=teardown_timeout)
+            stop_container(target, grace=self.stop_grace, timeout=teardown_timeout)
         except TimeoutError:
             stop_timed_out = True
             raise

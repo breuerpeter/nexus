@@ -1160,10 +1160,11 @@ def test_a_failed_start_closes_the_recording_and_stops_px4(daemon, brief_preroll
     assert ([rows(str(rrd), POSITION) for rrd in rrds], daemon.removed) == ([1], started)
 
 
-def test_px4_peer_errors_surfaces_watch_failure_when_daemon_logs_fail(daemon, run):
+def test_px4_peer_errors_surfaces_watch_failure_when_daemon_logs_fail(daemon, run, monkeypatch):
     """When the watcher loses daemon contact, `Px4Sitl.errors()` returns `lost_reason` and reads `console.log`
     directly without calling `container.logs()` on a potentially hung daemon.
     """
+    monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
     loop = run()
     (peer,) = [p for p in loop.peers if getattr(p, "name", None) == "px4_sitl"]
     logs_calls = 0
@@ -1189,24 +1190,33 @@ def test_px4_peer_errors_surfaces_watch_failure_when_daemon_logs_fail(daemon, ru
     ) == (0, True, True), lines
 
 
-def test_px4_peer_errors_reads_console_log_directly_when_populated_without_calling_daemon(daemon, run):
-    """When `console.log` is already populated, `Px4Sitl.errors()` reads it directly without calling
-    `container.logs()` on the daemon, even when `lost_reason` is `None`.
+def test_px4_peer_errors_reads_container_first_and_falls_back_to_console_log(daemon, run, monkeypatch):
+    """While the daemon is reachable, `Px4Sitl.errors()` reads complete container logs even if `console.log`
+    only holds earlier startup lines, and falls back to `console.log` if `container.logs()` fails.
     """
+    from docker.errors import DockerException
+
+    monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
     loop = run()
     (peer,) = [p for p in loop.peers if getattr(p, "name", None) == "px4_sitl"]
-    logs_calls = 0
     try:
+        # Log pump flushed only startup lines so far; container logs hold the complete error line.
+        peer.log_path.write_text("INFO  [px4] instance: 0\n")
+        peer._container.logs = lambda *a, **kw: b"INFO  [px4] instance: 0\nERROR [init] Unknown model none_astro_max\n"
+        live_lines = peer.errors()
+
+        # If container.logs() fails while daemon contact drops, fall back to console.log.
         peer.log_path.write_text("INFO  [px4] booted\nERROR [init] bad param\n")
 
-        def unexpected_logs(*args, **kwargs):
-            nonlocal logs_calls
-            logs_calls += 1
-            raise AssertionError("container.logs() must not be called when console.log is already populated")
+        def failing_logs(*args, **kwargs):
+            raise DockerException("daemon unavailable")
 
-        peer._container.logs = unexpected_logs
-        lines = peer.errors()
+        peer._container.logs = failing_logs
+        fallback_lines = peer.errors()
     finally:
         loop.close()
 
-    assert (logs_calls, lines) == (0, ["ERROR [init] bad param"])
+    assert (live_lines, fallback_lines) == (
+        ["ERROR [init] Unknown model none_astro_max"],
+        ["ERROR [init] bad param"],
+    )

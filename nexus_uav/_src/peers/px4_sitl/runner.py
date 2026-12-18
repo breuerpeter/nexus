@@ -354,31 +354,31 @@ class Px4Sitl(ContainerPeer):
         return [*super().errors(), *(line.strip() for line in self._console().splitlines() if line.startswith("ERROR"))]
 
     def _console(self) -> str:
-        """Everything PX4 has printed: from its log file whenever populated, else a bounded container log read."""
+        """Everything PX4 has printed: a bounded container read while the daemon is reachable, else its log file."""
         import threading
 
         from docker.errors import DockerException
 
+        if self._container is not None and self.lost_reason is None:
+            container = self._container
+            done = threading.Event()
+            out: list[str] = []
+
+            def fetch() -> None:
+                try:
+                    out.append(container.logs().decode(errors="replace"))
+                except (DockerException, OSError):
+                    pass
+                finally:
+                    done.set()
+
+            threading.Thread(target=fetch, daemon=True, name=f"nexus-logs-{self.container}").start()
+            if done.wait(timeout=1.0) and out:
+                return out[0]
         try:
-            text = self.log_path.read_text(errors="replace")
+            return self.log_path.read_text(errors="replace")
         except FileNotFoundError:
-            text = ""
-        if text or self._container is None or self.lost_reason is not None:
-            return text
-        container = self._container
-        done = threading.Event()
-        out: list[str] = []
-
-        def fetch() -> None:
-            try:
-                out.append(container.logs().decode(errors="replace"))
-            except (DockerException, OSError):
-                pass
-            finally:
-                done.set()
-
-        threading.Thread(target=fetch, daemon=True, name=f"nexus-logs-{self.container}").start()
-        return out[0] if done.wait(timeout=1.0) and out else ""
+            return ""
 
     def artifacts(self) -> dict:
         """The PX4 console log of this run, the ``px4_log`` artifact the PX4 warnings gate reads, and

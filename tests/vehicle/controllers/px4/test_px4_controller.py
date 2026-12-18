@@ -108,13 +108,20 @@ class _Plant(Component):
         return [Stage("state", "device", lambda tick: None, writes=(self.body,))]
 
 
-def _exchange(*sensors, ticks: int, pose=((0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))):
+def _exchange(
+    *sensors,
+    ticks: int,
+    pose=((0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+    controller=None,
+):
     """Wire a PX4 controller, connected, to `sensors` as a run wires them, with the tick's sim time on the device
     in a clock's signal, and run `ticks` ticks of 4 ms from 0 s: on each, every sensor samples a body at rest,
     then the controller exchanges. The tick's time is the tick count times 4 ms, as the device clock keeps it.
     Returns the controls of the last exchange.
     """
-    clock, plant, controller = DeviceClock(0.004), _Plant(), ctrl.Px4MavlinkController()
+    clock, plant = DeviceClock(0.004), _Plant()
+    if controller is None:
+        controller = ctrl.Px4MavlinkController()
     pairs = [
         (clock, "clock"),
         (plant, "physics"),
@@ -292,30 +299,44 @@ def test_hil_gps_and_state_clamp_extreme_velocities_and_pack_cleanly(link, warp_
     assert len(mav.hil_state_quaternion_encode(*state_args).pack(mav)) > 0
 
 
-def test_clamp_int_raises_run_error_on_nan_and_clamps_infinities_and_huge_values():
-    """`_clamp_int` raises `RunError` on `NaN` and saturates `±inf` and pre-scale extremes such as `1e308`."""
-    with pytest.raises(RunError, match=r"Px4MavlinkController.*gps\.alt"):
-        ctrl._clamp_int(math.nan, ctrl._INT32_MIN, ctrl._INT32_MAX, scale=1000.0, field="gps.alt")
+def test_clamp_helpers_reject_non_finite_values_and_clamp_large_finites():
+    """`_clamp_int` and `_clamp_float` reject `NaN` and `±inf` with `RunError` and saturate out-of-range finite values."""
+    for bad in (math.nan, math.inf, -math.inf):
+        with pytest.raises(RunError, match=r"Px4MavlinkController.*gps\.alt"):
+            ctrl._clamp_int(bad, ctrl._INT32_MIN, ctrl._INT32_MAX, scale=1000.0, field="gps.alt")
+        with pytest.raises(RunError, match=r"Px4MavlinkController.*imu\.gyro"):
+            ctrl._clamp_float(bad, ctrl._FLOAT32_MIN, ctrl._FLOAT32_MAX, field="imu.gyro")
 
     assert (
         ctrl._clamp_int(1e308, ctrl._INT32_MIN, ctrl._INT32_MAX, scale=1000.0, field="gps.alt"),
         ctrl._clamp_int(-1e308, ctrl._INT32_MIN, ctrl._INT32_MAX, scale=1000.0, field="gps.alt"),
-        ctrl._clamp_int(math.inf, 0, ctrl._UINT16_KNOWN_MAX, scale=100.0, field="gps.ground_speed"),
-        ctrl._clamp_int(-math.inf, 0, ctrl._UINT16_KNOWN_MAX, scale=100.0, field="gps.ground_speed"),
-        ctrl._clamp_int(math.inf, ctrl._INT16_MIN, ctrl._INT16_MAX, scale=100.0, field="gps.velocity"),
-        ctrl._clamp_int(-math.inf, ctrl._INT16_MIN, ctrl._INT16_MAX, scale=100.0, field="gps.velocity"),
-    ) == (ctrl._INT32_MAX, ctrl._INT32_MIN, ctrl._UINT16_KNOWN_MAX, 0, ctrl._INT16_MAX, ctrl._INT16_MIN)
+        ctrl._clamp_int(1e308, 0, ctrl._UINT16_KNOWN_MAX, scale=100.0, field="gps.ground_speed"),
+        ctrl._clamp_int(-1e308, 0, ctrl._UINT16_KNOWN_MAX, scale=100.0, field="gps.ground_speed"),
+        ctrl._clamp_int(1e308, ctrl._INT16_MIN, ctrl._INT16_MAX, scale=100.0, field="gps.velocity"),
+        ctrl._clamp_int(-1e308, ctrl._INT16_MIN, ctrl._INT16_MAX, scale=100.0, field="gps.velocity"),
+        ctrl._clamp_float(1e308, ctrl._FLOAT32_MIN, ctrl._FLOAT32_MAX, field="imu.gyro"),
+        ctrl._clamp_float(-1e308, ctrl._FLOAT32_MIN, ctrl._FLOAT32_MAX, field="imu.gyro"),
+    ) == (
+        ctrl._INT32_MAX,
+        ctrl._INT32_MIN,
+        ctrl._UINT16_KNOWN_MAX,
+        0,
+        ctrl._INT16_MAX,
+        ctrl._INT16_MIN,
+        ctrl._FLOAT32_MAX,
+        ctrl._FLOAT32_MIN,
+    )
 
 
-def test_hil_gps_and_sensor_clamp_huge_altitude_and_infinities_and_pack_cleanly(link, warp_cpu):
-    """Finite `1e308` GPS altitude saturates to `INT32_MAX` before scaling, and `±inf` sensor/GPS values clamp
-    to each field's wire bounds so pymavlink packs all three messages cleanly.
+def test_hil_gps_and_sensor_clamp_large_finite_values_and_pack_cleanly(link, warp_cpu):
+    """Large finite values (`±1e38` on float32 sensor fields, `1e308` on float64 GPS altitude) saturate to each
+    field's wire bounds before scaling so pymavlink packs all three messages cleanly.
     """
     _exchange(
-        _AccelReadings([(math.inf, -math.inf, 9.81)], gyros=[(math.inf, -math.inf, 0.0)]),
-        _MagReadings((math.inf, -math.inf, 0.0)),
-        _BaroReadings(pressure=math.inf, altitude=-math.inf, temperature=math.inf),
-        _GpsReadings(alt=1e308, velocity=(math.inf, -math.inf, 1.0), ground_speed=math.inf),
+        _AccelReadings([(1e38, -1e38, 9.81)], gyros=[(3e38, -3e38, 0.0)]),
+        _MagReadings((3e38, -3e38, 0.0)),
+        _BaroReadings(pressure=3e38, altitude=-3e38, temperature=3e38),
+        _GpsReadings(alt=1e308, velocity=(1e38, -1e38, 1.0), ground_speed=1e38),
         ticks=1,
     )
 
@@ -323,7 +344,7 @@ def test_hil_gps_and_sensor_clamp_huge_altitude_and_infinities_and_pack_cleanly(
     gps_args = link.sent["HIL_GPS"][0]
     state_args = link.sent["HIL_STATE_QUATERNION"][0]
     assert sensor_args[1:3] == pytest.approx((ctrl._PX4_ACCEL_MAX, ctrl._PX4_ACCEL_MIN), abs=1e-3)
-    assert sensor_args[4:6] == (ctrl._FLOAT32_MAX, ctrl._FLOAT32_MIN)
+    assert sensor_args[4:6] == pytest.approx((3e38, -3e38), rel=1e-6)
     assert (gps_args[4], gps_args[7], gps_args[8:11], state_args[-3:]) == (
         ctrl._INT32_MAX,
         ctrl._UINT16_KNOWN_MAX,
@@ -336,49 +357,62 @@ def test_hil_gps_and_sensor_clamp_huge_altitude_and_infinities_and_pack_cleanly(
     assert len(mav.hil_state_quaternion_encode(*state_args).pack(mav)) > 0
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "+inf", "-inf"])
 @pytest.mark.parametrize(
     ("gps_kwargs", "field"),
     [
-        ({"lat": math.nan}, "gps.lat"),
-        ({"lon": math.nan}, "gps.lon"),
-        ({"alt": math.nan}, "gps.alt"),
-        ({"ground_speed": math.nan}, "gps.ground_speed"),
-        ({"velocity": (math.nan, 0.0, 0.0)}, "gps.velocity"),
+        ({"lat": None}, "gps.lat"),
+        ({"lon": None}, "gps.lon"),
+        ({"alt": None}, "gps.alt"),
+        ({"ground_speed": None}, "gps.ground_speed"),
+        ({"velocity": None}, "gps.velocity"),
     ],
-    ids=["nan-lat", "nan-lon", "nan-alt", "nan-speed", "nan-vel"],
+    ids=["lat", "lon", "alt", "speed", "vel"],
 )
-def test_hil_gps_raises_run_error_on_nan_without_sending_any_packet(link, warp_cpu, gps_kwargs, field):
-    """A `NaN` GPS reading raises `RunError` naming the controller and field and transmits zero MAVLink packets."""
+def test_hil_gps_raises_run_error_on_non_finite_without_sending_any_packet(link, warp_cpu, bad, gps_kwargs, field):
+    """Non-finite (`NaN`/`±inf`) GPS readings raise `RunError`, send zero packets, and leave `_sent` untouched."""
+    kwargs = {k: (bad, 0.0, 0.0) if k == "velocity" else bad for k in gps_kwargs}
+    controller = ctrl.Px4MavlinkController()
+    controller.connect({})
+    before_sent = dict(controller._sent)
     with pytest.raises(RunError, match=f"Px4MavlinkController.*{field.replace('.', '\\.')}"):
-        _exchange(_GpsReadings(**gps_kwargs), ticks=1)
+        _exchange(_GpsReadings(**kwargs), ticks=1, controller=controller)
 
     assert link.sent == {"HIL_SENSOR": [], "HIL_GPS": [], "HIL_STATE_QUATERNION": []}
+    assert controller._sent == before_sent
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "+inf", "-inf"])
 @pytest.mark.parametrize("with_gps", [False, True], ids=["non-gps-tick", "fresh-gps-tick"])
 @pytest.mark.parametrize(
     ("make_sensors", "field"),
     [
-        (lambda: [_AccelReadings([(math.nan, 0.0, 0.0)])], "imu.accel"),
-        (lambda: [_AccelReadings([(0.0, 0.0, 0.0)], gyros=[(0.0, math.nan, 0.0)])], "imu.gyro"),
-        (lambda: [_MagReadings((0.0, 0.0, math.nan))], "mag.field"),
-        (lambda: [_BaroReadings(pressure=math.nan)], "baro.pressure"),
-        (lambda: [_BaroReadings(altitude=math.nan)], "baro.altitude"),
-        (lambda: [_BaroReadings(temperature=math.nan)], "baro.temperature"),
+        (lambda v: [_AccelReadings([(v, 0.0, 0.0)])], "imu.accel"),
+        (lambda v: [_AccelReadings([(0.0, 0.0, 0.0)], gyros=[(0.0, v, 0.0)])], "imu.gyro"),
+        (lambda v: [_MagReadings((0.0, 0.0, v))], "mag.field"),
+        (lambda v: [_BaroReadings(pressure=v)], "baro.pressure"),
+        (lambda v: [_BaroReadings(altitude=v)], "baro.altitude"),
+        (lambda v: [_BaroReadings(temperature=v)], "baro.temperature"),
     ],
-    ids=["nan-accel", "nan-gyro", "nan-mag", "nan-baro-p", "nan-baro-alt", "nan-baro-t"],
+    ids=["accel", "gyro", "mag", "baro-p", "baro-alt", "baro-t"],
 )
-def test_nan_sensor_raises_run_error_atomically_before_any_send(link, warp_cpu, with_gps, make_sensors, field):
-    """`NaN` accel, gyro, mag or baro raise `RunError` naming controller and field before sending any MAVLink
-    message on both non-GPS ticks and fresh-GPS ticks.
+def test_non_finite_sensor_raises_run_error_atomically_before_any_send(
+    link, warp_cpu, bad, with_gps, make_sensors, field
+):
+    """Non-finite (`NaN`/`±inf`) sensor values raise `RunError` naming controller and field with zero sends and
+    unchanged `_sent` timestamps on both non-GPS and fresh-GPS ticks.
     """
-    sensors = make_sensors()
+    sensors = make_sensors(bad)
     if with_gps:
         sensors.append(_GpsReadings())
+    controller = ctrl.Px4MavlinkController()
+    controller.connect({})
+    before_sent = dict(controller._sent)
     with pytest.raises(RunError, match=f"Px4MavlinkController.*{field.replace('.', '\\.')}"):
-        _exchange(*sensors, ticks=1)
+        _exchange(*sensors, ticks=1, controller=controller)
 
     assert link.sent == {"HIL_SENSOR": [], "HIL_GPS": [], "HIL_STATE_QUATERNION": []}
+    assert controller._sent == before_sent
 
 
 @pytest.mark.parametrize(

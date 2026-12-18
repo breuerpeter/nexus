@@ -71,22 +71,25 @@ def make_solver(
 
     Returns:
         tuple[newton.solvers.SolverBase, bool]: ``(solver, needs_newton_contacts)``. For ``mujoco``, when
-        ``use_mujoco_cpu`` is ``None`` it follows ``model.device.is_cpu`` (native float64 MuJoCo-C on CPU,
-        float32 ``mujoco-warp`` on CUDA), and ``needs_newton_contacts`` is ``not use_mujoco_contacts``.
+        ``use_mujoco_cpu`` is ``None`` it enables native float64 MuJoCo-C on CPU whenever ``use_mujoco_contacts``
+        is ``True`` (and uses ``mujoco-warp`` when ``use_mujoco_contacts`` is ``False`` or on CUDA), and
+        ``needs_newton_contacts`` is ``not use_mujoco_contacts``.
         ``semi_implicit`` and ``featherstone`` are the gradient-capable integrators used by the differentiable
         design-optimization rollout; all expose the same ``step`` signature.
     """
     name = (name or "mujoco").lower()
     if name == "mujoco":
+        mujoco_contacts = bool(use_mujoco_contacts)
         if use_mujoco_cpu is None:
-            cpu_backend = bool(model.device.is_cpu)
+            cpu_backend = bool(model.device.is_cpu) and mujoco_contacts
         else:
             if isinstance(use_mujoco_cpu, str):
                 raise TypeError(f"use_mujoco_cpu must be a bool or None, got {type(use_mujoco_cpu).__name__}")
             cpu_backend = bool(use_mujoco_cpu)
             if cpu_backend and not model.device.is_cpu:
                 raise ValueError("use_mujoco_cpu=True requires a CPU model")
-        mujoco_contacts = bool(use_mujoco_contacts)
+            if cpu_backend and not mujoco_contacts:
+                raise ValueError("use_mujoco_cpu=True requires use_mujoco_contacts=True")
         solver = newton.solvers.SolverMuJoCo(
             model,
             njmax=njmax,

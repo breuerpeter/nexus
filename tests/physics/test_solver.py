@@ -49,11 +49,14 @@ def test_mujoco_uses_cpu_backend_and_skips_newton_collide(warp_cpu, monkeypatch)
 
 
 def test_make_solver_passes_use_mujoco_cpu_from_model_device(warp_cpu):
-    """``make_solver`` sets ``use_mujoco_cpu`` to ``True`` for a CPU model and reports contact ownership."""
+    """``make_solver`` enables ``use_mujoco_cpu`` on CPU with MuJoCo contacts and rejects incompatible combos."""
     model = _falling_box()
     default_solver, default_collide = make_solver("mujoco", model)
     warp_solver, warp_collide = make_solver("mujoco", model, use_mujoco_cpu=False)
     newton_contacts_solver, newton_collide = make_solver("mujoco", model, use_mujoco_contacts=False)
+
+    with pytest.raises(ValueError, match="use_mujoco_cpu=True requires use_mujoco_contacts=True"):
+        make_solver("mujoco", model, use_mujoco_cpu=True, use_mujoco_contacts=False)
 
     assert (
         isinstance(default_solver, newton.solvers.SolverMuJoCo),
@@ -63,36 +66,66 @@ def test_make_solver_passes_use_mujoco_cpu_from_model_device(warp_cpu):
         warp_solver.use_mujoco_cpu,
         warp_collide,
         isinstance(newton_contacts_solver, newton.solvers.SolverMuJoCo),
+        newton_contacts_solver.use_mujoco_cpu,
         newton_collide,
-    ) == (True, True, False, True, False, False, True, True)
+    ) == (True, True, False, True, False, False, True, False, True)
 
 
-def test_mujoco_with_use_mujoco_contacts_false_receives_newton_contacts(warp_cpu, monkeypatch):
-    """When ``SolverMuJoCo`` turns off MuJoCo contacts, ``NewtonPhysics`` still runs ``model.collide()``."""
-    model = _falling_box()
+def test_mujoco_with_use_mujoco_contacts_false_consumes_newton_contacts(warp_cpu, monkeypatch):
+    """When ``use_mujoco_contacts=False``, ``SolverMuJoCo`` uses ``mujoco-warp`` and consumes Newton contacts."""
+    model_with = _falling_box()
     calls = 0
-    orig_collide = model.collide
+    orig_collide = model_with.collide
 
     def count_collide(state):
         nonlocal calls
         calls += 1
         return orig_collide(state)
 
-    monkeypatch.setattr(model, "collide", count_collide)
-    physics = NewtonPhysics(
-        model=model,
+    monkeypatch.setattr(model_with, "collide", count_collide)
+    physics_with = NewtonPhysics(
+        model=model_with,
         cfg={"physics": {"dt": 0.004, "solver": "mujoco", "use_mujoco_contacts": False}},
     )
-    state = physics.reset()
-    physics.step(state, 0.004)
+    state_with = physics_with.reset()
+    physics_with.step(state_with, 0.004)
+    z_with = float(state_with.body_q.numpy()[0, 2])
 
-    z = float(state.body_q.numpy()[0, 2])
-    assert (physics._newton_collide, physics.contacts is not None, calls > 0, 0.05 < z < 0.2) == (
-        True,
-        True,
-        True,
-        True,
+    # Suppressing Newton's reported contacts makes the box fall through the ground plane, proving the solver
+    # consumes the contacts produced by model.collide() rather than running internal MuJoCo collision.
+    model_empty = _falling_box()
+    orig_empty_collide = model_empty.collide
+
+    def empty_collide(state):
+        contacts = orig_empty_collide(state)
+        contacts.rigid_contact_count.zero_()
+        return contacts
+
+    monkeypatch.setattr(model_empty, "collide", empty_collide)
+    physics_empty = NewtonPhysics(
+        model=model_empty,
+        cfg={
+            "physics": {
+                "dt": 0.004,
+                "solver": "mujoco",
+                "use_mujoco_contacts": False,
+                "spawn": {"pos": [0.0, 0.0, 0.5]},
+            }
+        },
     )
+    state_empty = physics_empty.reset()
+    for _ in range(150):
+        physics_empty.step(state_empty, 0.004)
+    z_empty = float(state_empty.body_q.numpy()[0, 2])
+
+    assert (
+        physics_with.solver.use_mujoco_cpu,
+        physics_with._newton_collide,
+        physics_with.contacts is not None,
+        calls > 0,
+        0.05 < z_with < 0.2,
+        z_empty < 0.0,
+    ) == (False, True, True, True, True, True)
 
 
 def test_semi_implicit_still_calls_newton_collide(warp_cpu, monkeypatch):

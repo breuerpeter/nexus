@@ -125,7 +125,9 @@ starts and stops: a container, a virtual machine, or a bare process. It fills th
 [`Peer`](../reference/api/components.md) contract. `start` blocks until the process runs, or raises
 naming why. `stop` is idempotent. `alive` says whether the process still runs, and `artifacts` names
 the files it leaves. The loop calls `alive` during setup and on every steady tick, so `alive` must be
-non-blocking. The run owns every address a peer uses and hands the peer its ports, so two runs
+non-blocking. Optional `confirm_alive` runs one bounded fresh check on terminal ticks or when a host
+stage reports loss, and optional `lost_reason` separates lost monitoring from a clean exit. The run
+owns every address a peer uses and hands the peer its ports, so two runs
 on one machine never collide. A link that leaves the run shows in `sim.ports`, and the death of a
 peer reaches the loop through `alive` or its link.
 

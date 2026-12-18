@@ -833,7 +833,7 @@ class Loop:
                             if not prerolling:  # the peer stopped answering: the run lost it
                                 count -= 1  # the lost tick didn't advance the sim
                                 if self.peers:
-                                    self._check_peers_alive()
+                                    self._check_peers_alive(confirm=True)
                                 owner = _label(self._owners[id(st)])
                                 raise RunError(
                                     f"{owner} lost its peer: no answer in its {st.name} stage within "
