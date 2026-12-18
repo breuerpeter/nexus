@@ -1,7 +1,8 @@
 """The PX4 Software In The Loop (SITL) peer: the container it starts, field by field, that the
 runner clears a same-name leftover first, that a start removes a leftover of its instance whose
 process has exited and fails while a live one holds it, that a missing tree names its fix, that the
-container runs as the tree's owner, and that the peer's stop removes only what it started.
+container runs as the tree's owner, that a serial peer suppresses the stock User Datagram Protocol (UDP)
+ground-station link, and that the peer's stop removes only what it started.
 """
 
 import os
@@ -14,6 +15,7 @@ from docker.types import Mount
 
 import nexus_uav._src.peers.containers as containers
 from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.peers.px4_sitl.runner import IMAGE, Px4Sitl, build
 
 
@@ -105,14 +107,27 @@ def tree(tmp_path):
 
 
 @pytest.fixture
-def pty():
+def open_pty():
+    """Open a pseudo-terminal of the test's own and return its slave path; closed after the test."""
+    opened = []
+
+    def make() -> str:
+        master, slave = os.openpty()
+        opened.append((master, slave))
+        return os.ttyname(slave)
+
+    yield make
+    for master, slave in opened:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.fixture
+def pty(open_pty):
     """A pseudo-terminal of the test's own, as the run makes a serial link's end: the path of its slave, which this
     process owns, closed after the test.
     """
-    master, slave = os.openpty()
-    yield os.ttyname(slave)
-    os.close(master)
-    os.close(slave)
+    return open_pty()
 
 
 def _owned_by(monkeypatch, tree, uid: int, gid: int) -> None:
@@ -131,6 +146,58 @@ def _owned_by(monkeypatch, tree, uid: int, gid: int) -> None:
     monkeypatch.setattr(
         pathlib.Path, "stat", lambda self, **kw: _Stat(real_stat(self, **kw)) if self == tree else real_stat(self, **kw)
     )
+
+
+_PX4_RC_MAVLINK = """\
+#!/bin/sh
+udp_offboard_port_local=$((14580+px4_instance))
+udp_offboard_port_remote=$((14540+px4_instance))
+udp_onboard_payload_port_local=$((14280+px4_instance))
+udp_onboard_payload_port_remote=$((14030+px4_instance))
+udp_onboard_gimbal_port_local=$((13030+px4_instance))
+udp_onboard_gimbal_port_remote=$((13280+px4_instance))
+udp_gcs_port_local=$((18570+px4_instance))
+
+mavlink_network_interface_arg=""
+if [ -n "$PX4_NET_INTERFACE" ]; then
+\tmavlink_network_interface_arg="-n $PX4_NET_INTERFACE -p"
+fi
+mavlink start -x -u $udp_gcs_port_local -r 4000000 -f $mavlink_network_interface_arg
+mavlink stream -r 50 -s POSITION_TARGET_LOCAL_NED -u $udp_gcs_port_local
+mavlink stream -r 20 -s RC_CHANNELS -u $udp_gcs_port_local
+
+# API/Offboard link
+mavlink start -x -u $udp_offboard_port_local -r 4000000 -f -m onboard -o $udp_offboard_port_remote $mavlink_network_interface_arg
+
+# Onboard link to camera
+mavlink start -x -u $udp_onboard_payload_port_local -r 4000 -f -m onboard -o $udp_onboard_payload_port_remote $mavlink_network_interface_arg
+
+# Onboard link to gimbal
+mavlink start -x -u $udp_onboard_gimbal_port_local -r 400000 -f -m gimbal -o $udp_onboard_gimbal_port_remote $mavlink_network_interface_arg
+
+if [ "$PX4_SIMULATOR" = "sihsim" ]; then
+\tudp_sihsim_port_local=$((19450+px4_instance))
+\tudp_sihsim_port_remote=$((19410+px4_instance))
+\tmavlink start -x -u $udp_sihsim_port_local -r 400000 -m custom -o $udp_sihsim_port_remote $mavlink_network_interface_arg
+fi
+"""
+
+
+def _mavlink_rc(tree, text: str = _PX4_RC_MAVLINK) -> pathlib.Path:
+    """Write PX4's built `px4-rc.mavlink` in `tree` and return its path."""
+    rc = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "px4-rc.mavlink"
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    rc.write_text(text)
+    return rc
+
+
+def _post(tree, tmp_path, instance: int = 0) -> pathlib.Path:
+    """Build `tree`'s airframe file and `px4-rc.mavlink`, and return where a run writes `serial.post`."""
+    _mavlink_rc(tree)
+    airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
+    airframes.mkdir(parents=True, exist_ok=True)
+    (airframes / "80000_none_astro_max").write_text("# the airframe\n")
+    return tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / str(instance) / "serial.post"
 
 
 def _peer(tree, tmp_path, **kw):
@@ -213,25 +280,29 @@ def test_start_mounts_the_runs_folder_at_the_log_folder_of_the_storage_root_the_
 def test_start_mounts_each_serial_lines_device_and_starts_a_mavlink_instance_on_it_from_px4s_post_hook(
     daemon, tree, tmp_path, pty
 ):
-    """A peer with a serial line mounts its end into the container as `/dev/serial/<prim>`, named for the prim that
-    wires the line, and PX4 starts a MAVLink instance on it from its own `<airframe>.post` hook, a file of this run's
-    mounted over the tree's copy.
+    """A peer with a serial line mounts its end into the container as `/dev/serial/<prim>`, mounts a filtered
+    `px4-rc.mavlink` without the stock UDP ground-station link, and starts a MAVLink instance on the serial device
+    from `<airframe>.post`.
 
     Given a peer whose end of the line from `Companion` is a pseudo-terminal of the test's, over a tree whose built
-    startup folder holds the airframe `80000_none_astro_max`, when it starts, then the container binds that terminal
-    at `/dev/serial/Companion` read-write, and the run's `serial.post` read-only at `80000_none_astro_max.post`
-    beside the airframe.
+    startup folder holds `px4-rc.mavlink` and the airframe `80000_none_astro_max`, when it starts, then the container
+    binds the filtered `px4-rc.mavlink` and `serial.post` read-only and the terminal at `/dev/serial/Companion`
+    read-write.
     """
+    rc = _mavlink_rc(tree)
     airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
-    airframes.mkdir(parents=True)
+    airframes.mkdir(parents=True, exist_ok=True)
     (airframes / "80000_none_astro_max").write_text("# the airframe\n")
-    post = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / "0" / "serial.post"
+    store = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / "0"
+    post = store / "serial.post"
+    filtered = store / "px4-rc.mavlink"
 
     _peer(tree, tmp_path, serial={"Companion": pty}).start()
 
     launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
-    added = [m for m in launch["mounts"] if m["Source"] in (pty, str(post))]
+    added = [m for m in launch["mounts"] if m["Source"] in (pty, str(post), str(filtered))]
     expected = [
+        Mount(str(rc), str(filtered), type="bind", read_only=True),
         Mount(f"{airframes}/80000_none_astro_max.post", str(post), type="bind", read_only=True),
         Mount("/dev/serial/Companion", pty, type="bind", read_only=False),
     ]
@@ -242,28 +313,271 @@ def test_start_starts_each_serial_line_with_forwarding(daemon, tree, tmp_path, p
     """The PX4 peer starts each serial line with forwarding, so a ground station on the line gets the messages of
     each device behind PX4.
 
-    Given a peer with the serial line `Companion`, when it starts, then the run's `serial.post` holds
-    `mavlink start -d /dev/serial/Companion -b 3000000 -m onboard -x -f`.
+    Given a peer with the serial line `Companion`, when it starts, then the line's `mavlink start` in the run's
+    `serial.post` ends with `-f`.
     """
-    airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
-    airframes.mkdir(parents=True)
-    (airframes / "80000_none_astro_max").write_text("# the airframe\n")
-    post = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / "0" / "serial.post"
+    post = _post(tree, tmp_path)
 
     _peer(tree, tmp_path, serial={"Companion": pty}).start()
 
-    assert post.read_text() == "mavlink start -d /dev/serial/Companion -b 3000000 -m onboard -x -f\n"
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f"
+    ]
+
+
+def test_start_starts_each_serial_line_in_the_mode_and_at_the_rate_of_px4s_own_parameters(
+    daemon, tree, tmp_path, open_pty
+):
+    """A flight controller starts each serial line in the mode and at the data rate its slot's parameters state.
+
+    Given a peer with two distinct pseudo-terminals for `Radio` and `Companion` and explicit `serial_slots` binding
+    `Companion=1` and `Radio=2`, when it starts, then `serial.post` starts `/dev/serial/Companion` with
+    `-m p:MAV_1_MODE -r p:MAV_1_RATE` and `/dev/serial/Radio` with `-m p:MAV_2_MODE -r p:MAV_2_RATE`, each at 3 Mbaud
+    with file transfer, and the container binds both devices read-write.
+    """
+    post = _post(tree, tmp_path)
+    companion_pty, radio_pty = open_pty(), open_pty()
+
+    _peer(
+        tree,
+        tmp_path,
+        serial={"Radio": radio_pty, "Companion": companion_pty},
+        serial_slots=["Companion=1", "Radio=2"],
+    ).start()
+
+    launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    serial_mounts = [m for m in launch["mounts"] if m["Target"].startswith("/dev/serial/")]
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
+    ]
+    assert serial_mounts == [
+        Mount("/dev/serial/Companion", companion_pty, type="bind", read_only=False),
+        Mount("/dev/serial/Radio", radio_pty, type="bind", read_only=False),
+    ]
+
+
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_serial_slots_stay_stable_across_layer_stacking_and_peer_deactivation(daemon, tree, tmp_path, monkeypatch):
+    """Explicit `nexus:serialSlots` keeps each peer on its assigned slot when layers stack or deactivate a peer.
+
+    Given a base vehicle declaring `Companion` and `Radio` with `nexus:serialSlots = ["Companion=1", "Radio=2"]`,
+    when an override layer deactivates `Companion` with `active = false`, then `build_from_launch` keeps `Radio` on
+    `MAV_2` rather than shifting it to `MAV_1`; and when a stronger layer adds `Radio` with `Radio=1` and
+    `Companion=2`, then `Radio` gets `MAV_1` and `Companion` gets `MAV_2`.
+    """
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
+    _post(tree, tmp_path)
+
+    def build_case(case: str, root: str, layer_text: str) -> tuple[list[str], list[Mount]]:
+        daemon.clear()
+        folder = tmp_path / case
+        folder.mkdir()
+        vehicle_path = sv.vehicle(folder, root=root, px4=False)
+        layer_path = folder / "override.usda"
+        layer_path.write_text(layer_text)
+        launch = LaunchConfig.from_dict(
+            {
+                "vehicle": vehicle_path,
+                "scene": sv.SCENE,
+                "layer": str(layer_path),
+                "runtime": {"device": "cpu"},
+            }
+        )
+        loop = L.build_from_launch(launch, preroll_timeout=10.0, components=sv.components(StandInPeerAPI=sv.radio()))
+        try:
+            launch_kw = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+            post_mount = next(m for m in launch_kw["mounts"] if m["Target"].endswith(".post"))
+            lines = pathlib.Path(post_mount["Source"]).read_text().splitlines()
+            mounts = [m for m in launch_kw["mounts"] if m["Target"].startswith("/dev/serial/")]
+            return lines, mounts
+        finally:
+            loop.close()
+
+    px4_with_slots = sv.prim(
+        "Px4Sitl",
+        "NexusPx4SitlAPI",
+        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Companion=1", "Radio=2"]',
+        kind="Scope",
+    )
+    deactivated_lines, deactivated_mounts = build_case(
+        "deactivate_slot1",
+        px4_with_slots
+        + sv.companion(name="Companion", autopilot=sv.PX4_PRIM)
+        + sv.companion(name="Radio", autopilot=sv.PX4_PRIM),
+        '#usda 1.0\n\nover "vehicle"\n{\n    over "Companion" (\n        active = false\n    )\n    {\n    }\n}\n',
+    )
+    assert deactivated_lines == [
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
+    ]
+    assert [m["Target"] for m in deactivated_mounts] == ["/dev/serial/Radio"]
+
+    px4_swapped = sv.prim(
+        "Px4Sitl",
+        "NexusPx4SitlAPI",
+        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Radio=1", "Companion=2"]',
+        kind="Scope",
+    )
+    stacked_lines, stacked_mounts = build_case(
+        "stack_radio_slot1",
+        px4_swapped + sv.companion(name="Companion", autopilot=sv.PX4_PRIM),
+        '#usda 1.0\n\nover "vehicle"\n{\n' + sv.companion(name="Radio", autopilot=sv.PX4_PRIM) + "}\n",
+    )
+    assert stacked_lines == [
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
+    ]
+    assert [m["Target"] for m in stacked_mounts] == ["/dev/serial/Radio", "/dev/serial/Companion"]
+    assert len({m["Source"] for m in stacked_mounts}) == 2
+
+
+def test_two_serial_lines_without_serial_slots_fail_on_both_px4_sitl_and_px4_fake(tree, tmp_path, open_pty):
+    """Two serial lines require explicit `nexus:serialSlots` so build-time validation matches across `Px4Sitl` and
+    `Px4Fake`.
+    """
+    p1, p2 = open_pty(), open_pty()
+    with pytest.raises(ValueError, match=r"nexus:serialSlots"):
+        _peer(tree, tmp_path, serial={"Companion": p1, "Radio": p2})
+    with pytest.raises(ValueError, match=r"nexus:serialSlots"):
+        Px4Fake(instance=0, serial={"Companion": p1, "Radio": p2})
+
+
+@pytest.mark.parametrize(
+    ("serial_names", "slots", "pattern"),
+    [
+        (("Companion",), ["Companion"], r"NAME=SLOT"),
+        (("Companion",), ["Companion=0"], r"1 or 2"),
+        (("Companion",), ["Companion=3"], r"1 or 2"),
+        (("Companion",), ["Companion=1", "Companion=2"], r"duplicate"),
+        (("Companion", "Radio"), ["Companion=1", "Radio=1"], r"slot 1"),
+        (("Companion", "Radio"), ["Companion=1"], r"Radio"),
+        ((), ["Companion=3"], r"1 or 2"),
+    ],
+)
+def test_invalid_serial_slots_fail_on_both_px4_sitl_and_px4_fake(
+    tree, tmp_path, open_pty, serial_names, slots, pattern
+):
+    """Invalid `nexus:serialSlots` entries fail at build time on both `Px4Sitl` and `Px4Fake`."""
+    serial = {name: open_pty() for name in serial_names}
+    with pytest.raises(ValueError, match=pattern):
+        _peer(tree, tmp_path, serial=serial, serial_slots=slots)
+    with pytest.raises(ValueError, match=pattern):
+        Px4Fake(instance=0, serial=serial, serial_slots=slots)
+
+
+def test_a_third_serial_line_fails_the_peer_naming_the_lines(tree, tmp_path, pty):
+    """PX4 has a mode and a rate parameter for two serial lines, so a third fails as the build makes the peer.
+
+    Given the serial lines `A`, `B` and `C`, when the build makes `Px4Sitl` or `Px4Fake`, then each raises a
+    `ValueError` that names the three lines and `MAV_1 and MAV_2`.
+    """
+    with pytest.raises(ValueError, match=r"A, B, C.*MAV_1 and MAV_2"):
+        _peer(tree, tmp_path, serial={"A": pty, "B": pty, "C": pty})
+    with pytest.raises(ValueError, match=r"A, B, C.*MAV_1 and MAV_2"):
+        Px4Fake(instance=0, serial={"A": pty, "B": pty, "C": pty})
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "MAV_1_MODE=99",
+        "MAV_2_MODE=-1",
+        "MAV_1_MODE=2.5",
+        "MAV_1_RATE=-5",
+        "MAV_2_RATE=10000001",
+        "MAV_2_RATE=100.5",
+    ],
+)
+def test_invalid_mav_mode_or_rate_params_fail_on_both_px4_sitl_and_px4_fake(tree, tmp_path, entry):
+    """Out-of-range or non-integer `MAV_1` and `MAV_2` mode and rate parameters fail at build time on both `Px4Sitl`
+    and `Px4Fake`.
+    """
+    with pytest.raises(ValueError, match=entry.split("=")[0]):
+        _peer(tree, tmp_path, params=[entry])
+    with pytest.raises(ValueError, match=entry.split("=")[0]):
+        Px4Fake(instance=0, params=[entry])
+
+
+def test_a_peer_with_a_serial_line_mounts_filtered_px4_rc_mavlink_without_the_stock_gcs_link(
+    daemon, tree, tmp_path, pty
+):
+    """With a serial line, the peer mounts a filtered `px4-rc.mavlink` that omits PX4's stock UDP ground-station
+    link and streams while keeping the offboard, payload, gimbal and `sihsim` links intact, and writes no
+    `mavlink stop` line into `serial.post`.
+    """
+    post = _post(tree, tmp_path, instance=3)
+    filtered = post.with_name("px4-rc.mavlink")
+
+    _peer(tree, tmp_path, instance=3, serial={"Companion": pty}).start()
+
+    launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    rc_mounts = [m for m in launch["mounts"] if m["Target"].endswith("/px4-rc.mavlink")]
+    text = filtered.read_text()
+    assert rc_mounts == [
+        Mount(
+            str(tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "px4-rc.mavlink"),
+            str(filtered),
+            type="bind",
+            read_only=True,
+        )
+    ]
+    assert "mavlink start -x -u $udp_gcs_port_local" not in text
+    assert "mavlink stream" not in text
+    assert "mavlink start -x -u $udp_offboard_port_local" in text
+    assert "mavlink start -x -u $udp_onboard_payload_port_local" in text
+    assert "mavlink start -x -u $udp_onboard_gimbal_port_local" in text
+    assert "mavlink start -x -u $udp_sihsim_port_local" in text
+    assert "PX4_NET_INTERFACE" in text
+    assert "mavlink stop" not in post.read_text()
+
+
+def test_a_peer_with_a_serial_line_fails_loudly_when_px4_rc_mavlink_is_missing_or_unmatched(
+    daemon, tree, tmp_path, pty
+):
+    """Missing or unrecognized `px4-rc.mavlink` fails loudly instead of silently leaking UDP 14550 traffic."""
+    with pytest.raises(RuntimeError, match=r"px4-rc\.mavlink"):
+        _peer(tree, tmp_path, serial={"Companion": pty}).start()
+
+    _mavlink_rc(tree, "#!/bin/sh\necho no gcs link here\n")
+    with pytest.raises(RuntimeError, match=r"udp_gcs_port_local"):
+        _peer(tree, tmp_path, serial={"Companion": pty}).start()
+
+
+def test_a_peer_with_no_serial_line_leaves_px4s_ground_station_link_alone(daemon, tree, tmp_path):
+    """With no companion, PX4's own link is the one path to a ground station, so the peer mounts no hook over it.
+
+    Given a peer with no serial line, when it starts, then the run writes neither `serial.post` nor a filtered
+    `px4-rc.mavlink`, and the container mounts neither.
+    """
+    post = _post(tree, tmp_path)
+    filtered = post.with_name("px4-rc.mavlink")
+
+    _peer(tree, tmp_path).start()
+
+    launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert not post.exists()
+    assert not filtered.exists()
+    assert not [m for m in launch["mounts"] if m["Target"].endswith((".post", "/px4-rc.mavlink"))]
 
 
 def test_start_makes_the_post_hooks_mount_point_so_docker_makes_no_root_file_in_the_tree(daemon, tree, tmp_path, pty):
     """The tree has no `<airframe>.post` of its own, and docker makes a missing mount point as root, so the start
     makes it first.
 
-    Given a tree whose built startup folder holds `80000_none_astro_max` and no `.post` beside it, when a peer with a
-    serial line starts, then `80000_none_astro_max.post` is there in the tree, empty and owned by this process.
+    Given a tree whose built startup folder holds `px4-rc.mavlink` and `80000_none_astro_max` with no `.post` beside
+    it, when a peer with a serial line starts, then `80000_none_astro_max.post` is there in the tree, empty and owned
+    by this process.
     """
+    _mavlink_rc(tree)
     airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
-    airframes.mkdir(parents=True)
+    airframes.mkdir(parents=True, exist_ok=True)
     (airframes / "80000_none_astro_max").write_text("# the airframe\n")
     hook = airframes / "80000_none_astro_max.post"
 
@@ -279,6 +593,7 @@ def test_start_gives_px4s_user_each_serial_end_this_process_owns(daemon, tree, t
     Given a tree owned by `4242:4343` and an end this process owns, when the peer starts, then it made `4242` the
     end's owner, its group untouched, and the container runs as `4242:4343`.
     """
+    _mavlink_rc(tree)
     _owned_by(monkeypatch, tree, 4242, 4343)
     given = []
     monkeypatch.setattr(os, "chown", lambda path, uid, gid: given.append((path, uid, gid)))
@@ -297,6 +612,7 @@ def test_start_fails_naming_the_serial_end_and_the_user_when_it_cannot_give_it(
     Given a tree owned by `4242:4343`, an end this process owns and a kernel that refuses the change of owner, when
     the peer starts, then it fails naming the end's path and `4242`, and the daemon ran the build alone.
     """
+    _mavlink_rc(tree)
     _owned_by(monkeypatch, tree, 4242, 4343)
 
     def refuse(path, uid, gid):
@@ -620,3 +936,90 @@ def test_a_relative_nexus_cache_dir_mounts_the_px4_store_from_an_absolute_path(d
     _peer(tree, tmp_path).start()
 
     assert _store(daemon) == str(work / "cache" / "px4_sitl" / "store" / "astro_max" / "0")
+
+
+def test_strip_gcs_mavlink_handles_multiline_commands_and_rejects_remaining_gcs_refs(tmp_path):
+    """Multi-line ground-station `mavlink start` commands drop cleanly, and unhandled `$udp_gcs_port_local` commands fail."""
+    from nexus_uav._src.peers.px4_sitl.runner import _strip_gcs_mavlink
+
+    multiline = tmp_path / "px4-rc.mavlink"
+    multiline.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        'if [ -n "$iface" ]; then\n'
+        "    mavlink start -x -u $udp_gcs_port_local -r 4000000 -m onboard\n"
+        "else\n"
+        "    mavlink start -x \\\n"
+        "        -u $udp_gcs_\\\n"
+        "port_local -r 4000000 -f\n"
+        "fi\n"
+        "mavlink start -x -u $udp_offboard_port_local -r 4000000 -m onboard -o $udp_offboard_port_remote\n"
+    )
+    filtered = _strip_gcs_mavlink(multiline)
+    assert "udp_gcs_port_local=$((18570+px4_instance))" in filtered
+    assert "$udp_gcs_" not in filtered
+    assert "4000000 -f" not in filtered
+    assert "$udp_offboard_port_local" in filtered
+    filtered_path = tmp_path / "px4-rc.filtered"
+    filtered_path.write_text(filtered)
+    subprocess.run(["sh", "-n", str(filtered_path)], check=True)
+
+    inline_comment = tmp_path / "px4-rc.inline"
+    inline_comment.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "mavlink start -x -u $udp_gcs_port_local -r 4000000 -f\n"
+        "mavlink start -u $udp_offboard_port_local -o $udp_offboard_port_remote # formerly -u $udp_gcs_port_local\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(inline_comment)
+
+    unhandled = tmp_path / "px4-rc.unhandled"
+    unhandled.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "mavlink start -x -u $udp_gcs_port_local -r 4000000\n"
+        "custom_bridge --port $udp_gcs_port_local\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(unhandled)
+
+    quoted_hash = tmp_path / "px4-rc.quoted"
+    quoted_hash.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "echo 'GCS #1' && mavlink start -x -u $udp_gcs_port_local -r 4000000\n"
+        "mavlink start -x -u $udp_gcs_port_local -r 4000000 -f\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(quoted_hash)
+
+    compound = tmp_path / "px4-rc.compound"
+    compound.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "mavlink start -u $udp_offboard_port_local -o $udp_offboard_port_remote && "
+        "mavlink start -u $udp_gcs_port_local -f\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(compound)
+
+
+def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions():
+    """Integral float overrides such as `2.0` normalize to integers for Universal Scene Description (USD) and PX4 while fractional values still fail."""
+    import types
+
+    from nexus_uav._src.peers.px4_sitl import parse_params
+    from nexus_uav._src.peers.px4_sitl.replay import log_params
+
+    assert parse_params(["MAV_1_MODE=2.0", "MAV_1_RATE=150000.0"]) == {
+        "MAV_1_MODE": "2",
+        "MAV_1_RATE": "150000",
+    }
+    fake_log = types.SimpleNamespace(initial_parameters={"MPC_XY_VEL_MAX": 5.0})
+    resolved = log_params(fake_log, {"MAV_1_MODE": 2.0, "MAV_1_RATE": 150000.0})
+    assert resolved["MAV_1_MODE"] == 2 and type(resolved["MAV_1_MODE"]) is int
+    assert resolved["MAV_1_RATE"] == 150000 and type(resolved["MAV_1_RATE"]) is int
+    assert resolved["MPC_XY_VEL_MAX"] == 5.0
+
+    with pytest.raises(ValueError, match="MAV_1_MODE"):
+        log_params(fake_log, {"MAV_1_MODE": 2.5})
+    with pytest.raises(ValueError, match="MAV_1_MODE"):
+        parse_params(["MAV_1_MODE=2.5"])
+    with pytest.raises(ValueError, match="MAV_1_RATE"):
+        parse_params(["MAV_1_RATE=1e10000000000"])

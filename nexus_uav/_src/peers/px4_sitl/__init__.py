@@ -8,43 +8,186 @@ context of the toolchain image.
 
 PX4 numbers every link from its instance ``i``: it dials the sim's Hardware In The Loop (HIL)
 server on ``HIL_PORT + i``, streams its offboard link to ``OFFBOARD_PORT + i`` and its
-ground-station link from ``GCS_PORT + i``, and takes ``i + 1`` as its MAVLink system id.
+ground-station link from ``GCS_PORT + i``, and takes ``i + 1`` as its MAVLink system id. When a
+vehicle wires a serial line to PX4, :mod:`.runner` mounts a filtered ``px4-rc.mavlink`` that omits
+the stock User Datagram Protocol (UDP) ground-station link to port 14550, so PX4 never opens it.
+The offboard link stays active, and ``OffboardClient`` on it still sends ``MAV_TYPE_GCS``
+heartbeats at 1 Hz.
 
 The base ports below mirror PX4's own numbering at the pinned commit and aren't settings. PX4
-reads none of them: the runner hands it only ``-i``, and no environment variable names a port. So
-changing one moves only the host's end of a link, and they change only with the pin. The builder,
-the controller and the offboard client read them here, so the host's ends follow PX4, and the
-builder names the offboard link's address in the run's port map, ``sim.ports``, for the script
-that opens it.
+numbers its own MAVLink links from ``-i``, and :mod:`.runner` passes ``PX4_UXRCE_DDS_PORT`` for the
+Micro XRCE-DDS bridge and no MAVLink port constant. So changing one of the constants below moves
+only what nexus binds or checks, and they change only with the pin. The builder, the controller and
+the offboard client read them here, so the host's ends follow PX4, and the builder names the
+offboard link's address in the run's port map, ``sim.ports``, for the script that opens it.
 """
 
+from __future__ import annotations
+
 import re
+from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 
 HIL_PORT = 4560
 """The TCP port of instance 0's HIL link: the sim listens, PX4 dials."""
 OFFBOARD_PORT = 14540
 """The User Datagram Protocol (UDP) port instance 0 streams its offboard link to, where a script's client listens."""
 GCS_PORT = 18570
-"""The UDP port instance 0 sends its ground-station link from."""
+"""The UDP port instance 0 sends its ground-station link from, on a vehicle that wires no serial line to PX4."""
+SERIAL_SLOTS = (1, 2)
+"""The PX4 serial MAVLink parameter slots, ``MAV_1`` and ``MAV_2``, since ``MAV_0`` belongs to the radio."""
 
 _PARAM_NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
+# PX4 `MAVLINK_MODE` enum in `src/modules/mavlink/mavlink_main.h`: 0 (Normal) through 14 (Distance Sensor).
+_MAV_MODES = range(15)
+# `MAX_DATA_RATE` in PX4 `src/modules/mavlink/mavlink_main.cpp`, in bytes per second.
+_MAV_RATE_MAX = 10_000_000
+_SERIAL_MODE_PARAMS = frozenset({"MAV_1_MODE", "MAV_2_MODE"})
+_SERIAL_RATE_PARAMS = frozenset({"MAV_1_RATE", "MAV_2_RATE"})
 
 
-def check_param(name: str, value: object) -> None:
-    """Check one PX4 boot parameter: a name in PX4's identifier syntax and a number for its value.
+def _parse_int(name: str, value: object, *, low: int, high: int, label: str) -> int:
+    """Parse ``value`` as a bounded exact integer (accepting integral floats such as ``2.0``) for ``name``."""
+    if isinstance(value, bool):
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
+    raw = str(value).strip()
+    try:
+        parsed = Decimal(raw)
+    except InvalidOperation:
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer") from None
+    if not parsed.is_finite():
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
+    if not (low <= parsed <= high):
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a valid {label} ({low}..{high})")
+    if parsed != parsed.to_integral_value():
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
+    return int(parsed)
 
-    Both go into a shell line and a Universal Scene Description (USD) string, so a name or value outside that form never reaches either.
 
-    Raises:
-        ValueError: The name isn't 1 to 16 letters, digits and underscores, or the value isn't a number; the
-            message names the entry.
+def normalize_param(name: str, value: object) -> str:
+    """Check one PX4 boot parameter and return its canonical string form.
+
+    Integer serial MAVLink parameters (``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_1_RATE`` and ``MAV_2_RATE``) normalize
+    integral floats such as ``2.0`` to ``"2"`` so Universal Scene Description (USD) layers and PX4's
+    ``param set`` receive integers.
     """
-    if not _PARAM_NAME.fullmatch(str(name)):
+    key = str(name)
+    if not _PARAM_NAME.fullmatch(key):
         raise ValueError(f"the PX4 parameter name {name!r} isn't 1 to 16 letters, digits and underscores")
+    if isinstance(value, bool):
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a number")
     try:
         float(str(value))
     except ValueError:
         raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a number") from None
+    if key in _SERIAL_MODE_PARAMS:
+        mode = _parse_int(key, value, low=_MAV_MODES.start, high=_MAV_MODES.stop - 1, label="MAVLink mode")
+        return str(mode)
+    if key in _SERIAL_RATE_PARAMS:
+        rate = _parse_int(key, value, low=0, high=_MAV_RATE_MAX, label="MAVLink data rate")
+        return str(rate)
+    return str(value).strip()
 
 
-__all__ = ["GCS_PORT", "HIL_PORT", "OFFBOARD_PORT", "check_param"]
+def check_param(name: str, value: object) -> None:
+    """Check one PX4 boot parameter: a name in PX4's identifier syntax and a valid number for its value.
+
+    Both go into a shell line and a Universal Scene Description (USD) string, so a name or value outside that form
+    never reaches either. For ``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_1_RATE`` and ``MAV_2_RATE``, the value must also
+    fall within PX4's accepted integer range so broken serial-link parameters fail at build time.
+
+    Raises:
+        ValueError: The name isn't 1 to 16 letters, digits and underscores, the value isn't a number, or a serial
+            MAVLink mode or rate parameter is out of range; the message names the entry.
+    """
+    normalize_param(name, value)
+
+
+def parse_params(authored: Sequence[str] = ()) -> dict[str, str]:
+    """The boot parameters ``nexus:params`` authors, each ``name=value``, checked and keyed by name.
+
+    Raises:
+        ValueError: An entry isn't ``name=value``, or its name or value fails :func:`check_param`; the message names it.
+    """
+    params = {}
+    for entry in authored or ():
+        name, sep, value = entry.partition("=")
+        if not (sep and name.strip() and value.strip()):
+            raise ValueError(f"NexusPx4SitlAPI authors the nexus:params entry {entry!r}, which isn't name=value")
+        params[name.strip()] = normalize_param(name.strip(), value.strip())
+    return params
+
+
+def bind_serial_slots(
+    serial: Mapping[str, str] = (),
+    serial_slots: Sequence[str] = (),
+) -> dict[int, tuple[str, str]]:
+    """Bind each wired serial line in ``serial`` to its PX4 MAVLink parameter slot, 1 (``MAV_1``) or 2 (``MAV_2``).
+
+    Returns ``{slot: (prim_name, device_path)}`` ordered by slot. Validation runs on ``serial_slots`` even when
+    ``serial`` is empty. The helper skips ``serial_slots`` entries whose prim is inactive or not wired so remaining
+    wired peers keep their assigned slot. When ``serial_slots`` is empty, one wired peer binds to slot 1 and two wired
+    peers fail and ask for explicit ``nexus:serialSlots``.
+
+    Raises:
+        ValueError: More than two serial lines reach PX4, a ``serial_slots`` entry isn't ``name=slot`` with slot 1 or
+            2, two entries share a prim name or slot, a wired prim isn't listed in ``serial_slots``, or two lines have
+            no ``nexus:serialSlots``.
+    """
+    slots_by_name: dict[str, int] = {}
+    names_by_slot: dict[int, str] = {}
+    for entry in serial_slots or ():
+        name, sep, raw_slot = entry.partition("=")
+        name, raw_slot = name.strip(), raw_slot.strip()
+        if not (sep and name and raw_slot):
+            raise ValueError(f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, which isn't NAME=SLOT")
+        if raw_slot not in ("1", "2"):
+            raise ValueError(f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, whose slot isn't 1 or 2")
+        slot = int(raw_slot)
+        if name in slots_by_name:
+            raise ValueError(f"NexusPx4SitlAPI authors duplicate nexus:serialSlots entries for {name!r}")
+        if slot in names_by_slot:
+            raise ValueError(
+                f"NexusPx4SitlAPI assigns slot {slot} in nexus:serialSlots to both {names_by_slot[slot]!r} and {name!r}"
+            )
+        slots_by_name[name] = slot
+        names_by_slot[slot] = name
+
+    wired = dict(serial)
+    if len(wired) > len(SERIAL_SLOTS):
+        names = ", ".join(sorted(wired))
+        raise ValueError(
+            f"{len(wired)} serial lines reach PX4, {names}, and PX4 has the parameters of "
+            f"{len(SERIAL_SLOTS)} serial MAVLink instances, MAV_1 and MAV_2; wire {len(SERIAL_SLOTS)} lines at most"
+        )
+    if not wired:
+        return {}
+    if slots_by_name:
+        missing = [name for name in sorted(wired) if name not in slots_by_name]
+        if missing:
+            raise ValueError(
+                f"serial line(s) {', '.join(missing)} have no entry in nexus:serialSlots; "
+                "map each wired peer prim to slot 1 or 2"
+            )
+        return dict(sorted((slots_by_name[name], (name, path)) for name, path in wired.items()))
+    if len(wired) == 1:
+        ((name, path),) = wired.items()
+        return {1: (name, path)}
+    names = sorted(wired)
+    example = ", ".join(f'"{name}={slot}"' for slot, name in enumerate(names, start=1))
+    raise ValueError(
+        f"2 serial lines reach PX4, {', '.join(names)}, with no nexus:serialSlots; "
+        f"author nexus:serialSlots = [{example}] on NexusPx4SitlAPI to bind MAV_1 and MAV_2 explicitly"
+    )
+
+
+__all__ = [
+    "GCS_PORT",
+    "HIL_PORT",
+    "OFFBOARD_PORT",
+    "SERIAL_SLOTS",
+    "bind_serial_slots",
+    "check_param",
+    "normalize_param",
+    "parse_params",
+]
