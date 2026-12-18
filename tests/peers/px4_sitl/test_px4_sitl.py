@@ -970,6 +970,24 @@ def test_strip_gcs_mavlink_handles_multiline_commands_and_rejects_remaining_gcs_
     with pytest.raises(RuntimeError, match="unhandled"):
         _strip_gcs_mavlink(unhandled)
 
+    quoted_hash = tmp_path / "px4-rc.quoted"
+    quoted_hash.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "echo 'GCS #1' && mavlink start -x -u $udp_gcs_port_local -r 4000000\n"
+        "mavlink start -x -u $udp_gcs_port_local -r 4000000 -f\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(quoted_hash)
+
+    compound = tmp_path / "px4-rc.compound"
+    compound.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "mavlink start -u $udp_offboard_port_local -o $udp_offboard_port_remote && "
+        "mavlink start -u $udp_gcs_port_local -f\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(compound)
+
 
 def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions():
     """Integral float overrides such as `2.0` normalize to integers for Universal Scene Description (USD) and PX4 while fractional values still fail."""
@@ -992,3 +1010,5 @@ def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions(
         log_params(fake_log, {"MAV_1_MODE": 2.5})
     with pytest.raises(ValueError, match="MAV_1_MODE"):
         parse_params(["MAV_1_MODE=2.5"])
+    with pytest.raises(ValueError, match="MAV_1_RATE"):
+        parse_params(["MAV_1_RATE=1e10000000000"])

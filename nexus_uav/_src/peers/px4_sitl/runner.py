@@ -57,6 +57,7 @@ IMAGE_DIR = Path(__file__).with_name("image")
 _GCS_START = re.compile(r'^\s*mavlink\s+start\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
 _GCS_STREAM = re.compile(r'^\s*mavlink\s+stream\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
 _GCS_PORT_REF = re.compile(r"\$\{?udp_gcs_port_local\}?(?![A-Za-z0-9_])")
+_SHELL_COMPOUND = re.compile(r"[;&|`()<>]")
 # Seconds PX4 gets to stop on its own: the logger closes the ULog on the way out, and a forced removal
 # would cut the file where the last write landed.
 STOP_GRACE_S = 10.0
@@ -417,6 +418,9 @@ def _logical_shell_commands(text: str) -> list[str]:
     commands: list[str] = []
     current: list[str] = []
     for line in text.splitlines(keepends=True):
+        if not current and line.lstrip().startswith("#"):
+            commands.append(line)
+            continue
         current.append(line)
         if not line.rstrip("\r\n").endswith("\\"):
             commands.append("".join(current))
@@ -431,8 +435,8 @@ def _strip_gcs_mavlink(source: Path) -> str:
 
     Raises:
         RuntimeError: ``source`` is missing, holds no ``mavlink start`` for ``$udp_gcs_port_local``, or retains
-            any unstripped command referencing ``$udp_gcs_port_local``, so suppressing the stock link can never
-            silently leak UDP 14550 traffic.
+            any unstripped or compound command referencing ``$udp_gcs_port_local``, so suppressing the stock link
+            can never silently leak UDP 14550 traffic or drop unrelated commands.
     """
     if not source.is_file():
         raise RuntimeError(
@@ -441,17 +445,20 @@ def _strip_gcs_mavlink(source: Path) -> str:
     kept: list[str] = []
     stripped_start = False
     for raw_cmd in _logical_shell_commands(source.read_text()):
+        if raw_cmd.lstrip().startswith("#"):
+            kept.append(raw_cmd)
+            continue
         joined = re.sub(r"\\\r?\n", " ", raw_cmd)
         indent = raw_cmd[: len(raw_cmd) - len(raw_cmd.lstrip(" \t"))]
-        if _GCS_START.match(joined):
-            stripped_start = True
-            kept.append(f"{indent}:\n")
-            continue
-        if _GCS_STREAM.match(joined):
-            kept.append(f"{indent}:\n")
-            continue
-        code = joined.split("#", 1)[0]
-        if _GCS_PORT_REF.search(code):
+        if not _SHELL_COMPOUND.search(joined):
+            if _GCS_START.match(joined):
+                stripped_start = True
+                kept.append(f"{indent}:\n")
+                continue
+            if _GCS_STREAM.match(joined):
+                kept.append(f"{indent}:\n")
+                continue
+        if _GCS_PORT_REF.search(joined):
             raise RuntimeError(
                 f"{source} retains unhandled `$udp_gcs_port_local` command {raw_cmd.strip()!r}: "
                 "cannot guarantee PX4's stock UDP ground-station link is suppressed"

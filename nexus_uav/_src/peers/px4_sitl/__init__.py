@@ -46,8 +46,8 @@ _SERIAL_MODE_PARAMS = frozenset({"MAV_1_MODE", "MAV_2_MODE"})
 _SERIAL_RATE_PARAMS = frozenset({"MAV_1_RATE", "MAV_2_RATE"})
 
 
-def _parse_int(name: str, value: object) -> int:
-    """Parse ``value`` as an exact integer (accepting integral floats such as ``2.0``) for PX4 parameter ``name``."""
+def _parse_int(name: str, value: object, *, low: int, high: int, label: str) -> int:
+    """Parse ``value`` as a bounded exact integer (accepting integral floats such as ``2.0``) for ``name``."""
     if isinstance(value, bool):
         raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
     raw = str(value).strip()
@@ -55,7 +55,11 @@ def _parse_int(name: str, value: object) -> int:
         parsed = Decimal(raw)
     except InvalidOperation:
         raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer") from None
-    if not parsed.is_finite() or parsed != parsed.to_integral_value():
+    if not parsed.is_finite():
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
+    if not (low <= parsed <= high):
+        raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a valid {label} ({low}..{high})")
+    if parsed != parsed.to_integral_value():
         raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't an integer")
     return int(parsed)
 
@@ -65,7 +69,7 @@ def normalize_param(name: str, value: object) -> str:
 
     Integer serial MAVLink parameters (``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_1_RATE`` and ``MAV_2_RATE``) normalize
     integral floats such as ``2.0`` to ``"2"`` so Universal Scene Description (USD) layers and PX4's
-    ``param set-default`` receive integers.
+    ``param set`` receive integers.
     """
     key = str(name)
     if not _PARAM_NAME.fullmatch(key):
@@ -77,18 +81,10 @@ def normalize_param(name: str, value: object) -> str:
     except ValueError:
         raise ValueError(f"the value {value!r} of the PX4 parameter {name} isn't a number") from None
     if key in _SERIAL_MODE_PARAMS:
-        mode = _parse_int(key, value)
-        if mode not in _MAV_MODES:
-            raise ValueError(
-                f"the value {value!r} of the PX4 parameter {key} isn't a valid MAVLink mode (0..{_MAV_MODES.stop - 1})"
-            )
+        mode = _parse_int(key, value, low=_MAV_MODES.start, high=_MAV_MODES.stop - 1, label="MAVLink mode")
         return str(mode)
     if key in _SERIAL_RATE_PARAMS:
-        rate = _parse_int(key, value)
-        if not 0 <= rate <= _MAV_RATE_MAX:
-            raise ValueError(
-                f"the value {value!r} of the PX4 parameter {key} isn't a valid MAVLink data rate (0..{_MAV_RATE_MAX})"
-            )
+        rate = _parse_int(key, value, low=0, high=_MAV_RATE_MAX, label="MAVLink data rate")
         return str(rate)
     return str(value).strip()
 
@@ -185,4 +181,13 @@ def bind_serial_slots(
     )
 
 
-__all__ = ["GCS_PORT", "HIL_PORT", "OFFBOARD_PORT", "SERIAL_SLOTS", "bind_serial_slots", "check_param", "parse_params"]
+__all__ = [
+    "GCS_PORT",
+    "HIL_PORT",
+    "OFFBOARD_PORT",
+    "SERIAL_SLOTS",
+    "bind_serial_slots",
+    "check_param",
+    "normalize_param",
+    "parse_params",
+]
