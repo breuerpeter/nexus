@@ -117,8 +117,8 @@ build-constraint-dependencies = ["scikit-build-core<0.10"]
 module-name = "nexus_uav"
 module-root = ""
 # Agent instruction files stay in the repo; neither artifact ships them.
-wheel-exclude = ["**/CLAUDE.md"]
-source-exclude = ["**/CLAUDE.md"]
+wheel-exclude = ["**/CLAUDE.md", "**/AGENTS.md"]
+source-exclude = ["**/CLAUDE.md", "**/AGENTS.md"]
 
 [tool.uv.sources]
 warp-lang = { index = "nvidia" }

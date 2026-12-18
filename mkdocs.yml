@@ -89,7 +89,7 @@ hooks:
 # The hook lives under docs/ (mkdocs convention) but is build tooling, not site content.
 exclude_docs: |
   hooks/
-  CLAUDE.md
+  AGENTS.md
 
 plugins:
   - search
@@ -165,6 +165,11 @@ nav:
     - Execution & determinism: design/execution.md
     - Real system ↔ simulation: design/real-vs-sim.md
     - Conventions: design/conventions.md
+    - Decisions:
+      - Workspace package split: decisions/001-workspace-split.md
+      - Pluggable render backends: decisions/002-render-backends.md
+      - CPU-first label-free CI: decisions/003-cpu-first-ci.md
+      - PX4 bridge strategy: decisions/004-px4-bridge-strategy.md
   - Reference:
     - reference/index.md
     - API reference:

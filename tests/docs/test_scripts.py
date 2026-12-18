@@ -32,7 +32,7 @@ def test_every_tracked_script_has_a_docs_page() -> None:
     and how to run it, except the one in `scripts/ground/`, which #43 deletes.
     """
     pages = "\n".join(
-        (REPO / p).read_text() for p in _tracked("docs/*.md") if Path(p).name != "CLAUDE.md"
+        (REPO / p).read_text() for p in _tracked("docs/*.md") if Path(p).name not in {"CLAUDE.md", "AGENTS.md"}
     )
     scripts = [p for p in _tracked("scripts") if _is_entry_point(p) and not p.startswith(UNDOCUMENTED)]
     assert [p for p in scripts if p not in pages] == []

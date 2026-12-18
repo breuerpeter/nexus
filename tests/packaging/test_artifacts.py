@@ -38,13 +38,13 @@ def sdist_files(dist) -> set[str]:
 
 
 def test_the_wheel_holds_no_claude_md(wheel_files):
-    """The wheel holds no `CLAUDE.md`."""
-    assert sorted(f for f in wheel_files if f.endswith("CLAUDE.md")) == []
+    """The wheel holds no `CLAUDE.md` or `AGENTS.md`."""
+    assert sorted(f for f in wheel_files if f.endswith(("CLAUDE.md", "AGENTS.md"))) == []
 
 
 def test_the_sdist_holds_no_claude_md(sdist_files):
-    """The sdist holds no `CLAUDE.md`."""
-    assert sorted(f for f in sdist_files if f.endswith("CLAUDE.md")) == []
+    """The sdist holds no `CLAUDE.md` or `AGENTS.md`."""
+    assert sorted(f for f in sdist_files if f.endswith(("CLAUDE.md", "AGENTS.md"))) == []
 
 
 def test_the_sdist_holds_no_tests(sdist_files):
