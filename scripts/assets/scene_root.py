@@ -114,14 +114,15 @@ def author_sky(stage, root_path: str, *, dome_intensity: float = SKY_DOME_INTENS
     _set_rotate_xyz(sun.GetPrim(), Gf.Vec3f(*SKY_SUN_ROTATE))
 
 
-def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path | None = None) -> str:
+def finalize_scene_layer(usd_path: str, *, sky: bool = True, _allow_sublayers: bool = False) -> str:
     """Normalize a Z-up metre scene layer onto the stage-5 conventions, in place.
 
     Ensures exactly one transform-free root ``Xform`` named ``/World``: an existing single root
     ``Xform`` named ``/World`` with no xformOps stays, since the runtime's session translate must
     be the only opinion; any other shape, including a transformed ``/World``, more than one root,
     or a typed root such as a splat's ``ParticleField3DGaussianSplat``, moves under a fresh
-    ``/World`` Xform via a namespace edit (renaming a colliding ``/World`` to ``/World/Asset``).
+    ``/World`` Xform via a namespace edit (renaming a colliding ``/World`` to ``/World/Asset``) and
+    clears ``resetXformStack`` on reparented roots so ``/World`` placement transforms always compose.
     Canonicalizes any single existing ``PhysicsScene`` to ``/World/PhysicsScene``, sets
     ``defaultPrim`` to ``/World``, and authors the sky beneath it. Returns ``"/World"``.
     """
@@ -131,12 +132,7 @@ def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path 
     if stage is None:
         raise ValueError(f"could not open USD stage: {usd_path}")
     layers = stage.GetLayerStack(includeSessionLayers=False)
-    if allowed_root is not None:
-        boundary = allowed_root.resolve()
-        for lyr in layers:
-            if lyr.realPath and not Path(lyr.realPath).resolve().is_relative_to(boundary):
-                raise ValueError(f"{usd_path}: editable sublayer {lyr.realPath} escapes isolated staging root")
-    elif len(layers) > 1:
+    if not _allow_sublayers and len(layers) > 1:
         raise ValueError(
             f"{usd_path}: in-place normalization refuses scenes with sublayers; pass --out <file.usdz> instead"
         )
@@ -152,6 +148,7 @@ def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path 
         and roots[0].GetName() == ROOT_NAME
         and roots[0].IsA(UsdGeom.Xform)
         and not UsdGeom.Xformable(roots[0]).GetOrderedXformOps()
+        and not UsdGeom.Xformable(roots[0]).GetResetXformStack()
     )
     root_path = f"/{ROOT_NAME}"
     if not clean_single_root:
@@ -170,8 +167,14 @@ def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path 
             roots = list(stage.GetPseudoRoot().GetChildren())
         new_root = stage.DefinePrim(root_path, "Xform")
         for p in roots:
+            name = p.GetName()
             if not (editor.ReparentPrim(p, new_root) and editor.ApplyEdits()):
                 raise RuntimeError(f"namespace re-root failed for {usd_path}")
+            moved = stage.GetPrimAtPath(f"{root_path}/{name}")
+            if moved and moved.IsA(UsdGeom.Xformable):
+                xf = UsdGeom.Xformable(moved)
+                if xf.GetResetXformStack():
+                    xf.SetResetXformStack(False)
 
     # Canonicalize any single existing PhysicsScene to /World/PhysicsScene regardless of whether
     # the root needed moving, so override layers such as origin_layer() always match it.
@@ -193,21 +196,25 @@ def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path 
 
 def _package_scene(usd: Path, out: Path, *, sky: bool) -> str:
     """Normalize an isolated localized copy of ``usd`` and its layer stack, then package it into ``out``."""
-    from pxr import Sdf, UsdUtils
+    from pxr import Ar, Sdf, UsdUtils
 
     src = usd.resolve()
     if src.suffix.lower() == ".usdz":
         raise ValueError(f"{usd}: pass an editable .usd/.usda/.usdc layer rather than a .usdz package")
     dest = out.resolve()
+    layers, assets, _unresolved = UsdUtils.ComputeAllDependencies(Sdf.AssetPath(str(src)))
+    deps = {src}
+    deps.update(Path(Ar.SplitPackageRelativePathOuter(lyr.realPath)[0]).resolve() for lyr in layers if lyr.realPath)
+    deps.update(Path(Ar.SplitPackageRelativePathOuter(asset)[0]).resolve() for asset in assets if asset)
+    if dest in deps:
+        raise ValueError(f"{out}: output path aliases the input scene or one of its dependencies")
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp).resolve()
         if not UsdUtils.LocalizeAsset(Sdf.AssetPath(str(src)), str(tmp_root)):
             raise RuntimeError(f"asset localization failed for {usd}")
         staged = (tmp_root / src.name).resolve()
-        if not staged.is_relative_to(tmp_root) or not staged.is_file():
-            raise ValueError(f"{usd}: localized root {staged} does not sit inside temporary staging dir")
-        root_path = finalize_scene_layer(str(staged), sky=sky, allowed_root=tmp_root)
+        root_path = finalize_scene_layer(str(staged), sky=sky, _allow_sublayers=True)
         if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(str(staged)), str(dest), firstLayerName=src.name):
             raise RuntimeError(f"usdz packaging failed for {usd}")
     return root_path

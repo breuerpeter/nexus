@@ -396,11 +396,9 @@ def test_package_scene_rejects_usdz_and_never_mutates_external_sublayer(tmp_path
     with pytest.raises(ValueError, match=r"rather than a \.usdz"):
         scene_root.main([str(pkg), "--out", str(tmp_path / "again.usdz")])
 
-    # Direct containment guard rejects a stage whose sublayer lies outside allowed_root.
-    other_dir = tmp_path / "sandbox"
-    other_dir.mkdir()
-    with pytest.raises(ValueError, match="escapes isolated staging root"):
-        scene_root.finalize_scene_layer(str(raw), allowed_root=other_dir)
+    # Packaging refuses destinations that alias the input or a referenced dependency.
+    with pytest.raises(ValueError, match="aliases the input scene"):
+        scene_root.main([str(raw), "--out", str(ext_layer)])
     assert ext_layer.read_text() == ext_before
 
     # In-place normalization refuses scenes with sublayers so shared files never mutate.
@@ -409,6 +407,26 @@ def test_package_scene_rejects_usdz_and_never_mutates_external_sublayer(tmp_path
         scene_root.finalize_scene_layer(str(raw))
     assert raw.read_text() == raw_before
     assert ext_layer.read_text() == ext_before
+
+
+def test_finalize_clears_reset_xform_stack_on_reparented_root(tmp_path):
+    """Reparenting a root prim with `!resetXformStack!` clears the reset so `/World` placement transforms compose."""
+    raw = tmp_path / "reset_root.usda"
+    stage = _new_stage(raw)
+    scan = UsdGeom.Xform.Define(stage, "/Scan")
+    scan.AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 3.0))
+    scan.SetResetXformStack(True)
+    stage.Save()
+
+    scene_root.finalize_scene_layer(str(raw))
+
+    reopened = Usd.Stage.Open(str(raw))
+    moved = reopened.GetPrimAtPath("/World/Scan")
+    assert moved.IsValid()
+    assert not UsdGeom.Xformable(moved).GetResetXformStack()
+    UsdGeom.Xformable(reopened.GetPrimAtPath("/World")).AddTranslateOp().Set(Gf.Vec3d(-10.0, 0.0, 0.0))
+    pos = UsdGeom.XformCache().GetLocalToWorldTransform(moved).ExtractTranslation()
+    assert tuple(pos) == pytest.approx((-9.0, 2.0, 3.0))
 
 
 def test_finalize_rejects_multiple_physics_scenes(tmp_path):

@@ -9,7 +9,7 @@ This tool suggests one. It's advisory: eyeball the result, tweak the numbers in
 
 Runs with usd-core and numpy::
 
-    uv run python scripts/assets/spawn_site.py <scene.usdz> [--origin lat,lon,alt]
+    uv run python scripts/assets/spawn_site.py <scene.usdz> [--origin=lat,lon,alt]
 
 ``--origin`` is the geodetic anchor of the scene frame's origin; with it, the tool also prints the
 scene's geodetic origin: the latitude, longitude, and altitude of the picked start point, which is

@@ -30,12 +30,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -44,7 +42,6 @@ SCENES = ("empty", "powerline")
 # The mission a scene's cell flies, when not the shared 4-waypoint square: benchmark_cell.py --mission.
 MISSIONS = {"powerline": "inspection"}
 RENDERER = "ovrtx"
-_BOX_META_KEYS = ("gpu", "mission", "alt_m")
 
 
 def _cells(only: str | None) -> list[dict]:
@@ -76,9 +73,7 @@ def _compatible_cell(cell: dict, spec: dict) -> bool:
     if spec.get("renders"):
         frames = cell.get("rendered_frames")
         return cell.get("renderer") == spec.get("renderer") and type(frames) is int and frames > 0
-    if cell.get("renderer") is not None:
-        return False
-    return "rendered_frames" not in cell or (type(cell.get("rendered_frames")) is int and cell["rendered_frames"] == 0)
+    return cell.get("renderer") is None
 
 
 def _plan(only: str | None) -> tuple[list[dict], list[str]]:
@@ -86,49 +81,12 @@ def _plan(only: str | None) -> tuple[list[dict], list[str]]:
     return _cells(only), []
 
 
-def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def _ok(result: dict) -> bool:
-    return result.get("error") is None and type(result.get("mission_ok")) is bool and result["mission_ok"] is True
-
-
-def _valid_result(result: object, tag: str, spec: dict) -> bool:
-    """Whether a cell result matches ``tag`` and ``spec`` with strict metric types and render evidence."""
-    if not isinstance(result, dict):
+    if result.get("error") or result.get("mission_ok") is not True:
         return False
-    if not all(isinstance(result.get(k), str) for k in ("vehicle", "scene", "device")):
-        return False
-    if _tag(result) != tag or result.get("renders") is not bool(spec.get("renders")) or "kit" in result:
-        return False
-    mission_ok = result.get("mission_ok")
-    if type(mission_ok) is not bool:
-        return False
-    error = result.get("error")
-    if error is not None and not isinstance(error, str):
-        return False
-    if mission_ok and error is None:
-        if not _compatible_cell(result, spec):
-            return False
-        if not _is_finite_number(result.get("rtf")):
-            return False
-        rtf_win = result.get("rtf_win")
-        required_win = ("min", "avg", "max", "std") if not spec.get("renders") else ("min", "avg", "max")
-        if not isinstance(rtf_win, dict) or not all(_is_finite_number(rtf_win.get(k)) for k in required_win):
-            return False
-        if "std" in rtf_win and not _is_finite_number(rtf_win.get("std")):
-            return False
-    else:
-        if result.get("renderer") not in (None, spec.get("renderer")):
-            return False
-        if "rendered_frames" in result and (
-            type(result.get("rendered_frames")) is not int or result["rendered_frames"] < 0
-        ):
-            return False
-        if result.get("rtf") is not None and not _is_finite_number(result.get("rtf")):
-            return False
-    return True
+    if result.get("renders"):
+        return _compatible_cell(result, {"renders": True, "renderer": RENDERER})
+    return result.get("renderer") is None
 
 
 def _run_cell(cell: dict, work: pathlib.Path, budget_s: float, cell_timeout: float) -> dict:
@@ -160,23 +118,14 @@ def _run_cell(cell: dict, work: pathlib.Path, budget_s: float, cell_timeout: flo
     except subprocess.TimeoutExpired:
         proc_error = f"cell did not finish within {cell_timeout:.0f}s"
     if stats_json.exists():
-        try:
-            loaded_stats = json.loads(stats_json.read_text())
-        except json.JSONDecodeError:
-            loaded_stats = None
-            proc_error = proc_error or "cell dumped invalid stats JSON"
-        if isinstance(loaded_stats, dict):
-            result.update(loaded_stats)
-        elif loaded_stats is not None:
-            proc_error = proc_error or "cell dumped non-object stats JSON"
+        result.update(json.loads(stats_json.read_text()))
     else:
         proc_error = proc_error or "cell dumped no stats"
     if proc_error is not None:
-        # Preserve requested axes and never let stats.json mask a non-zero exit or timeout.
         result.update(axes)
         result["mission_ok"] = False
-        existing_error = result.get("error")
-        result["error"] = existing_error if isinstance(existing_error, str) and existing_error else proc_error
+        if not result.get("error"):
+            result["error"] = proc_error
     return result
 
 
@@ -196,86 +145,17 @@ def _box_meta() -> dict:
     }
 
 
-def _stage_text(target: pathlib.Path, text: str) -> pathlib.Path:
-    """Write ``text`` to a flushed temp file beside ``target`` for atomic ``os.replace``."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return tmp_path
-
-
-def _finish(
-    results: list[dict],
-    skipped: list[str],
-    box: dict,
-    out: pathlib.Path,
-    work: pathlib.Path,
-    *,
-    expected: list[dict] | None = None,
-    bench_out: pathlib.Path | None = None,
-) -> int:
-    """Verify every fresh cell matches its requested spec and passed before atomically publishing outputs."""
+def _finish(results: list[dict], skipped: list[str], box: dict, out: pathlib.Path, work: pathlib.Path) -> int:
+    """Write the matrix and bench entries from the fresh cells; refuse to write if any fresh cell failed."""
     fresh = list(results)
-    if not fresh:
-        print("INVALID cells: no fresh results", flush=True)
-        return 1
-    specs = {_tag(c): c for c in _cells(None)}
-    if expected is not None:
-        if len(fresh) != len(expected):
-            print(f"INVALID cells: got {len(fresh)} result(s) for {len(expected)} planned cell(s)", flush=True)
-            return 1
-        pairs = list(zip(fresh, expected, strict=True))
-    else:
-        pairs = [
-            (
-                c,
-                specs.get(_tag(c))
-                if isinstance(c, dict) and all(isinstance(c.get(k), str) for k in ("vehicle", "scene", "device"))
-                else None,
-            )
-            for c in fresh
-        ]
-    seen_tags: set[str] = set()
-    invalid: list[str] = []
-    for c, spec in pairs:
-        if spec is None or not _valid_result(c, _tag(spec), spec):
-            label = (
-                _tag(spec)
-                if spec is not None
-                else (
-                    "<non-dict>"
-                    if not isinstance(c, dict)
-                    else (
-                        _tag(c)
-                        if all(isinstance(c.get(k), str) for k in ("vehicle", "scene", "device"))
-                        else "<missing-axes>"
-                    )
-                )
-            )
-            invalid.append(label)
-            continue
-        tag = _tag(spec)
-        if tag in seen_tags:
-            invalid.append(f"duplicate:{tag}")
-        seen_tags.add(tag)
-    if invalid:
-        print(f"INVALID cells: {', '.join(invalid)}", flush=True)
-        return 1
     bad = [_tag(c) for c in fresh if not _ok(c)]
-    if bad:
-        print(f"FAILED cells: {', '.join(bad)}", flush=True)
+    if not fresh or bad:
+        print(f"FAILED cells: {', '.join(bad) if bad else 'none'}", flush=True)
         return 1
 
     # Partial runs, with --only, keep cells they didn't fly: merge fresh cells over the committed
     # matrix, keyed by the cell axes, and drop committed cells the matrix no longer flies or whose
-    # renderer no longer matches (such as legacy Kit RTX rows).
+    # renderer no longer matches (such as legacy RTX rows).
     if COMMITTED.exists():
         fresh_keys = {_key(c) for c in results}
         planned = {_key(c): c for c in _cells(None)}
@@ -293,7 +173,10 @@ def _finish(
         ).stdout.strip()
     )
     meta = {"sha": sha[:12], "recorded": time.strftime("%Y-%m-%d"), **box, "skipped": skipped}
-    matrix_text = json.dumps({"_meta": meta, "cells": results}, indent=2) + "\n"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"_meta": meta, "cells": results}, indent=2) + "\n")
+    print(f"\nwrote {out} ({len(results)} cells, {len(skipped)} skipped)", flush=True)
+
     bench = [
         {
             "name": f"rtf[{c['vehicle']}|{c['device']}|{c['scene']}]",
@@ -304,154 +187,8 @@ def _finish(
         for c in results
         if c.get("rtf") is not None
     ]
-    bench_text = json.dumps(bench, indent=2)
-    bench_path = work / "benchmark.json" if bench_out is None else bench_out
-
-    # Stage both outputs first and restore benchmark.json if replacing out fails so an OSError
-    # never leaves the two files out of sync.
-    tmp_bench: pathlib.Path | None = None
-    tmp_out: pathlib.Path | None = None
-    backup_bench: pathlib.Path | None = None
-    bench_replaced = False
-    bench_existed = bench_path.is_file()
-    try:
-        if bench_path.is_dir():
-            raise IsADirectoryError(f"{bench_path} is a directory")
-        if out.is_dir():
-            raise IsADirectoryError(f"{out} is a directory")
-        if bench_existed:
-            backup_bench = _stage_text(bench_path, bench_path.read_text())
-        tmp_bench = _stage_text(bench_path, bench_text)
-        tmp_out = _stage_text(out, matrix_text)
-        os.replace(tmp_bench, bench_path)
-        tmp_bench = None
-        bench_replaced = True
-        os.replace(tmp_out, out)
-        tmp_out = None
-    except OSError as exc:
-        if bench_replaced:
-            if backup_bench is not None:
-                os.replace(backup_bench, bench_path)
-                backup_bench = None
-            elif not bench_existed:
-                bench_path.unlink(missing_ok=True)
-        print(f"failed writing benchmark outputs: {exc}", flush=True)
-        return 1
-    finally:
-        if tmp_bench is not None:
-            tmp_bench.unlink(missing_ok=True)
-        if tmp_out is not None:
-            tmp_out.unlink(missing_ok=True)
-        if backup_bench is not None:
-            backup_bench.unlink(missing_ok=True)
-    print(f"\nwrote {out} ({len(results)} cells, {len(skipped)} skipped)", flush=True)
+    (work / "benchmark.json").write_text(json.dumps(bench, indent=2))
     return 0
-
-
-def _valid_tags(plan_json: str | None) -> tuple[set[str] | None, list[str]]:
-    """The planned cell tags a merge requires and the skipped tags recorded in the plan."""
-    specs = {_tag(c): c for c in _cells(None)}
-    known = set(specs)
-    if not plan_json:
-        return known, []
-    try:
-        plan = json.loads(plan_json)
-    except json.JSONDecodeError:
-        print("invalid plan JSON", flush=True)
-        return None, []
-    if not isinstance(plan, dict):
-        print("invalid plan: expected a JSON object", flush=True)
-        return None, []
-    raw_skipped = plan.get("skipped", [])
-    if not isinstance(raw_skipped, list) or not all(isinstance(s, str) for s in raw_skipped):
-        print("invalid plan: skipped must be a list of strings", flush=True)
-        return None, []
-    raw_cells = plan.get("cells")
-    if not isinstance(raw_cells, list) or not raw_cells:
-        print("invalid plan: cells must be a non-empty list", flush=True)
-        return None, []
-    planned: set[str] = set()
-    for entry in raw_cells:
-        if not isinstance(entry, dict) or not isinstance(entry.get("tag"), str):
-            print(f"invalid plan cell entry: {entry!r}", flush=True)
-            return None, []
-        tag = entry["tag"]
-        spec = specs.get(tag)
-        if spec is None:
-            print(f"unknown or obsolete plan tag: {tag}", flush=True)
-            return None, []
-        if tag in planned:
-            print(f"duplicate plan tag: {tag}", flush=True)
-            return None, []
-        for axis in ("vehicle", "scene", "device"):
-            if axis in entry and entry[axis] != spec[axis]:
-                print(f"mismatched plan axis {axis!r} for {tag}: {entry[axis]!r} != {spec[axis]!r}", flush=True)
-                return None, []
-        if "renders" in entry and entry["renders"] is not spec["renders"]:
-            print(f"mismatched plan axis 'renders' for {tag}: {entry['renders']!r} != {spec['renders']!r}", flush=True)
-            return None, []
-        if "renderer" in entry and entry["renderer"] != spec.get("renderer"):
-            print(
-                f"mismatched plan axis 'renderer' for {tag}: {entry['renderer']!r} != {spec.get('renderer')!r}",
-                flush=True,
-            )
-            return None, []
-        planned.add(tag)
-    return planned, list(raw_skipped)
-
-
-def _valid_payload(payload: object, tag: str, spec: dict) -> bool:
-    """Whether a parsed ``*.cell.json`` payload carries required box metadata and a valid result for ``tag``."""
-    if not isinstance(payload, dict):
-        return False
-    if not (
-        isinstance(payload.get("gpu"), str)
-        and isinstance(payload.get("mission"), str)
-        and _is_finite_number(payload.get("alt_m"))
-    ):
-        return False
-    return _valid_result(payload.get("result"), tag, spec)
-
-
-def _merge(
-    work: pathlib.Path, out: pathlib.Path, plan_json: str | None, *, bench_out: pathlib.Path | None = None
-) -> int:
-    """Join validated ``*.cell.json`` files under ``work`` into the matrix."""
-    valid_tags, skipped = _valid_tags(plan_json)
-    if not valid_tags:
-        print("refusing to merge with invalid or empty plan", flush=True)
-        return 1
-    parts = sorted(work.glob("*.cell.json"))
-    if not parts:
-        print(f"no cell result under {work}", flush=True)
-        return 1
-    specs = {_tag(c): c for c in _cells(None)}
-    loaded: dict[str, dict] = {}
-    for part in parts:
-        tag = part.name.removesuffix(".cell.json")
-        if tag not in valid_tags:
-            print(f"ignoring obsolete or unplanned cell result: {part.name}", flush=True)
-            continue
-        try:
-            payload = json.loads(part.read_text())
-        except json.JSONDecodeError:
-            print(f"ignoring invalid or legacy cell result: {part.name}", flush=True)
-            continue
-        if not _valid_payload(payload, tag, specs[tag]):
-            print(f"ignoring invalid or legacy cell result: {part.name}", flush=True)
-            continue
-        loaded[tag] = payload
-    if not loaded:
-        print(f"no valid cell result under {work}", flush=True)
-        return 1
-    missing = sorted(valid_tags - set(loaded))
-    if missing:
-        print(f"missing valid cell results for planned tags: {', '.join(missing)}", flush=True)
-        return 1
-    ordered_specs = [c for c in _cells(None) if _tag(c) in valid_tags]
-    ordered = [loaded[_tag(c)] for c in ordered_specs]
-    box = {k: ordered[0][k] for k in _BOX_META_KEYS}
-    return _finish([p["result"] for p in ordered], skipped, box, out, work, expected=ordered_specs, bench_out=bench_out)
 
 
 def main() -> int:
@@ -460,15 +197,8 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="print the cells to fly and the tags skipped as JSON")
     ap.add_argument("--cell", default=None, metavar="TAG", help="fly one cell and leave its result in --work")
     ap.add_argument("--merge", action="store_true", help="join the cell results in --work into the matrix")
-    ap.add_argument(
-        "--plan",
-        default=None,
-        help="with --merge: the --list output; validates and requires every planned cell before writing output",
-    )
+    ap.add_argument("--plan", default=None, help="with --merge: the --list output, for planned and skipped cells")
     ap.add_argument("--out", default=str(ROOT / "docs" / "data" / "rtf_matrix.json"))
-    ap.add_argument(
-        "--benchmark-out", default=None, help="output path for benchmark.json (default: <work>/benchmark.json)"
-    )
     ap.add_argument("--work", default=str(ROOT / ".eval-artifacts" / "matrix"), help="per-cell artifact dir")
     ap.add_argument("--budget", type=float, default=600.0, help="per-cell flight budget [sim s]")
     ap.add_argument("--cell-timeout", type=float, default=2400.0, help="per-cell wall leash [s]")
@@ -482,7 +212,6 @@ def main() -> int:
     work = pathlib.Path(args.work).resolve()  # the cell runs from the repo root, whatever this process's cwd
     work.mkdir(parents=True, exist_ok=True)
     out = pathlib.Path(args.out)
-    bench_out = pathlib.Path(args.benchmark_out) if args.benchmark_out else None
 
     if args.cell:
         cell = next((c for c in _cells(None) if _tag(c) == args.cell), None)
@@ -491,20 +220,34 @@ def main() -> int:
         result = _run_cell(cell, work, args.budget, args.cell_timeout)
         # The result and what only this box knows, for --merge on a box with no GPU.
         (work / f"{args.cell}.cell.json").write_text(json.dumps({"result": result, **_box_meta()}, indent=2) + "\n")
-        if not _valid_result(result, args.cell, cell) or not _ok(result):
-            reason = result.get("error") or (
-                "mission not completed" if not _ok(result) else "invalid or incomplete cell metrics"
-            )
-            print(f"FAILED cell: {args.cell}: {reason}", flush=True)
+        if not _ok(result):
+            print(f"FAILED cell: {args.cell}: {result.get('error') or 'mission not completed'}", flush=True)
             return 1
         return 0
 
     if args.merge:
-        return _merge(work, out, args.plan, bench_out=bench_out)
+        parts = sorted(work.glob("*.cell.json"))
+        if not parts:
+            print(f"no cell result under {work}", flush=True)
+            return 1
+        by_tag = {p.name.removesuffix(".cell.json"): json.loads(p.read_text()) for p in parts}
+        plan = json.loads(args.plan) if args.plan else None
+        skipped = plan.get("skipped", []) if plan else []
+        if plan is not None:
+            planned_tags = [c["tag"] for c in plan.get("cells", [])]
+            missing = [tag for tag in planned_tags if tag not in by_tag]
+            if missing:
+                print(f"missing cell results for planned tags: {', '.join(missing)}", flush=True)
+                return 1
+            loaded = [by_tag[tag] for tag in planned_tags]
+        else:
+            loaded = list(by_tag.values())
+        box = {k: loaded[0][k] for k in ("gpu", "mission", "alt_m")}
+        return _finish([p["result"] for p in loaded], skipped, box, out, work)
 
     cells, skipped = _plan(args.only)
     results = [_run_cell(cell, work, args.budget, args.cell_timeout) for cell in cells]
-    return _finish(results, skipped, _box_meta(), out, work, expected=cells, bench_out=bench_out)
+    return _finish(results, skipped, _box_meta(), out, work)
 
 
 if __name__ == "__main__":

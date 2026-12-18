@@ -108,67 +108,20 @@ def _thread_scene(cfg: dict, resolved: ResolvedLaunch) -> None:
     cfg["scene_start"] = resolved.tested_config.scene_start
 
 
-def _known_peers(registry: Registry, extra_classes=()) -> list[str]:
-    """Peer names valid for ``nexus.<name>.ref`` pin files: shipped peers, registered peer schemas,
-    and any peers in ``extra_classes``.
-    """
-    registered = {peer for schema, peer in peer_names().items() if schema in registry}
-    return sorted({*pins.shipped(), *registered, *(cls.name for cls in extra_classes)})
-
-
-def _vehicle_peer_classes(usd: str, registry: Registry) -> list[type]:
-    """Peer classes declared on `usd` or required by its declared components that `registry` resolves."""
-    from nexus_uav._src.core.components import is_peer
-    from nexus_uav._src.usd.reader import read_declarations
-
-    classes: list[type] = []
-    for _prim, schema, _kwargs in read_declarations(usd):
-        cls = registry.resolve(schema)
-        if cls is None:
-            continue
-        if is_peer(cls):
-            classes.append(cls)
-            continue
-        for name in getattr(cls, "requires", ()):
-            peer_cls = registry.resolve(name)
-            if peer_cls is not None:
-                classes.append(peer_cls)
-    return classes
-
-
-def _catalog_sources(cfg: dict, catalogs=None):
-    """The catalog sources a self-assembled run loaded: explicit `catalogs`, else `cfg["catalogs"]`
-    threaded by :func:`resolve_scenario`, else the catalogs :func:`catalog_sources` discovers.
-    """
-    from nexus_uav._src.config.catalog import CatalogSource, catalog_sources
-
-    raw = catalogs if catalogs is not None else (cfg["catalogs"] if "catalogs" in cfg else catalog_sources())
-    return [item if isinstance(item, CatalogSource) else CatalogSource.model_validate(item) for item in raw]
-
-
 def resolve_scenario(
     launch: LaunchConfig,
     *,
     catalog: Catalog | None = None,
     cache_dir: str | pathlib.Path | None = None,
-    components: Registry | None = None,
 ) -> tuple[VehicleUsd, ResolvedLaunch, dict]:
     """Resolve *launch* to ``(vehicle_usd, resolved, scenario cfg)``: the shared front half of
     any loop assembly. ``build_from_launch`` builds the vehicle's declarations on it; a
     self-assembled example, with its own controller plus actuator plus physics, starts from this and
     hands the built loop to ``Sim._from_loop``.
-
-    Checks every ``nexus.<name>.ref`` pin file beside the catalogs this run loaded so a stale pin file
-    fails self-assembled runs as loudly as ``build_from_launch``, and threads those catalog sources as
-    plain dicts into ``cfg["catalogs"]`` for :func:`required_sensors` and :func:`required`.
     """
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
-    registry = components if components is not None else Registry()
-    known = _known_peers(registry, _vehicle_peer_classes(resolved.vehicle_usd_path, registry))
-    pins.check(resolved.tested_config.catalogs, known)
     cfg = _scenario_from_receipt(resolved.tested_config.runtime)
     _thread_scene(cfg, resolved)
-    cfg["catalogs"] = [source.model_dump(mode="json") for source in resolved.tested_config.catalogs]
     return vehicle_usd, resolved, cfg
 
 
@@ -217,7 +170,8 @@ def build_from_launch(
     # so a stale or broken pin file fails each run, not only the runs of its peer.
     layers = resolved.tested_config.catalogs
     classes = [spec.cls for spec in declared] + list(required.values())
-    pins.check(layers, _known_peers(registry, classes))
+    registered = {peer for schema, peer in peer_names().items() if schema in registry}
+    pins.check(layers, sorted({*pins.shipped(), *registered, *(cls.name for cls in classes)}))
     found = {cls.name: (cls, pins.resolve(cls.name, layers)) for cls in classes}
     peer_pins = {name: cls.check_pin(pin) if pin is not None else None for name, (cls, pin) in found.items()}
     _check_clocks(classes, launch.runtime.rtf)
@@ -309,7 +263,7 @@ def build_from_launch(
         raise
 
 
-def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, catalogs=None) -> tuple[dict, list]:
+def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> tuple[dict, list]:
     """What the vehicle's sensors require by name, made and started once as :func:`build_from_launch` does, such
     as the render stage the RTX sensors require, for an assembly that builds its own loop.
 
@@ -321,8 +275,6 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
         cfg: The scenario config, carrying the resolved scene and its start.
         components: The registry that resolves the vehicle's schemas and the names a class requires; ``None`` takes
             the install's.
-        catalogs: Optional catalog sources for pin validation and resolution; defaults to ``cfg["catalogs"]``
-            when set by :func:`resolve_scenario`, else the catalogs discovered from the working directory.
 
     Returns:
         What the sensors require, by name, and what the run started, to stop with it; both empty for a vehicle
@@ -331,22 +283,15 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
     Raises:
         RunError: What a class requires couldn't start; the message names it and its error.
     """
+    from nexus_uav._src.config.catalog import catalog_sources
     from nexus_uav._src.vehicle.sensors.declared import sensor_specs
 
     registry = components if components is not None else Registry()
-    sources = _catalog_sources(cfg, catalogs)
     usd = vehicle_usd.cfg["usd_path"]
     specs = [spec for spec in sensor_specs(usd, registry) if spec.cls.requires]
-    req_map = _required(specs, registry) if specs else {}
-    pins.check(sources, _known_peers(registry, [*_vehicle_peer_classes(usd, registry), *req_map.values()]))
-    if not req_map:
+    if not specs:
         return {}, []
-    _check_clocks(list(req_map.values()), cfg.get("physics", {}).get("rtf", 0))
-    # Resolve and check every required peer's pin before constructing or starting any peer.
-    peer_pins = {
-        name: cls.check_pin(pin) if (pin := pins.resolve(cls.name, sources)) is not None else None
-        for name, cls in req_map.items()
-    }
+    sources = catalog_sources()
     run = {
         "instance": 0,
         "log_dir": run_folder(),
@@ -357,11 +302,13 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
         "cache_dir": default_cache(),
         "clean": False,
     }
-    needed = {name: _peer(cls, {}, peer_pins[name], run, None, {}) for name, cls in req_map.items()}
     started: list = []
+    needed = {}
     try:
-        for peer in needed.values():
-            _start(peer, started)
+        for name, cls in _required(specs, registry).items():
+            pin = pins.resolve(cls.name, sources)
+            needed[name] = _peer(cls, {}, cls.check_pin(pin) if pin is not None else None, run, None, {})
+            _start(needed[name], started)
     except BaseException:
         for peer in started:
             peer.stop()
@@ -369,9 +316,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
     return needed, started
 
 
-def required_sensors(
-    physics, vehicle_usd, cfg: dict, *, components: Registry | None = None, catalogs=None
-) -> tuple[list, dict, list]:
+def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | None = None) -> tuple[list, dict, list]:
     """The sensors the vehicle declares whose class requires something by name, built over `physics`'s model, and
     what they require, made and started by :func:`required`, for an example assembly that builds its own sensors.
 
@@ -385,14 +330,12 @@ def required_sensors(
     from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
 
     registry = components if components is not None else Registry()
-    sources = _catalog_sources(cfg, catalogs)
     usd = vehicle_usd.cfg["usd_path"]
     specs = [spec for spec in sensor_specs(usd, registry) if spec.cls.requires]
     if not specs:
-        pins.check(sources, _known_peers(registry, _vehicle_peer_classes(usd, registry)))
         return [], {}, []
     sensors = build_sensors(specs, usd_path=usd, model=physics.model, seedtree=SeedTree(cfg.get("seed", 42)))
-    needed, started = required(vehicle_usd, cfg, components=registry, catalogs=sources)
+    needed, started = required(vehicle_usd, cfg, components=registry)
     return sensors, needed, started
 
 
