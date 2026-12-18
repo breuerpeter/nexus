@@ -57,7 +57,7 @@ IMAGE_DIR = Path(__file__).with_name("image")
 _GCS_START = re.compile(r'^\s*mavlink\s+start\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
 _GCS_STREAM = re.compile(r'^\s*mavlink\s+stream\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
 _GCS_PORT_REF = re.compile(r"\$\{?udp_gcs_port_local\}?(?![A-Za-z0-9_])")
-_SHELL_COMPOUND = re.compile(r"[;&|`()<>]")
+_SHELL_COMPOUND = re.compile(r"[;&|`()<>#]")
 # Seconds PX4 gets to stop on its own: the logger closes the ULog on the way out, and a forced removal
 # would cut the file where the last write landed.
 STOP_GRACE_S = 10.0
@@ -448,7 +448,7 @@ def _strip_gcs_mavlink(source: Path) -> str:
         if raw_cmd.lstrip().startswith("#"):
             kept.append(raw_cmd)
             continue
-        joined = re.sub(r"\\\r?\n", " ", raw_cmd)
+        joined = re.sub(r"\\\r?\n", "", raw_cmd)
         indent = raw_cmd[: len(raw_cmd) - len(raw_cmd.lstrip(" \t"))]
         if not _SHELL_COMPOUND.search(joined):
             if _GCS_START.match(joined):

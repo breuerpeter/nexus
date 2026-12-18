@@ -949,17 +949,28 @@ def test_strip_gcs_mavlink_handles_multiline_commands_and_rejects_remaining_gcs_
         "    mavlink start -x -u $udp_gcs_port_local -r 4000000 -m onboard\n"
         "else\n"
         "    mavlink start -x \\\n"
-        "        -u $udp_gcs_port_local -r 4000000 -f\n"
+        "        -u $udp_gcs_\\\n"
+        "port_local -r 4000000 -f\n"
         "fi\n"
         "mavlink start -x -u $udp_offboard_port_local -r 4000000 -m onboard -o $udp_offboard_port_remote\n"
     )
     filtered = _strip_gcs_mavlink(multiline)
     assert "udp_gcs_port_local=$((18570+px4_instance))" in filtered
-    assert "$udp_gcs_port_local" not in filtered
+    assert "$udp_gcs_" not in filtered
+    assert "4000000 -f" not in filtered
     assert "$udp_offboard_port_local" in filtered
     filtered_path = tmp_path / "px4-rc.filtered"
     filtered_path.write_text(filtered)
     subprocess.run(["sh", "-n", str(filtered_path)], check=True)
+
+    inline_comment = tmp_path / "px4-rc.inline"
+    inline_comment.write_text(
+        "udp_gcs_port_local=$((18570+px4_instance))\n"
+        "mavlink start -x -u $udp_gcs_port_local -r 4000000 -f\n"
+        "mavlink start -u $udp_offboard_port_local -o $udp_offboard_port_remote # formerly -u $udp_gcs_port_local\n"
+    )
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_gcs_mavlink(inline_comment)
 
     unhandled = tmp_path / "px4-rc.unhandled"
     unhandled.write_text(
