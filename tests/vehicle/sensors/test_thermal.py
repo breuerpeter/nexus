@@ -1,4 +1,4 @@
-"""The Long Wave Infrared (LWIR) band law and the Wiris display chain: pure numpy, so no Kit and no GPU.
+"""The Long Wave Infrared (LWIR) band law and the Wiris display chain: pure numpy, so no renderer and no GPU.
 
 The law is the contract #60's scene builder authors emission against and the thermal sensor
 inverts, so the test runs it as a round trip. The display chain test covers its two visible

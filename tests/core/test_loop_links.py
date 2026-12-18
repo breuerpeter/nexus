@@ -48,9 +48,9 @@ class _Controller(Component):
 
 
 class _Sensor(Component):
-    """A stand-in sensor whose class requires the peer `kit`: it keeps the links its connect took."""
+    """A stand-in sensor whose class requires `ovrtx`: it keeps the links its connect took."""
 
-    requires = ("kit",)
+    requires = ("ovrtx",)
 
     def __init__(self):
         self.links = None
@@ -69,25 +69,25 @@ def _loop(sensor, **kw):
 def test_a_component_takes_the_link_of_each_peer_it_requires_at_connect():
     """A component takes the link of each peer its class requires at connect, keyed by the peer's name.
 
-    Given a run that holds a link under `kit` and another under `px4_sitl`, and a sensor whose class requires
-    `kit`, when the run starts, then the sensor's connect took the `kit` link alone.
+    Given a run that holds a link under `ovrtx` and another under `px4_sitl`, and a sensor whose class requires
+    `ovrtx`, when the run starts, then the sensor's connect took the `ovrtx` link alone.
     """
-    sensor, kit = _Sensor(), object()
-    loop = _loop(sensor, links={"kit": kit, "px4_sitl": object()})
+    sensor, render = _Sensor(), object()
+    loop = _loop(sensor, links={"ovrtx": render, "px4_sitl": object()})
     loop.step()
     loop.close()
 
-    assert sensor.links == {"kit": kit}
+    assert sensor.links == {"ovrtx": render}
 
 
 def test_a_component_that_requires_a_peer_the_run_holds_no_link_to_fails_naming_both():
     """A component that requires a peer the run holds no link to fails the run, and the message names the
     component and the peer.
 
-    Given a run that holds no link and a sensor whose class requires `kit`, when the run starts, then it fails
-    and the message names the sensor and `kit`.
+    Given a run that holds no link and a sensor whose class requires `ovrtx`, when the run starts, then it fails
+    and the message names the sensor and `ovrtx`.
     """
     loop = _loop(_Sensor())
 
-    with pytest.raises(ValueError, match=r"_Sensor.*kit"):
+    with pytest.raises(ValueError, match=r"_Sensor.*ovrtx"):
         loop.step()

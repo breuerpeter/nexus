@@ -25,8 +25,6 @@ EXPECTED_AGENT_DOCS = (
     "AGENTS.md",
     "docs/AGENTS.md",
     "nexus_uav/_src/peers/AGENTS.md",
-    "nexus_uav/_src/peers/kit/AGENTS.md",
-    "nexus_uav/_src/rendering/AGENTS.md",
     "nexus_uav/_src/usd/AGENTS.md",
     "nexus_uav/examples/AGENTS.md",
     "scripts/assets/AGENTS.md",
@@ -499,9 +497,11 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         else {p.relative_to(REPO).as_posix() for p in REPO.rglob("*") if p.is_file()}
     )
     repo_url = _repo_web_url()
-    kit_doc = REPO / "nexus_uav/_src/peers/kit/AGENTS.md"
-    without_peer_src = {p for p in all_tracked if not p.startswith("nexus_uav/_src/peers/kit/peer-src/")}
-    assert "peer-src/" in _missing_links(kit_doc.read_text(encoding="utf-8"), kit_doc.parent, REPO, without_peer_src)
+    peers_doc = REPO / "nexus_uav/_src/peers/AGENTS.md"
+    without_xrce_agent = {p for p in all_tracked if not p.startswith("nexus_uav/_src/peers/xrce_agent/")}
+    assert "xrce_agent/" in _missing_links(
+        peers_doc.read_text(encoding="utf-8"), peers_doc.parent, REPO, without_xrce_agent
+    )
     assert ".importlinter" in _missing_links(
         AGENTS_MD.read_text(encoding="utf-8"), REPO, REPO, all_tracked - {".importlinter"}
     )

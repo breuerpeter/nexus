@@ -1,9 +1,9 @@
 """Shared scene-asset finalization: the one root prim + the authored sky, the stage-5 conventions.
 
-Every generic, non-cesium, scene asset ships as one self-contained ``.usdz`` whose root layer obeys:
+Every scene asset ships as one self-contained ``.usdz`` whose root layer obeys:
 
 * **One root prim**: a plain ``Xform`` with no xformOps, set as the ``defaultPrim``, holding
-  everything: geometry / splat / obstacle prims / lights. The runtime opens the scene Universal
+  everything: geometry, splat, obstacle prims, and lights. The runtime opens the scene Universal
   Scene Description (USD) as the root stage and applies the catalog ``start`` as a single
   ``-start`` translate on this prim on the session layer, runtime-only, never dirtying the asset,
   while the vehicle composes in at the origin, the drone-spawns-at-origin convention.
@@ -12,10 +12,7 @@ Every generic, non-cesium, scene asset ships as one self-contained ``.usdz`` who
   Deliberately not a photo High Dynamic Range Image (HDRI): a captured-scene HDRI reads as "the
   environment" and masks the actual scene.
 
-The cesium scene is exempt: it's handler-claimed, anchored by its georeference with no ``start``,
-and its ``/Cesium*`` prims live at authored absolute paths.
-
-``pxr``-only: runs host-side or in the Kit container.
+``pxr``-only: runs host-side.
 """
 
 from __future__ import annotations
@@ -40,8 +37,8 @@ def author_origin(stage, origin: tuple[float, float, float]) -> None:
     """Author where the scene sits on Earth: a ``PhysicsScene`` prim at :data:`PHYSICS_SCENE` that applies
     ``NexusSceneAPI`` and sets ``nexus:geodeticOrigin`` to ``origin``, latitude, longitude and altitude.
 
-    Defines ``/World`` as an ``Xform`` when the stage has none, as the cesium scene has none. Applies the
-    schema by name, so it runs where the nexus plugin isn't registered, such as the Kit container.
+    Defines ``/World`` as an ``Xform`` when the stage has none. Applies the schema by name, so it
+    runs even where the nexus plugin isn't registered.
     """
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 

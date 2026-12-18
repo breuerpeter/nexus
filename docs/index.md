@@ -44,12 +44,12 @@ the full flight stack.
 
     [:octicons-arrow-right-24: Running SITL flights](guide/running.md)
 
--   **RTX sensors from Isaac Sim**
+-   **RTX sensors in the loop's process**
 
     ---
 
-    A vehicle that declares a camera or lidar starts an Isaac Sim container beside the loop. It renders
-    each frame at the loop's poses, and the loop never runs inside Isaac Sim.
+    A vehicle that declares a camera or lidar renders it with ovrtx in the run's own process, at the
+    poses of the tick that asks for the frame. The extra `nexus-uav[rtx]` installs the renderer.
 
     [:octicons-arrow-right-24: RTX cameras and lidar](guide/running.md#rtx-cameras-and-lidar)
 

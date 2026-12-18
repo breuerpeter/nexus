@@ -2,7 +2,7 @@
 
 The root is ``$NEXUS_CACHE_DIR`` when set, else ``$XDG_CACHE_HOME/nexus``, else ``~/.cache/nexus``, the
 order uv and pip resolve their own caches in. Each path joins a name to the root: the PX4 tree and store
-under ``px4_sitl/``, Kit's caches under ``kit/``, the run folders under ``logs/``. A caller that runs nexus
+under ``px4_sitl/``, the ovrtx shader cache under ``ovrtx/``, and the run folders under ``logs/``. A caller that runs nexus
 inside a container, and starts the peers' containers through the host's daemon, sets ``NEXUS_CACHE_DIR`` to
 a folder bound at its host path, so every bind-mount source exists on the host too.
 """

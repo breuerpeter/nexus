@@ -17,10 +17,10 @@ saturation constant:  1500 K -> 11595, close to SAT_INTENSITY 12000; 316 K sun-w
 
 :func:`lwir_display` is the other half: kelvin -> the 8-bit image for the operator, with the
 Wiris-style ramp over a fixed threshold. It lives here, beside the law, because it's pure
-numpy and so testable without Kit; :class:`~nexus_uav._src.vehicle.sensors.rtx_thermal.
+numpy and so testable without a renderer; :class:`~nexus_uav._src.vehicle.sensors.rtx.thermal.
 RtxThermalSensor` is the thin binding that inverts the renderer transfer and calls it.
 
-Pure numpy on purpose: imported by the sensor post in the container and the scene builder on the host.
+Pure numpy on purpose: imported by the thermal sensor and the scene builder alike.
 """
 
 from __future__ import annotations

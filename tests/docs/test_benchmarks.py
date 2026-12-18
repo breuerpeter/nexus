@@ -46,3 +46,88 @@ def test_the_examples_table_still_builds_from_the_committed_data_with_its_one_st
     page = _hook().on_page_markdown("<!-- benchmark-examples -->\n", page=None, config=None, files=None)
 
     assert expected and [text for text in expected if text not in page] == []
+
+
+def test_the_matrix_never_renders_legacy_kit_or_untagged_rtx_cells_as_ovrtx():
+    """The in-process ovrtx table excludes historical Kit and untagged RTX rows."""
+    hook = _hook()
+    meta = {"gpu": "NVIDIA A10G", "recorded": "2026-08-16", "sha": "abc123", "alt_m": 5.0, "mission": "20,0,5"}
+    physics = {"renders": False, "device": "cuda", "vehicle": "astro_max_base", "scene": "empty", "rtf": 1.97}
+    legacy_kit = {
+        "renders": True,
+        "device": "cuda",
+        "vehicle": "astro_max_fpv",
+        "scene": "empty",
+        "rtf": 0.63,
+        "kit": {"wall_s": 66.7},
+    }
+    untagged_rtx = {
+        "renders": True,
+        "device": "cuda",
+        "vehicle": "astro_max_fpv",
+        "scene": "powerline",
+        "rtf": 0.55,
+    }
+    ovrtx_missing_frames = {
+        "renders": True,
+        "renderer": "ovrtx",
+        "device": "cuda",
+        "vehicle": "astro_max_fpv",
+        "scene": "empty",
+        "rtf": 1.11,
+    }
+    ovrtx_zero_frames = {
+        "renders": True,
+        "renderer": "ovrtx",
+        "rendered_frames": 0,
+        "device": "cuda",
+        "vehicle": "astro_max_fpv",
+        "scene": "empty",
+        "rtf": 1.12,
+    }
+    ovrtx_cell = {
+        "renders": True,
+        "renderer": "ovrtx",
+        "rendered_frames": 120,
+        "device": "cuda",
+        "vehicle": "astro_max_fpv",
+        "scene": "powerline",
+        "rtf": 1.42,
+    }
+
+    legacy_only = hook.matrix_tables(
+        {"_meta": meta, "cells": [physics, legacy_kit, untagged_rtx, ovrtx_missing_frames, ovrtx_zero_frames]}
+    )
+    assert "1.97×" in legacy_only
+    assert "**RTX rendering**" not in legacy_only
+    assert "0.63×" not in legacy_only
+    assert "0.55×" not in legacy_only
+    assert "1.11×" not in legacy_only
+    assert "1.12×" not in legacy_only
+    assert "pending the first scheduled" in legacy_only
+
+    mixed = hook.matrix_tables({"_meta": meta, "cells": [physics, legacy_kit, ovrtx_missing_frames, ovrtx_cell]})
+    assert "**RTX rendering**" in mixed
+    assert "1.42×" in mixed
+    assert "`powerline`" in mixed
+    assert "0.63×" not in mixed
+    assert "1.11×" not in mixed
+
+
+def test_the_committed_matrix_never_renders_legacy_kit_cells_as_ovrtx():
+    """The committed matrix holds no legacy Kit or Cesium cells and never renders them as ovrtx."""
+    hook = _hook()
+    data = json.loads((ROOT / "docs" / "data" / "rtf_matrix.json").read_text())
+    legacy_rtx = [
+        c for c in data.get("cells", []) if c.get("renders") and not hook._is_ovrtx_cell(c) and c.get("rtf") is not None
+    ]
+    ovrtx_rtx = [c for c in data.get("cells", []) if hook._is_ovrtx_cell(c) and c.get("rtf") is not None]
+
+    page = hook.on_page_markdown("<!-- benchmark-matrix -->\n", page=None, config=None, files=None)
+
+    assert legacy_rtx == []
+    assert all("kit" not in c and c.get("scene") != "cesium" for c in data.get("cells", []))
+    assert "**Physics only**" in page
+    if not ovrtx_rtx:
+        assert "**RTX rendering**" not in page
+        assert "pending the first scheduled" in page

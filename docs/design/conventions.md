@@ -32,7 +32,7 @@ makes it for a sensor whose class requires it. The clock, the [physics](concepts
 implementation each, configured by settings rather than swapped, so none gets a resolver or a
 published Protocol. Fixed is about publishing no resolver, not
 about which directory the implementation sits in: `_src/physics/` imports `newton`, which
-`.importlinter` keeps out of `core/`, and no module imports Kit, which runs only in the Kit peer.
+`.importlinter` keeps out of `core/`, and only the render stage imports `ovrtx` and `ovstage`.
 
 A declared component with no geometry, the controller, the estimator and the guidance, sits on a prim of its own
 under the vehicle's root prim. That prim is a `Scope`, OpenUSD's grouping prim with no transform, as
@@ -58,8 +58,7 @@ the peer have a counterpart on the real vehicle?
   resolution and its rate. How its model computes an image belongs to the class. No shipped class requires a
   peer. The class the [component registry](concepts.md#component-registry) maps a camera's schema to requires
   `ovrtx`, the name of the [render stage](concepts.md#render-stage). The build makes that stage the same way,
-  once per run, in the loop's process. The Kit render peer keeps its registry entry, `kit`, and no class
-  requires it.
+  once per run, in the loop's process.
 
 The split is a design choice. A renderer schema on the vehicle would put a renderer into the description
 of a vehicle, and a second renderer would then need a layer on every run to drop it. With a class that

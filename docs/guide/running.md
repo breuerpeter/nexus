@@ -41,7 +41,7 @@ on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observabi
 Universal Scene Description (USD) file declares PX4 and its airframe. Every file a run writes lands in one folder for the run,
 `logs/<stamp>-<pid>/` in the [cache root](#the-cache-root), or the folder a script names with `Sim(run_dir=)`. It holds the recording, `nexus.rrd`, and each peer's files under a folder named for it. PX4's console is `px4_sitl/console.log`, and its `.ulg` flight log lands beside it, `px4_sitl/<date>/<time>.ulg`.
 
-A run that never starts, or that loses PX4 or the Kit container before it ends, stops with an error
+A run that never starts, or that loses PX4 before it ends, stops with an error
 and exits non-zero. The message names each peer's console log and quotes the peer's own error lines,
 so the output alone says why. A PX4 tree without the vehicle's airframe, for example, gives
 `ERROR [init] Unknown model none_astro_max`. A PX4 that exits while it boots fails the run at once.
@@ -105,13 +105,6 @@ examples launcher, `uv run -m nexus_uav.examples <name> --profile`, spell them i
 - `--profile`: periodic reports every 5 s.
 - `--trace <path>`: buffers spans and writes a Chrome or Perfetto trace on exit. Drag it onto
   [ui.perfetto.dev](https://ui.perfetto.dev).
-- `--benchmark`, on an RTX run: the Kit peer runs the `isaacsim.benchmark.services` recorders from
-  Isaac, which capture the system envelope the loop profiler can't see. They record render **GPU** frame time
-  from `HydraEngineStats`, GPU memory plus host Resident Set Size (RSS), process CPU%, app-update
-  frame time, and windowed-RTF stability. It writes one summary `INFO` line plus a full
-  `kit/benchmark.json` in the run's folder, beside its console. It complements the profiler: the profiler
-  partitions the tick, and this measures Kit and the system. The PhysX-bound recorders stay out,
-  because physics here is Newton.
 
 ## Fly
 
@@ -123,23 +116,20 @@ Sim physics and PX4 state both appear in the Rerun viewer, because they share th
 ## Worlds for the FPV camera
 
 A vehicle whose USD declares RTX sensors, such as the `astro_max_fpv` variant's `FpvCam` with its
-`NexusCameraAPI` schema, renders them in the render stage. The FPV camera's world comes from the catalog scene:
+`NexusCameraAPI` schema, renders them in the render stage. The FPV camera's world comes from the
+catalog scene or from a local `.usdz` path:
 
 ```bash
-# photoreal geolocated globe: Google Photorealistic 3D Tiles streamed live at
-# the scene's origin, via Cesium for Omniverse v0.29.0:
-export CESIUM_ION_TOKEN=<your ion access token>      # cesium.com/ion → Access Tokens
-uv run nexus run --vehicle astro_max_fpv --scene cesium --view
+uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --view
 ```
 
 Every scene states where it sits on Earth. Its `PhysicsScene` prim, `/World/PhysicsScene` in each
 shipped scene, applies `NexusSceneAPI` and authors `nexus:geodeticOrigin`: the latitude, the
-longitude and the altitude of the world origin. For the cesium globe the altitude is the WGS84
-ellipsoidal height of the street, which sets the globe so the street sits on the physics ground. A
-run fails on a scene whose `PhysicsScene` authors no origin.
+longitude, and the altitude of the world origin over mean sea level. A run fails on a scene whose
+`PhysicsScene` authors no origin.
 
-An override layer moves the origin, as it changes any other declared value. To fly the globe over
-San Francisco, write a layer that authors the new origin on the scene's `PhysicsScene`:
+An override layer moves the origin, as it changes any other declared value. Write a layer that
+authors the new origin on the scene's `PhysicsScene`:
 
 ```usda
 #usda 1.0
@@ -148,21 +138,18 @@ over "World"
 {
     over "PhysicsScene"
     {
-        double3 nexus:geodeticOrigin = (37.7942, -122.3954, -29)
+        double3 nexus:geodeticOrigin = (37.7942, -122.3954, 10.0)
     }
 }
 ```
 
 ```bash
-uv run nexus run --vehicle astro_max_fpv --scene cesium --layer sf.usda --view
+uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --layer origin.usda --view
 ```
 
-If the street sits off, change the altitude in the layer. Tile selection runs one hidden-cost
-viewport per camera, and the RTX lidar reflects off the tiles.
-[Benchmarking](../reference/benchmarking.md) lists the measured real-time factor of each vehicle
-on this scene. Without a token the run warns and falls back to a plain sky, and the flight continues.
-The Cesium ion and Google Maps Platform terms govern the streamed tiles: see
-[the license page](../license.md#hosted-assets).
+[Benchmarking](../reference/benchmarking.md) tracks the measured real-time factor of each vehicle
+on the shipped scenes. The in-process `ovrtx` RTX rows populate on the next `gpu-benchmark-matrix`
+run.
 
 ## PX4 as a peer
 
@@ -227,9 +214,7 @@ the two overrides every peer has:
   or the absolute path of a checkout of your own, for work on PX4 itself. The run builds and flies
   that checkout and fetches nothing.
 
-The Kit render peer pins its image the same way: `nexus_uav/_src/peers/kit/pin.ref` names
-`nvcr.io/nvidia/isaac-sim:6.0.1`, and `nexus.kit.ref` or `NEXUS_KIT_REF` names another, a local tag
-among them. The file and the variable take the peer's folder name. A pin file beside a catalog
+The file and the variable take the peer's folder name. A pin file beside a catalog
 that names no peer fails the run, and so does a pin not in its peer's form. The run's receipt records
 each peer's pin under `peers`, with the file or the variable it came from, and for a checkout its
 checked-out commit.
@@ -341,12 +326,11 @@ Every file nexus keeps across runs lives in one folder, the cache root. It's `$N
 | `logs/<stamp>-<pid>/` | each run's folder, when a script names none |
 | `px4_sitl/<commit>/` | the PX4 tree the peer fetched and built |
 | `px4_sitl/store/<airframe>/<instance>/` | what PX4 stores across runs |
-| `kit/home/`, `kit/cache/` | the Kit container's home and shader cache |
 | `ovrtx/` | the ovrtx driver's shader cache |
 | `assets/` | the asset cache of an installed package, which `$NEXUS_ASSET_CACHE` moves on its own |
 | `recordings/` | the named recordings of the examples |
 
-The PX4 and Kit containers mount the PX4 tree, the store, Kit's folders and the run's folder at the same path they have on the host. A script can run inside a container and start those containers through the host's Docker daemon. It then sets `NEXUS_CACHE_DIR` to a folder it binds at that folder's host path, so each mount's source exists on the host. The PX4 instance locks stay in `~/.cache/nexus/px4-instances/` whatever the root.
+The PX4 container mounts the PX4 tree, the store, and the run's folder at the same path they have on the host. A script can run inside a container and start peer containers through the host's Docker daemon. It then sets `NEXUS_CACHE_DIR` to a folder it binds at that folder's host path, so each mount's source exists on the host. The PX4 instance locks stay in `~/.cache/nexus/px4-instances/` whatever the root.
 
 ## Gotchas
 

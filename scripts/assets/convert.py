@@ -2,38 +2,33 @@
 View (FPV) camera + migrate rotor actuator params.
 
 ``pxr``-only, plus ``numpy`` for the rotation compose, so this module imports and runs anywhere
-with ``usd-core``; it's host-side and unit-tested, with no Kit dependency. The photoreal
-*world* converters, photogrammetry mesh + Gaussian-splat, are Kit-only and live in
-``scripts/assets/convert_world.py``.
+with ``usd-core``; it's host-side and unit-tested.
 """
 
 from __future__ import annotations
 
 # --- FPV camera mount math: the single source of truth for the authored FpvCam -----------
-# This module bakes the FPV camera into the vehicle USD as a body-child once; the Kit render peer
-# just creates a render product on that authored prim, with no in-code camera. The mount/intrinsics
-# below mirror the old FpvConfig defaults; change them here + re-author the vehicle USD to move the
-# camera. The constants live here to keep this assets module decoupled from the render peer.
+# This module bakes the FPV camera into the vehicle USD as a body-child once; the render stage
+# creates a render product on that authored prim, with no in-code camera. Change the defaults
+# below and re-author the vehicle USD to move the camera. The constants live here to keep this
+# assets module decoupled from the renderer.
 #
 # Forward Right Down (FRD) body → USD camera basis; USD cameras look down -Z, up +Y, right +X:
 #   forward, +X body → cam -Z ; up, -Z body → cam +Y ; right, +Y body → cam +X.
 _R_BODY_CAM = [[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
-_FOCAL_LENGTH = 12.0  # FpvConfig.focal_length
-_H_APERTURE = 36.0  # FpvConfig.h_aperture; ~112° Horizontal Field Of View (HFOV) at the spike resolution
-_MOUNT_OFFSET = (0.15, 0.0, 0.0)  # FpvConfig.mount_offset: 15 cm forward at the nose, body FRD
-_DOWN_TILT_DEG = 10.0  # FpvConfig.down_tilt_deg: slight down-tilt about the camera's right axis
-# Default render resolution, FpvConfig.width/height; the in-code camera bakes verticalAperture =
-# h_aperture * height/width so the vertical Field Of View (FOV) matches the feed aspect, see
-# fpv_renderer.py:216. This module bakes the same value here so the authored camera and the in-code
-# fallback match bit for bit.
-_DEFAULT_WIDTH = 1280.0  # FpvConfig.width
-_DEFAULT_HEIGHT = 720.0  # FpvConfig.height
+_FOCAL_LENGTH = 12.0  # [mm]
+_H_APERTURE = 36.0  # [mm]; ~112° Horizontal Field Of View (HFOV) at 16:9
+_MOUNT_OFFSET = (0.15, 0.0, 0.0)  # 15 cm forward at the nose, body FRD [m]
+_DOWN_TILT_DEG = 10.0  # slight down-tilt about the camera's right axis [deg]
+# Default render resolution; verticalAperture = h_aperture * height/width keeps the vertical
+# Field Of View (FOV) matched to the feed aspect instead of falling back to the schema default.
+_DEFAULT_WIDTH = 1280.0
+_DEFAULT_HEIGHT = 720.0
 
 
 def _body_cam_rotation(down_tilt_deg: float):
     """The camera's body-relative rotation matrix R_body_cam, in the column-vector convention
-    ``v_body = R_body_cam @ v_cam``, the same as fpv_renderer's
-    ``_R_BODY_CAM @ Rot.from_euler("x", down_tilt_deg).as_matrix()``.
+    ``v_body = R_body_cam @ v_cam``, computed as ``_R_BODY_CAM @ Rx(down_tilt_deg)``.
 
     _R_BODY_CAM is body_from_cam; right-composing a rotation about +X applies the tilt in the
     camera frame about its own right axis = pitch the view down.
@@ -71,14 +66,13 @@ def _find_base_body(stage):
 
 def author_vehicle_camera(usdz, out, *, mount=None, intrinsics=None) -> str:
     """Bake an FPV camera as a child of the vehicle's base body so it follows the vehicle with
-    no per-frame posing; fpv_renderer poses its in-code camera every frame, and this is the
-    same camera authored into the USD instead. ``pxr``-only: runs host-side.
+    no per-frame posing. ``pxr``-only: runs host-side.
 
     Args:
         usdz: the vehicle USD, ``.usd`` / ``.usdz`` / ``.usda``, to read.
         out: output path to write, ``.usd`` / ``.usdz`` / ``.usda``.
         mount: optional ``{"offset": (x,y,z) m (body FRD), "down_tilt_deg": deg}``; missing keys
-            default to the fpv_renderer values, ``(0.15,0,0)`` and ``10°``.
+            default to ``(0.15, 0, 0)`` and ``10°``.
         intrinsics: optional ``{"focal_length": mm, "h_aperture": mm}`` plus, to match a non-default
             render resolution, either ``{"v_aperture": mm}`` directly or ``{"width": px, "height": px}``;
             the vertical aperture is then ``h_aperture * height/width``. Defaults: ``12.0`` / ``36.0``
@@ -88,18 +82,16 @@ def author_vehicle_camera(usdz, out, *, mount=None, intrinsics=None) -> str:
     ``_R_BODY_CAM @ Rx(down_tilt_deg)``; see :func:`_body_cam_rotation`. Stored as a single USD
     ``xformOp:transform`` matrix. USD matrices are row-vector / row-major, so the upper-left 3x3
     is ``R_body_cam.T`` and the translation sits in row 3; composing under the body's world
-    transform reproduces the in-code ``cam_pos = p + R_body·mount`` / ``q = R_body·R_body_cam``.
+    transform gives ``cam_pos = p + R_body·mount`` and ``q = R_body·R_body_cam``.
 
-    The function bakes the vertical aperture too, matching fpv_renderer.py:216: without it a consumer
-    reading ``verticalAperture`` directly, or an RTX render product that honours the authored vertical
-    FOV, would fall back to the UsdGeomCamera schema default of 15.29 mm and crop the view tighter than
-    the in-code fallback, vertical FOV 65° instead of 80° at focal 12, an A/B framing divergence.
+    The function bakes ``verticalAperture`` too: without it, an RTX render product that honors the
+    authored vertical FOV would fall back to the UsdGeomCamera schema default of 15.29 mm and crop
+    the vertical view tighter than the feed aspect, 65° instead of 80° at focal 12 mm.
 
     NOTE: the authored FpvCam is a child of the base body, so it inherits the body's full world
-    transform including scale, unlike the in-code camera, which the renderer poses absolutely each
-    frame. This assumes the base body carries identity scale, as rigid bodies normally do; a non-unit
-    scale would scale the mount offset and a non-uniform scale would shear the view basis, so verify
-    identity scale on the real vehicle USD during the operational A/B.
+    transform including scale. This assumes the base body carries identity scale, as rigid bodies
+    normally do; a non-unit scale would scale the mount offset and a non-uniform scale would shear
+    the view basis.
 
     Returns the output path.
     """

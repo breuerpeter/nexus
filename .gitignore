@@ -27,7 +27,7 @@ assets/local/
 # Content-addressed download cache (the asset resolver's default in a source checkout).
 assets/cache/
 
-# Secrets — Cesium ion access token (CESIUM_ION_TOKEN); managed locally, never committed
+# Legacy local Cesium ion token file; kept ignored to prevent accidental commits of old developer tokens.
 .cesium_token
 
 # Claude Code local state — keep only the checked-in project skills

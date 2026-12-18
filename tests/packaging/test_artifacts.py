@@ -60,14 +60,10 @@ def test_the_wheel_holds_every_file_the_code_reads(wheel_files):
         "nexus_uav/_src/usd/released.json",
         "nexus_uav/_src/config/catalog.yaml",
         "nexus_uav/_src/peers/px4_sitl/pin.ref",
-        "nexus_uav/_src/peers/kit/pin.ref",
         "nexus_uav/_src/peers/px4_sitl/image/Dockerfile",
+        "nexus_uav/_src/peers/xrce_agent/pin.ref",
+        "nexus_uav/_src/peers/xrce_agent/image/Dockerfile",
         "nexus_uav/examples/controllers/px4/box.plan",
-        "nexus_uav/_src/peers/kit/peer-src/cesium_globe.py",
-        "nexus_uav/_src/peers/kit/peer-src/kit_benchmark.py",
-        "nexus_uav/_src/peers/kit/peer-src/link.py",
-        "nexus_uav/_src/peers/kit/peer-src/render.py",
-        "nexus_uav/_src/peers/kit/peer-src/serve.py",
         "nexus_uav/py.typed",
     }
     assert sorted(read - wheel_files) == []

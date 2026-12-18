@@ -1,20 +1,20 @@
-"""Suggest a ``start``, the drone's start point, for a converted First Person View (FPV) scene
+"""Suggest a ``start``, the drone's start point, for a First Person View (FPV) scene
 Universal Scene Description (USD).
 
 Placement is per-scene catalog data, not baked into the asset: the catalog scene's
 ``start: [x, y, z]`` is the scene-frame point the runtime places at the world origin, so the
 drone, created at the origin and resting on the z=0 physics ground, starts on that surface.
 This tool suggests one. It's advisory: eyeball the result, tweak the numbers in
-``catalog.yaml`` if the scene calls for a different spot; either way, no reconversion.
+``catalog.yaml`` if the scene calls for a different spot; either way, the scene USD stays unchanged.
 
-Host-runnable with usd-core + numpy and no Kit::
+Runs with usd-core and numpy::
 
-    uv run python scripts/assets/spawn_site.py <scene.usdz> [--origin lat,lon,alt]
+    uv run python scripts/assets/spawn_site.py <scene.usdz> [--origin=lat,lon,alt]
 
-``--origin`` is the geodetic anchor of the scene frame's origin, which the splat converter traces as
-"scene origin: …"; with it, the tool also prints the scene's geodetic origin: the lat/lon plus
-ellipsoidal alt of the picked start point, which is the world origin the runtime places it at, as the
-``author_scene_origin.py`` command that authors it on the scene's ``PhysicsScene``.
+``--origin`` is the geodetic anchor of the scene frame's origin; with it, the tool also prints the
+scene's geodetic origin: the latitude, longitude, and altitude of the picked start point, which is
+the world origin the runtime places it at, as the ``author_scene_origin.py`` command that authors
+it on the scene's ``PhysicsScene``.
 
 The suggestion is a flat, open-terrain cell near the scene center:
 
@@ -118,12 +118,20 @@ def scene_points(usd_path: str):
     ``ParticleField3DGaussianSplat`` schema is unknown to plain usd-core, so read the ``points``/
     ``positions`` attribute generically and apply the prim's local-to-world transform.
     """
+    import math
+
     import numpy as np
     from pxr import Usd, UsdGeom
 
     stage = Usd.Stage.Open(usd_path)
     if stage is None:
         raise FileNotFoundError(usd_path)
+    up_axis = UsdGeom.GetStageUpAxis(stage)
+    meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage))
+    if up_axis != UsdGeom.Tokens.z or not math.isclose(meters_per_unit, 1.0, rel_tol=1e-6, abs_tol=1e-6):
+        raise ValueError(
+            f"{usd_path}: scene must be Z-up in metres (got upAxis={up_axis!r}, metersPerUnit={meters_per_unit:g})"
+        )
     xf = UsdGeom.XformCache()
     chunks = []
     for prim in stage.Traverse():
@@ -141,13 +149,12 @@ def scene_points(usd_path: str):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="spawn_site", description=__doc__.splitlines()[0])
-    p.add_argument("usd", help="converted scene USD (photogrammetry mesh or Gaussian splat)")
+    p.add_argument("usd", help="scene USD package or layer")
     p.add_argument(
         "--origin",
         default=None,
         metavar="LAT,LON,ALT",
-        help="geodetic anchor of the scene frame's origin (the converter's 'scene origin' trace);"
-        " prints the scene's geodetic origin AT the picked start",
+        help="geodetic anchor of the scene frame's origin; prints the scene's geodetic origin at the picked start",
     )
     return p
 
@@ -162,11 +169,12 @@ def main(argv=None) -> None:
 
         lat0, lon0, alt0 = (float(v) for v in args.origin.split(","))
         r_earth = 6371008.8
-        lat = lat0 + math.degrees(y / r_earth)
-        lon = lon0 + math.degrees(x / (r_earth * math.cos(math.radians(lat0))))
+        # World +x is north and +y is west, matching the runtime geodetic convention.
+        lat = lat0 + math.degrees(x / r_earth)
+        lon = lon0 + math.degrees(-y / (r_earth * math.cos(math.radians(lat0))))
         print(
             "scene's origin:       uv run python scripts/assets/author_scene_origin.py "
-            f"{args.usd} <out.usdz> --origin {lat:.6f},{lon:.6f},{alt0 + z:.1f}"
+            f"{args.usd} <out.usdz> --origin={lat:.6f},{lon:.6f},{alt0 + z:.1f}"
         )
 
 

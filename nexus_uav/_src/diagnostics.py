@@ -1,11 +1,11 @@
-"""Process-wide run diagnostics: the shared ``--profile`` / ``--trace`` / ``--benchmark`` flags.
+"""Process-wide run diagnostics: the shared ``--profile`` and ``--trace`` flags.
 
 Cross-cutting instrumentation toggles, not run *configuration*: they never change what the sim
 computes, only what gets measured and reported, so they don't belong in ``LaunchConfig``, which the
 tested-config receipt reproduces byte-for-byte. They're process-scoped by nature, one loop, one
 profiler. This module gives that process-global scope a typed, documented surface the entry
-points fill from parsed args, ``Sim.from_args`` and the examples launcher call :meth:`configure`,
-and the instrumented parts read: the loop's profiler, the Kit render peer's benchmark.
+points fill from parsed args: ``Sim.from_args`` and the examples launcher call :meth:`configure`,
+and the loop's profiler reads it.
 
 Import-light BY DESIGN, stdlib only: the examples launcher and the command-line tool configure it
 before the run builds.
@@ -23,9 +23,7 @@ class Diagnostics:
     profile: bool = False
     """Deep loop profiling: periodic per-tick breakdown reports every 5 s."""
     trace: str | None = None
-    """Write a Chrome/Perfetto trace of the loop spans to this path on exit."""
-    benchmark: bool = False
-    """RTX runs: the Kit render peer records Isaac's ``benchmark.services`` metrics beside the run's ``.rrd``."""
+    """Write a Chrome or Perfetto trace of the loop spans to this path on exit."""
 
     def configure(self, args: object) -> None:
         """Load the shared flags from a parsed-args namespace, skipping missing attributes.
@@ -35,7 +33,6 @@ class Diagnostics:
         """
         self.profile = self.profile or bool(getattr(args, "profile", False))
         self.trace = getattr(args, "trace", None) or self.trace
-        self.benchmark = self.benchmark or bool(getattr(args, "benchmark", False))
 
 
 diagnostics = Diagnostics()
@@ -54,10 +51,6 @@ def add_diagnostics_args(p):
     p.add_argument(
         "--trace", default=None, metavar="PATH",
         help="write a Chrome/Perfetto trace of the loop spans to PATH on exit",
-    )  # fmt: skip
-    p.add_argument(
-        "--benchmark", action="store_true",
-        help="RTX runs: the Kit render peer records its benchmark.services metrics to benchmark.json in the run's folder",
     )  # fmt: skip
     return p
 

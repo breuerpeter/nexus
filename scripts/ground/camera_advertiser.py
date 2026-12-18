@@ -18,7 +18,7 @@ where the stream flagged ``VIDEO_STREAM_STATUS_FLAGS_THERMAL`` rides the second 
 PIP/Full/Blend.
 
 Which streams get that flag is decided by the STREAM NAME, so the modality carries end to end
-from the vehicle USD: an ``ir*`` path is a genuinely thermal feed (the isaacsim runtime publishes
+from the vehicle USD: an ``ir*`` path is a genuinely thermal feed (the runtime publishes
 a camera prim that applies ``NexusThermalCameraAPI`` there) and is flagged on its own. ``--pip``
 stays the deliberate mislabel for two-EO vehicles: it flags the SECOND stream thermal to buy the
 same simultaneous rendering, at the cost of the UI calling it "Thermal View Mode" and no

@@ -62,9 +62,9 @@ def test_a_path_under_a_peers_folder_touches_that_peer_alone():
 
 def test_a_path_in_the_peers_folder_itself_touches_every_peer():
     """A path in `peers/` itself names every peer: given `nexus_uav/_src/peers/instance.py`, when the leg
-    computes the touched peers, then `kit`, `px4_sitl` and `xrce_agent`.
+    computes the touched peers, then `px4_sitl` and `xrce_agent`.
     """
-    assert peer_legs.touched(["nexus_uav/_src/peers/instance.py"], ROOT) == ["kit", "px4_sitl", "xrce_agent"]
+    assert peer_legs.touched(["nexus_uav/_src/peers/instance.py"], ROOT) == ["px4_sitl", "xrce_agent"]
 
 
 def test_a_path_outside_the_peers_folder_touches_no_peer():
@@ -76,7 +76,7 @@ def test_a_path_outside_the_peers_folder_touches_no_peer():
 
 def test_the_table_maps_px4_sitl_to_its_example_and_names_no_other_peer():
     """One table maps a peer's name to the example its box flies: given the table, then it holds
-    `px4_sitl` → `px4_sitl` and no `kit` until #125 adds it.
+    `px4_sitl` → `px4_sitl` alone.
     """
     assert peer_legs.EXAMPLES == {"px4_sitl": "px4_sitl"}
 
@@ -93,21 +93,21 @@ def test_a_touched_peer_with_tests_and_no_table_entry_flies_its_tests_alone(tmp_
 
 
 def test_a_touched_peer_with_no_tests_and_no_example_has_nothing_to_fly():
-    """A touched peer with no test marked with its name and no example has nothing to fly: given `kit`
-    touched, with no test marked `kit` and no entry, when the leg computes its box's work, then nothing to fly.
+    """A touched peer with no test marked with its name and no example has nothing to fly: given `xrce_agent`
+    touched, with no test marked `xrce_agent` and no entry, when the leg computes its box's work, then nothing to fly.
     """
-    assert peer_legs.legs(["nexus_uav/_src/peers/kit/runner.py"], ROOT) == [
-        peer_legs.Leg(peer="kit", tests=None, example=None)
+    assert peer_legs.legs(["nexus_uav/_src/peers/xrce_agent/runner.py"], ROOT) == [
+        peer_legs.Leg(peer="xrce_agent", tests=None, example=None)
     ]
 
 
 def test_the_report_names_a_touched_peer_with_nothing_to_fly():
-    """The report names a touched peer with nothing to fly: given `kit` touched, with no test marked `kit`
-    and no entry, when the leg writes the report, then its line says so.
+    """The report names a touched peer with nothing to fly: given `xrce_agent` touched, with no test marked
+    `xrce_agent` and no entry, when the leg writes the report, then its line says so.
     """
-    legs = [peer_legs.Leg(peer="kit", tests=None, example=None)]
+    legs = [peer_legs.Leg(peer="xrce_agent", tests=None, example=None)]
 
-    assert peer_legs.report(legs) == "kit: touched, no test marked kit and no example, nothing to fly"
+    assert peer_legs.report(legs) == "xrce_agent: touched, no test marked xrce_agent and no example, nothing to fly"
 
 
 def test_a_folder_under_peers_that_is_no_package_is_no_peer(tmp_path):
@@ -138,10 +138,10 @@ def test_the_report_names_what_a_peers_box_runs():
 
 def test_the_command_line_prints_the_matrix_rows_and_the_report(tmp_path):
     """The plan job reads one JSON: given a file of changed paths, one under the PX4 peer's folder and one under
-    the Kit peer's, when the script runs on it, then the matrix holds the PX4 leg alone and the report names both.
+    the `xrce_agent` peer's, when the script runs on it, then the matrix holds the PX4 leg alone and the report names both.
     """
     changed = tmp_path / "changed"
-    changed.write_text("nexus_uav/_src/peers/px4_sitl/runner.py\nnexus_uav/_src/peers/kit/runner.py\n")
+    changed.write_text("nexus_uav/_src/peers/px4_sitl/runner.py\nnexus_uav/_src/peers/xrce_agent/runner.py\n")
 
     out = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "ci" / "peer_legs.py"), "--changed", str(changed)],
@@ -153,7 +153,7 @@ def test_the_command_line_prints_the_matrix_rows_and_the_report(tmp_path):
     assert json.loads(out) == {
         "matrix": {"include": [{"peer": "px4_sitl", "tests": "px4_sitl", "example": "px4_sitl"}]},
         "report": (
-            "kit: touched, no test marked kit and no example, nothing to fly\n"
-            "px4_sitl: tests marked px4_sitl, example px4_sitl"
+            "px4_sitl: tests marked px4_sitl, example px4_sitl\n"
+            "xrce_agent: touched, no test marked xrce_agent and no example, nothing to fly"
         ),
     }

@@ -60,7 +60,7 @@ class Plan:
 
     Attributes:
         home: ``plannedHomePosition`` as ``(lat [deg], lon [deg], alt [m])``. The altitude is height
-            over mean sea level, not the WGS84 ellipsoidal height a streamed globe's origin takes.
+            over mean sea level.
         items: The mission items in file order, with ``seq`` matching the index.
     """
 

@@ -1,6 +1,6 @@
 """Where a camera's, a thermal camera's and a lidar's rows sit in a run's recording.
 
-Real end-to-end on the Warp CPU backend against the Kit peer's fake: the tests read the ``.rrd`` a
+Real end-to-end on the Warp CPU backend against the render stage's fake: the tests read the ``.rrd`` a
 run wrote through Rerun's reader. Most read the session's one recorded flight, which
 ``tests/conftest.py`` flies with the cameras `fpvcam`, `a` and `b` and the thermal camera `ir`, all
 on the base body. Skipped if rerun or newton are missing.
@@ -25,7 +25,7 @@ LIDAR = sv.prim("Scan", "NexusLidarAPI", "float nexus:rate = 25", kind="OmniLida
 def test_two_instances_of_one_class_write_under_their_own_names(recorded_flight, rrd_rows):
     """Two instances of one class write under their own names.
 
-    Given a flight with two cameras of one class, `a` and `b`, and the Kit peer's fake, when the
+    Given a flight with two cameras of one class, `a` and `b`, and the render stage's fake, when the
     recorded flight steps past one frame of each, then the `.rrd` holds image rows at
     `/sim/vehicle/sensors/a/camera` and at `/sim/vehicle/sensors/b/camera`.
     """
@@ -46,7 +46,7 @@ def test_a_cameras_or_thermal_cameras_frustum_sits_at_its_entity_and_its_frames_
     """A camera's or thermal camera's frustum sits at `sim/vehicle/sensors/<n>`, and its frames at the row
     named after its signal below it.
 
-    Given a flight with the camera `fpvcam`, the thermal camera `ir` and the Kit peer's fake, when the
+    Given a flight with the camera `fpvcam`, the thermal camera `ir` and the render stage's fake, when the
     recorded flight steps past one frame of each, then each sensor's entity holds one `Pinhole` row, its
     image rows sit at `.../fpvcam/camera` and `.../ir/thermal_camera`, and the `.rrd` holds no entity
     under `/vehicle/body/cameras/` or `/cameras/`.
@@ -73,7 +73,7 @@ def test_a_camera_or_thermal_camera_rides_the_body_through_one_static_transform_
 ):
     """A camera or thermal camera rides the body through one static transform, with no transform row per tick.
 
-    Given a flight with the camera `fpvcam`, the thermal camera `ir` and the Kit peer's fake, when the
+    Given a flight with the camera `fpvcam`, the thermal camera `ir` and the render stage's fake, when the
     recorded flight steps 100 ticks, then each sensor's entity holds exactly one transform row, static,
     whose `parent_frame` names the frame of `/sim/vehicle/body`.
     """
@@ -121,15 +121,15 @@ def test_a_lidars_points_sit_at_its_signals_row_in_the_world_frame_as_today_with
     """A lidar's points sit at `sim/vehicle/sensors/<n>/lidar`, the row named after its signal, in the world
     frame as today, with no transform row on the way.
 
-    Given the fixture vehicle with the lidar `scan` and the Kit peer's fake scanning one known world point,
+    Given the fixture vehicle with the lidar `scan` and the render stage's fake scanning one known world point,
     `(1, 2, 3)`, when a recorded run steps past one scan, then the points row at
     `/sim/vehicle/sensors/scan/lidar` holds that world point, neither it nor the sensor's entity holds a
     transform row, and the `.rrd` holds no entity under `/lidar/`.
     """
     from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 
-    kit = RenderStageFake.configured(points=[[1.0, 2.0, 3.0]])
-    rows = rrd_rows(fly_recorded(tmp_path, sv.vehicle(tmp_path, LIDAR), scene=sv.SCENE, ticks=30, render=kit))
+    render = RenderStageFake.configured(points=[[1.0, 2.0, 3.0]])
+    rows = rrd_rows(fly_recorded(tmp_path, sv.vehicle(tmp_path, LIDAR), scene=sv.SCENE, ticks=30, render=render))
     at_row = [columns for entity, _, columns in rows if entity == "/sim/vehicle/sensors/scan/lidar"]
     at_sensor = [columns for entity, _, columns in rows if entity == "/sim/vehicle/sensors/scan"]
     points = {

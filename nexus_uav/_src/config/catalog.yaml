@@ -36,12 +36,11 @@ vehicles:
 
 # The scene USD is the single authority on what it is: authored UsdPhysics collision schemas ->
 # simulation geometry (ModelBuilder); no physics schemas -> visual-only; and since the stage-5
-# round every scene usdz also carries its own SKY (dome+sun) and — where it needs one — its stage
-# render recipe (customLayerData.renderSettings, auto-applied when the renderer opens the scene as
-# the root stage). Its PhysicsScene prim authors where it sits on Earth, nexus:geodeticOrigin on
-# NexusSceneAPI, and an override layer moves it. Conventions: ONE root prim (defaultPrim, plain
-# Xform, no root xformOps) so the runtime places `start` with a single session-layer translate;
-# cesium is exempt (georef-anchored, absolute /Cesium* paths). See scripts/assets/scene_root.py.
+# round every scene usdz also carries its own SKY (dome+sun) and optional root-layer
+# customLayerData.renderSettings metadata preserved on the resolved USD stage. Its PhysicsScene
+# prim authors where it sits on Earth, nexus:geodeticOrigin on NexusSceneAPI, and an override layer
+# moves it. Conventions: ONE root prim (defaultPrim, plain Xform, no root xformOps) so the runtime
+# places `start` with a single session-layer translate. See scripts/assets/scene_root.py.
 scenes:
   empty:                              # flat ground; sky-only usdz, no static geometry
     usd: { name: empty, sha256: 6048870409ba031040676d24e56e152ae6c205807e4c1880e8b84b67e98b5947 }
@@ -57,8 +56,3 @@ scenes:
                                       # flight of the benchmark matrix takes off.
     usd: { name: powerline, sha256: bbca409406f2137e92d71979b6488d517301d45b0bc71dd0b0bf01c0aa2f1353 }
     start: [14.5, 24.0, 0.06]
-
-  cesium:                             # live-streamed globe visual world (Google Photorealistic 3D
-                                      # Tiles via Cesium for Omniverse). The USD ships the tileset.
-                                      # Renders only for a camera vehicle; needs CESIUM_ION_TOKEN.
-    usd: { name: cesium, sha256: 5857b127ae2517960a985848ae678e72ead3c9eba114fdbf8fa0698ed9809265 }

@@ -132,10 +132,8 @@ class VehicleUsd:
 
     The resolved, content-addressed and sha-verified USD path arrives as ``cfg['usd_path']``. In
     production that path comes from :mod:`nexus_uav._src.config`'s resolver, so the *same* USD asset serves
-    every consumer: the standalone runtime, here, via ``ModelBuilder.add_usd``; the Isaac **Sim**
-    runtime, RTX and photoreal, which also runs Newton physics, so it can build from the *same* stage
-    via ``add_usd(source=stage)`` and then reference the USD onto the Kit stage for
-    rendering; and the Isaac **Lab** RL app, ``nexus-rl``, via ``UsdFileCfg``. ``add_usd`` reads
+    every consumer: the standalone runtime, here, via ``ModelBuilder.add_usd``; the in-process render
+    stage for RTX sensors; and the Isaac **Lab** RL app, ``nexus-rl``, via ``UsdFileCfg``. ``add_usd`` reads
     geometry, mass, inertia and joints natively.
 
     USD support needs ``usd-core`` to parse and ``newton-usd-schemas`` for the schema resolvers: newton's

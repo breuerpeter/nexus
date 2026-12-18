@@ -4,11 +4,11 @@ A run fails on a scene whose ``PhysicsScene`` authors no origin. This adds the p
 ``/World/PhysicsScene`` with ``NexusSceneAPI``, to a scene ``.usdz`` that has none, such as a converted
 scan, and writes a new package beside it, every other file unchanged:
 
-    uv run python scripts/assets/author_scene_origin.py <scene.usdz> <out.usdz> --origin <lat>,<lon>,<alt>
+    uv run python scripts/assets/author_scene_origin.py <scene.usdz> <out.usdz> --origin=<lat>,<lon>,<alt>
 
-The latitude and the longitude are degrees, and the altitude is metres over mean sea level, or for a
-streamed globe the surface's WGS84 ellipsoidal height. ``spawn_site.py --origin`` gives a scan's origin at
-its start. Then prepare the package for upload with ``prepare_asset_upload.py --scene``.
+The latitude and the longitude are degrees, and the altitude is metres over mean sea level.
+``spawn_site.py --origin`` gives a scan's origin at its start. Then prepare the package for upload
+with ``prepare_asset_upload.py --scene``.
 """
 
 from __future__ import annotations

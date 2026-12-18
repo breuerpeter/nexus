@@ -89,7 +89,7 @@ def _difference(a, b) -> float:
 
 def test_a_run_of_a_camera_vehicle_renders_its_frames_in_process_at_the_declared_rate(tmp_path):
     """A run of a camera vehicle renders its frames in process: they reach the camera's signal at its declared rate,
-    and no Kit container starts.
+    and no container starts.
 
     Given a camera at 25 Hz and 320x240 on the fixture vehicle, resting in a scene with geometry, and a docker
     daemon the run must not ask, when the run flies 1 s, 250 ticks of 4 ms, then the camera's signal holds 25

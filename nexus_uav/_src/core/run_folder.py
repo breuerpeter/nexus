@@ -1,6 +1,6 @@
 """The folder that holds one run's files: its recording, ``nexus.rrd``, and each peer's files under a folder
-named for the peer, such as PX4's console, ``px4_sitl/console.log``, and its ULog beside it, and Kit's console,
-``kit/console.log``.
+named for the peer, such as PX4's console, ``px4_sitl/console.log``, and its ULog beside it, and the render stage's
+console, ``ovrtx/console.log``.
 
 The build picks one folder per run and hands it to each writer: the folder the caller names, or a new one
 under ``logs/`` in the cache root, :func:`~.cache_root.cache_root`. Picking the new one creates it, so no two runs share it, and a run that writes

@@ -4,8 +4,8 @@ Three markers, replaced at build time. The CI legs refresh the data files via re
 data-refresh PRs, and the site never fetches anything at build or view time:
 
 * ``<!-- benchmark-matrix -->``: the Real-Time Factor (RTF) matrix tables from
-  ``docs/data/rtf_matrix.json``, produced by ``scripts/ci/benchmark_matrix.py``: one PX4
-  4-waypoint mission per cell.
+  ``docs/data/rtf_matrix.json``, produced by ``scripts/ci/benchmark_matrix.py``: the 4-waypoint
+  square on ``empty`` and the power-line inspection on ``powerline``.
 * ``<!-- benchmark-examples -->``: the cross-example table from
   ``docs/data/examples_bench.json``, produced by ``scripts/ci/evaluate_examples.py``.
 * ``<!-- example-stats: <name> -->``: one example's measured metrics as a small table
@@ -57,10 +57,18 @@ def _stamp(meta: dict) -> str:
     )
 
 
-def _matrix_tables() -> str:
-    if not _MATRIX.exists():
-        return "<!-- benchmark-matrix: docs/data/rtf_matrix.json missing -->"
-    data = json.loads(_MATRIX.read_text())
+_RTX_RENDERER = "ovrtx"
+
+
+def _is_ovrtx_cell(cell: dict) -> bool:
+    """Whether an RTX cell records an in-process ovrtx run with observed positive camera frames."""
+    frames = cell.get("rendered_frames")
+    has_frames = type(frames) is int and frames > 0
+    return bool(cell.get("renders")) and cell.get("renderer") == _RTX_RENDERER and "kit" not in cell and has_frames
+
+
+def matrix_tables(data: dict) -> str:
+    """Render the physics and in-process RTX tables from a parsed matrix JSON payload."""
     meta, cells = data.get("_meta", {}), data.get("cells", [])
     out: list[str] = []
 
@@ -80,26 +88,34 @@ def _matrix_tables() -> str:
         ]
         out.append("")
 
-    rtx = [c for c in cells if c.get("renders") and c.get("rtf") is not None]
+    rtx = [c for c in cells if _is_ovrtx_cell(c) and c.get("rtf") is not None]
     if rtx:
         vehicles = list(dict.fromkeys(c["vehicle"] for c in rtx))
         scenes = list(dict.fromkeys(c["scene"] for c in rtx))
         by = {(c["vehicle"], c["scene"]): c for c in rtx}
-        out += ["**RTX rendering** (the camera rendered by the Kit peer, GPU)", ""]
+        out += ["**RTX rendering** (the camera rendered in the loop's process through `ovrtx`, GPU)", ""]
         out += ["| Vehicle | " + " | ".join(f"`{s}`" for s in scenes) + " |", "|---|" + "---|" * len(scenes)]
         for v in vehicles:
             row = [f"**{by[(v, s)]['rtf']:.2f}×**" if (v, s) in by else "" for s in scenes]
             out.append(f"| `{v}` | " + " | ".join(row) + " |")
         out.append("")
-        if any(s == "cesium" for s in scenes):
-            out += ["<small>`cesium` streams Google 3D Tiles over the network: its RTF varies with tile traffic.</small>", ""]
         if any(s == "powerline" for s in scenes):
             out += ["<small>`powerline` flies an inspection of its power line, not the waypoints below.</small>", ""]
     else:
-        out += ["*RTX cells pending the first scheduled `gpu-benchmark-matrix` run.*", ""]
+        out += ["*In-process `ovrtx` RTX cells pending the first scheduled `gpu-benchmark-matrix` run.*", ""]
 
-    out.append(_stamp(meta) + f"<br><small>Mission: takeoff to {meta.get('alt_m', '?')} m, then waypoints `{meta.get('mission', '?')}` (x,y,z world offsets [m] from the takeoff point; +x is north).</small>")
+    out.append(
+        _stamp(meta)
+        + f"<br><small>Mission: takeoff to {meta.get('alt_m', '?')} m, then waypoints `{meta.get('mission', '?')}` "
+        "(x,y,z world offsets [m] from the takeoff point; +x is north).</small>"
+    )
     return "\n".join(out)
+
+
+def _matrix_tables() -> str:
+    if not _MATRIX.exists():
+        return "<!-- benchmark-matrix: docs/data/rtf_matrix.json missing -->"
+    return matrix_tables(json.loads(_MATRIX.read_text()))
 
 
 def _examples_data() -> tuple[dict, dict[str, list[dict]]]:

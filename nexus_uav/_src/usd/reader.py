@@ -92,7 +92,7 @@ def _fail_unread_version(prim, applied: list[str], retired: set[str]) -> None:
 def _check_type(prim, schema: str) -> None:
     """Fail a schema on a prim of a type its plugin doesn't let it apply to.
 
-    A type OpenUSD doesn't know here, such as Kit's `OmniLidar`, matches by its name.
+    A type OpenUSD doesn't know here, such as `OmniLidar`, matches by its name.
 
     Raises:
         ValueError: The prim's type is none of the schema's; the message names the prim and the types.

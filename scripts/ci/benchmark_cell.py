@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Acronyms: Forward Left Up (FLU).
 r"""One benchmark-matrix cell: a whole PX4 flight in one process, parameterized by the standard CLI
-flags. Every cell runs the same way; a vehicle with a camera renders it in the Kit peer, which the
-sim starts itself:
+flags. Every cell runs the same way; a vehicle with a camera renders it in the loop's process through
+the render stage:
 
-    uv run python scripts/ci/benchmark_cell.py --vehicle astro_max_fpv --scene cesium --device cuda \\
-        --log --stats-json .eval-artifacts/matrix/cell.json
+    uv run --extra rtx python scripts/ci/benchmark_cell.py --vehicle astro_max_fpv --scene powerline --device cuda \
+        --mission inspection --log --stats-json .eval-artifacts/matrix/cell.json
 
 The sim owns PX4: it builds it, serves HIL on :4560, starts the container, and kills it on the way
 out. So the cell flies its mission itself and no external peer's death can end its run: the shared
@@ -137,6 +137,28 @@ def _fly_inspection(sim) -> bool:
         return False
 
 
+def _render_evidence(sim) -> tuple[str | None, int]:
+    """Observed render backend and emitted camera frame count from the completed run."""
+    from nexus_uav._src.vehicle.sensors.rtx.stage import RenderStage
+
+    artifacts = sim.artifacts() or {}
+    orch = getattr(sim, "_orch", None)
+    peers = getattr(orch, "peers", ()) if orch is not None else ()
+    used_ovrtx = any(
+        isinstance(peer, RenderStage)
+        and getattr(peer, "_ovrtx", None) is not None
+        and (peer.log_path is None or "ovrtx_log" in artifacts)
+        for peer in peers
+    )
+    if not used_ovrtx:
+        return None, 0
+    signals = getattr(orch, "signals", {}) if orch is not None else {}
+    rendered_frames = sum(
+        int(getattr(signal.buffer, "writes", 0)) for signal in signals.values() if signal.type is nx.Image
+    )
+    return "ovrtx", rendered_frames
+
+
 def main() -> int:
     parser = nx.sim_argparser(description="benchmark-matrix cell (one whole PX4 flight)")
     parser.add_argument("--mission", choices=("square", "inspection"), default="square", help="the flight to fly")
@@ -151,13 +173,21 @@ def main() -> int:
         # sim stops.
         mission_ok = _fly_inspection(sim) if args.mission == "inspection" else _fly_mission(sim)
     # Leaving the `with` stops the sim and kills PX4, so the run is over and the stats are final.
+    renderer, rendered_frames = _render_evidence(sim)
     results = sim.results()
+    orch = getattr(sim, "_orch", None)
+    runtime_cfg = (getattr(orch, "settings", None) or {}).get("runtime") or {}
     stats = {
+        "vehicle": args.vehicle,
+        "scene": args.scene,
+        "device": runtime_cfg.get("device") or args.device,
         "mission_ok": mission_ok,
         "rtf": results.get("rtf"),
         "full_rtf": results.get("full_rtf"),
         "control_steps": results.get("control_steps"),
         "rtf_win": (results.get("profile") or {}).get("rtf_win"),
+        "renderer": renderer,
+        "rendered_frames": rendered_frames,
     }
     nx.save_run_artifacts(sim, args, stats)
     return 0

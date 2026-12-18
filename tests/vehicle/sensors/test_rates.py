@@ -4,8 +4,8 @@ Unit (IMU), magnetometer, barometer and Global Positioning System (GPS) receiver
 Real builds of the fixture vehicle in ``tests/usd/sensor_vehicle.py`` on a 250 Hz tick, with the sensor prims a
 test adds and a stand-in estimator whose host stage keeps what each sensor's signal holds on each tick. A new
 sample shows as a tick whose sample differs from the tick before: each sample carries the sim time of the tick
-that took it, so a sample the signal still holds repeats bit for bit. An RTX sensor's frames come from the Kit
-peer's fake, one due tick after the tick they show. Each test scopes the device it uses, so the default device
+that took it, so a sample the signal still holds repeats bit for bit. An RTX sensor's frames come from the
+render stage's fake. Each test scopes the device it uses, so the default device
 is the same after it. Skipped without newton or pxr.
 """
 
@@ -32,9 +32,9 @@ SCHEMA = {"imu": "NexusImuAPI", "mag": "NexusMagAPI", "baro": "NexusBaroAPI", "g
 SAMPLE = {"imu": ImuSample, "mag": MagSample, "baro": BaroSample, "gps": GpsSample}
 # The RTX sensors: the schema, the frame's type, a host signal, and the prim type the schema applies to.
 RTX = {"camera": ("NexusCameraAPI", Image, "Camera"), "lidar": ("NexusLidarAPI", PointCloud, "OmniLidar")}
-# The peer mapping of a run with an RTX sensor: the Kit peer goes to its fake, which starts no container, and
-# whose every lidar scan holds one point.
-KIT = {"ovrtx": RenderStageFake.configured(points=[(1.0, 2.0, 3.0)])}
+# The registry mapping of a run with an RTX sensor: the render stage goes to its fake, which loads no renderer,
+# and whose every lidar scan holds one point.
+RENDER = {"ovrtx": RenderStageFake.configured(points=[(1.0, 2.0, 3.0)])}
 TICK_HZ = 250
 # Where a falling run starts: 10 m over the ground, level, so the vehicle falls 4.9 m in 1 s and stays in the air.
 FALL_FROM = (0.0, 0.0, 10.0)
@@ -243,10 +243,10 @@ RUN = TEN_S + 50
 def test_an_rtx_sensor_whose_rate_divides_the_tick_rate_takes_a_frame_on_every_nth_tick(tmp_path):
     """An RTX sensor whose rate divides the tick rate takes a frame on every n-th tick.
 
-    Given an RTX lidar at `nexus:rate = 10` on a 250 Hz tick, on the Kit peer's fake, when the run steps 10 s,
+    Given an RTX lidar at `nexus:rate = 10` on a 250 Hz tick, on the render stage's fake, when the run steps 10 s,
     then its output signal gets 100 scans, each 25 ticks after the one before.
     """
-    ticks = _sampled(_held(tmp_path, RUN, _rated({"lidar": 10}), peers=KIT), "lidar", TEN_S)
+    ticks = _sampled(_held(tmp_path, RUN, _rated({"lidar": 10}), peers=RENDER), "lidar", TEN_S)
 
     gaps = {b - a for a, b in itertools.pairwise(ticks)}
     assert (len(ticks), gaps) == (100, {25})
@@ -261,7 +261,7 @@ def test_a_sensor_whose_rate_does_not_divide_the_tick_rate_takes_each_sample_on_
     each gives 240 samples, and sample k falls on the first tick at or after the first sample's time plus k/24 s,
     computed in exact fractions.
     """
-    held = _held(tmp_path, RUN, _rated({"baro": 24, "camera": 24}), peers=KIT)
+    held = _held(tmp_path, RUN, _rated({"baro": 24, "camera": 24}), peers=RENDER)
     sampled = {kind: _sampled(held, kind, TEN_S) for kind in ("baro", "camera")}
 
     exact = {
@@ -273,12 +273,12 @@ def test_a_sensor_whose_rate_does_not_divide_the_tick_rate_takes_each_sample_on_
 def test_an_rtx_sensor_at_rate_0_takes_a_frame_every_tick(tmp_path):
     """An RTX sensor at `nexus:rate = 0` takes a frame every tick.
 
-    Given an RTX camera at `nexus:rate = 0` on a 250 Hz tick, on the Kit peer's fake, when the run steps 100
+    Given an RTX camera at `nexus:rate = 0` on a 250 Hz tick, on the render stage's fake, when the run steps 100
     ticks, then it raises nothing and its output signal gets a frame on each of the 100 ticks.
     """
     raised, held = None, []
     try:
-        held = _held(tmp_path, 101, _rated({"camera": 0}), peers=KIT)
+        held = _held(tmp_path, 101, _rated({"camera": 0}), peers=RENDER)
     except Exception as exc:  # the row asks that the run raise nothing, so a raise is a result to compare
         raised = repr(exc)
 
@@ -288,10 +288,10 @@ def test_an_rtx_sensor_at_rate_0_takes_a_frame_every_tick(tmp_path):
 def test_an_rtx_sensor_faster_than_the_tick_takes_a_frame_every_tick(tmp_path):
     """An RTX sensor faster than the tick takes a frame every tick.
 
-    Given an RTX camera at `nexus:rate = 1000` on a 250 Hz tick, on the Kit peer's fake, when the run steps 100
+    Given an RTX camera at `nexus:rate = 1000` on a 250 Hz tick, on the render stage's fake, when the run steps 100
     ticks, then its output signal gets a frame on each of the 100 ticks.
     """
-    held = _held(tmp_path, 101, _rated({"camera": 1000}), peers=KIT)
+    held = _held(tmp_path, 101, _rated({"camera": 1000}), peers=RENDER)
 
     assert _sampled(held, "camera", 100) == list(range(1, 101))
 
@@ -305,4 +305,4 @@ def test_an_rtx_sensor_at_a_negative_rate_fails_the_build_and_the_message_names_
     path = sv.vehicle(tmp_path, _prim("camera", -1))
 
     with pytest.raises(ValueError, match=f"{sv.BODY}/Camera0"):
-        sv.build(path, peers=KIT).close()
+        sv.build(path, peers=RENDER).close()

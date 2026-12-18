@@ -8,7 +8,7 @@ ring buffers.
   top-level bucket; whatever no bucket claims lands in ``other``, so the buckets always reconcile
   to the measured tick time.
 * **Spans add nested detail.** ``span(name)``, a context manager, times a sub-region inside a phase,
-  for example the render link's wait inside ``sensors.host``; spans inform, they don't partition.
+  for example an ``ovrtx`` render inside ``sensors.host``; spans inform, they don't partition.
 * **Always-on and cheap.** Accumulation is two ``perf_counter_ns`` reads and an integer add per mark,
   about 1 µs/tick for the whole loop, noise at 250 Hz. Percentiles come from a fixed ring of per-tick
   totals; nothing allocates or formats on the hot path.

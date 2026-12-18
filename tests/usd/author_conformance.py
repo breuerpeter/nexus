@@ -38,7 +38,7 @@ def author(out: Path) -> None:
         sphere.GetPrim().ApplyAPI(schema)
     UsdGeom.Camera.Define(stage, "/Vehicle/body/Cam").GetPrim().ApplyAPI("NexusCameraAPI")
     UsdGeom.Camera.Define(stage, "/Vehicle/body/Ir").GetPrim().ApplyAPI("NexusThermalCameraAPI")
-    # OpenUSD doesn't know Kit's lidar type here, so it can't check the schema against it.
+    # OpenUSD doesn't know the `OmniLidar` type here, so it can't check the schema against it.
     stage.DefinePrim("/Vehicle/body/Lidar", "OmniLidar").AddAppliedSchema("NexusLidarAPI")
     rotor = UsdGeom.Xform.Define(stage, "/Vehicle/rotor").GetPrim()
     rotor.ApplyAPI("NexusPropellerAPI")

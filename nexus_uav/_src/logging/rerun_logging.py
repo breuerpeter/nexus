@@ -1167,8 +1167,8 @@ def _transform3d(translation, mat3x3, axis_length: float, *, parent_frame: str |
     """A ``Transform3D`` whose entity shows fixed-length RGB frame axes, per SDK generation.
 
     rerun >= 0.28 split the axes visualization out of ``Transform3D`` into the dedicated
-    ``TransformAxes3D`` archetype, which :func:`_log_frame_axes` logs separately; older SDKs,
-    as the isaacsim container's pinned 0.27, carry ``axis_length`` on ``Transform3D`` itself.
+    ``TransformAxes3D`` archetype, which :func:`_log_frame_axes` logs separately; older SDKs
+    before 0.28 carried ``axis_length`` on ``Transform3D`` itself.
     ``parent_frame`` names the transform frame this one hangs off; ``None`` is the entity's parent.
     """
     if hasattr(rr, "TransformAxes3D"):

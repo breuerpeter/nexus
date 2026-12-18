@@ -1,10 +1,9 @@
-"""The real-time factor benchmark matrix, scripts/ci/benchmark_matrix.py: the cells it plans to fly, read from its
-`--list` output as the GPU workflow reads them.
+"""The real-time factor benchmark matrix, scripts/ci/benchmark_matrix.py: the cells it plans to fly,
+read from its `--list` output as the GPU workflow reads them, and its merge behavior.
 """
 
 import importlib.util
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -16,50 +15,189 @@ benchmark_matrix = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(benchmark_matrix)
 
 
-def _rtx_scenes() -> list[str]:
-    # A token so the plan keeps the cesium cell instead of skipping it.
-    env = {**os.environ, "CESIUM_ION_TOKEN": "test"}
+def _rtx_cells() -> list[dict]:
     out = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "ci" / "benchmark_matrix.py"), "--list", "--only", "rtx"],
-        env=env,
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    return [c["scene"] for c in json.loads(out)["cells"]]
+    return json.loads(out)["cells"]
 
 
-def test_the_rtx_row_flies_a_static_geometry_scene_as_its_middle_column():
-    """The isaacsim matrix's RTX row flies the scene as its middle column: `empty`, then
-    `powerline`, then `cesium`.
-    """
-    assert _rtx_scenes() == ["empty", "powerline", "cesium"]
+def test_the_rtx_row_flies_empty_and_powerline_through_ovrtx():
+    """The RTX table flies `empty` and `powerline` through in-process ovrtx, with no retired globe cell."""
+    cells = _rtx_cells()
+    assert [c["scene"] for c in cells] == ["empty", "powerline"]
+    assert all(c["renderer"] == "ovrtx" for c in cells)
 
 
-class _Container:
-    def __init__(self):
-        self.removed = False
+def test_run_cell_passes_rtx_extra_and_fails_on_nonzero_exit(monkeypatch, tmp_path):
+    """`_run_cell` enables the `rtx` extra for RTX cells and marks a non-zero exit failed even if stats exist."""
+    seen_cmds: list[list[str]] = []
 
-    def remove(self, force):
-        self.removed = force
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(cmd)
+        stats_path = pathlib.Path(cmd[cmd.index("--stats-json") + 1])
+        stats_path.write_text(json.dumps({"mission_ok": True, "rtf": 1.2, "renderer": "ovrtx", "rendered_frames": 100}))
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(benchmark_matrix.subprocess, "run", fake_run)
+    cell = {"renders": True, "renderer": "ovrtx", "device": "cuda", "vehicle": "astro_max_fpv", "scene": "empty"}
+    result = benchmark_matrix._run_cell(cell, tmp_path, 10.0, 60.0)
+
+    assert "--extra" in seen_cmds[0] and "rtx" in seen_cmds[0]
+    assert result["mission_ok"] is False
+    assert "exited with code 1" in result["error"]
 
 
-def test_the_sweep_before_a_cell_removes_the_containers_that_carry_the_kit_label(monkeypatch):
-    """The sweep an RTX cell runs first imports what it needs when called, so only a call shows a name that
-    moved: it asks the daemon for the containers labeled as the Kit peer and removes each one.
-    """
-    import nexus_uav._src.peers.containers as containers
+def test_finish_drops_legacy_rtx_cells_and_refuses_failed_runs(monkeypatch, tmp_path):
+    """`_finish` drops legacy or untagged RTX rows from the committed matrix and never overwrites on failure."""
+    committed = tmp_path / "committed.json"
+    committed.write_text(
+        json.dumps(
+            {
+                "cells": [
+                    {"renders": False, "device": "cpu", "vehicle": "astro_max_base", "scene": "empty", "rtf": 1.5},
+                    {
+                        "renders": True,
+                        "device": "cuda",
+                        "vehicle": "astro_max_fpv",
+                        "scene": "empty",
+                        "rtf": 0.6,
+                        "kit": {"wall_s": 50.0},
+                    },
+                ]
+            }
+        )
+    )
+    monkeypatch.setattr(benchmark_matrix, "COMMITTED", committed)
+    out = tmp_path / "out.json"
+    work = tmp_path / "work"
+    work.mkdir()
+    box = {"gpu": "NVIDIA A10G", "mission": "20,0,5", "alt_m": 5.0}
 
-    left, asked = _Container(), []
+    # Missing ovrtx evidence fails without writing `out`.
+    bad_rtx = {
+        "renders": True,
+        "device": "cuda",
+        "vehicle": "astro_max_fpv",
+        "scene": "powerline",
+        "mission_ok": True,
+        "rtf": 1.3,
+        "renderer": None,
+        "rendered_frames": 0,
+    }
+    assert benchmark_matrix._finish([bad_rtx], [], box, out, work) == 1
+    assert not out.exists()
 
-    class _Daemon:
-        class containers:
-            @staticmethod
-            def list(**query):
-                asked.append(query)
-                return [left]
+    # Valid ovrtx result merges with committed physics row and drops the legacy row.
+    good_rtx = {**bad_rtx, "renderer": "ovrtx", "rendered_frames": 120}
+    assert benchmark_matrix._finish([good_rtx], [], box, out, work) == 0
+    written = json.loads(out.read_text())["cells"]
+    assert [(c["scene"], c.get("renderer")) for c in written] == [("powerline", "ovrtx"), ("empty", None)]
+    assert all("kit" not in c for c in written)
 
-    monkeypatch.setattr(containers, "client", _Daemon)
-    benchmark_matrix._kill_kit()
-    assert asked == [{"all": True, "filters": {"label": "nexus.peer=kit"}}]
-    assert left.removed is True
+
+def test_merge_fails_when_a_planned_cell_is_missing(tmp_path):
+    """`--merge --plan` refuses to write when any planned cell result is missing from `--work`."""
+    work = tmp_path / "work"
+    work.mkdir()
+    out = tmp_path / "out.json"
+    plan = json.dumps({"cells": [{"tag": "astro_max_base-empty-cpu"}], "skipped": []})
+    (work / "astro_max_base-empty-cuda.cell.json").write_text(
+        json.dumps(
+            {
+                "gpu": "NVIDIA A10G",
+                "mission": "20,0,5",
+                "alt_m": 5.0,
+                "result": {
+                    "renders": False,
+                    "device": "cuda",
+                    "vehicle": "astro_max_base",
+                    "scene": "empty",
+                    "mission_ok": True,
+                    "rtf": 2.0,
+                },
+            }
+        )
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "ci" / "benchmark_matrix.py"),
+            "--merge",
+            "--plan",
+            plan,
+            "--work",
+            str(work),
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "missing cell results" in proc.stdout
+    assert not out.exists()
+
+
+def test_device_fallback_is_rejected_in_cell_and_merge(monkeypatch, tmp_path):
+    """A CUDA cell that silently falls back to CPU fails both `_run_cell` and `--merge`."""
+
+    def fake_run(cmd, **kwargs):
+        stats_path = pathlib.Path(cmd[cmd.index("--stats-json") + 1])
+        stats_path.write_text(
+            json.dumps({"vehicle": "astro_max_base", "scene": "empty", "device": "cpu", "mission_ok": True, "rtf": 1.5})
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(benchmark_matrix.subprocess, "run", fake_run)
+    cuda_cell = {"renders": False, "device": "cuda", "vehicle": "astro_max_base", "scene": "empty"}
+    result = benchmark_matrix._run_cell(cuda_cell, tmp_path, 10.0, 60.0)
+    monkeypatch.undo()
+    assert result["mission_ok"] is False
+    assert "instead of requested" in result["error"]
+
+    # Even if an artifact on disk carries mismatched axes under a CUDA tag, --merge refuses it.
+    work = tmp_path / "work"
+    work.mkdir()
+    out = tmp_path / "out.json"
+    plan = json.dumps({"cells": [{"tag": "astro_max_base-empty-cuda"}], "skipped": []})
+    (work / "astro_max_base-empty-cuda.cell.json").write_text(
+        json.dumps(
+            {
+                "gpu": "NVIDIA A10G",
+                "mission": "20,0,5",
+                "alt_m": 5.0,
+                "result": {
+                    "renders": False,
+                    "vehicle": "astro_max_base",
+                    "scene": "empty",
+                    "device": "cpu",
+                    "mission_ok": True,
+                    "rtf": 1.5,
+                },
+            }
+        )
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "ci" / "benchmark_matrix.py"),
+            "--merge",
+            "--plan",
+            plan,
+            "--work",
+            str(work),
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "FAILED cells" in proc.stdout
+    assert not out.exists()

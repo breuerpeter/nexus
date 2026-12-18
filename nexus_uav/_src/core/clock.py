@@ -49,7 +49,7 @@ class Clock:
         slow tick, say a 15 ms render inside a 4 ms budget, so ``rtf=1`` delivers a true 1.0x
         whenever the average tick fits the budget. The old per-tick reset could never repay an
         overrun and drifted to ~0.7x under render load. A cap on the repayable debt makes a long
-        stall, such as a cesium tile-ingestion spike, resume pacing instead of triggering a burst.
+        stall, such as a shader-compile spike, resume pacing instead of triggering a burst.
         """
         if self.rtf <= 0:
             return
