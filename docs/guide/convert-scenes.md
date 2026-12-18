@@ -20,7 +20,8 @@ NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
 
 ## 1. Normalize the scene root and sky
 
-Normalize an authored or imported `.usd`/`.usda` layer onto a single transform-free root `Xform`,
+Export your scene to Z-up metres as an editable `.usd`, `.usda`, or `.usdc` layer, with
+`upAxis = "Z"` and `metersPerUnit = 1`. Then normalize it onto one transform-free `/World` `Xform`,
 set `defaultPrim`, author the default dome and sun sky, and package it as `.usdz`. Pass `--no-sky`
 if the scene brings its own lighting:
 
@@ -42,14 +43,19 @@ Prints the catalog `start:`, a flat open-terrain spot near the scene center, and
 the scene's geodetic origin measured **at that start**, as the command that authors it. Both are
 advisory: eyeball, tweak numbers, without changing the scene USD.
 
-Then author the origin on the scene's `PhysicsScene`, with the values the command printed. A run
-fails on a scene that authors none:
+Then author the origin on `/World/PhysicsScene`, with the values the command printed. A run fails
+on a scene that authors none:
 
 ```bash
 NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
 uv run python scripts/assets/author_scene_origin.py "$NEXUS_DATA/scans/my_site_raw.usdz" \
     "$NEXUS_DATA/scans/my_site.usdz" --origin <lat>,<lon>,<alt>
 ```
+
+If the imported scene already holds a `PhysicsScene`, `scene_root.py` moves it to
+`/World/PhysicsScene`, and `author_scene_origin.py` refuses to overwrite it. Edit
+`nexus:geodeticOrigin` directly on `/World/PhysicsScene` in the source layer before packaging
+instead.
 
 ## 3. Preview-fly it unregistered
 

@@ -31,11 +31,19 @@ def _bound_mesh(stage, mesh_path, material_path):
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
 
 
+def _new_stage(path):
+    """Create a Z-up metre stage matching the scene convention."""
+    stage = Usd.Stage.CreateNew(str(path))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    return stage
+
+
 def _scene_with_meshes(path, *, up_axis_op=True):
     """A scene layer with a ``/World`` holding two bound meshes, plus an up-axis rotate op on
     ``/World`` unless ``up_axis_op`` is false.
     """
-    stage = Usd.Stage.CreateNew(str(path))
+    stage = _new_stage(path)
     world = UsdGeom.Xform.Define(stage, "/World")
     if up_axis_op:
         world.AddRotateXOp().Set(90.0)
@@ -114,7 +122,7 @@ def test_a_splat_typed_root_moves_under_a_fresh_root_xform(tmp_path):
     ``/World`` ``Xform``, which is the default prim and holds the sky.
     """
     path = str(tmp_path / "splat.usda")
-    stage = Usd.Stage.CreateNew(path)
+    stage = _new_stage(path)
     splat = stage.DefinePrim("/GaussianSplat", "ParticleField3DGaussianSplat")
     UsdGeom.Xformable(splat).AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 3.0))
     stage.Save()
@@ -200,7 +208,7 @@ def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path,
 
     authored_geo = (47.5, -122.2, 12.0)
     raw = tmp_path / f"{shape}.usda"
-    stage = Usd.Stage.CreateNew(str(raw))
+    stage = _new_stage(raw)
     root = UsdGeom.Xform.Define(stage, "/World")
     if shape == "transformed-world":
         root.AddRotateXOp().Set(90.0)
@@ -280,7 +288,7 @@ def test_package_scene_bundles_parent_relative_textures_after_source_deletion(tm
     tex_file.write_bytes(b"\x89PNG\r\n\x1a\nFAKE_TEXTURE_DATA")
 
     raw = scenes_dir / "site.usda"
-    stage = Usd.Stage.CreateNew(str(raw))
+    stage = _new_stage(raw)
     world = UsdGeom.Xform.Define(stage, "/World")
     world.AddRotateXOp().Set(90.0)
     _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
@@ -316,13 +324,13 @@ def test_package_scene_normalizes_sublayered_geometry_without_mutating_source(tm
     src_root = tmp_path / "source"
     src_root.mkdir()
     geo = src_root / "geometry.usda"
-    geo_stage = Usd.Stage.CreateNew(str(geo))
+    geo_stage = _new_stage(geo)
     UsdGeom.Mesh.Define(geo_stage, "/Terrain")
     geo_stage.Save()
     geo_before = geo.read_text()
 
     raw = src_root / "site.usda"
-    stage = Usd.Stage.CreateNew(str(raw))
+    stage = _new_stage(raw)
     stage.GetRootLayer().subLayerPaths.append("./geometry.usda")
     _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
     stage.Save()
@@ -342,3 +350,52 @@ def test_package_scene_normalizes_sublayered_geometry_without_mutating_source(tm
     assert opened.GetPrimAtPath("/World/Terrain").IsValid()
     assert not opened.GetPrimAtPath("/Terrain").IsValid()
     assert opened.GetPrimAtPath("/World/Asset/site/mesh").IsValid()
+
+
+@pytest.mark.parametrize(
+    ("up_axis", "meters_per_unit"),
+    [(UsdGeom.Tokens.y, 1.0), (UsdGeom.Tokens.z, 0.01)],
+    ids=["y-up", "centimetres"],
+)
+def test_finalize_rejects_non_z_up_or_non_metre_stages(tmp_path, up_axis, meters_per_unit):
+    """Non-Z-up or non-metre stages fail normalization loudly instead of silently misplacing geometry or origins."""
+    raw = tmp_path / "bad_units.usda"
+    stage = Usd.Stage.CreateNew(str(raw))
+    UsdGeom.SetStageUpAxis(stage, up_axis)
+    UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
+    UsdGeom.Xform.Define(stage, "/World")
+    stage.Save()
+
+    with pytest.raises(ValueError, match="Z-up in metres"):
+        scene_root.finalize_scene_layer(str(raw))
+
+
+def test_package_scene_rejects_usdz_and_never_mutates_external_sublayer(tmp_path):
+    """Packaging rejects `.usdz` inputs and preserves an external absolute sublayer outside the temp dir."""
+    ext_dir = tmp_path / "shared"
+    ext_dir.mkdir()
+    ext_layer = ext_dir / "shared_terrain.usda"
+    ext_stage = _new_stage(ext_layer)
+    UsdGeom.Mesh.Define(ext_stage, "/SharedTerrain")
+    ext_stage.Save()
+    ext_before = ext_layer.read_text()
+
+    raw = tmp_path / "scene.usda"
+    stage = _new_stage(raw)
+    stage.GetRootLayer().subLayerPaths.append(str(ext_layer.resolve()))
+    UsdGeom.Xform.Define(stage, "/World")
+    stage.Save()
+
+    pkg = tmp_path / "out.usdz"
+    assert scene_root.main([str(raw), "--out", str(pkg)]) == 0
+    assert ext_layer.read_text() == ext_before
+
+    with pytest.raises(ValueError, match=r"rather than a \.usdz"):
+        scene_root.main([str(pkg), "--out", str(tmp_path / "again.usdz")])
+
+    # Direct containment guard rejects a stage whose sublayer lies outside allowed_root.
+    other_dir = tmp_path / "sandbox"
+    other_dir.mkdir()
+    with pytest.raises(ValueError, match="escapes isolated staging root"):
+        scene_root.finalize_scene_layer(str(raw), allowed_root=other_dir)
+    assert ext_layer.read_text() == ext_before

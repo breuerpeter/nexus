@@ -18,9 +18,9 @@ Every scene asset ships as one self-contained ``.usdz`` whose root layer obeys:
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 
 # The plain lit sky, dome + sun: the values the runtime's _add_sky used to author per run.
@@ -33,10 +33,24 @@ SKY_SUN_ROTATE = (-50.0, 0.0, 35.0)
 
 # Where every shipped scene's PhysicsScene sits: under `/World`, never at `/PhysicsScene`, where a
 # vehicle keeps its own, so a layer that moves the origin composes over the scene alone.
+ROOT_NAME = "World"
 PHYSICS_SCENE = "/World/PhysicsScene"
 # The origin the shipped flat scenes sit at: Woodinville, latitude and longitude in degrees and the
 # altitude over mean sea level in metres.
 WOODINVILLE = (47.747944, -122.163917, 5.02)
+
+
+def check_stage_units(stage, label: str) -> None:
+    """Reject a scene stage that isn't Z-up in metres so downstream placement and geodetic origins agree."""
+    from pxr import UsdGeom
+
+    up_axis = UsdGeom.GetStageUpAxis(stage)
+    meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage))
+    if up_axis != UsdGeom.Tokens.z or not math.isclose(meters_per_unit, 1.0, rel_tol=1e-6, abs_tol=1e-6):
+        raise ValueError(
+            f"{label}: scene must be Z-up in metres (got upAxis={up_axis!r}, metersPerUnit={meters_per_unit:g}); "
+            "export or convert the scene to Z-up metres first"
+        )
 
 
 def author_origin(stage, origin: tuple[float, float, float]) -> str:
@@ -95,41 +109,47 @@ def author_sky(stage, root_path: str, *, dome_intensity: float = SKY_DOME_INTENS
     _set_rotate_xyz(sun.GetPrim(), Gf.Vec3f(*SKY_SUN_ROTATE))
 
 
-def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool = True) -> str:
-    """Normalize a scene layer onto the stage-5 conventions, in place.
+def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path | None = None) -> str:
+    """Normalize a Z-up metre scene layer onto the stage-5 conventions, in place.
 
-    Ensures exactly one transform-free root ``Xform`` named ``/<root_name>``: an existing single
-    root ``Xform`` with that name and no xformOps stays, since the runtime's session translate must
+    Ensures exactly one transform-free root ``Xform`` named ``/World``: an existing single root
+    ``Xform`` named ``/World`` with no xformOps stays, since the runtime's session translate must
     be the only opinion; any other shape, including a transformed ``/World``, more than one root,
     or a typed root such as a splat's ``ParticleField3DGaussianSplat``, moves under a fresh
-    ``/<root_name>`` Xform via a namespace edit (renaming a colliding ``/<root_name>`` to
-    ``/<root_name>/Asset``). Sets ``defaultPrim`` to ``/<root_name>`` and authors the sky beneath
-    it. Returns the root prim path.
+    ``/World`` Xform via a namespace edit (renaming a colliding ``/World`` to ``/World/Asset``).
+    Canonicalizes any single existing ``PhysicsScene`` to ``/World/PhysicsScene``, sets
+    ``defaultPrim`` to ``/World``, and authors the sky beneath it. Returns ``"/World"``.
     """
     from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
     stage = Usd.Stage.Open(str(usd_path))
     if stage is None:
         raise ValueError(f"could not open USD stage: {usd_path}")
+    if allowed_root is not None:
+        boundary = allowed_root.resolve()
+        for lyr in stage.GetLayerStack(includeSessionLayers=False):
+            if lyr.realPath and not Path(lyr.realPath).resolve().is_relative_to(boundary):
+                raise ValueError(f"{usd_path}: editable sublayer {lyr.realPath} escapes isolated staging root")
+    check_stage_units(stage, str(usd_path))
 
     roots = list(stage.GetPseudoRoot().GetChildren())
     clean_single_root = (
         len(roots) == 1
-        and roots[0].GetName() == root_name
+        and roots[0].GetName() == ROOT_NAME
         and roots[0].IsA(UsdGeom.Xform)
         and not UsdGeom.Xformable(roots[0]).GetOrderedXformOps()
     )
-    root_path = f"/{root_name}"
+    root_path = f"/{ROOT_NAME}"
     if not clean_single_root:
-        # Re-root: move every existing root under a fresh, transform-free /<root_name> Xform via
-        # a stage namespace edit so defaultPrim stays /World and /World/PhysicsScene stays valid
-        # for override layers such as origin_layer(). When /<root_name> already exists (for
-        # example an imported /World with a baked up-axis rotate op), rename it to /Asset first,
-        # then reparent it under the new /<root_name> -> /<root_name>/Asset. The stage namespace
-        # editor also updates material bindings and shader connections pointing into moved prims.
+        # Re-root: move every existing root under a fresh, transform-free /World Xform via a stage
+        # namespace edit so defaultPrim stays /World and /World/PhysicsScene stays valid for
+        # override layers such as origin_layer(). When /World already exists (for example an
+        # imported /World with a baked up-axis rotate op), rename it to /Asset first, then
+        # reparent it under the new /World -> /World/Asset. The stage namespace editor also
+        # updates material bindings and shader connections pointing into moved prims.
         editor = Usd.NamespaceEditor(stage)
         taken = {str(p.GetName()) for p in roots}
-        if root_name in taken:
+        if ROOT_NAME in taken:
             asset_name = next(n for n in ("Asset", *(f"Asset{i}" for i in range(100))) if n not in taken)
             if not (editor.MovePrimAtPath(Sdf.Path(root_path), Sdf.Path(f"/{asset_name}")) and editor.ApplyEdits()):
                 raise RuntimeError(f"namespace rename failed for {usd_path}")
@@ -139,14 +159,13 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
             if not (editor.ReparentPrim(p, new_root) and editor.ApplyEdits()):
                 raise RuntimeError(f"namespace re-root failed for {usd_path}")
 
-    # Canonicalize any single existing PhysicsScene to /<root_name>/PhysicsScene regardless of
-    # whether the root needed moving, so override layers such as origin_layer() always match it.
-    canonical_scene = f"{root_path}/PhysicsScene"
+    # Canonicalize any single existing PhysicsScene to /World/PhysicsScene regardless of whether
+    # the root needed moving, so override layers such as origin_layer() always match it.
     physics_scenes = [p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene)]
-    if len(physics_scenes) == 1 and str(physics_scenes[0].GetPath()) != canonical_scene:
+    if len(physics_scenes) == 1 and str(physics_scenes[0].GetPath()) != PHYSICS_SCENE:
         scene_editor = Usd.NamespaceEditor(stage)
         if not (
-            scene_editor.MovePrimAtPath(physics_scenes[0].GetPath(), Sdf.Path(canonical_scene))
+            scene_editor.MovePrimAtPath(physics_scenes[0].GetPath(), Sdf.Path(PHYSICS_SCENE))
             and scene_editor.ApplyEdits()
         ):
             raise RuntimeError(f"namespace PhysicsScene move failed for {usd_path}")
@@ -158,53 +177,50 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
     return root_path
 
 
-def _package_scene(usd: Path, out: Path, *, root_name: str, sky: bool) -> str:
-    """Normalize an isolated copy of ``usd`` and its layer stack, then package it into ``out``."""
+def _package_scene(usd: Path, out: Path, *, sky: bool) -> str:
+    """Normalize an isolated localized copy of ``usd`` and its layer stack, then package it into ``out``."""
     from pxr import Sdf, UsdUtils
 
     src = usd.resolve()
+    if src.suffix.lower() == ".usdz":
+        raise ValueError(f"{usd}: pass an editable .usd/.usda/.usdc layer rather than a .usdz package")
     dest = out.resolve()
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        if src.suffix.lower() == ".usdz":
-            with zipfile.ZipFile(src) as package:
-                package.extractall(tmp)
-                first_layer = package.namelist()[0]
-            staged = Path(tmp) / first_layer
-        else:
-            if not UsdUtils.LocalizeAsset(Sdf.AssetPath(str(src)), tmp):
-                raise RuntimeError(f"asset localization failed for {usd}")
-            first_layer = src.name
-            staged = Path(tmp) / src.name
-        root_path = finalize_scene_layer(str(staged), root_name=root_name, sky=sky)
-        if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(str(staged)), str(dest), firstLayerName=first_layer):
+        tmp_root = Path(tmp).resolve()
+        if not UsdUtils.LocalizeAsset(Sdf.AssetPath(str(src)), str(tmp_root)):
+            raise RuntimeError(f"asset localization failed for {usd}")
+        staged = (tmp_root / src.name).resolve()
+        if not staged.is_relative_to(tmp_root) or not staged.is_file():
+            raise ValueError(f"{usd}: localized root {staged} does not sit inside temporary staging dir")
+        root_path = finalize_scene_layer(str(staged), sky=sky, allowed_root=tmp_root)
+        if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(str(staged)), str(dest), firstLayerName=src.name):
             raise RuntimeError(f"usdz packaging failed for {usd}")
     return root_path
 
 
 def main(argv=None) -> int:
-    """Normalize a scene USD layer in place, or normalize a copy and package it into ``--out``."""
+    """Normalize a Z-up metre scene USD layer in place, or normalize a localized copy into ``--out``."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("usd", type=Path, help="scene .usd/.usda/.usdc layer to normalize")
-    parser.add_argument("--root-name", default="World", help="root Xform name when re-rooting (default: World)")
+    parser.add_argument("usd", type=Path, help="editable Z-up metre scene .usd/.usda/.usdc layer to normalize")
     parser.add_argument(
         "--sky",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="author the default dome and sun under the root prim (default: true)",
+        help="author the default dome and sun under /World (default: true)",
     )
     parser.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="optional .usdz package to write from a normalized copy without modifying the input",
+        help="optional .usdz package to write from an isolated normalized copy without modifying the input",
     )
     args = parser.parse_args(argv)
     if args.out is not None:
-        root_path = _package_scene(args.usd, args.out, root_name=args.root_name, sky=args.sky)
+        root_path = _package_scene(args.usd, args.out, sky=args.sky)
         print(f"packaged {args.out}: defaultPrim={root_path} sky={args.sky}")
     else:
-        root_path = finalize_scene_layer(str(args.usd), root_name=args.root_name, sky=args.sky)
+        root_path = finalize_scene_layer(str(args.usd), sky=args.sky)
         print(f"finalized {args.usd}: defaultPrim={root_path} sky={args.sky}")
     return 0
 

@@ -342,6 +342,11 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
     if not req_map:
         return {}, []
     _check_clocks(list(req_map.values()), cfg.get("physics", {}).get("rtf", 0))
+    # Resolve and check every required peer's pin before constructing or starting any peer.
+    peer_pins = {
+        name: cls.check_pin(pin) if (pin := pins.resolve(cls.name, sources)) is not None else None
+        for name, cls in req_map.items()
+    }
     run = {
         "instance": 0,
         "log_dir": run_folder(),
@@ -352,13 +357,11 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, cata
         "cache_dir": default_cache(),
         "clean": False,
     }
+    needed = {name: _peer(cls, {}, peer_pins[name], run, None, {}) for name, cls in req_map.items()}
     started: list = []
-    needed = {}
     try:
-        for name, cls in req_map.items():
-            pin = pins.resolve(cls.name, sources)
-            needed[name] = _peer(cls, {}, cls.check_pin(pin) if pin is not None else None, run, None, {})
-            _start(needed[name], started)
+        for peer in needed.values():
+            _start(peer, started)
     except BaseException:
         for peer in started:
             peer.stop()

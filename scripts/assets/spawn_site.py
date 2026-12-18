@@ -118,12 +118,20 @@ def scene_points(usd_path: str):
     ``ParticleField3DGaussianSplat`` schema is unknown to plain usd-core, so read the ``points``/
     ``positions`` attribute generically and apply the prim's local-to-world transform.
     """
+    import math
+
     import numpy as np
     from pxr import Usd, UsdGeom
 
     stage = Usd.Stage.Open(usd_path)
     if stage is None:
         raise FileNotFoundError(usd_path)
+    up_axis = UsdGeom.GetStageUpAxis(stage)
+    meters_per_unit = float(UsdGeom.GetStageMetersPerUnit(stage))
+    if up_axis != UsdGeom.Tokens.z or not math.isclose(meters_per_unit, 1.0, rel_tol=1e-6, abs_tol=1e-6):
+        raise ValueError(
+            f"{usd_path}: scene must be Z-up in metres (got upAxis={up_axis!r}, metersPerUnit={meters_per_unit:g})"
+        )
     xf = UsdGeom.XformCache()
     chunks = []
     for prim in stage.Traverse():

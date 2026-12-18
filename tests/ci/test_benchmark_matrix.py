@@ -678,6 +678,82 @@ def test_atomic_write_keeps_existing_matrix_when_benchmark_out_fails(tmp_path, m
     assert bad_bench_out.is_dir()
 
 
+def test_atomic_write_keeps_existing_benchmark_when_matrix_out_fails(tmp_path, monkeypatch):
+    """A write failure at `--out` restores an existing `benchmark.json` untouched with no temp files."""
+    mod = _module()
+    committed = _write_committed(tmp_path / "committed.json", [])
+    work = tmp_path / "work"
+    work.mkdir()
+    bad_out = tmp_path / "matrix_dir"
+    bad_out.mkdir()
+    bench_out = work / "benchmark.json"
+    prior_bench = b'[{"sentinel": "keep-existing-benchmark"}]\n'
+    bench_out.write_bytes(prior_bench)
+
+    _write_cell(work, "astro_max_base-empty-cpu", _physics_cell("cpu", 0.44))
+    _write_cell(work, "astro_max_base-empty-cuda", _physics_cell("cuda", 2.02))
+
+    plan = _list_plan("physics")
+    monkeypatch.setattr(mod, "COMMITTED", committed)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_matrix.py",
+            "--merge",
+            "--plan",
+            json.dumps(plan),
+            "--work",
+            str(work),
+            "--out",
+            str(bad_out),
+            "--benchmark-out",
+            str(bench_out),
+        ],
+    )
+
+    assert mod.main() == 1
+    assert bench_out.read_bytes() == prior_bench
+    assert list(tmp_path.glob(".*.tmp")) == []
+    assert list(work.glob(".*.tmp")) == []
+    assert bad_out.is_dir()
+
+    # Also cover rollback when os.replace fails on the second target after replacing benchmark.json.
+    real_replace = mod.os.replace
+    target_out = tmp_path / "rtf_matrix.json"
+    calls = 0
+
+    def fail_on_matrix_replace(src, dst):
+        nonlocal calls
+        calls += 1
+        if pathlib.Path(dst) == target_out:
+            raise OSError("simulated disk error on matrix replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", fail_on_matrix_replace)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_matrix.py",
+            "--merge",
+            "--plan",
+            json.dumps(plan),
+            "--work",
+            str(work),
+            "--out",
+            str(target_out),
+            "--benchmark-out",
+            str(bench_out),
+        ],
+    )
+    assert mod.main() == 1
+    assert bench_out.read_bytes() == prior_bench
+    assert not target_out.exists()
+    assert list(tmp_path.glob(".*.tmp")) == []
+    assert list(work.glob(".*.tmp")) == []
+
+
 def test_benchmark_cell_render_evidence_reads_ovrtx_peer_and_image_writes(tmp_path):
     """`benchmark_cell._render_evidence` requires a started `RenderStage` and rejects `RenderStageFake`."""
     import types

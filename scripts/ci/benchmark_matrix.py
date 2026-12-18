@@ -307,18 +307,34 @@ def _finish(
     bench_text = json.dumps(bench, indent=2)
     bench_path = work / "benchmark.json" if bench_out is None else bench_out
 
-    # Stage both outputs first and atomically publish benchmark.json before rtf_matrix.json so any
-    # OSError writing benchmark.json leaves any existing rtf_matrix.json untouched.
+    # Stage both outputs first and restore benchmark.json if replacing out fails so an OSError
+    # never leaves the two files out of sync.
     tmp_bench: pathlib.Path | None = None
     tmp_out: pathlib.Path | None = None
+    backup_bench: pathlib.Path | None = None
+    bench_replaced = False
+    bench_existed = bench_path.is_file()
     try:
+        if bench_path.is_dir():
+            raise IsADirectoryError(f"{bench_path} is a directory")
+        if out.is_dir():
+            raise IsADirectoryError(f"{out} is a directory")
+        if bench_existed:
+            backup_bench = _stage_text(bench_path, bench_path.read_text())
         tmp_bench = _stage_text(bench_path, bench_text)
         tmp_out = _stage_text(out, matrix_text)
         os.replace(tmp_bench, bench_path)
         tmp_bench = None
+        bench_replaced = True
         os.replace(tmp_out, out)
         tmp_out = None
     except OSError as exc:
+        if bench_replaced:
+            if backup_bench is not None:
+                os.replace(backup_bench, bench_path)
+                backup_bench = None
+            elif not bench_existed:
+                bench_path.unlink(missing_ok=True)
         print(f"failed writing benchmark outputs: {exc}", flush=True)
         return 1
     finally:
@@ -326,6 +342,8 @@ def _finish(
             tmp_bench.unlink(missing_ok=True)
         if tmp_out is not None:
             tmp_out.unlink(missing_ok=True)
+        if backup_bench is not None:
+            backup_bench.unlink(missing_ok=True)
     print(f"\nwrote {out} ({len(results)} cells, {len(skipped)} skipped)", flush=True)
     return 0
 

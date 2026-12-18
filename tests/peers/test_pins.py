@@ -539,6 +539,53 @@ def test_resolve_scenario_accepts_pin_for_sensor_required_peer(daemon, tmp_path,
         L.required(vehicle_usd, cfg, components=free_registry)
 
 
+def test_required_validates_all_pins_before_starting_any_peer(daemon, tmp_path, monkeypatch):
+    """If a second required peer has an invalid pin, `required` rejects it before starting the first peer."""
+    started_names: list[str] = []
+
+    class DualSensor:
+        requires = ("alpha", "beta")
+
+    class AlphaPeer:
+        name = "alpha"
+        clock = "on_request"
+
+        def __init__(self, *, pin=None, **kw):
+            self.pin = pin
+
+        @classmethod
+        def check_pin(cls, pin):
+            return pin
+
+        def start(self):
+            started_names.append(self.name)
+
+        def stop(self):
+            pass
+
+        def alive(self):
+            return True
+
+    class BetaPeer(AlphaPeer):
+        name = "beta"
+
+        @classmethod
+        def check_pin(cls, pin):
+            if pin is None or "@" not in pin.ref:
+                raise ValueError("expected name@version")
+            return pin
+
+    _project(tmp_path, monkeypatch, **{"nexus.alpha.ref": "alpha@1.0\n", "nexus.beta.ref": "bad-pin\n"})
+    vehicle_path = sv.vehicle(tmp_path, CAMERA, px4=False)
+    launch = LaunchConfig.from_dict({"vehicle": vehicle_path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+    registry = sv.components(NexusCameraAPI=DualSensor, alpha=AlphaPeer, beta=BetaPeer)
+
+    vehicle_usd, _resolved, cfg = L.resolve_scenario(launch, components=registry)
+    with pytest.raises(ValueError, match="name@version"):
+        L.required(vehicle_usd, cfg, components=registry)
+    assert started_names == []
+
+
 def test_self_assembled_runs_validate_only_their_loaded_catalogs(daemon, tmp_path, monkeypatch):
     """An explicit catalog or caller-provided `Catalog` ignores unrelated stale pin files in the
     working directory across `resolve_scenario`, `required_sensors`, and `required`.
