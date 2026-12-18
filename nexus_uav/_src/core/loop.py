@@ -755,6 +755,8 @@ class Loop:
         deadline = time.monotonic() + self.preroll_timeout
         while not all(c.attached for c in waiting):
             if time.monotonic() > deadline:
+                if self.peers:
+                    self._check_peers_alive(names, confirm=True)
                 raise RunError(f"{names} did not attach within {self.preroll_timeout}s{self._peer_report()}")
             self._check_peers_alive(names)
             for st in polls:

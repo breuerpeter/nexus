@@ -380,7 +380,7 @@ class ContainerPeer(Peer):
             f"monitoring lost: Docker daemon unreachable for {elapsed:.2f}s while watching {self.container}: {detail}"
         )
         with watcher.cond:
-            if watcher is self._watcher and not watcher.stop.is_set():
+            if watcher is self._watcher and not watcher.stop.is_set() and not watcher.exited:
                 watcher.lost_reason = reason
                 self._lost_reason = reason
                 watcher.exited = True
@@ -672,10 +672,9 @@ class ContainerPeer(Peer):
             if remaining <= 0:
                 self._publish_lost(watcher, time.monotonic() - t_start, last_detail)
                 return False
-            done = threading.Event()
             outcome: list[tuple[str, BaseException | None]] = []
 
-            def probe(done: threading.Event = done, outcome: list[tuple[str, BaseException | None]] = outcome) -> None:
+            def probe(outcome: list[tuple[str, BaseException | None]] = outcome) -> None:
                 kind, err = self._probe_reload(watcher, container)
                 if kind == "exited":
                     self._publish_exit(watcher)  # publish even if confirm_alive() timed out waiting
@@ -683,18 +682,28 @@ class ContainerPeer(Peer):
                     with watcher.cond:
                         if watcher is self._watcher and not watcher.stop.is_set():
                             watcher.outage_since = None
-                outcome.append((kind, err))
-                done.set()
+                with watcher.cond:
+                    outcome.append((kind, err))
+                    watcher.cond.notify_all()
 
             threading.Thread(target=probe, daemon=True, name=f"nexus-confirm-{self.container}").start()
-            if not done.wait(timeout=remaining):
+            with watcher.cond:
+                while not outcome and not watcher.exited and not watcher.stop.is_set():
+                    wait_left = deadline - time.monotonic()
+                    if wait_left <= 0:
+                        break
+                    watcher.cond.wait(timeout=wait_left)
+                if watcher.exited or watcher.stop.is_set():
+                    return False
+                got = outcome[0] if outcome else None
+            if got is None:
                 self._publish_lost(
                     watcher,
                     time.monotonic() - t_start,
                     f"confirm_alive timed out after {confirm_window:g}s",
                 )
                 return False
-            kind, err = outcome[0]
+            kind, err = got
             if kind == "exited":
                 return False
             if kind == "running":
@@ -702,4 +711,9 @@ class ContainerPeer(Peer):
             last_detail = err or "daemon error"
             sleep_for = min(_WATCH_POLL_INITIAL, max(0.0, deadline - time.monotonic()))
             if sleep_for > 0:
-                time.sleep(sleep_for)
+                with watcher.cond:
+                    if watcher.exited or watcher.stop.is_set():
+                        return False
+                    watcher.cond.wait(timeout=sleep_for)
+                    if watcher.exited or watcher.stop.is_set():
+                        return False

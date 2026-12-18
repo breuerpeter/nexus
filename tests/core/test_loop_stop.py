@@ -533,3 +533,45 @@ def test_steady_host_stage_loss_confirms_peers_before_reporting_generic_timeout(
     with pytest.raises(RunError, match="radio exited mid-run"):
         loop.run()
     assert peer.confirm_calls == 1
+
+
+def test_attach_timeout_confirms_peers_before_reporting_generic_attach_error():
+    """When attachment hits `preroll_timeout` while cached `alive()` still reads `True`, `_attach` calls
+    `confirm_alive()` before raising the generic attachment timeout.
+    """
+
+    class _NeverAttachingController(_Controller):
+        attached = False
+
+        def stages(self):
+            return [Stage("attach", "host", lambda tick: True)]
+
+    class _ConfirmingPeer(_Peer):
+        name = "radio"
+
+        def __init__(self):
+            super().__init__()
+            self.confirm_calls = 0
+
+        def alive(self):
+            return True
+
+        def confirm_alive(self):
+            self.confirm_calls += 1
+            return False
+
+    peer = _ConfirmingPeer()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        actuators=[_Actuator()],
+        sensors=[],
+        controllers=[_NeverAttachingController()],
+        peers=[peer],
+        preroll_timeout=0.02,
+        max_steps=5,
+    )
+
+    with pytest.raises(RunError, match="radio exited while"):
+        loop.run()
+    assert peer.confirm_calls == 1

@@ -452,3 +452,40 @@ def test_a_peer_of_a_projects_own_reads_whether_the_run_starts_clean(daemon, tmp
         L.build_from_launch(launch, preroll_timeout=10.0, components=registry).close()
 
     assert [run.get("clean") for run in peer.built] == [True, False]
+
+
+def test_failed_build_cleanup_stops_every_peer_and_preserves_original_error_on_stop_timeout(daemon, tmp_path):
+    """If stopping one started peer raises `TimeoutError` during failed-build cleanup, remaining peers and links
+    still stop and the original build `RunError` propagates.
+    """
+    from nexus_uav._src.core.errors import RunError
+
+    events: list[str] = []
+
+    class _SlowStopFirst(Px4Fake):
+        def stop(self):
+            events.append("px4_stop")
+            raise TimeoutError("timed out removing container")
+
+    class _FailingCompanion(sv.radio()):
+        def start(self):
+            events.append("companion_start_fail")
+            raise RuntimeError("companion failed to boot")
+
+    class _TrackedRender(RenderStageFake):
+        def stop(self):
+            events.append("ovrtx_stop")
+            super().stop()
+
+    path = sv.vehicle(tmp_path, pins.CAMERA, root=sv.companion("hello"), px4=True)
+    registry = sv.components(
+        NexusPx4SitlAPI=_SlowStopFirst,
+        StandInPeerAPI=_FailingCompanion,
+        ovrtx=_TrackedRender,
+    )
+    launch = LaunchConfig.from_dict({"vehicle": path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+
+    with pytest.raises(RunError, match="companion failed to boot"):
+        L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
+
+    assert "ovrtx_stop" in events and "px4_stop" in events

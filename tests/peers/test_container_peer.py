@@ -1347,6 +1347,7 @@ def test_retry_stop_after_timeout_targets_original_container_not_reused_name(dae
     removed_ids: list[str] = []
     first_release = threading.Event()
     created: list[object] = []
+    live_by_name: dict[str, object] = {}
 
     class _IdContainer:
         def __init__(self, cid: str, name: str, *, slow: bool = False):
@@ -1369,19 +1370,24 @@ def test_retry_stop_after_timeout_targets_original_container_not_reused_name(dae
             if self._slow:
                 first_release.wait(timeout=5.0)
             self.status = "removed"
+            if live_by_name.get(self.name) is self:
+                live_by_name.pop(self.name, None)
             removed_ids.append(self.id)
 
     def run_id(image, **kwargs):
         cid = f"cid-{len(created) + 1}"
         c = _IdContainer(cid, kwargs["name"], slow=(len(created) == 0))
         created.append(c)
+        live_by_name[kwargs["name"]] = c
         return c
 
-    def forbid_name_get(name):
+    def get_by_name(name):
+        if name in live_by_name:
+            return live_by_name[name]
         raise NotFound(name)
 
     daemon.containers.run = run_id
-    daemon.containers.get = forbid_name_get
+    daemon.containers.get = get_by_name
 
     class _FastTimeoutRadio(_radio()):
         STOP_TIMEOUT = 0.05
@@ -1395,13 +1401,64 @@ def test_retry_stop_after_timeout_targets_original_container_not_reused_name(dae
         # Original remove finishes in background, then a new run starts under the same reusable name.
         first_release.set()
         peer_b.start()
-        # Retrying peer_a.stop() targets cid-1 only and must leave cid-2 running.
+        removed_ids.clear()
+        # Retrying peer_a.stop() targets cid-1 only (not live_by_name[name] == cid-2) and leaves cid-2 running.
         peer_a.stop()
         assert created[1].status == "running"
-        assert "cid-2" not in removed_ids
+        assert removed_ids == ["cid-1"]
     finally:
         first_release.set()
         peer_b.stop()
+
+
+def test_confirm_alive_wakes_on_wait_exit_and_preserves_clean_exit_without_lost_reason(daemon, tmp_path):
+    """If background `wait()` reports an exit while `confirm_alive()` has a slow `reload()` in flight,
+    `confirm_alive()` wakes promptly, returns `False`, and doesn't overwrite the exit with `lost_reason`.
+    """
+    reload_started = threading.Event()
+    reload_release = threading.Event()
+    exit_now = threading.Event()
+
+    class _RaceContainer:
+        status = "running"
+
+        def logs(self, stream=False, **kwargs):
+            return iter(()) if stream else b""
+
+        def reload(self):
+            reload_started.set()
+            reload_release.wait(timeout=5.0)
+
+        def wait(self, condition: str = "not-running", timeout: float | None = None):
+            if exit_now.wait(timeout=timeout):
+                self.status = "exited"
+                return {"StatusCode": 1}
+            raise TimeoutError("still running")
+
+        def remove(self, force=False):
+            pass
+
+    daemon.containers.run = lambda image, **kwargs: _RaceContainer()
+
+    peer = _radio()(instance=0, log_dir=tmp_path)
+    peer.start()
+    try:
+        result: list[bool] = []
+
+        def run_confirm():
+            result.append(peer.confirm_alive(timeout=1.0))
+
+        t0 = time.monotonic()
+        t = threading.Thread(target=run_confirm, daemon=True)
+        t.start()
+        assert reload_started.wait(timeout=2.0)
+        exit_now.set()
+        t.join(timeout=0.5)
+        elapsed = time.monotonic() - t0
+        assert (t.is_alive(), result, peer.lost_reason, elapsed < 0.5) == (False, [False], None, True)
+    finally:
+        reload_release.set()
+        peer.stop()
 
 
 @pytest.mark.px4_sitl

@@ -38,6 +38,7 @@ stage populates while the declared peers, PX4 among them, build and the physics 
 
 from __future__ import annotations
 
+import logging
 import pathlib
 
 import warp as wp
@@ -58,6 +59,19 @@ from nexus_uav._src.usd.reader import read_connections, read_serial_lines
 
 from .assembly import build_loop, build_physics, build_scenario
 from .components import SCOPE_ROLES, scope_specs
+
+logger = logging.getLogger("nexus")
+
+
+def _stop_all(items) -> None:
+    """Stop each started peer, serial link, or instance claim independently on failed build cleanup so one timeout
+    or error never skips remaining cleanups or masks the original build failure.
+    """
+    for item in items:
+        try:
+            item.stop()
+        except Exception as exc:
+            logger.warning(f"stopping {type(item).__name__} during failed build cleanup failed ({exc})")
 
 
 def resolve_vehicle_usd(
@@ -256,10 +270,7 @@ def build_from_launch(
         )
     except BaseException:
         # The loop never took the peers over, so they stop here, and the instance is free again.
-        for peer in [*started, *links]:
-            peer.stop()
-        if claim is not None:
-            claim.stop()
+        _stop_all([*started, *links, *([claim] if claim is not None else [])])
         raise
 
 
@@ -310,8 +321,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
             needed[name] = _peer(cls, {}, cls.check_pin(pin) if pin is not None else None, run, None, {})
             _start(needed[name], started)
     except BaseException:
-        for peer in started:
-            peer.stop()
+        _stop_all(started)
         raise
     return needed, started
 
