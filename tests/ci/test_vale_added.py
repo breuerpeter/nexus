@@ -231,8 +231,9 @@ def test_added_lines_preserves_bare_cr_and_spaced_filenames(tmp_path: Path, monk
     (tmp_path / "multi_cr.md").write_bytes(b"one\r\r\ntwo\nthree\n")
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "my guide.md").write_text("Hello world.\n", encoding="utf-8")
-    _git(tmp_path, "add", "cr.md", "multi_cr.md", "docs/my guide.md")
-    _git(tmp_path, "commit", "-q", "-m", "edit cr and add spaced path")
+    (tmp_path / 'guide"v2".md').write_text("Quoted filename.\n", encoding="utf-8")
+    _git(tmp_path, "add", "cr.md", "multi_cr.md", "docs/my guide.md", 'guide"v2".md')
+    _git(tmp_path, "commit", "-q", "-m", "edit cr and add spaced and quoted paths")
 
     _isolate_process_git_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
@@ -241,6 +242,7 @@ def test_added_lines_preserves_bare_cr_and_spaced_filenames(tmp_path: Path, monk
         "cr.md": {1},
         "multi_cr.md": {1, 2, 3},
         "docs/my guide.md": {1},
+        'guide"v2".md': {1},
     }
 
 

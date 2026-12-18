@@ -43,6 +43,43 @@ def _git(*args: str) -> str:
     return subprocess.run(["git", *args], env=env, capture_output=True, check=True).stdout.decode("utf-8")
 
 
+_GIT_ESCAPES = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
+}
+
+
+def _decode_dst_header(header: str) -> str:
+    """Decode the path from a unified diff ``+++ `` header, including Git C-quoted filenames."""
+    raw = header[4:].removesuffix("\t")
+    if raw.startswith('"') and raw.endswith('"'):
+        out = bytearray()
+        i, body = 0, raw[1:-1]
+        while i < len(body):
+            if body[i] == "\\" and i + 1 < len(body):
+                nxt = body[i + 1]
+                if nxt in _GIT_ESCAPES:
+                    out.extend(_GIT_ESCAPES[nxt])
+                    i += 2
+                elif i + 3 < len(body) and all(c in "01234567" for c in body[i + 1 : i + 4]):
+                    out.append(int(body[i + 1 : i + 4], 8))
+                    i += 4
+                else:
+                    raise RuntimeError(f"unrecognized escape in diff header: {header!r}")
+            else:
+                out.extend(body[i].encode("utf-8"))
+                i += 1
+        return out.decode("utf-8")
+    return raw
+
+
 def _parse_diff(diff: str) -> dict[str, set[int]]:
     """Parse unified diff output into added 1-based line numbers by repository-relative path."""
     lines: dict[str, set[int]] = {}
@@ -68,10 +105,11 @@ def _parse_diff(diff: str) -> dict[str, set[int]]:
         if line.startswith("diff --git "):
             path = None
         elif line.startswith("+++ "):
-            if line == "+++ /dev/null":
+            decoded = _decode_dst_header(line)
+            if decoded == "/dev/null":
                 path = None
-            elif line.startswith("+++ b/"):
-                candidate = line[6:].removesuffix("\t")
+            elif decoded.startswith("b/"):
+                candidate = decoded[2:]
                 path = candidate if Path(candidate).name not in EXCLUDED else None
             else:
                 raise RuntimeError(f"unrecognized diff header: {line!r}")
@@ -138,7 +176,7 @@ def main() -> int:
     parser.add_argument("--base", default="origin/main", help="the branch the diff is against, origin/main by default")
     args = parser.parse_args()
     if shutil.which("vale") is None:
-        sys.exit("vale is not installed: see docs/guide/contributing/development.md, then run `vale sync` once")
+        sys.exit("vale is not installed: see docs/guide/contributing/documentation.md, then run `vale sync` once")
     found = alerts_on(added_lines(args.base))
     for line in found:
         print(line)
