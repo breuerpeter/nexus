@@ -81,12 +81,13 @@ def _plan(only: str | None) -> tuple[list[dict], list[str]]:
     return _cells(only), []
 
 
-def _ok(result: dict) -> bool:
+def _ok(result: dict, spec: dict | None = None) -> bool:
     if result.get("error") or result.get("mission_ok") is not True:
         return False
-    if result.get("renders"):
-        return _compatible_cell(result, {"renders": True, "renderer": RENDERER})
-    return result.get("renderer") is None
+    target = spec if spec is not None else {"renders": bool(result.get("renders")), "renderer": RENDERER}
+    if spec is not None and _key(result) != _key(spec):
+        return False
+    return _compatible_cell(result, target)
 
 
 def _run_cell(cell: dict, work: pathlib.Path, budget_s: float, cell_timeout: float) -> dict:
@@ -119,6 +120,8 @@ def _run_cell(cell: dict, work: pathlib.Path, budget_s: float, cell_timeout: flo
         proc_error = f"cell did not finish within {cell_timeout:.0f}s"
     if stats_json.exists():
         result.update(json.loads(stats_json.read_text()))
+        if _key(result) != _key(axes):
+            proc_error = proc_error or f"cell reported {_key(result)!r} instead of requested {_key(axes)!r}"
     else:
         proc_error = proc_error or "cell dumped no stats"
     if proc_error is not None:
@@ -220,7 +223,7 @@ def main() -> int:
         result = _run_cell(cell, work, args.budget, args.cell_timeout)
         # The result and what only this box knows, for --merge on a box with no GPU.
         (work / f"{args.cell}.cell.json").write_text(json.dumps({"result": result, **_box_meta()}, indent=2) + "\n")
-        if not _ok(result):
+        if not _ok(result, cell):
             print(f"FAILED cell: {args.cell}: {result.get('error') or 'mission not completed'}", flush=True)
             return 1
         return 0
@@ -231,17 +234,22 @@ def main() -> int:
             print(f"no cell result under {work}", flush=True)
             return 1
         by_tag = {p.name.removesuffix(".cell.json"): json.loads(p.read_text()) for p in parts}
+        specs = {_tag(c): c for c in _cells(None)}
         plan = json.loads(args.plan) if args.plan else None
         skipped = plan.get("skipped", []) if plan else []
         if plan is not None:
-            planned_tags = [c["tag"] for c in plan.get("cells", [])]
-            missing = [tag for tag in planned_tags if tag not in by_tag]
+            tags = [c["tag"] for c in plan.get("cells", [])]
+            missing = [tag for tag in tags if tag not in by_tag]
             if missing:
                 print(f"missing cell results for planned tags: {', '.join(missing)}", flush=True)
                 return 1
-            loaded = [by_tag[tag] for tag in planned_tags]
         else:
-            loaded = list(by_tag.values())
+            tags = list(by_tag)
+        bad = [tag for tag in tags if tag not in specs or not _ok(by_tag[tag]["result"], specs[tag])]
+        if bad:
+            print(f"FAILED cells: {', '.join(bad)}", flush=True)
+            return 1
+        loaded = [by_tag[tag] for tag in tags]
         box = {k: loaded[0][k] for k in ("gpu", "mission", "alt_m")}
         return _finish([p["result"] for p in loaded], skipped, box, out, work)
 

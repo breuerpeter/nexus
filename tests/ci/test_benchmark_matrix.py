@@ -141,3 +141,63 @@ def test_merge_fails_when_a_planned_cell_is_missing(tmp_path):
     assert proc.returncode == 1
     assert "missing cell results" in proc.stdout
     assert not out.exists()
+
+
+def test_device_fallback_is_rejected_in_cell_and_merge(monkeypatch, tmp_path):
+    """A CUDA cell that silently falls back to CPU fails both `_run_cell` and `--merge`."""
+
+    def fake_run(cmd, **kwargs):
+        stats_path = pathlib.Path(cmd[cmd.index("--stats-json") + 1])
+        stats_path.write_text(
+            json.dumps({"vehicle": "astro_max_base", "scene": "empty", "device": "cpu", "mission_ok": True, "rtf": 1.5})
+        )
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(benchmark_matrix.subprocess, "run", fake_run)
+    cuda_cell = {"renders": False, "device": "cuda", "vehicle": "astro_max_base", "scene": "empty"}
+    result = benchmark_matrix._run_cell(cuda_cell, tmp_path, 10.0, 60.0)
+    monkeypatch.undo()
+    assert result["mission_ok"] is False
+    assert "instead of requested" in result["error"]
+
+    # Even if an artifact on disk carries mismatched axes under a CUDA tag, --merge refuses it.
+    work = tmp_path / "work"
+    work.mkdir()
+    out = tmp_path / "out.json"
+    plan = json.dumps({"cells": [{"tag": "astro_max_base-empty-cuda"}], "skipped": []})
+    (work / "astro_max_base-empty-cuda.cell.json").write_text(
+        json.dumps(
+            {
+                "gpu": "NVIDIA A10G",
+                "mission": "20,0,5",
+                "alt_m": 5.0,
+                "result": {
+                    "renders": False,
+                    "vehicle": "astro_max_base",
+                    "scene": "empty",
+                    "device": "cpu",
+                    "mission_ok": True,
+                    "rtf": 1.5,
+                },
+            }
+        )
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "ci" / "benchmark_matrix.py"),
+            "--merge",
+            "--plan",
+            plan,
+            "--work",
+            str(work),
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "FAILED cells" in proc.stdout
+    assert not out.exists()

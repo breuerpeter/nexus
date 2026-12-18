@@ -1,5 +1,5 @@
 ---
-description: "Prepare a Universal Scene Description (USD) scan as a flyable visual world: normalize the root prim and sky, pick a start point, author the geodetic origin, preview-fly it, and publish it to the catalog."
+description: "Prepare a Universal Scene Description (USD) scan as a flyable visual world: export to conventions, pick a start point, author the geodetic origin, preview-fly it, and publish it to the catalog."
 ---
 
 # Converting scenes
@@ -7,9 +7,9 @@ description: "Prepare a Universal Scene Description (USD) scan as a flyable visu
 Prepare a self-contained `.usdz` scene package for the catalog
 [scenes](../reference/assets/scenes.md): a visual world the First Person View (FPV) vehicles fly
 in. Every scene package obeys the conventions in `scripts/assets/scene_root.py`. That means one
-root `Xform`, the `defaultPrim` and the target the runtime places `start` at, holding everything,
-including the authored **sky** of dome plus sun. There is no in-code sky. The scene file, a
-Universal Scene Description (USD), owns its lighting. See
+transform-free `/World` root `Xform`, set as `defaultPrim` and the target the runtime places
+`start` at, holding everything, including the authored **sky** of dome plus sun. There is no
+in-code sky. The scene file, a Universal Scene Description (USD), owns its lighting. See
 [what every scene file carries](../reference/assets/scenes.md#what-every-scene-file-carries).
 
 Keep local scene packages under **`NEXUS_DATA`**, defaulting to `~/data`:
@@ -18,20 +18,19 @@ Keep local scene packages under **`NEXUS_DATA`**, defaulting to `~/data`:
 NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
 ```
 
-## 1. Normalize the scene root and sky
+## 1. Export to USD conventions
 
-Export your scene to Z-up metres as an editable `.usd`, `.usda`, or `.usdc` layer, with
-`upAxis = "Z"` and `metersPerUnit = 1`. Then normalize it onto one transform-free `/World` `Xform`,
-set `defaultPrim`, author the default dome and sun sky, and package it as `.usdz`. Pass `--no-sky`
-if the scene brings its own lighting:
+Export your mesh or Gaussian splat scene as a self-contained `.usdz` package at
+`"$NEXUS_DATA/scans/my_site_raw.usdz"` using Blender or OpenUSD tools with:
 
-```bash
-NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
-uv run python scripts/assets/scene_root.py "$NEXUS_DATA/scans/my_site_raw.usda" \
-    --out "$NEXUS_DATA/scans/my_site_raw.usdz"
-```
+- **Z-up, 1 metre per unit**: `upAxis = "Z"`, `metersPerUnit = 1`.
+- **`+X` north and `+Y` west** when using a geodetic origin, matching the runtime frame that
+  `spawn_site.py --origin` expects.
+- **One transform-free `/World` root `Xform`** set as `defaultPrim`, with all scene geometry and
+  lights underneath it. If you author a `.usda` layer in Python, `finalize_scene_layer` in
+  `scripts/assets/scene_root.py` adds the default dome and sun sky and sets `defaultPrim`.
 
-## 2. Pick the start
+## 2. Pick a start and author its origin
 
 ```bash
 NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
@@ -39,8 +38,9 @@ uv run python scripts/assets/spawn_site.py "$NEXUS_DATA/scans/my_site_raw.usdz" 
     --origin=<lat>,<lon>,<alt>
 ```
 
-Prints the catalog `start:`, a flat open-terrain spot near the scene center, and, with `--origin`,
-the scene's geodetic origin measured **at that start**, as the command that authors it. Both are
+Prints the catalog `start:`, a flat open-terrain spot near the scene center. With `--origin`, the
+geodetic coordinates of the scene-frame origin aligned `+X` north and `+Y` west, it also prints the
+scene's geodetic origin measured **at that start** as the command that authors it. Both are
 advisory: eyeball, tweak numbers, without changing the scene USD.
 
 Then author the origin on `/World/PhysicsScene`, with the values the command printed. A run fails
@@ -52,9 +52,9 @@ uv run python scripts/assets/author_scene_origin.py "$NEXUS_DATA/scans/my_site_r
     "$NEXUS_DATA/scans/my_site.usdz" --origin=<lat>,<lon>,<alt>
 ```
 
-If the imported scene already holds a `PhysicsScene`, `author_scene_origin.py` refuses to overwrite
-it. Edit `nexus:geodeticOrigin` on that existing prim in the source layer, apply `NexusSceneAPI` if
-missing, and repackage it with `scene_root.py` to `"$NEXUS_DATA/scans/my_site.usdz"`.
+If the exported scene already holds a `PhysicsScene`, `author_scene_origin.py` refuses to overwrite
+it. Edit `nexus:geodeticOrigin` on that existing prim, apply `NexusSceneAPI` if missing, and
+repackage `"$NEXUS_DATA/scans/my_site.usdz"`.
 
 ## 3. Preview-fly it unregistered
 

@@ -1,8 +1,8 @@
 """Author where a scene sits on Earth into a scene package: its ``PhysicsScene`` prim and ``nexus:geodeticOrigin``.
 
-A run fails on a scene whose ``PhysicsScene`` authors no origin. This adds the prim under
-``/World``, with ``NexusSceneAPI``, to a normalized scene ``.usdz`` that has none, and writes a new
-package beside it, every other file unchanged:
+A run fails on a scene whose ``PhysicsScene`` authors no origin. This adds the prim, at
+``/World/PhysicsScene`` with ``NexusSceneAPI``, to a scene ``.usdz`` that has none, such as a converted
+scan, and writes a new package beside it, every other file unchanged:
 
     uv run python scripts/assets/author_scene_origin.py <scene.usdz> <out.usdz> --origin=<lat>,<lon>,<alt>
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from scene_root import author_origin
 
 
-def author(scene: Path, out: Path, origin: tuple[float, float, float]) -> str:
+def author(scene: Path, out: Path, origin: tuple[float, float, float]) -> None:
     """Write `out`, the package `scene` with a ``PhysicsScene`` that authors `origin`.
 
     Raises:
@@ -38,11 +38,10 @@ def author(scene: Path, out: Path, origin: tuple[float, float, float]) -> str:
         held = [str(p.GetPath()) for p in stage.Traverse() if p.GetTypeName() == "PhysicsScene"]
         if held:
             raise ValueError(f"{scene}: already holds {', '.join(held)}; edit its nexus:geodeticOrigin instead")
-        scene_path = author_origin(stage, origin)
+        author_origin(stage, origin)
         stage.GetRootLayer().Save()
         if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(str(root)), str(out)):
             raise RuntimeError(f"usdz packaging failed for {root}")
-        return scene_path
 
 
 def main(argv=None) -> int:
@@ -52,8 +51,8 @@ def main(argv=None) -> int:
     parser.add_argument("--origin", required=True, metavar="LAT,LON,ALT", help="degrees, degrees, metres")
     args = parser.parse_args(argv)
     lat, lon, alt = (float(v) for v in args.origin.split(","))
-    scene_path = author(args.scene, args.out, (lat, lon, alt))
-    print(f"wrote {args.out}: {scene_path} at {lat}, {lon}, {alt}")
+    author(args.scene, args.out, (lat, lon, alt))
+    print(f"wrote {args.out}: /World/PhysicsScene at {lat}, {lon}, {alt}")
     return 0
 
 
