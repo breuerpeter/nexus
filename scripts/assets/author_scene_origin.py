@@ -1,10 +1,10 @@
 """Author where a scene sits on Earth into a scene package: its ``PhysicsScene`` prim and ``nexus:geodeticOrigin``.
 
-A run fails on a scene whose ``PhysicsScene`` authors no origin. This adds the prim under the
-stage's ``defaultPrim`` (or ``/World`` when the stage has none), with ``NexusSceneAPI``, to a scene
-``.usdz`` that has none, and writes a new package beside it, every other file unchanged:
+A run fails on a scene whose ``PhysicsScene`` authors no origin. This adds the prim under
+``/World``, with ``NexusSceneAPI``, to a normalized scene ``.usdz`` that has none, and writes a new
+package beside it, every other file unchanged:
 
-    uv run python scripts/assets/author_scene_origin.py <scene.usdz> <out.usdz> --origin <lat>,<lon>,<alt>
+    uv run python scripts/assets/author_scene_origin.py <scene.usdz> <out.usdz> --origin=<lat>,<lon>,<alt>
 
 The latitude and the longitude are degrees, and the altitude is metres over mean sea level.
 ``spawn_site.py --origin`` gives a scan's origin at its start. Then prepare the package for upload

@@ -36,7 +36,7 @@ uv run python scripts/assets/scene_root.py "$NEXUS_DATA/scans/my_site_raw.usda" 
 ```bash
 NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
 uv run python scripts/assets/spawn_site.py "$NEXUS_DATA/scans/my_site_raw.usdz" \
-    --origin <lat>,<lon>,<alt>
+    --origin=<lat>,<lon>,<alt>
 ```
 
 Prints the catalog `start:`, a flat open-terrain spot near the scene center, and, with `--origin`,
@@ -49,13 +49,12 @@ on a scene that authors none:
 ```bash
 NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
 uv run python scripts/assets/author_scene_origin.py "$NEXUS_DATA/scans/my_site_raw.usdz" \
-    "$NEXUS_DATA/scans/my_site.usdz" --origin <lat>,<lon>,<alt>
+    "$NEXUS_DATA/scans/my_site.usdz" --origin=<lat>,<lon>,<alt>
 ```
 
-If the imported scene already holds a `PhysicsScene`, `scene_root.py` moves it to
-`/World/PhysicsScene`, and `author_scene_origin.py` refuses to overwrite it. Edit
-`nexus:geodeticOrigin` directly on `/World/PhysicsScene` in the source layer before packaging
-instead.
+If the imported scene already holds a `PhysicsScene`, `author_scene_origin.py` refuses to overwrite
+it. Edit `nexus:geodeticOrigin` on that existing prim in the source layer, apply `NexusSceneAPI` if
+missing, and repackage it with `scene_root.py` to `"$NEXUS_DATA/scans/my_site.usdz"`.
 
 ## 3. Preview-fly it unregistered
 

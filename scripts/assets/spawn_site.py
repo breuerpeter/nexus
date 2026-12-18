@@ -174,7 +174,7 @@ def main(argv=None) -> None:
         lon = lon0 + math.degrees(-y / (r_earth * math.cos(math.radians(lat0))))
         print(
             "scene's origin:       uv run python scripts/assets/author_scene_origin.py "
-            f"{args.usd} <out.usdz> --origin {lat:.6f},{lon:.6f},{alt0 + z:.1f}"
+            f"{args.usd} <out.usdz> --origin={lat:.6f},{lon:.6f},{alt0 + z:.1f}"
         )
 
 

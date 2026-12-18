@@ -6,6 +6,7 @@ connected.
 import importlib.util
 import pathlib
 import shutil
+import tempfile
 import zipfile
 
 import pytest
@@ -146,12 +147,14 @@ def test_a_splat_typed_root_moves_under_a_fresh_root_xform(tmp_path):
     )
 
 
-def test_finalize_and_author_origin_keeps_world_root_and_origin_layer_override(tmp_path):
+def test_finalize_and_author_origin_keeps_world_root_and_origin_layer_override(tmp_path, monkeypatch):
     """Re-rooting a transformed `/World` keeps `defaultPrim == "World"`, `/World/PhysicsScene`, and `origin_layer()` overrides."""
     import newton
 
     from nexus_uav._src.scene import ingest, world
     from nexus_uav.examples._lib.origin import origin_layer
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
 
     author_origin_spec = importlib.util.spec_from_file_location(
         "author_scene_origin", ROOT / "scripts" / "assets" / "author_scene_origin.py"
@@ -196,7 +199,7 @@ def test_finalize_and_author_origin_keeps_world_root_and_origin_layer_override(t
 
 
 @pytest.mark.parametrize("shape", ["transformed-world", "multi-root", "clean-root-noncanonical-physics"])
-def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path, shape):
+def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path, monkeypatch, shape):
     """Normalizing a stage that already carries a `PhysicsScene` canonicalizes it to `/World/PhysicsScene` so
     authored origins survive and `origin_layer()` overrides them.
     """
@@ -205,6 +208,8 @@ def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path,
 
     from nexus_uav._src.scene import ingest, world
     from nexus_uav.examples._lib.origin import origin_layer
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
 
     authored_geo = (47.5, -122.2, 12.0)
     raw = tmp_path / f"{shape}.usda"
@@ -216,12 +221,10 @@ def test_finalize_preserves_existing_physics_scene_and_origin_override(tmp_path,
         UsdGeom.Xform.Define(stage, "/Extra")
     _bound_mesh(stage, "/World/site/mesh", "/World/Looks/ground")
     stage.SetDefaultPrim(root.GetPrim())
-    if shape == "clean-root-noncanonical-physics":
-        phys = UsdPhysics.Scene.Define(stage, "/World/Physics").GetPrim()
-        phys.AddAppliedSchema("NexusSceneAPI")
-        phys.CreateAttribute("nexus:geodeticOrigin", Sdf.ValueTypeNames.Double3).Set(Gf.Vec3d(*authored_geo))
-    else:
-        assert scene_root.author_origin(stage, authored_geo) == "/World/PhysicsScene"
+    phys_path = "/World/Physics" if shape == "clean-root-noncanonical-physics" else "/World/PhysicsScene"
+    phys = UsdPhysics.Scene.Define(stage, phys_path).GetPrim()
+    phys.AddAppliedSchema("NexusSceneAPI")
+    phys.CreateAttribute("nexus:geodeticOrigin", Sdf.ValueTypeNames.Double3).Set(Gf.Vec3d(*authored_geo))
     stage.Save()
 
     pkg = tmp_path / f"{shape}.usdz"
@@ -399,3 +402,40 @@ def test_package_scene_rejects_usdz_and_never_mutates_external_sublayer(tmp_path
     with pytest.raises(ValueError, match="escapes isolated staging root"):
         scene_root.finalize_scene_layer(str(raw), allowed_root=other_dir)
     assert ext_layer.read_text() == ext_before
+
+    # In-place normalization refuses scenes with sublayers so shared files never mutate.
+    raw_before = raw.read_text()
+    with pytest.raises(ValueError, match="in-place normalization refuses scenes with sublayers"):
+        scene_root.finalize_scene_layer(str(raw))
+    assert raw.read_text() == raw_before
+    assert ext_layer.read_text() == ext_before
+
+
+def test_finalize_rejects_multiple_physics_scenes(tmp_path):
+    """A stage carrying more than one `PhysicsScene` fails normalization before saving."""
+    from pxr import UsdPhysics
+
+    raw = tmp_path / "ambiguous.usda"
+    stage = _new_stage(raw)
+    world = UsdGeom.Xform.Define(stage, "/World")
+    world.AddRotateXOp().Set(90.0)
+    UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
+    UsdGeom.Xform.Define(stage, "/Other")
+    UsdPhysics.Scene.Define(stage, "/Other/PhysicsScene")
+    stage.Save()
+    before = raw.read_text()
+
+    with pytest.raises(ValueError, match="expected at most one PhysicsScene"):
+        scene_root.finalize_scene_layer(str(raw))
+    assert raw.read_text() == before
+
+
+def test_author_origin_rejects_non_world_root_stage(tmp_path):
+    """`author_origin` rejects a stage whose `defaultPrim` isn't `/World` so `origin_layer()` never misses."""
+    raw = tmp_path / "scan.usda"
+    stage = _new_stage(raw)
+    scan = UsdGeom.Xform.Define(stage, "/Scan")
+    stage.SetDefaultPrim(scan.GetPrim())
+
+    with pytest.raises(ValueError, match="expected /World"):
+        scene_root.author_origin(stage, (47.5, -122.2, 12.0))

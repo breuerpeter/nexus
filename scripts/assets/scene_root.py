@@ -54,29 +54,34 @@ def check_stage_units(stage, label: str) -> None:
 
 
 def author_origin(stage, origin: tuple[float, float, float]) -> str:
-    """Author where the scene sits on Earth: a ``PhysicsScene`` prim under the stage's
-    ``defaultPrim`` (or ``/World`` when the stage has no default prim) that applies
-    ``NexusSceneAPI`` and sets ``nexus:geodeticOrigin`` to ``origin``, latitude, longitude and
+    """Author where the scene sits on Earth: a ``PhysicsScene`` prim at ``/World/PhysicsScene`` that
+    applies ``NexusSceneAPI`` and sets ``nexus:geodeticOrigin`` to ``origin``, latitude, longitude and
     altitude.
 
-    Defines ``/World`` as an ``Xform`` when the stage has no default prim and no ``/World``.
-    Applies the schema by name, so it runs even where the nexus plugin isn't registered.
-    Returns the authored ``PhysicsScene`` prim path.
+    Defines ``/World`` as an ``Xform`` when the stage has no roots yet, and rejects any stage whose
+    ``defaultPrim`` or existing roots aren't ``/World`` so override layers always match. Applies the
+    schema by name, so it runs even where the nexus plugin isn't registered. Returns
+    ``"/World/PhysicsScene"``.
     """
     from pxr import Gf, Sdf, UsdGeom, UsdPhysics
 
+    root_path = f"/{ROOT_NAME}"
     default = stage.GetDefaultPrim()
-    if default and default.IsValid():
-        parent = str(default.GetPath())
-    else:
-        parent = PHYSICS_SCENE.rsplit("/", 1)[0]
-        if not stage.GetPrimAtPath(parent):
-            UsdGeom.Xform.Define(stage, parent)
-    scene_path = f"{parent}/PhysicsScene"
-    prim = UsdPhysics.Scene.Define(stage, scene_path).GetPrim()
+    if default and default.IsValid() and str(default.GetPath()) != root_path:
+        raise ValueError(
+            f"defaultPrim is {default.GetPath()}, expected {root_path}; normalize the scene with scene_root.py first"
+        )
+    other_roots = [str(p.GetPath()) for p in stage.GetPseudoRoot().GetChildren() if p.GetName() != ROOT_NAME]
+    if other_roots:
+        raise ValueError(
+            f"stage has non-World root(s) {', '.join(other_roots)}; normalize the scene with scene_root.py first"
+        )
+    if not stage.GetPrimAtPath(root_path):
+        UsdGeom.Xform.Define(stage, root_path)
+    prim = UsdPhysics.Scene.Define(stage, PHYSICS_SCENE).GetPrim()
     prim.AddAppliedSchema("NexusSceneAPI")
     prim.CreateAttribute("nexus:geodeticOrigin", Sdf.ValueTypeNames.Double3).Set(Gf.Vec3d(*origin))
-    return scene_path
+    return PHYSICS_SCENE
 
 
 def _set_rotate_xyz(prim, vec) -> None:
@@ -125,12 +130,21 @@ def finalize_scene_layer(usd_path: str, *, sky: bool = True, allowed_root: Path 
     stage = Usd.Stage.Open(str(usd_path))
     if stage is None:
         raise ValueError(f"could not open USD stage: {usd_path}")
+    layers = stage.GetLayerStack(includeSessionLayers=False)
     if allowed_root is not None:
         boundary = allowed_root.resolve()
-        for lyr in stage.GetLayerStack(includeSessionLayers=False):
+        for lyr in layers:
             if lyr.realPath and not Path(lyr.realPath).resolve().is_relative_to(boundary):
                 raise ValueError(f"{usd_path}: editable sublayer {lyr.realPath} escapes isolated staging root")
+    elif len(layers) > 1:
+        raise ValueError(
+            f"{usd_path}: in-place normalization refuses scenes with sublayers; pass --out <file.usdz> instead"
+        )
     check_stage_units(stage, str(usd_path))
+    initial_physics = [p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene)]
+    if len(initial_physics) > 1:
+        found = ", ".join(str(p.GetPath()) for p in initial_physics)
+        raise ValueError(f"{usd_path}: expected at most one PhysicsScene, found {found}")
 
     roots = list(stage.GetPseudoRoot().GetChildren())
     clean_single_root = (
