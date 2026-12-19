@@ -167,7 +167,7 @@ def main() -> None:
                     u._desired_pos_w[vis] = goals  # pin the shown swarm's goals, so they survive a crash reset
                     pm.forward()  # body poses from the joints, so an env this step reset shows at its start
                     rec.begin_frame(t_global)  # logs the real swarm geometry at t_global
-                    rec.log_state(pm.get_state())
+                    rec.log_state(pm.get_state_0())
                     rec.end_frame()
                     t_global += dt
                     pos = u._robot.data.root_pos_w.torch[vis]

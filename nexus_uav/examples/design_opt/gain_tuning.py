@@ -27,6 +27,7 @@ from __future__ import annotations
 import newton
 import numpy as np
 import warp as wp
+import warp.optim
 
 import nexus_uav as nx
 from nexus_uav.examples._lib import (
@@ -246,7 +247,7 @@ class AstroMaxWaypointRollout:
         g = self._gains_array(gains0)
         cost = wp.zeros(1, dtype=float, requires_grad=True)
         gradient = CapturedGradient(lambda: self.forward(g, cost), g, cost)
-        opt = wp.optim.Adam([g], lr=lr)
+        opt = warp.optim.Adam([g], lr=lr)
         lo = None if lo is None else np.asarray(lo, dtype=np.float32)
         hi = None if hi is None else np.asarray(hi, dtype=np.float32)
         best_loss = float("inf")

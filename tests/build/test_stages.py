@@ -27,10 +27,11 @@ from tests.usd import sensor_vehicle as sv
 # the motor's no-load speed, a 32-bit float that reads 3e-8 below 3800 rpm, and again when the example
 # came to fly the vehicle's Newton motors, which had stood idle under its summed base wrench, and again
 # when the ESC came to emit a terminal voltage and the motor to droop under load, #386, and again when
-# `astro_max_base` came to weigh the Astro Max's 5593 g. Since the second both models fly the same bytes.
+# `astro_max_base` came to weigh the Astro Max's 5593 g, and again on the Newton 1.9 / Warp 1.20 upgrade.
+# Since the second both models fly the same bytes.
 _MAIN_TRAJECTORY = {
-    "NVIDIA GeForce RTX 5080": "5a9f5f1f12ba6808cc58d6823a3d6ac21aa9153f5de538bf672733a5d59c938a",
-    "NVIDIA A10G": "5a9f5f1f12ba6808cc58d6823a3d6ac21aa9153f5de538bf672733a5d59c938a",
+    "NVIDIA GeForce RTX 5080": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
+    "NVIDIA A10G": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
 }
 
 
