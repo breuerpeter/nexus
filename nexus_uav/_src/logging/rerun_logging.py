@@ -7,9 +7,10 @@ logging-agnostic:
   time the loop drains the staging buffers it hands the Logger the drained rows, and the Logger
   appends them as columns: every declared quantity's series, the base body's pose, the scene's
   instance poses and the flown path. The last rows go out at teardown.
-* **the scene**: the Logger logs each mesh once, at start, through Newton's viewer base class,
-  which turns the physics ``Model``'s shapes into meshes and batches. Each body's pose then rides the
-  histories as columns, so the scene costs nothing per tick and a static scene costs one write.
+* **the scene**: the Logger logs each mesh once, at start, through
+  :func:`~nexus_uav._src.logging.scene.extract_scene`, which reads Newton's public shape arrays into
+  meshes and instanced batches. Each body's pose then rides the histories as columns, so the scene
+  costs nothing per tick and a static scene costs one write.
 * **events**: a `TextLog` handler attached to the ``newton`` logger, the one every
   component already uses via ``from nexus_uav._src.core import logger``, routes all log
   records into the same recording, each at ``sim/logs/<module>``. Components need no changes:
@@ -35,16 +36,18 @@ import logging
 import os
 import queue
 import threading
+from collections.abc import Sequence
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from newton.viewer import ViewerBase
 from rerun.archetypes import TextLog
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.labels import leaf_keys
+
+from .scene import ShapeBatch, extract_scene
 
 APP_ID = "nexus"
 RECORDING_ID = "nexus"
@@ -105,9 +108,8 @@ def recording_path(name: str) -> str:
     return str(cache_root() / "recordings" / f"{name}.rrd")
 
 
-# The vehicle's mesh entity in the scene, named as Newton's viewer base class names its shape
-# batches: shape_0 is the ground plane, excluded; shape_1 is the base body. The 3D eye tracks it so the
-# vehicle stays centered.
+# The vehicle's mesh entity in the scene, named by ``extract_scene``: shape_0 is the ground plane,
+# excluded; shape_1 is the base body. The 3D eye tracks it so the vehicle stays centered.
 VEHICLE_SHAPE_ENTITY = f"/{ROOT}/model/shapes/shape_1"
 
 
@@ -175,6 +177,7 @@ def _blueprint(
     recording: dict | None = None,
     has_settings: bool = False,
     has_profile: bool = False,
+    tracking_entity: str = VEHICLE_SHAPE_ENTITY,
 ) -> rrb.Blueprint:
     """Two rows: [RTF-over-Scene | Logs|Settings] on top, the full-width debug tab tree below.
 
@@ -215,19 +218,19 @@ def _blueprint(
                     rrb.TextDocumentView(origin=RTF_ENTITY, name="RTF"),
                     # Static, world-attached shapes, chiefly the ground plane, are large flat
                     # sheets that occlude the vehicle; exclude them from the Scene view. Their entity
-                    # names differ per runtime, by batch ordinals, so the exclusions come from a read
-                    # back off the viewer. The run docs and every history's series are non-spatial,
+                    # names differ per runtime, by batch ordinals, so the exclusions come from the
+                    # extracted static batches. The run docs and every history's series are non-spatial,
                     # so they're scoped out too, each history's subtree by its key.
                     rrb.Spatial3DView(
                         origin="/",
                         name="Scene",
                         contents=[
                             "+ $origin/**",
-                            *(exclude or [f"- /{ROOT}/model/shapes/shape_0"]),
+                            *(exclude if exclude is not None else [f"- /{ROOT}/model/shapes/shape_0"]),
                             *(f"- /{ROOT}/{key}/**" for key in (recording or {})),
                             f"- /{ROOT}/run/**",
                         ],
-                        eye_controls=rrb.archetypes.EyeControls3D(tracking_entity=VEHICLE_SHAPE_ENTITY),
+                        eye_controls=rrb.archetypes.EyeControls3D(tracking_entity=tracking_entity),
                         overrides={
                             f"/{TRAJECTORY_ENTITY}": [
                                 rrb.VisibleTimeRanges(
@@ -261,18 +264,6 @@ def scene_only_blueprint() -> rrb.Blueprint:
     )
 
 
-def _vertex_normals(points: np.ndarray, indices: np.ndarray) -> np.ndarray:
-    """Per-vertex normals of a triangle mesh: each face's normal summed onto its vertices, normalized."""
-    tri = points[indices]  # (T, 3, 3)
-    face = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    out = np.zeros_like(points, dtype=np.float64)
-    for k in range(3):
-        np.add.at(out, indices[:, k], face)
-    norm = np.linalg.norm(out, axis=1, keepdims=True)
-    norm[norm == 0.0] = 1.0
-    return (out / norm).astype(np.float32)
-
-
 def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """The product ``a ⊗ b`` of two ``(N, 4)`` quaternion arrays in x, y, z, w order."""
     ax, ay, az, aw = a[:, 0], a[:, 1], a[:, 2], a[:, 3]
@@ -296,51 +287,6 @@ def _quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
 
 def _quat_conj(q: np.ndarray) -> np.ndarray:
     return q * np.array([-1.0, -1.0, -1.0, 1.0], dtype=q.dtype)
-
-
-class _Scene(ViewerBase):
-    """Newton's viewer base class with a store in place of a backend: ``set_model`` turns the
-    model's shapes into meshes and instance batches, and the base class hands each mesh here once. The
-    Logger logs each mesh once from the store and poses the batches from the bodies' histories, so no
-    scene call runs per tick. The other backend calls do nothing: the Logger never draws a state.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.meshes: dict[str, dict[str, np.ndarray]] = {}
-
-    def log_mesh(self, name, points, indices, normals=None, uvs=None, texture=None, hidden=False, **kwargs):
-        pts = np.asarray(points.numpy() if hasattr(points, "numpy") else points, dtype=np.float32)
-        idx = np.asarray(indices.numpy() if hasattr(indices, "numpy") else indices, dtype=np.uint32).reshape(-1, 3)
-        if normals is not None:
-            nrm = np.asarray(normals.numpy() if hasattr(normals, "numpy") else normals, dtype=np.float32)
-        else:
-            nrm = _vertex_normals(pts, idx)
-        self.meshes[name] = {"points": pts, "indices": idx, "normals": nrm}
-
-    def log_instances(self, name, mesh, xforms, scales, colors, materials, hidden=False):
-        pass
-
-    def end_frame(self):
-        pass
-
-    def log_lines(self, name, starts, ends, colors, width=0.01, hidden=False):
-        pass
-
-    def log_points(self, name, points, radii=None, colors=None, hidden=False, width=None):
-        pass
-
-    def log_array(self, name, array):
-        pass
-
-    def log_scalar(self, name, value, *, clear=False, smoothing=1):
-        pass
-
-    def apply_forces(self, state):
-        pass
-
-    def close(self):
-        pass
 
 
 class _RerunHandler(rr.LoggingHandler):
@@ -391,9 +337,9 @@ class Logger:
     Every producer writes through this one Logger, in-process through it, so both modes
     carry the same content.
 
-    The scene logs **in-process**, with no self-gRPC: each mesh once at start, through Newton's
-    viewer base class, and each body's pose as columns with each block. Every ``newton``
-    logger event lands under ``sim/logs``.
+    The scene logs **in-process**, with no self-gRPC: each mesh once at start, through
+    :func:`~nexus_uav._src.logging.scene.extract_scene`, and each body's pose as columns with each
+    block. Every ``newton`` logger event lands under ``sim/logs``.
 
     Parameters
     ----------
@@ -435,9 +381,10 @@ class Logger:
         # `serve_grpc`, and a serving endpoint isn't a `set_sinks` sink. So serve=True serves only;
         # serve=False writes the .rrd. To keep a file of a live session, save it from the connected viewer.
         self._rrd_path: str | None = None
-        self._blueprint = blueprint  # None -> built after set_model, with exclusions read from the viewer
+        self._blueprint = blueprint  # None -> built after scene extraction, excluding static batches
         self._auto_blueprint = blueprint is None
         self._exclusions: list[str] | None = None
+        self._tracking_entity = VEHICLE_SHAPE_ENTITY
         # Registered RTX cameras, entity -> impl class: instance tabs under Sensors, see _recording_tabs.
         self._cameras: dict[str, str | None] = {}
         self._recording: dict | None = None  # the end-of-run dump's tab tree, from show_recording
@@ -477,16 +424,18 @@ class Logger:
             rr.save(self._rrd_path)
         rr.set_time("time", duration=0.0)
 
-        self._scene = None
+        self._batches: list[ShapeBatch] = []
         if model is not None and not self._debug:
-            self._scene = _Scene()
-            self._scene.set_model(model)  # the meshes and the shape batches; skipped in debug → axes-only
+            self._batches = extract_scene(model)  # meshes and shape batches; skipped in debug → axes-only
             self._log_scene()  # each mesh once, and each static batch's poses once
         if settings is not None:
             self._log_settings(settings)  # one static markdown doc: the Settings tab's content
         if self._blueprint is None:
-            self._exclusions = _viewer_static_exclusions(self._scene) if self._scene else None
-            self._blueprint = _blueprint(self._exclusions, has_settings=self._has_settings)
+            self._exclusions = _static_exclusions(self._batches) if model is not None and not self._debug else None
+            self._tracking_entity = _vehicle_shape_entity(self._batches, self._base)
+            self._blueprint = _blueprint(
+                self._exclusions, has_settings=self._has_settings, tracking_entity=self._tracking_entity
+            )
         rr.send_blueprint(self._blueprint, make_active=True)
         attach_log_handler()  # all later `newton` logger events land under sim/logs
 
@@ -525,40 +474,38 @@ class Logger:
         return None if self._origin is None else tuple(float(v) for v in self._origin)
 
     def _log_scene(self) -> None:
-        """Log the scene once: each shape batch's mesh, static, at the name Newton's viewer base
-        class gave the batch, under the sim's root, and the poses of each static batch, the ground plane
-        and the scene's colliders, once. A batch on bodies keeps its instances' local transforms, and
-        :meth:`write` poses it from the bodies' rows with each block. The Logger skips a batch the
-        viewer would hide, a collision-only shape.
+        """Log each extracted shape batch's mesh once, static, under the sim's root, and each
+        static batch's poses once. A batch on bodies keeps its instances' local transforms, and
+        :meth:`write` poses it from the bodies' rows with each block.
         """
-        for batch in self._scene._shape_instances.values():
-            if not self._scene._should_show_shape(batch.flags, batch.static):
-                continue
+        for batch in self._batches:
             entity = _under_root(batch.name)
-            mesh = self._scene.meshes[batch.mesh]
-            colors = batch.colors.numpy()  # one color per instance; Rerun takes one per mesh: the first
-            rgb = np.tile(np.clip(colors[0] * 255.0, 0, 255).astype(np.uint8), (len(mesh["points"]), 1))
+            mesh = batch.mesh
+            # one color per instance; Rerun takes one per mesh: the first
+            rgb = np.tile(np.clip(batch.colors[0] * 255.0, 0, 255).astype(np.uint8), (len(mesh.points), 1))
             rr.log(
                 entity,
                 rr.Mesh3D(
-                    vertex_positions=mesh["points"],
-                    triangle_indices=mesh["indices"],
-                    vertex_normals=mesh["normals"],
+                    vertex_positions=mesh.points,
+                    triangle_indices=mesh.indices,
+                    vertex_normals=mesh.normals,
                     vertex_colors=rgb,
                 ),
                 static=True,
             )
-            xforms = batch.xforms.numpy().astype(np.float32)  # (n, 7): translation, then quaternion x, y, z, w
-            scales = batch.scales.numpy().astype(np.float32)
             if batch.static:
                 rr.log(
                     entity,
-                    rr.InstancePoses3D(translations=xforms[:, :3], quaternions=xforms[:, 3:7], scales=scales),
+                    rr.InstancePoses3D(
+                        translations=batch.xforms[:, :3],
+                        quaternions=batch.xforms[:, 3:7],
+                        scales=batch.scales,
+                    ),
                     static=True,
                 )
             else:
-                rr.log(entity, rr.InstancePoses3D(scales=scales), static=True)
-                self._dynamic.append((entity, batch.parents.numpy().astype(int), xforms, scales))
+                rr.log(entity, rr.InstancePoses3D(scales=batch.scales), static=True)
+                self._dynamic.append((entity, batch.parents.astype(int), batch.xforms, batch.scales))
 
     def scoped(self, path: str) -> ScopedLogger:
         """A component's view of this Logger: every row it logs lands under ``sim/<path>``.
@@ -581,6 +528,15 @@ class Logger:
         """
         self._sim_time = float(sim_time)
         rr.set_time("time", duration=self._sim_time)
+
+    def _send_blueprint(self) -> None:
+        """Rebuild and activate the default blueprint from current logger state."""
+        self._blueprint = _blueprint(
+            self._exclusions, cameras=self._cameras, recording=self._recording,
+            has_settings=self._has_settings, has_profile=self._has_profile,
+            tracking_entity=self._tracking_entity,
+        )  # fmt: skip
+        rr.send_blueprint(self._blueprint, make_active=True)
 
     @property
     def debug(self) -> bool:
@@ -619,11 +575,7 @@ class Logger:
             rr.log(PROFILE_ENTITY, rr.TextDocument(md, media_type=rr.MediaType.MARKDOWN), static=True)
             self._has_profile = True
             if self._auto_blueprint:
-                self._blueprint = _blueprint(
-                    self._exclusions, cameras=self._cameras, recording=self._recording,
-                    has_settings=self._has_settings, has_profile=True,
-                )  # fmt: skip
-                rr.send_blueprint(self._blueprint, make_active=True)
+                self._send_blueprint()
         except Exception as exc:
             logger.warning(f"Rerun profile doc disabled: {exc}")
 
@@ -649,11 +601,7 @@ class Logger:
             return
         self._recording = tree
         if self._auto_blueprint:
-            self._blueprint = _blueprint(
-                self._exclusions, cameras=self._cameras, recording=tree,
-                has_settings=self._has_settings, has_profile=self._has_profile,
-            )  # fmt: skip
-            rr.send_blueprint(self._blueprint, make_active=True)
+            self._send_blueprint()
 
     def log_static_frame(self, entity: str, local_translation, local_mat3_rows, *, label: str | None = None) -> None:
         """One STATIC coordinate frame at *entity*, fixed to the base body: a fixed local
@@ -727,10 +675,7 @@ class Logger:
             )
         if self._auto_blueprint and entity not in self._cameras:
             self._cameras[entity] = source
-            self._blueprint = _blueprint(
-                self._exclusions, cameras=self._cameras, recording=self._recording, has_settings=self._has_settings
-            )
-            rr.send_blueprint(self._blueprint, make_active=True)
+            self._send_blueprint()
         _log_frame_axes(entity, DEBUG_LIMB_AXIS_LENGTH)  # fixed-length camera frame axes
         fx = float(width) * float(focal_length_mm) / float(h_aperture_mm)
         v_ap = float(v_aperture_mm) if v_aperture_mm else float(h_aperture_mm) * height / width
@@ -1184,25 +1129,17 @@ def _log_frame_axes(entity: str, axis_length: float) -> None:
         rr.log(entity, rr.TransformAxes3D(axis_length=float(axis_length)), static=True)
 
 
-def _viewer_static_exclusions(scene) -> list[str] | None:
-    """Blueprint exclusions for every STATIC shape batch, chiefly the ground plane.
+def _static_exclusions(batches: Sequence[ShapeBatch]) -> list[str]:
+    """Blueprint exclusions for every static shape batch, chiefly the ground plane."""
+    return [f"- /{_under_root(b.name)}" for b in batches if b.static]
 
-    Read from the scene itself after ``set_model``: Newton's viewer base class names entities
-    per INSTANCING batch, ``/model/shapes/shape_N``, which the Logger logs under the sim's root, where
-    N = order of first appearance of a unique
-    geometry, static, flags batch, not per model shape index: 18 model shapes become ~9 batches,
-    so any index computed from the model is wrong; the isaac ground landed at batch 8 while its model
-    shape index was 12. Each batch object carries its own ``name`` and ``static`` flag: the exact
-    source of truth.
-    """
-    try:
-        batches = getattr(scene, "_shape_instances", None)
-        if not batches:
-            return None
-        out = [f"- /{_under_root(b.name)}" for b in batches.values() if getattr(b, "static", False)]
-        return out or None
-    except Exception:
-        return None  # viewer API drift -> the default shape_0 exclusion
+
+def _vehicle_shape_entity(batches: Sequence[ShapeBatch], base: int) -> str:
+    """Return the visible dynamic batch holding ``base``, or ``VEHICLE_SHAPE_ENTITY``."""
+    for batch in batches:
+        if not batch.static and base in batch.parents:
+            return f"/{_under_root(batch.name)}"
+    return VEHICLE_SHAPE_ENTITY
 
 
 def build_logger(

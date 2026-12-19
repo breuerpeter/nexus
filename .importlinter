@@ -91,3 +91,16 @@ ignore_imports =
     nexus_uav._src.vehicle.sensors.rtx.stage -> ovnewton
     nexus_uav._src.vehicle.sensors.rtx.stage -> ovrtx
     nexus_uav._src.vehicle.sensors.rtx.stage -> ovstage
+
+; Only rerun_logging imports rerun; scene extraction and the rest of the package stay Rerun-free.
+[importlinter:contract:rerun-only-in-rerun-logging]
+name = only rerun_logging imports rerun
+type = forbidden
+as_packages = False
+allow_indirect_imports = True
+source_modules =
+    nexus_uav.**
+forbidden_modules =
+    rerun
+ignore_imports =
+    nexus_uav._src.logging.rerun_logging -> rerun

@@ -412,8 +412,8 @@ def test_write_poses_a_body_whose_label_is_a_full_path(tmp_path):
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_the_scene_is_logged_once_and_the_body_rides_the_rows_written(tmp_path):
-    """The Logger logs each shape batch's mesh once, at construction, through Newton's viewer
-    base class, and each write poses the base body and the batch from the body's rows.
+    """The Logger logs each shape batch's mesh once, at construction, through ``extract_scene``,
+    and each write poses the base body and the batch from the body's rows.
     """
     pytest.importorskip("pxr")
     import newton
@@ -455,3 +455,24 @@ def test_the_scene_is_logged_once_and_the_body_rides_the_rows_written(tmp_path):
             body_rows += batch.num_rows
 
     assert (meshes, poses, body_rows) == (1, 5, 5)
+
+
+def test_scene_view_keeps_vehicle_visible_without_visible_static_shapes(tmp_path, warp_cpu, rrd_layout):
+    """Verify a model with only hidden static shapes doesn't exclude the vehicle at ``shape_0``."""
+    import newton
+
+    from nexus_uav._src.logging import Logger
+
+    mb = newton.ModelBuilder()
+    mb.add_shape_box(-1, hx=10.0, hy=10.0, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
+    mb.add_shape_box(mb.add_body(), hx=0.2, hy=0.2, hz=0.1)
+
+    rrd = str(tmp_path / "no_static.rrd")
+    rl = Logger(mb.finalize(), serve=False, record_to_rrd=rrd)
+    rl.log_profile({"steps": 1, "rtf": 1.0})
+    rl.close()
+
+    layout = rrd_layout(rrd)
+    assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0"
+    assert "/sim/model/shapes/shape_0" not in layout.hidden("Scene")
+    assert layout.shows("Scene", "/sim/model/shapes/shape_0")
