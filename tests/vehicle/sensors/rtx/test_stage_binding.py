@@ -1,5 +1,5 @@
 """The render stage binds the physics model through ovnewton, opts out of ovrtx startup telemetry before creating the
-renderer, and rejects a vehicle whose default prim collides with the scene's.
+renderer, and isolates a colliding scene under a sibling root so vehicle paths stay aligned with Newton.
 
 Pure CPU unit tests over lightweight stand-in `ovnewton`, `ovstage`, and `ovrtx` modules: proves the contract without
 requiring a GPU or compiling shaders.
@@ -32,6 +32,9 @@ def _fake_rtx_stack(monkeypatch, tmp_path):
             return None
 
     class _Query:
+        def __init__(self, paths):
+            self.paths = list(paths)
+
         def release(self):
             return _Op()
 
@@ -48,10 +51,10 @@ def _fake_rtx_stack(monkeypatch, tmp_path):
             return _Op()
 
         def query_from_path_list(self, listed):
-            return _Query()
+            return _Query(listed)
 
         def write_attribute(self, query, attr, **kwargs):
-            events.append(("write_attribute", attr, kwargs.get("ordinal")))
+            events.append(("write_attribute", tuple(query.paths), attr, kwargs.get("ordinal")))
             return _Op()
 
         def destroy(self):
@@ -204,12 +207,36 @@ def test_render_stage_opts_out_of_telemetry_and_syncs_poses_through_ovnewton(tmp
         stage.stop()
 
 
-def test_render_stage_rejects_colliding_vehicle_and_scene_default_prims(tmp_path, monkeypatch):
-    """A vehicle whose default prim has the same root name as the scene's fails loudly at start."""
-    _fake_rtx_stack(monkeypatch, tmp_path)
+def test_render_stage_isolates_colliding_scene_under_sibling_root(tmp_path, monkeypatch):
+    """When vehicle and scene share a root prim name, the vehicle opens as root and the scene mounts under a free
+    sibling root, which receives `scene_start` without shifting the vehicle.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    events = _fake_rtx_stack(monkeypatch, tmp_path)
     scene = _write_usda(tmp_path / "scene.usda", "World")
+    vehicle = tmp_path / "vehicle.usda"
+    vehicle.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "World"\n)\n\ndef Xform "World" {}\ndef Scope "NexusScene" {}\n'
+    )
+
+    stage = RenderStage(vehicle_file=str(vehicle), scene_file=scene, scene_start=(1.0, 2.0, 0.0))
+    stage.start()
+    try:
+        assert ("open_usd_with_desc", str(vehicle), 1) in events
+        assert ("add_usd_reference", scene, "/NexusScene_1") in events
+        assert ("write_attribute", ("/NexusScene_1",), "omni:resetXformStack", 2) in events
+        assert ("write_attribute", ("/NexusScene_1",), "omni:xform", 2) in events
+    finally:
+        stage.stop()
+
+
+def test_render_stage_rejects_colliding_scene_without_default_prim(tmp_path, monkeypatch):
+    """A scene that collides with the vehicle's default prim and has no default prim of its own fails loudly."""
+    _fake_rtx_stack(monkeypatch, tmp_path)
+    scene = tmp_path / "scene.usda"
+    scene.write_text('#usda 1.0\n\ndef Xform "World" {}\n')
     vehicle = _write_usda(tmp_path / "vehicle.usda", "World")
 
-    stage = RenderStage(vehicle_file=vehicle, scene_file=scene)
-    with pytest.raises(ValueError, match="collides with scene defaultPrim"):
+    stage = RenderStage(vehicle_file=vehicle, scene_file=str(scene))
+    with pytest.raises(ValueError, match="no defaultPrim to reference"):
         stage.start()

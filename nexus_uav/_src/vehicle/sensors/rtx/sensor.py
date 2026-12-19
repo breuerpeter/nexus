@@ -61,7 +61,6 @@ class RtxMountedSensor(Component):
             )
         self.body = bodies.index(parent)
         self.model = model  # the model the render stage binds through ovnewton
-        self.prim_path = str(path)  # on the vehicle's stage, where the sensor reads its prim at connect
         # On the render stage, the vehicle sits at its own root prim, so prim paths match model labels.
         self.path = str(path)
         self.name = self.path.rsplit("/", 1)[-1].lower()  # for example 'fpvcam' -> sim/vehicle/sensors/fpvcam
@@ -90,9 +89,9 @@ class RtxMountedSensor(Component):
         from pxr import UsdGeom
 
         self._link = links[PEER]
-        prim = self._link.vehicle_stage.GetPrimAtPath(self.prim_path)
+        prim = self._link.vehicle_stage.GetPrimAtPath(self.path)
         if not prim:
-            raise ValueError(f"{self.prim_path}: the vehicle's stage holds no prim at this path")
+            raise ValueError(f"{self.path}: the vehicle's stage holds no prim at this path")
         self._local = UsdGeom.Xformable(prim).GetLocalTransformation()
         self.mount = np.array(self._local, dtype=np.float64)
         self._read_prim(prim)

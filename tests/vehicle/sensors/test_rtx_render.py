@@ -146,3 +146,24 @@ def test_a_lidar_scans_once_per_period_of_its_rate_in_the_world_frame_with_no_fr
     held = [(len(scan.points) > 0, bool(np.all(np.abs(scan.points[:, 2]) < 0.05))) for _, scan in scans]
 
     assert held == [(True, True)] * 10, error
+
+
+def test_a_world_rooted_vehicle_renders_in_a_world_rooted_scene(tmp_path):
+    """A vehicle whose default prim is `/World` renders cleanly in a scene whose default prim is also `/World`.
+
+    Given a copy of the fixture vehicle re-rooted to `/World` with a downward camera, flying in `render_scene.usda`
+    whose default prim is `/World`, when the run renders at 2 m, then the frame matches the `/vehicle`-rooted
+    vehicle's frame within 3 levels.
+    """
+    base = tmp_path / "world_base.usda"
+    base.write_text(sv.BASE.read_text().replace('"vehicle"', '"World"').replace("</vehicle/", "</World/"))
+    world_vehicle = tmp_path / "world_vehicle.usda"
+    world_vehicle.write_text(
+        f'#usda 1.0\n(\n    defaultPrim = "World"\n    metersPerUnit = 1\n    upAxis = "Z"\n'
+        f'    subLayers = [@{base}@]\n)\n\nover "World"\n{{\n    over "body"\n    {{\n{CAMERA}    }}\n}}\n'
+    )
+    plain, plain_err = _fly(sv.vehicle(tmp_path, CAMERA), "vehicle/sensors/cam/camera", 1, fall_from=(0.0, 0.0, 2.0))
+    world, world_err = _fly(str(world_vehicle), "vehicle/sensors/cam/camera", 1, fall_from=(0.0, 0.0, 2.0))
+
+    assert plain and world, f"plain={plain_err!r} world={world_err!r}"
+    assert _difference(plain[0][1], world[0][1]) <= 3.0

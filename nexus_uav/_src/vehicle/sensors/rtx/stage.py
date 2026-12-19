@@ -38,6 +38,16 @@ _VARS = {
 }
 
 
+def _unique_root(taken: set[str], base: str = "/NexusScene") -> str:
+    """Return `base` if it doesn't collide with any top-level prim in `taken`, else `base_1`, `base_2`, ..."""
+    if base not in taken:
+        return base
+    i = 1
+    while f"{base}_{i}" in taken:
+        i += 1
+    return f"{base}_{i}"
+
+
 def applied(prim) -> list[str]:
     """The API schemas `prim` applies, by name, those this process holds no definition of included."""
     ops = prim.GetMetadata("apiSchemas")
@@ -118,8 +128,11 @@ class RenderStage:
 
     Args:
         files: The scene description files the run reads; the stage reads its two roots by name instead.
-        vehicle_file: The vehicle's root file, referenced at its own default prim at the stage root.
-        scene_file: The scene's root file, the stage's root layer; ``None`` renders the vehicle alone.
+        vehicle_file: The vehicle's root file, mounted at its own default prim so prim paths match the physics
+            model's labels.
+        scene_file: The scene's root file; ``None`` renders the vehicle alone. When the vehicle's default prim
+            collides with a top-level prim of the scene, the vehicle opens as the root layer and the scene mounts
+            under ``/NexusScene`` (or a free numbered sibling) so vehicle paths stay aligned with Newton.
         scene_start: The scene-frame point the run places at the world origin, which shifts the scene; ``None``
             shifts nothing.
         log_dir: The run's folder: the renderer's console goes to ``ovrtx/console.log`` in it. ``None`` leaves it
@@ -162,8 +175,9 @@ class RenderStage:
         create the stage and the renderer, and populate the files.
 
         Raises:
-            ValueError: A lidar's prim lacks the schema the renderer scans with, or the vehicle's default prim
-                collides with the scene's; the message names the prim.
+            ValueError: A lidar's prim lacks the schema the renderer scans with, the vehicle holds no
+                ``defaultPrim``, or a colliding scene holds no ``defaultPrim`` to mount; the message names the prim
+                or file.
             ImportError: ovnewton, ovrtx or ovstage doesn't import; the message names the extra that brings them.
         """
         from pxr import Usd
@@ -180,17 +194,22 @@ class RenderStage:
         if not vehicle_default or not vehicle_default.IsValid():
             raise ValueError(f"{self.vehicle_file}: the vehicle's stage holds no defaultPrim")
         vehicle_root = str(vehicle_default.GetPath())
+        vehicle_top = {str(prim.GetPath()) for prim in self.vehicle_stage.GetPseudoRoot().GetChildren()}
         scene_root = None
+        scene_mount = None
         if self.scene_file:
             scene_stage = Usd.Stage.Open(self.scene_file)
+            scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetChildren()}
             scene_default = scene_stage.GetDefaultPrim()
             if scene_default and scene_default.IsValid():
                 scene_root = str(scene_default.GetPath())
-                if scene_root == vehicle_root:
+            if vehicle_root in scene_top:
+                if scene_root is None:
                     raise ValueError(
-                        f"{self.vehicle_file}: vehicle defaultPrim {vehicle_root} collides with scene defaultPrim "
-                        f"{scene_root} in {self.scene_file}"
+                        f"{self.scene_file}: collides with vehicle defaultPrim {vehicle_root} and holds no "
+                        "defaultPrim to reference"
                     )
+                scene_mount = _unique_root(vehicle_top)
         os.environ.setdefault("OVRTX_SKIP_USD_CHECK", "1")  # ovrtx links its own USD, and this process holds usd-core
         try:
             import ovnewton
@@ -234,27 +253,36 @@ class RenderStage:
         )
         self._ordinal = 1
         descs = (population.Desc(domains=PopulationDomain.RENDERING), ovnewton.population_desc())
-        if self.scene_file:
+        if self.scene_file and scene_mount is not None:
+            population.open_usd_with_desc(
+                self._stage, self.vehicle_file, ordinal=self._ordinal, time=population.DEFAULT_TIME, descs=descs
+            )
+            population.add_usd_reference(self._stage, self.scene_file, scene_mount)
+            population.apply_usd_changes(self._stage, ordinal=self._ordinal)
+            scene_shift = scene_mount
+        elif self.scene_file:
             population.open_usd_with_desc(
                 self._stage, self.scene_file, ordinal=self._ordinal, time=population.DEFAULT_TIME, descs=descs
             )
             population.add_usd_reference(self._stage, self.vehicle_file, vehicle_root)
             population.apply_usd_changes(self._stage, ordinal=self._ordinal)
+            scene_shift = scene_root
         else:
             population.open_usd_with_desc(
                 self._stage, self.vehicle_file, ordinal=self._ordinal, time=population.DEFAULT_TIME, descs=descs
             )
+            scene_shift = None
         self._stage.advance_write_floor(self._ordinal).wait()
         self._renderer.attach_ovstage(self._stage)
         self._paths = ovstage.PathDictionary(self._stage)
         self._sealed = self._ordinal
-        if self.scene_file and scene_root is not None and any(self.scene_start):
+        if scene_shift is not None and any(self.scene_start):
             self._ordinal += 1
             shift = np.eye(4)
             shift[3, :3] = [-v for v in self.scene_start]
-            self._write([scene_root], "omni:resetXformStack", np.ones(1, dtype=np.bool_))
+            self._write([scene_shift], "omni:resetXformStack", np.ones(1, dtype=np.bool_))
             self._write(
-                [scene_root], "omni:xform", self._matrices(shift[None]), semantic=ovstage.AttributeSemantic.MATRIX
+                [scene_shift], "omni:xform", self._matrices(shift[None]), semantic=ovstage.AttributeSemantic.MATRIX
             )
             self._stage.advance_write_floor(self._ordinal).wait()
             self._sealed = self._ordinal
@@ -289,8 +317,8 @@ class RenderStage:
     def add(self, sensor) -> None:
         """Author `sensor`'s render product and its frame rate, and bind the model via ovnewton on the first sensor.
 
-        `sensor` gives ``path``, its prim's path on this stage, ``name``, ``output``, ``width``, ``height``,
-        ``rate``, ``model``, ``prim_path``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
+        `sensor` gives ``path``, its prim's path on both the vehicle and render stages, ``name``, ``output``,
+        ``width``, ``height``, ``rate``, ``model``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
         """
         ovstage, population = self._ovstage, self._population()
         if self._binding is None:

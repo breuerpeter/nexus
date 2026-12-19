@@ -177,8 +177,8 @@ deterministic PX4 initialization, and no wall-clock or global RNG in the loop.
 
 **The CPU backend is the bit-exact authority. The GPU is tolerance-gated by default, with opt-in run-to-run
 determinism.** On `--device cuda`, Newton's contact and constraint solver steps float32 `mujoco-warp`, which
-normally accumulates forces with race-dependent floating-point atomic adds. Passing
-`deterministic=wp.DeterministicMode.RUN_TO_RUN`, or setting `wp.config.deterministic`, enables Warp 1.20
+normally accumulates forces with race-dependent floating-point atomic adds. Setting `wp.config.deterministic = wp.DeterministicMode.RUN_TO_RUN`, or passing
+`deterministic=wp.DeterministicMode.RUN_TO_RUN` to the internal `NewtonPhysics` constructor, enables Warp 1.20
 deterministic reductions and `mujoco-warp`'s deterministic mode so repeated CUDA runs match bit for bit at the
 cost of extra step latency. On `--device cpu`, Newton's `SolverMuJoCo` enables `use_mujoco_cpu=True` and steps
 native float64 `MuJoCo-C` alongside serial Warp CPU kernels, which is bit-exact across CPU runs. The CI
