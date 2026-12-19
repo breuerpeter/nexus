@@ -59,6 +59,20 @@ class Px4Fake:
     clock = "stepped"
     instance_free = staticmethod(hil_free)
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the fake PX4 peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        extra: dict[str, object] = {
+            "pin": ctx.pin,
+            "instance": ctx.run_instance,
+            "log_dir": ctx.run_dir,
+            "cache_dir": ctx.cache_dir,
+            "clean": ctx.clean,
+        }
+        if ctx.serial:
+            extra["serial"] = dict(ctx.serial)
+        return cls(**attrs, **extra)
+
     def __init__(
         self,
         *,

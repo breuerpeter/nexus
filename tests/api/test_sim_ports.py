@@ -83,13 +83,17 @@ def assembly(monkeypatch, tmp_path):
     """
 
     def assemble(label, cfg, **kw):
+        from nexus_uav._src.build.assembly import build_component
+
+        spec = kw["roles"]["controller"][0]
+        ctrl = build_component(spec, kw["build_ctx"].for_prim(spec.prim))
         run = {k: kw[k] for k in ("peers",) if k in kw}  # what the build made, handed through as the real assembly does
         return Loop(
             clock=_Clock(),
             physics=_Physics(),
             actuators=[_Actuator()],
             sensors=[],
-            controllers=[kw["controllers"][0]],
+            controllers=[ctrl],
             exchange_timeout=0.5,
             preroll_timeout=kw.get("preroll_timeout", 2.0),
             **run,
@@ -131,6 +135,10 @@ class _Px4OnInstance2:
     @staticmethod
     def instance_free(instance):
         return instance >= 2
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(**attrs)
 
     def __init__(self, **run):
         pass

@@ -195,6 +195,10 @@ class StandInSensor(Component):
     nothing.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(self, model, path, **kwargs):
         self.model = model
         self.path = path
@@ -292,6 +296,25 @@ def radio() -> type:
         first_port = 50000
         built: ClassVar[list] = []
         events: ClassVar[list] = []
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            run = {
+                "pin": ctx.pin,
+                "instance": ctx.run_instance,
+                "log_dir": ctx.run_dir,
+                "files": list(ctx.files),
+                "vehicle_file": ctx.vehicle_file,
+                "scene_file": ctx.scene_file,
+                "scene_start": ctx.scene_start,
+                "cache_dir": ctx.cache_dir,
+                "clean": ctx.clean,
+            }
+            if ctx.serial:
+                run["serial"] = dict(ctx.serial)
+            if ctx.inputs:
+                run["inputs"] = ctx.input_names
+            return cls(**attrs, **run)
 
         def __init__(self, **run):
             self.run = run

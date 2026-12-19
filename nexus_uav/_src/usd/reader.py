@@ -12,6 +12,7 @@ line's other end.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -112,28 +113,42 @@ def _check_type(prim, schema: str) -> None:
     )
 
 
-def read_declarations(usd_path: str | Path) -> list[tuple[str, str, dict]]:
-    """One `(prim path, schema, keyword arguments)` per applied nexus schema on the stage's active prims.
+@dataclass(frozen=True, slots=True)
+class StageData:
+    """Single-pass extraction of applied nexus declarations and wiring from one Universal Scene Description (USD) stage."""
 
-    Each attribute the schema defines becomes the keyword of the same name in snake case. A relationship it
-    declares is a connection, which :func:`read_connections` reads, or a serial line, which
-    :func:`read_serial_lines` reads.
+    stage: Any
+    declarations: tuple[tuple[str, str, dict[str, Any]], ...]
+    connections: dict[str, dict[str, list[str]]]
+    serial_targets: dict[str, dict[str, list[str]]]
 
-    Raises:
-        ValueError: A prim authors a `nexus:` attribute that none of its applied schemas defines, an
-            asset path that resolves to no file, or a schema that doesn't apply to its type; the
-            message names the prim. Or a prim applies a version
-            of a schema that no plugin defines, of a family a plugin defines or has retired; the message
-            names the prim, the version and the nexus version reading it.
-    """
+
+def open_stage(source: str | Path | StageData | Any):
+    """Return an open ``pxr.Usd.Stage`` for ``source``, opening paths with ``LoadAll`` once."""
+    if isinstance(source, StageData):
+        return source.stage
+    if isinstance(source, str | Path):
+        from pxr import Usd
+
+        return Usd.Stage.Open(str(source), Usd.Stage.LoadAll)
+    return source
+
+
+def read_stage(source: str | Path | StageData | Any) -> StageData:
+    """Traverse a stage once to collect declarations, ``nexus:inputs:*``, and ``nexus:serial:*``."""
+    if isinstance(source, StageData):
+        return source
     from pxr import Usd
 
+    stage = open_stage(source)
     registry = Usd.SchemaRegistry()
-    stage = Usd.Stage.Open(str(usd_path), Usd.Stage.LoadAll)
     retired = _retired()
-    declarations = []
+    declarations: list[tuple[str, str, dict[str, Any]]] = []
+    connections: dict[str, dict[str, list[str]]] = {}
+    serial_targets: dict[str, dict[str, list[str]]] = {}
     # The default predicate skips inactive prims; instance proxies reach into instanced references.
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+        prim_path = str(prim.GetPath())
         applied = prim.GetAppliedSchemas()
         _fail_unread_version(prim, applied, retired)
         defined = set()
@@ -148,14 +163,46 @@ def read_declarations(usd_path: str | Path) -> list[tuple[str, str, dict]]:
                 kwargs = {
                     _keyword(name): _value(prim, name) for name in names if definition.GetAttributeDefinition(name)
                 }
-                declarations.append((str(prim.GetPath()), schema, kwargs))
+                declarations.append((prim_path, schema, kwargs))
         authored = [prop.GetName() for prop in prim.GetAuthoredPropertiesInNamespace(_NAMESPACE.rstrip(":"))]
         if undefined := [name for name in authored if name not in defined]:
-            raise ValueError(f"{prim.GetPath()}: no applied schema defines {', '.join(undefined)}")
-    return declarations
+            raise ValueError(f"{prim_path}: no applied schema defines {', '.join(undefined)}")
+        for rel in prim.GetRelationships():
+            rel_name = rel.GetName()
+            if rel_name.startswith(_INPUTS):
+                targets = [str(target) for target in rel.GetTargets()]
+                if targets:
+                    connections.setdefault(prim_path, {})[rel_name.removeprefix(_INPUTS)] = targets
+            elif rel_name.startswith(_SERIAL):
+                targets = [str(target) for target in rel.GetTargets()]
+                if targets:
+                    serial_targets.setdefault(prim_path, {})[rel_name.removeprefix(_SERIAL)] = targets
+    return StageData(
+        stage=stage,
+        declarations=tuple(declarations),
+        connections=connections,
+        serial_targets=serial_targets,
+    )
 
 
-def read_connections(usd_path: str | Path) -> dict[str, dict[str, list[str]]]:
+def read_declarations(source: str | Path | StageData | Any) -> list[tuple[str, str, dict]]:
+    """One `(prim path, schema, keyword arguments)` per applied nexus schema on the stage's active prims.
+
+    Each attribute the schema defines becomes the keyword of the same name in snake case. A relationship it
+    declares is a connection, which :func:`read_connections` reads, or a serial line, which
+    :func:`read_serial_lines` reads.
+
+    Raises:
+        ValueError: A prim authors a `nexus:` attribute that none of its applied schemas defines, an
+            asset path that resolves to no file, or a schema that doesn't apply to its type; the
+            message names the prim. Or a prim applies a version
+            of a schema that no plugin defines, of a family a plugin defines or has retired; the message
+            names the prim, the version and the nexus version reading it.
+    """
+    return list(read_stage(source).declarations)
+
+
+def read_connections(source: str | Path | StageData | Any) -> dict[str, dict[str, list[str]]]:
     """Each connection the stage's active prims author, by prim: the signal a relationship `nexus:inputs:<signal>`
     names, and the paths of the prims it targets, whose components write that signal, in the authored order. A
     component's input takes one writer, and the builder fails a second; a peer's input takes each writer the
@@ -164,10 +211,11 @@ def read_connections(usd_path: str | Path) -> dict[str, dict[str, list[str]]]:
     The reader of :func:`read_declarations` fails a relationship no applied schema declares, so each
     connection here is one a schema declares.
     """
-    return _targets(usd_path, _INPUTS, "a connection", many=True)
+    data = read_stage(source)
+    return {prim: {sig: list(targets) for sig, targets in rels.items()} for prim, rels in data.connections.items()}
 
 
-def read_serial_lines(usd_path: str | Path) -> dict[str, dict[str, str]]:
+def read_serial_lines(source: str | Path | StageData | Any) -> dict[str, dict[str, str]]:
     """Each serial line the stage's active prims author, by prim: the line a relationship `nexus:serial:<line>`
     names, and the path of the prim it targets, the peer at the line's other end.
 
@@ -177,26 +225,11 @@ def read_serial_lines(usd_path: str | Path) -> dict[str, dict[str, str]]:
     Raises:
         ValueError: A line targets more than one prim; the message names the prim and the line.
     """
-    return _targets(usd_path, _SERIAL, "a serial line")
-
-
-def _targets(usd_path: str | Path, prefix: str, what: str, *, many: bool = False) -> dict[str, dict[str, Any]]:
-    """The targets of each relationship in the namespace `prefix` that the stage's active prims author, by prim
-    and by the relationship's name past the prefix: every target as a list, in the authored order, with `many`,
-    else the one target, and `what` names the kind in the error on two.
-    """
-    from pxr import Usd
-
-    stage = Usd.Stage.Open(str(usd_path), Usd.Stage.LoadAll)
-    found: dict[str, dict[str, Any]] = {}
-    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
-        for rel in prim.GetRelationships():
-            targets = rel.GetTargets() if rel.GetName().startswith(prefix) else []
-            if len(targets) > 1 and not many:
-                raise ValueError(f"{prim.GetPath()}: {rel.GetName()} targets {len(targets)} prims; {what} names one")
-            if targets:
-                paths = [str(target) for target in targets]
-                found.setdefault(str(prim.GetPath()), {})[rel.GetName().removeprefix(prefix)] = (
-                    paths if many else paths[0]
-                )
+    data = read_stage(source)
+    found: dict[str, dict[str, str]] = {}
+    for prim_path, rels in data.serial_targets.items():
+        for line, targets in rels.items():
+            if len(targets) > 1:
+                raise ValueError(f"{prim_path}: {_SERIAL}{line} targets {len(targets)} prims; a serial line names one")
+            found.setdefault(prim_path, {})[line] = targets[0]
     return found

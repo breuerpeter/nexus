@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import pathlib
 from dataclasses import dataclass
+from typing import Any
 
-from nexus_uav._src.usd.reader import ROLES, read_declarations, roles
+from nexus_uav._src.usd.reader import ROLES, StageData, read_declarations, roles
 
 from .registry import Registry
 
@@ -47,13 +48,6 @@ def instance_name(prim: str) -> str:
     return prim.rsplit("/", 1)[-1].lower()
 
 
-def run_keywords(cls: type, instance: int) -> dict:
-    """The run's values `cls` takes beside its schema's attributes: the run's instance, as ``instance``, when the
-    class states ``needs_instance``.
-    """
-    return {"instance": instance} if getattr(cls, "needs_instance", False) else {}
-
-
 # A component reads only its own schema's attributes, and takes what it needs from another component as a signal.
 # A class that still read another schema's attributes through `siblings` would stand here by its import path,
 # with the issue that removes the read; none does. `check_siblings` fails a class that declares `siblings`, and
@@ -84,9 +78,9 @@ def is_peer(cls: type) -> bool:
 
 
 def resolve_declarations(
-    usd_path: str | pathlib.Path, registry: Registry | None = None
+    source: str | pathlib.Path | StageData | Any, registry: Registry | None = None
 ) -> tuple[list[ComponentSpec], list[PeerSpec]]:
-    """One record per applied nexus schema in the vehicle file at `usd_path`, a component's or a peer's, in the
+    """One record per applied nexus schema in the vehicle stage `source`, a component's or a peer's, in the
     order of the prims.
 
     Creates nothing. With no `registry`, the install resolves each schema.
@@ -99,7 +93,7 @@ def resolve_declarations(
     if registry is None:
         registry = Registry()
     components, peers = [], []
-    for prim, schema, kwargs in read_declarations(usd_path):
+    for prim, schema, kwargs in read_declarations(source):
         cls = registry.resolve(schema)
         if cls is None:
             raise ValueError(f"{prim}: no class claims {schema}; map it with register or a nexus.registry entry point")
@@ -122,8 +116,10 @@ def resolve_declarations(
     return components, peers
 
 
-def resolve_components(usd_path: str | pathlib.Path, registry: Registry | None = None) -> list[ComponentSpec]:
-    """One record per component the vehicle file at `usd_path` declares: its prim, class, keyword arguments and
+def resolve_components(
+    source: str | pathlib.Path | StageData | Any, registry: Registry | None = None
+) -> list[ComponentSpec]:
+    """One record per component the vehicle stage `source` declares: its prim, class, keyword arguments and
     role. :func:`resolve_declarations` states what fails.
     """
-    return resolve_declarations(usd_path, registry)[0]
+    return resolve_declarations(source, registry)[0]

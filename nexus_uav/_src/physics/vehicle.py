@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import newton
 import warp as wp
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.usd.reader import read_declarations
+from nexus_uav._src.usd.reader import StageData, read_declarations, read_stage
 
 PROPELLER_SCHEMA = "NexusPropellerAPI"  # the schema a rotor's rigid body applies to declare its propeller
 ESC_SCHEMA = "NexusEscAPI"  # the schema a rotor's rigid body applies to declare its ESC, beside its propeller
@@ -41,8 +42,8 @@ class Rotor:
     propeller: dict
 
 
-def rotors(usd_path: str | Path) -> list[Rotor]:
-    """Read the rotors the vehicle's Universal Scene Description (USD) file declares, in channel order.
+def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
+    """Read the rotors the vehicle's Universal Scene Description (USD) stage declares, in channel order.
 
     A rotor is a rigid body that applies ``NexusEscAPI``, ``NexusMotorAPI`` and ``NexusPropellerAPI``. Its joint
     is the revolute joint that has it as child body, which its motor drives. A nexus actuator is the one way to
@@ -60,7 +61,8 @@ def rotors(usd_path: str | Path) -> list[Rotor]:
     """
     from pxr import Usd
 
-    stage = Usd.Stage.Open(str(usd_path), Usd.Stage.LoadAll)
+    data = read_stage(source)
+    stage = data.stage
     joint_of = {}  # a child body's revolute joint
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
         if legacy := [prop.GetName() for prop in prim.GetAuthoredPropertiesInNamespace("propeller")]:
@@ -78,7 +80,7 @@ def rotors(usd_path: str | Path) -> list[Rotor]:
             )
 
     declared: dict[str, dict[str, dict]] = {}  # each body's declarations, by schema
-    for body, schema, kwargs in read_declarations(usd_path):
+    for body, schema, kwargs in read_declarations(data):
         if schema in ROTOR_SCHEMAS:
             declared.setdefault(body, {})[schema] = kwargs
     found = []
@@ -109,7 +111,7 @@ def rotors(usd_path: str | Path) -> list[Rotor]:
         )
 
     if not found:
-        root = stage.GetDefaultPrim().GetPath() if stage.GetDefaultPrim() else usd_path
+        root = stage.GetDefaultPrim().GetPath() if stage.GetDefaultPrim() else source
         raise NoRotor(
             f"{root}: the vehicle declares no rotor; apply {', '.join(ROTOR_SCHEMAS)} to each rotor's rigid body"
         )
@@ -153,15 +155,16 @@ class VehicleUsd:
     ``cfg['spawn_att']``, a wp.quat, if a future USD's authored frame differs.
     """
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, *, stage: Any = None):
         self.cfg = cfg
+        self.stage = stage
 
     def rotors(self) -> list[Rotor]:
         """The rotors the USD declares, in channel order; see :func:`rotors`."""
-        return rotors(self.cfg["usd_path"])
+        return rotors(self.stage if self.stage is not None else self.cfg["usd_path"])
 
     @staticmethod
-    def _ground_spawn(usd_path, att) -> tuple:
+    def _ground_spawn(usd_path, att, *, stage: Any = None) -> tuple:
         """Support-height placement: place the base so the model's lowest point, its USD bounds
         rotated into the start attitude, touches the ground plane. This is the conventional
         floating-base placement, a bounds-based snap to ground, for any vehicle USD. Replaces the old
@@ -170,8 +173,8 @@ class VehicleUsd:
         from pxr import Gf, Usd, UsdGeom
 
         try:
-            stage = Usd.Stage.Open(str(usd_path))
-            root = stage.GetDefaultPrim() or stage.GetPseudoRoot()
+            opened = stage if stage is not None else Usd.Stage.Open(str(usd_path))
+            root = opened.GetDefaultPrim() or opened.GetPseudoRoot()
             cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render"])
             rng = cache.ComputeWorldBound(root).ComputeAlignedRange()
             if rng.IsEmpty():  # no boundable prim of a rendered purpose: as unreadable bounds
@@ -194,26 +197,24 @@ class VehicleUsd:
         attitude is the FRD flip; the default position is support-height placement, :meth:`_ground_spawn`.
         """
         usd_path = self.cfg.get("usd_path")
-        if not usd_path:
-            raise FileNotFoundError("VehicleUsd requires cfg['usd_path'] (a resolved local USD path)")
-        if not Path(usd_path).exists():
-            raise FileNotFoundError(f"USD asset not found: {usd_path}")
+        if self.stage is None:
+            if not usd_path:
+                raise FileNotFoundError("VehicleUsd requires cfg['usd_path'] (a resolved local USD path)")
+            if not Path(usd_path).exists():
+                raise FileNotFoundError(f"USD asset not found: {usd_path}")
         # FRD body → Newton Z-up world: rotors up plus the FRD sensor frame. See the class docstring.
         att = self.cfg.get("spawn_att", wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi))
-        pos = self.cfg.get("spawn_pos") or self._ground_spawn(usd_path, att)
+        pos = self.cfg.get("spawn_pos") or self._ground_spawn(usd_path, att, stage=self.stage)
         return pos, att
 
     def build(self, builder: newton.ModelBuilder) -> None:
         pos, att = self.spawn_pose()
         usd_path = self.cfg.get("usd_path")
+        source = self.stage if self.stage is not None else str(usd_path)
         xform = wp.transform(wp.vec3(*pos), att)
 
         n0 = builder.joint_count
-        # `source` is the first positional arg in current Newton; older builds named it differently.
-        try:
-            builder.add_usd(str(usd_path), xform=xform, floating=True)
-        except TypeError:
-            builder.add_usd(source=str(usd_path), xform=xform, floating=True)
+        builder.add_usd(source, xform=xform, floating=True)
 
         # Guard: a free-flying drone needs a free base joint. `floating=True` only adds one for a
         # root body that isn't already joint-connected to the world, so a USD that authors a fixed

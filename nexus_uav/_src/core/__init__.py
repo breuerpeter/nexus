@@ -8,6 +8,7 @@ North East Down (NED) and Forward Right Down (FRD) frames lives in ``nexus_uav._
 from . import interfaces
 from .clock import Clock
 from .config import deep_merge
+from .context import BuildContext
 from .interfaces import Component
 from .logging import logger
 from .loop import Loop
@@ -22,6 +23,7 @@ from .schema import (
 from .seedtree import SeedTree
 
 __all__ = [
+    "BuildContext",
     "Clock",
     "Component",
     "Loop",

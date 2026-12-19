@@ -23,11 +23,12 @@ from typing import Any
 
 import warp as wp
 
-from nexus_uav._src.core import Clock, Loop, SeedTree, logger
-from nexus_uav._src.core.components import check_siblings, instance_name, resolve_components, run_keywords
+from nexus_uav._src.core import BuildContext, Clock, Loop, SeedTree, logger
+from nexus_uav._src.core.components import ComponentSpec, check_siblings, resolve_components
 from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
+from nexus_uav._src.usd.reader import StageData, read_stage
 
 
 @dataclass(slots=True)
@@ -49,24 +50,47 @@ class Assembly:
 ELEMENT_ROLES = ("command", "actuator", "force")
 
 
-def declared_elements(physics, usd_path, components, instance: int) -> list[tuple]:
-    """Every command element, actuator and force element the vehicle declares, built through the registry as a
-    sensor is:
-    the model and its prim's path, then the schema's attributes and the run's values its class states it needs.
+def build_component(spec: ComponentSpec, ctx: BuildContext):
+    """Construct one declared component uniformly via ``spec.cls.from_usd(ctx, spec.kwargs)``."""
+    component = spec.cls.from_usd(ctx, spec.kwargs)
+    component.name = ctx.instance_name
+    return component
+
+
+def declared_elements(
+    physics,
+    source,
+    components,
+    instance: int,
+    *,
+    specs: list[ComponentSpec] | None = None,
+    build_ctx: BuildContext | None = None,
+    connections: dict | None = None,
+) -> list[tuple]:
+    """Every command element, actuator and force element the vehicle declares, built via ``from_usd(ctx, attrs)``.
+
     Returns each spec with its component, in the order of the prims.
 
     Raises:
         ValueError: A class names another schema in ``siblings``, since a component reads only its own schema's
             attributes; the message names the prim and both schemas.
     """
-    elements = [spec for spec in resolve_components(usd_path, components) if spec.role in ELEMENT_ROLES]
+    all_specs = specs if specs is not None else resolve_components(source, components)
+    elements = [spec for spec in all_specs if spec.role in ELEMENT_ROLES]
+    base_ctx = (
+        build_ctx.with_model(physics.model)
+        if build_ctx is not None
+        else BuildContext(
+            stage=source.stage if isinstance(source, StageData) else None,
+            model=physics.model,
+            run_instance=instance,
+        )
+    )
     built = []
     for spec in elements:
         check_siblings(spec)
-        component = spec.cls(physics.model, spec.prim, **spec.kwargs, **run_keywords(spec.cls, instance))
-        # The instance name, the leaf of the prim's path, as a sensor's: a rotor's ESC, motor and propeller share
-        # their body's, so each one's rows sit under it, `vehicle/commands/rotor_1/voltage`.
-        component.name = instance_name(spec.prim)
+        prim_ctx = base_ctx.for_prim(spec.prim, inputs=(connections or {}).get(spec.prim, {}))
+        component = build_component(spec, prim_ctx)
         built.append((spec, component))
     return built
 
@@ -76,7 +100,8 @@ def elements(physics, vehicle_usd, components=None, instance: int = 0) -> tuple[
     and propeller among them, as the three lists a loop takes, then the connections each takes from its own prim,
     as :func:`same_prim_links` gives them: what an example's own assembly builds beside its controller.
     """
-    built = declared_elements(physics, vehicle_usd.cfg["usd_path"], components, instance)
+    source = vehicle_usd.stage if getattr(vehicle_usd, "stage", None) is not None else vehicle_usd.cfg["usd_path"]
+    built = declared_elements(physics, source, components, instance)
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
     return (*lists, same_prim_links(_by_prim((spec.prim, component) for spec, component in built)))
 
@@ -95,34 +120,62 @@ def assemble(
     record_to_rrd: str | None = None,
     sink=None,
     instance: int = 0,
+    specs: list[ComponentSpec] | None = None,
+    stage_data: StageData | None = None,
+    build_ctx: BuildContext | None = None,
+    connections: dict | None = None,
 ) -> Assembly:
     """Assemble the shared core components around the constructed ``physics`` and the
     caller-supplied ``controllers``; which controllers fly is the launch layer's decision.
     ``components`` is the registry that resolves each sensor's schema, ``None`` for the default one.
     ``settings`` is the run's effective configuration for the viewer's Settings tab; the launch
     glue passes the tested-config receipt. ``record_to_rrd`` is where the recording goes when the run
-    writes one, ``None`` for a new run folder of its own. ``instance`` is the run's instance, which each declared
-    sensor and element whose class states ``needs_instance`` takes.
+    writes one, ``None`` for a new run folder of its own. ``instance`` is the run's instance, handed
+    to components on :class:`~nexus_uav.BuildContext`.
     """
     from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
 
     dt = cfg["physics"]["dt"]
     rtf = cfg["physics"].get("rtf", 0)
-    # Every command element, actuator and force element the vehicle declares, each rotor's three parts among them, from the
-    # vehicle USD's declarations, the single, hash-pinned source, not cfg.
     usd_path = vehicle_usd.cfg["usd_path"]
-    built = declared_elements(physics, usd_path, components, instance)
+    data = stage_data if stage_data is not None else read_stage(vehicle_usd.stage or usd_path)
+    if vehicle_usd.stage is None:
+        vehicle_usd.stage = data.stage
+    model_ctx = (
+        build_ctx.with_model(physics.model)
+        if build_ctx is not None
+        else BuildContext(stage=data.stage, model=physics.model, run_instance=instance, vehicle_file=usd_path)
+    )
+    resolved_specs = specs if specs is not None else resolve_components(data, components)
+    built = declared_elements(
+        physics,
+        data,
+        components,
+        instance,
+        specs=resolved_specs,
+        build_ctx=model_ctx,
+        connections=connections,
+    )
     commands, actuators, forces = (
         [component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES
     )
 
     seedtree = SeedTree(cfg.get("seed", 42))  # the run's builder threads runtime.seed; string-name path keeps 42
-    # The sensors come from the schemas the vehicle USD applies, the single, hash-pinned source, the
-    # same as the elements. Each reads its site and the world's values, which the scene's
-    # PhysicsScene authors, from the model. A vehicle that declares no sensor builds: which sensors a
-    # flight needs is its controller's matter.
-    specs = sensor_specs(usd_path, components)
-    sensors = build_sensors(specs, usd_path=usd_path, model=physics.model, seedtree=seedtree, instance=instance)
+    s_specs = (
+        [spec for spec in resolved_specs if spec.role == "sensor"]
+        if specs is not None
+        else sensor_specs(data, components)
+    )
+    sensors = build_sensors(
+        s_specs,
+        usd_path=usd_path,
+        stage=data.stage,
+        model=physics.model,
+        seedtree=seedtree,
+        instance=instance,
+        build_ctx=model_ctx,
+        connections=connections,
+    )
     # The central Rerun recording, §10: built here because it needs the physics Model; the import is
     # lazy so rerun is only pulled in when logging is on. Resilient: a logging stack that fails to
     # build must never block the flight; warn and fly without the sink.
@@ -148,7 +201,7 @@ def assemble(
         sensors=sensors,
         controllers=list(controllers),
         sink=sink,
-        prims=_by_prim([*zip([spec.prim for spec in specs], sensors, strict=True), *((s.prim, c) for s, c in built)]),
+        prims=_by_prim([*zip([spec.prim for spec in s_specs], sensors, strict=True), *((s.prim, c) for s, c in built)]),
     )
 
 
@@ -286,9 +339,13 @@ def build_loop(
     cfg: dict,
     vehicle_usd=None,
     *,
-    controllers,
+    controllers=None,
     estimators=(),
     guidances=(),
+    roles: dict[str, list[ComponentSpec]] | None = None,
+    specs: list[ComponentSpec] | None = None,
+    stage_data: StageData | None = None,
+    build_ctx: BuildContext | None = None,
     rerun: bool = False,
     viewer: bool = True,
     debug: bool = False,
@@ -307,41 +364,46 @@ def build_loop(
     physics=None,
 ) -> Loop:
     """The core loop: the one ``NewtonPhysics`` + the one shared assembly around the
-    caller-supplied ``controllers``, ``estimators`` and ``guidances``, each a list in the order its components run.
-
-    ``components`` resolves each sensor's schema to its class.
-    ``peers`` are what the build started for this run, which the loop stops when the run ends.
-    ``peer_links`` holds what the run made for each name a class requires, by the name: a peer's link, or the
-    render stage the RTX sensors require.
-    ``peer_inputs`` maps the prim of each declared peer to the peer: for each input the vehicle wires on that
-    prim, the loop end of the link is a component in the ``link`` role, which hands the peer each writer's value.
-    ``connections`` are the vehicle's, by prim: for a reader's prim, each signal it reads and the prims
-    whose components write it, one for a component's input and one or more for a peer's, or the body's or joint's
-    prim whose output the plant writes; ``prims`` names
-    each controller, estimator and guidance by its prim, as the assembly names each sensor and
-    element, so the loop takes each
-    connection between the two components, or between the reader and the plant's output.
-    ``settings`` is the run's effective configuration, which the loop keeps for a caller to read back
-    and the logger shows in the viewer's Settings tab; the run's builder passes the tested-config receipt.
-    ``record_to_rrd`` is where the recording goes when the run writes one: the run's builder passes
-    ``nexus.rrd`` in the run's folder, and ``None`` takes a new run folder.
-    ``preroll_timeout`` covers the boot of a controller with a peer, since an autopilot in a container
-    needs a generous window. ``instance`` is the run's instance, which each declared component built here takes
-    when its class states ``needs_instance``. ``physics`` is the plant, when the caller built it with
-    :func:`build_physics` for a controller that needs the model; ``None`` builds it here.
-
-    Raises:
-        ValueError: A connection names a prim that declares no component and is no body or joint of the
-            model; the message names both prims.
+    caller-supplied ``controllers``, ``estimators`` and ``guidances``, or ``roles`` built uniformly
+    through :meth:`~nexus_uav.Component.from_usd`.
     """
     if physics is None:
         physics = build_physics(vehicle, cfg, vehicle_usd)
+    prims_map = dict(prims or {})
+    if roles is not None:
+        usd_path = vehicle_usd.cfg["usd_path"] if vehicle_usd is not None else None
+        model_ctx = (
+            build_ctx.with_model(physics.model)
+            if build_ctx is not None
+            else BuildContext(
+                stage=stage_data.stage if stage_data is not None else getattr(vehicle_usd, "stage", None),
+                model=physics.model,
+                run_instance=instance,
+                vehicle_file=usd_path,
+            )
+        )
+        built_roles: dict[str, list] = {}
+        for role_name, role_specs in roles.items():
+            built_list = []
+            for spec in role_specs:
+                prim_ctx = model_ctx.for_prim(spec.prim, inputs=(connections or {}).get(spec.prim, {}))
+                comp = build_component(spec, prim_ctx)
+                built_list.append(comp)
+                prims_map[spec.prim] = comp
+            built_roles[role_name] = built_list
+        controllers = built_roles.get("controller", [])
+        estimators = built_roles.get("estimator", [])
+        guidances = built_roles.get("guidance", [])
+    elif controllers is None:
+        raise ValueError("build_loop requires either controllers or roles")
+
     a = assemble(
         physics, vehicle_usd, cfg,
-        controllers=controllers, rerun=rerun, viewer=viewer, debug=debug, components=components, settings=settings,
-        record_to_rrd=record_to_rrd, sink=sink, instance=instance,
+        controllers=controllers, rerun=False, viewer=viewer, debug=debug, components=components, settings=settings,
+        record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=stage_data,
+        build_ctx=build_ctx, connections=connections,
     )  # fmt: skip
-    by_prim = {**a.prims, **{prim: [component] for prim, component in (prims or {}).items()}}
+    by_prim = {**a.prims, **{prim: [component] for prim, component in prims_map.items()}}
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
     by_prim.update({prim: [end] for prim, end in ends.items()})
     links = same_prim_links(by_prim, connections)
@@ -353,9 +415,6 @@ def build_loop(
                 )
             reading = _reader(by_prim, reader, signal)
             for writer in writers:
-                # The component on the target that writes the signal, a rotor body's ESC for `voltage`; else, for a
-                # body's or a joint's prim, the plant's output of it, its pose, which no element writes; else the
-                # prim's first component, so the loop names the component and the signal in its error.
                 component = _writer(by_prim, writer, signal)
                 if component is not None:
                     links.append((reading, signal, component, signal))
@@ -369,23 +428,41 @@ def build_loop(
                         f"{who} on {reader} connects {signal!r} to {writer}, which declares no component and is no "
                         "body or joint of the model"
                     )
-    return Loop(
-        clock=a.clock,
-        physics=a.physics,
-        commands=a.commands,
-        actuators=a.actuators,
-        forces=a.forces,
-        sensors=a.sensors,
-        controllers=a.controllers,
-        estimators=estimators,
-        guidances=guidances,
-        sink=a.sink,
-        recorder=Recorder(),
-        links=dict(peer_links or {}),
-        peers=peers,
-        peer_inputs=list(ends.values()),
-        connections=links,
-        preroll_timeout=preroll_timeout,
-        max_steps=max_steps,
-        settings=settings,
-    )
+    active_sink = a.sink
+    owned_sink = False
+    if active_sink is None and rerun:
+        try:
+            from nexus_uav._src.logging import build_rerun_sink
+
+            active_sink = build_rerun_sink(
+                physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
+                settings=settings,
+            )  # fmt: skip
+            owned_sink = True
+        except Exception as exc:
+            logger.warning(f"Rerun recording disabled (logging stack unavailable): {exc}")
+    try:
+        return Loop(
+            clock=a.clock,
+            physics=a.physics,
+            commands=a.commands,
+            actuators=a.actuators,
+            forces=a.forces,
+            sensors=a.sensors,
+            controllers=a.controllers,
+            estimators=estimators,
+            guidances=guidances,
+            sink=active_sink,
+            recorder=Recorder(),
+            links=dict(peer_links or {}),
+            peers=peers,
+            peer_inputs=list(ends.values()),
+            connections=links,
+            preroll_timeout=preroll_timeout,
+            max_steps=max_steps,
+            settings=settings,
+        )
+    except BaseException:
+        if owned_sink and active_sink is not None and callable(close := getattr(active_sink, "close", None)):
+            close()
+        raise

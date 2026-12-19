@@ -71,15 +71,16 @@ two controllers, a flight controller and a gimbal controller, has two writers of
 controller's `Scope`. The `controls` signal of a controller is as wide as its actuators,
 and the command elements read the leading part of it.
 
-The contract has ten more members. `connect` opens what the component needs for the run, a port or
+The contract has nine more members. `from_usd(ctx, attrs)` constructs the component from a
+[`BuildContext`](../reference/api/components.md) carrying the single opened USD stage, finalized
+model, prim path, seed, run instance, and `nexus:inputs:*` targets, plus the snake-case schema
+attributes. The default forwards `**attrs`. A prim's path is its label in the model, so a
+controller finds a joint by the path its connection names, as the gimbal controller does. `connect`
+opens what the component needs for the run, a port or
 a model, and takes the link of each peer the class requires, keyed by the peer's name. `close`
 releases what `connect` opened. `attached` reads false until the peer the component waits on has
 dialed in, so the loop connects it after the capture and holds the sim clock until then. `requires`
-names the peers the class needs, which the builder starts. `needs_instance` asks for the run's
-instance, the number the run's peers number their ports from, as the keyword `instance`. `needs_model`
-asks for the finalized model, as the keyword `model`, with the component's own prim's path, `path`, and
-the prims its connections target by input, `inputs`. A prim's path is its label in the model, so a
-controller finds a joint by the path its connection names, as the gimbal controller does. `ports` names
+names the peers the class needs, which the builder starts. `ports` names
 the links the component knows of that leave the run, which `sim.ports` lists. `artifacts` names the
 files the component leaves for a reader. `set_logger` takes the `ScopedLogger` view a recording sink
 hands over, or `None`, for live overlays such as guidance markers or a controller horizon.

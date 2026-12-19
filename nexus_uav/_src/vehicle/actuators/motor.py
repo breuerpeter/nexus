@@ -155,6 +155,11 @@ class Motor(Component):
             the prim.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the rotor motor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path: str, *, kv: float = 0.0, resistance: float = 0.0, current_limit: float = 0.0):
         check_constants(path, kv=kv, resistance=resistance, current_limit=current_limit)
         dof, _coord, _body, _base = rotor_of(model, path)

@@ -362,6 +362,10 @@ class _Px4Peer:
     def check_pin(pin):
         return pin
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(**attrs)
+
     def __init__(self, *, airframe: str, **run):
         self.airframe = airframe
 
@@ -406,7 +410,7 @@ def test_a_vehicle_that_declares_px4_on_a_scope_flies_px4_and_starts_the_peer(tm
     kw = _build(tmp_path, vehicle, components=Registry({"NexusPx4SitlAPI": _Px4Peer}))
 
     peers = [p.airframe for p in kw["peers"] if isinstance(p, _Px4Peer)]
-    assert (type(kw["controllers"][0]).__name__, peers) == ("Px4MavlinkController", ["foo"])
+    assert (kw["roles"]["controller"][0].cls.__name__, peers) == ("Px4MavlinkController", ["foo"])
 
 
 @pytest.mark.parametrize(

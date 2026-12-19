@@ -149,6 +149,11 @@ class Propeller(Component):
         aero_hforce: In-plane rotor H-force coefficient, ``nexus:aeroHforce``.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the propeller force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path: str, *, ct: float, cd: float, aero_h: float = 0.0, aero_hforce: float = 0.0):
         dof, _coord, body, base = rotor_of(model, path)
         self._propellers = Propellers(

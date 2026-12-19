@@ -425,8 +425,16 @@ class GimbalController(Component):
         RunError: At ``connect``, another process holds the device's port; the message names the prim and the port.
     """
 
-    needs_model = True
-    needs_instance = True  # the device's port counts from the run's instance
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the gimbal controller from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(
+            model=ctx.model,
+            path=ctx.prim_path,
+            inputs={sig: list(targets) for sig, targets in ctx.inputs.items()},
+            instance=ctx.run_instance,
+            **attrs,
+        )
 
     def __init__(
         self,

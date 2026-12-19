@@ -23,6 +23,10 @@ class _StandInImu(Component):
 
     ran = False
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path, **kwargs):
         pass  # the IMU schema's keyword arguments, which it doesn't read
 

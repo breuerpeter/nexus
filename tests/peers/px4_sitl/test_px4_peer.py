@@ -243,8 +243,12 @@ def assembly(monkeypatch):
     """
 
     def assemble(label, cfg, **kw):
+        from nexus_uav._src.build.assembly import build_component
+
+        spec = kw["roles"]["controller"][0]
+        ctrl = build_component(spec, kw["build_ctx"].for_prim(spec.prim))
         peers = {"peers": kw["peers"]} if "peers" in kw else {}
-        return _loop(kw["controllers"][0], preroll_timeout=kw.get("preroll_timeout", 2.0), **peers)
+        return _loop(ctrl, preroll_timeout=kw.get("preroll_timeout", 2.0), **peers)
 
     monkeypatch.setattr(launch_mod, "build_loop", assemble)
 
@@ -725,12 +729,16 @@ def test_the_controller_gets_the_fake_px4s_hover_command_every_tick(daemon, cata
     commands = _Commands()
 
     def assemble(label, cfg, **kw):
+        from nexus_uav._src.build.assembly import build_component
+
+        spec = kw["roles"]["controller"][0]
+        ctrl = build_component(spec, kw["build_ctx"].for_prim(spec.prim))
         return Loop(
             clock=_Clock(),
             physics=_Physics(),
             actuators=[commands],
             sensors=[],
-            controllers=[kw["controllers"][0]],
+            controllers=[ctrl],
             exchange_timeout=0.5,
             preroll_timeout=kw.get("preroll_timeout", 2.0),
             peers=kw["peers"],

@@ -13,16 +13,21 @@ vehicle names it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from nexus_uav._src.core.components import ComponentSpec, instance_name, resolve_components, run_keywords
+from nexus_uav._src.core.components import ComponentSpec, instance_name, resolve_components
+from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.registry import Registry
+from nexus_uav._src.usd.reader import StageData, open_stage
 
 
-def sensor_specs(usd_path: str | Path, registry: Registry | None = None) -> list[ComponentSpec]:
-    """One record per sensor the vehicle file at `usd_path` declares, in the order of its prims.
+def sensor_specs(source: str | Path | StageData | Any, registry: Registry | None = None) -> list[ComponentSpec]:
+    """One record per sensor the vehicle stage `source` declares, in the order of its prims.
 
     With no `registry`, the default one resolves each schema.
 
@@ -30,7 +35,7 @@ def sensor_specs(usd_path: str | Path, registry: Registry | None = None) -> list
         ValueError: A prim applies a schema no class claims, a schema that doesn't apply to its type, or
             a schema that states no role or more than one; the message names the prim.
     """
-    return [spec for spec in resolve_components(usd_path, registry) if spec.role == "sensor"]
+    return [spec for spec in resolve_components(source, registry) if spec.role == "sensor"]
 
 
 def requires(spec: ComponentSpec, peer: str) -> bool:
@@ -54,32 +59,57 @@ def _rigid_mount(prim, schema: str) -> None:
         )
 
 
-def build_sensors(specs: list[ComponentSpec], *, usd_path: str | Path, model, seedtree, instance: int = 0):
-    """Build each sensor of `specs` from its class: the model and its prim's path, then its seed and its
-    schema's keyword arguments.
+def build_sensors(
+    specs: list[ComponentSpec],
+    *,
+    usd_path: str | Path | None = None,
+    stage: Any = None,
+    model: Any = None,
+    seedtree: Any = None,
+    instance: int = 0,
+    build_ctx: BuildContext | None = None,
+    connections: Mapping[str, Mapping[str, list[str]]] | None = None,
+):
+    """Build each sensor of `specs` uniformly via ``cls.from_usd(ctx, attrs)``.
 
     Args:
         specs: The sensors to build, from :func:`sensor_specs`.
-        usd_path: The vehicle file that declares them, for the sensor role's place checks.
-        model: The physics model, whose body labels are the prim paths of the vehicle's rigid bodies and
-            whose site labels are the paths of the sensors' prims.
-        seedtree: The run's seed tree; each sensor's seed comes from it and the sensor's prim path.
-        instance: The run's instance, which a sensor whose class states ``needs_instance`` takes.
+        usd_path: Vehicle USD path, used when neither ``stage`` nor ``build_ctx.stage`` exists.
+        stage: Pre-opened ``pxr.Usd.Stage`` for single-pass builds.
+        model: Finalized Newton physics model, used when ``build_ctx.model`` is ``None``.
+        seedtree: Run seed tree deriving deterministic per-sensor noise seeds.
+        instance: Run instance index, used when ``build_ctx`` is ``None``.
+        build_ctx: Optional run-level :class:`~nexus_uav.BuildContext` carrying ``stage`` and ``model``.
+        connections: Optional ``nexus:inputs:*`` mapping by prim path.
 
     Returns:
-        The sensors, in the order of `specs`, each named after its prim, in lower case.
+        The sensors, in the order of `specs`, each named after its prim in lower case.
 
     Raises:
         ValueError: A sensor's prim doesn't sit under a rigid body of the model, its transform scales, shears
             or mirrors the mount, or two sensors' prims share a name; the message names the prims.
     """
-    from pxr import Usd
+    opened = (
+        build_ctx.stage
+        if (build_ctx is not None and build_ctx.stage is not None)
+        else open_stage(stage if stage is not None else usd_path)
+    )
+    target_model = build_ctx.model if (build_ctx is not None and build_ctx.model is not None) else model
+    if build_ctx is None:
+        base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance)
+    elif build_ctx.stage is None or build_ctx.model is None:
+        base_ctx = replace(
+            build_ctx,
+            stage=build_ctx.stage if build_ctx.stage is not None else opened,
+            model=build_ctx.model if build_ctx.model is not None else target_model,
+        )
+    else:
+        base_ctx = build_ctx
 
-    stage = Usd.Stage.Open(str(usd_path), Usd.Stage.LoadAll)
-    bodies = [str(label) for label in model.body_label]
+    bodies = [str(label) for label in target_model.body_label]
     named: dict[str, str] = {}
     for spec in specs:
-        name = spec.prim.rsplit("/", 1)[-1].lower()
+        name = instance_name(spec.prim)
         if name in named:
             raise ValueError(
                 f"sensors {named[name]} and {spec.prim} share the name {name!r}: a recorded row's path ends in "
@@ -88,7 +118,7 @@ def build_sensors(specs: list[ComponentSpec], *, usd_path: str | Path, model, se
         named[name] = spec.prim
     sensors = []
     for spec in specs:
-        prim = stage.GetPrimAtPath(spec.prim)
+        prim = opened.GetPrimAtPath(spec.prim)
         parent = str(prim.GetParent().GetPath())
         if parent not in bodies:
             raise ValueError(
@@ -96,9 +126,13 @@ def build_sensors(specs: list[ComponentSpec], *, usd_path: str | Path, model, se
                 "of the vehicle; put the sensor's prim under the body it rides"
             )
         _rigid_mount(prim, spec.schema)
-        sensor = spec.cls(
-            model, spec.prim, seed=seedtree.seed_for(spec.prim), **spec.kwargs, **run_keywords(spec.cls, instance)
+        seed = seedtree.seed_for(spec.prim) if seedtree is not None else 0
+        prim_ctx = base_ctx.for_prim(
+            spec.prim,
+            seed=seed,
+            inputs=(connections or {}).get(spec.prim, {}),
         )
-        sensor.name = instance_name(spec.prim)
+        sensor = spec.cls.from_usd(prim_ctx, spec.kwargs)
+        sensor.name = prim_ctx.instance_name
         sensors.append(sensor)
     return sensors

@@ -66,6 +66,10 @@ class _ConnectingSensor(Component):
     its gain to the signal `gain`.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(self, model, path, *, seed: int = 0, gain: float = 1.0):
         self.gain = float(gain)
         self.out = Signal("gain", Gain, shape=(1,))
@@ -237,6 +241,10 @@ class _DeclaredServo(Component):
     radians per unit, with a torque of its own into the joint's effort.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path, *, channel: int = 0, scale: float = 1.0):
         j = list(model.joint_label).index(path)
         self.q = int(model.joint_q_start.numpy()[j])
@@ -271,6 +279,10 @@ def _lift(body: int, fz: float, body_f: wp.array(dtype=wp.spatial_vector)):
 
 class _DeclaredLift(Component):
     """A force element its body's prim declares: an upward world force of `weights` times the vehicle's weight."""
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
 
     def __init__(self, model, path, *, weights: float = 1.0):
         self.body = [str(label) for label in model.body_label].index(path)
@@ -510,8 +522,11 @@ class _Numbered(Component):
     the build hands each one in `given`.
     """
 
-    needs_instance = True
     given: ClassVar[list] = []
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, instance=ctx.run_instance, **attrs)
 
     def __init__(self, model, path, *, instance: int, weights: float = 1.0):
         type(self).given.append(instance)
@@ -525,7 +540,7 @@ def test_a_declared_force_element_that_needs_the_instance_takes_the_runs(tmp_pat
     """A declared force element whose class needs the instance takes the run's, the one the run's peer takes.
 
     Given the fixture vehicle that declares the PX4 Software In The Loop (SITL) peer, sent to a fake that keeps
-    its instance, and a stand-in force element on a prim under its body whose class states `needs_instance`, when
+    its instance, and a stand-in force element on a prim under its body that reads `ctx.run_instance`, when
     the run builds, then the build hands the element the instance it hands the fake.
     """
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
@@ -552,6 +567,10 @@ class _StandInEsc(Component):
 
     ticks: ClassVar[dict] = {}
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path, *, channel: int = 0, **_duty_map):
         self.path = path
         self.controls = Signal("controls", wp.float32, shape=(1, int(channel) + 1))
@@ -570,6 +589,10 @@ class _StandInMotor(Component):
 
     ticks: ClassVar[dict] = {}
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path, *, kv: float = 0.0, resistance: float = 0.0, current_limit: float = 0.0):
         self.path = path
         self.voltage = Signal("voltage", wp.float32, shape=(1,), default=[0.0])
@@ -587,6 +610,10 @@ class _StandInPropeller(Component):
     """
 
     ticks: ClassVar[dict] = {}
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
 
     def __init__(self, model, path, *, ct: float, cd: float, aero_h: float = 0.0, aero_hforce: float = 0.0):
         self.path = path
@@ -937,30 +964,30 @@ def test_a_reader_takes_no_controller_for_sharing_the_name_of_its_prim(tmp_path)
 
 
 def _modelled() -> type:
-    """A stand-in controller class that states `needs_model` and keeps, in the class's `got`, what the build
+    """A stand-in controller class that records what :class:`~nexus_uav.BuildContext` hands to ``from_usd``:
     handed it: the model's body labels, its own prim's path and its connections' targets.
 
     Each call makes a class of its own, for one run.
     """
 
     class Modelled(sv.Controller):
-        needs_model = True
         got: ClassVar[dict] = {}
 
-        def __init__(self, *, model, path, inputs, **kwargs):
-            super().__init__(**kwargs)
-            type(self).got = {"bodies": [str(label) for label in model.body_label], "path": path, "inputs": inputs}
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            cls.got = {
+                "bodies": [str(label) for label in ctx.model.body_label],
+                "path": ctx.prim_path,
+                "inputs": dict(ctx.inputs),
+            }
+            return cls(**attrs)
 
     return Modelled
 
 
-def test_a_scope_component_that_states_needs_model_takes_the_model_its_prim_and_its_connections_targets(tmp_path):
-    """A component on a `Scope` whose class states `needs_model` takes the finalized model, its own prim's path
-    and the prims its connections target, by input.
-
-    Given the fixture vehicle whose one controller, on the `Scope` `Modelled`, connects its input `estimate` to
-    the base body's prim, and a class for it that states `needs_model`, when the run builds, then the class got
-    a model that holds the base body, the path `/vehicle/Modelled` and the base body's prim under `estimate`.
+def test_a_scope_component_receives_the_model_its_prim_and_its_connections_targets_via_build_context(tmp_path):
+    """A component on a `Scope` receives the finalized model, its own prim's path,
+    and the prims its connections target via :class:`~nexus_uav.BuildContext`.
     """
     scope = sv.prim("Modelled", "StandInControllerAPI", f"rel nexus:inputs:estimate = <{sv.BODY}>", kind="Scope")
     path = sv.vehicle(tmp_path, root=NO_CONTROLLER + scope)
@@ -972,7 +999,7 @@ def test_a_scope_component_that_states_needs_model_takes_the_model_its_prim_and_
     except Exception as exc:
         got = exc
 
-    assert got == {"bodies": True, "path": "/vehicle/Modelled", "inputs": {"estimate": [sv.BODY]}}
+    assert got == {"bodies": True, "path": "/vehicle/Modelled", "inputs": {"estimate": (sv.BODY,)}}
 
 
 class _DeviceLaw(Component):

@@ -51,6 +51,11 @@ class RtxMountedSensor(Component):
     output = ""  # what the render stage hands it: "color", "radiance_depth" or "points"
     requires = (PEER,)  # what the build makes, once, for a vehicle that declares this sensor: the render stage
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the RTX sensor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(self, model, path: str, *, seed: int = 0, rate: float, out: Signal):
         from pxr import Sdf
 

@@ -168,7 +168,10 @@ def _listener(port: int) -> int | None:
 
 
 class Px4MavlinkController(Component):
-    needs_instance = True  # PX4 numbers its links from the run's instance
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the PX4 controller from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(instance=ctx.run_instance, **attrs)
 
     def __init__(
         self,

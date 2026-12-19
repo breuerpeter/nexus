@@ -73,6 +73,7 @@ _IMPORT_LINE = re.compile(r"^from nexus_uav import (.+)$", re.MULTILINE)
 # logger.
 PINNED = [
     "BaroSample",
+    "BuildContext",
     "Catalog",
     "Component",
     "ContainerPeer",

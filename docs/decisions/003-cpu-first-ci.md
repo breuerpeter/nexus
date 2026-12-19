@@ -1,7 +1,7 @@
 # Headless CPU testing and label-free CI
 
 Status: accepted.
-Rollout: `use_mujoco_cpu=True` and `MuJoCo` contact ownership landed in Wave 0. The CPU test-camera stand-in and three-tier `ci-gate` remain planned across Waves 1 and 2.
+Rollout: `use_mujoco_cpu=True` and `MuJoCo` contact ownership landed in Wave 0, and `TestCameraSensor` landed in Wave 1. The three-tier `ci-gate` remains planned in Wave 2.
 
 ## Context
 

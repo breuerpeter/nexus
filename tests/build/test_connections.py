@@ -273,6 +273,10 @@ class _Writer(Component):
     the signal `voltage`, so its value names each rotor's writer.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path, *, channel: int = 0, **_duty_map):
         self.value = float(channel + 1)
         self.voltage = Signal("voltage", wp.float32, shape=(1,))
@@ -287,6 +291,10 @@ class _Tap(Component):
     """
 
     seen: ClassVar[dict] = {}
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
 
     def __init__(self, model, path, *, gain: float = 1.0):
         self.path = path

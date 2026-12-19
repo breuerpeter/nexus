@@ -57,6 +57,11 @@ class TestCameraSensor(Component):
     KIND = "cameras"
     requires: tuple[str, ...] = ()
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the CPU test camera from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(
         self, model: Any, path: str, *, seed: int = 0, width: int = 1280, height: int = 720, rate: float = 24.0
     ):

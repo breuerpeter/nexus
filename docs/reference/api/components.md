@@ -5,7 +5,7 @@ description: "API reference for the component contract, the stage and signal typ
 # Components, registry, and peers
 
 ```python
-from nexus_uav import Component, Stage, Tick, Signal, Registry, register, Peer
+from nexus_uav import BuildContext, Component, Stage, Tick, Signal, Registry, register, Peer
 ```
 
 One contract serves every [role](../../design/concepts.md#role): a component subclasses `Component`,
@@ -15,6 +15,7 @@ overrides the lifecycle members it has. The loop runs each stage over the shared
 builds it, and a [peer](../../design/concepts.md#peer) is a process the run starts and stops on the
 `Peer` contract. [Bringing your own component](../../guide/your-own-component.md) walks through all four.
 
+::: nexus_uav.BuildContext
 ::: nexus_uav.Component
 ::: nexus_uav.Stage
 ::: nexus_uav.Tick
