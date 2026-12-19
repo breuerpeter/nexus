@@ -59,6 +59,8 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     pytest.importorskip("pxr")
     from pxr import Usd
 
+    import nexus_uav._src.physics.vehicle as vehicle_mod
+    import nexus_uav._src.usd.reader as reader_mod
     from nexus_uav._src.build.launch import build_from_launch
     from nexus_uav._src.config import LaunchConfig
     from tests.usd import sensor_vehicle as sv
@@ -80,7 +82,25 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
             opened.append(Path(path).resolve())
         return real_open(path, *args, **kwargs)
 
+    stage_reads = 0
+    real_retired = reader_mod._retired
+
+    def _spy_retired():
+        nonlocal stage_reads
+        stage_reads += 1
+        return real_retired()
+
+    rotor_scans = 0
+    real_rotors = vehicle_mod.rotors
+
+    def _spy_rotors(source, *args, **kwargs):
+        nonlocal rotor_scans
+        rotor_scans += 1
+        return real_rotors(source, *args, **kwargs)
+
     monkeypatch.setattr(Usd.Stage, "Open", _spy_open)
+    monkeypatch.setattr(reader_mod, "_retired", _spy_retired)
+    monkeypatch.setattr(vehicle_mod, "rotors", _spy_rotors)
 
     launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE)
     launch.runtime.device = "cpu"
@@ -95,6 +115,8 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
         loop.close()
 
     assert opened.count(vehicle_path) == 1, f"expected 1 Usd.Stage.Open for {vehicle_path}, saw {opened}"
+    assert stage_reads == 1, f"expected 1 fresh read_stage parse, saw {stage_reads}"
+    assert rotor_scans == 1, f"expected 1 rotor scan, saw {rotor_scans}"
 
 
 def test_build_loop_skips_rerun_sink_creation_when_connection_validation_fails(tmp_path, monkeypatch, warp_cpu):
@@ -115,13 +137,16 @@ def test_build_loop_skips_rerun_sink_creation_when_connection_validation_fails(t
 
     monkeypatch.setattr(logging_mod, "build_rerun_sink", _fail_if_called)
 
+    # Case 1: missing target prim.
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
     bad_ctrl = sv.prim(
         "BadCtrl",
         "StandInControllerAPI",
         "rel nexus:inputs:estimate = </vehicle/Nowhere>",
         kind="Scope",
     )
-    vehicle_path = sv.vehicle(tmp_path, root=bad_ctrl)
+    vehicle_path = sv.vehicle(missing_dir, root=bad_ctrl)
     launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE)
     launch.runtime.device = "cpu"
     launch.output.log = True
@@ -130,6 +155,156 @@ def test_build_loop_skips_rerun_sink_creation_when_connection_validation_fails(t
         build_from_launch(
             launch,
             components=sv.components(StandInControllerAPI=sv.Controller),
-            run_dir=tmp_path / "bad_conn",
+            run_dir=tmp_path / "bad_conn_missing",
+        )
+
+    # Case 2: target prim exists with a component, but writes the wrong signal.
+    wrong_dir = tmp_path / "wrong_sig"
+    wrong_dir.mkdir()
+    baro = sv.prim("Baro0", "NexusBaroAPI")
+    wrong_sig = sv.prim(
+        "WrongCtrl",
+        "StandInControllerAPI",
+        "rel nexus:inputs:estimate = </vehicle/body/Baro0>",
+        kind="Scope",
+    )
+    vehicle_wrong = sv.vehicle(wrong_dir, baro, root=wrong_sig)
+    launch_wrong = LaunchConfig().set_vehicle(str(vehicle_wrong)).set_scene(sv.SCENE)
+    launch_wrong.runtime.device = "cpu"
+    launch_wrong.output.log = True
+
+    with pytest.raises(ValueError, match="writes no 'estimate'"):
+        build_from_launch(
+            launch_wrong,
+            components=sv.components(StandInControllerAPI=sv.Controller),
+            run_dir=tmp_path / "bad_conn_wrong_sig",
         )
     assert created == []
+
+
+def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cpu):
+    """Invalid scope components fail before declared peers start or wipe persisted stores."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    started: list[bool] = []
+
+    class _SpyPeer(Px4Fake):
+        def start(self) -> None:
+            started.append(True)
+            super().start()
+
+    bad_gimbal = sv.prim("GimbalController", "NexusGimbalControllerAPI", "float nexus:rateLimit = 0", kind="Scope")
+    vehicle_path = sv.vehicle(tmp_path, root=bad_gimbal, px4=True)
+    launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE)
+    launch.runtime.device = "cpu"
+    launch.runtime.clean = True
+
+    with pytest.raises(ValueError, match=r"rate_limit|rateLimit|joints|camera"):
+        build_from_launch(
+            launch,
+            components=sv.components(NexusPx4SitlAPI=_SpyPeer),
+            run_dir=tmp_path / "bad_scope",
+        )
+    assert started == []
+
+
+def test_edited_local_vehicle_file_reloads_cleanly_while_previous_sim_stays_alive(tmp_path, warp_cpu):
+    """Releasing build-only USD stage references allows editing a local file in place across runs."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from nexus_uav import Sim
+    from tests.usd import sensor_vehicle as sv
+
+    def _cam(width: int, height: int) -> str:
+        return sv.prim(
+            "Cam",
+            "NexusCameraAPI",
+            f"int nexus:width = {width}\nint nexus:height = {height}\nfloat nexus:rate = 25",
+            kind="Camera",
+        )
+
+    vehicle_path = Path(sv.vehicle(tmp_path, _cam(8, 6)))
+    sim_one = Sim(
+        str(vehicle_path),
+        scene=sv.SCENE,
+        device="cpu",
+        registry=sv.components(NexusCameraAPI=TestCameraSensor),
+        run_dir=tmp_path / "run_one",
+    )
+    with sim_one:
+        sim_one.step()
+        first_shape = sim_one.read("vehicle/sensors/cam/camera").pixels.shape
+
+    # Overwrite the exact same path while sim_one remains alive in memory.
+    sv.vehicle(tmp_path, _cam(16, 12))
+    with Sim(
+        str(vehicle_path),
+        scene=sv.SCENE,
+        device="cpu",
+        registry=sv.components(NexusCameraAPI=TestCameraSensor),
+        run_dir=tmp_path / "run_two",
+    ) as sim_two:
+        sim_two.step()
+        second_shape = sim_two.read("vehicle/sensors/cam/camera").pixels.shape
+
+    assert first_shape == (6, 8, 3)
+    assert second_shape == (12, 16, 3)
+
+
+def test_every_declared_component_receives_deterministic_per_prim_seed(tmp_path, warp_cpu):
+    """Force elements and scope roles both receive deterministic per-prim seeds from the run's SeedTree."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.seedtree import SeedTree
+    from tests.usd import sensor_vehicle as sv
+
+    seen_seeds: dict[str, int] = {}
+
+    class _SeededForce(Component):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_seeds[ctx.prim_path] = ctx.seed
+            return cls()
+
+        def stages(self):
+            return [Stage("seeded_force", "device", lambda tick: None)]
+
+    class _SeededController(sv.Controller):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_seeds[ctx.prim_path] = ctx.seed
+            return cls()
+
+    vehicle_path = sv.vehicle(
+        tmp_path,
+        sv.prim("Lift", "StandInLiftAPI", kind="Xform"),
+        root=sv.prim("SeedCtrl", "StandInControllerAPI", kind="Scope"),
+    )
+    launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE)
+    launch.runtime.device = "cpu"
+    launch.runtime.seed = 12345
+
+    loop = build_from_launch(
+        launch,
+        components=sv.components(StandInLiftAPI=_SeededForce, StandInControllerAPI=_SeededController),
+        run_dir=tmp_path / "seeded_run",
+    )
+    loop.close()
+
+    tree = SeedTree(12345)
+    assert seen_seeds == {
+        "/vehicle/body/Lift": tree.seed_for("/vehicle/body/Lift"),
+        "/vehicle/SeedCtrl": tree.seed_for("/vehicle/SeedCtrl"),
+    }
+    assert all(seed != 0 for seed in seen_seeds.values())

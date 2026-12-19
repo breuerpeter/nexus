@@ -33,7 +33,13 @@ PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, and the Micro XRCE-
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal, Protocol, runtime_checkable
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from typing import Self
+
+    from nexus_uav._src.core.context import BuildContext
 
 LABEL = "nexus.peer"
 """The container label that marks a peer by its kind, its ``name``, such as ``px4_sitl`` or ``xrce_agent``, so
@@ -71,17 +77,26 @@ class Peer(Protocol):
     agree only while the run paces at a real-time factor of 1, so the build fails a run that declares one
     at any other factor, before any peer starts, and the loop warns when the live factor falls below 0.95.
 
+    A peer class constructs itself from USD via :meth:`from_usd`, which receives a frozen
+    :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,
+    ``vehicle_file``, ``scene_file``, ``scene_start``, ``cache_dir``, ``clean``, ``serial``, and
+    ``inputs`` / ``input_names``, alongside the snake-case schema attributes in ``attrs``.
+    :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields as
+    keyword arguments to ``__init__``.
+
     A peer's schema can declare a serial line, a relationship ``nexus:serial:<line>`` whose target is the prim of
     the peer at the line's other end, as a companion computer's line to the flight controller. The run owns the
     link, :mod:`.serial`: it makes one per line before any peer starts and hands each of the two peers the path of
-    its end in the keyword ``serial``, the declaring peer by the line's name and the other by the declaring prim's
-    name. A peer with an end takes ``serial`` beside the run's other values and opens the path it names.
+    its end in ``ctx.serial``, the declaring peer by the line's name and the other by the declaring prim's
+    name. A peer with an end reads ``ctx.serial`` (or ``serial`` on :class:`~nexus_uav.ContainerPeer`) and opens
+    the path it names.
 
     A peer's schema can declare an input, a relationship ``nexus:inputs:<signal>`` whose targets are the prims
     whose components write that signal, one or more, as a camera's USB cable plugs into a companion computer. The
     loop end of that link is the run's: once per tick, after the writers, it hands the peer each writer's value
     through ``take(signal, writer, value)``, with the writer's instance name, which a peer with an input states.
-    The build hands such a peer the keyword ``inputs`` too, each input's signal to the instance names of its
+    The build hands such a peer ``ctx.inputs`` and ``ctx.input_names`` (forwarded as ``inputs`` on
+    :class:`~nexus_uav.ContainerPeer`), mapping each input's signal to the instance names of its
     writers in the order the relationship targets them, so the peer knows each writer before it starts and before
     any writer writes, as a companion computer knows which camera plugs into which port.
     The peer decides what it makes of a value and how it carries it. The loop hands a host value once, on the
@@ -92,6 +107,8 @@ class Peer(Protocol):
 
     clock: ClassVar[Literal["stepped", "on_request", "free"]]
 
+    @classmethod
+    def from_usd(cls, ctx: BuildContext, attrs: Mapping[str, Any]) -> Self: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def alive(self) -> bool: ...

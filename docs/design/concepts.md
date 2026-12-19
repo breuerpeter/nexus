@@ -46,8 +46,17 @@ bottom, each layer, and the override layer.
 ### Builder
 
 The code that turns a launch into a run, `build_from_launch`. It resolves the launch against the
-catalog and fetches its assets. It builds the physics, and each component the vehicle's USD
-declares through the [registry](#registry). It starts the run's peers and hands the loop its parts.
+catalog and fetches its assets. It opens the composed vehicle USD stage once and creates a
+[build context](#build-context). It then builds the physics and each declared component through the
+[registry](#registry) via `from_usd`, starts the run's peers, and hands the loop its parts.
+
+### Build context
+
+The immutable build-time record `BuildContext` handed to every component and peer `from_usd(ctx, attrs)`
+factory. It holds the opened vehicle USD stage, finalized Newton model, prim path, instance name,
+run instance index, and per-prim deterministic seed. It also holds read-only `inputs`, `serial`,
+and `pins` mappings, the run and cache directories, and the clean flag. Every role constructs
+through this one factory instead of role-specific constructor flags.
 
 ### Loop
 

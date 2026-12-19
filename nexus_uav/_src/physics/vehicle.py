@@ -111,7 +111,7 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
         )
 
     if not found:
-        root = stage.GetDefaultPrim().GetPath() if stage.GetDefaultPrim() else source
+        root = stage.GetDefaultPrim().GetPath() if stage.GetDefaultPrim() else stage.GetRootLayer().identifier or source
         raise NoRotor(
             f"{root}: the vehicle declares no rotor; apply {', '.join(ROTOR_SCHEMAS)} to each rotor's rigid body"
         )
@@ -155,13 +155,25 @@ class VehicleUsd:
     ``cfg['spawn_att']``, a wp.quat, if a future USD's authored frame differs.
     """
 
-    def __init__(self, cfg: dict, *, stage: Any = None):
+    def __init__(self, cfg: dict, *, stage: Any = None, stage_data: StageData | None = None):
         self.cfg = cfg
-        self.stage = stage
+        self.stage = stage_data.stage if (stage is None and stage_data is not None) else stage
+        self.stage_data = stage_data
+        self._rotors_cache: list[Rotor] | None = None
 
     def rotors(self) -> list[Rotor]:
         """The rotors the USD declares, in channel order; see :func:`rotors`."""
-        return rotors(self.stage if self.stage is not None else self.cfg["usd_path"])
+        if self._rotors_cache is not None and self.stage_data is not None:
+            return list(self._rotors_cache)
+        source = (
+            self.stage_data
+            if self.stage_data is not None
+            else (self.stage if self.stage is not None else self.cfg["usd_path"])
+        )
+        found = rotors(source)
+        if self.stage_data is not None:
+            self._rotors_cache = list(found)
+        return found
 
     @staticmethod
     def _ground_spawn(usd_path, att, *, stage: Any = None) -> tuple:

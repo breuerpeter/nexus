@@ -56,3 +56,6 @@ tokens:
   - 'render links?'
   - 'NexusKitPeerAPI'
   - 'build_logger'
+  - 'needs_instance'
+  - 'needs_model'
+  - 'run_keywords'

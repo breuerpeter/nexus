@@ -66,6 +66,7 @@ def declared_elements(
     specs: list[ComponentSpec] | None = None,
     build_ctx: BuildContext | None = None,
     connections: dict | None = None,
+    seedtree: SeedTree | None = None,
 ) -> list[tuple]:
     """Every command element, actuator and force element the vehicle declares, built via ``from_usd(ctx, attrs)``.
 
@@ -75,21 +76,24 @@ def declared_elements(
         ValueError: A class names another schema in ``siblings``, since a component reads only its own schema's
             attributes; the message names the prim and both schemas.
     """
-    all_specs = specs if specs is not None else resolve_components(source, components)
+    data = read_stage(source)
+    all_specs = specs if specs is not None else resolve_components(data, components)
     elements = [spec for spec in all_specs if spec.role in ELEMENT_ROLES]
     base_ctx = (
         build_ctx.with_model(physics.model)
         if build_ctx is not None
         else BuildContext(
-            stage=source.stage if isinstance(source, StageData) else None,
+            stage=data.stage,
             model=physics.model,
             run_instance=instance,
         )
     )
+    conns = connections if connections is not None else data.connections
     built = []
     for spec in elements:
         check_siblings(spec)
-        prim_ctx = base_ctx.for_prim(spec.prim, inputs=(connections or {}).get(spec.prim, {}))
+        seed = seedtree.seed_for(spec.prim) if seedtree is not None else None
+        prim_ctx = base_ctx.for_prim(spec.prim, seed=seed, inputs=conns.get(spec.prim, {}))
         component = build_component(spec, prim_ctx)
         built.append((spec, component))
     return built
@@ -100,7 +104,9 @@ def elements(physics, vehicle_usd, components=None, instance: int = 0) -> tuple[
     and propeller among them, as the three lists a loop takes, then the connections each takes from its own prim,
     as :func:`same_prim_links` gives them: what an example's own assembly builds beside its controller.
     """
-    source = vehicle_usd.stage if getattr(vehicle_usd, "stage", None) is not None else vehicle_usd.cfg["usd_path"]
+    source = (
+        getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or vehicle_usd.cfg["usd_path"]
+    )
     built = declared_elements(physics, source, components, instance)
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
     return (*lists, same_prim_links(_by_prim((spec.prim, component) for spec, component in built)))
@@ -124,6 +130,7 @@ def assemble(
     stage_data: StageData | None = None,
     build_ctx: BuildContext | None = None,
     connections: dict | None = None,
+    seedtree: SeedTree | None = None,
 ) -> Assembly:
     """Assemble the shared core components around the constructed ``physics`` and the
     caller-supplied ``controllers``; which controllers fly is the launch layer's decision.
@@ -138,14 +145,17 @@ def assemble(
     dt = cfg["physics"]["dt"]
     rtf = cfg["physics"].get("rtf", 0)
     usd_path = vehicle_usd.cfg["usd_path"]
-    data = stage_data if stage_data is not None else read_stage(vehicle_usd.stage or usd_path)
-    if vehicle_usd.stage is None:
-        vehicle_usd.stage = data.stage
+    data = (
+        stage_data
+        if stage_data is not None
+        else read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd_path)
+    )
     model_ctx = (
         build_ctx.with_model(physics.model)
         if build_ctx is not None
         else BuildContext(stage=data.stage, model=physics.model, run_instance=instance, vehicle_file=usd_path)
     )
+    resolved_seedtree = seedtree if seedtree is not None else SeedTree(cfg.get("seed", 42))
     resolved_specs = specs if specs is not None else resolve_components(data, components)
     built = declared_elements(
         physics,
@@ -155,12 +165,12 @@ def assemble(
         specs=resolved_specs,
         build_ctx=model_ctx,
         connections=connections,
+        seedtree=resolved_seedtree,
     )
     commands, actuators, forces = (
         [component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES
     )
 
-    seedtree = SeedTree(cfg.get("seed", 42))  # the run's builder threads runtime.seed; string-name path keeps 42
     s_specs = (
         [spec for spec in resolved_specs if spec.role == "sensor"]
         if specs is not None
@@ -171,7 +181,7 @@ def assemble(
         usd_path=usd_path,
         stage=data.stage,
         model=physics.model,
-        seedtree=seedtree,
+        seedtree=resolved_seedtree,
         instance=instance,
         build_ctx=model_ctx,
         connections=connections,
@@ -369,6 +379,7 @@ def build_loop(
     """
     if physics is None:
         physics = build_physics(vehicle, cfg, vehicle_usd)
+    seedtree = SeedTree(cfg.get("seed", 42))
     prims_map = dict(prims or {})
     if roles is not None:
         usd_path = vehicle_usd.cfg["usd_path"] if vehicle_usd is not None else None
@@ -386,7 +397,11 @@ def build_loop(
         for role_name, role_specs in roles.items():
             built_list = []
             for spec in role_specs:
-                prim_ctx = model_ctx.for_prim(spec.prim, inputs=(connections or {}).get(spec.prim, {}))
+                prim_ctx = model_ctx.for_prim(
+                    spec.prim,
+                    seed=seedtree.seed_for(spec.prim),
+                    inputs=(connections or {}).get(spec.prim, {}),
+                )
                 comp = build_component(spec, prim_ctx)
                 built_list.append(comp)
                 prims_map[spec.prim] = comp
@@ -401,7 +416,7 @@ def build_loop(
         physics, vehicle_usd, cfg,
         controllers=controllers, rerun=False, viewer=viewer, debug=debug, components=components, settings=settings,
         record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=stage_data,
-        build_ctx=build_ctx, connections=connections,
+        build_ctx=build_ctx, connections=connections, seedtree=seedtree,
     )  # fmt: skip
     by_prim = {**a.prims, **{prim: [component] for prim, component in prims_map.items()}}
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
@@ -421,7 +436,13 @@ def build_loop(
                 elif writer in physics.outputs.by_label:
                     links.append((reading, signal, physics, physics.outputs.by_label[writer].name))
                 elif writer in by_prim:
-                    links.append((reading, signal, by_prim[writer][0], signal))
+                    target_comp = by_prim[writer][0]
+                    target_name = getattr(target_comp, "name", None) or type(target_comp).__name__
+                    reader_name = getattr(reading, "name", None) or type(reading).__name__
+                    raise ValueError(
+                        f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, "
+                        f"which writes no {signal!r}"
+                    )
                 else:
                     who = type(reading).__name__
                     raise ValueError(

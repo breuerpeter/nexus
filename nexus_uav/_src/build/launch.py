@@ -45,7 +45,7 @@ import warp as wp
 
 from nexus_uav._src.assets.resolver import default_cache
 from nexus_uav._src.config import Catalog, LaunchConfig, ResolvedLaunch, Runtime, resolve
-from nexus_uav._src.core import BuildContext, Loop
+from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, resolve_declarations
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.registry import Registry
@@ -57,7 +57,7 @@ from nexus_uav._src.physics import VehicleUsd
 from nexus_uav._src.usd import peer_names
 from nexus_uav._src.usd.reader import open_stage, read_connections, read_serial_lines, read_stage
 
-from .assembly import build_loop, build_scenario
+from .assembly import build_component, build_loop, build_physics, build_scenario
 from .components import SCOPE_ROLES, scope_specs
 
 logger = logging.getLogger("nexus")
@@ -181,114 +181,147 @@ def build_from_launch(
     registry = components if components is not None else Registry()
     usd = resolved.vehicle_usd_path
     stage = open_stage(usd)
-    vehicle_usd.stage = stage
     stage_data = read_stage(stage)
-    specs, declared = resolve_declarations(stage_data, registry)
-    roles = {role: scope_specs(stage_data, role, registry, specs=specs) for role in SCOPE_ROLES}
-    required_peers = _required(specs, registry)
-    # Every pin file beside a catalog names a peer the install knows, one shipped, one whose schema the registry
-    # maps, or one the run starts, and the pin of each peer the run starts is in its form, before any peer starts,
-    # so a stale or broken pin file fails each run, not only the runs of its peer.
-    layers = resolved.tested_config.catalogs
-    classes = [spec.cls for spec in declared] + list(required_peers.values())
-    registered = {peer for schema, peer in peer_names().items() if schema in registry}
-    pins.check(layers, sorted({*pins.shipped(), *registered, *(cls.name for cls in classes)}))
-    found = {cls.name: (cls, pins.resolve(cls.name, layers)) for cls in classes}
-    peer_pins = {name: cls.check_pin(pin) if pin is not None else None for name, (cls, pin) in found.items()}
-    _check_clocks(classes, launch.runtime.rtf)
-    # Every file the run writes lands in one folder: the recording and each peer's logs.
-    logs = run_folder(run_dir)
-    # The run numbers every address its declared peers use from one instance; with none, an autopilot started
-    # elsewhere dials instance 0's.
-    claim = instance.claim(spec.cls for spec in declared) if declared else None
-    run_instance = claim.instance if claim is not None else 0
-    resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
-    base_ctx = BuildContext(
-        stage=stage,
-        run_instance=run_instance,
-        run_dir=logs,
-        cache_dir=resolved_cache,
-        clean=launch.runtime.clean,
-        pins=dict(peer_pins),
-        files=tuple(run_files(usd, resolved.scene_usd_path)),
-        vehicle_file=usd,
-        scene_file=resolved.scene_usd_path,
-        scene_start=resolved.tested_config.scene_start,
-    )
-    resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
-    resolved.tested_config.declarations = [_declaration(spec) for spec in [*specs, *declared]]
-    started: list = []
-    links: list = []
+    vehicle_usd.stage = stage
+    vehicle_usd.stage_data = stage_data
     try:
-        # Every serial link exists before any peer starts, so each end's path is a device when its peer opens it.
-        links, ends = _serial_links(declared, read_serial_lines(stage_data))
-        connections = read_connections(stage_data)
-        # The build makes each peer before any starts, so a peer that fails its own check fails the run first.
-        made = [
-            _make_peer(
-                spec.cls,
-                base_ctx.for_prim(
-                    spec.prim,
-                    instance_name=spec.cls.name,
-                    inputs=connections.get(spec.prim, {}),
-                    serial=ends.get(spec.prim, {}),
-                    pin=peer_pins[spec.cls.name],
-                ),
-                spec.kwargs,
-            )
-            for spec in declared
-        ]
-        needed = {
-            name: _make_peer(
-                cls,
-                base_ctx.for_prim(None, instance_name=cls.name, pin=peer_pins[cls.name]),
-                {},
-            )
-            for name, cls in required_peers.items()
-        }
-        # What a class requires starts first: the render stage populates while the declared peers build and the
-        # physics compiles.
-        for peer in needed.values():
-            _start(peer, started)
-        # A declared peer starts here, before the assembly: PX4's start builds PX4 incrementally, which must
-        # stay outside the sim's preroll window, GH #39, and PX4 boots while the physics compiles.
-        for peer in made:
-            _start(peer, started)
-        # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
-        return build_loop(
-            label,
-            cfg,
-            vehicle_usd=vehicle_usd,
-            roles=roles,
-            specs=specs,
-            stage_data=stage_data,
-            build_ctx=base_ctx,
-            instance=run_instance,
-            # The serial links close with the peers, and the run's instance stays held until the loop has stopped
-            # every peer.
-            peers=[*started, *links, *([claim] if claim is not None else [])],
-            peer_links=needed,
-            peer_inputs={spec.prim: peer for spec, peer in zip(declared, made, strict=True)},
-            connections=connections,
-            rerun=sink is None and (launch.output.log or launch.output.view),
-            viewer=launch.output.view,
-            debug=launch.output.debug,
-            sink=sink,
-            preroll_timeout=preroll_timeout,
-            max_steps=launch.runtime.max_steps,
-            # The viewer's Settings tab shows the tested-config receipt, "every input that affects the
-            # simulation" per config.receipt, so a recording says what produced it.
-            settings=resolved.tested_config.model_dump(mode="json"),
-            components=registry,
-            record_to_rrd=str(logs / "nexus.rrd"),
+        specs, declared = resolve_declarations(stage_data, registry)
+        roles = {role: scope_specs(stage_data, role, registry, specs=specs) for role in SCOPE_ROLES}
+        required_peers = _required(specs, registry)
+        # Every pin file beside a catalog names a peer the install knows, one shipped, one whose schema the registry
+        # maps, or one the run starts, and the pin of each peer the run starts is in its form, before any peer starts,
+        # so a stale or broken pin file fails each run, not only the runs of its peer.
+        layers = resolved.tested_config.catalogs
+        classes = [spec.cls for spec in declared] + list(required_peers.values())
+        registered = {peer for schema, peer in peer_names().items() if schema in registry}
+        pins.check(layers, sorted({*pins.shipped(), *registered, *(cls.name for cls in classes)}))
+        found = {cls.name: (cls, pins.resolve(cls.name, layers)) for cls in classes}
+        peer_pins = {name: cls.check_pin(pin) if pin is not None else None for name, (cls, pin) in found.items()}
+        _check_clocks(classes, launch.runtime.rtf)
+        # Every file the run writes lands in one folder: the recording and each peer's logs.
+        logs = run_folder(run_dir)
+        # The run numbers every address its declared peers use from one instance; with none, an autopilot started
+        # elsewhere dials instance 0's.
+        claim = instance.claim(spec.cls for spec in declared) if declared else None
+        run_instance = claim.instance if claim is not None else 0
+        resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
+        base_ctx = BuildContext(
+            stage=stage,
+            run_instance=run_instance,
+            run_dir=logs,
+            cache_dir=resolved_cache,
+            clean=launch.runtime.clean,
+            pins=dict(peer_pins),
+            files=tuple(run_files(usd, resolved.scene_usd_path)),
+            vehicle_file=usd,
+            scene_file=resolved.scene_usd_path,
+            scene_start=resolved.tested_config.scene_start,
         )
-    except BaseException:
-        # The loop never took the peers over, so they stop here, and the instance is free again.
-        _stop_all([*started, *links, *([claim] if claim is not None else [])])
-        raise
+        resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
+        resolved.tested_config.declarations = [_declaration(spec) for spec in [*specs, *declared]]
+        started: list = []
+        links: list = []
+        try:
+            # Every serial link exists before any peer starts, so each end's path is a device when its peer opens it.
+            links, ends = _serial_links(declared, read_serial_lines(stage_data))
+            connections = read_connections(stage_data)
+            # The build makes each peer before any starts, so a peer that fails its own check fails the run first.
+            made = [
+                _make_peer(
+                    spec.cls,
+                    base_ctx.for_prim(
+                        spec.prim,
+                        instance_name=spec.cls.name,
+                        inputs=connections.get(spec.prim, {}),
+                        serial=ends.get(spec.prim, {}),
+                        pin=peer_pins[spec.cls.name],
+                    ),
+                    spec.kwargs,
+                )
+                for spec in declared
+            ]
+            needed = {
+                name: _make_peer(
+                    cls,
+                    base_ctx.for_prim(None, instance_name=cls.name, pin=peer_pins[cls.name]),
+                    {},
+                )
+                for name, cls in required_peers.items()
+            }
+            # What a class requires starts first: the render stage populates while physics and scope components build.
+            for peer in needed.values():
+                _start(peer, started)
+            # Build physics (when the stage declares rigid bodies) and construct all scope components before
+            # starting declared peers so invalid declarations fail before PX4 starts or clean=True clears its store.
+            physics = build_physics(label, cfg, vehicle_usd) if stage_data.has_rigid_bodies else None
+            seedtree = SeedTree(cfg.get("seed", 42))
+            role_ctx = base_ctx.with_model(physics.model) if physics is not None else base_ctx
+            built = {
+                role: [
+                    build_component(
+                        spec,
+                        role_ctx.for_prim(
+                            spec.prim,
+                            seed=seedtree.seed_for(spec.prim),
+                            inputs=connections.get(spec.prim, {}),
+                        ),
+                    )
+                    for spec in role_specs
+                ]
+                for role, role_specs in roles.items()
+            }
+            # A declared peer starts here, before the assembly: PX4's start builds PX4 incrementally, which must
+            # stay outside the sim's preroll window, GH #39.
+            for peer in made:
+                _start(peer, started)
+            # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
+            return build_loop(
+                label,
+                cfg,
+                vehicle_usd=vehicle_usd,
+                controllers=built["controller"],
+                estimators=built["estimator"],
+                guidances=built["guidance"],
+                specs=specs,
+                stage_data=stage_data,
+                build_ctx=base_ctx,
+                instance=run_instance,
+                # The serial links close with the peers, and the run's instance stays held until the loop has stopped
+                # every peer.
+                peers=[*started, *links, *([claim] if claim is not None else [])],
+                peer_links=needed,
+                peer_inputs={spec.prim: peer for spec, peer in zip(declared, made, strict=True)},
+                connections=connections,
+                prims={
+                    spec.prim: component
+                    for role, role_specs in roles.items()
+                    for spec, component in zip(role_specs, built[role], strict=True)
+                },
+                rerun=sink is None and (launch.output.log or launch.output.view),
+                viewer=launch.output.view,
+                debug=launch.output.debug,
+                sink=sink,
+                preroll_timeout=preroll_timeout,
+                max_steps=launch.runtime.max_steps,
+                # The viewer's Settings tab shows the tested-config receipt, "every input that affects the
+                # simulation" per config.receipt, so a recording says what produced it.
+                settings=resolved.tested_config.model_dump(mode="json"),
+                components=registry,
+                record_to_rrd=str(logs / "nexus.rrd"),
+                physics=physics,
+            )
+        except BaseException:
+            # The loop never took the peers over, so they stop here, and the instance is free again.
+            _stop_all([*started, *links, *([claim] if claim is not None else [])])
+            raise
+    finally:
+        # Release build-only stage references so OpenUSD doesn't cache live file-backed layers across runs.
+        vehicle_usd.stage = None
+        vehicle_usd.stage_data = None
+        vehicle_usd._rotors_cache = None
 
 
-def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> tuple[dict, list]:
+def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stage_data=None) -> tuple[dict, list]:
     """What the vehicle's sensors require by name, made and started once as :func:`build_from_launch` does, such
     as the render stage the RTX sensors require, for an assembly that builds its own loop.
 
@@ -300,6 +333,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
         cfg: The scenario config, carrying the resolved scene and its start.
         components: The registry that resolves the vehicle's schemas and the names a class requires; ``None`` takes
             the install's.
+        stage_data: Optional pre-parsed :class:`~nexus_uav._src.usd.reader.StageData` for single-pass reuse.
 
     Returns:
         What the sensors require, by name, and what the run started, to stop with it; both empty for a vehicle
@@ -313,9 +347,11 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None) -> t
 
     registry = components if components is not None else Registry()
     usd = vehicle_usd.cfg["usd_path"]
-    data = read_stage(vehicle_usd.stage if vehicle_usd.stage is not None else usd)
-    if vehicle_usd.stage is None:
-        vehicle_usd.stage = data.stage
+    data = (
+        stage_data
+        if stage_data is not None
+        else read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd)
+    )
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
         return {}, []
@@ -360,15 +396,13 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
 
     registry = components if components is not None else Registry()
     usd = vehicle_usd.cfg["usd_path"]
-    data = read_stage(vehicle_usd.stage if vehicle_usd.stage is not None else usd)
-    if vehicle_usd.stage is None:
-        vehicle_usd.stage = data.stage
+    data = read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd)
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
         return [], {}, []
     ctx = BuildContext(stage=data.stage, model=physics.model, run_instance=0, vehicle_file=usd)
     sensors = build_sensors(specs, build_ctx=ctx, seedtree=SeedTree(cfg.get("seed", 42)))
-    needed, started = required(vehicle_usd, cfg, components=registry)
+    needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data)
     return sensors, needed, started
 
 
@@ -475,10 +509,15 @@ def _make_peer(cls: type, ctx: BuildContext, attrs: dict):
     """Construct a peer uniformly via ``cls.from_usd(ctx, attrs)``.
 
     Raises:
+        TypeError: The peer class doesn't define ``from_usd(ctx, attrs)``.
         ValueError: The peer rejects its schema attributes; message includes ``ctx.prim_path``.
     """
+    factory = getattr(cls, "from_usd", None)
+    if not callable(factory):
+        who = f"{ctx.prim_path}: " if ctx.prim_path else ""
+        raise TypeError(f"{who}{cls.__name__} must implement from_usd(ctx, attrs) per the Peer contract")
     try:
-        return cls.from_usd(ctx, attrs)
+        return factory(ctx, attrs)
     except ValueError as exc:
         raise ValueError(f"{ctx.prim_path}: {exc}" if ctx.prim_path else str(exc)) from exc
 

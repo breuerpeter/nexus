@@ -43,7 +43,7 @@ def scope_specs(
     data = read_stage(source)
     stage = data.stage
     default = stage.GetDefaultPrim().GetPath()  # empty with no default prim
-    root = str(default) or str(source)
+    root = str(default) or stage.GetRootLayer().identifier or str(source)
     all_specs = specs if specs is not None else resolve_components(data, registry)
     role_specs = [spec for spec in all_specs if spec.role == role]
     on: dict[str, str] = {}  # the schema of `role` each prim applies

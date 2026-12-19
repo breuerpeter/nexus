@@ -121,6 +121,7 @@ class StageData:
     declarations: tuple[tuple[str, str, dict[str, Any]], ...]
     connections: dict[str, dict[str, list[str]]]
     serial_targets: dict[str, dict[str, list[str]]]
+    has_rigid_bodies: bool = False
 
 
 def open_stage(source: str | Path | StageData | Any):
@@ -138,7 +139,7 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
     """Traverse a stage once to collect declarations, ``nexus:inputs:*``, and ``nexus:serial:*``."""
     if isinstance(source, StageData):
         return source
-    from pxr import Usd
+    from pxr import Usd, UsdPhysics
 
     stage = open_stage(source)
     registry = Usd.SchemaRegistry()
@@ -146,8 +147,11 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
     declarations: list[tuple[str, str, dict[str, Any]]] = []
     connections: dict[str, dict[str, list[str]]] = {}
     serial_targets: dict[str, dict[str, list[str]]] = {}
+    has_rigid_bodies = False
     # The default predicate skips inactive prims; instance proxies reach into instanced references.
     for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+        if not has_rigid_bodies and prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            has_rigid_bodies = True
         prim_path = str(prim.GetPath())
         applied = prim.GetAppliedSchemas()
         _fail_unread_version(prim, applied, retired)
@@ -182,6 +186,7 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
         declarations=tuple(declarations),
         connections=connections,
         serial_targets=serial_targets,
+        has_rigid_bodies=has_rigid_bodies,
     )
 
 

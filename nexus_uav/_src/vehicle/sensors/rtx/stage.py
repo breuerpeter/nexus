@@ -197,7 +197,9 @@ class RenderStage:
         """
         from pxr import Usd
 
-        self.vehicle_stage = self._stage_hint if self._stage_hint is not None else Usd.Stage.Open(self.vehicle_file)
+        hint = self._stage_hint
+        self._stage_hint = None
+        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
         for prim in self.vehicle_stage.Traverse():
             names = applied(prim)
             if LIDAR_SCHEMA in names and SCAN_SCHEMA not in names:
@@ -314,6 +316,8 @@ class RenderStage:
 
     def stop(self) -> None:
         """Release the stage binding, the stage and the renderer. Idempotent, and never raises: it runs in teardown."""
+        self._stage_hint = None
+        self.vehicle_stage = None
         if self._renderer is None:
             return
         try:

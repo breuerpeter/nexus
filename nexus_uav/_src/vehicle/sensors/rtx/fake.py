@@ -70,7 +70,9 @@ class RenderStageFake:
     def start(self) -> None:
         from pxr import Usd
 
-        self.vehicle_stage = self._stage_hint if self._stage_hint is not None else Usd.Stage.Open(self.vehicle_file)
+        hint = self._stage_hint
+        self._stage_hint = None
+        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
         self._up = True
 
     def alive(self) -> bool:
@@ -78,6 +80,8 @@ class RenderStageFake:
 
     def stop(self) -> None:
         self._up = False
+        self._stage_hint = None
+        self.vehicle_stage = None
 
     def add(self, sensor) -> None:
         """Take `sensor`, which the fake answers at each of its due ticks."""
