@@ -13,7 +13,7 @@ assert _SPEC is not None and _SPEC.loader is not None
 _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 
-_EGRESS = [{"IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]
+_EGRESS = [{"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}]
 
 
 def _fake_aws(*, tagged_sgs: list[dict], default_sgs: list[dict]):
@@ -118,6 +118,39 @@ def test_tagged_security_group_with_inbound_rules_is_skipped_for_zero_ingress_gr
 
     assert [c["securityGroupId"] for c in candidates] == ["sg-zzz-zero-ingress", "sg-zzz-zero-ingress"]
     assert any("sg-000-open-ssh" in msg for msg in warnings)
+
+
+def test_tagged_security_group_without_outbound_https_is_skipped():
+    """Discovery skips a zero-ingress tagged group allowing only port 53 in favor of one allowing outbound HTTPS."""
+    aws_call, _ = _fake_aws(
+        tagged_sgs=[
+            {
+                "GroupId": "sg-000-dns-only",
+                "VpcId": "vpc-1",
+                "IpPermissions": [],
+                "IpPermissionsEgress": [
+                    {"IpProtocol": "udp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+                ],
+            },
+            {
+                "GroupId": "sg-zzz-https",
+                "VpcId": "vpc-1",
+                "IpPermissions": [],
+                "IpPermissionsEgress": [
+                    {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+                ],
+            },
+        ],
+        default_sgs=[{"GroupId": "sg-default", "VpcId": "vpc-1", "IpPermissionsEgress": _EGRESS}],
+    )
+    warnings: list[str] = []
+
+    candidates = _MOD.discover_candidates(
+        ["us-west-2"], "g5.2xlarge", "runner-opt-in", aws_call=aws_call, warn=warnings.append
+    )
+
+    assert [c["securityGroupId"] for c in candidates] == ["sg-zzz-https", "sg-zzz-https"]
+    assert any("sg-000-dns-only" in msg for msg in warnings)
 
 
 def test_untagged_mode_keeps_default_vpc_security_group_discovery():
