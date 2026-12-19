@@ -215,9 +215,10 @@ def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cp
 
 
 def test_edited_local_vehicle_file_reloads_cleanly_while_previous_sim_stays_alive(tmp_path, warp_cpu):
-    """Releasing build-only USD stage references allows editing a local file in place across runs."""
+    """Editing a local USD file in place reloads cleanly even before cyclic GC collects prior Newton visuals."""
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
+    import gc
 
     from nexus_uav import Sim
     from tests.usd import sensor_vehicle as sv
@@ -231,28 +232,34 @@ def test_edited_local_vehicle_file_reloads_cleanly_while_previous_sim_stays_aliv
         )
 
     vehicle_path = Path(sv.vehicle(tmp_path, _cam(8, 6)))
-    sim_one = Sim(
-        str(vehicle_path),
-        scene=sv.SCENE,
-        device="cpu",
-        registry=sv.components(NexusCameraAPI=TestCameraSensor),
-        run_dir=tmp_path / "run_one",
-    )
-    with sim_one:
-        sim_one.step()
-        first_shape = sim_one.read("vehicle/sensors/cam/camera").pixels.shape
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        sim_one = Sim(
+            str(vehicle_path),
+            scene=sv.SCENE,
+            device="cpu",
+            registry=sv.components(NexusCameraAPI=TestCameraSensor),
+            run_dir=tmp_path / "run_one",
+        )
+        with sim_one:
+            sim_one.step()
+            first_shape = sim_one.read("vehicle/sensors/cam/camera").pixels.shape
 
-    # Overwrite the exact same path while sim_one remains alive in memory.
-    sv.vehicle(tmp_path, _cam(16, 12))
-    with Sim(
-        str(vehicle_path),
-        scene=sv.SCENE,
-        device="cpu",
-        registry=sv.components(NexusCameraAPI=TestCameraSensor),
-        run_dir=tmp_path / "run_two",
-    ) as sim_two:
-        sim_two.step()
-        second_shape = sim_two.read("vehicle/sensors/cam/camera").pixels.shape
+        # Overwrite the exact same path while sim_one remains alive and cyclic GC hasn't run.
+        sv.vehicle(tmp_path, _cam(16, 12))
+        with Sim(
+            str(vehicle_path),
+            scene=sv.SCENE,
+            device="cpu",
+            registry=sv.components(NexusCameraAPI=TestCameraSensor),
+            run_dir=tmp_path / "run_two",
+        ) as sim_two:
+            sim_two.step()
+            second_shape = sim_two.read("vehicle/sensors/cam/camera").pixels.shape
+    finally:
+        if was_enabled:
+            gc.enable()
 
     assert first_shape == (6, 8, 3)
     assert second_shape == (12, 16, 3)

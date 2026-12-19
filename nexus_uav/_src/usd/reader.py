@@ -131,7 +131,10 @@ def open_stage(source: str | Path | StageData | Any):
     if isinstance(source, str | Path):
         from pxr import Usd
 
-        return Usd.Stage.Open(str(source), Usd.Stage.LoadAll)
+        stage = Usd.Stage.Open(str(source), Usd.Stage.LoadAll)
+        # Refresh file-backed layers from disk in case an uncollected cycle keeps an older Sdf.Layer cached.
+        stage.Reload()
+        return stage
     return source
 
 
