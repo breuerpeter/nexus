@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.14.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.13.0...nexus-uav-v0.14.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* **peers:** retire the Kit render peer, Cesium scene, and unused trimesh dependency ([#476](https://github.com/breuerpeter/nexus/issues/476))
+* **px4:** a serial line is PX4's one path to a ground station, with explicit serialSlots ([#460](https://github.com/breuerpeter/nexus/issues/460))
+
+### Features
+
+* **ci:** switch public CDN and scope GPU runner OIDC to environments ([#487](https://github.com/breuerpeter/nexus/issues/487)) ([eaea5a5](https://github.com/breuerpeter/nexus/commit/eaea5a548c3e97177500f4558309ff7f7606d8ce))
+* **deps:** upgrade to Newton 1.9.0, Warp 1.20.1, ovnewton 0.3.0, ovrtx 0.7, and Isaac Lab 3.1.0 ([#481](https://github.com/breuerpeter/nexus/issues/481)) ([92beb5e](https://github.com/breuerpeter/nexus/commit/92beb5e59593a6fd432ea89ebb22fcf6447e5019))
+* **px4:** a serial line is PX4's one path to a ground station, with explicit serialSlots ([#460](https://github.com/breuerpeter/nexus/issues/460)) ([67286f9](https://github.com/breuerpeter/nexus/commit/67286f9d9933f5c1e51c70de8b4f82dad8cbd551))
+
+
+### Bug Fixes
+
+* **physics:** enable CPU MuJoCo-C, harden PX4 wire checks, and detect exited peers ([#475](https://github.com/breuerpeter/nexus/issues/475)) ([fa10983](https://github.com/breuerpeter/nexus/commit/fa10983b31faabd197ea4546c77d8035b68a2299))
+* **px4:** bump the PX4 pin to breuerpeter/newton @ 87669eb9a77b ([#472](https://github.com/breuerpeter/nexus/issues/472)) ([4be525f](https://github.com/breuerpeter/nexus/commit/4be525f418df5264ce7a8df09034d5508879548d))
+* **tests:** stop Px4Fake thread in failed-build cleanup test ([#482](https://github.com/breuerpeter/nexus/issues/482)) ([52e6452](https://github.com/breuerpeter/nexus/commit/52e645212353be08ed9d394f26c03ba9ab6a15e1))
+
+
+### Code Refactoring
+
+* **peers:** retire the Kit render peer, Cesium scene, and unused trimesh dependency ([#476](https://github.com/breuerpeter/nexus/issues/476)) ([4bbbc85](https://github.com/breuerpeter/nexus/commit/4bbbc855b737358ce4d6d42d16e3da19aebb0797))
+
 ## [0.13.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.12.0...nexus-uav-v0.13.0) (2026-12-17)
 
 
