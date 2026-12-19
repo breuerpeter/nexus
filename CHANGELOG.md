@@ -5,6 +5,7 @@
 
 ### ⚠ BREAKING CHANGES
 
+* **deps:** Warp 1.20.1 (Warp 1.18+) requires an NVIDIA R580-series driver or newer and a Turing-architecture GPU or newer ([#481](https://github.com/breuerpeter/nexus/issues/481))
 * **peers:** retire the Kit render peer, Cesium scene, and unused trimesh dependency ([#476](https://github.com/breuerpeter/nexus/issues/476))
 * **px4:** a serial line is PX4's one path to a ground station, with explicit serialSlots ([#460](https://github.com/breuerpeter/nexus/issues/460))
 
