@@ -1,7 +1,7 @@
 # Render adapters and Kit retirement
 
 Status: accepted.
-Rollout: Kit retirement and in-process `ovrtx` rendering landed. The CPU test-camera stand-in and Newton `SensorCamera` adapter remain planned across Waves 1 and 2.
+Rollout: Kit retirement, in-process `ovrtx` rendering, and the CPU `TestCameraSensor` stand-in landed. The Newton `SensorCamera` adapter remains planned for Wave 2.
 
 ## Context
 
@@ -11,7 +11,7 @@ Maintaining the Omniverse Kit container carried bespoke bridge code, a heavy run
 
 Retire the Omniverse Kit renderer and keep rendering modular through the existing `Component` contract and focused adapters, extracting a shared protocol only once two real adapters exist and show what they share:
 
-- **CPU test camera:** a stand-in `Component` in the camera role that generates synthetic frames for protocol and streaming tests on standard CPU runners.
+- **CPU test camera:** `TestCameraSensor`, a stand-in `Component` in the sensor role that generates synthetic frames for protocol and streaming tests on standard CPU runners.
 - **Photorealistic RTX adapter:** in-process `ovnewton`, `ovstage`, and `ovrtx` for color, depth, thermal imaging, 3D Gaussian splats, and physical multi-return LiDAR. Restoring manual pose sync stays a future contingency if `ovnewton` blocks an upgrade.
 - **Fast batched ray-casting adapter:** one adapter around Newton's `SensorCamera`, where `OptiX` via `warp-optix~=0.3.2` is its `backend` argument, `"warp"` or `"optix"`, for high-throughput multi-environment RL and geometric LiDAR.
 

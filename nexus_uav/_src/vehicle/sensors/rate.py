@@ -25,6 +25,11 @@ def checked_rate(rate: float, where: str) -> float:
     return rate
 
 
+def is_due(elapsed_ns: int, taken: int, rate: float) -> bool:
+    """Host counterpart of :func:`due` using the same float64 threshold without Warp."""
+    return taken == 0 or rate <= 0.0 or float(elapsed_ns) * rate >= float(taken) * 1.0e9
+
+
 @wp.func
 def due(elapsed: wp.int64, taken: int, rate: wp.float64) -> bool:
     """Whether a sensor at `rate` hertz that has taken `taken` samples has its next one due `elapsed`

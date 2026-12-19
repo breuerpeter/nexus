@@ -24,3 +24,10 @@ builds it, and a [peer](../../design/concepts.md#peer) is a process the run star
 ::: nexus_uav.Peer
 ::: nexus_uav.ContainerPeer
 ::: nexus_uav.ensure_image
+
+## Test camera sensor
+
+Map `NexusCameraAPI` to `TestCameraSensor` in a `Registry` to generate deterministic synthetic
+frames on CPU without an `ovrtx` render stage, a GPU, or Rerun.
+
+::: nexus_uav.TestCameraSensor
