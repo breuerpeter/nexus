@@ -56,7 +56,7 @@ These stances shape everything else and are load-bearing across the codebase:
   every use.
 - **One loop, optional in-process RTX rendering.** Every run's loop runs in one process on the host,
   rendered or not, and it's the authority for CI and determinism. A vehicle that authors RTX sensors
-  renders them in the [render stage](concepts.md#render-stage) through `ovrtx` and `ovstage`, the
+  renders them in the [render stage](concepts.md#render-stage) through `ovnewton`, `ovstage`, and `ovrtx`, the
   optional extra `nexus-uav[rtx]`. No nexus module imports Isaac Sim or Omniverse Kit.
 - **Neutral USD is the single vehicle and scene authority.** A vehicle is one OpenUSD model,
   authored once, carrying geometry, mass, rotor joints, motor and propeller parameters, and the

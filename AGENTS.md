@@ -9,11 +9,11 @@ Native `AGENTS.md` loading works out of the box on tested baselines `Claude Code
 
 - Never rebuild physics solvers, stage sync, or ray tracers that Newton, `ovnewton`, `ovrtx`, or Isaac Lab already offer.
 - Never add Omniverse Kit, streamed globe clients, or private downstream vendor names, addresses, or credentials.
-- Never pull transport, container, renderer, or ML libraries into core protocols. Today `pymavlink`, `docker`, and `rerun-sdk` remain dependencies in [`pyproject.toml`](pyproject.toml) until Wave 2 moves them into separate packages, while `ovnewton`, `ovrtx`, `ovstage`, and `torch` stay optional extras and GPLv3 `evo` stays in the `ci` dependency group only.
+- Never pull transport, container, renderer, or ML libraries into core protocols. Today `pymavlink`, `docker`, `rerun-sdk`, and `ulog-rrd` remain base dependencies in [`pyproject.toml`](pyproject.toml) until Wave 2 moves them into optional extras, while `ovnewton`, `ovrtx`, `ovstage`, and `torch` stay optional extras and GPLv3 `evo` stays in the `ci` dependency group only.
 
 ## Current layout
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.md](docs/decisions/001-workspace-split.md) for the planned workspace split. Current tree covering implementation packages, top-level modules, and scripts:
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.md](docs/decisions/001-workspace-split.md) for planned package boundaries and optional extras. Current tree covering implementation packages, top-level modules, and scripts:
 
 | Path | Owns |
 |---|---|

@@ -166,8 +166,8 @@ nav:
     - Real system ↔ simulation: design/real-vs-sim.md
     - Conventions: design/conventions.md
     - Decisions:
-      - Workspace package split: decisions/001-workspace-split.md
-      - Pluggable render backends: decisions/002-render-backends.md
+      - Package boundaries and optional extras: decisions/001-workspace-split.md
+      - Render adapters and Kit retirement: decisions/002-render-backends.md
       - CPU-first label-free CI: decisions/003-cpu-first-ci.md
       - PX4 bridge strategy: decisions/004-px4-bridge-strategy.md
   - Reference:

@@ -68,6 +68,7 @@ SNS
 # Domain words the spelling dictionary lacks
 waypoints?
 quadrotor
+multirotor
 lidar
 prims?
 setpoints?
