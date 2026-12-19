@@ -7,7 +7,7 @@ which an estimator writes, never from the physics state. It writes a changed set
 ``setpoint``, which the controller reads, in
 place between graph replays, so a captured graph stays valid, per the capture contract, and the
 controller reads the setpoint on that tick. The stage sets ``Tick.done`` when the mission is over, and
-the loop ends the run. Logging is component-owned: the loop hands over the Logger scoped to the
+the loop ends the run. Logging is component-owned: the loop hands over the scoped overlay logger for the
 guidance's path, and the guidance emits its own rows, ``waypoints/wp_<i>`` and ``reference``, when the
 mission changes, on set, advance or plan. Rerun shows the last value per entity path, so logging only on
 change is enough.
@@ -49,8 +49,8 @@ class Guidance(Component):
         # signal, and whether the mission is over.
         self._commanded: Setpoint | None = None
         self._done = False
-        # Component-owned logging: the loop hands over the Logger, None when off, which is the
-        # gate, and sets the timeline at tick start, so an emitter just hands data to the Logger.
+        # Component-owned logging: the loop hands over a scoped overlay logger, None when off, which is the
+        # gate, and sets the timeline at tick start, so an emitter just hands data to it.
         self._logger = None
 
     # -- the stage the loop calls ----------------------------------------------------
@@ -90,7 +90,7 @@ class Guidance(Component):
 
     # -- component-owned logging ---------------------------------------------------
     def set_logger(self, logger) -> None:
-        """The loop hands over the Logger, scoped to the guidance's path, or ``None`` when off: the
+        """The loop hands over a scoped overlay logger for the guidance's path, or ``None`` when off: the
         gate for the markers. Each emitter names only its own row.
         """
         self._logger = logger

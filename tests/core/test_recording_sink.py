@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -610,3 +611,173 @@ def test_rerun_sink_registers_frustum_on_first_frame_when_connect_dimensions_mis
         assert "sim/vehicle/sensors/cam" in sink._cameras
     finally:
         sink.close()
+
+
+def test_teardown_flushes_uncommitted_device_row_on_interrupt():
+    """Teardown flushes a row already written on device even if SIGTERM interrupts before commit()."""
+    flushed_counts: list[int] = []
+
+    class _CountingSink(_MemorySink):
+        def write_block(self, histories, start: int, stop: int | None = None) -> None:
+            flushed_counts.append(int(histories["vehicle/val"].arrays(start, stop)["t"].size))
+            super().write_block(histories, start, stop)
+
+    sink = _CountingSink()
+    rec = Recorder(staging=2)
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        sink=sink,
+        recorder=rec,
+        max_steps=5,
+    )
+    orig_commit = loop._commit
+    calls = 0
+
+    def _interrupt_on_third_commit() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise KeyboardInterrupt
+        orig_commit()
+
+    loop._commit = _interrupt_on_third_commit  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        loop.run()
+
+    # Start + tick 1 drained [0, 2); tick 2 ran record() (counter == 3) before KeyboardInterrupt hit _commit().
+    assert rec.rows == 2 and rec.recorded_rows() == 3
+    assert [(s, e) for s, e, *_ in sink.blocks] == [(0, 2), (2, None)]
+    assert flushed_counts == [2, 1] and sink.stopped
+
+
+def test_waiting_sensor_defers_start_stage_overlay_writes_until_after_on_start_and_set_time():
+    """Start-stage overlay calls never hit the sink before on_start + set_time when a sensor waits to connect."""
+
+    class _WaitingCam(Component):
+        name = "peer_cam"
+
+        def __init__(self) -> None:
+            self.attached = False
+            self.out = Signal("camera", nx.Image)
+
+        def recording_metadata(self):
+            return {"kind": "cameras", "name": self.name, "width": 4, "height": 4}
+
+        def stages(self) -> list[Stage]:
+            def _step(tick):
+                self.out.write(nx.Image(pixels=np.zeros((4, 4, 3), dtype=np.uint8), time=float(tick.t.sim_time)))
+                self.attached = True
+
+            return [Stage("capture", "host", _step, writes=(self.out,))]
+
+    class _OverlayGuidance(Component):
+        name = "mission"
+
+        def __init__(self) -> None:
+            self._logger = None
+            self._sp = Signal("setpoint", object)
+
+        def set_logger(self, scoped) -> None:
+            self._logger = scoped
+
+        def stages(self) -> list[Stage]:
+            def _run(tick):
+                self._sp.write(float(tick.t.step_index))
+                if self._logger is not None:
+                    self._logger.log_points(f"wp_{tick.t.step_index}", [[0.0, 0.0, float(tick.t.step_index)]])
+
+            return [Stage("guide", "host", _run, writes=(self._sp,))]
+
+    class _SetpointController(Component):
+        def __init__(self) -> None:
+            self._sp = Signal("setpoint", object)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act", "host", lambda tick: True, reads=(self._sp,))]
+
+    class _OverlaySink(_MemorySink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.events: list[str] = []
+
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            self.events.append("on_start")
+            super().on_start(settings=settings, sensors=sensors)
+
+        def set_time(self, sim_time: float) -> None:
+            assert self.started, "set_time called before on_start"
+            self.events.append(f"set_time:{sim_time:.3f}")
+
+        def scoped(self, path: str):
+            sink = self
+
+            class _Scope:
+                debug = False
+
+                def log_points(self, name: str, positions, **kwargs) -> None:
+                    del positions, kwargs
+                    assert sink.started, "overlay write arrived before on_start"
+                    sink.events.append(f"points:{path}/{name}")
+
+            return _Scope()
+
+    sink = _OverlaySink()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[_WaitingCam()],
+        guidances=[_OverlayGuidance()],
+        controllers=[_SetpointController()],
+        sink=sink,
+        recorder=Recorder(staging=10),
+        max_steps=1,
+    )
+    loop.run()
+
+    assert sink.events[:3] == ["on_start", "set_time:0.000", "points:guidance/mission/wp_0"]
+    assert "points:guidance/mission/wp_1" in sink.events and sink.stopped
+
+
+def test_rerun_sink_image_queue_preserves_three_synchronized_cameras(tmp_path, monkeypatch):
+    """Three synchronized cameras queued while the encode worker is busy never evict each other."""
+    pytest.importorskip("rerun")
+    import rerun as rr
+
+    from nexus_uav import RerunRecordingSink
+
+    sink = RerunRecordingSink(None, serve=False, record_to_rrd=str(tmp_path / "three_cams.rrd"))
+    cams = [f"sim/vehicle/sensors/cam{i}/camera" for i in range(3)]
+    first_started = threading.Event()
+    release = threading.Event()
+    logged: list[tuple[str, float | None]] = []
+    cur_time = {"t": None}
+
+    def _track_time(_name, *, duration=None, **_kw):
+        cur_time["t"] = duration
+
+    def _track_log(entity, *args, **kwargs):
+        del args, kwargs
+        if entity in cams:
+            if not first_started.is_set():
+                first_started.set()
+                release.wait(timeout=5.0)
+            logged.append((entity, cur_time["t"]))
+
+    monkeypatch.setattr(rr, "set_time", _track_time)
+    monkeypatch.setattr(rr, "log", _track_log)
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    try:
+        # Block the worker on an initial frame, then enqueue all three synchronized cameras at t=0.1.
+        sink.log_image(cams[0], rgb, sim_time=0.0)
+        assert first_started.wait(timeout=5.0)
+        for cam in cams:
+            sink.log_image(cam, rgb, sim_time=0.1)
+        release.set()
+    finally:
+        sink.close()
+
+    at_point_one = {entity for entity, t in logged if t == pytest.approx(0.1)}
+    assert at_point_one == set(cams)

@@ -83,6 +83,26 @@ ROLE_FOLDERS = {
 }
 
 
+class _DeferredScope:
+    """Buffers scoped overlay calls made before a waiting sensor lets ``on_start`` run."""
+
+    def __init__(self, path: str, *, debug: bool = False) -> None:
+        self.path = path
+        self.debug = debug
+        self._calls: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name: str):
+        def _record(*args, **kwargs):
+            self._calls.append((name, args, kwargs))
+
+        return _record
+
+    def flush(self, target) -> None:
+        for name, args, kwargs in self._calls:
+            getattr(target, name)(*args, **kwargs)
+        self._calls.clear()
+
+
 class Loop:
     """Fixed-order, deterministic per-tick driver over typed component boundaries.
 
@@ -476,16 +496,18 @@ class Loop:
         write_error: Exception | None = None
         try:
             self._forward_frames(suppress_errors=True)
-            if self.recorder is not None and self.recorder.rows > self._written:
-                start = self._written
-                self._written = self.recorder.rows
-                try:
-                    self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
-                except Exception as exc:
-                    if suppress_errors:
-                        logger.warning(f"flushing final recording block failed ({exc})")
-                    else:
-                        write_error = exc
+            if self.recorder is not None:
+                pending = self.recorder.recorded_rows()
+                if pending > self._written:
+                    start = self._written
+                    self._written = pending
+                    try:
+                        self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
+                    except Exception as exc:
+                        if suppress_errors:
+                            logger.warning(f"flushing final recording block failed ({exc})")
+                        else:
+                            write_error = exc
         finally:
             self._sink_started = False
             try:
@@ -601,6 +623,14 @@ class Loop:
             self._owners = {id(b.stage): b.component for b in ring}
             waiting = [c for c in components if not c.attached]
             waiting_sensors = any(any(s is w for w in waiting) for s in self.sensors)
+            deferred_scopes: list[tuple[object, _DeferredScope]] = []
+            if waiting_sensors and self.sink is not None and callable(getattr(self.sink, "scoped", None)):
+                debug = bool(getattr(self.sink, "debug", False))
+                for comp in self._loggables:
+                    if (path := self._paths.get(id(comp))) is not None:
+                        proxy = _DeferredScope(path, debug=debug)
+                        comp.set_logger(proxy)
+                        deferred_scopes.append((comp, proxy))
             for c in components:
                 if not any(c is w for w in waiting):
                     c.connect(self._links_for(c))
@@ -628,6 +658,11 @@ class Loop:
             if waiting_sensors:
                 self._start_sink()
                 self._begin_log(tick.t)
+                for comp, proxy in deferred_scopes:
+                    real = self._scoped(proxy.path)
+                    comp.set_logger(real)
+                    if real is not None:
+                        proxy.flush(real)
                 self._forward_frames()
             self._attach(ring, tick, waiting)
             yield from self._loop(segments, graphs, tick, waiting)

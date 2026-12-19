@@ -36,6 +36,7 @@ import logging
 import os
 import queue
 import threading
+from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -63,7 +64,7 @@ LOG_ENTITY = f"{ROOT}/logs"  # a log record lands at <LOG_ENTITY>/<module>
 RTF_ENTITY = f"{ROOT}/run/rtf"  # live real-time-factor readout: a small markdown doc, re-logged ~1 Hz
 SETTINGS_ENTITY = f"{ROOT}/run/settings"  # the run's effective config: one static markdown doc
 PROFILE_ENTITY = f"{ROOT}/run/profile"  # end-of-run stats: steps, Real Time Factor (RTF), the loop profiler's breakdown
-# The Logger writes each declared quantity of a history at sim/<key>/<field>, a Scalars time series, one
+# RerunRecordingSink writes each declared quantity of a history at sim/<key>/<field>, a Scalars time series, one
 # block of columns at a time, so a series costs nothing per tick: a key is the plant's instance path,
 # or a signal's writer path then the signal's name, so the quantities sit beside a component's own rows.
 # The flown path: one segment per row of the base body's history, from the row before to it, which the
@@ -105,7 +106,7 @@ def _default_rrd_path() -> str:
 
 def recording_path(name: str) -> str:
     """Stable path for a named recording, for examples and CI artifacts, under ``recordings/`` in the
-    cache root, which keeps ``.rrd`` files out of the working tree. ``Logger`` creates the parent dir.
+    cache root, which keeps ``.rrd`` files out of the working tree. ``RerunRecordingSink`` creates the parent dir.
     """
     return str(cache_root() / "recordings" / f"{name}.rrd")
 
@@ -140,7 +141,7 @@ def _recording_tabs(recording: dict | None, cameras: dict | None) -> list:
     histories' paths, ``vehicle/body/<name>``, ``vehicle/sensors/<name>``, and so on, so the tabs mirror the
     access surface: ``sim["vehicle/body/body_frd"]`` → Physics ▸ body_frd; ``sim["vehicle/sensors/imu/imu"]`` → Sensors ▸ imu.
 
-    ``recording`` maps a history's key → ``(path, source, [field names])``, from the Logger's first block:
+    ``recording`` maps a history's key → ``(path, source, [field names])``, from the sink's first block:
     the writer's path, whose folder before the instance names the group, and the writing class. Each
     quantity tab is a ``TimeSeriesView`` on its ``sim/<key>/<field>`` entity. ``cameras`` maps a
     registered camera's entity → its source class: cameras are sensors whose one "quantity" is the live
@@ -192,7 +193,7 @@ def _blueprint(
     sits AT its pinhole entity, the camera's own: a 2D view whose root sits higher in the tree than
     a Pinhole makes rerun refuse the image with "Can't visualize 2D content with a pinhole ancestor
     that's embedded within the 2D view" as the error. Registrations arrive over the run, via
-    ``log_camera`` and ``show_recording``, so the Logger re-sends the blueprint then; before any, a plain
+    ``log_camera`` and ``show_recording``, so the sink re-sends the blueprint then; before any, a plain
     First Person View (FPV) placeholder keeps the layout for the standalone path. The scene's 3D eye
     TRACKS the vehicle mesh, so the flight stays centered, and the flown path's entity shows every
     segment from the start of the run to the time cursor, so the trail grows with the vehicle.
@@ -307,7 +308,7 @@ class _RerunHandler(rr.LoggingHandler):
 
 def attach_log_handler() -> None:
     """Tee the ``newton`` logger into the active recording; idempotent. Call after
-    the recording exists; ``Logger`` does this for you.
+    the recording exists; ``RerunRecordingSink`` does this for you.
     """
     if not any(isinstance(h, _RerunHandler) for h in logger.handlers):
         logger.addHandler(_RerunHandler(LOG_ENTITY))
@@ -343,10 +344,12 @@ class RerunRecordingSink:
     ):
         # Camera frames: the producing SENSOR owns the rate, by sim-time decimation; log_image just hands
         # the frame to a background encode worker: the JPEG compress, ~10-20 ms at 720p, must never run
-        # on the lockstep thread, and a newest-wins mailbox drops frames if the encoder falls behind.
+        # on the lockstep thread, and a per-entity bounded mailbox drops stale frames per camera only.
         self._img_log_warned = False
         self._sim_time: float | None = None
-        self._img_queue: queue.Queue | None = None
+        self._img_cond = threading.Condition()
+        self._img_pending: dict[str, deque[tuple[np.ndarray, float | None]]] = {}
+        self._img_closed = False
         self._img_worker = None
         self._serve = serve
         # serve or file, never both: a live gRPC server and a *complete* .rrd can't both come out of
@@ -370,7 +373,7 @@ class RerunRecordingSink:
         # the scene, so no geometry gets registered, and each block writes a Red Green Blue (RGB) axis
         # triad's pose per body from the histories, in _write_axes.
         self._debug = bool(debug)
-        # Each body's label: its key on the Recorder, the leaf of Newton's ``body_label``, so the Logger
+        # Each body's label: its key on the Recorder, the leaf of Newton's ``body_label``, so the sink
         # finds a body's history, and a body's debug frame sits at the entity its series hang off.
         self._body_labels = leaf_keys([str(k) for k in (getattr(model, "body_label", None) or [])])
         self._base = int(base)
@@ -559,7 +562,7 @@ class RerunRecordingSink:
         return {"rrd": self._rrd_path}
 
     def scoped(self, path: str) -> ScopedLogger:
-        """A component's view of this Logger: every row it logs lands under ``sim/<path>``.
+        """A component's view of this sink: every row it logs lands under ``sim/<path>``.
 
         The loop calls this once per component, when it wires the component, so a row costs
         no path lookup.
@@ -570,7 +573,7 @@ class RerunRecordingSink:
         """
         return ScopedLogger(self, _under_root(path))
 
-    # ----- shared log calls: components pass data; the Logger owns all rerun interaction -----
+    # ----- shared log calls: components pass data; RerunRecordingSink owns all rerun interaction -----
     def set_time(self, sim_time: float) -> None:
         """Set the shared ``time`` timeline for this tick, duration-typed: the viewer renders sim
         seconds, not an epoch date. The loop calls it once at tick start,
@@ -1010,24 +1013,26 @@ class RerunRecordingSink:
         """Log one rendered frame, an (H,W,3) uint8 RGB array, to *entity*, the camera's own.
 
         The producing sensor owns the rate, by sim-time decimation; this call is cheap on the lockstep
-        thread: copy the frame + current sim time into a newest-wins mailbox. A background worker does
-        the JPEG compress, q=85, ~30x smaller than raw, since raw 720p ballooned .rrds into the GBs, and the
-        ``rr.log`` with an explicit timeline stamp, because rerun timelines are thread-local. Fault-isolated.
+        thread: copy the frame + current sim time into a per-entity bounded mailbox so concurrent
+        cameras never evict each other. A background worker does the JPEG compress, q=85,
+        ~30x smaller than raw, since raw 720p ballooned .rrds into the GBs, and the ``rr.log`` with an
+        explicit timeline stamp, because rerun timelines are thread-local. Fault-isolated.
         """
+        if self._img_log_warned:
+            return
         try:
-            if self._img_worker is None:
-                self._img_queue = queue.Queue(maxsize=2)
-                self._img_worker = threading.Thread(target=self._img_encode_loop, name="rrd-img", daemon=True)
-                self._img_worker.start()
-            item = (entity, np.ascontiguousarray(rgb), self._sim_time if sim_time is None else float(sim_time))
-            try:
-                self._img_queue.put_nowait(item)
-            except queue.Full:  # encoder behind: drop the oldest, keep the freshest
-                try:
-                    self._img_queue.get_nowait()
-                except queue.Empty:
-                    pass
-                self._img_queue.put_nowait(item)
+            frame = (np.ascontiguousarray(rgb), self._sim_time if sim_time is None else float(sim_time))
+            with self._img_cond:
+                if self._img_worker is None:
+                    self._img_closed = False
+                    self._img_worker = threading.Thread(target=self._img_encode_loop, name="rrd-img", daemon=True)
+                    self._img_worker.start()
+                slot = self._img_pending.get(entity)
+                if slot is None:
+                    slot = deque(maxlen=2)
+                    self._img_pending[entity] = slot
+                slot.append(frame)
+                self._img_cond.notify()
         except Exception as exc:
             if not self._img_log_warned:
                 self._img_log_warned = True
@@ -1035,10 +1040,18 @@ class RerunRecordingSink:
 
     def _img_encode_loop(self) -> None:
         while True:
-            item = self._img_queue.get()
-            if item is None:
-                return
-            entity, rgb, sim_time = item
+            with self._img_cond:
+                while not self._img_pending and not self._img_closed:
+                    self._img_cond.wait()
+                if not self._img_pending:
+                    return
+                entity = next(iter(self._img_pending))
+                slot = self._img_pending[entity]
+                rgb, sim_time = slot.popleft()
+                if not slot:
+                    del self._img_pending[entity]
+                else:
+                    self._img_pending[entity] = self._img_pending.pop(entity)
             try:
                 if sim_time is not None:
                     rr.set_time("time", duration=float(sim_time))  # thread-local timeline
@@ -1047,12 +1060,16 @@ class RerunRecordingSink:
                 if not self._img_log_warned:
                     self._img_log_warned = True
                     logger.warning(f"Rerun image logging disabled: {exc}")
+                with self._img_cond:
+                    self._img_pending.clear()
                 return
 
     def _drain_images(self) -> None:
-        if self._img_worker is not None and self._img_queue is not None:
+        if self._img_worker is not None:
+            with self._img_cond:
+                self._img_closed = True
+                self._img_cond.notify_all()
             try:
-                self._img_queue.put(None, timeout=1.0)  # sentinel
                 self._img_worker.join(timeout=5.0)
             except Exception:
                 pass

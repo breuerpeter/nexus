@@ -1,11 +1,11 @@
-"""The Recorder: every row a run records, read on demand by the host and written in blocks by the Logger.
+"""The Recorder: every row a run records, read on demand by the host and written in blocks by a recording sink.
 
-The read-side twin of logging, ``_src/logging``. Logging hands each component a ``Logger`` and the
-component logs live what has no fixed width: Rerun, host-side. Recording keeps a :class:`History` per
+The read-side twin of logging, ``_src/logging``. Recording sinks can also offer a scoped overlay logger for
+host-side overlays. Recording keeps a :class:`History` per
 device signal a component writes, the plant's bodies and joints among them: a device kernel writes the
 row each tick into a small staging buffer, so the write joins the captured CUDA graph with no host
 readback, and each time the buffer fills the rows drain onto host blocks that grow with the run. The
-host, a script, a test or a CI gate, reads a history on demand, and the Logger writes each drained block
+host, a script, a test or a CI gate, reads a history on demand, and the active sink writes each drained block
 into the recording. No component records itself: the Recorder taps each signal's buffer.
 
 A history's key is its writer's path below the process root, the path its rows take in a recording, then
