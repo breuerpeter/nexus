@@ -148,6 +148,7 @@ def build_from_launch(
     preroll_timeout: float = 30.0,
     components: Registry | None = None,
     run_dir: str | pathlib.Path | None = None,
+    sink=None,
 ) -> Loop:
     """Resolve *launch* and build the run the vehicle declares around its controllers.
 
@@ -158,7 +159,8 @@ def build_from_launch(
     :func:`~nexus_uav._src.core.run_folder.run_folder`; ``None`` takes a new one.
 
     Raises:
-        ValueError: The vehicle declares no controller, a controller, an estimator or a guidance off its
+        ValueError: The caller passes ``sink`` alongside ``launch.output.log`` or ``launch.output.view``, the vehicle
+            declares no controller, a controller, an estimator or a guidance off its
             ``Scope`` or two on one, a schema no class claims, a component schema that states no role or two, a peer that
             fails its own check of the values its schema authors, or a class requires a peer no class
             claims, or a peer's serial line targets a prim that declares no other peer, or two lines reach one
@@ -169,6 +171,8 @@ def build_from_launch(
         RunError: A peer couldn't start, the render stage for RTX sensors or the PX4 peer among them; the
             message names the peer and its error.
     """
+    if sink is not None and (launch.output.log or launch.output.view):
+        raise ValueError("build_from_launch(sink=): pass a custom sink or launch.output.log/view, not both")
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
     if cfg is None:
         cfg = _scenario_from_receipt(resolved.tested_config.runtime)
@@ -236,7 +240,7 @@ def build_from_launch(
         # stay outside the sim's preroll window, GH #39, and PX4 boots while the physics compiles.
         for peer in made:
             _start(peer, started)
-        # output.log/view → the Logger, which writes the .rrd or serves :9876; neither → no recording.
+        # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
         return build_loop(
             label,
             cfg,
@@ -256,9 +260,10 @@ def build_from_launch(
                 for role, specs in roles.items()
                 for spec, component in zip(specs, built[role], strict=True)
             },
-            rerun=launch.output.log or launch.output.view,
+            rerun=sink is None and (launch.output.log or launch.output.view),
             viewer=launch.output.view,
             debug=launch.output.debug,
+            sink=sink,
             preroll_timeout=preroll_timeout,
             max_steps=launch.runtime.max_steps,
             # The viewer's Settings tab shows the tested-config receipt, "every input that affects the

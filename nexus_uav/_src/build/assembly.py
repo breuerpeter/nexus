@@ -41,7 +41,7 @@ class Assembly:
     forces: list  # the force elements the vehicle declares, each rotor's propeller among them
     sensors: list
     controllers: list
-    logger: Any  # the Rerun sink, or None for no recording
+    sink: Any  # the recording sink, or None for no recording
     prims: dict  # the declared components on each prim, by the prim's path, for the vehicle's connections
 
 
@@ -93,6 +93,7 @@ def assemble(
     components=None,
     settings: dict | None = None,
     record_to_rrd: str | None = None,
+    sink=None,
     instance: int = 0,
 ) -> Assembly:
     """Assemble the shared core components around the constructed ``physics`` and the
@@ -125,12 +126,11 @@ def assemble(
     # The central Rerun recording, §10: built here because it needs the physics Model; the import is
     # lazy so rerun is only pulled in when logging is on. Resilient: a logging stack that fails to
     # build must never block the flight; warn and fly without the sink.
-    sink = None
-    if rerun:
+    if sink is None and rerun:
         try:
-            from nexus_uav._src.logging import build_logger
+            from nexus_uav._src.logging import build_rerun_sink
 
-            sink = build_logger(
+            sink = build_rerun_sink(
                 physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
                 settings=settings,
             )  # fmt: skip
@@ -147,7 +147,7 @@ def assemble(
         forces=forces,
         sensors=sensors,
         controllers=list(controllers),
-        logger=sink,
+        sink=sink,
         prims=_by_prim([*zip([spec.prim for spec in specs], sensors, strict=True), *((s.prim, c) for s, c in built)]),
     )
 
@@ -302,6 +302,7 @@ def build_loop(
     settings: dict | None = None,
     components=None,
     record_to_rrd: str | None = None,
+    sink=None,
     instance: int = 0,
     physics=None,
 ) -> Loop:
@@ -338,7 +339,7 @@ def build_loop(
     a = assemble(
         physics, vehicle_usd, cfg,
         controllers=controllers, rerun=rerun, viewer=viewer, debug=debug, components=components, settings=settings,
-        record_to_rrd=record_to_rrd, instance=instance,
+        record_to_rrd=record_to_rrd, sink=sink, instance=instance,
     )  # fmt: skip
     by_prim = {**a.prims, **{prim: [component] for prim, component in (prims or {}).items()}}
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
@@ -378,7 +379,7 @@ def build_loop(
         controllers=a.controllers,
         estimators=estimators,
         guidances=guidances,
-        logger=a.logger,
+        sink=a.sink,
         recorder=Recorder(),
         links=dict(peer_links or {}),
         peers=peers,

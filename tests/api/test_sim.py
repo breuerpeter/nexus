@@ -66,7 +66,8 @@ class _FakeOrch:
         while self.step():
             pass
 
-    def close(self):  # the step-driven teardown, which closes the tick generator
+    def close(self, *, suppress_sink_errors: bool = False):  # the step-driven teardown, which closes the tick generator
+        del suppress_sink_errors
         self.closed = True
 
     def _close_logs(self):  # the logging teardown for a Sim entered but never driven
@@ -170,7 +171,7 @@ class _SetpointOrch:
         self.guidances = []
         self.physics = _FakePhysics()
         self.clock = _FakeClock()
-        self.logger = None
+        self.sink = None
         self.recorder = None
         self.on_tick = None
         self.run_stats = {}
@@ -183,7 +184,8 @@ class _SetpointOrch:
     def add_loggable(self, component, path):  # the loop's loggable registration, a no-op in the mock
         pass
 
-    def close(self):  # the step and run teardown, a no-op in this mock
+    def close(self, *, suppress_sink_errors: bool = False):  # the step and run teardown, a no-op in this mock
+        del suppress_sink_errors
         pass
 
     def run(self):

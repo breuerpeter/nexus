@@ -7,10 +7,12 @@ vehicle names it, the sensor's class requires it by the name ``ovrtx``, and the 
 the sensor the render stage at ``connect``, where the sensor reads its prim from the vehicle's stage, its mount and
 a camera its optics, and asks the render stage for a render product of its own. Each sensor decimates to its
 declared rate on sim time. At a due tick the render stage renders the tick's poses, and the sensor writes the frame
-to its output signal, stamped with the tick's sim time, and logs it here on the host.
+to its output signal, stamped with the tick's sim time; the loop forwards it to any active recording sink.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import numpy as np
 import warp as wp
@@ -67,12 +69,10 @@ class RtxMountedSensor(Component):
         self.rate = due_rule.checked_rate(rate, path)
         self.out = out
         self._link = None
-        self._logger = None
         self._local = None  # the authored mount, a row-vector Gf.Matrix4d, read at connect
         self.mount: np.ndarray | None = None
         self._start: int | None = None  # the sim time of the first frame, nanoseconds
         self._taken = 0  # how many frames the sensor has taken
-        self._now = 0.0  # the tick in progress: an emit logs at the time its frame shows, then restores it
         logger.info(f"{type(self).__name__}: {self.path} @{self.rate:.0f}Hz -> sensors/{self.name} (body[{self.body}])")
 
     def connect(self, links) -> None:
@@ -95,25 +95,29 @@ class RtxMountedSensor(Component):
         self._local = UsdGeom.Xformable(prim).GetLocalTransformation()
         self.mount = np.array(self._local, dtype=np.float64)
         self._read_prim(prim)
-        if self._logger is not None and getattr(self._logger, "debug", False) and self.KIND != "cameras":
-            try:
-                loc = self._local  # row-vector Gf: the fixed mount transform relative to the body
-                self._logger.log_static_frame(
-                    "frame",
-                    [loc[3][0], loc[3][1], loc[3][2]],
-                    [[loc[i][j] for j in range(3)] for i in range(3)],
-                    label=self.name,
-                )
-            except Exception as exc:
-                logger.warning(f"{type(self).__name__} {self.name}: static frame logging unavailable: {exc!r}")
         self._link.add(self)
 
     def _read_prim(self, prim) -> None:
         """Read what the sensor's prim authors beside its mount; a camera reads its optics. Nothing by default."""
 
-    def set_logger(self, logger_) -> None:
-        """Component-owned logging: the loop hands over the Logger scoped to this sensor, and None = off."""
-        self._logger = logger_
+    def recording_metadata(self) -> dict[str, Any]:
+        """Return static mount and sensor metadata for recording sinks."""
+        meta: dict[str, Any] = {"kind": self.KIND, "name": self.name, "source": type(self).__name__}
+        if self._local is not None:
+            loc, q = self._local, self._local.ExtractRotationQuat()
+            meta["local_translation"] = list(loc.ExtractTranslation())
+            meta["local_quat_xyzw"] = [*q.GetImaginary(), q.GetReal()]
+            meta["local_mat3_rows"] = [[loc[i][j] for j in range(3)] for i in range(3)]
+        return meta
+
+    def _camera_metadata(self, *, defer_frustum: bool) -> dict[str, Any]:
+        """Return mount and pinhole optics metadata shared by camera sensors."""
+        return {
+            **RtxMountedSensor.recording_metadata(self),
+            "width": self.width, "height": self.height, "focal_length_mm": self._focal_mm,
+            "h_aperture_mm": self._h_aperture_mm, "v_aperture_mm": self._v_aperture_mm,
+            "defer_frustum": defer_frustum,
+        }  # fmt: skip
 
     def due(self, now_ns: int) -> bool:
         """Whether a frame is due at sim time ``now_ns``, in nanoseconds; a due frame counts toward the next
@@ -138,9 +142,8 @@ class RtxMountedSensor(Component):
         Decimation is on sim time, since ``rate`` is the sensor's physical rate: a 30 Hz camera
         samples 30x per simulated second whatever the Real Time Factor (RTF).
         """
-        self._now = float(t.sim_time)
         self._link.tick(t, state)
 
     def emit(self, arrays: dict, t_shown: float) -> None:
-        """Write one frame to the output signal and log it; ``t_shown`` is the sim time the frame shows."""
+        """Write one frame to the output signal; ``t_shown`` is the sim time the frame shows."""
         raise NotImplementedError

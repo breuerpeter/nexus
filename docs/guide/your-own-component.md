@@ -71,7 +71,7 @@ two controllers, a flight controller and a gimbal controller, has two writers of
 controller's `Scope`. The `controls` signal of a controller is as wide as its actuators,
 and the command elements read the leading part of it.
 
-The contract has nine more members. `connect` opens what the component needs for the run, a port or
+The contract has ten more members. `connect` opens what the component needs for the run, a port or
 a model, and takes the link of each peer the class requires, keyed by the peer's name. `close`
 releases what `connect` opened. `attached` reads false until the peer the component waits on has
 dialed in, so the loop connects it after the capture and holds the sim clock until then. `requires`
@@ -81,8 +81,11 @@ asks for the finalized model, as the keyword `model`, with the component's own p
 the prims its connections target by input, `inputs`. A prim's path is its label in the model, so a
 controller finds a joint by the path its connection names, as the gimbal controller does. `ports` names
 the links the component knows of that leave the run, which `sim.ports` lists. `artifacts` names the
-files the component leaves for a reader. `set_logger` takes the Logger the loop hands over, scoped to the component's
-path, for a value with no fixed width such as a camera's frame. The Recorder keeps every fixed-width
+files the component leaves for a reader. `set_logger` takes the `ScopedLogger` view a recording sink
+hands over, or `None`, for live overlays such as guidance markers or a controller horizon.
+`recording_metadata` returns a static descriptor mapping after `connect`, such as camera mount and
+pinhole optics, so a recording sink can configure its views before frames arrive. The
+Recorder keeps every fixed-width
 signal itself, and a script reads it by path, `sim["vehicle/controllers/<name>/controls"]`, where
 `<name>` is the name of the controller's prim in lower case.
 

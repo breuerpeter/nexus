@@ -232,10 +232,13 @@ class _Logger:
     def set_time(self, t):
         pass
 
-    def close(self):
+    def on_start(self, *, settings=None, sensors=()):
+        pass
+
+    def on_stop(self, *, stats=None, sim_time=None):
         self.closed = True
 
-    def write(self, histories, start, stop=None):
+    def write_block(self, histories, start, stop=None):
         pass
 
     def log_rtf(self, rtf):
@@ -394,7 +397,7 @@ def test_a_peer_that_never_attaches_ends_the_setup_with_a_timeout_error():
     """
     with wp.ScopedDevice("cpu"):
         sink = _Logger()
-        orch = _orch(_PeerController(attached=False, answers=lambda n: False), logger=sink, preroll_timeout=0.2)
+        orch = _orch(_PeerController(attached=False, answers=lambda n: False), sink=sink, preroll_timeout=0.2)
         with pytest.raises(RunError) as raised:
             orch.step()
     assert ("0.2" in str(raised.value), sink.closed) == (True, True)
@@ -407,7 +410,7 @@ def test_a_peer_that_stops_answering_mid_flight_fails_the_run_and_finalizes_the_
     """
     with wp.ScopedDevice("cpu"):
         sink = _Logger()
-        orch = _orch(_PeerController(answers=lambda n: n <= 10), logger=sink)
+        orch = _orch(_PeerController(answers=lambda n: n <= 10), sink=sink)
         steps = [orch.step() for _ in range(9)]
         with pytest.raises(RunError) as raised:
             orch.step()

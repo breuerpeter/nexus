@@ -90,7 +90,7 @@ def build(
 
     from nexus_uav._src.core.clock import Clock
     from nexus_uav._src.core.loop import Loop
-    from nexus_uav._src.logging import Logger
+    from nexus_uav._src.logging import RerunRecordingSink
     from nexus_uav._src.physics.physics import NewtonPhysics
     from nexus_uav._src.physics.vehicle import VehicleUsd
     from nexus_uav._src.recording import Recorder
@@ -110,7 +110,7 @@ def build(
         actuators=[Actuator()],
         sensors=[],
         controllers=[controller or Controller()],
-        logger=Logger(model, serve=False, record_to_rrd=rrd),
+        sink=RerunRecordingSink(model, serve=False, record_to_rrd=rrd),
         peers=list(peers),
         max_steps=max_steps,
         **recorder,

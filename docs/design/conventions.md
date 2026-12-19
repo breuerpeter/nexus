@@ -27,10 +27,12 @@ is the scene's. The guidance is a property of the [run](concepts.md#run), not of
 an **argument**: a flight constructs it and hands it to [`Sim`](concepts.md#sim). It holds no controller: it
 writes the setpoint, a [signal](concepts.md#signal) the controller reads. PX4 takes none, because its own
 navigator is its guidance, and no estimator, because its own estimator runs in its peer. The [render stage](concepts.md#render-stage) follows from the vehicle: the build
-makes it for a sensor whose class requires it. The clock, the [physics](concepts.md#physics), the
-[Recorder](concepts.md#recorder), and the [Logger](concepts.md#logger) stay **fixed**: one
+makes it for a sensor whose class requires it. The clock, the [physics](concepts.md#physics), and the
+[Recorder](concepts.md#recorder) stay **fixed**: one
 implementation each, configured by settings rather than swapped, so none gets a resolver or a
-published Protocol. Fixed is about publishing no resolver, not
+published Protocol. Recording output uses the published
+[`RecordingSink`](concepts.md#recording-sink) protocol, with `RerunRecordingSink` as the built-in
+backend. Fixed is about publishing no resolver, not
 about which directory the implementation sits in: `_src/physics/` imports `newton`, which
 `.importlinter` keeps out of `core/`, and only the render stage imports `ovnewton`, `ovrtx` and `ovstage`.
 
