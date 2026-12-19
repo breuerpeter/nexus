@@ -528,7 +528,25 @@ def test_waiting_sensor_publishes_connect_metadata_and_attachment_frame():
             return [Stage("capture", "host", _step, writes=(self.out,))]
 
     cam = _WaitingCamera()
-    sink = _MemorySink()
+
+    class _OrderedOverlaySink(_MemorySink):
+        def __init__(self) -> None:
+            super().__init__()
+            self.events: list[str] = []
+
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            self.events.append("on_start")
+            super().on_start(settings=settings, sensors=sensors)
+
+        def set_time(self, sim_time: float) -> None:
+            assert self.started, "set_time called before on_start"
+            self.events.append(f"set_time:{sim_time:.3f}")
+
+        def log_frame(self, path, frame, *, metadata=None) -> None:
+            self.events.append(f"frame:{len(self.frames)}")
+            super().log_frame(path, frame, metadata=metadata)
+
+    sink = _OrderedOverlaySink()
     loop = Loop(
         clock=_Clock(),
         physics=_Physics(),
@@ -542,6 +560,53 @@ def test_waiting_sensor_publishes_connect_metadata_and_attachment_frame():
     assert sink.sensors == [
         {"kind": "cameras", "name": "peer_cam", "width": 4, "height": 4, "path": "vehicle/sensors/peer_cam"}
     ]
-    # Both the attachment-poll frame and the steady tick frame reach the sink, and row 0 isn't dropped.
+    # Both the attachment-poll frame and the steady tick frame reach the sink, after on_start and set_time.
+    assert sink.events[:3] == ["on_start", "set_time:0.000", "frame:0"]
     assert [f[1] for f in sink.frames] == cam.emitted and len(cam.emitted) == 2
     assert sink.blocks[0][0] == 0 and sink.stopped
+
+
+def test_sim_exit_preserves_caller_exception_when_teardown_sink_fails():
+    """Exiting Sim on a caller exception keeps that exception even if teardown write_block or on_stop raises."""
+
+    class _TeardownBoomSink(_MemorySink):
+        def write_block(self, histories, start: int, stop: int | None = None) -> None:
+            self.blocks.append((start, stop))
+            raise OSError("disk full")
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            self.stopped = True
+            raise OSError("close failed")
+
+    sink = _TeardownBoomSink()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        sink=sink,
+        recorder=Recorder(staging=100),
+        max_steps=5,
+    )
+    with pytest.raises(TimeoutError, match="wait timed out"), nx.Sim._from_loop(loop) as sim:
+        assert sim.step() is True
+        raise TimeoutError("wait timed out")
+    assert sink.blocks == [(0, None)] and sink.stopped
+
+
+def test_rerun_sink_registers_frustum_on_first_frame_when_connect_dimensions_missing(tmp_path):
+    """A camera omitting dimensions at on_start still logs its frustum when its first valid frame arrives."""
+    pytest.importorskip("rerun")
+    from nexus_uav import RerunRecordingSink
+
+    rrd = tmp_path / "late_dims.rrd"
+    sink = RerunRecordingSink(None, serve=False, record_to_rrd=str(rrd))
+    meta = {"kind": "cameras", "name": "cam", "path": "vehicle/sensors/cam", "width": None, "height": None}
+    try:
+        sink.on_start(sensors=[meta])
+        assert "sim/vehicle/sensors/cam" not in sink._cameras
+        frame = nx.Image(pixels=np.zeros((8, 12, 3), dtype=np.uint8), time=0.1)
+        sink.log_frame("vehicle/sensors/cam/camera", frame, metadata=meta)
+        assert "sim/vehicle/sensors/cam" in sink._cameras
+    finally:
+        sink.close()

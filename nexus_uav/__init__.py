@@ -57,7 +57,7 @@ _LAZY_EXPORTS = {
     "Image": "nexus_uav._src.core.schema",
     "PointCloud": "nexus_uav._src.core.schema",
     # The framework logger. Examples report results through it, with no bare prints: always the
-    # console on stderr, plus the recording's Logs pane, at sim/logs/<module>, when a Logger is active,
+    # console on stderr, plus the recording's Logs pane, at sim/logs/<module>, when a RerunRecordingSink is active,
     # through the teed handler.
     "logger": "nexus_uav._src.core",
 }

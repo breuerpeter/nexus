@@ -232,7 +232,7 @@ class Loop:
         # under it, so two components of one role that share a name fail the build. Physics is a fixed
         # part, not a component: the plant's outputs sit under `vehicle`, and it logs nothing itself.
         self._paths = {id(physics): "vehicle"}
-        # The loop hands each component a view of the one Logger scoped to the component's path, so no
+        # The loop hands each component a scoped overlay view for its path when the active sink provides one, so no
         # call site names an entity; None when off, the single switch. A component logs a value with no
         # fixed width live, in its own code: a guidance its markers at a mission event, an MPC
         # controller its horizon when it refreshes, a camera its frames. The scene and every fixed-width
@@ -252,7 +252,7 @@ class Loop:
         # stage, so recording never adds a host stage. The loop reads the attribute at the first step, so
         # `Sim` can hand a self-assembled loop its Recorder after construction.
         self.recorder = recorder
-        self._written = 0  # rows of every history the Logger has written
+        self._written = 0  # rows of every history written to the sink so far
         # Every signal a component writes, device and host, by its path: the writer's path then the signal's
         # name, as its history's key. The loop fills it once it wires the ring, and a script reads a live value
         # through it.
@@ -288,7 +288,7 @@ class Loop:
 
     def _wire_paths(self) -> None:
         """Resolve the path of each component the loop hasn't wired yet, its role's folder then its instance
-        name, and hand it its scoped Logger. At construction, and again at the first step, since a flight can
+        name, and hand it any scoped overlay view. At construction, and again at the first step, since a flight can
         add an estimator or a guidance after construction.
 
         Raises:
@@ -312,7 +312,7 @@ class Loop:
                     self.add_loggable(component, f"{folder}/{name}")
 
     def add_loggable(self, component, path: str) -> None:
-        """Register a logging component and hand it the Logger scoped to ``path``, the component's path
+        """Register a component and hand it any scoped overlay view for ``path``, the component's path
         under the sim's root: ``_logger``, None when off, the gate for its event-driven logging. Idempotent.
         """
         if component not in self._loggables:
@@ -410,17 +410,18 @@ class Loop:
             return
         block = self.recorder.commit()
         if block is not None and self.sink is not None and self._sink_started:
-            start = self._written
-            self._written = block[1]
-            self.sink.write_block(self.recorder.histories, start, block[1])
+            with hold_interrupts():
+                start = self._written
+                self._written = block[1]
+                self.sink.write_block(self.recorder.histories, start, block[1])
 
     def _begin_log(self, t) -> None:
         """Set the shared ``time`` timeline once at the start of each tick, right after the clock advances
         and BEFORE ``exchange``, so every component's overlay this tick, the controller's horizon in
         ``exchange``, the guidance's markers in its stage, physics' scene, lands at the same timestamp,
-        and no component touches ``set_time`` itself. A no-op when not recording.
+        and no component touches ``set_time`` itself. A no-op when not recording or before ``on_start``.
         """
-        if callable(set_time := getattr(self.sink, "set_time", None)):
+        if self._sink_started and callable(set_time := getattr(self.sink, "set_time", None)):
             set_time(float(t.sim_time))
 
     def _log_rtf(self, st: float) -> None:
@@ -626,6 +627,7 @@ class Loop:
                 self._connected.append(c)
             if waiting_sensors:
                 self._start_sink()
+                self._begin_log(tick.t)
                 self._forward_frames()
             self._attach(ring, tick, waiting)
             yield from self._loop(segments, graphs, tick, waiting)
@@ -644,7 +646,7 @@ class Loop:
         the way out never costs it, and a second Ctrl-C never cuts it.
         """
         try:
-            self._suppress_sink_errors = suppress_errors
+            self._suppress_sink_errors = self._suppress_sink_errors or suppress_errors
             try:
                 with hold_interrupts():
                     self._close_logs()
@@ -1031,20 +1033,26 @@ class Loop:
         while self.step():
             pass
 
-    def close(self) -> None:
+    def close(self, *, suppress_sink_errors: bool = False) -> None:
         """Tear down the run, ``Sim.stop()``. A partially stepped run closes its tick generator, running
         its ``finally``, RTF stamp + logs/controller/peers teardown. A run that never stepped
         closes the logs, then stops the peers, which started at build, and lets them record. Idempotent:
         a no-op once the run has finished, ``run()`` completed / ``step()`` returned ``False``, or closed.
         """
         if self._ticks_iter is not None:
-            self._ticks_iter.close()  # GeneratorExit → the loop's finally, RTF, + _ticks' finally, close
-            self._ticks_iter = None
+            self._suppress_sink_errors = suppress_sink_errors
+            try:
+                self._ticks_iter.close()  # GeneratorExit → the loop's finally, RTF, + _ticks' finally, close
+            finally:
+                self._suppress_sink_errors = False
+                self._ticks_iter = None
         elif not self._stepped:
             self._stepped = True  # torn down: a later close() is a no-op
+            self._suppress_sink_errors = suppress_sink_errors
             try:
                 with hold_interrupts():
                     self._close_logs()
             finally:
+                self._suppress_sink_errors = False
                 self._stop_peers()
                 self._record_peers()

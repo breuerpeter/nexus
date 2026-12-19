@@ -3,11 +3,11 @@
 This package owns the entire Rerun stack so the rest of the framework stays
 logging-agnostic:
 
-* **the histories**: the Logger writes the recording from the Recorder's histories, in blocks. Each
-  time the loop drains the staging buffers it hands the Logger the drained rows, and the Logger
+* **the histories**: :class:`RerunRecordingSink` writes the recording from the Recorder's histories, in blocks. Each
+  time the loop drains the staging buffers it hands the sink the drained rows, and the sink
   appends them as columns: every declared quantity's series, the base body's pose, the scene's
   instance poses and the flown path. The last rows go out at teardown.
-* **the scene**: the Logger logs each mesh once, at start, through
+* **the scene**: the sink logs each mesh once, at start, through
   :func:`~nexus_uav._src.logging.scene.extract_scene`, which reads Newton's public shape arrays into
   meshes and instanced batches. Each body's pose then rides the histories as columns, so the scene
   costs nothing per tick and a static scene costs one write.
@@ -23,11 +23,11 @@ hands it a :class:`ScopedLogger`, which puts the component's path before each ro
 The recording, app ID ``nexus`` and recording ID ``nexus``, either serves
 over gRPC on :9876, where a native Rerun viewer connects with
 ``rerun --connect rerun+http://127.0.0.1:9876/proxy``, or goes to an
-``.rrd`` file for replay/forensics. Every producer writes through this one Logger,
-in-process, through the component-owned logging, so serve and file mode carry the same
-content: no second producer, no sidecar files, no merge. A component logs a value with no fixed
-width, a camera's frame or a guidance's markers, live, through the scoped Logger the loop hands it.
-The Logger is output-only and so can't perturb determinism.
+``.rrd`` file for replay/forensics. Every producer writes through this one sink,
+in-process, so serve and file mode carry the same content: no second producer, no sidecar files, no
+merge. Sensor frames flow through :meth:`RerunRecordingSink.log_frame`, while components that draw
+custom overlays, such as a guidance's markers, use the :class:`ScopedLogger` the loop hands them.
+The sink is output-only and so can't perturb determinism.
 """
 
 from __future__ import annotations
@@ -510,18 +510,21 @@ class RerunRecordingSink:
         """Log a camera's static Pinhole and mount transform once; fault-isolated."""
         if entity in self._frustum_logged:
             return
-        self._frustum_logged.add(entity)
-        w, h = size if size is not None else (int(metadata.get("width", 0)), int(metadata.get("height", 0)))
-        if w <= 0 or h <= 0:
-            return
         try:
+            raw_w, raw_h = size if size is not None else (metadata.get("width"), metadata.get("height"))
+            w = int(raw_w) if raw_w is not None else 0
+            h = int(raw_h) if raw_h is not None else 0
+            if w <= 0 or h <= 0:
+                return
+            self._frustum_logged.add(entity)
             self.log_camera(
-                entity, width=int(w), height=int(h), focal_length_mm=float(metadata.get("focal_length_mm", 12.0)),
+                entity, width=w, height=h, focal_length_mm=float(metadata.get("focal_length_mm", 12.0)),
                 h_aperture_mm=float(metadata.get("h_aperture_mm", 36.0)), v_aperture_mm=metadata.get("v_aperture_mm"),
                 local_translation=metadata.get("local_translation"), local_quat_xyzw=metadata.get("local_quat_xyzw"),
                 source=metadata.get("source"),
             )  # fmt: skip
         except Exception as exc:
+            self._frustum_logged.add(entity)
             src, name = metadata.get("source", "Camera"), metadata.get("name", entity)
             logger.warning(f"{src} {name}: pinhole logging unavailable: {exc!r}")
 

@@ -344,8 +344,9 @@ class Sim:
         self._ran = True
         return self._orch.step()
 
-    def __exit__(self, *exc) -> None:
-        self.stop()
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        del exc_val, exc_tb
+        self._stop_run(suppress_sink_errors=exc_type is not None)
 
     # -- the recorded histories, by path: the run is a mapping --
     def _loop(self) -> Loop:
@@ -508,6 +509,9 @@ class Sim:
         started, the PX4 container, and the logging flush. Idempotent: repeat calls are no-ops.
         ``__exit__`` calls it automatically.
         """
+        self._stop_run(suppress_sink_errors=False)
+
+    def _stop_run(self, *, suppress_sink_errors: bool) -> None:
         if self._stopped:
             return
         self._stopped = True
@@ -517,5 +521,5 @@ class Sim:
         # Step/run-driven, this closes the tick generator so its teardown, the RTF stamp plus renderer,
         # controller, peers and logs close, runs; a no-op if run() drove to completion. Entered but
         # never driven, it stops the peers started at build, the renderer's and PX4, and closes the
-        # Logger built at construction, so the .rrd flushes or the :9876 server releases.
-        self._orch.close()
+        # recording sink built at construction, so the .rrd flushes or the :9876 server releases.
+        self._orch.close(suppress_sink_errors=suppress_sink_errors)
