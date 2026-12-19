@@ -465,6 +465,7 @@ def test_failed_build_cleanup_stops_every_peer_and_preserves_original_error_on_s
     class _SlowStopFirst(Px4Fake):
         def stop(self):
             events.append("px4_stop")
+            super().stop()
             raise TimeoutError("timed out removing container")
 
     class _FailingCompanion(sv.radio()):
