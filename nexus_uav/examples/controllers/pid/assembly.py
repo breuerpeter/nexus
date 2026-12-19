@@ -101,9 +101,9 @@ def build_pid_loop(
     extra_sensors, required, started = required_sensors(physics, vehicle_usd, cfg, components=components)
     sensors += extra_sensors
     if sink is None and rerun:  # central Rerun recording, §10: the .rrd of a standard PID run
-        from nexus_uav._src.logging import build_logger
+        from nexus_uav._src.logging import build_rerun_sink
 
-        sink = build_logger(
+        sink = build_rerun_sink(
             physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
@@ -124,7 +124,7 @@ def build_pid_loop(
         controllers=[controller],
         links=required,  # each RTX sensor takes the render stage at connect
         peers=started,
-        logger=sink,
+        sink=sink,
         max_steps=max_steps,
         physics_substeps=physics_substeps,
     )

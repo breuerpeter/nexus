@@ -59,7 +59,7 @@ class History:
     ``fields`` is the declared row schema: ordered ``(name, n_values)`` pairs that cover the row, a struct's
     fields for a struct signal, such as ``(("position", 3), ("orientation", 4), …)`` for a body, or one
     quantity named after a value-typed signal. It's the one declaration everything downstream derives from:
-    the records a row reads as, :meth:`arrays`, the per-quantity readback, and the series the Logger writes.
+    the records a row reads as, :meth:`arrays`, the per-quantity readback, and the series a recording sink writes.
     ``source`` names the writing class, ``ImuSensor`` say: kind metadata for tools. ``path`` is the writer's
     path below the process root and ``row`` the signal's name under it.
     """
@@ -221,6 +221,14 @@ class Recorder:
         self.histories: dict[str, History] = {}
         self.rows = 0  # rows committed so far, the same for every history
         self._taps: list[tuple[History, wp.array]] = []
+
+    def recorded_rows(self) -> int:
+        """Return the highest row count recorded on device or committed across all tapped histories."""
+        count = self.rows
+        for history in self.histories.values():
+            with history._lock:
+                count = max(count, int(history.counter.numpy()[0]))
+        return count
 
     def tap(self, path: str, signal: Signal, *, source: str | None = None) -> History:
         """Register the history of a device signal a component writes, keyed ``<path>/<signal>``, and tap its

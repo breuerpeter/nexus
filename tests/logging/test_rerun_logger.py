@@ -9,6 +9,7 @@ import pytest
 pytest.importorskip("rerun")
 pytest.importorskip("newton")
 
+from nexus_uav._src.logging import RerunRecordingSink
 
 # A camera's entity, as the loop scopes it for a sensor named `fpv`.
 FPV_ENTITY = "sim/vehicle/sensors/fpv"
@@ -57,20 +58,20 @@ def test_single_blueprint_owned_by_rerunlogger(tmp_path):
     import pathlib
     import re
 
-    from nexus_uav._src.logging import Logger, scene_only_blueprint
+    from nexus_uav._src.logging import scene_only_blueprint
 
     rrd = str(tmp_path / "one_bp.rrd")
-    Logger(model=None, serve=False, record_to_rrd=rrd, blueprint=scene_only_blueprint()).close()
+    RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd, blueprint=scene_only_blueprint()).close()
     view_ids = set(re.findall(rb"/view/[0-9a-f-]{36}", pathlib.Path(rrd).read_bytes()))
     assert len(view_ids) == 1, f"expected one blueprint view, found {len(view_ids)}: {view_ids}"
 
 
 def test_custom_blueprint_accepted(tmp_path):
     """``Logger(blueprint=...)`` plumbs through and still produces a valid recording."""
-    from nexus_uav._src.logging import Logger, scene_only_blueprint
+    from nexus_uav._src.logging import scene_only_blueprint
 
     rrd = str(tmp_path / "bp.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd, blueprint=scene_only_blueprint())
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd, blueprint=scene_only_blueprint())
     from nexus_uav._src.core import logger
 
     logger.info("event with a custom blueprint")
@@ -83,10 +84,8 @@ def test_a_scoped_view_logs_a_named_row_under_its_path_and_an_unnamed_row_at_the
     """A scoped view of the Logger logs a named row under its path, and a row with an empty name at
     the path itself.
     """
-    from nexus_uav._src.logging import Logger
-
     rrd = str(tmp_path / "scoped.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd)
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
     scoped = rl.scoped("vehicle/controllers/standin")
     scoped.log_strip("horizon", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     scoped.log_points("", [[0.0, 0.0, 0.0]])
@@ -207,10 +206,8 @@ def test_settings_and_rtf_land_in_recording(tmp_path):
     """``settings=`` logs the one static run-settings doc; ``log_rtf`` logs the live readout, both
     under the ``run/`` namespace the right column's views read.
     """
-    from nexus_uav._src.logging import Logger
-
     rrd = str(tmp_path / "run_docs.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd, settings={"runtime": {"dt": 0.004}, "seed": 42})
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd, settings={"runtime": {"dt": 0.004}, "seed": 42})
     rl.set_time(0.5)
     rl.log_rtf(1.23)
     rl.log_profile({"control_steps": 100, "rtf": 1.2, "profile": {"tick_p50_ms": 0.04}})
@@ -226,10 +223,8 @@ def test_default_blueprint_with_fpv_accepted(tmp_path):
     """A recording built with the default blueprint, with its FPV column, comes out without error."""
     import pathlib
 
-    from nexus_uav._src.logging import Logger
-
     rrd = str(tmp_path / "fpv_bp.rrd")
-    Logger(model=None, serve=False, record_to_rrd=rrd).close()  # default _blueprint now has FPV col
+    RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd).close()  # default _blueprint now has FPV col
     assert pathlib.Path(rrd).exists()
 
 
@@ -237,10 +232,8 @@ def test_log_image_lands_in_recording(tmp_path):
     """``log_image`` writes the frame to its entity in the recording."""
     import numpy as np
 
-    from nexus_uav._src.logging import Logger
-
     rrd = str(tmp_path / "img.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd)
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
     rl.log_image(FPV_ENTITY, np.zeros((8, 8, 3), dtype=np.uint8))
     rl.close()
     assert f"/{FPV_ENTITY}" in _rrd_entities(rrd)
@@ -253,9 +246,7 @@ def test_log_image_fault_isolated_and_warns_once(tmp_path, monkeypatch):
     import numpy as np
     import rerun as rr
 
-    from nexus_uav._src.logging import Logger
-
-    rl = Logger(model=None, serve=False, record_to_rrd=str(tmp_path / "broken.rrd"))
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=str(tmp_path / "broken.rrd"))
 
     calls = {"n": 0}
 
@@ -283,9 +274,7 @@ def test_log_image_no_logger_side_throttle(tmp_path, monkeypatch):
     import numpy as np
     import rerun as rr
 
-    from nexus_uav._src.logging import Logger
-
-    rl = Logger(model=None, serve=False, record_to_rrd=str(tmp_path / "dec.rrd"))
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=str(tmp_path / "dec.rrd"))
     n = {"c": 0}
 
     def count(entity, *a, **k):
@@ -331,11 +320,9 @@ def _timed_rows(rrd: str, entity: str) -> int:
 
 def test_write_lands_one_series_entity_per_declared_quantity(tmp_path, rrd_entities):
     """Every declared field of every history lands at ``sim/<key>/<field>``."""
-    from nexus_uav._src.logging import Logger
-
     rrd = str(tmp_path / "series.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd)
-    rl.write({"vehicle/body/body_frd": _FakeHistory()}, 0)
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
+    rl.write_block({"vehicle/body/body_frd": _FakeHistory()}, 0)
     rl.close()
 
     paths = rrd_entities(rrd)
@@ -347,13 +334,11 @@ def test_write_appends_each_block_after_the_one_before(tmp_path):
     """Two writes of consecutive row ranges leave every row in the series, in order: a run's recording
     grows block by block.
     """
-    from nexus_uav._src.logging import Logger
-
     rrd = str(tmp_path / "blocks.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd)
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
     h = _FakeHistory(rows=7)
-    rl.write({"vehicle/body/body_frd": h}, 0, 4)
-    rl.write({"vehicle/body/body_frd": h}, 4)
+    rl.write_block({"vehicle/body/body_frd": h}, 0, 4)
+    rl.write_block({"vehicle/body/body_frd": h}, 4)
     rl.close()
 
     assert _timed_rows(rrd, "/sim/vehicle/body/body_frd/q") == 7
@@ -361,15 +346,14 @@ def test_write_appends_each_block_after_the_one_before(tmp_path):
 
 def test_write_draws_the_flown_path_as_one_segment_per_row(tmp_path):
     """The flown path is the base body's own rows: one segment per row after the first, across blocks."""
-    from nexus_uav._src.logging import Logger
     from nexus_uav._src.logging.rerun_logging import TRAJECTORY_ENTITY
 
     rrd = str(tmp_path / "trail.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd)
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
     h = _FakeHistory(rows=7)
     rl._body_labels = ["body_frd"]  # the model's one body, as a Logger built on a model would know it
-    rl.write({"vehicle/body/body_frd": h}, 0, 4)
-    rl.write({"vehicle/body/body_frd": h}, 4)
+    rl.write_block({"vehicle/body/body_frd": h}, 0, 4)
+    rl.write_block({"vehicle/body/body_frd": h}, 4)
     rl.close()
 
     assert _timed_rows(rrd, f"/{TRAJECTORY_ENTITY}") == 6
@@ -379,13 +363,11 @@ def test_the_origin_is_where_the_base_body_started(tmp_path):
     """Where the vehicle started is the base body's first recorded position, known once the first
     block went out, and the same after every later block: an autopilot's frame has its origin there.
     """
-    from nexus_uav._src.logging import Logger
-
-    rl = Logger(model=None, serve=False, record_to_rrd=str(tmp_path / "origin.rrd"))
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=str(tmp_path / "origin.rrd"))
     rl._body_labels = ["body_frd"]
     assert rl.origin is None
-    rl.write({"vehicle/body/body_frd": _FakeHistory(rows=7)}, 0, 4)
-    rl.write({"vehicle/body/body_frd": _FakeHistory(rows=7)}, 4)
+    rl.write_block({"vehicle/body/body_frd": _FakeHistory(rows=7)}, 0, 4)
+    rl.write_block({"vehicle/body/body_frd": _FakeHistory(rows=7)}, 4)
     rl.close()
 
     assert rl.origin == (0.0, 0.0, 1.0)
@@ -396,13 +378,12 @@ def test_write_poses_a_body_whose_label_is_a_full_path(tmp_path):
     fixture with a mast does: the base body's rows still pose it at `sim/vehicle/body` and draw the
     trail.
     """
-    from nexus_uav._src.logging import Logger
     from nexus_uav._src.logging.rerun_logging import TRAJECTORY_ENTITY
 
     rrd = str(tmp_path / "mast.rrd")
-    rl = Logger(model=None, serve=False, record_to_rrd=rrd)
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
     rl._body_labels = ["/vehicle/body", "/vehicle/Mast/body"]  # what leaf_keys gives two bodies named body
-    rl.write(
+    rl.write_block(
         {"vehicle/body//vehicle/body": _FakeHistory(rows=5), "vehicle/body//vehicle/Mast/body": _FakeHistory(rows=5)}, 0
     )
     rl.close()
@@ -420,7 +401,6 @@ def test_the_scene_is_logged_once_and_the_body_rides_the_rows_written(tmp_path):
     from pxr import Usd, UsdGeom, UsdPhysics
     from rerun.experimental import RrdReader
 
-    from nexus_uav._src.logging import Logger
     from nexus_uav._src.physics.vehicle import VehicleUsd
 
     usd = str(tmp_path / "mini.usda")
@@ -438,8 +418,8 @@ def test_the_scene_is_logged_once_and_the_body_rides_the_rows_written(tmp_path):
     model = mb.finalize()
 
     rrd = str(tmp_path / "scene.rrd")
-    rl = Logger(model, serve=False, record_to_rrd=rrd)
-    rl.write({"vehicle/body/body": _FakeHistory(rows=5)}, 0)
+    rl = RerunRecordingSink(model, serve=False, record_to_rrd=rrd)
+    rl.write_block({"vehicle/body/body": _FakeHistory(rows=5)}, 0)
     rl.close()
 
     meshes = 0
@@ -461,14 +441,15 @@ def test_scene_view_keeps_vehicle_visible_without_visible_static_shapes(tmp_path
     """Verify a model with only hidden static shapes doesn't exclude the vehicle at ``shape_0``."""
     import newton
 
-    from nexus_uav._src.logging import Logger
+    from nexus_uav._src.logging import RerunRecordingSink
 
     mb = newton.ModelBuilder()
     mb.add_shape_box(-1, hx=10.0, hy=10.0, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
     mb.add_shape_box(mb.add_body(), hx=0.2, hy=0.2, hz=0.1)
 
     rrd = str(tmp_path / "no_static.rrd")
-    rl = Logger(mb.finalize(), serve=False, record_to_rrd=rrd)
+    rl = RerunRecordingSink(mb.finalize(), serve=False, record_to_rrd=rrd)
+    rl.on_start(settings={"mode": "test"})
     rl.log_profile({"steps": 1, "rtf": 1.0})
     rl.close()
 

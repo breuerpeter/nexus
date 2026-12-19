@@ -568,7 +568,7 @@ def fly_recorded(
         with nx.Sim._from_loop(orch, guidance=guidance) as sim:
             guidance.set_mission([(1.0, 0.0, 2.0), (2.0, 0.0, 2.0)])
             sim.run()
-        return orch.logger.rrd_path
+        return orch.sink.rrd_path
 
 
 @pytest.fixture(scope="session")

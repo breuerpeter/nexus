@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from nexus_uav._src.core import Loop
     from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.sink import RecordingSink
 
 
 class Sim:
@@ -53,6 +54,8 @@ class Sim:
             present, or an explicit ``"cpu"``, for bit-exact determinism, or ``"cuda"``.
         log: Record the run to a ``.rrd``; ``False`` writes no recording, at max speed.
         view: Serve the Rerun recording live on ``:9876`` instead of writing a ``.rrd`` file.
+        sink: Optional custom :class:`~nexus_uav.RecordingSink` receiving history blocks, sensor
+            frames, and lifecycle events. Mutually exclusive with ``log`` and ``view``.
         cache_dir: Override the asset cache directory; ``None`` = the framework default.
         max_steps: Cap the run at this many control steps; ``None`` = the launch-config default.
         rtf: Real-time-factor throttle. ``0``, the default, runs unthrottled, as fast as the
@@ -100,6 +103,7 @@ class Sim:
         scene: str,
         catalog: str | None = None,
         device: str = "auto",
+        sink: RecordingSink | None = None,
         log: bool = False,
         view: bool = False,
         debug: bool = False,
@@ -113,6 +117,7 @@ class Sim:
         clean: bool | None = None,
     ):
         self._registry = registry  # the registry the build resolves each schema with, or None for the default
+        self._sink = sink
         self._launch = LaunchConfig()
         self._launch.set_vehicle(vehicle)  # a catalog *name* or a local .usd path
         self._launch.layer = layer  # an override layer the run composes over the vehicle and the scene, or None
@@ -135,7 +140,9 @@ class Sim:
         if clean is not None:  # None keeps the launch's default, $NEXUS_CLEAN
             self._launch.runtime.clean = clean
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
-        # builds no Logger at all: no recording, no per-tick log fan-out → max headless speed. The two are exclusive.
+        # builds no recording sink at all: no recording, no rerun import, max headless speed.
+        if sink is not None and (log or view):
+            raise ValueError("Sim(sink=, log=, view=): pass a custom sink or log/view, not both")
         if log and view:
             raise ValueError("Sim(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
         self._launch.output.log = log
@@ -179,6 +186,7 @@ class Sim:
         """
         sim = cls.__new__(cls)
         sim._launch = None
+        sim._sink = None
         sim._cache_dir = None
         sim._run_dir = None
         sim._orch = None
@@ -227,7 +235,11 @@ class Sim:
         else:
             # A vehicle that authors RTX sensors makes its render stage here, in this process.
             self._orch = build_from_launch(
-                self._launch, cache_dir=self._cache_dir, components=self._registry, run_dir=self._run_dir
+                self._launch,
+                cache_dir=self._cache_dir,
+                components=self._registry,
+                run_dir=self._run_dir,
+                sink=self._sink,
             )
         if self._orch.recorder is None:
             # A self-assembled loop that brought no Recorder gets one: the loop hands it the plant and
@@ -332,8 +344,9 @@ class Sim:
         self._ran = True
         return self._orch.step()
 
-    def __exit__(self, *exc) -> None:
-        self.stop()
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        del exc_val, exc_tb
+        self._stop_run(suppress_sink_errors=exc_type is not None)
 
     # -- the recorded histories, by path: the run is a mapping --
     def _loop(self) -> Loop:
@@ -479,7 +492,9 @@ class Sim:
         """
         if self._orch is None:
             return {"rrd": None}
-        out = {"rrd": self._orch.logger.rrd_path if self._orch.logger is not None else None}
+        out: dict[str, Any] = {"rrd": None}
+        if self._orch.sink is not None:
+            out.update(self._orch.sink.artifacts())
         for source in self._orch.components():
             out.update(source.artifacts())
         for peer in self._orch.peers:  # a peer's artifacts are optional, see Peer
@@ -494,6 +509,9 @@ class Sim:
         started, the PX4 container, and the logging flush. Idempotent: repeat calls are no-ops.
         ``__exit__`` calls it automatically.
         """
+        self._stop_run(suppress_sink_errors=False)
+
+    def _stop_run(self, *, suppress_sink_errors: bool) -> None:
         if self._stopped:
             return
         self._stopped = True
@@ -503,5 +521,5 @@ class Sim:
         # Step/run-driven, this closes the tick generator so its teardown, the RTF stamp plus renderer,
         # controller, peers and logs close, runs; a no-op if run() drove to completion. Entered but
         # never driven, it stops the peers started at build, the renderer's and PX4, and closes the
-        # Logger built at construction, so the .rrd flushes or the :9876 server releases.
-        self._orch.close()
+        # recording sink built at construction, so the .rrd flushes or the :9876 server releases.
+        self._orch.close(suppress_sink_errors=suppress_sink_errors)

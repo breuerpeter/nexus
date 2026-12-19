@@ -3,11 +3,11 @@
 This package owns the entire Rerun stack so the rest of the framework stays
 logging-agnostic:
 
-* **the histories**: the Logger writes the recording from the Recorder's histories, in blocks. Each
-  time the loop drains the staging buffers it hands the Logger the drained rows, and the Logger
+* **the histories**: :class:`RerunRecordingSink` writes the recording from the Recorder's histories, in blocks. Each
+  time the loop drains the staging buffers it hands the sink the drained rows, and the sink
   appends them as columns: every declared quantity's series, the base body's pose, the scene's
   instance poses and the flown path. The last rows go out at teardown.
-* **the scene**: the Logger logs each mesh once, at start, through
+* **the scene**: the sink logs each mesh once, at start, through
   :func:`~nexus_uav._src.logging.scene.extract_scene`, which reads Newton's public shape arrays into
   meshes and instanced batches. Each body's pose then rides the histories as columns, so the scene
   costs nothing per tick and a static scene costs one write.
@@ -23,11 +23,11 @@ hands it a :class:`ScopedLogger`, which puts the component's path before each ro
 The recording, app ID ``nexus`` and recording ID ``nexus``, either serves
 over gRPC on :9876, where a native Rerun viewer connects with
 ``rerun --connect rerun+http://127.0.0.1:9876/proxy``, or goes to an
-``.rrd`` file for replay/forensics. Every producer writes through this one Logger,
-in-process, through the component-owned logging, so serve and file mode carry the same
-content: no second producer, no sidecar files, no merge. A component logs a value with no fixed
-width, a camera's frame or a guidance's markers, live, through the scoped Logger the loop hands it.
-The Logger is output-only and so can't perturb determinism.
+``.rrd`` file for replay/forensics. Every producer writes through this one sink,
+in-process, so serve and file mode carry the same content: no second producer, no sidecar files, no
+merge. Sensor frames flow through :meth:`RerunRecordingSink.log_frame`, while components that draw
+custom overlays, such as a guidance's markers, use the :class:`ScopedLogger` the loop hands them.
+The sink is output-only and so can't perturb determinism.
 """
 
 from __future__ import annotations
@@ -36,7 +36,9 @@ import logging
 import os
 import queue
 import threading
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import rerun as rr
@@ -46,6 +48,7 @@ from rerun.archetypes import TextLog
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.labels import leaf_keys
+from nexus_uav._src.core.schema import Image, PointCloud
 
 from .scene import ShapeBatch, extract_scene
 
@@ -61,7 +64,7 @@ LOG_ENTITY = f"{ROOT}/logs"  # a log record lands at <LOG_ENTITY>/<module>
 RTF_ENTITY = f"{ROOT}/run/rtf"  # live real-time-factor readout: a small markdown doc, re-logged ~1 Hz
 SETTINGS_ENTITY = f"{ROOT}/run/settings"  # the run's effective config: one static markdown doc
 PROFILE_ENTITY = f"{ROOT}/run/profile"  # end-of-run stats: steps, Real Time Factor (RTF), the loop profiler's breakdown
-# The Logger writes each declared quantity of a history at sim/<key>/<field>, a Scalars time series, one
+# RerunRecordingSink writes each declared quantity of a history at sim/<key>/<field>, a Scalars time series, one
 # block of columns at a time, so a series costs nothing per tick: a key is the plant's instance path,
 # or a signal's writer path then the signal's name, so the quantities sit beside a component's own rows.
 # The flown path: one segment per row of the base body's history, from the row before to it, which the
@@ -103,7 +106,7 @@ def _default_rrd_path() -> str:
 
 def recording_path(name: str) -> str:
     """Stable path for a named recording, for examples and CI artifacts, under ``recordings/`` in the
-    cache root, which keeps ``.rrd`` files out of the working tree. ``Logger`` creates the parent dir.
+    cache root, which keeps ``.rrd`` files out of the working tree. ``RerunRecordingSink`` creates the parent dir.
     """
     return str(cache_root() / "recordings" / f"{name}.rrd")
 
@@ -138,7 +141,7 @@ def _recording_tabs(recording: dict | None, cameras: dict | None) -> list:
     histories' paths, ``vehicle/body/<name>``, ``vehicle/sensors/<name>``, and so on, so the tabs mirror the
     access surface: ``sim["vehicle/body/body_frd"]`` → Physics ▸ body_frd; ``sim["vehicle/sensors/imu/imu"]`` → Sensors ▸ imu.
 
-    ``recording`` maps a history's key → ``(path, source, [field names])``, from the Logger's first block:
+    ``recording`` maps a history's key → ``(path, source, [field names])``, from the sink's first block:
     the writer's path, whose folder before the instance names the group, and the writing class. Each
     quantity tab is a ``TimeSeriesView`` on its ``sim/<key>/<field>`` entity. ``cameras`` maps a
     registered camera's entity → its source class: cameras are sensors whose one "quantity" is the live
@@ -190,7 +193,7 @@ def _blueprint(
     sits AT its pinhole entity, the camera's own: a 2D view whose root sits higher in the tree than
     a Pinhole makes rerun refuse the image with "Can't visualize 2D content with a pinhole ancestor
     that's embedded within the 2D view" as the error. Registrations arrive over the run, via
-    ``log_camera`` and ``show_recording``, so the Logger re-sends the blueprint then; before any, a plain
+    ``log_camera`` and ``show_recording``, so the sink re-sends the blueprint then; before any, a plain
     First Person View (FPV) placeholder keeps the layout for the standalone path. The scene's 3D eye
     TRACKS the vehicle mesh, so the flight stays centered, and the flown path's entity shows every
     segment from the start of the run to the time cursor, so the trail grows with the vehicle.
@@ -305,75 +308,48 @@ class _RerunHandler(rr.LoggingHandler):
 
 def attach_log_handler() -> None:
     """Tee the ``newton`` logger into the active recording; idempotent. Call after
-    the recording exists; ``Logger`` does this for you.
+    the recording exists; ``RerunRecordingSink`` does this for you.
     """
     if not any(isinstance(h, _RerunHandler) for h in logger.handlers):
         logger.addHandler(_RerunHandler(LOG_ENTITY))
 
 
-class Logger:
-    """The recording apparatus + the shared log calls: infra, owns no semantic quantity.
+class RerunRecordingSink:
+    """Rerun :class:`~nexus_uav.RecordingSink` for scene geometry, histories, frames, and logs.
 
-    Two roles. First, it owns the one Rerun **recording** every component writes into: serve or file
-    but never both, the blueprint, and routing the ``newton`` logger's events into ``sim/logs``, and it
-    writes the Recorder's histories into it, a block at a time, through :meth:`write`: the series, the
-    base body's pose, the scene's instance poses and the flown path. Second, it exposes the **shared**
-    log calls components use directly: :meth:`set_time`, :meth:`log_image`, :meth:`log_strip` and the
-    rest. Semantic overlays such as the guidance's reference or a controller's horizon live in each
-    component's own code, not here, and a component reaches these calls through its :meth:`scoped`
-    view. The loop holds one ``Logger | None``; ``None`` is the single, clean off-switch: no
-    recording, max benchmark/CI speed.
+    Owns one Rerun recording (live gRPC on ``:9876`` or an ``.rrd`` file, never both), extracts
+    visible scene meshes via :func:`~nexus_uav._src.logging.scene.extract_scene`, writes Recorder
+    history blocks as columns, encodes sensor frames off-thread, and tees ``nexus_uav.logger``.
 
-    **serve or file, never both**: a live gRPC server and a *complete* ``.rrd`` can't both come out
-    of one process, because rerun's serve and file sinks are mutually exclusive. The public surface is
-    two exclusive flags, both off: ``Output.view``/``Output.log``, the command-line ``--view``/``--log``,
-    ``Sim(view=, log=)``. With neither set, the run builds no Logger.
-
-    * **view**, ``serve=True``: serve the recording live on :9876 for a native
-      viewer, ``rerun --connect rerun+http://127.0.0.1:9876/proxy``. No file gets written;
-      to keep one, save it from the connected viewer.
-    * **log**, ``serve=False``: write the full ``.rrd`` to disk.
-
-    Every producer writes through this one Logger, in-process through it, so both modes
-    carry the same content.
-
-    The scene logs **in-process**, with no self-gRPC: each mesh once at start, through
-    :func:`~nexus_uav._src.logging.scene.extract_scene`, and each body's pose as columns with each
-    block. Every ``newton`` logger event lands under ``sim/logs``.
-
-    Parameters
-    ----------
-    model: Newton ``Model`` to visualise; ``None`` → events only, no scene.
-    base: the index of the vehicle's base body in ``model``: its pose sits at ``sim/vehicle/body``
-        and its history draws the flown path.
-    serve: ``True`` serves live on :9876; ``False`` writes the ``.rrd``.
-    record_to_rrd: the ``.rrd`` path when ``serve=False``; defaults to ``nexus.rrd`` in a new run
-        folder under ``logs/`` in the cache root.
-    blueprint: a Rerun ``rrb.Blueprint`` for the viewer layout; the default is the standard
-        scene+events layout. Pass a custom one to, for example, show only the 3D scene without the
-        event-log panel: ``scene_only_blueprint``, which the blueprint-shape tests use; examples run
-        the default.
-    settings: the run's effective configuration, a mapping or a pre-rendered markdown string,
-        logged once, statically, as the viewer's Settings tab. ``None`` = no Settings tab.
+    Args:
+        model: Finalized Newton ``Model`` to visualize, or ``None`` for events and series only.
+        base: Index of the vehicle's base rigid body in ``model``.
+        serve: ``True`` serves live on ``:9876``; ``False`` writes an ``.rrd`` file.
+        record_to_rrd: Output ``.rrd`` path when ``serve=False``; defaults to cache logs folder.
+        blueprint: Optional Rerun ``Blueprint`` overriding the default layout.
+        debug: When ``True``, logs coordinate triads per body instead of scene meshes.
+        settings: Optional run configuration mapping or markdown string for the Settings tab.
     """
 
     def __init__(
         self,
-        model=None,
+        model: Any = None,
         *,
         base: int = 0,
         serve: bool = True,
         record_to_rrd: str | None = None,
         blueprint: rrb.Blueprint | None = None,
         debug: bool = False,
-        settings=None,
+        settings: Any = None,
     ):
         # Camera frames: the producing SENSOR owns the rate, by sim-time decimation; log_image just hands
         # the frame to a background encode worker: the JPEG compress, ~10-20 ms at 720p, must never run
-        # on the lockstep thread, and a newest-wins mailbox drops frames if the encoder falls behind.
+        # on the lockstep thread, and a per-entity bounded mailbox drops stale frames per camera only.
         self._img_log_warned = False
         self._sim_time: float | None = None
-        self._img_queue: queue.Queue | None = None
+        self._img_cond = threading.Condition()
+        self._img_pending: dict[str, deque[tuple[np.ndarray, float | None]]] = {}
+        self._img_closed = False
         self._img_worker = None
         self._serve = serve
         # serve or file, never both: a live gRPC server and a *complete* .rrd can't both come out of
@@ -387,6 +363,7 @@ class Logger:
         self._tracking_entity = VEHICLE_SHAPE_ENTITY
         # Registered RTX cameras, entity -> impl class: instance tabs under Sensors, see _recording_tabs.
         self._cameras: dict[str, str | None] = {}
+        self._frustum_logged: set[str] = set()
         self._recording: dict | None = None  # the end-of-run dump's tab tree, from show_recording
         self._has_settings = settings is not None
         self._has_profile = False  # set by log_profile at teardown, when the Profile tab shows up
@@ -396,7 +373,7 @@ class Logger:
         # the scene, so no geometry gets registered, and each block writes a Red Green Blue (RGB) axis
         # triad's pose per body from the histories, in _write_axes.
         self._debug = bool(debug)
-        # Each body's label: its key on the Recorder, the leaf of Newton's ``body_label``, so the Logger
+        # Each body's label: its key on the Recorder, the leaf of Newton's ``body_label``, so the sink
         # finds a body's history, and a body's debug frame sits at the entity its series hang off.
         self._body_labels = leaf_keys([str(k) for k in (getattr(model, "body_label", None) or [])])
         self._base = int(base)
@@ -420,7 +397,8 @@ class Logger:
             rr.serve_grpc(grpc_port=GRPC_PORT)
         else:
             self._rrd_path = record_to_rrd or _default_rrd_path()
-            os.makedirs(os.path.dirname(self._rrd_path), exist_ok=True)
+            if parent := os.path.dirname(self._rrd_path):
+                os.makedirs(parent, exist_ok=True)
             rr.save(self._rrd_path)
         rr.set_time("time", duration=0.0)
 
@@ -507,8 +485,103 @@ class Logger:
                 rr.log(entity, rr.InstancePoses3D(scales=batch.scales), static=True)
                 self._dynamic.append((entity, batch.parents.astype(int), batch.xforms, batch.scales))
 
+    # ----- RecordingSink lifecycle -----------------------------------------------------------
+    def on_start(self, *, settings: Mapping[str, Any] | None = None, sensors: Sequence[Mapping[str, Any]] = ()) -> None:
+        """Log static sensor mounts, camera frustums, and deferred run settings once connected."""
+        if settings is not None and not self._has_settings:
+            self._has_settings = True
+            self._log_settings(settings)
+            if self._auto_blueprint:
+                self._send_blueprint()
+        for sensor in sensors:
+            path = _under_root(sensor["path"])
+            if sensor.get("kind") == "cameras":
+                if not sensor.get("defer_frustum", False):
+                    self._ensure_camera_frustum(path, sensor)
+            elif self._debug and "local_translation" in sensor and "local_mat3_rows" in sensor:
+                try:
+                    self.log_static_frame(
+                        f"{path}/frame", sensor["local_translation"], sensor["local_mat3_rows"], label=sensor.get("name")
+                    )  # fmt: skip
+                except Exception as exc:
+                    src, name = sensor.get("source", "Sensor"), sensor.get("name", path)
+                    logger.warning(f"{src} {name}: static frame logging unavailable: {exc!r}")
+
+    def _ensure_camera_frustum(
+        self, entity: str, metadata: Mapping[str, Any], *, size: tuple[int, int] | None = None
+    ) -> None:
+        """Log a camera's static Pinhole and mount transform once; fault-isolated."""
+        if entity in self._frustum_logged:
+            return
+        try:
+            raw_w, raw_h = size if size is not None else (metadata.get("width"), metadata.get("height"))
+            w = int(raw_w) if raw_w is not None else 0
+            h = int(raw_h) if raw_h is not None else 0
+            if w <= 0 or h <= 0:
+                return
+            self._frustum_logged.add(entity)
+            self.log_camera(
+                entity, width=w, height=h, focal_length_mm=float(metadata.get("focal_length_mm", 12.0)),
+                h_aperture_mm=float(metadata.get("h_aperture_mm", 36.0)), v_aperture_mm=metadata.get("v_aperture_mm"),
+                local_translation=metadata.get("local_translation"), local_quat_xyzw=metadata.get("local_quat_xyzw"),
+                source=metadata.get("source"),
+            )  # fmt: skip
+        except Exception as exc:
+            self._frustum_logged.add(entity)
+            src, name = metadata.get("source", "Camera"), metadata.get("name", entity)
+            logger.warning(f"{src} {name}: pinhole logging unavailable: {exc!r}")
+
+    def log_frame(self, path: str, frame: Image | PointCloud, *, metadata: Mapping[str, Any] | None = None) -> None:
+        """Record one camera :class:`~nexus_uav.Image` or lidar :class:`~nexus_uav.PointCloud`."""
+        entity = _under_root(path)
+        if isinstance(frame, Image):
+            if metadata is not None:
+                sensor_entity = _under_root(metadata["path"]) if "path" in metadata else entity.rsplit("/", 1)[0]
+                self._ensure_camera_frustum(
+                    sensor_entity, metadata, size=(frame.pixels.shape[1], frame.pixels.shape[0])
+                )
+            self.log_image(entity, frame.pixels, sim_time=frame.time)
+        elif isinstance(frame, PointCloud):
+            pts = frame.points[:: len(frame.points) // 20000 + 1] if len(frame.points) > 20000 else frame.points
+            prev_time = self._sim_time
+            self.log_points(entity, np.asarray(pts, dtype=np.float32), radii=0.02, sim_time=frame.time)
+            if prev_time is not None:
+                self.set_time(prev_time)
+
+    def on_stop(self, *, stats: Mapping[str, Any] | None = None, sim_time: float | None = None) -> None:
+        """Record final stats and profile documents, then flush and close the recording."""
+        if stats and stats.get("rtf") and sim_time is not None:
+            self.set_time(sim_time)
+            self.log_rtf(float(stats["rtf"]))
+        if stats:
+            self.log_profile(stats)
+        self.close()
+
+    def artifacts(self) -> dict[str, Any]:
+        """Return ``{"rrd": path}`` for this recording."""
+        return {"rrd": self._rrd_path}
+
+    def record_peers(self, peers: Sequence[Any]) -> None:
+        """Append peer-owned logs to the closed ``.rrd`` recording; no-op in serve mode."""
+        if self._rrd_path is None:
+            return
+        for peer in peers:
+            record = getattr(peer, "record", None)
+            if record is None:
+                continue
+            try:
+                record(
+                    self._rrd_path,
+                    application_id=APP_ID,
+                    recording_id=RECORDING_ID,
+                    timeline=TIMELINE,
+                    origin=self.origin,
+                )
+            except Exception as exc:
+                logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+
     def scoped(self, path: str) -> ScopedLogger:
-        """A component's view of this Logger: every row it logs lands under ``sim/<path>``.
+        """A component's view of this sink: every row it logs lands under ``sim/<path>``.
 
         The loop calls this once per component, when it wires the component, so a row costs
         no path lookup.
@@ -519,7 +592,7 @@ class Logger:
         """
         return ScopedLogger(self, _under_root(path))
 
-    # ----- shared log calls: components pass data; the Logger owns all rerun interaction -----
+    # ----- shared log calls: components pass data; RerunRecordingSink owns all rerun interaction -----
     def set_time(self, sim_time: float) -> None:
         """Set the shared ``time`` timeline for this tick, duration-typed: the viewer renders sim
         seconds, not an epoch date. The loop calls it once at tick start,
@@ -751,7 +824,7 @@ class Logger:
         rr.log(entity, rr.LineStrips3D([points], colors=None if color is None else [color], radii=radius))
 
     # ----- the recording's rows: the Recorder's histories, a block at a time -----
-    def write(self, histories, start: int, stop: int | None = None) -> None:
+    def write_block(self, histories: Mapping[str, Any], start: int, stop: int | None = None) -> None:
         """Write the rows ``[start, stop)`` of every history into the recording, as columns.
 
         The loop calls this each time the Recorder's staging buffers drain, with the drained block, and
@@ -959,24 +1032,26 @@ class Logger:
         """Log one rendered frame, an (H,W,3) uint8 RGB array, to *entity*, the camera's own.
 
         The producing sensor owns the rate, by sim-time decimation; this call is cheap on the lockstep
-        thread: copy the frame + current sim time into a newest-wins mailbox. A background worker does
-        the JPEG compress, q=85, ~30x smaller than raw, since raw 720p ballooned .rrds into the GBs, and the
-        ``rr.log`` with an explicit timeline stamp, because rerun timelines are thread-local. Fault-isolated.
+        thread: copy the frame + current sim time into a per-entity bounded mailbox so concurrent
+        cameras never evict each other. A background worker does the JPEG compress, q=85,
+        ~30x smaller than raw, since raw 720p ballooned .rrds into the GBs, and the ``rr.log`` with an
+        explicit timeline stamp, because rerun timelines are thread-local. Fault-isolated.
         """
+        if self._img_log_warned:
+            return
         try:
-            if self._img_worker is None:
-                self._img_queue = queue.Queue(maxsize=2)
-                self._img_worker = threading.Thread(target=self._img_encode_loop, name="rrd-img", daemon=True)
-                self._img_worker.start()
-            item = (entity, np.ascontiguousarray(rgb), self._sim_time if sim_time is None else float(sim_time))
-            try:
-                self._img_queue.put_nowait(item)
-            except queue.Full:  # encoder behind: drop the oldest, keep the freshest
-                try:
-                    self._img_queue.get_nowait()
-                except queue.Empty:
-                    pass
-                self._img_queue.put_nowait(item)
+            frame = (np.array(rgb, copy=True, order="C"), self._sim_time if sim_time is None else float(sim_time))
+            with self._img_cond:
+                if self._img_worker is None:
+                    self._img_closed = False
+                    self._img_worker = threading.Thread(target=self._img_encode_loop, name="rrd-img", daemon=True)
+                    self._img_worker.start()
+                slot = self._img_pending.get(entity)
+                if slot is None:
+                    slot = deque(maxlen=2)
+                    self._img_pending[entity] = slot
+                slot.append(frame)
+                self._img_cond.notify()
         except Exception as exc:
             if not self._img_log_warned:
                 self._img_log_warned = True
@@ -984,10 +1059,18 @@ class Logger:
 
     def _img_encode_loop(self) -> None:
         while True:
-            item = self._img_queue.get()
-            if item is None:
-                return
-            entity, rgb, sim_time = item
+            with self._img_cond:
+                while not self._img_pending and not self._img_closed:
+                    self._img_cond.wait()
+                if not self._img_pending:
+                    return
+                entity = next(iter(self._img_pending))
+                slot = self._img_pending[entity]
+                rgb, sim_time = slot.popleft()
+                if not slot:
+                    del self._img_pending[entity]
+                else:
+                    self._img_pending[entity] = self._img_pending.pop(entity)
             try:
                 if sim_time is not None:
                     rr.set_time("time", duration=float(sim_time))  # thread-local timeline
@@ -996,12 +1079,16 @@ class Logger:
                 if not self._img_log_warned:
                     self._img_log_warned = True
                     logger.warning(f"Rerun image logging disabled: {exc}")
+                with self._img_cond:
+                    self._img_pending.clear()
                 return
 
     def _drain_images(self) -> None:
-        if self._img_worker is not None and self._img_queue is not None:
+        if self._img_worker is not None:
+            with self._img_cond:
+                self._img_closed = True
+                self._img_cond.notify_all()
             try:
-                self._img_queue.put(None, timeout=1.0)  # sentinel
                 self._img_worker.join(timeout=5.0)
             except Exception:
                 pass
@@ -1023,20 +1110,18 @@ class Logger:
 
 
 class ScopedLogger:
-    """A component's view of the :class:`Logger`: every row the component logs lands under its path.
+    """A component's view of :class:`RerunRecordingSink`: every row the component logs lands under its path.
 
-    The component names only its own row, ``horizon`` or ``waypoints/wp_0``, and a value with no fixed
-    width goes at the row named after its signal, a camera's frames at ``camera``. An empty name is the
-    component's own entity, where a camera's frustum sits. The shared calls that name no entity, the
-    timeline and the scene, pass through to the Logger.
+    The component names only its own overlay row, such as ``horizon`` or ``waypoints/wp_0``. Shared
+    calls that name no entity, such as the timeline, pass through to the sink.
 
     Args:
-        logger: The run's Logger.
+        sink: The run's :class:`RerunRecordingSink`.
         path: The component's entity path, the sim's root included.
     """
 
-    def __init__(self, logger: Logger, path: str):
-        self._logger = logger
+    def __init__(self, sink: RerunRecordingSink, path: str):
+        self._logger = sink
         self.path = path
 
     def _entity(self, name: str) -> str:
@@ -1044,31 +1129,31 @@ class ScopedLogger:
 
     @property
     def debug(self) -> bool:
-        """True in axes-only debug mode, as :attr:`Logger.debug`."""
+        """True in axes-only debug mode, as :attr:`RerunRecordingSink.debug`."""
         return self._logger.debug
 
     def set_time(self, sim_time: float) -> None:
-        """Set the shared timeline, as :meth:`Logger.set_time`."""
+        """Set the shared timeline, as :meth:`RerunRecordingSink.set_time`."""
         self._logger.set_time(sim_time)
 
     def log_points(self, name: str, positions, **kwargs) -> None:
-        """Log marker points at the row ``name``, as :meth:`Logger.log_points`."""
+        """Log marker points at the row ``name``, as :meth:`RerunRecordingSink.log_points`."""
         self._logger.log_points(self._entity(name), positions, **kwargs)
 
     def log_strip(self, name: str, points, **kwargs) -> None:
-        """Log one polyline at the row ``name``, as :meth:`Logger.log_strip`."""
+        """Log one polyline at the row ``name``, as :meth:`RerunRecordingSink.log_strip`."""
         self._logger.log_strip(self._entity(name), points, **kwargs)
 
     def log_image(self, name: str, rgb, **kwargs) -> None:
-        """Log one rendered frame at the row ``name``, as :meth:`Logger.log_image`."""
+        """Log one rendered frame at the row ``name``, as :meth:`RerunRecordingSink.log_image`."""
         self._logger.log_image(self._entity(name), rgb, **kwargs)
 
     def log_camera(self, name: str = "", **kwargs) -> None:
-        """Log a camera's frustum and its one static transform at the row ``name``, as :meth:`Logger.log_camera`."""
+        """Log a camera's frustum and static transform at ``name``, as :meth:`RerunRecordingSink.log_camera`."""
         self._logger.log_camera(self._entity(name), **kwargs)
 
     def log_static_frame(self, name: str, local_translation, local_mat3_rows, **kwargs) -> None:
-        """Log one static frame fixed to the base body at the row ``name``, as :meth:`Logger.log_static_frame`."""
+        """Log one static frame fixed to the base body at ``name``, as :meth:`RerunRecordingSink.log_static_frame`."""
         self._logger.log_static_frame(self._entity(name), local_translation, local_mat3_rows, **kwargs)
 
 
@@ -1142,7 +1227,7 @@ def _vehicle_shape_entity(batches: Sequence[ShapeBatch], base: int) -> str:
     return VEHICLE_SHAPE_ENTITY
 
 
-def build_logger(
+def build_rerun_sink(
     model,
     *,
     viewer: bool,
@@ -1153,15 +1238,17 @@ def build_logger(
     settings=None,
 ):
     """The one Rerun-sink factory: every runtime/loop builds its recording sink here instead of
-    inlining ``Logger(...)``, so the serve-or-file and axes-only-``debug`` policy lives in a single
+    inlining ``RerunRecordingSink(...)``, so the serve-or-file and axes-only-``debug`` policy lives in a single
     place, which used to be a copy-paste across the loop builders. Call it inside the builder's
     ``if rerun:`` guard, which keeps the optional ``rerun`` dependency lazily imported; headless/CI never
     pulls it.
 
     Returns a caller-supplied ``sink`` untouched, since a runtime can inject its own, else a fresh
-    :class:`Logger`: ``serve=viewer`` serves on :9876 when viewing, else writes the ``.rrd``; ``debug`` →
+    :class:`RerunRecordingSink`: ``serve=viewer`` serves on :9876 when viewing, else writes the ``.rrd``; ``debug`` →
     axes-only, small .rrd; ``settings`` → the run's effective config, shown in the viewer's Settings tab.
     """
     if sink is not None:
         return sink
-    return Logger(model, base=base, serve=viewer, record_to_rrd=record_to_rrd, debug=debug, settings=settings)
+    return RerunRecordingSink(
+        model, base=base, serve=viewer, record_to_rrd=record_to_rrd, debug=debug, settings=settings
+    )

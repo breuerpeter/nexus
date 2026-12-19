@@ -104,3 +104,15 @@ forbidden_modules =
     rerun
 ignore_imports =
     nexus_uav._src.logging.rerun_logging -> rerun
+
+; Vehicle modules stay free of concrete recording backends; the loop forwards frames to RecordingSink.
+[importlinter:contract:vehicle-never-imports-logging]
+name = vehicle modules never import the logging package
+type = forbidden
+as_packages = False
+allow_indirect_imports = True
+source_modules =
+    nexus_uav._src.vehicle.**
+forbidden_modules =
+    nexus_uav._src.logging
+    nexus_uav._src.logging.**
