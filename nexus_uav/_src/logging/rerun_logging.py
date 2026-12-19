@@ -177,6 +177,7 @@ def _blueprint(
     recording: dict | None = None,
     has_settings: bool = False,
     has_profile: bool = False,
+    tracking_entity: str = VEHICLE_SHAPE_ENTITY,
 ) -> rrb.Blueprint:
     """Two rows: [RTF-over-Scene | Logs|Settings] on top, the full-width debug tab tree below.
 
@@ -229,7 +230,7 @@ def _blueprint(
                             *(f"- /{ROOT}/{key}/**" for key in (recording or {})),
                             f"- /{ROOT}/run/**",
                         ],
-                        eye_controls=rrb.archetypes.EyeControls3D(tracking_entity=VEHICLE_SHAPE_ENTITY),
+                        eye_controls=rrb.archetypes.EyeControls3D(tracking_entity=tracking_entity),
                         overrides={
                             f"/{TRAJECTORY_ENTITY}": [
                                 rrb.VisibleTimeRanges(
@@ -383,6 +384,7 @@ class Logger:
         self._blueprint = blueprint  # None -> built after scene extraction, excluding static batches
         self._auto_blueprint = blueprint is None
         self._exclusions: list[str] | None = None
+        self._tracking_entity = VEHICLE_SHAPE_ENTITY
         # Registered RTX cameras, entity -> impl class: instance tabs under Sensors, see _recording_tabs.
         self._cameras: dict[str, str | None] = {}
         self._recording: dict | None = None  # the end-of-run dump's tab tree, from show_recording
@@ -430,7 +432,10 @@ class Logger:
             self._log_settings(settings)  # one static markdown doc: the Settings tab's content
         if self._blueprint is None:
             self._exclusions = _static_exclusions(self._batches) if model is not None and not self._debug else None
-            self._blueprint = _blueprint(self._exclusions, has_settings=self._has_settings)
+            self._tracking_entity = _vehicle_shape_entity(self._batches, self._base)
+            self._blueprint = _blueprint(
+                self._exclusions, has_settings=self._has_settings, tracking_entity=self._tracking_entity
+            )
         rr.send_blueprint(self._blueprint, make_active=True)
         attach_log_handler()  # all later `newton` logger events land under sim/logs
 
@@ -524,6 +529,15 @@ class Logger:
         self._sim_time = float(sim_time)
         rr.set_time("time", duration=self._sim_time)
 
+    def _send_blueprint(self) -> None:
+        """Rebuild and activate the default blueprint from current logger state."""
+        self._blueprint = _blueprint(
+            self._exclusions, cameras=self._cameras, recording=self._recording,
+            has_settings=self._has_settings, has_profile=self._has_profile,
+            tracking_entity=self._tracking_entity,
+        )  # fmt: skip
+        rr.send_blueprint(self._blueprint, make_active=True)
+
     @property
     def debug(self) -> bool:
         """True in axes-only debug mode: sensors add their own debug overlays, axes triads, when set."""
@@ -561,11 +575,7 @@ class Logger:
             rr.log(PROFILE_ENTITY, rr.TextDocument(md, media_type=rr.MediaType.MARKDOWN), static=True)
             self._has_profile = True
             if self._auto_blueprint:
-                self._blueprint = _blueprint(
-                    self._exclusions, cameras=self._cameras, recording=self._recording,
-                    has_settings=self._has_settings, has_profile=True,
-                )  # fmt: skip
-                rr.send_blueprint(self._blueprint, make_active=True)
+                self._send_blueprint()
         except Exception as exc:
             logger.warning(f"Rerun profile doc disabled: {exc}")
 
@@ -591,11 +601,7 @@ class Logger:
             return
         self._recording = tree
         if self._auto_blueprint:
-            self._blueprint = _blueprint(
-                self._exclusions, cameras=self._cameras, recording=tree,
-                has_settings=self._has_settings, has_profile=self._has_profile,
-            )  # fmt: skip
-            rr.send_blueprint(self._blueprint, make_active=True)
+            self._send_blueprint()
 
     def log_static_frame(self, entity: str, local_translation, local_mat3_rows, *, label: str | None = None) -> None:
         """One STATIC coordinate frame at *entity*, fixed to the base body: a fixed local
@@ -669,10 +675,7 @@ class Logger:
             )
         if self._auto_blueprint and entity not in self._cameras:
             self._cameras[entity] = source
-            self._blueprint = _blueprint(
-                self._exclusions, cameras=self._cameras, recording=self._recording, has_settings=self._has_settings
-            )
-            rr.send_blueprint(self._blueprint, make_active=True)
+            self._send_blueprint()
         _log_frame_axes(entity, DEBUG_LIMB_AXIS_LENGTH)  # fixed-length camera frame axes
         fx = float(width) * float(focal_length_mm) / float(h_aperture_mm)
         v_ap = float(v_aperture_mm) if v_aperture_mm else float(h_aperture_mm) * height / width
@@ -1129,6 +1132,14 @@ def _log_frame_axes(entity: str, axis_length: float) -> None:
 def _static_exclusions(batches: Sequence[ShapeBatch]) -> list[str]:
     """Blueprint exclusions for every static shape batch, chiefly the ground plane."""
     return [f"- /{_under_root(b.name)}" for b in batches if b.static]
+
+
+def _vehicle_shape_entity(batches: Sequence[ShapeBatch], base: int) -> str:
+    """Return the visible dynamic batch holding ``base``, or ``VEHICLE_SHAPE_ENTITY``."""
+    for batch in batches:
+        if not batch.static and base in batch.parents:
+            return f"/{_under_root(batch.name)}"
+    return VEHICLE_SHAPE_ENTITY
 
 
 def build_logger(

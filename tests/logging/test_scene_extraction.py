@@ -44,7 +44,13 @@ def test_extract_scene_covers_every_public_newton_geometry_type():
     mb.add_shape_mesh(body, mesh=_tetrahedron_mesh())
     mb.add_shape_convex_hull(body, mesh=_tetrahedron_mesh())
     hfield = newton.Heightfield(
-        data=np.array([[0.0, 0.5], [0.5, 1.0]], dtype=np.float32), nrow=2, ncol=2, hx=2.0, hy=3.0, min_z=1.0, max_z=5.0
+        data=np.array([[0.0, 0.25], [0.75, 1.0]], dtype=np.float32),
+        nrow=2,
+        ncol=2,
+        hx=2.0,
+        hy=3.0,
+        min_z=1.0,
+        max_z=5.0,
     )
     mb.add_shape_heightfield(heightfield=hfield)
 
@@ -59,8 +65,14 @@ def test_extract_scene_covers_every_public_newton_geometry_type():
     assert np.allclose(batches[4].mesh.points.max(axis=0), [0.1, 0.1, 0.35], atol=1e-4)
     assert np.allclose(batches[7].mesh.points.max(axis=0), [0.1, 0.2, 0.3], atol=1e-4)
     assert batches[10].static is True
-    assert np.allclose(batches[10].mesh.points.min(axis=0), [-2.0, -3.0, 1.0])
-    assert np.allclose(batches[10].mesh.points.max(axis=0), [2.0, 3.0, 5.0])
+    hf_pts = batches[10].mesh.points
+    assert np.allclose(hf_pts.min(axis=0), [-2.0, -3.0, 1.0])
+    assert np.allclose(hf_pts.max(axis=0), [2.0, 3.0, 5.0])
+    # Asymmetric corners confirm row=Y, col=X transpose: (+x, -y) -> data[0, 1] = 2.0; (-x, +y) -> data[1, 0] = 4.0.
+    pos_x_neg_y = hf_pts[(hf_pts[:, 0] > 1.9) & (hf_pts[:, 1] < -2.9)]
+    neg_x_pos_y = hf_pts[(hf_pts[:, 0] < -1.9) & (hf_pts[:, 1] > 2.9)]
+    assert np.allclose(pos_x_neg_y[:, 2].max(), 2.0)
+    assert np.allclose(neg_x_pos_y[:, 2].max(), 4.0)
 
     for i, b in enumerate(batches):
         assert b.name == f"/model/shapes/shape_{i}"

@@ -469,8 +469,10 @@ def test_scene_view_keeps_vehicle_visible_without_visible_static_shapes(tmp_path
 
     rrd = str(tmp_path / "no_static.rrd")
     rl = Logger(mb.finalize(), serve=False, record_to_rrd=rrd)
+    rl.log_profile({"steps": 1, "rtf": 1.0})
     rl.close()
 
     layout = rrd_layout(rrd)
+    assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0"
     assert "/sim/model/shapes/shape_0" not in layout.hidden("Scene")
     assert layout.shows("Scene", "/sim/model/shapes/shape_0")
