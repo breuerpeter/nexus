@@ -561,6 +561,25 @@ class RerunRecordingSink:
         """Return ``{"rrd": path}`` for this recording."""
         return {"rrd": self._rrd_path}
 
+    def record_peers(self, peers: Sequence[Any]) -> None:
+        """Append peer-owned logs to the closed ``.rrd`` recording; no-op in serve mode."""
+        if self._rrd_path is None:
+            return
+        for peer in peers:
+            record = getattr(peer, "record", None)
+            if record is None:
+                continue
+            try:
+                record(
+                    self._rrd_path,
+                    application_id=APP_ID,
+                    recording_id=RECORDING_ID,
+                    timeline=TIMELINE,
+                    origin=self.origin,
+                )
+            except Exception as exc:
+                logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+
     def scoped(self, path: str) -> ScopedLogger:
         """A component's view of this sink: every row it logs lands under ``sim/<path>``.
 
@@ -1021,7 +1040,7 @@ class RerunRecordingSink:
         if self._img_log_warned:
             return
         try:
-            frame = (np.ascontiguousarray(rgb), self._sim_time if sim_time is None else float(sim_time))
+            frame = (np.array(rgb, copy=True, order="C"), self._sim_time if sim_time is None else float(sim_time))
             with self._img_cond:
                 if self._img_worker is None:
                     self._img_closed = False

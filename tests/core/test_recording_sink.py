@@ -781,3 +781,137 @@ def test_rerun_sink_image_queue_preserves_three_synchronized_cameras(tmp_path, m
 
     at_point_one = {entity for entity, t in logged if t == pytest.approx(0.1)}
     assert at_point_one == set(cams)
+
+
+def test_teardown_preserves_stage_exception_when_recorded_rows_readback_fails():
+    """A device counter readback failure during error teardown never masks the stage exception."""
+    sink = _MemorySink()
+    rec = Recorder(staging=10)
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_FailingController(fail_step=1)],
+        sink=sink,
+        recorder=rec,
+        max_steps=3,
+    )
+    rec.recorded_rows = lambda: (_ for _ in ()).throw(RuntimeError("cuda readback failed"))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="downstream stage failed"):
+        loop.run()
+    assert sink.started and sink.stopped
+
+
+def test_rerun_sink_record_peers_appends_peer_logs_and_isolates_failures(tmp_path):
+    """RerunRecordingSink.record_peers appends peer logs in file mode, isolates errors, and skips serve mode."""
+    pytest.importorskip("rerun")
+    from nexus_uav import RerunRecordingSink
+
+    calls: list[tuple] = []
+
+    class _NoRecordPeer:
+        pass
+
+    class _BrokenPeer:
+        def record(self, *args, **kwargs):
+            del args, kwargs
+            raise RuntimeError("corrupt ulog")
+
+    class _GoodPeer:
+        def record(self, rrd, *, application_id, recording_id, timeline, origin):
+            calls.append((rrd, application_id, recording_id, timeline, origin))
+
+    rrd = str(tmp_path / "peers.rrd")
+    sink = RerunRecordingSink(None, serve=False, record_to_rrd=rrd)
+    try:
+        sink._origin = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    finally:
+        sink.close()
+
+    sink.record_peers([_NoRecordPeer(), _BrokenPeer(), _GoodPeer()])
+    assert calls == [(rrd, "nexus", "nexus", "time", (1.0, 2.0, 3.0))]
+
+    calls.clear()
+    sink._rrd_path = None
+    sink.record_peers([_GoodPeer()])
+    assert calls == []
+
+
+def test_rerun_sink_log_image_copies_reused_contiguous_buffer(tmp_path, monkeypatch):
+    """Mutating a contiguous pixel buffer after log_image never corrupts a queued frame."""
+    pytest.importorskip("rerun")
+    import rerun as rr
+
+    from nexus_uav import RerunRecordingSink
+
+    sink = RerunRecordingSink(None, serve=False, record_to_rrd=str(tmp_path / "reused_buf.rrd"))
+    cam = "sim/vehicle/sensors/cam/camera"
+    first_started = threading.Event()
+    release = threading.Event()
+    seen: list[tuple[float | None, int]] = []
+    cur_time = {"t": None}
+    orig_image = rr.Image
+
+    def _track_time(_name, *, duration=None, **_kw):
+        cur_time["t"] = duration
+
+    def _track_image(arr, *args, **kwargs):
+        seen.append((cur_time["t"], int(np.asarray(arr)[0, 0, 0])))
+        return orig_image(arr, *args, **kwargs)
+
+    def _gate_log(entity, *args, **kwargs):
+        del args, kwargs
+        if entity == cam and not first_started.is_set():
+            first_started.set()
+            release.wait(timeout=5.0)
+
+    monkeypatch.setattr(rr, "set_time", _track_time)
+    monkeypatch.setattr(rr, "Image", _track_image)
+    monkeypatch.setattr(rr, "log", _gate_log)
+
+    buf = np.full((4, 4, 3), 1, dtype=np.uint8)
+    try:
+        sink.log_image(cam, buf, sim_time=0.0)
+        assert first_started.wait(timeout=5.0)
+        buf.fill(10)
+        sink.log_image(cam, buf, sim_time=0.1)
+        buf.fill(200)
+        sink.log_image(cam, buf, sim_time=0.2)
+        buf.fill(255)
+        release.set()
+    finally:
+        sink.close()
+
+    by_time = {round(t, 2): val for t, val in seen if t is not None}
+    assert by_time == {0.0: 1, 0.1: 10, 0.2: 200}
+
+
+def test_rerun_sink_log_frame_point_cloud_subsamples_and_restores_time(tmp_path, monkeypatch):
+    """PointCloud frames with over 20k points subsample cleanly and restore the sink timeline afterward."""
+    pytest.importorskip("rerun")
+    from nexus_uav import RerunRecordingSink
+
+    sink = RerunRecordingSink(None, serve=False, record_to_rrd=str(tmp_path / "lidar.rrd"))
+    recorded: list[tuple[str, int, float | None]] = []
+    times: list[float] = []
+    orig_set_time = sink.set_time
+
+    def _spy_set_time(t: float) -> None:
+        times.append(float(t))
+        orig_set_time(t)
+
+    def _spy_log_points(entity, positions, *, radii=None, sim_time=None, **_kw):
+        del radii
+        recorded.append((entity, len(positions), sim_time))
+
+    monkeypatch.setattr(sink, "set_time", _spy_set_time)
+    monkeypatch.setattr(sink, "log_points", _spy_log_points)
+    try:
+        sink.set_time(2.0)
+        cloud = nx.PointCloud(points=np.zeros((45000, 3), dtype=np.float32), time=1.25)
+        sink.log_frame("vehicle/sensors/lidar/lidar", cloud)
+    finally:
+        sink.close()
+
+    assert recorded == [("sim/vehicle/sensors/lidar/lidar", 15000, 1.25)]
+    assert times == [2.0, 2.0]

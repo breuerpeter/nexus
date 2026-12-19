@@ -240,6 +240,19 @@ def test_a_peer_records_into_the_recording_once_it_has_stopped():
         def on_stop(self, *, stats=None, sim_time=None):
             events.append("close")
 
+        def record_peers(self, peers):
+            if self.rrd_path is None:
+                return
+            for peer in peers:
+                if (record := getattr(peer, "record", None)) is not None:
+                    record(
+                        self.rrd_path,
+                        application_id=self.application_id,
+                        recording_id=self.recording_id,
+                        timeline=self.timeline,
+                        origin=self.origin,
+                    )
+
     _orch(max_steps=1, peers=[_Peer(), _Recording()], sink=_Logger()).run()
     assert events == ["close", "stop", ("record", "run.rrd", "nexus", "nexus", "time", (0.0, 0.0, 0.25))]
 

@@ -497,17 +497,17 @@ class Loop:
         try:
             self._forward_frames(suppress_errors=True)
             if self.recorder is not None:
-                pending = self.recorder.recorded_rows()
-                if pending > self._written:
-                    start = self._written
-                    self._written = pending
-                    try:
+                try:
+                    pending = self.recorder.recorded_rows()
+                    if pending > self._written:
+                        start = self._written
+                        self._written = pending
                         self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
-                    except Exception as exc:
-                        if suppress_errors:
-                            logger.warning(f"flushing final recording block failed ({exc})")
-                        else:
-                            write_error = exc
+                except Exception as exc:
+                    if suppress_errors:
+                        logger.warning(f"flushing final recording block failed ({exc})")
+                    else:
+                        write_error = exc
         finally:
             self._sink_started = False
             try:
@@ -847,26 +847,14 @@ class Loop:
                 logger.warning(f"stopping a peer failed ({exc})")
 
     def _record_peers(self) -> None:
-        """After the peers stopped, let each that keeps rows of its own append them to the recording:
-        PX4's peer adds its flight log, which is whole once PX4 has stopped. ``record`` is optional on
-        a peer, and a served recording has no file to append to. A peer whose rows fail must not cost
-        the rest: the recording is already whole.
-        """
-        recording = [record for peer in self.peers if (record := getattr(peer, "record", None)) is not None]
-        rrd = getattr(self.sink, "rrd_path", None) if recording and self.sink is not None else None
-        if rrd is None:
+        """After the peers stopped, let the active sink append peer-owned logs when it exposes ``record_peers``."""
+        record_peers = getattr(self.sink, "record_peers", None)
+        if not self.peers or not callable(record_peers):
             return
-        for record in recording:
-            try:
-                record(
-                    rrd,
-                    application_id=self.sink.application_id,
-                    recording_id=self.sink.recording_id,
-                    timeline=self.sink.timeline,
-                    origin=self.sink.origin,
-                )
-            except Exception as exc:
-                logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+        try:
+            record_peers(self.peers)
+        except Exception as exc:
+            logger.warning(f"adding a peer's rows to the recording failed ({exc})")
 
     def _attach(self, ring, tick, waiting: list) -> None:
         """Hold the sim clock until every component in ``waiting`` has attached, running each one's host stages
