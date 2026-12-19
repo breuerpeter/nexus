@@ -225,7 +225,7 @@ def _blueprint(
                         name="Scene",
                         contents=[
                             "+ $origin/**",
-                            *(exclude or [f"- /{ROOT}/model/shapes/shape_0"]),
+                            *(exclude if exclude is not None else [f"- /{ROOT}/model/shapes/shape_0"]),
                             *(f"- /{ROOT}/{key}/**" for key in (recording or {})),
                             f"- /{ROOT}/run/**",
                         ],
@@ -429,7 +429,7 @@ class Logger:
         if settings is not None:
             self._log_settings(settings)  # one static markdown doc: the Settings tab's content
         if self._blueprint is None:
-            self._exclusions = _static_exclusions(self._batches) if self._batches else None
+            self._exclusions = _static_exclusions(self._batches) if model is not None and not self._debug else None
             self._blueprint = _blueprint(self._exclusions, has_settings=self._has_settings)
         rr.send_blueprint(self._blueprint, make_active=True)
         attach_log_handler()  # all later `newton` logger events land under sim/logs
@@ -1126,10 +1126,9 @@ def _log_frame_axes(entity: str, axis_length: float) -> None:
         rr.log(entity, rr.TransformAxes3D(axis_length=float(axis_length)), static=True)
 
 
-def _static_exclusions(batches: Sequence[ShapeBatch]) -> list[str] | None:
+def _static_exclusions(batches: Sequence[ShapeBatch]) -> list[str]:
     """Blueprint exclusions for every static shape batch, chiefly the ground plane."""
-    out = [f"- /{_under_root(b.name)}" for b in batches if b.static]
-    return out or None
+    return [f"- /{_under_root(b.name)}" for b in batches if b.static]
 
 
 def build_logger(

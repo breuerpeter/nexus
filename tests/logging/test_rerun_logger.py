@@ -455,3 +455,22 @@ def test_the_scene_is_logged_once_and_the_body_rides_the_rows_written(tmp_path):
             body_rows += batch.num_rows
 
     assert (meshes, poses, body_rows) == (1, 5, 5)
+
+
+def test_scene_view_keeps_vehicle_visible_without_visible_static_shapes(tmp_path, warp_cpu, rrd_layout):
+    """Verify a model with only hidden static shapes doesn't exclude the vehicle at ``shape_0``."""
+    import newton
+
+    from nexus_uav._src.logging import Logger
+
+    mb = newton.ModelBuilder()
+    mb.add_shape_box(-1, hx=10.0, hy=10.0, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
+    mb.add_shape_box(mb.add_body(), hx=0.2, hy=0.2, hz=0.1)
+
+    rrd = str(tmp_path / "no_static.rrd")
+    rl = Logger(mb.finalize(), serve=False, record_to_rrd=rrd)
+    rl.close()
+
+    layout = rrd_layout(rrd)
+    assert "/sim/model/shapes/shape_0" not in layout.hidden("Scene")
+    assert layout.shows("Scene", "/sim/model/shapes/shape_0")
