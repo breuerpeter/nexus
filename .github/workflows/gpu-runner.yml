@@ -24,11 +24,16 @@ name: gpu-runner
 #
 # Provisioning (one-time): secrets AWS_GPU_INSTANCE_PROFILE, the instance profile a main-push run
 # attaches so its uploads need no keys, NEXUS_BUCKET, the artifacts bucket those uploads write to,
-# AWS_RUNNER_RESOURCE_TAG where tagged subnets opt in, and AWS_GPU_ROLE_ARN (OIDC). Optional:
+# AWS_RUNNER_RESOURCE_TAG where tagged subnets or security groups opt in, AWS_GPU_ROLE_ARN (OIDC
+# role for main runs), and optional AWS_GPU_PR_ROLE_ARN (OIDC role for PR runs, defaulting to
+# AWS_GPU_ROLE_ARN when unset) and AWS_RUNNER_REPO_TAG (opaque repository tag for private callers,
+# defaulting to github.repository). Optional:
 # AWS_GPU_PR_INSTANCE_PROFILE, the instance profile a same-repo PR run attaches, for a caller whose
-# flights read a private S3 prefix. Its role must grant reads alone, and AWS_GPU_ROLE_ARN's role needs
+# flights read a private S3 prefix. Its role must grant reads alone, and the PR OIDC role needs
 # iam:PassRole on it, an act of the AWS account's admin. They name
 # resources in an AWS account, so they are secrets and the runner masks them in the public logs.
+# start-runner and stop-runner declare environment gpu-ci-pr on PR events and gpu-ci-main otherwise
+# so OIDC trust policies can separate main-branch and pull-request tokens cleanly.
 # The OIDC role grants ec2:CreateTags on RunInstances, since every box is tagged at launch. The
 # runner watchdog stack in scripts/ci/aws/ terminates a tagged box that outlives its run.
 # Var CI_APP_CLIENT_ID and secret CI_APP_PRIVATE_KEY, the GitHub App (repo permissions
@@ -109,9 +114,11 @@ on:
         default: ""
     secrets:
       AWS_GPU_ROLE_ARN: { required: false }
+      AWS_GPU_PR_ROLE_ARN: { required: false }
       AWS_GPU_INSTANCE_PROFILE: { required: false }
       AWS_GPU_PR_INSTANCE_PROFILE: { required: false }
       AWS_RUNNER_RESOURCE_TAG: { required: false }
+      AWS_RUNNER_REPO_TAG: { required: false }
       NEXUS_BUCKET: { required: false }
       CI_APP_PRIVATE_KEY: { required: false }
       CODECOV_TOKEN: { required: false }
@@ -156,6 +163,7 @@ jobs:
            contains(github.event.pull_request.labels.*.name, 'gpu')) ||
           (github.event_name == 'pull_request_target' && needs.approve-fork.result == 'success')) }}
     runs-on: ubuntu-latest
+    environment: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && 'gpu-ci-pr' || 'gpu-ci-main' }}
     permissions: { id-token: write, contents: read } # OIDC — no static AWS keys
     outputs:
       label: ${{ steps.start.outputs.label }}
@@ -172,7 +180,7 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-region: ${{ env.AWS_REGION }}
-          role-to-assume: ${{ secrets.AWS_GPU_ROLE_ARN }}
+          role-to-assume: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && (secrets.AWS_GPU_PR_ROLE_ARN || secrets.AWS_GPU_ROLE_ARN) || secrets.AWS_GPU_ROLE_ARN }}
           # The logs are public, and AWS names the account in its own messages, such as a throttled
           # launch's "Account N has been throttled". The mask holds for the rest of the job.
           mask-aws-account-id: true
@@ -226,9 +234,10 @@ jobs:
           # even when a cancel lands before this job publishes the instance id. created-by is the
           # ownership tag the runner watchdog (scripts/ci/aws/) scans for and may terminate.
           aws-resource-tags: >-
-            [{"Key": "Name", "Value": "ec2-github-runner"},
+            [{"Key": "Name", "Value": "nexus-gpu-${{ secrets.AWS_RUNNER_REPO_TAG || github.repository }}"},
              {"Key": "created-by", "Value": "nexus-gpu-ci"},
-             {"Key": "GitHub-Repository", "Value": "${{ github.repository }}"},
+             {"Key": "GitHub-Repository", "Value": "${{ secrets.AWS_RUNNER_REPO_TAG || github.repository }}"},
+             {"Key": "GitHub-Environment", "Value": "${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && 'gpu-ci-pr' || 'gpu-ci-main' }}"},
              {"Key": "GitHub-Run-ID", "Value": "${{ github.run_id }}"},
              {"Key": "GitHub-Run-Attempt", "Value": "${{ github.run_attempt }}"}]
 
@@ -426,6 +435,7 @@ jobs:
     # boots still leaves the id here. The runner watchdog in scripts/ci/aws/ reclaims a box by its
     # tags when no id was published or this job did not stop it.
     if: ${{ always() && needs.start-runner.result != 'skipped' }}
+    environment: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && 'gpu-ci-pr' || 'gpu-ci-main' }}
     permissions: { id-token: write, contents: read }
     steps:
       - if: ${{ needs.start-runner.outputs.ec2-instance-id != '' }}
@@ -433,7 +443,7 @@ jobs:
         with:
           # The instance may have launched in any discovered region — stop it where it lives.
           aws-region: ${{ needs.start-runner.outputs.region || env.AWS_REGION }}
-          role-to-assume: ${{ secrets.AWS_GPU_ROLE_ARN }}
+          role-to-assume: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && (secrets.AWS_GPU_PR_ROLE_ARN || secrets.AWS_GPU_ROLE_ARN) || secrets.AWS_GPU_ROLE_ARN }}
           mask-aws-account-id: true
       - id: app-token
         if: ${{ needs.start-runner.outputs.ec2-instance-id != '' }}

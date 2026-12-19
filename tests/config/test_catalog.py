@@ -104,7 +104,7 @@ def test_the_shipped_catalog_resolves_exactly_as_today():
     catalog keeps the URL it has now.
     """
     catalog = load_catalog()
-    base = "https://d2837jz4fvtxko.cloudfront.net/public/assets/usd"
+    base = "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd"
     hosted = [v.usd.url for v in catalog.vehicles.values() if v.usd] + [s.usd.url for s in catalog.scenes.values()]
     hosted += [layer.url for v in catalog.vehicles.values() for layer in v.layers]
     astro = catalog.vehicles["astro_max_base"].usd
@@ -124,13 +124,13 @@ def test_the_shipped_catalog_lists_a_hosted_scene_with_static_geometry():
     `public/` prefix: `powerline`, served from the scenes folder under its own name.
     """
     url = nexus_uav.Catalog.from_yaml().scenes["powerline"].usd.url
-    assert url.startswith("https://d2837jz4fvtxko.cloudfront.net/public/assets/usd/scenes/powerline-")
+    assert url.startswith("https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/scenes/powerline-")
 
 
-HOSTED = "https://d2837jz4fvtxko.cloudfront.net/public/assets/usd/vehicles"
+HOSTED = "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/vehicles"
 
 
-HOSTED_LAYERS = "https://d2837jz4fvtxko.cloudfront.net/public/assets/usd/layers"
+HOSTED_LAYERS = "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/layers"
 
 
 def test_astro_max_fpv_is_astro_max_base_plus_the_camera_layer():

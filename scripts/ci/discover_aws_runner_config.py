@@ -16,12 +16,13 @@ Candidate order (first success wins; the action falls through on capacity/quota 
 1. STATIC entries from ``$STATIC_AZ_CONFIG``, if set (an escape hatch to pin known-good
    provisioned subnets ahead of discovery; unused since the us-west-2 consolidation: entries
    with an empty ``subnetId`` are dropped, so callers may template repo vars in freely).
-2. Per region in ``$AWS_REGION_CANDIDATES``: subnets/SGs tagged ``$AWS_RUNNER_RESOURCE_TAG=true``,
-   skipped where that variable names no key,
-   (the upstream newton convention: how infra opts resources in), then the region's DEFAULT VPC
-   subnets with its default egress-allowing security group (zero provisioning: this is what adds
-   the AZs and regions we never provisioned). Regions without G-instance quota simply fail over
-   at launch time (~10 s each).
+2. Per region in ``$AWS_REGION_CANDIDATES``: subnets and security groups tagged
+   ``$AWS_RUNNER_RESOURCE_TAG=true``, skipped where that variable names no key, then the region's
+   DEFAULT VPC subnets. When ``$AWS_RUNNER_RESOURCE_TAG`` names a key, default-VPC subnets pair only
+   with an egress-allowing security group carrying that tag in the same VPC so scoped Identity and
+   Access Management (IAM) policies fail closed instead of trying the default security group; when
+   unset, they use the default egress-allowing security group. Regions without G-instance quota
+   simply fail over at launch time (~10 s each).
 """
 
 from __future__ import annotations
@@ -199,21 +200,28 @@ def discover_candidates(
                 region, image_id, tagged_subnets, group_for_vpc, offered, seen_zone_ids, warn, "tagged"
             )
 
-        # 2. The region's default VPC: a subnet per AZ plus an egress-allowing default SG, with no
-        #    provisioning. This is what contributes the AZs and regions nobody set up by hand.
+        # 2. The region's default VPC: a subnet per AZ. When `tag_key` names a key, pair default-VPC
+        #    subnets only with a tagged egress-allowing security group in that VPC so scoped Identity
+        #    and Access Management (IAM) policies fail closed instead of trying the default SG.
         default_vpcs = aws_call(
             region, "describe-vpcs",
             "--filters", "Name=is-default,Values=true", "--query", "Vpcs[].VpcId",
         ) or []  # fmt: skip
         if default_vpcs:
             vpc_id = default_vpcs[0]
-            default_groups = aws_call(
-                region, "describe-security-groups",
-                "--filters", f"Name=vpc-id,Values={vpc_id}", "Name=group-name,Values=default",
-                "--query", "SecurityGroups[]",
-            ) or []  # fmt: skip
-            egress_groups = [g["GroupId"] for g in default_groups if allows_outbound_internet(g)]
-            default_sg = {vpc_id: egress_groups[0]} if egress_groups else {}
+            if tag_key:
+                sg_id = group_for_vpc.get(vpc_id)
+                default_sg = {vpc_id: sg_id} if sg_id else {}
+                missing_msg = f"{region}: default VPC {vpc_id} has no egress-allowing SG tagged {tag_key}=true"
+            else:
+                default_groups = aws_call(
+                    region, "describe-security-groups",
+                    "--filters", f"Name=vpc-id,Values={vpc_id}", "Name=group-name,Values=default",
+                    "--query", "SecurityGroups[]",
+                ) or []  # fmt: skip
+                egress_groups = [g["GroupId"] for g in default_groups if allows_outbound_internet(g)]
+                default_sg = {vpc_id: egress_groups[0]} if egress_groups else {}
+                missing_msg = f"{region}: default VPC {vpc_id} has no egress-allowing default SG"
             if default_sg:
                 default_subnets = aws_call(
                     region, "describe-subnets",
@@ -221,11 +229,12 @@ def discover_candidates(
                     "Name=default-for-az,Values=true",
                     "--query", "Subnets[]",
                 ) or []  # fmt: skip
+                source = "default-vpc+tagged-sg" if tag_key else "default-vpc"
                 candidates += _entries_from_subnets(
-                    region, image_id, default_subnets, default_sg, offered, seen_zone_ids, warn, "default-vpc"
+                    region, image_id, default_subnets, default_sg, offered, seen_zone_ids, warn, source
                 )
             else:
-                warn(f"{region}: default VPC {vpc_id} has no egress-allowing default SG")
+                warn(missing_msg)
         else:
             warn(f"{region}: no default VPC")
         if not seen_zone_ids:

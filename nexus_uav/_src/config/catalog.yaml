@@ -23,7 +23,7 @@
 
 # Where this catalog's blobs live. A project with its own catalog names its own base here.
 assets:
-  base: https://d2837jz4fvtxko.cloudfront.net/public
+  base: https://d2msnygk1eldx3.cloudfront.net/public
 
 vehicles:
   astro_max_base:
