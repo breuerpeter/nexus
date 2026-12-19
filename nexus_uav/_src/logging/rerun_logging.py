@@ -394,7 +394,8 @@ class RerunRecordingSink:
             rr.serve_grpc(grpc_port=GRPC_PORT)
         else:
             self._rrd_path = record_to_rrd or _default_rrd_path()
-            os.makedirs(os.path.dirname(self._rrd_path), exist_ok=True)
+            if parent := os.path.dirname(self._rrd_path):
+                os.makedirs(parent, exist_ok=True)
             rr.save(self._rrd_path)
         rr.set_time("time", duration=0.0)
 

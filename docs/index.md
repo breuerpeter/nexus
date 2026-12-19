@@ -66,7 +66,7 @@ the full flight stack.
 
     ---
 
-    The Recorder keeps every row of a run, and the Logger writes it to a Rerun recording.
+    The Recorder keeps every row of a run, and a `RecordingSink` such as `RerunRecordingSink` writes it out.
 
     [:octicons-arrow-right-24: Logging](reference/api/logging.md)
 

@@ -29,16 +29,16 @@ each body's and joint's state, and each device signal a component writes: a sens
 estimate, a setpoint, or the controls. No component records itself: the Recorder taps the plant's
 state and each signal's buffer. A signal's row is a record of `t`, the tick's sim time, then the
 quantities the signal's type declares. Those are the fields of a struct, or one quantity named after
-a value-typed signal. The
-`Logger` writes them in blocks. Each time the Recorder's staging buffers drain, every 4096 ticks, it
-appends that block of every history to the file as columns. A block holds each quantity's series,
-the base body's pose, the scene's poses and the flown path. The last block goes out at teardown. The
-`Logger` logs the scene's meshes once, at the start. A viewer that follows a live run shows each
-block as it lands.
+a value-typed signal. The active `RecordingSink` receives them in blocks through `write_block`. Each time the Recorder's
+staging buffers drain, every 4096 ticks, `RerunRecordingSink` appends that block of every history to
+the file as columns. A block holds each quantity's series, the base body's pose, the scene's poses,
+and the flown path. The last block goes out at teardown. `RerunRecordingSink` logs the scene's
+meshes once, at construction. A viewer that follows a live run shows each block as it lands.
 
-A component logs a value with no fixed width live, as it produces it, through the scoped `Logger`
-the loop hands it with `set_logger`, at the row named after its signal. A camera logs its frames,
-a lidar its points, a guidance its waypoints and reference, and a controller its horizon.
+The loop forwards host `Image` and `PointCloud` signals to the sink through `log_frame`, so cameras
+and lidar sensors stay decoupled from any recording backend. For live overlays, a component can use the
+`ScopedLogger` that `RerunRecordingSink` hands it via `set_logger`, such as a guidance logging
+waypoints and reference paths or a controller logging its horizon.
 
 Every stop that reaches Python writes the recording. Teardown writes the last block and closes the
 file before it closes the controller and stops the peers. SIGTERM and SIGHUP stop a run as Ctrl-C

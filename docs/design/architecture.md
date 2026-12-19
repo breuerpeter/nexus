@@ -72,8 +72,9 @@ The contract is narrow and light on side effects, so each component is independe
 fault-wrappable. Every component states its work as [stages](concepts.md#stage) over the
 [tick](concepts.md#tick), and each stage declares the [signals](concepts.md#signal) it reads and
 writes. Of the fixed parts, the clock and the [physics](concepts.md#physics) keep contracts of their
-own, `Clock` and `Physics`. The [Recorder](concepts.md#recorder) and the [Logger](concepts.md#logger)
-are one class each, with no contract apart from the class.
+own, `Clock` and `Physics`, and the [Recorder](concepts.md#recorder) is one class. Recording output
+uses the pluggable [`RecordingSink`](concepts.md#recording-sink) protocol, with `RerunRecordingSink`
+as the built-in Rerun backend.
 
 **A sensor's output is a signal of its own type.** No sensor fills a shared bundle, and no reader holds
 a sensor: an estimator or a controller declares the signals it reads, and the loop wires them. Of two
@@ -244,16 +245,18 @@ one's port is the first one's.
 
 Observability is cross-cutting, split into a **write** side and a **read** side:
 
-- **One central Rerun sink.** A single [Logger](concepts.md#logger), handed to every component,
-  owns the one Rerun recording. Each row's entity path names its process, its component and its instance, such
-  as `sim/vehicle/sensors/imu` or `sim/guidance/<name>/reference`, on a shared `sim_time` timeline. The
-  [logging reference](../reference/api/logging.md#entity-paths) states the rule. It can serve a live
-  viewer over gRPC on port `9876` or write a durable `.rrd`. A peer writes under its own root, the
-  name of its folder, so one recording can hold more than one producer. The camera sensors log the
-  render stage's frames on the host, under `sim/`. Logging is **output-only**: nothing reads it back
-  into the loop, so it can't perturb determinism. Nothing logs per tick. The Logger writes the
-  Recorder's histories in blocks. A component logs live only a value with no fixed width, such as a
-  camera's frame or a guidance's markers.
+- **Pluggable recording sinks.** The loop streams Recorder history blocks, sensor `Image` and
+  `PointCloud` frames, and lifecycle events to any [`RecordingSink`](concepts.md#recording-sink).
+  A headless run with no sink never imports Rerun. The built-in `RerunRecordingSink` owns one Rerun
+  recording, serving a live viewer over gRPC on port `9876` or writing a durable `.rrd`. Each row's
+  entity path names its process, its component, and its instance, such as `sim/vehicle/sensors/imu`
+  or `sim/guidance/<name>/reference`, on a shared `sim_time` timeline. The
+  [logging reference](../reference/api/logging.md#entity-paths) states the rule. A peer writes under
+  its own root, the name of its folder, so one recording can hold more than one producer. Recording
+  is **output-only**: nothing reads it back into the loop, so it can't perturb determinism. The loop
+  hands the sink Recorder histories in blocks and forwards host sensor frames, while
+  `RerunRecordingSink` also gives components a `ScopedLogger` for live overlays such as guidance
+  markers or a controller horizon.
 - **The [Recorder](concepts.md#recorder).** The Recorder keeps a [history](concepts.md#history) of
   every device signal a component writes, the plant's bodies and joints among them, which the physics
   writes as signals, as every component does. Every history's rows read as records of `t` then the
@@ -265,9 +268,10 @@ Observability is cross-cutting, split into a **write** side and a **read** side:
   its writer's path below the process root, then the signal's name for a signal: `vehicle/body/…`,
   `vehicle/joints/…` and `vehicle/sensors/imu/imu`. The key is the same path in the recording, so the
   Recorder, the recording and the script use one name for one thing. This is the capture-safe way to read a run
-  without a host round-trip each tick. Each time the staging buffers drain, the Logger writes the
-  block as time-series entities at `sim/<key>/<field>`, and the scene's poses with it. So you can
-  inspect the whole history in the viewer's debug tabs.
+  without a host round-trip each tick. Each time the staging buffers drain, the active recording
+  sink receives the block. `RerunRecordingSink` writes each field as a time-series entity at
+  `sim/<key>/<field>`, and the scene's poses with it, so you can inspect the whole history in the
+  viewer's debug tabs.
 
 Each PX4 run also produces PX4's native `.ulg` flight log in the run's folder beside the `.rrd`, both
 surfaced as run artifacts. At teardown the PX4 peer appends the flight log to the `.rrd`, under

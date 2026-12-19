@@ -7,14 +7,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
+import warp as wp
 
 pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
 import nexus_uav as nx
-from nexus_uav import RecordingSink, Registry, Sim
+from nexus_uav import Component, RecordingSink, Registry, Signal, Sim, Stage
+from nexus_uav._src.core.loop import Loop
+from nexus_uav._src.core.schema import SimTime
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav._src.recording import Recorder
 from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 
 pytestmark = [pytest.mark.usefixtures("warp_cpu", "no_docker"), pytest.mark.xdist_group("px4_ports")]
@@ -120,3 +125,301 @@ def test_sim_without_rerun_logging_never_imports_rerun(tmp_path, mode):
     )
     payload = json.loads(next(r for r in proc.stdout.splitlines() if r.startswith("RESULT:"))[7:])
     assert payload == {"mods": [], "ok": True}
+
+
+class _Clock:
+    """Minimal fixed-step clock for unit-testing loop and sink lifecycles."""
+
+    dt = 0.004
+
+    def __init__(self) -> None:
+        self._t = SimTime()
+
+    def now(self) -> SimTime:
+        return self._t
+
+    def advance(self) -> SimTime:
+        self._t = SimTime(self._t.time_ns + round(self.dt * 1e9), self._t.step_index + 1)
+        return self._t
+
+    def throttle(self) -> None:
+        pass
+
+
+class _Physics:
+    """Minimal device physics publishing one scalar signal so the Recorder taps rows."""
+
+    def __init__(self) -> None:
+        self._val = Signal("val", wp.float32, shape=(1,))
+
+    def reset(self) -> dict:
+        return {"q": 0}
+
+    def stages(self) -> list[Stage]:
+        return [
+            Stage("clear", "device", lambda tick: None),
+            Stage("step", "device", lambda tick: None),
+            Stage("state", "device", lambda tick: None, writes=[self._val]),
+        ]
+
+
+class _NoopController(Component):
+    """Controller with one device stage and no peer."""
+
+    def stages(self) -> list[Stage]:
+        return [Stage("act", "device", lambda tick: None)]
+
+
+class _FrameSensor(Component):
+    """Host sensor writing a synthetic Image on selected step indices."""
+
+    name = "cam"
+
+    def __init__(self, emit_steps: set[int]) -> None:
+        self._emit_steps = emit_steps
+        self._sig = Signal("camera", nx.Image)
+        self.emitted: list[nx.Image] = []
+
+    def recording_metadata(self) -> dict:
+        return {"name": self.name, "kind": "cameras", "source": "_FrameSensor", "width": 2, "height": 2}
+
+    def _sample(self, tick) -> None:
+        if tick.t.step_index in self._emit_steps:
+            frame = nx.Image(pixels=np.full((2, 2, 3), tick.t.step_index, dtype=np.uint8), time=float(tick.t.sim_time))
+            self.emitted.append(frame)
+            self._sig.write(frame)
+
+    def stages(self) -> list[Stage]:
+        return [Stage("sample", "host", self._sample, writes=[self._sig])]
+
+
+class _FailingController(Component):
+    """Controller whose host stage raises on a chosen tick."""
+
+    def __init__(self, fail_step: int = 1) -> None:
+        self._fail_step = fail_step
+
+    def _exchange(self, tick) -> bool:
+        if tick.t.step_index == self._fail_step:
+            raise RuntimeError("downstream stage failed")
+        return True
+
+    def stages(self) -> list[Stage]:
+        return [Stage("exchange", "host", self._exchange)]
+
+
+class _DefaultImageReader(Component):
+    """Controller reading a camera Image with a default placeholder value."""
+
+    def __init__(self, placeholder: nx.Image) -> None:
+        self._cam = Signal("camera", nx.Image, default=placeholder)
+
+    def stages(self) -> list[Stage]:
+        return [Stage("consume", "host", lambda tick: True, reads=[self._cam])]
+
+
+def test_pending_frame_forwarded_when_downstream_stage_raises():
+    """A sensor frame emitted before a downstream stage raises still reaches the sink."""
+    sink = _MemorySink()
+    sensor = _FrameSensor(emit_steps={1})
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[sensor],
+        controllers=[_FailingController(fail_step=1)],
+        sink=sink,
+        recorder=Recorder(),
+        max_steps=3,
+    )
+
+    with pytest.raises(RuntimeError, match="downstream stage failed"):
+        loop.run()
+
+    assert sink.started and sink.stopped and len(sink.frames) == 1
+    path, frame, meta = sink.frames[0]
+    assert path == "vehicle/sensors/cam/camera" and frame is sensor.emitted[0] and meta["source"] == "_FrameSensor"
+
+
+def test_frame_forwarding_error_does_not_mask_downstream_stage_exception():
+    """A sink error during exception-path frame forwarding never masks the stage error."""
+
+    class _BrokenFrameSink(_MemorySink):
+        def log_frame(self, path, frame, *, metadata=None) -> None:
+            raise OSError("sink broken")
+
+    sink = _BrokenFrameSink()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[_FrameSensor(emit_steps={1})],
+        controllers=[_FailingController(fail_step=1)],
+        sink=sink,
+        recorder=Recorder(),
+        max_steps=3,
+    )
+
+    with pytest.raises(RuntimeError, match="downstream stage failed"):
+        loop.run()
+
+    assert sink.started and sink.stopped
+
+
+def test_exiting_sim_without_stepping_skips_custom_sink_lifecycle_and_closes_rerun(tmp_path):
+    """Exiting Sim without stepping skips unstarted custom sink callbacks while closing Rerun."""
+    sink = _MemorySink()
+    reg = Registry({"NexusPx4SitlAPI": Px4Fake})
+    with Sim(
+        "astro_max_base", scene="empty", device="cpu", sink=sink, registry=reg, run_dir=tmp_path / "nostep_custom"
+    ):
+        pass
+    assert (sink.started, sink.blocks, sink.frames, sink.stopped) == (False, [], [], False)
+
+    pytest.importorskip("rerun")
+    closed, stopped = [], []
+    with Sim(
+        "astro_max_base", scene="empty", device="cpu", log=True, registry=reg, run_dir=tmp_path / "nostep_rerun"
+    ) as sim:
+        rr_sink = sim._orch.sink
+        orig_close, orig_stop = rr_sink.close, rr_sink.on_stop
+
+        def spy_close():
+            closed.append(True)
+            orig_close()
+
+        def spy_stop(**kw):
+            stopped.append(True)
+            orig_stop(**kw)
+
+        rr_sink.close = spy_close
+        rr_sink.on_stop = spy_stop
+        rrd_path = sim.artifacts()["rrd"]
+
+    assert (closed, stopped, rrd_path is not None and Path(rrd_path).exists()) == ([True], [], True)
+
+
+def test_setup_error_before_on_start_never_calls_write_block_or_on_stop():
+    """A setup error before on_start completes skips write_block and on_stop but runs close."""
+
+    class _ClosableSink(_MemorySink):
+        def __init__(self, *, fail_start: bool = False) -> None:
+            super().__init__()
+            self.closed = 0
+            self._fail_start = fail_start
+
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            if self._fail_start:
+                raise RuntimeError("start failed")
+            super().on_start(settings=settings, sensors=sensors)
+
+        def close(self) -> None:
+            self.closed += 1
+
+    # Failure in physics.reset before on_start runs.
+    sink = _ClosableSink()
+    physics = _Physics()
+    physics.reset = lambda: (_ for _ in ()).throw(RuntimeError("reset failed"))
+    loop = Loop(
+        clock=_Clock(), physics=physics, sensors=[], controllers=[_NoopController()], sink=sink, recorder=Recorder()
+    )
+    with pytest.raises(RuntimeError, match="reset failed"):
+        loop.run()
+    assert (sink.started, sink.blocks, sink.stopped, sink.closed) == (False, [], False, 1)
+
+    # Failure inside on_start itself.
+    failing_start = _ClosableSink(fail_start=True)
+    loop2 = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        sink=failing_start,
+        recorder=Recorder(),
+    )
+    with pytest.raises(RuntimeError, match="start failed"):
+        loop2.run()
+    assert (failing_start.started, failing_start.blocks, failing_start.stopped, failing_start.closed) == (
+        False,
+        [],
+        False,
+        1,
+    )
+
+
+def test_on_stop_runs_on_final_write_block_error_and_mid_run_error_not_replayed():
+    """Teardown runs on_stop even if final write_block raises, and never replays a failed block."""
+
+    class _FailingWriteSink(_MemorySink):
+        def __init__(self, msg: str) -> None:
+            super().__init__()
+            self._msg = msg
+
+        def write_block(self, histories, start: int, stop: int | None = None) -> None:
+            self.blocks.append((start, stop))
+            raise RuntimeError(self._msg)
+
+    # Final write_block failure on teardown still runs on_stop and preserves the error.
+    final_sink = _FailingWriteSink("final write failed")
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        sink=final_sink,
+        recorder=Recorder(staging=100),
+        max_steps=2,
+    )
+    with pytest.raises(RuntimeError, match="final write failed"):
+        loop.run()
+    assert final_sink.blocks == [(0, None)] and final_sink.stopped and final_sink.stop_stats["control_steps"] == 2
+
+    # Mid-run write_block failure on drain advances the cursor so teardown skips replaying it.
+    mid_sink = _FailingWriteSink("mid-run write failed")
+    loop2 = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        sink=mid_sink,
+        recorder=Recorder(staging=2),
+        max_steps=5,
+    )
+    with pytest.raises(RuntimeError, match="mid-run write failed"):
+        loop2.run()
+    assert mid_sink.blocks == [(0, 2)] and mid_sink.stopped
+
+
+def test_reader_default_image_is_not_emitted_as_fabricated_frame():
+    """A reader default Image written during wiring never reaches sink.log_frame."""
+    placeholder = nx.Image(pixels=np.full((2, 2, 3), 7, dtype=np.uint8), time=-1.0)
+    sensor = _FrameSensor(emit_steps={2})
+    sink = _MemorySink()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[sensor],
+        controllers=[_DefaultImageReader(placeholder)],
+        sink=sink,
+        recorder=Recorder(),
+        max_steps=3,
+    )
+
+    assert loop.step() is True
+    assert sink.frames == []
+    assert loop.step() is True
+    assert len(sink.frames) == 1 and sink.frames[0][1] is sensor.emitted[0] and sink.frames[0][1] is not placeholder
+    loop.close()
+    assert len(sink.frames) == 1 and sink.stopped
+
+
+def test_rerun_recording_sink_accepts_bare_rrd_filename(tmp_path, monkeypatch):
+    """A bare filename for record_to_rrd writes into the working directory without failing."""
+    pytest.importorskip("rerun")
+    from nexus_uav import RerunRecordingSink
+
+    monkeypatch.chdir(tmp_path)
+    sink = RerunRecordingSink(None, serve=False, record_to_rrd="bare.rrd")
+    try:
+        assert sink.rrd_path == "bare.rrd"
+    finally:
+        sink.close()
+    assert (tmp_path / "bare.rrd").exists()

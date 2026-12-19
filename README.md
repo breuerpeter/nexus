@@ -41,8 +41,8 @@ the full flight stack.
 - **One vehicle file, three uses.** PX4 flies the vehicle's USD file in CI, Isaac Lab trains a policy on
   the same file, and the design examples take gradients through Newton from it. A catalog pins each
   vehicle and scene by its hash. [Examples](https://breuerpeter.github.io/nexus/examples/)
-- **Every tick recorded.** The Recorder keeps every row of a run, and the Logger writes it to a Rerun
-  recording. [Logging](https://breuerpeter.github.io/nexus/reference/api/logging/)
+- **Every tick recorded.** The Recorder keeps every row of a run, and a `RecordingSink` such as
+  `RerunRecordingSink` writes it out. [Logging](https://breuerpeter.github.io/nexus/reference/api/logging/)
 
 ## Installation
 

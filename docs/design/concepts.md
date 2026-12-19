@@ -118,7 +118,8 @@ Newton's `NewtonMimicAPI` names the joint it follows the same way, with `newton:
 A class in the loop's process that fills one role in the tick, a subclass of `Component`, the one
 contract every role fills. A component states its per-tick work as stages, each declaring the signals
 it reads and writes. It can state the rest of the contract. `connect` and `close` open and release
-what it needs for the run. `set_logger` takes the scoped Logger the loop hands it. `attached` reads
+what it needs for the run. `set_logger` takes the `ScopedLogger` view a recording sink can hand it,
+or `None`. `attached` reads
 false until the peer it waits on dials in. `requires` names the peers its class needs, `artifacts`
 the files it leaves for a reader, and `name` its instance name. The loop, the builder and `Sim` read
 those members from every component, whatever its role, and find none by name. The builder builds a
@@ -159,8 +160,8 @@ to stand in for a real estimator, and PX4's controller, to send PX4 its ground t
 ### Physics
 
 The part that steps Newton's model, `NewtonPhysics`. Its `step` steps every
-[actuator](#actuator) the vehicle declares, then the solver. It's a fixed part, as the clock, the
-Recorder, and the Logger are: the framework's own, configured by settings, never declared.
+[actuator](#actuator) the vehicle declares, then the solver. It's a fixed part alongside the clock and the
+Recorder: the framework's own, configured by settings, never declared.
 
 ### Actuator
 
@@ -251,21 +252,23 @@ test hands the run a registry of its own, with its stand-ins and its fakes as ro
 
 ## Recording
 
-### Logger
+### Recording sink
 
-The fixed part that writes a run's recording to Rerun, a `.rrd` file or a live viewer. It writes the
-Recorder's histories a block at a time: each time their staging buffers drain, and once more at
-teardown. A block holds every quantity's series, the base body's pose, the scene's poses and the
-flown path. The loop hands each component a scoped Logger, which puts the component's path before
-each row the component logs live, [Logging](../reference/api/logging.md#entity-paths).
+The pluggable output contract a run streams recordings to, `RecordingSink`. The loop drives a sink
+through `on_start`, `write_block` each time the Recorder's staging buffers drain, `log_frame` when
+a sensor writes an `Image` or `PointCloud`, and `on_stop` at teardown after the final block
+flushes. The built-in `RerunRecordingSink` writes the Recorder's histories and sensor frames to a
+Rerun `.rrd` file or a live viewer, and hands each component a `ScopedLogger` view for live
+overlays, [Logging](../reference/api/logging.md#entity-paths). Pass a custom sink through
+`Sim(..., sink=...)`, or omit `log`, `view`, and `sink` for a headless run that never imports Rerun.
 
 ### Recorder
 
 The fixed part that keeps a history of what a run records each tick: each device [signal](#signal) a
 component writes, the plant's bodies and joints among them. The loop hands it the signals once it
 wires the ring.
-No component records itself. A script reads it during and after a run, and the Logger writes it
-into the recording.
+No component records itself. A script reads it during and after a run, and the active
+[recording sink](#recording-sink) writes its blocks out.
 
 ### History
 

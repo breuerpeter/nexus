@@ -737,3 +737,17 @@ def test_a_layer_path_that_does_not_exist_fails_before_any_peer_starts(tmp_path,
         L.build_from_launch(launch, catalog=_catalog(tmp_path), cache_dir=tmp_path / "cache")
 
     assert (str(missing) in str(err.value), daemon) == (True, [])
+
+
+@pytest.mark.parametrize("flag", ["log", "view"])
+def test_build_from_launch_rejects_custom_sink_combined_with_log_or_view(tmp_path, daemon, flag):
+    """Passing a custom sink together with output.log or output.view fails before any peer starts."""
+    import nexus_uav._src.build.launch as L
+
+    lc = LaunchConfig().set_vehicle(_local_vehicle(tmp_path, PX4_SITL_SCOPED)).set_scene("empty")
+    setattr(lc.output, flag, True)
+
+    with pytest.raises(ValueError, match="sink"):
+        L.build_from_launch(lc, catalog=_catalog(tmp_path), cache_dir=tmp_path / "cache", sink=object())
+
+    assert daemon == []

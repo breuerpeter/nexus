@@ -222,6 +222,7 @@ class Loop:
         self._connected: list = []  # the components the run connected, which the teardown closes
         # The single recording switch: a RecordingSink or None for top headless speed.
         self.sink = sink
+        self._sink_started = False
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._sensor_meta: dict[int, dict] = {}
@@ -339,6 +340,8 @@ class Loop:
                     self.recorder.tap(path, signal, source=type(bound.component).__name__)
                 elif not signal.device and signal.type in (Image, PointCloud):
                     self._frame_signals.append((bound.component, full, signal))
+                    buf = signal.buffer
+                    self._frame_writes[full] = buf.writes if isinstance(buf, HostBuffer) else 0
 
     def _start_sink(self) -> None:
         """Tell the recording sink once components connect and sensor descriptors exist."""
@@ -352,17 +355,23 @@ class Loop:
                 self._sensor_meta[id(sensor)] = meta
                 descriptors.append(meta)
         self.sink.on_start(settings=self.settings, sensors=descriptors)
+        self._sink_started = True
 
-    def _forward_frames(self) -> None:
+    def _forward_frames(self, *, suppress_errors: bool = False) -> None:
         """Forward newly written camera frames and point clouds to the active recording sink."""
-        if self.sink is None or not self._frame_signals:
+        if self.sink is None or not self._sink_started or not self._frame_signals:
             return
         for component, full, signal in self._frame_signals:
             buf = signal.buffer
             if isinstance(buf, HostBuffer) and buf.writes != self._frame_writes.get(full, 0):
                 self._frame_writes[full] = buf.writes
                 if buf.value is not None:
-                    self.sink.log_frame(full, buf.value, metadata=self._sensor_meta.get(id(component)))
+                    try:
+                        self.sink.log_frame(full, buf.value, metadata=self._sensor_meta.get(id(component)))
+                    except Exception as exc:
+                        if not suppress_errors:
+                            raise
+                        logger.warning(f"forwarding frame {full} to recording sink failed ({exc})")
 
     def _default_links(self, ring: list[Bound]) -> list[tuple]:
         """The links a reader with no connection takes by default: for an input of the vehicle's pose type that
@@ -393,14 +402,14 @@ class Loop:
 
     def _commit(self) -> None:
         """Count the row the record stage wrote this tick. When that fills the staging buffers, the
-        Recorder drains them onto its host blocks, and the Logger writes the drained block.
+        Recorder drains them onto its host blocks, and the sink writes the drained block.
         """
         if self.recorder is None:
             return
         block = self.recorder.commit()
-        if block is not None and self.sink is not None:
-            self.sink.write_block(self.recorder.histories, *block)
+        if block is not None and self.sink is not None and self._sink_started:
             self._written = block[1]
+            self.sink.write_block(self.recorder.histories, *block)
 
     def _begin_log(self, t) -> None:
         """Set the shared ``time`` timeline once at the start of each tick, right after the clock advances
@@ -441,15 +450,27 @@ class Loop:
         self._rtf_wall_prev, self._rtf_sim_prev = now, st
 
     def _close_logs(self) -> None:
-        """Teardown: write the rows still staged, the last block of every history, the run's profile,
-        *then* close the sink, so every row lands before the ``.rrd`` finalizes.
+        """Teardown: flush pending frames and staged history rows, *then* stop the sink so every row lands
+        before the recording finalizes. When ``on_start`` never completed, skip ``write_block`` and
+        ``on_stop`` and call an optional ``close()`` cleanup hook instead.
         """
         if self.sink is None:
             return
-        if self.recorder is not None:
-            self.sink.write_block(self.recorder.histories, self._written)  # the last block: the staged rows
+        if not self._sink_started:
+            if callable(close := getattr(self.sink, "close", None)):
+                close()
+            return
         stats = self.run_stats  # empty until a run has looped
-        self.sink.on_stop(stats=stats or None, sim_time=self.clock.now().sim_time if stats else None)
+        sim_time = self.clock.now().sim_time if stats else None
+        try:
+            self._forward_frames(suppress_errors=True)
+            if self.recorder is not None and self.recorder.rows > self._written:
+                start = self._written
+                self._written = self.recorder.rows
+                self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
+        finally:
+            self._sink_started = False
+            self.sink.on_stop(stats=stats or None, sim_time=sim_time)
 
     def _record_rtf(self, steps: int, t0: float, t_warm: float | None, steps_warm: int) -> None:
         """Stamp ``run_stats`` and log the live RTF, the sim speed, sim-time advanced / wall-time,
@@ -561,9 +582,15 @@ class Loop:
             # sim time zero, so the first tick's step applies the controls it computes and its row is the first.
             # The log opens at the settled state's time, so the markers a guidance logs here sit on the timeline.
             self._begin_log(tick.t)
-            for st in start_stages(ring, waiting):
-                st.run(tick)
-            self._forward_frames()
+            failed = False
+            try:
+                for st in start_stages(ring, waiting):
+                    st.run(tick)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                self._forward_frames(suppress_errors=failed)
             self._commit()
             graphs = self._capture(segments, tick) if captured else None
             for c in waiting:
@@ -851,37 +878,43 @@ class Loop:
                     t_warm, steps_warm = time.monotonic(), count
                 opened = False
                 answered = True
-                for i, seg in enumerate(segments):
-                    if seg.kind == "host":
-                        if not opened:
-                            opened = self._open_tick(tick)
-                        st = seg.stages[0]
-                        if st.run(tick) is False:
-                            answered = False
-                            if not prerolling:  # the peer stopped answering: the run lost it
-                                count -= 1  # the lost tick didn't advance the sim
-                                if self.peers:
-                                    self._check_peers_alive(confirm=True)
-                                owner = _label(self._owners[id(st)])
-                                raise RunError(
-                                    f"{owner} lost its peer: no answer in its {st.name} stage within "
-                                    f"{tick.timeout}s{self._peer_report()}"
-                                )
-                        prof.mark(st.name)
-                    elif replay is not None:
-                        prof.gpu_begin()
-                        replay(graphs[i])
-                        prof.gpu_end()
-                        if not opened:  # the clock advances while the first graph runs on the device
-                            opened = self._open_tick(tick)
-                        prof.mark("graph")
-                    else:
-                        if not opened:
-                            opened = self._open_tick(tick)
-                        for st in seg.stages:
-                            st.run(tick)
-                        prof.mark("stages")
-                self._forward_frames()  # publish newly written camera frames and point clouds to the sink
+                failed = False
+                try:
+                    for i, seg in enumerate(segments):
+                        if seg.kind == "host":
+                            if not opened:
+                                opened = self._open_tick(tick)
+                            st = seg.stages[0]
+                            if st.run(tick) is False:
+                                answered = False
+                                if not prerolling:  # the peer stopped answering: the run lost it
+                                    count -= 1  # the lost tick didn't advance the sim
+                                    if self.peers:
+                                        self._check_peers_alive(confirm=True)
+                                    owner = _label(self._owners[id(st)])
+                                    raise RunError(
+                                        f"{owner} lost its peer: no answer in its {st.name} stage within "
+                                        f"{tick.timeout}s{self._peer_report()}"
+                                    )
+                            prof.mark(st.name)
+                        elif replay is not None:
+                            prof.gpu_begin()
+                            replay(graphs[i])
+                            prof.gpu_end()
+                            if not opened:  # the clock advances while the first graph runs on the device
+                                opened = self._open_tick(tick)
+                            prof.mark("graph")
+                        else:
+                            if not opened:
+                                opened = self._open_tick(tick)
+                            for st in seg.stages:
+                                st.run(tick)
+                            prof.mark("stages")
+                except BaseException:
+                    failed = True
+                    raise
+                finally:
+                    self._forward_frames(suppress_errors=failed)
                 self._commit()  # the tick's row landed in every history; a full staging buffer drains
                 self._log_rtf(float(tick.t.sim_time))  # the live RTF, about once a second of wall time
                 if self.on_tick is not None:
