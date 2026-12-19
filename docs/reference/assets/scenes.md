@@ -36,8 +36,9 @@ onto four conventions:
   The renderer normally opens the scene USD as its **root stage** and mounts the vehicle at its own
   `defaultPrim` at the world origin. It applies the catalog `start` translation to the scene root at
   runtime, so the asset never changes. If a vehicle's `defaultPrim` collides with a top-level scene
-  prim, the renderer opens the vehicle as root instead. It mounts the scene under `/NexusScene` and
-  applies `start` there so vehicle paths stay aligned with Newton.
+  prim, the renderer opens the vehicle as root instead. It mounts the scene under `/NexusScene`, or
+  a free numbered sibling such as `/NexusScene_1`, and applies `start` there so vehicle paths stay
+  aligned with Newton.
 - **Its own sky**: a dome plus sun under the root, the dome plain or, as in `powerline`, carrying a
   sky-only image. There is no in-code sky: a scene USD is the
   single authority on its own lighting.
