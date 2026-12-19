@@ -91,6 +91,35 @@ def test_tagged_mode_fails_closed_when_default_vpc_lacks_a_tagged_security_group
     assert any("runner-opt-in=true" in msg for msg in warnings)
 
 
+def test_tagged_security_group_with_inbound_rules_is_skipped_for_zero_ingress_group():
+    """Discovery skips tagged groups with inbound rules even when they sort ahead of a zero-ingress group."""
+    aws_call, _ = _fake_aws(
+        tagged_sgs=[
+            {
+                "GroupId": "sg-000-open-ssh",
+                "VpcId": "vpc-1",
+                "IpPermissions": [{"FromPort": 22, "ToPort": 22, "IpProtocol": "tcp"}],
+                "IpPermissionsEgress": _EGRESS,
+            },
+            {
+                "GroupId": "sg-zzz-zero-ingress",
+                "VpcId": "vpc-1",
+                "IpPermissions": [],
+                "IpPermissionsEgress": _EGRESS,
+            },
+        ],
+        default_sgs=[{"GroupId": "sg-default", "VpcId": "vpc-1", "IpPermissionsEgress": _EGRESS}],
+    )
+    warnings: list[str] = []
+
+    candidates = _MOD.discover_candidates(
+        ["us-west-2"], "g5.2xlarge", "runner-opt-in", aws_call=aws_call, warn=warnings.append
+    )
+
+    assert [c["securityGroupId"] for c in candidates] == ["sg-zzz-zero-ingress", "sg-zzz-zero-ingress"]
+    assert any("sg-000-open-ssh" in msg for msg in warnings)
+
+
 def test_untagged_mode_keeps_default_vpc_security_group_discovery():
     """When `tag_key` is empty, discovery uses the default VPC's egress-allowing default security group."""
     aws_call, _ = _fake_aws(

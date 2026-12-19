@@ -1,6 +1,7 @@
 # Adapted from newton-physics/newton scripts/ci/discover_aws_runner_config.py
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
+# Acronyms: Identity and Access Management (IAM)
 
 """Discover AWS EC2 runner placements for gpu-runner.yml (#26: capacity via breadth, not retries).
 
@@ -16,13 +17,13 @@ Candidate order (first success wins; the action falls through on capacity/quota 
 1. STATIC entries from ``$STATIC_AZ_CONFIG``, if set (an escape hatch to pin known-good
    provisioned subnets ahead of discovery; unused since the us-west-2 consolidation: entries
    with an empty ``subnetId`` are dropped, so callers may template repo vars in freely).
-2. Per region in ``$AWS_REGION_CANDIDATES``: subnets and security groups tagged
+2. Per region in ``$AWS_REGION_CANDIDATES``: subnets and zero-ingress security groups tagged
    ``$AWS_RUNNER_RESOURCE_TAG=true``, skipped where that variable names no key, then the region's
    DEFAULT VPC subnets. When ``$AWS_RUNNER_RESOURCE_TAG`` names a key, default-VPC subnets pair only
-   with an egress-allowing security group carrying that tag in the same VPC so scoped Identity and
-   Access Management (IAM) policies fail closed instead of trying the default security group; when
-   unset, they use the default egress-allowing security group. Regions without G-instance quota
-   simply fail over at launch time (~10 s each).
+   with a zero-ingress, egress-allowing security group carrying that tag in the same VPC so scoped
+   IAM policies fail closed instead of trying the default security group; when unset, they use the
+   default egress-allowing security group. Regions without G-instance quota simply fail over at
+   launch time (~10 s each).
 """
 
 from __future__ import annotations
@@ -96,6 +97,11 @@ def allows_outbound_internet(security_group: Mapping[str, Any]) -> bool:
             if ip_range.get("CidrIp") == "0.0.0.0/0":
                 return True
     return False
+
+
+def has_no_inbound_rules(security_group: Mapping[str, Any]) -> bool:
+    """Return whether a security group allows no inbound traffic."""
+    return not security_group.get("IpPermissions")
 
 
 def _region_ami(region: str, aws_call: AwsCall, warn: Warn) -> str | None:
@@ -193,16 +199,20 @@ def discover_candidates(
             ) or []  # fmt: skip
         group_for_vpc: dict[str, str] = {}
         for sg in sorted(tagged_groups, key=lambda g: g["GroupId"]):
-            if allows_outbound_internet(sg):
-                group_for_vpc.setdefault(sg["VpcId"], sg["GroupId"])
+            if not allows_outbound_internet(sg):
+                continue
+            if not has_no_inbound_rules(sg):
+                warn(f"{region}: skipping tagged SG {sg['GroupId']} with inbound permissions")
+                continue
+            group_for_vpc.setdefault(sg["VpcId"], sg["GroupId"])
         if tagged_subnets:
             candidates += _entries_from_subnets(
                 region, image_id, tagged_subnets, group_for_vpc, offered, seen_zone_ids, warn, "tagged"
             )
 
         # 2. The region's default VPC: a subnet per AZ. When `tag_key` names a key, pair default-VPC
-        #    subnets only with a tagged egress-allowing security group in that VPC so scoped Identity
-        #    and Access Management (IAM) policies fail closed instead of trying the default SG.
+        #    subnets only with a tagged zero-ingress, egress-allowing security group in that VPC so
+        #    scoped IAM policies fail closed instead of trying the default SG.
         default_vpcs = aws_call(
             region, "describe-vpcs",
             "--filters", "Name=is-default,Values=true", "--query", "Vpcs[].VpcId",
@@ -212,7 +222,7 @@ def discover_candidates(
             if tag_key:
                 sg_id = group_for_vpc.get(vpc_id)
                 default_sg = {vpc_id: sg_id} if sg_id else {}
-                missing_msg = f"{region}: default VPC {vpc_id} has no egress-allowing SG tagged {tag_key}=true"
+                missing_msg = f"{region}: default VPC {vpc_id} has no zero-ingress egress SG tagged {tag_key}=true"
             else:
                 default_groups = aws_call(
                     region, "describe-security-groups",
