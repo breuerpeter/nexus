@@ -33,9 +33,11 @@ The authoring scripts, in `scripts/assets/scene_root.py`, normalize scene assets
 onto four conventions:
 
 - **One root prim**: a plain `Xform`, the `defaultPrim` with no transform ops, holding everything.
-  The renderer opens the scene USD as its **root stage** and places the catalog `start` with a
-  single translate on this prim, authored on the *session layer*. That layer is runtime-only, so
-  the asset never changes. The vehicle composes in at the origin.
+  The renderer normally opens the scene USD as its **root stage** and mounts the vehicle at its own
+  `defaultPrim` at the world origin. It applies the catalog `start` translation to the scene root at
+  runtime, so the asset never changes. If a vehicle's `defaultPrim` collides with a top-level scene
+  prim, the renderer opens the vehicle as root instead. It mounts the scene under `/NexusScene` and
+  applies `start` there so vehicle paths stay aligned with Newton.
 - **Its own sky**: a dome plus sun under the root, the dome plain or, as in `powerline`, carrying a
   sky-only image. There is no in-code sky: a scene USD is the
   single authority on its own lighting.

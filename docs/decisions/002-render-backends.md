@@ -1,24 +1,24 @@
-# Pluggable render backends and Kit retirement
+# Render adapters and Kit retirement
 
 Status: accepted.
-Rollout: planned across Waves 0 through 2. Not on `main` yet.
+Rollout: Kit retirement and in-process `ovrtx` rendering landed. The CPU test-camera stand-in and Newton `SensorCamera` adapter remain planned across Waves 1 and 2.
 
 ## Context
 
-Maintaining the Omniverse Kit container peer carries bespoke bridge code, a heavy runtime image, and recurring breaks across Isaac Sim releases. Headless protocol tests need synthetic video without a GPU. RL needs fast low-memory batched rendering, while photorealistic testing needs physically based lighting, 3D Gaussian splats, and multi-return LiDAR.
+Maintaining the Omniverse Kit container carried bespoke bridge code, a heavy runtime image, and recurring breaks across Isaac Sim releases. Headless protocol tests need synthetic video without a GPU. RL needs fast low-memory batched rendering, while photorealistic testing needs physically based lighting, 3D Gaussian splats, and multi-return LiDAR. Only one real renderer, `ovrtx`, exists today, so inventing a shared renderer protocol up front would only copy its shape.
 
 ## Decision
 
-Retire the Omniverse Kit renderer and isolate all rendering behind one `RenderBackend` protocol with zero-copy DLPack device tensors:
+Retire the Omniverse Kit renderer and keep rendering modular through the existing `Component` contract and focused adapters, extracting a shared protocol only once two real adapters exist and show what they share:
 
-- `StubRenderBackend` inside `nexus-core`: pure-CPU synthetic test-pattern and wall-clock frames for protocol and streaming tests on standard CPU runners.
-- `nexus-render-optix`: wraps Newton's ray-traced camera sensor and `warp-optix` ray casting for high-throughput multi-environment RL color, depth, and geometric LiDAR.
-- `nexus-render-ovrtx`: wraps `ovnewton` stage binding and `ovrtx` for photorealistic electro-optical cameras, thermal imaging, 3D Gaussian splats, and physical multi-return LiDAR.
+- **CPU test camera:** a stand-in `Component` in the camera role that generates synthetic frames for protocol and streaming tests on standard CPU runners.
+- **Photorealistic RTX adapter:** in-process `ovrtx` and `ovstage` for color, depth, thermal imaging, 3D Gaussian splats, and physical multi-return LiDAR, adopting `ovnewton` with pose sync kept as fallback.
+- **Fast batched ray-casting adapter:** one adapter around Newton's `SensorCamera`, where `OptiX` via `warp-optix~=0.3.2` is its `backend` argument, `"warp"` or `"optix"`, for high-throughput multi-environment RL and geometric LiDAR.
 
-All three backends read the same Universal Scene Description (USD) camera and LiDAR schemas and emit the same structured sensor outputs.
+All camera and LiDAR implementations read the same Universal Scene Description (USD) schemas and emit structured sensor signals.
 
 ## Consequences
 
-- Deleting Kit removes its container process, custom bridge, and their ongoing maintenance burden.
-- Protocol, camera-control, and video-pipeline tests no longer need a GPU or shader cache.
-- Upstream NVIDIA rendering changes stay confined to single-module adapters rather than leaking into sensors or core loops.
+- Deleting Kit removes its container process, custom bridge, and maintenance burden.
+- Protocol, camera-control, and video-pipeline tests run on CPU without a GPU or shader cache.
+- Deferring a shared renderer protocol until two real adapters exist avoids speculative abstraction while keeping NVIDIA rendering changes confined to focused adapters.

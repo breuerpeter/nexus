@@ -1,75 +1,74 @@
 # Architecture
 
-This document records what holds on `main` today alongside the planned target architecture for nexus.
-Day-to-day commands and guardrails live in [AGENTS.md](AGENTS.md), and settled decisions live under [`docs/decisions/`](docs/decisions/).
+This document records what holds on `main` today and the planned target architecture.
+Day-to-day rules live in [AGENTS.md](AGENTS.md), and settled decisions live under [`docs/decisions/`](docs/decisions/).
 
 ## Holding today
 
-Read [docs/design/architecture.md](docs/design/architecture.md), [docs/design/concepts.md](docs/design/concepts.md), and [docs/design/execution.md](docs/design/execution.md) for current contracts before editing `main`. One caveat applies today: [docs/design/architecture.md](docs/design/architecture.md) diagrams controller before physics, whereas [`stages.py`](nexus_uav/_src/core/stages.py) and [`loop.py`](nexus_uav/_src/core/loop.py) run physics before controllers on steady ticks. At sim time zero, startup computes tick-one controls for attached controllers while unattached booting peers wait until lockstep attaches.
+Read [architecture](docs/design/architecture.md), [concepts](docs/design/concepts.md), and [execution](docs/design/execution.md) first. Caveat: the diagram puts controller before physics, while [`stages.py`](nexus_uav/_src/core/stages.py) and [`loop.py`](nexus_uav/_src/core/loop.py) step physics first on steady ticks. Sim time zero computes tick-one controls for attached controllers while booting peers wait for lockstep.
 
-- **Single core package plus separate-lock RL trainer:** this repository ships one `nexus_uav` package from [`pyproject.toml`](pyproject.toml), plus separate-lock [`nexus-rl/`](nexus-rl/) on Isaac Lab 3.1.0 so Isaac Lab pins never reach core.
-- **Exact [`.importlinter`](.importlinter) layer stack:** top to bottom under [`nexus_uav/_src/`](nexus_uav/_src/), [`cli/`](nexus_uav/_src/cli/), [`api/`](nexus_uav/_src/api/), [`build/`](nexus_uav/_src/build/), same-level [`physics/`](nexus_uav/_src/physics/) and [`guidance/`](nexus_uav/_src/guidance/), [`scene/`](nexus_uav/_src/scene/), [`vehicle/`](nexus_uav/_src/vehicle/), [`recording/`](nexus_uav/_src/recording/), [`logging/`](nexus_uav/_src/logging/), [`config/`](nexus_uav/_src/config/), [`peers/`](nexus_uav/_src/peers/), [`assets/`](nexus_uav/_src/assets/), [`transform.py`](nexus_uav/_src/transform.py), [`core/`](nexus_uav/_src/core/), and [`usd/`](nexus_uav/_src/usd/).
-- **Components, `NewtonPhysics`, and entry points:** every `Component` declares stages, while signal declarations describe any inputs and outputs it uses. For example, [`propellers.py`](nexus_uav/_src/vehicle/forces/propellers.py) runs a device stage with no signals. [`NewtonPhysics`](nexus_uav/_src/physics/physics.py) runs today on `SolverMuJoCo`, `SolverSemiImplicit`, and `SolverFeatherstone`, using native float64 `MuJoCo`-C via `use_mujoco_cpu=True` on CPU and float32 `mujoco-warp` with optional Warp 1.20 deterministic execution on CUDA, while still importing [`rotors.py`](nexus_uav/_src/vehicle/rotors.py) until Wave 1 decouples it. Device signals carry leading `(1,)` where `shape[0] == 1`, while host signals carry no batch axis. `nexus.registry` resolves schemas in [`registry.py`](nexus_uav/_src/core/registry.py) and [`components.py`](nexus_uav/_src/core/components.py), and `nexus.catalog` loads `nexus.catalog.yaml` in [`catalog.py`](nexus_uav/_src/config/catalog.py). `nexus:inputs:<signal>` and `nexus:serial:<line>` wire components and peers.
-- **In-process RTX rendering and Rerun logging:** RTX cameras and LiDAR render in-process through [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) via `ovnewton`, `ovstage`, and `ovrtx`, syncing poses on the device with `ovnewton.StageBinding.update_to_ovstage`, with Kit and `rendering/` retired. `Recorder` buffers device histories and `Logger` writes Rerun blocks.
-- **External flight-stack peers:** MAVLink, User Datagram Protocol (UDP), and Micro XRCE-DDS run on `main` today via `Px4Sitl` in [`px4_sitl/runner.py`](nexus_uav/_src/peers/px4_sitl/runner.py) and `XrceAgent` in [`xrce_agent/runner.py`](nexus_uav/_src/peers/xrce_agent/runner.py). Wired serial peers drop PX4's UDP 14550 link via a filtered `px4-rc.mavlink` and bind up to two lines through `nexus:serialSlots`, documented in [running.md](docs/guide/running.md). The `uORB` sensor-injection fallback and upstream PX4 lockstep patches in [004-px4-bridge-strategy.md](docs/decisions/004-px4-bridge-strategy.md) stay planned for Wave 3.
+- **Distribution:** one `nexus_uav` package from [`pyproject.toml`](pyproject.toml), plus separate-lock [`nexus-rl/`](nexus-rl/) on Isaac Lab 3.1.0 with no dependency overrides.
+- **[`.importlinter`](.importlinter) layers:** top to bottom under [`nexus_uav/_src/`](nexus_uav/_src/): `cli`, `api`, `build`, same-level `physics` and `guidance`, `scene`, `vehicle`, `recording`, `logging`, `config`, `peers`, `assets`, `transform.py`, `core`, `usd`.
+- **Components and `NewtonPhysics`:** each `Component` declares stages and signals, such as `propellers.py` with none. [`NewtonPhysics`](nexus_uav/_src/physics/physics.py) runs `SolverMuJoCo` with `use_mujoco_cpu=True` on CPU and `mujoco-warp` with optional Warp 1.20 determinism on CUDA, plus `SolverSemiImplicit` and `SolverFeatherstone`, importing `rotors.py` until Wave 1. Device signals lead with `(1,)`, while host signals have no batch axis. `nexus.registry`, `nexus.catalog`, `nexus:inputs:<signal>`, and `nexus:serial:<line>` resolve and wire parts.
+- **RTX and Rerun:** cameras and LiDAR render in-process in [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) via `ovnewton`, `ovstage`, and `ovrtx`, syncing poses on the device with Kit retired. `Recorder` buffers histories and `Logger` writes Rerun blocks.
+- **External peers:** MAVLink, User Datagram Protocol (UDP), and Micro XRCE-DDS run via `Px4Sitl` and `XrceAgent` under [`peers/`](nexus_uav/_src/peers/). Serial peers drop UDP 14550 and bind two lines via `nexus:serialSlots`, see [running.md](docs/guide/running.md). Across PX4 tags `v1.14.4`, `v1.15.4`, `v1.16.0`, `v1.17.0`, and `v1.18.0`, `dds_topics.yaml` accepts no ESC, battery, or Global Positioning System (GPS) topic. Older tags take backported `SimulatorMavlink` patches or record the gap in their receipt, see [004-px4-bridge-strategy.md](docs/decisions/004-px4-bridge-strategy.md).
 
 ## Planned target architecture
 
-This section describes the target architecture across Waves 0 through 3. Items not marked **Today** don't exist on `main` yet. Don't write `BuildContext`, `Component.from_usd`, `RenderBackend`, `RecordingSink`, `FaultTable`, `LinkFaultRelay`, or split workspace imports until their wave lands.
+Items not marked **Today** aren't on `main` yet. Don't write `BuildContext`, `Component.from_usd`, `RecordingSink`, `FaultTable`, or `LinkFaultRelay` before their wave lands.
 
 ```text
-Layer 3: External apps, hardware, Continuous Integration (CI), and session runners
+Layer 3: External apps, hardware, CI, session runners
          Today:   MAVLink, UDP, Micro XRCE-DDS (XrceAgent)
-         Planned: Real Time Streaming Protocol (RTSP), WebRTC, uORB sensor-injection fallback
+         Planned: RTSP, WebRTC, ROS 2 /clock
     |
-Layer 2: External plugin packages (Today: nexus.registry, nexus.catalog; Planned Wave 1: nexus.sinks)
+Layer 2: Plugins (Today: nexus.registry, nexus.catalog; Wave 1: nexus.sinks)
     |
-Layer 1 (Planned Wave 2): Seven workspace packages + root nexus-uav metapackage + separate-lock nexus-rl (Today)
-         +------------------------------------------------------------------+
-         | nexus-flight | nexus-px4 | nexus-companion | nexus-rerun         |
-         | nexus-render-optix       | nexus-render-ovrtx                    |
-         +------------------------------------------------------------------+
-         | nexus-core (Apache-2.0, batched (N,) engine, BuildContext,       |
-         |   generic NewtonPhysics, StubRenderBackend, FaultTable, PeerSDK) |
-         +------------------------------------------------------------------+
-         Separate project (Today, own lock): nexus-rl (Isaac Lab trainer)
+Layer 1 (Wave 2): One distribution (nexus-uav) + extras + separate-lock nexus-rl
+         +--------------------------------------------------------------+
+         | Extras: px4 | companion | rerun | rtx | s3 | policy | replay |
+         +--------------------------------------------------------------+
+         | Base nexus-uav (Apache-2.0, .importlinter folders, (N,) loop,|
+         |   BuildContext, NewtonPhysics, FaultTable, Recorder, PeerSDK,|
+         |   CPU test-camera stand-in Component)                        |
+         +--------------------------------------------------------------+
+         Separate project (own lock, no overrides): nexus-rl (Isaac Lab)
     |
-Layer 0: Upstream foundations (zero duplication)
-         Today:   OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Isaac Lab | Rerun SDK + ulog-rrd
+Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Isaac Lab | Rerun + ulog-rrd
          Planned: warp-optix
 ```
 
 ### Planned core invariants
 
-1. **Leading `(N,)` batch axis:** generalize today's `(1,)` device-signal axis so every device `Signal`, `Component`, `Recorder`, and propulsion kernel carries leading axis `N` for Software In The Loop (SITL), multi-vehicle worlds, rollouts, and batched RL.
-2. **Unified `BuildContext`:** feed `Component.from_usd(ctx, attrs)` from one Universal Scene Description (USD) stage open across every role. Keep `NewtonPhysics` free of vehicle modules and split `TickEngine` from `SessionRunner`.
-3. **`RenderBackend` protocol:** isolate cameras, thermal sensors, and LiDAR behind `RenderBackend` with zero-copy DLPack device tensors across CPU `StubRenderBackend`, `nexus-render-optix`, and `nexus-render-ovrtx`.
-4. **`RecordingSink` protocol:** decouple the loop and sensors from Rerun so `nexus-rerun` attaches through `nexus.sinks` and headless runs accept `sink=None`.
-5. **Six-plane fault rule:** originate physical and link faults in the simulator via `FaultTable` and `LinkFaultRelay` in Wave 1, and firmware faults in PX4 via `MAV_CMD_INJECT_FAILURE`. Neither side translates the other's faults.
+1. **Leading `(N,)` batch axis:** lift `(1,)` so every device `Signal`, `Component`, `Recorder`, and propulsion kernel leads with `N` for Software In The Loop (SITL), multi-vehicle worlds, batched rollouts, and RL.
+2. **Unified `BuildContext`:** feed `Component.from_usd(ctx, attrs)` from one Universal Scene Description (USD) stage open across roles. Keep `NewtonPhysics` vehicle-free and split `TickEngine` from `SessionRunner`.
+3. **Camera and LiDAR rendering:** the CPU test camera is a stand-in component in the camera role. The second renderer is one adapter around Newton's `SensorCamera`, and `OptiX` is its `backend` argument. Extract a protocol once two adapters exist and show what they share.
+4. **`RecordingSink` protocol:** decouple the loop and sensors from Rerun so the `rerun` extra attaches via `nexus.sinks` and headless runs accept `sink=None`. Recordings keep a bounded size per second per `#267` with no dropped rows.
+5. **Six-plane fault rule:** originate physical and link faults via `FaultTable` and `LinkFaultRelay` in Wave 1, and firmware faults in PX4 via `MAV_CMD_INJECT_FAILURE`. Neither side translates the other.
+6. **USD versus run arguments:** ask whether the line stays true if the same vehicle flies in another run. Vehicle USD declares the autopilot and wiring, naming the part rather than SITL. Run arguments choose pinned SITL, local checkout, external PX4, or replay with parameters, writing no temporary USD layers.
 
 ### Adopt, wrap, own posture
 
-| Capability | Upstream foundation | Posture | Status | Rationale |
+| Capability | Upstream | Posture | Status | Rationale |
 |---|---|---|---|---|
-| Plugin discovery | `nexus.registry`, `nexus.catalog` | **Own** | Today, Wave 1 | Today: preceding schema and catalog discovery. Planned: `nexus.sinks` in Wave 1 |
-| Rigid-body and flex physics | Newton, `MuJoCo`-Warp, Warp | **Adopt** | Today, Wave 1 | Today: `NewtonPhysics` on all three solvers with `use_mujoco_cpu=True` on CPU. Planned: generic decoupling in Wave 1 |
-| Stage sync | `ovnewton`, `ovstage` | **Adopt** | Today | `ovnewton.StageBinding.update_to_ovstage` syncs poses on the device |
-| Photorealistic RTX sensors | `ovrtx`, `ovstage` | **Wrap** | Today, Waves 1 to 2 | Today: in-process color, depth, thermal, and LiDAR. Planned: `RenderBackend` in Wave 1 and 3D Gaussian splats in Wave 2 |
-| Fast batched ray casting | Newton cameras, `warp-optix` | **Wrap** | Wave 2 | Second `RenderBackend` for high-throughput RL and geometric LiDAR |
-| Multi-env RL harness | Isaac Lab | **Adopt** | Today, Wave 2 | Today: separate-lock [`nexus-rl/`](nexus-rl/) on Isaac Lab 3.1.0 where `GoToEnv` in [`goto_env.py`](nexus-rl/src/nexus_rl/tasks/direct/goto/goto_env.py) registers a batched rotor callback with Newton. Planned: unified `nexus-flight` callback in Wave 2 |
-| Aerial dynamics, PX4, faults | None upstream | **Own** | Today, Waves 1 to 3 | Today: vehicle stack, `Px4Sitl`, `XrceAgent`. Planned: `FaultTable` and `LinkFaultRelay` in Wave 1, `nexus-companion` split in Wave 2, and PX4 and companion tracks in Wave 3 |
+| Plugin discovery | `nexus.registry`, `nexus.catalog` | **Own** | Today, Wave 1 | Schema and catalog discovery today, `nexus.sinks` in Wave 1 |
+| Rigid-body and power physics | Newton, `MuJoCo`-Warp, Warp | **Adopt** | Today, Wave 1 | `NewtonPhysics` on all three solvers with CPU `use_mujoco_cpu=True`, decoupled in Wave 1. Adopt experimental Newton `1.9.0` `MotorDC`, `PowerSupplyBattery`, and `PowerSupplyDCSource` via nexus schemas once validated against golden and stand data |
+| Stage sync | `ovnewton`, `ovstage` | **Adopt, with fallback** | Today | `ovnewton 0.3.0` syncs poses on the device and caps `newton-usd-schemas<0.7`, keeping `[rtx]` out of `nexus-rl` at `>=0.9.0`. Keep for deleted sync kernel, with pose sync fallback |
+| Photorealistic RTX sensors | `ovrtx`, `ovstage` | **Wrap** | Today, Waves 1 to 2 | In-process color, depth, thermal, and LiDAR today, 3D Gaussian splats in Wave 2 |
+| Fast batched ray casting | Newton `SensorCamera`, `warp-optix` | **Wrap** | Wave 2 | One adapter around Newton `SensorCamera` with `backend="warp"` or `"optix"` via `warp-optix~=0.3.2` for RL and geometric LiDAR |
+| Multi-env RL | Isaac Lab | **Adopt** | Today, Wave 2 | Separate-lock [`nexus-rl/`](nexus-rl/) on `3.1.0` where [`goto_env.py`](nexus-rl/src/nexus_rl/tasks/direct/goto/goto_env.py) registers a rotor callback. `3.0.0` and `3.1.0` shipped drone parts with no PX4 or avionics, removed on `main` in `isaac-sim/IsaacLab#9617`. Wave 2 hooks `NewtonManager` by role: `pre_actuator`, `state_force`, and `post_step`, CUDA graph safe |
+| Aerial dynamics, PX4, faults | None for PX4 and avionics | **Own** | Today, Waves 1 to 3 | Upstream built and withdrew drone parts once. Own this layer for PX4, measured fidelity, pack topology, hotel load, per-cell split, and `BATTERY_STATUS`, not because upstream has none, and review upstream drone work as a downstream consumer |
 
 ## Target non-goals and boundaries
 
-- Never rebuild physics solvers, USD stage synchronization, or ray tracers that Layer 0 already offers.
-- Never add Omniverse Kit, streamed globe clients, or private downstream vendor references in this repository.
-- Keep core protocols free of transport, container, renderer, and ML libraries. Today `pymavlink`, `docker`, and `rerun-sdk` remain dependencies in [`pyproject.toml`](pyproject.toml) until the Wave 2 split, while `ovnewton`, `ovrtx`, `ovstage`, and `torch` stay optional extras and GPLv3 `evo` stays out of runtime packages.
+- Never rebuild Layer 0 solvers, stage sync, or ray tracers, and never add Omniverse Kit, streamed globe clients, or private vendor references.
+- Keep core protocols free of transport, container, renderer, and ML libraries. Today `pymavlink`, `docker`, `rerun-sdk`, and `ulog-rrd` remain in [`pyproject.toml`](pyproject.toml) until Wave 2 moves them to extras beside `rtx` and `s3`, while `ovnewton`, `ovrtx`, `ovstage`, and `torch` stay extras and GPLv3 `evo` stays out of runtime. `.importlinter` keeps folders apart, one CI job installs and imports the base alone, and a folder splits out only when an external consumer needs its own release clock.
+- **Dependency rule:** core runs the `newton`, `warp-lang`, and `mujoco-warp` versions pinned by the newest released `isaaclab`, today `isaaclab==3.1.0`, `newton[sim]==1.9.0`, and `warp-lang==1.20.1`, so `nexus-rl` carries no `override-dependencies`. A nightly CI leg per `#130` installs the newest released set to signal the next bump. GPU hosts on `warp-lang>=1.18` need R580 or newer drivers and a Turing GPU or newer.
+- **Upstream watch:** track [`newton-physics/newton#5936`](https://github.com/newton-physics/newton/pull/5936), moving `body_f` from `State` to `Control` with persistent wrenches affecting every force stage.
 
 ## Migration waves
 
-Migration proceeds in four incremental waves while keeping `main` green:
-
-- **Wave 0, unblock:** Omniverse Kit retirement, lean agent docs, `use_mujoco_cpu=True` on CPU, and the Newton 1.9, Warp 1.20, `ovnewton` 0.3, `ovrtx` 0.7, and Isaac Lab 3.1 upgrades landed.
-- **Wave 1, core contracts:** add `RenderBackend` with `StubRenderBackend`, `RecordingSink` with `nexus.sinks`, `FaultTable`, and `LinkFaultRelay`, unify `BuildContext`, decouple `NewtonPhysics` from vehicle modules, lift `shape[0] == 1`, and publish `nexus_core.sdk`.
-- **Wave 2, workspace and CI:** split into the seven-package core `uv` workspace including `nexus-companion`, plus root `nexus-uav` metapackage and separate-lock [`nexus-rl/`](nexus-rl/) with independent dependency graphs, pinned `ty` checks, and three-tier `ci-gate`.
-- **Wave 3, post-split feature tracks:** land upstream PX4 `SimulatorMavlink` patches, the `uORB` sensor-injection fallback over existing `XrceAgent`, native host `Px4Sitl` debugging, and full `nexus-companion` wire-parity peers.
+- **Wave 0, unblock:** Kit retirement, lean agent docs, CPU `use_mujoco_cpu=True`, and the Newton `1.9.0`, `warp-lang 1.20.1`, `ovnewton 0.3.0`, `ovrtx 0.7`, and `isaaclab 3.1.0` upgrades landed with no `nexus-rl` overrides.
+- **Wave 1, core contracts:** add CPU test-camera stand-in `Component`, `RecordingSink` with `nexus.sinks`, `FaultTable`, and `LinkFaultRelay`. Unify `BuildContext`, decouple `NewtonPhysics`, lift `shape[0] == 1`, add batched open-loop rollout on the open `quad` per `#473` as the second batch caller alongside RL, and publish the peer SDK.
+- **Wave 2, extras and CI:** move non-core dependencies into `nexus-uav` extras guarded by `.importlinter` and a base-only CI import job. Add the Newton `SensorCamera` adapter, companion modules, separate-lock [`nexus-rl/`](nexus-rl/), pinned `ty`, and three-tier `ci-gate`.
+- **Wave 3, flight-stack and companion:** land upstream PX4 `SimulatorMavlink` patches with no `uORB` sensor-injection fallback. Add run-argument peer selection without temporary USD layers, Robot Operating System (ROS) 2 `/clock` over `XrceAgent`, native host `Px4Sitl` debugging, and full companion wire-parity peers.
