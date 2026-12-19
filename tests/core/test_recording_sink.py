@@ -423,3 +423,125 @@ def test_rerun_recording_sink_accepts_bare_rrd_filename(tmp_path, monkeypatch):
     finally:
         sink.close()
     assert (tmp_path / "bare.rrd").exists()
+
+
+def test_teardown_preserves_originating_exception_over_sink_errors():
+    """Sink write_block and on_stop failures during error teardown never mask the run's exception."""
+
+    class _BoomSink(_MemorySink):
+        def write_block(self, histories, start: int, stop: int | None = None) -> None:
+            self.blocks.append((start, stop))
+            raise OSError("disk full")
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            self.stopped = True
+            raise OSError("close failed")
+
+    # Upstream controller error wins over both write_block and on_stop errors.
+    sink = _BoomSink()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_FailingController(fail_step=1)],
+        sink=sink,
+        recorder=Recorder(staging=100),
+        max_steps=3,
+    )
+    with pytest.raises(RuntimeError, match="downstream stage failed"):
+        loop.run()
+    assert sink.blocks == [(0, None)] and sink.stopped
+
+    # On a normal run where both write_block and on_stop fail, write_block's error wins.
+    sink2 = _BoomSink()
+    loop2 = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        sink=sink2,
+        recorder=Recorder(staging=100),
+        max_steps=2,
+    )
+    with pytest.raises(OSError, match="disk full"):
+        loop2.run()
+    assert sink2.blocks == [(0, None)] and sink2.stopped
+
+
+def test_completed_record_row_flushes_even_when_log_frame_raises():
+    """The loop commits and flushes a tick's completed record row even when log_frame raises."""
+
+    class _FailSecondFrameSink(_MemorySink):
+        def log_frame(self, path, frame, *, metadata=None) -> None:
+            if len(self.frames) >= 1:
+                raise RuntimeError("frame sink boom")
+            super().log_frame(path, frame, metadata=metadata)
+
+    sensor = _FrameSensor(emit_steps={1, 2})
+    sink = _FailSecondFrameSink()
+    rec = Recorder(staging=2)
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[sensor],
+        controllers=[_NoopController()],
+        sink=sink,
+        recorder=rec,
+        max_steps=5,
+    )
+    with pytest.raises(RuntimeError, match="frame sink boom"):
+        loop.run()
+    # Start + tick 1 drained [0, 2); tick 2 committed before log_frame raised and flushed [2, None).
+    assert rec.rows == 3 and [(s, e) for s, e, *_ in sink.blocks] == [(0, 2), (2, None)] and sink.stopped
+
+
+def test_waiting_sensor_publishes_connect_metadata_and_attachment_frame():
+    """Waiting sensors connect before on_start reads recording_metadata and keep attachment frames."""
+
+    class _WaitingCamera(Component):
+        name = "peer_cam"
+
+        def __init__(self) -> None:
+            self.attached = False
+            self.out = Signal("camera", nx.Image)
+            self._connected = False
+            self._polls = 0
+            self.emitted: list[nx.Image] = []
+
+        def connect(self, links) -> None:
+            del links
+            self._connected = True
+
+        def recording_metadata(self):
+            assert self._connected, "recording_metadata called before connect()"
+            return {"kind": "cameras", "name": self.name, "width": 4, "height": 4}
+
+        def stages(self) -> list[Stage]:
+            def _step(tick):
+                self._polls += 1
+                img = nx.Image(pixels=np.full((4, 4, 3), self._polls, dtype=np.uint8), time=float(tick.t.sim_time))
+                self.emitted.append(img)
+                self.out.write(img)
+                if self._polls == 1:
+                    self.attached = True
+
+            return [Stage("capture", "host", _step, writes=(self.out,))]
+
+    cam = _WaitingCamera()
+    sink = _MemorySink()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[cam],
+        controllers=[_NoopController()],
+        sink=sink,
+        recorder=Recorder(staging=1),
+        max_steps=1,
+    )
+    loop.run()
+    assert sink.sensors == [
+        {"kind": "cameras", "name": "peer_cam", "width": 4, "height": 4, "path": "vehicle/sensors/peer_cam"}
+    ]
+    # Both the attachment-poll frame and the steady tick frame reach the sink, and row 0 isn't dropped.
+    assert [f[1] for f in sink.frames] == cam.emitted and len(cam.emitted) == 2
+    assert sink.blocks[0][0] == 0 and sink.stopped

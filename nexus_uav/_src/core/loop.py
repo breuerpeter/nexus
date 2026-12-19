@@ -223,6 +223,7 @@ class Loop:
         # The single recording switch: a RecordingSink or None for top headless speed.
         self.sink = sink
         self._sink_started = False
+        self._suppress_sink_errors = False
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._sensor_meta: dict[int, dict] = {}
@@ -350,10 +351,11 @@ class Loop:
         self._sensor_meta = {}
         descriptors = []
         for sensor in self.sensors:
-            if callable(meta_fn := getattr(sensor, "recording_metadata", None)):
-                meta = {**meta_fn(), "path": self._paths[id(sensor)]}
-                self._sensor_meta[id(sensor)] = meta
-                descriptors.append(meta)
+            meta = sensor.recording_metadata()
+            if meta is not None:
+                entry = {**meta, "path": self._paths[id(sensor)]}
+                self._sensor_meta[id(sensor)] = entry
+                descriptors.append(entry)
         self.sink.on_start(settings=self.settings, sensors=descriptors)
         self._sink_started = True
 
@@ -408,8 +410,9 @@ class Loop:
             return
         block = self.recorder.commit()
         if block is not None and self.sink is not None and self._sink_started:
+            start = self._written
             self._written = block[1]
-            self.sink.write_block(self.recorder.histories, *block)
+            self.sink.write_block(self.recorder.histories, start, block[1])
 
     def _begin_log(self, t) -> None:
         """Set the shared ``time`` timeline once at the start of each tick, right after the clock advances
@@ -452,25 +455,47 @@ class Loop:
     def _close_logs(self) -> None:
         """Teardown: flush pending frames and staged history rows, *then* stop the sink so every row lands
         before the recording finalizes. When ``on_start`` never completed, skip ``write_block`` and
-        ``on_stop`` and call an optional ``close()`` cleanup hook instead.
+        ``on_stop`` and call an optional ``close()`` cleanup hook instead. When teardown runs after a
+        run error, log sink cleanup failures instead of masking the originating exception.
         """
         if self.sink is None:
             return
+        suppress_errors = self._suppress_sink_errors
         if not self._sink_started:
             if callable(close := getattr(self.sink, "close", None)):
-                close()
+                try:
+                    close()
+                except Exception as exc:
+                    if not suppress_errors:
+                        raise
+                    logger.warning(f"closing recording sink failed ({exc})")
             return
         stats = self.run_stats  # empty until a run has looped
         sim_time = self.clock.now().sim_time if stats else None
+        write_error: Exception | None = None
         try:
             self._forward_frames(suppress_errors=True)
             if self.recorder is not None and self.recorder.rows > self._written:
                 start = self._written
                 self._written = self.recorder.rows
-                self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
+                try:
+                    self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
+                except Exception as exc:
+                    if suppress_errors:
+                        logger.warning(f"flushing final recording block failed ({exc})")
+                    else:
+                        write_error = exc
         finally:
             self._sink_started = False
-            self.sink.on_stop(stats=stats or None, sim_time=sim_time)
+            try:
+                self.sink.on_stop(stats=stats or None, sim_time=sim_time)
+            except Exception as exc:
+                if suppress_errors or write_error is not None:
+                    logger.warning(f"stopping recording sink failed ({exc})")
+                else:
+                    raise
+        if write_error is not None:
+            raise write_error
 
     def _record_rtf(self, steps: int, t0: float, t_warm: float | None, steps_warm: int) -> None:
         """Stamp ``run_stats`` and log the live RTF, the sim speed, sim-time advanced / wall-time,
@@ -533,6 +558,7 @@ class Loop:
             yield from self._run()
 
     def _run(self):
+        run_failed = False
         try:
             # Inside the try from the first line: the peers started at build, so a reset or a peer start that
             # fails must still reach the `finally`, which stops them, and from the connect on the controller owns
@@ -573,11 +599,13 @@ class Loop:
             components = self.components()
             self._owners = {id(b.stage): b.component for b in ring}
             waiting = [c for c in components if not c.attached]
+            waiting_sensors = any(any(s is w for w in waiting) for s in self.sensors)
             for c in components:
                 if not any(c is w for w in waiting):
                     c.connect(self._links_for(c))
                     self._connected.append(c)
-            self._start_sink()
+            if not waiting_sensors:
+                self._start_sink()
             # The start: the ring without the clock and the physics substeps, once, over the settled state at
             # sim time zero, so the first tick's step applies the controls it computes and its row is the first.
             # The log opens at the settled state's time, so the markers a guidance logs here sit on the timeline.
@@ -586,30 +614,42 @@ class Loop:
             try:
                 for st in start_stages(ring, waiting):
                     st.run(tick)
+                self._commit()
             except BaseException:
                 failed = True
                 raise
             finally:
                 self._forward_frames(suppress_errors=failed)
-            self._commit()
             graphs = self._capture(segments, tick) if captured else None
             for c in waiting:
                 c.connect(self._links_for(c))  # bind the peer's port and start listening
                 self._connected.append(c)
+            if waiting_sensors:
+                self._start_sink()
+                self._forward_frames()
             self._attach(ring, tick, waiting)
             yield from self._loop(segments, graphs, tick, waiting)
+        except GeneratorExit:
+            raise
+        except BaseException:
+            run_failed = True
+            raise
         finally:
-            self._teardown()
+            self._teardown(suppress_errors=run_failed)
 
-    def _teardown(self) -> None:
+    def _teardown(self, *, suppress_errors: bool = False) -> None:
         """The recording first: write the last block of every history and close the file, with a stop
         that lands meanwhile held until the file closes, then close the controller and stop the
         peers. The recording is what a failed run is *for*, so a controller or a peer that raises on
         the way out never costs it, and a second Ctrl-C never cuts it.
         """
         try:
-            with hold_interrupts():
-                self._close_logs()
+            self._suppress_sink_errors = suppress_errors
+            try:
+                with hold_interrupts():
+                    self._close_logs()
+            finally:
+                self._suppress_sink_errors = False
         finally:
             try:
                 self._close_components()
@@ -812,8 +852,15 @@ class Loop:
                     self._check_peers_alive(names, confirm=True)
                 raise RunError(f"{names} did not attach within {self.preroll_timeout}s{self._peer_report()}")
             self._check_peers_alive(names)
-            for st in polls:
-                st.run(tick)
+            failed = False
+            try:
+                for st in polls:
+                    st.run(tick)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                self._forward_frames(suppress_errors=failed)
         logger.info(f"{names} attached")
 
     def _open_tick(self, tick) -> bool:
@@ -910,12 +957,12 @@ class Loop:
                             for st in seg.stages:
                                 st.run(tick)
                             prof.mark("stages")
+                    self._commit()  # the tick's row landed in every history; a full staging buffer drains
                 except BaseException:
                     failed = True
                     raise
                 finally:
                     self._forward_frames(suppress_errors=failed)
-                self._commit()  # the tick's row landed in every history; a full staging buffer drains
                 self._log_rtf(float(tick.t.sim_time))  # the live RTF, about once a second of wall time
                 if self.on_tick is not None:
                     self.on_tick(tick.state, tick.t, count)  # post-step observer, a demo and test hook

@@ -119,10 +119,18 @@ class Component:
         """Release what :meth:`connect` opened, at the run's end. Nothing by default. Idempotent."""
 
     def set_logger(self, logger) -> None:
-        """Take the Logger scoped to the component's path, or ``None`` when the run records nothing. A component
-        that logs a value with no fixed width live, a camera's frame or a guidance's markers, keeps it and logs
-        only its own row's name; every fixed-width signal the Recorder keeps itself. Nothing by default.
+        """Take the scoped overlay handle for the component's path, or ``None`` when none is active.
+        Components that draw custom live overlays, such as a guidance's markers or a controller's
+        horizon, keep it; fixed-width signals go through the Recorder and sensor frames go through
+        :class:`~nexus_uav.RecordingSink`. Nothing by default.
         """
+
+    def recording_metadata(self) -> Mapping[str, Any] | None:
+        """Return static descriptor metadata for recording sinks once :meth:`connect` has run, or
+        ``None`` when the component publishes no descriptor. Sensors such as cameras return their
+        kind, mount transform, and pinhole optics so sinks can configure views before frames arrive.
+        """
+        return None
 
     def artifacts(self) -> dict:
         """The files the component leaves for a reader after the run, by name, which ``Sim.artifacts`` collects

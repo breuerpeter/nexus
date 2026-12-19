@@ -7,7 +7,7 @@ vehicle names it, the sensor's class requires it by the name ``ovrtx``, and the 
 the sensor the render stage at ``connect``, where the sensor reads its prim from the vehicle's stage, its mount and
 a camera its optics, and asks the render stage for a render product of its own. Each sensor decimates to its
 declared rate on sim time. At a due tick the render stage renders the tick's poses, and the sensor writes the frame
-to its output signal, stamped with the tick's sim time, and logs it here on the host.
+to its output signal, stamped with the tick's sim time; the loop forwards it to any active recording sink.
 """
 
 from __future__ import annotations

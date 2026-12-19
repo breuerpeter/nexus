@@ -3,7 +3,7 @@
 The render stage renders the same kind of render product as the electro-optical camera and hands back its
 radiance and depth; here on the host the radiance turns into kelvin, then into the operator's 8-bit
 image, through the one invertible band law in :mod:`nexus_uav._src.vehicle.sensors.lwir`, which the
-sensor writes to its signal ``thermal_camera`` and logs.
+sensor writes to its signal ``thermal_camera`` for consumers and any active recording sink.
 """
 
 from __future__ import annotations
@@ -20,9 +20,8 @@ from .sensor import RtxMountedSensor
 
 class RtxThermalSensor(RtxMountedSensor):
     """RTX thermal sensor, Long Wave Infrared (LWIR): the render stage's radiance, the ``PtSelfIllumination``
-    Arbitrary Output Variable (AOV) on the authored camera prim, -> an 8-bit white-hot image, which goes
-    to the signal ``thermal_camera``, an :class:`Image`, and to ``Logger.log_image`` at the row named after
-    the signal, ``sim/vehicle/sensors/<name>/thermal_camera``.
+    Arbitrary Output Variable (AOV) on the authored camera prim, -> an 8-bit white-hot image written
+    to the signal ``thermal_camera`` and forwarded by the loop to any active recording sink.
 
     The scene encodes temperature as OmniPBR emission, the band law in
     :mod:`~nexus_uav._src.vehicle.sensors.lwir`, with ``emissive_color.r = 1.0`` so red

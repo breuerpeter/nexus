@@ -1071,15 +1071,13 @@ class RerunRecordingSink:
 
 
 class ScopedLogger:
-    """A component's view of the :class:`Logger`: every row the component logs lands under its path.
+    """A component's view of :class:`RerunRecordingSink`: every row the component logs lands under its path.
 
-    The component names only its own row, ``horizon`` or ``waypoints/wp_0``, and a value with no fixed
-    width goes at the row named after its signal, a camera's frames at ``camera``. An empty name is the
-    component's own entity, where a camera's frustum sits. The shared calls that name no entity, the
-    timeline and the scene, pass through to the Logger.
+    The component names only its own overlay row, such as ``horizon`` or ``waypoints/wp_0``. Shared
+    calls that name no entity, such as the timeline, pass through to the sink.
 
     Args:
-        logger: The run's Logger.
+        sink: The run's :class:`RerunRecordingSink`.
         path: The component's entity path, the sim's root included.
     """
 
@@ -1092,31 +1090,31 @@ class ScopedLogger:
 
     @property
     def debug(self) -> bool:
-        """True in axes-only debug mode, as :attr:`Logger.debug`."""
+        """True in axes-only debug mode, as :attr:`RerunRecordingSink.debug`."""
         return self._logger.debug
 
     def set_time(self, sim_time: float) -> None:
-        """Set the shared timeline, as :meth:`Logger.set_time`."""
+        """Set the shared timeline, as :meth:`RerunRecordingSink.set_time`."""
         self._logger.set_time(sim_time)
 
     def log_points(self, name: str, positions, **kwargs) -> None:
-        """Log marker points at the row ``name``, as :meth:`Logger.log_points`."""
+        """Log marker points at the row ``name``, as :meth:`RerunRecordingSink.log_points`."""
         self._logger.log_points(self._entity(name), positions, **kwargs)
 
     def log_strip(self, name: str, points, **kwargs) -> None:
-        """Log one polyline at the row ``name``, as :meth:`Logger.log_strip`."""
+        """Log one polyline at the row ``name``, as :meth:`RerunRecordingSink.log_strip`."""
         self._logger.log_strip(self._entity(name), points, **kwargs)
 
     def log_image(self, name: str, rgb, **kwargs) -> None:
-        """Log one rendered frame at the row ``name``, as :meth:`Logger.log_image`."""
+        """Log one rendered frame at the row ``name``, as :meth:`RerunRecordingSink.log_image`."""
         self._logger.log_image(self._entity(name), rgb, **kwargs)
 
     def log_camera(self, name: str = "", **kwargs) -> None:
-        """Log a camera's frustum and its one static transform at the row ``name``, as :meth:`Logger.log_camera`."""
+        """Log a camera's frustum and static transform at ``name``, as :meth:`RerunRecordingSink.log_camera`."""
         self._logger.log_camera(self._entity(name), **kwargs)
 
     def log_static_frame(self, name: str, local_translation, local_mat3_rows, **kwargs) -> None:
-        """Log one static frame fixed to the base body at the row ``name``, as :meth:`Logger.log_static_frame`."""
+        """Log one static frame fixed to the base body at ``name``, as :meth:`RerunRecordingSink.log_static_frame`."""
         self._logger.log_static_frame(self._entity(name), local_translation, local_mat3_rows, **kwargs)
 
 

@@ -1,7 +1,8 @@
 """The RTX lidar over the authored ``OmniLidar`` prim.
 
 The render stage renders it into a render product with a ``PointCloud`` render var and hands back the scan's
-points in the world frame; here on the host the sensor writes them to its signal ``lidar`` and logs them.
+points in the world frame; here on the host the sensor writes them to its signal ``lidar`` for consumers and
+any active recording sink.
 """
 
 from __future__ import annotations
@@ -16,9 +17,8 @@ from .sensor import RtxMountedSensor
 
 class RtxLidarSensor(RtxMountedSensor):
     """RTX lidar over the authored ``OmniLidar`` prim: the render stage's world-frame points -> the signal
-    ``lidar``, a :class:`PointCloud`, and ``Points3D`` via ``Logger.log_points``, at the row named after the
-    signal, ``sim/vehicle/sensors/<name>/lidar``, under an entity that carries no transform, since the
-    points are in world coordinates.
+    ``lidar``, a :class:`PointCloud` forwarded by the loop to the active recording sink under
+    ``vehicle/sensors/<name>/lidar`` in world coordinates.
 
     The renderer completes a scan when its clock, the elapsed sim time each render step hands it, passes a period
     of ``omni:sensor:frameRate``, which the render stage authors from ``rate``, and hands it over a period later: a

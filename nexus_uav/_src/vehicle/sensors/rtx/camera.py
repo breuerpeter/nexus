@@ -1,7 +1,7 @@
 """The RTX camera: the electro-optical (EO) feed over a ``Camera`` prim the vehicle USD authored.
 
 The render stage renders it into one render product with an ``LdrColor`` render var; here on the host the
-sensor writes the frame to its signal ``camera`` and logs it as the First Person View image.
+sensor writes the frame to its signal ``camera`` for consumers and any active recording sink.
 """
 
 from __future__ import annotations
@@ -15,9 +15,8 @@ from .sensor import RtxMountedSensor
 
 
 class RtxCameraSensor(RtxMountedSensor):
-    """RTX camera sensor: the render stage's color output -> the signal ``camera``, an :class:`Image`, and
-    ``Logger.log_image`` at the row named after the signal, ``sim/vehicle/sensors/<name>/camera``, under
-    the frustum at the sensor's own entity.
+    """RTX camera sensor: the render stage's color output -> the signal ``camera``, an :class:`Image`
+    forwarded by the loop to the active recording sink under ``vehicle/sensors/<name>/camera``.
 
     Args:
         model: Newton's model, whose body the ``Camera`` prim sits under the sensor rides.
