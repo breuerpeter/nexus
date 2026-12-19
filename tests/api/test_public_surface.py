@@ -94,6 +94,7 @@ PINNED = [
     "Sim",
     "SimTime",
     "Stage",
+    "TestCameraSensor",
     "Tick",
     "Waypoints",
     "ensure_image",

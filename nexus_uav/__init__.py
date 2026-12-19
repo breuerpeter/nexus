@@ -43,6 +43,8 @@ _LAZY_EXPORTS = {
     # Recording sink contract and the built-in Rerun sink.
     "RecordingSink": "nexus_uav._src.core.sink",
     "RerunRecordingSink": "nexus_uav._src.logging",
+    # CPU synthetic camera stand-in in the sensor role.
+    "TestCameraSensor": "nexus_uav._src.vehicle.sensors.test_camera",
     # The signal value types a component reads or writes: the tick's time, the estimate, the setpoints
     # and each shipped sensor's sample.
     "SimTime": "nexus_uav._src.core.schema",
@@ -86,6 +88,7 @@ __all__ = [
     "Sim",
     "SimTime",
     "Stage",
+    "TestCameraSensor",
     "Tick",
     "Waypoints",
     "ensure_image",
@@ -127,6 +130,7 @@ if TYPE_CHECKING:
     from nexus_uav._src.logging import RerunRecordingSink
     from nexus_uav._src.peers import Peer
     from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
+    from nexus_uav._src.vehicle.sensors.test_camera import TestCameraSensor
 
 
 def __getattr__(name: str):
