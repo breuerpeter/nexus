@@ -1,5 +1,5 @@
 """Reusable Newton-backend base for multirotor Direct RL tasks: the shared scaffolding the registered GoTo task,
-``goto_env.GoToEnv``, inherits. Subclasses ``isaaclab.envs.DirectRLEnv`` directly on Isaac Lab 3.0 GA so the
+``goto_env.GoToEnv``, inherits. Subclasses ``isaaclab.envs.DirectRLEnv`` directly on Isaac Lab 3.1 so the
 multirotor RL task trains kitless on standalone Newton, with no Isaac Sim and no PhysX.
 
 This base carries the Newton MJWarp physics setup, scene/terrain setup, Collective Thrust and Body Rates (CTBR)
@@ -79,7 +79,6 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
                 njmax=40,
                 nconmax=20,
                 cone="pyramidal",
-                update_data_interval=1,  # every step, so a reset's write reaches the solver
                 integrator="implicitfast",
                 impratio=1,
             ),
@@ -93,9 +92,7 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
     )
 
     # scene
-    scene: QuadcopterSceneCfg = QuadcopterSceneCfg(
-        num_envs=4096, env_spacing=2.5, replicate_physics=True, clone_in_fabric=False
-    )
+    scene: QuadcopterSceneCfg = QuadcopterSceneCfg(num_envs=4096, env_spacing=2.5)
 
     # CTBR action interface: collective thrust + body rates tracked by an inner proportional rate loop.
     thrust_to_weight: float = 1.9

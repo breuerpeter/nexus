@@ -197,8 +197,9 @@ def test_the_shipped_vehicle_repeats_bit_exact_on_mujoco_cpu_and_matches_baselin
 
     Given `astro_max_base` on the CPU device with the default `use_mujoco_cpu=True` (native float64 MuJoCo-C)
     and the fixed 200-tick per-rotor command stream, when the run flies it twice, then both trajectories are
-    finite, agree with the untouched `b5a1fb1` float32 baseline within 5e-3 (measured max diff 3.25e-3 across all
-    bodies), and match bit for bit as raw float32 bit patterns (`uint32` views) across the two runs.
+    finite, agree with the untouched `b5a1fb1` float32 baseline within 5e-3 (measured max diff 2.97e-5 across all
+    bodies, down from 3.25e-3 on mujoco 3.8.1), and match bit for bit as raw float32 bit patterns (`uint32` views)
+    across the two runs.
     """
     first = fly_shipped()
     second = fly_shipped()

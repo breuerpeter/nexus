@@ -28,9 +28,11 @@ from tests.usd import sensor_vehicle as sv
 # came to fly the vehicle's Newton motors, which had stood idle under its summed base wrench, and again
 # when the ESC came to emit a terminal voltage and the motor to droop under load, #386, and again when
 # `astro_max_base` came to weigh the Astro Max's 5593 g, and again on the Newton 1.9 / Warp 1.20 upgrade.
-# Since the second both models fly the same bytes.
+# Since the second, the RTX 5080 and A10G flew the same bytes until Newton 1.9 and Warp 1.20, where
+# they diverge again and each GPU model keeps its own digest.
 _MAIN_TRAJECTORY = {
-    "NVIDIA GeForce RTX 5080": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
+    "NVIDIA GeForce RTX 5080": "71b5e7db2c292ac4929213f1401d16439b5378114cd0e76f59e3130bc1d2351a",
+    "NVIDIA GeForce RTX 4050 Laptop GPU": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
     "NVIDIA A10G": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
 }
 

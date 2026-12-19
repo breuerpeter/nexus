@@ -9,12 +9,16 @@ description = "Astro Max RL on Isaac Lab over the standalone Newton physics back
 requires-python = "==3.12.*"
 license = "Apache-2.0"
 authors = [{ name = "Peter Breuer" }]
-# A separate uv project (own venv) so Isaac Lab — a heavy stack pinned to Newton 1.6.1 — stays OUT
-# of the core nexus environment (which runs Newton 1.9.0 / Warp 1.20.1 / ovnewton 0.3.0). It depends
+# A separate uv project (own venv) so the heavy Isaac Lab stack stays out of the core nexus
+# environment while sharing one Newton 1.9.0 / Warp 1.20.1 stack with no overrides. It depends
 # on the core via an editable path source (see [tool.uv.sources]).
 dependencies = [
     "nexus-uav",
-    "isaaclab==3.0.0",
+    "isaaclab==3.1.0",
+    # isaaclab 3.1.0 requires prerelease hydra-core (which requires prerelease omegaconf); listing
+    # both directly opts only those two packages into prereleases without a global prerelease flag.
+    "hydra-core>=1.4.0rc3",
+    "omegaconf>=2.4.1rc1",
 ]
 
 [dependency-groups]
@@ -27,23 +31,8 @@ dev = [
 
 [tool.uv.sources]
 nexus-uav = { path = "..", editable = true }
-omniverseclient = { index = "nvidia" }
-usd-exchange = { index = "nvidia" }
-warp-lang = { index = "nvidia" }
-
-[[tool.uv.index]]
-name = "nvidia"
-url = "https://pypi.nvidia.com/"
-explicit = true  # only omniverseclient, usd-exchange and warp-lang come from NVIDIA's index
 
 [tool.uv]
-# isaaclab 3.0.0 GA hard-pins newton[sim]==1.6.1 and warp-lang==1.17.0 and calls Newton 1.6 APIs
-# removed in Newton 1.7-1.9 (ModelBuilder._cloth_label/_soft_label, request_contact_attributes,
-# Model.get_requested_contact_attributes, newton.actuators.Clamping). Meanwhile core nexus-uav uses
-# newton 1.9.0 and warp-lang 1.20.1 (required by ovnewton 0.3.0 >= 1.8.0 and MuJoCo 4.1.0). Override
-# nexus-uav's newer pins here so Isaac Lab 3.0.0 runs natively on its supported Newton 1.6.1 stack
-# until a future Isaac Lab release adopts Newton 1.9+.
-override-dependencies = ["newton[sim]==1.6.1", "warp-lang==1.17.0"]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]  # isaaclab ships only this env
 
 [tool.uv.build-backend]

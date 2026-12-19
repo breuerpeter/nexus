@@ -6,12 +6,12 @@ Vehicle-agnostic: the robot and its frame come from the cfg, and a concrete vehi
 Universal Scene Description (USD) file.
 
 The plant is the articulated vehicle: its rotor joints turn under the Newton motors the file authors, and each
-rotor's propeller lifts its own body. Before each solver step, Isaac Lab's post-actuator hook runs
+rotor's propeller lifts its own body. Before each solver substep, Isaac Lab's state-force callback runs
 :meth:`GoToEnv._step_rotors`, which steps the two halves a run steps around its solver, in the same order: the
 controller's CTBR mixer turns the held action and the airframe's body rate into each rotor's command, then the
 rotor chain, :class:`~nexus_uav.examples._lib.rotor_chain.RotorChain`, sets each motor's speed target, adds each
 propeller's force and steps the motors. Isaac Lab's own Newton actuator path stays off: it steps the motors
-before the hook, a step before the command reaches them.
+before the callback, a step before the command reaches them.
 
 Deploy parity: the policy example flies the same mixer kernel, with the same values, over the same rotor chain
 parts on the same plant; ``tests/examples/test_rl_plant_parity.py`` gates that the two answer one command alike.
@@ -23,7 +23,6 @@ import numpy as np
 import torch
 import warp as wp
 from isaaclab.utils.configclass import configclass
-from isaaclab_newton.physics import NewtonManager
 
 from nexus_uav.examples._lib import (  # the controller half and the plant a run flies
     RotorChain,  # the core's rotor chain, for every env's copy of the vehicle
@@ -88,7 +87,9 @@ class GoToEnv(QuadcopterNewtonEnv):
     def __init__(self, cfg, render_mode=None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
         declared = rotors(cfg.scene.robot.spawn.usd_path)  # in channel order, so the mixer's columns are the controls'
-        model = NewtonManager.get_model()
+        pm = self.sim.backend_manager
+        self._backend = pm.backend
+        model = self._backend.model
         self._chain = RotorChain(model, declared)
         if self._chain.copies != self.num_envs:
             raise ValueError(f"the model holds {self._chain.copies} copies of the vehicle for {self.num_envs} envs")
@@ -99,19 +100,19 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._lines = wp.array(self._chain.command_lines.astype(np.float32), dtype=wp.vec3, device=self.device)
         # The mixer's B⁻¹, from the first env's rest-pose rotor geometry, through the one allocation builder the
         # deploy mixer builds from.
-        body_q = NewtonManager.get_state_0().body_q.numpy()
+        body_q = self._backend.state_0.body_q.numpy()
         base, bodies = int(self._chain.rotor_bases[0, 0]), self._chain.rotor_bodies[0]
         kappa = np.array([rotor.propeller["cd"] for rotor in declared])
         _B, B_inv, _spins = build_allocation(body_q[:, :3], body_q[:, 3:7], base, bodies, kappa)
         self._B_inv = wp.array(B_inv.astype(np.float32), dtype=float, device=self.device)
         n = self.num_envs
-        # The action the hook holds over a policy step, a persistent buffer the mixer reads through a view.
+        # The action the callback holds over a policy step, a persistent buffer the mixer reads through a view.
         self._held_action = torch.zeros((n, 4), device=self.device)
         self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4)
         self._quat = wp.zeros(n, dtype=wp.quat, device=self.device)
         self._omega_w = wp.zeros(n, dtype=wp.vec3, device=self.device)
         self._cmd = wp.zeros((n, self._nr), dtype=float, device=self.device)  # each rotor's command, mixer → chain
-        NewtonManager.register_post_actuator_callback(self._step_rotors)
+        pm.register_state_force_callback(self._step_rotors)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clone().clamp(-1.0, 1.0)
@@ -120,11 +121,11 @@ class GoToEnv(QuadcopterNewtonEnv):
     def _apply_action(self) -> None:
         """Nothing: the rotors lift the vehicle, through :meth:`_step_rotors` before each solver step."""
 
-    def _step_rotors(self) -> None:
-        """Before each solver step, as a run steps them: the CTBR mixer, from the held action and each airframe's
-        body rate, then the rotor chain, from the mixer's commands.
+    def _step_rotors(self, state) -> None:
+        """Before each solver substep, as a run steps them: the CTBR mixer, from the held action and each
+        airframe's body rate, then the rotor chain, from the mixer's commands.
         """
-        state, control = NewtonManager.get_state_0(), NewtonManager.get_control()
+        control = self._backend.control
         n = self.num_envs
         wp.launch(
             _airframe_attitude,
@@ -147,7 +148,7 @@ class GoToEnv(QuadcopterNewtonEnv):
             ),
             outputs=(self._cmd,),
         )
-        self._chain.step(state, control, self._cmd, self.physics_dt)
+        self._chain.step(state, control, self._cmd, self._backend.solver_dt)
 
     def _get_observations(self) -> dict:
         # The base obs, 12-D kinematic, body-frame, plus the policy's last applied action, so it can

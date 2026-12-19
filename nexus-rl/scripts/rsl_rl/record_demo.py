@@ -26,7 +26,6 @@ re-trained or changed.
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as _md
 import os
 import re
 
@@ -36,7 +35,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 import torch
 from isaaclab.app.sim_launcher import launch_simulation
-from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
+from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import load_cfg_from_registry
 from newton.viewer import ViewerRerun
 from rsl_rl.runners import OnPolicyRunner
@@ -127,20 +126,19 @@ def main() -> None:
     env_cfg.seed = 42
     agent_cfg = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")
     agent_cfg.device = "cuda:0"
-    agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, _md.version("rsl-rl-lib"))
 
     with launch_simulation(env_cfg, {"headless": True, "device": "cuda:0", "enable_cameras": False}):
         env = gym.make(task, cfg=env_cfg, render_mode=None)
         wenv = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         runner = OnPolicyRunner(wenv, agent_cfg.to_dict(), log_dir=log_dir, device="cuda:0")  # no learn(); load only
         u = env.unwrapped
-        pm = env.unwrapped.sim.physics_manager  # the NewtonManager class; owns the real Model/State
+        pm = env.unwrapped.sim.backend_manager  # the NewtonManager instance; owns the real Model and State
 
         # Real geometry of the whole Model; all envs are parallel Newton worlds. Log only a centered
         # square block of envs, since the first-n envs are an edge strip of the full grid, off to one side;
         # set_world_offsets((0,0,0)) keeps them at their true env-spaced positions, no viewer auto-grid.
         vis = _centered_worlds(u._terrain.env_origins, n_show)
-        model = pm.get_model()
+        model = pm.backend.model
         # No shape_color gamma correction: Newton's add_usd already stores shape_color in sRGB. ViewerRerun logs it
         # straight through, so the dark body renders correctly, as the deploy path proves. The old linear->sRGB fixup
         # was for Newton 1.2.x; applying it here would double-encode and wash the black body to grey.
@@ -167,7 +165,7 @@ def main() -> None:
                     u._desired_pos_w[vis] = goals  # pin the shown swarm's goals, so they survive a crash reset
                     pm.forward()  # body poses from the joints, so an env this step reset shows at its start
                     rec.begin_frame(t_global)  # logs the real swarm geometry at t_global
-                    rec.log_state(pm.get_state_0())
+                    rec.log_state(pm.backend.state_0)
                     rec.end_frame()
                     t_global += dt
                     pos = u._robot.data.root_pos_w.torch[vis]

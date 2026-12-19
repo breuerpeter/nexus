@@ -65,9 +65,12 @@ s3       = ["boto3>=1.28"]
 # The RTX sensors' renderer, in the loop's process: ovnewton binds the physics model to ovstage, and
 # ovrtx renders it. Pinned exactly, since each minor release breaks the API. All three are NVIDIA-licensed,
 # so the core leaves them out and runs without them.
+# Note: ovnewton==0.3.0 caps newton-usd-schemas>=0.5.0,<0.7, holding the core lock at 0.6.0 / usd-core 26.3
+# (none of the nine schemas added in 0.9.0 are named by nexus today). Because isaaclab==3.1.0 requires
+# newton-usd-schemas>=0.9.0, nexus-uav[rtx] cannot co-install beside isaaclab==3.1.0 until ovnewton lifts the cap.
 rtx      = ["ovnewton==0.3.0", "ovstage==0.4.0.1794520352", "ovrtx==0.7.0.1794596436"]
 # Isaac Lab RL training is NOT an extra of the core — it lives in the separate `nexus-rl` uv
-# project (own venv), so the heavy, prerelease-pinned Isaac Lab stack stays out of this environment.
+# project (own venv), so the heavy Isaac Lab stack stays out of this environment.
 all      = ["nexus-uav[policy,examples]"]
 
 [project.scripts]
@@ -103,8 +106,8 @@ Changelog = "https://github.com/breuerpeter/nexus/blob/main/CHANGELOG.md"
 
 [tool.uv]
 # The framework is Linux-x86_64 only in practice (CUDA GPU, PX4 SITL, ovrtx), so restrict the
-# universal lock to that environment to keep resolution deterministic. (The Isaac Lab newton/warp pin
-# overrides + prerelease + index-strategy moved to nexus-rl, which is the only consumer of isaaclab.)
+# universal lock to that environment to keep resolution deterministic. (Isaac Lab and its lock live
+# in nexus-rl, which is the only consumer of isaaclab.)
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # ruckig ships sdist-only (no wheels since 0.9.2) and its pyproject still uses the pre-0.10
 # `cmake.targets` key, which scikit-build-core >= 0.10 rejects as an error — every fresh install

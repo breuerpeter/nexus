@@ -23,12 +23,7 @@ from __future__ import annotations
 
 import numpy as np
 import warp as wp
-from newton.actuators import Actuator, ClampingMaxEffort
-
-try:
-    from newton.actuators import ActuatorControlPD
-except ImportError:  # Isaac Lab 3.0.0 pins Newton 1.6.1 inside nexus-rl, before Newton 1.9 renamed DrivePD.
-    from newton.actuators import DrivePD as ActuatorControlPD
+from newton.actuators import Actuator, ActuatorControlPD, ClampingMaxEffort
 
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal

@@ -185,7 +185,7 @@ randomization plus an entropy bonus for seed-robust convergence. Full detail in 
 
 The shipped **`GoTo`** task trains on the **articulated vehicle every run flies**. Physics steps at
 the core's 4 ms, one solver step each. The policy acts every fifth step, at 50 Hz. Before each solver
-step, Isaac Lab's post-actuator hook runs the CTBR action through the inner rate loop and the
+step, Isaac Lab's state-force callback runs the CTBR action through the inner rate loop and the
 allocation matrix $B^{-1}$ into each rotor's command. Then it runs the core's rotor chain: each Newton
 motor spins its rotor joint toward its speed target, and each propeller lifts its own rotor body.
 Isaac Lab drives no joint and applies no body wrench. The policy can't observe the motors' lag behind

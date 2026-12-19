@@ -13,7 +13,6 @@ Run from the separate ``nexus-rl`` uv project; its own venv has Isaac Lab, the c
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as _md
 import json
 import os
 import time
@@ -22,7 +21,7 @@ import gymnasium as gym
 import nexus_rl  # noqa: F401  registers the tasks with gymnasium
 import torch
 from isaaclab.app.sim_launcher import launch_simulation, validate_launch
-from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
+from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import load_cfg_from_registry
 from rsl_rl.runners import OnPolicyRunner
 
@@ -31,7 +30,7 @@ DEFAULT_TASK = "Nexus-AstroMax-GoTo-Direct-v0"
 
 def final_metrics(runner: OnPolicyRunner, log_dir: str) -> dict:
     """The last iteration's learning metrics, the numbers rsl_rl printed and wrote to the run's event
-    file: ``success_rate`` (``Metrics/success_rate``) and ``mean_reward`` (``Train/mean_reward``),
+    file: ``success_rate`` (``Metrics/success_rate``) and ``mean_reward`` (``Training/mean_reward``),
     each averaged over the envs. The CI regression check gates them with a margin, since they're
     tight statistics where the trained policy itself is one draw.
     """
@@ -44,7 +43,7 @@ def final_metrics(runner: OnPolicyRunner, log_dir: str) -> dict:
     events.Reload()
     tags = events.Tags()["scalars"]
     metrics = {}
-    for key, tag in (("success_rate", "Metrics/success_rate"), ("mean_reward", "Train/mean_reward")):
+    for key, tag in (("success_rate", "Metrics/success_rate"), ("mean_reward", "Training/mean_reward")):
         if tag in tags:
             metrics[key] = round(float(events.Scalars(tag)[-1].value), 4)
     return metrics
@@ -104,7 +103,6 @@ def main() -> dict:
     # keep it dense enough to capture the early learning.
     agent_cfg.save_interval = args.save_interval
     agent_cfg.device = "cuda:0"
-    agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, _md.version("rsl-rl-lib"))
 
     torch.cuda.reset_peak_memory_stats()
     with launch_simulation(env_cfg, launcher_args):
