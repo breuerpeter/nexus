@@ -99,21 +99,13 @@ def allows_outbound_internet(security_group: Mapping[str, Any]) -> bool:
     return False
 
 
-def allows_outbound_https(security_group: Mapping[str, Any]) -> bool:
-    """Return whether a security group allows outbound HTTPS (TCP/443 or all protocols) to the internet."""
+def allows_all_outbound_ipv4(security_group: Mapping[str, Any]) -> bool:
+    """Return whether a security group allows all outbound IPv4 traffic to the internet."""
     for permission in security_group.get("IpPermissionsEgress", []):
-        has_internet = any(r.get("CidrIp") == "0.0.0.0/0" for r in permission.get("IpRanges", [])) or any(
-            r.get("CidrIpv6") == "::/0" for r in permission.get("Ipv6Ranges", [])
-        )
-        if not has_internet:
+        if str(permission.get("IpProtocol", "")) != "-1":
             continue
-        proto = str(permission.get("IpProtocol", "")).lower()
-        if proto == "-1":
-            return True
-        if proto in ("tcp", "6"):
-            from_port = permission.get("FromPort")
-            to_port = permission.get("ToPort")
-            if from_port is None or to_port is None or (int(from_port) <= 443 <= int(to_port)):
+        for ip_range in permission.get("IpRanges", []):
+            if ip_range.get("CidrIp") == "0.0.0.0/0":
                 return True
     return False
 
@@ -218,8 +210,8 @@ def discover_candidates(
             ) or []  # fmt: skip
         group_for_vpc: dict[str, str] = {}
         for sg in sorted(tagged_groups, key=lambda g: g["GroupId"]):
-            if not allows_outbound_https(sg):
-                warn(f"{region}: skipping tagged SG {sg['GroupId']} without outbound HTTPS egress")
+            if not allows_all_outbound_ipv4(sg):
+                warn(f"{region}: skipping tagged SG {sg['GroupId']} without full IPv4 internet egress")
                 continue
             if not has_no_inbound_rules(sg):
                 warn(f"{region}: skipping tagged SG {sg['GroupId']} with inbound permissions")

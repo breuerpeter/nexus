@@ -120,25 +120,29 @@ def test_tagged_security_group_with_inbound_rules_is_skipped_for_zero_ingress_gr
     assert any("sg-000-open-ssh" in msg for msg in warnings)
 
 
-def test_tagged_security_group_without_outbound_https_is_skipped():
-    """Discovery skips a zero-ingress tagged group allowing only port 53 in favor of one allowing outbound HTTPS."""
+def test_tagged_security_group_requires_full_ipv4_internet_egress():
+    """Discovery skips IPv6-only and single-port tagged groups in favor of one allowing all outbound IPv4 traffic."""
     aws_call, _ = _fake_aws(
         tagged_sgs=[
             {
-                "GroupId": "sg-000-dns-only",
+                "GroupId": "sg-000-ipv6-only",
                 "VpcId": "vpc-1",
                 "IpPermissions": [],
-                "IpPermissionsEgress": [
-                    {"IpProtocol": "udp", "FromPort": 53, "ToPort": 53, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
-                ],
+                "IpPermissionsEgress": [{"IpProtocol": "-1", "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}],
             },
             {
-                "GroupId": "sg-zzz-https",
+                "GroupId": "sg-001-https-only",
                 "VpcId": "vpc-1",
                 "IpPermissions": [],
                 "IpPermissionsEgress": [
                     {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
                 ],
+            },
+            {
+                "GroupId": "sg-zzz-full-ipv4",
+                "VpcId": "vpc-1",
+                "IpPermissions": [],
+                "IpPermissionsEgress": _EGRESS,
             },
         ],
         default_sgs=[{"GroupId": "sg-default", "VpcId": "vpc-1", "IpPermissionsEgress": _EGRESS}],
@@ -149,8 +153,9 @@ def test_tagged_security_group_without_outbound_https_is_skipped():
         ["us-west-2"], "g5.2xlarge", "runner-opt-in", aws_call=aws_call, warn=warnings.append
     )
 
-    assert [c["securityGroupId"] for c in candidates] == ["sg-zzz-https", "sg-zzz-https"]
-    assert any("sg-000-dns-only" in msg for msg in warnings)
+    assert [c["securityGroupId"] for c in candidates] == ["sg-zzz-full-ipv4", "sg-zzz-full-ipv4"]
+    assert any("sg-000-ipv6-only" in msg for msg in warnings)
+    assert any("sg-001-https-only" in msg for msg in warnings)
 
 
 def test_untagged_mode_keeps_default_vpc_security_group_discovery():
