@@ -7,22 +7,22 @@ the training as a Rerun `.rrd` showing the swarm of agents learning. The exporte
 `nexus_uav/examples/controllers/policy/controller.py` loads. Deploy it with
 [`nexus_uav/examples/controllers/policy/goto/flight.py`](../nexus_uav/examples/controllers/policy/goto/flight.py).
 
-This is a **separate `uv` project** with its own virtual environment, so Isaac Lab, a heavy,
-prerelease-pinned stack, stays **out of the core `nexus` environment**. It depends on `nexus-uav`
-via an editable path source, so training and deploy share the same Newton 1.3.0 and a trained
-policy flies the dynamics it trained on. It follows the Isaac Lab external-project layout: a registered task package under
-`src/nexus_rl/tasks/direct/<task>/`, holding the env, the config, and `agents/`, and task-agnostic
-runner scripts under `scripts/`.
+This is a **separate `uv` project** with its own virtual environment. It keeps the heavy Isaac Lab
+stack **out of the core `nexus` environment**, while both share Newton 1.9.0 and Warp 1.20.1. It depends on `nexus-uav` via an
+editable path source, so training and deploy share the same plant code, observation builder, and mixer. A
+trained policy then flies the dynamics it trained on. It follows the Isaac Lab external-project layout: a
+registered task package under `src/nexus_rl/tasks/direct/<task>/`, holding the env, the config, and `agents/`,
+and task-agnostic runner scripts under `scripts/`.
 
-There is no shipped Isaac-Lab-on-Newton drone task to copy, since Newton's task set is cart-pole, ant,
-and locomotion. The canonical path is to take the stock `Isaac-Quadcopter-Direct-v0` direct-workflow task
-and run it on Newton. This is that, made to actually learn.
+There is no shipped Isaac-Lab-on-Newton multi-rotor direct task to copy, since Newton's task set is cart-pole,
+ant, and locomotion. `QuadcopterNewtonEnv` subclasses `DirectRLEnv` directly on Isaac Lab 3.1 over the
+standalone Newton backend.
 
 ## Layout
 
 ```
 nexus-rl/
-├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab[all,newton]
+├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab==3.1.0
 ├── config/extension.toml                  # Isaac Lab extension metadata
 ├── src/nexus_rl/tasks/direct/goto/    # the GoTo task: fly to a sampled goal + hold (vehicle-agnostic)
 │   ├── quadcopter_newton.py               # reusable Newton-backend base (kitless; the adaptations below)
@@ -41,10 +41,6 @@ Everything runs on the host via the project's own virtual environment: no contai
 install. `uv run --project nexus-rl <cmd>` resolves and installs Isaac Lab on the Newton backend,
 plus Newton, Warp, rsl_rl, and torch, on first use, then runs `<cmd>` in that environment. It needs a
 CUDA GPU, and runs on Linux-x86_64 only.
-
-> Isaac Lab `3.0.0b2` *declares* older Newton and Warp pins, but its code runs on the framework's newer
-> versions. So this project's `[tool.uv]` override co-resolves the whole stack into **one** Newton, and
-> training and the standalone deploy then share the same Newton.
 
 The Astro Max Universal Scene Description (USD) file is a content-addressed catalog asset. It
 **auto-resolves** on the host, since the framework's pydantic and catalog dependencies are present,
@@ -83,12 +79,10 @@ aws s3 cp astromax_rl.rrd "s3://$NEXUS_BUCKET/public/ci/logs/astromax_rl.rrd" \
 
 ## How it works
 
-The stock `Isaac-Quadcopter-Direct-v0` is PhysX-only and doesn't learn on Newton out of the box.
-`QuadcopterNewtonEnv` and `GoToEnv` add, vehicle-agnostically:
+`QuadcopterNewtonEnv` and `GoToEnv` subclass `DirectRLEnv` directly on standalone Newton, vehicle-agnostically:
 
-1. **Newton MJWarp physics and hygiene without Kit**: sets the `physics=NewtonCfg` preset the stock
-   config lacks, and disables every `omni.kit` path, `debug_vis`, `ui_window_class_type`, fabric cloning,
-   and visualizers, so `launch_simulation()` never boots Isaac Sim.
+1. **Newton MJWarp physics and hygiene without Kit**: sets `physics=NewtonCfg` directly, disables
+   visualizers, and pulls in no `omni.kit` path, so `launch_simulation()` never boots Isaac Sim.
 2. **Collective Thrust and Body Rates (CTBR) action**: `action[0]` is collective thrust, and
    `action[1:4]` are the commanded body rates, which an inner proportional rate loop tracks with
    `τ = I · gain · (ω_des − ω)`. Newton has no angular-velocity clamp, so raw-torque actuation spins to
@@ -97,7 +91,7 @@ The stock `Isaac-Quadcopter-Direct-v0` is PhysX-only and doesn't learn on Newton
    are `omega_max`, `rate_gain`, and `gyro_ff`.
 3. **The plant every run flies**: the articulated vehicle, its rotor joints turned by the motors
    the USD declares. Physics steps at the core's 4 ms, one solver step each, and the policy acts every
-   fifth step, at 50 Hz. Before each solver step, Isaac Lab's post-actuator hook runs the CTBR mixer and
+   fifth step, at 50 Hz. Before each solver substep, Isaac Lab's state-force callback runs the CTBR mixer and
    then the core's rotor chain, `RotorChain` from `nexus_uav.examples._lib`, in the order a run steps
    them. Isaac Lab drives no joint and applies no body wrench.
 4. **`NaN` robustness**: a finite-state termination and reward sanitize, so the inevitable early-

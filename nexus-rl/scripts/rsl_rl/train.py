@@ -13,7 +13,6 @@ Run from the separate ``nexus-rl`` uv project; its own venv has Isaac Lab, the c
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as _md
 import json
 import os
 import time
@@ -21,9 +20,9 @@ import time
 import gymnasium as gym
 import nexus_rl  # noqa: F401  registers the tasks with gymnasium
 import torch
-from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
+from isaaclab.app.sim_launcher import launch_simulation, validate_launch
+from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import load_cfg_from_registry
-from isaaclab_tasks.utils.sim_launcher import compute_kit_requirements, launch_simulation
 from rsl_rl.runners import OnPolicyRunner
 
 DEFAULT_TASK = "Nexus-AstroMax-GoTo-Direct-v0"
@@ -31,7 +30,7 @@ DEFAULT_TASK = "Nexus-AstroMax-GoTo-Direct-v0"
 
 def final_metrics(runner: OnPolicyRunner, log_dir: str) -> dict:
     """The last iteration's learning metrics, the numbers rsl_rl printed and wrote to the run's event
-    file: ``success_rate`` (``Metrics/success_rate``) and ``mean_reward`` (``Train/mean_reward``),
+    file: ``success_rate`` (``Metrics/success_rate``) and ``mean_reward`` (``Training/mean_reward``),
     each averaged over the envs. The CI regression check gates them with a margin, since they're
     tight statistics where the trained policy itself is one draw.
     """
@@ -44,7 +43,7 @@ def final_metrics(runner: OnPolicyRunner, log_dir: str) -> dict:
     events.Reload()
     tags = events.Tags()["scalars"]
     metrics = {}
-    for key, tag in (("success_rate", "Metrics/success_rate"), ("mean_reward", "Train/mean_reward")):
+    for key, tag in (("success_rate", "Metrics/success_rate"), ("mean_reward", "Training/mean_reward")):
         if tag in tags:
             metrics[key] = round(float(events.Scalars(tag)[-1].value), 4)
     return metrics
@@ -77,13 +76,14 @@ def main() -> dict:
 
     env_cfg = load_cfg_from_registry(args.task, "env_cfg_entry_point")
     if args.vehicle_usd:  # load a local Universal Scene Description (USD) file instead of the resolved catalog asset
-        env_cfg.robot.spawn.usd_path = args.vehicle_usd
+        env_cfg.scene.robot.spawn.usd_path = args.vehicle_usd
     env_cfg.scene.num_envs = num_envs
     env_cfg.sim.device = "cuda:0"
     env_cfg.seed = args.seed
 
     launcher_args = {"headless": True, "device": "cuda:0", "enable_cameras": False}
-    needs_kit, _, _ = compute_kit_requirements(env_cfg, launcher_args)
+    _, kit_sources = validate_launch(env_cfg, launcher_args)
+    needs_kit = bool(kit_sources)
     rec = {
         "task": args.task,
         "num_envs": num_envs,
@@ -103,7 +103,6 @@ def main() -> dict:
     # keep it dense enough to capture the early learning.
     agent_cfg.save_interval = args.save_interval
     agent_cfg.device = "cuda:0"
-    agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, _md.version("rsl-rl-lib"))
 
     torch.cuda.reset_peak_memory_stats()
     with launch_simulation(env_cfg, launcher_args):

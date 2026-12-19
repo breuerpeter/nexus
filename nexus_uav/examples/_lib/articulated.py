@@ -49,7 +49,7 @@ class ArticulatedRollout:
     def __init__(self, vehicle_usd, *, ticks: int, dt: float = 0.004, start=(0.0, 0.0, 2.0), requires_grad=True):
         builder = newton.ModelBuilder()
         VehicleUsd({**vehicle_usd.cfg, "spawn_pos": tuple(float(v) for v in start)}).build(builder)
-        builder.gravity = -GRAVITY
+        builder.gravity = (0.0, 0.0, -GRAVITY)
         self.model = model = builder.finalize(requires_grad=requires_grad)
         self.ticks = int(ticks)
         self.steps = self.ticks * SUBSTEPS

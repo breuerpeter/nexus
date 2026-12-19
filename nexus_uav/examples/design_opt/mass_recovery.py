@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import numpy as np
 import warp as wp
+import warp.optim
 
 import nexus_uav as nx
 from nexus_uav._src.vehicle.rotors import command_lines
@@ -114,7 +115,7 @@ def recover_mass(
         forward(mass, cost=cost, ref=ref)
 
     gradient = CapturedGradient(taped, mass, cost)
-    opt = wp.optim.Adam([mass], lr=lr * nominal_mass)
+    opt = warp.optim.Adam([mass], lr=lr * nominal_mass)
     history = []
     for _ in range(iters):
         rollout.reset()

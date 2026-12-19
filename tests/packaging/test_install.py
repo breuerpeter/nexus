@@ -7,9 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_an_installed_package_resolves_a_warp_below_the_first_broken_one(tmp_path):
-    """A project that installs `nexus-uav` resolves a `warp-lang` below 1.16.0, the first version whose
-    physics build fails.
+def test_an_installed_package_resolves_the_pinned_newton_and_compatible_warp(tmp_path):
+    """A project that installs `nexus-uav` resolves `newton==1.9.0` and a `warp-lang` in `1.20.x`.
 
     The lock and `[tool.uv.sources]` never reach a consumer, so the test resolves a wheel built from
     this checkout the way a consumer does: from a folder outside the checkout, against PyPI alone, with
@@ -32,5 +31,7 @@ def test_an_installed_package_resolves_a_warp_below_the_first_broken_one(tmp_pat
         text=True,
     )  # fmt: skip
 
-    resolved = re.search(r"^warp-lang==(\S+)$", out.stdout, re.MULTILINE)
-    assert resolved and tuple(map(int, resolved.group(1).split(".")[:2])) < (1, 16)
+    warp = re.search(r"^warp-lang==(\S+)$", out.stdout, re.MULTILINE)
+    newton = re.search(r"^newton==(\S+)$", out.stdout, re.MULTILINE)
+    assert warp and tuple(map(int, warp.group(1).split(".")[:2])) == (1, 20)
+    assert newton and newton.group(1) == "1.9.0"

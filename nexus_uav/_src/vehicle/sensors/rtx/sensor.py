@@ -52,8 +52,6 @@ class RtxMountedSensor(Component):
     def __init__(self, model, path: str, *, seed: int = 0, rate: float, out: Signal):
         from pxr import Sdf
 
-        from .stage import render_path
-
         bodies = [str(label) for label in model.body_label]
         parent = str(Sdf.Path(path).GetParentPath())
         if parent not in bodies:
@@ -62,11 +60,9 @@ class RtxMountedSensor(Component):
                 "under the body it rides"
             )
         self.body = bodies.index(parent)
-        self.model = model  # the model the render stage binds its bodies from
-        self.prim_path = str(path)  # on the vehicle's stage, where the sensor reads its prim at connect
-        # On the render stage, where the renderer draws the prim: the vehicle's root prim, its default prim
-        # by convention, sits at the render stage's vehicle root.
-        self.path = render_path(path, str(Sdf.Path(path).GetPrefixes()[0]))
+        self.model = model  # the model the render stage binds through ovnewton
+        # On the render stage, the vehicle sits at its own root prim, so prim paths match model labels.
+        self.path = str(path)
         self.name = self.path.rsplit("/", 1)[-1].lower()  # for example 'fpvcam' -> sim/vehicle/sensors/fpvcam
         self.rate = due_rule.checked_rate(rate, path)
         self.out = out
@@ -93,9 +89,9 @@ class RtxMountedSensor(Component):
         from pxr import UsdGeom
 
         self._link = links[PEER]
-        prim = self._link.vehicle_stage.GetPrimAtPath(self.prim_path)
+        prim = self._link.vehicle_stage.GetPrimAtPath(self.path)
         if not prim:
-            raise ValueError(f"{self.prim_path}: the vehicle's stage holds no prim at this path")
+            raise ValueError(f"{self.path}: the vehicle's stage holds no prim at this path")
         self._local = UsdGeom.Xformable(prim).GetLocalTransformation()
         self.mount = np.array(self._local, dtype=np.float64)
         self._read_prim(prim)

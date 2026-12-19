@@ -391,7 +391,7 @@ def model(
         )
         sites.append(f"{label}/site")
         builder.add_site(body, xform=wp.transform(tuple(mount), wp.quat(*rotation)), label=sites[-1])
-    builder.gravity = -world.GRAVITY
+    builder.gravity = (0.0, 0.0, -world.GRAVITY)
     return builder.finalize(), sites
 
 

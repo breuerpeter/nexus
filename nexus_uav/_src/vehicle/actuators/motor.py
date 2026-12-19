@@ -2,7 +2,7 @@
 
 A brushless motor at voltage ``V`` and speed ``Ω`` makes the torque ``(Kt/R)·(V − Ke·Ω)``, where ``Ke`` in
 V·s/rad and ``Kt`` in N·m/A are the one constant ``60 / (2π·kv)`` of the sheet's KV, and ``R`` is the winding
-resistance line to line. Newton's actuator holds that law: a ``ControllerPD`` with ``kd = Ke²/R`` and a speed
+resistance line to line. Newton's actuator holds that law: an ``ActuatorControlPD`` with ``kd = Ke²/R`` and a speed
 target ``V/Ke`` makes ``kd·(V/Ke − Ω)``, the same torque, and a ``ClampingMaxEffort`` at ``Kt·currentLimit`` caps
 it at the drive train's continuous current. The motor builds that actuator in code from its own attributes, so
 the vehicle's file declares no ``NewtonActuator`` prim on a rotor's joint, and the physics ``clear`` stage zeroes
@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import numpy as np
 import warp as wp
-from newton.actuators import Actuator, ClampingMaxEffort, ControllerPD
+from newton.actuators import Actuator, ActuatorControlPD, ClampingMaxEffort
 
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal
@@ -113,7 +113,7 @@ class Motors:
         tile = lambda a: wp.array(np.tile(a.astype(np.float32), self.vehicles), dtype=float, device=device)  # noqa: E731
         self.actuator = Actuator(
             wp.array(rotor_vel_dofs.numpy().reshape(-1).astype(np.uint32), dtype=wp.uint32, device=device),
-            ControllerPD(kp=wp.zeros(n, dtype=float, device=device), kd=tile(kd)),
+            ActuatorControlPD(kp=wp.zeros(n, dtype=float, device=device), kd=tile(kd)),
             clamping=[ClampingMaxEffort(max_effort=tile(effort))],
             control_target_pos_attr="joint_target_q",
             control_target_vel_attr="joint_target_qd",

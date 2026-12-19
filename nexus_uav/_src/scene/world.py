@@ -63,7 +63,10 @@ def declare(builder: ModelBuilder) -> None:
 
 def origin(builder: ModelBuilder) -> tuple[float, float, float] | None:
     """The origin a scene authored on `builder`, or ``None`` when no scene did."""
-    value = builder.custom_attributes[ORIGIN].values.get(0)
+    values = builder.custom_attributes[ORIGIN].values
+    value = values.get(builder.current_world)
+    if value is None:
+        value = values.get(0)
     return None if value is None else tuple(float(x) for x in value)
 
 
@@ -73,11 +76,12 @@ def derive(builder: ModelBuilder) -> None:
     axes, ``(n, -e, -d)``. A builder with no origin keeps the field's default.
     """
     field = builder.custom_attributes[FIELD]
+    key = builder.current_world
     where = origin(builder)
-    if 0 in field.values or where is None:
+    if key in field.values or 0 in field.values or where is None:
         return
     n, e, d = geomag.ned_field(where[0], where[1])
-    field.values[0] = wp.vec3(n, -e, -d)
+    field.values[key] = wp.vec3(n, -e, -d)
 
 
 def missing_origin(scene_usd: str | Path) -> str:

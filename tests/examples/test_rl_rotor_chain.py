@@ -38,7 +38,7 @@ def _model(path, places):
     builder = newton.ModelBuilder()
     for place in places:
         VehicleUsd({"usd_path": str(path), "spawn_pos": place}).build(builder)
-    builder.gravity = -GRAVITY
+    builder.gravity = (0.0, 0.0, -GRAVITY)
     model = builder.finalize()
     joints = [rotor.joint for rotor in VehicleUsd({"usd_path": str(path)}).rotors()]
     dofs = vehicle_rotors(model, joints)[0].ravel()  # every copy's rotors

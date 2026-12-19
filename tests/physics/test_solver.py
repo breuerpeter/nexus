@@ -24,28 +24,33 @@ def _falling_box():
 
 
 def test_mujoco_uses_cpu_backend_and_skips_newton_collide(warp_cpu, monkeypatch):
-    """On CPU, ``SolverMuJoCo`` enables ``use_mujoco_cpu`` and skips ``model.collide()``.
+    """On CPU, ``SolverMuJoCo`` enables ``use_mujoco_cpu`` and skips Newton's collision pipeline.
 
     Given a free box over a ground plane on CPU, when ``NewtonPhysics`` builds, settles and steps with the
-    ``mujoco`` solver, then ``solver.use_mujoco_cpu`` is ``True``, ``model.collide`` runs zero times, and the
+    ``mujoco`` solver, then ``solver.use_mujoco_cpu`` is ``True``, ``CollisionPipeline`` runs zero times, and the
     box still settles onto the ground plane.
     """
     model = _falling_box()
     calls = 0
-    orig_collide = model.collide
 
-    def count_collide(state):
+    def fail_pipeline(*args, **kwargs):
         nonlocal calls
         calls += 1
-        return orig_collide(state)
+        raise AssertionError("SolverMuJoCo must not construct newton.CollisionPipeline")
 
-    monkeypatch.setattr(model, "collide", count_collide)
+    monkeypatch.setattr(newton, "CollisionPipeline", fail_pipeline)
     physics = NewtonPhysics(model=model, cfg={"physics": {"dt": 0.004, "solver": "mujoco"}})
     state = physics.reset()
     physics.step(state, 0.004)
 
     z = float(state.body_q.numpy()[0, 2])
-    assert (physics.solver.use_mujoco_cpu, physics.contacts, calls, 0.05 < z < 0.2) == (True, None, 0, True)
+    assert (physics.solver.use_mujoco_cpu, physics.collision_pipeline, physics.contacts, calls, 0.05 < z < 0.2) == (
+        True,
+        None,
+        None,
+        0,
+        True,
+    )
 
 
 def test_make_solver_passes_use_mujoco_cpu_from_model_device(warp_cpu):
@@ -75,14 +80,14 @@ def test_mujoco_with_use_mujoco_contacts_false_consumes_newton_contacts(warp_cpu
     """When ``use_mujoco_contacts=False``, ``SolverMuJoCo`` uses ``mujoco-warp`` and consumes Newton contacts."""
     model_with = _falling_box()
     calls = 0
-    orig_collide = model_with.collide
+    orig_collide = newton.CollisionPipeline.collide
 
-    def count_collide(state):
+    def count_collide(self, state, contacts, *args, **kwargs):
         nonlocal calls
         calls += 1
-        return orig_collide(state)
+        return orig_collide(self, state, contacts, *args, **kwargs)
 
-    monkeypatch.setattr(model_with, "collide", count_collide)
+    monkeypatch.setattr(newton.CollisionPipeline, "collide", count_collide)
     physics_with = NewtonPhysics(
         model=model_with,
         cfg={"physics": {"dt": 0.004, "solver": "mujoco", "use_mujoco_contacts": False}},
@@ -92,16 +97,14 @@ def test_mujoco_with_use_mujoco_contacts_false_consumes_newton_contacts(warp_cpu
     z_with = float(state_with.body_q.numpy()[0, 2])
 
     # Suppressing Newton's reported contacts makes the box fall through the ground plane, proving the solver
-    # consumes the contacts produced by model.collide() rather than running internal MuJoCo collision.
+    # consumes the contacts produced by CollisionPipeline.collide() rather than running internal MuJoCo collision.
     model_empty = _falling_box()
-    orig_empty_collide = model_empty.collide
 
-    def empty_collide(state):
-        contacts = orig_empty_collide(state)
+    def empty_collide(self, state, contacts, *args, **kwargs):
+        orig_collide(self, state, contacts, *args, **kwargs)
         contacts.rigid_contact_count.zero_()
-        return contacts
 
-    monkeypatch.setattr(model_empty, "collide", empty_collide)
+    monkeypatch.setattr(newton.CollisionPipeline, "collide", empty_collide)
     physics_empty = NewtonPhysics(
         model=model_empty,
         cfg={
@@ -129,17 +132,17 @@ def test_mujoco_with_use_mujoco_contacts_false_consumes_newton_contacts(warp_cpu
 
 
 def test_semi_implicit_still_calls_newton_collide(warp_cpu, monkeypatch):
-    """Non-MuJoCo solvers still run ``model.collide()`` when contacts are on."""
+    """Non-MuJoCo solvers still run Newton's ``CollisionPipeline.collide()`` when contacts are on."""
     model = _falling_box()
     calls = 0
-    orig_collide = model.collide
+    orig_collide = newton.CollisionPipeline.collide
 
-    def count_collide(state):
+    def count_collide(self, state, contacts, *args, **kwargs):
         nonlocal calls
         calls += 1
-        return orig_collide(state)
+        return orig_collide(self, state, contacts, *args, **kwargs)
 
-    monkeypatch.setattr(model, "collide", count_collide)
+    monkeypatch.setattr(newton.CollisionPipeline, "collide", count_collide)
     physics = NewtonPhysics(
         model=model,
         cfg={"physics": {"dt": 0.004, "solver": "semi_implicit", "contacts": True, "spawn": {"pos": [0.0, 0.0, 1.0]}}},
@@ -177,21 +180,44 @@ def test_make_solver_disables_mujoco_cpu_on_cuda():
 
 @pytest.mark.gpu
 def test_mujoco_on_cuda_skips_newton_collide_and_settles_on_ground(monkeypatch):
-    """On CUDA, ``mujoco-warp`` skips ``model.collide()`` and still settles a falling box onto the ground."""
+    """On CUDA, ``mujoco-warp`` skips Newton's collision pipeline and still settles a falling box onto the ground."""
     with wp.ScopedDevice("cuda:0"):
         model = _falling_box()
         calls = 0
-        orig_collide = model.collide
 
-        def count_collide(state):
+        def fail_pipeline(*args, **kwargs):
             nonlocal calls
             calls += 1
-            return orig_collide(state)
+            raise AssertionError("SolverMuJoCo must not construct newton.CollisionPipeline")
 
-        monkeypatch.setattr(model, "collide", count_collide)
+        monkeypatch.setattr(newton, "CollisionPipeline", fail_pipeline)
         physics = NewtonPhysics(model=model, cfg={"physics": {"dt": 0.004, "solver": "mujoco"}})
         state = physics.reset()
         physics.step(state, 0.004)
         z = float(state.body_q.numpy()[0, 2])
 
-    assert (physics.solver.use_mujoco_cpu, physics.contacts, calls, 0.05 < z < 0.2) == (False, None, 0, True)
+    assert (physics.solver.use_mujoco_cpu, physics.collision_pipeline, physics.contacts, calls, 0.05 < z < 0.2) == (
+        False,
+        None,
+        None,
+        0,
+        True,
+    )
+
+
+def test_make_solver_validates_deterministic_mode():
+    """``make_solver`` rejects unknown deterministic mode strings."""
+    cpu_like = types.SimpleNamespace(device=types.SimpleNamespace(is_cpu=True))
+    with pytest.raises(ValueError, match="unknown deterministic mode"):
+        make_solver("mujoco", cpu_like, deterministic="bogus")
+
+
+@pytest.mark.gpu
+def test_mujoco_on_cuda_honors_run_to_run_deterministic_mode():
+    """On CUDA, ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` enables MuJoCo-Warp determinism."""
+    import mujoco_warp
+
+    with wp.ScopedDevice("cuda:0"):
+        model = _falling_box()
+        solver, _ = make_solver("mujoco", model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        assert solver.mjw_model.opt.deterministic == int(mujoco_warp.DeterminismType.ALL)

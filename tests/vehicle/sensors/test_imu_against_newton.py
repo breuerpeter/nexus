@@ -137,12 +137,13 @@ def _gaps(usd_path: str, *, spin=(0.0, 0.0, 0.0), hinge_rate: float = 0.0) -> tu
     """
     builder = newton.ModelBuilder()
     builder.add_usd(usd_path, floating=True)
-    builder.gravity = -9.81
+    builder.gravity = (0.0, 0.0, -9.81)
     model = builder.finalize()
     reference = SensorIMU(model, sites="*/Imu")
     (imu,) = build_sensors(sensor_specs(usd_path), usd_path=usd_path, model=model, seedtree=SeedTree(42))
     sv.wired(imu)
     solver = newton.solvers.SolverMuJoCo(model)
+    observables = solver.observables(kinds=reference.solver_observable_kinds)
     state, other = model.state(), model.state()
     rates = np.zeros(model.joint_dof_count, dtype=np.float32)
     rates[3:6] = spin
@@ -159,9 +160,9 @@ def _gaps(usd_path: str, *, spin=(0.0, 0.0, 0.0), hinge_rate: float = 0.0) -> tu
         wrench[0] = (np.sin(3.0 * t), 0.5, 22.0 + 2.0 * np.cos(2.0 * t), 0.02, 0.03 * np.sin(4.0 * t), 0.01)
         state.clear_forces()
         state.body_f.assign(wrench)
-        solver.step(state, other, None, None, DT)
+        solver.step(state, other, None, None, DT, observables=observables)
         state, other = other, state
-        reference.update(state)
+        reference.update(state, observables=observables)
         imu.sample_wp(state, SimTime(round((k + 1) * DT * 1e9), k + 1))
         sample = imu.out.read()
         ours.append((*np.asarray(sample.gyro).tolist(), *np.asarray(sample.accel).tolist()))

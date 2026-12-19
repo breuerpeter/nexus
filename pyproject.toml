@@ -27,16 +27,14 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = [
-    "newton[sim]==1.3.0",
-    # Capped at a known break: mujoco-warp 3.8.1, the newest newton 1.3.0 allows, fails to build its
-    # sensor kernels under Warp 1.16 and later, and a consumer never sees this project's lock.
-    "warp-lang>=1.14.0,<1.16",
+    "newton[sim]==1.9.0",
+    "warp-lang>=1.20.1,<1.21",
     "numpy",
     "pyyaml>=6.0.2",
     "pydantic>=2.0.0",
     "pymavlink>=2.4.49",
-    "usd-core>=25.5,<26.5",
-    "newton-usd-schemas>=0.3.1",
+    "usd-core>=25.8,<26.12",
+    "newton-usd-schemas>=0.5.0",
     # Newton's USD importer (`ModelBuilder.add_usd`) calls `scipy.spatial.ConvexHull` for
     # `convex_hull` collision meshes; without it, Newton warns and falls back to bounding boxes.
     "scipy>=1.11.0",
@@ -64,12 +62,15 @@ replay   = ["pyulog>=1.2", "cyclonedds>=0.10.5"]
 # A package whose catalog lists such assets depends on `nexus-uav[s3]`. 1.28 is the first boto3 that
 # reads `AWS_ENDPOINT_URL`.
 s3       = ["boto3>=1.28"]
-# The RTX sensors' renderer, in the loop's process: ovrtx renders the stage ovstage holds. Pinned exactly and
-# bumped with Isaac Lab's pins, since each minor release breaks the API. Both are NVIDIA-licensed, so the core
-# leaves them out and runs without them.
-rtx      = ["ovrtx==0.5.1.385782", "ovstage==0.2.1.385922"]
+# The RTX sensors' renderer, in the loop's process: ovnewton binds the physics model to ovstage, and
+# ovrtx renders it. Pinned exactly, since each minor release breaks the API. All three are NVIDIA-licensed,
+# so the core leaves them out and runs without them.
+# Note: ovnewton==0.3.0 caps newton-usd-schemas>=0.5.0,<0.7, holding the core lock at 0.6.0 / usd-core 26.3
+# (none of the nine schemas added in 0.9.0 are named by nexus today). Because isaaclab==3.1.0 requires
+# newton-usd-schemas>=0.9.0, nexus-uav[rtx] cannot co-install beside isaaclab==3.1.0 until ovnewton lifts the cap.
+rtx      = ["ovnewton==0.3.0", "ovstage==0.4.0.1794520352", "ovrtx==0.7.0.1794596436"]
 # Isaac Lab RL training is NOT an extra of the core — it lives in the separate `nexus-rl` uv
-# project (own venv), so the heavy, prerelease-pinned Isaac Lab stack stays out of this environment.
+# project (own venv), so the heavy Isaac Lab stack stays out of this environment.
 all      = ["nexus-uav[policy,examples]"]
 
 [project.scripts]
@@ -105,8 +106,8 @@ Changelog = "https://github.com/breuerpeter/nexus/blob/main/CHANGELOG.md"
 
 [tool.uv]
 # The framework is Linux-x86_64 only in practice (CUDA GPU, PX4 SITL, ovrtx), so restrict the
-# universal lock to that environment to keep resolution deterministic. (The Isaac Lab newton/warp pin
-# overrides + prerelease + index-strategy moved to nexus-rl, which is the only consumer of isaaclab.)
+# universal lock to that environment to keep resolution deterministic. (Isaac Lab and its lock live
+# in nexus-rl, which is the only consumer of isaaclab.)
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 # ruckig ships sdist-only (no wheels since 0.9.2) and its pyproject still uses the pre-0.10
 # `cmake.targets` key, which scikit-build-core >= 0.10 rejects as an error — every fresh install
@@ -122,13 +123,14 @@ source-exclude = ["**/CLAUDE.md", "**/AGENTS.md"]
 
 [tool.uv.sources]
 warp-lang = { index = "nvidia" }
+ovnewton = { index = "nvidia" }
 ovrtx = { index = "nvidia" }
 ovstage = { index = "nvidia" }
 
 [[tool.uv.index]]
 name = "nvidia"
 url = "https://pypi.nvidia.com/"
-explicit = true  # only the warp-lang, ovrtx and ovstage sources reference it
+explicit = true  # only the warp-lang, ovnewton, ovrtx and ovstage sources reference it
 
 [dependency-groups]
 # CI evaluation harness only (scripts/ci/evaluate_examples.py): evo is GPLv3 + heavy (matplotlib,
