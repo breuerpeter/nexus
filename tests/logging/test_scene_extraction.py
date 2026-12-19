@@ -118,7 +118,30 @@ def test_extract_scene_deduplicates_identical_meshes_and_flips_mirrored_winding(
 
     assert mirrored_batch.parents.tolist() == [0] and np.allclose(mirrored_batch.scales[0], [-1.0, 1.0, 1.0])
     assert np.array_equal(mirrored_batch.mesh.indices, normal_batch.mesh.indices[:, [0, 2, 1]])
-    assert np.allclose(mirrored_batch.mesh.normals, -normal_batch.mesh.normals, atol=1e-5)
+    assert np.allclose(mirrored_batch.mesh.normals, normal_batch.mesh.normals, atol=1e-5)
+
+    # Verify mirrored world-space winding agrees with (S^-1)^T-transformed vertex normals.
+    from nexus_uav._src.logging.scene import vertex_normals
+
+    scale = mirrored_batch.scales[0]
+    world_pts = mirrored_batch.mesh.points * scale
+    expected_world_normals = vertex_normals(world_pts, mirrored_batch.mesh.indices)
+    transformed_normals = mirrored_batch.mesh.normals / scale
+    transformed_normals /= np.linalg.norm(transformed_normals, axis=1, keepdims=True)
+    assert np.allclose(transformed_normals, expected_world_normals, atol=1e-5)
+
+    # Explicit +Z normals on a mirrored XY triangle also stay +Z after (S^-1)^T.
+    mb_exp = newton.ModelBuilder()
+    tri_mesh = newton.Mesh(
+        vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
+        indices=np.array([0, 1, 2], dtype=np.int32),
+        normals=np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+        compute_inertia=False,
+    )
+    mb_exp.add_shape_mesh(mb_exp.add_body(), mesh=tri_mesh, scale=(-1.0, 1.0, 1.0))
+    (exp_batch,) = extract_scene(mb_exp.finalize())
+    assert exp_batch.mesh.indices.tolist() == [[0, 2, 1]]
+    assert np.allclose(exp_batch.mesh.normals / exp_batch.scales[0], [[0.0, 0.0, 1.0]] * 3)
 
 
 def test_extract_scene_solidifies_non_solid_meshes():

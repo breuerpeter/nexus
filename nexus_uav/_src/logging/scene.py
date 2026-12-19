@@ -61,16 +61,17 @@ def _to_scene_mesh(points, indices, normals=None, *, flip_winding: bool = False)
     idx = np.asarray(indices, dtype=np.uint32).reshape(-1, 3)
     if len(pts) == 0 or len(idx) == 0:
         return None
-    if flip_winding:
-        idx = idx.copy()
-        idx[:, [1, 2]] = idx[:, [2, 1]]
     nrm = None
     if normals is not None:
         cand = np.asarray(normals, dtype=np.float32).reshape(-1, 3)
         if len(cand) == len(pts):
-            nrm = -cand if flip_winding else cand
+            nrm = cand
     if nrm is None:
+        # Compute before reversing winding so mirrored instances keep outward shading under (S^-1)^T.
         nrm = vertex_normals(pts, idx)
+    if flip_winding:
+        idx = idx.copy()
+        idx[:, [1, 2]] = idx[:, [2, 1]]
     return SceneMesh(points=pts, indices=idx, normals=nrm)
 
 
