@@ -18,12 +18,12 @@ CI doesn't deploy the stack. A maintainer deploys it by hand, from this file.
 | `AlertTopicArn` | none | The SNS topic for the alarms. Required. |
 | `TerminateAfterMinutes` | `90` | The age at which the watchdog terminates a tagged box, 1 to 120. |
 | `TerminationEnabled` | `false` | `false` is shadow mode: the log lists each box as `would_terminate`, and the watchdog terminates nothing. |
-| `RequiredRepository` | empty | When set, only boxes whose `GitHub-Repository` tag equals it are candidates. |
+| `RequiredRepository` | empty | When set, only boxes whose `GitHub-Repository` tag equals it are candidates. Match `AWS_RUNNER_REPO_TAG` when overridden. |
 | `MonitoredRegions` | `us-west-2,eu-central-1,us-east-1,us-east-2` | The regions to scan. Keep it in step with `AWS_REGION_CANDIDATES`. |
 
 ## Grant the CI role the tag right
 
-The OpenID Connect (OIDC) role in `AWS_GPU_ROLE_ARN` must be able to tag at launch, or every GPU run fails at `start-runner`. Add this statement to its policy before a run uses the tags:
+The OpenID Connect (OIDC) roles in `AWS_GPU_ROLE_ARN` and `AWS_GPU_PR_ROLE_ARN` must both be able to tag at launch, or GPU runs fail at `start-runner`. Add this statement to each role's policy before a run uses the tags:
 
 ```json
 {

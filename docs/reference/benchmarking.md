@@ -53,8 +53,9 @@ of an 80-step horizon per control tick. Its gate is its recorded value instead.
 Every gated metric over the last commits on `main`, one panel per metric under its example, with
 the gate as a dashed line. The page draws them in the browser from the per-commit bench feed every
 `gpu-examples` run on `main` uploads, so they're as fresh as the last merge. A metric with no gate
-has no panel: a metric whose drift matters takes a gate. The bucket serves the feed to the deployed
-site only, so a local `mkdocs serve` shows a note in their place.
+has no panel: a metric whose drift matters takes a gate. The public asset host serves the feed with
+open cross-origin access, so local `mkdocs serve` previews draw the trends when online and show a
+note when offline.
 
 <!-- benchmark-trends -->
 
