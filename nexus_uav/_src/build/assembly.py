@@ -99,7 +99,9 @@ def declared_elements(
     return built
 
 
-def elements(physics, vehicle_usd, components=None, instance: int = 0) -> tuple[list, list, list, list]:
+def elements(
+    physics, vehicle_usd, components=None, instance: int = 0, *, seed: int | None = None
+) -> tuple[list, list, list, list]:
     """The command elements, the actuators and the force elements the vehicle declares, each rotor's ESC, motor
     and propeller among them, as the three lists a loop takes, then the connections each takes from its own prim,
     as :func:`same_prim_links` gives them: what an example's own assembly builds beside its controller.
@@ -107,7 +109,8 @@ def elements(physics, vehicle_usd, components=None, instance: int = 0) -> tuple[
     source = (
         getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or vehicle_usd.cfg["usd_path"]
     )
-    built = declared_elements(physics, source, components, instance)
+    run_seed = seed if seed is not None else getattr(physics, "cfg", {}).get("seed", 42)
+    built = declared_elements(physics, source, components, instance, seedtree=SeedTree(run_seed))
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
     return (*lists, same_prim_links(_by_prim((spec.prim, component) for spec, component in built)))
 
@@ -313,7 +316,12 @@ def _output(component, name: str):
 
 def _reads(component, name: str) -> bool:
     """Whether a stage of `component` reads the signal `name`."""
-    return any(signal.name == name for stage in component.stages() for signal in stage.reads)
+    return _read_signal(component, name) is not None
+
+
+def _read_signal(component, name: str):
+    """The signal `name` among the inputs the stages of `component` declare, or ``None``."""
+    return next((signal for stage in component.stages() for signal in stage.reads if signal.name == name), None)
 
 
 def resolve_device(cfg: dict) -> str:
@@ -376,6 +384,45 @@ def build_loop(
     """The core loop: the one ``NewtonPhysics`` + the one shared assembly around the
     caller-supplied ``controllers``, ``estimators`` and ``guidances``, or ``roles`` built uniformly
     through :meth:`~nexus_uav.Component.from_usd`.
+
+    Args:
+        vehicle: The vehicle's label, named in error messages and logs.
+        cfg: The scenario dictionary with ``physics`` settings, scene path, and seed.
+        vehicle_usd: Resolved :class:`~nexus_uav._src.physics.vehicle.VehicleUsd` for the vehicle.
+        controllers: Constructed controllers; required unless ``roles`` supplies scope specs.
+        estimators: Constructed estimators to pass to :class:`~nexus_uav._src.core.loop.Loop`.
+        guidances: Constructed guidances to pass to :class:`~nexus_uav._src.core.loop.Loop`.
+        roles: Optional mapping of scope role names to :class:`~nexus_uav._src.core.components.ComponentSpec`
+            lists constructed uniformly via ``from_usd(ctx, attrs)``.
+        specs: Optional pre-resolved component specs from single-pass stage reading.
+        stage_data: Optional pre-parsed :class:`~nexus_uav._src.usd.reader.StageData`.
+        build_ctx: Optional run-level :class:`~nexus_uav.BuildContext`.
+        rerun: When true and ``sink`` is ``None``, create the default Rerun recording sink after
+            authored connection validation succeeds.
+        viewer: Open the live Rerun viewer when ``rerun`` is true.
+        debug: Enable verbose Rerun logging when ``rerun`` is true.
+        peers: Peers already started by the caller, owned and stopped by the returned loop.
+        peer_links: Required peers by name, such as ``ovrtx``, handed to components at ``connect``.
+        peer_inputs: Declared peers by prim path whose ``nexus:inputs:*`` relationships wire into the loop.
+        connections: Authored ``nexus:inputs:*`` map of reader prim to signal name to target prim paths.
+        prims: Mapping of already-constructed scope prim paths to component instances.
+        preroll_timeout: Seconds to wait for peers to dial in and answer on the first tick.
+        max_steps: Optional tick limit; ``None`` runs until a controller or guidance ends the run.
+        settings: Tested-config receipt recorded with the run and displayed in the viewer.
+        components: Optional :class:`~nexus_uav._src.core.registry.Registry` overriding the install's.
+        record_to_rrd: Output ``.rrd`` path when ``rerun`` is true.
+        sink: Optional caller-owned :class:`~nexus_uav.RecordingSink`.
+        instance: Run instance index threaded into :class:`~nexus_uav.BuildContext`.
+        physics: Optional pre-built :class:`~nexus_uav._src.physics.NewtonPhysics`; built here when ``None``.
+
+    Returns:
+        The assembled :class:`~nexus_uav._src.core.loop.Loop`.
+
+    Raises:
+        ValueError: The caller supplies neither ``controllers`` nor ``roles``; an authored connection
+            names a missing reader or target prim, targets a component that doesn't write the requested
+            signal, targets a physics body or joint output of an incompatible type, or connects two or
+            more writers to a non-list input.
     """
     if physics is None:
         physics = build_physics(vehicle, cfg, vehicle_usd)
@@ -429,11 +476,24 @@ def build_loop(
                     f"{reader} connects {signal!r} to {' and '.join(writers)}, and declares no component itself"
                 )
             reading = _reader(by_prim, reader, signal)
+            read_sig = _read_signal(reading, signal)
+            is_list = read_sig is not None and typing.get_origin(read_sig.type) is list
+            if read_sig is not None and len(writers) > 1 and not is_list:
+                reader_name = getattr(reading, "name", None) or type(reading).__name__
+                raise ValueError(
+                    f"{reader_name} on {reader} connects {signal!r} to {' and '.join(writers)}: a connection on an "
+                    "input of one value names one writer, and a list input takes several"
+                )
+            expected_type = (
+                typing.get_args(read_sig.type)[0] if is_list else (read_sig.type if read_sig is not None else None)
+            )
             for writer in writers:
                 component = _writer(by_prim, writer, signal)
                 if component is not None:
                     links.append((reading, signal, component, signal))
-                elif writer in physics.outputs.by_label:
+                elif writer in physics.outputs.by_label and (
+                    expected_type is None or physics.outputs.by_label[writer].type is expected_type
+                ):
                     links.append((reading, signal, physics, physics.outputs.by_label[writer].name))
                 elif writer in by_prim:
                     target_comp = by_prim[writer][0]
@@ -442,6 +502,14 @@ def build_loop(
                     raise ValueError(
                         f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, "
                         f"which writes no {signal!r}"
+                    )
+                elif writer in physics.outputs.by_label:
+                    reader_name = getattr(reading, "name", None) or type(reading).__name__
+                    out_type = physics.outputs.by_label[writer].type
+                    raise ValueError(
+                        f"{reader_name} on {reader} connects {signal!r} to {writer}, whose output is "
+                        f"{getattr(out_type, '__name__', out_type)}, not "
+                        f"{getattr(expected_type, '__name__', expected_type)}"
                     )
                 else:
                     who = type(reading).__name__

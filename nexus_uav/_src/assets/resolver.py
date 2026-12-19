@@ -192,6 +192,7 @@ def stack_layers(
     root = Sdf.Layer.CreateAnonymous(".usda")
     root.subLayerPaths = [*(str(path) for path, _ in layers), str(asset)]
     source = Sdf.Layer.FindOrOpen(str(asset))  # held, so its spec outlives the read
+    source.Reload()  # refresh cached root metadata before copying it to the composed layer
     for info in source.pseudoRoot.ListInfoKeys():
         if not info.startswith("subLayer"):  # its own sublayers and their offsets stay the asset's
             root.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))

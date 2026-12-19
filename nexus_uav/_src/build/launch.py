@@ -50,7 +50,7 @@ from nexus_uav._src.core.components import ComponentSpec, PeerSpec, resolve_decl
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
-from nexus_uav._src.peers import CLOCKS, instance, pins
+from nexus_uav._src.peers import CLOCKS, Peer, instance, pins
 from nexus_uav._src.peers.files import run_files
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.physics import VehicleUsd
@@ -251,9 +251,9 @@ def build_from_launch(
             # What a class requires starts first: the render stage populates while physics and scope components build.
             for peer in needed.values():
                 _start(peer, started)
-            # Build physics (when the stage declares rigid bodies) and construct all scope components before
-            # starting declared peers so invalid declarations fail before PX4 starts or clean=True clears its store.
-            physics = build_physics(label, cfg, vehicle_usd) if stage_data.has_rigid_bodies else None
+            # Build physics and construct all scope components before starting declared peers so invalid
+            # vehicles, scope attributes, or authored target paths fail before PX4 starts or clean=True wipes its store.
+            physics = build_physics(label, cfg, vehicle_usd)
             seedtree = SeedTree(cfg.get("seed", 42))
             role_ctx = base_ctx.with_model(physics.model) if physics is not None else base_ctx
             built = {
@@ -270,6 +270,7 @@ def build_from_launch(
                 ]
                 for role, role_specs in roles.items()
             }
+            _check_connection_targets(connections, specs, declared, physics, stage)
             # A declared peer starts here, before the assembly: PX4's start builds PX4 incrementally, which must
             # stay outside the sim's preroll window, GH #39.
             for peer in made:
@@ -505,6 +506,31 @@ def _start(peer, started: list) -> None:
     started.append(peer)
 
 
+def _check_connection_targets(connections: dict, specs: list, declared: list, physics, stage) -> None:
+    """Reject authored connections with missing readers or targets before declared peers start."""
+    if not connections:
+        return
+    declared_prims = {spec.prim for spec in (*specs, *declared)}
+    output_prims = set(physics.outputs.by_label) if physics is not None else None
+    for reader, inputs in connections.items():
+        if reader not in declared_prims:
+            names = ", ".join(repr(s) for s in inputs)
+            raise ValueError(f"{reader} connects {names}, and declares no component itself")
+        for signal, writers in inputs.items():
+            for writer in writers:
+                if writer in declared_prims:
+                    continue
+                if output_prims is not None:
+                    if writer in output_prims:
+                        continue
+                elif stage is not None and stage.GetPrimAtPath(writer).IsValid():
+                    continue
+                raise ValueError(
+                    f"{reader} connects {signal!r} to {writer}, which declares no component and is no "
+                    "body or joint of the model"
+                )
+
+
 def _make_peer(cls: type, ctx: BuildContext, attrs: dict):
     """Construct a peer uniformly via ``cls.from_usd(ctx, attrs)``.
 
@@ -513,9 +539,9 @@ def _make_peer(cls: type, ctx: BuildContext, attrs: dict):
         ValueError: The peer rejects its schema attributes; message includes ``ctx.prim_path``.
     """
     factory = getattr(cls, "from_usd", None)
-    if not callable(factory):
+    if not callable(factory) or getattr(factory, "__func__", factory) is Peer.from_usd.__func__:
         who = f"{ctx.prim_path}: " if ctx.prim_path else ""
-        raise TypeError(f"{who}{cls.__name__} must implement from_usd(ctx, attrs) per the Peer contract")
+        raise TypeError(f"{who}{cls.__name__} must define from_usd(ctx, attrs) per the Peer contract")
     try:
         return factory(ctx, attrs)
     except ValueError as exc:

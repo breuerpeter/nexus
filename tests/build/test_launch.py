@@ -150,6 +150,7 @@ def test_scene_threads_uniformly_and_anchors_at_its_origin(tmp_path, monkeypatch
         captured["kw"] = kw
         return "ORCH"
 
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", fake_build)
     lc = LaunchConfig().set_vehicle("astro").set_scene("geo-scene")
     assert L.build_from_launch(lc, catalog=reg, cache_dir=tmp_path / "cache") == "ORCH"
@@ -166,6 +167,7 @@ def test_build_from_launch_starts_the_px4_peer_before_the_assembly(tmp_path, mon
     import nexus_uav._src.build.launch as L
 
     order = []
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: order.append("loop") or kw)
 
     reg = _astro_catalog(_usd_ref(tmp_path))
@@ -253,6 +255,7 @@ def test_the_receipt_records_the_airframe_the_vehicle_usd_declares(tmp_path, mon
     """
     import nexus_uav._src.build.launch as L
 
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
     receipt = _build(tmp_path, PX4_SITL_SCOPED)["settings"]
 
@@ -385,6 +388,7 @@ def _build_message(tmp_path, monkeypatch, prims: str) -> str:
     """
     import nexus_uav._src.build.launch as L
 
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
     try:
         _build(tmp_path, prims)
@@ -404,6 +408,7 @@ def test_a_vehicle_that_declares_px4_on_a_scope_flies_px4_and_starts_the_peer(tm
     """
     import nexus_uav._src.build.launch as L
 
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
     vehicle = _scoped({scope: '"NexusPx4API_1"', "Px4Sitl": '"NexusPx4SitlAPI"'})
 

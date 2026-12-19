@@ -95,6 +95,7 @@ def assembly(monkeypatch, tmp_path):
             **run,
         )
 
+    monkeypatch.setattr(launch_mod, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(launch_mod, "build_loop", assemble)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
