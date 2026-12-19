@@ -103,13 +103,23 @@ class Px4Fake:
         listens.
         """
         self._stop.clear()
+        fds: list[tuple[str, int]] = []
+        try:
+            for name, path in self.serial.items():
+                fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+                tty.setraw(fd)
+                fds.append((name, fd))
+        except BaseException:
+            for _, fd in fds:
+                os.close(fd)
+            raise
         self._thread = threading.Thread(target=self._serve, name=f"px4-fake-{self.instance}", daemon=True)
         self._thread.start()
         self._serial_threads = [
             threading.Thread(
-                target=self._serve_serial, args=(path,), name=f"px4-fake-{self.instance}-{name}", daemon=True
+                target=self._serve_serial, args=(fd,), name=f"px4-fake-{self.instance}-{name}", daemon=True
             )
-            for name, path in self.serial.items()
+            for name, fd in fds
         ]
         for thread in self._serial_threads:
             thread.start()
@@ -160,9 +170,7 @@ class Px4Fake:
         finally:
             sock.close()
 
-    def _serve_serial(self, path: str) -> None:
-        fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
-        tty.setraw(fd)
+    def _serve_serial(self, fd: int) -> None:
         mav = mavutil.mavlink.MAVLink(
             os.fdopen(fd, "wb", buffering=0, closefd=False), srcSystem=self.instance + 1, srcComponent=1
         )
