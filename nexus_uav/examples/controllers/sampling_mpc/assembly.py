@@ -77,11 +77,11 @@ def build_sampling_mpc_loop(
         rotor_inertia=inertia,  # and with the reaction each rotor's speed change pushes on the airframe
     )  # fmt: skip
     if sink is None and rerun:
-        from nexus_uav._src.logging import build_logger
+        from nexus_uav._src.logging import build_rerun_sink
 
-        # The standard Logger logs the articulated plant, whose model carries the slalom's cost-only pillar
+        # The Rerun sink logs the articulated plant, whose model carries the slalom's cost-only pillar
         # capsules: the scene shows the vehicle, its props turning with its rotor joints, + the pillars.
-        sink = build_logger(
+        sink = build_rerun_sink(
             physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
@@ -103,7 +103,7 @@ def build_sampling_mpc_loop(
         controllers=[controller],
         links=required,  # each RTX sensor takes the render stage at connect
         peers=started,
-        logger=sink,
+        sink=sink,
         max_steps=max_steps,
         physics_substeps=1,
     )

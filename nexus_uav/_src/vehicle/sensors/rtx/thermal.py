@@ -8,9 +8,10 @@ sensor writes to its signal ``thermal_camera`` and logs.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
-from nexus_uav._src.core import logger
 from nexus_uav._src.core.schema import Image
 from nexus_uav._src.core.signals import Signal
 
@@ -70,45 +71,18 @@ class RtxThermalSensor(RtxMountedSensor):
         self._focal_mm = 12.0
         self._h_aperture_mm = 36.0
         self._v_aperture_mm: float | None = None
-        self._frustum_logged = False
         self._rng = np.random.default_rng(0)
         super().__init__(model, path, seed=seed, rate=rate, out=Signal("thermal_camera", Image))
 
     def _read_prim(self, prim) -> None:
-        """The authored intrinsics -> the Rerun Pinhole, logged on the first frame, at the EMITTED size."""
+        """Read authored camera intrinsics from the ``Camera`` prim."""
         self._focal_mm = float(prim.GetAttribute("focalLength").Get() or 12.0)
         self._h_aperture_mm = float(prim.GetAttribute("horizontalAperture").Get() or 36.0)
         self._v_aperture_mm = float(prim.GetAttribute("verticalAperture").Get() or 0.0) or None
 
-    def set_logger(self, logger_) -> None:
-        """Take the Logger, but defer the pinhole: it needs the emitted image size, and no frame
-        has rendered yet when the loop hands the Logger over.
-        """
-        super().set_logger(logger_)
-        self._frustum_logged = False
-
-    def _emit_size(self, shape) -> None:
-        """First-frame binding of the Rerun pinhole, which needs the EMITTED size, the AOV's own grid,
-        not the authored render-product size. Idempotent.
-        """
-        h, w = int(shape[0]), int(shape[1])
-        if not self._frustum_logged:
-            self._frustum_logged = True  # once, whether it lands or not: the images log at this entity anyway
-            try:
-                loc = self._local
-                q = loc.ExtractRotationQuat()
-                self._logger.log_camera(
-                    width=w,
-                    height=h,
-                    focal_length_mm=self._focal_mm,
-                    h_aperture_mm=self._h_aperture_mm,
-                    v_aperture_mm=self._v_aperture_mm,
-                    local_translation=list(loc.ExtractTranslation()),
-                    local_quat_xyzw=[*q.GetImaginary(), q.GetReal()],
-                    source=type(self).__name__,
-                )
-            except Exception as exc:  # only the frustum goes missing
-                logger.warning(f"RtxThermalSensor {self.name}: pinhole logging unavailable: {exc!r}")
+    def recording_metadata(self) -> dict[str, Any]:
+        """Return thermal camera intrinsics with deferred frustum sizing matching the emitted grid."""
+        return self._camera_metadata(defer_frustum=True)
 
     def emit(self, arrays: dict, t_shown: float) -> None:
         rad = arrays.get("radiance")
@@ -116,9 +90,6 @@ class RtxThermalSensor(RtxMountedSensor):
             return
         img = self._post(rad, self._sky_mask(rad.shape, arrays.get("depth")))
         self.out.write(Image(t_shown, img))
-        if self._logger is not None:
-            self._emit_size(rad.shape)
-            self._logger.log_image(self.out.name, img, sim_time=t_shown)
 
     def _sky_mask(self, shape, depth) -> np.ndarray:
         """Dome pixels on the AOV grid, True = sky, from the full-res depth buffer, strided down."""

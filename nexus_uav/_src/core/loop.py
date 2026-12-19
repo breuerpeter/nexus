@@ -31,8 +31,8 @@ from .interrupts import hold_interrupts, stop_signals
 from .logging import logger
 from .ports import PortMap
 from .profiling import LoopProfiler
-from .schema import PoseTwist
-from .signals import Signal, _declared, wire
+from .schema import Image, PointCloud, PoseTwist
+from .signals import HostBuffer, Signal, _declared, wire
 from .stages import SUBSTEP_ROLES, TICK_ROLES, Bound, build_ring, partition, plan_line, start_stages
 
 if TYPE_CHECKING:
@@ -40,11 +40,11 @@ if TYPE_CHECKING:
 
     import newton
 
-    from nexus_uav._src.logging import Logger
     from nexus_uav._src.peers import Peer
     from nexus_uav._src.recording import Recorder
 
     from .interfaces import Clock, Component, Physics
+    from .sink import RecordingSink
 
 
 def _on_cuda() -> bool:
@@ -119,7 +119,7 @@ class Loop:
         peers: Iterable[Peer] = (),
         peer_inputs: Iterable[Component] = (),
         connections: Iterable[tuple[Component, str, Component]] | None = None,
-        logger: Logger | None = None,
+        sink: RecordingSink | None = None,
         recorder: Recorder | None = None,
         on_tick: Callable[[newton.State, float, int], None] | None = None,
         preroll_timeout: float = 2.0,
@@ -182,10 +182,8 @@ class Loop:
                 takes the one its connection names, and a reader of a body's or joint's prim takes that
                 output of the plant. An input of the vehicle's pose type that no component writes and no
                 connection names takes the plant's base body. ``None`` connects nothing.
-            logger: Optional :class:`~nexus_uav._src.logging.Logger`: the recording
-                sink + shared log calls. ``None`` ⇒ no recording, for max speed. When present, the
-                loop hands each component a view scoped to its path, and writes the Recorder's
-                histories into it, a block at a time.
+            sink: Optional :class:`~nexus_uav.RecordingSink` receiving history blocks, sensor
+                frames, and lifecycle events. ``None`` disables recording for top speed.
             recorder: The run's :class:`~nexus_uav._src.recording.Recorder`, which keeps every row of
                 each device signal a component writes, the plant's outputs among them. The loop reads the
                 attribute at the first step, so a host can set it after construction; ``None`` records nothing.
@@ -222,9 +220,11 @@ class Loop:
         self.connections = list(connections or ())
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
-        # The single logging switch: a `Logger`, the recording sink + the shared log calls, or None.
-        # None ⇒ no recording → max benchmark/CI speed.
-        self.logger = logger
+        # The single recording switch: a RecordingSink or None for top headless speed.
+        self.sink = sink
+        self._frame_signals: list[tuple[object, str, Signal]] = []
+        self._frame_writes: dict[str, int] = {}
+        self._sensor_meta: dict[int, dict] = {}
         # Each component's path under the sim's root, resolved once, where the loop wires it: its role's
         # folder, then its instance name. A recorded row's path starts with it, a signal's history sits
         # under it, so two components of one role that share a name fail the build. Physics is a fixed
@@ -280,8 +280,9 @@ class Loop:
 
     # -- component-owned logging --------------------------------------------------
     def _scoped(self, path: str):
-        """The Logger's view for the component at ``path`` under the sim's root; None when off."""
-        return self.logger.scoped(path) if self.logger is not None else None
+        """Return the sink's scoped overlay view for ``path``, or ``None`` when off or unsupported."""
+        scoped = getattr(self.sink, "scoped", None)
+        return scoped(path) if callable(scoped) else None
 
     def _wire_paths(self) -> None:
         """Resolve the path of each component the loop hasn't wired yet, its role's folder then its instance
@@ -324,6 +325,7 @@ class Loop:
         before the start, so every history's buffer exists before any capture. The loop's own clock has no
         path, so its ``time`` keeps no history: every row carries the tick's time.
         """
+        self._frame_signals, self._frame_writes = [], {}
         seen: set[int] = set()
         for bound in ring:
             path = self._paths.get(id(bound.component))
@@ -331,9 +333,36 @@ class Loop:
                 continue
             seen.add(id(bound.stage))
             for signal in bound.stage.writes:
-                self.signals[f"{path}/{signal.name}"] = signal
+                full = f"{path}/{signal.name}"
+                self.signals[full] = signal
                 if signal.device and self.recorder is not None:
                     self.recorder.tap(path, signal, source=type(bound.component).__name__)
+                elif not signal.device and signal.type in (Image, PointCloud):
+                    self._frame_signals.append((bound.component, full, signal))
+
+    def _start_sink(self) -> None:
+        """Tell the recording sink once components connect and sensor descriptors exist."""
+        if self.sink is None:
+            return
+        self._sensor_meta = {}
+        descriptors = []
+        for sensor in self.sensors:
+            if callable(meta_fn := getattr(sensor, "recording_metadata", None)):
+                meta = {**meta_fn(), "path": self._paths[id(sensor)]}
+                self._sensor_meta[id(sensor)] = meta
+                descriptors.append(meta)
+        self.sink.on_start(settings=self.settings, sensors=descriptors)
+
+    def _forward_frames(self) -> None:
+        """Forward newly written camera frames and point clouds to the active recording sink."""
+        if self.sink is None or not self._frame_signals:
+            return
+        for component, full, signal in self._frame_signals:
+            buf = signal.buffer
+            if isinstance(buf, HostBuffer) and buf.writes != self._frame_writes.get(full, 0):
+                self._frame_writes[full] = buf.writes
+                if buf.value is not None:
+                    self.sink.log_frame(full, buf.value, metadata=self._sensor_meta.get(id(component)))
 
     def _default_links(self, ring: list[Bound]) -> list[tuple]:
         """The links a reader with no connection takes by default: for an input of the vehicle's pose type that
@@ -369,8 +398,8 @@ class Loop:
         if self.recorder is None:
             return
         block = self.recorder.commit()
-        if block is not None and self.logger is not None:
-            self.logger.write(self.recorder.histories, *block)
+        if block is not None and self.sink is not None:
+            self.sink.write_block(self.recorder.histories, *block)
             self._written = block[1]
 
     def _begin_log(self, t) -> None:
@@ -379,8 +408,8 @@ class Loop:
         ``exchange``, the guidance's markers in its stage, physics' scene, lands at the same timestamp,
         and no component touches ``set_time`` itself. A no-op when not recording.
         """
-        if self.logger is not None:
-            self.logger.set_time(float(t.sim_time))
+        if callable(set_time := getattr(self.sink, "set_time", None)):
+            set_time(float(t.sim_time))
 
     def _log_rtf(self, st: float) -> None:
         """Take the live real-time factor ~1 Hz wall-clock: sim seconds over wall seconds since the
@@ -389,7 +418,9 @@ class Loop:
         goes to the recording when there is one, and a run with a free-running peer warns once when it
         falls below 0.95, naming the peer: sim time then trails that peer's wall clock.
         """
-        if self.logger is None and (not self._free_peers or self._pace_warned):
+        log_rtf = getattr(self.sink, "log_rtf", None)
+        has_rtf = callable(log_rtf)
+        if not has_rtf and (not self._free_peers or self._pace_warned):
             return
         now = time.monotonic()
         if self._rtf_wall_prev is None:
@@ -399,8 +430,8 @@ class Loop:
         if wall < 1.0:
             return
         rtf = (st - self._rtf_sim_prev) / wall
-        if self.logger is not None:
-            self.logger.log_rtf(rtf)
+        if has_rtf:
+            log_rtf(rtf)
         if self._free_peers and rtf < 0.95 and not self._pace_warned:
             self._pace_warned = True
             logger.warning(
@@ -413,19 +444,12 @@ class Loop:
         """Teardown: write the rows still staged, the last block of every history, the run's profile,
         *then* close the sink, so every row lands before the ``.rrd`` finalizes.
         """
-        if self.logger is None:
+        if self.sink is None:
             return
         if self.recorder is not None:
-            self.logger.write(self.recorder.histories, self._written)  # the last block: the staged rows
-        # The final steady RTF from run_stats, whose loop's finally ran first, stamped at end-of-run
-        # sim time; a run faster than the ~1 s live cadence would otherwise never show a reading.
+            self.sink.write_block(self.recorder.histories, self._written)  # the last block: the staged rows
         stats = self.run_stats  # empty until a run has looped
-        if stats.get("rtf"):
-            self.logger.set_time(self.clock.now().sim_time)
-            self.logger.log_rtf(float(stats["rtf"]))
-        if stats:
-            self.logger.log_profile(stats)  # steps + RTF + the loop profiler's breakdown, for the Profile tab
-        self.logger.close()
+        self.sink.on_stop(stats=stats or None, sim_time=self.clock.now().sim_time if stats else None)
 
     def _record_rtf(self, steps: int, t0: float, t_warm: float | None, steps_warm: int) -> None:
         """Stamp ``run_stats`` and log the live RTF, the sim speed, sim-time advanced / wall-time,
@@ -532,12 +556,14 @@ class Loop:
                 if not any(c is w for w in waiting):
                     c.connect(self._links_for(c))
                     self._connected.append(c)
+            self._start_sink()
             # The start: the ring without the clock and the physics substeps, once, over the settled state at
             # sim time zero, so the first tick's step applies the controls it computes and its row is the first.
             # The log opens at the settled state's time, so the markers a guidance logs here sit on the timeline.
             self._begin_log(tick.t)
             for st in start_stages(ring, waiting):
                 st.run(tick)
+            self._forward_frames()
             self._commit()
             graphs = self._capture(segments, tick) if captured else None
             for c in waiting:
@@ -723,17 +749,17 @@ class Loop:
         the rest: the recording is already whole.
         """
         recording = [record for peer in self.peers if (record := getattr(peer, "record", None)) is not None]
-        rrd = self.logger.rrd_path if recording and self.logger is not None else None
+        rrd = getattr(self.sink, "rrd_path", None) if recording and self.sink is not None else None
         if rrd is None:
             return
         for record in recording:
             try:
                 record(
                     rrd,
-                    application_id=self.logger.application_id,
-                    recording_id=self.logger.recording_id,
-                    timeline=self.logger.timeline,
-                    origin=self.logger.origin,
+                    application_id=self.sink.application_id,
+                    recording_id=self.sink.recording_id,
+                    timeline=self.sink.timeline,
+                    origin=self.sink.origin,
                 )
             except Exception as exc:
                 logger.warning(f"adding a peer's rows to the recording failed ({exc})")
@@ -855,6 +881,7 @@ class Loop:
                         for st in seg.stages:
                             st.run(tick)
                         prof.mark("stages")
+                self._forward_frames()  # publish newly written camera frames and point clouds to the sink
                 self._commit()  # the tick's row landed in every history; a full staging buffer drains
                 self._log_rtf(float(tick.t.sim_time))  # the live RTF, about once a second of wall time
                 if self.on_tick is not None:

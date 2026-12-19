@@ -53,7 +53,7 @@ class _Component(Component):
         return [Stage("work", "device", lambda tick: None)]
 
 
-def _loop(logger, *, sensors=()):
+def _loop(sink, *, sensors=()):
     physics, actuator, controller = _Component(), _Component("rotors"), _Component("pid")
     loop = Loop(
         clock=_Clock(),
@@ -61,7 +61,7 @@ def _loop(logger, *, sensors=()):
         actuators=[actuator],
         sensors=list(sensors),
         controllers=[controller],
-        logger=logger,
+        sink=sink,
     )
     return loop, physics, actuator, controller
 
@@ -94,7 +94,7 @@ def test_the_loop_hands_a_command_element_and_a_force_element_a_logger_scoped_to
         forces=[force],
         sensors=[],
         controllers=[_Component("pid")],
-        logger=_Sink(),
+        sink=_Sink(),
     )
 
     assert (command.handed, force.handed) == ("vehicle/commands/rotors", "vehicle/forces/propellers")

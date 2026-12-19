@@ -40,6 +40,9 @@ _LAZY_EXPORTS = {
     "Peer": "nexus_uav._src.peers",
     "ContainerPeer": "nexus_uav._src.peers.containers",
     "ensure_image": "nexus_uav._src.peers.containers",
+    # Recording sink contract and the built-in Rerun sink.
+    "RecordingSink": "nexus_uav._src.core.sink",
+    "RerunRecordingSink": "nexus_uav._src.logging",
     # The signal value types a component reads or writes: the tick's time, the estimate, the setpoints
     # and each shipped sensor's sample.
     "SimTime": "nexus_uav._src.core.schema",
@@ -74,8 +77,10 @@ __all__ = [
     "PointCloud",
     "PoseTwist",
     "PositionGoal",
+    "RecordingSink",
     "ReferenceTrajectory",
     "Registry",
+    "RerunRecordingSink",
     "RunError",
     "Signal",
     "Sim",
@@ -118,6 +123,8 @@ if TYPE_CHECKING:
         Waypoints,
     )
     from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.core.sink import RecordingSink
+    from nexus_uav._src.logging import RerunRecordingSink
     from nexus_uav._src.peers import Peer
     from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
 

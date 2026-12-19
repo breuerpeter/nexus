@@ -170,7 +170,7 @@ class _SetpointOrch:
         self.guidances = []
         self.physics = _FakePhysics()
         self.clock = _FakeClock()
-        self.logger = None
+        self.sink = None
         self.recorder = None
         self.on_tick = None
         self.run_stats = {}

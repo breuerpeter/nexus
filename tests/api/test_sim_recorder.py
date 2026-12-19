@@ -16,9 +16,9 @@ pytestmark = pytest.mark.usefixtures("warp_cpu")
 
 
 def _unrecorded(tmp_path):
-    """A run with no Logger, as `Sim(log=False)` builds one."""
+    """A run with no recording sink, as `Sim(log=False)` builds one."""
     orch, _ = _flight.build(tmp_path, staging=None)
-    orch.logger = None
+    orch.sink = None
     return orch
 
 

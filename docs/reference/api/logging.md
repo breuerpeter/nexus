@@ -90,4 +90,14 @@ path.
 | `sim/model/shapes/…` | The scene: each shape's mesh once, posed from the bodies' histories |
 | `<peer>/logs` | A peer's own rows, under the name of its folder. PX4's flight log, which the peer appends at teardown: `px4_sitl/logs/vehicle` and the rest of what [ulog-rrd](https://github.com/breuerpeter/ulog-rrd) draws in 3D, its text log at `px4_sitl/logs/log`, and each topic as a series under `px4_sitl/logs/timeseries` |
 
+## Custom recording sinks
+
+Pass any `RecordingSink` implementation through `Sim(..., sink=...)` to receive
+run metadata, Recorder history blocks, and sensor frames without loading Rerun. With `log=False`,
+`view=False`, and `sink=None`, a headless run never imports `rerun`.
+
 ::: nexus_uav.logger
+
+::: nexus_uav.RecordingSink
+
+::: nexus_uav.RerunRecordingSink

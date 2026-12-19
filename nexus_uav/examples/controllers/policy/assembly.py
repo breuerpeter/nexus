@@ -107,9 +107,9 @@ def build_policy_loop(
     # Optional Rerun recording of the rollout: viewer → serve live on :9876; not viewer → write the
     # full .rrd, to record_to_rrd, else a timestamped default.
     if sink is None and rerun:
-        from nexus_uav._src.logging import build_logger
+        from nexus_uav._src.logging import build_rerun_sink
 
-        sink = build_logger(
+        sink = build_rerun_sink(
             physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
@@ -132,7 +132,7 @@ def build_policy_loop(
         controllers=[controller],
         links=required,  # each RTX sensor takes the render stage at connect
         peers=started,
-        logger=sink,
+        sink=sink,
         max_steps=max_steps,
         physics_substeps=physics_substeps,
     )

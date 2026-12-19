@@ -185,6 +185,9 @@ class _Recording:
     def __init__(self):
         self.entities = []
 
+    def on_start(self, *, settings=None, sensors=()):
+        pass
+
     def scoped(self, path):
         return _View(self, path)
 
@@ -197,7 +200,7 @@ class _Recording:
     def log_profile(self, stats):
         pass
 
-    def close(self):
+    def on_stop(self, *, stats=None, sim_time=None):
         pass
 
 
@@ -402,14 +405,14 @@ def test_the_mission_markers_and_the_tracked_reference_sit_under_guidance_in_the
         controller = _ExchangeController(physics.state)
         mission = MissionGuidance()
         mission.set_mission([(1.0, 0.0, 2.0), (2.0, 0.0, 2.0), (3.0, 0.0, 2.0)])
-        orch = _orch(controller, physics, guidances=[mission], logger=recording)
+        orch = _orch(controller, physics, guidances=[mission], sink=recording)
         orch.step()
         orch.close()
         physics = _Physics([(0.0, 0.0, 2.0)])
         controller = _ExchangeController(physics.state, ReferenceTrajectory)
         tracking = TrackingGuidance(planner=lambda waypoints: _Reference())
         tracking.set_mission([(2.0, 0.5, 3.5), (3.0, 2.0, 4.0)])
-        orch = _orch(controller, physics, guidances=[tracking], logger=recording)
+        orch = _orch(controller, physics, guidances=[tracking], sink=recording)
         orch.step()
         orch.close()
     assert sorted(set(recording.entities)) == [

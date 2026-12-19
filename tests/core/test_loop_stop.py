@@ -222,7 +222,10 @@ def test_a_peer_records_into_the_recording_once_it_has_stopped():
         def scoped(self, path):
             return None
 
-        def write(self, histories, written):
+        def on_start(self, *, settings=None, sensors=()):
+            pass
+
+        def write_block(self, histories, start, stop=None):
             pass
 
         def set_time(self, t):
@@ -234,16 +237,16 @@ def test_a_peer_records_into_the_recording_once_it_has_stopped():
         def log_profile(self, stats):
             pass
 
-        def close(self):
+        def on_stop(self, *, stats=None, sim_time=None):
             events.append("close")
 
-    _orch(max_steps=1, peers=[_Peer(), _Recording()], logger=_Logger()).run()
+    _orch(max_steps=1, peers=[_Peer(), _Recording()], sink=_Logger()).run()
     assert events == ["close", "stop", ("record", "run.rrd", "nexus", "nexus", "time", (0.0, 0.0, 0.25))]
 
     events.clear()
     served = _Logger()
     served.rrd_path = None
-    _orch(max_steps=1, peers=[_Recording()], logger=served).run()
+    _orch(max_steps=1, peers=[_Recording()], sink=served).run()
     assert events == ["close", "stop"]
 
 

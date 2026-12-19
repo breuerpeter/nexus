@@ -148,6 +148,7 @@ def build_from_launch(
     preroll_timeout: float = 30.0,
     components: Registry | None = None,
     run_dir: str | pathlib.Path | None = None,
+    sink=None,
 ) -> Loop:
     """Resolve *launch* and build the run the vehicle declares around its controllers.
 
@@ -256,9 +257,10 @@ def build_from_launch(
                 for role, specs in roles.items()
                 for spec, component in zip(specs, built[role], strict=True)
             },
-            rerun=launch.output.log or launch.output.view,
+            rerun=sink is None and (launch.output.log or launch.output.view),
             viewer=launch.output.view,
             debug=launch.output.debug,
+            sink=sink,
             preroll_timeout=preroll_timeout,
             max_steps=launch.runtime.max_steps,
             # The viewer's Settings tab shows the tested-config receipt, "every input that affects the

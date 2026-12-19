@@ -43,11 +43,3 @@ class RtxLidarSensor(RtxMountedSensor):
         if pts is None:
             return
         self.out.write(PointCloud(t_shown, np.asarray(pts, dtype=np.float32)))
-        if self._logger is None:
-            return
-        if len(pts) > 20000:  # subsample for the recording: a dense scan is ~270k pts @10 Hz -> GB rrds
-            pts = pts[:: len(pts) // 20000 + 1]
-        # Stamped at the time the scan shows, a frame or two before this tick, then the tick's own
-        # time back for the rest of its logging.
-        self._logger.log_points(self.out.name, np.asarray(pts, dtype=np.float32), radii=0.02, sim_time=t_shown)
-        self._logger.set_time(self._now)
