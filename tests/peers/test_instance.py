@@ -205,3 +205,41 @@ def test_claim_instance_retries_transient_cross_user_permission_race(monkeypatch
     with claim_instance() as claimed:
         assert claimed.instance == 0
     assert attempts["n"] == 2
+
+
+def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existing_dir_mode(monkeypatch, tmp_path):
+    """A named pipe lock entry fails promptly without hanging; existing dirs keep their mode while new override dirs get 0o1777."""
+    import stat
+
+    # 1. Named pipe in lock directory fails promptly (O_NONBLOCK prevents hanging for a writer).
+    fifo_dir = tmp_path / "fifo_locks"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "0.lock")
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(fifo_dir))
+    t0 = time.monotonic()
+    with pytest.raises(OSError, match="not a regular file"):
+        claim_instance()
+    assert time.monotonic() - t0 < 2.0
+
+    # 2. Existing caller-owned /tmp/nexus at 0o700 keeps 0o700 untouched.
+    shared_tmp = tmp_path / "private_shared_tmp"
+    nexus_dir = shared_tmp / "nexus"
+    nexus_dir.mkdir(parents=True)
+    os.chmod(nexus_dir, 0o700)
+    monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(shared_tmp))
+    with claim_instance() as claimed:
+        assert claimed.instance == 0
+    assert stat.S_IMODE(nexus_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((nexus_dir / "instances").stat().st_mode) == 0o1777
+
+    # 3. Newly created NEXUS_INSTANCE_LOCK_DIR gets sticky 0o1777 for cross-user sharing while its existing parent stays untouched.
+    parent = tmp_path / "custom_parent"
+    parent.mkdir()
+    os.chmod(parent, 0o750)
+    new_override = parent / "shared_override"
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(new_override))
+    with claim_instance() as claimed:
+        assert claimed.instance == 0
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o750
+    assert stat.S_IMODE(new_override.stat().st_mode) == 0o1777

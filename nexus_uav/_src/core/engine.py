@@ -341,19 +341,19 @@ class TickEngine:
             if mod_obj is not None and getattr(mod_obj, "kernels", None):
                 found_modules.setdefault(mod_obj.name, mod_obj)
 
-        def _scan_namespace(ns: dict[str, Any], pkg_root: str | None, *, follow_submodules: bool) -> None:
+        def _scan_namespace(ns: dict[str, Any], pkg_root: str | None, *, mod_depth: int = 0) -> None:
             for val in ns.values():
                 if isinstance(val, kernel_type):
                     _add_wp_module(getattr(val, "module", None))
                 elif (
-                    follow_submodules
+                    mod_depth < 4
                     and isinstance(val, types.ModuleType)
                     and pkg_root
                     and (val.__name__ == pkg_root or val.__name__.startswith(f"{pkg_root}."))
                     and val.__name__ not in seen_mods
                 ):
                     seen_mods.add(val.__name__)
-                    _scan_namespace(vars(val), pkg_root, follow_submodules=False)
+                    _scan_namespace(vars(val), pkg_root, mod_depth=mod_depth + 1)
 
         def _collect_module(name: str | None) -> None:
             if not isinstance(name, str) or name in seen_mods:
@@ -363,7 +363,7 @@ class TickEngine:
             if py_mod is None:
                 return
             pkg_root = name.split(".", 1)[0] if "." in name else name
-            _scan_namespace(vars(py_mod), pkg_root, follow_submodules=True)
+            _scan_namespace(vars(py_mod), pkg_root)
 
         def _collect_callable(fn: Any) -> None:
             target = getattr(fn, "__func__", fn)
@@ -372,7 +372,7 @@ class TickEngine:
             if isinstance(globs, dict):
                 mod_name = getattr(target, "__module__", "")
                 pkg_root = mod_name.split(".", 1)[0] if isinstance(mod_name, str) and mod_name else None
-                _scan_namespace(globs, pkg_root, follow_submodules=True)
+                _scan_namespace(globs, pkg_root)
             for cell in getattr(target, "__closure__", None) or ():
                 try:
                     val = cell.cell_contents

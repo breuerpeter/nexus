@@ -410,45 +410,49 @@ def test_waiting_sensor_preserves_start_frame_until_sink_starts() -> None:
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) -> None:
-    """On CPU, ``TickEngine.capture`` compiles device-stage Warp kernel modules, including imported sibling kernels."""
-    import importlib.util
+    """On CPU, ``TickEngine.capture`` compiles device-stage Warp kernel modules, including qualified sibling imports."""
+    import importlib
     import sys
 
     import warp as wp
 
-    # Define a @wp.kernel inside a separate Python module file, then reference it from a force component.
-    mod_file = tmp_path / "ext_lift_kernels.py"
-    mod_file.write_text(
+    # Build a real package `acme_lift_pkg` where `acme_lift_pkg.force` uses `import acme_lift_pkg.kernels`
+    # and references `acme_lift_pkg.kernels.lift_kernel` through the qualified package name.
+    pkg = tmp_path / "acme_lift_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "kernels.py").write_text(
         "import warp as wp\n@wp.kernel\ndef lift_kernel(out: wp.array(dtype=float)):\n    out[wp.tid()] = 1.0\n"
     )
-    spec = importlib.util.spec_from_file_location("nexus_uav_test_ext_lift_kernels", mod_file)
-    assert spec is not None and spec.loader is not None
-    kernel_mod = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, kernel_mod.__name__, kernel_mod)
-    spec.loader.exec_module(kernel_mod)
-    imported_kernel = kernel_mod.lift_kernel
+    (pkg / "force.py").write_text(
+        "import acme_lift_pkg.kernels\n"
+        "from nexus_uav._src.core.interfaces import Component, Stage\n"
+        "class ExternalKernelForce(Component):\n"
+        "    name = 'ext_lift'\n"
+        "    def stages(self):\n"
+        "        def apply(tick):\n"
+        "            _ = acme_lift_pkg.kernels.lift_kernel\n"
+        "            return True\n"
+        "        return [Stage('lift', 'device', apply)]\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    force_mod = importlib.import_module("acme_lift_pkg.force")
+    try:
+        loaded: list[tuple[str, list[str]]] = []
 
-    class _ExternalKernelForce(Component):
-        name = "ext_lift"
+        def fake_force_load(*, device=None, modules=None, **_kw):
+            loaded.append((str(device), [m.name for m in (modules or ())]))
 
-        def stages(self) -> list[Stage]:
-            def apply(tick):
-                _ = imported_kernel
-                return True
+        monkeypatch.setattr(wp, "force_load", fake_force_load)
+        engine = TickEngine(clock=_Clock(), physics=_Physics(), forces=[force_mod.ExternalKernelForce()])
+        engine.build()
+        engine.capture()
 
-            return [Stage("lift", "device", apply)]
-
-    loaded: list[tuple[str, list[str]]] = []
-
-    def fake_force_load(*, device=None, modules=None, **_kw):
-        loaded.append((str(device), [m.name for m in (modules or ())]))
-
-    monkeypatch.setattr(wp, "force_load", fake_force_load)
-    engine = TickEngine(clock=_Clock(), physics=_Physics(), forces=[_ExternalKernelForce()])
-    engine.build()
-    engine.capture()
-
-    assert len(loaded) == 1
-    assert loaded[0][0] == "cpu"
-    assert "nexus_uav._src.core.clock" in loaded[0][1]
-    assert kernel_mod.__name__ in loaded[0][1]
+        assert len(loaded) == 1
+        assert loaded[0][0] == "cpu"
+        assert "nexus_uav._src.core.clock" in loaded[0][1]
+        assert "acme_lift_pkg.kernels" in loaded[0][1]
+    finally:
+        for name in list(sys.modules):
+            if name == "acme_lift_pkg" or name.startswith("acme_lift_pkg."):
+                sys.modules.pop(name, None)
