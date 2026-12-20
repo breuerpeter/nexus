@@ -317,6 +317,8 @@ class NewtonPhysics:
         if not target_envs:
             return
         if self._init_body_q is None:
+            if ids is not None:
+                raise RuntimeError("NewtonPhysics.reset() must run before partial on_reset(env_ids)")
             self.reset()
             self._refresh_wired_outputs()
             return

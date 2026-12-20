@@ -165,6 +165,14 @@ def test_signal_wiring_allows_batched_shapes_and_validates_env_indexing() -> Non
     assert [[int(item.count) for item in row] for row in batched_narrow] == [[0, 1], [10, 11], [20, 21], [30, 31]]
     assert [int(item.count) for item in s_reader.read(env=1)] == [10, 11]
 
+    unwritten_list = Signal("samples", list[wp.float32], shape=(4,), default=())
+    wire([Bound(Stage("ul", "device", lambda tick: None, reads=(unwritten_list,)), object(), "controller")])
+    assert unwritten_list.read(env=0) == ()
+    with pytest.raises(IndexError, match="out of range"):
+        unwritten_list.read(env=4)
+    with pytest.raises(IndexError, match="out of range"):
+        unwritten_list.read(env=True)
+
     with pytest.raises(IndexError, match="out of range"):
         writer.values.read(env=4)
     with pytest.raises(IndexError, match="out of range"):
@@ -235,9 +243,37 @@ def test_as_env_ids_accepts_integers_and_rejects_masks_floats_and_oob() -> None:
         as_env_ids(torch.tensor([5], dtype=torch.int64), device="cpu", num_envs=4)
     with pytest.raises(OverflowError, match="int32"):
         as_env_ids(torch.tensor([2**32], dtype=torch.int64), device="cpu")
-    if wp.is_cuda_available() and torch.cuda.is_available():
+
+
+@pytest.mark.gpu
+def test_as_env_ids_cuda_overflow_and_cross_stream_reset() -> None:
+    """CUDA as_env_ids rejects int64 overflow and orders non-default PyTorch stream writes before Warp resets."""
+    torch = pytest.importorskip("torch")
+    assert torch.cuda.is_available()
+    with wp.ScopedDevice("cuda:0"):
         with pytest.raises(OverflowError, match="int32"):
             as_env_ids(torch.tensor([2**32], dtype=torch.int64, device="cuda:0"), device="cuda:0")
+
+        counter = _BatchedCounter(num_envs=8, width=2)
+        engine = TickEngine(clock=Clock(0.01), physics=_BatchedPhysics(8), sensors=[counter], num_envs=8)
+        engine.build()
+        engine.run_start()
+        engine.capture()
+        for _ in range(3):
+            assert engine.step_once().answered is True
+
+        torch_stream = torch.cuda.Stream(device="cuda:0")
+        warp_stream = wp.Stream("cuda:0")
+        with torch.cuda.stream(torch_stream):
+            # Populate a large work buffer on the non-default PyTorch stream before emitting reset indices.
+            work = torch.arange(1_000_000, dtype=torch.int64, device="cuda:0")
+            selector = (work[:3] * 2) + 1  # [1, 3, 5] produced asynchronously on torch_stream
+            with wp.ScopedStream(warp_stream):
+                engine.reset_envs(selector)
+                wp.synchronize_stream(warp_stream)
+        assert engine.step_once().answered is True
+        counts = [int(item.count) for item in counter.tick_struct.read()]
+        assert counts == [5, 1, 5, 1, 5, 1, 5, 5]
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -450,6 +486,16 @@ def test_outputs_rejects_unequal_per_world_body_counts() -> None:
     with pytest.raises(ValueError, match="same positive number"):
         Outputs(fake_model, SimpleNamespace(joint_q=None))
 
+    swapped_model = SimpleNamespace(
+        world_count=2,
+        device=wp.get_device("cpu"),
+        body_label=["/env0/vehicle", "/env0/prop", "/env1/prop", "/env1/vehicle"],
+        body_world=wp.array([0, 0, 1, 1], dtype=wp.int32, device="cpu"),
+        joint_count=0,
+    )
+    with pytest.raises(ValueError, match="does not match world 0 layout"):
+        Outputs(swapped_model, SimpleNamespace(joint_q=None))
+
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_replicated_free_single_body_and_unrelated_free_scene_body() -> None:
@@ -467,6 +513,8 @@ def test_replicated_free_single_body_and_unrelated_free_scene_body() -> None:
     mb.replicate(vb, 2, spacing=(4.0, 0.0, 0.0))
     cfg = {"physics": {"dt": 0.004, "solver": "mujoco", "contacts": False, "spawn": {"pos": [0.0, 0.0, 5.0]}}}
     phys = NewtonPhysics(model=mb.finalize(), cfg=cfg)
+    with pytest.raises(RuntimeError, match=r"reset\(\) must run before partial on_reset"):
+        phys.on_reset([1])
     rec = Recorder(staging=8)
     SessionRunner(clock=Clock(0.004), physics=phys, sensors=[], controllers=[], recorder=rec, max_steps=2).run()
     body_z = rec.histories["vehicle/body/body"].arrays()["position"][:, :, 2]

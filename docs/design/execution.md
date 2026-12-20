@@ -47,7 +47,8 @@ stages.
 
 A signal's type fixes where its buffer lives. A signal whose type is a Warp struct or a Warp value type,
 such as `wp.float32`, lives on the device: its buffer is a Warp array with leading batch axis `N >= 1`,
-which is one for single-vehicle runs or the environment count for batched runs. Device
+which is one for single-vehicle runs or the environment count for batched runs. The shared clock
+signals `time` and `time_ns` keep shape `(1,)` in every run regardless of environment count. Device
 stages read and write it in their kernels. A host stage writes it in place between graph replays and
 reads it with a copy. When `N == 1` or `read(env=k)` selects one environment, a struct reads as one
 instance of its type, `read().position`, and a value type reads as an array without the leading axis.

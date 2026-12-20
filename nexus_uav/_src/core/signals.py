@@ -12,6 +12,7 @@ one device buffer per writer.
 
 from __future__ import annotations
 
+import sys
 import typing
 from typing import TYPE_CHECKING, Any
 
@@ -91,9 +92,11 @@ class Signal:
                 leading axis of ``1`` and keeps ``N > 1``.
         """
         if typing.get_origin(self.type) is list:
-            return (
-                [_value(buffer, env=env, shape=self.shape) for buffer in self.buffer] if self.buffer else self.default
-            )
+            if not self.buffer:
+                if env is not None and _device_list(self) and self.shape is not None:
+                    _check_env_index(env, self.shape[0])
+                return self.default
+            return [_value(buffer, env=env, shape=self.shape) for buffer in self.buffer]
         return _value(self.buffer, env=env, shape=self.shape)
 
     def write(self, value: Any) -> None:
@@ -134,6 +137,12 @@ def _nest(items: list[Any], shape: tuple[int, ...]) -> list[Any]:
     return [_nest(items[i * stride : (i + 1) * stride], shape[1:]) for i in range(shape[0])]
 
 
+def _check_env_index(env: int, batch_size: int) -> None:
+    """Reject non-integer or out-of-range environment selectors."""
+    if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < batch_size):
+        raise IndexError(f"env index {env!r} out of range for batch size {batch_size}")
+
+
 def _value(buffer: Any, env: int | None = None, *, shape: tuple[int, ...] | None = None) -> Any:
     """Copy a buffer's value to the host, narrowed to ``shape`` when set.
 
@@ -144,8 +153,7 @@ def _value(buffer: Any, env: int | None = None, *, shape: tuple[int, ...] | None
     if not isinstance(buffer, wp.array):
         return buffer.value
     if env is not None:
-        if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < buffer.shape[0]):
-            raise IndexError(f"env index {env!r} out of range for batch size {buffer.shape[0]}")
+        _check_env_index(env, buffer.shape[0])
     if wp.types.type_is_struct(buffer.dtype):
         view = buffer[tuple(slice(0, n) for n in shape)] if shape is not None and buffer.shape != shape else buffer
         items = _nest(view.list(), view.shape)
@@ -233,7 +241,20 @@ def as_env_ids(env_ids: Any, *, device: Any = None, num_envs: int | None = None)
                 hi = int(tensor.max().item())
                 if lo < _INT32_MIN or hi > _INT32_MAX:
                     raise OverflowError(f"env_ids values [{lo}..{hi}] exceed int32 range")
-            return wp.from_torch(tensor.int().contiguous(), dtype=wp.int32)
+            converted = tensor.int().contiguous()
+            if converted.numel() == 0:
+                return wp.empty(0, dtype=wp.int32, device=target)
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                wp_stream = wp.get_stream(target)
+                torch_stream = wp.stream_from_torch(torch_mod.cuda.current_stream(tensor.device))
+                if wp_stream.cuda_stream != torch_stream.cuda_stream:
+                    wp_stream.wait_stream(torch_stream)
+                    out = wp.empty(converted.numel(), dtype=wp.int32, device=target)
+                    wp.copy(out, wp.from_torch(converted, dtype=wp.int32), stream=wp_stream)
+                    torch_stream.wait_stream(wp_stream)
+                    return out
+            return wp.from_torch(converted, dtype=wp.int32)
         host = tensor.cpu().numpy()
         if num_envs is None:
             _check_env_bounds(host, None)

@@ -94,6 +94,18 @@ def _env_groups(
     return [[w * per_env + slot for w in range(num_envs)] for slot in range(per_env)]
 
 
+def _check_world_layout(groups: list[list[int]], labels: list[str], kind: str) -> list[str]:
+    """Return environment-0 leaf keys and verify every environment holds the same key order."""
+    env0_keys = leaf_keys([labels[group[0]] for group in groups])
+    if groups and len(groups[0]) > 1:
+        num_envs = len(groups[0])
+        for w in range(1, num_envs):
+            world_keys = leaf_keys([labels[group[w]] for group in groups])
+            if world_keys != env0_keys:
+                raise ValueError(f"world {w} {kind} layout {world_keys} does not match world 0 layout {env0_keys}")
+    return env0_keys
+
+
 class Outputs:
     """The batched signals a plant writes, from its finalized model.
 
@@ -126,7 +138,7 @@ class Outputs:
         body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
         body_groups = _env_groups(len(body_labels), body_worlds, self.num_envs, world_count, "body")
         env0_body_labels = [body_labels[group[0]] for group in body_groups]
-        self.body_keys = leaf_keys(env0_body_labels)
+        self.body_keys = _check_world_layout(body_groups, body_labels, "body")
         for group, label, key in zip(body_groups, env0_body_labels, self.body_keys, strict=True):
             signal = Signal(f"body/{key}", PoseTwist, shape=(self.num_envs,))
             self._bodies.append((signal, wp.array(group, dtype=wp.int32, device=device)))
@@ -137,8 +149,9 @@ class Outputs:
             joint_worlds = model.joint_world.numpy() if getattr(model, "joint_world", None) is not None else None
             joint_groups = _env_groups(len(joint_labels), joint_worlds, self.num_envs, world_count, "joint")
             env0_joint_labels = [joint_labels[group[0]] for group in joint_groups]
+            joint_keys = _check_world_layout(joint_groups, joint_labels, "joint")
             qs, qds = model.joint_q_start.numpy(), model.joint_qd_start.numpy()
-            for group, label, key in zip(joint_groups, env0_joint_labels, leaf_keys(env0_joint_labels), strict=True):
+            for group, label, key in zip(joint_groups, env0_joint_labels, joint_keys, strict=True):
                 j0 = group[0]
                 nq, nqd = int(qs[j0 + 1] - qs[j0]), int(qds[j0 + 1] - qds[j0])
                 if any(int(qs[j + 1] - qs[j]) != nq or int(qds[j + 1] - qds[j]) != nqd for j in group[1:]):
