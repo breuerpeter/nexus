@@ -103,12 +103,12 @@ def test_engine_module_imports_no_wall_clock_or_session_runtime() -> None:
     """TickEngine stays deterministic with no time module or session-layer imports."""
     engine_path = Path(__file__).resolve().parents[2] / "nexus_uav" / "_src" / "core" / "engine.py"
     tree = ast.parse(engine_path.read_text(encoding="utf-8"))
-    imported = {
-        *(alias.name for n in ast.walk(tree) if isinstance(n, ast.Import) for alias in n.names),
-        *(n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module),
+    parts = {
+        *(seg for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names for seg in a.name.split(".")),
+        *(seg for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module for seg in n.module.split(".")),
     }
-    forbidden = {"time", "peers", "logging", "interrupts", "ports", "profiling", "sink", "errors"}
-    assert imported.isdisjoint(forbidden), imported & forbidden
+    forbidden = {"time", "peers", "logging", "loop", "interrupts", "ports", "profiling", "sink", "errors"}
+    assert parts.isdisjoint(forbidden), parts & forbidden
 
 
 def test_tick_engine_runs_standalone_with_recorder_and_frames() -> None:

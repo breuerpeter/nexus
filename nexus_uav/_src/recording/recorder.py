@@ -47,6 +47,32 @@ def record_signal(
     counter[0] = c + 1
 
 
+@wp.kernel
+def _record_values(
+    src: wp.array(dtype=Any),
+    staging: int,
+    values: wp.array2d(dtype=Any),
+    counter: wp.array(dtype=int),
+):
+    """Copy a flattened batched signal buffer into the active staging slot across all elements."""
+    k = wp.tid()
+    s = counter[0] % staging
+    values[s, k] = src[k]
+
+
+@wp.kernel
+def _record_meta(
+    time: wp.array(dtype=wp.float64),
+    staging: int,
+    times: wp.array(dtype=wp.float64),
+    counter: wp.array(dtype=int),
+):
+    """Stamp the active staging slot's sim time and advance the device row counter."""
+    c = counter[0]
+    times[c % staging] = time[0]
+    counter[0] = c + 1
+
+
 class History:
     """One signal's rows over a run.
 
@@ -71,18 +97,23 @@ class History:
         *,
         staging: int = STAGING,
         dtype: Any = float,
+        num_envs: int = 1,
         source: str | None = None,
         path: str | None = None,
         row: str | None = None,
     ):
         self.width = int(width)
+        if isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1:
+            raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
+        self.num_envs = num_envs
         self.staging = int(staging)
         self.dtype = dtype
         self.fields = tuple((str(n), int(w)) for n, w in fields)
         self.source = source
         self.path = path
         self.row = row
-        self.values = wp.zeros((self.staging, self.width), dtype=dtype)  # the staged rows' values
+        self._total_width = self.num_envs * self.width
+        self.values = wp.zeros((self.staging, self._total_width), dtype=dtype)  # the staged rows' values
         self.times = wp.zeros(self.staging, dtype=wp.float64)  # the staged rows' sim times
         self.counter = wp.zeros(1, dtype=int)  # rows written so far; advances IN the graph
         self.rows = 0  # rows the loop has committed: the host's count, which decides the drains
@@ -124,15 +155,19 @@ class History:
         with self._lock:  # one consistent readback; .numpy() syncs, so it's the last completed tick's rows
             return int(self.counter.numpy()[0]), self.times.numpy(), self.values.numpy()
 
-    def history(self) -> np.ndarray:
+    def history(self, *, env: int | None = None) -> np.ndarray:
         """Return every row, oldest first, as one structured array: ``t`` then each declared quantity, with the
         value's own type, ``rows["position"][:, 2]``.
-        """
-        return self._records(*self._rows(0, None))
 
-    def _records(self, times: np.ndarray, values: np.ndarray) -> np.ndarray:
+        Args:
+            env: Optional environment index to slice from a batched history. ``None`` keeps the
+                environment axis when ``num_envs > 1`` and drops it when ``num_envs == 1``.
+        """
+        return self._records(*self._rows(0, None), env=env)
+
+    def _records(self, times: np.ndarray, values: np.ndarray, *, env: int | None = None) -> np.ndarray:
         """The rows as one structured array: ``t`` then each declared quantity, with the value's own type."""
-        split = self._split(values)
+        split = self._split(values, env=env)
         dtype = [("t", np.float64)] + [(name, split[name].dtype, split[name].shape[1:]) for name, _ in self.fields]
         out = np.empty(len(times), dtype=dtype)
         out["t"] = times
@@ -165,36 +200,58 @@ class History:
             return np.empty(0, dtype=np.float64), np.empty((0, *values.shape[1:]), dtype=values.dtype)
         return np.concatenate([t for t, _ in parts]), np.concatenate([v for _, v in parts])
 
-    def _split(self, values: np.ndarray) -> dict[str, np.ndarray]:
-        """The rows' values as one array per declared quantity, ``(N,)`` for a width-1 quantity, else
-        ``(N, w, …)``: a struct's fields, or the declared slices of a flat row.
+    def _split(self, values: np.ndarray, *, env: int | None = None) -> dict[str, np.ndarray]:
+        """The rows' values as one array per declared quantity.
+
+        For ``num_envs == 1`` or an explicit ``env`` index, returns 1-D for a width-1 quantity and
+        trailing width axes otherwise. For ``num_envs > 1`` with ``env=None``, keeps the
+        environment axis second.
         """
+        if env is not None and (isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < self.num_envs)):
+            raise IndexError(f"env index {env!r} out of range for num_envs={self.num_envs}")
         n = len(values)
         out = {}
+        single = env is not None or self.num_envs == 1
+        idx = 0 if env is None else env
         if self._structured:
-            flat = values.reshape(n, self.width)
+            flat = values.reshape(n, self.num_envs, self.width)
             for name, _ in self.fields:
-                field = flat[name]  # (N, width, *shape)
-                out[name] = field[:, 0] if self.width == 1 else field
+                field = flat[name]  # (T, N, width, *shape)
+                if single:
+                    sliced = field[:, idx]
+                    out[name] = sliced[:, 0] if self.width == 1 else sliced
+                else:
+                    out[name] = field[:, :, 0] if self.width == 1 else field
         else:
-            flat = values.reshape(n, self._columns)
+            flat = values.reshape(n, self.num_envs, self._columns)
             col = 0
-            for name, w in self.fields:
-                out[name] = flat[:, col].copy() if w == 1 else flat[:, col : col + w].copy()
-                col += w
+            if single:
+                sel = flat[:, idx, :]
+                for name, w in self.fields:
+                    out[name] = sel[:, col].copy() if w == 1 else sel[:, col : col + w].copy()
+                    col += w
+            else:
+                for name, w in self.fields:
+                    out[name] = flat[:, :, col].copy() if w == 1 else flat[:, :, col : col + w].copy()
+                    col += w
         return out
 
-    def arrays(self, start: int = 0, stop: int | None = None) -> dict[str, np.ndarray]:
-        """The rows ``[start, stop)`` as one array per declared quantity, ``{"t": (N,), name: (N,) |
-        (N, w)}``, oldest first, straight off the rows with no per-row decode and the value's own type.
-        Width-1 quantities come back 1-D. ``N == 0`` before the first tick.
+    def arrays(self, start: int = 0, stop: int | None = None, *, env: int | None = None) -> dict[str, np.ndarray]:
+        """The rows ``[start, stop)`` as one array per declared quantity, oldest first, straight off the rows
+        with no per-row decode and the value's own type. Width-1 quantities drop their trailing axis.
+        ``T == 0`` before the first tick.
+
+        Args:
+            start: First row index to read.
+            stop: One past the last row index to read; ``None`` reads through the newest row.
+            env: Optional environment index to slice from a batched history.
         """
         times, values = self._rows(start, stop)
-        return {"t": times.copy(), **self._split(values)}
+        return {"t": times.copy(), **self._split(values, env=env)}
 
-    def history_arrays(self) -> dict[str, np.ndarray]:
+    def history_arrays(self, *, env: int | None = None) -> dict[str, np.ndarray]:
         """Every row as one array per declared quantity, as :meth:`arrays` over the whole run."""
-        return self.arrays()
+        return self.arrays(env=env)
 
 
 def _quantities(signal: Signal, width: int) -> tuple[tuple[str, int], ...]:
@@ -246,13 +303,15 @@ class Recorder:
         key = f"{path}/{signal.name}"
         if key in self.histories:
             raise ValueError(f"history {key!r} is already registered: one component writes {signal.name!r} once")
+        num_envs = int(signal.buffer.shape[0])
+        width = int(np.prod(signal.buffer.shape[1:], dtype=int)) if signal.buffer.ndim > 1 else 1
         src = signal.buffer if signal.buffer.ndim == 1 else signal.buffer.flatten()
-        width = int(src.shape[0])
         h = History(
             width,
             _quantities(signal, width),
             staging=self.staging,
             dtype=signal.type,
+            num_envs=num_envs,
             source=source,
             path=path,
             row=signal.name,
@@ -269,7 +328,27 @@ class Recorder:
             time: The tick's sim time on the device, the device clock's signal ``time``, which stamps each row.
         """
         for h, src in self._taps:
-            wp.launch(record_signal, dim=1, inputs=(src, time, h.staging, h.values, h.times, h.counter))
+            device = h.values.device
+            if h._total_width == 1:
+                wp.launch(
+                    record_signal,
+                    dim=1,
+                    inputs=(src, time, h.staging, h.values, h.times, h.counter),
+                    device=device,
+                )
+            else:
+                wp.launch(
+                    _record_values,
+                    dim=h._total_width,
+                    inputs=(src, h.staging, h.values, h.counter),
+                    device=device,
+                )
+                wp.launch(
+                    _record_meta,
+                    dim=1,
+                    inputs=(time, h.staging, h.times, h.counter),
+                    device=device,
+                )
 
     def commit(self) -> tuple[int, int] | None:
         """Count the row every history gained this tick, and drain the staging buffers when full.

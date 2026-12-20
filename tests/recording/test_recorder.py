@@ -47,7 +47,8 @@ def _body_history(staging: int = 4096) -> tuple[Recorder, Signal, History]:
 
 def _write(rec: Recorder, body: Signal, view: _FakeView) -> None:
     """Write `view` into the body's signal and record one row of every history, as a tick does."""
-    wp.launch(write_body, dim=1, inputs=(view.body_q, view.body_qd, 0), outputs=(body.buffer,))
+    idx = wp.array([0], dtype=wp.int32)
+    wp.launch(write_body, dim=1, inputs=(view.body_q, view.body_qd, idx), outputs=(body.buffer,))
     _record(rec)
 
 
@@ -91,7 +92,8 @@ def test_a_joints_history_reads_as_records_of_q_and_qd_of_the_joints_own_widths(
     h = rec.tap("vehicle", joint)
     jq = wp.array(np.array([9.9, 0.25], dtype=np.float32), dtype=float)  # the angle at index 1
     jqd = wp.array(np.array([9.9, 1.5], dtype=np.float32), dtype=float)
-    wp.launch(write_joint, dim=1, inputs=(jq, jqd, 1, 1, 1, 1), outputs=(joint.buffer,))
+    starts = wp.array([1], dtype=wp.int32)
+    wp.launch(write_joint, dim=1, inputs=(jq, jqd, starts, 1, starts, 1), outputs=(joint.buffer,))
     _record(rec)
     rec.commit()
     row = h.history()[-1]

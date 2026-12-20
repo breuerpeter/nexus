@@ -40,7 +40,7 @@ adds its torque into ``control.joint_f`` before ``step``, which steps the solver
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import newton
 import numpy as np
@@ -105,7 +105,7 @@ def make_solver(
     if name == "mujoco":
         mujoco_contacts = bool(use_mujoco_contacts)
         if use_mujoco_cpu is None:
-            cpu_backend = bool(model.device.is_cpu) and mujoco_contacts
+            cpu_backend = bool(model.device.is_cpu and getattr(model, "world_count", 1) <= 1) and mujoco_contacts
         else:
             if isinstance(use_mujoco_cpu, str):
                 raise TypeError(f"use_mujoco_cpu must be a bool or None, got {type(use_mujoco_cpu).__name__}")
@@ -114,6 +114,8 @@ def make_solver(
                 raise ValueError("use_mujoco_cpu=True requires a CPU model")
             if cpu_backend and not mujoco_contacts:
                 raise ValueError("use_mujoco_cpu=True requires use_mujoco_contacts=True")
+            if cpu_backend and getattr(model, "world_count", 1) > 1:
+                raise ValueError("use_mujoco_cpu=True requires a single-world model")
         det = _deterministic_mode(deterministic)
         solver = newton.solvers.SolverMuJoCo(
             model,
@@ -142,6 +144,8 @@ class NewtonPhysics:
         deterministic: wp.DeterministicMode | bool | str | None = None,
         base_index: int = 0,
         initial_joint_qd: Mapping[int, float] | None = None,
+        num_envs: int | None = None,
+        env_spacing: Sequence[float] = (3.0, 3.0, 0.0),
     ):
         self.cfg = cfg
         phys = cfg["physics"]
@@ -153,10 +157,15 @@ class NewtonPhysics:
             raise ValueError(
                 "physics.spawn['prespin'] is retired; pass initial_joint_qd=... or call set_initial_joint_qd(...)"
             )
+        if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
+            raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
 
         if model is not None:
             # Pre-built model: a test that builds its own model hands it over.
             self.model = model
+            world_count = max(int(getattr(self.model, "world_count", 1)), 1)
+            if num_envs is not None and world_count > 1 and num_envs != world_count:
+                raise ValueError(f"num_envs={num_envs} does not match model.world_count={world_count}")
         else:
             logger.info(f"Default warp device: {wp.get_device()}")
             builder = newton.ModelBuilder()
@@ -165,7 +174,13 @@ class NewtonPhysics:
             world.declare(builder)
             builder.add_ground_plane()
             add_scene(builder, cfg)  # scene USD -> builder, exactly as for the vehicle USD
-            vehicle_usd.build(builder)
+            if num_envs is not None and num_envs > 1:
+                vehicle_builder = newton.ModelBuilder()
+                vehicle_usd.build(vehicle_builder)
+                spacing = tuple(float(v) for v in env_spacing)
+                builder.replicate(vehicle_builder, num_envs, spacing=spacing)
+            else:
+                vehicle_usd.build(builder)
             # The world's gravity, the one value the inertial measurement unit reports too. add_usd resets the builder's gravity
             # from any PhysicsScene the USD holds, authored or not, so it is set after the last add.
             builder.gravity = (0.0, 0.0, -GRAVITY)
@@ -177,9 +192,10 @@ class NewtonPhysics:
             if vehicle_usd is not None:
                 vehicle_usd.model_debug_print(self.model)
 
+        self.num_envs = max(int(getattr(self.model, "world_count", 1)), 1) if num_envs is None else num_envs
         # A collapsed single body uses maximal coordinates, body_q, with no joint actuation; the articulated
         # vehicle uses generalized coordinates, joint_q, + the joint control buffer + contacts.
-        self.articulated = self.model.body_count > 1
+        self.articulated = self.model.body_count > self.num_envs
 
         solver_name = phys.get("solver", "mujoco")
         logger.info(f"physics solver: {solver_name}")
@@ -197,9 +213,9 @@ class NewtonPhysics:
         self.state0 = self.model.state()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
         self.state1 = self.model.state()
-        self.control = self.model.control() if self.articulated else None
+        self.control = self.model.control() if self.model.joint_dof_count > 0 else None
         # The plant's outputs, a PoseTwist per body and a struct per joint, which the state stage writes.
-        self.outputs = Outputs(self.model, self.state0)
+        self.outputs = Outputs(self.model, self.state0, num_envs=self.num_envs)
         self.collision_pipeline = (
             newton.CollisionPipeline(self.model, deterministic=self._deterministic) if self._newton_collide else None
         )
@@ -208,7 +224,11 @@ class NewtonPhysics:
         )
         if self.contacts is not None:
             self.collision_pipeline.collide(self.state0, self.contacts)
-        self._body_keys = leaf_keys([str(k) for k in self.model.body_label])
+        self._body_keys = (
+            list(self.outputs.body_keys)
+            if self.outputs.body_keys
+            else leaf_keys([str(k) for k in self.model.body_label])
+        )
         self.base_index = 0
         self.base_body = ""
         self.set_base_index(base_index)
@@ -221,9 +241,10 @@ class NewtonPhysics:
             self.set_initial_joint_qd(initial_joint_qd)
 
     def set_base_index(self, index: int) -> None:
-        """Select the base body index and update ``base_body``."""
-        if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < self.model.body_count):
-            raise ValueError(f"base_index {index!r} out of range for model with {self.model.body_count} bodies")
+        """Select the base body slot and update ``base_body``."""
+        limit = len(self._body_keys)
+        if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < limit):
+            raise ValueError(f"base_index {index!r} out of range for model with {limit} bodies")
         self.base_index = index
         self.base_body = self._body_keys[self.base_index]
 
@@ -283,20 +304,39 @@ class NewtonPhysics:
             Stage("state", "device", lambda tick: self.outputs.write(tick.state), writes=self.outputs.signals),
         ]
 
+    def _free_root_joints(self) -> list[int]:
+        """Return indices of all free root joints in the model, in model order."""
+        if self.model.joint_count == 0:
+            return []
+        parents = self.model.joint_parent.numpy()
+        types = self.model.joint_type.numpy()
+        free = int(newton.JointType.FREE)
+        return [j for j in range(len(parents)) if int(parents[j]) == -1 and int(types[j]) == free]
+
     def _spawn_single_body(self) -> None:
-        """Place a single rigid body, in maximal coords, in free flight at ``spawn['pos']``, zero velocity.
+        """Place single rigid bodies, in maximal coords, in free flight at ``spawn['pos']``, zero velocity.
         ``attitude`` ``'flip'`` applies the 180°-about-X, ``[1,0,0,0]`` as an x, y, z, w quaternion, that flips
         an FRD body, body +z down, upright in the world, so thrust along −body z goes to world +z: the
         standard framework placement for FRD vehicles.
         """
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
         bq = self.state0.body_q.numpy()
-        bq[0, 0:3] = self.spawn_cfg["pos"]
-        if self.spawn_cfg.get("attitude", "flip") == "flip":
-            bq[0, 3:7] = [1.0, 0.0, 0.0, 0.0]
+        target = np.asarray(self.spawn_cfg["pos"], dtype=bq.dtype)
+        indices = (
+            self.outputs._bodies[self.base_index][1].numpy().tolist()
+            if 0 <= self.base_index < len(self.outputs._bodies)
+            else list(range(self.num_envs))
+        )
+        origin = bq[indices[0], 0:3].copy()
+        flip = self.spawn_cfg.get("attitude", "flip") == "flip"
+        for idx in indices:
+            bq[idx, 0:3] = target + (bq[idx, 0:3] - origin)
+            if flip:
+                bq[idx, 3:7] = [1.0, 0.0, 0.0, 0.0]
         self.state0.body_q.assign(bq)
         bqd = self.state0.body_qd.numpy()
-        bqd[0, :] = 0.0
+        for idx in indices:
+            bqd[idx, :] = 0.0
         self.state0.body_qd.assign(bqd)
 
     def _spawn_articulated(self) -> None:
@@ -307,7 +347,16 @@ class NewtonPhysics:
         """
         jq = self.model.joint_q.numpy().copy()
         jqd = self.model.joint_qd.numpy().copy()
-        jq[0:3] = self.spawn_cfg["pos"]  # reposition the free-joint base; keep the authored orientation
+        free_roots = self._free_root_joints()
+        if free_roots:
+            q_starts = self.model.joint_q_start.numpy()
+            origin = jq[int(q_starts[free_roots[0]]) : int(q_starts[free_roots[0]]) + 3].copy()
+            target = np.asarray(self.spawn_cfg["pos"], dtype=jq.dtype)
+            for root in free_roots:
+                q0 = int(q_starts[root])
+                jq[q0 : q0 + 3] = target + (jq[q0 : q0 + 3] - origin)
+        else:
+            jq[0:3] = self.spawn_cfg["pos"]
         jqd[:] = 0.0
         for d, velocity in self._initial_joint_qd.items():
             jqd[d] = velocity
@@ -316,12 +365,17 @@ class NewtonPhysics:
         newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
 
     def _settle(self) -> None:
-        """Step physics with zero forces until the body settles to rest at the
+        """Step physics with zero forces until every environment's base body settles to rest at the
         start origin, so PX4 establishes lockstep / Global
         Positioning System (GPS) origin at the resting pose, not the start height.
         """
         if self.collision_pipeline is not None and self.contacts is None:
             self.contacts = self.collision_pipeline.contacts()
+        base_indices = (
+            self.outputs._bodies[self.base_index][1].numpy().tolist()
+            if 0 <= self.base_index < len(self.outputs._bodies)
+            else [self.base_index]
+        )
         linear_vel = float("inf")
         for i in range(STABILIZE_MAX_STEPS):
             self.state0.clear_forces()
@@ -331,7 +385,7 @@ class NewtonPhysics:
             self.state0.assign(self.state1)
             wp.synchronize()
             body_qd = self.state0.body_qd.numpy()
-            linear_vel = np.linalg.norm(body_qd[self.base_index, :3])
+            linear_vel = float(max(np.linalg.norm(body_qd[idx, :3]) for idx in base_indices))
             if i > STABILIZE_MIN_STEPS and linear_vel < STABILIZE_VEL_THRESHOLD:
                 logger.info(f"Stabilized after {i + 1} steps (vel={linear_vel:.4f} m/s)")
                 return

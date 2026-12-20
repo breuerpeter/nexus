@@ -72,15 +72,27 @@ class Signal:
         """Whether the signal's buffer lives on the device: its type is a Warp struct or value type."""
         return wp.types.type_is_struct(self.type) or wp.types.type_is_value(self.type)
 
-    def read(self) -> Any:
-        """The signal's value on the host, typed by the signal: a device buffer without its leading axis of one,
-        as an instance of its struct, ``read().position``, or as an array of its other axes, and the object a host
-        buffer holds. A device value is a copy, which later writes leave alone. A list input reads one value per
-        writer, or its default when no component writes the signal.
+    @property
+    def num_envs(self) -> int:
+        """Leading batch axis size for a device signal, or ``1`` for a host signal."""
+        return self.shape[0] if self.device and self.shape else 1
+
+    def read(self, env: int | None = None) -> Any:
+        """Read the signal's value on the host, typed by the signal.
+
+        For a single-environment device buffer or when ``env`` picks one environment, drops the
+        leading axis and returns one struct instance or a NumPy array copy of the trailing axes.
+        For a batched device buffer with ``env=None``, returns a list of struct instances or a
+        batched NumPy array copy. A host buffer returns its stored object, and a list input returns
+        one value per writer or its default when unwritten.
+
+        Args:
+            env: Optional environment index to slice from a batched device buffer. ``None`` drops a
+                leading axis of ``1`` and keeps ``N > 1``.
         """
         if typing.get_origin(self.type) is list:
-            return [_value(buffer) for buffer in self.buffer] if self.buffer else self.default
-        return _value(self.buffer)
+            return [_value(buffer, env=env) for buffer in self.buffer] if self.buffer else self.default
+        return _value(self.buffer, env=env)
 
     def write(self, value: Any) -> None:
         """Write the signal's value from the host, in place: a device buffer takes a copy of ``value``, an
@@ -99,15 +111,55 @@ class Signal:
         return wp.zeros(self.shape, dtype=self.type) if self.device else HostBuffer()
 
 
-def _value(buffer: Any) -> Any:
-    """A buffer's value on the host: the first element of a Warp array, as a struct instance or a copy of its
-    array, since Warp's ``numpy()`` shares a buffer's memory on the CPU device, or the object a host buffer holds.
+def _value(buffer: Any, env: int | None = None) -> Any:
+    """Copy a buffer's value to the host.
+
+    Drops the leading axis when the caller passes ``env`` or when the leading batch axis has size ``1``, and
+    returns all ``N`` entries when ``env is None`` and ``buffer.shape[0] > 1``. Always copies Warp
+    arrays because ``numpy()`` shares memory on the CPU device.
     """
     if not isinstance(buffer, wp.array):
         return buffer.value
+    if env is not None:
+        if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < buffer.shape[0]):
+            raise IndexError(f"env index {env!r} out of range for batch size {buffer.shape[0]}")
     if wp.types.type_is_struct(buffer.dtype):
-        return buffer.list()[0]
-    return buffer.numpy()[0].copy()
+        items = buffer.list()
+        if env is not None:
+            return items[env]
+        return items[0] if buffer.shape[0] == 1 else items
+    arr = buffer.numpy()
+    if env is not None:
+        return arr[env].copy()
+    return arr[0].copy() if buffer.shape[0] == 1 else arr.copy()
+
+
+def as_env_ids(env_ids: Any, *, device: Any = None) -> wp.array | None:
+    """Normalize an environment index selector to a 1-D ``wp.int32`` array, or ``None`` for all.
+
+    Accepts ``None``, a Warp array, a PyTorch tensor, or any NumPy array or Python integer sequence.
+
+    Args:
+        env_ids: Environment indices to reset, or ``None`` for every environment.
+        device: Target Warp device; defaults to the active device.
+
+    Returns:
+        A contiguous 1-D ``wp.int32`` Warp array on ``device``, or ``None`` if ``env_ids`` is ``None``.
+    """
+    if env_ids is None:
+        return None
+    target = wp.get_device(device)
+    if isinstance(env_ids, wp.array):
+        if env_ids.dtype == wp.int32 and env_ids.ndim == 1 and env_ids.device == target:
+            return env_ids
+        return wp.array(env_ids.numpy().astype(np.int32).reshape(-1), dtype=wp.int32, device=target)
+    if hasattr(env_ids, "detach") and hasattr(env_ids, "int"):
+        tensor = env_ids.detach().reshape(-1).int().contiguous()
+        if target.is_cuda and getattr(tensor, "is_cuda", False) and (tensor.device.index or 0) == target.ordinal:
+            return wp.from_torch(tensor, dtype=wp.int32)
+        return wp.array(tensor.cpu().numpy().astype(np.int32), dtype=wp.int32, device=target)
+    arr = np.asarray(env_ids, dtype=np.int32).reshape(-1)
+    return wp.array(arr, dtype=wp.int32, device=target)
 
 
 def _device_list(signal: Signal) -> bool:
@@ -208,10 +260,10 @@ def _declared(ring: list[Bound]) -> tuple[dict, dict]:
                     )
                 if signal.device and signal.shape is None:
                     raise ValueError(f"{_owner(bound)} declares the device signal {signal.name!r} with no shape")
-                if signal.device and signal.shape[0] != 1:
+                if signal.device and (len(signal.shape) == 0 or any(n < 1 for n in signal.shape)):
                     raise ValueError(
-                        f"{_owner(bound)} declares the device signal {signal.name!r} with shape {signal.shape}: a "
-                        "device signal's leading axis is one, which a read drops"
+                        f"{_owner(bound)} declares the device signal {signal.name!r} with shape {signal.shape}: every "
+                        "axis of a device signal, including its leading batch axis, must be at least one"
                     )
                 table.setdefault(signal.name, []).append((bound, signal))
     return writes, reads
@@ -309,13 +361,19 @@ def _check(writer: Bound, output: Signal, bound: Bound, signal: Signal, expected
     if output.device and not _fits(output.shape, signal.shape or ()):
         raise ValueError(
             f"{_owner(writer)} writes {name!r} with shape {output.shape}, and {_owner(bound)} reads "
-            f"{signal.name!r} as {signal.shape}: a reader reads the leading part of its writer's buffer"
+            f"{signal.name!r} as {signal.shape}: leading batch axes must match and a reader reads the "
+            "leading part of its writer's trailing axes"
         )
 
 
 def _fits(written: tuple[int, ...], read: tuple[int, ...]) -> bool:
-    """Whether a reader of shape ``read`` takes the leading part of a buffer of shape ``written``."""
-    return len(written) == len(read) and all(w >= r for w, r in zip(written, read, strict=True))
+    """Whether ``read`` matches ``written`` on the leading batch axis and fits within each trailing axis."""
+    return (
+        len(written) == len(read)
+        and len(written) > 0
+        and written[0] == read[0]
+        and all(w >= r for w, r in zip(written[1:], read[1:], strict=True))
+    )
 
 
-__all__ = ["HostBuffer", "Signal", "wire"]
+__all__ = ["HostBuffer", "Signal", "as_env_ids", "wire"]

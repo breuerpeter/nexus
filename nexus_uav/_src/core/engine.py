@@ -77,6 +77,7 @@ class TickEngine:
         recorder: Recorder | None = None,
         exchange_timeout: float = 2.0,
         physics_substeps: int = 1,
+        num_envs: int | None = None,
     ) -> None:
         self.clock = clock
         self.physics = physics
@@ -92,6 +93,10 @@ class TickEngine:
         self.recorder = recorder
         self.exchange_timeout = exchange_timeout
         self.physics_substeps = int(physics_substeps)
+        raw_envs = getattr(physics, "num_envs", 1) if num_envs is None else num_envs
+        if isinstance(raw_envs, bool) or not isinstance(raw_envs, int) or raw_envs < 1:
+            raise ValueError(f"num_envs must be an integer >= 1, got {raw_envs!r}")
+        self.num_envs = raw_envs
 
         self._paths: dict[int, str] = {id(physics): "vehicle"}
         self.signals: dict[str, Signal] = {}
@@ -260,6 +265,7 @@ class TickEngine:
             timeout=self.exchange_timeout,
             base=getattr(self.physics, "base_index", 0),
             control=getattr(self.physics, "control", None),
+            num_envs=self.num_envs,
         )
         self._device_clock.set(tick.t)
         self.ring, self.segments, self.captured = ring, segments, captured
@@ -299,6 +305,14 @@ class TickEngine:
     def poll_stages(self, waiting: Sequence[Component]) -> list[Stage]:
         """Return host stages owned by ``waiting`` components for peer attachment polling."""
         return [b.stage for b in self.ring if b.stage.kind == "host" and any(b.component is c for c in waiting)]
+
+    def reset_envs(self, env_ids: Any = None) -> None:
+        """Reset per-environment state on physics when supported and every component in ring order."""
+        reset_physics = getattr(self.physics, "on_reset", None)
+        if callable(reset_physics):
+            reset_physics(env_ids)
+        for component in self.components():
+            component.on_reset(env_ids)
 
     def release(self) -> None:
         """Release execution-only state (ring, segments, graphs, tick, owners) after teardown."""

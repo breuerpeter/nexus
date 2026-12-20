@@ -850,7 +850,7 @@ class RerunRecordingSink:
                 fields = getattr(h, "fields", None)
                 if not fields:
                     continue  # no declared schema: nothing to plot
-                arrays = h.arrays(start, stop)
+                arrays = h.arrays(start, stop, env=0) if getattr(h, "num_envs", 1) > 1 else h.arrays(start, stop)
                 if np.asarray(arrays["t"]).size == 0:
                     continue
                 # The tab tree groups a history by its instance's path, the writer's for a component's signal.

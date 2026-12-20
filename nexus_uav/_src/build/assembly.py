@@ -80,12 +80,14 @@ def declared_elements(
     data = read_stage(source)
     all_specs = specs if specs is not None else resolve_components(data, components)
     elements = [spec for spec in all_specs if spec.role in ELEMENT_ROLES]
+    num_envs = int(getattr(physics, "num_envs", 1))
     base_ctx = (
-        build_ctx.with_model(physics.model)
+        build_ctx.with_model(physics.model, num_envs=num_envs)
         if build_ctx is not None
         else BuildContext(
             stage=data.stage,
             model=physics.model,
+            num_envs=num_envs,
             run_instance=instance,
         )
     )
@@ -154,10 +156,13 @@ def assemble(
         if stage_data is not None
         else read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd_path)
     )
+    num_envs = int(getattr(physics, "num_envs", 1))
     model_ctx = (
-        build_ctx.with_model(physics.model)
+        build_ctx.with_model(physics.model, num_envs=num_envs)
         if build_ctx is not None
-        else BuildContext(stage=data.stage, model=physics.model, run_instance=instance, vehicle_file=usd_path)
+        else BuildContext(
+            stage=data.stage, model=physics.model, num_envs=num_envs, run_instance=instance, vehicle_file=usd_path
+        )
     )
     resolved_seedtree = seedtree if seedtree is not None else SeedTree(cfg.get("seed", 42))
     resolved_specs = specs if specs is not None else resolve_components(data, components)
@@ -517,6 +522,7 @@ def build_loop(
             connections=links,
             preroll_timeout=preroll_timeout,
             max_steps=max_steps,
+            num_envs=int(getattr(a.physics, "num_envs", 1)),
             settings=settings,
         )
     except BaseException:
