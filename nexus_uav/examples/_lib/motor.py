@@ -34,7 +34,7 @@ def motor_time_constant(model, rotors) -> float:
 
     Args:
         model: The finalized articulated model, for each rotor's spin inertia.
-        rotors: The rotors the vehicle declares, the ``VehicleUsd``'s ``rotors()``, each with its own values.
+        rotors: The rotors the vehicle declares, from :func:`nexus_uav._src.vehicle.rotors.rotors`, each with its own values.
 
     Returns:
         The time constant, averaged over the rotors.

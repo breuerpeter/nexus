@@ -16,7 +16,7 @@ from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
 from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
 from nexus_uav._src.scene import world
-from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, hover_joint_velocities, rotors
+from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, hover_joint_velocities, rotor_of, rotors
 from tests.vehicle import quad
 
 pytestmark = pytest.mark.usefixtures("warp_cpu")
@@ -111,19 +111,39 @@ def test_newton_physics_validates_base_index_and_initial_joint_qd_bounds(tmp_pat
 
 
 def test_hover_joint_velocities_matches_analytical_equilibrium(tmp_path):
-    """``hover_joint_velocities`` computes ``sqrt(m * g / (n * ct)) / RPM_PER_RADS`` per rotor degree of freedom."""
-    path = quad.author(tmp_path / "quad.usda")
+    """``hover_joint_velocities`` maps each rotor's exact degree-of-freedom index to its equilibrium speed."""
+    path = quad.author(tmp_path / "quad.usda", odd_ct=2 * quad.LIFT_CT)
     vusd = VehicleUsd({"usd_path": str(path)})
     declared = rotors(vusd)
-    physics = NewtonPhysics(vehicle_usd=vusd, cfg={"physics": {"dt": 0.004, "solver": "mujoco", "contacts": False}})
+    physics = NewtonPhysics(
+        vehicle_usd=vusd,
+        cfg={
+            "physics": {
+                "dt": 0.004,
+                "solver": "mujoco",
+                "contacts": False,
+                "spawn": {"pos": (0.0, 0.0, 2.0), "attitude": "native"},
+            }
+        },
+    )
 
     velocities = hover_joint_velocities(physics.model, declared)
     mass = float(physics.model.body_mass.numpy().sum())
-    expected = float(np.sqrt(mass * world.GRAVITY / len(declared) / declared[0].propeller["ct"]) / RPM_PER_RADS)
+    expected = {
+        rotor_of(physics.model, rotor.body)[0]: float(
+            np.sqrt(mass * world.GRAVITY / len(declared) / rotor.propeller["ct"]) / RPM_PER_RADS
+        )
+        for rotor in declared
+    }
 
-    assert len(velocities) == len(declared)
-    for omega in velocities.values():
-        assert omega == pytest.approx(expected, rel=1e-5)
+    assert set(velocities) == set(expected)
+    assert len({round(v, 4) for v in expected.values()}) == 2
+    physics.set_initial_joint_qd(velocities)
+    state = physics.reset()
+    jqd = state.joint_qd.numpy()
+    for dof, omega in expected.items():
+        assert velocities[dof] == pytest.approx(omega, rel=1e-5)
+        assert jqd[dof] == pytest.approx(omega, rel=1e-5)
 
     with pytest.raises(ValueError, match="at least one rotor"):
         hover_joint_velocities(physics.model, ())

@@ -87,7 +87,7 @@ def build_sampling_mpc_loop(
         # The Rerun sink logs the articulated plant, whose model carries the slalom's cost-only pillar
         # capsules: the scene shows the vehicle, its props turning with its rotor joints, + the pillars.
         sink = build_rerun_sink(
-            physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
+            physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
                 "goal_w": goal_w, "spawn": spawn, "num_rollouts": num_rollouts, "max_steps": max_steps,

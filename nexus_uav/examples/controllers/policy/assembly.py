@@ -113,7 +113,7 @@ def build_policy_loop(
         from nexus_uav._src.logging import build_rerun_sink
 
         sink = build_rerun_sink(
-            physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
+            physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
                 "policy_path": policy_path, "goal_w": goal_w, "thrust_to_weight": thrust_to_weight,
