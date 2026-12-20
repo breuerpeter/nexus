@@ -76,7 +76,7 @@ def build_policy_loop(
     robot_mass = float(np.sum(physics.model.body_mass.numpy()))
     # Base-body principal inertia diag for the CTBR inner rate loop, τ = I·gain·Δω, read from the
     # model so the loop is inertia-correct, exactly as training reads it, in goto_env.__init__.
-    base_inertia = np.asarray(physics.model.body_inertia.numpy())[0].reshape(3, 3)
+    base_inertia = np.asarray(physics.model.body_inertia.numpy()[physics.base_index]).reshape(3, 3)
     inertia_diag = (float(base_inertia[0, 0]), float(base_inertia[1, 1]), float(base_inertia[2, 2]))
     logger.info(f"policy-loop: robot_mass={robot_mass:.4f} kg, inertia_diag={inertia_diag}, goal={tuple(goal_w)}")
 

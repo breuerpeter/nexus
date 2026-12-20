@@ -77,7 +77,7 @@ def build_acados_loop(
     logger.info(f"acados-loop: mass={mass:.4f} kg")
     controller = AcadosNMPCController(
         mass=mass, inertia=base_inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs,
-        rotors=rotors, dt=dt,
+        rotors=declared_rotors, dt=dt,
     )  # fmt: skip
 
     if sink is None and rerun:

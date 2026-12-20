@@ -331,7 +331,7 @@ class NewtonPhysics:
             self.state0.assign(self.state1)
             wp.synchronize()
             body_qd = self.state0.body_qd.numpy()
-            linear_vel = np.linalg.norm(body_qd[0, :3])
+            linear_vel = np.linalg.norm(body_qd[self.base_index, :3])
             if i > STABILIZE_MIN_STEPS and linear_vel < STABILIZE_VEL_THRESHOLD:
                 logger.info(f"Stabilized after {i + 1} steps (vel={linear_vel:.4f} m/s)")
                 return

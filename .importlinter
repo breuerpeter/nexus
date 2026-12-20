@@ -124,6 +124,7 @@ type = forbidden
 as_packages = False
 allow_indirect_imports = True
 source_modules =
+    nexus_uav._src.physics
     nexus_uav._src.physics.**
 forbidden_modules =
     nexus_uav._src.vehicle

@@ -48,3 +48,39 @@ def test_with_the_acados_extra_not_installed_the_example_names_the_extra(tmp_pat
     run = _run_example(tmp_path)
 
     assert (run.returncode != 0, "nexus-uav[acados]" in run.stdout + run.stderr) == (True, True)
+
+
+def test_build_acados_loop_passes_declared_rotor_list_and_hover_spin(tmp_path, monkeypatch, warp_cpu):
+    """``build_acados_loop`` hands ``AcadosNMPCController`` the declared ``Rotor`` list and sets hover velocities."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav.examples.controllers.acados_nmpc.controller as ctrl_mod
+    from nexus_uav._src.build.assembly import build_scenario
+    from nexus_uav._src.core.interfaces import Component
+    from nexus_uav._src.physics.vehicle import VehicleUsd
+    from nexus_uav._src.vehicle.rotors import Rotor
+    from nexus_uav.examples.controllers.acados_nmpc.assembly import build_acados_loop
+    from tests.vehicle import quad
+
+    captured: dict = {}
+
+    class _StubController(Component):
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def stages(self):
+            return []
+
+    monkeypatch.setattr(ctrl_mod, "AcadosNMPCController", _StubController)
+
+    path = quad.author(tmp_path / "quad.usda")
+    cfg = build_scenario()
+    cfg["physics"]["force_cpu"] = True
+    loop = build_acados_loop(cfg, vehicle_usd=VehicleUsd({"usd_path": str(path)}), max_steps=1)
+    loop.close()
+
+    assert isinstance(captured["rotors"], list)
+    assert len(captured["rotors"]) == 4
+    assert all(isinstance(r, Rotor) for r in captured["rotors"])
+    assert len(loop.physics._initial_joint_qd) == 4

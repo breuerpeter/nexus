@@ -148,7 +148,13 @@ def test_world_origin_and_derive_do_not_leak_world_zero_into_world_one():
     assert world.origin(builder) is None
     world.derive(builder)
     assert builder.current_world not in builder.custom_attributes[world.FIELD].values
+    # Giving world 1 its own origin derives world 1's magnetic field even though world 0 already has one.
+    builder.custom_attributes[world.ORIGIN].values[builder.current_world] = wp.vec3d(-33.87, 151.21, 5.0)
+    world.derive(builder)
+    w1_field = builder.custom_attributes[world.FIELD].values.get(builder.current_world)
     builder.end_world()
 
     assert w0_origin == pytest.approx((47.6, -122.3, 10.0))
     assert w0_field is not None
+    assert w1_field is not None
+    assert not np.allclose(tuple(w1_field), tuple(w0_field))
