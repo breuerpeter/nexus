@@ -958,21 +958,47 @@ class RerunRecordingSink:
             block: list[
                 tuple[str, str, str | None, tuple, dict[str, np.ndarray], dict[int, dict[str, np.ndarray]]]
             ] = []
+            primary_world = self._visible_worlds[0] if self._visible_worlds else 0
             for key, h in histories.items():
                 fields = getattr(h, "fields", None)
                 if not fields:
                     continue  # no declared schema: nothing to plot
                 h_envs = int(getattr(h, "num_envs", 1))
-                arrays = h.arrays(start, stop, env=0) if h_envs > 1 else h.arrays(start, stop)
-                if np.asarray(arrays["t"]).size == 0:
-                    continue
                 per_world_arrays: dict[int, dict[str, np.ndarray]] = {}
-                if key.startswith("vehicle/body/") and self._visible_worlds is not None:
-                    for w in self._visible_worlds:
-                        if h_envs > 1 and 0 <= w < h_envs:
-                            per_world_arrays[w] = h.arrays(start, stop, env=w)
-                        elif h_envs == 1 and w == 0:
-                            per_world_arrays[0] = arrays
+                if h_envs > 1:
+                    primary = primary_world if 0 <= primary_world < h_envs else 0
+                    if key.startswith("vehicle/body/") and self._visible_worlds is not None:
+                        # Read the batched history once and materialize compact copies for only the selected worlds,
+                        # releasing the full (T, N, ...) allocation before moving on.
+                        full = h.arrays(start, stop)
+                        t_arr = np.array(full["t"], copy=True)
+                        if t_arr.size == 0:
+                            continue
+
+                        def _slice_env(env_idx: int, _full=full, _t=t_arr) -> dict[str, np.ndarray]:
+                            return {
+                                "t": _t,
+                                **{k: np.array(v[:, env_idx], copy=True) for k, v in _full.items() if k != "t"},
+                            }
+
+                        for w in self._visible_worlds:
+                            if 0 <= w < h_envs and w not in per_world_arrays:
+                                per_world_arrays[w] = _slice_env(w)
+                        arrays = per_world_arrays.get(primary) or _slice_env(primary)
+                    else:
+                        arrays = h.arrays(start, stop, env=primary)
+                        if np.asarray(arrays["t"]).size == 0:
+                            continue
+                else:
+                    arrays = h.arrays(start, stop)
+                    if np.asarray(arrays["t"]).size == 0:
+                        continue
+                    if (
+                        key.startswith("vehicle/body/")
+                        and self._visible_worlds is not None
+                        and 0 in self._visible_worlds
+                    ):
+                        per_world_arrays[0] = arrays
                 # The tab tree groups a history by its instance's path, the writer's for a component's signal.
                 # The plant's outputs name their instance in the signal, `body/<label>`, so their key is it.
                 path = key if "/" in (getattr(h, "row", None) or "") else getattr(h, "path", None) or key
@@ -1057,13 +1083,13 @@ class RerunRecordingSink:
         on bodies as ``InstancePoses3D`` columns, in debug mode each body's frame instead, and the
         flown path's segments.
         """
-        rows = [bodies.get(label) for label in self._body_labels]
         primary_bodies = (
             bodies_by_world.get(self._visible_worlds[0], bodies)
             if (self._visible_worlds and bodies_by_world)
             else bodies
         )
-        base = primary_bodies.get(self._body_labels[self._base]) if 0 <= self._base < len(self._body_labels) else None
+        rows = [primary_bodies.get(label) for label in self._body_labels]
+        base = rows[self._base] if 0 <= self._base < len(rows) else None
         if base is None:
             return
         t = base["t"]

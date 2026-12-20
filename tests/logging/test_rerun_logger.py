@@ -494,7 +494,8 @@ def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp
                     pose_counts.append(len(row))
     assert pose_counts == [2, 2]
 
-    # write_block with explicit visible_worlds=[1, 3] poses worlds 1 and 3 from their own histories.
+    # write_block with explicit visible_worlds=[1, 3] reads the batched history once, poses worlds 1 and 3
+    # in InstancePoses3D, and aligns scalars, base Transform3D, and debug axes on primary world 1.
     class _MultiWorldHistory:
         fields = (("position", 3), ("orientation", 4))
         row = "body/body"
@@ -502,25 +503,46 @@ def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp
         source = None
         num_envs = 4
 
-        def arrays(self, start=0, stop=None, *, env=0):
-            return {
-                "t": np.array([0.0, 0.02], dtype=np.float64),
-                "position": np.array([[10.0 * env, 1.0, 2.0], [10.0 * env + 0.5, 1.0, 2.0]], dtype=np.float32),
-                "orientation": np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
-            }
+        def __init__(self):
+            self.calls = 0
 
+        def arrays(self, start=0, stop=None, *, env=None):
+            self.calls += 1
+            pos_all = np.stack(
+                [
+                    np.array([[10.0 * e, 1.0, 2.0], [10.0 * e + 0.5, 1.0, 2.0]], dtype=np.float32)
+                    for e in range(self.num_envs)
+                ],
+                axis=1,
+            )
+            quat_all = np.broadcast_to(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (2, self.num_envs, 4)).copy()
+            t_arr = np.array([0.0, 0.02], dtype=np.float64)
+            if env is not None:
+                return {"t": t_arr, "position": pos_all[:, env], "orientation": quat_all[:, env]}
+            return {"t": t_arr, "position": pos_all, "orientation": quat_all}
+
+    hist = _MultiWorldHistory()
     block_rrd = str(tmp_path / "swarm_block.rrd")
     rl_block = RerunRecordingSink(model, serve=False, record_to_rrd=block_rrd, visible_worlds=[1, 3])
-    rl_block.write_block({"vehicle/body/body": _MultiWorldHistory()}, 0)
+    rl_block.write_block({"vehicle/body/body": hist}, 0)
     rl_block.close()
+    assert hist.calls == 1
 
     block_translations = []
+    scalar_positions = []
+    base_translations = []
     for c in RrdReader(block_rrd).stream():
         batch = c.to_record_batch()
         if c.entity_path == "/sim/model/shapes/shape_0" and "InstancePoses3D:translations" in batch.schema.names:
             for row in batch.column("InstancePoses3D:translations").to_pylist():
                 if row:
                     block_translations.append(row)
+        if c.entity_path == "/sim/vehicle/body/body/position" and "Scalars:scalars" in batch.schema.names:
+            scalar_positions.extend(batch.column("Scalars:scalars").to_pylist())
+        if c.entity_path == "/sim/vehicle/body" and "Transform3D:translation" in batch.schema.names:
+            base_translations.extend(batch.column("Transform3D:translation").to_pylist())
     assert len(block_translations) == 2
     np.testing.assert_allclose(block_translations[0], [[10.0, 1.0, 2.0], [30.0, 1.0, 2.0]], atol=1e-5)
     np.testing.assert_allclose(block_translations[1], [[10.5, 1.0, 2.0], [30.5, 1.0, 2.0]], atol=1e-5)
+    np.testing.assert_allclose(scalar_positions[0], [10.0, 1.0, 2.0], atol=1e-5)
+    np.testing.assert_allclose(base_translations[0], [[10.0, 1.0, 2.0]], atol=1e-5)
