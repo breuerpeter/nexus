@@ -202,7 +202,7 @@ def build_from_launch(
         logs = run_folder(run_dir)
         # The run numbers every address its declared peers use from one instance; with none, an autopilot started
         # elsewhere dials instance 0's.
-        claim = instance.claim(spec.cls for spec in declared) if declared else None
+        claim = instance.claim_instance(spec.cls for spec in declared) if declared else None
         run_instance = claim.instance if claim is not None else 0
         resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
         base_ctx = BuildContext(

@@ -8,13 +8,13 @@ finds the agent's topics on the Data Distribution Service (DDS).
 from __future__ import annotations
 
 import re
-import socket
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
+from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.pins import PeerPin
 
 from . import AGENT_PORT
@@ -106,9 +106,4 @@ class XrceAgent(ContainerPeer):
     @staticmethod
     def instance_free(instance: int) -> bool:
         """Whether ``instance`` is free for the agent: no process holds its port."""
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            try:
-                s.bind(("0.0.0.0", AGENT_PORT + instance))
-            except OSError:
-                return False
-        return True
+        return port_free("0.0.0.0", AGENT_PORT + instance, proto="udp")

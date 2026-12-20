@@ -1,0 +1,148 @@
+"""Contract tests for :mod:`nexus_uav._src.peers.instance`."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+import nexus_uav._src.peers.containers as containers
+from nexus_uav._src.peers.instance import InstanceClaim, claim_instance, lock_dir, port_free
+from nexus_uav._src.peers.px4_sitl import OFFBOARD_PORT
+from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+
+
+def test_default_lock_dir_uses_system_tempdir(monkeypatch):
+    """Without ``$NEXUS_INSTANCE_LOCK_DIR``, locks live under ``<tempdir>/nexus/instances``."""
+    monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
+    assert lock_dir() == Path(tempfile.gettempdir()) / "nexus" / "instances"
+
+
+def test_two_claims_under_different_homes_get_distinct_instances(tmp_path):
+    """Two processes with different home folders share the temp lock directory and claim instances 0 and 1."""
+    # Point TMPDIR at a fresh folder under tmp_path so the default tempdir path runs hermetically.
+    shared_tmp = tmp_path / "shared-tmp"
+    shared_tmp.mkdir()
+    ready = tmp_path / "first-claimed"
+    release = tmp_path / "release-first"
+
+    holder_code = (
+        "import os, pathlib, time\n"
+        "from nexus_uav._src.peers.instance import claim_instance\n"
+        "with claim_instance() as c:\n"
+        f"    tmp = pathlib.Path({str(ready)!r} + '.tmp')\n"
+        "    tmp.write_text(str(c.instance))\n"
+        f"    os.replace(tmp, {str(ready)!r})\n"
+        f"    while not pathlib.Path({str(release)!r}).exists():\n"
+        "        time.sleep(0.02)\n"
+    )
+    second_code = (
+        "from nexus_uav._src.peers.instance import claim_instance\nwith claim_instance() as c:\n    print(c.instance)\n"
+    )
+
+    base_env = {k: v for k, v in os.environ.items() if k != "NEXUS_INSTANCE_LOCK_DIR"}
+    env_a = {**base_env, "TMPDIR": str(shared_tmp), "HOME": str(tmp_path / "home-a")}
+    env_b = {**base_env, "TMPDIR": str(shared_tmp), "HOME": str(tmp_path / "home-b")}
+
+    proc_a = subprocess.Popen(
+        [sys.executable, "-c", holder_code], env=env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready.exists() and time.monotonic() < deadline:
+            if proc_a.poll() is not None:
+                pytest.fail(f"holder exited early: {proc_a.stderr.read()}")
+            time.sleep(0.02)
+        assert ready.exists(), "first process never claimed an instance"
+        first_instance = int(ready.read_text())
+
+        res_b = subprocess.run(
+            [sys.executable, "-c", second_code], env=env_b, capture_output=True, text=True, check=True
+        )
+        second_instance = int(res_b.stdout.strip())
+    finally:
+        release.write_text("done")
+        proc_a.wait(timeout=10.0)
+
+    assert (first_instance, second_instance) == (0, 1)
+    assert (shared_tmp / "nexus" / "instances" / "0.lock").exists()
+    assert (shared_tmp / "nexus" / "instances" / "1.lock").exists()
+
+
+def test_claim_instance_releases_lock_if_peer_probe_raises(monkeypatch, tmp_path):
+    """If ``instance_free`` raises during claiming, the lock file closes immediately instead of leaking."""
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _ExplodingPeer:
+        @staticmethod
+        def instance_free(instance: int) -> bool:
+            raise RuntimeError(f"probe failed on {instance}")
+
+    with pytest.raises(RuntimeError, match="probe failed on 0"):
+        claim_instance([_ExplodingPeer])
+
+    with claim_instance() as claimed:
+        assert claimed.instance == 0
+
+
+def test_port_free_probes_both_tcp_and_udp_and_validates_inputs():
+    """``port_free`` detects active Transmission Control Protocol (TCP) and User Datagram Protocol (UDP) listeners."""
+    tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tcp_sock.bind(("127.0.0.1", 0))
+    tcp_sock.listen(1)
+    tcp_port = tcp_sock.getsockname()[1]
+
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind(("127.0.0.1", 0))
+    udp_port = udp_sock.getsockname()[1]
+
+    try:
+        assert port_free("0.0.0.0", tcp_port, proto="tcp") is False
+        assert port_free("0.0.0.0", udp_port, proto="udp") is False
+    finally:
+        tcp_sock.close()
+        udp_sock.close()
+
+    assert port_free("0.0.0.0", tcp_port, proto="tcp") is True
+    assert port_free("0.0.0.0", udp_port, proto="udp") is True
+
+    with pytest.raises(ValueError, match="unsupported protocol"):
+        port_free("0.0.0.0", tcp_port, proto="sctp")  # type: ignore[arg-type]
+    for bad_port in (0, -1, 65536, True):
+        with pytest.raises(ValueError, match="port must be an integer"):
+            port_free("0.0.0.0", bad_port)  # type: ignore[arg-type]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_holding_udp_14540_marks_px4_instance_0_busy_and_claims_instance_1(monkeypatch, tmp_path):
+    """Holding UDP 14540 makes ``Px4Sitl.instance_free(0)`` return ``False`` and ``claim_instance([Px4Sitl])`` pick 1."""
+
+    class _EmptyDaemon:
+        class _Containers:
+            @staticmethod
+            def list(**kwargs):
+                return []
+
+        containers = _Containers()
+
+    monkeypatch.setattr(containers, "client", lambda: _EmptyDaemon())
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    holder.bind(("0.0.0.0", OFFBOARD_PORT))
+    try:
+        assert Px4Sitl.instance_free(0) is False
+        assert Px4Sitl.instance_free(1) is True
+        with claim_instance([Px4Sitl]) as claimed:
+            assert isinstance(claimed, InstanceClaim)
+            assert claimed.instance == 1
+            assert claimed.alive() is True
+        assert claimed.alive() is False
+    finally:
+        holder.close()

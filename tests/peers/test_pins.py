@@ -190,7 +190,7 @@ def test_a_px4_run_with_no_project_pin_flies_the_shipped_pin_and_records_it(daem
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tree),
-        {"ref": ref, "source": str(shipped), "commit": None},
+        {"ref": ref, "source": str(shipped), "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -209,7 +209,7 @@ def test_a_projects_px4_pin_file_overrides_the_shipped_pin_and_the_receipt_names
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None},
+        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -229,7 +229,7 @@ def test_the_px4_variable_beats_a_projects_pin_file_and_the_receipt_names_it(dae
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": "NEXUS_PX4_SITL_REF", "commit": None},
+        {"ref": f"example/px4@{sha}", "source": "NEXUS_PX4_SITL_REF", "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -248,7 +248,7 @@ def test_the_px4_variable_naming_a_checkout_flies_it_and_records_its_head(daemon
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(checkout),
-        {"ref": str(checkout), "source": "NEXUS_PX4_SITL_REF", "commit": sha},
+        {"ref": str(checkout), "source": "NEXUS_PX4_SITL_REF", "commit": sha, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -343,7 +343,7 @@ def test_an_installed_packages_pin_file_is_the_pin_the_peer_runs(daemon, tmp_pat
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": str(package / "nexus.px4_sitl.ref"), "commit": None},
+        {"ref": f"example/px4@{sha}", "source": str(package / "nexus.px4_sitl.ref"), "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -363,7 +363,7 @@ def test_a_projects_pin_file_overrides_an_installed_packages(daemon, tmp_path, m
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None},
+        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -383,7 +383,7 @@ def test_the_peer_variable_overrides_an_installed_packages_pin_file(daemon, tmp_
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": "NEXUS_PX4_SITL_REF", "commit": None},
+        {"ref": f"example/px4@{sha}", "source": "NEXUS_PX4_SITL_REF", "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
@@ -433,7 +433,7 @@ def test_a_peer_a_project_declares_flies_the_pin_its_package_ships(daemon, tmp_p
 
     outcome = _run(tmp_path, root=sv.companion(), registry=registry)
 
-    pin = {"ref": "radio@1.2", "source": str(package / "nexus.radio.ref"), "commit": None}
+    pin = {"ref": "radio@1.2", "source": str(package / "nexus.radio.ref"), "commit": None, "artifacts": {}}
     given = peer.built[0].get("pin") if peer.built else None
     given = given.model_dump() if hasattr(given, "model_dump") else given
     assert (given, _pin(outcome, "radio")) == (pin, pin), outcome["error"]
@@ -457,3 +457,73 @@ def test_a_projects_peer_pin_not_in_the_form_its_peer_states_fails_before_any_pe
     message = str(outcome["error"] or "")
     named = [s in message for s in (str(package / "nexus.radio.ref"), "name@version")]
     assert (named, peer.events, daemon.runs) == ([True, True], [], []), outcome["error"]
+
+
+def test_multi_artifact_pin_file_populates_artifacts_and_skips_comments_and_track(tmp_path, monkeypatch):
+    """Lines after line 1 with ``key = value`` populate ``PeerPin.artifacts``, skipping ``track`` and comments."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers.pins import PeerPin, resolve_pin
+
+    monkeypatch.delenv("NEXUS_RELAY_REF", raising=False)
+    pin_file = tmp_path / "nexus.relay.ref"
+    pin_file.write_text(
+        "https://example.invalid/main.tar.gz@aaa111\n"
+        "track=main\n"
+        "\n"
+        "# secondary helper binary\n"
+        "media_server = https://example.invalid/media.tar.gz@bbb222\n"
+        "firmware=https://example.invalid/fw.bin@ccc333\n"
+    )
+    source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
+
+    pin = resolve_pin("relay", [source])
+
+    assert pin == PeerPin(
+        ref="https://example.invalid/main.tar.gz@aaa111",
+        source=str(pin_file),
+        commit=None,
+        artifacts={
+            "media_server": "https://example.invalid/media.tar.gz@bbb222",
+            "firmware": "https://example.invalid/fw.bin@ccc333",
+        },
+    )
+
+
+def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
+    """The peer environment variable overrides a multi-artifact pin file cleanly."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers.pins import PeerPin, resolve_pin
+
+    (tmp_path / "nexus.relay.ref").write_text(
+        "https://example.invalid/main.tar.gz@aaa111\nhelper = https://example.invalid/helper.bin@bbb222\n"
+    )
+    source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
+    monkeypatch.setenv("NEXUS_RELAY_REF", "/local/override/bin")
+
+    pin = resolve_pin("relay", [source])
+
+    assert pin == PeerPin(ref="/local/override/bin", source="NEXUS_RELAY_REF", commit=None, artifacts={})
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        ("https://example.invalid/main.tar.gz@aaa111\nnot-a-key-value-line\n", r"nexus\.relay\.ref"),
+        ("https://example.invalid/main.tar.gz@aaa111\nhelper =\n", r"invalid pin entry"),
+        (
+            "https://example.invalid/main.tar.gz@aaa111\nhelper = a@1\nhelper = b@2\n",
+            r"duplicate pin entry 'helper'",
+        ),
+    ],
+)
+def test_invalid_or_duplicate_artifact_line_in_pin_file_raises_value_error(tmp_path, monkeypatch, body, match):
+    """Malformed, empty-value, or duplicate entries after line 1 raise ``ValueError``."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers.pins import resolve_pin
+
+    monkeypatch.delenv("NEXUS_RELAY_REF", raising=False)
+    (tmp_path / "nexus.relay.ref").write_text(body)
+    source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
+
+    with pytest.raises(ValueError, match=match):
+        resolve_pin("relay", [source])
