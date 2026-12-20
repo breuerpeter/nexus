@@ -145,3 +145,30 @@ def test_batched_sensors_and_estimator_step_and_partial_reset(device: str, tmp_p
             site_indices(physics.model, imu.path, num_envs=2)
         with pytest.raises(ValueError, match="num_envs"):
             GroundTruthEstimator(num_envs=True)
+        with pytest.raises(IndexError, match="out of range"):
+            GroundTruthEstimator(num_envs=2).on_reset([2])
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_site_indices_discovers_exact_prefixed_and_renamed_clones_together() -> None:
+    """Exact, prefixed, and renamed-root sensor sites in one model are all discovered."""
+    newton = pytest.importorskip("newton")
+    mb = newton.ModelBuilder()
+    for root_prefix in ("/quad", "/env_1/quad", "/quad_1"):
+        body = mb.add_body(label=f"{root_prefix}/body")
+        mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{root_prefix}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+    model = mb.finalize()
+    flags = model.shape_flags.numpy().copy()
+    for i, lbl in enumerate(model.shape_label):
+        if str(lbl).endswith("/imu"):
+            flags[i] |= int(newton.ShapeFlags.SITE)
+    model.shape_flags.assign(flags)
+    sites, bodies = site_indices(model, "/quad/body/imu")
+    assert sites.shape == (3,) and bodies.shape == (3,)
+    assert len(set(bodies.tolist())) == 3

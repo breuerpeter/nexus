@@ -25,7 +25,7 @@ from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.usd.reader import StageData, open_stage
 
-from .sensors import _prim_tail
+from .sensors import _match_labels
 
 
 def sensor_specs(source: str | Path | StageData | Any, registry: Registry | None = None) -> list[ComponentSpec]:
@@ -119,11 +119,11 @@ def build_sensors(
             )
         named[name] = spec.prim
     sensors = []
+    world_count = max(int(getattr(target_model, "world_count", 1)), 1)
     for spec in specs:
         prim = opened.GetPrimAtPath(spec.prim)
         parent = str(prim.GetParent().GetPath())
-        parent_tail = _prim_tail(parent)
-        if parent not in bodies and not any(label.endswith(parent_tail) for label in bodies):
+        if not _match_labels(bodies, parent, world_count):
             raise ValueError(
                 f"{spec.prim}: {spec.schema} declares a sensor, and its parent {parent} isn't a rigid body "
                 "of the vehicle; put the sensor's prim under the body it rides"

@@ -44,9 +44,10 @@ class GroundTruthEstimator(Component):
 
     def on_reset(self, env_ids=None) -> None:
         """Refresh reset environments in ``estimate`` from ``pose`` once wiring allocates both buffers."""
+        device = "cpu" if self.estimate.buffer is None else self.estimate.buffer.device
+        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
         if self.pose.buffer is None or self.estimate.buffer is None:
             return
-        ids = as_env_ids(env_ids, device=self.estimate.buffer.device, num_envs=self.num_envs)
         if ids is None:
             wp.copy(self.estimate.buffer, self.pose.buffer)
         elif len(ids) > 0:

@@ -49,12 +49,24 @@ def _prim_tail(path: str) -> str:
     return "/" + parts[2] if len(parts) > 2 else str(path)
 
 
+def _match_labels(labels: list[str], target: str, world_count: int = 1) -> list[int]:
+    """Return indices matching ``target`` or its root-stripped path tail across the model.
+
+    Matches exact paths, prefixed clones (``/env_1/quad/body/Imu``), and renamed roots
+    (``/quad_1/body/Imu``) together without short-circuiting on exact matches.
+    """
+    _ = world_count
+    tail = _prim_tail(target)
+    suffix = tail if tail.startswith("/") else f"/{tail}"
+    return [i for i, label in enumerate(labels) if label == target or label.endswith(suffix)]
+
+
 def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Find every copy of the site labelled ``site`` across environments in ``model``.
 
-    Matches exact shape labels first, falling back to the path tail below the vehicle root prim for
-    cloned multi-environment models. Orders matches by world index ``0..world_count-1`` when the
-    model carries multi-world metadata.
+    Matches exact or prefixed shape labels across the whole model, falling back to the path tail
+    below the vehicle root prim when cloning renames the root prim. Orders matches by world index
+    ``0..world_count-1`` when the model carries multi-world metadata.
 
     Args:
         model: Finalized Newton model.
@@ -72,10 +84,8 @@ def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.n
     if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
         raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
     labels = [str(label) for label in model.shape_label]
-    matched = [i for i, label in enumerate(labels) if label == site]
-    if not matched:
-        tail = _prim_tail(site)
-        matched = [i for i, label in enumerate(labels) if label.endswith(tail)]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    matched = _match_labels(labels, site, world_count)
     if not matched:
         raise ValueError(
             f"{site}: no site of the model has this label; a sensor's prim is a geometry prim with the sensor's "
@@ -91,7 +101,6 @@ def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.n
         if body < 0:
             raise ValueError(f"{site}: the site sits on no body; put the sensor's prim under the body it rides")
         bodies.append(body)
-    world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     if world_count > 1 and body_worlds is not None:
         by_world: dict[int, list[tuple[int, int]]] = {w: [] for w in range(world_count)}
@@ -232,8 +241,8 @@ def _at_body_origin(sensor: DeviceSensor, kind: str) -> None:
 
 @wp.func
 def _env_seed(seed: int, env: int) -> int:
-    """Derive a per-environment noise seed while preserving ``seed`` bit-exact at environment 0."""
-    return seed + env * 1000003
+    """Derive a per-environment noise seed using unsigned mixing, preserving ``seed`` bit-exact at env 0."""
+    return wp.int32(wp.uint32(seed) ^ (wp.uint32(env) * wp.uint32(2654435761)))
 
 
 @wp.func
