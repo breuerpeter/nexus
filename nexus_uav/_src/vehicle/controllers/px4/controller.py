@@ -34,7 +34,10 @@ import warp as wp
 os.environ["MAVLINK20"] = "1"
 os.environ["MAVLINK_DIALECT"] = "common"
 
-from pymavlink import mavutil
+try:
+    from pymavlink import mavutil
+except ImportError as exc:
+    raise RuntimeError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
 
 from nexus_uav._src import transform
 from nexus_uav._src.core import logger

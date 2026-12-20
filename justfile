@@ -4,7 +4,7 @@ set positional-arguments
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Run all fast static checks and documentation drift guards.
-check: lint imports vale
+check: lint imports typecheck vale
     uv run pytest tests/docs/test_agent_docs.py -q
 
 # Run pre-commit hooks (ruff, typos, heading case, lockfiles) without Vale.
@@ -14,6 +14,10 @@ lint:
 # Verify architectural import boundaries in .importlinter.
 imports:
     uv run --locked lint-imports
+
+# Run pinned ty static type checks on core, scene-ingest, SDK, and generic peer modules.
+typecheck:
+    uvx ty==1.5.0 check nexus_uav/_src/core/ nexus_uav/_src/scene/ingest.py nexus_uav/sdk.py nexus_uav/_src/peers/instance.py nexus_uav/_src/peers/pins.py nexus_uav/_src/peers/process.py nexus_uav/_src/peers/relay.py
 
 # Run fast CPU unit and contract tests on CPU only.
 test-unit *args:

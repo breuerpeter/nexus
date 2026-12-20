@@ -288,6 +288,27 @@ def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_pee
     merged = LaunchConfig.from_yaml(merge_yaml)
     assert (merged.runtime.device, merged.runtime.seed) == ("cpu", 7)
 
+    dup_merge_yaml = tmp_path / "dup_merge.yaml"
+    dup_merge_yaml.write_text(
+        "vehicle: astro_max_base\nscene: empty\npeers:\n  <<: {px4_sitl: /checkout, px4_sitl: null}\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        LaunchConfig.from_yaml(dup_merge_yaml)
+
+    # The command-line tool surfaces malformed --peer syntax via argparse usage error (exit code 2), not a traceback.
+    import sys
+
+    from nexus_uav._src.cli.main import main as cli_main
+
+    saved_argv = sys.argv
+    try:
+        sys.argv = ["nexus", "run", "--vehicle", "astro_max_base", "--scene", "empty", "--peer", "px4_sitl"]
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+    finally:
+        sys.argv = saved_argv
+
     launch = _launch(tmp_path)
     launch.peers["px4_sitl"] = "   "
     with pytest.raises(ValueError, match="non-empty single line"):

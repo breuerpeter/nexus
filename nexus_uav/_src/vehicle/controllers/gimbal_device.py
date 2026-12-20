@@ -15,7 +15,10 @@ from __future__ import annotations
 import math
 from typing import NamedTuple
 
-from pymavlink.dialects.v20 import common as mavlink
+try:
+    from pymavlink.dialects.v20 import common as mavlink
+except ImportError as exc:
+    raise RuntimeError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
 
 PORT = 13280
 """The UDP port a gimbal device listens on, plus the run's instance."""

@@ -41,9 +41,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
-import rerun as rr
-import rerun.blueprint as rrb
-from rerun.archetypes import TextLog
+
+try:
+    import rerun as rr
+    import rerun.blueprint as rrb
+    from rerun.archetypes import TextLog
+except ImportError as exc:
+    raise RuntimeError("Rerun recording requires the rerun extra; install nexus-uav[rerun]") from exc
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root

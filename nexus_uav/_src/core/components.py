@@ -78,12 +78,16 @@ def is_peer(cls: type) -> bool:
 
 
 def resolve_declarations(
-    source: str | pathlib.Path | StageData | Any, registry: Registry | None = None
+    source: str | pathlib.Path | StageData | Any,
+    registry: Registry | None = None,
+    *,
+    skip_schemas: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[ComponentSpec], list[PeerSpec]]:
     """One record per applied nexus schema in the vehicle stage `source`, a component's or a peer's, in the
     order of the prims.
 
-    Creates nothing. With no `registry`, the install resolves each schema.
+    Creates nothing. With no `registry`, the install resolves each schema. Schemas named in ``skip_schemas``
+    bypass resolution so peers turned off for a run don't import their implementation modules.
 
     Raises:
         ValueError: A prim applies a schema no class claims, a component schema that states no role or more
@@ -94,6 +98,8 @@ def resolve_declarations(
         registry = Registry()
     components, peers = [], []
     for prim, schema, kwargs in read_declarations(source):
+        if skip_schemas and schema in skip_schemas:
+            continue
         cls = registry.resolve(schema)
         if cls is None:
             raise ValueError(f"{prim}: no class claims {schema}; map it with register or a nexus.registry entry point")

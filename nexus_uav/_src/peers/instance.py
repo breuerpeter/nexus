@@ -301,9 +301,11 @@ def claim_instance(peers: Iterable[type] = ()) -> InstanceClaim:
     Raises:
         RuntimeError: Every one of 256 instances is in use.
     """
-    checks: list[Callable[[int], bool]] = [
-        c.instance_free for c in peers if callable(getattr(c, "instance_free", None))
-    ]
+    checks: list[Callable[[int], bool]] = []
+    for peer in peers:
+        check = getattr(peer, "instance_free", None)
+        if callable(check):
+            checks.append(check)
     locks = lock_dir()
     dir_fd = _open_lock_dir(locks, shared_default=not os.environ.get("NEXUS_INSTANCE_LOCK_DIR"))
     try:

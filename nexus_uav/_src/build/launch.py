@@ -56,7 +56,14 @@ from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.physics import VehicleUsd
 from nexus_uav._src.usd import peer_names
-from nexus_uav._src.usd.reader import open_stage, read_connections, read_serial_lines, read_stage
+from nexus_uav._src.usd.reader import (
+    open_stage,
+    read_connections,
+    read_declarations,
+    read_serial_lines,
+    read_stage,
+)
+from nexus_uav._src.usd.reader import roles as schema_roles
 
 from .assembly import build_component, build_loop, build_physics, build_scenario
 from .components import SCOPE_ROLES, scope_specs
@@ -186,20 +193,37 @@ def build_from_launch(
     vehicle_usd.stage = stage
     vehicle_usd.stage_data = stage_data
     try:
-        specs, all_declared = resolve_declarations(stage_data, registry)
+        cleaned_overrides = LaunchConfig._check_peers(launch.peers) if launch.peers else {}
+        schema_peers = peer_names()
+        requested_disabled = {name for name, ref in cleaned_overrides.items() if ref is None}
+        skipped_prims: dict[str, str] = {}
+        skip_schemas: set[str] = set()
+        if requested_disabled:
+            for prim, schema, _kwargs in read_declarations(stage_data):
+                peer_name = schema_peers.get(schema)
+                if peer_name in requested_disabled and schema in registry and not schema_roles(schema):
+                    skipped_prims[prim] = peer_name
+                    skip_schemas.add(schema)
+        specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
         roles = {role: scope_specs(stage_data, role, registry, specs=specs) for role in SCOPE_ROLES}
         required_peers = _required(specs, registry)
         declared, disabled_prims, disabled_names, peer_overrides = _apply_peer_overrides(
-            all_declared, required_peers, launch.peers
+            all_declared, required_peers, cleaned_overrides, skipped_prims=skipped_prims
         )
         # Every pin file beside a catalog names a peer the install knows, one shipped, one whose schema the registry
         # maps, or one the vehicle declares or requires, and the pin of each peer the run starts is in its form,
         # before any peer starts, so a stale or broken pin file fails each run, not only the runs of its peer.
         layers = resolved.tested_config.catalogs
         classes = [spec.cls for spec in declared] + list(required_peers.values())
-        registered = {peer for schema, peer in peer_names().items() if schema in registry}
+        registered = {peer for schema, peer in schema_peers.items() if schema in registry}
         known_peers = sorted(
-            {*pins.shipped(), *registered, *(s.cls.name for s in all_declared), *(c.name for c in classes)}
+            {
+                *pins.shipped(),
+                *registered,
+                *(s.cls.name for s in all_declared),
+                *skipped_prims.values(),
+                *(c.name for c in classes),
+            }
         )
         pins.check(layers, known_peers)
         found = {cls.name: (cls, _resolve_peer_pin(cls.name, layers, peer_overrides)) for cls in classes}
@@ -427,12 +451,15 @@ def _apply_peer_overrides(
     declared: list[PeerSpec],
     required_peers: dict[str, type],
     overrides: dict[str, str | None],
+    *,
+    skipped_prims: dict[str, str] | None = None,
 ) -> tuple[list[PeerSpec], set[str], list[str], dict[str, str | None]]:
     """Revalidate ``launch.peers`` overrides and drop declared peers turned off before launch."""
     if not overrides:
         return declared, set(), [], {}
     cleaned = LaunchConfig._check_peers(overrides)
-    declared_names = {spec.cls.name for spec in declared}
+    skipped = skipped_prims or {}
+    declared_names = {spec.cls.name for spec in declared} | set(skipped.values())
     required_names = {cls.name for cls in required_peers.values()}
     pinnable_names = {
         cls.name
@@ -453,7 +480,9 @@ def _apply_peer_overrides(
             raise ValueError(f"peer {name!r} does not accept pin overrides")
     disabled_set = set(disabled_names)
     active = [spec for spec in declared if spec.cls.name not in disabled_set]
-    disabled_prims = {spec.prim for spec in declared if spec.cls.name in disabled_set}
+    disabled_prims = {spec.prim for spec in declared if spec.cls.name in disabled_set} | {
+        prim for prim, name in skipped.items() if name in disabled_set
+    }
     return active, disabled_prims, disabled_names, cleaned
 
 

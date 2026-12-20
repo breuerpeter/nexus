@@ -9,7 +9,7 @@ Native `AGENTS.md` loading works out of the box on tested baselines `Claude Code
 
 - Never rebuild physics solvers, stage sync, or ray tracers that Newton, `ovnewton`, `ovrtx`, or Isaac Lab already offer.
 - Never add Omniverse Kit, streamed globe clients, or private downstream vendor names, addresses, or credentials.
-- Never pull transport, container, renderer, or ML libraries into core protocols. Today `pymavlink`, `docker`, `rerun-sdk`, and `ulog-rrd` remain base dependencies in [`pyproject.toml`](pyproject.toml) until Wave 2 moves them into optional extras, while `ovnewton`, `ovrtx`, `ovstage`, and `torch` stay optional extras and GPLv3 `evo` stays in the `ci` dependency group only.
+- Never pull transport, container, renderer, or ML libraries into core protocols. Optional extras in [`pyproject.toml`](pyproject.toml) hold `px4`, `rerun`, `rtx`, `s3`, `policy`, `examples`, and `replay`. GPLv3 `evo` stays in the `ci` dependency group only.
 
 ## Current layout
 
@@ -34,9 +34,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.m
 
 Run verification recipes from [`justfile`](justfile), or use `uvx --from rust-just==1.59.0 just check` if `just` isn't installed:
 
-- `just check`: runs `just lint`, `just imports`, `just vale`, and agent-doc drift tests.
+- `just check`: runs `just lint`, `just imports`, `just typecheck`, `just vale`, and agent-doc drift tests.
 - `just lint`: runs pre-commit hooks for ruff, typos, heading case, and lock files without Vale.
 - `just imports`: verifies architectural import boundaries in [`.importlinter`](.importlinter).
+- `just typecheck`: runs pinned `ty` static type checks on core protocol modules.
 - `just test-unit`: runs fast CPU unit and contract tests under [`tests/docs/`](tests/docs/), [`tests/suite/`](tests/suite/), and [`tests/core/`](tests/core/).
 - `just test-cpu`: runs the full CPU suite on CPU only while skipping [`tests/packaging`](tests/packaging) locally.
 - `just docs-build`: builds the MkDocs site strictly from [`mkdocs.yml`](mkdocs.yml).

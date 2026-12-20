@@ -24,10 +24,14 @@ uv venv --python 3.12
 uv pip install nexus-uav
 ```
 
-Optional extras: `policy` adds PyTorch, `examples` adds jerk-limited trajectories, `acados` adds
-Nonlinear Model Predictive Control (NMPC) code generation, `s3` adds boto3 to fetch
-[`s3://` assets](your-own-assets.md#what-a-catalog-looks-like), and `all` equals `policy` plus
-`examples`. Install one with `uv pip install 'nexus-uav[policy]'`.
+Optional extras add transport, recording, and rendering stacks on demand.
+`px4` adds `pymavlink` and Docker peers for PX4 Software In The Loop (SITL), and `rerun` adds
+Rerun `.rrd` recording and ULog merging.
+`rtx` adds in-process RTX sensors, `policy` adds PyTorch, `examples` adds jerk-limited
+trajectories, `acados` adds Nonlinear Model Predictive Control (NMPC) code generation, and `s3`
+adds boto3 to fetch [`s3://` assets](your-own-assets.md#what-a-catalog-looks-like).
+The `all` extra installs `px4`, `rerun`, `policy`, and `examples`.
+Install extras with `uv pip install 'nexus-uav[px4,rerun]'`.
 
 For development, clone the repo and sync it:
 

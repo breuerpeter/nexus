@@ -60,7 +60,7 @@ class Signal:
     """For a list input, the instance name of each writer whose buffer it holds, in the same order, which the
     builder sets when it wires the ring, so a reader of two or more writers has each one's name; empty otherwise."""
 
-    def __init__(self, name: str, type: type, *, shape: tuple[int, ...] | None = None, default: Any = None):
+    def __init__(self, name: str, type: Any, *, shape: tuple[int, ...] | None = None, default: Any = None):
         self.name = name
         self.type = type
         self.shape = None if shape is None else tuple(int(n) for n in shape)
@@ -310,7 +310,7 @@ def _type(signal_type: Any) -> str:
     return getattr(signal_type, "__name__", str(signal_type))
 
 
-def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object]] | None = None) -> None:
+def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str]] | None = None) -> None:
     """Wire every signal the ring's stages declare, before any stage runs, and check each pair.
 
     The builder allocates one buffer per output and hands it to its writer. An input takes the buffer of the
@@ -482,7 +482,7 @@ def _check(writer: Bound, output: Signal, bound: Bound, signal: Signal, expected
             f"{_owner(writer)} writes {name!r} as {_type(output.type)}, and {_owner(bound)} reads {signal.name!r} "
             f"as {_type(signal.type)}: a reader and its writer agree on the type"
         )
-    if output.device and not _fits(output.shape, signal.shape or ()):
+    if output.device and not _fits(output.shape or (), signal.shape or ()):
         raise ValueError(
             f"{_owner(writer)} writes {name!r} with shape {output.shape}, and {_owner(bound)} reads "
             f"{signal.name!r} as {signal.shape}: leading batch axes must match and a reader reads the "

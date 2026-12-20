@@ -37,8 +37,6 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-import ulog_rrd
-
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.peers import LABEL, containers
@@ -413,6 +411,10 @@ class Px4Sitl(ContainerPeer):
         if ulog is None:
             logger.info("PX4 left no flight log to add to the recording")
             return
+        try:
+            import ulog_rrd
+        except ImportError as exc:
+            raise RuntimeError("merging PX4 ULogs into Rerun recordings needs nexus-uav[rerun]") from exc
         ulog_rrd.append(
             ulog,
             rrd,

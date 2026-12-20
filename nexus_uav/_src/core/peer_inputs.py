@@ -15,6 +15,7 @@ run with a ``RunError`` naming the peer.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from types import GenericAlias
 
 from .errors import RunError
 from .interfaces import Component, Stage
@@ -32,16 +33,18 @@ class PeerInputs(Component):
 
     def __init__(self, peer, inputs: Mapping[str, Sequence[Signal]]):
         self.peer = peer
-        self.name = str(getattr(peer, "name", None) or type(peer).__name__)
+        self._stage_name = str(getattr(peer, "name", None) or type(peer).__name__)
+        self.name = self._stage_name
         self._inputs = tuple(
-            Signal(name, list[outputs[0].type], shape=outputs[0].shape, default=()) for name, outputs in inputs.items()
+            Signal(name, GenericAlias(list, (outputs[0].type,)), shape=outputs[0].shape, default=())
+            for name, outputs in inputs.items()
         )
         # The writes of each host buffer whose value the peer has, by input and writer.
         self._handed: dict[tuple[str, str], int] = {}
 
     def stages(self) -> list[Stage]:
         """One host stage, named for the peer, which reads every wired input and hands each value to the peer."""
-        return [Stage(self.name, "host", self._take, reads=self._inputs)]
+        return [Stage(self._stage_name, "host", self._take, reads=self._inputs)]
 
     def _take(self, tick) -> None:
         for signal in self._inputs:

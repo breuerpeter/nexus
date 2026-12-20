@@ -44,8 +44,11 @@ def client():
     global _client
     if _client is not None:
         return _client
-    import docker
-    from docker.errors import DockerException
+    try:
+        import docker
+        from docker.errors import DockerException
+    except ImportError as exc:
+        raise RuntimeError("container peers need the Docker client; install nexus-uav[px4]") from exc
 
     try:
         _client = docker.from_env()
@@ -110,9 +113,9 @@ def run_container(
         RuntimeError: The daemon is unreachable; see :func:`client`.
         docker.errors.ContainerError: ``detach=False`` and the container exited non-zero.
     """
+    c = client()
     from docker.types import Mount
 
-    c = client()
     if name is not None:
         stop_container(name)
     if volumes := kwargs.pop("volumes", None):
@@ -128,7 +131,10 @@ def run_container(
 
 
 def _stop_container_sync(target: str | Any, grace: float | None = None) -> None:
-    from docker.errors import APIError, NotFound
+    try:
+        from docker.errors import APIError, NotFound
+    except ImportError as exc:
+        raise RuntimeError("container peers need the Docker client; install nexus-uav[px4]") from exc
 
     try:
         container = client().containers.get(target) if isinstance(target, str) else target
@@ -217,10 +223,10 @@ def ensure_image(root: Path, name: str, buildargs: Mapping[str, str] | None = No
     Raises:
         RuntimeError: The build failed, with the build's own error, or the daemon is unreachable.
     """
-    from docker.errors import ImageNotFound
-
     tag = image_tag(root, name, buildargs)
     c = client()
+    from docker.errors import ImageNotFound
+
     try:
         c.images.get(tag)
         return tag

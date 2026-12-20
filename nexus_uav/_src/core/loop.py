@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.diagnostics import diagnostics
 
@@ -479,7 +479,7 @@ class SessionRunner:
             components = self.components()
             waiting = [c for c in components if not c.attached]
             waiting_sensors = any(any(s is w for w in waiting) for s in self.sensors)
-            deferred_scopes: list[tuple[object, _DeferredScope]] = []
+            deferred_scopes: list[tuple[Any, _DeferredScope]] = []
             if waiting_sensors and self.sink is not None and callable(getattr(self.sink, "scoped", None)):
                 debug = bool(getattr(self.sink, "debug", False))
                 for comp in self._loggables:
@@ -584,13 +584,12 @@ class SessionRunner:
         Raises:
             RunError: A peer exited or lost monitoring; the message names it and ends with the report of every peer.
         """
-        failed = [
-            peer
-            for peer in self.peers
-            if not (
-                peer.confirm_alive() if confirm and callable(getattr(peer, "confirm_alive", None)) else peer.alive()
-            )
-        ]
+        failed = []
+        for peer in self.peers:
+            confirm_alive = getattr(peer, "confirm_alive", None) if confirm else None
+            alive = confirm_alive() if callable(confirm_alive) else peer.alive()
+            if not alive:
+                failed.append(peer)
         if not failed:
             return
         when = f"while {names} waited on it" if names else "mid-run"
@@ -624,7 +623,12 @@ class SessionRunner:
         The run owns every address: the build hands each its share.
         """
         stated = [*self.components(), *self.peers]
-        return PortMap.merge(source.ports() for source in stated if callable(getattr(source, "ports", None)))
+        maps = []
+        for source in stated:
+            ports_fn = getattr(source, "ports", None)
+            if callable(ports_fn):
+                maps.append(ports_fn())
+        return PortMap.merge(maps)
 
     def roles(self) -> dict[str, list]:
         """Each role's components, by role, each list in the order its components run."""
@@ -735,8 +739,11 @@ class SessionRunner:
                         if self.peers:
                             self._check_peers_alive(confirm=True)
                         owner = _label(outcome.unanswered_owner)
+                        stage_name = (
+                            outcome.unanswered_stage.name if outcome.unanswered_stage is not None else "<unknown>"
+                        )
                         raise RunError(
-                            f"{owner} lost its peer: no answer in its {outcome.unanswered_stage.name} stage within "
+                            f"{owner} lost its peer: no answer in its {stage_name} stage within "
                             f"{tick.timeout}s{self._peer_report()}"
                         )
                     self._flush_block(outcome.drained_block)

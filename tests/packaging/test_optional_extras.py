@@ -1,0 +1,85 @@
+"""Base ``nexus-uav`` stays free of optional extras, and missing extras fail with install guidance."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
+_OPTIONAL_DISTS = frozenset(
+    {"pymavlink", "docker", "rerun-sdk", "ulog-rrd", "boto3", "ovnewton", "ovrtx", "ovstage", "torch"}
+)
+
+
+def _dist_name(spec: str) -> str:
+    for sep in ("[", "<", ">", "=", "!", "~", ";", " "):
+        spec = spec.split(sep, 1)[0]
+    return spec.strip().lower()
+
+
+def test_base_dependencies_omit_px4_rerun_s3_rtx_and_policy_extras():
+    """Base ``dependencies`` names none of the optional extra distributions, and extras list them cleanly."""
+    project = tomllib.loads(PYPROJECT.read_text())["project"]
+    base = {_dist_name(dep) for dep in project["dependencies"]}
+    extras = {
+        name: {_dist_name(dep) for dep in deps} for name, deps in project.get("optional-dependencies", {}).items()
+    }
+
+    assert sorted(base & _OPTIONAL_DISTS) == []
+    assert {"pymavlink", "docker"}.issubset(extras["px4"])
+    assert {"rerun-sdk", "ulog-rrd"}.issubset(extras["rerun"])
+    assert any(dep.lower() == "nexus-uav[px4]" for dep in project["optional-dependencies"]["replay"])
+    assert any(dep.lower() == "nexus-uav[rerun]" for dep in project["optional-dependencies"]["examples"])
+
+
+def test_missing_docker_client_names_px4_extra(monkeypatch, tmp_path):
+    """Container helpers without Docker installed raise ``RuntimeError`` naming ``nexus-uav[px4]``."""
+    import nexus_uav._src.peers.containers as containers
+
+    monkeypatch.setattr(containers, "_client", None)
+    monkeypatch.setitem(sys.modules, "docker", None)
+    monkeypatch.setitem(sys.modules, "docker.errors", None)
+    monkeypatch.setitem(sys.modules, "docker.types", None)
+
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.client()
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.run_container(image="example:latest")
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.stop_container("example")
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.ensure_image(tmp_path, "example")
+
+
+def test_missing_rerun_names_rerun_extra(monkeypatch):
+    """Importing ``rerun_logging`` without Rerun installed raises ``RuntimeError`` naming ``nexus-uav[rerun]``."""
+    monkeypatch.setitem(sys.modules, "rerun", None)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.logging.rerun_logging", raising=False)
+
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+        importlib.import_module("nexus_uav._src.logging.rerun_logging")
+
+
+def test_missing_pymavlink_names_px4_extra(monkeypatch):
+    """Importing ``offboard`` without ``pymavlink`` installed raises ``RuntimeError`` naming ``nexus-uav[px4]``."""
+    monkeypatch.setitem(sys.modules, "pymavlink", None)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.offboard", raising=False)
+
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        importlib.import_module("nexus_uav._src.peers.px4_sitl.offboard")
+
+
+def test_public_sdk_and_rollout_import_without_optional_extras():
+    """``nexus_uav.sdk`` exports and ``rollout_open_loop`` resolve cleanly on the base package."""
+    import nexus_uav
+    import nexus_uav.sdk as sdk
+
+    assert callable(nexus_uav.rollout_open_loop)
+    for name in sdk.__all__:
+        assert getattr(sdk, name) is not None
+    assert "rerun" in sdk.list_sinks()

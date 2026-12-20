@@ -18,10 +18,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate authored mapping keys while preserving ``<<`` merges."""
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+    def _check_mapping_keys(self, node: yaml.MappingNode, deep: bool = False) -> None:
         seen: set[object] = set()
-        for key_node, _value_node in node.value:
+        for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                if isinstance(value_node, yaml.MappingNode):
+                    self._check_mapping_keys(value_node, deep=deep)
+                elif isinstance(value_node, yaml.SequenceNode):
+                    for subnode in value_node.value:
+                        if isinstance(subnode, yaml.MappingNode):
+                            self._check_mapping_keys(subnode, deep=deep)
                 continue
             key = self.construct_object(key_node, deep=deep)
             if not isinstance(key, Hashable):
@@ -39,6 +45,9 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                     key_node.start_mark,
                 )
             seen.add(key)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        self._check_mapping_keys(node, deep=deep)
         return super().construct_mapping(node, deep=deep)
 
 

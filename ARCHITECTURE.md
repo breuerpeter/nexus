@@ -62,7 +62,7 @@ Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Is
 ## Target non-goals and boundaries
 
 - Never rebuild Layer 0 solvers, stage sync, or ray tracers, and never add Omniverse Kit, streamed globe clients, or private vendor references.
-- Keep core protocols free of transport, container, renderer, and ML libraries. Today `pymavlink`, `docker`, `rerun-sdk`, and `ulog-rrd` sit in [`pyproject.toml`](pyproject.toml) until Wave 2 moves them to extras beside `rtx`/`s3`, while `ovnewton`, `ovrtx`, `ovstage`, and `torch` stay extras and GPLv3 `evo` stays out of runtime. `.importlinter` and a base-only CI import job guard folders, and a package splits out only when an external consumer needs its own release clock.
+- Keep core protocols free of transport, container, renderer, and ML libraries. Optional extras in [`pyproject.toml`](pyproject.toml) hold `px4`, `rerun`, `rtx`, `s3`, and `policy`, while GPLv3 `evo` stays out of runtime. `.importlinter` and a base-only CI import job guard folders, and a package splits out only when an external consumer needs its own release clock.
 - **Dependency rule:** core runs the `newton`, `warp-lang`, and `mujoco-warp` versions pinned by the newest released `isaaclab`, today `isaaclab==3.1.0`, `newton[sim]==1.9.0`, and `warp-lang==1.20.1`, so `nexus-rl` carries no `override-dependencies`. A nightly CI leg per `#130` installs the newest released set to signal the next bump. GPU hosts on `warp-lang>=1.18` need R580 or newer drivers and a Turing GPU or newer.
 - **Upstream watch:** track [`newton-physics/newton#5936`](https://github.com/newton-physics/newton/pull/5936), moving `body_f` from `State` to `Control` with persistent wrenches affecting every force stage.
 
