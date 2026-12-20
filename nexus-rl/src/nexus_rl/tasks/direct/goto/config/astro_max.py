@@ -37,20 +37,21 @@ def _resolve_astro_max_usd() -> str:
     return str(Catalog.from_yaml().fetch_vehicle("astro_max_base"))
 
 
-ASTRO_MAX_USD = _resolve_astro_max_usd()
-
-
 def _spawn_astro_max_freeflying(prim_path, cfg, translation=None, orientation=None):
-    """Load the Astro Max USD into the stage, then free its base. The asset bakes an explicit
-    ``PhysicsFixedJoint`` at ``/astro_max/Physics/root_joint``, world Xform -> ``body_frd``, that pins the
-    base, so Isaac Lab loads it ``is_fixed_base=True`` and thrust/torque move nothing.
-    ``ArticulationRootPropertiesCfg(fix_root_link=False)`` can't remove it: Isaac Lab only detects
-    single-target anchor joints, and this one names both bodies. So this function turns the joint off on
-    the loaded prim; the standalone runtime achieves the same with ``add_usd(floating=True)``.
+    """Load the Astro Max USD into the stage, then free its base. Resolves the catalog asset lazily when
+    ``cfg.usd_path`` is unset so ``--vehicle_usd`` overrides work offline without fetching from the catalog.
+
+    The asset bakes an explicit ``PhysicsFixedJoint`` at ``/astro_max/Physics/root_joint``, world Xform ->
+    ``body_frd``, that pins the base, so Isaac Lab loads it ``is_fixed_base=True`` and thrust/torque move
+    nothing. ``ArticulationRootPropertiesCfg(fix_root_link=False)`` can't remove it: Isaac Lab only detects
+    single-target anchor joints, and this one names both bodies. So this function turns the joint off on the
+    loaded prim; the standalone runtime achieves the same with ``add_usd(floating=True)``.
     """
     from isaaclab.sim.spawners.from_files import spawn_from_usd
     from pxr import UsdPhysics
 
+    if not cfg.usd_path:
+        cfg.usd_path = _resolve_astro_max_usd()
     prim = spawn_from_usd(prim_path, cfg, translation, orientation)
     joint = prim.GetStage().GetPrimAtPath(f"{prim.GetPath()}/Physics/root_joint")
     if joint.IsValid():
@@ -61,7 +62,7 @@ def _spawn_astro_max_freeflying(prim_path, cfg, translation=None, orientation=No
 ASTRO_MAX_CFG = ArticulationCfg(
     prim_path="{ENV_REGEX_NS}/Robot",
     spawn=sim_utils.UsdFileCfg(
-        usd_path=ASTRO_MAX_USD,
+        usd_path="",  # resolved on spawn unless the caller sets --vehicle_usd
         func=_spawn_astro_max_freeflying,  # turn off the baked world->base fixed joint, so the base is free-flying
         rigid_props=schemas.UsdPhysicsRigidBodyCfg(),
         articulation_props=NewtonArticulationCfg(self_collision_enabled=False),

@@ -457,3 +457,92 @@ def test_scene_view_keeps_vehicle_visible_without_visible_static_shapes(tmp_path
     assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0"
     assert "/sim/model/shapes/shape_0" not in layout.hidden("Scene")
     assert layout.shows("Scene", "/sim/model/shapes/shape_0")
+
+
+def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp_cpu, rrd_layout):
+    """``RerunRecordingSink(visible_worlds=...)`` tracks selected worlds in blueprint, ``log_state``, and ``write_block``."""
+    import newton
+    import numpy as np
+    from rerun.chunk import RrdReader
+
+    from nexus_uav._src.logging import RerunRecordingSink
+
+    vb = newton.ModelBuilder()
+    vb.add_shape_box(vb.add_body(label="/drone/body"), hx=0.2, hy=0.2, hz=0.1)
+    mb = newton.ModelBuilder()
+    mb.replicate(vb, 4, spacing=(2.0, 0.0, 0.0))
+    model = mb.finalize()
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+    rrd = str(tmp_path / "swarm.rrd")
+    rl = RerunRecordingSink(model, serve=False, record_to_rrd=rrd, visible_worlds=[1, 3])
+    rl.log_state(0.0, state)
+    rl.log_state(0.02, state)
+    rl.close()
+
+    layout = rrd_layout(rrd)
+    assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0"
+    assert layout.shows("Scene", "/sim/model/shapes/shape_0")
+
+    pose_counts = []
+    for c in RrdReader(rrd).stream():
+        batch = c.to_record_batch()
+        if c.entity_path == "/sim/model/shapes/shape_0" and "InstancePoses3D:translations" in batch.schema.names:
+            for row in batch.column("InstancePoses3D:translations").to_pylist():
+                if row:
+                    pose_counts.append(len(row))
+    assert pose_counts == [2, 2]
+
+    # write_block with explicit visible_worlds=[1, 3] reads the batched history once, poses worlds 1 and 3
+    # in InstancePoses3D, and aligns scalars, base Transform3D, and debug axes on primary world 1.
+    class _MultiWorldHistory:
+        fields = (("position", 3), ("orientation", 4))
+        row = "body/body"
+        path = "vehicle"
+        source = None
+        num_envs = 4
+
+        def __init__(self):
+            self.calls = 0
+
+        def arrays(self, start=0, stop=None, *, env=None):
+            self.calls += 1
+            pos_all = np.stack(
+                [
+                    np.array([[10.0 * e, 1.0, 2.0], [10.0 * e + 0.5, 1.0, 2.0]], dtype=np.float32)
+                    for e in range(self.num_envs)
+                ],
+                axis=1,
+            )
+            quat_all = np.broadcast_to(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (2, self.num_envs, 4)).copy()
+            t_arr = np.array([0.0, 0.02], dtype=np.float64)
+            if env is not None:
+                return {"t": t_arr, "position": pos_all[:, env], "orientation": quat_all[:, env]}
+            return {"t": t_arr, "position": pos_all, "orientation": quat_all}
+
+    hist = _MultiWorldHistory()
+    block_rrd = str(tmp_path / "swarm_block.rrd")
+    rl_block = RerunRecordingSink(model, serve=False, record_to_rrd=block_rrd, visible_worlds=[1, 3])
+    rl_block.write_block({"vehicle/body/body": hist}, 0)
+    rl_block.close()
+    assert hist.calls == 1
+
+    block_translations = []
+    scalar_positions = []
+    base_translations = []
+    for c in RrdReader(block_rrd).stream():
+        batch = c.to_record_batch()
+        if c.entity_path == "/sim/model/shapes/shape_0" and "InstancePoses3D:translations" in batch.schema.names:
+            for row in batch.column("InstancePoses3D:translations").to_pylist():
+                if row:
+                    block_translations.append(row)
+        if c.entity_path == "/sim/vehicle/body/body/position" and "Scalars:scalars" in batch.schema.names:
+            scalar_positions.extend(batch.column("Scalars:scalars").to_pylist())
+        if c.entity_path == "/sim/vehicle/body" and "Transform3D:translation" in batch.schema.names:
+            base_translations.extend(batch.column("Transform3D:translation").to_pylist())
+    assert len(block_translations) == 2
+    np.testing.assert_allclose(block_translations[0], [[10.0, 1.0, 2.0], [30.0, 1.0, 2.0]], atol=1e-5)
+    np.testing.assert_allclose(block_translations[1], [[10.5, 1.0, 2.0], [30.5, 1.0, 2.0]], atol=1e-5)
+    np.testing.assert_allclose(scalar_positions[0], [10.0, 1.0, 2.0], atol=1e-5)
+    np.testing.assert_allclose(base_translations[0], [[10.0, 1.0, 2.0]], atol=1e-5)

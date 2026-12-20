@@ -9,8 +9,9 @@ trajectory evaluation with zero duplicate propulsion or solver code.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import newton
 import numpy as np
@@ -23,12 +24,11 @@ from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
-from nexus_uav._src.usd.reader import read_stage
+from nexus_uav._src.usd.reader import read_stage, roles
 from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import base_body_index
 
-if TYPE_CHECKING:
-    import os
+_ROTOR_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI"})
 
 
 @dataclass(frozen=True)
@@ -227,19 +227,29 @@ def rollout_open_loop(
 
     cat: Catalog | None = catalog if isinstance(catalog, Catalog) else None
     launch = LaunchConfig()
-    launch.set_vehicle(str(vehicle))
-    launch.set_scene(str(scene))
+    launch.set_vehicle(os.fspath(vehicle))
+    launch.set_scene(os.fspath(scene))
     if catalog is not None and not isinstance(catalog, Catalog):
-        launch.catalog = str(catalog)
-    launch.layer = None if layer is None else str(layer)
+        launch.catalog = os.fspath(catalog)
+    launch.layer = None if layer is None else os.fspath(layer)
     launch.runtime.device = device
     launch.runtime.dt = float(dt)
     launch.runtime.solver = solver
-    vehicle_usd, resolved, cfg = resolve_scenario(launch, catalog=cat, cache_dir=cache_dir)
+    resolved_cache = None if cache_dir is None else os.fspath(cache_dir)
+    vehicle_usd, resolved, cfg = resolve_scenario(launch, catalog=cat, cache_dir=resolved_cache)
     cfg["physics"]["contacts"] = bool(contacts)
     cfg["physics"]["spawn"] = {"pos": [0.0, 0.0, 1.0]}
     target_device = "cpu" if resolved.tested_config.runtime.device == "cpu" else "cuda:0"
     stage_data = read_stage(vehicle_usd.stage_source())
+    unsupported = [
+        f"{prim} ({schema})"
+        for prim, schema, _ in stage_data.declarations
+        if schema not in _ROTOR_SCHEMAS and any(r in ("command", "actuator", "force") for r in roles(schema))
+    ]
+    if unsupported:
+        raise ValueError(
+            "rollout_open_loop supports rotor propulsion only; unsupported declarations: " + ", ".join(unsupported)
+        )
 
     with wp.ScopedDevice(target_device):
         physics = NewtonPhysics(

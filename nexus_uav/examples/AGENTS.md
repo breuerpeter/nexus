@@ -19,7 +19,7 @@ in the script, and it records its flight `.rrd`. The launcher map is `_EXAMPLES`
   to plan on.
 - An example's controller has no prim to take a name from, so one that logs, as the MPC examples
   do, names itself with a `name` class attribute.
-- [`nexus-rl/`](../../nexus-rl/) imports from [`_lib/`](_lib/), [`_lib/observation.py`](_lib/observation.py) and [`_lib/single_body.py`](_lib/single_body.py), so a rename
+- [`nexus-rl/`](../../nexus-rl/) imports from [`_lib/`](_lib/) and [`_lib/observation.py`](_lib/observation.py), so a rename
   there changes [`nexus-rl/`](../../nexus-rl/) too.
 - The PX4 examples, [`controllers/px4/`](controllers/px4/), are plain scripts against `nexus_uav.px4.OffboardClient`,
   with no separate flight driver. CI flies [`flight.py`](controllers/px4/flight.py) as `px4_sitl`.

@@ -8,13 +8,13 @@ Universal Scene Description (USD) file.
 The plant is the articulated vehicle: its rotor joints turn under the Newton motors the file authors, and each
 rotor's propeller lifts its own body. Before each solver substep, Isaac Lab's state-force callback runs
 :meth:`GoToEnv._step_rotors`, which steps the two halves a run steps around its solver, in the same order: the
-controller's CTBR mixer turns the held action and the airframe's body rate into each rotor's command, then the
-rotor chain, :class:`~nexus_uav.examples._lib.rotor_chain.RotorChain`, sets each motor's speed target, adds each
-propeller's force and steps the motors. Isaac Lab's own Newton actuator path stays off: it steps the motors
-before the callback, a step before the command reaches them.
+controller's CTBR mixer turns the held action and the airframe's body rate into each rotor's command, then
+:class:`~nexus_uav.RotorPropulsion` computes terminal voltage, steps each motor, and adds each propeller's force.
+Isaac Lab's own Newton actuator path stays off: it steps the motors before the callback, a step before the command
+reaches them.
 
-Deploy parity: the policy example flies the same mixer kernel, with the same values, over the same rotor chain
-parts on the same plant; ``tests/examples/test_rl_plant_parity.py`` gates that the two answer one command alike.
+Deploy parity: the policy example flies the same mixer kernel, with the same values, over the same propulsion
+kernels on the same plant; ``tests/examples/test_rl_plant_parity.py`` gates that the two answer one command alike.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ import torch
 import warp as wp
 from isaaclab.utils.configclass import configclass
 
-from nexus_uav.examples._lib import (  # the controller half and the plant a run flies
-    RotorChain,  # the core's rotor chain, for every env's copy of the vehicle
+from nexus_uav import RotorPropulsion
+from nexus_uav.examples._lib import (  # the controller half and allocation builder a run flies
     build_allocation,  # the one allocation builder the deploy mixer builds from too
     ctbr_to_cmd_batched,  # the same CTBR mixer the deploy policy controller runs, with dim=N here
 )
@@ -33,10 +33,6 @@ from nexus_uav.examples._lib.observation import (  # shared single source for tr
     OBS_DIM,  # kinematic obs dim, 12
     POLICY_OBS_DIM,  # kinematic + last-action obs dim, 16
     observation_from_state,  # shared obs-from-state, the single source
-)
-from nexus_uav.examples._lib.single_body import (  # the rotors the vehicle USD declares
-    RPM_PER_RADS,
-    rotors,
 )
 
 from .quadcopter_newton import QuadcopterNewtonEnv, QuadcopterNewtonEnvCfg
@@ -86,17 +82,21 @@ class GoToEnv(QuadcopterNewtonEnv):
 
     def __init__(self, cfg, render_mode=None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
-        declared = rotors(cfg.scene.robot.spawn.usd_path)  # in channel order, so the mixer's columns are the controls'
+        usd_path = self._robot.cfg.spawn.usd_path or cfg.scene.robot.spawn.usd_path
         pm = self.sim.backend_manager
         self._backend = pm.backend
         model = self._backend.model
-        self._chain = RotorChain(model, declared)
-        if self._chain.copies != self.num_envs:
-            raise ValueError(f"the model holds {self._chain.copies} copies of the vehicle for {self.num_envs} envs")
-        self._nr = self._chain.nr
+        self._chain = RotorPropulsion(model, usd_path)
+        declared = self._chain.rotors
+        if self._chain.num_envs != self.num_envs:
+            raise ValueError(f"the model holds {self._chain.num_envs} copies of the vehicle for {self.num_envs} envs")
+        self._nr = self._chain.num_rotors
+        if [rotor.channel for rotor in declared] != list(range(self._nr)):
+            raise ValueError(
+                f"GoToEnv expects consecutive rotor channels 0..{self._nr - 1}, got {[r.channel for r in declared]}"
+            )
         # Each rotor's thrust = kf·Ω², with Ω in rad/s, and its command line, the command that holds a speed
-        kf = np.array([rotor.propeller["ct"] for rotor in declared], dtype=np.float32) * RPM_PER_RADS**2
-        self._kf = wp.array(kf, dtype=float, device=self.device)
+        self._kf = wp.array(self._chain.kf.astype(np.float32), dtype=float, device=self.device)
         self._lines = wp.array(self._chain.command_lines.astype(np.float32), dtype=wp.vec3, device=self.device)
         # The mixer's B⁻¹, from the first env's rest-pose rotor geometry, through the one allocation builder the
         # deploy mixer builds from.
@@ -167,6 +167,5 @@ class GoToEnv(QuadcopterNewtonEnv):
         return {"policy": obs}
 
     def _reset_idx(self, env_ids) -> None:
-        super()._reset_idx(
-            env_ids
-        )  # base: stock reset, rotors at rest, + start-state randomization; the motors keep no state
+        super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
+        self._chain.on_reset(env_ids)

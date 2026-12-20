@@ -175,6 +175,27 @@ def test_rollout_open_loop_restores_device_and_validates_inputs(tmp_path) -> Non
     np.testing.assert_allclose(freefall.specific_force[0], 0.0, atol=1e-2)
     np.testing.assert_allclose(freefall.rotor_speeds[0, 0], 0.0, atol=1e-6)
 
+    # Disarmed-to-powered step change proves commands advance per tick (not frozen at t=0).
+    step_cmds = np.full((1, 10, 4), np.nan, dtype=np.float32)
+    step_cmds[0, 5:, :] = 0.8
+    step_res = nx.rollout_open_loop(vehicle_path, valid, step_cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+    np.testing.assert_allclose(step_res.rotor_speeds[0, :6], 0.0, atol=1e-5)
+    assert float(np.min(step_res.rotor_speeds[0, 6])) > 5.0
+
+    # Non-rotor actuator declarations such as NexusTorqueMotorAPI raise ValueError rather than silently dropping.
+    gimbal_layer = tmp_path / "gimbal_motor.usda"
+    gimbal_layer.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n    upAxis = "Z"\n    metersPerUnit = 1\n)\n'
+        'over "vehicle"\n{\n    def PhysicsRevoluteJoint "gimbal_joint" (\n'
+        '        prepend apiSchemas = ["NexusTorqueMotorAPI"]\n    )\n    {\n'
+        "        int nexus:channel = 4\n    }\n}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unsupported declarations"):
+        nx.rollout_open_loop(
+            vehicle_path, valid, np.zeros((2, 5)), layer=str(gimbal_layer), scene=sv.SCENE, device="cpu"
+        )
+
     with pytest.raises(ValueError, match="dt must be finite"):
         nx.rollout_open_loop(vehicle_path, valid, np.zeros((2, 4)), dt=0.0, scene=sv.SCENE, device="cpu")
     with pytest.raises(ValueError, match="dt must be finite"):
