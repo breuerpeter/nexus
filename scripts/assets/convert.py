@@ -176,7 +176,7 @@ def _open_stage(path):
 
 # The values the converter authors, by their key in ``params``: the propeller's, the ESC's and the motor's on
 # each rotor body, as the attributes of ``NexusPropellerAPI``, ``NexusEscAPI`` and ``NexusMotorAPI``, beside the
-# ESC's channel. The run reads them back in physics/vehicle.rotors.
+# ESC's channel. The run reads them back in vehicle/rotors.py.
 _PROPELLER_ATTRS = {"nexus:ct": "ct", "nexus:cd": "cd", "nexus:aeroH": "aero_h", "nexus:aeroHforce": "aero_hforce"}
 _ESC_ATTRS = {"nexus:idleDuty": "idle_duty", "nexus:maxDuty": "max_duty", "nexus:busVoltage": "bus_voltage"}
 _MOTOR_ATTRS = {"nexus:kv": "kv", "nexus:resistance": "resistance", "nexus:currentLimit": "current_limit"}

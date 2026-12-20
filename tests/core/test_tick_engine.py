@@ -1,0 +1,343 @@
+"""Unit tests for standalone TickEngine, SessionRunner alias, ExitStack teardown, and ended-run guard."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import numpy as np
+import pytest
+import warp as wp
+
+from nexus_uav._src.core import Loop, SessionRunner, TickEngine
+from nexus_uav._src.core.engine import TickOutcome
+from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.schema import Image, PoseTwist, Setpoint, SimTime
+from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.recording import Recorder
+
+pytestmark = pytest.mark.usefixtures("warp_cpu")
+
+
+class _Clock:
+    dt = 0.01
+
+    def __init__(self) -> None:
+        self._t = SimTime()
+
+    def now(self) -> SimTime:
+        return self._t
+
+    def advance(self) -> SimTime:
+        self._t = SimTime(self._t.time_ns + round(self.dt * 1e9), self._t.step_index + 1)
+        return self._t
+
+    def throttle(self) -> None:
+        pass
+
+
+class _Physics:
+    base_body = "body"
+
+    def __init__(self) -> None:
+        self.resets = self.steps = 0
+        self._body = Signal("body/body", PoseTwist, shape=(1,))
+
+    def reset(self):
+        self.resets += 1
+        return {"step": 0}
+
+    def stages(self) -> list[Stage]:
+        def step(tick):
+            self.steps += 1
+            tick.state["step"] = self.steps
+
+        return [
+            Stage("clear", "device", lambda tick: None),
+            Stage("step", "device", step),
+            Stage("state", "device", lambda tick: None, writes=(self._body,)),
+        ]
+
+
+class _FrameSensor(Component):
+    name = "cam"
+
+    def __init__(self, emit_steps: set[int]) -> None:
+        self._emit = set(emit_steps)
+        self._frame = Signal("frame", Image)
+
+    def recording_metadata(self) -> dict:
+        return {"name": self.name, "kind": "cameras", "width": 2, "height": 2}
+
+    def stages(self) -> list[Stage]:
+        def sample(tick):
+            if tick.t.step_index in self._emit:
+                self._frame.write(np.full((2, 2, 3), tick.t.step_index, dtype=np.uint8))
+
+        return [Stage("sample", "host", sample, writes=(self._frame,))]
+
+
+class _HostController(Component):
+    def __init__(self, *, name: str = "ctrl", fail_at: int | None = None, reads_estimate: bool = False) -> None:
+        self.name = name
+        self._fail_at = fail_at
+        self._reads = (Signal("estimate", PoseTwist, shape=(1,)),) if reads_estimate else ()
+        self._controls = Signal("controls", wp.float32, shape=(1, 1))
+
+    def stages(self) -> list[Stage]:
+        def exchange(tick):
+            return not (self._fail_at is not None and tick.t.step_index == self._fail_at)
+
+        return [Stage("exchange", "host", exchange, reads=self._reads, writes=(self._controls,))]
+
+
+class _UnusedGuidance(Component):
+    def __init__(self) -> None:
+        self._sp = Signal("setpoint", Setpoint, shape=(1,))
+
+    def stages(self) -> list[Stage]:
+        return [Stage("plan", "host", lambda tick: None, writes=(self._sp,))]
+
+
+def test_engine_module_imports_no_wall_clock_or_session_runtime() -> None:
+    """TickEngine stays deterministic with no time module or session-layer imports."""
+    engine_path = Path(__file__).resolve().parents[2] / "nexus_uav" / "_src" / "core" / "engine.py"
+    tree = ast.parse(engine_path.read_text(encoding="utf-8"))
+    imported = {
+        *(alias.name for n in ast.walk(tree) if isinstance(n, ast.Import) for alias in n.names),
+        *(n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module),
+    }
+    forbidden = {"time", "peers", "logging", "interrupts", "ports", "profiling", "sink", "errors"}
+    assert imported.isdisjoint(forbidden), imported & forbidden
+
+
+def test_tick_engine_runs_standalone_with_recorder_and_frames() -> None:
+    """TickEngine executes build, start, capture, and deterministic ticks with no SessionRunner."""
+    recorder, physics = Recorder(staging=2), _Physics()
+    engine = TickEngine(
+        clock=_Clock(),
+        physics=physics,
+        sensors=[_FrameSensor({0, 2})],
+        controllers=[_HostController()],
+        recorder=recorder,
+    )
+    tick = engine.build()
+    assert (
+        tick.t.step_index,
+        "vehicle/body/body" in engine.signals,
+        "vehicle/sensors/cam/frame" in engine.signals,
+    ) == (
+        0,
+        True,
+        True,
+    )
+    assert engine.plan_summary()
+    assert engine.run_start() is None and engine.collect_frames() == []
+    engine.capture()
+
+    assert engine.step_once() == TickOutcome(answered=True, drained_block=(0, 2))
+    assert engine.collect_frames() == []
+    assert engine.step_once() == TickOutcome(answered=True, drained_block=None)
+    assert [(p, int(v[0, 0, 0])) for _, p, v in engine.collect_frames()] == [("vehicle/sensors/cam/frame", 2)]
+    assert (physics.steps, recorder.recorded_rows()) == (2, 3)
+
+
+def test_tick_engine_validation_and_unanswered_host_stage() -> None:
+    """TickEngine validates component names, estimators, guidances, and unanswered host stages."""
+    with pytest.raises(ValueError, match="share the name"):
+        TickEngine(
+            clock=_Clock(),
+            physics=_Physics(),
+            sensors=[_FrameSensor(set()), _FrameSensor(set())],
+            controllers=[_HostController()],
+        ).resolve_paths()
+    with pytest.raises(ValueError, match="read the estimate"):
+        TickEngine(clock=_Clock(), physics=_Physics(), controllers=[_HostController(reads_estimate=True)]).build()
+    with pytest.raises(TypeError, match="reads no setpoint"):
+        TickEngine(
+            clock=_Clock(), physics=_Physics(), guidances=[_UnusedGuidance()], controllers=[_HostController()]
+        ).build()
+
+    ctrl, rec = _HostController(name="px4", fail_at=1), Recorder(staging=8)
+    engine = TickEngine(clock=_Clock(), physics=_Physics(), controllers=[ctrl], recorder=rec)
+    engine.build()
+    engine.run_start()
+    lost = engine.step_once(allow_unanswered=False)
+    assert (lost.answered, lost.unanswered_owner is ctrl, lost.unanswered_stage.name, rec.recorded_rows()) == (
+        False,
+        True,
+        "exchange",
+        1,
+    )
+
+    rec2 = Recorder(staging=8)
+    engine2 = TickEngine(clock=_Clock(), physics=_Physics(), controllers=[_HostController(fail_at=1)], recorder=rec2)
+    engine2.build()
+    engine2.run_start()
+    preroll = engine2.step_once(allow_unanswered=True)
+    assert (preroll.answered, preroll.unanswered_stage, rec2.recorded_rows()) == (False, None, 2)
+
+
+def test_session_runner_alias_and_post_init_property_sync() -> None:
+    """Loop aliases SessionRunner and post-init assignments sync into its TickEngine."""
+    assert Loop is SessionRunner
+    runner = SessionRunner(clock=_Clock(), physics=_Physics(), sensors=[], controllers=[_HostController()])
+    rec = Recorder()
+    runner.recorder, runner.exchange_timeout, runner.physics_substeps = rec, 5.0, 3
+    runner.estimators, runner.guidances = [], []
+    assert isinstance(runner.engine, TickEngine)
+    assert (
+        runner.engine.recorder is rec,
+        runner.engine.exchange_timeout,
+        runner.engine.physics_substeps,
+        runner.engine.estimators,
+        runner.engine.guidances,
+    ) == (True, 5.0, 3, [], [])
+
+
+def test_single_exit_stack_teardown_closes_every_component_and_peer_on_errors() -> None:
+    """ExitStack teardown closes logs first, every component in reverse connect order, then peers."""
+    events: list[str] = []
+
+    class _Tracked(Component):
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def connect(self, links) -> None:
+            events.append(f"connect:{self.name}")
+
+        def close(self) -> None:
+            events.append(f"close:{self.name}")
+            raise RuntimeError(f"close failed: {self.name}")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda tick: True)]
+
+    class _Peer:
+        def stop(self) -> None:
+            events.append("peer:stop")
+
+        def alive(self) -> bool:
+            return True
+
+    class _Sink:
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            events.append("sink:start")
+
+        def write_block(self, histories, start, stop=None) -> None:
+            pass
+
+        def log_frame(self, path, frame, *, metadata=None) -> None:
+            pass
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            events.append("sink:stop")
+
+        def record_peers(self, peers) -> None:
+            events.append("sink:record_peers")
+
+    runner = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[_Tracked("s1")],
+        controllers=[_Tracked("c1")],
+        peers=[_Peer()],
+        sink=_Sink(),
+        max_steps=1,
+    )
+    with pytest.raises(RuntimeError, match="close failed: s1"):
+        runner.run()
+    assert events == [
+        "connect:s1",
+        "connect:c1",
+        "sink:start",
+        "sink:stop",
+        "close:c1",
+        "close:s1",
+        "peer:stop",
+        "sink:record_peers",
+    ]
+
+
+def test_ended_session_runner_never_restarts_on_further_step_calls() -> None:
+    """Once a run ends, closes, or fails, further step() calls return False immediately (#110)."""
+    p1 = _Physics()
+    r1 = SessionRunner(
+        clock=_Clock(), physics=p1, sensors=[], controllers=[_HostController()], recorder=Recorder(), max_steps=1
+    )
+    assert (r1.step(), r1.step(), r1.step(), p1.resets, p1.steps) == (True, False, False, 1, 1)
+
+    p2 = _Physics()
+    r2 = SessionRunner(clock=_Clock(), physics=p2, sensors=[], controllers=[_HostController()])
+    r2.close()
+    r2.close()
+    assert (r2.step(), p2.resets) == (False, 0)
+
+    p3 = _Physics()
+    r3 = SessionRunner(
+        clock=_Clock(), physics=p3, sensors=[], controllers=[_HostController(fail_at=1)], recorder=Recorder()
+    )
+    with pytest.raises(Exception, match="lost its peer"):
+        r3.step()
+    assert (r3.step(), p3.resets) == (False, 1)
+
+
+def test_waiting_sensor_preserves_start_frame_until_sink_starts() -> None:
+    """A frame emitted during run_start stays queued until sink.on_start runs after waiting sensors connect."""
+
+    class _StartFrameController(Component):
+        name = "ctrl"
+
+        def __init__(self) -> None:
+            self._frame = Signal("frame", Image)
+
+        def stages(self) -> list[Stage]:
+            def exchange(tick):
+                if tick.t.step_index == 0:
+                    self._frame.write(np.full((2, 2, 3), 7, dtype=np.uint8))
+                return True
+
+            return [Stage("exchange", "host", exchange, writes=(self._frame,))]
+
+    class _WaitingSensor(Component):
+        name = "wait_cam"
+
+        def __init__(self) -> None:
+            self._connected = False
+
+        @property
+        def attached(self) -> bool:
+            return self._connected
+
+        def connect(self, links) -> None:
+            self._connected = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("wait_sample", "host", lambda tick: True)]
+
+    class _CaptureSink:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            self.events.append("start")
+
+        def write_block(self, histories, start, stop=None) -> None:
+            pass
+
+        def log_frame(self, path, frame, *, metadata=None) -> None:
+            self.events.append(f"frame:{path}:{int(frame[0, 0, 0])}")
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            self.events.append("stop")
+
+    sink = _CaptureSink()
+    SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[_WaitingSensor()],
+        controllers=[_StartFrameController()],
+        sink=sink,
+        max_steps=1,
+    ).run()
+    assert sink.events == ["start", "frame:vehicle/controllers/ctrl/frame:7", "stop"]

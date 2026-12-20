@@ -633,17 +633,17 @@ def test_teardown_flushes_uncommitted_device_row_on_interrupt():
         recorder=rec,
         max_steps=5,
     )
-    orig_commit = loop._commit
+    orig_commit = loop.engine.commit
     calls = 0
 
-    def _interrupt_on_third_commit() -> None:
+    def _interrupt_on_third_commit():
         nonlocal calls
         calls += 1
         if calls == 3:
             raise KeyboardInterrupt
-        orig_commit()
+        return orig_commit()
 
-    loop._commit = _interrupt_on_third_commit  # type: ignore[method-assign]
+    loop.engine.commit = _interrupt_on_third_commit  # type: ignore[method-assign]
     with pytest.raises(KeyboardInterrupt):
         loop.run()
 

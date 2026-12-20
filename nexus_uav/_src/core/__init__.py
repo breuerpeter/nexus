@@ -9,9 +9,10 @@ from . import interfaces
 from .clock import Clock
 from .config import deep_merge
 from .context import BuildContext
+from .engine import TickEngine
 from .interfaces import Component
 from .logging import logger
-from .loop import Loop
+from .loop import Loop, SessionRunner
 from .registry import Registry, register
 from .schema import (
     PositionGoal,
@@ -31,8 +32,10 @@ __all__ = [
     "ReferenceTrajectory",
     "Registry",
     "SeedTree",
+    "SessionRunner",
     "Setpoint",
     "SimTime",
+    "TickEngine",
     "Waypoints",
     "deep_merge",
     "interfaces",
