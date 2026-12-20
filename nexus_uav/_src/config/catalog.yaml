@@ -26,6 +26,9 @@ assets:
   base: https://d2msnygk1eldx3.cloudfront.net/public
 
 vehicles:
+  quad:
+    usd: { name: quad, sha256: b7418c739c3a2c2544311ca7220b63b097a3a7bbd4836ad56d0e7cbacad74cbb }
+
   astro_max_base:
     usd: { name: astro_max_base, sha256: 6dccac52ce508651dff30507f84dd3714f1ee350eefe6243f626d2b533446bc0 }
 

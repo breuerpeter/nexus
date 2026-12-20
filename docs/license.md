@@ -12,7 +12,9 @@ The [**Apache License 2.0**](https://spdx.org/licenses/Apache-2.0.html) covers *
 
 ## Hosted assets
 
-The preceding Apache-2.0 license doesn't cover the hosted assets: the vehicle and scene `.usdz` files the catalog resolves, and the `.glb` preview models the docs embed. You have permission to download and use them with nexus, but not to redistribute them. The vehicle assets derive from Freefly Astro Max geometry, © Freefly Systems Inc., used with permission.
+The preceding Apache-2.0 license covers the generic quadrotor asset `quad` and its `.glb` preview model, which `scripts/assets/author_quad_vehicle.py` builds from geometric primitives.
+
+The preceding Apache-2.0 license doesn't cover the Freefly Astro Max assets, `astro_max_base`, `astro_max_fpv`, and their `.glb` preview models, or the other hosted scene `.usdz` files the catalog resolves. You have permission to download and use them with nexus, but not to redistribute them. The Astro Max vehicle assets derive from Freefly Astro Max geometry, © Freefly Systems Inc., used with permission.
 
 ## Images
 

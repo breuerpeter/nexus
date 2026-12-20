@@ -39,10 +39,10 @@ uv sync                 # install the framework
 
 ## Run the simulator
 
-Run the command-line tool with a vehicle and a scene. `astro_max_base` declares PX4 as its controller, and `empty` is flat ground:
+Run the command-line tool with a vehicle and a scene. `quad` is the openly licensed generic quadrotor declaring PX4 as its controller, and `empty` is flat ground:
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty
+uv run nexus run --vehicle quad --scene empty
 ```
 
 This starts PX4 Software In The Loop (SITL) in a container and the physics simulation, and PX4

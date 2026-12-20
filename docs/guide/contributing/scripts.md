@@ -20,6 +20,7 @@ Every script the repo tracks lives under `scripts/`. None of them ships in the w
 
 | Script | What it does | Run |
 |---|---|---|
+| `scripts/assets/author_quad_vehicle.py` | Builds the Apache-2.0 `quad` generic quadrotor from Universal Scene Description (USD) geometric primitives. | `uv run python scripts/assets/author_quad_vehicle.py assets/local/quad.usdz` |
 | `scripts/assets/author_powerline_scene.py` | Builds the `powerline` scene from Poly Haven assets. | `uv run python scripts/assets/author_powerline_scene.py /tmp/powerline.usdz` |
 | `scripts/assets/author_slalom_scene.py` | Builds the `slalom` scene: three pillars the sampling Model Predictive Control (MPC) example steers around. | `uv run python scripts/assets/author_slalom_scene.py /tmp/slalom.usdz` |
 | `scripts/assets/convert_urdf.py` | Converts the Astro Max Unified Robot Description Format (URDF) file to the Universal Scene Description (USD) file the RL example spawns. It needs the full Isaac Sim, so it runs inside an Isaac Lab image. | See below. |
