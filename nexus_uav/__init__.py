@@ -18,8 +18,11 @@ _register_plugins()
 # first attribute access instead, so `from nexus_uav import Sim` and `nexus_uav.Sim` stay the same
 # for callers, and that holds for every name.
 _LAZY_EXPORTS = {
-    # The run: its one entry, the argument parser the scripts share and the artifacts helper.
+    # The run: its one entry, open-loop batched rollouts, the argument parser and artifacts helper.
     "Sim": "nexus_uav._src.api",
+    "RolloutState": "nexus_uav._src.api",
+    "RolloutResult": "nexus_uav._src.api",
+    "rollout_open_loop": "nexus_uav._src.api",
     "sim_argparser": "nexus_uav._src.api",
     "save_run_artifacts": "nexus_uav._src.api",
     # The error a run raises when it has no verdict: it never started, or it lost a peer.
@@ -87,6 +90,8 @@ __all__ = [
     "ReferenceTrajectory",
     "Registry",
     "RerunRecordingSink",
+    "RolloutResult",
+    "RolloutState",
     "RotorPropulsion",
     "RunError",
     "Signal",
@@ -99,6 +104,7 @@ __all__ = [
     "ensure_image",
     "logger",
     "register",
+    "rollout_open_loop",
     "save_run_artifacts",
     "sim_argparser",
 ]
@@ -108,7 +114,10 @@ __all__ = [
 # runtime, because TYPE_CHECKING is False, so the preceding import-light PEP 562 behavior stays.
 if TYPE_CHECKING:
     from nexus_uav._src.api import (
+        RolloutResult,
+        RolloutState,
         Sim,
+        rollout_open_loop,
         save_run_artifacts,
         sim_argparser,
     )

@@ -90,6 +90,8 @@ PINNED = [
     "ReferenceTrajectory",
     "Registry",
     "RerunRecordingSink",
+    "RolloutResult",
+    "RolloutState",
     "RotorPropulsion",
     "RunError",
     "Signal",
@@ -102,6 +104,7 @@ PINNED = [
     "ensure_image",
     "logger",
     "register",
+    "rollout_open_loop",
     "save_run_artifacts",
     "sim_argparser",
 ]

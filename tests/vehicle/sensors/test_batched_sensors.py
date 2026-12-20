@@ -129,7 +129,7 @@ def test_batched_sensors_and_estimator_step_and_partial_reset(device: str, tmp_p
         assert baro_samples[3].pressure < baro_samples[0].pressure
         assert gps_samples[3].alt > gps_samples[0].alt
         assert gps_samples[3].velocity[2] < gps_samples[0].velocity[2]  # NED down velocity is negative when climbing
-        assert np.linalg.norm(mag_samples[0].field) > 0.1
+        assert all(np.linalg.norm(m.field) > 0.1 and float(m.time) == pytest.approx(0.2) for m in mag_samples)
         assert est_before[3].position[2] > est_before[0].position[2]
 
         # Partial reset restores env 1 and 3 on estimator immediately and clears IMU finite-difference history.

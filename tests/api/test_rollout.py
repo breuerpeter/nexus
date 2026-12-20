@@ -1,0 +1,207 @@
+"""Batched open-loop rollout tests: ``rollout_open_loop``, ``RolloutState``, and ``RolloutResult``."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import warp as wp
+
+import nexus_uav as nx
+from nexus_uav._src.vehicle.rotors import rotors
+from tests.usd import sensor_vehicle as sv
+
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
+
+
+def _frd_upright_quat(yaw_rad: float = 0.0) -> np.ndarray:
+    """Unit quaternion [x, y, z, w] for an upright Forward Right Down (FRD) body rotated by ``yaw_rad`` about world Z."""
+    # Rz(yaw) * Rx(pi): [cos(yaw/2), sin(yaw/2), 0, 0]
+    half = 0.5 * yaw_rad
+    return np.array([np.cos(half), np.sin(half), 0.0, 0.0], dtype=np.float32)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_batched_open_loop_rollout_matches_individual_single_copy_runs(device: str, tmp_path) -> None:
+    """N parallel initial states under one recorded command trace match N independent N=1 rollouts."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    vehicle_path = sv.vehicle(tmp_path)
+    n_rotors = len(rotors(vehicle_path))
+    steps = 15
+    dt = 0.004
+
+    initial = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 5.0], [1.5, -0.5, 6.0], [-1.0, 2.0, 4.5], [0.5, 0.5, 7.0]], dtype=np.float32),
+        orientation=np.stack(
+            [_frd_upright_quat(0.0), _frd_upright_quat(0.4), _frd_upright_quat(-0.7), _frd_upright_quat(1.2)]
+        ),
+        linear_velocity=np.array(
+            [[0.0, 0.0, 0.0], [1.0, -0.5, 0.3], [-0.8, 1.2, -0.4], [0.2, 0.2, 0.5]], dtype=np.float32
+        ),
+        angular_velocity=np.array(
+            [[0.0, 0.0, 0.0], [0.1, -0.2, 0.3], [-0.3, 0.1, -0.1], [0.05, 0.05, -0.2]], dtype=np.float32
+        ),
+        rotor_speeds=np.array(
+            [
+                [300.0, 300.0, 300.0, 300.0],
+                [450.0, 420.0, 450.0, 420.0],
+                [600.0, 580.0, 620.0, 590.0],
+                [200.0, 250.0, 200.0, 250.0],
+            ],
+            dtype=np.float32,
+        )[:, :n_rotors],
+    )
+    # One shared time-varying command trace broadcast across all 4 initial states.
+    t_grid = np.linspace(0.0, 1.0, steps, dtype=np.float32)[:, None]
+    trace = np.clip(0.35 + 0.3 * t_grid + np.array([[0.0, 0.05, -0.02, 0.03]], dtype=np.float32), 0.0, 1.0)
+    use_cpu_solver = False if device == "cpu" else None
+
+    batched = nx.rollout_open_loop(
+        vehicle_path,
+        initial,
+        trace,
+        dt=dt,
+        scene=sv.SCENE,
+        device=device,
+        use_mujoco_cpu=use_cpu_solver,
+    )
+    assert batched.time.shape == (steps + 1,)
+    assert batched.position.shape == (4, steps + 1, 3)
+    assert batched.orientation.shape == (4, steps + 1, 4)
+    assert batched.linear_velocity.shape == (4, steps + 1, 3)
+    assert batched.angular_velocity.shape == (4, steps + 1, 3)
+    assert batched.body_rate.shape == (4, steps + 1, 3)
+    assert batched.specific_force.shape == (4, steps, 3)
+    assert batched.rotor_speeds.shape == (4, steps + 1, n_rotors)
+    np.testing.assert_allclose(batched.time[-1], steps * dt, atol=1e-9)
+    # Initial states appear verbatim at t=0.
+    np.testing.assert_allclose(batched.position[:, 0, :], initial.position, atol=1e-5)
+    np.testing.assert_allclose(batched.linear_velocity[:, 0, :], initial.linear_velocity, atol=1e-5)
+    np.testing.assert_allclose(batched.rotor_speeds[:, 0, :], initial.rotor_speeds, atol=1e-4)
+
+    for e in range(4):
+        single_init = nx.RolloutState(
+            position=initial.position[e : e + 1],
+            orientation=initial.orientation[e : e + 1],
+            linear_velocity=initial.linear_velocity[e : e + 1],
+            angular_velocity=initial.angular_velocity[e : e + 1],
+            rotor_speeds=initial.rotor_speeds[e : e + 1],
+        )
+        single = nx.rollout_open_loop(
+            vehicle_path,
+            single_init,
+            trace,
+            dt=dt,
+            scene=sv.SCENE,
+            device=device,
+            use_mujoco_cpu=use_cpu_solver,
+        )
+        np.testing.assert_allclose(batched.position[e], single.position[0], atol=1e-6, rtol=1e-6)
+        quat_dot = np.abs(np.sum(batched.orientation[e] * single.orientation[0], axis=-1))
+        np.testing.assert_allclose(quat_dot, 1.0, atol=1e-6)
+        np.testing.assert_allclose(batched.linear_velocity[e], single.linear_velocity[0], atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(batched.angular_velocity[e], single.angular_velocity[0], atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(batched.body_rate[e], single.body_rate[0], atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(batched.specific_force[e], single.specific_force[0], atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(batched.rotor_speeds[e], single.rotor_speeds[0], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_per_env_commands_substeps_and_contacts(tmp_path) -> None:
+    """3D (N, T, C) commands drive each environment independently, substeps run, and contacts toggle cleanly."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    vehicle_path = sv.vehicle(tmp_path)
+    initial = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 5.0], [0.0, 0.0, 5.0]], dtype=np.float32),
+        orientation=np.stack([_frd_upright_quat(0.0), _frd_upright_quat(0.0)]),
+        linear_velocity=np.zeros((2, 3), dtype=np.float32),
+        angular_velocity=np.zeros((2, 3), dtype=np.float32),
+    )
+    cmds = np.zeros((2, 20, 4), dtype=np.float32)
+    cmds[0, :, :] = np.nan  # env 0 disarmed: free fall
+    cmds[1, :, :] = 0.8  # env 1 high thrust: climbs relative to env 0
+    res = nx.rollout_open_loop(
+        vehicle_path, initial, cmds, dt=0.004, substeps=2, scene=sv.SCENE, device="cpu", use_mujoco_cpu=False
+    )
+    assert res.position[1, -1, 2] > res.position[0, -1, 2] + 0.01
+    # In FRD upright hover/thrust, upward thrust produces negative body-Z specific force.
+    assert res.specific_force[1, -1, 2] < -5.0
+    np.testing.assert_allclose(res.specific_force[0], 0.0, atol=1e-2)
+
+    low = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 0.05]], dtype=np.float32),
+        orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        linear_velocity=np.array([[0.0, 0.0, -2.0]], dtype=np.float32),
+        angular_velocity=np.zeros((1, 3), dtype=np.float32),
+    )
+    no_contacts = nx.rollout_open_loop(
+        vehicle_path,
+        low,
+        np.full((30, 4), np.nan, dtype=np.float32),
+        dt=0.004,
+        scene=sv.SCENE,
+        device="cpu",
+        contacts=False,
+    )
+    with_contacts = nx.rollout_open_loop(
+        vehicle_path,
+        low,
+        np.full((30, 4), np.nan, dtype=np.float32),
+        dt=0.004,
+        scene=sv.SCENE,
+        device="cpu",
+        contacts=True,
+    )
+    assert no_contacts.position[0, -1, 2] < -0.1
+    assert with_contacts.position[0, -1, 2] > 0.0
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_restores_device_and_validates_inputs(tmp_path) -> None:
+    """rollout_open_loop validates shapes, non-finite inputs, channels, and restores the caller's Warp device."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    vehicle_path = sv.vehicle(tmp_path)
+    valid = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 5.0]], dtype=np.float32),
+        orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        linear_velocity=np.zeros((1, 3), dtype=np.float32),
+        angular_velocity=np.zeros((1, 3), dtype=np.float32),
+    )
+    # Free fall under zero rotor commands gives near-zero specific force in body frame.
+    before_device = wp.get_device()
+    freefall = nx.rollout_open_loop(
+        vehicle_path, valid, np.full((5, 4), np.nan, dtype=np.float32), dt=0.004, scene=sv.SCENE, device="cpu"
+    )
+    assert wp.get_device() == before_device
+    np.testing.assert_allclose(freefall.specific_force[0], 0.0, atol=1e-2)
+    np.testing.assert_allclose(freefall.rotor_speeds[0, 0], 0.0, atol=1e-6)
+
+    with pytest.raises(ValueError, match="dt must be finite"):
+        nx.rollout_open_loop(vehicle_path, valid, np.zeros((2, 4)), dt=0.0, scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="dt must be finite"):
+        nx.rollout_open_loop(vehicle_path, valid, np.zeros((2, 4)), dt=True, scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="substeps"):
+        nx.rollout_open_loop(vehicle_path, valid, np.zeros((2, 4)), substeps=0, scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="infinite"):
+        nx.rollout_open_loop(vehicle_path, valid, np.full((2, 4), np.inf), scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="channels"):
+        nx.rollout_open_loop(vehicle_path, valid, np.zeros((2, 2)), scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="positive norm"):
+        bad_q = nx.RolloutState(
+            position=valid.position,
+            orientation=np.zeros((1, 4), dtype=np.float32),
+            linear_velocity=valid.linear_velocity,
+            angular_velocity=valid.angular_velocity,
+        )
+        nx.rollout_open_loop(vehicle_path, bad_q, np.zeros((2, 4)), scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="rotor_speeds"):
+        bad_w = nx.RolloutState(
+            position=valid.position,
+            orientation=valid.orientation,
+            linear_velocity=valid.linear_velocity,
+            angular_velocity=valid.angular_velocity,
+            rotor_speeds=np.zeros((1, 2), dtype=np.float32),
+        )
+        nx.rollout_open_loop(vehicle_path, bad_w, np.zeros((2, 4)), scene=sv.SCENE, device="cpu")
