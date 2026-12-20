@@ -1,4 +1,7 @@
-"""Batched analytic sensors (IMU, Mag, Baro, GPS), ``build_sensors``, and ``GroundTruthEstimator``."""
+"""Batched analytic sensors: Inertial Measurement Unit (IMU), magnetometer, barometer, and Global
+Positioning System (GPS), ``build_sensors``, and ``GroundTruthEstimator`` in North East Down (NED)
+and world frames.
+"""
 
 from __future__ import annotations
 
