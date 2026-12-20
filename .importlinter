@@ -150,3 +150,24 @@ forbidden_modules =
     nexus_uav._src.core.ports
     nexus_uav._src.core.profiling
     nexus_uav._src.core.sink
+
+; The public peer and artifact SDK stays generic and free of PX4 and heavy runtime stacks.
+[importlinter:contract:sdk-stays-generic-and-light]
+name = nexus_uav.sdk stays generic and free of PX4 and heavy runtimes
+type = forbidden
+as_packages = False
+source_modules =
+    nexus_uav.sdk
+forbidden_modules =
+    nexus_uav._src.peers.px4_sitl
+    nexus_uav._src.peers.px4_sitl.**
+    nexus_uav._src.vehicle.controllers.px4
+    nexus_uav._src.vehicle.controllers.px4.**
+    nexus_uav.px4
+    newton
+    warp
+    docker
+    boto3
+    pymavlink
+    rerun
+    torch
