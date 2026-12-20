@@ -378,3 +378,78 @@ def test_link_fault_relay_blocking_socketpair_backpressure_cut_and_half_close():
     finally:
         for sock in (c_app, c_relay, s_relay, s_app):
             sock.close()
+
+
+def test_link_fault_relay_cut_restore_atomicity_timeout_sockets_broken_pipe_and_mixed_endpoints():
+    """Immediate ``restore()`` drains cut-period input, timeout sockets stay nonblocking, broken pipes don't fail reverse traffic, and mixed endpoints raise."""
+    # 1. Immediate cut -> write -> restore with zero sleep discards cut-period data atomically.
+    c_app, c_relay = socket.socketpair()
+    s_relay, s_app = socket.socketpair()
+    try:
+        c_app.settimeout(2.0)
+        s_app.settimeout(2.0)
+        c_relay.settimeout(10.0)
+        s_relay.settimeout(10.0)
+        with LinkFaultRelay(c_relay, s_relay) as relay:
+            relay.cut()
+            c_app.sendall(b"dropped-during-cut")
+            relay.restore()
+            c_app.sendall(b"live-after-restore")
+            assert s_app.recv(64) == b"live-after-restore"
+
+            # 2. Timeout-mode sockets stay genuinely nonblocking under backpressure and restore timeout on stop().
+            for sock in (c_app, c_relay, s_relay, s_app):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            c_app.settimeout(0.2)
+            try:
+                for _ in range(32):
+                    c_app.sendall(b"Z" * 4096)
+            except TimeoutError:
+                pass
+            c_app.settimeout(2.0)
+            s_app.sendall(b"rev-timeout-ok")
+            assert c_app.recv(14) == b"rev-timeout-ok"
+
+            # 3. Broken pipe on one direction doesn't trigger BufferError and keeps reverse traffic working.
+            relay.cut()
+            relay.restore()
+            s_app.shutdown(socket.SHUT_RD)
+            c_app.sendall(b"triggers-epipe")
+            time.sleep(0.05)
+            s_app.sendall(b"reverse-after-epipe")
+            assert c_app.recv(19) == b"reverse-after-epipe"
+            assert relay.alive()
+        assert c_relay.gettimeout() == pytest.approx(10.0)
+        assert s_relay.gettimeout() == pytest.approx(10.0)
+    finally:
+        for sock in (c_app, c_relay, s_relay, s_app):
+            sock.close()
+
+    # 4. Mixed datagram and stream endpoints raise ValueError.
+    dgram_a, dgram_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    stream_a, stream_b = socket.socketpair()
+    try:
+        with pytest.raises(ValueError, match="datagram"):
+            LinkFaultRelay(dgram_a, stream_a)
+    finally:
+        for sock in (dgram_a, dgram_b, stream_a, stream_b):
+            sock.close()
+
+    # 5. Delayed queue participates in backpressure so queued bytes stay bounded during long latency.
+    p_app, p_relay = socket.socketpair()
+    q_relay, q_app = socket.socketpair()
+    try:
+        with LinkFaultRelay(p_relay, q_relay) as relay:
+            relay.set_delay_ms(5000.0)
+            p_app.settimeout(0.2)
+            try:
+                for _ in range(32):
+                    p_app.sendall(b"Q" * 16384)
+            except TimeoutError:
+                pass
+            time.sleep(0.05)
+            assert relay._queued_bytes[1] <= 131072
+    finally:
+        for sock in (p_app, p_relay, q_relay, q_app):
+            sock.close()

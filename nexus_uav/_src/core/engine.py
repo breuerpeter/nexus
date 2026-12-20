@@ -8,6 +8,7 @@ recording-sink streaming, and ``ExitStack`` teardown live in
 
 from __future__ import annotations
 
+import dis
 import functools
 import types
 from dataclasses import dataclass
@@ -340,12 +341,42 @@ class TickEngine:
             if mod_obj is not None and getattr(mod_obj, "kernels", None):
                 found_modules.setdefault(mod_obj.name, mod_obj)
 
-        def _code_names(code: types.CodeType) -> set[str]:
-            names = set(code.co_names)
-            for const in code.co_consts:
-                if isinstance(const, types.CodeType):
-                    names.update(_code_names(const))
-            return names
+        def _extract_accesses(code: types.CodeType) -> tuple[dict[str, set[tuple[str, ...]]], set[str]]:
+            """Collect ``LOAD_GLOBAL`` attribute chains and non-global ``LOAD_ATTR`` names from ``code``."""
+            global_chains: dict[str, set[tuple[str, ...]]] = {}
+            attr_names: set[str] = set()
+
+            def _scan_code(co: types.CodeType) -> None:
+                active_global: str | None = None
+                chain: list[str] = []
+
+                def _flush_global() -> None:
+                    nonlocal active_global, chain
+                    if active_global is not None:
+                        global_chains.setdefault(active_global, set()).add(tuple(chain))
+                        active_global = None
+                        chain = []
+
+                for ins in dis.get_instructions(co):
+                    op = ins.opname
+                    if op in ("LOAD_GLOBAL", "LOAD_NAME") and isinstance(ins.argval, str):
+                        _flush_global()
+                        active_global = ins.argval
+                        chain = []
+                    elif op in ("LOAD_ATTR", "LOAD_METHOD", "LOAD_SUPER_ATTR") and isinstance(ins.argval, str):
+                        if active_global is not None:
+                            chain.append(ins.argval)
+                        else:
+                            attr_names.add(ins.argval)
+                    else:
+                        _flush_global()
+                _flush_global()
+                for const in co.co_consts:
+                    if isinstance(const, types.CodeType):
+                        _scan_code(const)
+
+            _scan_code(code)
+            return global_chains, attr_names
 
         def _skip_module(mod_name: str | None) -> bool:
             if not isinstance(mod_name, str) or not mod_name:
@@ -355,6 +386,71 @@ class TickEngine:
             return mod_name == "newton" or (
                 mod_name.startswith("newton.") and not mod_name.startswith("newton._src.actuators.")
             )
+
+        def _visit_chain(val: Any, chain: tuple[str, ...], attr_names: set[str], seen_vals: set[int]) -> None:
+            if not chain:
+                _visit_value(val, attr_names, seen_vals)
+                return
+            if val is None or isinstance(val, bool | int | float | str | bytes):
+                return
+            if isinstance(val, types.ModuleType) and _skip_module(val.__name__):
+                return
+            head, *rest = chain
+            rest_tuple = tuple(rest)
+            if isinstance(val, types.ModuleType):
+                mod_dict = vars(val)
+                if head in mod_dict:
+                    _visit_chain(mod_dict[head], rest_tuple, attr_names, seen_vals)
+                return
+            owner_cls = val if isinstance(val, type) else type(val)
+            if _skip_module(getattr(owner_cls, "__module__", None)):
+                return
+            inst_dict = getattr(val, "__dict__", None)
+            if isinstance(inst_dict, dict) and head in inst_dict:
+                _visit_chain(inst_dict[head], rest_tuple, attr_names, seen_vals)
+                return
+            for cls in owner_cls.__mro__:
+                if _skip_module(getattr(cls, "__module__", None)):
+                    continue
+                if head not in cls.__dict__:
+                    continue
+                member = cls.__dict__[head]
+                if not rest_tuple:
+                    _visit_member(val, owner_cls, head, member, attr_names, seen_vals)
+                elif isinstance(member, types.MemberDescriptorType) and not isinstance(val, type):
+                    try:
+                        slot_val = getattr(val, head)
+                    except AttributeError:
+                        return
+                    _visit_chain(slot_val, rest_tuple, attr_names, seen_vals)
+                else:
+                    _visit_chain(member, rest_tuple, attr_names, seen_vals)
+                return
+
+        def _visit_member(
+            val: Any,
+            owner_cls: type,
+            name: str,
+            member: Any,
+            names: set[str],
+            seen_vals: set[int],
+        ) -> None:
+            if isinstance(member, types.FunctionType):
+                _visit_callable(member, bound_self=None if isinstance(val, type) else val)
+            elif isinstance(member, classmethod):
+                _visit_callable(member.__func__, bound_self=owner_cls)
+            elif isinstance(member, staticmethod):
+                _visit_callable(member.__func__)
+            elif isinstance(member, property) and isinstance(member.fget, types.FunctionType):
+                _visit_callable(member.fget, bound_self=None if isinstance(val, type) else val)
+            elif isinstance(member, types.MemberDescriptorType) and not isinstance(val, type):
+                try:
+                    slot_val = getattr(val, name)
+                except AttributeError:
+                    return
+                _visit_value(slot_val, names, seen_vals)
+            else:
+                _visit_value(member, names, seen_vals)
 
         def _visit_value(val: Any, names: set[str], seen_vals: set[int]) -> None:
             if val is None or isinstance(val, bool | int | float | str | bytes):
@@ -401,25 +497,8 @@ class TickEngine:
                     continue
                 cls_dict = cls.__dict__
                 for name in names:
-                    if name not in cls_dict:
-                        continue
-                    member = cls_dict[name]
-                    if isinstance(member, types.FunctionType):
-                        _visit_callable(member, bound_self=None if isinstance(val, type) else val)
-                    elif isinstance(member, classmethod):
-                        _visit_callable(member.__func__, bound_self=owner_cls)
-                    elif isinstance(member, staticmethod):
-                        _visit_callable(member.__func__)
-                    elif isinstance(member, property) and isinstance(member.fget, types.FunctionType):
-                        _visit_callable(member.fget, bound_self=None if isinstance(val, type) else val)
-                    elif isinstance(member, types.MemberDescriptorType) and not isinstance(val, type):
-                        try:
-                            slot_val = getattr(val, name)
-                        except AttributeError:
-                            continue
-                        _visit_value(slot_val, names, seen_vals)
-                    else:
-                        _visit_value(member, names, seen_vals)
+                    if name in cls_dict:
+                        _visit_member(val, owner_cls, name, cls_dict[name], names, seen_vals)
             if callable(val) and not isinstance(val, type):
                 call_fn = type(val).__call__
                 if isinstance(call_fn, types.FunctionType):
@@ -429,10 +508,12 @@ class TickEngine:
             if isinstance(fn, functools.partial):
                 _visit_callable(fn.func)
                 target = fn.func.__func__ if isinstance(fn.func, types.MethodType) else fn.func
-                partial_names = _code_names(target.__code__) if isinstance(target, types.FunctionType) else set()
+                _, partial_attrs = (
+                    _extract_accesses(target.__code__) if isinstance(target, types.FunctionType) else ({}, set())
+                )
                 seen_partial: set[int] = set()
                 for item in (*fn.args, *fn.keywords.values()):
-                    _visit_value(item, partial_names, seen_partial)
+                    _visit_value(item, partial_attrs, seen_partial)
                 return
             if isinstance(fn, types.MethodType):
                 bound_self = fn.__self__
@@ -449,20 +530,27 @@ class TickEngine:
             if key in seen_fns:
                 return
             seen_fns.add(key)
-            names = _code_names(fn.__code__)
+            global_chains, attr_names = _extract_accesses(fn.__code__)
             seen_vals: set[int] = set()
             globs = fn.__globals__
-            for name in names:
-                if name in globs:
-                    _visit_value(globs[name], names, seen_vals)
+            for root_name, chains in global_chains.items():
+                if root_name not in globs:
+                    continue
+                root_val = globs[root_name]
+                for chain in chains:
+                    _visit_chain(root_val, chain, attr_names, seen_vals)
             if bound_self is not None:
-                _visit_value(bound_self, names, seen_vals)
+                _visit_value(bound_self, attr_names, seen_vals)
+            for default_val in fn.__defaults__ or ():
+                _visit_value(default_val, attr_names, seen_vals)
+            for default_val in (fn.__kwdefaults__ or {}).values():
+                _visit_value(default_val, attr_names, seen_vals)
             for cell in fn.__closure__ or ():
                 try:
                     val = cell.cell_contents
                 except ValueError:
                     continue
-                _visit_value(val, names, seen_vals)
+                _visit_value(val, attr_names, seen_vals)
 
         def _collect_explicit(obj: Any) -> None:
             explicit = getattr(obj, "warp_modules", None)

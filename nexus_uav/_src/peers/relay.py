@@ -1,8 +1,8 @@
 """Bidirectional fault-injection relay for byte streams and datagrams.
 
 A :class:`LinkFaultRelay` copies chunks between two selectable endpoints (file descriptors, connected sockets,
-or User Datagram Protocol (UDP) sockets) while supporting deterministic, thread-safe link cuts, restoration,
-one-way latency, and packet drops.
+or User Datagram Protocol (UDP) sockets) while supporting thread-safe link cuts, restoration, one-way latency,
+and packet drops.
 """
 
 from __future__ import annotations
@@ -29,8 +29,8 @@ class LinkFaultRelay:
     """Bidirectional byte-stream and datagram relay with live fault injection.
 
     Supports live :meth:`cut`, :meth:`restore`, :meth:`set_delay_ms`, and :meth:`set_drop_rate` from any thread.
-    Passing a fixed ``seed`` gives each direction an independent deterministic drop stream, reproducible across
-    runs regardless of thread scheduling.
+    Passing a fixed ``seed`` gives each direction an independent deterministic drop stream: drops are reproducible
+    per datagram on datagram relays and per read chunk on byte streams (for the same OS read boundaries).
 
     Args:
         left: Optional first endpoint: a file descriptor (``int``) or a connected :class:`socket.socket`.
@@ -57,6 +57,8 @@ class LinkFaultRelay:
         reverse_seed = None if seed is None else seed ^ _REVERSE_SEED_MASK
         self._rng: tuple[random.Random, random.Random] = (random.Random(seed), random.Random(reverse_seed))
         self._queue: list[tuple[float, int, int, bytes, Any]] = []
+        self._queued_bytes = [0, 0]
+        self._queued_dgrams = [0, 0]
         self._pending_stream: list[bytearray] = [bytearray(), bytearray()]
         self._pending_dgrams: list[deque[tuple[bytes, Any]]] = [deque(), deque()]
         self._eof: list[bool] = [False, False]
@@ -64,10 +66,13 @@ class LinkFaultRelay:
         self._shutdown_sent: list[bool] = [False, False]
         self._last_due = [0.0, 0.0]
         self._seq = 0
+        self._readers: tuple[Callable[[], tuple[bytes, Any]], Callable[[], tuple[bytes, Any]]] | None = None
+        self._stream = True
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._owned_sockets: list[socket.socket] = []
-        self._saved_blocking: list[tuple[int, bool]] = []
+        self._saved_fd_blocking: list[tuple[int, bool]] = []
+        self._saved_sock_timeouts: list[tuple[socket.socket, float | None]] = []
         self.local_addr: tuple[str, int] | None = None
         if left is not None and right is not None:
             self.attach(left, right, name=name)
@@ -121,12 +126,12 @@ class LinkFaultRelay:
         def read_right() -> tuple[bytes, Any]:
             return right.recv(_CHUNK), None
 
-        def write_left(data: bytes | memoryview, target: Any) -> int:
+        def write_left(data: bytes, target: Any) -> int:
             if target is None:
                 return len(data)
             return left.sendto(data, target)
 
-        def write_right(data: bytes | memoryview, _target: Any) -> int:
+        def write_right(data: bytes, _target: Any) -> int:
             return right.send(data)
 
         def resolve_target(src: int, sender: Any) -> tuple[bool, Any]:
@@ -148,37 +153,48 @@ class LinkFaultRelay:
         return relay
 
     def attach(self, left: int | socket.socket, right: int | socket.socket, *, name: str | None = None) -> None:
-        """Attach two file descriptors or connected sockets and start relaying between them.
+        """Attach two compatible file descriptors or connected sockets and start relaying between them.
 
-        File descriptors switch to nonblocking mode while attached and restore their earlier blocking flag on
-        :meth:`stop`. Sockets use ``MSG_DONTWAIT`` so caller-owned blocking sockets never stall either direction,
-        :meth:`cut`, or :meth:`stop`.
+        Both endpoints switch to nonblocking mode while attached (preventing stalls on blocking or timeout-mode
+        sockets and descriptors) and restore their earlier blocking/timeout settings on :meth:`stop`.
+
+        Raises:
+            RuntimeError: The relay is already running.
+            ValueError: One endpoint is a datagram socket while the other is a byte stream.
         """
         if self._thread is not None and self._thread.is_alive():
             raise RuntimeError("relay is already running")
-        saved: list[tuple[int, bool]] = []
+        left_dgram = isinstance(left, socket.socket) and left.type == socket.SOCK_DGRAM
+        right_dgram = isinstance(right, socket.socket) and right.type == socket.SOCK_DGRAM
+        if left_dgram != right_dgram:
+            raise ValueError("cannot pair a datagram endpoint with a byte-stream endpoint")
+
+        saved_fds: list[tuple[int, bool]] = []
+        saved_socks: list[tuple[socket.socket, float | None]] = []
         try:
             for endpoint in (left, right):
                 if isinstance(endpoint, int):
-                    saved.append((endpoint, os.get_blocking(endpoint)))
+                    saved_fds.append((endpoint, os.get_blocking(endpoint)))
                     os.set_blocking(endpoint, False)
+                else:
+                    saved_socks.append((endpoint, endpoint.gettimeout()))
+                    endpoint.setblocking(False)
         except BaseException:
-            self._restore_blocking(saved)
+            self._restore_endpoints(saved_fds, saved_socks)
             raise
-        self._saved_blocking = saved
+        self._saved_fd_blocking = saved_fds
+        self._saved_sock_timeouts = saved_socks
         readers = (self._make_reader(left), self._make_reader(right))
         writers = (self._make_writer(left), self._make_writer(right))
-        is_stream = not (
-            (isinstance(left, socket.socket) and left.type == socket.SOCK_DGRAM)
-            or (isinstance(right, socket.socket) and right.type == socket.SOCK_DGRAM)
-        )
-        self._start_loop((left, right), readers, writers, name=name or self.name, stream=is_stream)
+        self._start_loop((left, right), readers, writers, name=name or self.name, stream=not left_dgram)
 
     def cut(self) -> None:
         """Block all traffic in both directions and discard queued and pending chunks atomically."""
         with self._lock:
             self._cut = True
             self._queue.clear()
+            self._queued_bytes = [0, 0]
+            self._queued_dgrams = [0, 0]
             self._pending_stream[0].clear()
             self._pending_stream[1].clear()
             self._pending_dgrams[0].clear()
@@ -186,8 +202,24 @@ class LinkFaultRelay:
             self._last_due = [0.0, 0.0]
 
     def restore(self) -> None:
-        """Resume forwarding traffic after :meth:`cut`."""
+        """Discard any unread cut-period input from both endpoints and resume forwarding atomically."""
         with self._lock:
+            if self._cut and self._readers is not None:
+                for src in (0, 1):
+                    if self._eof[src]:
+                        continue
+                    while True:
+                        try:
+                            data, _ = self._readers[src]()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            if self._stream:
+                                self._eof[src] = True
+                            break
+                        if self._stream and not data:
+                            self._eof[src] = True
+                            break
             self._cut = False
 
     def set_delay_ms(self, ms: float) -> None:
@@ -207,8 +239,8 @@ class LinkFaultRelay:
     def set_drop_rate(self, rate: float) -> None:
         """Set the probability of dropping each forwarded datagram or stream read chunk.
 
-        Each direction draws from its own deterministic seeded stream so bidirectional drops don't depend on
-        thread or ``select`` ordering.
+        Each direction draws from its own deterministic seeded stream. Reproducibility applies per datagram on
+        datagram relays and per read chunk on byte streams (where read boundaries follow OS framing).
 
         Args:
             rate: Finite drop probability in ``[0.0, 1.0]``.
@@ -249,13 +281,16 @@ class LinkFaultRelay:
         return self._thread is not None and self._thread.is_alive()
 
     def stop(self) -> None:
-        """Stop the relay thread, restore descriptor blocking flags, and close owned sockets. Idempotent."""
+        """Stop the relay thread, restore endpoint blocking modes, and close owned sockets. Idempotent."""
         self._stop.set()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=5.0)
-        self._restore_blocking(self._saved_blocking)
-        self._saved_blocking = []
+        with self._lock:
+            self._readers = None
+        self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
+        self._saved_fd_blocking = []
+        self._saved_sock_timeouts = []
         for sock in self._owned_sockets:
             try:
                 sock.close()
@@ -270,10 +305,18 @@ class LinkFaultRelay:
         self.stop()
 
     @staticmethod
-    def _restore_blocking(saved: list[tuple[int, bool]]) -> None:
-        for fd, was_blocking in saved:
+    def _restore_endpoints(
+        saved_fds: list[tuple[int, bool]],
+        saved_socks: list[tuple[socket.socket, float | None]],
+    ) -> None:
+        for fd, was_blocking in saved_fds:
             try:
                 os.set_blocking(fd, was_blocking)
+            except OSError:
+                pass
+        for sock, timeout in saved_socks:
+            try:
+                sock.settimeout(timeout)
             except OSError:
                 pass
 
@@ -281,7 +324,7 @@ class LinkFaultRelay:
         self,
         handles: tuple[Any, Any],
         readers: tuple[Callable[[], tuple[bytes, Any]], Callable[[], tuple[bytes, Any]]],
-        writers: tuple[Callable[[bytes | memoryview, Any], int], Callable[[bytes | memoryview, Any], int]],
+        writers: tuple[Callable[[bytes, Any], int], Callable[[bytes, Any], int]],
         *,
         name: str,
         stream: bool,
@@ -289,12 +332,16 @@ class LinkFaultRelay:
     ) -> None:
         with self._lock:
             self._queue.clear()
+            self._queued_bytes = [0, 0]
+            self._queued_dgrams = [0, 0]
             self._pending_stream = [bytearray(), bytearray()]
             self._pending_dgrams = [deque(), deque()]
             self._eof = [False, False]
             self._write_closed = [False, False]
             self._shutdown_sent = [False, False]
             self._last_due = [0.0, 0.0]
+            self._readers = readers
+            self._stream = stream
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run,
@@ -308,19 +355,19 @@ class LinkFaultRelay:
     def _make_reader(endpoint: int | socket.socket) -> Callable[[], tuple[bytes, Any]]:
         if isinstance(endpoint, int):
             return lambda: (os.read(endpoint, _CHUNK), None)
-        return lambda: (endpoint.recv(_CHUNK, socket.MSG_DONTWAIT), None)
+        return lambda: (endpoint.recv(_CHUNK), None)
 
     @staticmethod
-    def _make_writer(endpoint: int | socket.socket) -> Callable[[bytes | memoryview, Any], int]:
+    def _make_writer(endpoint: int | socket.socket) -> Callable[[bytes, Any], int]:
         if isinstance(endpoint, int):
             return lambda data, _target: os.write(endpoint, data)
-        return lambda data, _target: endpoint.send(data, socket.MSG_DONTWAIT)
+        return lambda data, _target: endpoint.send(data)
 
     def _run(
         self,
         handles: tuple[Any, Any],
         readers: tuple[Callable[[], tuple[bytes, Any]], Callable[[], tuple[bytes, Any]]],
-        writers: tuple[Callable[[bytes | memoryview, Any], int], Callable[[bytes | memoryview, Any], int]],
+        writers: tuple[Callable[[bytes, Any], int], Callable[[bytes, Any], int]],
         stream: bool,
         resolve_target: Callable[[int, Any], tuple[bool, Any]] | None,
     ) -> None:
@@ -337,21 +384,7 @@ class LinkFaultRelay:
             for handle in ready_r:
                 src = index[handle]
                 dst = 1 - src
-                try:
-                    data, sender = readers[src]()
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    if not stream:
-                        continue  # transient datagram errors such as port unreachable don't stop the relay
-                    with self._lock:
-                        self._eof[src] = True
-                    continue
-                if stream and not data:
-                    with self._lock:
-                        self._eof[src] = True
-                    continue
-                self._accept_incoming(src, dst, data, sender, stream, resolve_target)
+                self._read_and_accept(src, dst, readers[src], stream, resolve_target)
             if ready_w or ready_r:
                 _, done = self._flush_due_and_pending(handles, writers, stream)
                 if done:
@@ -364,9 +397,9 @@ class LinkFaultRelay:
             for src in (0, 1):
                 dst = 1 - src
                 has_room = (
-                    len(self._pending_stream[dst]) < _CHUNK
+                    (len(self._pending_stream[dst]) + self._queued_bytes[dst]) < _CHUNK
                     if stream
-                    else len(self._pending_dgrams[dst]) < _MAX_PENDING_DGRAMS
+                    else (len(self._pending_dgrams[dst]) + self._queued_dgrams[dst]) < _MAX_PENDING_DGRAMS
                 )
                 if not self._eof[src] and (self._cut or has_room):
                     rlist.append(handles[src])
@@ -379,17 +412,29 @@ class LinkFaultRelay:
                         wlist.append(handles[dst])
         return rlist, wlist
 
-    def _accept_incoming(
+    def _read_and_accept(
         self,
         src: int,
         dst: int,
-        data: bytes,
-        sender: Any,
+        reader: Callable[[], tuple[bytes, Any]],
         stream: bool,
         resolve_target: Callable[[int, Any], tuple[bool, Any]] | None,
     ) -> None:
         now = time.monotonic()
         with self._lock:
+            if self._eof[src]:
+                return
+            try:
+                data, sender = reader()
+            except BlockingIOError:
+                return
+            except OSError:
+                if stream:
+                    self._eof[src] = True
+                return
+            if stream and not data:
+                self._eof[src] = True
+                return
             if self._cut or self._write_closed[dst]:
                 return
             if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng[src].random() < self._drop_rate):
@@ -406,6 +451,8 @@ class LinkFaultRelay:
                 self._last_due[dst] = due
                 self._seq += 1
                 heapq.heappush(self._queue, (due, self._seq, dst, data, target))
+                self._queued_bytes[dst] += len(data)
+                self._queued_dgrams[dst] += 1
                 return
             if stream:
                 self._pending_stream[dst].extend(data)
@@ -415,7 +462,7 @@ class LinkFaultRelay:
     def _flush_due_and_pending(
         self,
         handles: tuple[Any, Any],
-        writers: tuple[Callable[[bytes | memoryview, Any], int], Callable[[bytes | memoryview, Any], int]],
+        writers: tuple[Callable[[bytes, Any], int], Callable[[bytes, Any], int]],
         stream: bool,
     ) -> tuple[float, bool]:
         now = time.monotonic()
@@ -423,6 +470,8 @@ class LinkFaultRelay:
         with self._lock:
             while self._queue and self._queue[0][0] <= now:
                 _, _, dst, data, target = heapq.heappop(self._queue)
+                self._queued_bytes[dst] -= len(data)
+                self._queued_dgrams[dst] -= 1
                 if self._cut or self._write_closed[dst]:
                     continue
                 if stream:
@@ -440,7 +489,7 @@ class LinkFaultRelay:
                         buf = self._pending_stream[dst]
                         while buf:
                             try:
-                                written = writers[dst](memoryview(buf), None)
+                                written = writers[dst](bytes(buf), None)
                             except BlockingIOError:
                                 break
                             except OSError:
@@ -477,16 +526,13 @@ class LinkFaultRelay:
                         self._shutdown_sent[dst] = True
                         if isinstance(handles[dst], socket.socket):
                             shutdown_targets.append(handles[dst])
-                if (
+                done = (
                     self._eof[0]
                     and self._eof[1]
                     and not self._queue
                     and not self._pending_stream[0]
                     and not self._pending_stream[1]
-                ):
-                    done = True
-                else:
-                    done = False
+                )
             else:
                 done = False
 

@@ -261,23 +261,44 @@ def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existin
         os.umask(old_umask)
 
     # 4. Claiming refuses an untrusted symlinked ancestor before NEXUS_INSTANCE_LOCK_DIR without touching target.
+    #    Use a world-writable parent so the assertion holds even when tests run as root.
     real_root = tmp_path / "run_lock"
     real_root.mkdir()
-    sym_ancestor = tmp_path / "team_link"
+    untrusted_parent = tmp_path / "world_writable_parent"
+    untrusted_parent.mkdir()
+    os.chmod(untrusted_parent, 0o1777)
+    sym_ancestor = untrusted_parent / "team_link"
     sym_ancestor.symlink_to(real_root)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(sym_ancestor / "nexus_locks"))
     with pytest.raises(OSError):
         claim_instance()
     assert not (real_root / "nexus_locks").exists()
 
-    # 5. Trusted root-owned system symlink policy and relative/absolute ancestor traversal (such as /var/lock -> ../run/lock).
+    # 5. Search-only (0o711) ancestor directory stays reachable via O_PATH traversal.
+    if hasattr(os, "O_PATH"):
+        search_only = tmp_path / "search_only_711"
+        search_only.mkdir()
+        inner_locks = search_only / "shared_locks"
+        inner_locks.mkdir()
+        os.chmod(search_only, 0o711)
+        try:
+            monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(inner_locks))
+            with claim_instance() as claimed:
+                assert claimed.instance == 0
+            assert (inner_locks / "0.lock").is_file()
+        finally:
+            os.chmod(search_only, 0o755)
+
+    # 6. Trusted root-owned system symlink policy and relative/absolute ancestor traversal (such as /var/lock -> ../run/lock).
     import nexus_uav._src.peers.instance as instance_mod
 
     root_dir = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    group_writable_dir = os.stat_result((stat.S_IFDIR | 0o775, 0, 0, 1, 0, 0, 0, 0, 0, 0))
     writable_dir = os.stat_result((stat.S_IFDIR | 0o1777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
     root_link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
     user_link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 1000, 1000, 0, 0, 0, 0))
     assert instance_mod._is_trusted_system_symlink(root_dir, root_link) is True
+    assert instance_mod._is_trusted_system_symlink(group_writable_dir, root_link) is False
     assert instance_mod._is_trusted_system_symlink(writable_dir, root_link) is False
     assert instance_mod._is_trusted_system_symlink(root_dir, user_link) is False
 
