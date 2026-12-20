@@ -64,10 +64,10 @@ catalog names by `s3://` URL, and `all` equals `policy` plus `examples`.
 
 ## Quickstart
 
-Run the command-line tool with a vehicle and a scene. `astro_max_base` declares PX4 as its controller, and `empty` is flat ground:
+Run the command-line tool with a vehicle and a scene. `quad` declares PX4 as its controller, and `empty` is flat ground:
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty
+uv run nexus run --vehicle quad --scene empty
 ```
 
 Run a self-contained example. Every example records a Rerun `.rrd`, and `--list` names them:
@@ -94,4 +94,4 @@ for setup and the conventional-commit / pre-commit workflow, and
 
 Licensed under the [Apache License 2.0](https://github.com/breuerpeter/nexus/blob/main/LICENSE). © 2026 Peter Breuer
 
-The hosted vehicle and scene assets and the Astro photograph in the banner aren't Apache-licensed. See [License](https://breuerpeter.github.io/nexus/license/).
+The hosted vehicle and scene assets other than `quad` and the Astro photograph in the banner aren't Apache-licensed. See [License](https://breuerpeter.github.io/nexus/license/).

@@ -463,6 +463,7 @@ def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp
     """``RerunRecordingSink(visible_worlds=...)`` tracks selected worlds in blueprint, ``log_state``, and ``write_block``."""
     import newton
     import numpy as np
+    import warp as wp
     from rerun.chunk import RrdReader
 
     from nexus_uav._src.logging import RerunRecordingSink
@@ -474,10 +475,15 @@ def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp
     model = mb.finalize()
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    init_body_q = state.body_q.numpy().copy()
 
     rrd = str(tmp_path / "swarm.rrd")
     rl = RerunRecordingSink(model, serve=False, record_to_rrd=rrd, visible_worlds=[1, 3])
     rl.log_state(0.0, state)
+    moved = init_body_q.copy()
+    moved[1, :3] += np.array([0.0, 0.5, 1.0], dtype=np.float32)
+    moved[3, :3] += np.array([0.0, -0.5, 2.0], dtype=np.float32)
+    state.body_q = wp.array(moved, dtype=wp.transform, device=state.body_q.device)
     rl.log_state(0.02, state)
     rl.close()
 
@@ -485,14 +491,16 @@ def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp
     assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0"
     assert layout.shows("Scene", "/sim/model/shapes/shape_0")
 
-    pose_counts = []
+    state_translations = []
     for c in RrdReader(rrd).stream():
         batch = c.to_record_batch()
         if c.entity_path == "/sim/model/shapes/shape_0" and "InstancePoses3D:translations" in batch.schema.names:
             for row in batch.column("InstancePoses3D:translations").to_pylist():
                 if row:
-                    pose_counts.append(len(row))
-    assert pose_counts == [2, 2]
+                    state_translations.append(row)
+    assert len(state_translations) == 2
+    np.testing.assert_allclose(state_translations[0], [init_body_q[1, :3], init_body_q[3, :3]], atol=1e-5)
+    np.testing.assert_allclose(state_translations[1], [moved[1, :3], moved[3, :3]], atol=1e-5)
 
     # write_block with explicit visible_worlds=[1, 3] reads the batched history once, poses worlds 1 and 3
     # in InstancePoses3D, and aligns scalars, base Transform3D, and debug axes on primary world 1.
@@ -546,3 +554,78 @@ def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp
     np.testing.assert_allclose(block_translations[1], [[10.5, 1.0, 2.0], [30.5, 1.0, 2.0]], atol=1e-5)
     np.testing.assert_allclose(scalar_positions[0], [10.0, 1.0, 2.0], atol=1e-5)
     np.testing.assert_allclose(base_translations[0], [[10.0, 1.0, 2.0]], atol=1e-5)
+
+
+def test_visible_worlds_filters_unmappable_global_dynamic_bodies(tmp_path, warp_cpu):
+    """``RerunRecordingSink(visible_worlds=...)`` drops dynamic bodies in global world -1 and keeps static ones."""
+    import newton
+    import numpy as np
+    from rerun.chunk import RrdReader
+
+    from nexus_uav._src.logging import RerunRecordingSink
+
+    vb = newton.ModelBuilder()
+    vb.add_shape_box(vb.add_body(label="/drone/body"), hx=0.2, hy=0.2, hz=0.1)
+    mb = newton.ModelBuilder()
+    mb.add_shape_box(-1, hx=10.0, hy=10.0, hz=0.1)  # static global ground stays
+    mb.add_shape_box(mb.add_body(label="/global/shared_box"), hx=0.2, hy=0.2, hz=0.1)  # same geo as drone
+    mb.add_shape_sphere(mb.add_body(label="/global/orphan_ball"), radius=0.3)  # distinct dynamic world -1 mesh
+    mb.replicate(vb, 2, spacing=(2.0, 0.0, 0.0))
+    model = mb.finalize()
+
+    class _TwoWorldHistory:
+        fields = (("position", 3), ("orientation", 4))
+        row = "body/body"
+        path = "vehicle"
+        source = None
+        num_envs = 2
+
+        def arrays(self, start=0, stop=None, *, env=None):
+            pos_all = np.array([[[1.0, 2.0, 3.0], [10.0, 1.0, 2.0]]], dtype=np.float32)
+            quat_all = np.broadcast_to(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (1, 2, 4)).copy()
+            t_arr = np.array([0.0], dtype=np.float64)
+            if env is not None:
+                return {"t": t_arr, "position": pos_all[:, env], "orientation": quat_all[:, env]}
+            return {"t": t_arr, "position": pos_all, "orientation": quat_all}
+
+    rrd = str(tmp_path / "global_prop.rrd")
+    rl = RerunRecordingSink(model, serve=False, record_to_rrd=rrd, visible_worlds=[1])
+    rl.write_block({"vehicle/body/body": _TwoWorldHistory()}, 0)
+    rl.close()
+
+    mesh_entities = set()
+    dynamic_poses: dict[str, list] = {}
+    for c in RrdReader(rrd).stream():
+        batch = c.to_record_batch()
+        if c.entity_path.startswith("/sim/model/shapes/"):
+            if "Mesh3D:vertex_positions" in batch.schema.names:
+                mesh_entities.add(c.entity_path)
+            if not c.is_static and "InstancePoses3D:translations" in batch.schema.names:
+                for row in batch.column("InstancePoses3D:translations").to_pylist():
+                    if row:
+                        dynamic_poses.setdefault(c.entity_path, []).append(row)
+
+    # Only static ground (shape_0) and world-1 drone box (shape_1) remain; the sink drops the global sphere.
+    assert mesh_entities == {"/sim/model/shapes/shape_0", "/sim/model/shapes/shape_1"}
+    assert list(dynamic_poses) == ["/sim/model/shapes/shape_1"]
+    assert len(dynamic_poses["/sim/model/shapes/shape_1"]) == 1
+    np.testing.assert_allclose(dynamic_poses["/sim/model/shapes/shape_1"][0], [[10.0, 1.0, 2.0]], atol=1e-5)
+
+
+def test_scene_eye_tracks_base_body_color_sub_entity(tmp_path, warp_cpu, rrd_layout):
+    """When a dynamic batch splits by color, the Scene eye tracks the color sub-entity holding ``base``."""
+    import newton
+
+    from nexus_uav._src.logging import RerunRecordingSink
+
+    mb = newton.ModelBuilder()
+    b0 = mb.add_body(label="/other")
+    b1 = mb.add_body(label="/base")
+    mb.add_shape_box(b0, hx=0.2, hy=0.2, hz=0.1, color=(0.9, 0.1, 0.1))
+    mb.add_shape_box(b1, hx=0.2, hy=0.2, hz=0.1, color=(0.1, 0.2, 0.9))
+
+    rrd = str(tmp_path / "split_eye.rrd")
+    RerunRecordingSink(mb.finalize(), serve=False, record_to_rrd=rrd, base=1).close()
+
+    layout = rrd_layout(rrd)
+    assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0/color_1"

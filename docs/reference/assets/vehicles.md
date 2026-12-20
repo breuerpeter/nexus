@@ -1,5 +1,5 @@
 ---
-description: "The quadrotor vehicles nexus supports, resolved by name from the catalog to a Universal Scene Description (USD) file: the Freefly Astro Max."
+description: "The quadrotor vehicles nexus supports, resolved by name from the catalog to a Universal Scene Description (USD) file: the open quad and the Freefly Astro Max."
 ---
 
 # Vehicles
@@ -10,6 +10,14 @@ one in code. See [Conventions](../../design/conventions.md).
 !!! warning
     Only quadrotor vehicles fly in nexus.
 
+## Generic quadrotor
+
+`quad` is an Apache-2.0 generic quadrotor authored from USD geometric primitives by
+`scripts/assets/author_quad_vehicle.py`. It declares PX4 on the stock `10016_none_iris` airframe with symmetric rotor
+positions and carries its own round-number flight model.
+
+<!-- model-preview: quad -->
+
 ## Freefly Systems Astro Max
 
 Astro is an industrial quadrotor for professional applications such as mapping and
@@ -17,7 +25,7 @@ inspection. Learn more on the [Freefly Systems](https://freeflysystems.com/) web
 
 The catalog carries two Astro Max vehicles: `astro_max_base`, the base build, and
 `astro_max_fpv`, which is `astro_max_base` plus a layer that adds a First Person View (FPV) camera,
-so the catalog carries one airframe.
+so both Astro Max entries share one base airframe.
 
 ### Base
 

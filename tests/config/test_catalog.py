@@ -112,11 +112,11 @@ def test_the_shipped_catalog_resolves_exactly_as_today():
     assert astro.url == f"{base}/vehicles/astro_max_base-{astro.sha256}.usdz"
 
 
-def test_the_shipped_catalog_names_two_vehicles():
-    """The shipped catalog names two vehicles, `astro_max_base` and `astro_max_fpv`: the payload
+def test_the_shipped_catalog_names_three_vehicles():
+    """The shipped catalog names three vehicles, `quad`, `astro_max_base` and `astro_max_fpv`: the payload
     variants leave the tree, and a project that wants one brings it in its own catalog.
     """
-    assert list(nexus_uav.Catalog.from_yaml().vehicles) == ["astro_max_base", "astro_max_fpv"]
+    assert list(nexus_uav.Catalog.from_yaml().vehicles) == ["quad", "astro_max_base", "astro_max_fpv"]
 
 
 def test_the_shipped_catalog_lists_a_hosted_scene_with_static_geometry():
@@ -134,7 +134,7 @@ HOSTED_LAYERS = "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/layers"
 
 
 def test_astro_max_fpv_is_astro_max_base_plus_the_camera_layer():
-    """`astro_max_fpv` is `astro_max_base` plus the camera layer: the bundled catalog carries one airframe,
+    """`astro_max_fpv` is `astro_max_base` plus the camera layer: both Astro Max entries share one base airframe,
     pinned by hash, and the fpv entry stacks one hosted layer over it.
     """
     catalog = nexus_uav.Catalog.from_yaml()
