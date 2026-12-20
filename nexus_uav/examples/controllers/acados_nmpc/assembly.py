@@ -35,14 +35,14 @@ def build_acados_loop(
     import newton
     import numpy as np
 
-    from nexus_uav._src.vehicle.rotors import rotor_of
+    from nexus_uav._src.vehicle.rotors import base_body_index, hover_joint_velocities, rotor_of, rotors
     from nexus_uav.examples.controllers.acados_nmpc.controller import AcadosNMPCController
 
     logger.info(f"device: {resolve_device(cfg)}")
     dt = cfg["physics"]["dt"]
     if vehicle_usd is None:
         raise ValueError("vehicle_usd is required (resolve it via build.launch.resolve_scenario)")
-    rotors = vehicle_usd.rotors()  # each rotor's thrust map, from the vehicle USD, hash-pinned and not in cfg
+    declared_rotors = rotors(vehicle_usd)  # each rotor's thrust map, from the vehicle USD, hash-pinned and not in cfg
 
     # Flown sim: the real articulated astro-max USD. Free articulated regime: spawned in free
     # flight, with no ground-settle, at its native Forward Right Down (FRD) orientation with rotors
@@ -51,8 +51,10 @@ def build_acados_loop(
     physics = NewtonPhysics(
         vehicle_usd=vehicle_usd,
         cfg={"physics": {"dt": dt, "solver": "mujoco", "contacts": True,
-                         "spawn": {"pos": tuple(spawn), "attitude": "native", "prespin": "hover"}}},
-    )  # the hover pre-spin reads ct from vehicle_usd's USD params, not cfg  # fmt: skip
+                         "spawn": {"pos": tuple(spawn), "attitude": "native"}}},
+    )  # fmt: skip
+    physics.set_base_index(base_body_index(physics.model, declared_rotors))
+    physics.set_initial_joint_qd(hover_joint_velocities(physics.model, declared_rotors))
     # The core rotor chain, the same one PX4 flies: each rotor's ESC, the USD-authored newton.actuators rotor
     # motors physics steps, and each propeller's airflow-aware force element from the solver-integrated Ω. Real
     # motor lag, spinning props.
@@ -62,7 +64,7 @@ def build_acados_loop(
     # frame coincides with world, q_nmpc = identity, so the body-frame moment arms = the world-frame rotor
     # offsets at the authored rest pose; the yaw reaction sign matches the aero kernel's drag, ∝ −rotor_z·z.
     # The rotors come in channel order, so the controller's throttles land on the controls' entries.
-    found = [rotor_of(physics.model, rotor.body) for rotor in rotors]
+    found = [rotor_of(physics.model, rotor.body) for rotor in declared_rotors]
     bodies, base = [body for _dof, _coord, body, _base in found], found[0][3]
     rest = physics.model.state()
     newton.eval_fk(physics.model, physics.model.joint_q, physics.model.joint_qd, rest)
@@ -75,14 +77,14 @@ def build_acados_loop(
     logger.info(f"acados-loop: mass={mass:.4f} kg")
     controller = AcadosNMPCController(
         mass=mass, inertia=base_inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs,
-        rotors=rotors, dt=dt,
+        rotors=declared_rotors, dt=dt,
     )  # fmt: skip
 
     if sink is None and rerun:
         from nexus_uav._src.logging import build_rerun_sink
 
         sink = build_rerun_sink(
-            physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
+            physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {"spawn": spawn, "max_steps": max_steps}},
         )  # fmt: skip

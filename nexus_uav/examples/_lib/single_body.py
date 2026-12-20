@@ -24,8 +24,7 @@ import numpy as np
 
 # The rotors the vehicle USD declares and the rotor geometry: the single-body model reads them, and
 # so does nexus-rl, which imports them from here, since the core reads them too and never imports the examples.
-from nexus_uav._src.physics.vehicle import Rotor, rotors  # noqa: F401
-from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, quat_to_R, rotor_of  # noqa: F401
+from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, Rotor, quat_to_R, rotor_of, rotors  # noqa: F401
 
 
 @dataclass
@@ -125,7 +124,7 @@ def collapse_to_single_body(
 
     from nexus_uav._src.scene import add_scene
 
-    declared = vehicle_usd.rotors()
+    declared = rotors(vehicle_usd)
     mass, offsets, dirs = _read_rotor_layout(vehicle_usd, declared)
     b = newton.ModelBuilder()
     b.add_ground_plane()

@@ -15,6 +15,7 @@ from nexus_uav._src.build.launch import required_sensors
 from nexus_uav._src.core import Clock, Loop, logger
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+from nexus_uav._src.vehicle.rotors import base_body_index, rotors
 
 # The RL task's step [s]: the policy acts at 50 Hz, as it trained, and the rate loop and mixer every tick.
 POLICY_DT = 0.02
@@ -69,18 +70,20 @@ def build_policy_loop(
 
     if vehicle_usd is None:
         raise ValueError("vehicle_usd is required (resolve it via build.launch.resolve_scenario)")
+    declared_rotors = rotors(vehicle_usd)
     physics = NewtonPhysics(vehicle_usd=vehicle_usd, cfg=cfg)
+    physics.set_base_index(base_body_index(physics.model, declared_rotors))
     robot_mass = float(np.sum(physics.model.body_mass.numpy()))
     # Base-body principal inertia diag for the CTBR inner rate loop, τ = I·gain·Δω, read from the
     # model so the loop is inertia-correct, exactly as training reads it, in goto_env.__init__.
-    base_inertia = np.asarray(physics.model.body_inertia.numpy())[0].reshape(3, 3)
+    base_inertia = np.asarray(physics.model.body_inertia.numpy()[physics.base_index]).reshape(3, 3)
     inertia_diag = (float(base_inertia[0, 0]), float(base_inertia[1, 1]), float(base_inertia[2, 2]))
     logger.info(f"policy-loop: robot_mass={robot_mass:.4f} kg, inertia_diag={inertia_diag}, goal={tuple(goal_w)}")
 
     # The airframe mixer, B⁻¹ + each rotor's thrust map, built once from the model rotor geometry + the USD's rotors,
     # hash-pinned and not in cfg: the controller runs the CTBR mixer, rate loop → B⁻¹, and the rotor chain PX4
     # flies, each rotor's ESC and propeller, takes its commands.
-    mixer = build_rotor_mixer_from_model(physics.model, vehicle_usd.rotors(), physics.state0.body_q.numpy())
+    mixer = build_rotor_mixer_from_model(physics.model, declared_rotors, physics.state0.body_q.numpy())
     commands, actuators, forces, connections = elements(physics, vehicle_usd)
     # CTBR rate-loop params for the controller's mixer, the values the policy trained with. Inertia read from
     # the model so the loop is inertia-correct, exactly as training reads it. The controller owns the mixer.
@@ -110,7 +113,7 @@ def build_policy_loop(
         from nexus_uav._src.logging import build_rerun_sink
 
         sink = build_rerun_sink(
-            physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
+            physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
                 "policy_path": policy_path, "goal_w": goal_w, "thrust_to_weight": thrust_to_weight,

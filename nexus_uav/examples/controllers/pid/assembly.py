@@ -21,6 +21,7 @@ from nexus_uav._src.build.launch import required_sensors
 from nexus_uav._src.core import Clock, Loop, logger
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+from nexus_uav._src.vehicle.rotors import base_body_index, hover_joint_velocities, rotors
 
 
 def build_pid_loop(
@@ -64,12 +65,15 @@ def build_pid_loop(
 
     if vehicle_usd is None:
         raise ValueError("vehicle_usd is required (resolve it via build.launch.resolve_scenario)")
-    physics_cfg = {**cfg["physics"], "spawn": {"pos": tuple(spawn), "attitude": "native", "prespin": "hover"}}
+    declared_rotors = rotors(vehicle_usd)
+    physics_cfg = {**cfg["physics"], "spawn": {"pos": tuple(spawn), "attitude": "native"}}
     physics = NewtonPhysics(vehicle_usd=vehicle_usd, cfg={**cfg, "physics": physics_cfg})
+    physics.set_base_index(base_body_index(physics.model, declared_rotors))
+    physics.set_initial_joint_qd(hover_joint_velocities(physics.model, declared_rotors))
     robot_mass = float(np.sum(physics.model.body_mass.numpy()))
     # The airframe mixer built from the model rotor geometry at its start pose and each rotor's thrust map, from
     # the vehicle USD, hash-pinned and not in cfg.
-    mixer = build_rotor_mixer_from_model(physics.model, vehicle_usd.rotors(), physics.state0.body_q.numpy())
+    mixer = build_rotor_mixer_from_model(physics.model, declared_rotors, physics.state0.body_q.numpy())
     commands, actuators, forces, connections = elements(
         physics, vehicle_usd
     )  # each rotor's ESC and propeller, the chain PX4 flies
@@ -104,7 +108,7 @@ def build_pid_loop(
         from nexus_uav._src.logging import build_rerun_sink
 
         sink = build_rerun_sink(
-            physics.model, viewer=viewer, record_to_rrd=record_to_rrd, debug=debug,
+            physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
             # The viewer's Settings tab: the scenario cfg + this example's effective tunables.
             settings={"scenario": cfg, "example": {
                 "goal_w": goal_w, "gains": DEFAULT_GAINS if gains is None else gains,

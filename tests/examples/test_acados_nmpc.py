@@ -48,3 +48,50 @@ def test_with_the_acados_extra_not_installed_the_example_names_the_extra(tmp_pat
     run = _run_example(tmp_path)
 
     assert (run.returncode != 0, "nexus-uav[acados]" in run.stdout + run.stderr) == (True, True)
+
+
+def test_build_acados_loop_passes_declared_rotor_list_and_hover_spin(tmp_path, monkeypatch, warp_cpu):
+    """``build_acados_loop`` hands ``AcadosNMPCController`` the declared ``Rotor`` list and sets hover velocities."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import numpy as np
+
+    import nexus_uav.examples.controllers.acados_nmpc.controller as ctrl_mod
+    from nexus_uav._src.build.assembly import build_scenario
+    from nexus_uav._src.core.interfaces import Component
+    from nexus_uav._src.physics.vehicle import VehicleUsd
+    from nexus_uav._src.scene.world import GRAVITY
+    from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, Rotor, rotor_of
+    from nexus_uav.examples.controllers.acados_nmpc.assembly import build_acados_loop
+    from tests.vehicle import quad
+
+    captured: dict = {}
+
+    class _StubController(Component):
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def stages(self):
+            return []
+
+    monkeypatch.setattr(ctrl_mod, "AcadosNMPCController", _StubController)
+
+    path = quad.author(tmp_path / "quad.usda", odd_ct=2 * quad.LIFT_CT)
+    cfg = build_scenario()
+    cfg["physics"]["force_cpu"] = True
+    loop = build_acados_loop(cfg, vehicle_usd=VehicleUsd({"usd_path": str(path)}), max_steps=1)
+    try:
+        state = loop.physics.reset()
+        jqd = state.joint_qd.numpy()
+        mass = float(loop.physics.model.body_mass.numpy().sum())
+        declared = captured["rotors"]
+        assert isinstance(declared, list)
+        assert len(declared) == 4
+        assert all(isinstance(r, Rotor) for r in declared)
+        for rotor in declared:
+            dof, _coord, _body, _base = rotor_of(loop.physics.model, rotor.body)
+            expected = float(np.sqrt(mass * GRAVITY / len(declared) / rotor.propeller["ct"]) / RPM_PER_RADS)
+            assert jqd[dof] == pytest.approx(expected, rel=1e-5)
+    finally:
+        loop.close()

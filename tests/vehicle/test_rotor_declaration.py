@@ -18,8 +18,8 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.api.sim import Sim
-from nexus_uav._src.physics.vehicle import Rotor, VehicleUsd, rotors
-from nexus_uav._src.vehicle.rotors import find_rotor_joints
+from nexus_uav._src.physics.vehicle import VehicleUsd
+from nexus_uav._src.vehicle.rotors import Rotor, find_rotor_joints, rotors
 from tests.vehicle import quad
 from tests.vehicle.quad import ESC, FLIGHT_STEPS, LIFT_CT, MOTOR, PROPELLER, ROOT, WEAK_CT
 from tests.vehicle.quad import author as _author

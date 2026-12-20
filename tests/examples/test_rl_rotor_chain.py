@@ -20,6 +20,7 @@ from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.commands import Escs
 from nexus_uav._src.vehicle.forces import Propellers
 from nexus_uav._src.vehicle.rotors import rotor_of
+from nexus_uav._src.vehicle.rotors import rotors as read_rotors
 from nexus_uav.examples._lib.rotor_chain import RotorChain, vehicle_rotors
 from tests.vehicle import quad
 
@@ -40,7 +41,7 @@ def _model(path, places):
         VehicleUsd({"usd_path": str(path), "spawn_pos": place}).build(builder)
     builder.gravity = (0.0, 0.0, -GRAVITY)
     model = builder.finalize()
-    joints = [rotor.joint for rotor in VehicleUsd({"usd_path": str(path)}).rotors()]
+    joints = [rotor.joint for rotor in read_rotors(path)]
     dofs = vehicle_rotors(model, joints)[0].ravel()  # every copy's rotors
     state = model.state()
     qd = state.joint_qd.numpy()
@@ -54,7 +55,7 @@ def _alone(path, place, command):
     """The core's rotor chain on the vehicle alone at ``place`` under ``command``: its rotors' torque and their
     bodies' wrenches.
     """
-    rotors = VehicleUsd({"usd_path": str(path)}).rotors()
+    rotors = read_rotors(path)
     model, state, control = _model(path, [place])
     found = [rotor_of(model, rotor.body) for rotor in rotors]  # each rotor's dof, coord, body and airframe
     dofs, bodies, base = [f[0] for f in found], [f[2] for f in found], found[0][3]
@@ -93,7 +94,7 @@ def test_each_copy_flies_its_rotor_chain_as_the_core_flies_the_vehicle_alone(tmp
     path = tmp_path / "quad.usda"
     quad.author(path)
     model, state, control = _model(path, PLACES)
-    chain = RotorChain(model, VehicleUsd({"usd_path": str(path)}).rotors())
+    chain = RotorChain(model, read_rotors(path))
 
     chain.step(state, control, wp.array(COMMANDS, dtype=float), DT)
 
@@ -112,7 +113,7 @@ def test_a_rotor_joint_the_model_does_not_hold_fails_naming_each_joints_count(tm
     path = tmp_path / "quad.usda"
     quad.author(path)
     model, _state, _control = _model(path, PLACES)
-    joints = [*(rotor.joint for rotor in VehicleUsd({"usd_path": str(path)}).rotors()), f"{quad.ROOT}/no_such_joint"]
+    joints = [*(rotor.joint for rotor in read_rotors(path)), f"{quad.ROOT}/no_such_joint"]
 
     with pytest.raises(ValueError, match=r"'/no_such_joint': 0"):
         vehicle_rotors(model, joints)

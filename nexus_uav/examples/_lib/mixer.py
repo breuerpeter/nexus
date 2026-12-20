@@ -268,7 +268,7 @@ def _thrust_map(rotors) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 def build_rotor_mixer_from_model(model, rotors, rest_body_q) -> RotorMixer:
     """Build the :class:`RotorMixer` from a finalized model's rotors + each rotor's thrust map:
     the airframe that configures the controller, ``B_inv``, and forward ``B``. ``rotors`` are the rotors the
-    vehicle declares in channel order, the ``VehicleUsd``'s ``rotors()``, so the mixer's columns are the
+    vehicle declares in channel order, from :func:`nexus_uav._src.vehicle.rotors.rotors`, so the mixer's columns are the
     controls' entries. ``rest_body_q`` is the settled rest pose ``(nbodies, 7)`` the allocation builds
     from, since the rest-pose geometry is rigid.
     """
