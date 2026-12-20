@@ -163,6 +163,7 @@ def main() -> None:
             rr.set_time("train_iter", sequence=it)
             rr.log("curves/success_rate", rr.Scalars(succ))
             rr.log("curves/mean_distance", rr.Scalars(mean_dist))
+            rr.disable_timeline("train_iter")
             print(f"[record_demo] iter={it:4d} success_rate={succ:.3f} mean_dist={mean_dist:.3f}", flush=True)
 
         rr.log("world/goals", rr.Points3D(goals.cpu().numpy(), colors=(255, 215, 0), radii=0.08), static=True)

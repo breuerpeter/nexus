@@ -444,7 +444,10 @@ class RerunRecordingSink:
                 else ((0,) if world_count > 1 else None)
             )
             raw_batches = extract_scene(model, visible_worlds=visible)
-            if visible_worlds is None and self._body_slot is not None:
+            if self._body_slot is not None:
+                remap_to_env0 = visible_worlds is None
+                allowed_parents = self._body_slot if remap_to_env0 else self._body_world_slot
+                assert allowed_parents is not None
                 remapped: list[ShapeBatch] = []
                 raw_kept: list[ShapeBatch] = []
                 for batch in raw_batches:
@@ -452,35 +455,36 @@ class RerunRecordingSink:
                         remapped.append(batch)
                         raw_kept.append(batch)
                         continue
-                    keep = [k for k, p in enumerate(batch.parents) if int(p) in self._body_slot]
+                    keep = [k for k, p in enumerate(batch.parents) if int(p) in allowed_parents]
                     if not keep:
                         continue
                     idx = np.asarray(keep, dtype=np.int32)
-                    raw_kept.append(
-                        ShapeBatch(
-                            name=batch.name,
-                            mesh=batch.mesh,
-                            static=False,
-                            parents=batch.parents[idx],
-                            xforms=batch.xforms[idx],
-                            scales=batch.scales[idx],
-                            colors=batch.colors[idx],
-                            opacities=batch.opacities[idx],
-                            materials=batch.materials[idx],
-                        )
+                    kept = ShapeBatch(
+                        name=batch.name,
+                        mesh=batch.mesh,
+                        static=False,
+                        parents=batch.parents[idx],
+                        xforms=batch.xforms[idx],
+                        scales=batch.scales[idx],
+                        colors=batch.colors[idx],
+                        opacities=batch.opacities[idx],
+                        materials=batch.materials[idx],
                     )
+                    raw_kept.append(kept)
                     remapped.append(
                         ShapeBatch(
-                            name=batch.name,
-                            mesh=batch.mesh,
+                            name=kept.name,
+                            mesh=kept.mesh,
                             static=False,
-                            parents=np.asarray([self._body_slot[int(batch.parents[k])] for k in keep], dtype=np.int32),
-                            xforms=batch.xforms[idx],
-                            scales=batch.scales[idx],
-                            colors=batch.colors[idx],
-                            opacities=batch.opacities[idx],
-                            materials=batch.materials[idx],
+                            parents=np.asarray([self._body_slot[int(p)] for p in kept.parents], dtype=np.int32),
+                            xforms=kept.xforms,
+                            scales=kept.scales,
+                            colors=kept.colors,
+                            opacities=kept.opacities,
+                            materials=kept.materials,
                         )
+                        if remap_to_env0
+                        else kept
                     )
                 self._batches = remapped
                 self._raw_batches = raw_kept
