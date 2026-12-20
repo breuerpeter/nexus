@@ -10,6 +10,7 @@ the same Warp kernels over ``(N, K)`` arrays with no duplicate propulsion math.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,9 @@ class RotorPropulsion(Component):
         model: Finalized Newton model containing ``N >= 1`` copies of the vehicle.
         source: Vehicle USD path, open ``pxr.Usd.Stage``, parsed stage data, or sequence of
             declared :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects in channel order.
-        requires_grad: Enable gradient buffers on the underlying Newton motor actuators.
+        requires_grad: Enable gradient buffers on the underlying Newton motor actuators and
+            propulsion scratch arrays. Each instance owns single-step buffers, so multi-step
+            ``wp.Tape`` differentiation allocates one ``RotorPropulsion`` per recorded step.
 
     Raises:
         ValueError: The model doesn't hold every declared rotor joint the same positive number of
@@ -107,16 +110,16 @@ class RotorPropulsion(Component):
             idle = float(r.esc["idle_duty"])
             hi = float(r.esc["max_duty"])
             bus_v = float(r.esc["bus_voltage"])
-            if not (0.0 <= idle < hi <= 1.0):
+            if not (math.isfinite(idle) and math.isfinite(hi) and 0.0 <= idle < hi <= 1.0):
                 raise ValueError(
                     f"{r.body}: ESC duty map must satisfy 0 <= idle_duty < max_duty <= 1, got ({idle:g}, {hi:g})"
                 )
-            if not (bus_v > 0.0):
+            if not (math.isfinite(bus_v) and bus_v > 0.0):
                 raise ValueError(f"{r.body}: bus_voltage must be positive, got {r.esc['bus_voltage']}")
-            ct = float(r.propeller["ct"])
-            cd = float(r.propeller["cd"])
-            if not (ct >= 0.0) or not (cd >= 0.0):
-                raise ValueError(f"{r.body}: propeller ct and cd must be non-negative, got ct={ct}, cd={cd}")
+            for coeff_name in ("ct", "cd", "aero_h", "aero_hforce"):
+                val = float(r.propeller[coeff_name])
+                if not (math.isfinite(val) and val >= 0.0):
+                    raise ValueError(f"{r.body}: propeller {coeff_name} must be finite and non-negative, got {val}")
 
         dofs, bodies, bases = vehicle_rotors(model, [rotor.joint for rotor in declared])
         if len(set(dofs.ravel().tolist())) != dofs.size or len(set(bodies.ravel().tolist())) != bodies.size:
@@ -262,7 +265,6 @@ class RotorPropulsion(Component):
                 lambda tick: self.motors.step(
                     self.voltage_signal.buffer, tick.state, tick.control, tick.dt, self.current_signal.buffer
                 ),
-                reads=(self.voltage_signal,),
                 writes=(self.current_signal,),
             ),
             Stage(

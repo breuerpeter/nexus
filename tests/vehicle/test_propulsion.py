@@ -451,3 +451,78 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
         dtype=np.float32,
     )
     np.testing.assert_allclose(cmd.grad.numpy()[0], expected_grad, rtol=1e-4, atol=1e-4)
+
+    # 8. Unrelated scene/nested paths sharing a leaf don't match; rotor_of prefers exact path over preceding clone.
+    from nexus_uav._src.vehicle.rotors import rotor_of
+
+    iso_mb = newton.ModelBuilder()
+    no_mass = newton.ModelBuilder.ShapeConfig(density=0.0)
+    eye = wp.mat33(np.eye(3, dtype=np.float32) * 0.01)
+    for pfx, b_mass in (("/quad_1", 3.0), ("/quad", 1.0), ("/scene", 5.0), ("/quad/payload", 2.0)):
+        base = iso_mb.add_link(label=f"{pfx}/base", mass=b_mass, inertia=eye)
+        iso_mb.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+        j_fix = iso_mb.add_joint_fixed(parent=-1, child=base, label=f"{pfx}/fix")
+        r_body = iso_mb.add_link(label=f"{pfx}/rotor_0", mass=0.0, inertia=eye)
+        iso_mb.add_shape_cylinder(r_body, radius=0.05, half_height=0.01, cfg=no_mass)
+        j_rev = iso_mb.add_joint_revolute(parent=base, child=r_body, axis=(0.0, 0.0, 1.0), label=f"{pfx}/hinge")
+        iso_mb.add_articulation([j_fix, j_rev])
+    iso_model = iso_mb.finalize()
+    tm_iso = TorqueMotor(iso_model, "/quad/hinge", torque_constant=0.1, current_limit=2.0, channel=0)
+    assert tm_iso.num_envs == 2
+    _, _, exact_body, _ = rotor_of(iso_model, "/quad/rotor_0")
+    assert iso_model.body_label[exact_body] == "/quad/rotor_0"
+
+    # 9. hover_joint_velocities uses each single-world clone's own articulation mass (not average across clones).
+    one_rotor = [
+        Rotor(
+            body="/quad/rotor_0",
+            joint="/quad/hinge",
+            parent="/quad/base",
+            channel=0,
+            esc=declared[0].esc,
+            motor=declared[0].motor,
+            propeller={"ct": 1.0e-7, "cd": 0.0, "aero_h": 0.0, "aero_hforce": 0.0},
+        )
+    ]
+    hv = hover_joint_velocities(iso_model, one_rotor, gravity=9.81)
+    r_dofs_iso, _, _, _ = rotors_of(iso_model, "/quad/rotor_0")
+    assert len(r_dofs_iso) == 2
+    assert hv[int(r_dofs_iso[0])] / hv[int(r_dofs_iso[1])] == pytest.approx(np.sqrt(3.0), rel=1e-5)
+
+    # 10. Negative or NaN aero_h / aero_hforce raise ValueError, and external voltage wiring can't alias ESC output.
+    for bad_key, bad_val in (("aero_h", -0.1), ("aero_hforce", -1.0), ("aero_hforce", float("nan"))):
+        bad_prop = {**declared[0].propeller, bad_key: bad_val}
+        bad_rotors = [
+            Rotor(
+                declared[0].body, declared[0].joint, declared[0].parent, 0, declared[0].esc, declared[0].motor, bad_prop
+            )
+        ]
+        with pytest.raises(ValueError, match=bad_key):
+            nx.RotorPropulsion(phys.model, bad_rotors)
+
+    class _ExtVoltage(Component):
+        name = "ext_v"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1, len(declared)))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ext_v", "host", lambda tick: None, writes=(self.voltage,))]
+
+    ext_v = _ExtVoltage()
+    prop_ext = nx.RotorPropulsion(phys.model, vehicle_path)
+    eng_ext = TickEngine(
+        clock=Clock(0.004),
+        physics=phys,
+        commands=[ext_v, prop_ext],
+        controllers=[_ConstControls(np.zeros((1, 4), dtype=np.float32))],
+        connections=[(prop_ext, "voltage", ext_v)],
+    )
+    eng_ext.build()
+    assert prop_ext.voltage_signal.buffer is not ext_v.voltage.buffer
+    ext_v.voltage.write(np.full((1, len(declared)), 99.0, dtype=np.float32))
+    eng_ext.run_start()
+    assert eng_ext.step_once().answered is True
+    np.testing.assert_allclose(ext_v.voltage.read(), 99.0)
+    prop_ext.on_reset([0])
+    np.testing.assert_allclose(ext_v.voltage.read(), 99.0)

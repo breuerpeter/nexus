@@ -21,6 +21,7 @@ per-consumer copy.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,15 +184,36 @@ def _order_by_world(
 
 
 def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
-    """Return indices matching ``target`` or its root-stripped path tail across the model.
+    """Return indices matching ``target`` or genuine environment clones across the model.
 
-    Matches exact paths, prefixed clones (``/env_1/quad/Physics/rotor_0_joint``), and renamed
-    roots (``/quad_1/Physics/rotor_0_joint``) together without short-circuiting on exact matches.
+    Matches exact paths, prefixed clones (``/env_1/quad/Physics/rotor_0_joint``), and same-depth
+    renamed-root clones (``/quad_1/Physics/rotor_0_joint``) without matching unrelated prims that
+    merely share a leaf name such as ``/scene/hinge`` or ``/vehicle/payload/hinge``.
     """
-    _ = world_count
-    tail = _prim_tail(target)
-    suffix = tail if tail.startswith("/") else f"/{tail}"
-    return [i for i, label in enumerate(labels) if label == target or label.endswith(suffix)]
+    target_parts = tuple(p for p in target.split("/") if p)
+    if not target_parts:
+        return [i for i, label in enumerate(labels) if label == target]
+    depth = len(target_parts)
+    root, rest = target_parts[0], target_parts[1:]
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    matched: list[int] = []
+    for i, label in enumerate(labels):
+        parts = tuple(p for p in label.split("/") if p)
+        if parts == target_parts:
+            matched.append(i)
+        elif len(parts) > depth and parts[-depth:] == target_parts:
+            matched.append(i)
+        elif rest and len(parts) == depth and parts[1:] == rest and clone_root.match(parts[0]):
+            matched.append(i)
+    if world_count > 1 and len(matched) < world_count and rest:
+        return [
+            i
+            for i, label in enumerate(labels)
+            if (parts := tuple(p for p in label.split("/") if p)) == target_parts
+            or (len(parts) > depth and parts[-depth:] == target_parts)
+            or (len(parts) == depth and parts[1:] == rest)
+        ]
+    return matched
 
 
 def _check_rotor_joint(
@@ -284,6 +306,10 @@ def rotor_of(model, body: str) -> tuple[int, int, int, int]:
             prim.
     """
     dofs, coords, bodies, parents = rotors_of(model, body)
+    body_labels = getattr(model, "body_label", None) or []
+    for idx, b in enumerate(bodies.tolist()):
+        if b < len(body_labels) and body_labels[b] == body:
+            return int(dofs[idx]), int(coords[idx]), int(bodies[idx]), int(parents[idx])
     return int(dofs[0]), int(coords[0]), int(bodies[0]), int(parents[0])
 
 
@@ -458,25 +484,50 @@ def hover_joint_velocities(
     world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     world_masses: dict[int, float] | None = None
+    neighbors: dict[int, list[int]] | None = None
     if world_count > 1 and body_worlds is not None:
         world_masses = {}
         for w, m in zip(body_worlds.tolist(), body_mass.tolist(), strict=True):
             wi = int(w)
             if wi >= 0:
                 world_masses[wi] = world_masses.get(wi, 0.0) + float(m)
-    total_mass = float(body_mass.sum())
+    else:
+        neighbors = {}
+        j_parent = model.joint_parent.numpy().tolist()
+        j_child = model.joint_child.numpy().tolist()
+        for p, c in zip(j_parent, j_child, strict=True):
+            if p >= 0 and c >= 0:
+                neighbors.setdefault(p, []).append(c)
+                neighbors.setdefault(c, []).append(p)
+    articulation_masses: dict[int, float] = {}
+
+    def _articulation_mass(base_body: int) -> float:
+        if base_body not in articulation_masses:
+            assert neighbors is not None
+            seen = {base_body}
+            stack = [base_body]
+            mass = 0.0
+            while stack:
+                b = stack.pop()
+                mass += float(body_mass[b])
+                for nxt in neighbors.get(b, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            articulation_masses[base_body] = mass
+        return articulation_masses[base_body]
+
     velocities: dict[int, float] = {}
     for rotor in declared:
         ct = float(rotor.propeller["ct"])
         if not (ct > 0.0):
             raise ValueError(f"{rotor.body}: propeller ct must be positive, got {ct}")
         dofs, _coords, _bodies, bases = rotors_of(model, rotor.body)
-        num_copies = len(dofs)
-        for e in range(num_copies):
+        for e in range(len(dofs)):
             if world_masses is not None and body_worlds is not None:
                 mass_e = world_masses[int(body_worlds[bases[e]])]
             else:
-                mass_e = total_mass / num_copies
+                mass_e = _articulation_mass(int(bases[e]))
             hover_thrust = mass_e * float(gravity) / len(declared)
             velocities[int(dofs[e])] = float(np.sqrt(hover_thrust / ct) / RPM_PER_RADS)
     return velocities
