@@ -83,6 +83,7 @@ def daemon(monkeypatch, tmp_path, cut_network):
     monkeypatch.setattr(containers, "client", lambda: d)
     monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     for var in ("PX4_DIR", "NEXUS_PX4_SITL_REF", "NEXUS_XRCE_AGENT_REF"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)  # no project catalog unless a test writes one
@@ -462,7 +463,7 @@ def test_a_projects_peer_pin_not_in_the_form_its_peer_states_fails_before_any_pe
 def test_multi_artifact_pin_file_populates_artifacts_and_skips_comments_and_track(tmp_path, monkeypatch):
     """Lines after line 1 with ``key = value`` populate ``PeerPin.artifacts``, skipping ``track`` and comments."""
     from nexus_uav._src.config.catalog import CatalogSource
-    from nexus_uav._src.peers.pins import PeerPin, resolve_pin
+    from nexus_uav._src.peers.pins import PeerPin, resolve
 
     monkeypatch.delenv("NEXUS_RELAY_REF", raising=False)
     pin_file = tmp_path / "nexus.relay.ref"
@@ -476,7 +477,7 @@ def test_multi_artifact_pin_file_populates_artifacts_and_skips_comments_and_trac
     )
     source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
 
-    pin = resolve_pin("relay", [source])
+    pin = resolve("relay", [source])
 
     assert pin == PeerPin(
         ref="https://example.invalid/main.tar.gz@aaa111",
@@ -492,7 +493,7 @@ def test_multi_artifact_pin_file_populates_artifacts_and_skips_comments_and_trac
 def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
     """The peer environment variable overrides a multi-artifact pin file cleanly."""
     from nexus_uav._src.config.catalog import CatalogSource
-    from nexus_uav._src.peers.pins import PeerPin, resolve_pin
+    from nexus_uav._src.peers.pins import PeerPin, resolve
 
     (tmp_path / "nexus.relay.ref").write_text(
         "https://example.invalid/main.tar.gz@aaa111\nhelper = https://example.invalid/helper.bin@bbb222\n"
@@ -500,7 +501,7 @@ def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
     source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
     monkeypatch.setenv("NEXUS_RELAY_REF", "/local/override/bin")
 
-    pin = resolve_pin("relay", [source])
+    pin = resolve("relay", [source])
 
     assert pin == PeerPin(ref="/local/override/bin", source="NEXUS_RELAY_REF", commit=None, artifacts={})
 
@@ -519,11 +520,11 @@ def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
 def test_invalid_or_duplicate_artifact_line_in_pin_file_raises_value_error(tmp_path, monkeypatch, body, match):
     """Malformed, empty-value, or duplicate entries after line 1 raise ``ValueError``."""
     from nexus_uav._src.config.catalog import CatalogSource
-    from nexus_uav._src.peers.pins import resolve_pin
+    from nexus_uav._src.peers.pins import resolve
 
     monkeypatch.delenv("NEXUS_RELAY_REF", raising=False)
     (tmp_path / "nexus.relay.ref").write_text(body)
     source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
 
     with pytest.raises(ValueError, match=match):
-        resolve_pin("relay", [source])
+        resolve("relay", [source])

@@ -141,12 +141,13 @@ def fetch(
     if dst.exists() and sha256_file(dst) == sha256:
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
-    # Serialize concurrent downloads for the same content hash and filename across processes and threads.
-    with open(dst.parent / f".{dst.name}.lock", "ab") as lock_file:
+    # Serialize concurrent downloads per (sha256, filename) with bounded auxiliary names under NAME_MAX.
+    aux_tag = hashlib.sha256(dst.name.encode()).hexdigest()[:16]
+    with open(dst.parent / f".{aux_tag}.lock", "ab") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         if dst.exists() and sha256_file(dst) == sha256:
             return dst
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".partial", dir=dst.parent)
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{aux_tag}.", suffix=".tmp", dir=dst.parent)
         tmp = Path(tmp_name)
         try:
             if urllib.parse.urlparse(url).scheme == "s3":
@@ -162,9 +163,6 @@ def fetch(
         finally:
             tmp.unlink(missing_ok=True)
     return dst
-
-
-fetch_artifact = fetch
 
 
 def resolve(ref: dict, **kw) -> Path:

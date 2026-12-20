@@ -12,7 +12,7 @@ import time
 import pytest
 
 from nexus_uav._src.assets import fetch, sha256_file
-from nexus_uav._src.assets.resolver import fetch_artifact, hosted_url
+from nexus_uav._src.assets.resolver import hosted_url
 
 
 def _make(tmp_path, data=b"astro_max usd bytes"):
@@ -96,16 +96,11 @@ def test_an_s3_fetch_without_the_s3_extra_names_it(tmp_path, monkeypatch, no_aws
 
 def _worker_fetch(url: str, digest: str, cache_dir: str, out_queue) -> None:
     """Child-process helper for cross-process ``flock`` serialization tests."""
-    out = fetch_artifact(url, digest, cache_dir=cache_dir)
+    out = fetch(url, digest, cache_dir=cache_dir)
     out_queue.put(str(out))
 
 
-def test_fetch_artifact_is_unified_with_resolver_fetch():
-    """``fetch_artifact`` is the exact same implementation as ``resolver.fetch``."""
-    assert fetch_artifact is fetch
-
-
-def test_fetch_artifact_serializes_concurrent_processes_with_flock(tmp_path):
+def test_fetch_serializes_concurrent_processes_with_flock(tmp_path):
     """Concurrent processes fetching the same digest serialize on the lock file and download once."""
     payload = b"shared-peer-artifact-bytes"
     digest = hashlib.sha256(payload).hexdigest()
@@ -147,22 +142,30 @@ def test_fetch_artifact_serializes_concurrent_processes_with_flock(tmp_path):
     expected = str(cache / digest / "bundle.tar.gz")
     assert paths == [expected, expected, expected]
     assert hits == 1
-    assert (cache / digest / ".bundle.tar.gz.lock").exists()
-    assert not list(cache.rglob("*.partial"))
+    assert list((cache / digest).glob(".*.lock"))
+    assert not list(cache.rglob("*.tmp"))
 
 
-def test_fetch_artifact_cleans_up_partial_file_on_hash_mismatch(tmp_path):
-    """A failed hash verification removes the temporary ``.partial`` file and leaves no cached artifact."""
+def test_fetch_supports_long_filenames_near_name_max(tmp_path):
+    """Auxiliary lock and temp names stay bounded so a 240-byte destination filename succeeds without ENAMETOOLONG."""
+    src, digest = _make(tmp_path, b"long-name-payload")
+    long_name = "a" * 235 + ".usdz"
+    out = fetch(src.as_uri(), digest, cache_dir=tmp_path / "cache", filename=long_name)
+    assert out.name == long_name and out.read_bytes() == b"long-name-payload"
+
+
+def test_fetch_cleans_up_temp_file_on_hash_mismatch(tmp_path):
+    """A failed hash verification removes the temporary ``.tmp`` file and leaves no cached artifact."""
     src, _ = _make(tmp_path, b"corrupted-bytes")
     cache = tmp_path / "cache"
     with pytest.raises(ValueError, match="hash mismatch"):
-        fetch_artifact(src.as_uri(), "f" * 64, cache_dir=cache)
+        fetch(src.as_uri(), "f" * 64, cache_dir=cache)
 
-    assert not list(cache.rglob("*.partial"))
+    assert not list(cache.rglob("*.tmp"))
     assert not list(cache.rglob("*.usdz"))
 
 
-def test_fetch_artifact_offline_cache_hit_and_s3_credentials_hook(tmp_path, monkeypatch, bucket):
+def test_fetch_offline_cache_hit_and_s3_credentials_hook(tmp_path, monkeypatch, bucket):
     """``credentials`` runs once on an ``s3://`` cache miss and never runs on a later cache hit."""
     data = b"private-peer-binary"
     digest = hashlib.sha256(data).hexdigest()
@@ -177,9 +180,9 @@ def test_fetch_artifact_offline_cache_hit_and_s3_credentials_hook(tmp_path, monk
 
     cache = tmp_path / "cache"
     url = "s3://bkt/peers/tool.bin"
-    first = fetch_artifact(url, digest, cache_dir=cache, credentials=creds)
+    first = fetch(url, digest, cache_dir=cache, credentials=creds)
     bucket.clear()  # offline: origin removed after first fetch
-    second = fetch_artifact(url, digest, cache_dir=cache, credentials=creds)
+    second = fetch(url, digest, cache_dir=cache, credentials=creds)
 
     assert first == second
     assert second.read_bytes() == data

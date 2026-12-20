@@ -66,6 +66,7 @@ def daemon(monkeypatch, tmp_path):
     working folder, which a live run can hold.
     """
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     calls = _Calls()
 
     class Images:

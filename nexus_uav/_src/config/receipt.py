@@ -22,7 +22,7 @@ from .models import AssetRef, Runtime, _Base
 _RECEIPT_PACKAGES = ("mujoco-warp", "newton", "nexus-uav", "warp-lang")
 
 
-def _installed_packages() -> dict[str, str]:
+def installed_packages() -> dict[str, str]:
     """Installed distribution versions of the simulation stack, sorted by distribution name."""
     out: dict[str, str] = {}
     for name in sorted(_RECEIPT_PACKAGES):
@@ -63,8 +63,9 @@ class TestedConfig(_Base):
     scene_usd: AssetRef
     scene_start: tuple[float, float, float] | None = None  # scene-frame point placed at the world origin
     runtime: Runtime
-    # Installed distribution versions of the simulation stack, sorted deterministically by package name.
-    packages: dict[str, str] = Field(default_factory=_installed_packages)
+    # Installed distribution versions of the simulation stack recorded when resolve built this receipt;
+    # defaults to empty so deserializing an older receipt never fabricates the reader's versions.
+    packages: dict[str, str] = Field(default_factory=dict)
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2)
@@ -73,10 +74,6 @@ class TestedConfig(_Base):
         p = pathlib.Path(path)
         p.write_text(self.to_json())
         return p
-
-
-TestedReceipt = TestedConfig
-"""Public alias for :class:`TestedConfig`, the sha-pinned receipt a run emits."""
 
 
 class ResolvedLaunch(_Base):

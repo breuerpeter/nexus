@@ -17,7 +17,7 @@ from nexus_uav._src.core import logger
 
 from .catalog import Catalog, CatalogError, CatalogSource, NoMatchError, catalog_sources, load_sources
 from .models import AssetRef, LaunchConfig
-from .receipt import ResolvedLaunch, TestedConfig
+from .receipt import ResolvedLaunch, TestedConfig, installed_packages
 
 
 def _resolve_asset(ref, cache_dir) -> pathlib.Path:
@@ -139,6 +139,7 @@ def resolve(
         scene_usd=scene.usd,
         scene_start=scene.start,
         runtime=launch.runtime,
+        packages=installed_packages(),
     )
     return ResolvedLaunch(
         tested_config=tested,

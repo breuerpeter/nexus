@@ -115,9 +115,6 @@ def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
     return PeerPin(ref=ref, source=str(source), artifacts=artifacts)
 
 
-resolve_pin = resolve
-
-
 def check(sources: Sequence[CatalogSource], names: list[str]) -> None:
     """Fail on a pin file beside a catalog of ``sources`` that names no peer of ``names``.
 

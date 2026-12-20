@@ -98,6 +98,7 @@ def assembly(monkeypatch, tmp_path):
     monkeypatch.setattr(launch_mod, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(launch_mod, "build_loop", assemble)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
 
 
 # --- a catalog vehicle that declares PX4 and its SITL peer ----------------------------------------

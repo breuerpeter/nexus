@@ -409,9 +409,34 @@ def test_waiting_sensor_preserves_start_frame_until_sink_starts() -> None:
 
 
 @pytest.mark.usefixtures("warp_cpu")
-def test_tick_engine_capture_compiles_cpu_device_modules(monkeypatch) -> None:
-    """On CPU, ``TickEngine.capture`` compiles device-stage Warp kernel modules before peers attach."""
+def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) -> None:
+    """On CPU, ``TickEngine.capture`` compiles device-stage Warp kernel modules, including imported sibling kernels."""
+    import importlib.util
+    import sys
+
     import warp as wp
+
+    # Define a @wp.kernel inside a separate Python module file, then reference it from a force component.
+    mod_file = tmp_path / "ext_lift_kernels.py"
+    mod_file.write_text(
+        "import warp as wp\n@wp.kernel\ndef lift_kernel(out: wp.array(dtype=float)):\n    out[wp.tid()] = 1.0\n"
+    )
+    spec = importlib.util.spec_from_file_location("nexus_uav_test_ext_lift_kernels", mod_file)
+    assert spec is not None and spec.loader is not None
+    kernel_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, kernel_mod.__name__, kernel_mod)
+    spec.loader.exec_module(kernel_mod)
+    imported_kernel = kernel_mod.lift_kernel
+
+    class _ExternalKernelForce(Component):
+        name = "ext_lift"
+
+        def stages(self) -> list[Stage]:
+            def apply(tick):
+                _ = imported_kernel
+                return True
+
+            return [Stage("lift", "device", apply)]
 
     loaded: list[tuple[str, list[str]]] = []
 
@@ -419,10 +444,11 @@ def test_tick_engine_capture_compiles_cpu_device_modules(monkeypatch) -> None:
         loaded.append((str(device), [m.name for m in (modules or ())]))
 
     monkeypatch.setattr(wp, "force_load", fake_force_load)
-    engine = TickEngine(clock=_Clock(), physics=_Physics())
+    engine = TickEngine(clock=_Clock(), physics=_Physics(), forces=[_ExternalKernelForce()])
     engine.build()
     engine.capture()
 
     assert len(loaded) == 1
     assert loaded[0][0] == "cpu"
     assert "nexus_uav._src.core.clock" in loaded[0][1]
+    assert kernel_mod.__name__ in loaded[0][1]

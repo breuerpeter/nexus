@@ -146,3 +146,62 @@ def test_holding_udp_14540_marks_px4_instance_0_busy_and_claims_instance_1(monke
         assert claimed.alive() is False
     finally:
         holder.close()
+
+
+def test_claim_instance_refuses_symlinks_without_modifying_target_permissions(monkeypatch, tmp_path):
+    """A symlinked lock directory or lock file fails without opening or chmodding the symlink target."""
+    import stat
+
+    private = tmp_path / "private_secret"
+    private.write_text("do not chmod")
+    os.chmod(private, 0o600)
+
+    # 1. Symlinked lock file (existing and dangling) inside a real lock directory.
+    locks = tmp_path / "instances"
+    locks.mkdir()
+    (locks / "0.lock").symlink_to(private)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(locks))
+    with pytest.raises(OSError):
+        claim_instance()
+    assert stat.S_IMODE(private.stat().st_mode) == 0o600
+
+    dangling_target = tmp_path / "never_created"
+    (locks / "0.lock").unlink()
+    (locks / "0.lock").symlink_to(dangling_target)
+    with pytest.raises(OSError):
+        claim_instance()
+    assert not dangling_target.exists()
+
+    # 2. Symlinked shared subdirectory under TMPDIR.
+    shared_tmp = tmp_path / "shared-tmp"
+    (shared_tmp / "nexus").mkdir(parents=True)
+    real_dir = tmp_path / "victim_dir"
+    real_dir.mkdir()
+    os.chmod(real_dir, 0o700)
+    (shared_tmp / "nexus" / "instances").symlink_to(real_dir)
+    monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(shared_tmp))
+    with pytest.raises(OSError):
+        claim_instance()
+    assert stat.S_IMODE(real_dir.stat().st_mode) == 0o700
+
+
+def test_claim_instance_retries_transient_cross_user_permission_race(monkeypatch, tmp_path):
+    """A brief PermissionError during another user's directory/file creation retries cleanly and claims an instance."""
+    locks = tmp_path / "instances"
+    locks.mkdir()
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(locks))
+
+    real_open = os.open
+    attempts = {"n": 0}
+
+    def racing_open(path, flags, *args, **kwargs):
+        if path == "0.lock" and (flags & os.O_CREAT) and attempts["n"] < 2:
+            attempts["n"] += 1
+            raise PermissionError("simulated creator pre-fchmod window")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", racing_open)
+    with claim_instance() as claimed:
+        assert claimed.instance == 0
+    assert attempts["n"] == 2

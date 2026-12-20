@@ -13,16 +13,19 @@ in tests or custom deployments.
 
 from __future__ import annotations
 
-import contextlib
 import fcntl
 import os
 import socket
+import stat
 import tempfile
+import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import IO, Literal
 
 COUNT = 256  # the instances a machine holds
+_RACE_ATTEMPTS = 20
+_RACE_DELAY_S = 0.01
 
 
 def lock_dir() -> Path:
@@ -32,35 +35,111 @@ def lock_dir() -> Path:
     return Path(tempfile.gettempdir()) / "nexus" / "instances"
 
 
-def _ensure_lock_dir(path: Path, *, shared: bool) -> None:
-    """Create ``path``; for the shared default namespace, set sticky ``0o1777`` so different users share it."""
-    missing: list[Path] = []
-    cur = path
-    while not cur.exists():
-        missing.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    path.mkdir(parents=True, exist_ok=True)
-    if shared:
-        for directory in (*reversed(missing), path):
-            with contextlib.suppress(OSError):
-                os.chmod(directory, 0o1777)
+def _open_or_create_shared_subdir(parent_fd: int, name: str) -> int:
+    """Open or create ``name`` inside ``parent_fd`` without following symlinks, setting sticky ``0o1777`` when created."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    for attempt in range(_RACE_ATTEMPTS):
+        created = False
+        try:
+            os.mkdir(name, 0o1777, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+        except PermissionError:
+            # Another user might have just created parent_fd before finishing its fchmod(0o1777).
+            try:
+                return os.open(name, dir_flags, dir_fd=parent_fd)
+            except (FileNotFoundError, PermissionError):
+                if attempt + 1 < _RACE_ATTEMPTS:
+                    time.sleep(_RACE_DELAY_S)
+                    continue
+                raise
+        try:
+            fd = os.open(name, dir_flags, dir_fd=parent_fd)
+        except PermissionError:
+            if attempt + 1 < _RACE_ATTEMPTS:
+                time.sleep(_RACE_DELAY_S)
+                continue
+            raise
+        try:
+            if created or os.fstat(fd).st_uid == os.geteuid():
+                st = os.fstat(fd)
+                if (st.st_mode & 0o7777) != 0o1777:
+                    os.fchmod(fd, 0o1777)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    raise PermissionError(f"could not open shared lock subdirectory {name!r}")
 
 
-def _open_lock(path: Path) -> IO[bytes]:
-    """Open ``path`` for ``flock`` safely across users without truncating or failing on another owner."""
+def _open_lock_dir(path: Path, *, shared: bool) -> int:
+    """Open ``path`` as a verified non-symlink directory descriptor, creating it when missing."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if not shared:
+        path.mkdir(parents=True, exist_ok=True)
+        return os.open(path, dir_flags)
+    root = Path(tempfile.gettempdir())
+    cur_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
-    except PermissionError:
-        # On Linux with fs.protected_regular, O_CREAT fails on another user's lock file inside a sticky
-        # directory; opening O_RDONLY succeeds and BSD flock(LOCK_EX) works on read-only descriptors.
-        fd = os.open(path, os.O_RDONLY)
-    else:
-        with contextlib.suppress(OSError):
-            os.chmod(fd, 0o666)
-    return os.fdopen(fd, "rb")
+        for part in ("nexus", "instances"):
+            next_fd = _open_or_create_shared_subdir(cur_fd, part)
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
+def _open_lock_in(dir_fd: int, name: str) -> IO[bytes]:
+    """Open regular lock file ``name`` in ``dir_fd`` without following symlinks or chmodding existing files."""
+    create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
+    readonly_flags = os.O_RDONLY | os.O_NOFOLLOW
+    for attempt in range(_RACE_ATTEMPTS):
+        try:
+            fd = os.open(name, create_flags, 0o666, dir_fd=dir_fd)
+        except FileExistsError:
+            try:
+                # BSD flock(LOCK_EX) works on O_RDONLY descriptors, avoiding O_CREAT under fs.protected_regular.
+                fd = os.open(name, readonly_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if attempt + 1 < _RACE_ATTEMPTS:
+                    time.sleep(_RACE_DELAY_S)
+                    continue
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"instance lock {name!r} is not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+        except PermissionError:
+            try:
+                fd = os.open(name, readonly_flags, dir_fd=dir_fd)
+            except (FileNotFoundError, PermissionError):
+                if attempt + 1 < _RACE_ATTEMPTS:
+                    time.sleep(_RACE_DELAY_S)
+                    continue
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"instance lock {name!r} is not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+        else:
+            try:
+                os.fchmod(fd, 0o666)
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+    raise PermissionError(f"could not open instance lock {name!r}")
 
 
 def port_free(host: str, port: int, *, proto: Literal["tcp", "udp"] = "tcp") -> bool:
@@ -151,22 +230,25 @@ def claim_instance(peers: Iterable[type] = ()) -> InstanceClaim:
         c.instance_free for c in peers if callable(getattr(c, "instance_free", None))
     ]
     locks = lock_dir()
-    _ensure_lock_dir(locks, shared=not os.environ.get("NEXUS_INSTANCE_LOCK_DIR"))
-    for instance in range(COUNT):
-        lock = _open_lock(locks / f"{instance}.lock")  # the claim closes it at its stop
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+    dir_fd = _open_lock_dir(locks, shared=not os.environ.get("NEXUS_INSTANCE_LOCK_DIR"))
+    try:
+        for instance in range(COUNT):
+            lock = _open_lock_in(dir_fd, f"{instance}.lock")  # the claim closes it at its stop
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock.close()
+                continue
+            try:
+                free = all(check(instance) for check in checks)
+            except BaseException:
+                lock.close()
+                raise
+            if free:
+                return InstanceClaim(instance, lock)
             lock.close()
-            continue
-        try:
-            free = all(check(instance) for check in checks)
-        except BaseException:
-            lock.close()
-            raise
-        if free:
-            return InstanceClaim(instance, lock)
-        lock.close()
+    finally:
+        os.close(dir_fd)
     raise RuntimeError(f"no free instance on this machine: {COUNT} are in use")
 
 
