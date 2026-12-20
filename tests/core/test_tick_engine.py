@@ -179,20 +179,24 @@ def test_tick_engine_validation_and_unanswered_host_stage() -> None:
 
 
 def test_session_runner_alias_and_post_init_property_sync() -> None:
-    """Loop aliases SessionRunner and post-init assignments sync into its TickEngine."""
+    """Loop aliases SessionRunner and post-init assignments sync directly into its TickEngine."""
     assert Loop is SessionRunner
     runner = SessionRunner(clock=_Clock(), physics=_Physics(), sensors=[], controllers=[_HostController()])
     rec = Recorder()
+    sensor = _FrameSensor(set())
+    est = _HostController(name="est")
+    guid = _UnusedGuidance()
     runner.recorder, runner.exchange_timeout, runner.physics_substeps = rec, 5.0, 3
-    runner.estimators, runner.guidances = [], []
+    runner.sensors, runner.estimators, runner.guidances = [sensor], [est], [guid]
     assert isinstance(runner.engine, TickEngine)
     assert (
         runner.engine.recorder is rec,
         runner.engine.exchange_timeout,
         runner.engine.physics_substeps,
-        runner.engine.estimators,
-        runner.engine.guidances,
-    ) == (True, 5.0, 3, [], [])
+        runner.engine.sensors == [sensor] and runner.engine.sensors[0] is sensor,
+        runner.engine.estimators == [est] and runner.engine.estimators[0] is est,
+        runner.engine.guidances == [guid] and runner.engine.guidances[0] is guid,
+    ) == (True, 5.0, 3, True, True, True)
 
 
 def test_single_exit_stack_teardown_closes_every_component_and_peer_on_errors() -> None:
@@ -257,6 +261,60 @@ def test_single_exit_stack_teardown_closes_every_component_and_peer_on_errors() 
         "peer:stop",
         "sink:record_peers",
     ]
+
+
+def test_interrupted_first_peer_stop_still_stops_remaining_peers_and_skips_unstopped_record() -> None:
+    """A KeyboardInterrupt in the first peer's stop still stops remaining peers and records only stopped ones."""
+    events: list[str] = []
+    recorded: list[str] = []
+
+    class _InterruptingPeer:
+        name = "first"
+
+        def stop(self) -> None:
+            events.append("stop:first")
+            raise KeyboardInterrupt
+
+        def alive(self) -> bool:
+            return True
+
+    class _SecondPeer:
+        name = "second"
+
+        def stop(self) -> None:
+            events.append("stop:second")
+
+        def alive(self) -> bool:
+            return True
+
+    class _Sink:
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            pass
+
+        def write_block(self, histories, start, stop=None) -> None:
+            pass
+
+        def log_frame(self, path, frame, *, metadata=None) -> None:
+            pass
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            events.append("sink:stop")
+
+        def record_peers(self, peers) -> None:
+            recorded.extend(p.name for p in peers)
+
+    runner = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_HostController()],
+        peers=[_InterruptingPeer(), _SecondPeer()],
+        sink=_Sink(),
+        max_steps=1,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        runner.run()
+    assert (events, recorded) == (["sink:stop", "stop:first", "stop:second"], ["second"])
 
 
 def test_ended_session_runner_never_restarts_on_further_step_calls() -> None:

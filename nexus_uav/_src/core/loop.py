@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from nexus_uav._src.recording import Recorder
 
     from .interfaces import Clock, Component, Physics
-    from .signals import Signal
     from .sink import RecordingSink
 
 
@@ -76,6 +75,20 @@ class _DeferredScope:
         self._calls.clear()
 
 
+class _EngineAttr:
+    """Descriptor delegating a ``SessionRunner`` attribute directly to ``self.engine``."""
+
+    def __init__(self, name: str, coerce=None) -> None:
+        self.name = name
+        self.coerce = coerce
+
+    def __get__(self, obj, objtype=None):
+        return self if obj is None else getattr(obj.engine, self.name)
+
+    def __set__(self, obj, value) -> None:
+        setattr(obj.engine, self.name, self.coerce(value) if self.coerce is not None else value)
+
+
 class SessionRunner:
     """Fixed-order, deterministic per-tick driver over typed component boundaries.
 
@@ -95,6 +108,22 @@ class SessionRunner:
             sim-time advanced / wall-time, post-warmup and compilation-free, and
             the full RTF including warmup/compile. Missing until ``run()`` has looped.
     """
+
+    clock = _EngineAttr("clock")
+    physics = _EngineAttr("physics")
+    commands = _EngineAttr("commands", list)
+    actuators = _EngineAttr("actuators", list)
+    forces = _EngineAttr("forces", list)
+    sensors = _EngineAttr("sensors", list)
+    controllers = _EngineAttr("controllers", list)
+    estimators = _EngineAttr("estimators", list)
+    guidances = _EngineAttr("guidances", list)
+    peer_inputs = _EngineAttr("peer_inputs", list)
+    connections = _EngineAttr("connections", list)
+    signals = _EngineAttr("signals")
+    recorder = _EngineAttr("recorder")
+    exchange_timeout = _EngineAttr("exchange_timeout")
+    physics_substeps = _EngineAttr("physics_substeps", int)
 
     def __init__(
         self,
@@ -213,16 +242,6 @@ class SessionRunner:
             exchange_timeout=exchange_timeout,
             physics_substeps=physics_substeps,
         )
-        self.clock = self.engine.clock
-        self.physics = self.engine.physics
-        self.commands = self.engine.commands
-        self.actuators = self.engine.actuators
-        self.forces = self.engine.forces
-        self.sensors = self.engine.sensors
-        self.controllers = self.engine.controllers
-        self.peer_inputs = self.engine.peer_inputs
-        self.connections = self.engine.connections
-        self.signals: dict[str, Signal] = self.engine.signals
         self.links = dict(links or {})
         self.peers = list(peers)
         self.run_stats: dict = {}  # set when a run finishes; empty until then
@@ -249,46 +268,6 @@ class SessionRunner:
         self.preroll_timeout = preroll_timeout
         self.max_steps = max_steps
         self.settings = settings
-
-    @property
-    def recorder(self) -> Recorder | None:
-        return self.engine.recorder
-
-    @recorder.setter
-    def recorder(self, value: Recorder | None) -> None:
-        self.engine.recorder = value
-
-    @property
-    def estimators(self) -> list:
-        return self.engine.estimators
-
-    @estimators.setter
-    def estimators(self, value: Iterable[Component]) -> None:
-        self.engine.estimators = list(value)
-
-    @property
-    def guidances(self) -> list:
-        return self.engine.guidances
-
-    @guidances.setter
-    def guidances(self, value: Iterable[Component]) -> None:
-        self.engine.guidances = list(value)
-
-    @property
-    def exchange_timeout(self) -> float:
-        return self.engine.exchange_timeout
-
-    @exchange_timeout.setter
-    def exchange_timeout(self, value: float) -> None:
-        self.engine.exchange_timeout = value
-
-    @property
-    def physics_substeps(self) -> int:
-        return self.engine.physics_substeps
-
-    @physics_substeps.setter
-    def physics_substeps(self, value: int) -> None:
-        self.engine.physics_substeps = int(value)
 
     # -- component-owned logging --------------------------------------------------
     def _scoped(self, path: str):
@@ -543,11 +522,12 @@ class SessionRunner:
 
     def _teardown(self, *, suppress_errors: bool = False) -> None:
         """The recording first: write the last block of every history and close the file, with a stop
-        that lands meanwhile held until the file closes, then close the connected components in reverse
-        connect order and stop the peers through one ``ExitStack``.
+        that lands meanwhile held until the file closes, then close each connected component in reverse
+        connect order and stop each peer separately through one ``ExitStack``.
         """
         connected = list(self._connected)
         self._connected = []
+        stopped_peers: list = []
 
         def close_logs() -> None:
             self._suppress_sink_errors = self._suppress_sink_errors or suppress_errors
@@ -557,9 +537,18 @@ class SessionRunner:
             finally:
                 self._suppress_sink_errors = False
 
+        def stop_peer(peer) -> None:
+            try:
+                peer.stop()
+            except Exception as exc:
+                logger.warning(f"stopping a peer failed ({exc})")
+            else:
+                stopped_peers.append(peer)
+
         with ExitStack() as stack:
-            stack.callback(self._record_peers)
-            stack.callback(self._stop_peers)
+            stack.callback(lambda: self._record_peers(stopped_peers))
+            for peer in reversed(self.peers):
+                stack.callback(stop_peer, peer)
             for component in connected:
                 stack.callback(component.close)
             stack.callback(close_logs)
@@ -642,23 +631,14 @@ class SessionRunner:
         """
         return self.engine.components()
 
-    def _stop_peers(self) -> None:
-        """Stop each peer the build started. A peer whose stop fails, a docker daemon that went
-        away, must not cost the rest of the teardown: the recording still has to flush.
-        """
-        for peer in self.peers:
-            try:
-                peer.stop()
-            except Exception as exc:
-                logger.warning(f"stopping a peer failed ({exc})")
-
-    def _record_peers(self) -> None:
+    def _record_peers(self, peers: list | None = None) -> None:
         """After the peers stopped, let the active sink append peer-owned logs when it exposes ``record_peers``."""
+        targets = self.peers if peers is None else peers
         record_peers = getattr(self.sink, "record_peers", None)
-        if not self.peers or not callable(record_peers):
+        if not targets or not callable(record_peers):
             return
         try:
-            record_peers(self.peers)
+            record_peers(targets)
         except Exception as exc:
             logger.warning(f"adding a peer's rows to the recording failed ({exc})")
 
