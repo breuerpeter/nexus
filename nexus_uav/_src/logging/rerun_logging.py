@@ -329,6 +329,8 @@ class RerunRecordingSink:
         blueprint: Optional Rerun ``Blueprint`` overriding the default layout.
         debug: When ``True``, logs coordinate triads per body instead of scene meshes.
         settings: Optional run configuration mapping or markdown string for the Settings tab.
+        visible_worlds: Optional world indices to extract and animate for multi-world models.
+            ``None`` records environment zero for multi-world models and all worlds otherwise.
     """
 
     def __init__(
@@ -341,6 +343,7 @@ class RerunRecordingSink:
         blueprint: rrb.Blueprint | None = None,
         debug: bool = False,
         settings: Any = None,
+        visible_worlds: Sequence[int] | None = None,
     ):
         # Camera frames: the producing SENSOR owns the rate, by sim-time decimation; log_image just hands
         # the frame to a background encode worker: the JPEG compress, ~10-20 ms at 720p, must never run
@@ -397,6 +400,7 @@ class RerunRecordingSink:
         self._trail_end: np.ndarray | None = None  # the last position written: where the next segment starts
         self._origin: np.ndarray | None = None  # the first position written: where the vehicle started
         self._dynamic: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []  # batches posed per block
+        self._state_dynamic: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []  # raw model-body batches
         # The blocks wait here for the writer thread, which encodes and sends them: a block's send takes
         # tens of milliseconds, a stall the lockstep thread must not take every drain.
         self._writes: queue.Queue | None = None
@@ -418,19 +422,39 @@ class RerunRecordingSink:
         rr.set_time("time", duration=0.0)
 
         self._batches: list[ShapeBatch] = []
+        self._raw_batches: list[ShapeBatch] = []
         if model is not None and not self._debug:
-            visible = (0,) if world_count > 1 else None
+            visible = (
+                tuple(int(w) for w in visible_worlds)
+                if visible_worlds is not None
+                else ((0,) if world_count > 1 else None)
+            )
             raw_batches = extract_scene(model, visible_worlds=visible)
-            if self._body_slot is not None:
+            if visible_worlds is None and self._body_slot is not None:
                 remapped: list[ShapeBatch] = []
+                raw_kept: list[ShapeBatch] = []
                 for batch in raw_batches:
                     if batch.static:
                         remapped.append(batch)
+                        raw_kept.append(batch)
                         continue
                     keep = [k for k, p in enumerate(batch.parents) if int(p) in self._body_slot]
                     if not keep:
                         continue
                     idx = np.asarray(keep, dtype=np.int32)
+                    raw_kept.append(
+                        ShapeBatch(
+                            name=batch.name,
+                            mesh=batch.mesh,
+                            static=False,
+                            parents=batch.parents[idx],
+                            xforms=batch.xforms[idx],
+                            scales=batch.scales[idx],
+                            colors=batch.colors[idx],
+                            opacities=batch.opacities[idx],
+                            materials=batch.materials[idx],
+                        )
+                    )
                     remapped.append(
                         ShapeBatch(
                             name=batch.name,
@@ -445,8 +469,10 @@ class RerunRecordingSink:
                         )
                     )
                 self._batches = remapped
+                self._raw_batches = raw_kept
             else:
                 self._batches = raw_batches
+                self._raw_batches = raw_batches
             self._log_scene()  # each mesh once, and each static batch's poses once
         if settings is not None:
             self._log_settings(settings)  # one static markdown doc: the Settings tab's content
@@ -498,7 +524,7 @@ class RerunRecordingSink:
         static batch's poses once. A batch on bodies keeps its instances' local transforms, and
         :meth:`write` poses it from the bodies' rows with each block.
         """
-        for batch in self._batches:
+        for batch, raw_batch in zip(self._batches, self._raw_batches, strict=True):
             entity = _under_root(batch.name)
             mesh = batch.mesh
             # one color per instance; Rerun takes one per mesh: the first
@@ -526,6 +552,29 @@ class RerunRecordingSink:
             else:
                 rr.log(entity, rr.InstancePoses3D(scales=batch.scales), static=True)
                 self._dynamic.append((entity, batch.parents.astype(int), batch.xforms, batch.scales))
+                self._state_dynamic.append((entity, raw_batch.parents.astype(int), raw_batch.xforms, raw_batch.scales))
+
+    def log_state(self, sim_time: float, state: Any) -> None:
+        """Log all dynamic shape batches for one frame directly from ``state.body_q`` at ``sim_time``.
+
+        Args:
+            sim_time: Frame timestamp on the ``time`` duration timeline, in seconds.
+            state: Live Newton ``State`` exposing ``body_q`` as a ``(B, 7)`` transform array.
+        """
+        if not self._state_dynamic or getattr(state, "body_q", None) is None:
+            return
+        body_q = state.body_q.numpy()
+        if len(body_q) == 0:
+            return
+        rr.set_time(TIMELINE, duration=float(sim_time))
+        for entity, parents, xforms, _scales in self._state_dynamic:
+            if len(parents) == 0:
+                continue
+            bp = body_q[parents, :3].astype(np.float64)
+            bq = body_q[parents, 3:7].astype(np.float64)
+            tr = (bp + _quat_rotate(bq, xforms[:, :3].astype(np.float64))).astype(np.float32)
+            qu = _quat_mul(bq, xforms[:, 3:7].astype(np.float64)).astype(np.float32)
+            rr.log(entity, rr.InstancePoses3D(translations=tr, quaternions=qu))
 
     # ----- RecordingSink lifecycle -----------------------------------------------------------
     def on_start(self, *, settings: Mapping[str, Any] | None = None, sensors: Sequence[Mapping[str, Any]] = ()) -> None:

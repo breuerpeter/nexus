@@ -109,3 +109,20 @@ def test_rl_training_trains_on_the_plant_the_core_flies(tmp_path):
     trained = _trained()
 
     assert np.abs(core - trained).max() < 1e-3
+
+
+def test_astro_max_config_defers_catalog_fetch_until_spawn(monkeypatch):
+    """Importing the Astro Max config and loading its registry cfg fetches no catalog asset until robot creation."""
+    import importlib
+
+    from isaaclab_tasks.utils import load_cfg_from_registry
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("Catalog.fetch_vehicle must not run at config import or load time")
+
+    monkeypatch.setattr(nx.Catalog, "fetch_vehicle", _forbid)
+    import nexus_rl.tasks.direct.goto.config.astro_max as astro_mod
+
+    importlib.reload(astro_mod)
+    cfg = load_cfg_from_registry(TASK, "env_cfg_entry_point")
+    assert cfg.scene.robot.spawn.usd_path == ""

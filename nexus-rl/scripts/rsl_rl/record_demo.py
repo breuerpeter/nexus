@@ -1,5 +1,5 @@
 """Record the Astro Max RL training as a Rerun ``.rrd``: a **swarm of the real Astro Max model**
-improving over training. It logs the actual Newton geometry through Newton's ``ViewerRerun``,
+improving over training. It logs the actual Newton geometry through :class:`nexus_uav.RerunRecordingSink`,
 so you see the real multirotor meshes, not markers, flying to their goals, and replays progressively
 trained policies so the swarm goes from crashing to clean convergence. Each prop turns with its rotor joint,
 which the simulation turns: the recording logs the state as the solver left it.
@@ -37,8 +37,9 @@ import torch
 from isaaclab.app.sim_launcher import launch_simulation
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import load_cfg_from_registry
-from newton.viewer import ViewerRerun
 from rsl_rl.runners import OnPolicyRunner
+
+from nexus_uav import RerunRecordingSink
 
 TASK = "Nexus-AstroMax-GoTo-Direct-v0"
 
@@ -64,20 +65,6 @@ def _blueprint() -> rrb.Blueprint:
         rrb.TimePanel(state="collapsed"),
         collapse_panels=True,
     )
-
-
-def _file_viewer(out: str) -> ViewerRerun:
-    """Newton's Rerun viewer writing ``out`` and nothing else. Its constructor also opens a
-    native viewer window, which a headless box has no display for, and that would replace the file
-    sink. So the call that opens it does nothing for the constructor's span. Upstream has no file-only
-    mode yet.
-    """
-    spawn = rr.spawn
-    rr.spawn = lambda *args, **kwargs: None
-    try:
-        return ViewerRerun(app_id="nexus", serve_web_viewer=False, keep_historical_data=True, record_to_rrd=out)
-    finally:
-        rr.spawn = spawn
 
 
 def _centered_worlds(env_origins: torch.Tensor, n: int) -> torch.Tensor:
@@ -123,6 +110,7 @@ def main() -> None:
         env_cfg.scene.robot.spawn.usd_path = args.vehicle_usd
     env_cfg.scene.num_envs = num_envs
     env_cfg.sim.device = "cuda:0"
+    env_cfg.sim.physics.load_visual_shapes = True  # load visual meshes for Rerun even in headless mode
     env_cfg.seed = 42
     agent_cfg = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")
     agent_cfg.device = "cuda:0"
@@ -135,18 +123,16 @@ def main() -> None:
         pm = env.unwrapped.sim.backend_manager  # the NewtonManager instance; owns the real Model and State
 
         # Real geometry of the whole Model; all envs are parallel Newton worlds. Log only a centered
-        # square block of envs, since the first-n envs are an edge strip of the full grid, off to one side;
-        # set_world_offsets((0,0,0)) keeps them at their true env-spaced positions, no viewer auto-grid.
+        # square block of envs, since the first-n envs are an edge strip of the full grid, off to one side.
         vis = _centered_worlds(u._terrain.env_origins, n_show)
         model = pm.backend.model
-        # No shape_color gamma correction: Newton's add_usd already stores shape_color in sRGB. ViewerRerun logs it
-        # straight through, so the dark body renders correctly, as the deploy path proves. The old linear->sRGB fixup
-        # was for Newton 1.2.x; applying it here would double-encode and wash the black body to grey.
-        rec = _file_viewer(out)
-        rr.send_blueprint(_blueprint(), make_active=True)  # over the viewer's own default: one 3D view
-        rec.set_model(model)
-        rec.set_visible_worlds(vis.tolist())
-        rec.set_world_offsets((0.0, 0.0, 0.0))
+        rec = RerunRecordingSink(
+            model=model,
+            serve=False,
+            record_to_rrd=out,
+            blueprint=_blueprint(),
+            visible_worlds=vis.tolist(),
+        )
 
         dt = float(u.step_dt)
         t_global = 0.0
@@ -163,10 +149,10 @@ def main() -> None:
                 for _step in range(EP_STEPS):
                     obs, _, _, _ = wenv.step(policy(obs))
                     u._desired_pos_w[vis] = goals  # pin the shown swarm's goals, so they survive a crash reset
+                    u.obs_buf = u._compute_observations()  # refresh policy obs after restoring pinned goals
+                    obs = wenv.get_observations()
                     pm.forward()  # body poses from the joints, so an env this step reset shows at its start
-                    rec.begin_frame(t_global)  # logs the real swarm geometry at t_global
-                    rec.log_state(pm.backend.state_0)
-                    rec.end_frame()
+                    rec.log_state(t_global, pm.backend.state_0)  # logs the real swarm geometry at t_global
                     t_global += dt
                     pos = u._robot.data.root_pos_w.torch[vis]
                     near += (torch.norm(pos - goals, dim=1) < 0.5).float()

@@ -68,7 +68,7 @@ uv run --project nexus-rl python nexus-rl/scripts/rsl_rl/record_demo.py \
 ```
 
 This loads the checkpoints `train.py` saved and replays the policy at a set of iterations. It logs the
-**real Astro Max meshes** for a swarm of agents to a Rerun recording via Newton's `ViewerRerun`. Scrub `time` to watch the swarm fly. The hover-success
+**real Astro Max meshes** for a swarm of agents to a Rerun recording through `nexus_uav.RerunRecordingSink`. Scrub `time` to watch the swarm fly. The hover-success
 and mean-distance curves rise over `train_iter`. Upload it next to the other example recordings:
 
 ```bash
@@ -92,7 +92,7 @@ aws s3 cp astromax_rl.rrd "s3://$NEXUS_BUCKET/public/ci/logs/astromax_rl.rrd" \
 3. **The plant every run flies**: the articulated vehicle, its rotor joints turned by the motors
    the USD declares. Physics steps at the core's 4 ms, one solver step each, and the policy acts every
    fifth step, at 50 Hz. Before each solver substep, Isaac Lab's state-force callback runs the CTBR mixer and
-   then the core's rotor chain, `RotorChain` from `nexus_uav.examples._lib`, in the order a run steps
+   then the core's unified `RotorPropulsion` from `nexus_uav`, in the order a run steps
    them. Isaac Lab drives no joint and applies no body wrench.
 4. **`NaN` robustness**: a finite-state termination and reward sanitize, so the inevitable early-
    training crashes can't poison rsl_rl's `check_nan` and end the run.

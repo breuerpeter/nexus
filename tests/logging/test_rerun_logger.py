@@ -457,3 +457,34 @@ def test_scene_view_keeps_vehicle_visible_without_visible_static_shapes(tmp_path
     assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0"
     assert "/sim/model/shapes/shape_0" not in layout.hidden("Scene")
     assert layout.shows("Scene", "/sim/model/shapes/shape_0")
+
+
+def test_log_state_records_selected_visible_worlds_without_viewer(tmp_path, warp_cpu):
+    """``RerunRecordingSink(visible_worlds=...)`` + ``log_state`` logs poses for selected worlds."""
+    import newton
+    from rerun.chunk import RrdReader
+
+    from nexus_uav._src.logging import RerunRecordingSink
+
+    vb = newton.ModelBuilder()
+    vb.add_shape_box(vb.add_body(), hx=0.2, hy=0.2, hz=0.1)
+    mb = newton.ModelBuilder()
+    mb.replicate(vb, 4, spacing=(2.0, 0.0, 0.0))
+    model = mb.finalize()
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+    rrd = str(tmp_path / "swarm.rrd")
+    rl = RerunRecordingSink(model, serve=False, record_to_rrd=rrd, visible_worlds=[1, 3])
+    rl.log_state(0.0, state)
+    rl.log_state(0.02, state)
+    rl.close()
+
+    pose_counts = []
+    for c in RrdReader(rrd).stream():
+        batch = c.to_record_batch()
+        if c.entity_path == "/sim/model/shapes/shape_0" and "InstancePoses3D:translations" in batch.schema.names:
+            for row in batch.column("InstancePoses3D:translations").to_pylist():
+                if row:
+                    pose_counts.append(len(row))
+    assert pose_counts == [2, 2]
