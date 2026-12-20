@@ -74,7 +74,7 @@ class TorqueMotors:
             raise ValueError(f"TorqueMotors parameters must each have length {self.nm}")
         if any(c < 0 for c in ch):
             raise ValueError(f"TorqueMotors channels must be >= 0, got {ch}")
-        if any(float(v) <= 0.0 for v in torque_constant) or any(float(v) <= 0.0 for v in current_limit):
+        if any(not (float(v) > 0.0) for v in torque_constant) or any(not (float(v) > 0.0) for v in current_limit):
             raise ValueError("TorqueMotors torque_constant and current_limit must all be positive")
         self._max_channel = max(ch)
         self._channels = wp.array(np.asarray(ch, dtype=np.int32), dtype=wp.int32, device=device)

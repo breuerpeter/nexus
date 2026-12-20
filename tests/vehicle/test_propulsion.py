@@ -144,9 +144,19 @@ def test_batched_rotor_propulsion_and_per_rotor_components_match_single_runs(dev
         np.testing.assert_allclose(ref_ctrl.joint_f.numpy()[prop_standalone.rotor_dofs], 0.1, atol=1e-6)
         np.testing.assert_allclose(prop_standalone.current.numpy(), 0.0, atol=1e-6)
 
+        # Seed distinct nonzero voltages and currents before testing standalone partial reset.
+        nonzero_state = phys_batched.model.state()
+        nonzero_state.assign(ref_state)
+        nonzero_state.joint_qd.zero_()
+        prop_standalone.step(nonzero_state, ref_ctrl, wp.array(commands, dtype=float), 0.004, zero_joint_f=True)
+        v_before = prop_standalone.voltage.numpy().copy()
+        i_before = prop_standalone.current.numpy().copy()
+        assert np.all(v_before > 0.0) and np.all(i_before > 0.0)
         prop_standalone.on_reset([0])
         np.testing.assert_allclose(prop_standalone.voltage.numpy()[0], 0.0, atol=1e-6)
-        assert np.all(prop_standalone.voltage.numpy()[1] >= 0.0)
+        np.testing.assert_allclose(prop_standalone.current.numpy()[0], 0.0, atol=1e-6)
+        np.testing.assert_allclose(prop_standalone.voltage.numpy()[1:], v_before[1:], atol=1e-6)
+        np.testing.assert_allclose(prop_standalone.current.numpy()[1:], i_before[1:], atol=1e-6)
 
         # 2. Per-rotor Esc + Motor + Propeller components on a 4-world model match RotorPropulsion.
         phys_split = NewtonPhysics(
@@ -286,27 +296,29 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     """Prefixed clones, invalid joints, cross-wired voltage, wider bus_voltage, and bad ESC configs behave cleanly."""
     newton = pytest.importorskip("newton")
     pxr = pytest.importorskip("pxr")
-    # 1. Exact + prefixed clones in one model discover both copies without suppressing the prefixed one.
+    # 1. Exact, prefixed, and renamed-root clones in one model discover all three copies.
     mb = newton.ModelBuilder()
-    for prefix in ("", "/env_1"):
-        base = mb.add_link(label=f"{prefix}/quad/base")
+    for root_prefix in ("/quad", "/env_1/quad", "/quad_1"):
+        base = mb.add_link(label=f"{root_prefix}/Physics/base")
         mb.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05)
-        j_fix = mb.add_joint_fixed(parent=-1, child=base, label=f"{prefix}/quad/fix")
-        rotor = mb.add_link(label=f"{prefix}/quad/rotor_0")
+        j_fix = mb.add_joint_fixed(parent=-1, child=base, label=f"{root_prefix}/Physics/fix")
+        rotor = mb.add_link(label=f"{root_prefix}/Physics/rotor_0")
         mb.add_shape_cylinder(rotor, radius=0.05, half_height=0.01)
-        j_rev = mb.add_joint_revolute(parent=base, child=rotor, axis=(0.0, 0.0, 1.0), label=f"{prefix}/quad/rotor_0_j")
+        j_rev = mb.add_joint_revolute(
+            parent=base, child=rotor, axis=(0.0, 0.0, 1.0), label=f"{root_prefix}/Physics/rotor_0_j"
+        )
         mb.add_articulation([j_fix, j_rev])
     clone_model = mb.finalize()
-    dofs, bodies, bases = vehicle_rotors(clone_model, ["/quad/rotor_0_j"])
-    assert dofs.shape == (2, 1) and bodies.shape == (2, 1) and bases.shape == (2, 1)
-    r_dofs, _, _, _ = rotors_of(clone_model, "/quad/rotor_0")
-    assert r_dofs.shape == (2,)
-    tm_clone = TorqueMotor(clone_model, "/quad/rotor_0_j", torque_constant=0.1, current_limit=2.0, channel=0)
-    assert tm_clone.num_envs == 2
+    dofs, bodies, bases = vehicle_rotors(clone_model, ["/quad/Physics/rotor_0_j"])
+    assert dofs.shape == (3, 1) and bodies.shape == (3, 1) and bases.shape == (3, 1)
+    r_dofs, _, _, _ = rotors_of(clone_model, "/quad/Physics/rotor_0")
+    assert r_dofs.shape == (3,)
+    tm_clone = TorqueMotor(clone_model, "/quad/Physics/rotor_0_j", torque_constant=0.1, current_limit=2.0, channel=0)
+    assert tm_clone.num_envs == 3
 
     # 2. Fixed rotor joint or world-parented rotor joint raises ValueError.
     with pytest.raises(ValueError, match="revolute rotor joint"):
-        vehicle_rotors(clone_model, ["/quad/fix"])
+        vehicle_rotors(clone_model, ["/quad/Physics/fix"])
     wb = newton.ModelBuilder()
     w_rotor = wb.add_link(label="/w/rotor_0")
     wb.add_shape_cylinder(w_rotor, radius=0.05, half_height=0.01)
@@ -357,7 +369,7 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     with pytest.raises(ValueError, match="bus_voltage"):
         nx.RotorPropulsion(phys.model, bad_bus)
 
-    # 5. Wider bus_voltage writer (N, 8) wires cleanly into 4-rotor RotorPropulsion inside TickEngine.
+    # 5. Wider bus_voltage writer (N, 8) wires cleanly and prop.bus exposes a (N, 4) column view.
     wide_bus = np.full((1, 8), 20.0, dtype=np.float32)
     wide_bus[0, :4] = [18.0, 19.0, 20.0, 21.0]
     bus_comp = _ConstBus(wide_bus)
@@ -378,3 +390,64 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     assert eng.step_once().answered is True
     expected_v = np.array([r.esc["max_duty"] for r in declared], dtype=np.float32) * wide_bus[0, :4]
     np.testing.assert_allclose(prop.voltage_signal.read(), expected_v, rtol=1e-5, atol=1e-5)
+    assert prop.bus.shape == (1, len(declared))
+    prop.bus.assign(np.full((1, len(declared)), 22.0, dtype=np.float32))
+    np.testing.assert_allclose(bus_comp.bus_voltage.buffer.numpy()[0, 4:], 20.0, atol=1e-6)
+
+    # 6. Duplicate resolved rotor joint/body and NaN TorqueMotors constants raise ValueError.
+    dup = [
+        declared[0],
+        Rotor(
+            declared[0].body,
+            declared[0].joint,
+            declared[0].parent,
+            1,
+            declared[0].esc,
+            declared[0].motor,
+            declared[0].propeller,
+        ),
+    ]
+    with pytest.raises(ValueError, match="distinct joints"):
+        nx.RotorPropulsion(phys.model, dup)
+    with pytest.raises(ValueError, match="positive"):
+        TorqueMotors(
+            joint_dofs=wp.zeros((1, 1), dtype=wp.int32),
+            channels=[0],
+            torque_constant=[float("nan")],
+            current_limit=[1.0],
+        )
+
+    # 7. requires_grad=True propagates command gradients through voltage into joint torque on a Warp tape.
+    from nexus_uav._src.vehicle.actuators.motor import motor_constant
+
+    grad_mb = newton.ModelBuilder()
+    VehicleUsd({"usd_path": vehicle_path, "spawn_pos": (0.0, 0.0, 5.0)}).build(grad_mb)
+    grad_model = grad_mb.finalize(requires_grad=True)
+    grad_prop = nx.RotorPropulsion(grad_model, vehicle_path, requires_grad=True)
+    grad_state = grad_model.state(requires_grad=True)
+    grad_state.joint_qd.zero_()
+    grad_ctrl = grad_model.control(requires_grad=True)
+    cmd = wp.array(np.full((1, 4), 0.2, dtype=np.float32), dtype=float, requires_grad=True)
+    loss = wp.zeros(1, dtype=float, requires_grad=True)
+
+    @wp.kernel
+    def _sum_rotor_torques(joint_f: wp.array(dtype=float), dofs: wp.array(dtype=wp.int32), out: wp.array(dtype=float)):
+        wp.atomic_add(out, 0, joint_f[dofs[wp.tid()]])
+
+    dofs_1d = wp.array(grad_prop.rotor_dofs[0], dtype=wp.int32)
+    tape = wp.Tape()
+    with tape:
+        grad_prop.step(grad_state, grad_ctrl, cmd, 0.004, zero_joint_f=True)
+        wp.launch(_sum_rotor_torques, dim=4, inputs=(grad_ctrl.joint_f, dofs_1d), outputs=(loss,))
+    tape.backward(loss=loss)
+    expected_grad = np.array(
+        [
+            (r.esc["max_duty"] - r.esc["idle_duty"])
+            * r.esc["bus_voltage"]
+            * motor_constant(r.motor["kv"])
+            / r.motor["resistance"]
+            for r in declared
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(cmd.grad.numpy()[0], expected_grad, rtol=1e-4, atol=1e-4)

@@ -119,6 +119,8 @@ class RotorPropulsion(Component):
                 raise ValueError(f"{r.body}: propeller ct and cd must be non-negative, got ct={ct}, cd={cd}")
 
         dofs, bodies, bases = vehicle_rotors(model, [rotor.joint for rotor in declared])
+        if len(set(dofs.ravel().tolist())) != dofs.size or len(set(bodies.ravel().tolist())) != bodies.size:
+            raise ValueError("RotorPropulsion rotor declarations must resolve to distinct joints and rigid bodies")
         if not np.all(bases == bases[:, :1]):
             raise ValueError("rotors of each vehicle copy must share one parent airframe body")
         device = model.device
@@ -158,9 +160,13 @@ class RotorPropulsion(Component):
         )
 
         bus_host = np.tile(np.array([r.esc["bus_voltage"] for r in declared], dtype=np.float32), (self.num_envs, 1))
-        self._bus = wp.array(bus_host, dtype=float, device=device)
-        self._voltage = wp.zeros((self.num_envs, self.num_rotors), dtype=float, device=device)
-        self._current = wp.zeros((self.num_envs, self.num_rotors), dtype=float, device=device)
+        self._bus = wp.array(bus_host, dtype=float, device=device, requires_grad=requires_grad)
+        self._voltage = wp.zeros(
+            (self.num_envs, self.num_rotors), dtype=float, device=device, requires_grad=requires_grad
+        )
+        self._current = wp.zeros(
+            (self.num_envs, self.num_rotors), dtype=float, device=device, requires_grad=requires_grad
+        )
 
         max_channel = max(channels)
         self.controls = Signal("controls", wp.float32, shape=(self.num_envs, max_channel + 1))
@@ -171,7 +177,10 @@ class RotorPropulsion(Component):
     @property
     def bus(self) -> wp.array:
         """Per-rotor bus voltage device array of shape ``(num_envs, num_rotors)`` in volts."""
-        return self.bus_voltage.buffer if self.bus_voltage.buffer is not None else self._bus
+        buf = self.bus_voltage.buffer
+        if buf is None:
+            return self._bus
+        return buf[:, : self.num_rotors] if buf.shape[1] > self.num_rotors else buf
 
     @property
     def voltage(self) -> wp.array:
@@ -243,7 +252,7 @@ class RotorPropulsion(Component):
             Stage(
                 "esc",
                 "device",
-                lambda tick: self.escs.write(self.controls.buffer, self.bus_voltage.buffer, self.voltage_signal.buffer),
+                lambda tick: self.escs.write(self.controls.buffer, self.bus, self.voltage_signal.buffer),
                 reads=(self.controls, self.bus_voltage),
                 writes=(self.voltage_signal,),
             ),

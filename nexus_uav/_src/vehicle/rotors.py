@@ -183,21 +183,15 @@ def _order_by_world(
 
 
 def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
-    """Return indices matching ``target`` (exact or prefixed) or its root-stripped path tail.
+    """Return indices matching ``target`` or its root-stripped path tail across the model.
 
-    Matches both unprefixed and prefixed paths together so a model containing both
-    ``/quad/Physics/rotor_0_joint`` and ``/env_1/quad/Physics/rotor_0_joint`` discovers every copy
-    rather than stopping on the exact match. Falls back to the path below the vehicle root prim when
-    cloning renames the root prim.
+    Matches exact paths, prefixed clones (``/env_1/quad/Physics/rotor_0_joint``), and renamed
+    roots (``/quad_1/Physics/rotor_0_joint``) together without short-circuiting on exact matches.
     """
-    suffix = target if target.startswith("/") else f"/{target}"
-    matched = [i for i, label in enumerate(labels) if label == target or label.endswith(suffix)]
-    if not matched or (world_count > 1 and len(matched) < world_count):
-        tail = _prim_tail(target)
-        tail_matched = [i for i, label in enumerate(labels) if label == tail or label.endswith(tail)]
-        if len(tail_matched) > len(matched):
-            matched = tail_matched
-    return matched
+    _ = world_count
+    tail = _prim_tail(target)
+    suffix = tail if tail.startswith("/") else f"/{tail}"
+    return [i for i, label in enumerate(labels) if label == target or label.endswith(suffix)]
 
 
 def _check_rotor_joint(
