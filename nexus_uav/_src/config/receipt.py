@@ -59,6 +59,8 @@ class TestedConfig(_Base):
     # and its attributes' values, so a recording says it flew a fake or a stand-in.
     declarations: list[dict[str, Any]] = Field(default_factory=list)
     peers: dict[str, PeerPin] = Field(default_factory=dict)  # each started peer's pin, by the peer's name
+    # Declared peer names turned off by run arguments for this run (sorted), so an external process stands behind them.
+    disabled_peers: list[str] = Field(default_factory=list)
     scene: str
     scene_usd: AssetRef
     scene_start: tuple[float, float, float] | None = None  # scene-frame point placed at the world origin

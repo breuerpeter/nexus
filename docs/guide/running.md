@@ -160,32 +160,16 @@ controller's scope, `/astro_max/Controller`. A run of a vehicle that declares th
 SITL container and stops it on exit.
 
 **An autopilot started elsewhere.** To fly a PX4 SITL of your own, or a real autopilot on a bench,
-drop the declaration with an **override layer**, a small USD file the run composes over the vehicle
-and the scene, which deactivates the peer's scope:
-
-```usda
-#usda 1.0
-
-over "astro_max"
-{
-    over "Px4Sitl" (
-        active = false
-    )
-    {
-    }
-}
-```
-
-Name the vehicle's root prim and the peer's scope in the `over`s, and pass the file with
-`--layer`, or `Sim(layer=)`:
+skip launching the declared peer with `--no-peer`, or `Sim(peers={"px4_sitl": None})`, without writing
+a temporary USD layer:
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty --layer external_px4.usda
+uv run nexus run --vehicle astro_max_base --scene empty --no-peer px4_sitl
 ```
 
 The run starts nothing and waits on instance 0's HIL port, 4560, which a stock `px4 -i 0` dials. The
-run's receipt records the layer's sha256 beside the vehicle's. The same kind of layer changes a
-declared value or selects a variant without re-authoring the hosted vehicle.
+run's receipt records `"px4_sitl"` under `disabled_peers`. Use `--layer` for USD value or variant overrides
+on the vehicle or scene.
 
 **Parameters and missions across runs.** PX4 keeps what it stores, the parameters set from a ground
 station and the last mission it accepted, across runs, as a real vehicle keeps them across a reboot.
@@ -213,6 +197,8 @@ the two overrides every peer has:
 - `NEXUS_PX4_SITL_REF` overrides every pin file and touches no tracked file. It takes a pin of the same form,
   or the absolute path of a checkout of your own, for work on PX4 itself. The run builds and flies
   that checkout and fetches nothing.
+- `--peer px4_sitl=<ref>`, or `Sim(peers={"px4_sitl": "<ref>"})`, overrides the pin for one run and wins
+  over environment variables and pin files alike.
 
 The file and the variable take the peer's folder name. A pin file beside a catalog
 that names no peer fails the run, and so does a pin not in its peer's form. The run's receipt records

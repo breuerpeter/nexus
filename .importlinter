@@ -56,8 +56,6 @@ ignore_imports =
     nexus_uav._src.peers.px4_sitl.** -> nexus_uav._src.peers.px4_sitl.**
     nexus_uav._src.vehicle.controllers.px4 -> nexus_uav._src.vehicle.controllers.px4.**
     nexus_uav._src.vehicle.controllers.px4.** -> nexus_uav._src.peers.px4_sitl
-    ; the argument parser
-    nexus_uav._src.api.args -> nexus_uav._src.peers.px4_sitl
 
 ; Kit stays out of every tier with no exception, so no module can reintroduce it.
 [importlinter:contract:no-kit]
