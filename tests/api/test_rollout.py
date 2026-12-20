@@ -293,6 +293,24 @@ def test_rollout_preserves_scene_body_velocity_and_tracks_offset_com(tmp_path) -
     )
     assert with_moving_box.position[0, -1, 2] > with_static_box.position[0, -1, 2] + 0.05
 
+    # Batched N > 1 rollout rejects a scene containing dynamic global bodies via SolverMuJoCo's world check.
+    two_above = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 1.35], [0.0, 0.0, 1.45]], dtype=np.float32),
+        orientation=np.stack([_frd_upright_quat(0.0), _frd_upright_quat(0.2)]),
+        linear_velocity=np.zeros((2, 3), dtype=np.float32),
+        angular_velocity=np.zeros((2, 3), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="Global world"):
+        nx.rollout_open_loop(
+            vehicle_path,
+            two_above,
+            np.full((2, 5, 4), np.nan, dtype=np.float32),
+            dt=0.004,
+            scene=str(moving_scene),
+            device="cpu",
+            contacts=True,
+        )
+
     # Spinning body with offset center of mass (0.5, 0, 0), v_com=0, omega=(0, 0, 2): center of mass stays near v_y=0
     # while body origin shifts along -Y by -omega_z * com_x * dt = -1.0 m/s * dt.
     spinning = nx.RolloutState(
@@ -314,3 +332,37 @@ def test_rollout_preserves_scene_body_velocity_and_tracks_offset_com(tmp_path) -
     # Center-of-mass horizontal linear velocity stays ~0 while body origin shifts along -Y.
     assert abs(float(spin_res.linear_velocity[0, 1, 1])) < 0.05
     assert float(spin_res.position[0, 1, 1]) < -0.002
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_batched_contact_landing_matches_standalone_runs_exactly(device: str, tmp_path) -> None:
+    """Contact-enabled batched landings match standalone single-copy runs bit-for-bit on CPU and CUDA."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    vehicle_path = sv.vehicle(tmp_path)
+    q_tilted = np.array([0.98, 0.1, 0.05, 0.16], dtype=np.float32)
+    q_tilted /= np.linalg.norm(q_tilted)
+    initial = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 0.08], [0.2, -0.1, 0.12]], dtype=np.float32),
+        orientation=np.stack([np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), q_tilted]),
+        linear_velocity=np.array([[0.0, 0.0, -1.5], [0.3, -0.2, -1.2]], dtype=np.float32),
+        angular_velocity=np.array([[0.0, 0.0, 0.0], [0.2, -0.1, 0.3]], dtype=np.float32),
+    )
+    cmds = np.full((2, 30, 4), np.nan, dtype=np.float32)
+    batched = nx.rollout_open_loop(vehicle_path, initial, cmds, dt=0.004, scene=sv.SCENE, device=device, contacts=True)
+    for e in range(2):
+        single_init = nx.RolloutState(
+            position=initial.position[e : e + 1],
+            orientation=initial.orientation[e : e + 1],
+            linear_velocity=initial.linear_velocity[e : e + 1],
+            angular_velocity=initial.angular_velocity[e : e + 1],
+        )
+        single = nx.rollout_open_loop(
+            vehicle_path, single_init, cmds[e], dt=0.004, scene=sv.SCENE, device=device, contacts=True
+        )
+        assert batched.position[e, -1, 2] > 0.0  # ground contact prevented falling through z=0
+        np.testing.assert_array_equal(batched.position[e], single.position[0])
+        np.testing.assert_array_equal(batched.orientation[e], single.orientation[0])
+        np.testing.assert_array_equal(batched.linear_velocity[e], single.linear_velocity[0])
+        np.testing.assert_array_equal(batched.angular_velocity[e], single.angular_velocity[0])
+        np.testing.assert_array_equal(batched.rotor_speeds[e], single.rotor_speeds[0])

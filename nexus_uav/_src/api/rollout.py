@@ -199,7 +199,9 @@ def rollout_open_loop(
         device: Warp device selector: ``"auto"``, ``"cpu"``, or ``"cuda"``.
         solver: Newton solver name; ``rollout_open_loop`` accepts only ``"mujoco"`` because it integrates
             articulated rotor joint velocities directly.
-        contacts: Enable ground and scene contacts during rollout.
+        contacts: Enable ground and scene contacts during rollout. Batched ``N > 1`` rollouts
+            require scenes with static geometry only because ``SolverMuJoCo`` forbids dynamic bodies
+            in the global world.
         use_mujoco_cpu: Use MuJoCo's float64 CPU backend on single-world CPU runs; defaults to ``False``
             so ``N = 1`` and ``N > 1`` rollouts share the exact same float32 ``mujoco-warp`` backend.
 
@@ -209,7 +211,8 @@ def rollout_open_loop(
 
     Raises:
         ValueError: Invalid shapes, non-positive ``dt`` or ``substeps``, unsupported ``solver``,
-            non-finite initial state, channel count below declared rotor channels, or rotor count mismatch.
+            non-finite initial state, channel count below declared rotor channels, rotor count mismatch,
+            or dynamic scene bodies in a batched contact-enabled rollout.
     """
     if isinstance(dt, bool) or not np.isfinite(dt) or float(dt) <= 0.0:
         raise ValueError(f"dt must be finite and positive, got {dt!r}")
@@ -243,6 +246,7 @@ def rollout_open_loop(
             vehicle_usd=vehicle_usd,
             cfg=cfg,
             use_mujoco_cpu=use_mujoco_cpu,
+            deterministic=True,
             num_envs=num_envs,
             env_spacing=(0.0, 0.0, 0.0),
         )
