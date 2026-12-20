@@ -129,3 +129,22 @@ source_modules =
 forbidden_modules =
     nexus_uav._src.vehicle
     nexus_uav._src.vehicle.**
+
+; TickEngine owns pure deterministic execution with no peers, recording sinks, interrupts, ports, or profiling.
+[importlinter:contract:tick-engine-stays-deterministic]
+name = TickEngine stays free of session, peer, and sink runtime modules
+type = forbidden
+as_packages = False
+allow_indirect_imports = True
+source_modules =
+    nexus_uav._src.core.engine
+forbidden_modules =
+    nexus_uav._src.peers
+    nexus_uav._src.peers.**
+    nexus_uav._src.logging
+    nexus_uav._src.logging.**
+    nexus_uav._src.core.errors
+    nexus_uav._src.core.interrupts
+    nexus_uav._src.core.ports
+    nexus_uav._src.core.profiling
+    nexus_uav._src.core.sink
