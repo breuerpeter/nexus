@@ -1,0 +1,141 @@
+name: fork-gpu
+
+# Maintainer-approved GPU verification for fork pull requests via pull_request_target.
+# Same-repo pull requests never run here; ci.yml triggers their affected GPU legs automatically.
+# Every job passes through gpu-runner.yml's `external-pr-approval` environment before starting EC2.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: fork-gpu-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    if: github.event.pull_request.head.repo.fork == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      gpu_pytest: ${{ steps.plan.outputs.gpu_pytest }}
+      gpu_rl: ${{ steps.plan.outputs.gpu_rl }}
+      gpu_examples: ${{ steps.plan.outputs.gpu_examples }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Plan fork GPU legs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
+          plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed")
+          for key in gpu_pytest gpu_rl gpu_examples; do
+            echo "$key=$(jq -r ".$key" <<<"$plan")" >> "$GITHUB_OUTPUT"
+          done
+          jq -r .report <<<"$plan" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  gpu-pytest:
+    needs: scope
+    if: ${{ github.event.pull_request.head.repo.fork == true && needs.scope.outputs.gpu_pytest == 'true' }}
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: pytest
+      cache-path: ~/.cache/nexus/ovrtx
+      cache-name: ovrtx
+      cache-files: pyproject.toml
+      command: >-
+        uv run --locked --extra policy --extra rtx pytest -m gpu --require gpu -n 0 --cov=nexus_uav --cov-report=xml -q --durations=25
+      coverage-flags: gpu
+    secrets: inherit
+
+  gpu-rl:
+    needs: scope
+    if: ${{ github.event.pull_request.head.repo.fork == true && needs.scope.outputs.gpu_rl == 'true' }}
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: rl
+      command: bash scripts/ci/run_rl_example.sh
+      artifact-name: rl-example
+      artifact-path: .rl-artifacts
+    secrets: inherit
+
+  gpu-examples:
+    needs: scope
+    if: ${{ github.event.pull_request.head.repo.fork == true && needs.scope.outputs.gpu_examples == 'true' }}
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: shared
+      cache-path: |
+        ~/.cache/nexus/px4_sitl
+        ~/.cache/nexus/ci/px4-sitl.tar
+      cache-name: px4
+      cache-files: |
+        nexus_uav/_src/peers/px4_sitl/pin.ref
+        nexus_uav/_src/peers/px4_sitl/checkout.py
+        nexus_uav/_src/peers/px4_sitl/image/Dockerfile
+      second-cache-path: ~/.cache/nexus/acados
+      second-cache-name: acados
+      second-cache-files: |
+        nexus_uav/examples/controllers/acados_nmpc/acados.ref
+        nexus_uav/examples/controllers/acados_nmpc/provision.py
+      command: >-
+        (command -v cmake >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq cmake)) &&
+        bash scripts/ci/px4_image_cache.sh load &&
+        uv sync --locked --group ci --extra examples --extra acados --extra policy &&
+        uv run --no-sync -m nexus_uav.examples acados_nmpc --provision &&
+        uv run --no-sync python scripts/ci/evaluate_examples.py --shared &&
+        bash scripts/ci/px4_image_cache.sh save
+      artifact-name: examples-eval
+      artifact-path: .eval-artifacts
+    secrets: inherit
+
+  fork-gpu-gate:
+    needs: [scope, gpu-pytest, gpu-rl, gpu-examples]
+    if: ${{ always() && github.event.pull_request.head.repo.fork == true }}
+    runs-on: ubuntu-latest
+    env:
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      GPU_PYTEST_EXPECTED: ${{ needs.scope.outputs.gpu_pytest }}
+      GPU_PYTEST_RESULT: ${{ needs.gpu-pytest.result }}
+      GPU_RL_EXPECTED: ${{ needs.scope.outputs.gpu_rl }}
+      GPU_RL_RESULT: ${{ needs.gpu-rl.result }}
+      GPU_EXAMPLES_EXPECTED: ${{ needs.scope.outputs.gpu_examples }}
+      GPU_EXAMPLES_RESULT: ${{ needs.gpu-examples.result }}
+    steps:
+      - name: Verify all planned fork Tier 2 GPU legs
+        run: |
+          set -euo pipefail
+          fail=0
+          require_success() {
+            local name="$1" result="$2"
+            echo "  $name: $result (required)"
+            if [ "$result" != "success" ]; then
+              echo "::error::$name ended with '$result' (expected 'success')"
+              fail=1
+            fi
+          }
+          check_scoped() {
+            local name="$1" expected="$2" result="$3"
+            if [ "$expected" = "true" ]; then
+              require_success "$name" "$result"
+            elif [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+              echo "::error::$name ended with '$result'"
+              fail=1
+            fi
+          }
+          require_success scope "$SCOPE_RESULT"
+          check_scoped gpu-pytest "$GPU_PYTEST_EXPECTED" "$GPU_PYTEST_RESULT"
+          check_scoped gpu-rl "$GPU_RL_EXPECTED" "$GPU_RL_RESULT"
+          check_scoped gpu-examples "$GPU_EXAMPLES_EXPECTED" "$GPU_EXAMPLES_RESULT"
+          exit "$fail"

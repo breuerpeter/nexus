@@ -127,16 +127,14 @@ env:
   AWS_REGION: eu-central-1 # the OIDC/STS session entry region only — instance placement is discovered
 
 jobs:
-  # The fork path's approval: a labeled fork PR's pull_request_target run waits here for a
-  # maintainer's per-run approval on the external-pr-approval environment (required reviewers).
-  # The label opens the path, the approval is the spend act, once per run — a later push waits
-  # for its own. Every other event skips this job. It lives here, not in the callers, because a
-  # job with `uses:` cannot carry an environment.
+  # The fork path's approval: a fork PR's pull_request_target run waits here for a maintainer's
+  # per-run approval on the external-pr-approval environment (required reviewers). Every other event
+  # skips this job. It lives here, not in the callers, because a job with `uses:` cannot carry an
+  # environment.
   approve-fork:
     if: >-
       ${{ github.event_name == 'pull_request_target' &&
-          github.event.pull_request.head.repo.fork == true &&
-          contains(github.event.pull_request.labels.*.name, 'gpu') }}
+          github.event.pull_request.head.repo.fork == true }}
     runs-on: ubuntu-latest
     environment: external-pr-approval
     permissions: {}
@@ -146,11 +144,9 @@ jobs:
   start-runner:
     # THE GPU-spend gate, enforced once here rather than by each caller: an allowlist of the
     # events that may start the paid instance. workflow_dispatch: a maintainer's act. push and
-    # schedule: main and the cron. pull_request: same-repo branches carrying the `gpu` label, which
-    # is the spend approval. pull_request_target: fork PRs whose labeled run approve-fork approved.
-    # Anything else — a same-repo pull_request_target, a fork pull_request — starts nothing. It
-    # belongs with the job that starts the paid instance — a caller cannot forget it, and changing
-    # the policy is one edit.
+    # schedule: main and the cron. pull_request: same-repo branches whose caller scoped a GPU leg
+    # (no manual `gpu` label). pull_request_target: fork PRs whose run approve-fork approved.
+    # Anything else — a same-repo pull_request_target, a fork pull_request — starts nothing.
     needs: approve-fork
     # !cancelled() is load-bearing: the implicit success() would skip this job whenever
     # approve-fork skipped, which is every event but the fork path.
@@ -159,8 +155,7 @@ jobs:
           github.event_name == 'workflow_dispatch' ||
           github.event_name == 'push' || github.event_name == 'schedule' ||
           (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.fork == false &&
-           contains(github.event.pull_request.labels.*.name, 'gpu')) ||
+           github.event.pull_request.head.repo.fork == false) ||
           (github.event_name == 'pull_request_target' && needs.approve-fork.result == 'success')) }}
     runs-on: ubuntu-latest
     environment: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && 'gpu-ci-pr' || 'gpu-ci-main' }}

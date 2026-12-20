@@ -1,0 +1,447 @@
+name: ci
+
+# Label-free three-tier CI pipeline with a single required merge gate (`ci-gate`):
+#   scope  -> diff-based planner (`scripts/ci/ci_scope.py`), ~5 s on CPU
+#   Tier 0 -> lint, typecheck, import-linter, base-only install, doc tests, Vale, MkDocs build
+#   Tier 1 -> cpu-pytest and real PX4 SITL (`cpu-sitl`) on standard ubuntu-latest CPU
+#   Tier 2 -> auto-triggered ephemeral GPU legs (gpu-pytest, gpu-rl, gpu-examples) with no `gpu` label
+#             for same-repo PRs and main pushes; fork PR GPU runs stay behind `fork-gpu.yml`'s
+#             `external-pr-approval` environment.
+#   ci-gate -> single required status check enforcing that every planned leg succeeded.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload example and RL recordings to the CI artifacts bucket"
+        type: boolean
+        default: false
+      update-baselines:
+        description: "Re-record example baseline values on the runner"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      cpu_pytest: ${{ steps.plan.outputs.cpu_pytest }}
+      cpu_sitl: ${{ steps.plan.outputs.cpu_sitl }}
+      gpu_pytest: ${{ steps.plan.outputs.gpu_pytest }}
+      gpu_rl: ${{ steps.plan.outputs.gpu_rl }}
+      gpu_examples: ${{ steps.plan.outputs.gpu_examples }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Plan Tier 1 and Tier 2 legs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -n "$PR" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
+            plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed")
+          else
+            plan=$(python3 scripts/ci/ci_scope.py --all)
+          fi
+          for key in cpu_pytest cpu_sitl gpu_pytest gpu_rl gpu_examples; do
+            echo "$key=$(jq -r ".$key" <<<"$plan")" >> "$GITHUB_OUTPUT"
+          done
+          jq -r .report <<<"$plan" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # ---- Tier 0: Fast static, packaging, docs, and prose checks (every PR and push) ----
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx pre-commit run --all-files --show-diff-on-failure
+        env:
+          SKIP: vale-added
+      - run: uvx --from rust-just==1.59.0 just --summary
+      - run: uvx --from rust-just==1.59.0 just imports
+      - run: uvx --from rust-just==1.59.0 just typecheck
+      - name: Run documentation and script drift tests
+        run: uv run --locked pytest tests/docs/ -q
+      - name: Verify base-only install imports without optional extras
+        run: |
+          uv run --isolated --locked --no-dev python -c "
+          import importlib.metadata, nexus_uav, nexus_uav.sdk
+          forbidden_dists = {'pymavlink', 'docker', 'rerun-sdk', 'ulog-rrd', 'boto3', 'ovnewton', 'ovrtx', 'ovstage', 'torch'}
+          installed = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
+          leaked = sorted(forbidden_dists & installed)
+          assert not leaked, f'optional extras leaked into base install: {leaked}'
+          for name in nexus_uav.__all__:
+              getattr(nexus_uav, name)
+          for name in nexus_uav.sdk.__all__:
+              getattr(nexus_uav.sdk, name)
+          assert 'rerun' in nexus_uav.sdk.list_sinks()
+          "
+
+  vale-changed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vale-cli/vale-action@v3
+        with:
+          version: 3.20.0
+          filter_mode: added
+          fail_level: any
+          glob: "!CHANGELOG.md"
+
+  docs-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Cairo/Pango for social-card imaging
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libfreetype6-dev libffi-dev libjpeg-dev libpng-dev
+      - name: Build the MkDocs site
+        run: uv run --locked --group docs mkdocs build --strict
+
+  # ---- Tier 1: Standard ubuntu-latest CPU tests and real PX4 SITL ----
+
+  cpu-pytest:
+    needs: scope
+    if: ${{ needs.scope.outputs.cpu_pytest == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Compute the Warp cache key
+        id: warp-key
+        run: |
+          v() { awk -v n="$1" '$0 == "name = \"" n "\"" { f = 1 } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' uv.lock; }
+          echo "versions=warp-$(v warp-lang)-newton-$(v newton)-mujoco-warp-$(v mujoco-warp)" >> "$GITHUB_OUTPUT"
+      - name: Restore Warp kernel cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/warp
+          key: ${{ steps.warp-key.outputs.versions }}-cpu-pytest-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.warp-key.outputs.versions }}-cpu-pytest-
+            ${{ steps.warp-key.outputs.versions }}-
+      - run: uv run --locked --extra policy pytest -m "not gpu and not px4_sitl" -rfEp --cov=nexus_uav --cov-report=xml --durations=25
+      - uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          flags: cpu
+          fail_ci_if_error: false
+
+  cpu-sitl:
+    needs: scope
+    if: ${{ needs.scope.outputs.cpu_sitl == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Compute the Warp cache key
+        id: warp-key
+        run: |
+          v() { awk -v n="$1" '$0 == "name = \"" n "\"" { f = 1 } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' uv.lock; }
+          echo "versions=warp-$(v warp-lang)-newton-$(v newton)-mujoco-warp-$(v mujoco-warp)" >> "$GITHUB_OUTPUT"
+      - name: Restore Warp kernel cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/warp
+          key: ${{ steps.warp-key.outputs.versions }}-cpu-sitl-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.warp-key.outputs.versions }}-cpu-sitl-
+            ${{ steps.warp-key.outputs.versions }}-cpu-pytest-
+            ${{ steps.warp-key.outputs.versions }}-
+      - name: Compute PX4 cache key
+        id: px4-key
+        run: |
+          hash=$(git hash-object nexus_uav/_src/peers/px4_sitl/pin.ref nexus_uav/_src/peers/px4_sitl/checkout.py nexus_uav/_src/peers/px4_sitl/image/Dockerfile | sha256sum | awk '{print substr($1,1,16)}')
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore PX4 tree and image cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nexus/px4_sitl
+            ~/.cache/nexus/ci/px4-sitl.tar
+          key: px4-sitl-cpu-${{ steps.px4-key.outputs.hash }}
+          restore-keys: |
+            px4-sitl-cpu-
+      - name: Prepare PX4 SITL image and tree
+        run: |
+          bash scripts/ci/px4_image_cache.sh load
+          uv run --locked python -c "from nexus_uav._src.peers.px4_sitl.runner import prepare; prepare()"
+          bash scripts/ci/px4_image_cache.sh save
+      - name: Run PX4 SITL tests on CPU
+        run: >-
+          uv run --locked --extra policy pytest -m px4_sitl --require px4_sitl -n 0 -rfEsp
+          --cov=nexus_uav --cov-report=xml --durations=25
+      - uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          flags: px4_sitl
+          fail_ci_if_error: false
+
+  # ---- Tier 2: Auto-triggered ephemeral GPU legs (no manual `gpu` label) ----
+
+  gpu-pytest:
+    needs: scope
+    if: >-
+      ${{ needs.scope.outputs.gpu_pytest == 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false) }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: pytest
+      cache-path: ~/.cache/nexus/ovrtx
+      cache-name: ovrtx
+      cache-files: pyproject.toml
+      command: >-
+        uv run --locked --extra policy --extra rtx pytest -m gpu --require gpu -n 0 --cov=nexus_uav --cov-report=xml -q --durations=25
+      coverage-flags: gpu
+    secrets: inherit
+
+  gpu-rl:
+    needs: scope
+    if: >-
+      ${{ needs.scope.outputs.gpu_rl == 'true' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false) }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: rl
+      command: ${{ (github.event_name == 'push' || inputs.upload) && 'UPLOAD=1' || '' }} bash scripts/ci/run_rl_example.sh
+      artifact-name: rl-example
+      artifact-path: .rl-artifacts
+    secrets: inherit
+
+  gpu-examples-pr:
+    needs: scope
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.fork == false &&
+          needs.scope.outputs.gpu_examples == 'true' }}
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: shared
+      cache-path: |
+        ~/.cache/nexus/px4_sitl
+        ~/.cache/nexus/ci/px4-sitl.tar
+      cache-name: px4
+      cache-files: |
+        nexus_uav/_src/peers/px4_sitl/pin.ref
+        nexus_uav/_src/peers/px4_sitl/checkout.py
+        nexus_uav/_src/peers/px4_sitl/image/Dockerfile
+      second-cache-path: ~/.cache/nexus/acados
+      second-cache-name: acados
+      second-cache-files: |
+        nexus_uav/examples/controllers/acados_nmpc/acados.ref
+        nexus_uav/examples/controllers/acados_nmpc/provision.py
+      command: >-
+        (command -v cmake >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq cmake)) &&
+        bash scripts/ci/px4_image_cache.sh load &&
+        uv sync --locked --group ci --extra examples --extra acados --extra policy &&
+        uv run --no-sync -m nexus_uav.examples acados_nmpc --provision &&
+        uv run --no-sync python scripts/ci/evaluate_examples.py --shared &&
+        bash scripts/ci/px4_image_cache.sh save
+      artifact-name: examples-eval
+      artifact-path: .eval-artifacts
+    secrets: inherit
+
+  gpu-examples-main:
+    needs: scope
+    if: ${{ github.event_name != 'pull_request' && needs.scope.outputs.gpu_examples == 'true' }}
+    name: examples-${{ matrix.example }}
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { example: pid }
+          - { example: gain_tuning }
+          - { example: mass_recovery }
+          - { example: sampling_mpc }
+          - { example: goto_policy }
+          - example: acados_nmpc
+            cache-path: ~/.cache/nexus/acados
+            cache-name: acados
+            cache-files: |
+              nexus_uav/examples/controllers/acados_nmpc/acados.ref
+              nexus_uav/examples/controllers/acados_nmpc/provision.py
+            setup: >-
+              (command -v cmake >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq cmake)) &&
+              uv run --locked --extra acados -m nexus_uav.examples acados_nmpc --provision
+          - example: px4_sitl
+            cache-path: |
+              ~/.cache/nexus/px4_sitl
+              ~/.cache/nexus/ci/px4-sitl.tar
+            cache-name: px4
+            cache-files: |
+              nexus_uav/_src/peers/px4_sitl/pin.ref
+              nexus_uav/_src/peers/px4_sitl/checkout.py
+              nexus_uav/_src/peers/px4_sitl/image/Dockerfile
+            setup: bash scripts/ci/px4_image_cache.sh load
+            teardown: bash scripts/ci/px4_image_cache.sh save
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      cache-scope: ${{ matrix.example }}
+      cache-path: ${{ matrix.cache-path || '' }}
+      cache-name: ${{ matrix.cache-name || '' }}
+      cache-files: ${{ matrix.cache-files || '' }}
+      command: >-
+        ${{ matrix.setup || 'true' }} &&
+        uv run --locked --group ci --extra examples python scripts/ci/evaluate_examples.py
+        --only ${{ matrix.example }}
+        ${{ inputs.update-baselines && '--update-baselines' || '' }}
+        ${{ (github.event_name == 'push' || inputs.upload) && '--upload' || '' }} &&
+        ${{ matrix.teardown || 'true' }}
+      artifact-name: examples-eval-${{ matrix.example }}
+      artifact-path: .eval-artifacts
+    secrets: inherit
+
+  merge-examples:
+    needs: gpu-examples-main
+    if: ${{ !cancelled() && needs.gpu-examples-main.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: examples-eval-*
+          path: .eval-parts
+      - run: python3 scripts/ci/merge_eval_parts.py .eval-parts .eval-artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: examples-eval
+          path: .eval-artifacts
+          include-hidden-files: true
+          retention-days: 14
+
+  data-refresh:
+    needs: merge-examples
+    if: ${{ !cancelled() && needs.merge-examples.result == 'success' && github.event_name == 'push' }}
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/data-refresh.yml
+    with:
+      artifact-name: examples-eval
+      src: examples_bench.json
+      dest: docs/data/examples_bench.json
+    secrets: inherit
+
+  # ---- Single required merge gate ----
+
+  ci-gate:
+    needs:
+      - scope
+      - lint
+      - vale-changed
+      - docs-build
+      - cpu-pytest
+      - cpu-sitl
+      - gpu-pytest
+      - gpu-rl
+      - gpu-examples-pr
+      - gpu-examples-main
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
+      SCOPE_RESULT: ${{ needs.scope.result }}
+      LINT_RESULT: ${{ needs.lint.result }}
+      VALE_RESULT: ${{ needs.vale-changed.result }}
+      DOCS_RESULT: ${{ needs.docs-build.result }}
+      CPU_PYTEST_EXPECTED: ${{ needs.scope.outputs.cpu_pytest }}
+      CPU_PYTEST_RESULT: ${{ needs.cpu-pytest.result }}
+      CPU_SITL_EXPECTED: ${{ needs.scope.outputs.cpu_sitl }}
+      CPU_SITL_RESULT: ${{ needs.cpu-sitl.result }}
+      GPU_PYTEST_EXPECTED: ${{ needs.scope.outputs.gpu_pytest }}
+      GPU_PYTEST_RESULT: ${{ needs.gpu-pytest.result }}
+      GPU_RL_EXPECTED: ${{ needs.scope.outputs.gpu_rl }}
+      GPU_RL_RESULT: ${{ needs.gpu-rl.result }}
+      GPU_EXAMPLES_EXPECTED: ${{ needs.scope.outputs.gpu_examples }}
+      GPU_EXAMPLES_PR_RESULT: ${{ needs.gpu-examples-pr.result }}
+      GPU_EXAMPLES_MAIN_RESULT: ${{ needs.gpu-examples-main.result }}
+    steps:
+      - name: Verify all planned Tier 0, Tier 1, and Tier 2 legs
+        run: |
+          set -euo pipefail
+          fail=0
+          require_success() {
+            local name="$1" result="$2"
+            echo "  $name: $result (required)"
+            if [ "$result" != "success" ]; then
+              echo "::error::$name ended with '$result' (expected 'success')"
+              fail=1
+            fi
+          }
+          check_scoped() {
+            local name="$1" expected="$2" result="$3"
+            if [ "$expected" = "true" ]; then
+              require_success "$name" "$result"
+            else
+              echo "  $name: $result (not requested)"
+              if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+                echo "::error::$name ended with '$result'"
+                fail=1
+              fi
+            fi
+          }
+
+          require_success scope "$SCOPE_RESULT"
+          require_success lint "$LINT_RESULT"
+          require_success docs-build "$DOCS_RESULT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            require_success vale-changed "$VALE_RESULT"
+          fi
+
+          check_scoped cpu-pytest "$CPU_PYTEST_EXPECTED" "$CPU_PYTEST_RESULT"
+          check_scoped cpu-sitl "$CPU_SITL_EXPECTED" "$CPU_SITL_RESULT"
+
+          if [ "$IS_FORK" = "true" ]; then
+            echo "  fork PR: Tier 2 GPU runs require maintainer approval in fork-gpu.yml"
+          else
+            check_scoped gpu-pytest "$GPU_PYTEST_EXPECTED" "$GPU_PYTEST_RESULT"
+            check_scoped gpu-rl "$GPU_RL_EXPECTED" "$GPU_RL_RESULT"
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              check_scoped gpu-examples-pr "$GPU_EXAMPLES_EXPECTED" "$GPU_EXAMPLES_PR_RESULT"
+            else
+              check_scoped gpu-examples-main "$GPU_EXAMPLES_EXPECTED" "$GPU_EXAMPLES_MAIN_RESULT"
+            fi
+          fi
+          exit "$fail"
