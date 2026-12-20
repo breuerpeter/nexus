@@ -233,13 +233,25 @@ def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existin
     assert stat.S_IMODE(nexus_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE((nexus_dir / "instances").stat().st_mode) == 0o1777
 
-    # 3. Newly created NEXUS_INSTANCE_LOCK_DIR gets sticky 0o1777 for cross-user sharing while its existing parent stays untouched.
+    # 3. Newly created NEXUS_INSTANCE_LOCK_DIR gets sticky 0o1777 only on the final lock folder, not missing ancestors.
     parent = tmp_path / "custom_parent"
     parent.mkdir()
     os.chmod(parent, 0o750)
-    new_override = parent / "shared_override"
+    missing_ancestor = parent / "app_state"
+    new_override = missing_ancestor / "shared_override"
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(new_override))
     with claim_instance() as claimed:
         assert claimed.instance == 0
     assert stat.S_IMODE(parent.stat().st_mode) == 0o750
+    assert (stat.S_IMODE(missing_ancestor.stat().st_mode) & 0o002) == 0
     assert stat.S_IMODE(new_override.stat().st_mode) == 0o1777
+
+    # 4. System symlinked ancestor before NEXUS_INSTANCE_LOCK_DIR (such as /var/lock -> /run/lock) works.
+    real_root = tmp_path / "run_lock"
+    real_root.mkdir()
+    sym_ancestor = tmp_path / "var_lock"
+    sym_ancestor.symlink_to(real_root)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(sym_ancestor / "nexus_locks"))
+    with claim_instance() as claimed:
+        assert claimed.instance == 0
+    assert (real_root / "nexus_locks" / "0.lock").is_file()

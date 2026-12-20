@@ -416,27 +416,44 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
 
     import warp as wp
 
-    # Build a real package `acme_lift_pkg` where `acme_lift_pkg.force` uses `import acme_lift_pkg.kernels`
-    # and references `acme_lift_pkg.kernels.lift_kernel` through the qualified package name.
-    pkg = tmp_path / "acme_lift_pkg"
-    pkg.mkdir()
-    (pkg / "__init__.py").write_text("")
-    (pkg / "kernels.py").write_text(
+    # Build a deeply nested package (5 components) plus a host-only controller in a module carrying a Warp kernel.
+    deep_pkg = tmp_path / "acme_lift_pkg" / "_src" / "vehicle" / "forces"
+    deep_pkg.mkdir(parents=True)
+    for parent_dir in (
+        tmp_path / "acme_lift_pkg",
+        tmp_path / "acme_lift_pkg" / "_src",
+        tmp_path / "acme_lift_pkg" / "_src" / "vehicle",
+        deep_pkg,
+    ):
+        (parent_dir / "__init__.py").write_text("")
+    (deep_pkg / "kernels.py").write_text(
         "import warp as wp\n@wp.kernel\ndef lift_kernel(out: wp.array(dtype=float)):\n    out[wp.tid()] = 1.0\n"
     )
-    (pkg / "force.py").write_text(
-        "import acme_lift_pkg.kernels\n"
+    (deep_pkg / "force.py").write_text(
+        "import acme_lift_pkg._src.vehicle.forces.kernels\n"
         "from nexus_uav._src.core.interfaces import Component, Stage\n"
         "class ExternalKernelForce(Component):\n"
         "    name = 'ext_lift'\n"
         "    def stages(self):\n"
         "        def apply(tick):\n"
-        "            _ = acme_lift_pkg.kernels.lift_kernel\n"
+        "            _ = acme_lift_pkg._src.vehicle.forces.kernels.lift_kernel\n"
         "            return True\n"
         "        return [Stage('lift', 'device', apply)]\n"
     )
+    (tmp_path / "acme_lift_pkg" / "host_only.py").write_text(
+        "import warp as wp\n"
+        "from nexus_uav._src.core.interfaces import Component, Stage\n"
+        "@wp.kernel\n"
+        "def unused_host_kernel(out: wp.array(dtype=float)):\n"
+        "    out[wp.tid()] = 0.0\n"
+        "class HostOnlyController(Component):\n"
+        "    name = 'host_ctrl'\n"
+        "    def stages(self):\n"
+        "        return [Stage('exchange', 'host', lambda tick: True)]\n"
+    )
     monkeypatch.syspath_prepend(str(tmp_path))
-    force_mod = importlib.import_module("acme_lift_pkg.force")
+    force_mod = importlib.import_module("acme_lift_pkg._src.vehicle.forces.force")
+    host_mod = importlib.import_module("acme_lift_pkg.host_only")
     try:
         loaded: list[tuple[str, list[str]]] = []
 
@@ -444,14 +461,20 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
             loaded.append((str(device), [m.name for m in (modules or ())]))
 
         monkeypatch.setattr(wp, "force_load", fake_force_load)
-        engine = TickEngine(clock=_Clock(), physics=_Physics(), forces=[force_mod.ExternalKernelForce()])
+        engine = TickEngine(
+            clock=_Clock(),
+            physics=_Physics(),
+            forces=[force_mod.ExternalKernelForce()],
+            controllers=[host_mod.HostOnlyController()],
+        )
         engine.build()
         engine.capture()
 
         assert len(loaded) == 1
         assert loaded[0][0] == "cpu"
         assert "nexus_uav._src.core.clock" in loaded[0][1]
-        assert "acme_lift_pkg.kernels" in loaded[0][1]
+        assert "acme_lift_pkg._src.vehicle.forces.kernels" in loaded[0][1]
+        assert "acme_lift_pkg.host_only" not in loaded[0][1]
     finally:
         for name in list(sys.modules):
             if name == "acme_lift_pkg" or name.startswith("acme_lift_pkg."):

@@ -35,13 +35,14 @@ def lock_dir() -> Path:
     return Path(tempfile.gettempdir()) / "nexus" / "instances"
 
 
-def _open_or_create_subdir(parent_fd: int, name: str) -> int:
-    """Open or create ``name`` inside ``parent_fd`` without following symlinks, setting ``0o1777`` only if newly created."""
+def _open_or_create_subdir(parent_fd: int, name: str, *, sticky: bool) -> int:
+    """Open or create ``name`` inside ``parent_fd`` without following symlinks; set ``0o1777`` only if newly created and ``sticky``."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    mkdir_mode = 0o1777 if sticky else 0o755
     for attempt in range(_RACE_ATTEMPTS):
         created = False
         try:
-            os.mkdir(name, 0o1777, dir_fd=parent_fd)
+            os.mkdir(name, mkdir_mode, dir_fd=parent_fd)
             created = True
         except FileExistsError:
             pass
@@ -61,7 +62,7 @@ def _open_or_create_subdir(parent_fd: int, name: str) -> int:
                 time.sleep(_RACE_DELAY_S)
                 continue
             raise
-        if created:
+        if created and sticky:
             try:
                 os.fchmod(fd, 0o1777)
             except BaseException:
@@ -72,33 +73,27 @@ def _open_or_create_subdir(parent_fd: int, name: str) -> int:
 
 
 def _open_lock_dir(path: Path, *, shared_default: bool) -> int:
-    """Open ``path`` as a verified non-symlink directory descriptor, creating missing components with ``0o1777``."""
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    """Open ``path`` as a verified non-symlink directory descriptor, creating missing components safely."""
     if shared_default:
         # Step through both default components via dir_fd + O_NOFOLLOW so neither can be a symlink.
         cur_fd = os.open(Path(tempfile.gettempdir()), os.O_RDONLY | os.O_DIRECTORY)
-        tail = ["nexus", "instances"]
+        steps: list[tuple[str, bool]] = [("nexus", True), ("instances", True)]
     else:
-        parts = path.parts
-        if not parts:
-            raise ValueError("lock directory path is empty")
-        existing = Path(parts[0])
-        tail = []
-        for idx, part in enumerate(parts[1:], start=1):
-            cand = existing / part
-            if cand.is_symlink():
-                existing = cand
-                tail = list(parts[idx + 1 :])
-                break
-            if cand.exists():
-                existing = cand
-            else:
-                tail = list(parts[idx:])
-                break
-        cur_fd = os.open(existing, dir_flags)
+        if not path.name:
+            raise ValueError("lock directory path must name a folder")
+        # Resolve existing ancestors before the final lock folder so system symlinks such as /var/lock work,
+        # while still opening the final lock folder and any created folders via dir_fd + O_NOFOLLOW.
+        ancestors: list[str] = []
+        base = path.parent
+        while not base.exists() and not base.is_symlink() and base != base.parent:
+            ancestors.append(base.name)
+            base = base.parent
+        resolved_base = base.resolve()
+        cur_fd = os.open(resolved_base, os.O_RDONLY | os.O_DIRECTORY)
+        steps = [*((part, False) for part in reversed(ancestors)), (path.name, True)]
     try:
-        for part in tail:
-            next_fd = _open_or_create_subdir(cur_fd, part)
+        for part, sticky in steps:
+            next_fd = _open_or_create_subdir(cur_fd, part, sticky=sticky)
             os.close(cur_fd)
             cur_fd = next_fd
     except BaseException:
