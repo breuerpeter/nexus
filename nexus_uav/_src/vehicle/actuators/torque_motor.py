@@ -22,9 +22,10 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.core.signals import Signal, as_env_ids
+from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
 
-from .motor import check_constants
+from .motor import _zero_rows_1d, check_constants
 
 
 @wp.kernel
@@ -61,10 +62,22 @@ class TorqueMotors:
     """
 
     def __init__(self, *, joint_dofs: wp.array, channels, torque_constant, current_limit):
+        if joint_dofs.ndim != 2 or joint_dofs.shape[0] < 1 or joint_dofs.shape[1] < 1:
+            raise ValueError(
+                f"TorqueMotors requires a non-empty 2-D (vehicles, nm) joint_dofs array; got {joint_dofs.shape}"
+            )
         device = joint_dofs.device
         self._joint_dofs = joint_dofs
         self.vehicles, self.nm = joint_dofs.shape
-        self._channels = wp.array(np.asarray(channels, dtype=np.int32), dtype=wp.int32, device=device)
+        ch = [int(c) for c in channels]
+        if not (len(ch) == len(torque_constant) == len(current_limit) == self.nm):
+            raise ValueError(f"TorqueMotors parameters must each have length {self.nm}")
+        if any(c < 0 for c in ch):
+            raise ValueError(f"TorqueMotors channels must be >= 0, got {ch}")
+        if any(not (float(v) > 0.0) for v in torque_constant) or any(not (float(v) > 0.0) for v in current_limit):
+            raise ValueError("TorqueMotors torque_constant and current_limit must all be positive")
+        self._max_channel = max(ch)
+        self._channels = wp.array(np.asarray(ch, dtype=np.int32), dtype=wp.int32, device=device)
         self._kt = wp.array(np.asarray(torque_constant, dtype=np.float32), dtype=float, device=device)
         self._current_limit = wp.array(np.asarray(current_limit, dtype=np.float32), dtype=float, device=device)
 
@@ -72,38 +85,51 @@ class TorqueMotors:
         """Add each motor's torque to ``control.joint_f`` from ``controls``, one row of normalized commands per
         vehicle, and write each motor's current into ``current``, ``(vehicles, nm)``.
         """
+        if controls.ndim != 2 or controls.shape[0] != self.vehicles or controls.shape[1] <= self._max_channel:
+            raise ValueError(
+                f"TorqueMotors.step expects controls shape ({self.vehicles}, >{self._max_channel}); got {controls.shape}"
+            )
+        if current.shape != (self.vehicles, self.nm):
+            raise ValueError(f"TorqueMotors.step expects current shape {(self.vehicles, self.nm)}; got {current.shape}")
         wp.launch(
             _drive,
             dim=(self.vehicles, self.nm),
             inputs=(controls, self._channels, self._kt, self._current_limit, self._joint_dofs),
             outputs=(control.joint_f, current),
+            device=self._joint_dofs.device,
         )
 
 
-def _joint_dof(model, path: str) -> int:
-    """The velocity degree of freedom of the joint at the prim path `path` in a built model.
-
-    Raises:
-        ValueError: The model has no joint of that path, or the joint has other than one angular degree of
-            freedom, as a ball joint does, or a prismatic one, which would take the torque as a force; the message
-            names the prim.
-    """
+def _joint_dofs(model, path: str, *, num_envs: int | None = None) -> np.ndarray:
+    """Velocity degree-of-freedom indices for every environment copy of the joint at ``path``."""
+    if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
+        raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
     labels = [str(label) for label in model.joint_label]
-    if path not in labels:
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    matched = _match_labels(labels, path, world_count)
+    if not matched:
         raise ValueError(f"{path}: the model has no joint of that path, and a torque motor sits on its joint's prim")
-    j = labels.index(path)
-    linear, angular = (int(n) for n in model.joint_dof_dim.numpy()[j])
-    if (linear, angular) != (0, 1):
-        raise ValueError(
-            f"{path}: the joint has {linear} linear and {angular} angular degrees of freedom, and a torque motor "
-            "drives a joint of one angular degree of freedom"
-        )
-    return int(model.joint_qd_start.numpy()[j])
+    joint_worlds = model.joint_world.numpy() if getattr(model, "joint_world", None) is not None else None
+    matched = _order_by_world(matched, joint_worlds, world_count, path, "joint")
+    if num_envs is not None and len(matched) != num_envs:
+        raise ValueError(f"{path}: found {len(matched)} matching joints for num_envs={num_envs}")
+    dof_dims = model.joint_dof_dim.numpy()
+    qd_starts = model.joint_qd_start.numpy()
+    dofs = []
+    for j in matched:
+        linear, angular = (int(n) for n in dof_dims[j])
+        if (linear, angular) != (0, 1):
+            raise ValueError(
+                f"{path}: the joint has {linear} linear and {angular} angular degrees of freedom, and a torque motor "
+                "drives a joint of one angular degree of freedom"
+            )
+        dofs.append(int(qd_starts[j]))
+    return np.asarray(dofs, dtype=np.int32)
 
 
 class TorqueMotor(Component):
     """The motor of one joint, which the joint's prim declares with ``NexusTorqueMotorAPI``: the controller's
-    normalized command on its channel to the torque on the joint, and the current it draws.
+    normalized command on its channel to the torque on the joint, and the current it draws across ``num_envs`` copies.
 
     Args:
         model: The finalized articulated model, in which the motor finds its joint from its prim.
@@ -111,6 +137,7 @@ class TorqueMotor(Component):
         torque_constant: The torque constant [N·m/A], ``nexus:torqueConstant``.
         current_limit: The current at a command of 1 [A], ``nexus:currentLimit``.
         channel: The entry of the controls the motor reads, ``nexus:channel``.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: A constant isn't positive, ``channel`` is below 0, or the prim is no joint of the model with
@@ -120,29 +147,52 @@ class TorqueMotor(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the torque motor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(ctx.model, ctx.prim_path, **attrs)
+        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
 
-    def __init__(self, model, path: str, *, torque_constant: float = 0.0, current_limit: float = 0.0, channel: int = 0):  # fmt: skip
+    def __init__(
+        self,
+        model,
+        path: str,
+        *,
+        torque_constant: float = 0.0,
+        current_limit: float = 0.0,
+        channel: int = 0,
+        num_envs: int | None = None,
+    ):
         check_constants(path, torque_constant=torque_constant, current_limit=current_limit)
         if int(channel) < 0:
             raise ValueError(
                 f"{path}: nexus:channel is {channel}, and a torque motor reads an entry of the controls, 0 or above"
             )
         self.channel = int(channel)
+        dofs = _joint_dofs(model, path, num_envs=num_envs)
+        self.num_envs = len(dofs)
+        device = getattr(model, "device", None)
         self._motors = TorqueMotors(
-            joint_dofs=wp.array([[_joint_dof(model, path)]], dtype=wp.int32),
+            joint_dofs=wp.array(dofs[:, None], dtype=wp.int32, device=device),
             channels=[self.channel],
             torque_constant=[torque_constant],
             current_limit=[current_limit],
         )
         # The controller's commands, of which this motor reads one: the builder checks that the controller writes
         # at least that many.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.channel + 1))
-        self.current = Signal("current", wp.float32, shape=(1,))
+        self.controls = Signal("controls", wp.float32, shape=(self.num_envs, self.channel + 1))
+        self.current = Signal("current", wp.float32, shape=(self.num_envs,))
+
+    def on_reset(self, env_ids=None) -> None:
+        """Zero drawn current for reset environments once wiring allocates the output buffer."""
+        buf = self.current.buffer
+        if buf is None:
+            return
+        ids = as_env_ids(env_ids, device=buf.device, num_envs=self.num_envs)
+        if ids is None:
+            buf.zero_()
+        elif len(ids) > 0:
+            wp.launch(_zero_rows_1d, dim=len(ids), inputs=(ids,), outputs=(buf,), device=buf.device)
 
     def _step(self, tick) -> None:
-        """The stage's work: the controls' buffer, one row, and the current's, one value, as one vehicle's one motor."""
-        self._motors.step(self.controls.buffer, tick.control, self.current.buffer.reshape((1, 1)))
+        """Step the torque motor across all environment copies of this joint."""
+        self._motors.step(self.controls.buffer, tick.control, self.current.buffer.reshape((self.num_envs, 1)))
 
     def stages(self) -> list[Stage]:
         """One device stage, ``torque_motor``, reading the controls and writing the current."""

@@ -26,8 +26,8 @@ import warp as wp
 from newton.actuators import Actuator, ActuatorControlPD, ClampingMaxEffort
 
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.core.signals import Signal
-from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, rotor_of
+from nexus_uav._src.core.signals import Signal, as_env_ids
+from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, rotors_of
 
 # The attributes a motor's class takes, the rotor's or a joint's, each of which must be positive: the sheet's
 # constants.
@@ -65,28 +65,30 @@ def _targets(
     voltage: wp.array2d(dtype=float),  # (vehicles, nr) each rotor's terminal voltage [V]
     ke: wp.array(dtype=float),  # (nr,) each motor's Ke [V·s/rad]
     rotor_vel_dofs: wp.array2d(dtype=wp.int32),  # (vehicles, nr) each rotor's velocity degree of freedom
+    joint_f: wp.array(dtype=float),  # existing joint efforts before this actuator steps
     target_qd: wp.array(dtype=float),  # the control's velocity targets
     joint_act: wp.array(dtype=float),  # the control's feedforward slot
+    prev_joint_f: wp.array2d(dtype=float),  # (vehicles, nr) snapshot of joint_f before stepping
 ):
     """The actuator's speed target, ``V/Ke``, the speed the voltage would spin an unloaded motor at, and no feedforward."""
     v, i = wp.tid()
     d = rotor_vel_dofs[v, i]
+    prev_joint_f[v, i] = joint_f[d]
     target_qd[d] = voltage[v, i] / ke[i]
     joint_act[d] = 0.0
 
 
 @wp.kernel
 def _current(
-    joint_f: wp.array(
-        dtype=float
-    ),  # the control's joint efforts, the actuator's torque at the rotor's degree of freedom
+    joint_f: wp.array(dtype=float),  # the control's joint efforts after stepping, including this actuator's delta
+    prev_joint_f: wp.array2d(dtype=float),  # (vehicles, nr) joint_f before this actuator's step
     ke: wp.array(dtype=float),  # (nr,) each motor's Kt [N·m/A], the same number as Ke
     rotor_vel_dofs: wp.array2d(dtype=wp.int32),  # (vehicles, nr)
     current: wp.array2d(dtype=float),  # (vehicles, nr) out: each motor's current [A]
 ):
-    """The current a motor draws: its applied torque over ``Kt``."""
+    """The current a motor draws: its own applied torque delta over ``Kt``."""
     v, i = wp.tid()
-    current[v, i] = joint_f[rotor_vel_dofs[v, i]] / ke[i]
+    current[v, i] = (joint_f[rotor_vel_dofs[v, i]] - prev_joint_f[v, i]) / ke[i]
 
 
 class Motors:
@@ -102,13 +104,26 @@ class Motors:
     """
 
     def __init__(self, *, rotor_vel_dofs: wp.array, kv, resistance, current_limit, requires_grad: bool = False):
+        if rotor_vel_dofs.ndim != 2 or rotor_vel_dofs.shape[0] < 1 or rotor_vel_dofs.shape[1] < 1:
+            raise ValueError(
+                f"Motors requires a non-empty 2-D (vehicles, nr) rotor_vel_dofs array; got {rotor_vel_dofs.shape}"
+            )
         device = rotor_vel_dofs.device
         self._rotor_dofs = rotor_vel_dofs
         self.vehicles, self.nr = rotor_vel_dofs.shape
+        if not (len(kv) == len(resistance) == len(current_limit) == self.nr):
+            raise ValueError(f"Motors constants must each have length {self.nr}")
+        if (
+            any(not (float(v) > 0.0) for v in kv)
+            or any(not (float(v) > 0.0) for v in resistance)
+            or any(not (float(v) > 0.0) for v in current_limit)
+        ):
+            raise ValueError("Motors kv, resistance, and current_limit must all be positive")
         ke = np.array([motor_constant(k) for k in kv], dtype=np.float64)  # each in double, then single
         kd = ke * ke / np.asarray(resistance, dtype=np.float64)
         effort = ke * np.asarray(current_limit, dtype=np.float64)
         self._ke = wp.array(ke.astype(np.float32), dtype=float, device=device)
+        self._prev_joint_f = wp.zeros((self.vehicles, self.nr), dtype=float, device=device, requires_grad=requires_grad)
         n = self.vehicles * self.nr
         tile = lambda a: wp.array(np.tile(a.astype(np.float32), self.vehicles), dtype=float, device=device)  # noqa: E731
         self.actuator = Actuator(
@@ -124,24 +139,38 @@ class Motors:
         """Write each motor's target from ``voltage``, ``(vehicles, nr)``, step the actuator so its torque joins
         ``control.joint_f``, and write each motor's current into ``current``, ``(vehicles, nr)``.
         """
+        expected = (self.vehicles, self.nr)
+        if voltage.shape != expected or current.shape != expected:
+            raise ValueError(
+                f"Motors.step expects shape {expected}; got voltage={voltage.shape}, current={current.shape}"
+            )
+        device = self._rotor_dofs.device
         wp.launch(
             _targets,
             dim=(self.vehicles, self.nr),
-            inputs=(voltage, self._ke, self._rotor_dofs),
-            outputs=(control.joint_target_qd, control.joint_act),
+            inputs=(voltage, self._ke, self._rotor_dofs, control.joint_f),
+            outputs=(control.joint_target_qd, control.joint_act, self._prev_joint_f),
+            device=device,
         )
         self.actuator.step(state, control, None, None, dt)
         wp.launch(
             _current,
             dim=(self.vehicles, self.nr),
-            inputs=(control.joint_f, self._ke, self._rotor_dofs),
+            inputs=(control.joint_f, self._prev_joint_f, self._ke, self._rotor_dofs),
             outputs=(current,),
+            device=device,
         )
+
+
+@wp.kernel
+def _zero_rows_1d(env_ids: wp.array(dtype=wp.int32), buf: wp.array(dtype=float)):
+    """Zero indexed environment slots in a 1-D per-environment device array."""
+    buf[env_ids[wp.tid()]] = 0.0
 
 
 class Motor(Component):
     """The motor of one rotor, which its rigid body declares with ``NexusMotorAPI``: its ESC's terminal voltage to
-    the torque on the rotor's joint, and the current it draws.
+    the torque on the rotor's joint, and the current it draws, batched across all ``num_envs`` copies.
 
     Args:
         model: The finalized articulated model, in which the motor finds its rotor's joint from its prim.
@@ -149,6 +178,7 @@ class Motor(Component):
         kv: The velocity constant [rpm/V], ``nexus:kv``.
         resistance: The winding resistance, line to line [Ω], ``nexus:resistance``.
         current_limit: The continuous current [A], ``nexus:currentLimit``.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: A constant isn't positive, or no revolute joint has the body as its child; the message names
@@ -158,23 +188,46 @@ class Motor(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the rotor motor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(ctx.model, ctx.prim_path, **attrs)
+        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
 
-    def __init__(self, model, path: str, *, kv: float = 0.0, resistance: float = 0.0, current_limit: float = 0.0):
+    def __init__(
+        self,
+        model,
+        path: str,
+        *,
+        kv: float = 0.0,
+        resistance: float = 0.0,
+        current_limit: float = 0.0,
+        num_envs: int | None = None,
+    ):
         check_constants(path, kv=kv, resistance=resistance, current_limit=current_limit)
-        dof, _coord, _body, _base = rotor_of(model, path)
+        dofs, _coords, _bodies, _bases = rotors_of(model, path, num_envs=num_envs)
+        self.num_envs = len(dofs)
+        device = getattr(model, "device", None)
         self._motors = Motors(
-            rotor_vel_dofs=wp.array([[dof]], dtype=wp.int32),
+            rotor_vel_dofs=wp.array(dofs[:, None], dtype=wp.int32, device=device),
             kv=[kv],
             resistance=[resistance],
             current_limit=[current_limit],
         )
-        self.voltage = Signal("voltage", wp.float32, shape=(1,))
-        self.current = Signal("current", wp.float32, shape=(1,))
+        self.voltage = Signal("voltage", wp.float32, shape=(self.num_envs,))
+        self.current = Signal("current", wp.float32, shape=(self.num_envs,))
+
+    def on_reset(self, env_ids=None) -> None:
+        """Zero drawn current for reset environments once wiring allocates the output buffer."""
+        buf = self.current.buffer
+        if buf is None:
+            return
+        ids = as_env_ids(env_ids, device=buf.device, num_envs=self.num_envs)
+        if ids is None:
+            buf.zero_()
+        elif len(ids) > 0:
+            wp.launch(_zero_rows_1d, dim=len(ids), inputs=(ids,), outputs=(buf,), device=buf.device)
 
     def _step(self, tick) -> None:
-        """The stage's work: the voltage's buffer and the current's, each one value, as one vehicle's one rotor."""
-        voltage, current = self.voltage.buffer.reshape((1, 1)), self.current.buffer.reshape((1, 1))
+        """Step the motor across all environment copies of this rotor."""
+        voltage = self.voltage.buffer.reshape((self.num_envs, 1))
+        current = self.current.buffer.reshape((self.num_envs, 1))
         self._motors.step(voltage, tick.state, tick.control, tick.dt, current)
 
     def stages(self) -> list[Stage]:

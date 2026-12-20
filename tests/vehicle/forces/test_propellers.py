@@ -126,13 +126,13 @@ def test_each_rotor_thrusts_off_its_own_airframe():
 
     state, dofs, bodies, bases = _two_vehicles()
     propellers = Propellers(
-        rotor_vel_dofs=wp.array(dofs, dtype=wp.int32),
-        rotor_bodies=wp.array(bodies, dtype=wp.int32),
-        rotor_bases=wp.array(bases, dtype=wp.int32),
-        ct=[1e-4 / RPM_PER_RADS**2] * 2,
-        cd=[0.0, 0.0],
-        aero_h=[0.0, 0.0],
-        aero_hforce=[0.0, 0.0],
+        rotor_vel_dofs=wp.array([[d] for d in dofs], dtype=wp.int32),
+        rotor_bodies=wp.array([[b] for b in bodies], dtype=wp.int32),
+        rotor_bases=wp.array([[b] for b in bases], dtype=wp.int32),
+        ct=[1e-4 / RPM_PER_RADS**2],
+        cd=[0.0],
+        aero_h=[0.0],
+        aero_hforce=[0.0],
     )
 
     propellers.add(state)

@@ -15,47 +15,9 @@ import warp as wp
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.commands import Escs
 from nexus_uav._src.vehicle.forces import Propellers
-from nexus_uav._src.vehicle.rotors import command_lines, rotor_speeds
+from nexus_uav._src.vehicle.rotors import command_lines, rotor_speeds, vehicle_rotors
 
 __all__ = ["RotorChain", "vehicle_rotors"]
-
-
-def vehicle_rotors(model, joints) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Find the rotors of every copy of one vehicle in a model.
-
-    A copy's rotor joint is a joint whose label ends with a declared joint's path below the vehicle's root prim:
-    ``/Physics/rotor_0_joint`` for ``/astro_max/Physics/rotor_0_joint``.
-
-    Args:
-        model: The finalized model.
-        joints: The joint path of each rotor the vehicle's Universal Scene Description (USD) file declares, each
-            rotor's ``joint`` of :func:`~nexus_uav.examples._lib.single_body.rotors`.
-
-    Returns:
-        Each rotor's velocity degree of freedom, its body and its airframe body, each ``(copies, rotors)``,
-        the copies in the model's order and each copy's rotors in the declared order.
-
-    Raises:
-        ValueError: The model doesn't hold every declared rotor joint the same number of times, at least once.
-    """
-    tails = ["/" + str(joint).split("/", 2)[2] for joint in joints]  # each joint's path below the root prim
-    found: dict[str, list[int]] = {tail: [] for tail in tails}
-    for j, label in enumerate(model.joint_label):
-        for tail in tails:
-            if str(label).endswith(tail):
-                found[tail].append(j)
-                break
-    counts = {len(found[tail]) for tail in tails}
-    if len(counts) != 1 or 0 in counts:
-        raise ValueError(
-            f"the model must hold each declared rotor joint once per copy; found { ({t: len(found[t]) for t in tails}) }"
-        )
-    index = np.array([found[tail] for tail in tails]).T  # (copies, rotors), copies in the model's order
-    return (
-        model.joint_qd_start.numpy()[index],
-        model.joint_child.numpy()[index],
-        model.joint_parent.numpy()[index],
-    )
 
 
 class RotorChain:
@@ -95,10 +57,10 @@ class RotorChain:
             **{key: [rotor.motor[key] for rotor in rotors] for key in ("kv", "resistance", "current_limit")},
         )
         self.propellers = Propellers(
-            rotor_vel_dofs=wp.array(dofs.ravel(), dtype=wp.int32, device=model.device),
-            rotor_bodies=wp.array(bodies.ravel(), dtype=wp.int32, device=model.device),
-            rotor_bases=wp.array(bases.ravel(), dtype=wp.int32, device=model.device),
-            **{key: np.tile(value, self.copies) for key, value in values.items()},  # each copy's rotors, in order
+            rotor_vel_dofs=wp.array(dofs, dtype=wp.int32, device=model.device),
+            rotor_bodies=wp.array(bodies, dtype=wp.int32, device=model.device),
+            rotor_bases=wp.array(bases, dtype=wp.int32, device=model.device),
+            **values,
         )
 
     def step(self, state, control, cmd: wp.array, dt: float) -> None:

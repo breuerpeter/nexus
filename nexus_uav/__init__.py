@@ -46,6 +46,8 @@ _LAZY_EXPORTS = {
     "RerunRecordingSink": "nexus_uav._src.logging",
     # CPU synthetic camera stand-in in the sensor role.
     "TestCameraSensor": "nexus_uav._src.vehicle.sensors.test_camera",
+    # Unified batched multirotor propulsion (ESC + motor + propeller).
+    "RotorPropulsion": "nexus_uav._src.vehicle.propulsion",
     # The signal value types a component reads or writes: the tick's time, the estimate, the setpoints
     # and each shipped sensor's sample.
     "SimTime": "nexus_uav._src.core.schema",
@@ -85,6 +87,7 @@ __all__ = [
     "ReferenceTrajectory",
     "Registry",
     "RerunRecordingSink",
+    "RotorPropulsion",
     "RunError",
     "Signal",
     "Sim",
@@ -133,6 +136,7 @@ if TYPE_CHECKING:
     from nexus_uav._src.logging import RerunRecordingSink
     from nexus_uav._src.peers import Peer
     from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
+    from nexus_uav._src.vehicle.propulsion import RotorPropulsion
     from nexus_uav._src.vehicle.sensors.test_camera import TestCameraSensor
 
 
