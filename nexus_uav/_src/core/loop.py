@@ -10,7 +10,8 @@ step opens a tick, so every row the tick records describes the state at the tick
 and one loop serve every arrangement: PX4, whose ``exchange`` host stage blocks on its peer, a Model
 Predictive Control (MPC) solver that runs on the host, and a device-native Proportional Integral
 Derivative (PID) law whose whole ring is one graph. On a CPU device (``--device cpu``) the same segments run
-stage by stage alongside native float64 MuJoCo-C (``use_mujoco_cpu=True``), which is bit-exact across CPU runs.
+stage by stage alongside native float64 MuJoCo-C (``use_mujoco_cpu=True``) for single-world models, which is
+bit-exact across CPU runs, and float32 ``mujoco-warp`` for multi-world models.
 On CUDA (``--device cuda``) physics steps float32 ``mujoco-warp`` inside captured graphs and is tolerance-gated,
 so capture is an RTF optimization layered over the same component semantics.
 """
@@ -148,6 +149,7 @@ class SessionRunner:
         exchange_timeout: float = 2.0,
         max_steps: int | None = None,
         physics_substeps: int = 1,
+        num_envs: int | None = None,
         settings: dict | None = None,
     ):
         """Wire the components and run options into a single tick driver.
@@ -222,6 +224,8 @@ class SessionRunner:
             physics_substeps: Physics steps per control exchange, zero-order-hold over
                 finer physics, cf. multi-rate. ``1`` is lockstep, the PX4 default;
                 ``>1`` lets a policy control at a coarse rate over finer integration.
+            num_envs: Number of parallel environments in the batch; defaults to
+                ``physics.num_envs`` when present, else ``1``.
             settings: The run's effective configuration as plain data, what a caller reads
                 back to know what flew and what the viewer's Settings tab shows: the build
                 passes the tested-config receipt. ``None`` records nothing.
@@ -241,6 +245,7 @@ class SessionRunner:
             recorder=recorder,
             exchange_timeout=exchange_timeout,
             physics_substeps=physics_substeps,
+            num_envs=num_envs,
         )
         self.links = dict(links or {})
         self.peers = list(peers)
@@ -631,6 +636,15 @@ class SessionRunner:
         elements.
         """
         return self.engine.components()
+
+    @property
+    def num_envs(self) -> int:
+        """Number of parallel environments in the batch."""
+        return self.engine.num_envs
+
+    def reset_envs(self, env_ids=None) -> None:
+        """Reset per-environment state on physics and every component in ring order."""
+        self.engine.reset_envs(env_ids)
 
     def _record_peers(self, peers: list | None = None) -> None:
         """After the peers stopped, let the active sink append peer-owned logs when it exposes ``record_peers``."""

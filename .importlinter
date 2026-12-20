@@ -145,6 +145,8 @@ forbidden_modules =
     nexus_uav._src.logging.**
     nexus_uav._src.core.errors
     nexus_uav._src.core.interrupts
+    nexus_uav._src.core.logging
+    nexus_uav._src.core.loop
     nexus_uav._src.core.ports
     nexus_uav._src.core.profiling
     nexus_uav._src.core.sink

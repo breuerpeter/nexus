@@ -47,6 +47,7 @@ class Tick:
     done: bool = False
     control: Any = None
     period: float = 0.0
+    num_envs: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +130,17 @@ class Component:
 
     def close(self) -> None:
         """Release what :meth:`connect` opened, at the run's end. Nothing by default. Idempotent."""
+
+    def on_reset(self, env_ids: Any = None) -> None:
+        """Reset per-environment internal state for the indexed environments.
+
+        Stateless components inherit this no-op default. Stateful components override it to clear
+        only the indexed environment slots, or every environment when ``env_ids`` is ``None``.
+
+        Args:
+            env_ids: Optional 1-D integer sequence, NumPy array, PyTorch tensor, or Warp ``int32``
+                array of environment indices to reset. ``None`` resets every environment.
+        """
 
     def set_logger(self, logger) -> None:
         """Take the scoped overlay handle for the component's path, or ``None`` when none is active.

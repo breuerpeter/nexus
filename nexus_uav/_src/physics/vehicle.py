@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -102,7 +103,9 @@ class VehicleUsd:
             )
 
     def model_debug_print(self, model: newton.Model) -> None:
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        masses = model.body_mass.numpy()
+        inertias = model.body_inertia.numpy()
         for i, key in enumerate(model.body_label):
-            mass = model.body_mass.numpy()[i]
-            inertia = model.body_inertia.numpy()[i]
-            logger.debug(f"Body {i} ({key}): mass = {mass}, inertia =\n{inertia}")
+            logger.debug(f"Body {i} ({key}): mass = {masses[i]}, inertia =\n{inertias[i]}")

@@ -375,7 +375,22 @@ class RerunRecordingSink:
         self._debug = bool(debug)
         # Each body's label: its key on the Recorder, the leaf of Newton's ``body_label``, so the sink
         # finds a body's history, and a body's debug frame sits at the entity its series hang off.
-        self._body_labels = leaf_keys([str(k) for k in (getattr(model, "body_label", None) or [])])
+        # Multi-world models record environment zero, matching Outputs' per-environment body keys.
+        world_count = max(int(getattr(model, "world_count", 1)), 1) if model is not None else 1
+        raw_labels = [str(k) for k in (getattr(model, "body_label", None) or [])]
+        body_worlds = (
+            model.body_world.numpy() if model is not None and getattr(model, "body_world", None) is not None else None
+        )
+        if world_count > 1 and raw_labels:
+            if body_worlds is not None:
+                env0_indices = [i for i, w in enumerate(body_worlds) if int(w) == 0]
+            else:
+                env0_indices = list(range(len(raw_labels) // world_count))
+            self._body_labels = leaf_keys([raw_labels[i] for i in env0_indices])
+            self._body_slot: dict[int, int] | None = {b: slot for slot, b in enumerate(env0_indices)}
+        else:
+            self._body_labels = leaf_keys(raw_labels)
+            self._body_slot = None
         self._base = int(base)
         self._written: dict[str, bool] = {}  # the histories whose legend went out, by key
         self._axes_static_done = False
@@ -404,7 +419,34 @@ class RerunRecordingSink:
 
         self._batches: list[ShapeBatch] = []
         if model is not None and not self._debug:
-            self._batches = extract_scene(model)  # meshes and shape batches; skipped in debug → axes-only
+            visible = (0,) if world_count > 1 else None
+            raw_batches = extract_scene(model, visible_worlds=visible)
+            if self._body_slot is not None:
+                remapped: list[ShapeBatch] = []
+                for batch in raw_batches:
+                    if batch.static:
+                        remapped.append(batch)
+                        continue
+                    keep = [k for k, p in enumerate(batch.parents) if int(p) in self._body_slot]
+                    if not keep:
+                        continue
+                    idx = np.asarray(keep, dtype=np.int32)
+                    remapped.append(
+                        ShapeBatch(
+                            name=batch.name,
+                            mesh=batch.mesh,
+                            static=False,
+                            parents=np.asarray([self._body_slot[int(batch.parents[k])] for k in keep], dtype=np.int32),
+                            xforms=batch.xforms[idx],
+                            scales=batch.scales[idx],
+                            colors=batch.colors[idx],
+                            opacities=batch.opacities[idx],
+                            materials=batch.materials[idx],
+                        )
+                    )
+                self._batches = remapped
+            else:
+                self._batches = raw_batches
             self._log_scene()  # each mesh once, and each static batch's poses once
         if settings is not None:
             self._log_settings(settings)  # one static markdown doc: the Settings tab's content
@@ -850,7 +892,7 @@ class RerunRecordingSink:
                 fields = getattr(h, "fields", None)
                 if not fields:
                     continue  # no declared schema: nothing to plot
-                arrays = h.arrays(start, stop)
+                arrays = h.arrays(start, stop, env=0) if getattr(h, "num_envs", 1) > 1 else h.arrays(start, stop)
                 if np.asarray(arrays["t"]).size == 0:
                     continue
                 # The tab tree groups a history by its instance's path, the writer's for a component's signal.

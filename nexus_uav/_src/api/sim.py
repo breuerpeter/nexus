@@ -388,21 +388,27 @@ class Sim:
     def __contains__(self, path: object) -> bool:
         return path in self._histories()
 
-    def read(self, path: str) -> Any:
+    def read(self, path: str, env: int | None = None) -> Any:
         """The live value of the signal at ``path``, typed by the signal: what its writer wrote on the last tick.
 
         ``path`` is the writer's path below the run's root then the signal's name, as a history's key, and a
         signal that keeps no history, a camera's frame say, has one too. ``sim.read(f"vehicle/body/{sim.base_body}")``
         is the base body's :class:`~nexus_uav.PoseTwist`, so ``.position[2]`` is its height, and
         ``sim.read("vehicle/controllers/controller/controls")`` the 16 controls PX4 wrote, one array. A device signal
-        reads without its leading axis of one, as an instance of its struct or an array of its other axes, and
-        a host signal as the object its writer wrote. The value is a copy, which later ticks leave alone.
+        reads without its leading axis of one, as an instance of its struct or an array of its other axes; for a
+        batched signal pass ``env`` to slice one environment or ``None`` for all environments. A host signal reads
+        as the object its writer wrote. The value is a copy, which later ticks leave alone.
+
+        Args:
+            path: Signal path below the run root, as recorded in ``sim``.
+            env: Optional environment index to slice from a batched device signal.
 
         Raises:
             RuntimeError: Called before entering the ``Sim`` context.
             KeyError: No component writes a signal at ``path``.
+            IndexError: ``env`` is out of range for the signal's leading batch axis.
         """
-        return self._loop().signals[path].read()
+        return self._loop().signals[path].read(env=env)
 
     @property
     def time(self) -> float:
