@@ -30,6 +30,8 @@ draws none.
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import warp as wp
 from newton import ShapeFlags
@@ -50,15 +52,35 @@ def _prim_tail(path: str) -> str:
 
 
 def _match_labels(labels: list[str], target: str, world_count: int = 1) -> list[int]:
-    """Return indices matching ``target`` or its root-stripped path tail across the model.
+    """Return indices matching ``target`` or genuine environment clones across the model.
 
-    Matches exact paths, prefixed clones (``/env_1/quad/body/Imu``), and renamed roots
-    (``/quad_1/body/Imu``) together without short-circuiting on exact matches.
+    Matches exact paths, prefixed clones (``/env_1/quad/body/Imu``), and same-depth renamed-root
+    clones (``/quad_1/body/Imu``) without matching unrelated prims sharing a leaf such as
+    ``/scene/body/Imu`` or ``/quad/payload/body/Imu``.
     """
-    _ = world_count
-    tail = _prim_tail(target)
-    suffix = tail if tail.startswith("/") else f"/{tail}"
-    return [i for i, label in enumerate(labels) if label == target or label.endswith(suffix)]
+    target_parts = tuple(p for p in target.split("/") if p)
+    if not target_parts:
+        return [i for i, label in enumerate(labels) if label == target]
+    depth = len(target_parts)
+    root, rest = target_parts[0], target_parts[1:]
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    matched: list[int] = []
+    for i, label in enumerate(labels):
+        parts = tuple(p for p in label.split("/") if p)
+        if parts == target_parts:
+            matched.append(i)
+        elif len(parts) > depth and parts[-depth:] == target_parts:
+            matched.append(i)
+        elif rest and len(parts) == depth and parts[1:] == rest and clone_root.match(parts[0]):
+            matched.append(i)
+    if (not matched or (world_count > 1 and len(matched) < world_count)) and rest:
+        tail_len = len(rest)
+        return [
+            i
+            for i, label in enumerate(labels)
+            if len(parts := tuple(p for p in label.split("/") if p)) > tail_len and parts[-tail_len:] == rest
+        ]
+    return matched
 
 
 def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.ndarray, np.ndarray]:

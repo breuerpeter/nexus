@@ -154,7 +154,7 @@ def test_site_indices_discovers_exact_prefixed_and_renamed_clones_together() -> 
     """Exact, prefixed, and renamed-root sensor sites in one model are all discovered."""
     newton = pytest.importorskip("newton")
     mb = newton.ModelBuilder()
-    for root_prefix in ("/quad", "/env_1/quad", "/quad_1"):
+    for root_prefix in ("/quad", "/env_1/quad", "/quad_1", "/scene", "/quad/payload"):
         body = mb.add_body(label=f"{root_prefix}/body")
         mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
         mb.add_shape_sphere(
@@ -172,3 +172,25 @@ def test_site_indices_discovers_exact_prefixed_and_renamed_clones_together() -> 
     sites, bodies = site_indices(model, "/quad/body/imu")
     assert sites.shape == (3,) and bodies.shape == (3,)
     assert len(set(bodies.tolist())) == 3
+    matched_labels = {str(model.shape_label[int(s)]) for s in sites}
+    assert matched_labels == {"/quad/body/imu", "/env_1/quad/body/imu", "/quad_1/body/imu"}
+
+    # Root-replaced mounts such as /World/envs/env_k/Robot/... match via the root-stripped tail.
+    rl_mb = newton.ModelBuilder()
+    for env_idx in range(2):
+        body = rl_mb.add_body(label=f"/World/envs/env_{env_idx}/Robot/body")
+        rl_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        rl_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"/World/envs/env_{env_idx}/Robot/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+    rl_model = rl_mb.finalize()
+    rl_flags = rl_model.shape_flags.numpy().copy()
+    for i, lbl in enumerate(rl_model.shape_label):
+        if str(lbl).endswith("/imu"):
+            rl_flags[i] |= int(newton.ShapeFlags.SITE)
+    rl_model.shape_flags.assign(rl_flags)
+    rl_sites, rl_bodies = site_indices(rl_model, "/astro_max/body/imu")
+    assert rl_sites.shape == (2,) and rl_bodies.shape == (2,)
