@@ -384,16 +384,30 @@ class RerunRecordingSink:
         body_worlds = (
             model.body_world.numpy() if model is not None and getattr(model, "body_world", None) is not None else None
         )
+        self._per_world_bodies: dict[int, list[int]] = {}
+        self._body_world_slot: dict[int, tuple[int, int]] | None = None
         if world_count > 1 and raw_labels:
             if body_worlds is not None:
-                env0_indices = [i for i, w in enumerate(body_worlds) if int(w) == 0]
+                for i, w in enumerate(body_worlds):
+                    wi = int(w)
+                    if wi >= 0:
+                        self._per_world_bodies.setdefault(wi, []).append(i)
             else:
-                env0_indices = list(range(len(raw_labels) // world_count))
+                per_env = len(raw_labels) // world_count
+                for wi in range(world_count):
+                    self._per_world_bodies[wi] = list(range(wi * per_env, (wi + 1) * per_env))
+            env0_indices = self._per_world_bodies.get(0, [])
             self._body_labels = leaf_keys([raw_labels[i] for i in env0_indices])
             self._body_slot: dict[int, int] | None = {b: slot for slot, b in enumerate(env0_indices)}
+            self._body_world_slot = {
+                b: (wi, slot) for wi, indices in self._per_world_bodies.items() for slot, b in enumerate(indices)
+            }
         else:
             self._body_labels = leaf_keys(raw_labels)
             self._body_slot = None
+        self._visible_worlds: tuple[int, ...] | None = (
+            tuple(int(w) for w in visible_worlds) if visible_worlds is not None else None
+        )
         self._base = int(base)
         self._written: dict[str, bool] = {}  # the histories whose legend went out, by key
         self._axes_static_done = False
@@ -478,7 +492,12 @@ class RerunRecordingSink:
             self._log_settings(settings)  # one static markdown doc: the Settings tab's content
         if self._blueprint is None:
             self._exclusions = _static_exclusions(self._batches) if model is not None and not self._debug else None
-            self._tracking_entity = _vehicle_shape_entity(self._batches, self._base)
+            tracking_base = self._base
+            if self._visible_worlds:
+                first_bodies = self._per_world_bodies.get(self._visible_worlds[0], [])
+                if 0 <= self._base < len(first_bodies):
+                    tracking_base = first_bodies[self._base]
+            self._tracking_entity = _vehicle_shape_entity(self._batches, tracking_base)
             self._blueprint = _blueprint(
                 self._exclusions, has_settings=self._has_settings, tracking_entity=self._tracking_entity
             )
@@ -936,23 +955,33 @@ class RerunRecordingSink:
             stop: One past the last row to write; ``None`` writes to the newest row.
         """
         try:
-            block: list[tuple[str, str, str | None, tuple, dict[str, np.ndarray]]] = []
+            block: list[
+                tuple[str, str, str | None, tuple, dict[str, np.ndarray], dict[int, dict[str, np.ndarray]]]
+            ] = []
             for key, h in histories.items():
                 fields = getattr(h, "fields", None)
                 if not fields:
                     continue  # no declared schema: nothing to plot
-                arrays = h.arrays(start, stop, env=0) if getattr(h, "num_envs", 1) > 1 else h.arrays(start, stop)
+                h_envs = int(getattr(h, "num_envs", 1))
+                arrays = h.arrays(start, stop, env=0) if h_envs > 1 else h.arrays(start, stop)
                 if np.asarray(arrays["t"]).size == 0:
                     continue
+                per_world_arrays: dict[int, dict[str, np.ndarray]] = {}
+                if key.startswith("vehicle/body/") and self._visible_worlds is not None:
+                    for w in self._visible_worlds:
+                        if h_envs > 1 and 0 <= w < h_envs:
+                            per_world_arrays[w] = h.arrays(start, stop, env=w)
+                        elif h_envs == 1 and w == 0:
+                            per_world_arrays[0] = arrays
                 # The tab tree groups a history by its instance's path, the writer's for a component's signal.
                 # The plant's outputs name their instance in the signal, `body/<label>`, so their key is it.
                 path = key if "/" in (getattr(h, "row", None) or "") else getattr(h, "path", None) or key
-                block.append((key, path, getattr(h, "source", None), tuple(fields), arrays))
+                block.append((key, path, getattr(h, "source", None), tuple(fields), arrays, per_world_arrays))
             if not block:
                 return
             if self._recording is None:
                 self.show_recording(
-                    {key: (path, source, [n for n, _ in fields]) for key, path, source, fields, _ in block}
+                    {key: (path, source, [n for n, _ in fields]) for key, path, source, fields, _, _ in block}
                 )
             if self._writer is None:
                 self._writes = queue.Queue()
@@ -985,7 +1014,8 @@ class RerunRecordingSink:
         so the block is in the file before the next one.
         """
         bodies: dict[str, dict[str, np.ndarray]] = {}
-        for key, _path, _source, fields, arrays in block:
+        bodies_by_world: dict[int, dict[str, dict[str, np.ndarray]]] = {}
+        for key, _path, _source, fields, arrays, per_world_arrays in block:
             t = np.asarray(arrays["t"], dtype=np.float64)
             for name, width in fields:
                 entity = f"{ROOT}/{key}/{name}"
@@ -1000,8 +1030,14 @@ class RerunRecordingSink:
             if key.startswith("vehicle/body/"):
                 # The label after the prefix: a leaf when unique, else the full model label, with its
                 # slashes, as the Recorder keys it and as `_body_labels` names it.
-                bodies[key[len("vehicle/body/") :]] = {**arrays, "t": t}
-        self._write_poses(bodies)
+                label = key[len("vehicle/body/") :]
+                bodies[label] = {**arrays, "t": t}
+                for w, w_arrays in per_world_arrays.items():
+                    bodies_by_world.setdefault(w, {})[label] = {
+                        **w_arrays,
+                        "t": np.asarray(w_arrays["t"], dtype=np.float64),
+                    }
+        self._write_poses(bodies, bodies_by_world)
         rr.get_global_data_recording().flush()
 
     def _drain_writes(self) -> None:
@@ -1011,16 +1047,25 @@ class RerunRecordingSink:
             self._writer.join()
             self._writer = None
 
-    def _write_poses(self, bodies: dict[str, dict[str, np.ndarray]]) -> None:
+    def _write_poses(
+        self,
+        bodies: dict[str, dict[str, np.ndarray]],
+        bodies_by_world: dict[int, dict[str, dict[str, np.ndarray]]] | None = None,
+    ) -> None:
         """Pose the scene from the bodies' rows: the base body's ``Transform3D`` columns at
         ``sim/vehicle/body``, which the cameras' static transforms name as their parent, each batch
         on bodies as ``InstancePoses3D`` columns, in debug mode each body's frame instead, and the
         flown path's segments.
         """
         rows = [bodies.get(label) for label in self._body_labels]
-        if not rows or rows[self._base] is None:
+        primary_bodies = (
+            bodies_by_world.get(self._visible_worlds[0], bodies)
+            if (self._visible_worlds and bodies_by_world)
+            else bodies
+        )
+        base = primary_bodies.get(self._body_labels[self._base]) if 0 <= self._base < len(self._body_labels) else None
+        if base is None:
             return
-        base = rows[self._base]
         t = base["t"]
         pos, quat = base["position"].astype(np.float32), base["orientation"].astype(np.float32)
         rr.send_columns(
@@ -1032,10 +1077,18 @@ class RerunRecordingSink:
             self._write_axes(rows, base)
         for entity, parents, xforms, _scales in self._dynamic:
             n = len(parents)
-            tr = np.empty((len(t) * n, 3), dtype=np.float32)
-            qu = np.empty((len(t) * n, 4), dtype=np.float32)
+            tr = np.zeros((len(t) * n, 3), dtype=np.float32)
+            qu = np.zeros((len(t) * n, 4), dtype=np.float32)
+            qu[:, 3] = 1.0
             for k, (parent, xf) in enumerate(zip(parents, xforms, strict=True)):
-                body = rows[parent] if 0 <= parent < len(rows) else None
+                if self._visible_worlds is not None and self._body_world_slot is not None:
+                    mapping = self._body_world_slot.get(int(parent))
+                    if mapping is None or bodies_by_world is None:
+                        continue
+                    w, slot = mapping
+                    body = bodies_by_world.get(w, {}).get(self._body_labels[slot])
+                else:
+                    body = rows[parent] if 0 <= parent < len(rows) else None
                 if body is None:
                     continue
                 bp, bq = body["position"].astype(np.float64), body["orientation"].astype(np.float64)

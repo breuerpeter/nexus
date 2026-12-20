@@ -34,7 +34,6 @@ from nexus_uav.examples._lib.observation import (  # shared single source for tr
     POLICY_OBS_DIM,  # kinematic + last-action obs dim, 16
     observation_from_state,  # shared obs-from-state, the single source
 )
-from nexus_uav.examples._lib.single_body import rotors  # the rotors the vehicle USD declares
 
 from .quadcopter_newton import QuadcopterNewtonEnv, QuadcopterNewtonEnvCfg
 
@@ -84,14 +83,18 @@ class GoToEnv(QuadcopterNewtonEnv):
     def __init__(self, cfg, render_mode=None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
         usd_path = self._robot.cfg.spawn.usd_path or cfg.scene.robot.spawn.usd_path
-        declared = rotors(usd_path)  # in channel order, so the mixer's columns are the controls'
         pm = self.sim.backend_manager
         self._backend = pm.backend
         model = self._backend.model
-        self._chain = RotorPropulsion(model, declared)
+        self._chain = RotorPropulsion(model, usd_path)
+        declared = self._chain.rotors
         if self._chain.num_envs != self.num_envs:
             raise ValueError(f"the model holds {self._chain.num_envs} copies of the vehicle for {self.num_envs} envs")
         self._nr = self._chain.num_rotors
+        if [rotor.channel for rotor in declared] != list(range(self._nr)):
+            raise ValueError(
+                f"GoToEnv expects consecutive rotor channels 0..{self._nr - 1}, got {[r.channel for r in declared]}"
+            )
         # Each rotor's thrust = kf·Ω², with Ω in rad/s, and its command line, the command that holds a speed
         self._kf = wp.array(self._chain.kf.astype(np.float32), dtype=float, device=self.device)
         self._lines = wp.array(self._chain.command_lines.astype(np.float32), dtype=wp.vec3, device=self.device)

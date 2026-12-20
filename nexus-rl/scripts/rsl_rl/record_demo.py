@@ -149,7 +149,8 @@ def main() -> None:
                 for _step in range(EP_STEPS):
                     obs, _, _, _ = wenv.step(policy(obs))
                     u._desired_pos_w[vis] = goals  # pin the shown swarm's goals, so they survive a crash reset
-                    u.obs_buf = u._compute_observations()  # refresh policy obs after restoring pinned goals
+                    # DirectRLEnv._compute_observations refreshes obs_buf; RslRlVecEnvWrapper.get_observations reads it.
+                    u.obs_buf = u._compute_observations()
                     obs = wenv.get_observations()
                     pm.forward()  # body poses from the joints, so an env this step reset shows at its start
                     rec.log_state(t_global, pm.backend.state_0)  # logs the real swarm geometry at t_global
