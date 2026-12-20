@@ -6,18 +6,193 @@ optional ``instance_free(instance)``, such as a port of its own that another pro
 instance with a lock on a file of its own, taken without waiting, which the run releases when it stops its
 peers. So two runs that start at once take two instances.
 
-The lock folder keeps the name it had when PX4 alone claimed an instance, ``~/.cache/nexus/px4-instances/``, so
-a run of an earlier release on this machine takes the same locks.
+The lock folder lives under the system temporary directory, ``<tempdir>/nexus/instances/``, shared across
+different home directories and users on the same host. Set ``NEXUS_INSTANCE_LOCK_DIR`` to isolate locks
+in tests or custom deployments.
 """
 
 from __future__ import annotations
 
 import fcntl
+import os
+import socket
+import stat
+import tempfile
+import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import IO
+from typing import IO, Literal
 
 COUNT = 256  # the instances a machine holds
+_RACE_ATTEMPTS = 20
+_RACE_DELAY_S = 0.01
+
+
+def lock_dir() -> Path:
+    """Return the instance lock directory: ``$NEXUS_INSTANCE_LOCK_DIR`` or ``<tempdir>/nexus/instances``."""
+    if env := os.environ.get("NEXUS_INSTANCE_LOCK_DIR"):
+        return Path(env).expanduser().absolute()
+    return Path(tempfile.gettempdir()) / "nexus" / "instances"
+
+
+def _open_or_create_subdir(parent_fd: int, name: str) -> int:
+    """Open or create ``name`` inside ``parent_fd`` without following symlinks, setting ``0o1777`` only if newly created."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    for attempt in range(_RACE_ATTEMPTS):
+        created = False
+        try:
+            os.mkdir(name, 0o1777, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+        except PermissionError:
+            # Another user might have just created parent_fd before finishing its fchmod(0o1777).
+            try:
+                return os.open(name, dir_flags, dir_fd=parent_fd)
+            except (FileNotFoundError, PermissionError):
+                if attempt + 1 < _RACE_ATTEMPTS:
+                    time.sleep(_RACE_DELAY_S)
+                    continue
+                raise
+        try:
+            fd = os.open(name, dir_flags, dir_fd=parent_fd)
+        except PermissionError:
+            if attempt + 1 < _RACE_ATTEMPTS:
+                time.sleep(_RACE_DELAY_S)
+                continue
+            raise
+        if created:
+            try:
+                os.fchmod(fd, 0o1777)
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+    raise PermissionError(f"could not open lock subdirectory {name!r}")
+
+
+def _open_lock_dir(path: Path, *, shared_default: bool) -> int:
+    """Open ``path`` as a verified non-symlink directory descriptor, creating missing components with ``0o1777``."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if shared_default:
+        # Step through both default components via dir_fd + O_NOFOLLOW so neither can be a symlink.
+        cur_fd = os.open(Path(tempfile.gettempdir()), os.O_RDONLY | os.O_DIRECTORY)
+        tail = ["nexus", "instances"]
+    else:
+        parts = path.parts
+        if not parts:
+            raise ValueError("lock directory path is empty")
+        existing = Path(parts[0])
+        tail = []
+        for idx, part in enumerate(parts[1:], start=1):
+            cand = existing / part
+            if cand.is_symlink():
+                existing = cand
+                tail = list(parts[idx + 1 :])
+                break
+            if cand.exists():
+                existing = cand
+            else:
+                tail = list(parts[idx:])
+                break
+        cur_fd = os.open(existing, dir_flags)
+    try:
+        for part in tail:
+            next_fd = _open_or_create_subdir(cur_fd, part)
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
+def _open_lock_in(dir_fd: int, name: str) -> IO[bytes]:
+    """Open regular lock file ``name`` in ``dir_fd`` without following symlinks, hanging on named pipes, or chmodding existing files."""
+    create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
+    # O_NONBLOCK prevents hanging on a stray named pipe before the S_ISREG check rejects it.
+    readonly_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    for attempt in range(_RACE_ATTEMPTS):
+        try:
+            fd = os.open(name, create_flags, 0o666, dir_fd=dir_fd)
+        except FileExistsError:
+            try:
+                # BSD flock(LOCK_EX) works on O_RDONLY descriptors, avoiding O_CREAT under fs.protected_regular.
+                fd = os.open(name, readonly_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if attempt + 1 < _RACE_ATTEMPTS:
+                    time.sleep(_RACE_DELAY_S)
+                    continue
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"instance lock {name!r} is not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+        except PermissionError:
+            try:
+                fd = os.open(name, readonly_flags, dir_fd=dir_fd)
+            except (FileNotFoundError, PermissionError):
+                if attempt + 1 < _RACE_ATTEMPTS:
+                    time.sleep(_RACE_DELAY_S)
+                    continue
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"instance lock {name!r} is not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+        else:
+            try:
+                os.fchmod(fd, 0o666)
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+    raise PermissionError(f"could not open instance lock {name!r}")
+
+
+def port_free(host: str, port: int, *, proto: Literal["tcp", "udp"] = "tcp") -> bool:
+    """Return whether a socket can bind ``host:port`` for ``proto`` (``"tcp"`` or ``"udp"``).
+
+    For Transmission Control Protocol (TCP), sets ``SO_REUSEADDR`` so connections in ``TIME_WAIT`` don't mark
+    a port busy while active listeners still block it. For User Datagram Protocol (UDP), binds without
+    ``SO_REUSEADDR`` so any active listener on the port marks it busy.
+
+    Args:
+        host: Host address to bind, such as ``"0.0.0.0"`` or ``"127.0.0.1"``.
+        port: Port number to probe (1 through 65535).
+        proto: Transport protocol, ``"tcp"`` or ``"udp"``.
+
+    Returns:
+        ``True`` if the port is free to bind, else ``False``.
+
+    Raises:
+        ValueError: ``proto`` is neither ``"tcp"`` nor ``"udp"``, or ``port`` is outside ``1..65535``.
+    """
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"port must be an integer in 1..65535, got {port!r}")
+    if proto == "tcp":
+        kind = socket.SOCK_STREAM
+    elif proto == "udp":
+        kind = socket.SOCK_DGRAM
+    else:
+        raise ValueError(f"unsupported protocol {proto!r}; expected 'tcp' or 'udp'")
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, kind) as sock:
+        if proto == "tcp":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+    return True
 
 
 class InstanceClaim:
@@ -48,9 +223,21 @@ class InstanceClaim:
         """No file: the claim writes none."""
         return {}
 
+    def __enter__(self) -> InstanceClaim:
+        return self
 
-def claim(peers: Iterable[type] = ()) -> InstanceClaim:
-    """The lowest instance free on this machine for every class of `peers`, held by the claim returned.
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+
+def claim_instance(peers: Iterable[type] = ()) -> InstanceClaim:
+    """Return a claim on the lowest instance free on this machine for every peer class in ``peers``.
+
+    Args:
+        peers: Peer classes whose optional ``instance_free(instance)`` predicate must return ``True``.
+
+    Returns:
+        An :class:`InstanceClaim` holding the exclusive lock until :meth:`InstanceClaim.stop`.
 
     Raises:
         RuntimeError: Every one of 256 instances is in use.
@@ -58,16 +245,27 @@ def claim(peers: Iterable[type] = ()) -> InstanceClaim:
     checks: list[Callable[[int], bool]] = [
         c.instance_free for c in peers if callable(getattr(c, "instance_free", None))
     ]
-    locks = Path("~/.cache/nexus/px4-instances").expanduser()
-    locks.mkdir(parents=True, exist_ok=True)
-    for instance in range(COUNT):
-        lock = open(locks / f"{instance}.lock", "w")  # the claim closes it at its stop
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+    locks = lock_dir()
+    dir_fd = _open_lock_dir(locks, shared_default=not os.environ.get("NEXUS_INSTANCE_LOCK_DIR"))
+    try:
+        for instance in range(COUNT):
+            lock = _open_lock_in(dir_fd, f"{instance}.lock")  # the claim closes it at its stop
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock.close()
+                continue
+            try:
+                free = all(check(instance) for check in checks)
+            except BaseException:
+                lock.close()
+                raise
+            if free:
+                return InstanceClaim(instance, lock)
             lock.close()
-            continue
-        if all(free(instance) for free in checks):
-            return InstanceClaim(instance, lock)
-        lock.close()
+    finally:
+        os.close(dir_fd)
     raise RuntimeError(f"no free instance on this machine: {COUNT} are in use")
+
+
+__all__ = ["COUNT", "InstanceClaim", "claim_instance", "lock_dir", "port_free"]

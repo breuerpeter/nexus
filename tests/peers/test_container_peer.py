@@ -1346,6 +1346,7 @@ def test_retry_stop_after_timeout_targets_original_container_not_reused_name(dae
     """
     removed_ids: list[str] = []
     first_release = threading.Event()
+    first_removed = threading.Event()
     created: list[object] = []
     live_by_name: dict[str, object] = {}
 
@@ -1373,6 +1374,8 @@ def test_retry_stop_after_timeout_targets_original_container_not_reused_name(dae
             if live_by_name.get(self.name) is self:
                 live_by_name.pop(self.name, None)
             removed_ids.append(self.id)
+            if self._slow:
+                first_removed.set()
 
     def run_id(image, **kwargs):
         cid = f"cid-{len(created) + 1}"
@@ -1400,6 +1403,7 @@ def test_retry_stop_after_timeout_targets_original_container_not_reused_name(dae
             peer_a.stop()
         # Original remove finishes in background, then a new run starts under the same reusable name.
         first_release.set()
+        assert first_removed.wait(timeout=5.0)
         peer_b.start()
         removed_ids.clear()
         # Retrying peer_a.stop() targets cid-1 only (not live_by_name[name] == cid-2) and leaves cid-2 running.

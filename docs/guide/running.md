@@ -330,7 +330,7 @@ Every file nexus keeps across runs lives in one folder, the cache root. It's `$N
 | `assets/` | the asset cache of an installed package, which `$NEXUS_ASSET_CACHE` moves on its own |
 | `recordings/` | the named recordings of the examples |
 
-The PX4 container mounts the PX4 tree, the store, and the run's folder at the same path they have on the host. A script can run inside a container and start peer containers through the host's Docker daemon. It then sets `NEXUS_CACHE_DIR` to a folder it binds at that folder's host path, so each mount's source exists on the host. The PX4 instance locks stay in `~/.cache/nexus/px4-instances/` whatever the root.
+The PX4 container mounts the PX4 tree, the store, and the run's folder at the same path they have on the host. A script can run inside a container and start peer containers through the host's Docker daemon. It then sets `NEXUS_CACHE_DIR` to a folder it binds at that folder's host path, so each mount's source exists on the host. Instance locks live in `<tempdir>/nexus/instances/`, `/tmp/nexus/instances/` on Linux, and `NEXUS_INSTANCE_LOCK_DIR` moves them, so runs under different home directories and users share one namespace.
 
 ## Gotchas
 

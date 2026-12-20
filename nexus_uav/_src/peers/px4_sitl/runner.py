@@ -47,7 +47,7 @@ from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
 from . import bind_serial_slots, checkout, parse_params
-from .instance import hil_free
+from .instance import hil_free, offboard_free
 
 IMAGE = "nexus-px4-sitl"
 NAME = checkout.NAME  # the peer's kind: its label, its container's name and its folder in the run's folder
@@ -304,10 +304,10 @@ class Px4Sitl(ContainerPeer):
 
     @staticmethod
     def instance_free(instance: int) -> bool:
-        """Whether ``instance`` is free for PX4: no process listens on its Hardware In The Loop (HIL) port, and no
-        live process's container holds it.
+        """Whether ``instance`` is free for PX4: no process holds its Hardware In The Loop (HIL) port or its
+        offboard port, and no live process's container holds it.
         """
-        if not hil_free(instance):
+        if not hil_free(instance) or not offboard_free(instance):
             return False
         held = containers.client().containers.list(
             all=True, filters={"label": [f"{LABEL}={NAME}", f"{_INSTANCE}={instance}"]}

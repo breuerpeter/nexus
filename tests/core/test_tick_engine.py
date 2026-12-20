@@ -406,3 +406,53 @@ def test_waiting_sensor_preserves_start_frame_until_sink_starts() -> None:
         max_steps=1,
     ).run()
     assert sink.events == ["start", "frame:vehicle/controllers/ctrl/frame:7", "stop"]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) -> None:
+    """On CPU, ``TickEngine.capture`` compiles device-stage Warp kernel modules, including qualified sibling imports."""
+    import importlib
+    import sys
+
+    import warp as wp
+
+    # Build a real package `acme_lift_pkg` where `acme_lift_pkg.force` uses `import acme_lift_pkg.kernels`
+    # and references `acme_lift_pkg.kernels.lift_kernel` through the qualified package name.
+    pkg = tmp_path / "acme_lift_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "kernels.py").write_text(
+        "import warp as wp\n@wp.kernel\ndef lift_kernel(out: wp.array(dtype=float)):\n    out[wp.tid()] = 1.0\n"
+    )
+    (pkg / "force.py").write_text(
+        "import acme_lift_pkg.kernels\n"
+        "from nexus_uav._src.core.interfaces import Component, Stage\n"
+        "class ExternalKernelForce(Component):\n"
+        "    name = 'ext_lift'\n"
+        "    def stages(self):\n"
+        "        def apply(tick):\n"
+        "            _ = acme_lift_pkg.kernels.lift_kernel\n"
+        "            return True\n"
+        "        return [Stage('lift', 'device', apply)]\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    force_mod = importlib.import_module("acme_lift_pkg.force")
+    try:
+        loaded: list[tuple[str, list[str]]] = []
+
+        def fake_force_load(*, device=None, modules=None, **_kw):
+            loaded.append((str(device), [m.name for m in (modules or ())]))
+
+        monkeypatch.setattr(wp, "force_load", fake_force_load)
+        engine = TickEngine(clock=_Clock(), physics=_Physics(), forces=[force_mod.ExternalKernelForce()])
+        engine.build()
+        engine.capture()
+
+        assert len(loaded) == 1
+        assert loaded[0][0] == "cpu"
+        assert "nexus_uav._src.core.clock" in loaded[0][1]
+        assert "acme_lift_pkg.kernels" in loaded[0][1]
+    finally:
+        for name in list(sys.modules):
+            if name == "acme_lift_pkg" or name.startswith("acme_lift_pkg."):
+                sys.modules.pop(name, None)

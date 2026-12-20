@@ -3,7 +3,11 @@ exercises the ``s3://`` path against a stand-in bucket served on a local endpoin
 """
 
 import hashlib
+import http.server
+import multiprocessing
 import sys
+import threading
+import time
 
 import pytest
 
@@ -88,3 +92,98 @@ def test_an_s3_fetch_without_the_s3_extra_names_it(tmp_path, monkeypatch, no_aws
     monkeypatch.setitem(sys.modules, "boto3", None)  # an import of boto3 raises ImportError
     with pytest.raises(RuntimeError, match=r"nexus-uav\[s3\]"):
         fetch("s3://bkt/catalog/assets/usd/vehicles/x.usdz", "0" * 64, cache_dir=tmp_path / "cache")
+
+
+def _worker_fetch(url: str, digest: str, cache_dir: str, out_queue) -> None:
+    """Child-process helper for cross-process ``flock`` serialization tests."""
+    out = fetch(url, digest, cache_dir=cache_dir)
+    out_queue.put(str(out))
+
+
+def test_fetch_serializes_concurrent_processes_with_flock(tmp_path):
+    """Concurrent processes fetching the same digest serialize on the lock file and download once."""
+    payload = b"shared-peer-artifact-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    hits = 0
+    hits_lock = threading.Lock()
+
+    class SlowHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            nonlocal hits
+            with hits_lock:
+                hits += 1
+            time.sleep(0.15)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cache = tmp_path / "cache"
+    url = f"http://127.0.0.1:{server.server_port}/bundle.tar.gz"
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    procs = [ctx.Process(target=_worker_fetch, args=(url, digest, str(cache), queue)) for _ in range(3)]
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=15.0)
+            assert p.exitcode == 0
+        paths = [queue.get(timeout=2.0) for _ in procs]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    expected = str(cache / digest / "bundle.tar.gz")
+    assert paths == [expected, expected, expected]
+    assert hits == 1
+    assert list((cache / digest).glob(".*.lock"))
+    assert not list(cache.rglob("*.tmp"))
+
+
+def test_fetch_supports_long_filenames_near_name_max(tmp_path):
+    """Auxiliary lock and temp names stay bounded so a 240-byte destination filename succeeds without ENAMETOOLONG."""
+    src, digest = _make(tmp_path, b"long-name-payload")
+    long_name = "a" * 235 + ".usdz"
+    out = fetch(src.as_uri(), digest, cache_dir=tmp_path / "cache", filename=long_name)
+    assert out.name == long_name and out.read_bytes() == b"long-name-payload"
+
+
+def test_fetch_cleans_up_temp_file_on_hash_mismatch(tmp_path):
+    """A failed hash verification removes the temporary ``.tmp`` file and leaves no cached artifact."""
+    src, _ = _make(tmp_path, b"corrupted-bytes")
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match="hash mismatch"):
+        fetch(src.as_uri(), "f" * 64, cache_dir=cache)
+
+    assert not list(cache.rglob("*.tmp"))
+    assert not list(cache.rglob("*.usdz"))
+
+
+def test_fetch_offline_cache_hit_and_s3_credentials_hook(tmp_path, monkeypatch, bucket):
+    """``credentials`` runs once on an ``s3://`` cache miss and never runs on a later cache hit."""
+    data = b"private-peer-binary"
+    digest = hashlib.sha256(data).hexdigest()
+    bucket["bkt/peers/tool.bin"] = data
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY")
+    calls: list[int] = []
+
+    def creds() -> dict[str, str]:
+        calls.append(1)
+        return {"aws_access_key_id": "test-key", "aws_secret_access_key": "test-secret"}
+
+    cache = tmp_path / "cache"
+    url = "s3://bkt/peers/tool.bin"
+    first = fetch(url, digest, cache_dir=cache, credentials=creds)
+    bucket.clear()  # offline: origin removed after first fetch
+    second = fetch(url, digest, cache_dir=cache, credentials=creds)
+
+    assert first == second
+    assert second.read_bytes() == data
+    assert calls == [1]

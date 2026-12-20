@@ -504,3 +504,46 @@ def test_a_layer_whose_bytes_mismatch_its_sha256_fails_like_a_vehicles(tmp_path)
         resolve(launch, catalog, fetch=True, cache_dir=tmp_path / "cache")
 
     assert layer["url"] in str(e.value)
+
+
+def test_receipt_records_sorted_installed_stack_packages_and_preserves_legacy_receipts():
+    """``resolve`` populates sorted installed stack versions, while deserializing a legacy receipt preserves empty packages."""
+    from importlib import metadata
+
+    reg = _reg({"url": "https://x/astro.usdz", "sha256": "deadbeef"})
+    rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
+    data = json.loads(rl.tested_config.to_json())
+
+    expected_names = ["mujoco-warp", "newton", "nexus-uav", "warp-lang"]
+    assert list(data["packages"]) == expected_names
+    for pkg in expected_names:
+        assert data["packages"][pkg] == metadata.version(pkg)
+
+    # Round-tripping preserves the recorded versions rather than overwriting them.
+    custom = dict(data)
+    custom["packages"] = {"newton": "0.0.1-test"}
+    restored = TestedConfig.model_validate_json(json.dumps(custom))
+    assert restored.packages == {"newton": "0.0.1-test"}
+
+    # Loading a historical receipt with no packages field keeps packages empty rather than fabricating reader versions.
+    legacy = {k: v for k, v in data.items() if k != "packages"}
+    legacy_restored = TestedConfig.model_validate_json(json.dumps(legacy))
+    assert legacy_restored.packages == {}
+
+
+def test_receipt_skips_uninstalled_stack_distributions(monkeypatch):
+    """If a tracked distribution isn't installed, ``TestedConfig.packages`` omits it cleanly."""
+    from importlib import metadata
+
+    real_version = metadata.version
+
+    def _fake_version(name: str) -> str:
+        if name == "mujoco-warp":
+            raise metadata.PackageNotFoundError(name)
+        return real_version(name)
+
+    monkeypatch.setattr(metadata, "version", _fake_version)
+    reg = _reg({"url": "https://x/astro.usdz", "sha256": "deadbeef"})
+    rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
+
+    assert list(rl.tested_config.packages) == ["newton", "nexus-uav", "warp-lang"]

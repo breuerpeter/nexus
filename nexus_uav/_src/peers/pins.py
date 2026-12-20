@@ -15,12 +15,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     from nexus_uav._src.config.catalog import CatalogSource
 
 _PEERS = Path(__file__).parent
+_RESERVED_KEYS = frozenset({"track"})
 
 
 class PeerPin(BaseModel):
@@ -29,6 +30,8 @@ class PeerPin(BaseModel):
     The source is the variable that set it, ``NEXUS_PX4_SITL_REF`` for PX4, or the path of the pin file: a
     ``nexus.<name>.ref`` beside a project's or an installed package's catalog, or the one the peer ships in
     its folder. ``commit`` is the checked-out commit of a pin that names a local checkout, else ``None``.
+    ``artifacts`` holds extra ``key = value`` entries from lines after line 1 of a pin file, excluding reserved
+    metadata keys such as ``track``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -36,6 +39,7 @@ class PeerPin(BaseModel):
     ref: str
     source: str
     commit: str | None = None
+    artifacts: dict[str, str] = Field(default_factory=dict)
 
 
 def variable(name: str) -> str:
@@ -53,19 +57,46 @@ def _pin_folders(sources: Sequence[CatalogSource]) -> list[CatalogSource]:
     return [source for source in sources if source.kind != "bundled"]
 
 
+def _parse_pin_file(text: str, source: Path) -> tuple[str, dict[str, str]]:
+    """Parse a pin file into its line-one reference and extra ``key = value`` artifact pins."""
+    lines = text.splitlines()
+    ref = lines[0].strip() if lines else ""
+    artifacts: dict[str, str] = {}
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, value = stripped.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not key or not value:
+            raise ValueError(f"{source}: invalid pin entry {stripped!r}; expected key = value")
+        if key in _RESERVED_KEYS:
+            continue
+        if key in artifacts:
+            raise ValueError(f"{source}: duplicate pin entry {key!r}")
+        artifacts[key] = value
+    return ref, artifacts
+
+
 def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
     """Peer ``name``'s pin and its source: the variable, else the pin file of the top source that holds one,
     else the pin file the peer ships, or ``None`` for a peer, a project's own, that no source pins. The variable
     wins whenever the environment holds it, empty or not, so the peer's form check fails on it rather than fly a
     pin the variable meant to replace.
 
+    Line 1 of a pin file is ``ref``. Later non-empty, non-comment ``key = value`` lines populate ``artifacts``,
+    skipping reserved metadata keys such as ``track``.
+
     Args:
         name: The peer's folder name, such as ``px4_sitl``.
         sources: The catalog sources the run loaded, in load order; none for a run handed its catalog.
 
+    Returns:
+        The resolved :class:`PeerPin`, or ``None`` when no source pins the peer.
+
     Raises:
         ValueError: Two installed packages ship a pin file for the peer and neither a project file nor the
-            variable picks one; the message names the peer and the packages.
+            variable picks one, or a pin file has a malformed or duplicate entry.
     """
     if (value := os.environ.get(variable(name))) is not None:
         return PeerPin(ref=value.strip(), source=variable(name))
@@ -80,8 +111,8 @@ def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
     source = holding[-1].path.parent / filename if holding else _PEERS / name / "pin.ref"
     if not source.is_file():
         return None
-    lines = source.read_text().splitlines()
-    return PeerPin(ref=lines[0].strip() if lines else "", source=str(source))
+    ref, artifacts = _parse_pin_file(source.read_text(), source)
+    return PeerPin(ref=ref, source=str(source), artifacts=artifacts)
 
 
 def check(sources: Sequence[CatalogSource], names: list[str]) -> None:

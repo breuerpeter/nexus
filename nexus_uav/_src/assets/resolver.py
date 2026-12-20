@@ -17,6 +17,7 @@ that ``newton.add_usd`` / Isaac Lab ``UsdFileCfg`` open in place, so one sha256 
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import shutil
@@ -140,21 +141,27 @@ def fetch(
     if dst.exists() and sha256_file(dst) == sha256:
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_name = tempfile.mkstemp(dir=dst.parent)
-    tmp = Path(tmp_name)
-    try:
-        if urllib.parse.urlparse(url).scheme == "s3":
-            os.close(tmp_fd)
-            _download_s3(url, tmp, timeout, credentials)
-        else:
-            with os.fdopen(tmp_fd, "wb") as out, urllib.request.urlopen(url, timeout=timeout) as resp:
-                shutil.copyfileobj(resp, out)
-        got = sha256_file(tmp)
-        if got != sha256:
-            raise ValueError(f"asset hash mismatch for {url}: expected {sha256}, got {got}")
-        os.replace(tmp, dst)
-    finally:
-        tmp.unlink(missing_ok=True)
+    # Serialize concurrent downloads per (sha256, filename) with bounded auxiliary names under NAME_MAX.
+    aux_tag = hashlib.sha256(dst.name.encode()).hexdigest()[:16]
+    with open(dst.parent / f".{aux_tag}.lock", "ab") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        if dst.exists() and sha256_file(dst) == sha256:
+            return dst
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{aux_tag}.", suffix=".tmp", dir=dst.parent)
+        tmp = Path(tmp_name)
+        try:
+            if urllib.parse.urlparse(url).scheme == "s3":
+                os.close(tmp_fd)
+                _download_s3(url, tmp, timeout, credentials)
+            else:
+                with os.fdopen(tmp_fd, "wb") as out, urllib.request.urlopen(url, timeout=timeout) as resp:
+                    shutil.copyfileobj(resp, out)
+            got = sha256_file(tmp)
+            if got != sha256:
+                raise ValueError(f"asset hash mismatch for {url}: expected {sha256}, got {got}")
+            os.replace(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
     return dst
 
 

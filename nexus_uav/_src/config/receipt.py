@@ -9,6 +9,7 @@ this module owns the *what*.
 from __future__ import annotations
 
 import pathlib
+from importlib import metadata as _metadata
 from typing import Any
 
 from pydantic import Field
@@ -17,6 +18,19 @@ from nexus_uav._src.peers.pins import PeerPin
 
 from .catalog import CatalogSource
 from .models import AssetRef, Runtime, _Base
+
+_RECEIPT_PACKAGES = ("mujoco-warp", "newton", "nexus-uav", "warp-lang")
+
+
+def installed_packages() -> dict[str, str]:
+    """Installed distribution versions of the simulation stack, sorted by distribution name."""
+    out: dict[str, str] = {}
+    for name in sorted(_RECEIPT_PACKAGES):
+        try:
+            out[name] = _metadata.version(name)
+        except _metadata.PackageNotFoundError:
+            continue
+    return out
 
 
 class TestedConfig(_Base):
@@ -49,6 +63,9 @@ class TestedConfig(_Base):
     scene_usd: AssetRef
     scene_start: tuple[float, float, float] | None = None  # scene-frame point placed at the world origin
     runtime: Runtime
+    # Installed distribution versions of the simulation stack recorded when resolve built this receipt;
+    # defaults to empty so deserializing an older receipt never fabricates the reader's versions.
+    packages: dict[str, str] = Field(default_factory=dict)
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2)

@@ -24,11 +24,12 @@ def _load_author_module():
     return mod
 
 
-def _assert_quad_stage(pxr, path: Path) -> None:
-    """Verify ``path`` uses primitives only and declares the expected rotors, sensors, and PX4 params."""
+def _assert_quad_stage(pxr, path: Path, mod=None) -> None:
+    """Verify ``path`` uses primitives only and matches the authored quad's physical and sensor declarations."""
     from nexus_uav._src.usd.reader import read_stage
     from nexus_uav._src.vehicle.rotors import rotors
 
+    mod = mod or _load_author_module()
     stage = pxr.Usd.Stage.Open(str(path))
     assert [p.GetPath() for p in stage.Traverse() if p.IsA(pxr.UsdGeom.Mesh)] == []
     assert len(rotors(path)) == 4
@@ -44,13 +45,41 @@ def _assert_quad_stage(pxr, path: Path) -> None:
         "NexusPx4SitlAPI",
     } <= set(by_schema)
     sitl = by_schema["NexusPx4SitlAPI"]
-    assert sitl["airframe"] == "iris"
-    assert "EKF2_MAG_TYPE=6" in sitl["params"]
+    assert sitl["airframe"] == mod.PX4_AIRFRAME
+    assert list(sitl["params"]) == list(mod.PX4_PARAMS)
+
+    # Body and rotor mass, inertia, placement, and propulsion constants match author_quad_vehicle.py.
+    cache = pxr.UsdGeom.XformCache()
+    body_prim = stage.GetPrimAtPath(mod.BODY_PATH)
+    body_mass = pxr.UsdPhysics.MassAPI(body_prim)
+    assert body_mass.GetMassAttr().Get() == pytest.approx(mod.BODY_MASS)
+    np.testing.assert_allclose(body_mass.GetDiagonalInertiaAttr().Get(), mod.BODY_INERTIA, atol=1e-6)
+    body_inv = cache.GetLocalToWorldTransform(body_prim).GetInverse()
+
+    decls_by_prim = {}
+    for prim_path, schema, attrs in data.declarations:
+        decls_by_prim.setdefault(prim_path, {})[schema] = attrs
+    for name, channel, pos, _ccw in mod.ROTORS:
+        rprim = stage.GetPrimAtPath(f"{mod.BODY_PATH}/{name}")
+        rmass = pxr.UsdPhysics.MassAPI(rprim)
+        assert rmass.GetMassAttr().Get() == pytest.approx(mod.ROTOR_MASS)
+        np.testing.assert_allclose(rmass.GetDiagonalInertiaAttr().Get(), mod.ROTOR_INERTIA, atol=1e-7)
+        rxf = cache.GetLocalToWorldTransform(rprim) * body_inv
+        np.testing.assert_allclose(rxf.ExtractTranslation(), pos, atol=1e-5)
+        rdecls = decls_by_prim[f"{mod.BODY_PATH}/{name}"]
+        assert rdecls["NexusEscAPI"]["channel"] == channel
+        assert rdecls["NexusEscAPI"]["bus_voltage"] == pytest.approx(mod.ESC_ATTRS["nexus:busVoltage"])
+        assert rdecls["NexusMotorAPI"]["kv"] == pytest.approx(mod.MOTOR_ATTRS["nexus:kv"])
+        assert rdecls["NexusMotorAPI"]["resistance"] == pytest.approx(mod.MOTOR_ATTRS["nexus:resistance"])
+        assert rdecls["NexusPropellerAPI"]["ct"] == pytest.approx(mod.PROPELLER_ATTRS["nexus:ct"])
+        assert rdecls["NexusPropellerAPI"]["cd"] == pytest.approx(mod.PROPELLER_ATTRS["nexus:cd"])
+    assert by_schema["NexusImuAPI"]["rate"] == pytest.approx(250.0)
+    assert by_schema["NexusImuAPI"]["acc_noise"] == pytest.approx(0.02)
+    assert by_schema["NexusMagAPI"]["rate"] == pytest.approx(100.0)
+    assert by_schema["NexusBaroAPI"]["rate"] == pytest.approx(50.0)
+    assert by_schema["NexusGpsAPI"]["rate"] == pytest.approx(30.0)
 
     # Strut endpoints embed inside both chassis (|y| <= 0.060, |z| <= 0.0225) and skids (|y| in [0.078, 0.092]).
-    cache = pxr.UsdGeom.XformCache()
-    body_prim = stage.GetPrimAtPath("/quad/Geometry/body_frd")
-    body_inv = cache.GetLocalToWorldTransform(body_prim).GetInverse()
     for side in ("left", "right"):
         for end in ("front", "rear"):
             prim = stage.GetPrimAtPath(f"/quad/Geometry/body_frd/strut_{side}_{end}")

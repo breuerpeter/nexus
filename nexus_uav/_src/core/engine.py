@@ -8,6 +8,8 @@ recording-sink streaming, and ``ExitStack`` teardown live in
 
 from __future__ import annotations
 
+import sys
+import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -326,10 +328,111 @@ class TickEngine:
             st.run(self.tick)
         return self.commit()
 
+    def _preload_cpu_modules(self) -> None:
+        """Compile Warp kernel modules owned or imported by device stages before peers attach on CPU."""
+        kernel_type = getattr(wp, "Kernel", None)
+        if kernel_type is None:
+            return
+        seen_ids: set[int] = set()
+        seen_mods: set[str] = set()
+        found_modules: dict[str, Any] = {}
+
+        def _add_wp_module(mod_obj: Any) -> None:
+            if mod_obj is not None and getattr(mod_obj, "kernels", None):
+                found_modules.setdefault(mod_obj.name, mod_obj)
+
+        def _scan_namespace(ns: dict[str, Any], pkg_root: str | None, *, mod_depth: int = 0) -> None:
+            for val in ns.values():
+                if isinstance(val, kernel_type):
+                    _add_wp_module(getattr(val, "module", None))
+                elif (
+                    mod_depth < 4
+                    and isinstance(val, types.ModuleType)
+                    and pkg_root
+                    and (val.__name__ == pkg_root or val.__name__.startswith(f"{pkg_root}."))
+                    and val.__name__ not in seen_mods
+                ):
+                    seen_mods.add(val.__name__)
+                    _scan_namespace(vars(val), pkg_root, mod_depth=mod_depth + 1)
+
+        def _collect_module(name: str | None) -> None:
+            if not isinstance(name, str) or name in seen_mods:
+                return
+            seen_mods.add(name)
+            py_mod = sys.modules.get(name)
+            if py_mod is None:
+                return
+            pkg_root = name.split(".", 1)[0] if "." in name else name
+            _scan_namespace(vars(py_mod), pkg_root)
+
+        def _collect_callable(fn: Any) -> None:
+            target = getattr(fn, "__func__", fn)
+            _collect_module(getattr(target, "__module__", None))
+            globs = getattr(target, "__globals__", None)
+            if isinstance(globs, dict):
+                mod_name = getattr(target, "__module__", "")
+                pkg_root = mod_name.split(".", 1)[0] if isinstance(mod_name, str) and mod_name else None
+                _scan_namespace(globs, pkg_root)
+            for cell in getattr(target, "__closure__", None) or ():
+                try:
+                    val = cell.cell_contents
+                except ValueError:
+                    continue
+                if isinstance(val, kernel_type):
+                    _add_wp_module(getattr(val, "module", None))
+                else:
+                    _collect(val, 1)
+
+        def _collect(obj: Any, depth: int = 0) -> None:
+            if obj is None or isinstance(obj, bool | int | float | str | bytes | dict | set):
+                return
+            if isinstance(obj, kernel_type):
+                _add_wp_module(getattr(obj, "module", None))
+                return
+            oid = id(obj)
+            if oid in seen_ids:
+                return
+            seen_ids.add(oid)
+            if callable(obj) and (hasattr(obj, "__globals__") or hasattr(obj, "__func__")):
+                _collect_callable(obj)
+            explicit = getattr(obj, "warp_modules", None)
+            if isinstance(explicit, list | tuple | set | frozenset):
+                for entry in explicit:
+                    if isinstance(entry, str):
+                        _add_wp_module(wp.get_module(entry))
+                    elif isinstance(entry, types.ModuleType):
+                        _add_wp_module(wp.get_module(entry.__name__))
+                    else:
+                        _add_wp_module(entry)
+            _collect_module(getattr(obj, "__module__", None))
+            if depth >= 4:
+                return
+            if isinstance(obj, list | tuple):
+                for item in obj:
+                    _collect(item, depth + 1)
+                return
+            attrs = getattr(obj, "__dict__", None)
+            if attrs is not None:
+                for val in attrs.values():
+                    _collect(val, depth + 1)
+
+        for seg in self.segments:
+            if seg.kind != "device":
+                continue
+            for st in seg.stages:
+                _collect(st.run)
+                owner = self.owners.get(id(st))
+                if owner is not None and owner is not self.physics:
+                    _collect(owner)
+
+        if found_modules:
+            wp.force_load(device=wp.get_device(), modules=list(found_modules.values()))
+
     def capture(self) -> None:
-        """Capture each device segment into a CUDA graph when running on a CUDA device."""
+        """Capture each device segment into a CUDA graph, or compile CPU Warp kernels before peers connect."""
         if not self.captured:
             self.graphs = None
+            self._preload_cpu_modules()
             return
         assert self.tick is not None
         wp.synchronize()  # complete the start before a capture opens

@@ -19,7 +19,7 @@ from .models import (
     Output,
     Runtime,
 )
-from .receipt import ResolvedLaunch, TestedConfig
+from .receipt import ResolvedLaunch, TestedConfig, installed_packages
 from .resolve import resolve
 
 __all__ = [
@@ -34,6 +34,7 @@ __all__ = [
     "Scene",
     "TestedConfig",
     "VehicleVariant",
+    "installed_packages",
     "load_catalog",
     "resolve",
 ]
