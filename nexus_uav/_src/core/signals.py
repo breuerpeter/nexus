@@ -74,8 +74,8 @@ class Signal:
 
     @property
     def num_envs(self) -> int:
-        """Leading batch axis size for a device signal, or ``1`` for a host signal."""
-        return self.shape[0] if self.device and self.shape else 1
+        """Leading batch axis size for a device signal or list of device signals, or ``1`` for a host signal."""
+        return self.shape[0] if (self.device or _device_list(self)) and self.shape else 1
 
     def read(self, env: int | None = None) -> Any:
         """Read the signal's value on the host, typed by the signal.
@@ -150,7 +150,7 @@ def as_env_ids(env_ids: Any, *, device: Any = None) -> wp.array | None:
         return None
     target = wp.get_device(device)
     if isinstance(env_ids, wp.array):
-        if env_ids.dtype == wp.int32 and env_ids.ndim == 1 and env_ids.device == target:
+        if env_ids.dtype == wp.int32 and env_ids.ndim == 1 and env_ids.is_contiguous and env_ids.device == target:
             return env_ids
         return wp.array(env_ids.numpy().astype(np.int32).reshape(-1), dtype=wp.int32, device=target)
     if hasattr(env_ids, "detach") and hasattr(env_ids, "int"):
@@ -207,12 +207,12 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object]] | 
             ``nexus:inputs:<signal>`` the vehicle authors, a body's or joint's prim among the targets.
 
     Raises:
-        ValueError: A device stage declares a host signal, a device signal has no shape or a leading axis
-            other than one, two components write one signal that a third reads through neither a connection
+        ValueError: A device stage declares a host signal, a device signal has no shape or a non-positive
+            axis, two components write one signal that a third reads through neither a connection
             nor a list, two connections name writers for an input of one value, a connection names a writer
-            that writes no such signal, a reader and its writer disagree on the type, a reader needs more of an
-            axis than its writer's buffer holds, or an input has neither a writer nor a default.
-            The message names both ends, or the stage or the reader and the signal.
+            that writes no such signal, a reader and its writer disagree on the type or leading batch axis,
+            a reader needs more of a trailing axis than its writer's buffer holds, or an input has neither
+            a writer nor a default. The message names both ends, or the stage or the reader and the signal.
     """
     writes, reads = _declared(ring)
     for written in writes.values():
@@ -240,8 +240,8 @@ def _declared(ring: list[Bound]) -> tuple[dict, dict]:
     """Every signal the ring's stages write and read, by name, each beside the stage that declares it.
 
     Raises:
-        ValueError: A device stage declares a host signal, or a device signal has no shape or a leading
-            axis other than one.
+        ValueError: A device stage declares a host signal, or a device signal has no shape or a
+            non-positive axis.
     """
     writes: dict[str, list[tuple[Bound, Signal]]] = {}
     reads: dict[str, list[tuple[Bound, Signal]]] = {}

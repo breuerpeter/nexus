@@ -21,8 +21,9 @@ newest row. The row of an Inertial Measurement Unit (IMU) holds `row["accel"]`, 
 joint's `row["q"]` and `row["qd"]`. `arrays()` gives one array per quantity.
 
 A script reads a signal's live value by the same path, typed by the signal:
-`sim.read("vehicle/body/body_frd").position`. A struct signal reads as one instance of its type, and
-a value signal as an array without its leading axis of one. A host signal, such as a camera's image,
+`sim.read("vehicle/body/body_frd").position`. In a single-vehicle run, a struct signal reads as one
+instance of its type, and a value signal drops its leading axis of one. Batched signals return all
+environments or slice one via `read(env=k)`. A host signal, such as a camera's image,
 reads as the object its writer wrote, though it keeps no history. `sim.time` is the sim time of the
 last tick.
 

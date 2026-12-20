@@ -118,6 +118,10 @@ def test_signal_wiring_allows_batched_shapes_and_validates_env_indexing() -> Non
         ]
     )
     assert writer.values.num_envs == 4 and ok_reader.values.buffer is writer.values.buffer
+    assert Signal("joints", list[wp.float32], shape=(4,)).num_envs == 4
+
+    with pytest.raises(ValueError, match=r"disagrees with physics\.num_envs"):
+        TickEngine(clock=Clock(0.01), physics=_BatchedPhysics(4), num_envs=8)
 
     with pytest.raises(IndexError, match="out of range"):
         writer.values.read(env=4)
@@ -145,9 +149,41 @@ def test_as_env_ids_accepts_none_sequences_numpy_warp_and_torch() -> None:
     for raw in ([1, 3], np.array([1, 3], dtype=np.int64), wp.array([1, 3], dtype=wp.int32)):
         ids = as_env_ids(raw, device="cpu")
         assert ids is not None and ids.dtype == wp.int32 and ids.numpy().tolist() == [1, 3]
+    strided = wp.array([0, 1, 2, 3], dtype=wp.int32, device="cpu")[::2]
+    assert not strided.is_contiguous
+    contig = as_env_ids(strided, device="cpu")
+    assert contig is not None and contig.is_contiguous and contig.numpy().tolist() == [0, 2]
     torch = pytest.importorskip("torch")
     t_ids = as_env_ids(torch.tensor([2, 0], dtype=torch.int64), device="cpu")
     assert t_ids is not None and t_ids.numpy().tolist() == [2, 0]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_reset_envs_runs_in_ring_order_substeps_before_tick_roles() -> None:
+    """reset_envs dispatches substep roles (command/actuator/force) before tick roles (sensor/controller)."""
+    order: list[str] = []
+
+    class _Tracked(Component):
+        def __init__(self, label: str) -> None:
+            self.name = label
+
+        def on_reset(self, env_ids=None) -> None:
+            order.append(self.name)
+
+        def stages(self) -> list[Stage]:
+            return [Stage(self.name, "device", lambda tick: None)]
+
+    engine = TickEngine(
+        clock=Clock(0.01),
+        physics=_BatchedPhysics(2),
+        commands=[_Tracked("cmd")],
+        actuators=[_Tracked("act")],
+        forces=[_Tracked("frc")],
+        sensors=[_Tracked("sns")],
+        controllers=[_Tracked("ctl")],
+    )
+    engine.reset_envs([0])
+    assert order == ["cmd", "act", "frc", "sns", "ctl"]
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -249,6 +285,7 @@ def test_batched_newton_physics_and_outputs_step_independently(device: str, tmp_
         assert (physics.num_envs, physics.outputs.num_envs, physics.articulated) == (num_envs, num_envs, True)
         assert physics.model.nexus.geodetic_origin.numpy().shape[0] >= num_envs
         assert np.all(physics.model.nexus.geodetic_origin.numpy()[:num_envs, 0] > 40.0)
+        np.testing.assert_allclose(physics.model.gravity.numpy()[:num_envs, 2], -9.81, atol=1e-4)
         with pytest.raises(ValueError, match="world_count"):
             NewtonPhysics(model=physics.model, cfg=cfg, num_envs=2)
         if device == "cpu":
@@ -256,7 +293,7 @@ def test_batched_newton_physics_and_outputs_step_independently(device: str, tmp_
                 NewtonPhysics(model=physics.model, cfg=cfg, use_mujoco_cpu=True)
 
         body_indices = physics.outputs._bodies[physics.base_index][1]
-        lifts = np.array([0.0, 15.0, 30.0, 45.0], dtype=np.float32)
+        lifts = np.array([0.0, 60.0, 150.0, 220.0], dtype=np.float32)
         rec = Recorder(staging=8)
         runner = SessionRunner(
             clock=Clock(0.004),
@@ -265,14 +302,134 @@ def test_batched_newton_physics_and_outputs_step_independently(device: str, tmp_
             sensors=[],
             controllers=[],
             recorder=rec,
-            max_steps=12,
+            max_steps=18,
         )
         assert runner.num_envs == num_envs
-        runner.run()
+        try:
+            for _ in range(12):
+                assert runner.step() is True
+            pos = rec.histories[f"vehicle/body/{physics.base_body}"].arrays()["position"]
+            assert pos.shape == (13, num_envs, 3)
+            # World spacing preserved at start (t=0) and distinct Z lifts diverge across environments.
+            assert np.linalg.norm(pos[0, 1, :2] - pos[0, 0, :2]) == pytest.approx(4.0, abs=1e-4)
+            z_final = pos[-1, :, 2]
+            assert z_final[3] > z_final[2] > z_final[1] > z_final[0]
 
-        pos = rec.histories[f"vehicle/body/{physics.base_body}"].arrays()["position"]
-        assert pos.shape == (13, num_envs, 3)
-        # World spacing preserved at start (t=0) and distinct Z lifts diverge across environments.
-        assert np.linalg.norm(pos[0, 1, :2] - pos[0, 0, :2]) == pytest.approx(4.0, abs=1e-4)
-        z_final = pos[-1, :, 2]
-        assert z_final[3] > z_final[2] > z_final[1] > z_final[0]
+            # Partial physics reset restores envs 1 & 3 on captured buffers while envs 0 & 2 continue unchanged.
+            z_before = physics.state0.body_q.numpy()[body_indices.numpy(), 2].copy()
+            v_before = physics.state0.body_qd.numpy()[body_indices.numpy(), 2].copy()
+            runner.reset_envs([1, 3])
+            z_after = physics.state0.body_q.numpy()[body_indices.numpy(), 2]
+            v_after = physics.state0.body_qd.numpy()[body_indices.numpy(), 2]
+            np.testing.assert_allclose(z_after[[1, 3]], [pos[0, 1, 2], pos[0, 3, 2]], atol=1e-5)
+            np.testing.assert_allclose(v_after[[1, 3]], [0.0, 0.0], atol=1e-5)
+            np.testing.assert_allclose(z_after[[0, 2]], z_before[[0, 2]], atol=1e-6)
+            np.testing.assert_allclose(v_after[[0, 2]], v_before[[0, 2]], atol=1e-6)
+
+            for _ in range(6):
+                assert runner.step() is True
+            assert runner.step() is False
+        finally:
+            runner.close()
+
+        pos_all = rec.histories[f"vehicle/body/{physics.base_body}"].arrays()["position"]
+        assert pos_all.shape == (19, num_envs, 3)
+        # Env 0 kept falling monotonically across reset; env 2 kept climbing; env 3 restarted near z=5.0.
+        assert pos_all[-1, 0, 2] < z_before[0]
+        assert pos_all[-1, 2, 2] > z_before[2]
+        assert abs(pos_all[13, 3, 2] - pos[0, 3, 2]) < 0.05 and pos_all[-1, 3, 2] > pos[0, 3, 2]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_outputs_rejects_unequal_per_world_body_counts() -> None:
+    """Outputs rejects worlds with mismatched body counts instead of falling back to contiguous slicing."""
+    from types import SimpleNamespace
+
+    from nexus_uav._src.physics.outputs import Outputs
+
+    fake_model = SimpleNamespace(
+        world_count=2,
+        device=wp.get_device("cpu"),
+        body_label=["b0", "b1", "b2", "b3"],
+        body_world=wp.array([0, 0, 0, 1], dtype=wp.int32, device="cpu"),
+        joint_count=0,
+    )
+    with pytest.raises(ValueError, match="same positive number"):
+        Outputs(fake_model, SimpleNamespace(joint_q=None))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_replicated_free_single_body_and_unrelated_free_scene_body() -> None:
+    """Single-body free joints sync with body_q, and articulated placement leaves unrelated free objects alone."""
+    newton = pytest.importorskip("newton")
+    from nexus_uav._src.physics import NewtonPhysics
+
+    # Case 1: two replicated single-body vehicles with free root joints.
+    vb = newton.ModelBuilder()
+    b = vb.add_link(label="/vehicle/body")
+    vb.add_shape_box(b, hx=0.1, hy=0.1, hz=0.05)
+    j = vb.add_joint_free(b, label="/vehicle/free")
+    vb.add_articulation([j])
+    mb = newton.ModelBuilder()
+    mb.replicate(vb, 2, spacing=(4.0, 0.0, 0.0))
+    cfg = {"physics": {"dt": 0.004, "solver": "mujoco", "contacts": False, "spawn": {"pos": [0.0, 0.0, 5.0]}}}
+    phys = NewtonPhysics(model=mb.finalize(), cfg=cfg)
+    rec = Recorder(staging=8)
+    SessionRunner(clock=Clock(0.004), physics=phys, sensors=[], controllers=[], recorder=rec, max_steps=2).run()
+    body_z = rec.histories["vehicle/body/body"].arrays()["position"][:, :, 2]
+    joint_z = rec.histories["vehicle/joints/free"].arrays()["q"][:, :, 2]
+    np.testing.assert_allclose(body_z[0], [5.0, 5.0], atol=1e-5)
+    np.testing.assert_allclose(joint_z[0], [5.0, 5.0], atol=1e-5)
+    np.testing.assert_allclose(body_z[-1], joint_z[-1], atol=1e-5)
+
+    # Case 2: articulated vehicle at z=1 plus an unrelated free box at z=0.
+    mb2 = newton.ModelBuilder()
+    base = mb2.add_link(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label="/drone/body")
+    mb2.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05)
+    j_root = mb2.add_joint_free(base, label="/drone/root")
+    arm = mb2.add_link(xform=wp.transform((0.2, 0.0, 1.0), wp.quat_identity()), label="/drone/arm")
+    mb2.add_shape_box(arm, hx=0.05, hy=0.05, hz=0.02)
+    j_hinge = mb2.add_joint_revolute(parent=base, child=arm, axis=(0.0, 0.0, 1.0), label="/drone/hinge")
+    mb2.add_articulation([j_root, j_hinge])
+    box = mb2.add_link(xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()), label="/scene/box")
+    mb2.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
+    j_box = mb2.add_joint_free(box, label="/scene/box_free")
+    mb2.add_articulation([j_box])
+    phys2 = NewtonPhysics(model=mb2.finalize(), cfg=cfg, base_index=0)
+    state = phys2.reset()
+    bq = state.body_q.numpy()
+    assert bq[0, 2] == pytest.approx(5.0, abs=1e-5)
+    assert bq[2, 2] == pytest.approx(0.0, abs=1e-5)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rerun_sink_records_env0_body_transform_and_trail_for_prefixed_replicas(tmp_path) -> None:
+    """RerunRecordingSink maps multi-world replicas with distinct prefixes to env-0 keys and poses."""
+    newton = pytest.importorskip("newton")
+    rr = pytest.importorskip("rerun")
+    from nexus_uav._src.logging import RerunRecordingSink
+    from nexus_uav._src.physics import NewtonPhysics
+
+    mb = newton.ModelBuilder()
+    for env in range(2):
+        mb.begin_world()
+        body = mb.add_link(xform=wp.transform((env * 4.0, 0.0, 0.5), wp.quat_identity()), label=f"/env{env}/body")
+        mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        j = mb.add_joint_free(body, label=f"/env{env}/root")
+        mb.add_articulation([j])
+        mb.end_world()
+    cfg = {"physics": {"dt": 0.004, "solver": "mujoco", "contacts": False, "spawn": {"pos": [0.0, 0.0, 5.0]}}}
+    phys = NewtonPhysics(model=mb.finalize(), cfg=cfg)
+    rrd = tmp_path / "batched.rrd"
+    sink = RerunRecordingSink(phys.model, base=phys.base_index, serve=False, record_to_rrd=str(rrd))
+    assert sink._body_labels == ["body"]
+    assert all(int(p) == 0 for b in sink._batches if not b.static for p in b.parents)
+    SessionRunner(
+        clock=Clock(0.004), physics=phys, sensors=[], controllers=[], sink=sink, recorder=Recorder(), max_steps=3
+    ).run()
+
+    reader = rr.chunk.RrdReader(str(rrd)) if hasattr(rr, "chunk") else rr.experimental.RrdReader(str(rrd))
+    entities = {c.entity_path for c in reader.stream()} if hasattr(reader, "stream") else set()
+    if not entities and hasattr(reader, "all_chunks"):
+        entities = {c.entity_path for c in reader.all_chunks()}
+    assert "/sim/vehicle/body" in entities and "/sim/vehicle/trajectory" in entities

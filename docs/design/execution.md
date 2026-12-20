@@ -45,11 +45,13 @@ signals it reads and the signals it writes, so a component's inputs and outputs 
 stages.
 
 A signal's type fixes where its buffer lives. A signal whose type is a Warp struct or a Warp value type,
-such as `wp.float32`, lives on the device: its buffer is a Warp array whose leading axis is one. Device
+such as `wp.float32`, lives on the device: its buffer is a Warp array with leading batch axis `N >= 1`,
+which is one for single-vehicle runs or the environment count for batched runs. Device
 stages read and write it in their kernels. A host stage writes it in place between graph replays and
-reads it with a copy. The copy takes the signal's type: a struct reads as one instance of its type,
-`read().position`, and a value type as an array without the leading axis. Any other type is a host
-type, whose buffer holds one object. Core ships the types of the values between
+reads it with a copy. When `N == 1` or `read(env=k)` selects one environment, a struct reads as one
+instance of its type, `read().position`, and a value type reads as an array without the leading axis.
+When `N > 1` and `env=None`, `read()` returns a list of `N` struct instances or an `(N, ...)` array.
+Any other type is a host type, whose buffer holds one object. Core ships the types of the values between
 [roles](concepts.md#role):
 
 - The controls, the per-actuator commands a controller writes and the command elements read, are a row
@@ -102,12 +104,12 @@ too, when its type lives on the device: it takes one device buffer per writer. A
 it takes until its writer first writes, and an input that no component writes reads its default. The run
 stops before any stage runs, with an error that names both ends, when:
 
-- a reader and its writer disagree on the type
-- a reader needs more of an axis than its writer's buffer holds. A reader reads the leading part of a
+- a reader and its writer disagree on the type or leading batch axis
+- a reader needs more of a trailing axis than its writer's buffer holds. A reader reads the leading part of a
   wider buffer, as the rotors read the first four of the 16 controls PX4 sends
 - an input has no writer, and its component gives no default
 - a device stage declares a host signal
-- a device signal has no shape, or a leading axis other than one
+- a device signal has no shape, or a non-positive axis
 - two components write one signal that a third reads through neither a connection nor a list
 - a connection names a prim whose component writes no such signal
 - a guidance or a controller reads the estimate, and the run has no estimator to write it
@@ -180,8 +182,9 @@ determinism.** On `--device cuda`, Newton's contact and constraint solver steps 
 normally accumulates forces with race-dependent floating-point atomic adds. Setting `wp.config.deterministic = wp.DeterministicMode.RUN_TO_RUN`, or passing
 `deterministic=wp.DeterministicMode.RUN_TO_RUN` to the internal `NewtonPhysics` constructor, enables Warp 1.20
 deterministic reductions and `mujoco-warp`'s deterministic mode so repeated CUDA runs match bit for bit at the
-cost of extra step latency. On `--device cpu`, Newton's `SolverMuJoCo` enables `use_mujoco_cpu=True` and steps
-native float64 `MuJoCo-C` alongside serial Warp CPU kernels, which is bit-exact across CPU runs. The CI
+cost of extra step latency. On `--device cpu`, Newton's `SolverMuJoCo` enables `use_mujoco_cpu=True` for
+single-world models and steps native float64 `MuJoCo-C` alongside serial Warp CPU kernels, which is bit-exact
+across CPU runs. Multi-world CPU models default to `mujoco-warp`. The CI
 determinism gate runs on CPU twice and asserts a bit-exact match. Comparisons between float64 `MuJoCo-C` and
 float32 `mujoco-warp` on CPU against the recorded baseline, and GPU CI runs on CUDA `mujoco-warp`, assert
 tolerance-bounded agreement.

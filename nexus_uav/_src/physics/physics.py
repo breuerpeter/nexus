@@ -49,6 +49,7 @@ import warp as wp
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Stage
 from nexus_uav._src.core.labels import leaf_keys
+from nexus_uav._src.core.signals import as_env_ids
 
 from ..scene import world
 from ..scene.ingest import add_scene  # ingestion only: the handlers are the renderer's side
@@ -93,9 +94,10 @@ def make_solver(
 
     Returns:
         tuple[newton.solvers.SolverBase, bool]: ``(solver, needs_newton_contacts)``. For ``mujoco``, when
-        ``use_mujoco_cpu`` is ``None`` it enables native float64 MuJoCo-C on CPU whenever ``use_mujoco_contacts``
-        is ``True`` (and uses ``mujoco-warp`` when ``use_mujoco_contacts`` is ``False`` or on CUDA),
-        ``deterministic`` configures Warp 1.20 deterministic execution for ``mujoco-warp``
+        ``use_mujoco_cpu`` is ``None`` it enables native float64 MuJoCo-C on CPU for single-world models
+        when ``use_mujoco_contacts`` is ``True``, and uses ``mujoco-warp`` for multi-world models, when
+        ``use_mujoco_contacts`` is ``False``, or on CUDA. ``deterministic`` configures Warp 1.20
+        deterministic execution for ``mujoco-warp``
         (``wp.DeterministicMode.RUN_TO_RUN`` or ``None`` to inherit ``wp.config.deterministic``), and
         ``needs_newton_contacts`` is ``not use_mujoco_contacts``. ``semi_implicit`` and ``featherstone`` are the
         gradient-capable integrators used by the differentiable design-optimization rollout; all expose the same
@@ -177,6 +179,7 @@ class NewtonPhysics:
             if num_envs is not None and num_envs > 1:
                 vehicle_builder = newton.ModelBuilder()
                 vehicle_usd.build(vehicle_builder)
+                vehicle_builder.gravity = (0.0, 0.0, -GRAVITY)
                 spacing = tuple(float(v) for v in env_spacing)
                 builder.replicate(vehicle_builder, num_envs, spacing=spacing)
             else:
@@ -234,11 +237,15 @@ class NewtonPhysics:
         self.set_base_index(base_index)
         logger.info(f"control dim {self.model.joint_dof_count}")
 
-        # Optional initial joint velocities [rad/s or m/s] keyed by velocity degree-of-freedom index,
+        # Optional initial joint velocities [rad/s or m/s] keyed by model velocity degree-of-freedom index,
         # applied by free-flight articulated spawns (for example equilibrium rotor spin-up).
         self._initial_joint_qd: dict[int, float] = {}
         if initial_joint_qd is not None:
             self.set_initial_joint_qd(initial_joint_qd)
+        self._init_body_q: np.ndarray | None = None
+        self._init_body_qd: np.ndarray | None = None
+        self._init_joint_q: np.ndarray | None = None
+        self._init_joint_qd: np.ndarray | None = None
 
     def set_base_index(self, index: int) -> None:
         """Select the base body slot and update ``base_body``."""
@@ -272,7 +279,65 @@ class NewtonPhysics:
             self._spawn_articulated()
         else:
             self._spawn_single_body()
+        self._snapshot_initial_state()
         return self.state0
+
+    def _snapshot_initial_state(self) -> None:
+        """Cache post-reset host copies of state buffers so ``on_reset`` can restore selected environments."""
+        self._init_body_q = self.state0.body_q.numpy().copy()
+        self._init_body_qd = self.state0.body_qd.numpy().copy()
+        if getattr(self.state0, "joint_q", None) is not None:
+            self._init_joint_q = self.state0.joint_q.numpy().copy()
+            self._init_joint_qd = self.state0.joint_qd.numpy().copy()
+        else:
+            self._init_joint_q = None
+            self._init_joint_qd = None
+
+    def on_reset(self, env_ids=None) -> None:
+        """Restore indexed environments in place on ``state0`` without altering unselected environments."""
+        ids = as_env_ids(env_ids, device="cpu")
+        if ids is None:
+            target_envs = list(range(self.num_envs))
+        else:
+            target_envs = ids.numpy().tolist()
+            for e in target_envs:
+                if not (0 <= e < self.num_envs):
+                    raise IndexError(f"env index {e} out of range for num_envs={self.num_envs}")
+        if not target_envs:
+            return
+        if self._init_body_q is None:
+            self.reset()
+            return
+        bq = self.state0.body_q.numpy().copy()
+        bqd = self.state0.body_qd.numpy().copy()
+        bf = self.state0.body_f.numpy().copy()
+        for _, body_indices in self.outputs._bodies:
+            idxs = body_indices.numpy()
+            for e in target_envs:
+                b = int(idxs[e])
+                bq[b] = self._init_body_q[b]
+                bqd[b] = self._init_body_qd[b]
+                bf[b] = 0.0
+        self.state0.body_q.assign(bq)
+        self.state0.body_qd.assign(bqd)
+        self.state0.body_f.assign(bf)
+        if self._init_joint_q is not None and getattr(self.state0, "joint_q", None) is not None:
+            jq = self.state0.joint_q.numpy().copy()
+            jqd = self.state0.joint_qd.numpy().copy()
+            jf = self.control.joint_f.numpy().copy() if self.control is not None else None
+            for _, q_starts, nq, qd_starts, nqd in self.outputs._joints:
+                qs = q_starts.numpy()
+                qds = qd_starts.numpy()
+                for e in target_envs:
+                    q0, qd0 = int(qs[e]), int(qds[e])
+                    jq[q0 : q0 + nq] = self._init_joint_q[q0 : q0 + nq]
+                    jqd[qd0 : qd0 + nqd] = self._init_joint_qd[qd0 : qd0 + nqd]
+                    if jf is not None:
+                        jf[qd0 : qd0 + nqd] = 0.0
+            self.state0.joint_q.assign(jq)
+            self.state0.joint_qd.assign(jqd)
+            if jf is not None and self.control is not None:
+                self.control.joint_f.assign(jf)
 
     def clear_forces(self, state) -> None:
         """Zero the forces the substep's elements accumulate: the bodies' wrenches in ``state`` and the joints'
@@ -304,29 +369,34 @@ class NewtonPhysics:
             Stage("state", "device", lambda tick: self.outputs.write(tick.state), writes=self.outputs.signals),
         ]
 
-    def _free_root_joints(self) -> list[int]:
-        """Return indices of all free root joints in the model, in model order."""
+    def _base_indices(self) -> list[int]:
+        """Return each environment's base body index in environment order."""
+        if 0 <= self.base_index < len(self.outputs._bodies):
+            return self.outputs._bodies[self.base_index][1].numpy().tolist()
+        return [self.base_index]
+
+    def _base_free_joints(self) -> list[int]:
+        """Return each environment's free root joint driving its vehicle base body, in environment order."""
         if self.model.joint_count == 0:
             return []
         parents = self.model.joint_parent.numpy()
+        children = self.model.joint_child.numpy()
         types = self.model.joint_type.numpy()
         free = int(newton.JointType.FREE)
-        return [j for j in range(len(parents)) if int(parents[j]) == -1 and int(types[j]) == free]
+        by_child = {int(children[j]): j for j in range(len(parents)) if int(parents[j]) == -1 and int(types[j]) == free}
+        return [by_child[b] for b in self._base_indices() if b in by_child]
 
     def _spawn_single_body(self) -> None:
         """Place single rigid bodies, in maximal coords, in free flight at ``spawn['pos']``, zero velocity.
         ``attitude`` ``'flip'`` applies the 180°-about-X, ``[1,0,0,0]`` as an x, y, z, w quaternion, that flips
         an FRD body, body +z down, upright in the world, so thrust along −body z goes to world +z: the
-        standard framework placement for FRD vehicles.
+        standard framework placement for FRD vehicles. Synchronizes generalized coordinates when free root
+        joints drive those bodies.
         """
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
         bq = self.state0.body_q.numpy()
         target = np.asarray(self.spawn_cfg["pos"], dtype=bq.dtype)
-        indices = (
-            self.outputs._bodies[self.base_index][1].numpy().tolist()
-            if 0 <= self.base_index < len(self.outputs._bodies)
-            else list(range(self.num_envs))
-        )
+        indices = self._base_indices()
         origin = bq[indices[0], 0:3].copy()
         flip = self.spawn_cfg.get("attitude", "flip") == "flip"
         for idx in indices:
@@ -338,6 +408,21 @@ class NewtonPhysics:
         for idx in indices:
             bqd[idx, :] = 0.0
         self.state0.body_qd.assign(bqd)
+        free_roots = self._base_free_joints()
+        if free_roots and getattr(self.state0, "joint_q", None) is not None:
+            jq = self.model.joint_q.numpy().copy()
+            jqd = self.model.joint_qd.numpy().copy()
+            q_starts = self.model.joint_q_start.numpy()
+            qd_starts = self.model.joint_qd_start.numpy()
+            children = self.model.joint_child.numpy()
+            for root in free_roots:
+                child = int(children[root])
+                q0, qd0 = int(q_starts[root]), int(qd_starts[root])
+                jq[q0 : q0 + 7] = bq[child, 0:7]
+                jqd[qd0 : qd0 + 6] = 0.0
+            self.state0.joint_q.assign(jq)
+            self.state0.joint_qd.assign(jqd)
+            newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
 
     def _spawn_articulated(self) -> None:
         """Place the articulated vehicle, in generalized coords, in free flight at ``spawn['pos']``, keeping
@@ -347,7 +432,7 @@ class NewtonPhysics:
         """
         jq = self.model.joint_q.numpy().copy()
         jqd = self.model.joint_qd.numpy().copy()
-        free_roots = self._free_root_joints()
+        free_roots = self._base_free_joints()
         if free_roots:
             q_starts = self.model.joint_q_start.numpy()
             origin = jq[int(q_starts[free_roots[0]]) : int(q_starts[free_roots[0]]) + 3].copy()
@@ -355,8 +440,6 @@ class NewtonPhysics:
             for root in free_roots:
                 q0 = int(q_starts[root])
                 jq[q0 : q0 + 3] = target + (jq[q0 : q0 + 3] - origin)
-        else:
-            jq[0:3] = self.spawn_cfg["pos"]
         jqd[:] = 0.0
         for d, velocity in self._initial_joint_qd.items():
             jqd[d] = velocity
@@ -371,11 +454,7 @@ class NewtonPhysics:
         """
         if self.collision_pipeline is not None and self.contacts is None:
             self.contacts = self.collision_pipeline.contacts()
-        base_indices = (
-            self.outputs._bodies[self.base_index][1].numpy().tolist()
-            if 0 <= self.base_index < len(self.outputs._bodies)
-            else [self.base_index]
-        )
+        base_indices = self._base_indices()
         linear_vel = float("inf")
         for i in range(STABILIZE_MAX_STEPS):
             self.state0.clear_forces()

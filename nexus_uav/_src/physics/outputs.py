@@ -78,9 +78,12 @@ def _env_groups(total: int, worlds: np.ndarray | None, num_envs: int, world_coun
             if 0 <= wi < num_envs:
                 per_world[wi].append(i)
         counts = {len(bucket) for bucket in per_world}
-        if len(counts) == 1 and 0 not in counts:
-            per_env = len(per_world[0])
-            return [[per_world[w][slot] for w in range(num_envs)] for slot in range(per_env)]
+        if len(counts) != 1 or 0 in counts:
+            raise ValueError(
+                f"each world must hold the same positive number of {kind}s; got {[len(b) for b in per_world]}"
+            )
+        per_env = len(per_world[0])
+        return [[per_world[w][slot] for w in range(num_envs)] for slot in range(per_env)]
     if total % num_envs != 0:
         raise ValueError(f"{total} {kind}s do not divide evenly across {num_envs} environments")
     per_env = total // num_envs
