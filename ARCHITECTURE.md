@@ -15,7 +15,7 @@ Read [architecture](docs/design/architecture.md), [concepts](docs/design/concept
 
 ## Planned target architecture
 
-Items not marked **Today** aren't on `main` yet. Don't write `FaultTable` or `LinkFaultRelay` before their wave lands.
+Items not marked **Today** aren't on `main` yet. Don't write `FaultTable` before its wave lands.
 
 ```text
 Layer 3: External apps, hardware, CI, session runners
@@ -44,7 +44,7 @@ Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Is
 2. **Unified `BuildContext`:** live today, feeding `Component.from_usd(ctx, attrs)` from one Universal Scene Description (USD) stage open, with vehicle-free `NewtonPhysics` and split `TickEngine`/`SessionRunner`.
 3. **Camera and LiDAR rendering:** `TestCameraSensor` is a CPU stand-in component in the sensor role, live today. The second renderer is one adapter around Newton's `SensorCamera`, and `OptiX` is its `backend` argument. Extract a protocol once two adapters exist and show what they share.
 4. **`RecordingSink` protocol:** live today, decoupling `SessionRunner` and sensors from Rerun while headless runs accept `sink=None`. Wave 1 adds `nexus.sinks`, and recordings keep bounded size per second per `#267` with no dropped rows.
-5. **Six-plane fault rule:** originate physical and link faults via `FaultTable` and `LinkFaultRelay` in Wave 1, and firmware faults in PX4 via `MAV_CMD_INJECT_FAILURE`. Neither side translates the other.
+5. **Six-plane fault rule:** originate link faults via `LinkFaultRelay`, live today, physical faults via `FaultTable` in its wave, and firmware faults in PX4 via `MAV_CMD_INJECT_FAILURE`. Neither side translates the other.
 6. **USD versus run arguments:** ask whether the line stays true if the same vehicle flies in another run. Vehicle USD declares the autopilot and wiring, naming the part rather than SITL. Run arguments choose pinned SITL, local checkout, external PX4, or replay with parameters, writing no temporary USD layers.
 
 ### Adopt, wrap, own posture
@@ -69,6 +69,6 @@ Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Is
 ## Migration waves
 
 - **Wave 0, unblock:** Kit retirement, lean agent docs, CPU `use_mujoco_cpu=True`, and the Newton `1.9.0`, `warp-lang 1.20.1`, `ovnewton 0.3.0`, `ovrtx 0.7`, and `isaaclab 3.1.0` upgrades landed with no `nexus-rl` overrides.
-- **Wave 1, core contracts:** `TestCameraSensor`, `RecordingSink`, `BuildContext`, vehicle-free `NewtonPhysics`, and `TickEngine`/`SessionRunner` landed. Next: `nexus.sinks`, `FaultTable`, `LinkFaultRelay`, `(N,)` batching, open-loop rollout on `quad` per `#473`, and peer SDK.
+- **Wave 1, core contracts:** `TestCameraSensor`, `RecordingSink`, `BuildContext`, vehicle-free `NewtonPhysics`, `TickEngine`/`SessionRunner`, `(N,)` batching, open-loop rollout on `quad` per `#473`, and `LinkFaultRelay` landed. Next: `nexus.sinks`, `FaultTable`, and peer SDK.
 - **Wave 2, extras and CI:** move non-core dependencies into `nexus-uav` extras guarded by `.importlinter` and a base-only CI import job. Add the Newton `SensorCamera` adapter, companion modules, separate-lock [`nexus-rl/`](nexus-rl/), pinned `ty`, and three-tier `ci-gate`.
 - **Wave 3, flight-stack and companion:** land upstream PX4 `SimulatorMavlink` patches with no `uORB` sensor-injection fallback. Add run-argument peer selection without temporary USD layers, Robot Operating System (ROS) 2 `/clock` over `XrceAgent`, native host `Px4Sitl` debugging, and full companion wire-parity peers.

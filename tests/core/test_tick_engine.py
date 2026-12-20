@@ -416,7 +416,8 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
 
     import warp as wp
 
-    # Build a deeply nested package (5 components) plus a host-only controller in a module carrying a Warp kernel.
+    # Build a deeply nested package (5 components), a partial-bound kernel force, a custom physics kernel,
+    # and a host-only controller in a module carrying a Warp kernel.
     deep_pkg = tmp_path / "acme_lift_pkg" / "_src" / "vehicle" / "forces"
     deep_pkg.mkdir(parents=True)
     for parent_dir in (
@@ -429,16 +430,46 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
     (deep_pkg / "kernels.py").write_text(
         "import warp as wp\n@wp.kernel\ndef lift_kernel(out: wp.array(dtype=float)):\n    out[wp.tid()] = 1.0\n"
     )
+    (deep_pkg / "partial_kernels.py").write_text(
+        "import warp as wp\n@wp.kernel\ndef partial_kernel(out: wp.array(dtype=float)):\n    out[wp.tid()] = 2.0\n"
+    )
+    (deep_pkg / "custom_phys.py").write_text(
+        "import warp as wp\n"
+        "from nexus_uav._src.core.interfaces import Component, Stage\n"
+        "@wp.kernel\n"
+        "def custom_step_kernel(out: wp.array(dtype=float)):\n"
+        "    out[wp.tid()] = 3.0\n"
+        "class CustomPhysics(Component):\n"
+        "    name = 'physics'\n"
+        "    def reset(self): return None\n"
+        "    def stages(self):\n"
+        "        def step(tick):\n"
+        "            _ = custom_step_kernel\n"
+        "            return True\n"
+        "        return [\n"
+        "            Stage('clear', 'device', lambda tick: True),\n"
+        "            Stage('step', 'device', step),\n"
+        "            Stage('state', 'device', lambda tick: True),\n"
+        "        ]\n"
+    )
     (deep_pkg / "force.py").write_text(
+        "import functools\n"
         "import acme_lift_pkg._src.vehicle.forces.kernels\n"
         "from nexus_uav._src.core.interfaces import Component, Stage\n"
+        "def _run_with_kernel(kernel, tick):\n"
+        "    return kernel is not None\n"
         "class ExternalKernelForce(Component):\n"
         "    name = 'ext_lift'\n"
+        "    def __init__(self, extra_kernel):\n"
+        "        self._extra = extra_kernel\n"
         "    def stages(self):\n"
         "        def apply(tick):\n"
         "            _ = acme_lift_pkg._src.vehicle.forces.kernels.lift_kernel\n"
         "            return True\n"
-        "        return [Stage('lift', 'device', apply)]\n"
+        "        return [\n"
+        "            Stage('lift', 'device', apply),\n"
+        "            Stage('partial_lift', 'device', functools.partial(_run_with_kernel, self._extra)),\n"
+        "        ]\n"
     )
     (tmp_path / "acme_lift_pkg" / "host_only.py").write_text(
         "import warp as wp\n"
@@ -453,6 +484,8 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     force_mod = importlib.import_module("acme_lift_pkg._src.vehicle.forces.force")
+    partial_mod = importlib.import_module("acme_lift_pkg._src.vehicle.forces.partial_kernels")
+    phys_mod = importlib.import_module("acme_lift_pkg._src.vehicle.forces.custom_phys")
     host_mod = importlib.import_module("acme_lift_pkg.host_only")
     try:
         loaded: list[tuple[str, list[str]]] = []
@@ -463,8 +496,8 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
         monkeypatch.setattr(wp, "force_load", fake_force_load)
         engine = TickEngine(
             clock=_Clock(),
-            physics=_Physics(),
-            forces=[force_mod.ExternalKernelForce()],
+            physics=phys_mod.CustomPhysics(),
+            forces=[force_mod.ExternalKernelForce(partial_mod.partial_kernel)],
             controllers=[host_mod.HostOnlyController()],
         )
         engine.build()
@@ -474,6 +507,8 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
         assert loaded[0][0] == "cpu"
         assert "nexus_uav._src.core.clock" in loaded[0][1]
         assert "acme_lift_pkg._src.vehicle.forces.kernels" in loaded[0][1]
+        assert "acme_lift_pkg._src.vehicle.forces.partial_kernels" in loaded[0][1]
+        assert "acme_lift_pkg._src.vehicle.forces.custom_phys" in loaded[0][1]
         assert "acme_lift_pkg.host_only" not in loaded[0][1]
     finally:
         for name in list(sys.modules):

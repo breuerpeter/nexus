@@ -38,10 +38,10 @@ class SerialLink:
         try:
             for _ in range(2):
                 master, slave = os.openpty()
-                tty.setraw(slave)
-                os.set_blocking(master, False)
                 self._masters.append(master)
                 self._slaves.append(slave)
+                tty.setraw(slave)
+                os.set_blocking(master, False)
                 ends.append(os.ttyname(slave))
             self.ends: tuple[str, str] = (ends[0], ends[1])
             self.relay = relay if relay is not None else LinkFaultRelay(name=self.name)

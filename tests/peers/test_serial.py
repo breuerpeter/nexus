@@ -211,3 +211,170 @@ def test_link_fault_relay_rejects_invalid_parameters():
     for bad_rate in (1.5, -0.1, math.nan, math.inf, True, "0.5"):
         with pytest.raises(ValueError, match=r"\[0\.0, 1\.0\]"):
             relay.set_drop_rate(bad_rate)  # type: ignore[arg-type]
+
+
+def test_link_fault_relay_udp_rejects_spoofed_sender_and_preserves_delayed_reply_recipient():
+    """Connected remote User Datagram Protocol (UDP) socket rejects unrelated senders and keeps delayed replies bound."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(2.0)
+    server_addr = server.getsockname()
+
+    client_a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    spoofer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_a.bind(("127.0.0.1", 0))
+    client_b.bind(("127.0.0.1", 0))
+    spoofer.bind(("127.0.0.1", 0))
+    client_a.settimeout(2.0)
+    client_b.settimeout(0.25)
+
+    try:
+        with LinkFaultRelay.udp(server_addr) as relay:
+            assert relay.local_addr is not None
+            client_a.sendto(b"from-a", relay.local_addr)
+            req, relay_right_addr = server.recvfrom(4096)
+            assert req == b"from-a"
+
+            # Connected remote socket drops datagrams from unrelated senders.
+            spoofer.sendto(b"spoofed", relay_right_addr)
+            client_a.settimeout(0.15)
+            with pytest.raises(TimeoutError):
+                client_a.recvfrom(4096)
+            client_a.settimeout(2.0)
+
+            # Queue a delayed reply for client A, then have client B send before the delay expires.
+            relay.set_delay_ms(140.0)
+            server.sendto(b"reply-for-a", relay_right_addr)
+            time.sleep(0.03)
+            client_b.sendto(b"from-b", relay.local_addr)
+
+            assert client_a.recvfrom(4096)[0] == b"reply-for-a"
+            with pytest.raises(TimeoutError):
+                client_b.recvfrom(4096)
+    finally:
+        server.close()
+        client_a.close()
+        client_b.close()
+        spoofer.close()
+
+
+def test_link_fault_relay_udp_bidirectional_drops_are_independent_per_direction():
+    """Simultaneous bidirectional traffic under a fixed seed reproduces both drop sets independently."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server_addr = server.getsockname()
+
+    def _run_both_ways(seed: int) -> tuple[list[bytes], list[bytes]]:
+        to_server: list[bytes] = []
+        to_client: list[bytes] = []
+        with LinkFaultRelay.udp(server_addr, seed=seed) as relay:
+            assert relay.local_addr is not None
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client.settimeout(2.0)
+            server.settimeout(2.0)
+            try:
+                client.sendto(b"init", relay.local_addr)
+                _, relay_right_addr = server.recvfrom(4096)
+
+                relay.set_drop_rate(0.5)
+                for idx in range(20):
+                    client.sendto(f"c2s-{idx:02d}".encode(), relay.local_addr)
+                    server.sendto(f"s2c-{idx:02d}".encode(), relay_right_addr)
+                    time.sleep(0.005)
+                time.sleep(0.05)
+
+                server.settimeout(0.12)
+                while True:
+                    try:
+                        to_server.append(server.recvfrom(4096)[0])
+                    except TimeoutError:
+                        break
+                client.settimeout(0.12)
+                while True:
+                    try:
+                        to_client.append(client.recvfrom(4096)[0])
+                    except TimeoutError:
+                        break
+            finally:
+                client.close()
+        return to_server, to_client
+
+    try:
+        run_one = _run_both_ways(seed=4242)
+        run_two = _run_both_ways(seed=4242)
+    finally:
+        server.close()
+
+    assert run_one == run_two
+    assert 0 < len(run_one[0]) < 20
+    assert 0 < len(run_one[1]) < 20
+
+
+def test_link_fault_relay_blocking_socketpair_backpressure_cut_and_half_close():
+    """Blocking stream sockets don't stall reverse traffic, ``stop()``, or delayed half-close drains."""
+    left_app, left_relay = socket.socketpair()
+    right_relay, right_app = socket.socketpair()
+    try:
+        # Shrink buffers so a stalled right_app fills the pipe quickly.
+        for sock in (left_relay, right_relay, left_app, right_app):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        left_app.settimeout(2.0)
+        right_app.settimeout(2.0)
+
+        with LinkFaultRelay(left_relay, right_relay) as relay:
+            # Fill right_relay -> right_app without draining right_app.
+            left_app.settimeout(0.2)
+            try:
+                for _ in range(32):
+                    left_app.sendall(b"X" * 4096)
+            except TimeoutError:
+                pass
+            left_app.settimeout(2.0)
+
+            # Reverse direction stays live while forward direction stalls on backpressure.
+            right_app.sendall(b"reverse-ok")
+            assert left_app.recv(10) == b"reverse-ok"
+
+            # cut() clears backpressured pending bytes and stop() completes promptly.
+            relay.cut()
+            t0 = time.monotonic()
+            relay.stop()
+            assert time.monotonic() - t0 < 2.0
+            assert not relay.alive()
+    finally:
+        for sock in (left_app, left_relay, right_relay, right_app):
+            sock.close()
+
+    # Half-close with delay: request still arrives after client SHUT_WR and reverse response still returns.
+    c_app, c_relay = socket.socketpair()
+    s_relay, s_app = socket.socketpair()
+    try:
+        c_app.settimeout(2.0)
+        s_app.settimeout(2.0)
+        with LinkFaultRelay(c_relay, s_relay) as relay:
+            relay.set_delay_ms(100.0)
+            c_app.sendall(b"delayed-req")
+            c_app.shutdown(socket.SHUT_WR)
+            received = b""
+            while len(received) < len(b"delayed-req"):
+                chunk = s_app.recv(64)
+                if not chunk:
+                    break
+                received += chunk
+            assert received == b"delayed-req"
+            assert s_app.recv(16) == b""
+
+            s_app.sendall(b"delayed-resp")
+            s_app.shutdown(socket.SHUT_WR)
+            reply = b""
+            while True:
+                chunk = c_app.recv(64)
+                if not chunk:
+                    break
+                reply += chunk
+            assert reply == b"delayed-resp"
+    finally:
+        for sock in (c_app, c_relay, s_relay, s_app):
+            sock.close()

@@ -13,12 +13,14 @@ in tests or custom deployments.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
 import socket
 import stat
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import IO, Literal
@@ -26,6 +28,7 @@ from typing import IO, Literal
 COUNT = 256  # the instances a machine holds
 _RACE_ATTEMPTS = 20
 _RACE_DELAY_S = 0.01
+_MAX_SYMLINK_HOPS = 40
 
 
 def lock_dir() -> Path:
@@ -62,9 +65,9 @@ def _open_or_create_subdir(parent_fd: int, name: str, *, sticky: bool) -> int:
                 time.sleep(_RACE_DELAY_S)
                 continue
             raise
-        if created and sticky:
+        if created:
             try:
-                os.fchmod(fd, 0o1777)
+                os.fchmod(fd, mkdir_mode)
             except BaseException:
                 os.close(fd)
                 raise
@@ -72,34 +75,76 @@ def _open_or_create_subdir(parent_fd: int, name: str, *, sticky: bool) -> int:
     raise PermissionError(f"could not open lock subdirectory {name!r}")
 
 
+def _is_trusted_system_symlink(parent_st: os.stat_result, link_st: os.stat_result) -> bool:
+    """Return whether a symlink belongs to root inside a root-owned, non-world-writable directory."""
+    return link_st.st_uid == 0 and parent_st.st_uid == 0 and (parent_st.st_mode & 0o002) == 0
+
+
 def _open_lock_dir(path: Path, *, shared_default: bool) -> int:
     """Open ``path`` as a verified non-symlink directory descriptor, creating missing components safely."""
     if shared_default:
         # Step through both default components via dir_fd + O_NOFOLLOW so neither can be a symlink.
         cur_fd = os.open(Path(tempfile.gettempdir()), os.O_RDONLY | os.O_DIRECTORY)
-        steps: list[tuple[str, bool]] = [("nexus", True), ("instances", True)]
-    else:
-        if not path.name:
-            raise ValueError("lock directory path must name a folder")
-        # Resolve existing ancestors before the final lock folder so system symlinks such as /var/lock work,
-        # while still opening the final lock folder and any created folders via dir_fd + O_NOFOLLOW.
-        ancestors: list[str] = []
-        base = path.parent
-        while not base.exists() and not base.is_symlink() and base != base.parent:
-            ancestors.append(base.name)
-            base = base.parent
-        resolved_base = base.resolve()
-        cur_fd = os.open(resolved_base, os.O_RDONLY | os.O_DIRECTORY)
-        steps = [*((part, False) for part in reversed(ancestors)), (path.name, True)]
+        try:
+            for part, sticky in (("nexus", False), ("instances", True)):
+                next_fd = _open_or_create_subdir(cur_fd, part, sticky=sticky)
+                os.close(cur_fd)
+                cur_fd = next_fd
+        except BaseException:
+            os.close(cur_fd)
+            raise
+        return cur_fd
+
+    if not path.is_absolute():
+        path = path.absolute()
+    if path.name in ("", ".", ".."):
+        raise ValueError("lock directory path must name a folder")
+    if ".." in path.parts:
+        raise ValueError("lock directory path must not contain '..'")
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    pending = deque(path.parts[1:-1])
+    hops = 0
     try:
-        for part, sticky in steps:
-            next_fd = _open_or_create_subdir(cur_fd, part, sticky=sticky)
+        while pending:
+            part = pending.popleft()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                # Only reachable via a trusted root-owned system symlink such as /var/lock -> ../run/lock.
+                next_fd = os.open("..", dir_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                continue
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                next_fd = _open_or_create_subdir(cur_fd, part, sticky=False)
+            except OSError:
+                link_st = os.lstat(part, dir_fd=cur_fd)
+                if not stat.S_ISLNK(link_st.st_mode):
+                    raise
+                if not _is_trusted_system_symlink(os.fstat(cur_fd), link_st):
+                    raise OSError(errno.ELOOP, "refusing to follow untrusted symlink in lock path", part) from None
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    raise OSError(errno.ELOOP, "too many symlink levels in lock path", part) from None
+                target = Path(os.readlink(part, dir_fd=cur_fd))
+                if target.is_absolute():
+                    next_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+                    pending.extendleft(reversed(target.parts[1:]))
+                else:
+                    pending.extendleft(reversed(target.parts))
+                    continue
             os.close(cur_fd)
             cur_fd = next_fd
+        final_fd = _open_or_create_subdir(cur_fd, path.name, sticky=True)
+        os.close(cur_fd)
+        return final_fd
     except BaseException:
         os.close(cur_fd)
         raise
-    return cur_fd
 
 
 def _open_lock_in(dir_fd: int, name: str) -> IO[bytes]:

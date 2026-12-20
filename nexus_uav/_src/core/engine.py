@@ -347,8 +347,17 @@ class TickEngine:
                     names.update(_code_names(const))
             return names
 
+        def _skip_module(mod_name: str | None) -> bool:
+            if not isinstance(mod_name, str) or not mod_name:
+                return False
+            if mod_name == "warp" or mod_name.startswith("warp."):
+                return True
+            return mod_name == "newton" or (
+                mod_name.startswith("newton.") and not mod_name.startswith("newton._src.actuators.")
+            )
+
         def _visit_value(val: Any, names: set[str], seen_vals: set[int]) -> None:
-            if val is None or val is self.physics or isinstance(val, bool | int | float | str | bytes):
+            if val is None or isinstance(val, bool | int | float | str | bytes):
                 return
             if isinstance(val, kernel_type):
                 _add_wp_module(getattr(val, "module", None))
@@ -358,18 +367,13 @@ class TickEngine:
                 return
             seen_vals.add(vid)
             if isinstance(val, functools.partial):
-                _visit_callable(val.func)
-                for item in val.args:
-                    _visit_value(item, names, seen_vals)
-                for item in val.keywords.values():
-                    _visit_value(item, names, seen_vals)
+                _visit_callable(val)
                 return
             if isinstance(val, types.FunctionType | types.MethodType):
                 _visit_callable(val)
                 return
             if isinstance(val, types.ModuleType):
-                mod_name = val.__name__
-                if mod_name == "warp" or mod_name.startswith("warp."):
+                if _skip_module(val.__name__):
                     return
                 mod_dict = vars(val)
                 for name in names:
@@ -384,13 +388,17 @@ class TickEngine:
                 for item in val.values():
                     _visit_value(item, names, seen_vals)
                 return
+            owner_cls = val if isinstance(val, type) else type(val)
+            if _skip_module(getattr(owner_cls, "__module__", None)):
+                return
             inst_dict = getattr(val, "__dict__", None)
             if isinstance(inst_dict, dict):
                 for name in names:
                     if name in inst_dict:
                         _visit_value(inst_dict[name], names, seen_vals)
-            owner_cls = val if isinstance(val, type) else type(val)
             for cls in owner_cls.__mro__:
+                if _skip_module(getattr(cls, "__module__", None)):
+                    continue
                 cls_dict = cls.__dict__
                 for name in names:
                     if name not in cls_dict:
@@ -420,6 +428,11 @@ class TickEngine:
         def _visit_callable(fn: Any, *, bound_self: Any = None) -> None:
             if isinstance(fn, functools.partial):
                 _visit_callable(fn.func)
+                target = fn.func.__func__ if isinstance(fn.func, types.MethodType) else fn.func
+                partial_names = _code_names(target.__code__) if isinstance(target, types.FunctionType) else set()
+                seen_partial: set[int] = set()
+                for item in (*fn.args, *fn.keywords.values()):
+                    _visit_value(item, partial_names, seen_partial)
                 return
             if isinstance(fn, types.MethodType):
                 bound_self = fn.__self__
@@ -430,8 +443,7 @@ class TickEngine:
                     if isinstance(call_fn, types.FunctionType):
                         _visit_callable(call_fn, bound_self=fn)
                 return
-            mod_name = fn.__module__
-            if isinstance(mod_name, str) and (mod_name == "warp" or mod_name.startswith("warp.")):
+            if _skip_module(fn.__module__):
                 return
             key = (id(fn), id(bound_self))
             if key in seen_fns:
@@ -467,10 +479,8 @@ class TickEngine:
             if seg.kind != "device":
                 continue
             for st in seg.stages:
-                owner = self.owners.get(id(st))
-                if owner is self.physics:
-                    continue
                 _visit_callable(st.run)
+                owner = self.owners.get(id(st))
                 if owner is not None:
                     _collect_explicit(owner)
 

@@ -221,37 +221,72 @@ def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existin
         claim_instance()
     assert time.monotonic() - t0 < 2.0
 
-    # 2. Existing caller-owned /tmp/nexus at 0o700 keeps 0o700 untouched.
-    shared_tmp = tmp_path / "private_shared_tmp"
-    nexus_dir = shared_tmp / "nexus"
-    nexus_dir.mkdir(parents=True)
-    os.chmod(nexus_dir, 0o700)
-    monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
-    monkeypatch.setattr(tempfile, "tempdir", str(shared_tmp))
-    with claim_instance() as claimed:
-        assert claimed.instance == 0
-    assert stat.S_IMODE(nexus_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE((nexus_dir / "instances").stat().st_mode) == 0o1777
+    # 2. Fresh default <tempdir>/nexus/instances under umask 0o077 creates nexus at 0o755 and instances at 0o1777;
+    #    existing caller-owned <tempdir>/nexus at 0o700 keeps 0o700 untouched.
+    old_umask = os.umask(0o077)
+    try:
+        fresh_tmp = tmp_path / "fresh_shared_tmp"
+        fresh_tmp.mkdir()
+        monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
+        monkeypatch.setattr(tempfile, "tempdir", str(fresh_tmp))
+        with claim_instance() as claimed:
+            assert claimed.instance == 0
+        assert stat.S_IMODE((fresh_tmp / "nexus").stat().st_mode) == 0o755
+        assert stat.S_IMODE((fresh_tmp / "nexus" / "instances").stat().st_mode) == 0o1777
 
-    # 3. Newly created NEXUS_INSTANCE_LOCK_DIR gets sticky 0o1777 only on the final lock folder, not missing ancestors.
-    parent = tmp_path / "custom_parent"
-    parent.mkdir()
-    os.chmod(parent, 0o750)
-    missing_ancestor = parent / "app_state"
-    new_override = missing_ancestor / "shared_override"
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(new_override))
-    with claim_instance() as claimed:
-        assert claimed.instance == 0
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o750
-    assert (stat.S_IMODE(missing_ancestor.stat().st_mode) & 0o002) == 0
-    assert stat.S_IMODE(new_override.stat().st_mode) == 0o1777
+        shared_tmp = tmp_path / "private_shared_tmp"
+        nexus_dir = shared_tmp / "nexus"
+        nexus_dir.mkdir(parents=True)
+        os.chmod(nexus_dir, 0o700)
+        monkeypatch.setattr(tempfile, "tempdir", str(shared_tmp))
+        with claim_instance() as claimed:
+            assert claimed.instance == 0
+        assert stat.S_IMODE(nexus_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((nexus_dir / "instances").stat().st_mode) == 0o1777
 
-    # 4. System symlinked ancestor before NEXUS_INSTANCE_LOCK_DIR (such as /var/lock -> /run/lock) works.
+        # 3. Newly created NEXUS_INSTANCE_LOCK_DIR gets 0o755 on missing ancestors (even under umask 0o077)
+        #    and sticky 0o1777 only on the final lock folder while existing ancestors keep their mode.
+        parent = tmp_path / "custom_parent"
+        parent.mkdir()
+        os.chmod(parent, 0o750)
+        missing_ancestor = parent / "app_state"
+        new_override = missing_ancestor / "shared_override"
+        monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(new_override))
+        with claim_instance() as claimed:
+            assert claimed.instance == 0
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o750
+        assert stat.S_IMODE(missing_ancestor.stat().st_mode) == 0o755
+        assert stat.S_IMODE(new_override.stat().st_mode) == 0o1777
+    finally:
+        os.umask(old_umask)
+
+    # 4. Claiming refuses an untrusted symlinked ancestor before NEXUS_INSTANCE_LOCK_DIR without touching target.
     real_root = tmp_path / "run_lock"
     real_root.mkdir()
-    sym_ancestor = tmp_path / "var_lock"
+    sym_ancestor = tmp_path / "team_link"
     sym_ancestor.symlink_to(real_root)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(sym_ancestor / "nexus_locks"))
+    with pytest.raises(OSError):
+        claim_instance()
+    assert not (real_root / "nexus_locks").exists()
+
+    # 5. Trusted root-owned system symlink policy and relative/absolute ancestor traversal (such as /var/lock -> ../run/lock).
+    import nexus_uav._src.peers.instance as instance_mod
+
+    root_dir = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    writable_dir = os.stat_result((stat.S_IFDIR | 0o1777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    root_link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    user_link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 1000, 1000, 0, 0, 0, 0))
+    assert instance_mod._is_trusted_system_symlink(root_dir, root_link) is True
+    assert instance_mod._is_trusted_system_symlink(writable_dir, root_link) is False
+    assert instance_mod._is_trusted_system_symlink(root_dir, user_link) is False
+
+    var_dir = tmp_path / "fake_var"
+    var_dir.mkdir()
+    rel_link = var_dir / "lock"
+    rel_link.symlink_to(Path("..") / "run_lock")
+    monkeypatch.setattr(instance_mod, "_is_trusted_system_symlink", lambda _p, _l: True)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(rel_link / "nexus_locks"))
     with claim_instance() as claimed:
         assert claimed.instance == 0
     assert (real_root / "nexus_locks" / "0.lock").is_file()
