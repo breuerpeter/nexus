@@ -472,6 +472,23 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     _, _, exact_body, _ = rotor_of(iso_model, "/quad/rotor_0")
     assert iso_model.body_label[exact_body] == "/quad/rotor_0"
 
+    # 8b. Root-replaced mounts such as Isaac Lab's /World/envs/env_k/Robot/... match via the root-stripped tail.
+    rl_mb = newton.ModelBuilder()
+    for env_idx in range(2):
+        pfx = f"/World/envs/env_{env_idx}/Robot"
+        base = rl_mb.add_link(label=f"{pfx}/Geometry/base", mass=1.0, inertia=eye)
+        rl_mb.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+        j_fix = rl_mb.add_joint_fixed(parent=-1, child=base, label=f"{pfx}/Physics/fix")
+        r_body = rl_mb.add_link(label=f"{pfx}/Geometry/rotor_0", mass=0.05, inertia=eye)
+        rl_mb.add_shape_cylinder(r_body, radius=0.05, half_height=0.01, cfg=no_mass)
+        j_rev = rl_mb.add_joint_revolute(
+            parent=base, child=r_body, axis=(0.0, 0.0, 1.0), label=f"{pfx}/Physics/rotor_0_j"
+        )
+        rl_mb.add_articulation([j_fix, j_rev])
+    rl_model = rl_mb.finalize()
+    rl_dofs, _, _ = vehicle_rotors(rl_model, ["/astro_max/Physics/rotor_0_j"])
+    assert rl_dofs.shape == (2, 1)
+
     # 9. hover_joint_velocities uses each single-world clone's own articulation mass (not average across clones).
     one_rotor = [
         Rotor(

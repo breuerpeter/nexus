@@ -205,13 +205,12 @@ def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> l
             matched.append(i)
         elif rest and len(parts) == depth and parts[1:] == rest and clone_root.match(parts[0]):
             matched.append(i)
-    if world_count > 1 and len(matched) < world_count and rest:
+    if (not matched or (world_count > 1 and len(matched) < world_count)) and rest:
+        tail_len = len(rest)
         return [
             i
             for i, label in enumerate(labels)
-            if (parts := tuple(p for p in label.split("/") if p)) == target_parts
-            or (len(parts) > depth and parts[-depth:] == target_parts)
-            or (len(parts) == depth and parts[1:] == rest)
+            if len(parts := tuple(p for p in label.split("/") if p)) > tail_len and parts[-tail_len:] == rest
         ]
     return matched
 
