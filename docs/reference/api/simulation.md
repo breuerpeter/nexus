@@ -40,3 +40,12 @@ The scripts share one argument parser, and save a run's artifacts with one call:
 
 ::: nexus_uav.sim_argparser
 ::: nexus_uav.save_run_artifacts
+
+## Open-loop rollouts
+
+Roll batches of initial vehicle states forward under recorded actuator command traces without a
+feedback controller in the loop:
+
+::: nexus_uav.RolloutState
+::: nexus_uav.RolloutResult
+::: nexus_uav.rollout_open_loop

@@ -506,6 +506,30 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     assert len(r_dofs_iso) == 2
     assert hv[int(r_dofs_iso[0])] / hv[int(r_dofs_iso[1])] == pytest.approx(np.sqrt(3.0), rel=1e-5)
 
+    # 9b. Multi-world hover_joint_velocities ignores unrelated movable obstacle bodies in the same world.
+    mw_speeds: list[float] = []
+    for obstacle_mass in (2.0, 50.0):
+        mw = newton.ModelBuilder()
+        for w in range(2):
+            mw.begin_world()
+            base = mw.add_link(label="/quad/base", mass=1.0, inertia=eye)
+            mw.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+            j_fix = mw.add_joint_fixed(parent=-1, child=base, label="/quad/fix")
+            r_body = mw.add_link(label="/quad/rotor_0", mass=0.05, inertia=eye)
+            mw.add_shape_cylinder(r_body, radius=0.05, half_height=0.01, cfg=no_mass)
+            j_rev = mw.add_joint_revolute(parent=base, child=r_body, axis=(0.0, 0.0, 1.0), label="/quad/hinge")
+            mw.add_articulation([j_fix, j_rev])
+            box = mw.add_link(label="/obstacle/box", mass=obstacle_mass, inertia=eye)
+            mw.add_shape_box(box, hx=0.2, hy=0.2, hz=0.2, cfg=no_mass)
+            mw.add_articulation([mw.add_joint_free(box, label="/obstacle/free")])
+            mw.end_world()
+            assert w in (0, 1)
+        mw_model = mw.finalize()
+        mw_hv = hover_joint_velocities(mw_model, one_rotor, gravity=9.81)
+        mw_dofs, _, _, _ = rotors_of(mw_model, "/quad/rotor_0")
+        mw_speeds.append(mw_hv[int(mw_dofs[0])])
+    assert mw_speeds[0] == pytest.approx(mw_speeds[1], rel=1e-6)
+
     # 10. Negative or NaN aero_h / aero_hforce raise ValueError, and external voltage wiring can't alias ESC output.
     for bad_key, bad_val in (("aero_h", -0.1), ("aero_hforce", -1.0), ("aero_hforce", float("nan"))):
         bad_prop = {**declared[0].propeller, bad_key: bad_val}

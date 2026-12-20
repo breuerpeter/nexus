@@ -19,11 +19,19 @@ It records what it flew in its receipt, a `TestedConfig`.
 
 ### Sim
 
-`Sim` is the one public entry to a run. It builds a run from its arguments, the vehicle, the scene,
-the catalog, the override layer and the registry, and drives the loop on the caller's thread, one
+`Sim` is the public entry to a closed-loop run. It builds a run from its arguments, the vehicle, the
+scene, the catalog, the override layer and the registry, and drives the loop on the caller's thread, one
 tick per `step`. A script reads the run through it: any recorded [history](#history) by indexing the
 run with the history's path, `sim["vehicle/sensors/imu/imu"]`, a [signal](#signal)'s live value by the
 same path, `sim.read(path)`, the sim time through `sim.time`, and the port map through `sim.ports`.
+
+### Open-loop rollout
+
+A batched, controller-free trajectory evaluation over `N` parallel copies of one vehicle, entered through
+`rollout_open_loop`. Unlike a `Sim` run, an open-loop rollout starts no [peers](#peer) and opens no
+recording sink. It replays a caller-supplied actuator command trace from explicit `RolloutState` initial
+conditions over `NewtonPhysics`, `RotorPropulsion`, and `TickEngine`, and returns batch-first `NumPy`
+trajectories in `RolloutResult`.
 
 ### Catalog
 

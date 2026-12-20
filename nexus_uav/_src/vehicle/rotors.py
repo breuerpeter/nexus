@@ -493,29 +493,17 @@ def hover_joint_velocities(
     if not declared:
         raise NoRotor("hover_joint_velocities requires at least one rotor")
     body_mass = model.body_mass.numpy()
-    world_count = max(int(getattr(model, "world_count", 1)), 1)
-    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
-    world_masses: dict[int, float] | None = None
-    neighbors: dict[int, list[int]] | None = None
-    if world_count > 1 and body_worlds is not None:
-        world_masses = {}
-        for w, m in zip(body_worlds.tolist(), body_mass.tolist(), strict=True):
-            wi = int(w)
-            if wi >= 0:
-                world_masses[wi] = world_masses.get(wi, 0.0) + float(m)
-    else:
-        neighbors = {}
-        j_parent = model.joint_parent.numpy().tolist()
-        j_child = model.joint_child.numpy().tolist()
-        for p, c in zip(j_parent, j_child, strict=True):
-            if p >= 0 and c >= 0:
-                neighbors.setdefault(p, []).append(c)
-                neighbors.setdefault(c, []).append(p)
+    neighbors: dict[int, list[int]] = {}
+    j_parent = model.joint_parent.numpy().tolist()
+    j_child = model.joint_child.numpy().tolist()
+    for p, c in zip(j_parent, j_child, strict=True):
+        if p >= 0 and c >= 0:
+            neighbors.setdefault(p, []).append(c)
+            neighbors.setdefault(c, []).append(p)
     articulation_masses: dict[int, float] = {}
 
     def _articulation_mass(base_body: int) -> float:
         if base_body not in articulation_masses:
-            assert neighbors is not None
             seen = {base_body}
             stack = [base_body]
             mass = 0.0
@@ -536,10 +524,7 @@ def hover_joint_velocities(
             raise ValueError(f"{rotor.body}: propeller ct must be positive, got {ct}")
         dofs, _coords, _bodies, bases = rotors_of(model, rotor.body)
         for e in range(len(dofs)):
-            if world_masses is not None and body_worlds is not None:
-                mass_e = world_masses[int(body_worlds[bases[e]])]
-            else:
-                mass_e = _articulation_mass(int(bases[e]))
+            mass_e = _articulation_mass(int(bases[e]))
             hover_thrust = mass_e * float(gravity) / len(declared)
             velocities[int(dofs[e])] = float(np.sqrt(hover_thrust / ct) / RPM_PER_RADS)
     return velocities

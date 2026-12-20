@@ -184,9 +184,8 @@ class DeviceSensor(Component):
         self._start = wp.zeros(self.num_envs, dtype=wp.int64, device=device)  # first sample time per env, ns
         self._taken = wp.zeros(self.num_envs, dtype=int, device=device)  # sample count taken per env
 
-    def on_reset(self, env_ids=None) -> None:
-        """Reset rate-decimation counters for the indexed environments."""
-        ids = as_env_ids(env_ids, device=self._taken.device, num_envs=self.num_envs)
+    def _reset_rate_ids(self, ids: wp.array | None) -> None:
+        """Reset rate-decimation counters using already normalized and bounds-checked environment indices."""
         if ids is None:
             self._start.zero_()
             self._taken.zero_()
@@ -198,6 +197,11 @@ class DeviceSensor(Component):
                 outputs=(self._start, self._taken),
                 device=self._taken.device,
             )
+
+    def on_reset(self, env_ids=None) -> None:
+        """Reset rate-decimation counters for the indexed environments."""
+        ids = as_env_ids(env_ids, device=self._taken.device, num_envs=self.num_envs)
+        self._reset_rate_ids(ids)
 
     def stages(self) -> list[Stage]:
         return [
@@ -518,7 +522,7 @@ class ImuSensor(DeviceSensor):
     def on_reset(self, env_ids=None) -> None:
         """Reset rate counters and finite-difference velocity history for the indexed environments."""
         ids = as_env_ids(env_ids, device=self._prev_lin.device, num_envs=self.num_envs)
-        super().on_reset(ids)
+        self._reset_rate_ids(ids)
         if ids is None:
             self._prev_lin.zero_()
             self._prev_ang.zero_()

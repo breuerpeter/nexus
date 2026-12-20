@@ -89,6 +89,7 @@ def make_solver(
     njmax: int = 224,
     use_mujoco_cpu: bool | None = None,
     use_mujoco_contacts: bool = True,
+    disable_contacts: bool = False,
     deterministic: wp.DeterministicMode | bool | str | None = None,
 ):
     """Construct a Newton solver by config name and report whether it needs Newton's collision pipeline.
@@ -125,6 +126,7 @@ def make_solver(
             njmax=njmax,
             use_mujoco_cpu=cpu_backend,
             use_mujoco_contacts=mujoco_contacts,
+            disable_contacts=bool(disable_contacts),
             deterministic=det,
         )
         return solver, not mujoco_contacts
@@ -212,6 +214,7 @@ class NewtonPhysics:
             njmax=njmax,
             use_mujoco_cpu=solver_cpu,
             use_mujoco_contacts=mujoco_contacts,
+            disable_contacts=not self.contacts_on,
             deterministic=self._deterministic,
         )
         self.state0 = self.model.state()
@@ -286,7 +289,10 @@ class NewtonPhysics:
 
     def reset(self):
         if self.spawn_cfg is None:
-            self._settle()  # production: step with zero forces until the body settles on the ground
+            if self.contacts_on:
+                self._settle()  # production: step with zero forces until the body settles on the ground
+            else:
+                newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
         elif self.articulated:
             self._spawn_articulated()
         else:
