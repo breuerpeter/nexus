@@ -24,8 +24,7 @@ from nexus_uav._src.core.components import ComponentSpec, instance_name, resolve
 from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.usd.reader import StageData, open_stage
-
-from .sensors import _match_labels
+from nexus_uav._src.vehicle.rotors import _match_labels
 
 
 def sensor_specs(source: str | Path | StageData | Any, registry: Registry | None = None) -> list[ComponentSpec]:
@@ -97,8 +96,9 @@ def build_sensors(
         else open_stage(stage if stage is not None else usd_path)
     )
     target_model = build_ctx.model if (build_ctx is not None and build_ctx.model is not None) else model
+    world_count = max(int(getattr(target_model, "world_count", 1)), 1)
     if build_ctx is None:
-        base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance)
+        base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance, num_envs=world_count)
     elif build_ctx.stage is None or build_ctx.model is None:
         base_ctx = replace(
             build_ctx,
@@ -119,7 +119,6 @@ def build_sensors(
             )
         named[name] = spec.prim
     sensors = []
-    world_count = max(int(getattr(target_model, "world_count", 1)), 1)
     for spec in specs:
         prim = opened.GetPrimAtPath(spec.prim)
         parent = str(prim.GetParent().GetPath())

@@ -30,8 +30,6 @@ draws none.
 
 from __future__ import annotations
 
-import re
-
 import numpy as np
 import warp as wp
 from newton import ShapeFlags
@@ -39,56 +37,29 @@ from newton import ShapeFlags
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import BaroSample, GpsSample, ImuSample, MagSample
 from nexus_uav._src.core.signals import Signal, as_env_ids
+from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
 
 from .rate import checked_rate, due
 
 STANDARD_GRAVITY = 9.80665  # m/s^2: the g a datasheet states an accelerometer's range in, not the world's gravity
 
 
-def _prim_tail(path: str) -> str:
-    """Return the path below the vehicle root prim, for example ``/body/imu``."""
-    parts = str(path).split("/", 2)
-    return "/" + parts[2] if len(parts) > 2 else str(path)
-
-
-def _match_labels(labels: list[str], target: str, world_count: int = 1) -> list[int]:
-    """Return indices matching ``target`` or genuine environment clones across the model.
-
-    Matches exact paths, prefixed clones (``/env_1/quad/body/Imu``), and same-depth renamed-root
-    clones (``/quad_1/body/Imu``) without matching unrelated prims sharing a leaf such as
-    ``/scene/body/Imu`` or ``/quad/payload/body/Imu``.
-    """
-    target_parts = tuple(p for p in target.split("/") if p)
-    if not target_parts:
-        return [i for i, label in enumerate(labels) if label == target]
-    depth = len(target_parts)
-    root, rest = target_parts[0], target_parts[1:]
-    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
-    matched: list[int] = []
-    for i, label in enumerate(labels):
-        parts = tuple(p for p in label.split("/") if p)
-        if parts == target_parts:
-            matched.append(i)
-        elif len(parts) > depth and parts[-depth:] == target_parts:
-            matched.append(i)
-        elif rest and len(parts) == depth and parts[1:] == rest and clone_root.match(parts[0]):
-            matched.append(i)
-    if (not matched or (world_count > 1 and len(matched) < world_count)) and rest:
-        tail_len = len(rest)
-        return [
-            i
-            for i, label in enumerate(labels)
-            if len(parts := tuple(p for p in label.split("/") if p)) > tail_len and parts[-tail_len:] == rest
-        ]
-    return matched
+def _validate_site(flags: np.ndarray, shape_body: np.ndarray, index: int, site: str) -> int:
+    """Check that shape ``index`` is a site mounted on a rigid body and return its body index."""
+    if not flags[index] & ShapeFlags.SITE:
+        raise ValueError(f"{site}: the shape with this label is no site; apply the sensor's schema to it")
+    body = int(shape_body[index])
+    if body < 0:
+        raise ValueError(f"{site}: the site sits on no body; put the sensor's prim under the body it rides")
+    return body
 
 
 def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Find every copy of the site labelled ``site`` across environments in ``model``.
 
-    Matches exact or prefixed shape labels across the whole model, falling back to the path tail
-    below the vehicle root prim when cloning renames the root prim. Orders matches by world index
-    ``0..world_count-1`` when the model carries multi-world metadata.
+    Matches exact, prefixed, and same-depth renamed-root shape labels across the model, falling
+    back to root-replaced multi-segment mounts only when no direct match exists. Orders matches
+    by world index ``0..world_count-1`` when the model carries multi-world metadata.
 
     Args:
         model: Finalized Newton model.
@@ -115,26 +86,13 @@ def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.n
         )
     flags = model.shape_flags.numpy()
     shape_body = model.shape_body.numpy()
-    bodies: list[int] = []
     for index in matched:
-        if not flags[index] & ShapeFlags.SITE:
-            raise ValueError(f"{site}: the shape with this label is no site; apply the sensor's schema to it")
-        body = int(shape_body[index])
-        if body < 0:
-            raise ValueError(f"{site}: the site sits on no body; put the sensor's prim under the body it rides")
-        bodies.append(body)
+        _validate_site(flags, shape_body, index, site)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     if world_count > 1 and body_worlds is not None:
-        by_world: dict[int, list[tuple[int, int]]] = {w: [] for w in range(world_count)}
-        for s_idx, b_idx in zip(matched, bodies, strict=True):
-            w = int(body_worlds[b_idx])
-            if w in by_world:
-                by_world[w].append((s_idx, b_idx))
-        if any(len(bucket) != 1 for bucket in by_world.values()):
-            counts = [len(by_world[w]) for w in range(world_count)]
-            raise ValueError(f"{site}: expected one site per world across {world_count} worlds, found {counts}")
-        matched = [by_world[w][0][0] for w in range(world_count)]
-        bodies = [by_world[w][0][1] for w in range(world_count)]
+        shape_worlds = np.where(shape_body >= 0, body_worlds[np.maximum(shape_body, 0)], -1)
+        matched = _order_by_world(matched, shape_worlds, world_count, site, "site")
+    bodies = [int(shape_body[index]) for index in matched]
     if num_envs is not None and len(matched) != num_envs:
         raise ValueError(f"{site}: found {len(matched)} matching sites for num_envs={num_envs}")
     return np.asarray(matched, dtype=np.int32), np.asarray(bodies, dtype=np.int32)
@@ -143,10 +101,18 @@ def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.n
 def site_index(model, site: str) -> int:
     """The index of the site of `model` labelled `site`, the path of the prim Newton loaded it from.
 
+    Prefers an exact label match when present, falling back to clone matching via
+    :func:`site_indices` for prefixed or renamed-root single-world models.
+
     Raises:
         ValueError: No shape of the model carries the label, or the shape is no site; the message names
             the label.
     """
+    labels = [str(label) for label in model.shape_label]
+    for index, label in enumerate(labels):
+        if label == site:
+            _validate_site(model.shape_flags.numpy(), model.shape_body.numpy(), index, site)
+            return index
     sites, _bodies = site_indices(model, site)
     return int(sites[0])
 

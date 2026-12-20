@@ -16,7 +16,14 @@ from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
 from nexus_uav._src.vehicle.estimators.ground_truth import GroundTruthEstimator
 from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
-from nexus_uav._src.vehicle.sensors.sensors import BaroSensor, GpsSensor, ImuSensor, MagSensor, site_indices
+from nexus_uav._src.vehicle.sensors.sensors import (
+    BaroSensor,
+    GpsSensor,
+    ImuSensor,
+    MagSensor,
+    site_index,
+    site_indices,
+)
 from tests.usd import sensor_vehicle as sv
 
 DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)]
@@ -84,6 +91,10 @@ def test_batched_sensors_and_estimator_step_and_partial_reset(device: str, tmp_p
             num_envs=num_envs,
             env_spacing=(5.0, 5.0, 0.0),
         )
+        # Calling build_sensors with model=... alone derives num_envs from model.world_count.
+        default_ctx_sensors = build_sensors(sensor_specs(vehicle_path), usd_path=vehicle_path, model=physics.model)
+        assert [s.num_envs for s in default_ctx_sensors] == [num_envs] * 4
+
         ctx = BuildContext(model=physics.model, num_envs=num_envs)
         sensors = build_sensors(sensor_specs(vehicle_path), usd_path=vehicle_path, build_ctx=ctx)
         by_type = {type(s): s for s in sensors}
@@ -194,3 +205,170 @@ def test_site_indices_discovers_exact_prefixed_and_renamed_clones_together() -> 
     rl_model.shape_flags.assign(rl_flags)
     rl_sites, rl_bodies = site_indices(rl_model, "/astro_max/body/imu")
     assert rl_sites.shape == (2,) and rl_bodies.shape == (2,)
+
+
+def _mark_imu_sites(newton, model) -> None:
+    """Flag every shape whose label ends with ``/imu`` as a Newton site."""
+    flags = model.shape_flags.numpy().copy()
+    for i, lbl in enumerate(model.shape_label):
+        if str(lbl).endswith("/imu"):
+            flags[i] |= int(newton.ShapeFlags.SITE)
+    model.shape_flags.assign(flags)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_site_matching_rejects_partial_fallback_and_prefers_exact_site_index() -> None:
+    """Missing vehicle sites reject payload fallback across worlds, and site_index prefers exact matches."""
+    newton = pytest.importorskip("newton")
+
+    # World 0 has /quad/body/imu while world 1 has only /quad/payload/body/imu: must fail, never bind payload.
+    mb = newton.ModelBuilder()
+    for world_idx, prefix in enumerate(("/quad", "/quad/payload")):
+        mb.begin_world()
+        body = mb.add_body(label=f"{prefix}/body")
+        mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{prefix}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        mb.end_world()
+        assert world_idx in (0, 1)
+    model = mb.finalize()
+    _mark_imu_sites(newton, model)
+    with pytest.raises(ValueError, match="expected one site per world"):
+        site_indices(model, "/quad/body/imu")
+
+    # Single-world model with only unrelated /quad/payload/body/imu and /scene/body/imu must reject both.
+    bad_mb = newton.ModelBuilder()
+    for prefix in ("/quad/payload", "/scene"):
+        body = bad_mb.add_body(label=f"{prefix}/body")
+        bad_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        bad_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{prefix}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+    bad_model = bad_mb.finalize()
+    _mark_imu_sites(newton, bad_model)
+    with pytest.raises(ValueError, match="no site of the model"):
+        site_indices(bad_model, "/quad/body/imu")
+
+    # Multi-world root-replaced mount with missing site in world 1 and a payload fallback must reject.
+    rl_bad = newton.ModelBuilder()
+    for label_prefix in ("/World/envs/env_0/Robot", "/World/envs/env_1/Robot/payload"):
+        rl_bad.begin_world()
+        body = rl_bad.add_body(label=f"{label_prefix}/body")
+        rl_bad.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        rl_bad.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{label_prefix}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        rl_bad.end_world()
+    rl_bad_model = rl_bad.finalize()
+    _mark_imu_sites(newton, rl_bad_model)
+    with pytest.raises(ValueError, match="no site of the model"):
+        site_indices(rl_bad_model, "/astro_max/body/imu")
+
+    # site_index preserves exact-match preference even when a clone sits earlier in shape_label.
+    exact_mb = newton.ModelBuilder()
+    for prefix in ("/quad_1", "/quad"):
+        body = exact_mb.add_body(label=f"{prefix}/body")
+        exact_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        exact_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{prefix}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+    exact_model = exact_mb.finalize()
+    _mark_imu_sites(newton, exact_model)
+    idx = site_index(exact_model, "/quad/body/imu")
+    assert str(exact_model.shape_label[idx]) == "/quad/body/imu"
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_build_sensors_accepts_sensor_directly_on_renamed_rigid_root(tmp_path) -> None:
+    """build_sensors accepts a sensor mounted directly on a rigid root prim cloned as /quad_0 and /quad_1."""
+    newton = pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    usda = tmp_path / "rigid_root.usda"
+    usda.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "quad"\n    upAxis = "Z"\n    metersPerUnit = 1\n)\n'
+        'def Xform "quad" (\n    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n)\n{\n'
+        "    float physics:mass = 1.0\n"
+        '    def Sphere "imu" (\n        prepend apiSchemas = ["NexusImuAPI"]\n    )\n    {\n'
+        "        double radius = 0.01\n"
+        "    }\n}\n",
+        encoding="utf-8",
+    )
+    mb = newton.ModelBuilder()
+    for root in ("/quad_0", "/quad_1"):
+        mb.begin_world()
+        body = mb.add_body(label=root)
+        mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{root}/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        mb.end_world()
+    model = mb.finalize()
+    _mark_imu_sites(newton, model)
+    built = build_sensors(sensor_specs(usda), usd_path=usda, model=model)
+    assert len(built) == 1 and isinstance(built[0], ImuSensor)
+    assert built[0].num_envs == 2
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_batched_imu_nonzero_rate_partial_reset_and_independent_noise(tmp_path) -> None:
+    """Nonzero-rate IMU holds samples between due ticks, resets per env, and draws independent noise matching env 0."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    vehicle_path = sv.vehicle(tmp_path, sv.prim("imu", "NexusImuAPI"))
+    cfg = {
+        "physics": {"dt": 0.004, "solver": "mujoco", "contacts": False, "spawn": {"pos": [0.0, 0.0, 5.0]}},
+        "scene_usd_path": sv.SCENE,
+    }
+    seed = 424242
+
+    # 2-env batched run at 50 Hz (1 sample every 5 ticks at dt=0.004 s) with the same state and nonzero noise.
+    phys2 = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": vehicle_path}), cfg=cfg, num_envs=2)
+    imu2 = ImuSensor(phys2.model, f"{sv.BODY}/imu", seed=seed, acc_noise=0.2, gyro_noise=0.1, rate=50.0, num_envs=2)
+    eng2 = TickEngine(clock=Clock(0.004), physics=phys2, sensors=[imu2], num_envs=2)
+    eng2.build()
+    eng2.run_start()
+
+    # Single-env reference with the same seed.
+    phys1 = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": vehicle_path}), cfg=cfg, num_envs=1)
+    imu1 = ImuSensor(phys1.model, f"{sv.BODY}/imu", seed=seed, acc_noise=0.2, gyro_noise=0.1, rate=50.0, num_envs=1)
+    eng1 = TickEngine(clock=Clock(0.004), physics=phys1, sensors=[imu1], num_envs=1)
+    eng1.build()
+    eng1.run_start()
+
+    # Tick 1 (t=0.004 s): both envs are due for sample 0; env 0 matches single-env noise bit-for-bit, env 1 differs.
+    assert eng2.step_once().answered and eng1.step_once().answered
+    s2_t1 = imu2.out.read()
+    s1_t1 = imu1.out.read(env=0)
+    assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
+    assert np.array_equal(np.asarray(s2_t1[0].gyro), np.asarray(s1_t1.gyro))
+    assert np.array_equal(np.asarray(s2_t1[0].accel), np.asarray(s1_t1.accel))
+    assert not np.allclose(np.asarray(s2_t1[0].gyro), np.asarray(s2_t1[1].gyro))
+
+    # Tick 2 (t=0.008 s): neither env is due; timestamps stay held at tick 1.
+    assert eng2.step_once().answered and eng1.step_once().answered
+    assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
+    assert float(imu2.out.read(env=0).time) == pytest.approx(float(s2_t1[0].time))
+
+    # Partial reset of env 1 between due ticks: next tick (t=0.012 s) emits immediately for env 1, holds env 0.
+    eng2.reset_envs([1])
+    assert tuple(imu2._taken.numpy().tolist()) == (1, 0)
+    assert eng2.step_once().answered
+    assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
+    assert float(imu2.out.read(env=0).time) == pytest.approx(float(s2_t1[0].time))
+    assert float(imu2.out.read(env=1).time) > float(s2_t1[1].time)
