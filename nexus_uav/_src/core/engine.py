@@ -8,6 +8,7 @@ recording-sink streaming, and ``ExitStack`` teardown live in
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -326,10 +327,62 @@ class TickEngine:
             st.run(self.tick)
         return self.commit()
 
+    def _preload_cpu_modules(self) -> None:
+        """Compile Warp kernel modules owned by device stages before peers attach on CPU."""
+        seen_ids: set[int] = set()
+        mod_names: list[str] = []
+        seen_mods: set[str] = set()
+
+        def _collect(obj: Any, depth: int = 0) -> None:
+            if obj is None or isinstance(obj, bool | int | float | str | bytes | dict | set):
+                return
+            oid = id(obj)
+            if oid in seen_ids:
+                return
+            seen_ids.add(oid)
+            mod = getattr(obj, "__module__", None)
+            if isinstance(mod, str) and mod not in seen_mods:
+                seen_mods.add(mod)
+                mod_names.append(mod)
+            if depth >= 4:
+                return
+            if isinstance(obj, list | tuple):
+                for item in obj:
+                    _collect(item, depth + 1)
+                return
+            attrs = getattr(obj, "__dict__", None)
+            if attrs is not None:
+                for val in attrs.values():
+                    _collect(val, depth + 1)
+
+        for seg in self.segments:
+            if seg.kind != "device":
+                continue
+            for st in seg.stages:
+                _collect(st.run)
+                owner = self.owners.get(id(st))
+                if owner is not None and owner is not self.physics:
+                    _collect(owner)
+
+        kernel_type = getattr(wp, "Kernel", None)
+        if kernel_type is None:
+            return
+        modules = []
+        for name in mod_names:
+            py_mod = sys.modules.get(name)
+            if py_mod is None or not any(isinstance(v, kernel_type) for v in vars(py_mod).values()):
+                continue
+            wp_mod = wp.get_module(name)
+            if wp_mod.kernels:
+                modules.append(wp_mod)
+        if modules:
+            wp.force_load(device=wp.get_device(), modules=modules)
+
     def capture(self) -> None:
-        """Capture each device segment into a CUDA graph when running on a CUDA device."""
+        """Capture each device segment into a CUDA graph, or compile CPU Warp kernels before peers connect."""
         if not self.captured:
             self.graphs = None
+            self._preload_cpu_modules()
             return
         assert self.tick is not None
         wp.synchronize()  # complete the start before a capture opens

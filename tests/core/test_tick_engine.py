@@ -406,3 +406,23 @@ def test_waiting_sensor_preserves_start_frame_until_sink_starts() -> None:
         max_steps=1,
     ).run()
     assert sink.events == ["start", "frame:vehicle/controllers/ctrl/frame:7", "stop"]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_tick_engine_capture_compiles_cpu_device_modules(monkeypatch) -> None:
+    """On CPU, ``TickEngine.capture`` compiles device-stage Warp kernel modules before peers attach."""
+    import warp as wp
+
+    loaded: list[tuple[str, list[str]]] = []
+
+    def fake_force_load(*, device=None, modules=None, **_kw):
+        loaded.append((str(device), [m.name for m in (modules or ())]))
+
+    monkeypatch.setattr(wp, "force_load", fake_force_load)
+    engine = TickEngine(clock=_Clock(), physics=_Physics())
+    engine.build()
+    engine.capture()
+
+    assert len(loaded) == 1
+    assert loaded[0][0] == "cpu"
+    assert "nexus_uav._src.core.clock" in loaded[0][1]
