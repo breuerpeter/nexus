@@ -117,7 +117,7 @@ def test_tick_engine_runs_standalone_with_recorder_and_frames() -> None:
     engine = TickEngine(
         clock=_Clock(),
         physics=physics,
-        sensors=[_FrameSensor({0, 2})],
+        sensors=[_FrameSensor({0, 2, 3, 4})],
         controllers=[_HostController()],
         recorder=recorder,
     )
@@ -139,7 +139,13 @@ def test_tick_engine_runs_standalone_with_recorder_and_frames() -> None:
     assert engine.collect_frames() == []
     assert engine.step_once() == TickOutcome(answered=True, drained_block=None)
     assert [(p, int(v[0, 0, 0])) for _, p, v in engine.collect_frames()] == [("vehicle/sensors/cam/frame", 2)]
-    assert (physics.steps, recorder.recorded_rows()) == (2, 3)
+    # HostBuffer retains only the newest frame when two ticks run before collection.
+    assert engine.step_once() == TickOutcome(answered=True, drained_block=(2, 4))
+    assert engine.step_once() == TickOutcome(answered=True, drained_block=None)
+    assert [(p, int(v[0, 0, 0])) for _, p, v in engine.collect_frames()] == [("vehicle/sensors/cam/frame", 4)]
+    assert (physics.steps, recorder.recorded_rows()) == (4, 5)
+    engine.release()
+    assert (engine.ring, engine.segments, engine.graphs, engine.tick, engine.owners) == ([], [], None, None, {})
 
 
 def test_tick_engine_validation_and_unanswered_host_stage() -> None:
@@ -319,11 +325,12 @@ def test_interrupted_first_peer_stop_still_stops_remaining_peers_and_skips_unsto
 
 def test_ended_session_runner_never_restarts_on_further_step_calls() -> None:
     """Once a run ends, closes, or fails, further step() calls return False immediately (#110)."""
-    p1 = _Physics()
+    p1, rec1 = _Physics(), Recorder()
     r1 = SessionRunner(
-        clock=_Clock(), physics=p1, sensors=[], controllers=[_HostController()], recorder=Recorder(), max_steps=1
+        clock=_Clock(), physics=p1, sensors=[], controllers=[_HostController()], recorder=rec1, max_steps=1
     )
     assert (r1.step(), r1.step(), r1.step(), p1.resets, p1.steps) == (True, False, False, 1, 1)
+    assert (r1.engine.ring, r1.engine.graphs, r1.engine.tick, rec1.recorded_rows()) == ([], None, None, 2)
 
     p2 = _Physics()
     r2 = SessionRunner(clock=_Clock(), physics=p2, sensors=[], controllers=[_HostController()])

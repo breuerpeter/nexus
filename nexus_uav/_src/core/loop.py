@@ -546,6 +546,7 @@ class SessionRunner:
                 stopped_peers.append(peer)
 
         with ExitStack() as stack:
+            stack.callback(self.engine.release)
             stack.callback(lambda: self._record_peers(stopped_peers))
             for peer in reversed(self.peers):
                 stack.callback(stop_peer, peer)

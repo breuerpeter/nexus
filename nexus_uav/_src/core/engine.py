@@ -223,7 +223,11 @@ class TickEngine:
                     yield (component, full, buf.value)
 
     def collect_frames(self) -> list[tuple[object, str, Any]]:
-        """Return all newly written host camera frames and point clouds since the earlier collection."""
+        """Return the newest written host frame or point cloud per signal since the earlier call.
+
+        Host signals keep only their newest value in :class:`HostBuffer`, so callers must collect
+        once per tick to observe every frame from a sensor that writes each tick.
+        """
         return list(self.iter_frames())
 
     def commit(self) -> tuple[int, int] | None:
@@ -295,6 +299,14 @@ class TickEngine:
     def poll_stages(self, waiting: Sequence[Component]) -> list[Stage]:
         """Return host stages owned by ``waiting`` components for peer attachment polling."""
         return [b.stage for b in self.ring if b.stage.kind == "host" and any(b.component is c for c in waiting)]
+
+    def release(self) -> None:
+        """Release execution-only state (ring, segments, graphs, tick, owners) after teardown."""
+        self.ring = []
+        self.segments = []
+        self.graphs = None
+        self.tick = None
+        self.owners = {}
 
     def step_once(
         self,
