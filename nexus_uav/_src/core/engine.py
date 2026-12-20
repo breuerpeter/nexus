@@ -16,7 +16,7 @@ import warp as wp
 from .clock import DeviceClock
 from .interfaces import Stage, Tick
 from .schema import Image, PointCloud, PoseTwist
-from .signals import HostBuffer, Signal, _declared, wire
+from .signals import HostBuffer, Signal, _declared, _device_list, as_env_ids, wire
 from .stages import SUBSTEP_ROLES, TICK_ROLES, Bound, Segment, build_ring, partition, plan_line, start_stages
 
 if TYPE_CHECKING:
@@ -216,6 +216,42 @@ class TickEngine:
                 "writes the setpoint a controller reads, and PX4 flies its own missions"
             )
 
+    def _check_signal_batches(self, ring: list[Bound]) -> None:
+        """Verify every non-clock device signal and component batch size matches ``self.num_envs``."""
+        clock_buffers = {id(self._device_clock.time.buffer), id(self._device_clock.time_ns.buffer)}
+        seen: set[int] = set()
+        for bound in ring:
+            if id(bound) in seen or bound.component is self._device_clock:
+                continue
+            seen.add(id(bound))
+            for signal in (*bound.stage.reads, *bound.stage.writes):
+                if signal.device:
+                    if id(signal.buffer) in clock_buffers:
+                        continue
+                    if signal.num_envs != self.num_envs:
+                        raise ValueError(
+                            f"{type(bound.component).__name__} signal {signal.name!r} has batch size "
+                            f"{signal.num_envs}, expected {self.num_envs}"
+                        )
+                elif _device_list(signal):
+                    if signal.shape is not None and signal.num_envs != self.num_envs:
+                        raise ValueError(
+                            f"{type(bound.component).__name__} signal {signal.name!r} has batch size "
+                            f"{signal.num_envs}, expected {self.num_envs}"
+                        )
+                    for buf in signal.buffer or ():
+                        if isinstance(buf, wp.array) and id(buf) not in clock_buffers and buf.shape[0] != self.num_envs:
+                            raise ValueError(
+                                f"{type(bound.component).__name__} signal {signal.name!r} reads buffer with batch "
+                                f"size {buf.shape[0]}, expected {self.num_envs}"
+                            )
+        for component in self.components():
+            comp_envs = getattr(component, "num_envs", None)
+            if comp_envs is not None and not isinstance(comp_envs, bool) and int(comp_envs) != self.num_envs:
+                raise ValueError(
+                    f"{type(component).__name__}.num_envs={comp_envs} disagrees with engine num_envs={self.num_envs}"
+                )
+
     def _record_tick(self) -> None:
         """Record stage: snapshot tapped device signals stamped with the device clock's time."""
         if self.recorder is not None:
@@ -256,6 +292,7 @@ class TickEngine:
         )
         self._check_estimator(ring)
         wire(ring, [*self.connections, *self._default_links(ring)])
+        self._check_signal_batches(ring)
         self._tap_signals(ring)
         self._check_guidance(ring)
         segments = partition(ring)
@@ -266,7 +303,7 @@ class TickEngine:
             dt=self.clock.dt / self.physics_substeps,
             period=self.clock.dt,
             timeout=self.exchange_timeout,
-            base=getattr(self.physics, "base_index", 0),
+            base=getattr(self.physics, "base_body_index", getattr(self.physics, "base_index", 0)),
             control=getattr(self.physics, "control", None),
             num_envs=self.num_envs,
         )
@@ -310,17 +347,20 @@ class TickEngine:
         return [b.stage for b in self.ring if b.stage.kind == "host" and any(b.component is c for c in waiting)]
 
     def reset_envs(self, env_ids: Any = None) -> None:
-        """Reset per-environment state on physics when supported and each component once in ring order."""
+        """Check ``env_ids`` and reset physics when supported and each component once in ring order."""
+        ids = as_env_ids(env_ids, num_envs=self.num_envs)
+        if ids is not None and len(ids) == 0:
+            return
         reset_physics = getattr(self.physics, "on_reset", None)
         if callable(reset_physics):
-            reset_physics(env_ids)
+            reset_physics(ids)
         roles = self.roles()
         seen: set[int] = set()
         for role in (*SUBSTEP_ROLES, *TICK_ROLES):
             for component in roles[role]:
                 if id(component) not in seen:
                     seen.add(id(component))
-                    component.on_reset(env_ids)
+                    component.on_reset(ids)
 
     def release(self) -> None:
         """Release execution-only state (ring, segments, graphs, tick, owners) after teardown."""

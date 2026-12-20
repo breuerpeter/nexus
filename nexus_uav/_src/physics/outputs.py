@@ -65,13 +65,17 @@ def write_joint(
     out[e] = s
 
 
-def _env_groups(total: int, worlds: np.ndarray | None, num_envs: int, world_count: int, kind: str) -> list[list[int]]:
+def _env_groups(
+    total: int, worlds: np.ndarray | None, num_envs: int, world_count: int | None, kind: str
+) -> list[list[int]]:
     """Group entity indices into per-slot lists of length ``num_envs`` across environments."""
     if total == 0:
         return []
     if num_envs == 1:
         return [[i] for i in range(total)]
-    if worlds is not None and world_count == num_envs:
+    if worlds is not None:
+        if world_count is not None and world_count != num_envs:
+            raise ValueError(f"num_envs={num_envs} does not match model.world_count={world_count}")
         per_world: list[list[int]] = [[] for _ in range(num_envs)]
         for i, w in enumerate(worlds):
             wi = int(w)
@@ -105,11 +109,12 @@ class Outputs:
     """
 
     def __init__(self, model, state, *, num_envs: int | None = None):
-        world_count = max(int(getattr(model, "world_count", 1)), 1)
-        resolved = world_count if num_envs is None else num_envs
+        raw_world_count = getattr(model, "world_count", None)
+        world_count = None if raw_world_count is None else max(int(raw_world_count), 1)
+        resolved = (1 if world_count is None else world_count) if num_envs is None else num_envs
         if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 1:
             raise ValueError(f"num_envs must be an integer >= 1, got {resolved!r}")
-        if world_count > 1 and resolved != world_count:
+        if world_count is not None and resolved != world_count:
             raise ValueError(f"num_envs={resolved} does not match model.world_count={world_count}")
         self.num_envs = resolved
         device = getattr(model, "device", None)

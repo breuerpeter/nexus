@@ -165,8 +165,9 @@ class NewtonPhysics:
         if model is not None:
             # Pre-built model: a test that builds its own model hands it over.
             self.model = model
-            world_count = max(int(getattr(self.model, "world_count", 1)), 1)
-            if num_envs is not None and world_count > 1 and num_envs != world_count:
+            raw_world_count = getattr(self.model, "world_count", None)
+            world_count = None if raw_world_count is None else max(int(raw_world_count), 1)
+            if num_envs is not None and world_count is not None and num_envs != world_count:
                 raise ValueError(f"num_envs={num_envs} does not match model.world_count={world_count}")
         else:
             logger.info(f"Default warp device: {wp.get_device()}")
@@ -194,8 +195,10 @@ class NewtonPhysics:
             self.model = builder.finalize()
             if vehicle_usd is not None:
                 vehicle_usd.model_debug_print(self.model)
+            raw_world_count = getattr(self.model, "world_count", None)
+            world_count = None if raw_world_count is None else max(int(raw_world_count), 1)
 
-        self.num_envs = max(int(getattr(self.model, "world_count", 1)), 1) if num_envs is None else num_envs
+        self.num_envs = (1 if world_count is None else world_count) if num_envs is None else num_envs
         # A collapsed single body uses maximal coordinates, body_q, with no joint actuation; the articulated
         # vehicle uses generalized coordinates, joint_q, + the joint control buffer + contacts.
         self.articulated = self.model.body_count > self.num_envs
@@ -248,12 +251,17 @@ class NewtonPhysics:
         self._init_joint_qd: np.ndarray | None = None
 
     def set_base_index(self, index: int) -> None:
-        """Select the base body slot and update ``base_body``."""
+        """Select the per-environment base body slot and update ``base_body``."""
         limit = len(self._body_keys)
         if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < limit):
             raise ValueError(f"base_index {index!r} out of range for model with {limit} bodies")
         self.base_index = index
         self.base_body = self._body_keys[self.base_index]
+
+    @property
+    def base_body_index(self) -> int:
+        """Environment-0 model body index of the selected base body in ``state.body_q``."""
+        return self._base_indices()[0]
 
     def set_initial_joint_qd(self, joint_qd: Mapping[int, float]) -> None:
         """Set per-degree-of-freedom initial joint velocities applied on articulated free-flight ``reset()``."""
@@ -293,20 +301,20 @@ class NewtonPhysics:
             self._init_joint_q = None
             self._init_joint_qd = None
 
+    def _refresh_wired_outputs(self) -> None:
+        """Re-publish ``state0`` into wired output buffers without recording an extra row."""
+        if self.outputs.signals and all(sig.buffer is not None for sig in self.outputs.signals):
+            self.outputs.write(self.state0)
+
     def on_reset(self, env_ids=None) -> None:
-        """Restore indexed environments in place on ``state0`` without altering unselected environments."""
-        ids = as_env_ids(env_ids, device="cpu")
-        if ids is None:
-            target_envs = list(range(self.num_envs))
-        else:
-            target_envs = ids.numpy().tolist()
-            for e in target_envs:
-                if not (0 <= e < self.num_envs):
-                    raise IndexError(f"env index {e} out of range for num_envs={self.num_envs}")
+        """Restore indexed environments in place on ``state0`` and refresh wired outputs."""
+        ids = as_env_ids(env_ids, device="cpu", num_envs=self.num_envs)
+        target_envs = list(range(self.num_envs)) if ids is None else ids.numpy().tolist()
         if not target_envs:
             return
         if self._init_body_q is None:
             self.reset()
+            self._refresh_wired_outputs()
             return
         bq = self.state0.body_q.numpy().copy()
         bqd = self.state0.body_qd.numpy().copy()
@@ -338,6 +346,7 @@ class NewtonPhysics:
             self.state0.joint_qd.assign(jqd)
             if jf is not None and self.control is not None:
                 self.control.joint_f.assign(jf)
+        self._refresh_wired_outputs()
 
     def clear_forces(self, state) -> None:
         """Zero the forces the substep's elements accumulate: the bodies' wrenches in ``state`` and the joints'
@@ -375,16 +384,68 @@ class NewtonPhysics:
             return self.outputs._bodies[self.base_index][1].numpy().tolist()
         return [self.base_index]
 
-    def _base_free_joints(self) -> list[int]:
-        """Return each environment's free root joint driving its vehicle base body, in environment order."""
+    def _vehicle_articulation_joints(self) -> tuple[list[int], list[int]]:
+        """Return ``(free_root_joints, articulation_joints)`` for each environment's selected base body.
+
+        Walks up parent joints from each selected base body to find the articulation's root body and
+        optional free root joint, then traverses downward to collect every joint in that articulation
+        while leaving unrelated scene objects untouched.
+        """
         if self.model.joint_count == 0:
-            return []
+            return [], []
         parents = self.model.joint_parent.numpy()
         children = self.model.joint_child.numpy()
         types = self.model.joint_type.numpy()
         free = int(newton.JointType.FREE)
-        by_child = {int(children[j]): j for j in range(len(parents)) if int(parents[j]) == -1 and int(types[j]) == free}
-        return [by_child[b] for b in self._base_indices() if b in by_child]
+        parent_joint: dict[int, int] = {}
+        child_joints: dict[int, list[int]] = {}
+        for j in range(len(parents)):
+            p, c = int(parents[j]), int(children[j])
+            parent_joint.setdefault(c, j)
+            if p >= 0:
+                child_joints.setdefault(p, []).append(j)
+        free_roots: list[int] = []
+        seen_roots: set[int] = set()
+        articulation_joints: list[int] = []
+        seen_joints: set[int] = set()
+        for base_b in self._base_indices():
+            cur = base_b
+            root_j: int | None = None
+            visited_up: set[int] = {cur}
+            while cur in parent_joint:
+                j = parent_joint[cur]
+                p = int(parents[j])
+                if p < 0:
+                    root_j = j
+                    break
+                if p in visited_up:
+                    break
+                visited_up.add(p)
+                cur = p
+            if root_j is not None:
+                if int(types[root_j]) == free and root_j not in seen_roots:
+                    seen_roots.add(root_j)
+                    free_roots.append(root_j)
+                if root_j not in seen_joints:
+                    seen_joints.add(root_j)
+                    articulation_joints.append(root_j)
+            stack = [cur]
+            visited_down: set[int] = {cur}
+            while stack:
+                body = stack.pop()
+                for j in child_joints.get(body, ()):
+                    if j not in seen_joints:
+                        seen_joints.add(j)
+                        articulation_joints.append(j)
+                    c = int(children[j])
+                    if c not in visited_down:
+                        visited_down.add(c)
+                        stack.append(c)
+        return free_roots, articulation_joints
+
+    def _base_free_joints(self) -> list[int]:
+        """Return each environment's free root joint driving its selected base body's articulation."""
+        return self._vehicle_articulation_joints()[0]
 
     def _spawn_single_body(self) -> None:
         """Place single rigid bodies, in maximal coords, in free flight at ``spawn['pos']``, zero velocity.
@@ -432,7 +493,7 @@ class NewtonPhysics:
         """
         jq = self.model.joint_q.numpy().copy()
         jqd = self.model.joint_qd.numpy().copy()
-        free_roots = self._base_free_joints()
+        free_roots, vehicle_joints = self._vehicle_articulation_joints()
         if free_roots:
             q_starts = self.model.joint_q_start.numpy()
             origin = jq[int(q_starts[free_roots[0]]) : int(q_starts[free_roots[0]]) + 3].copy()
@@ -440,7 +501,10 @@ class NewtonPhysics:
             for root in free_roots:
                 q0 = int(q_starts[root])
                 jq[q0 : q0 + 3] = target + (jq[q0 : q0 + 3] - origin)
-        jqd[:] = 0.0
+        if vehicle_joints:
+            qd_starts = self.model.joint_qd_start.numpy()
+            for j in vehicle_joints:
+                jqd[int(qd_starts[j]) : int(qd_starts[j + 1])] = 0.0
         for d, velocity in self._initial_joint_qd.items():
             jqd[d] = velocity
         self.state0.joint_q.assign(jq)

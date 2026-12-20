@@ -296,3 +296,24 @@ def test_a_sim_that_names_no_scene_fails_at_construction():
     """
     with pytest.raises((TypeError, ValueError), match="scene"):
         sim_mod.Sim(vehicle="astro_max_base")
+
+
+def test_sim_read_forwards_env():
+    """``Sim.read(path, env=...)`` forwards the optional environment selector to the underlying signal."""
+
+    class _RecordingSignal:
+        def __init__(self) -> None:
+            self.calls: list[int | None] = []
+
+        def read(self, env: int | None = None):
+            self.calls.append(env)
+            return f"env={env}"
+
+    sig = _RecordingSignal()
+    fake = _FakeOrch()
+    fake.signals = {"vehicle/body/body": sig}
+    with sim_mod.Sim._from_loop(fake) as sim:
+        assert sim.read("vehicle/body/body") == "env=None"
+        assert sim.read("vehicle/body/body", env=2) == "env=2"
+        assert sim.read("vehicle/body/body", 1) == "env=1"
+    assert sig.calls == [None, 2, 1]
