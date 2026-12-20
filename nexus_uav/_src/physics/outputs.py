@@ -94,15 +94,27 @@ def _env_groups(
     return [[w * per_env + slot for w in range(num_envs)] for slot in range(per_env)]
 
 
+def _world_layout(world_labels: list[str]) -> list[str]:
+    """Return per-world relative paths stripped of any shared world prefix, keeping every item's leaf."""
+    parts = [[seg for seg in label.split("/") if seg] or [label] for label in world_labels]
+    max_prefix = min(len(p) for p in parts) - 1
+    prefix_len = 0
+    while prefix_len < max_prefix and len({p[prefix_len] for p in parts}) == 1:
+        prefix_len += 1
+    return ["/".join(p[prefix_len:]) for p in parts]
+
+
 def _check_world_layout(groups: list[list[int]], labels: list[str], kind: str) -> list[str]:
-    """Return environment-0 leaf keys and verify every environment holds the same key order."""
-    env0_keys = leaf_keys([labels[group[0]] for group in groups])
+    """Return environment-0 leaf keys and verify every environment holds the same relative layout."""
+    env0_labels = [labels[group[0]] for group in groups]
+    env0_keys = leaf_keys(env0_labels)
     if groups and len(groups[0]) > 1:
         num_envs = len(groups[0])
+        env0_layout = _world_layout(env0_labels)
         for w in range(1, num_envs):
-            world_keys = leaf_keys([labels[group[w]] for group in groups])
-            if world_keys != env0_keys:
-                raise ValueError(f"world {w} {kind} layout {world_keys} does not match world 0 layout {env0_keys}")
+            world_layout = _world_layout([labels[group[w]] for group in groups])
+            if world_layout != env0_layout:
+                raise ValueError(f"world {w} {kind} layout {world_layout} does not match world 0 layout {env0_layout}")
     return env0_keys
 
 

@@ -265,9 +265,25 @@ def test_as_env_ids_cuda_overflow_and_cross_stream_reset() -> None:
         torch_stream = torch.cuda.Stream(device="cuda:0")
         warp_stream = wp.Stream("cuda:0")
         with torch.cuda.stream(torch_stream):
-            # Populate a large work buffer on the non-default PyTorch stream before emitting reset indices.
-            work = torch.arange(1_000_000, dtype=torch.int64, device="cuda:0")
-            selector = (work[:3] * 2) + 1  # [1, 3, 5] produced asynchronously on torch_stream
+            # Same-stream int32 selector retains zero-copy storage without bounds checks.
+            same = torch.tensor([0, 2], dtype=torch.int32, device="cuda:0")
+            with wp.ScopedStream(wp.stream_from_torch(torch_stream)):
+                same_ids = as_env_ids(same, device="cuda:0")
+                assert same_ids is not None and same_ids.ptr == same.data_ptr()
+
+            # Cross-stream int32 selector with no bounds sync copies asynchronously and stays isolated if overwritten.
+            work = torch.arange(1_000_000, dtype=torch.int32, device="cuda:0")
+            direct_sel = (work[:3] * 2) + 1  # [1, 3, 5] produced asynchronously on torch_stream
+            with wp.ScopedStream(warp_stream):
+                cross_ids = as_env_ids(direct_sel, device="cuda:0")
+                assert cross_ids is not None and cross_ids.ptr != direct_sel.data_ptr()
+            direct_sel.fill_(0)  # overwrite producer storage on torch_stream after handoff
+            with wp.ScopedStream(warp_stream):
+                wp.synchronize_stream(warp_stream)
+                assert cross_ids.numpy().tolist() == [1, 3, 5]
+
+            # Cross-stream int64 selector through TickEngine.reset_envs resets only the indexed environments.
+            selector = ((work[:3].to(torch.int64)) * 2) + 1
             with wp.ScopedStream(warp_stream):
                 engine.reset_envs(selector)
                 wp.synchronize_stream(warp_stream)
@@ -495,6 +511,27 @@ def test_outputs_rejects_unequal_per_world_body_counts() -> None:
     )
     with pytest.raises(ValueError, match="does not match world 0 layout"):
         Outputs(swapped_model, SimpleNamespace(joint_q=None))
+
+    # Prefixed replicas with colliding leaf names match when ordered identically and fail when swapped.
+    colliding_ok = SimpleNamespace(
+        world_count=2,
+        device=wp.get_device("cpu"),
+        body_label=["/env0/vehicle/body", "/env0/vehicle/Mast/body", "/env1/vehicle/body", "/env1/vehicle/Mast/body"],
+        body_world=wp.array([0, 0, 1, 1], dtype=wp.int32, device="cpu"),
+        joint_count=0,
+    )
+    out_ok = Outputs(colliding_ok, SimpleNamespace(joint_q=None))
+    assert out_ok.body_keys == ["/env0/vehicle/body", "/env0/vehicle/Mast/body"]
+
+    colliding_swapped = SimpleNamespace(
+        world_count=2,
+        device=wp.get_device("cpu"),
+        body_label=["/env0/arm_a/link", "/env0/arm_b/link", "/env1/arm_b/link", "/env1/arm_a/link"],
+        body_world=wp.array([0, 0, 1, 1], dtype=wp.int32, device="cpu"),
+        joint_count=0,
+    )
+    with pytest.raises(ValueError, match="does not match world 0 layout"):
+        Outputs(colliding_swapped, SimpleNamespace(joint_q=None))
 
 
 @pytest.mark.usefixtures("warp_cpu")
