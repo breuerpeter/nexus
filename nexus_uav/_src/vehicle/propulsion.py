@@ -19,6 +19,7 @@ import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal, as_env_ids
+from nexus_uav._src.usd.reader import read_stage
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.actuators.motor import check_constants
 from nexus_uav._src.vehicle.commands import Escs
@@ -80,20 +81,42 @@ class RotorPropulsion(Component):
             if not declared or not all(isinstance(r, Rotor) for r in declared):
                 raise ValueError("RotorPropulsion requires a non-empty sequence of Rotor objects")
         else:
-            declared = tuple(rotors(source))
+            stage_src = source.stage_source() if callable(getattr(source, "stage_source", None)) else source
+            data = read_stage(stage_src)
+            declared = tuple(rotors(data))
+            for r in declared:
+                voltage_targets = data.connections.get(r.body, {}).get("voltage", ())
+                if any(target != r.body for target in voltage_targets):
+                    raise ValueError(
+                        f"{r.body}: RotorPropulsion does not support cross-wired nexus:inputs:voltage "
+                        f"({voltage_targets}); use per-rotor Esc and Motor components"
+                    )
 
         channels = [int(r.channel) for r in declared]
         if len(set(channels)) != len(channels):
             raise ValueError(f"RotorPropulsion rotor channels must be unique, got {channels}")
         for r in declared:
+            if int(r.channel) < 0:
+                raise ValueError(f"{r.body}: ESC channel must be >= 0, got {r.channel}")
             check_constants(
                 r.body,
                 kv=float(r.motor["kv"]),
                 resistance=float(r.motor["resistance"]),
                 current_limit=float(r.motor["current_limit"]),
             )
-            if float(r.esc["bus_voltage"]) <= 0.0:
+            idle = float(r.esc["idle_duty"])
+            hi = float(r.esc["max_duty"])
+            bus_v = float(r.esc["bus_voltage"])
+            if not (0.0 <= idle < hi <= 1.0):
+                raise ValueError(
+                    f"{r.body}: ESC duty map must satisfy 0 <= idle_duty < max_duty <= 1, got ({idle:g}, {hi:g})"
+                )
+            if not (bus_v > 0.0):
                 raise ValueError(f"{r.body}: bus_voltage must be positive, got {r.esc['bus_voltage']}")
+            ct = float(r.propeller["ct"])
+            cd = float(r.propeller["cd"])
+            if not (ct >= 0.0) or not (cd >= 0.0):
+                raise ValueError(f"{r.body}: propeller ct and cd must be non-negative, got ct={ct}, cd={cd}")
 
         dofs, bodies, bases = vehicle_rotors(model, [rotor.joint for rotor in declared])
         if not np.all(bases == bases[:, :1]):

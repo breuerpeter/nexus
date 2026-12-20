@@ -92,10 +92,10 @@ class Escs:
             raise ValueError(
                 f"Escs.write batch size mismatch: cmd={cmd.shape[0]}, bus={bus.shape[0]}, voltage={voltage.shape[0]}"
             )
-        if bus.shape[1] != self.nr or voltage.shape[1] != self.nr:
-            raise ValueError(
-                f"Escs.write expects {self.nr} rotor columns; got bus={bus.shape}, voltage={voltage.shape}"
-            )
+        if bus.shape[1] < self.nr:
+            raise ValueError(f"Escs.write expects at least {self.nr} bus columns; got bus={bus.shape}")
+        if voltage.shape[1] != self.nr:
+            raise ValueError(f"Escs.write expects {self.nr} voltage columns; got voltage={voltage.shape}")
         if cmd.shape[1] <= self._max_channel:
             raise ValueError(f"Escs.write needs > {self._max_channel} command channels; got {cmd.shape[1]}")
         wp.launch(

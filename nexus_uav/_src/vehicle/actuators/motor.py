@@ -65,28 +65,30 @@ def _targets(
     voltage: wp.array2d(dtype=float),  # (vehicles, nr) each rotor's terminal voltage [V]
     ke: wp.array(dtype=float),  # (nr,) each motor's Ke [V·s/rad]
     rotor_vel_dofs: wp.array2d(dtype=wp.int32),  # (vehicles, nr) each rotor's velocity degree of freedom
+    joint_f: wp.array(dtype=float),  # existing joint efforts before this actuator steps
     target_qd: wp.array(dtype=float),  # the control's velocity targets
     joint_act: wp.array(dtype=float),  # the control's feedforward slot
+    prev_joint_f: wp.array2d(dtype=float),  # (vehicles, nr) snapshot of joint_f before stepping
 ):
     """The actuator's speed target, ``V/Ke``, the speed the voltage would spin an unloaded motor at, and no feedforward."""
     v, i = wp.tid()
     d = rotor_vel_dofs[v, i]
+    prev_joint_f[v, i] = joint_f[d]
     target_qd[d] = voltage[v, i] / ke[i]
     joint_act[d] = 0.0
 
 
 @wp.kernel
 def _current(
-    joint_f: wp.array(
-        dtype=float
-    ),  # the control's joint efforts, the actuator's torque at the rotor's degree of freedom
+    joint_f: wp.array(dtype=float),  # the control's joint efforts after stepping, including this actuator's delta
+    prev_joint_f: wp.array2d(dtype=float),  # (vehicles, nr) joint_f before this actuator's step
     ke: wp.array(dtype=float),  # (nr,) each motor's Kt [N·m/A], the same number as Ke
     rotor_vel_dofs: wp.array2d(dtype=wp.int32),  # (vehicles, nr)
     current: wp.array2d(dtype=float),  # (vehicles, nr) out: each motor's current [A]
 ):
-    """The current a motor draws: its applied torque over ``Kt``."""
+    """The current a motor draws: its own applied torque delta over ``Kt``."""
     v, i = wp.tid()
-    current[v, i] = joint_f[rotor_vel_dofs[v, i]] / ke[i]
+    current[v, i] = (joint_f[rotor_vel_dofs[v, i]] - prev_joint_f[v, i]) / ke[i]
 
 
 class Motors:
@@ -112,15 +114,16 @@ class Motors:
         if not (len(kv) == len(resistance) == len(current_limit) == self.nr):
             raise ValueError(f"Motors constants must each have length {self.nr}")
         if (
-            any(float(v) <= 0.0 for v in kv)
-            or any(float(v) <= 0.0 for v in resistance)
-            or any(float(v) <= 0.0 for v in current_limit)
+            any(not (float(v) > 0.0) for v in kv)
+            or any(not (float(v) > 0.0) for v in resistance)
+            or any(not (float(v) > 0.0) for v in current_limit)
         ):
             raise ValueError("Motors kv, resistance, and current_limit must all be positive")
         ke = np.array([motor_constant(k) for k in kv], dtype=np.float64)  # each in double, then single
         kd = ke * ke / np.asarray(resistance, dtype=np.float64)
         effort = ke * np.asarray(current_limit, dtype=np.float64)
         self._ke = wp.array(ke.astype(np.float32), dtype=float, device=device)
+        self._prev_joint_f = wp.zeros((self.vehicles, self.nr), dtype=float, device=device, requires_grad=requires_grad)
         n = self.vehicles * self.nr
         tile = lambda a: wp.array(np.tile(a.astype(np.float32), self.vehicles), dtype=float, device=device)  # noqa: E731
         self.actuator = Actuator(
@@ -145,15 +148,15 @@ class Motors:
         wp.launch(
             _targets,
             dim=(self.vehicles, self.nr),
-            inputs=(voltage, self._ke, self._rotor_dofs),
-            outputs=(control.joint_target_qd, control.joint_act),
+            inputs=(voltage, self._ke, self._rotor_dofs, control.joint_f),
+            outputs=(control.joint_target_qd, control.joint_act, self._prev_joint_f),
             device=device,
         )
         self.actuator.step(state, control, None, None, dt)
         wp.launch(
             _current,
             dim=(self.vehicles, self.nr),
-            inputs=(control.joint_f, self._ke, self._rotor_dofs),
+            inputs=(control.joint_f, self._prev_joint_f, self._ke, self._rotor_dofs),
             outputs=(current,),
             device=device,
         )

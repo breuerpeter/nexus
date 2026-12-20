@@ -16,7 +16,7 @@ from nexus_uav._src.vehicle.actuators.motor import Motor, Motors
 from nexus_uav._src.vehicle.actuators.torque_motor import TorqueMotor, TorqueMotors
 from nexus_uav._src.vehicle.commands.esc import Esc, Escs
 from nexus_uav._src.vehicle.forces.propellers import Propeller, Propellers
-from nexus_uav._src.vehicle.rotors import hover_joint_velocities, rotors
+from nexus_uav._src.vehicle.rotors import Rotor, hover_joint_velocities, rotors, rotors_of, vehicle_rotors
 from tests.usd import sensor_vehicle as sv
 
 DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)]
@@ -31,6 +31,17 @@ class _ConstControls(Component):
 
     def stages(self) -> list[Stage]:
         return [Stage("hold", "device", lambda tick: None, writes=(self.controls,))]
+
+
+class _ConstBus(Component):
+    name = "const_bus"
+
+    def __init__(self, bus: np.ndarray) -> None:
+        self._bus = np.asarray(bus, dtype=np.float32)
+        self.bus_voltage = Signal("bus_voltage", wp.float32, shape=self._bus.shape, default=self._bus)
+
+    def stages(self) -> list[Stage]:
+        return [Stage("bus", "device", lambda tick: None, writes=(self.bus_voltage,))]
 
 
 def _cfg() -> dict:
@@ -92,15 +103,50 @@ def test_batched_rotor_propulsion_and_per_rotor_components_match_single_runs(dev
         with pytest.raises(ValueError, match="world_count"):
             Esc(phys_batched.model, declared[0].body, channel=0, num_envs=2, **declared[0].esc)
 
-        # Standalone RotorPropulsion.step writes the same voltages and currents without TickEngine wiring.
+        # Standalone RotorPropulsion.step matches TickEngine voltages, currents, torques, and wrenches from the same state.
         prop_standalone = nx.RotorPropulsion(phys_batched.model, vehicle_path)
-        prop_standalone.step(
-            phys_batched.state0, phys_batched.control, wp.array(commands, dtype=float), 0.004, zero_joint_f=True
+        ref_state = phys_batched.model.state()
+        ref_state.assign(phys_batched.state0)
+        ref_ctrl = phys_batched.model.control()
+        phys_batched.clear_forces(phys_batched.state0)
+        prop.escs.write(ctrl.controls.buffer, prop.bus_voltage.buffer, prop.voltage_signal.buffer)
+        prop.motors.step(
+            prop.voltage_signal.buffer, phys_batched.state0, phys_batched.control, 0.004, prop.current_signal.buffer
         )
-        np.testing.assert_allclose(prop_standalone.voltage.numpy(), batched_volt, rtol=1e-5, atol=1e-5)
+        prop.propellers.add(phys_batched.state0)
+
+        ref_state.clear_forces()
+        prop_standalone.step(ref_state, ref_ctrl, wp.array(commands, dtype=float), 0.004, zero_joint_f=True)
+        np.testing.assert_allclose(prop_standalone.voltage.numpy(), prop.voltage_signal.read(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(prop_standalone.current.numpy(), prop.current_signal.read(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            ref_ctrl.joint_f.numpy()[prop_standalone.rotor_dofs],
+            phys_batched.control.joint_f.numpy()[prop.rotor_dofs],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            ref_state.body_f.numpy()[prop_standalone.rotor_bodies],
+            phys_batched.state0.body_f.numpy()[prop.rotor_bodies],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+        # zero_joint_f=False preserves pre-existing joint_f and reports only the motor's own applied torque as current.
+        pre_f = np.zeros_like(ref_ctrl.joint_f.numpy())
+        pre_f[prop_standalone.rotor_dofs] = 0.1
+        ref_ctrl.joint_f.assign(pre_f)
+        zero_vel = phys_batched.model.state()
+        zero_vel.assign(ref_state)
+        zero_vel.joint_qd.zero_()
+        disarmed = wp.array(np.full_like(commands, np.nan), dtype=float)
+        prop_standalone.step(zero_vel, ref_ctrl, disarmed, 0.004, zero_joint_f=False)
+        np.testing.assert_allclose(ref_ctrl.joint_f.numpy()[prop_standalone.rotor_dofs], 0.1, atol=1e-6)
+        np.testing.assert_allclose(prop_standalone.current.numpy(), 0.0, atol=1e-6)
+
         prop_standalone.on_reset([0])
         np.testing.assert_allclose(prop_standalone.voltage.numpy()[0], 0.0, atol=1e-6)
-        assert np.all(prop_standalone.voltage.numpy()[1] > 0.0)
+        assert np.all(prop_standalone.voltage.numpy()[1] >= 0.0)
 
         # 2. Per-rotor Esc + Motor + Propeller components on a 4-world model match RotorPropulsion.
         phys_split = NewtonPhysics(
@@ -144,24 +190,44 @@ def test_batched_rotor_propulsion_and_per_rotor_components_match_single_runs(dev
         assert all(float(m.current.read(env=2)) == 0.0 for m in motors)
         assert all(float(esc.voltage.read(env=1)) > 0.0 for esc in escs)
 
-        # 3. Single-vehicle reference run (hover speed and Z trajectory match batched env 1).
-        phys_one = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": vehicle_path}), cfg=cfg)
-        hover_one = hover_joint_velocities(phys_one.model, declared)
-        np.testing.assert_allclose(
-            sorted(hover_one.values()), sorted(list(hover_batched.values())[: len(declared)]), rtol=1e-5
-        )
-        phys_one.set_initial_joint_qd(hover_one)
-        prop_one = nx.RotorPropulsion(phys_one.model, vehicle_path)
-        ctrl_one = _ConstControls(commands[1:2])
-        eng_one = TickEngine(clock=Clock(0.004), physics=phys_one, actuators=[prop_one], controllers=[ctrl_one])
-        eng_one.build()
-        ctrl_one.controls.write(commands[1:2])
-        eng_one.run_start()
-        for _ in range(5):
-            assert eng_one.step_once().answered is True
-        one_pos = phys_one.outputs.by_label[phys_one.model.body_label[phys_one.base_body_index]].read()
-        assert batched_pos[1].position[2] == pytest.approx(one_pos.position[2], abs=1e-4)
-        np.testing.assert_allclose(batched_volt[1], prop_one.voltage_signal.read(), rtol=1e-5, atol=1e-5)
+        # 3. Single-vehicle reference runs across all environments (unequal ct hover lookup + trajectory parity).
+        unequal = [
+            type(r)(
+                body=r.body,
+                joint=r.joint,
+                parent=r.parent,
+                channel=r.channel,
+                esc=r.esc,
+                motor=r.motor,
+                propeller={**r.propeller, "ct": r.propeller["ct"] * (1.0 + 0.15 * idx)},
+            )
+            for idx, r in enumerate(declared)
+        ]
+        hover_batched_unequal = hover_joint_velocities(phys_batched.model, unequal)
+        for e in range(num_envs):
+            phys_one = NewtonPhysics(
+                vehicle_usd=VehicleUsd({"usd_path": vehicle_path}),
+                cfg=cfg,
+                use_mujoco_cpu=False if device == "cpu" else None,
+            )
+            hover_one_unequal = hover_joint_velocities(phys_one.model, unequal)
+            prop_one = nx.RotorPropulsion(phys_one.model, vehicle_path)
+            batched_env_hover = [hover_batched_unequal[int(d)] for d in prop.rotor_dofs[e]]
+            one_env_hover = [hover_one_unequal[int(d)] for d in prop_one.rotor_dofs[0]]
+            np.testing.assert_allclose(batched_env_hover, one_env_hover, rtol=1e-5)
+
+            phys_one.set_initial_joint_qd(hover_joint_velocities(phys_one.model, declared))
+            ctrl_one = _ConstControls(commands[e : e + 1])
+            eng_one = TickEngine(clock=Clock(0.004), physics=phys_one, actuators=[prop_one], controllers=[ctrl_one])
+            eng_one.build()
+            ctrl_one.controls.write(commands[e : e + 1])
+            eng_one.run_start()
+            for _ in range(5):
+                assert eng_one.step_once().answered is True
+            one_pos = phys_one.outputs.by_label[phys_one.model.body_label[phys_one.base_body_index]].read()
+            assert batched_pos[e].position[2] == pytest.approx(one_pos.position[2], abs=1e-4)
+            np.testing.assert_allclose(batched_volt[e], prop_one.voltage_signal.read(), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(batched_curr[e], prop_one.current_signal.read(), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -213,3 +279,102 @@ def test_batched_torque_motor_and_propulsion_validation() -> None:
         nx.RotorPropulsion(phys.model, [])
     with pytest.raises(ValueError, match="non-empty sequence of Rotor"):
         nx.RotorPropulsion(phys.model, ["not_a_rotor"])
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> None:
+    """Prefixed clones, invalid joints, cross-wired voltage, wider bus_voltage, and bad ESC configs behave cleanly."""
+    newton = pytest.importorskip("newton")
+    pxr = pytest.importorskip("pxr")
+    # 1. Exact + prefixed clones in one model discover both copies without suppressing the prefixed one.
+    mb = newton.ModelBuilder()
+    for prefix in ("", "/env_1"):
+        base = mb.add_link(label=f"{prefix}/quad/base")
+        mb.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05)
+        j_fix = mb.add_joint_fixed(parent=-1, child=base, label=f"{prefix}/quad/fix")
+        rotor = mb.add_link(label=f"{prefix}/quad/rotor_0")
+        mb.add_shape_cylinder(rotor, radius=0.05, half_height=0.01)
+        j_rev = mb.add_joint_revolute(parent=base, child=rotor, axis=(0.0, 0.0, 1.0), label=f"{prefix}/quad/rotor_0_j")
+        mb.add_articulation([j_fix, j_rev])
+    clone_model = mb.finalize()
+    dofs, bodies, bases = vehicle_rotors(clone_model, ["/quad/rotor_0_j"])
+    assert dofs.shape == (2, 1) and bodies.shape == (2, 1) and bases.shape == (2, 1)
+    r_dofs, _, _, _ = rotors_of(clone_model, "/quad/rotor_0")
+    assert r_dofs.shape == (2,)
+    tm_clone = TorqueMotor(clone_model, "/quad/rotor_0_j", torque_constant=0.1, current_limit=2.0, channel=0)
+    assert tm_clone.num_envs == 2
+
+    # 2. Fixed rotor joint or world-parented rotor joint raises ValueError.
+    with pytest.raises(ValueError, match="revolute rotor joint"):
+        vehicle_rotors(clone_model, ["/quad/fix"])
+    wb = newton.ModelBuilder()
+    w_rotor = wb.add_link(label="/w/rotor_0")
+    wb.add_shape_cylinder(w_rotor, radius=0.05, half_height=0.01)
+    wj = wb.add_joint_revolute(parent=-1, child=w_rotor, axis=(0.0, 0.0, 1.0), label="/w/rotor_0_j")
+    wb.add_articulation([wj])
+    w_model = wb.finalize()
+    with pytest.raises(ValueError, match="airframe body"):
+        vehicle_rotors(w_model, ["/w/rotor_0_j"])
+    with pytest.raises(ValueError, match="airframe body"):
+        rotors_of(w_model, "/w/rotor_0")
+
+    # 3. Cross-wired nexus:inputs:voltage raises ValueError in RotorPropulsion.
+    vehicle_path = sv.vehicle(tmp_path)
+    declared = rotors(vehicle_path)
+    cross_path = tmp_path / "cross_wired.usda"
+    stage = pxr.Usd.Stage.Open(str(vehicle_path))
+    stage.GetPrimAtPath(declared[1].body).CreateRelationship("nexus:inputs:voltage").SetTargets([declared[0].body])
+    stage.Export(str(cross_path))
+    phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": vehicle_path}), cfg=_cfg())
+    with pytest.raises(ValueError, match="cross-wired"):
+        nx.RotorPropulsion(phys.model, cross_path)
+
+    # 4. ESC validation runs before command_lines/rotor_speeds and rejects NaN bus_voltage and flat duty map.
+    bad_duty = [
+        Rotor(
+            declared[0].body,
+            declared[0].joint,
+            declared[0].parent,
+            0,
+            {**declared[0].esc, "idle_duty": 1.0, "max_duty": 1.0},
+            declared[0].motor,
+            declared[0].propeller,
+        )
+    ]
+    with pytest.raises(ValueError, match="duty map"):
+        nx.RotorPropulsion(phys.model, bad_duty)
+    bad_bus = [
+        Rotor(
+            declared[0].body,
+            declared[0].joint,
+            declared[0].parent,
+            0,
+            {**declared[0].esc, "bus_voltage": float("nan")},
+            declared[0].motor,
+            declared[0].propeller,
+        )
+    ]
+    with pytest.raises(ValueError, match="bus_voltage"):
+        nx.RotorPropulsion(phys.model, bad_bus)
+
+    # 5. Wider bus_voltage writer (N, 8) wires cleanly into 4-rotor RotorPropulsion inside TickEngine.
+    wide_bus = np.full((1, 8), 20.0, dtype=np.float32)
+    wide_bus[0, :4] = [18.0, 19.0, 20.0, 21.0]
+    bus_comp = _ConstBus(wide_bus)
+    ctrl = _ConstControls(np.full((1, 4), 1.0, dtype=np.float32))
+    prop = nx.RotorPropulsion(phys.model, vehicle_path)
+    eng = TickEngine(
+        clock=Clock(0.004),
+        physics=phys,
+        commands=[bus_comp],
+        actuators=[prop],
+        controllers=[ctrl],
+        connections=[(prop, "bus_voltage", bus_comp, "bus_voltage")],
+    )
+    eng.build()
+    ctrl.controls.write(np.full((1, 4), 1.0, dtype=np.float32))
+    bus_comp.bus_voltage.write(wide_bus)
+    eng.run_start()
+    assert eng.step_once().answered is True
+    expected_v = np.array([r.esc["max_duty"] for r in declared], dtype=np.float32) * wide_bus[0, :4]
+    np.testing.assert_allclose(prop.voltage_signal.read(), expected_v, rtol=1e-5, atol=1e-5)

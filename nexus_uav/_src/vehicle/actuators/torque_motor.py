@@ -23,7 +23,7 @@ import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal, as_env_ids
-from nexus_uav._src.vehicle.rotors import _order_by_world, _prim_tail
+from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
 
 from .motor import _zero_rows_1d, check_constants
 
@@ -105,13 +105,10 @@ def _joint_dofs(model, path: str, *, num_envs: int | None = None) -> np.ndarray:
     if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
         raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
     labels = [str(label) for label in model.joint_label]
-    matched = [j for j, label in enumerate(labels) if label == path]
-    if not matched:
-        tail = _prim_tail(path)
-        matched = [j for j, label in enumerate(labels) if label.endswith(tail)]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    matched = _match_labels(labels, path, world_count)
     if not matched:
         raise ValueError(f"{path}: the model has no joint of that path, and a torque motor sits on its joint's prim")
-    world_count = max(int(getattr(model, "world_count", 1)), 1)
     joint_worlds = model.joint_world.numpy() if getattr(model, "joint_world", None) is not None else None
     matched = _order_by_world(matched, joint_worlds, world_count, path, "joint")
     if num_envs is not None and len(matched) != num_envs:

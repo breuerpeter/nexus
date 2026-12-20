@@ -182,13 +182,54 @@ def _order_by_world(
     return [by_world[w][0] for w in range(world_count)]
 
 
+def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
+    """Return indices matching ``target`` (exact or prefixed) or its root-stripped path tail.
+
+    Matches both unprefixed and prefixed paths together so a model containing both
+    ``/quad/Physics/rotor_0_joint`` and ``/env_1/quad/Physics/rotor_0_joint`` discovers every copy
+    rather than stopping on the exact match. Falls back to the path below the vehicle root prim when
+    cloning renames the root prim.
+    """
+    suffix = target if target.startswith("/") else f"/{target}"
+    matched = [i for i, label in enumerate(labels) if label == target or label.endswith(suffix)]
+    if not matched or (world_count > 1 and len(matched) < world_count):
+        tail = _prim_tail(target)
+        tail_matched = [i for i, label in enumerate(labels) if label == tail or label.endswith(tail)]
+        if len(tail_matched) > len(matched):
+            matched = tail_matched
+    return matched
+
+
+def _check_rotor_joint(
+    joint_idx: int,
+    label: str,
+    qd_starts: np.ndarray,
+    parents: np.ndarray,
+    children: np.ndarray,
+    dof_dims: np.ndarray | None,
+) -> None:
+    """Verify a matched rotor joint has one angular velocity DOF and valid parent/child bodies."""
+    if dof_dims is not None:
+        linear, angular = (int(v) for v in dof_dims[joint_idx])
+        if (linear, angular) != (0, 1):
+            raise ValueError(
+                f"{label}: joint has {linear} linear and {angular} angular DOFs; expected a 1-DOF revolute rotor joint"
+            )
+    elif int(qd_starts[joint_idx + 1] - qd_starts[joint_idx]) != 1:
+        raise ValueError(f"{label}: rotor joint must have 1 velocity DOF")
+    if int(parents[joint_idx]) < 0:
+        raise ValueError(f"{label}: rotor joint must attach to an airframe body, not the world")
+    if int(children[joint_idx]) < 0:
+        raise ValueError(f"{label}: rotor joint has no child rotor body")
+
+
 def rotors_of(
     model, body: str, *, num_envs: int | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Find every copy of the rotor on rigid body ``body`` across environments in a finalized model.
 
-    Matches exact body labels first (single-vehicle or Newton replicated models), falling back to
-    the path tail below the vehicle root prim (cloned environment hierarchies).
+    Matches exact or prefixed body labels across the whole model, falling back to the path tail
+    below the vehicle root prim when cloning renames the root prim.
 
     Args:
         model: Finalized Newton model.
@@ -200,18 +241,15 @@ def rotors_of(
 
     Raises:
         ValueError: No body matches ``body``, the match count disagrees with ``num_envs``, or a
-            matched body has no driving revolute joint.
+            matched body has no valid driving revolute joint with an airframe parent.
     """
     if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
         raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
     labels = [str(label) for label in model.body_label]
-    matched = [i for i, label in enumerate(labels) if label == body]
-    if not matched:
-        tail = _prim_tail(body)
-        matched = [i for i, label in enumerate(labels) if label.endswith(tail)]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    matched = _match_labels(labels, body, world_count)
     if not matched:
         raise ValueError(f"{body}: the model has no rigid body of that path")
-    world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     matched = _order_by_world(matched, body_worlds, world_count, body, "body")
     if num_envs is not None and len(matched) != num_envs:
@@ -220,15 +258,17 @@ def rotors_of(
     joint_of_body: dict[int, int] = {}
     for j, c in enumerate(child):
         joint_of_body.setdefault(int(c), j)
+    qd_start = model.joint_qd_start.numpy()
+    q_start = model.joint_q_start.numpy()
+    parent = model.joint_parent.numpy()
+    dof_dims = model.joint_dof_dim.numpy() if getattr(model, "joint_dof_dim", None) is not None else None
     joints = []
     for index in matched:
         j = joint_of_body.get(index)
         if j is None:
             raise ValueError(f"{body}: no revolute joint has it as child body, so it is no rotor")
+        _check_rotor_joint(j, body, qd_start, parent, child, dof_dims)
         joints.append(j)
-    qd_start = model.joint_qd_start.numpy()
-    q_start = model.joint_q_start.numpy()
-    parent = model.joint_parent.numpy()
     j_arr = np.asarray(joints, dtype=np.int32)
     return (
         np.asarray(qd_start[j_arr], dtype=np.int32),
@@ -280,10 +320,7 @@ def vehicle_rotors(model, joints) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     joint_worlds = model.joint_world.numpy() if getattr(model, "joint_world", None) is not None else None
     per_rotor: list[list[int]] = []
     for joint in joint_list:
-        matched = [j for j, text in enumerate(labels) if text == joint]
-        if not matched:
-            tail = _prim_tail(joint)
-            matched = [j for j, text in enumerate(labels) if text.endswith(tail)]
+        matched = _match_labels(labels, joint, world_count)
         if matched:
             matched = _order_by_world(matched, joint_worlds, world_count, joint, "joint")
         per_rotor.append(matched)
@@ -291,11 +328,18 @@ def vehicle_rotors(model, joints) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if len(counts) != 1 or 0 in counts:
         found = dict(zip((_prim_tail(j) for j in joint_list), (len(bucket) for bucket in per_rotor), strict=True))
         raise ValueError(f"the model must hold each declared rotor joint once per copy; found {found}")
+    qd_starts = model.joint_qd_start.numpy()
+    children = model.joint_child.numpy()
+    parents = model.joint_parent.numpy()
+    dof_dims = model.joint_dof_dim.numpy() if getattr(model, "joint_dof_dim", None) is not None else None
+    for joint_name, bucket in zip(joint_list, per_rotor, strict=True):
+        for j in bucket:
+            _check_rotor_joint(j, joint_name, qd_starts, parents, children, dof_dims)
     index = np.array(per_rotor, dtype=np.int32).T  # (copies, rotors)
     return (
-        np.asarray(model.joint_qd_start.numpy()[index], dtype=np.int32),
-        np.asarray(model.joint_child.numpy()[index], dtype=np.int32),
-        np.asarray(model.joint_parent.numpy()[index], dtype=np.int32),
+        np.asarray(qd_starts[index], dtype=np.int32),
+        np.asarray(children[index], dtype=np.int32),
+        np.asarray(parents[index], dtype=np.int32),
     )
 
 
@@ -419,19 +463,26 @@ def hover_joint_velocities(
     body_mass = model.body_mass.numpy()
     world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    world_masses: dict[int, float] | None = None
+    if world_count > 1 and body_worlds is not None:
+        world_masses = {}
+        for w, m in zip(body_worlds.tolist(), body_mass.tolist(), strict=True):
+            wi = int(w)
+            if wi >= 0:
+                world_masses[wi] = world_masses.get(wi, 0.0) + float(m)
+    total_mass = float(body_mass.sum())
     velocities: dict[int, float] = {}
     for rotor in declared:
         ct = float(rotor.propeller["ct"])
-        if ct <= 0.0:
+        if not (ct > 0.0):
             raise ValueError(f"{rotor.body}: propeller ct must be positive, got {ct}")
         dofs, _coords, _bodies, bases = rotors_of(model, rotor.body)
         num_copies = len(dofs)
         for e in range(num_copies):
-            if world_count > 1 and body_worlds is not None:
-                w = int(body_worlds[bases[e]])
-                mass_e = float(body_mass[body_worlds == w].sum())
+            if world_masses is not None and body_worlds is not None:
+                mass_e = world_masses[int(body_worlds[bases[e]])]
             else:
-                mass_e = float(body_mass.sum()) / num_copies
+                mass_e = total_mass / num_copies
             hover_thrust = mass_e * float(gravity) / len(declared)
             velocities[int(dofs[e])] = float(np.sqrt(hover_thrust / ct) / RPM_PER_RADS)
     return velocities
