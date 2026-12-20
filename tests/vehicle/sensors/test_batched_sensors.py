@@ -274,6 +274,52 @@ def test_site_matching_rejects_partial_fallback_and_prefers_exact_site_index() -
     with pytest.raises(ValueError, match="no site of the model"):
         site_indices(rl_bad_model, "/astro_max/body/imu")
 
+    # Multi-world root-replaced mount where Robot/body/imu is missing in world 1 while payload exists
+    # in both worlds must reject (never discard the incomplete Robot group and pick payload).
+    rl_ambig = newton.ModelBuilder()
+    for world_idx in range(2):
+        rl_ambig.begin_world()
+        if world_idx == 0:
+            body = rl_ambig.add_body(label=f"/World/envs/env_{world_idx}/Robot/body")
+            rl_ambig.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+            rl_ambig.add_shape_sphere(
+                body,
+                radius=0.01,
+                label=f"/World/envs/env_{world_idx}/Robot/body/imu",
+                cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+            )
+        payload = rl_ambig.add_body(label=f"/World/envs/env_{world_idx}/Robot/payload/body")
+        rl_ambig.add_shape_box(payload, hx=0.1, hy=0.1, hz=0.05)
+        rl_ambig.add_shape_sphere(
+            payload,
+            radius=0.01,
+            label=f"/World/envs/env_{world_idx}/Robot/payload/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        rl_ambig.end_world()
+    rl_ambig_model = rl_ambig.finalize()
+    _mark_imu_sites(newton, rl_ambig_model)
+    with pytest.raises(ValueError, match="no site of the model"):
+        site_indices(rl_ambig_model, "/quad/body/imu")
+
+    # Prefixed and renamed-root clones (/World/quad_0/..., /World/quad_1/...) both match in Tier 1.
+    prefixed_mb = newton.ModelBuilder()
+    for root in ("/World/quad_0", "/World/quad_1"):
+        prefixed_mb.begin_world()
+        body = prefixed_mb.add_body(label=f"{root}/body")
+        prefixed_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        prefixed_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{root}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        prefixed_mb.end_world()
+    prefixed_model = prefixed_mb.finalize()
+    _mark_imu_sites(newton, prefixed_model)
+    p_sites, _p_bodies = site_indices(prefixed_model, "/quad/body/imu")
+    assert p_sites.shape == (2,)
+
     # site_index preserves exact-match preference even when a clone sits earlier in shape_label.
     exact_mb = newton.ModelBuilder()
     for prefix in ("/quad_1", "/quad"):
@@ -324,6 +370,63 @@ def test_build_sensors_accepts_sensor_directly_on_renamed_rigid_root(tmp_path) -
     assert len(built) == 1 and isinstance(built[0], ImuSensor)
     assert built[0].num_envs == 2
 
+    # Same rigid-root sensor under root-replaced Isaac Lab mounts (/World/envs/env_k/Robot/imu).
+    rl_root_mb = newton.ModelBuilder()
+    for env_idx in range(2):
+        rl_root_mb.begin_world()
+        root = f"/World/envs/env_{env_idx}/Robot"
+        body = rl_root_mb.add_body(label=root)
+        rl_root_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        rl_root_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{root}/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        rl_root_mb.end_world()
+    rl_root_model = rl_root_mb.finalize()
+    _mark_imu_sites(newton, rl_root_model)
+    rl_built = build_sensors(sensor_specs(usda), usd_path=usda, model=rl_root_model)
+    assert len(rl_built) == 1 and rl_built[0].num_envs == 2
+
+    # Multi-body vehicle (/vehicle/body + /vehicle/Mast/body) under root-replaced mounts resolves /vehicle/body/imu.
+    mast_vehicle = sv.vehicle(tmp_path, sv.prim("imu", "NexusImuAPI"), mast="")
+    mast_mb = newton.ModelBuilder()
+    for env_idx in range(2):
+        mast_mb.begin_world()
+        root = f"/World/envs/env_{env_idx}/Robot"
+        body = mast_mb.add_body(label=f"{root}/body")
+        mast_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        mast_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{root}/body/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+        mast = mast_mb.add_body(label=f"{root}/Mast/body")
+        mast_mb.add_shape_box(mast, hx=0.05, hy=0.05, hz=0.05)
+        mast_mb.end_world()
+    mast_model = mast_mb.finalize()
+    _mark_imu_sites(newton, mast_model)
+    mast_built = build_sensors(sensor_specs(mast_vehicle), usd_path=mast_vehicle, model=mast_model)
+    assert len(mast_built) == 1 and mast_built[0].num_envs == 2
+
+    # Single-world model with three clones infers num_envs=3 when build_sensors receives model=... alone.
+    single_mb = newton.ModelBuilder()
+    for prefix in ("/quad", "/env_1/quad", "/quad_1"):
+        body = single_mb.add_body(label=prefix)
+        single_mb.add_shape_box(body, hx=0.1, hy=0.1, hz=0.05)
+        single_mb.add_shape_sphere(
+            body,
+            radius=0.01,
+            label=f"{prefix}/imu",
+            cfg=newton.ModelBuilder.ShapeConfig(is_visible=False, has_shape_collision=False),
+        )
+    single_model = single_mb.finalize()
+    _mark_imu_sites(newton, single_model)
+    single_built = build_sensors(sensor_specs(usda), usd_path=usda, model=single_model)
+    assert len(single_built) == 1 and single_built[0].num_envs == 3
+
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_batched_imu_nonzero_rate_partial_reset_and_independent_noise(tmp_path) -> None:
@@ -351,24 +454,48 @@ def test_batched_imu_nonzero_rate_partial_reset_and_independent_noise(tmp_path) 
     eng1.build()
     eng1.run_start()
 
-    # Tick 1 (t=0.004 s): both envs are due for sample 0; env 0 matches single-env noise bit-for-bit, env 1 differs.
-    assert eng2.step_once().answered and eng1.step_once().answered
-    s2_t1 = imu2.out.read()
-    s1_t1 = imu1.out.read(env=0)
+    # run_start() emits sample 0 at t=0.0 s for both envs; env 0 matches single-env noise bit-for-bit, env 1 differs.
+    s2_t0 = imu2.out.read()
+    s1_t0 = imu1.out.read(env=0)
     assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
-    assert np.array_equal(np.asarray(s2_t1[0].gyro), np.asarray(s1_t1.gyro))
-    assert np.array_equal(np.asarray(s2_t1[0].accel), np.asarray(s1_t1.accel))
-    assert not np.allclose(np.asarray(s2_t1[0].gyro), np.asarray(s2_t1[1].gyro))
+    assert float(s2_t0[0].time) == pytest.approx(0.0)
+    assert np.array_equal(np.asarray(s2_t0[0].gyro), np.asarray(s1_t0.gyro))
+    assert np.array_equal(np.asarray(s2_t0[0].accel), np.asarray(s1_t0.accel))
+    assert not np.allclose(np.asarray(s2_t0[0].gyro), np.asarray(s2_t0[1].gyro))
 
-    # Tick 2 (t=0.008 s): neither env is due; timestamps stay held at tick 1.
-    assert eng2.step_once().answered and eng1.step_once().answered
-    assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
-    assert float(imu2.out.read(env=0).time) == pytest.approx(float(s2_t1[0].time))
+    # Ticks 1 and 2 (t=0.004 s and t=0.008 s): neither env is due (50 Hz period = 0.020 s); sample 0 stays held.
+    for _ in range(2):
+        assert eng2.step_once().answered and eng1.step_once().answered
+        assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
+        assert float(imu2.out.read(env=0).time) == pytest.approx(0.0)
 
-    # Partial reset of env 1 between due ticks: next tick (t=0.012 s) emits immediately for env 1, holds env 0.
+    # Partial reset of env 1 at t=0.008 s: tick 3 (t=0.012 s) emits sample 0 for env 1 immediately while env 0 holds.
     eng2.reset_envs([1])
     assert tuple(imu2._taken.numpy().tolist()) == (1, 0)
-    assert eng2.step_once().answered
+    assert eng2.step_once().answered and eng1.step_once().answered  # tick 3: t=0.012 s
     assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
-    assert float(imu2.out.read(env=0).time) == pytest.approx(float(s2_t1[0].time))
-    assert float(imu2.out.read(env=1).time) > float(s2_t1[1].time)
+    assert float(imu2.out.read(env=0).time) == pytest.approx(0.0)
+    assert float(imu2.out.read(env=1).time) == pytest.approx(0.012)
+
+    # Tick 4 (t=0.016 s): neither env is due. Tick 5 (t=0.020 s): env 0 emits sample 1 matching single-env bit-for-bit;
+    # env 1 holds its t=0.012 s sample.
+    assert eng2.step_once().answered and eng1.step_once().answered  # tick 4: t=0.016 s
+    assert tuple(imu2._taken.numpy().tolist()) == (1, 1)
+    assert eng2.step_once().answered and eng1.step_once().answered  # tick 5: t=0.020 s
+    assert tuple(imu2._taken.numpy().tolist()) == (2, 1)
+    s2_t5 = imu2.out.read()
+    s1_t5 = imu1.out.read(env=0)
+    assert float(s2_t5[0].time) == pytest.approx(0.020)
+    assert float(s2_t5[1].time) == pytest.approx(0.012)
+    assert np.array_equal(np.asarray(s2_t5[0].gyro), np.asarray(s1_t5.gyro))
+    assert np.array_equal(np.asarray(s2_t5[0].accel), np.asarray(s1_t5.accel))
+
+    # Ticks 6 and 7 (t=0.024 s, t=0.028 s): neither env is due. Tick 8 (t=0.032 s = 0.012 + 0.020 s):
+    # env 1 emits its second periodic sample while env 0 stays held at t=0.020 s.
+    for _ in range(2):
+        assert eng2.step_once().answered
+        assert tuple(imu2._taken.numpy().tolist()) == (2, 1)
+    assert eng2.step_once().answered  # tick 8: t=0.032 s
+    assert tuple(imu2._taken.numpy().tolist()) == (2, 2)
+    assert float(imu2.out.read(env=0).time) == pytest.approx(0.020)
+    assert float(imu2.out.read(env=1).time) == pytest.approx(0.032)
