@@ -39,9 +39,9 @@ class RolloutState:
     are unit quaternions ``[x, y, z, w]`` mapping body Forward Right Down (FRD) axes to the world.
 
     Attributes:
-        position: World positions ``(N, 3)`` in metres.
+        position: World positions of the base body frame origin ``(N, 3)`` in metres.
         orientation: Unit quaternions ``(N, 4)`` in ``[x, y, z, w]`` order.
-        linear_velocity: World linear velocities of the base body frame ``(N, 3)`` in metres per second.
+        linear_velocity: World linear velocities of the base body's center of mass ``(N, 3)`` in metres per second.
         angular_velocity: World angular velocities ``(N, 3)`` in radians per second.
         rotor_speeds: Optional initial rotor joint angular speeds ``(N, K)`` in radians per second
             ordered by declared rotor channel; ``None`` starts every rotor from rest.
@@ -60,13 +60,14 @@ class RolloutResult:
 
     Attributes:
         time: Simulation timestamps ``(T + 1,)`` in seconds, starting at ``0.0``.
-        position: World positions ``(N, T + 1, 3)`` in metres.
+        position: World positions of the base body frame origin ``(N, T + 1, 3)`` in metres.
         orientation: World orientations ``(N, T + 1, 4)`` as ``[x, y, z, w]`` quaternions.
-        linear_velocity: World linear velocities of the base body frame ``(N, T + 1, 3)`` in m/s.
+        linear_velocity: World linear velocities of the base body's center of mass ``(N, T + 1, 3)`` in m/s.
         angular_velocity: World angular velocities ``(N, T + 1, 3)`` in rad/s.
         body_rate: Body-frame angular velocities ``(N, T + 1, 3)`` in rad/s.
-        specific_force: Body-frame specific force ``(N, T, 3)`` in m/s^2 over each control interval,
-            computed from finite-differenced linear velocity minus gravity in the post-step body frame.
+        specific_force: Body-frame specific force at the base body's center of mass ``(N, T, 3)`` in m/s^2
+            over each control interval, computed from finite-differenced center-of-mass linear velocity
+            minus gravity in the post-step body frame.
         rotor_speeds: Rotor joint angular velocities ``(N, T + 1, K)`` in rad/s in channel order.
     """
 
@@ -181,7 +182,7 @@ def rollout_open_loop(
     device: str = "auto",
     solver: str = "mujoco",
     contacts: bool = False,
-    use_mujoco_cpu: bool | None = None,
+    use_mujoco_cpu: bool = False,
 ) -> RolloutResult:
     """Roll ``N >= 1`` initial vehicle states forward under recorded actuator commands with no controller.
 
@@ -196,22 +197,26 @@ def rollout_open_loop(
         cache_dir: Optional asset cache directory.
         layer: Optional local USD override layer path.
         device: Warp device selector: ``"auto"``, ``"cpu"``, or ``"cuda"``.
-        solver: Newton solver name (``"mujoco"``, ``"semi_implicit"``, or ``"featherstone"``).
+        solver: Newton solver name; ``rollout_open_loop`` accepts only ``"mujoco"`` because it integrates
+            articulated rotor joint velocities directly.
         contacts: Enable ground and scene contacts during rollout.
-        use_mujoco_cpu: Optional override for MuJoCo's CPU backend on single-world CPU runs.
+        use_mujoco_cpu: Use MuJoCo's float64 CPU backend on single-world CPU runs; defaults to ``False``
+            so ``N = 1`` and ``N > 1`` rollouts share the exact same float32 ``mujoco-warp`` backend.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
         ``(N, T, 3)`` body-frame specific force.
 
     Raises:
-        ValueError: Invalid shapes, non-positive ``dt`` or ``substeps``, non-finite initial state,
-            channel count below declared rotor channels, or rotor count mismatch.
+        ValueError: Invalid shapes, non-positive ``dt`` or ``substeps``, unsupported ``solver``,
+            non-finite initial state, channel count below declared rotor channels, or rotor count mismatch.
     """
     if isinstance(dt, bool) or not np.isfinite(dt) or float(dt) <= 0.0:
         raise ValueError(f"dt must be finite and positive, got {dt!r}")
     if isinstance(substeps, bool) or not isinstance(substeps, int) or substeps < 1:
         raise ValueError(f"substeps must be an integer >= 1, got {substeps!r}")
+    if solver != "mujoco":
+        raise ValueError(f"rollout_open_loop supports only solver='mujoco', got {solver!r}")
     pos, quat, lin, ang, omega = _validate_state(initial)
     num_envs = pos.shape[0]
     cmd = _normalize_commands(commands, num_envs)
@@ -276,15 +281,14 @@ def rollout_open_loop(
             q_starts = physics.model.joint_q_start.numpy()
             qd_starts = physics.model.joint_qd_start.numpy()
             jq = physics.state0.joint_q.numpy().copy()
-            jqd = np.zeros_like(physics.state0.joint_qd.numpy())
+            jqd = physics.state0.joint_qd.numpy().copy()
             for e, root in enumerate(free_roots):
                 q0, qd0 = int(q_starts[root]), int(qd_starts[root])
                 jq[q0 : q0 + 3] = pos[e]
                 jq[q0 + 3 : q0 + 7] = quat[e]
                 jqd[qd0 : qd0 + 3] = lin[e]
                 jqd[qd0 + 3 : qd0 + 6] = ang[e]
-                if omega is not None:
-                    jqd[propulsion.rotor_dofs[e]] = omega[e]
+                jqd[propulsion.rotor_dofs[e]] = 0.0 if omega is None else omega[e]
             physics.state0.joint_q.assign(jq)
             physics.state0.joint_qd.assign(jqd)
             newton.eval_fk(physics.model, physics.state0.joint_q, physics.state0.joint_qd, physics.state0)

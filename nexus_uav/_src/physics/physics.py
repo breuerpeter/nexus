@@ -289,7 +289,10 @@ class NewtonPhysics:
 
     def reset(self):
         if self.spawn_cfg is None:
-            self._settle()  # production: step with zero forces until the body settles on the ground
+            if self.contacts_on:
+                self._settle()  # production: step with zero forces until the body settles on the ground
+            else:
+                newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state0)
         elif self.articulated:
             self._spawn_articulated()
         else:

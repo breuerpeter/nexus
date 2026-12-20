@@ -7,6 +7,7 @@ import pytest
 import warp as wp
 
 import nexus_uav as nx
+from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
 from nexus_uav._src.vehicle.rotors import rotors
 from tests.usd import sensor_vehicle as sv
 
@@ -54,7 +55,6 @@ def test_batched_open_loop_rollout_matches_individual_single_copy_runs(device: s
     # One shared time-varying command trace broadcast across all 4 initial states.
     t_grid = np.linspace(0.0, 1.0, steps, dtype=np.float32)[:, None]
     trace = np.clip(0.35 + 0.3 * t_grid + np.array([[0.0, 0.05, -0.02, 0.03]], dtype=np.float32), 0.0, 1.0)
-    use_cpu_solver = False if device == "cpu" else None
 
     batched = nx.rollout_open_loop(
         vehicle_path,
@@ -63,7 +63,6 @@ def test_batched_open_loop_rollout_matches_individual_single_copy_runs(device: s
         dt=dt,
         scene=sv.SCENE,
         device=device,
-        use_mujoco_cpu=use_cpu_solver,
     )
     assert batched.time.shape == (steps + 1,)
     assert batched.position.shape == (4, steps + 1, 3)
@@ -94,16 +93,14 @@ def test_batched_open_loop_rollout_matches_individual_single_copy_runs(device: s
             dt=dt,
             scene=sv.SCENE,
             device=device,
-            use_mujoco_cpu=use_cpu_solver,
         )
-        np.testing.assert_allclose(batched.position[e], single.position[0], atol=1e-6, rtol=1e-6)
-        quat_dot = np.abs(np.sum(batched.orientation[e] * single.orientation[0], axis=-1))
-        np.testing.assert_allclose(quat_dot, 1.0, atol=1e-6)
-        np.testing.assert_allclose(batched.linear_velocity[e], single.linear_velocity[0], atol=1e-6, rtol=1e-6)
-        np.testing.assert_allclose(batched.angular_velocity[e], single.angular_velocity[0], atol=1e-6, rtol=1e-6)
-        np.testing.assert_allclose(batched.body_rate[e], single.body_rate[0], atol=1e-6, rtol=1e-6)
-        np.testing.assert_allclose(batched.specific_force[e], single.specific_force[0], atol=1e-5, rtol=1e-5)
-        np.testing.assert_allclose(batched.rotor_speeds[e], single.rotor_speeds[0], atol=1e-5, rtol=1e-5)
+        np.testing.assert_array_equal(batched.position[e], single.position[0])
+        np.testing.assert_array_equal(batched.orientation[e], single.orientation[0])
+        np.testing.assert_array_equal(batched.linear_velocity[e], single.linear_velocity[0])
+        np.testing.assert_array_equal(batched.angular_velocity[e], single.angular_velocity[0])
+        np.testing.assert_array_equal(batched.body_rate[e], single.body_rate[0])
+        np.testing.assert_array_equal(batched.specific_force[e], single.specific_force[0])
+        np.testing.assert_array_equal(batched.rotor_speeds[e], single.rotor_speeds[0])
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -196,6 +193,10 @@ def test_rollout_open_loop_restores_device_and_validates_inputs(tmp_path) -> Non
             angular_velocity=valid.angular_velocity,
         )
         nx.rollout_open_loop(vehicle_path, bad_q, np.zeros((2, 4)), scene=sv.SCENE, device="cpu")
+    with pytest.raises(ValueError, match="solver='mujoco'"):
+        nx.rollout_open_loop(
+            vehicle_path, valid, np.zeros((2, 4)), solver="semi_implicit", scene=sv.SCENE, device="cpu"
+        )
     with pytest.raises(ValueError, match="rotor_speeds"):
         bad_w = nx.RolloutState(
             position=valid.position,
@@ -205,3 +206,111 @@ def test_rollout_open_loop_restores_device_and_validates_inputs(tmp_path) -> Non
             rotor_speeds=np.zeros((1, 2), dtype=np.float32),
         )
         nx.rollout_open_loop(vehicle_path, bad_w, np.zeros((2, 4)), scene=sv.SCENE, device="cpu")
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_contacts_disabled_reset_skips_ground_settling(tmp_path) -> None:
+    """NewtonPhysics.reset() with no initial placement skips settling when contacts=False instead of falling."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    vehicle_path = sv.vehicle(tmp_path)
+    physics = NewtonPhysics(
+        vehicle_usd=VehicleUsd({"usd_path": vehicle_path}),
+        cfg={"physics": {"dt": 0.004, "solver": "mujoco", "contacts": False}, "scene_usd_path": sv.SCENE},
+    )
+    z_before = float(physics.state0.body_q.numpy()[physics.base_body_index, 2])
+    state = physics.reset()
+    z_after = float(state.body_q.numpy()[physics.base_body_index, 2])
+    assert z_after == pytest.approx(z_before, abs=1e-6)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_preserves_scene_body_velocity_and_tracks_offset_com(tmp_path) -> None:
+    """rollout_open_loop preserves unrelated scene body velocities and reports center-of-mass linear velocity."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    # Scene with a dynamic free rigid body carrying an initial upward velocity of 2.5 m/s.
+    moving_scene = tmp_path / "moving_scene.usda"
+    moving_scene.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "World"\n    metersPerUnit = 1\n    upAxis = "Z"\n)\n'
+        'def Xform "World"\n{\n'
+        '    def Cube "moving_box" (\n'
+        '        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI"]\n'
+        "    )\n    {\n"
+        "        double size = 0.5\n"
+        "        float physics:mass = 2.0\n"
+        "        vector3f physics:velocity = (0, 0, 2.5)\n"
+        "        double3 xformOp:translate = (0, 0, 1.0)\n"
+        '        uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        "    }\n"
+        '    def PhysicsScene "PhysicsScene" (\n'
+        '        prepend apiSchemas = ["NexusSceneAPI"]\n'
+        "    )\n    {\n"
+        "        double3 nexus:geodeticOrigin = (47.747944, -122.163917, 5.02)\n"
+        "    }\n}\n",
+        encoding="utf-8",
+    )
+    # Vehicle layer offsetting the base body's center of mass by +0.5 m along body +X.
+    com_layer = tmp_path / "offset_com.usda"
+    com_layer.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n    upAxis = "Z"\n    metersPerUnit = 1\n)\n'
+        'over "vehicle"\n{\n    over "body"\n    {\n'
+        "        point3f physics:centerOfMass = (0.5, 0, 0)\n"
+        "    }\n}\n",
+        encoding="utf-8",
+    )
+    vehicle_path = sv.vehicle(tmp_path)
+    # Place the vehicle at z=1.35 m right over the rising box with contacts=True so the preserved
+    # upward box velocity lifts the vehicle higher than a stationary box would.
+    box_above = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 1.35]], dtype=np.float32),
+        orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        linear_velocity=np.zeros((1, 3), dtype=np.float32),
+        angular_velocity=np.zeros((1, 3), dtype=np.float32),
+    )
+    with_moving_box = nx.rollout_open_loop(
+        vehicle_path,
+        box_above,
+        np.full((40, 4), np.nan, dtype=np.float32),
+        dt=0.004,
+        scene=str(moving_scene),
+        device="cpu",
+        contacts=True,
+    )
+    static_scene = tmp_path / "static_scene.usda"
+    static_scene.write_text(
+        moving_scene.read_text(encoding="utf-8").replace("(0, 0, 2.5)", "(0, 0, 0)"),
+        encoding="utf-8",
+    )
+    with_static_box = nx.rollout_open_loop(
+        vehicle_path,
+        box_above,
+        np.full((40, 4), np.nan, dtype=np.float32),
+        dt=0.004,
+        scene=str(static_scene),
+        device="cpu",
+        contacts=True,
+    )
+    assert with_moving_box.position[0, -1, 2] > with_static_box.position[0, -1, 2] + 0.05
+
+    # Spinning body with offset center of mass (0.5, 0, 0), v_com=0, omega=(0, 0, 2): center of mass stays near v_y=0
+    # while body origin shifts along -Y by -omega_z * com_x * dt = -1.0 m/s * dt.
+    spinning = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 5.0]], dtype=np.float32),
+        orientation=np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+        linear_velocity=np.zeros((1, 3), dtype=np.float32),
+        angular_velocity=np.array([[0.0, 0.0, 2.0]], dtype=np.float32),
+    )
+    spin_res = nx.rollout_open_loop(
+        vehicle_path,
+        spinning,
+        np.full((5, 4), np.nan, dtype=np.float32),
+        dt=0.004,
+        scene=sv.SCENE,
+        layer=str(com_layer),
+        device="cpu",
+        contacts=False,
+    )
+    # Center-of-mass horizontal linear velocity stays ~0 while body origin shifts along -Y.
+    assert abs(float(spin_res.linear_velocity[0, 1, 1])) < 0.05
+    assert float(spin_res.position[0, 1, 1]) < -0.002
