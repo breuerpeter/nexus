@@ -78,9 +78,9 @@ class ArticulatedRollout:
         self.voltages = [wp.zeros((1, nr), dtype=float, requires_grad=requires_grad) for _ in range(self.steps)]
         self.currents = [wp.zeros((1, nr), dtype=float, requires_grad=requires_grad) for _ in range(self.steps)]
         self.propellers = Propellers(
-            rotor_vel_dofs=wp.array(self.rotor_dofs, dtype=wp.int32),
-            rotor_bodies=wp.array(self.rotor_bodies, dtype=wp.int32),
-            rotor_bases=wp.array([self.base] * len(found), dtype=wp.int32),
+            rotor_vel_dofs=wp.array([self.rotor_dofs], dtype=wp.int32),
+            rotor_bodies=wp.array([self.rotor_bodies], dtype=wp.int32),
+            rotor_bases=wp.array([[self.base] * len(found)], dtype=wp.int32),
             **values,
         )
         self.mass = float(model.body_mass.numpy().sum())

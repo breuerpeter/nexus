@@ -76,9 +76,9 @@ def _alone(path, place, command):
         **{key: [rotor.motor[key] for rotor in rotors] for key in ("kv", "resistance", "current_limit")},
     ).step(voltage, state, control, DT, current)
     Propellers(
-        rotor_vel_dofs=wp.array(dofs, dtype=wp.int32),
-        rotor_bodies=wp.array(bodies, dtype=wp.int32),
-        rotor_bases=wp.array([base] * len(found), dtype=wp.int32),
+        rotor_vel_dofs=wp.array([dofs], dtype=wp.int32),
+        rotor_bodies=wp.array([bodies], dtype=wp.int32),
+        rotor_bases=wp.array([[base] * len(found)], dtype=wp.int32),
         **values,
     ).add(state)
     return control.joint_f.numpy()[dofs], state.body_f.numpy()[bodies]

@@ -32,7 +32,7 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, rotor_of
+from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, rotors_of
 
 __all__ = ["RPM_PER_RADS", "Propeller", "Propellers", "propeller_force"]
 
@@ -57,22 +57,22 @@ def _propeller_wrench(
     cd: wp.array(dtype=float),  # (nr,) reaction-torque-per-thrust, the yaw allocation κ
     aero_h: wp.array(dtype=float),  # (nr,) forward-flight thrust loss; 0 = quasi-static
     aero_hforce: wp.array(dtype=float),  # (nr,) in-plane rotor H-force, drag
-    rotor_bases: wp.array(dtype=wp.int32),  # (nr,) each rotor's airframe body, its body-z thrust reference
-    rotor_vel_dofs: wp.array(dtype=wp.int32),  # (nr,) Degrees Of Freedom (DOF) index of each rotor in joint_qd
-    rotor_bodies: wp.array(dtype=wp.int32),  # (nr,) body index of each rotor
+    rotor_bases: wp.array2d(dtype=wp.int32),  # (vehicles, nr) each rotor's airframe body, its thrust reference
+    rotor_vel_dofs: wp.array2d(dtype=wp.int32),  # (vehicles, nr) Degrees Of Freedom (DOF) index in joint_qd
+    rotor_bodies: wp.array2d(dtype=wp.int32),  # (vehicles, nr) body index of each rotor
     joint_qd: wp.array(dtype=float),  # solver-integrated generalized velocities; rotor Ω lives here
     body_q: wp.array(dtype=wp.transform),  # per-body poses
     body_qd: wp.array(dtype=wp.spatial_vector),  # per-body world twists, the rotor inflow
     body_f: wp.array(dtype=wp.spatial_vector),  # world per-body wrench: force top / torque bottom
 ):
-    """Per-rotor airflow-aware thrust + H-force + reaction drag from the SOLVER-INTEGRATED rotor
-    speed Ω, added to the rotor body's wrench, single-counted through the joint; see the module docstring.
+    """Per-rotor airflow-aware thrust, H-force, and reaction drag from solver-integrated rotor speed Ω,
+    batched over ``(vehicles, nr)`` and added into each rotor body's wrench in ``body_f``.
     """
-    i = wp.tid()
-    omega = joint_qd[rotor_vel_dofs[i]]  # rad/s, signed; Ω² terms are sign-independent
-    bi = rotor_bodies[i]
+    v, i = wp.tid()
+    omega = joint_qd[rotor_vel_dofs[v, i]]  # rad/s, signed; Ω² terms are sign-independent
+    bi = rotor_bodies[v, i]
     q_rot = wp.transform_get_rotation(body_q[bi])
-    base_z_world = wp.quat_rotate(wp.transform_get_rotation(body_q[rotor_bases[i]]), wp.vec3(0.0, 0.0, 1.0))
+    base_z_world = wp.quat_rotate(wp.transform_get_rotation(body_q[rotor_bases[v, i]]), wp.vec3(0.0, 0.0, 1.0))
     rotor_z_world = wp.quat_rotate(q_rot, wp.vec3(0.0, 0.0, 1.0))
     # In-plane inflow at the rotor: its world linear velocity in the rotor frame, x and y components.
     v_rot = wp.quat_rotate_inv(q_rot, wp.spatial_top(body_qd[bi]))
@@ -87,13 +87,13 @@ def _propeller_wrench(
 
 
 class Propellers:
-    """The propellers of rotors the caller has found, each with its own values and its own airframe, as the RL
-    task steps the rotors of many vehicles in one model.
+    """Batched propellers over ``(vehicles, nr)`` rotors: one shared 2-D Warp launch for both single-vehicle
+    and multi-environment runs, each rotor carrying its own aerodynamic coefficients.
 
     Args:
-        rotor_vel_dofs: ``(nr,)`` each rotor's velocity degree of freedom in ``state.joint_qd``.
-        rotor_bodies: ``(nr,)`` each rotor's body.
-        rotor_bases: ``(nr,)`` each rotor's airframe body, its thrust reference.
+        rotor_vel_dofs: ``(vehicles, nr)`` each rotor's velocity degree of freedom in ``state.joint_qd``.
+        rotor_bodies: ``(vehicles, nr)`` each rotor's body index.
+        rotor_bases: ``(vehicles, nr)`` each rotor's airframe body index, its thrust reference.
         ct: ``(nr,)`` each propeller's thrust coefficient [N/rpm²].
         cd: ``(nr,)`` each propeller's reaction-torque-per-thrust.
         aero_h: ``(nr,)`` each propeller's forward-flight thrust-loss coefficient; 0 = quasi-static.
@@ -101,8 +101,22 @@ class Propellers:
     """
 
     def __init__(self, *, rotor_vel_dofs: wp.array, rotor_bodies: wp.array, rotor_bases: wp.array, ct, cd, aero_h, aero_hforce):  # fmt: skip
+        if (
+            rotor_vel_dofs.ndim != 2
+            or rotor_bodies.ndim != 2
+            or rotor_bases.ndim != 2
+            or not (rotor_vel_dofs.shape == rotor_bodies.shape == rotor_bases.shape)
+            or rotor_vel_dofs.shape[0] < 1
+            or rotor_vel_dofs.shape[1] < 1
+        ):
+            raise ValueError(
+                "Propellers requires non-empty matching 2-D (vehicles, nr) index arrays; got "
+                f"dofs={rotor_vel_dofs.shape}, bodies={rotor_bodies.shape}, bases={rotor_bases.shape}"
+            )
         device = rotor_vel_dofs.device
-        self.nr = rotor_vel_dofs.shape[0]
+        self.vehicles, self.nr = rotor_vel_dofs.shape
+        if not (len(ct) == len(cd) == len(aero_h) == len(aero_hforce) == self.nr):
+            raise ValueError(f"Propellers coefficients must each have length {self.nr}")
         self._rotor_dofs = rotor_vel_dofs
         self._rotor_bodies = rotor_bodies
         self._rotor_bases = rotor_bases
@@ -114,12 +128,10 @@ class Propellers:
         self._aero_hforce = wp.array(np.asarray(aero_hforce, dtype=np.float32), dtype=float, device=device)
 
     def add(self, state) -> None:
-        """Add each rotor's thrust, H-force and reaction drag, from its speed in ``state``, to its rotor body's
-        wrench in ``state.body_f``.
-        """
+        """Add each rotor's thrust, H-force, and reaction drag to its rotor body's wrench in ``state.body_f``."""
         wp.launch(
             _propeller_wrench,
-            dim=self.nr,
+            dim=(self.vehicles, self.nr),
             inputs=(
                 self._kf,
                 self._cd,
@@ -133,12 +145,14 @@ class Propellers:
                 state.body_qd,
             ),
             outputs=(state.body_f,),
+            device=self._rotor_dofs.device,
         )
 
 
 class Propeller(Component):
     """The propeller of one rotor, which its rigid body declares with ``NexusPropellerAPI``: its thrust, H-force
-    and reaction drag, from its rotor's solver-integrated speed, added to the rotor body's wrench.
+    and reaction drag, from its rotor's solver-integrated speed, added to the rotor body's wrench across all
+    ``num_envs`` copies.
 
     Args:
         model: The finalized articulated model, whose rotor joints really turn.
@@ -147,19 +161,32 @@ class Propeller(Component):
         cd: Reaction-torque-per-thrust, ``nexus:cd``, the yaw allocation κ.
         aero_h: Forward-flight thrust-loss coefficient, ``nexus:aeroH``; 0 = quasi-static.
         aero_hforce: In-plane rotor H-force coefficient, ``nexus:aeroHforce``.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
     """
 
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the propeller force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(ctx.model, ctx.prim_path, **attrs)
+        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
 
-    def __init__(self, model, path: str, *, ct: float, cd: float, aero_h: float = 0.0, aero_hforce: float = 0.0):
-        dof, _coord, body, base = rotor_of(model, path)
+    def __init__(
+        self,
+        model,
+        path: str,
+        *,
+        ct: float,
+        cd: float,
+        aero_h: float = 0.0,
+        aero_hforce: float = 0.0,
+        num_envs: int | None = None,
+    ):
+        dofs, _coords, bodies, bases = rotors_of(model, path, num_envs=num_envs)
+        self.num_envs = len(dofs)
+        device = getattr(model, "device", None)
         self._propellers = Propellers(
-            rotor_vel_dofs=wp.array([dof], dtype=wp.int32),
-            rotor_bodies=wp.array([body], dtype=wp.int32),
-            rotor_bases=wp.array([base], dtype=wp.int32),
+            rotor_vel_dofs=wp.array(dofs[:, None], dtype=wp.int32, device=device),
+            rotor_bodies=wp.array(bodies[:, None], dtype=wp.int32, device=device),
+            rotor_bases=wp.array(bases[:, None], dtype=wp.int32, device=device),
             ct=[ct],
             cd=[cd],
             aero_h=[aero_h],

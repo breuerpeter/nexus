@@ -32,3 +32,9 @@ Map `NexusCameraAPI` to `TestCameraSensor` in a `Registry` to generate determini
 frames on CPU without an `ovrtx` render stage, a GPU, or Rerun.
 
 ::: nexus_uav.TestCameraSensor
+
+## Batched rotor propulsion
+
+`RotorPropulsion` composes the ESC, motor, and propeller Warp kernels over `(num_envs, num_rotors)` tensors for both direct batched stepping and ring execution.
+
+::: nexus_uav.RotorPropulsion

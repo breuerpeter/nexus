@@ -22,7 +22,13 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.core.signals import Signal, as_env_ids
+
+
+@wp.kernel
+def _zero_rows_1d(env_ids: wp.array(dtype=wp.int32), buf: wp.array(dtype=float)):
+    """Zero indexed environment slots in a 1-D per-environment device array."""
+    buf[env_ids[wp.tid()]] = 0.0
 
 
 @wp.kernel
@@ -58,20 +64,46 @@ class Escs:
     """
 
     def __init__(self, *, channels, idle_duty, max_duty, device=None):
-        self.nr = len(channels)
-        self._channels = wp.array(np.asarray(channels, dtype=np.int32), dtype=wp.int32, device=device)
-        self._idle_duty = wp.array(np.asarray(idle_duty, dtype=np.float32), dtype=float, device=device)
-        self._max_duty = wp.array(np.asarray(max_duty, dtype=np.float32), dtype=float, device=device)
+        ch = [int(c) for c in channels]
+        idle = [float(v) for v in idle_duty]
+        hi = [float(v) for v in max_duty]
+        if not ch or not (len(ch) == len(idle) == len(hi)):
+            raise ValueError("Escs requires non-empty channels, idle_duty, and max_duty of equal length")
+        for c, lo, up in zip(ch, idle, hi, strict=True):
+            if c < 0:
+                raise ValueError(f"ESC channel must be >= 0, got {c}")
+            if not 0.0 <= lo < up <= 1.0:
+                raise ValueError(f"ESC duty map must satisfy 0 <= idle_duty < max_duty <= 1, got ({lo:g}, {up:g})")
+        self.nr = len(ch)
+        self._max_channel = max(ch)
+        self._channels = wp.array(np.asarray(ch, dtype=np.int32), dtype=wp.int32, device=device)
+        self._idle_duty = wp.array(np.asarray(idle, dtype=np.float32), dtype=float, device=device)
+        self._max_duty = wp.array(np.asarray(hi, dtype=np.float32), dtype=float, device=device)
 
     def write(self, cmd: wp.array, bus: wp.array, voltage: wp.array) -> None:
         """Write each rotor's terminal voltage into ``voltage``, ``(vehicles, nr)``, from ``cmd``, one row of
         normalized commands per vehicle, and ``bus``, ``(vehicles, nr)``, the bus voltage each ESC switches.
         """
+        if cmd.ndim != 2 or bus.ndim != 2 or voltage.ndim != 2:
+            raise ValueError(
+                f"Escs.write requires 2-D arrays; got cmd={cmd.shape}, bus={bus.shape}, voltage={voltage.shape}"
+            )
+        if cmd.shape[0] != bus.shape[0] or cmd.shape[0] != voltage.shape[0]:
+            raise ValueError(
+                f"Escs.write batch size mismatch: cmd={cmd.shape[0]}, bus={bus.shape[0]}, voltage={voltage.shape[0]}"
+            )
+        if bus.shape[1] != self.nr or voltage.shape[1] != self.nr:
+            raise ValueError(
+                f"Escs.write expects {self.nr} rotor columns; got bus={bus.shape}, voltage={voltage.shape}"
+            )
+        if cmd.shape[1] <= self._max_channel:
+            raise ValueError(f"Escs.write needs > {self._max_channel} command channels; got {cmd.shape[1]}")
         wp.launch(
             _terminal_voltage,
             dim=(cmd.shape[0], self.nr),
             inputs=(cmd, bus, self._channels, self._idle_duty, self._max_duty),
             outputs=(voltage,),
+            device=self._channels.device,
         )
 
 
@@ -95,11 +127,19 @@ class Esc(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the ESC from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(ctx.model, ctx.prim_path, **attrs)
+        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
 
     def __init__(
-        self, model, path: str, *, channel: int = 0, idle_duty: float = 0.0, max_duty: float = 1.0, bus_voltage: float = 0.0
-    ):  # fmt: skip
+        self,
+        model,
+        path: str,
+        *,
+        channel: int = 0,
+        idle_duty: float = 0.0,
+        max_duty: float = 1.0,
+        bus_voltage: float = 0.0,
+        num_envs: int | None = None,
+    ):
         if int(channel) < 0:
             raise ValueError(
                 f"{path}: nexus:channel is {channel}, and an ESC reads an entry of the controls, 0 or above"
@@ -111,13 +151,38 @@ class Esc(Component):
             )
         if not bus_voltage > 0.0:
             raise ValueError(f"{path}: nexus:busVoltage is {bus_voltage:g}, and the ESC's bus must be positive")
+        raw_world_count = getattr(model, "world_count", None) if model is not None else None
+        world_count = None if raw_world_count is None else max(int(raw_world_count), 1)
+        resolved = (1 if world_count is None else world_count) if num_envs is None else num_envs
+        if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved < 1:
+            raise ValueError(f"num_envs must be an integer >= 1, got {resolved!r}")
+        if world_count is not None and world_count > 1 and resolved != world_count:
+            raise ValueError(f"{path}: num_envs={resolved} does not match model.world_count={world_count}")
+        self.num_envs = resolved
         self.channel = int(channel)
-        self._escs = Escs(channels=[self.channel], idle_duty=[idle_duty], max_duty=[max_duty])
+        device = getattr(model, "device", None)
+        self._escs = Escs(channels=[self.channel], idle_duty=[idle_duty], max_duty=[max_duty], device=device)
         # The controller's commands, of which this ESC reads one: the builder checks that the controller writes
         # at least that many, as PX4 streams 16 HIL_ACTUATOR_CONTROLS channels.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.channel + 1))
-        self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1,), default=[float(bus_voltage)])
-        self.voltage = Signal("voltage", wp.float32, shape=(1,))
+        self.controls = Signal("controls", wp.float32, shape=(self.num_envs, self.channel + 1))
+        self.bus_voltage = Signal(
+            "bus_voltage",
+            wp.float32,
+            shape=(self.num_envs,),
+            default=np.full((self.num_envs,), float(bus_voltage), dtype=np.float32),
+        )
+        self.voltage = Signal("voltage", wp.float32, shape=(self.num_envs,))
+
+    def on_reset(self, env_ids=None) -> None:
+        """Zero output terminal voltage for reset environments once wiring allocates the buffer."""
+        buf = self.voltage.buffer
+        if buf is None:
+            return
+        ids = as_env_ids(env_ids, device=buf.device, num_envs=self.num_envs)
+        if ids is None:
+            buf.zero_()
+        elif len(ids) > 0:
+            wp.launch(_zero_rows_1d, dim=len(ids), inputs=(ids,), outputs=(buf,), device=buf.device)
 
     def stages(self) -> list[Stage]:
         """One device stage, ``esc``, reading the controls and the bus voltage and writing the terminal voltage."""
@@ -126,7 +191,9 @@ class Esc(Component):
                 "esc",
                 "device",
                 lambda tick: self._escs.write(
-                    self.controls.buffer, self.bus_voltage.buffer.reshape((1, 1)), self.voltage.buffer.reshape((1, 1))
+                    self.controls.buffer,
+                    self.bus_voltage.buffer.reshape((self.num_envs, 1)),
+                    self.voltage.buffer.reshape((self.num_envs, 1)),
                 ),
                 reads=(self.controls, self.bus_voltage),
                 writes=(self.voltage,),

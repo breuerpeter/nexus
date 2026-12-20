@@ -90,6 +90,7 @@ PINNED = [
     "ReferenceTrajectory",
     "Registry",
     "RerunRecordingSink",
+    "RotorPropulsion",
     "RunError",
     "Signal",
     "Sim",
