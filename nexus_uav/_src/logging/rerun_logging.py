@@ -1416,10 +1416,13 @@ def _static_exclusions(batches: Sequence[ShapeBatch]) -> list[str]:
 
 
 def _vehicle_shape_entity(batches: Sequence[ShapeBatch], base: int) -> str:
-    """Return the visible dynamic batch holding ``base``, or ``VEHICLE_SHAPE_ENTITY``."""
+    """Return the visible dynamic batch entity holding ``base``, or ``VEHICLE_SHAPE_ENTITY``."""
     for batch in batches:
         if not batch.static and base in batch.parents:
-            return f"/{_under_root(batch.name)}"
+            base_entity = _under_root(batch.name)
+            for group_idx, (_, keep) in enumerate(_color_groups(batch.colors)):
+                if any(int(batch.parents[k]) == base for k in keep):
+                    return f"/{base_entity}" if group_idx == 0 else f"/{base_entity}/color_{group_idx}"
     return VEHICLE_SHAPE_ENTITY
 
 

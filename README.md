@@ -64,10 +64,10 @@ catalog names by `s3://` URL, and `all` equals `policy` plus `examples`.
 
 ## Quickstart
 
-Run the command-line tool with a vehicle and a scene. `astro_max_base` declares PX4 as its controller, and `empty` is flat ground:
+Run the command-line tool with a vehicle and a scene. `quad` declares PX4 as its controller, and `empty` is flat ground:
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty
+uv run nexus run --vehicle quad --scene empty
 ```
 
 Run a self-contained example. Every example records a Rerun `.rrd`, and `--list` names them:

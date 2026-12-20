@@ -175,11 +175,21 @@ def test_hosted_quad_vehicle_matches_spec_preserves_arm_colors_and_flies(tmp_pat
 @pytest.mark.px4_sitl
 @pytest.mark.xdist_group("px4_ports")
 @pytest.mark.usefixtures("warp_cpu")
-def test_hosted_quad_flies_closed_loop_with_px4_sitl(tmp_path: Path) -> None:
+def test_hosted_quad_flies_closed_loop_with_px4_sitl(tmp_path: Path, monkeypatch) -> None:
     """The hosted catalog ``quad`` arms, climbs, flies a north leg, and yaws under real PX4 Software In The Loop (SITL) with zero warnings."""
     import nexus_uav as nx
+    from nexus_uav._src.peers.px4_sitl import checkout
     from nexus_uav.examples.controllers.px4.log_warnings import px4_warnings
     from nexus_uav.px4 import OffboardClient
+
+    tree = checkout.tree(fetch_missing=False)
+    airframes = None if tree is None else tree / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes"
+    if airframes is None or not list(airframes.glob("*_none_iris")):
+        pytest.skip("needs docker and a local PX4 tree carrying the none_iris airframe")
+
+    # Point PX4 at the existing tree while isolating its persistent parameter store under tmp_path.
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
 
     with nx.Sim("quad", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
         sim.start(timeout=180.0)
@@ -191,8 +201,9 @@ def test_hosted_quad_flies_closed_loop_with_px4_sitl(tmp_path: Path) -> None:
             op.goto((5.0, 0.0, 3.0), yaw=-math.radians(90.0))
             sim.wait_until(op.at_target, sim_timeout=60.0)
             end_x, end_y, end_z = sim.read(f"vehicle/body/{sim.base_body}").position
-        warns = px4_warnings(sim.artifacts()["px4_log"])
+        px4_log = Path(sim.artifacts()["px4_log"])
 
+    assert px4_log.is_file() and px4_log.read_text().strip()
+    assert px4_warnings(px4_log) == []
     assert math.hypot(end_x - (anchor_x + 5.0), end_y - anchor_y) < 1.5
     assert end_z > 2.0
-    assert warns == []

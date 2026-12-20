@@ -134,7 +134,7 @@ HOSTED_LAYERS = "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/layers"
 
 
 def test_astro_max_fpv_is_astro_max_base_plus_the_camera_layer():
-    """`astro_max_fpv` is `astro_max_base` plus the camera layer: the bundled catalog carries one airframe,
+    """`astro_max_fpv` is `astro_max_base` plus the camera layer: both Astro Max entries share one base airframe,
     pinned by hash, and the fpv entry stacks one hosted layer over it.
     """
     catalog = nexus_uav.Catalog.from_yaml()

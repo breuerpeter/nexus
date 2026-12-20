@@ -610,3 +610,22 @@ def test_visible_worlds_filters_unmappable_global_dynamic_bodies(tmp_path, warp_
     assert list(dynamic_poses) == ["/sim/model/shapes/shape_1"]
     assert len(dynamic_poses["/sim/model/shapes/shape_1"]) == 1
     np.testing.assert_allclose(dynamic_poses["/sim/model/shapes/shape_1"][0], [[10.0, 1.0, 2.0]], atol=1e-5)
+
+
+def test_scene_eye_tracks_base_body_color_sub_entity(tmp_path, warp_cpu, rrd_layout):
+    """When a dynamic batch splits by color, the Scene eye tracks the color sub-entity holding ``base``."""
+    import newton
+
+    from nexus_uav._src.logging import RerunRecordingSink
+
+    mb = newton.ModelBuilder()
+    b0 = mb.add_body(label="/other")
+    b1 = mb.add_body(label="/base")
+    mb.add_shape_box(b0, hx=0.2, hy=0.2, hz=0.1, color=(0.9, 0.1, 0.1))
+    mb.add_shape_box(b1, hx=0.2, hy=0.2, hz=0.1, color=(0.1, 0.2, 0.9))
+
+    rrd = str(tmp_path / "split_eye.rrd")
+    RerunRecordingSink(mb.finalize(), serve=False, record_to_rrd=rrd, base=1).close()
+
+    layout = rrd_layout(rrd)
+    assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0/color_1"
