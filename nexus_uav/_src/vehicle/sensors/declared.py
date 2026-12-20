@@ -24,6 +24,7 @@ from nexus_uav._src.core.components import ComponentSpec, instance_name, resolve
 from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.usd.reader import StageData, open_stage
+from nexus_uav._src.vehicle.rotors import _match_labels
 
 
 def sensor_specs(source: str | Path | StageData | Any, registry: Registry | None = None) -> list[ComponentSpec]:
@@ -95,8 +96,17 @@ def build_sensors(
         else open_stage(stage if stage is not None else usd_path)
     )
     target_model = build_ctx.model if (build_ctx is not None and build_ctx.model is not None) else model
+    world_count = max(int(getattr(target_model, "world_count", 1)), 1)
+    bodies = [str(label) for label in target_model.body_label]
+    shape_labels = [str(label) for label in target_model.shape_label]
+    shape_body = target_model.shape_body.numpy() if getattr(target_model, "shape_body", None) is not None else None
     if build_ctx is None:
-        base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance)
+        inferred_envs = world_count
+        if world_count == 1:
+            site_counts = {len(m) for spec in specs if (m := _match_labels(shape_labels, spec.prim))}
+            if len(site_counts) == 1:
+                inferred_envs = next(iter(site_counts))
+        base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance, num_envs=inferred_envs)
     elif build_ctx.stage is None or build_ctx.model is None:
         base_ctx = replace(
             build_ctx,
@@ -106,7 +116,6 @@ def build_sensors(
     else:
         base_ctx = build_ctx
 
-    bodies = [str(label) for label in target_model.body_label]
     named: dict[str, str] = {}
     for spec in specs:
         name = instance_name(spec.prim)
@@ -120,7 +129,15 @@ def build_sensors(
     for spec in specs:
         prim = opened.GetPrimAtPath(spec.prim)
         parent = str(prim.GetParent().GetPath())
-        if parent not in bodies:
+        site_matches = _match_labels(shape_labels, spec.prim)
+        if site_matches and shape_body is not None:
+            valid_parent = all(
+                int(shape_body[idx]) >= 0 and bodies[int(shape_body[idx])] == shape_labels[idx].rsplit("/", 1)[0]
+                for idx in site_matches
+            )
+        else:
+            valid_parent = bool(_match_labels(bodies, parent))
+        if not valid_parent:
             raise ValueError(
                 f"{spec.prim}: {spec.schema} declares a sensor, and its parent {parent} isn't a rigid body "
                 "of the vehicle; put the sensor's prim under the body it rides"

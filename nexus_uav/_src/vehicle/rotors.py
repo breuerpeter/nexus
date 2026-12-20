@@ -186,10 +186,15 @@ def _order_by_world(
 def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
     """Return indices matching ``target`` or genuine environment clones across the model.
 
-    Matches exact paths, prefixed clones (``/env_1/quad/Physics/rotor_0_joint``), and same-depth
-    renamed-root clones (``/quad_1/Physics/rotor_0_joint``) without matching unrelated prims that
-    merely share a leaf name such as ``/scene/hinge`` or ``/vehicle/payload/hinge``.
+    Tier 1 matches exact paths, prefixed clones (``/env_1/quad/Physics/rotor_0_joint``),
+    renamed-root clones (``/quad_1/Physics/rotor_0_joint`` or ``/quad_1``), and prefixed
+    renamed-root clones (``/World/quad_0/Physics/rotor_0_joint``).
+    Only when Tier 1 finds no match and ``target`` has segments below its root prim, Tier 2 falls
+    back to a single unambiguous root-replaced multi-segment mount group such as
+    ``/World/envs/env_0/Robot/...`` while rejecting top-level siblings (``/scene/...``), subpaths
+    nested under the original root (``/quad/payload/...``), and ambiguous multi-group fallbacks.
     """
+    del world_count
     target_parts = tuple(p for p in target.split("/") if p)
     if not target_parts:
         return [i for i, label in enumerate(labels) if label == target]
@@ -199,20 +204,28 @@ def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> l
     matched: list[int] = []
     for i, label in enumerate(labels):
         parts = tuple(p for p in label.split("/") if p)
-        if parts == target_parts:
+        root_pos = len(parts) - depth
+        if (
+            root_pos >= 0
+            and parts[root_pos + 1 :] == rest
+            and (parts[root_pos] == root or clone_root.match(parts[root_pos]))
+        ):
             matched.append(i)
-        elif len(parts) > depth and parts[-depth:] == target_parts:
-            matched.append(i)
-        elif rest and len(parts) == depth and parts[1:] == rest and clone_root.match(parts[0]):
-            matched.append(i)
-    if (not matched or (world_count > 1 and len(matched) < world_count)) and rest:
-        tail_len = len(rest)
-        return [
-            i
-            for i, label in enumerate(labels)
-            if len(parts := tuple(p for p in label.split("/") if p)) > tail_len and parts[-tail_len:] == rest
-        ]
-    return matched
+    if matched or not rest:
+        return matched
+    tail_len = len(rest)
+    groups: dict[tuple[int, str], list[int]] = {}
+    for i, label in enumerate(labels):
+        parts = tuple(p for p in label.split("/") if p)
+        if len(parts) <= tail_len or parts[-tail_len:] != rest:
+            continue
+        prefix = parts[:-tail_len]
+        if len(prefix) < 2:
+            continue
+        if any(seg == root or clone_root.match(seg) for seg in prefix[:-1]):
+            continue
+        groups.setdefault((len(prefix), prefix[-1]), []).append(i)
+    return next(iter(groups.values())) if len(groups) == 1 else []
 
 
 def _check_rotor_joint(

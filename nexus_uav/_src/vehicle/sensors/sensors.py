@@ -30,42 +30,123 @@ draws none.
 
 from __future__ import annotations
 
+import numpy as np
 import warp as wp
 from newton import ShapeFlags
 
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import BaroSample, GpsSample, ImuSample, MagSample
-from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.core.signals import Signal, as_env_ids
+from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
 
 from .rate import checked_rate, due
 
 STANDARD_GRAVITY = 9.80665  # m/s^2: the g a datasheet states an accelerometer's range in, not the world's gravity
 
 
+def _validate_site(flags: np.ndarray, shape_body: np.ndarray, index: int, site: str) -> int:
+    """Check that shape ``index`` is a site mounted on a rigid body and return its body index."""
+    if not flags[index] & ShapeFlags.SITE:
+        raise ValueError(f"{site}: the shape with this label is no site; apply the sensor's schema to it")
+    body = int(shape_body[index])
+    if body < 0:
+        raise ValueError(f"{site}: the site sits on no body; put the sensor's prim under the body it rides")
+    return body
+
+
+def site_indices(model, site: str, *, num_envs: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Find every copy of the site labelled ``site`` across environments in ``model``.
+
+    Matches exact, prefixed, and same-depth renamed-root shape labels across the model, falling
+    back to root-replaced multi-segment mounts only when no direct match exists. Orders matches
+    by world index ``0..world_count-1`` when the model carries multi-world metadata.
+
+    Args:
+        model: Finalized Newton model.
+        site: Prim path of the sensor site in the vehicle Universal Scene Description (USD) stage.
+        num_envs: Expected number of environment copies, or ``None`` to accept any positive count.
+
+    Returns:
+        Two ``int32`` NumPy arrays of shape ``(num_envs,)``: ``(sites, bodies)``.
+
+    Raises:
+        ValueError: No shape matches ``site``, the match count disagrees with ``num_envs``, a
+            matched shape isn't a site, a site sits on no rigid body, or a multi-world model does
+            not hold one site per world.
+    """
+    if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
+        raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
+    labels = [str(label) for label in model.shape_label]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    matched = _match_labels(labels, site, world_count)
+    if not matched:
+        raise ValueError(
+            f"{site}: no site of the model has this label; a sensor's prim is a geometry prim with the sensor's "
+            "schema applied, which Newton loads as a site"
+        )
+    flags = model.shape_flags.numpy()
+    shape_body = model.shape_body.numpy()
+    for index in matched:
+        _validate_site(flags, shape_body, index, site)
+    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    if world_count > 1 and body_worlds is not None:
+        shape_worlds = np.where(shape_body >= 0, body_worlds[np.maximum(shape_body, 0)], -1)
+        matched = _order_by_world(matched, shape_worlds, world_count, site, "site")
+    bodies = [int(shape_body[index]) for index in matched]
+    if num_envs is not None and len(matched) != num_envs:
+        raise ValueError(f"{site}: found {len(matched)} matching sites for num_envs={num_envs}")
+    return np.asarray(matched, dtype=np.int32), np.asarray(bodies, dtype=np.int32)
+
+
 def site_index(model, site: str) -> int:
     """The index of the site of `model` labelled `site`, the path of the prim Newton loaded it from.
+
+    Prefers an exact label match when present, falling back to clone matching via
+    :func:`site_indices` for prefixed or renamed-root single-world models.
 
     Raises:
         ValueError: No shape of the model carries the label, or the shape is no site; the message names
             the label.
     """
     labels = [str(label) for label in model.shape_label]
-    if site not in labels:
-        raise ValueError(
-            f"{site}: no site of the model has this label; a sensor's prim is a geometry prim with the sensor's "
-            "schema applied, which Newton loads as a site"
-        )
-    index = labels.index(site)
-    if not model.shape_flags.numpy()[index] & ShapeFlags.SITE:
-        raise ValueError(f"{site}: the shape with this label is no site; apply the sensor's schema to it")
-    return index
+    for index, label in enumerate(labels):
+        if label == site:
+            _validate_site(model.shape_flags.numpy(), model.shape_body.numpy(), index, site)
+            return index
+    sites, _bodies = site_indices(model, site)
+    return int(sites[0])
+
+
+@wp.kernel
+def _reset_rate_state(
+    env_ids: wp.array(dtype=wp.int32),
+    start: wp.array(dtype=wp.int64),
+    taken: wp.array(dtype=int),
+):
+    """Reset rate-decimation state for indexed environments."""
+    e = env_ids[wp.tid()]
+    start[e] = wp.int64(0)
+    taken[e] = 0
+
+
+@wp.kernel
+def _reset_imu_state(
+    env_ids: wp.array(dtype=wp.int32),
+    prev_lin: wp.array(dtype=wp.vec3),
+    prev_ang: wp.array(dtype=wp.vec3),
+    prev_t: wp.array(dtype=wp.float64),
+):
+    """Reset IMU finite-difference velocity history for indexed environments."""
+    e = env_ids[wp.tid()]
+    prev_lin[e] = wp.vec3(0.0)
+    prev_ang[e] = wp.vec3(0.0)
+    prev_t[e] = wp.float64(0.0)
 
 
 class DeviceSensor(Component):
-    """A sensor whose work is one device stage, named after the sensor, over ``sample_wp``. The stage reads
-    the tick's sim time, the signals ``time`` and ``time_ns``, and writes the sensor's sample, stamped with it, to its output
-    signal ``out`` on a tick that its rate makes due. On any other tick the kernel writes nothing, so the
-    signal holds the last sample. The sensor records nothing itself: the Recorder keeps the signal's history.
+    """A sensor whose work is one device stage, named after the sensor, over ``sample_wp``, batched across
+    all ``num_envs`` copies of its site. The stage reads the tick's sim time, the signals ``time`` and
+    ``time_ns``, and writes each environment's sample to ``out`` on a due tick.
 
     Args:
         output: The name of the output signal, such as ``imu``.
@@ -74,6 +155,7 @@ class DeviceSensor(Component):
         site: The label of the sensor's site: the path of the prim that declares it.
         rate: How often the sensor gives a new sample, hertz: 0 gives one every tick, as does a rate faster
             than the tick rate.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: The model has no site of that label, the site sits on no body, or the rate is negative;
@@ -83,21 +165,39 @@ class DeviceSensor(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the device sensor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, num_envs=ctx.num_envs, **attrs)
 
-    def __init__(self, output: str, sample, model, site: str, rate: float = 0.0):
+    def __init__(self, output: str, sample, model, site: str, rate: float = 0.0, *, num_envs: int | None = None):
+        sites, bodies = site_indices(model, site, num_envs=num_envs)
+        self.num_envs = len(sites)
+        device = getattr(model, "device", None)
         self.time = Signal("time", wp.float64, shape=(1,))
         self.time_ns = Signal("time_ns", wp.int64, shape=(1,))
-        self.out = Signal(output, sample, shape=(1,))
+        self.out = Signal(output, sample, shape=(self.num_envs,))
         self.model = model
         self.path = site
-        self.site = site_index(model, site)
-        self.body = int(model.shape_body.numpy()[self.site])
-        if self.body < 0:
-            raise ValueError(f"{site}: the site sits on no body; put the sensor's prim under the body it rides")
+        self.site = int(sites[0])
+        self.body = int(bodies[0])
+        self._sites = wp.array(sites, dtype=wp.int32, device=device)
+        self._bodies = wp.array(bodies, dtype=wp.int32, device=device)
         self.rate = checked_rate(rate, site)
-        self._start = wp.zeros(1, dtype=wp.int64)  # the sim time of the first sample, nanoseconds
-        self._taken = wp.zeros(1, dtype=int)  # how many samples the sensor has taken
+        self._start = wp.zeros(self.num_envs, dtype=wp.int64, device=device)  # first sample time per env, ns
+        self._taken = wp.zeros(self.num_envs, dtype=int, device=device)  # sample count taken per env
+
+    def on_reset(self, env_ids=None) -> None:
+        """Reset rate-decimation counters for the indexed environments."""
+        ids = as_env_ids(env_ids, device=self._taken.device, num_envs=self.num_envs)
+        if ids is None:
+            self._start.zero_()
+            self._taken.zero_()
+        elif len(ids) > 0:
+            wp.launch(
+                _reset_rate_state,
+                dim=len(ids),
+                inputs=(ids,),
+                outputs=(self._start, self._taken),
+                device=self._taken.device,
+            )
 
     def stages(self) -> list[Stage]:
         return [
@@ -112,17 +212,25 @@ class DeviceSensor(Component):
 
 
 def _at_body_origin(sensor: DeviceSensor, kind: str) -> None:
-    """Fail a sensor that models no mount offset when its site sits off its body's origin.
+    """Fail a sensor that models no mount offset when any environment's site sits off its body's origin.
 
     Raises:
-        ValueError: The site's translation isn't zero; the message names the site.
+        ValueError: A site's translation isn't zero; the message names the site.
     """
-    mount = tuple(float(x) for x in sensor.model.shape_transform.numpy()[sensor.site][:3])
-    if any(abs(x) > 1e-6 for x in mount):  # the importer's composed transform carries rounding
-        raise ValueError(
-            f"{sensor.path}: a {kind} models no mount offset, and this prim sits {mount} from its body's origin; "
-            "author it at the origin"
-        )
+    transforms = sensor.model.shape_transform.numpy()
+    for idx in sensor._sites.numpy():
+        mount = tuple(float(x) for x in transforms[int(idx)][:3])
+        if any(abs(x) > 1e-6 for x in mount):  # the importer's composed transform carries rounding
+            raise ValueError(
+                f"{sensor.path}: a {kind} models no mount offset, and this prim sits {mount} from its body's origin; "
+                "author it at the origin"
+            )
+
+
+@wp.func
+def _env_seed(seed: int, env: int) -> int:
+    """Derive a per-environment noise seed using unsigned mixing, preserving ``seed`` bit-exact at env 0."""
+    return wp.int32(wp.uint32(seed) ^ (wp.uint32(env) * wp.uint32(2654435761)))
 
 
 @wp.func
@@ -133,20 +241,25 @@ def _noise(seed: int, step: int, axis: int, sigma: float) -> float:
 
 
 @wp.func
-def _due(now: wp.int64, rate: wp.float64, start: wp.array(dtype=wp.int64), taken: wp.array(dtype=int)) -> bool:
-    """Whether a sample is due at sim time ``now``, in nanoseconds, by every sensor's rule, :func:`.rate.due`; a
-    due sample counts toward the next one's due time.
+def _due(
+    env: int,
+    now: wp.int64,
+    rate: wp.float64,
+    start: wp.array(dtype=wp.int64),
+    taken: wp.array(dtype=int),
+) -> bool:
+    """Whether a sample is due for environment ``env`` at sim time ``now``, in nanoseconds, by every sensor's
+    rule, :func:`.rate.due`; a due sample counts toward the next one's due time.
 
-    The first sample's time and the count ``taken`` live on the device, so a graph replay counts too, and the count
-    indexes each sample's noise. A count baked at capture would freeze the sensor stream, which PX4's Extended
-    Kalman Filter (EKF) flags as a stuck sensor: no GPS/position fusion, so it won't arm.
+    The first sample's time and the count ``taken`` live on the device per environment, so a graph replay
+    counts too, and the count indexes each sample's noise.
     """
-    k = taken[0]
-    if not due(now - start[0], k, rate):
+    k = taken[env]
+    if not due(now - start[env], k, rate):
         return False
     if k == 0:
-        start[0] = now
-    taken[0] = k + 1
+        start[env] = now
+    taken[env] = k + 1
     return True
 
 
@@ -164,15 +277,15 @@ def imu_kernel(
     body_world: wp.array(dtype=int),
     body_com: wp.array(dtype=wp.vec3),  # each body's center of mass, in its axes
     shape_transform: wp.array(dtype=wp.transform),  # each shape's transform in its body's axes
-    site: int,  # the sensor's site, a shape of the model
-    body: int,  # the model body the sensor rides
+    sites: wp.array(dtype=wp.int32),  # (N,) each env's sensor site shape index
+    bodies: wp.array(dtype=wp.int32),  # (N,) each env's body index
     seed: int,
     sigma_acc: float,
     sigma_gyro: float,
     acc_limit: float,  # the accelerometer's full-scale range, m/s^2: each axis reads at most this either way
     prev_lin: wp.array(dtype=wp.vec3),
     prev_ang: wp.array(dtype=wp.vec3),
-    prev_t: wp.array(dtype=wp.float64),  # the sim time of the last sample
+    prev_t: wp.array(dtype=wp.float64),  # the sim time of the last sample per env
     time: wp.array(dtype=wp.float64),
     time_ns: wp.array(dtype=wp.int64),
     rate: wp.float64,
@@ -180,27 +293,31 @@ def imu_kernel(
     taken: wp.array(dtype=int),
     sample: wp.array(dtype=ImuSample),
 ):
-    if not _due(time_ns[0], rate, start, taken):
+    env = wp.tid()
+    if not _due(env, time_ns[0], rate, start, taken):
         return
-    st = taken[0]
+    site = sites[env]
+    body = bodies[env]
+    st = taken[env]
+    env_seed = _env_seed(seed, env)
     q = wp.transform_get_rotation(body_q[body])
     vlin = wp.spatial_top(body_qd[body])  # world, at COM
     vang = wp.spatial_bottom(body_qd[body])  # world
     if st == 1:  # the first sample: seed the finite difference so acceleration starts at zero
-        prev_lin[0] = vlin
-        prev_ang[0] = vang
-        prev_t[0] = time[0]
+        prev_lin[env] = vlin
+        prev_ang[env] = vang
+        prev_t[env] = time[0]
     # The time since the last sample, over which the velocity changed. A sample at the time of the last one
     # reads no acceleration.
-    interval = wp.float32(time[0] - prev_t[0])
+    interval = wp.float32(time[0] - prev_t[env])
     acc_com = wp.vec3(0.0)
     alpha = wp.vec3(0.0)
     if interval > 0.0:
-        acc_com = (vlin - prev_lin[0]) / interval
-        alpha = (vang - prev_ang[0]) / interval
-    prev_lin[0] = vlin
-    prev_ang[0] = vang
-    prev_t[0] = time[0]
+        acc_com = (vlin - prev_lin[env]) / interval
+        alpha = (vang - prev_ang[env]) / interval
+    prev_lin[env] = vlin
+    prev_ang[env] = vang
+    prev_t[env] = time[0]
     mount = shape_transform[site]
     # lever arm: a_mount = a_com + alpha x r + omega x (omega x r), r = R(q)*r_body
     r_w = wp.quat_rotate(q, wp.transform_get_translation(mount) - body_com[body])
@@ -213,16 +330,16 @@ def imu_kernel(
     s.time = time[0]
     # A real part clips its noisy output, so each axis saturates after the noise.
     s.accel = wp.vec3(
-        wp.clamp(acc_s[0] + _noise(seed, st, 0, sigma_acc), -acc_limit, acc_limit),
-        wp.clamp(acc_s[1] + _noise(seed, st, 1, sigma_acc), -acc_limit, acc_limit),
-        wp.clamp(acc_s[2] + _noise(seed, st, 2, sigma_acc), -acc_limit, acc_limit),
+        wp.clamp(acc_s[0] + _noise(env_seed, st, 0, sigma_acc), -acc_limit, acc_limit),
+        wp.clamp(acc_s[1] + _noise(env_seed, st, 1, sigma_acc), -acc_limit, acc_limit),
+        wp.clamp(acc_s[2] + _noise(env_seed, st, 2, sigma_acc), -acc_limit, acc_limit),
     )
     s.gyro = wp.vec3(
-        gyro_s[0] + _noise(seed, st, 3, sigma_gyro),
-        gyro_s[1] + _noise(seed, st, 4, sigma_gyro),
-        gyro_s[2] + _noise(seed, st, 5, sigma_gyro),
+        gyro_s[0] + _noise(env_seed, st, 3, sigma_gyro),
+        gyro_s[1] + _noise(env_seed, st, 4, sigma_gyro),
+        gyro_s[2] + _noise(env_seed, st, 5, sigma_gyro),
     )
-    sample[0] = s
+    sample[env] = s
 
 
 @wp.kernel
@@ -233,7 +350,7 @@ def mag_kernel(
     offset: wp.vec3,
     seed: int,
     sigma: wp.vec3,
-    body: int,  # the model body the sensor rides
+    bodies: wp.array(dtype=wp.int32),  # (N,) each env's body index
     time: wp.array(dtype=wp.float64),
     time_ns: wp.array(dtype=wp.int64),
     rate: wp.float64,
@@ -241,9 +358,12 @@ def mag_kernel(
     taken: wp.array(dtype=int),
     sample: wp.array(dtype=MagSample),
 ):
-    if not _due(time_ns[0], rate, start, taken):
+    env = wp.tid()
+    if not _due(env, time_ns[0], rate, start, taken):
         return
-    st = taken[0]
+    body = bodies[env]
+    st = taken[env]
+    env_seed = _env_seed(seed, env)
     q = wp.transform_get_rotation(body_q[body])
     # The field is in the world's axes, X north, Y west, Z up, a PROPER rotation of North East Down;
     # the frame contract lives in ``nexus_uav._src.transform``. The old Y=+E map was a reflection, GH #61.
@@ -251,11 +371,11 @@ def mag_kernel(
     s = MagSample()
     s.time = time[0]
     s.field = wp.vec3(
-        mag_b[0] + offset[0] + _noise(seed, st, 0, sigma[0]),
-        mag_b[1] + offset[1] + _noise(seed, st, 1, sigma[1]),
-        mag_b[2] + offset[2] + _noise(seed, st, 2, sigma[2]),
+        mag_b[0] + offset[0] + _noise(env_seed, st, 0, sigma[0]),
+        mag_b[1] + offset[1] + _noise(env_seed, st, 1, sigma[1]),
+        mag_b[2] + offset[2] + _noise(env_seed, st, 2, sigma[2]),
     )
-    sample[0] = s
+    sample[env] = s
 
 
 @wp.kernel
@@ -266,7 +386,7 @@ def baro_kernel(
     body_world: wp.array(dtype=int),
     seed: int,
     sigma: float,
-    body: int,  # the model body the sensor rides
+    bodies: wp.array(dtype=wp.int32),  # (N,) each env's body index
     time: wp.array(dtype=wp.float64),
     time_ns: wp.array(dtype=wp.int64),
     rate: wp.float64,
@@ -274,17 +394,20 @@ def baro_kernel(
     taken: wp.array(dtype=int),
     sample: wp.array(dtype=BaroSample),
 ):
-    if not _due(time_ns[0], rate, start, taken):
+    env = wp.tid()
+    if not _due(env, time_ns[0], rate, start, taken):
         return
-    st = taken[0]
+    body = bodies[env]
+    st = taken[env]
+    env_seed = _env_seed(seed, env)
     world = _world(body_world, body)
     alt = wp.transform_get_translation(body_q[body])[2]  # z up in sim
     s = BaroSample()
     s.time = time[0]
-    s.pressure = sea_level_pressure[world] * wp.pow(1.0 - 2.25577e-5 * alt, 5.25588) + _noise(seed, st, 0, sigma)
-    s.altitude = alt + _noise(seed, st, 1, sigma)
+    s.pressure = sea_level_pressure[world] * wp.pow(1.0 - 2.25577e-5 * alt, 5.25588) + _noise(env_seed, st, 0, sigma)
+    s.altitude = alt + _noise(env_seed, st, 1, sigma)
     s.temperature = temperature[world]
-    sample[0] = s
+    sample[env] = s
 
 
 @wp.kernel
@@ -293,7 +416,7 @@ def gps_kernel(
     body_qd: wp.array(dtype=wp.spatial_vector),
     geodetic_origin: wp.array(dtype=wp.vec3d),  # the model's origin: latitude, longitude, altitude, per world
     body_world: wp.array(dtype=int),
-    body: int,  # the model body the sensor rides
+    bodies: wp.array(dtype=wp.int32),  # (N,) each env's body index
     fix_type: int,
     time: wp.array(dtype=wp.float64),
     time_ns: wp.array(dtype=wp.int64),
@@ -302,8 +425,10 @@ def gps_kernel(
     taken: wp.array(dtype=int),
     sample: wp.array(dtype=GpsSample),
 ):
-    if not _due(time_ns[0], rate, start, taken):
+    env = wp.tid()
+    if not _due(env, time_ns[0], rate, start, taken):
         return
+    body = bodies[env]
     origin = geodetic_origin[_world(body_world, body)]
     ref_lat = origin[0]
     ref_lon = origin[1]
@@ -325,7 +450,7 @@ def gps_kernel(
     s.velocity = wp.vec3(v[0], -v[1], -v[2])  # north, east and down: world +y is west
     s.ground_speed = wp.sqrt(v[0] * v[0] + v[1] * v[1])
     s.fix_type = fix_type
-    sample[0] = s
+    sample[env] = s
 
 
 class ImuSensor(DeviceSensor):
@@ -356,6 +481,7 @@ class ImuSensor(DeviceSensor):
         gyro_noise: Standard deviation of the gyroscope's white noise, rad/s.
         rate: How often the sensor gives a new sample, hertz: 0 gives one every tick, as does a rate faster
             than the tick rate.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: The model has no site of that label, the rate is negative, or the range is zero or less;
@@ -374,8 +500,9 @@ class ImuSensor(DeviceSensor):
         acc_range: float = 16.0,
         gyro_noise: float = 0.02,
         rate: float = 0.0,
+        num_envs: int | None = None,
     ):
-        super().__init__("imu", ImuSample, model, site, rate)
+        super().__init__("imu", ImuSample, model, site, rate, num_envs=num_envs)
         if acc_range <= 0:
             raise ValueError(f"{site}: the accelerometer's range is {acc_range} g; author a range above 0")
         self.seed = int(seed)
@@ -383,19 +510,35 @@ class ImuSensor(DeviceSensor):
         self.acc_range = float(acc_range)
         self.gyro_noise = float(gyro_noise)
         self._acc_limit = self.acc_range * STANDARD_GRAVITY  # the range in m/s^2, which the kernel clamps to
-        self._prev_lin = wp.zeros(1, dtype=wp.vec3)
-        self._prev_ang = wp.zeros(1, dtype=wp.vec3)
-        self._prev_t = wp.zeros(1, dtype=wp.float64)  # the sim time of the last sample
+        device = self._bodies.device
+        self._prev_lin = wp.zeros(self.num_envs, dtype=wp.vec3, device=device)
+        self._prev_ang = wp.zeros(self.num_envs, dtype=wp.vec3, device=device)
+        self._prev_t = wp.zeros(self.num_envs, dtype=wp.float64, device=device)  # last sample time per env
+
+    def on_reset(self, env_ids=None) -> None:
+        """Reset rate counters and finite-difference velocity history for the indexed environments."""
+        ids = as_env_ids(env_ids, device=self._prev_lin.device, num_envs=self.num_envs)
+        super().on_reset(ids)
+        if ids is None:
+            self._prev_lin.zero_()
+            self._prev_ang.zero_()
+            self._prev_t.zero_()
+        elif len(ids) > 0:
+            wp.launch(
+                _reset_imu_state,
+                dim=len(ids),
+                inputs=(ids,),
+                outputs=(self._prev_lin, self._prev_ang, self._prev_t),
+                device=self._prev_lin.device,
+            )
 
     def sample_wp(self, state, t) -> None:
-        """Launch the IMU kernel into the sample signal's buffer, with NO host readback, so it joins a
-        captured region. The kernel counts its samples on the device, so the noise field varies per
-        replay, and its first sample seeds the finite difference, so a captured region replays with the
-        earlier velocities set.
+        """Launch the IMU kernel into the sample signal's buffer across all ``num_envs`` copies, with no
+        host readback, so it joins a captured graph.
         """
         wp.launch(
             imu_kernel,
-            dim=1,
+            dim=self.num_envs,
             inputs=(
                 state.body_q,
                 state.body_qd,
@@ -403,8 +546,8 @@ class ImuSensor(DeviceSensor):
                 self.model.body_world,
                 self.model.body_com,
                 self.model.shape_transform,
-                self.site,
-                self.body,
+                self._sites,
+                self._bodies,
                 self.seed,
                 self.acc_noise,
                 self.gyro_noise,
@@ -419,6 +562,7 @@ class ImuSensor(DeviceSensor):
                 self._taken,
             ),
             outputs=(self.out.buffer,),
+            device=self._bodies.device,
         )
 
 
@@ -436,6 +580,7 @@ class MagSensor(DeviceSensor):
             strict per-sample World Magnetic Model (WMM) strength check it trips the "magnetic interference"
             check now and then, so the shipped vehicles author a lower sigma.
         rate: How often the sensor gives a new sample, hertz.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: The model has no site of that label, the site sits off its body's origin, or the rate is
@@ -445,9 +590,17 @@ class MagSensor(DeviceSensor):
     name = "mag"
 
     def __init__(
-        self, model, site: str, *, seed: int = 0, offset=(0.0, 0.0, 0.0), noise=(0.02, 0.02, 0.03), rate: float = 0.0
+        self,
+        model,
+        site: str,
+        *,
+        seed: int = 0,
+        offset=(0.0, 0.0, 0.0),
+        noise=(0.02, 0.02, 0.03),
+        rate: float = 0.0,
+        num_envs: int | None = None,
     ):
-        super().__init__("mag", MagSample, model, site, rate)
+        super().__init__("mag", MagSample, model, site, rate, num_envs=num_envs)
         _at_body_origin(self, "magnetometer")
         self.seed = int(seed)
         self.offset = tuple(float(x) for x in offset)
@@ -458,7 +611,7 @@ class MagSensor(DeviceSensor):
     def sample_wp(self, state, t) -> None:
         wp.launch(
             mag_kernel,
-            dim=1,
+            dim=self.num_envs,
             inputs=(
                 state.body_q,
                 self.model.nexus.magnetic_field,
@@ -466,7 +619,7 @@ class MagSensor(DeviceSensor):
                 self._offset,
                 self.seed,
                 self._sigma,
-                self.body,
+                self._bodies,
                 self.time.buffer,
                 self.time_ns.buffer,
                 self.rate,
@@ -474,6 +627,7 @@ class MagSensor(DeviceSensor):
                 self._taken,
             ),
             outputs=(self.out.buffer,),
+            device=self._bodies.device,
         )
 
 
@@ -487,6 +641,7 @@ class BaroSensor(DeviceSensor):
         seed: The sensor's noise seed.
         noise: Standard deviation of the white noise on the pressure, hPa, and on the altitude, metres.
         rate: How often the sensor gives a new sample, hertz.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: The model has no site of that label, the site sits off its body's origin, or the rate is
@@ -495,8 +650,17 @@ class BaroSensor(DeviceSensor):
 
     name = "baro"
 
-    def __init__(self, model, site: str, *, seed: int = 0, noise: float = 0.02, rate: float = 0.0):
-        super().__init__("baro", BaroSample, model, site, rate)
+    def __init__(
+        self,
+        model,
+        site: str,
+        *,
+        seed: int = 0,
+        noise: float = 0.02,
+        rate: float = 0.0,
+        num_envs: int | None = None,
+    ):
+        super().__init__("baro", BaroSample, model, site, rate, num_envs=num_envs)
         _at_body_origin(self, "barometer")
         self.seed = int(seed)
         self.noise = float(noise)
@@ -504,7 +668,7 @@ class BaroSensor(DeviceSensor):
     def sample_wp(self, state, t) -> None:
         wp.launch(
             baro_kernel,
-            dim=1,
+            dim=self.num_envs,
             inputs=(
                 state.body_q,
                 self.model.nexus.sea_level_pressure,
@@ -512,7 +676,7 @@ class BaroSensor(DeviceSensor):
                 self.model.body_world,
                 self.seed,
                 self.noise,
-                self.body,
+                self._bodies,
                 self.time.buffer,
                 self.time_ns.buffer,
                 self.rate,
@@ -520,6 +684,7 @@ class BaroSensor(DeviceSensor):
                 self._taken,
             ),
             outputs=(self.out.buffer,),
+            device=self._bodies.device,
         )
 
 
@@ -533,6 +698,7 @@ class GpsSensor(DeviceSensor):
         seed: The sensor's noise seed, which the receiver doesn't draw on.
         fix_type: The fix the receiver reports, a MAVLink ``GPS_FIX_TYPE`` value: 3 is a 3D fix.
         rate: How often the sensor gives a new sample, hertz.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
         ValueError: The model has no site of that label, the site sits off its body's origin, or the rate is
@@ -541,21 +707,30 @@ class GpsSensor(DeviceSensor):
 
     name = "gps"
 
-    def __init__(self, model, site: str, *, seed: int = 0, fix_type: int = 3, rate: float = 0.0):
-        super().__init__("gps", GpsSample, model, site, rate)
+    def __init__(
+        self,
+        model,
+        site: str,
+        *,
+        seed: int = 0,
+        fix_type: int = 3,
+        rate: float = 0.0,
+        num_envs: int | None = None,
+    ):
+        super().__init__("gps", GpsSample, model, site, rate, num_envs=num_envs)
         _at_body_origin(self, "GPS receiver")
         self.fix_type = int(fix_type)
 
     def sample_wp(self, state, t) -> None:
         wp.launch(
             gps_kernel,
-            dim=1,
+            dim=self.num_envs,
             inputs=(
                 state.body_q,
                 state.body_qd,
                 self.model.nexus.geodetic_origin,
                 self.model.body_world,
-                self.body,
+                self._bodies,
                 self.fix_type,
                 self.time.buffer,
                 self.time_ns.buffer,
@@ -564,4 +739,5 @@ class GpsSensor(DeviceSensor):
                 self._taken,
             ),
             outputs=(self.out.buffer,),
+            device=self._bodies.device,
         )
