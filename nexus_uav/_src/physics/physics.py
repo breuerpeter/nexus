@@ -6,9 +6,10 @@ elements add to before ``step``, and the joint efforts the actuators add into th
 ``newton.Control``; ``step`` steps the solver.
 
 **The solver is configurable** via ``cfg["physics"]["solver"]``: ``mujoco``, the default, is the
-high-fidelity contact solver the Software In The Loop (SITL) path uses. On CPU (``--device cpu``) it steps
-native float64 MuJoCo-C (``use_mujoco_cpu=True``), which is bit-exact across CPU runs and serves as the
-determinism authority; on CUDA (``--device cuda``) it steps float32 ``mujoco-warp``. The gradient-capable
+high-fidelity contact solver the Software In The Loop (SITL) path uses. On CPU (``--device cpu``) single-world
+models step native float64 MuJoCo-C (``use_mujoco_cpu=True``), which is bit-exact across CPU runs and serves
+as the determinism authority, while multi-world CPU models and CUDA (``--device cuda``) runs step float32
+``mujoco-warp``. The gradient-capable
 ``semi_implicit`` and ``featherstone`` integrators stay selectable, though the gradient examples step their own
 recorded rollout of the same vehicle, since ``mujoco-warp`` isn't differentiable, see
 ``nexus_uav/examples/_lib/articulated.py``. All three share the ``solver.step(state_in, state_out, control,
@@ -199,9 +200,6 @@ class NewtonPhysics:
             world_count = None if raw_world_count is None else max(int(raw_world_count), 1)
 
         self.num_envs = (1 if world_count is None else world_count) if num_envs is None else num_envs
-        # A collapsed single body uses maximal coordinates, body_q, with no joint actuation; the articulated
-        # vehicle uses generalized coordinates, joint_q, + the joint control buffer + contacts.
-        self.articulated = self.model.body_count > self.num_envs
 
         solver_name = phys.get("solver", "mujoco")
         logger.info(f"physics solver: {solver_name}")
@@ -272,6 +270,12 @@ class NewtonPhysics:
                 raise ValueError(f"joint DOF {dof!r} out of range for model with {dof_count} joint DOFs")
             validated[dof] = float(value)
         self._initial_joint_qd = validated
+
+    @property
+    def articulated(self) -> bool:
+        """Whether the selected vehicle's articulation has joints beyond its free root joints."""
+        free_roots, vehicle_joints = self._vehicle_articulation_joints()
+        return len(vehicle_joints) > len(free_roots)
 
     @property
     def current_state(self):

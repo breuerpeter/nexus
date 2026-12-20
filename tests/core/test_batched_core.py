@@ -139,11 +139,31 @@ def test_signal_wiring_allows_batched_shapes_and_validates_env_indexing() -> Non
 
         def __init__(self) -> None:
             self.time = Signal("time", wp.float64, shape=(1,))
+            self.times = Signal("time", list[wp.float64], shape=(1,))
 
         def stages(self) -> list[Stage]:
-            return [Stage("clk", "device", lambda tick: None, reads=(self.time,))]
+            return [Stage("clk", "device", lambda tick: None, reads=(self.time, self.times))]
 
     assert TickEngine(clock=Clock(0.01), physics=_BatchedPhysics(4), sensors=[_ClockReader()]).build().num_envs == 4
+
+    # 2-D struct trailing narrowing applies to both batched read() and indexed read(env=...).
+    s_writer = Signal("ticks2d", _BatchTick, shape=(4, 8))
+    s_reader = Signal("ticks2d", _BatchTick, shape=(4, 2))
+    wire(
+        [
+            Bound(Stage("sw", "device", lambda tick: None, writes=(s_writer,)), object(), "sensor"),
+            Bound(Stage("sr", "device", lambda tick: None, reads=(s_reader,)), object(), "controller"),
+        ]
+    )
+    raw_structs = np.zeros((4, 8), dtype=_BatchTick.numpy_dtype())
+    for e in range(4):
+        for col in range(8):
+            raw_structs[e, col]["count"] = e * 10 + col
+    s_writer.write(raw_structs)
+    batched_narrow = s_reader.read()
+    assert len(batched_narrow) == 4 and all(len(row) == 2 for row in batched_narrow)
+    assert [[int(item.count) for item in row] for row in batched_narrow] == [[0, 1], [10, 11], [20, 21], [30, 31]]
+    assert [int(item.count) for item in s_reader.read(env=1)] == [10, 11]
 
     with pytest.raises(IndexError, match="out of range"):
         writer.values.read(env=4)
@@ -162,6 +182,15 @@ def test_signal_wiring_allows_batched_shapes_and_validates_env_indexing() -> Non
     zero_sig = Signal("bad", wp.float32, shape=(0, 4))
     with pytest.raises(ValueError, match="at least one"):
         wire([Bound(Stage("w", "device", lambda tick: None, writes=(zero_sig,)), object(), "sensor")])
+
+    zero_list = Signal("values", list[wp.float32], shape=(4, 0))
+    with pytest.raises(ValueError, match="at least one"):
+        wire(
+            [
+                *(Bound(s, writer, "sensor") for s in writer.stages()),
+                Bound(Stage("rl", "device", lambda tick: None, reads=(zero_list,)), object(), "controller"),
+            ]
+        )
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -204,6 +233,11 @@ def test_as_env_ids_accepts_integers_and_rejects_masks_floats_and_oob() -> None:
         as_env_ids(torch.tensor([0.0, 1.0]), device="cpu")
     with pytest.raises(IndexError, match="out of range"):
         as_env_ids(torch.tensor([5], dtype=torch.int64), device="cpu", num_envs=4)
+    with pytest.raises(OverflowError, match="int32"):
+        as_env_ids(torch.tensor([2**32], dtype=torch.int64), device="cpu")
+    if wp.is_cuda_available() and torch.cuda.is_available():
+        with pytest.raises(OverflowError, match="int32"):
+            as_env_ids(torch.tensor([2**32], dtype=torch.int64, device="cuda:0"), device="cuda:0")
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -482,7 +516,8 @@ def test_replicated_free_single_body_and_unrelated_free_scene_body() -> None:
     with pytest.raises(ValueError, match="world_count"):
         Outputs(single_world, single_world.state(), num_envs=2)
 
-    # Case 4: global scene body (world -1) before replicated environments maps Tick.base to env-0 model body index.
+    # Case 4: global scene body (world -1) before replicated environments maps Tick.base to env-0 model body index
+    # and keeps single-body classification so reset() applies the default upright flip only to the vehicle replicas.
     mb4 = newton.ModelBuilder()
     prop = mb4.add_link(xform=wp.transform((5.0, 0.0, 0.5), wp.quat_identity()), label="/scene/prop")
     mb4.add_shape_box(prop, hx=0.1, hy=0.1, hz=0.1)
@@ -492,9 +527,14 @@ def test_replicated_free_single_body_and_unrelated_free_scene_body() -> None:
         "physics": {"dt": 0.004, "solver": "semi_implicit", "contacts": False, "spawn": {"pos": [0.0, 0.0, 5.0]}}
     }
     phys4 = NewtonPhysics(model=mb4.finalize(), cfg=cfg_semi)
-    assert (phys4.base_index, phys4.base_body_index) == (0, 1)
+    assert (phys4.base_index, phys4.base_body_index, phys4.articulated) == (0, 1, False)
     tick4 = TickEngine(clock=Clock(0.004), physics=phys4).build()
     assert tick4.base == 1
+    bq4 = phys4.state0.body_q.numpy()
+    np.testing.assert_allclose(bq4[0, :3], [5.0, 0.0, 0.5], atol=1e-5)
+    np.testing.assert_allclose(bq4[0, 3:7], [0.0, 0.0, 0.0, 1.0], atol=1e-5)
+    np.testing.assert_allclose(bq4[1:3, 2], [5.0, 5.0], atol=1e-5)
+    np.testing.assert_allclose(bq4[1:3, 3:7], [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], atol=1e-5)
 
 
 @pytest.mark.usefixtures("warp_cpu")

@@ -9,14 +9,15 @@ CPU or a CUDA device. The one user-facing control is `--device {auto,cpu,cuda}`,
 `nexus run --vehicle astro_max_base --scene empty --device cpu`, with no separate execution-strategy knob.
 The default, `auto`, takes the GPU when one is present. The [loop](concepts.md#loop) builds the tick from
 the stages each component states. The chosen device picks both the execution mode and the `mujoco` solver
-backend: captured CUDA graphs with float32 `mujoco-warp` on CUDA, or eager stage execution with native
-float64 `MuJoCo-C` on CPU.
+backend: captured CUDA graphs with float32 `mujoco-warp` on CUDA, or eager stage execution on CPU with
+native float64 `MuJoCo-C` for single-world models and float32 `mujoco-warp` for multi-world models.
 
 NVIDIA Warp, the GPU compute framework that Newton builds on, uses Just In Time (JIT) compilation to
 turn the Python kernels of the loop and of Newton into C++ and CUDA. Every tick dispatches many such
 kernels: on an NVIDIA GPU they run in parallel across its cores, and the default `mujoco` solver steps
 float32 `mujoco-warp`. On a CPU device, `--device cpu`, the Warp kernels run serially and the `mujoco`
-solver steps native float64 `MuJoCo-C`, via `use_mujoco_cpu=True`, which is bit-exact across CPU runs.
+solver defaults to native float64 `MuJoCo-C`, via `use_mujoco_cpu=True`, on single-world models, which
+is bit-exact across CPU runs, and float32 `mujoco-warp` on multi-world models.
 
 ## Stages and segments
 

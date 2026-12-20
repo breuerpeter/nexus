@@ -10,7 +10,8 @@ step opens a tick, so every row the tick records describes the state at the tick
 and one loop serve every arrangement: PX4, whose ``exchange`` host stage blocks on its peer, a Model
 Predictive Control (MPC) solver that runs on the host, and a device-native Proportional Integral
 Derivative (PID) law whose whole ring is one graph. On a CPU device (``--device cpu``) the same segments run
-stage by stage alongside native float64 MuJoCo-C (``use_mujoco_cpu=True``), which is bit-exact across CPU runs.
+stage by stage alongside native float64 MuJoCo-C (``use_mujoco_cpu=True``) for single-world models, which is
+bit-exact across CPU runs, and float32 ``mujoco-warp`` for multi-world models.
 On CUDA (``--device cuda``) physics steps float32 ``mujoco-warp`` inside captured graphs and is tolerance-gated,
 so capture is an RTF optimization layered over the same component semantics.
 """

@@ -234,13 +234,15 @@ class TickEngine:
                             f"{signal.num_envs}, expected {self.num_envs}"
                         )
                 elif _device_list(signal):
-                    if signal.shape is not None and signal.num_envs != self.num_envs:
+                    buffers = [buf for buf in (signal.buffer or ()) if isinstance(buf, wp.array)]
+                    all_clock = bool(buffers) and all(id(buf) in clock_buffers for buf in buffers)
+                    if not all_clock and signal.shape is not None and signal.num_envs != self.num_envs:
                         raise ValueError(
                             f"{type(bound.component).__name__} signal {signal.name!r} has batch size "
                             f"{signal.num_envs}, expected {self.num_envs}"
                         )
-                    for buf in signal.buffer or ():
-                        if isinstance(buf, wp.array) and id(buf) not in clock_buffers and buf.shape[0] != self.num_envs:
+                    for buf in buffers:
+                        if id(buf) not in clock_buffers and buf.shape[0] != self.num_envs:
                             raise ValueError(
                                 f"{type(bound.component).__name__} signal {signal.name!r} reads buffer with batch "
                                 f"size {buf.shape[0]}, expected {self.num_envs}"

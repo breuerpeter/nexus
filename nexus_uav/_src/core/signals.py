@@ -124,6 +124,16 @@ class Signal:
         return wp.zeros(self.shape, dtype=self.type) if self.device else HostBuffer()
 
 
+def _nest(items: list[Any], shape: tuple[int, ...]) -> list[Any]:
+    """Reshape a flat row-major list of Warp struct instances into nested lists matching ``shape``."""
+    if len(shape) <= 1:
+        return items
+    stride = 1
+    for dim in shape[1:]:
+        stride *= dim
+    return [_nest(items[i * stride : (i + 1) * stride], shape[1:]) for i in range(shape[0])]
+
+
 def _value(buffer: Any, env: int | None = None, *, shape: tuple[int, ...] | None = None) -> Any:
     """Copy a buffer's value to the host, narrowed to ``shape`` when set.
 
@@ -137,10 +147,11 @@ def _value(buffer: Any, env: int | None = None, *, shape: tuple[int, ...] | None
         if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < buffer.shape[0]):
             raise IndexError(f"env index {env!r} out of range for batch size {buffer.shape[0]}")
     if wp.types.type_is_struct(buffer.dtype):
-        items = buffer.list()
+        view = buffer[tuple(slice(0, n) for n in shape)] if shape is not None and buffer.shape != shape else buffer
+        items = _nest(view.list(), view.shape)
         if env is not None:
             return items[env]
-        return items[0] if buffer.shape[0] == 1 else items
+        return items[0] if view.shape[0] == 1 else items
     arr = buffer.numpy()
     if shape is not None and buffer.shape != shape:
         arr = arr[tuple(slice(0, n) for n in shape)]
@@ -217,6 +228,11 @@ def as_env_ids(env_ids: Any, *, device: Any = None, num_envs: int | None = None)
             if lo < 0 or hi >= num_envs:
                 raise IndexError(f"env_ids values [{lo}..{hi}] out of range for num_envs={num_envs}")
         if target.is_cuda and getattr(tensor, "is_cuda", False) and (tensor.device.index or 0) == target.ordinal:
+            if num_envs is None and dtype_name == "int64" and tensor.numel() > 0:
+                lo = int(tensor.min().item())
+                hi = int(tensor.max().item())
+                if lo < _INT32_MIN or hi > _INT32_MAX:
+                    raise OverflowError(f"env_ids values [{lo}..{hi}] exceed int32 range")
             return wp.from_torch(tensor.int().contiguous(), dtype=wp.int32)
         host = tensor.cpu().numpy()
         if num_envs is None:
@@ -343,7 +359,11 @@ def _declared(ring: list[Bound]) -> tuple[dict, dict]:
                     )
                 if signal.device and signal.shape is None:
                     raise ValueError(f"{_owner(bound)} declares the device signal {signal.name!r} with no shape")
-                if signal.device and (len(signal.shape) == 0 or any(n < 1 for n in signal.shape)):
+                if (
+                    (signal.device or _device_list(signal))
+                    and signal.shape is not None
+                    and (len(signal.shape) == 0 or any(n < 1 for n in signal.shape))
+                ):
                     raise ValueError(
                         f"{_owner(bound)} declares the device signal {signal.name!r} with shape {signal.shape}: every "
                         "axis of a device signal, including its leading batch axis, must be at least one"
