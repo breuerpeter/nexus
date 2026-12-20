@@ -210,7 +210,9 @@ class RotorPropulsion(Component):
             return
         for buf in buffers:
             buf_ids = ids if buf.device == ids.device else as_env_ids(ids, device=buf.device)
-            wp.launch(_zero_rows_2d, dim=(len(buf_ids), self.num_rotors), inputs=(buf_ids,), outputs=(buf,), device=buf.device)
+            wp.launch(
+                _zero_rows_2d, dim=(len(buf_ids), self.num_rotors), inputs=(buf_ids,), outputs=(buf,), device=buf.device
+            )
 
     def stages(self) -> list[Stage]:
         """Return ``esc``, ``motor``, and ``propeller`` device stages for ring execution."""

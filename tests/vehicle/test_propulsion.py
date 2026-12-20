@@ -92,7 +92,7 @@ def test_batched_rotor_propulsion_and_per_rotor_components_match_single_runs(dev
         with pytest.raises(ValueError, match="world_count"):
             Esc(phys_batched.model, declared[0].body, channel=0, num_envs=2, **declared[0].esc)
 
-        # Standalone RotorPropulsion.step writes identical voltages/currents without TickEngine wiring.
+        # Standalone RotorPropulsion.step writes the same voltages and currents without TickEngine wiring.
         prop_standalone = nx.RotorPropulsion(phys_batched.model, vehicle_path)
         prop_standalone.step(
             phys_batched.state0, phys_batched.control, wp.array(commands, dtype=float), 0.004, zero_joint_f=True
@@ -147,7 +147,9 @@ def test_batched_rotor_propulsion_and_per_rotor_components_match_single_runs(dev
         # 3. Single-vehicle reference run (hover speed and Z trajectory match batched env 1).
         phys_one = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": vehicle_path}), cfg=cfg)
         hover_one = hover_joint_velocities(phys_one.model, declared)
-        np.testing.assert_allclose(sorted(hover_one.values()), sorted(list(hover_batched.values())[: len(declared)]), rtol=1e-5)
+        np.testing.assert_allclose(
+            sorted(hover_one.values()), sorted(list(hover_batched.values())[: len(declared)]), rtol=1e-5
+        )
         phys_one.set_initial_joint_qd(hover_one)
         prop_one = nx.RotorPropulsion(phys_one.model, vehicle_path)
         ctrl_one = _ConstControls(commands[1:2])
