@@ -62,11 +62,8 @@ def declare(builder: ModelBuilder) -> None:
 
 
 def origin(builder: ModelBuilder) -> tuple[float, float, float] | None:
-    """The origin a scene authored on `builder`, or ``None`` when no scene did."""
-    values = builder.custom_attributes[ORIGIN].values
-    value = values.get(builder.current_world)
-    if value is None:
-        value = values.get(0)
+    """The origin a scene authored on `builder`'s current world, or ``None`` when no scene did."""
+    value = builder.custom_attributes[ORIGIN].values.get(builder.current_world)
     return None if value is None else tuple(float(x) for x in value)
 
 
@@ -78,7 +75,7 @@ def derive(builder: ModelBuilder) -> None:
     field = builder.custom_attributes[FIELD]
     key = builder.current_world
     where = origin(builder)
-    if key in field.values or 0 in field.values or where is None:
+    if key in field.values or where is None:
         return
     n, e, d = geomag.ned_field(where[0], where[1])
     field.values[key] = wp.vec3(n, -e, -d)

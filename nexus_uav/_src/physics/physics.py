@@ -19,9 +19,10 @@ standalone Model Predictive Control (MPC) examples drive the same ``reset``, ``c
 
 * *Production*, the default: build the model from ``vehicle_usd`` + ``cfg``, with ground plane and scene,
   settle on the ground at ``reset``, contacts on, MuJoCo solver. The SITL path.
-* *Free articulated*, with ``spawn`` set and contacts optional: the real multi-body vehicle placed in free
-  flight at ``spawn['pos']`` with no ground-settle, rotors pre-spun to hover via ``prespin: 'hover'``. The
-  regime of the acados, Proportional Integral Derivative (PID) and sampling MPC examples.
+* *Free articulated*, with ``spawn`` set and contacts optional: the real multi-body asset placed in free
+  flight at ``spawn['pos']`` with no ground-settle, with optional initial joint velocities via
+  ``initial_joint_qd`` or :meth:`NewtonPhysics.set_initial_joint_qd`. The regime of the acados,
+  Proportional Integral Derivative (PID) and sampling MPC examples.
 * *Pre-built*: pass a finalized ``model=``, as a test that builds its own model does; a single rigid
   body spawns upright via the Forward Right Down (FRD) flip, ``attitude: 'flip'``.
 
@@ -39,6 +40,8 @@ adds its torque into ``control.joint_f`` before ``step``, which steps the solver
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import newton
 import numpy as np
 import warp as wp
@@ -46,13 +49,11 @@ import warp as wp
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Stage
 from nexus_uav._src.core.labels import leaf_keys
-from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, find_rotor_joints, rotor_of
 
 from ..scene import world
 from ..scene.ingest import add_scene  # ingestion only: the handlers are the renderer's side
 from ..scene.world import GRAVITY
 from .outputs import Outputs
-from .vehicle import NoRotor
 
 STABILIZE_VEL_THRESHOLD = 0.01  # m/s
 STABILIZE_MIN_STEPS = 10
@@ -139,6 +140,8 @@ class NewtonPhysics:
         njmax: int = 224,
         use_mujoco_cpu: bool | None = None,
         deterministic: wp.DeterministicMode | bool | str | None = None,
+        base_index: int = 0,
+        initial_joint_qd: Mapping[int, float] | None = None,
     ):
         self.cfg = cfg
         phys = cfg["physics"]
@@ -146,6 +149,10 @@ class NewtonPhysics:
         self.vehicle_usd = vehicle_usd
         self.contacts_on = phys.get("contacts", True)
         self.spawn_cfg = phys.get("spawn")  # None → ground-settle; dict → free placement at spawn['pos']
+        if self.spawn_cfg and "prespin" in self.spawn_cfg:
+            raise ValueError(
+                "physics.spawn['prespin'] is retired; pass initial_joint_qd=... or call set_initial_joint_qd(...)"
+            )
 
         if model is not None:
             # Pre-built model: a test that builds its own model hands it over.
@@ -201,25 +208,34 @@ class NewtonPhysics:
         )
         if self.contacts is not None:
             self.collision_pipeline.collide(self.state0, self.contacts)
-        self.base_index = self._find_base()
-        # The base body's label, the leaf of its model label when unique: Sim's default vehicle entity,
-        # ``sim[f"vehicle/body/{sim.base_body}"]``, and the Recorder's key for its history.
-        self.base_body = leaf_keys([str(k) for k in self.model.body_label])[self.base_index]
+        self._body_keys = leaf_keys([str(k) for k in self.model.body_label])
+        self.base_index = 0
+        self.base_body = ""
+        self.set_base_index(base_index)
         logger.info(f"control dim {self.model.joint_dof_count}")
 
-        # Free-placement rotor pre-spin: start the articulated vehicle at the hover rotor speeds so it's in
-        # equilibrium, with no spin-up dip. Each rotor's Ω = √(mg/(n·ct))/RPM_PER_RADS from the model mass + its
-        # own ct, read straight from the vehicle's file, the single hash-pinned source, not a config value.
-        self._hover_omega: dict[int, float] = {}  # each rotor's hover speed [rad/s], by its velocity dof
-        if self.articulated and self.spawn_cfg and self.spawn_cfg.get("prespin") == "hover":
-            if self.vehicle_usd is None:
-                raise ValueError("prespin='hover' needs a vehicle_usd to read each rotor's ct from the USD")
-            rotors = self.vehicle_usd.rotors()
-            mass = float(self.model.body_mass.numpy().sum())
-            hover_thrust = mass * GRAVITY / len(rotors)
-            for rotor in rotors:
-                dof, _coord, _body, _base = rotor_of(self.model, rotor.body)
-                self._hover_omega[dof] = float(np.sqrt(hover_thrust / rotor.propeller["ct"]) / RPM_PER_RADS)
+        # Optional initial joint velocities [rad/s or m/s] keyed by velocity degree-of-freedom index,
+        # applied by free-flight articulated spawns (for example equilibrium rotor spin-up).
+        self._initial_joint_qd: dict[int, float] = {}
+        if initial_joint_qd is not None:
+            self.set_initial_joint_qd(initial_joint_qd)
+
+    def set_base_index(self, index: int) -> None:
+        """Select the base body index and update ``base_body``."""
+        if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < self.model.body_count):
+            raise ValueError(f"base_index {index!r} out of range for model with {self.model.body_count} bodies")
+        self.base_index = index
+        self.base_body = self._body_keys[self.base_index]
+
+    def set_initial_joint_qd(self, joint_qd: Mapping[int, float]) -> None:
+        """Set per-degree-of-freedom initial joint velocities applied on articulated free-flight ``reset()``."""
+        dof_count = int(self.model.joint_dof_count)
+        validated: dict[int, float] = {}
+        for dof, value in joint_qd.items():
+            if isinstance(dof, bool) or not isinstance(dof, int) or not (0 <= dof < dof_count):
+                raise ValueError(f"joint DOF {dof!r} out of range for model with {dof_count} joint DOFs")
+            validated[dof] = float(value)
+        self._initial_joint_qd = validated
 
     @property
     def current_state(self):
@@ -236,25 +252,6 @@ class NewtonPhysics:
         else:
             self._spawn_single_body()
         return self.state0
-
-    def _find_base(self) -> int:
-        """The index of the base body, the vehicle's airframe: the declared rotor joints' shared parent, else body 0.
-
-        Raises:
-            ValueError: A rotor's declaration is wrong, as :func:`~nexus_uav._src.physics.vehicle.rotors` states;
-                a vehicle that declares no rotor builds, with body 0 as its base.
-        """
-        if self.vehicle_usd is None:
-            return 0
-        try:
-            rotors = self.vehicle_usd.rotors()  # a wrong rotor declaration fails the build here
-        except NoRotor:
-            return 0  # no rotor declared, as a lone body: body 0 is the base body
-        try:  # articulated: the declared rotor joints' shared parent
-            return find_rotor_joints(self.model, [rotor.joint for rotor in rotors])[3]
-        except ValueError as exc:
-            logger.debug(f"no rotor joint in the model: {exc}")
-            return 0  # single body, no rotor joints: body 0 is the base body
 
     def clear_forces(self, state) -> None:
         """Zero the forces the substep's elements accumulate: the bodies' wrenches in ``state`` and the joints'
@@ -312,8 +309,8 @@ class NewtonPhysics:
         jqd = self.model.joint_qd.numpy().copy()
         jq[0:3] = self.spawn_cfg["pos"]  # reposition the free-joint base; keep the authored orientation
         jqd[:] = 0.0
-        for d, omega in self._hover_omega.items():
-            jqd[d] = omega
+        for d, velocity in self._initial_joint_qd.items():
+            jqd[d] = velocity
         self.state0.joint_q.assign(jq)
         self.state0.joint_qd.assign(jqd)
         newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)

@@ -319,7 +319,6 @@ def build_from_launch(
         # Release build-only stage references so OpenUSD doesn't cache live file-backed layers across runs.
         vehicle_usd.stage = None
         vehicle_usd.stage_data = None
-        vehicle_usd._rotors_cache = None
 
 
 def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stage_data=None) -> tuple[dict, list]:
@@ -510,20 +509,21 @@ def _check_connection_targets(connections: dict, specs: list, declared: list, ph
     """Reject authored connections with missing readers or targets before declared peers start."""
     if not connections:
         return
-    declared_prims = {spec.prim for spec in (*specs, *declared)}
+    reader_prims = {spec.prim for spec in (*specs, *declared)}
+    writer_prims = {spec.prim for spec in specs}
     output_prims = set(physics.outputs.by_label) if physics is not None else None
     for reader, inputs in connections.items():
-        if reader not in declared_prims:
+        if reader not in reader_prims:
             names = ", ".join(repr(s) for s in inputs)
             raise ValueError(f"{reader} connects {names}, and declares no component itself")
         for signal, writers in inputs.items():
             for writer in writers:
-                if writer in declared_prims:
+                if writer in writer_prims:
                     continue
                 if output_prims is not None:
                     if writer in output_prims:
                         continue
-                elif stage is not None and stage.GetPrimAtPath(writer).IsValid():
+                elif stage is not None and stage.GetPrimAtPath(writer).IsValid() and writer not in reader_prims:
                     continue
                 raise ValueError(
                     f"{reader} connects {signal!r} to {writer}, which declares no component and is no "

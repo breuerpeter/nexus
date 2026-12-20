@@ -16,6 +16,8 @@ from nexus_uav._src.build.launch import required_sensors
 from nexus_uav._src.core import Clock, Loop, logger
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+from nexus_uav._src.vehicle.rotors import base_body_index, hover_joint_velocities
+from nexus_uav._src.vehicle.rotors import rotors as read_rotors
 
 
 def build_sampling_mpc_loop(
@@ -52,8 +54,11 @@ def build_sampling_mpc_loop(
 
     # The plant: the articulated vehicle every run flies, from free flight at its start point with its rotors at
     # hover speed, through the rotor chain PX4 flies.
-    physics_cfg = {**cfg["physics"], "spawn": {"pos": tuple(spawn), "attitude": "native", "prespin": "hover"}}
+    declared_rotors = read_rotors(vehicle_usd)
+    physics_cfg = {**cfg["physics"], "spawn": {"pos": tuple(spawn), "attitude": "native"}}
     physics = NewtonPhysics(vehicle_usd=vehicle_usd, cfg={**cfg, "physics": physics_cfg})
+    physics.set_base_index(base_body_index(physics.model, declared_rotors))
+    physics.set_initial_joint_qd(hover_joint_velocities(physics.model, declared_rotors))
     commands, actuators, forces, connections = elements(
         physics, vehicle_usd
     )  # each rotor's ESC and propeller, the chain PX4 flies

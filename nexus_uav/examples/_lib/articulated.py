@@ -29,6 +29,7 @@ from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.commands import Escs
 from nexus_uav._src.vehicle.forces import Propellers
 from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, rotor_of, rotor_speeds
+from nexus_uav._src.vehicle.rotors import rotors as read_rotors
 
 SUBSTEPS = 16  # solver steps per 4 ms control tick: 0.25 ms, the step SemiImplicit holds the rotor joints at
 JOINT_KE = 1000.0  # SemiImplicit's joint spring stiffness; its default goes NaN on a rotor of 1.5e-4 kg·m²
@@ -57,7 +58,7 @@ class ArticulatedRollout:
         self.solver = newton.solvers.SolverSemiImplicit(model, joint_attach_ke=JOINT_KE, joint_attach_kd=JOINT_KD)
         self.states = [model.state(requires_grad=requires_grad) for _ in range(self.steps + 1)]
         self.controls = [model.control(requires_grad=requires_grad) for _ in range(self.steps)]
-        rotors = vehicle_usd.rotors()  # in channel order, so a command's entries are the rotors'
+        rotors = read_rotors(vehicle_usd)  # in channel order, so a command's entries are the rotors'
         found = [rotor_of(model, rotor.body) for rotor in rotors]  # each rotor's dof, coord, body and airframe
         self.rotor_dofs = [dof for dof, _coord, _body, _base in found]
         self.rotor_bodies = [body for _dof, _coord, body, _base in found]

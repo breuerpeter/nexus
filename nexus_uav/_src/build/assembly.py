@@ -29,6 +29,7 @@ from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage
+from nexus_uav._src.vehicle.rotors import base_body_index
 
 
 @dataclass(slots=True)
@@ -271,7 +272,7 @@ DEFAULT_SCENARIO = {
     "physics": {"enabled": True, "dt": 0.004, "force_cpu": False, "rtf": 0, "solver": "mujoco"},
     # No rotor entry, by design. Each rotor's values, its channel, its ESC's duty map and bus, its motor's
     # constants and its propeller's coefficients, live in the vehicle USD, declared on its body, and
-    # VehicleUsd.rotors() reads them; since the USD is content-hashed, the vehicle hash pins the rotors, not any config.
+    # nexus_uav._src.vehicle.rotors.rotors() reads them; since the USD is content-hashed, the vehicle hash pins the rotors, not any config.
 }
 
 
@@ -344,12 +345,14 @@ def build_physics(vehicle: str, cfg: dict, vehicle_usd):
     builds first, and what the run's builder builds before it for a declared class that needs the model.
 
     Raises:
-        ValueError: `vehicle_usd` is ``None``.
+        ValueError: `vehicle_usd` is ``None`` or the stage holds a malformed rotor declaration.
     """
     logger.info(f"device: {resolve_device(cfg)}")
     if vehicle_usd is None:
         raise ValueError(f"vehicle_usd is required for {vehicle!r} (resolve it with resolve_vehicle_usd)")
-    return NewtonPhysics(vehicle_usd=vehicle_usd, cfg=cfg)
+    physics = NewtonPhysics(vehicle_usd=vehicle_usd, cfg=cfg)
+    physics.set_base_index(base_body_index(physics.model, vehicle_usd))
+    return physics
 
 
 def build_loop(
@@ -357,10 +360,9 @@ def build_loop(
     cfg: dict,
     vehicle_usd=None,
     *,
-    controllers=None,
+    controllers,
     estimators=(),
     guidances=(),
-    roles: dict[str, list[ComponentSpec]] | None = None,
     specs: list[ComponentSpec] | None = None,
     stage_data: StageData | None = None,
     build_ctx: BuildContext | None = None,
@@ -382,18 +384,15 @@ def build_loop(
     physics=None,
 ) -> Loop:
     """The core loop: the one ``NewtonPhysics`` + the one shared assembly around the
-    caller-supplied ``controllers``, ``estimators`` and ``guidances``, or ``roles`` built uniformly
-    through :meth:`~nexus_uav.Component.from_usd`.
+    caller-supplied ``controllers``, ``estimators`` and ``guidances``.
 
     Args:
         vehicle: The vehicle's label, named in error messages and logs.
         cfg: The scenario dictionary with ``physics`` settings, scene path, and seed.
         vehicle_usd: Resolved :class:`~nexus_uav._src.physics.vehicle.VehicleUsd` for the vehicle.
-        controllers: Constructed controllers; required unless ``roles`` supplies scope specs.
+        controllers: Constructed controllers to pass to :class:`~nexus_uav._src.core.loop.Loop`.
         estimators: Constructed estimators to pass to :class:`~nexus_uav._src.core.loop.Loop`.
         guidances: Constructed guidances to pass to :class:`~nexus_uav._src.core.loop.Loop`.
-        roles: Optional mapping of scope role names to :class:`~nexus_uav._src.core.components.ComponentSpec`
-            lists constructed uniformly via ``from_usd(ctx, attrs)``.
         specs: Optional pre-resolved component specs from single-pass stage reading.
         stage_data: Optional pre-parsed :class:`~nexus_uav._src.usd.reader.StageData`.
         build_ctx: Optional run-level :class:`~nexus_uav.BuildContext`.
@@ -419,45 +418,14 @@ def build_loop(
         The assembled :class:`~nexus_uav._src.core.loop.Loop`.
 
     Raises:
-        ValueError: The caller supplies neither ``controllers`` nor ``roles``; an authored connection
-            names a missing reader or target prim, targets a component that doesn't write the requested
-            signal, targets a physics body or joint output of an incompatible type, or connects two or
-            more writers to a non-list input.
+        ValueError: An authored connection names a missing reader or target prim, targets a component
+            that doesn't write the requested signal, targets a physics body or joint output of an
+            incompatible type, or connects two or more writers to a non-list input.
     """
     if physics is None:
         physics = build_physics(vehicle, cfg, vehicle_usd)
     seedtree = SeedTree(cfg.get("seed", 42))
     prims_map = dict(prims or {})
-    if roles is not None:
-        usd_path = vehicle_usd.cfg["usd_path"] if vehicle_usd is not None else None
-        model_ctx = (
-            build_ctx.with_model(physics.model)
-            if build_ctx is not None
-            else BuildContext(
-                stage=stage_data.stage if stage_data is not None else getattr(vehicle_usd, "stage", None),
-                model=physics.model,
-                run_instance=instance,
-                vehicle_file=usd_path,
-            )
-        )
-        built_roles: dict[str, list] = {}
-        for role_name, role_specs in roles.items():
-            built_list = []
-            for spec in role_specs:
-                prim_ctx = model_ctx.for_prim(
-                    spec.prim,
-                    seed=seedtree.seed_for(spec.prim),
-                    inputs=(connections or {}).get(spec.prim, {}),
-                )
-                comp = build_component(spec, prim_ctx)
-                built_list.append(comp)
-                prims_map[spec.prim] = comp
-            built_roles[role_name] = built_list
-        controllers = built_roles.get("controller", [])
-        estimators = built_roles.get("estimator", [])
-        guidances = built_roles.get("guidance", [])
-    elif controllers is None:
-        raise ValueError("build_loop requires either controllers or roles")
 
     a = assemble(
         physics, vehicle_usd, cfg,

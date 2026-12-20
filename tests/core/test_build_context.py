@@ -59,8 +59,8 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     pytest.importorskip("pxr")
     from pxr import Usd
 
-    import nexus_uav._src.physics.vehicle as vehicle_mod
     import nexus_uav._src.usd.reader as reader_mod
+    import nexus_uav._src.vehicle.rotors as rotors_mod
     from nexus_uav._src.build.launch import build_from_launch
     from nexus_uav._src.config import LaunchConfig
     from tests.usd import sensor_vehicle as sv
@@ -91,7 +91,7 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
         return real_retired()
 
     rotor_scans = 0
-    real_rotors = vehicle_mod.rotors
+    real_rotors = rotors_mod.rotors
 
     def _spy_rotors(source, *args, **kwargs):
         nonlocal rotor_scans
@@ -100,7 +100,7 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
 
     monkeypatch.setattr(Usd.Stage, "Open", _spy_open)
     monkeypatch.setattr(reader_mod, "_retired", _spy_retired)
-    monkeypatch.setattr(vehicle_mod, "rotors", _spy_rotors)
+    monkeypatch.setattr(rotors_mod, "rotors", _spy_rotors)
 
     launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE)
     launch.runtime.device = "cpu"
@@ -319,6 +319,23 @@ def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cp
             launch_missing,
             components=sv.components(NexusPx4SitlAPI=_SpyPeer),
             run_dir=tmp_path / "missing_target_run",
+        )
+
+    # Case 3b: scope connection targeting a declared peer prim as a writer fails before peer starts.
+    peer_target_dir = tmp_path / "peer_target"
+    peer_target_dir.mkdir()
+    bad_peer_target = sv.prim(
+        "Px4PeerTarget", "NexusPx4API_1", "rel nexus:inputs:imu = </vehicle/Px4Sitl>", kind="Scope"
+    )
+    vehicle_peer_target = sv.vehicle(peer_target_dir, root=bad_peer_target, px4=True)
+    launch_peer_target = LaunchConfig().set_vehicle(str(vehicle_peer_target)).set_scene(sv.SCENE)
+    launch_peer_target.runtime.device = "cpu"
+    launch_peer_target.runtime.clean = True
+    with pytest.raises(ValueError, match="Px4Sitl"):
+        build_from_launch(
+            launch_peer_target,
+            components=sv.components(NexusPx4SitlAPI=_SpyPeer),
+            run_dir=tmp_path / "peer_target_run",
         )
 
     # Case 4: explicit Peer subclass omitting from_usd raises TypeError naming class and prim.

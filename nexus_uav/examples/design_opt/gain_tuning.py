@@ -95,6 +95,7 @@ class AstroMaxWaypointRollout:
     ):
         from nexus_uav._src.build.launch import resolve_vehicle_usd
         from nexus_uav._src.config import LaunchConfig
+        from nexus_uav._src.vehicle.rotors import rotors
 
         vehicle_usd, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle("astro_max_base").set_scene("empty"))
         self.rollout = ArticulatedRollout(vehicle_usd, ticks=n_steps, dt=dt, start=start)
@@ -112,7 +113,7 @@ class AstroMaxWaypointRollout:
         # model's rotor joints at rest, the same builder the deploy flight uses.
         rest = model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, rest)
-        mixer = build_rotor_mixer_from_model(model, vehicle_usd.rotors(), rest.body_q.numpy())
+        mixer = build_rotor_mixer_from_model(model, rotors(vehicle_usd), rest.body_q.numpy())
         self.nr = mixer.nr
         # The action scale = the plant's true T/W from the USD thrust map, no declared constant:
         # the same derivation the deploy build uses, so tuned gains deploy on the same scale.

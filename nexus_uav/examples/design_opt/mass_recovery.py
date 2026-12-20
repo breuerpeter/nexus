@@ -77,6 +77,7 @@ def recover_mass(
     from nexus_uav._src.build.launch import resolve_vehicle_usd
     from nexus_uav._src.config import LaunchConfig
     from nexus_uav._src.vehicle.rotors import RPM_PER_RADS
+    from nexus_uav._src.vehicle.rotors import rotors as read_rotors
 
     vehicle_usd, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle(vehicle).set_scene("empty"))
     rollout = ArticulatedRollout(vehicle_usd, ticks=n_steps, dt=dt, start=(0.0, 0.0, 0.5))
@@ -84,7 +85,7 @@ def recover_mass(
     nominal_mass = float(model.body_mass.numpy()[base])
     true_mass = nominal_mass * true_mass_scale
 
-    rotors = vehicle_usd.rotors()  # in channel order, each with its own thrust map
+    rotors = read_rotors(vehicle_usd)  # in channel order, each with its own thrust map
     kf = np.array([rotor.propeller["ct"] for rotor in rotors]) * RPM_PER_RADS**2
     speed = np.sqrt(LIFT * rollout.mass * GRAVITY / len(rotors) / kf)  # rad/s, each rotor's
     a, b, c = command_lines(rotors).T  # each rotor's command line: the command that holds a speed

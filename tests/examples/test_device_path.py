@@ -23,7 +23,7 @@ from nexus_uav._src.core.signals import wire
 from nexus_uav._src.core.stages import Bound
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.commands import Escs
-from nexus_uav._src.vehicle.rotors import rotor_of
+from nexus_uav._src.vehicle.rotors import rotor_of, rotors
 from nexus_uav.examples._lib import build_rotor_mixer_from_model
 from nexus_uav.examples._lib.observation import WarpObservationSensor
 from nexus_uav.examples.controllers.pid import PidController
@@ -45,7 +45,7 @@ def _rotored_model(tmp_path):
     state = model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state)  # populate body_q, the rotor offsets
     mass = float(np.sum(model.body_mass.numpy()))
-    return model, vehicle_usd.rotors(), state, mass
+    return model, rotors(vehicle_usd), state, mass
 
 
 def test_a_warp_observation_keeps_the_pid_path_on_the_device(tmp_path):
