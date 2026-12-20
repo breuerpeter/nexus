@@ -157,11 +157,11 @@ def test_nexus_catalog_loads_the_bundled_catalog():
     """`nexus_uav.Catalog` names the vehicle and scene catalog.
 
     Given a fresh interpreter, when it imports `nexus_uav`, then `nexus_uav.Catalog` loads the bundled catalog
-    with its two vehicles.
+    with its three vehicles.
     """
     code = "import nexus_uav as nx; print(sorted(nx.Catalog.from_yaml().vehicles))"
     out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
-    assert out.stdout.strip() == "['astro_max_base', 'astro_max_fpv']", out.stderr
+    assert out.stdout.strip() == "['astro_max_base', 'astro_max_fpv', 'quad']", out.stderr
 
 
 def test_importing_core_loads_no_newton():
