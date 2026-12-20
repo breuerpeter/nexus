@@ -15,5 +15,4 @@ it flies them in.
 
 </div>
 
-The hosted asset files are downloadable and usable with nexus but not
-redistributable. See [the license page](../../license.md#hosted-assets).
+`quad` ships under the Apache License 2.0. The remaining hosted asset files are downloadable and usable with nexus but not redistributable. See [the license page](../../license.md#hosted-assets).

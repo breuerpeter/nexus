@@ -94,4 +94,4 @@ for setup and the conventional-commit / pre-commit workflow, and
 
 Licensed under the [Apache License 2.0](https://github.com/breuerpeter/nexus/blob/main/LICENSE). © 2026 Peter Breuer
 
-The hosted vehicle and scene assets and the Astro photograph in the banner aren't Apache-licensed. See [License](https://breuerpeter.github.io/nexus/license/).
+The hosted vehicle and scene assets other than `quad` and the Astro photograph in the banner aren't Apache-licensed. See [License](https://breuerpeter.github.io/nexus/license/).

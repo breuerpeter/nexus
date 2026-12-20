@@ -14,12 +14,13 @@
 # its rotors: a `NexusEscAPI` ESC, a `NexusMotorAPI` motor and a `NexusPropellerAPI` propeller on each rotor
 # body. The fpv_camera layer adds the FpvCam the render stage renders under the body.
 #
-# Each vehicle USD declares PX4 with `NexusPx4API_1` on its controller's scope, the Scope
-# /astro_max/Controller, and the PX4 SITL peer, which the run starts, with `NexusPx4SitlAPI` on a Scope of
-# its own, /astro_max/Px4Sitl. The peer's `nexus:airframe` is the SITL airframe make target minus PX4's
-# `none_` prefix: `astro_max` runs `make px4_sitl none_astro_max`. Both vehicles fly `astro_max` until
-# payload mass is modeled. A run's override layer deactivates /astro_max/Px4Sitl to fly an autopilot
-# started elsewhere.
+# Each vehicle USD declares PX4 with `NexusPx4API_1` on its controller scope and the PX4 SITL peer,
+# which the run starts, with `NexusPx4SitlAPI` on a Scope of its own: `/quad/Controller` and
+# `/quad/Px4Sitl` (`iris`, running `make px4_sitl none_iris`) for `quad`, and `/astro_max/Controller`
+# and `/astro_max/Px4Sitl` (`astro_max`, running `make px4_sitl none_astro_max`) for the Astro Max
+# variants. The peer's `nexus:airframe` is the SITL airframe make target minus PX4's `none_` prefix.
+# A run's override layer deactivates the vehicle's `Px4Sitl` scope (`/quad/Px4Sitl` or
+# `/astro_max/Px4Sitl`) to fly an autopilot started elsewhere.
 
 # Where this catalog's blobs live. A project with its own catalog names its own base here.
 assets:
@@ -27,7 +28,7 @@ assets:
 
 vehicles:
   quad:
-    usd: { name: quad, sha256: b7418c739c3a2c2544311ca7220b63b097a3a7bbd4836ad56d0e7cbacad74cbb }
+    usd: { name: quad, sha256: 410736e306d50e9c02970f5af88542d671ca4bd0495e8a1156ad3fe99f93b04e }
 
   astro_max_base:
     usd: { name: astro_max_base, sha256: 6dccac52ce508651dff30507f84dd3714f1ee350eefe6243f626d2b533446bc0 }

@@ -60,6 +60,7 @@ PX4_PARAMS = [
     f"CA_ROTOR3_PX={-ARM_XY:.2f}",
     f"CA_ROTOR3_PY={ARM_XY:.2f}",
     "CA_ROTOR3_KM=-0.05",
+    "EKF2_MAG_TYPE=6",
 ]
 
 
@@ -102,6 +103,7 @@ def _add_box(
     material,
     color,
     *,
+    rot_x_deg: float = 0.0,
     rot_z_deg: float = 0.0,
     collide: bool = False,
 ):
@@ -110,6 +112,8 @@ def _add_box(
     cube = UsdGeom.Cube.Define(stage, path)
     cube.GetSizeAttr().Set(1.0)
     cube.AddTranslateOp().Set(Gf.Vec3d(*pos))
+    if rot_x_deg:
+        cube.AddRotateXOp().Set(float(rot_x_deg))
     if rot_z_deg:
         cube.AddRotateZOp().Set(float(rot_z_deg))
     cube.AddScaleOp().Set(Gf.Vec3f(*dims))
@@ -218,14 +222,20 @@ def author(out_path: str | Path) -> str:
                 c_rear,
                 collide=True,
             )
+            # Splay struts from inside the chassis underside (|y|=0.048, z=0.018) into the skid center (|y|=0.085, z=0.085).
+            sign = 1.0 if y_skid > 0.0 else -1.0
+            dy, dz = abs(y_skid) - 0.048, 0.085 - 0.018
+            strut_len = math.hypot(dy, dz) + 0.002
+            strut_tilt = -sign * math.degrees(math.atan2(dy, dz))
             for end, x_strut in (("front", 0.055), ("rear", -0.055)):
                 _add_box(
                     stage,
                     f"{BODY_PATH}/strut_{side}_{end}",
-                    (0.012, 0.012, 0.075),
-                    (x_strut, y_skid * 0.85, 0.045),
+                    (0.012, 0.012, strut_len),
+                    (x_strut, sign * 0.0665, 0.0515),
                     m_rear,
                     c_rear,
+                    rot_x_deg=strut_tilt,
                 )
 
         # Fixed root joint matching VehicleUsd / Isaac Lab articulated vehicle convention

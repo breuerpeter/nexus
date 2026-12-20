@@ -544,38 +544,43 @@ class RerunRecordingSink:
 
     def _log_scene(self) -> None:
         """Log each extracted shape batch's mesh once, static, under the sim's root, and each
-        static batch's poses once. A batch on bodies keeps its instances' local transforms, and
-        :meth:`write` poses it from the bodies' rows with each block.
+        static batch's poses once. A batch whose instances carry distinct colors splits into one
+        sub-entity per RGB color so Rerun preserves every color. A batch on bodies keeps its
+        instances' local transforms, and :meth:`write` poses it from the bodies' rows with each block.
         """
         for batch, raw_batch in zip(self._batches, self._raw_batches, strict=True):
-            entity = _under_root(batch.name)
+            base_entity = _under_root(batch.name)
             mesh = batch.mesh
-            # one color per instance; Rerun takes one per mesh: the first
-            rgb = np.tile(np.clip(batch.colors[0] * 255.0, 0, 255).astype(np.uint8), (len(mesh.points), 1))
-            rr.log(
-                entity,
-                rr.Mesh3D(
-                    vertex_positions=mesh.points,
-                    triangle_indices=mesh.indices,
-                    vertex_normals=mesh.normals,
-                    vertex_colors=rgb,
-                ),
-                static=True,
-            )
-            if batch.static:
+            for group_idx, (color_rgb, keep) in enumerate(_color_groups(batch.colors)):
+                entity = base_entity if group_idx == 0 else f"{base_entity}/color_{group_idx}"
+                idx = np.asarray(keep, dtype=np.int32)
+                rgb = np.tile(np.asarray(color_rgb, dtype=np.uint8), (len(mesh.points), 1))
                 rr.log(
                     entity,
-                    rr.InstancePoses3D(
-                        translations=batch.xforms[:, :3],
-                        quaternions=batch.xforms[:, 3:7],
-                        scales=batch.scales,
+                    rr.Mesh3D(
+                        vertex_positions=mesh.points,
+                        triangle_indices=mesh.indices,
+                        vertex_normals=mesh.normals,
+                        vertex_colors=rgb,
                     ),
                     static=True,
                 )
-            else:
-                rr.log(entity, rr.InstancePoses3D(scales=batch.scales), static=True)
-                self._dynamic.append((entity, batch.parents.astype(int), batch.xforms, batch.scales))
-                self._state_dynamic.append((entity, raw_batch.parents.astype(int), raw_batch.xforms, raw_batch.scales))
+                if batch.static:
+                    rr.log(
+                        entity,
+                        rr.InstancePoses3D(
+                            translations=batch.xforms[idx, :3],
+                            quaternions=batch.xforms[idx, 3:7],
+                            scales=batch.scales[idx],
+                        ),
+                        static=True,
+                    )
+                else:
+                    rr.log(entity, rr.InstancePoses3D(scales=batch.scales[idx]), static=True)
+                    self._dynamic.append((entity, batch.parents[idx].astype(int), batch.xforms[idx], batch.scales[idx]))
+                    self._state_dynamic.append(
+                        (entity, raw_batch.parents[idx].astype(int), raw_batch.xforms[idx], raw_batch.scales[idx])
+                    )
 
     def log_state(self, sim_time: float, state: Any) -> None:
         """Log all dynamic shape batches for one frame directly from ``state.body_q`` at ``sim_time``.
@@ -1388,9 +1393,26 @@ def _log_frame_axes(entity: str, axis_length: float) -> None:
         rr.log(entity, rr.TransformAxes3D(axis_length=float(axis_length)), static=True)
 
 
+def _color_groups(colors: np.ndarray) -> list[tuple[tuple[int, int, int], list[int]]]:
+    """Group instance indices by quantized 8-bit RGB color, preserving first-seen order."""
+    colors_u8 = np.clip(colors * 255.0, 0, 255).astype(np.uint8)
+    groups: dict[tuple[int, int, int], list[int]] = {}
+    for k, row in enumerate(colors_u8):
+        groups.setdefault((int(row[0]), int(row[1]), int(row[2])), []).append(k)
+    return list(groups.items())
+
+
 def _static_exclusions(batches: Sequence[ShapeBatch]) -> list[str]:
     """Blueprint exclusions for every static shape batch, chiefly the ground plane."""
-    return [f"- /{_under_root(b.name)}" for b in batches if b.static]
+    out: list[str] = []
+    for batch in batches:
+        if not batch.static:
+            continue
+        base = _under_root(batch.name)
+        for group_idx in range(len(_color_groups(batch.colors))):
+            entity = base if group_idx == 0 else f"{base}/color_{group_idx}"
+            out.append(f"- /{entity}")
+    return out
 
 
 def _vehicle_shape_entity(batches: Sequence[ShapeBatch], base: int) -> str:
