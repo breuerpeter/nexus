@@ -95,6 +95,7 @@ def assembly(monkeypatch, tmp_path):
             **run,
         )
 
+    monkeypatch.setattr(launch_mod, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(launch_mod, "build_loop", assemble)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
@@ -131,6 +132,10 @@ class _Px4OnInstance2:
     @staticmethod
     def instance_free(instance):
         return instance >= 2
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(**attrs)
 
     def __init__(self, **run):
         pass

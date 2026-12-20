@@ -143,6 +143,19 @@ class RenderStage:
     name = NAME
     clock = "on_request"
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the render stage from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(
+            list(ctx.files),
+            vehicle_file=ctx.vehicle_file,
+            scene_file=ctx.scene_file,
+            scene_start=ctx.scene_start,
+            log_dir=ctx.run_dir,
+            stage=ctx.stage,
+            **attrs,
+        )
+
     def __init__(
         self,
         files: list = (),
@@ -151,12 +164,14 @@ class RenderStage:
         scene_file: str | None = None,
         scene_start=None,
         log_dir=None,
+        stage=None,
         **run,
     ) -> None:
         self.vehicle_file = str(vehicle_file)
         self.log_path = Path(log_dir) / NAME / "console.log" if log_dir is not None else None
         self.scene_file = str(scene_file) if scene_file else None
         self.scene_start = tuple(float(v) for v in (scene_start or (0.0, 0.0, 0.0)))
+        self._stage_hint = stage
         self.vehicle_stage = None  # the vehicle's own stage, which a sensor reads its prim from at connect
         self._ovnewton = self._ovrtx = self._ovstage = None
         self._stage = self._renderer = self._paths = self._binding = None
@@ -182,7 +197,9 @@ class RenderStage:
         """
         from pxr import Usd
 
-        self.vehicle_stage = Usd.Stage.Open(self.vehicle_file)
+        hint = self._stage_hint
+        self._stage_hint = None
+        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
         for prim in self.vehicle_stage.Traverse():
             names = applied(prim)
             if LIDAR_SCHEMA in names and SCAN_SCHEMA not in names:
@@ -299,6 +316,8 @@ class RenderStage:
 
     def stop(self) -> None:
         """Release the stage binding, the stage and the renderer. Idempotent, and never raises: it runs in teardown."""
+        self._stage_hint = None
+        self.vehicle_stage = None
         if self._renderer is None:
             return
         try:

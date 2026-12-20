@@ -28,6 +28,7 @@ _LAZY_EXPORTS = {
     "Catalog": "nexus_uav._src.config",
     "LaunchConfig": "nexus_uav._src.config",
     # The component contract and the types its stages speak.
+    "BuildContext": "nexus_uav._src.core.context",
     "Component": "nexus_uav._src.core.interfaces",
     "Stage": "nexus_uav._src.core.interfaces",
     "Tick": "nexus_uav._src.core.interfaces",
@@ -67,6 +68,7 @@ _LAZY_EXPORTS = {
 # Literal mirror of _LAZY_EXPORTS keys, kept sorted: ruff PLE0605 wants a list/tuple literal.
 __all__ = [
     "BaroSample",
+    "BuildContext",
     "Catalog",
     "Component",
     "ContainerPeer",
@@ -109,6 +111,7 @@ if TYPE_CHECKING:
     )
     from nexus_uav._src.config import Catalog, LaunchConfig
     from nexus_uav._src.core import logger
+    from nexus_uav._src.core.context import BuildContext
     from nexus_uav._src.core.errors import RunError
     from nexus_uav._src.core.interfaces import Component, Stage, Tick
     from nexus_uav._src.core.registry import Registry, register

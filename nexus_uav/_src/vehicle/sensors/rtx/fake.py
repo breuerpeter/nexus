@@ -41,9 +41,15 @@ class RenderStageFake:
     name = NAME
     clock = "on_request"
 
-    def __init__(self, files: list = (), *, vehicle_file: str, points=(), **run) -> None:
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the fake render stage from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(list(ctx.files), vehicle_file=ctx.vehicle_file, stage=ctx.stage, **attrs)
+
+    def __init__(self, files: list = (), *, vehicle_file: str, points=(), stage=None, **run) -> None:
         self.vehicle_file = str(vehicle_file)
         self.points = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+        self._stage_hint = stage
         self.vehicle_stage = None
         self.sensors: list = []
         self._last_t: float | None = None
@@ -64,7 +70,9 @@ class RenderStageFake:
     def start(self) -> None:
         from pxr import Usd
 
-        self.vehicle_stage = Usd.Stage.Open(self.vehicle_file)
+        hint = self._stage_hint
+        self._stage_hint = None
+        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
         self._up = True
 
     def alive(self) -> bool:
@@ -72,6 +80,8 @@ class RenderStageFake:
 
     def stop(self) -> None:
         self._up = False
+        self._stage_hint = None
+        self.vehicle_stage = None
 
     def add(self, sensor) -> None:
         """Take `sensor`, which the fake answers at each of its due ticks."""

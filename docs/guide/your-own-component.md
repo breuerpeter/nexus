@@ -71,15 +71,16 @@ two controllers, a flight controller and a gimbal controller, has two writers of
 controller's `Scope`. The `controls` signal of a controller is as wide as its actuators,
 and the command elements read the leading part of it.
 
-The contract has ten more members. `connect` opens what the component needs for the run, a port or
+The contract has nine more members. `from_usd(ctx, attrs)` constructs the component from a
+[`BuildContext`](../reference/api/components.md) carrying the single opened USD stage, finalized
+model, prim path, seed, run instance, and `nexus:inputs:*` targets, plus the snake-case schema
+attributes. The default forwards `**attrs`. A prim's path is its label in the model, so a
+controller finds a joint by the path its connection names, as the gimbal controller does. `connect`
+opens what the component needs for the run, a port or
 a model, and takes the link of each peer the class requires, keyed by the peer's name. `close`
 releases what `connect` opened. `attached` reads false until the peer the component waits on has
 dialed in, so the loop connects it after the capture and holds the sim clock until then. `requires`
-names the peers the class needs, which the builder starts. `needs_instance` asks for the run's
-instance, the number the run's peers number their ports from, as the keyword `instance`. `needs_model`
-asks for the finalized model, as the keyword `model`, with the component's own prim's path, `path`, and
-the prims its connections target by input, `inputs`. A prim's path is its label in the model, so a
-controller finds a joint by the path its connection names, as the gimbal controller does. `ports` names
+names the peers the class needs, which the builder starts. `ports` names
 the links the component knows of that leave the run, which `sim.ports` lists. `artifacts` names the
 files the component leaves for a reader. `set_logger` takes the `ScopedLogger` view a recording sink
 hands over, or `None`, for live overlays such as guidance markers or a controller horizon.
@@ -94,14 +95,18 @@ the Hardware In The Loop (HIL) port in `connect` and reads `attached` from the l
 per tick exchanges the samples of the sensors for the controls of PX4. It names its `ULog` in
 `artifacts` and closes the socket in `close`.
 
-A sensor's class takes the model and its [site](../design/concepts.md#site), the path of the prim
-that declares it. Then come the attributes of its schema as keywords, and `seed`, the noise seed the
-builder derives from the run's seed and the prim. It reads the body it rides, its mount and the world's
-values from the model, as Newton's own sensors do. A sensor whose class requires a peer or in-process
-service, as the RTX cameras require the render stage, takes it in `connect`.
+A sensor's class overrides `from_usd(ctx, attrs)` to take `ctx.model`, its
+[site](../design/concepts.md#site) at `ctx.prim_path`, and its deterministic noise seed at `ctx.seed`
+alongside the snake-case attributes of its schema in `attrs`. It reads the body it rides, its mount
+and the world's values from the model, as Newton's own sensors do. A sensor whose class requires a
+peer or in-process service, as the RTX cameras require the render stage, takes it in `connect`.
 
 ```python
 class RangeSensor(Component):
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(self, model, site: str, *, seed: int = 0, noise: float = 0.01, rate: float = 0.0): ...
 ```
 
@@ -136,10 +141,14 @@ peer reaches the loop through `alive` or its link.
 
 A vehicle declares a peer with a schema of its own, on a `Scope` of its own under the root prim.
 The registry maps the schema to the peer's class, as it maps a component's. The schema states no
-role: its class is a peer, and so the build sorts it from a component. Its attributes are
-the keyword arguments of the class, as `nexus:airframe` is the PX4 peer's. The run's values join
-them as keywords: `pin`, `instance`, `log_dir`, `files`, the USD files the run reads,
-`cache_dir`, and `clean`, whether the run starts clean. A peer that keeps a store across runs, as a
+role: its class is a peer, and so the build sorts it from a component. Every peer defines
+`from_usd(ctx, attrs)` on the [`Peer`](../reference/api/components.md) contract, taking the
+per-prim [`BuildContext`](../reference/api/components.md) and the snake-case attributes of its
+schema in `attrs`. That context carries `ctx.pin`, `ctx.run_instance`, `ctx.run_dir`, `ctx.files`,
+`ctx.vehicle_file`, `ctx.scene_file`, `ctx.scene_start`, `ctx.cache_dir`, `ctx.clean`,
+`ctx.serial`, `ctx.inputs`, and `ctx.input_names`. `ContainerPeer` defines `from_usd` for container
+peers by forwarding those fields as `pin`, `instance`, `log_dir`, `files`, `cache_dir`, and `clean`,
+plus `serial` and `inputs` when wired. A peer that keeps a store across runs, as a
 companion computer keeps its disk, keeps it under `<name>/` in the [cache root](running.md#the-cache-root) and empties it first when
 `clean` is true. A peer or service a class requires, as an RTX camera requires `ovrtx`, the registry maps by that
 name. The class states its `name`, the folder name its pin file takes, and `check_pin`, which fails
@@ -149,14 +158,15 @@ peer needs `--rtf 1`, and fails before any peer starts without it. It can state 
 whether an instance is free for it, and `ports`, the links it knows of that leave the run. A peer that
 talks to another peer over a serial line, as a companion computer talks to PX4, declares the line in
 its schema as a relationship `nexus:serial:<line>`. The vehicle targets the prim of the peer at the
-other end. The run then hands it the path of its end in the keyword `serial`, by the line's name, per
-[Link](../design/concepts.md#link). A peer that takes a component's output, as a companion computer
-takes a camera's frames over a USB cable, declares each input in its schema as a relationship
-`nexus:inputs:<signal>`. The vehicle targets one or more prims whose components write that signal.
-The loop hands the peer each writer's value once per tick, after the writers, through
-`take(signal, writer, value)`, with the writer's instance name. The run makes the peer with the
-keyword `inputs`: each input's signal to its writers' instance names, in the order the relationship
-targets them. So the peer knows its writers before any of them writes. The peer's `take` is its end of the
+other end. The run then hands it the path of its end in `ctx.serial`, or `serial` on `ContainerPeer`,
+by the line's name, per [Link](../design/concepts.md#link). A peer that takes a component's output,
+as a companion computer takes a camera's frames over a USB cable, declares each input in its schema as
+a relationship `nexus:inputs:<signal>`. The vehicle targets one or more prims whose components write
+that signal. The loop hands the peer each writer's value once per tick, after the writers, through
+`take(signal, writer, value)`, with the writer's instance name. The run passes the peer
+`ctx.input_names`, forwarded as `inputs` on `ContainerPeer`: each input's signal to its writers'
+instance names, in the order the relationship targets them. So the peer knows its writers before any
+of them writes. The peer's `take` is its end of the
 link, and the peer decides what it makes of a value and how it carries it. The loop hands a host value
 once, on the write that produced it, so the peer takes each frame once at the camera's rate. It hands a
 device value every tick, since a kernel writes it every tick. A `take` that raises fails the run naming

@@ -202,12 +202,15 @@ def test_the_command_line_takes_the_layer(monkeypatch, tmp_path, warp_cpu):
     stand-in docker daemon, when `nexus run --vehicle … --scene empty --layer <layer>` runs, then PX4 Software
     In The Loop (SITL) starts on the layer's airframe, `PX4_SIM_MODEL=none_bar`, as the same run through `Sim` does.
     """
+    import nexus_uav._src.build.launch as launch_mod
     import nexus_uav._src.peers.containers as containers
     from nexus_uav._src.api.sim import Sim
 
     daemon = _Daemon()
     monkeypatch.setattr(containers, "client", lambda: daemon)
     monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
+    # Skip pre-start physics for this bare scope-only vehicle so the test exercises layer routing.
+    monkeypatch.setattr(launch_mod, "build_physics", lambda *a, **kw: None)
     px4 = tmp_path / "px4"
     px4.mkdir()
     (px4 / "Makefile").write_text("px4_sitl:\n")  # what marks a folder as a PX4 tree

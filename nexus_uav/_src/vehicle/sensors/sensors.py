@@ -80,6 +80,11 @@ class DeviceSensor(Component):
             the message names the site.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the device sensor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(self, output: str, sample, model, site: str, rate: float = 0.0):
         self.time = Signal("time", wp.float64, shape=(1,))
         self.time_ns = Signal("time_ns", wp.int64, shape=(1,))

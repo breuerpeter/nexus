@@ -41,6 +41,10 @@ class _WaitingSensor(_Lifecycle):
 
     instances: ClassVar[list] = []
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path, **kwargs):
         super().__init__()
         self.times: list[float] = []

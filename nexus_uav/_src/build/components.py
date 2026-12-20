@@ -8,9 +8,11 @@ vehicle declares one or more of each, and at least one controller.
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 from nexus_uav._src.core.components import ComponentSpec, resolve_components
 from nexus_uav._src.core.registry import Registry
+from nexus_uav._src.usd.reader import StageData, read_stage
 
 __all__ = ["SCOPE_ROLES", "ComponentSpec", "resolve_components", "scope_specs"]
 
@@ -18,25 +20,34 @@ __all__ = ["SCOPE_ROLES", "ComponentSpec", "resolve_components", "scope_specs"]
 SCOPE_ROLES = ("controller", "estimator", "guidance")
 
 
-def scope_specs(usd_path: str | pathlib.Path, role: str, registry: Registry | None = None) -> list[ComponentSpec]:
-    """Each component the vehicle file at `usd_path` declares in `role`, one of :data:`SCOPE_ROLES`, in the order
+def scope_specs(
+    source: str | pathlib.Path | StageData | Any,
+    role: str,
+    registry: Registry | None = None,
+    *,
+    specs: list[ComponentSpec] | None = None,
+) -> list[ComponentSpec]:
+    """Each component the vehicle stage `source` declares in `role`, one of :data:`SCOPE_ROLES`, in the order
     of their prims, which is the order their stages run in.
 
-    With no `registry`, the default one resolves each schema.
+    With no `registry`, the default one resolves each schema. Passing `specs` from a prior
+    :func:`~nexus_uav._src.core.components.resolve_declarations` call avoids re-resolving.
 
     Raises:
         ValueError: A component of `role` sits off a `Scope` whose parent is the root prim, the file's default
             prim, or two share one `Scope`, or the vehicle declares no controller; the message names the prim and
             its schemas and says where a component of `role` sits, or names the root prim.
     """
-    from pxr import Sdf, Usd, UsdGeom
+    from pxr import Sdf, UsdGeom
 
-    stage = Usd.Stage.Open(str(usd_path))
+    data = read_stage(source)
+    stage = data.stage
     default = stage.GetDefaultPrim().GetPath()  # empty with no default prim
-    root = str(default) or str(usd_path)
-    specs = [spec for spec in resolve_components(usd_path, registry) if spec.role == role]
+    root = str(default) or stage.GetRootLayer().identifier or str(source)
+    all_specs = specs if specs is not None else resolve_components(data, registry)
+    role_specs = [spec for spec in all_specs if spec.role == role]
     on: dict[str, str] = {}  # the schema of `role` each prim applies
-    for spec in specs:
+    for spec in role_specs:
         path = Sdf.Path(spec.prim)
         on_root = default.isEmpty or path.GetParentPath() == default
         if not (on_root and stage.GetPrimAtPath(path).IsA(UsdGeom.Scope)):
@@ -50,8 +61,8 @@ def scope_specs(usd_path: str | pathlib.Path, role: str, registry: Registry | No
                 f"a Scope of its own under the vehicle's root prim {root}; give one a Scope of its own"
             )
         on[spec.prim] = spec.schema
-    if role == "controller" and not specs:
+    if role == "controller" and not role_specs:
         raise ValueError(
             f"{root}: the vehicle declares no controller; apply one, such as NexusPx4API_1, to a Scope under this prim"
         )
-    return specs
+    return role_specs

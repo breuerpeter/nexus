@@ -17,8 +17,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from .schema import SimTime
 
 if TYPE_CHECKING:
+    from typing import Self
+
     import newton
 
+    from .context import BuildContext
     from .signals import Signal
 
 
@@ -80,13 +83,6 @@ class Component:
         requires: The names of what the class needs, a peer or the render stage, such as ``("ovrtx",)`` for an
             RTX sensor: the builder makes and starts each once, whatever the number of components that require
             it, and the loop hands the component each at :meth:`connect`.
-        needs_instance: Whether the class takes the run's instance, the number the run's peers number their
-            ports from, as the keyword ``instance``: ``True`` for a controller whose peer it talks to numbers its
-            links so. The builder passes it beside the schema's attributes.
-        needs_model: Whether the class takes the finalized model, as the keyword ``model``, with its own prim's
-            path, ``path``, and the prims its connections target, by input, ``inputs``: ``True`` for a controller,
-            an estimator or a guidance that finds a body or a joint in the model by the path its connection
-            names. The builder then makes the physics before any declared peer starts.
         attached: Whether the component's peer has dialed in. ``True`` for a component with no peer, the
             default. A component that reads ``False`` before it connects waits on a peer: the loop connects
             it after the graph capture, so a peer that dials in early waits on no kernel load, holds the sim
@@ -95,9 +91,25 @@ class Component:
 
     name: str | None = None
     requires: tuple[str, ...] = ()
-    needs_instance: bool = False
-    needs_model: bool = False
     attached: bool = True
+
+    @classmethod
+    def from_usd(cls, ctx: BuildContext, attrs: Mapping[str, Any]) -> Self:
+        """Construct the component from a resolved Universal Scene Description (USD) declaration and its :class:`~nexus_uav.BuildContext`.
+
+        The builder constructs every declared component through this single classmethod instead of
+        branching on role-specific signatures or class flags. The default implementation forwards
+        ``attrs`` as keyword arguments to ``cls(**attrs)``. Subclasses needing ``ctx.model``,
+        ``ctx.prim_path``, ``ctx.seed``, ``ctx.run_instance``, or ``ctx.inputs`` override it.
+
+        Args:
+            ctx: Immutable build context for the declaring prim.
+            attrs: Snake-case attribute values read from the prim's applied nexus schema.
+
+        Returns:
+            The constructed component instance.
+        """
+        return cls(**attrs)
 
     def stages(self) -> list[Stage]:
         """The component's per-tick work, in ring order: one or more stages, each declaring what it reads and

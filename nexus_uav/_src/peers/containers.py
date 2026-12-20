@@ -352,6 +352,26 @@ class ContainerPeer(Peer):
     STOP_TIMEOUT: float = 10.0
     """Seconds :meth:`stop` waits on the Docker daemon beyond ``stop_grace`` so a frozen daemon can't hang teardown."""
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the container peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        extra: dict[str, Any] = {
+            "pin": ctx.pin,
+            "instance": ctx.run_instance,
+            "log_dir": ctx.run_dir,
+            "files": list(ctx.files),
+            "vehicle_file": ctx.vehicle_file,
+            "scene_file": ctx.scene_file,
+            "scene_start": ctx.scene_start,
+            "cache_dir": ctx.cache_dir,
+            "clean": ctx.clean,
+        }
+        if ctx.serial:
+            extra["serial"] = dict(ctx.serial)
+        if ctx.inputs:
+            extra["inputs"] = ctx.input_names
+        return cls(**attrs, **extra)
+
     def __init__(self, *, instance: int, log_dir: str | os.PathLike) -> None:
         self.instance = instance
         self.dir = Path(log_dir) / self.name

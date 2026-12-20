@@ -25,6 +25,10 @@ class StandInSensor(Component):
         gain: The schema's `nexus:gain`.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
+
     def __init__(self, model, path: str, *, seed: int = 0, gain: float = 1.0):
         self.model = model
         self.path = path

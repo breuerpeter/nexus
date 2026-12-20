@@ -117,6 +117,11 @@ class TorqueMotor(Component):
             one angular degree of freedom; the message names the prim, and the attribute for a value.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the torque motor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(self, model, path: str, *, torque_constant: float = 0.0, current_limit: float = 0.0, channel: int = 0):  # fmt: skip
         check_constants(path, torque_constant=torque_constant, current_limit=current_limit)
         if int(channel) < 0:

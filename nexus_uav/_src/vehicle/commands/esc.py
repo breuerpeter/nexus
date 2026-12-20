@@ -92,6 +92,11 @@ class Esc(Component):
             ``bus_voltage`` isn't positive; the message names the prim and the attribute.
     """
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the ESC from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, **attrs)
+
     def __init__(
         self, model, path: str, *, channel: int = 0, idle_duty: float = 0.0, max_duty: float = 1.0, bus_voltage: float = 0.0
     ):  # fmt: skip

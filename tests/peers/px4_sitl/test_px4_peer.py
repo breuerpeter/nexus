@@ -246,6 +246,7 @@ def assembly(monkeypatch):
         peers = {"peers": kw["peers"]} if "peers" in kw else {}
         return _loop(kw["controllers"][0], preroll_timeout=kw.get("preroll_timeout", 2.0), **peers)
 
+    monkeypatch.setattr(launch_mod, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(launch_mod, "build_loop", assemble)
 
 
@@ -736,6 +737,7 @@ def test_the_controller_gets_the_fake_px4s_hover_command_every_tick(daemon, cata
             peers=kw["peers"],
         )
 
+    monkeypatch.setattr(launch_mod, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(launch_mod, "build_loop", assemble)
     loop = _faked(catalog, tmp_path)
 
