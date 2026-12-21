@@ -450,23 +450,34 @@ def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
 
 
 _SIM_CPU_WARP_LIDAR = """
-import importlib.util
 import json, sys, numpy as np
 from pathlib import Path
 from nexus_uav import PointCloud, Registry, Sim, WarpLidarSensor
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from tests.usd import sensor_vehicle as sv
 tmp = Path(sys.argv[1])
+elevs = ", ".join(f"{v:.2f}" for v in np.linspace(-15.0, 15.0, 16))
+attrs = (
+    "float nexus:rate = 25.0\\n"
+    'token omni:sensor:Core:scanType = "ROTARY"\\n'
+    'token omni:sensor:Core:rotationDirection = "CW"\\n'
+    "uint omni:sensor:Core:numberOfChannels = 16\\n"
+    f"float[] omni:sensor:Core:emitterState:s001:elevationDeg = [{elevs}]\\n"
+    "uint omni:sensor:Core:reportRateBaseHz = 800\\n"
+    "uint omni:sensor:Core:scanRateBaseHz = 25\\n"
+    "float omni:sensor:Core:nearRangeM = 0.2\\n"
+    "float omni:sensor:Core:farRangeM = 40.0"
+)
 vehicle = sv.vehicle(
     tmp,
-    sv.prim("Lidar", "NexusLidarAPI", "float nexus:rate = 25.0", kind="OmniLidar", translate=(0.0, 0.0, 0.1)),
+    sv.prim("Lidar", "NexusLidarAPI", attrs, kind="OmniLidar", translate=(0.0, 0.0, 1.0)),
     px4=True,
 )
 class _Sink:
-    def __init__(self): self.frames = []
-    def on_start(self, *, settings=None, sensors=()): pass
+    def __init__(self): self.frames = []; self.sensors = ()
+    def on_start(self, *, settings=None, sensors=()): self.sensors = tuple(sensors)
     def write_block(self, histories, start, stop=None): pass
-    def log_frame(self, path, frame, *, metadata=None): self.frames.append((path, frame))
+    def log_frame(self, path, frame, *, metadata=None): self.frames.append((path, frame, metadata))
     def on_stop(self, *, stats=None, sim_time=None): pass
     def artifacts(self): return {}
 sink = _Sink()
@@ -474,16 +485,33 @@ reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusLidarAPI": WarpLidarSensor})
 with Sim(vehicle, scene=sv.SCENE, device="cpu", log=False, sink=sink, registry=reg, run_dir=tmp / "run", max_steps=40) as sim:
     sim.run()
     cloud = sim.read("vehicle/sensors/lidar/lidar")
+    lidar = next(c for c in sim._orch.sensors if isinstance(c, WarpLidarSensor))
+    geom = {
+        "channels": lidar.channels,
+        "azimuth_steps": lidar.azimuth_steps,
+        "fov_v": list(lidar.fov_v),
+        "min_range": lidar.min_range,
+        "max_range": lidar.max_range,
+    }
+meta = next(m for m in sink.sensors if m.get("kind") == "lidar")
 forbidden = ("ovnewton", "ovrtx", "ovstage", "rerun", "nexus_uav._src.vehicle.sensors.rtx")
 loaded = sorted(m for m in sys.modules if any(m == f or m.startswith(f + ".") for f in forbidden))
 ok = isinstance(cloud, PointCloud) and cloud.points.ndim == 2 and cloud.points.shape[1] == 3 and len(sink.frames) >= 1
-print("RESULT:" + json.dumps({"loaded": loaded, "frames": len(sink.frames), "points": int(len(cloud.points)), "ok": bool(ok)}))
+print("RESULT:" + json.dumps({
+    "loaded": loaded,
+    "frames": len(sink.frames),
+    "points": int(len(cloud.points)),
+    "geom": geom,
+    "local_translation": meta.get("local_translation"),
+    "has_mat3": "local_mat3_rows" in meta,
+    "ok": bool(ok),
+}))
 """
 
 
 @pytest.mark.xdist_group("px4_ports")
 def test_sim_flies_lidar_vehicle_on_cpu_with_warp_lidar_and_zero_rtx_or_rerun(tmp_path) -> None:
-    """End-to-end ``Sim`` runs a ``NexusLidarAPI`` vehicle with ``WarpLidarSensor`` on CPU and loads zero RTX or Rerun."""
+    """End-to-end ``Sim`` honors authored ``OmniLidar`` geometry and mount metadata on CPU with zero RTX or Rerun."""
     proc = subprocess.run(
         [sys.executable, "-c", _SIM_CPU_WARP_LIDAR, str(tmp_path)],
         cwd=ROOT,
@@ -494,6 +522,15 @@ def test_sim_flies_lidar_vehicle_on_cpu_with_warp_lidar_and_zero_rtx_or_rerun(tm
     payload = json.loads(next(line for line in proc.stdout.splitlines() if line.startswith("RESULT:"))[7:])
     assert payload["loaded"] == []
     assert payload["frames"] >= 1
+    assert payload["geom"] == {
+        "channels": 16,
+        "azimuth_steps": 32,
+        "fov_v": [-15.0, 15.0],
+        "min_range": pytest.approx(0.2),
+        "max_range": pytest.approx(40.0),
+    }
+    assert payload["local_translation"] == pytest.approx([0.0, 0.0, 1.0])
+    assert payload["has_mat3"] is True
     assert payload["ok"] is True
 
 
@@ -530,3 +567,42 @@ def test_warp_lidar_validation_and_public_export() -> None:
     mb_order.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
     order_lidar = WarpLidarSensor(mb_order.finalize(), "/quad/body/Lidar", channels=4, azimuth_steps=16)
     assert order_lidar.body == 1
+
+    # Unsupported authored OmniLidar patterns fail loudly rather than silently falling back to defaults.
+    from pxr import Sdf
+
+    bad_scan = _mounted_stage()
+    bad_scan.GetPrimAtPath("/vehicle/body/Lidar").CreateAttribute(
+        "omni:sensor:Core:scanType", Sdf.ValueTypeNames.Token
+    ).Set("SOLID_STATE")
+    with pytest.raises(ValueError, match="unsupported OmniLidar scanType"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", stage=bad_scan)
+
+    bad_multi = _mounted_stage()
+    bad_multi.GetPrimAtPath("/vehicle/body/Lidar").CreateAttribute(
+        "omni:sensor:Core:emitterState:s002:elevationDeg", Sdf.ValueTypeNames.FloatArray
+    ).Set([0.0])
+    with pytest.raises(ValueError, match="multiple emitter states"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", stage=bad_multi)
+
+    bad_window = _mounted_stage()
+    prim_w = bad_window.GetPrimAtPath("/vehicle/body/Lidar")
+    prim_w.CreateAttribute("omni:sensor:Core:validStartAzimuthDeg", Sdf.ValueTypeNames.Float).Set(-45.0)
+    prim_w.CreateAttribute("omni:sensor:Core:validEndAzimuthDeg", Sdf.ValueTypeNames.Float).Set(45.0)
+    with pytest.raises(ValueError, match="partial OmniLidar azimuth window"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", stage=bad_window)
+
+    bad_mismatch = _mounted_stage()
+    prim_m = bad_mismatch.GetPrimAtPath("/vehicle/body/Lidar")
+    prim_m.CreateAttribute("omni:sensor:Core:numberOfChannels", Sdf.ValueTypeNames.UInt).Set(16)
+    prim_m.CreateAttribute("omni:sensor:Core:emitterState:s001:elevationDeg", Sdf.ValueTypeNames.FloatArray).Set(
+        [-5.0, 0.0, 5.0]
+    )
+    with pytest.raises(ValueError, match="numberOfChannels"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", stage=bad_mismatch)
+
+    # Slice buffer cache stays bounded across many distinct slice widths (no quadratic memory growth).
+    bounded = WarpLidarSensor(model, "/vehicle/body/Lidar", channels=4, azimuth_steps=64)
+    for width in range(1, 12):
+        bounded._slice_buffers(width)
+    assert len(bounded._slice_cache) <= 4
