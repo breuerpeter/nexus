@@ -22,6 +22,7 @@ from typing import Any
 _CHUNK = 65536
 _IDLE_POLL_S = 0.02
 _MAX_PENDING_DGRAMS = 64
+_MAX_RESTORE_DRAIN = 256
 _REVERSE_SEED_MASK = 0x9E3779B97F4A7C15
 
 
@@ -182,6 +183,10 @@ class LinkFaultRelay:
         except BaseException:
             self._restore_endpoints(saved_fds, saved_socks)
             raise
+        if self._saved_fd_blocking or self._saved_sock_timeouts:
+            self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
+            self._saved_fd_blocking = []
+            self._saved_sock_timeouts = []
         self._saved_fd_blocking = saved_fds
         self._saved_sock_timeouts = saved_socks
         readers = (self._make_reader(left), self._make_reader(right))
@@ -202,13 +207,15 @@ class LinkFaultRelay:
             self._last_due = [0.0, 0.0]
 
     def restore(self) -> None:
-        """Discard any unread cut-period input from both endpoints and resume forwarding atomically."""
+        """Discard queued cut-period input from both endpoints (bounded) and resume forwarding atomically."""
         with self._lock:
             if self._cut and self._readers is not None:
                 for src in (0, 1):
                     if self._eof[src]:
                         continue
-                    while True:
+                    for _ in range(_MAX_RESTORE_DRAIN):
+                        if self._stop.is_set():
+                            break
                         try:
                             data, _ = self._readers[src]()
                         except BlockingIOError:
@@ -515,19 +522,21 @@ class LinkFaultRelay:
                             q.popleft()
 
             if stream:
-                for src in (0, 1):
-                    dst = 1 - src
-                    if (
-                        self._eof[src]
-                        and not self._shutdown_sent[dst]
-                        and not self._pending_stream[dst]
-                        and not any(item[2] == dst for item in self._queue)
-                    ):
-                        self._shutdown_sent[dst] = True
-                        if isinstance(handles[dst], socket.socket):
-                            shutdown_targets.append(handles[dst])
+                if not self._cut:
+                    for src in (0, 1):
+                        dst = 1 - src
+                        if (
+                            self._eof[src]
+                            and not self._shutdown_sent[dst]
+                            and not self._pending_stream[dst]
+                            and not any(item[2] == dst for item in self._queue)
+                        ):
+                            self._shutdown_sent[dst] = True
+                            if isinstance(handles[dst], socket.socket):
+                                shutdown_targets.append(handles[dst])
                 done = (
-                    self._eof[0]
+                    not self._cut
+                    and self._eof[0]
                     and self._eof[1]
                     and not self._queue
                     and not self._pending_stream[0]

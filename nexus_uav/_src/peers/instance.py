@@ -121,8 +121,6 @@ def _open_lock_dir(path: Path, *, shared_default: bool) -> int:
         path = path.absolute()
     if path.name in ("", ".", ".."):
         raise ValueError("lock directory path must name a folder")
-    if ".." in path.parts:
-        raise ValueError("lock directory path must not contain '..'")
 
     # Use search-only O_PATH traversal on existing ancestors so search-only dirs (such as 0o711) stay reachable.
     traverse_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -135,7 +133,6 @@ def _open_lock_dir(path: Path, *, shared_default: bool) -> int:
             if part in ("", "."):
                 continue
             if part == "..":
-                # Only reachable via a trusted root-owned system symlink such as /var/lock -> ../run/lock.
                 next_fd = os.open("..", traverse_flags, dir_fd=cur_fd)
                 os.close(cur_fd)
                 cur_fd = next_fd

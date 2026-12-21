@@ -311,3 +311,12 @@ def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existin
     with claim_instance() as claimed:
         assert claimed.instance == 0
     assert (real_root / "nexus_locks" / "0.lock").is_file()
+
+    # 7. Relative '..' parent segments inside NEXUS_INSTANCE_LOCK_DIR resolve safely while keeping symlink checks.
+    sub_cwd = tmp_path / "project_subdir"
+    sub_cwd.mkdir()
+    monkeypatch.chdir(sub_cwd)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", "../relative_shared_locks")
+    with claim_instance() as claimed:
+        assert claimed.instance == 0
+    assert (tmp_path / "relative_shared_locks" / "0.lock").is_file()
