@@ -107,7 +107,7 @@ def test_the_conformance_fixture_applies_every_component_and_peer_schema_the_plu
     sensors = {f"Nexus{name}API" for name in ("Imu", "Mag", "Baro", "Gps", "Camera", "ThermalCamera", "Lidar")}
     # The scene schema sits on a scene's PhysicsScene, never on a vehicle such as the fixture.
     components = set(schema_names()) - roles - {"NexusSceneAPI"}
-    rotor = {"NexusPropellerAPI", "NexusEscAPI", "NexusMotorAPI"}
+    rotor = {"NexusPropellerAPI", "NexusEscAPI", "NexusMotorAPI", "NexusBatteryAPI"}
     controllers = {"NexusPx4API_1", "NexusGimbalControllerAPI"}
     peers = {"NexusPx4SitlAPI", "NexusXrceAgentAPI"}
     assert applied == components == sensors | rotor | controllers | peers | {"NexusTorqueMotorAPI"}

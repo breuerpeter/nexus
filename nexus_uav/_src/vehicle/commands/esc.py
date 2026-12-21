@@ -8,7 +8,8 @@ an autopilot's no output, as PX4 sends while disarmed, and switches nothing: the
 drive does under the disarmed pulse below its start. ``V_bus`` is the
 ``bus_voltage`` signal, a battery's in flight, and the ESC's own ``busVoltage`` until a component writes it. The
 rotor's motor, :class:`~nexus_uav._src.vehicle.actuators.motor.Motor` on the same body, turns the voltage into
-torque in the actuator stage after it, so the ESC reads nothing of its propeller's or its motor's.
+torque in the actuator stage after it and emits its drawn ``current``; :class:`Esc` reads that ``current`` and
+reflects it onto ``bus_current`` (``duty * max(I_motor, 0) / efficiency``), reading nothing of its propeller's.
 
 Each rotor's rigid body declares its ESC with the ``NexusEscAPI`` schema, beside its motor's and its propeller's,
 and the registry builds it as :class:`Esc`, a command element with one device stage, ``esc``, so a captured graph
@@ -17,6 +18,8 @@ vehicles at once, as the RL task and the gradient rollout step them.
 """
 
 from __future__ import annotations
+
+import math
 
 import numpy as np
 import warp as wp
@@ -50,6 +53,31 @@ def _terminal_voltage(
     else:
         u = wp.clamp(c, 0.0, 1.0)
         voltage[v, i] = (idle_duty[i] + (max_duty[i] - idle_duty[i]) * u) * bus[v, i]
+
+
+@wp.kernel
+def _esc_step(
+    cmd: wp.array2d(dtype=float),
+    bus: wp.array2d(dtype=float),
+    motor_current: wp.array(dtype=float),
+    channels: wp.array(dtype=wp.int32),
+    idle_duty: wp.array(dtype=float),
+    max_duty: wp.array(dtype=float),
+    efficiency: float,
+    voltage: wp.array2d(dtype=float),
+    bus_current: wp.array(dtype=float),
+):
+    """Compute rotor terminal voltage and reflected DC bus current ``duty * max(I_motor, 0) / eta``."""
+    v = wp.tid()
+    c = cmd[v, channels[0]]
+    if wp.isnan(c):
+        voltage[v, 0] = 0.0
+        bus_current[v] = 0.0
+    else:
+        u = wp.clamp(c, 0.0, 1.0)
+        duty = idle_duty[0] + (max_duty[0] - idle_duty[0]) * u
+        voltage[v, 0] = duty * bus[v, 0]
+        bus_current[v] = duty * wp.max(motor_current[v], 0.0) / efficiency
 
 
 class Escs:
@@ -109,19 +137,24 @@ class Escs:
 
 class Esc(Component):
     """The ESC of one rotor, which its rigid body declares with ``NexusEscAPI``: the controller's normalized
-    command on its channel to the terminal voltage its duty map switches onto the rotor's motor.
+    command on its channel to the terminal voltage its duty map switches onto the rotor's motor, and the reflected
+    DC bus current drawn from the battery.
 
     Args:
-        model: The finalized articulated model; the ESC reads nothing of it.
+        model: The finalized articulated model; used to infer the Warp device and ``world_count``.
         path: The rotor's rigid body, the prim that applies the schema.
         channel: The entry of the controls the ESC reads, ``nexus:channel``.
         idle_duty: The duty at command 0, ``nexus:idleDuty``.
         max_duty: The duty at command 1, ``nexus:maxDuty``.
         bus_voltage: The bus voltage [V] until a component writes the ``bus_voltage`` signal, ``nexus:busVoltage``.
+        efficiency: Drive efficiency in ``(0, 1]`` used to reflect motor phase current onto ``bus_current``,
+            ``nexus:efficiency``.
+        num_envs: Expected number of parallel environments, or ``None`` to infer from ``model``.
 
     Raises:
-        ValueError: ``channel`` is below 0, the duty map is outside ``0 <= idle_duty < max_duty <= 1``, or
-            ``bus_voltage`` isn't positive; the message names the prim and the attribute.
+        ValueError: ``channel`` is below 0, the duty map is outside ``0 <= idle_duty < max_duty <= 1``,
+            ``bus_voltage`` isn't positive, ``efficiency`` is outside ``(0, 1]``, or ``num_envs`` is invalid or
+            disagrees with ``model.world_count``; the message names the prim and the attribute.
     """
 
     @classmethod
@@ -138,6 +171,7 @@ class Esc(Component):
         idle_duty: float = 0.0,
         max_duty: float = 1.0,
         bus_voltage: float = 0.0,
+        efficiency: float = 1.0,
         num_envs: int | None = None,
     ):
         if int(channel) < 0:
@@ -151,6 +185,11 @@ class Esc(Component):
             )
         if not bus_voltage > 0.0:
             raise ValueError(f"{path}: nexus:busVoltage is {bus_voltage:g}, and the ESC's bus must be positive")
+        if isinstance(efficiency, (bool, np.bool_)):
+            raise ValueError(f"{path}: nexus:efficiency must be a number in (0, 1], got {efficiency!r}")
+        eff = float(efficiency)
+        if not (math.isfinite(eff) and 0.0 < eff <= 1.0):
+            raise ValueError(f"{path}: nexus:efficiency is {eff:g}, and must lie in (0, 1]")
         raw_world_count = getattr(model, "world_count", None) if model is not None else None
         world_count = None if raw_world_count is None else max(int(raw_world_count), 1)
         resolved = (1 if world_count is None else world_count) if num_envs is None else num_envs
@@ -158,8 +197,10 @@ class Esc(Component):
             raise ValueError(f"num_envs must be an integer >= 1, got {resolved!r}")
         if world_count is not None and world_count > 1 and resolved != world_count:
             raise ValueError(f"{path}: num_envs={resolved} does not match model.world_count={world_count}")
+        self.path = str(path)
         self.num_envs = resolved
         self.channel = int(channel)
+        self.efficiency = eff
         device = getattr(model, "device", None)
         self._escs = Escs(channels=[self.channel], idle_duty=[idle_duty], max_duty=[max_duty], device=device)
         # The controller's commands, of which this ESC reads one: the builder checks that the controller writes
@@ -171,32 +212,57 @@ class Esc(Component):
             shape=(self.num_envs,),
             default=np.full((self.num_envs,), float(bus_voltage), dtype=np.float32),
         )
+        self.current = Signal(
+            "current",
+            wp.float32,
+            shape=(self.num_envs,),
+            default=np.zeros((self.num_envs,), dtype=np.float32),
+        )
         self.voltage = Signal("voltage", wp.float32, shape=(self.num_envs,))
+        self.bus_current = Signal("bus_current", wp.float32, shape=(self.num_envs,))
 
     def on_reset(self, env_ids=None) -> None:
-        """Zero output terminal voltage for reset environments once wiring allocates the buffer."""
+        """Zero output terminal voltage and bus current for reset environments once wiring allocates buffers."""
         buf = self.voltage.buffer
-        if buf is None:
+        device = buf.device if buf is not None else self._escs._channels.device
+        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
+        if buf is None and self.bus_current.buffer is None:
             return
-        ids = as_env_ids(env_ids, device=buf.device, num_envs=self.num_envs)
-        if ids is None:
-            buf.zero_()
-        elif len(ids) > 0:
-            wp.launch(_zero_rows_1d, dim=len(ids), inputs=(ids,), outputs=(buf,), device=buf.device)
+        for out in (self.voltage.buffer, self.bus_current.buffer):
+            if out is None:
+                continue
+            if ids is None:
+                out.zero_()
+            elif len(ids) > 0:
+                out_ids = ids if out.device == ids.device else as_env_ids(ids, device=out.device)
+                wp.launch(_zero_rows_1d, dim=len(out_ids), inputs=(out_ids,), outputs=(out,), device=out.device)
 
     def stages(self) -> list[Stage]:
-        """One device stage, ``esc``, reading the controls and the bus voltage and writing the terminal voltage."""
+        """One device stage, ``esc``, writing rotor terminal voltage and reflected DC bus current."""
         return [
             Stage(
                 "esc",
                 "device",
-                lambda tick: self._escs.write(
-                    self.controls.buffer,
-                    self.bus_voltage.buffer.reshape((self.num_envs, 1)),
-                    self.voltage.buffer.reshape((self.num_envs, 1)),
+                lambda tick: wp.launch(
+                    _esc_step,
+                    dim=self.num_envs,
+                    inputs=(
+                        self.controls.buffer,
+                        self.bus_voltage.buffer.reshape((self.num_envs, 1)),
+                        self.current.buffer,
+                        self._escs._channels,
+                        self._escs._idle_duty,
+                        self._escs._max_duty,
+                        self.efficiency,
+                    ),
+                    outputs=(
+                        self.voltage.buffer.reshape((self.num_envs, 1)),
+                        self.bus_current.buffer,
+                    ),
+                    device=self._escs._channels.device,
                 ),
-                reads=(self.controls, self.bus_voltage),
-                writes=(self.voltage,),
+                reads=(self.controls, self.bus_voltage, self.current),
+                writes=(self.voltage, self.bus_current),
             )
         ]
 

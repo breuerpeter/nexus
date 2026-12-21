@@ -221,8 +221,66 @@ class "NexusEscAPI" (
         Range: (0, inf)
         Units: V"""
     )
+    float nexus:efficiency = 1 (
+        doc = """Drive efficiency from DC bus power to motor terminal power when computing the reflected bus current `I_bus = duty * I_motor / efficiency`.
+
+        Range: (0, 1]
+        Units: none"""
+    )
+    rel nexus:inputs:bus_voltage (
+        doc = "The prim whose battery writes the bus voltage this ESC switches. Unauthored, the vehicle's one battery, or the ESC's own `nexus:busVoltage` when no battery is declared; a vehicle with two or more batteries authors it on every ESC."
+    )
     rel nexus:inputs:controls (
         doc = "The prim whose controller writes the controls this ESC reads. Unauthored, the vehicle's one controller; a vehicle with two or more controllers authors it on every ESC."
+    )
+    rel nexus:inputs:current (
+        doc = "The prim whose motor writes the phase current this ESC reflects onto the DC bus. Unauthored, the motor on the ESC's own prim."
+    )
+}
+
+class "NexusBatteryAPI" (
+    doc = "An equivalent-circuit battery pack on a scope of the vehicle, backed by Newton's PowerSupplyBattery: sums connected ESC bus currents, integrates charge and internal-resistance sag, and publishes `bus_voltage`, `pack_current`, and `state_of_charge`."
+    prepend apiSchemas = ["NexusCommandRoleAPI"]
+)
+{
+    float nexus:capacity = 0 (
+        doc = """Total pack capacity. The build fails a value that is not positive.
+
+        Range: (0, inf)
+        Units: ampere-hours"""
+    )
+    float nexus:internalResistance = 0 (
+        doc = """Series internal resistance of the pack.
+
+        Range: [0, inf)
+        Units: ohms"""
+    )
+    float[] nexus:ocvCharge = [0, 1] (
+        doc = """Strictly ascending state-of-charge breakpoints for the open-circuit voltage table; must start at 0 and end at 1.
+
+        Range: [0, 1]
+        Units: none"""
+    )
+    float[] nexus:ocvVoltage = [0, 0] (
+        doc = """Non-decreasing pack open-circuit voltage at each breakpoint of `nexus:ocvCharge`.
+
+        Range: (0, inf)
+        Units: V"""
+    )
+    float nexus:initialCharge = 1 (
+        doc = """Initial state of charge at reset.
+
+        Range: [0, 1]
+        Units: none"""
+    )
+    float nexus:minVoltage = 0 (
+        doc = """Undervoltage cutoff threshold; zero disables cutoff.
+
+        Range: [0, inf)
+        Units: V"""
+    )
+    rel nexus:inputs:bus_current (
+        doc = "The ESC prims whose `bus_current` this battery supplies. Unauthored, every ESC in the vehicle."
     )
 }
 

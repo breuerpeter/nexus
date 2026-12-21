@@ -515,3 +515,49 @@ def test_a_connection_to_a_component_that_writes_no_such_signal_fails_the_wiring
         )
 
     assert [word in str(e.value) for word in ("_Reader", "C", "'count'")] == [True] * 3
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_writer_default_takes_precedence_over_reader_default_at_wiring():
+    """A writer's signal default seeds the shared buffer and wins over any reader default; without one, a reader default fills it."""
+
+    class _DefaultWriter(Component):
+        def __init__(self, sig: Signal):
+            self.sig = sig
+
+        def stages(self):
+            return [Stage("write", "host", lambda tick: None, writes=(self.sig,))]
+
+    class _DefaultReader(Component):
+        def __init__(self, sig: Signal):
+            self.sig = sig
+
+        def stages(self):
+            return [Stage("read", "host", lambda tick: None, reads=(self.sig,))]
+
+    # Device signal: writer default wins over reader defaults.
+    w_dev = _DefaultWriter(Signal("bus", wp.float32, shape=(1,), default=[22.8]))
+    r1_dev = _DefaultReader(Signal("bus", wp.float32, shape=(1,), default=[24.0]))
+    r2_dev = _DefaultReader(Signal("bus", wp.float32, shape=(1,), default=[19.0]))
+    wire([Bound(s, c, "command") for c in (w_dev, r1_dev, r2_dev) for s in c.stages()])
+    assert float(w_dev.sig.read()) == pytest.approx(22.8, abs=1e-5)
+    assert float(r1_dev.sig.read()) == pytest.approx(22.8, abs=1e-5)
+    assert float(r2_dev.sig.read()) == pytest.approx(22.8, abs=1e-5)
+
+    # Device signal: when writer has no default, reader default initializes the shared buffer.
+    w_none = _DefaultWriter(Signal("bus", wp.float32, shape=(1,)))
+    r_fallback = _DefaultReader(Signal("bus", wp.float32, shape=(1,), default=[24.0]))
+    wire([Bound(s, c, "command") for c in (w_none, r_fallback) for s in c.stages()])
+    assert float(w_none.sig.read()) == pytest.approx(24.0, abs=1e-5)
+    assert float(r_fallback.sig.read()) == pytest.approx(24.0, abs=1e-5)
+
+    # Host signal: same precedence holds for host buffers.
+    w_host = _DefaultWriter(Signal("tag", str, default="from_writer"))
+    r_host = _DefaultReader(Signal("tag", str, default="from_reader"))
+    wire([Bound(s, c, "command") for c in (w_host, r_host) for s in c.stages()])
+    assert r_host.sig.read() == "from_writer"
+
+    w_host_none = _DefaultWriter(Signal("tag", str))
+    r_host_fallback = _DefaultReader(Signal("tag", str, default="from_reader"))
+    wire([Bound(s, c, "command") for c in (w_host_none, r_host_fallback) for s in c.stages()])
+    assert r_host_fallback.sig.read() == "from_reader"

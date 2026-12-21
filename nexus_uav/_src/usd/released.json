@@ -12,6 +12,43 @@
       "units": "hertz"
     }
   },
+  "NexusBatteryAPI": {
+    "nexus:capacity": {
+      "fallback": "0",
+      "type": "float",
+      "units": "ampere-hours"
+    },
+    "nexus:initialCharge": {
+      "fallback": "1",
+      "type": "float",
+      "units": "none"
+    },
+    "nexus:inputs:bus_current": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:internalResistance": {
+      "fallback": "0",
+      "type": "float",
+      "units": "ohms"
+    },
+    "nexus:minVoltage": {
+      "fallback": "0",
+      "type": "float",
+      "units": "V"
+    },
+    "nexus:ocvCharge": {
+      "fallback": "[0, 1]",
+      "type": "float[]",
+      "units": "none"
+    },
+    "nexus:ocvVoltage": {
+      "fallback": "[0, 0]",
+      "type": "float[]",
+      "units": "V"
+    }
+  },
   "NexusCameraAPI": {
     "nexus:height": {
       "fallback": "720",
@@ -42,12 +79,27 @@
       "type": "int",
       "units": "none"
     },
+    "nexus:efficiency": {
+      "fallback": "1",
+      "type": "float",
+      "units": "none"
+    },
     "nexus:idleDuty": {
       "fallback": "0",
       "type": "float",
       "units": "none"
     },
+    "nexus:inputs:bus_voltage": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
     "nexus:inputs:controls": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:inputs:current": {
       "fallback": null,
       "type": "relationship",
       "units": ""

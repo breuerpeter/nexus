@@ -48,8 +48,9 @@ class Signal:
             buffer holds one object on the host. A reader that takes every writer of the signal declares
             ``list[T]`` and reads a list, one value per writer.
         shape: The device buffer's shape. A reader reads the leading part of a wider buffer.
-        default: The value a reader takes until a component writes the signal, and for good when no
-            component writes it. ``None`` gives no default.
+        default: Initial value for an output buffer at wiring, or the value a reader takes until a
+            component writes the signal (and for good when no component writes it). A writer's
+            default takes precedence over a reader's default. ``None`` gives no default.
     """
 
     buffer: Any
@@ -313,11 +314,12 @@ def _type(signal_type: Any) -> str:
 def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str]] | None = None) -> None:
     """Wire every signal the ring's stages declare, before any stage runs, and check each pair.
 
-    The builder allocates one buffer per output and hands it to its writer. An input takes the buffer of the
-    one writer of its name, or of the writer its reader's connection names; a list input takes every
-    writer's buffer, or the buffers of the writers its connections name, in ring order, and learns their names.
-    A reader's default fills the buffer it takes until its writer first
-    writes. An input that no component writes reads its own buffer, which holds its default.
+    The builder allocates one buffer per output, fills any output that states a default, and hands it to
+    its writer. An input takes the buffer of the one writer of its name, or of the writer its reader's
+    connection names; a list input takes every writer's buffer, or the buffers of the writers its
+    connections name, in ring order, and learns their names. When a writer states no default, a reader's
+    default fills the buffer it takes until its writer first writes. An input that no component writes
+    reads its own buffer, which holds its default.
 
     Args:
         ring: The stages of one tick.
@@ -335,10 +337,13 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str
             a writer nor a default. The message names both ends, or the stage or the reader and the signal.
     """
     writes, reads = _declared(ring)
+    defaulted: set[int] = set()  # the outputs a writer's or reader's default already fills
     for written in writes.values():
         for _, output in written:
             output.buffer = output._allocate()
-    defaulted: set[int] = set()  # the outputs a reader's default already fills
+            if output.default is not None:
+                output.write(output.default)
+                defaulted.add(id(output))
     links = list(connections or ())
     for name, readers in reads.items():
         for bound, signal in readers:

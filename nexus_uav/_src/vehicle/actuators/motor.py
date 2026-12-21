@@ -202,6 +202,7 @@ class Motor(Component):
     ):
         check_constants(path, kv=kv, resistance=resistance, current_limit=current_limit)
         dofs, _coords, _bodies, _bases = rotors_of(model, path, num_envs=num_envs)
+        self.path = str(path)
         self.num_envs = len(dofs)
         device = getattr(model, "device", None)
         self._motors = Motors(
