@@ -69,9 +69,12 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch):
     """Importing ``offboard`` without ``pymavlink`` installed raises ``RuntimeError`` naming ``nexus-uav[px4]``."""
     monkeypatch.setitem(sys.modules, "pymavlink", None)
     monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.offboard", raising=False)
+    monkeypatch.delitem(sys.modules, "tests.usd.sensor_vehicle", raising=False)
 
     with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
         importlib.import_module("nexus_uav._src.peers.px4_sitl.offboard")
+    # Shared Universal Scene Description (USD) test fixtures stay importable without pymavlink, as nexus-rl needs.
+    assert importlib.import_module("tests.usd.sensor_vehicle").BASE.is_file()
 
 
 def test_public_sdk_and_rollout_import_without_optional_extras():

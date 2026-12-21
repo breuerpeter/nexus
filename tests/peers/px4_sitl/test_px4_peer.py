@@ -371,10 +371,12 @@ def test_the_peer_appends_its_flight_log_to_the_recording_after_its_stop(daemon,
     then the log goes to the converter with the recording's file and ids, under the peer's own root, in
     the world's frame from where the vehicle started, every topic included; and with no log, nothing does.
     """
+    import ulog_rrd
+
     from nexus_uav._src.peers.px4_sitl import runner
 
     calls = []
-    monkeypatch.setattr(runner.ulog_rrd, "append", lambda ulog, rrd, **kw: calls.append((ulog, rrd, kw)))
+    monkeypatch.setattr(ulog_rrd, "append", lambda ulog, rrd, **kw: calls.append((ulog, rrd, kw)))
     loop = run()
     (peer,) = [p for p in loop.peers if getattr(p, "name", None) == "px4_sitl"]
     loop.close()
