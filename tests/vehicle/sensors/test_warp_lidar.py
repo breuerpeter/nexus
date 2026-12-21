@@ -82,6 +82,52 @@ def test_warp_lidar_snapshot_hits_wall_at_exact_world_plane_and_filters_self_hit
     dists = np.linalg.norm(pts - origin, axis=1)
     assert float(dists.min()) >= 0.3 - 1e-4
 
+    # Include a close obstacle at x = 0.4 m (front face x = 0.35 m) to prove min_range actually filters close returns.
+    mb_close = newton.ModelBuilder()
+    drone_c = mb_close.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.5), wp.quat_identity()), mass=1.0, label="/vehicle/body"
+    )
+    mb_close.add_shape_box(body=drone_c, hx=0.1, hy=0.1, hz=0.05)
+    close_box = mb_close.add_body(
+        xform=wp.transform(wp.vec3(0.4, 0.0, 1.6), wp.quat_identity()), mass=0.0, label="/world/close"
+    )
+    mb_close.add_shape_box(body=close_box, hx=0.05, hy=0.2, hz=0.2)
+    wall_c = mb_close.add_body(
+        xform=wp.transform(wp.vec3(5.0, 0.0, 1.5), wp.quat_identity()), mass=0.0, label="/world/wall"
+    )
+    mb_close.add_shape_box(body=wall_c, hx=0.1, hy=10.0, hz=4.0)
+    close_model = mb_close.finalize()
+    close_state = close_model.state()
+    newton.eval_fk(close_model, close_model.joint_q, close_model.joint_qd, close_state)
+    lidar_unfiltered = WarpLidarSensor(
+        close_model,
+        "/vehicle/body/Lidar",
+        stage=stage,
+        channels=8,
+        azimuth_steps=64,
+        fov_v=(-10.0, 10.0),
+        min_range=0.1,
+        max_range=50.0,
+        acquisition_time=False,
+    )
+    unfiltered_pts = lidar_unfiltered.scan_snapshot(close_state)
+    close_hits = unfiltered_pts[(unfiltered_pts[:, 0] > 0.25) & (unfiltered_pts[:, 0] < 0.45)]
+    assert len(close_hits) >= 1 and np.allclose(close_hits[:, 0], 0.35, atol=1e-3)
+    lidar_filtered = WarpLidarSensor(
+        close_model,
+        "/vehicle/body/Lidar",
+        stage=stage,
+        channels=8,
+        azimuth_steps=64,
+        fov_v=(-10.0, 10.0),
+        min_range=0.5,
+        max_range=50.0,
+        acquisition_time=False,
+    )
+    filtered_pts = lidar_filtered.scan_snapshot(close_state)
+    assert len(filtered_pts[(filtered_pts[:, 0] > 0.25) & (filtered_pts[:, 0] < 0.45)]) == 0
+    assert len(filtered_pts[(filtered_pts[:, 0] > 4.0) & (filtered_pts[:, 2] > 0.2)]) >= 1
+
     # Forward beams hit the front face of the wall at x = 4.9 m.
     wall_hits = pts[(pts[:, 0] > 4.0) & (pts[:, 2] > 0.2)]
     assert len(wall_hits) >= 8
@@ -131,16 +177,46 @@ def test_warp_lidar_min_range_zero_noise_yaw_reset_and_optix_bvh(monkeypatch) ->
     )
     assert len(lidar_empty.scan_snapshot(empty_state)) == 0
 
-    # Mount yaw (+90 deg) rotates beam column 0 (+X sensor) onto world +Y, so column 3 (-Y sensor) hits the +X wall.
-    model, state = _wall_model_and_state()
-    lidar_rot = WarpLidarSensor(
-        model,
+    # Mount yaw (+90 deg) rotates column 0 (+X sensor) onto world +Y, so placing a wall on +Y proves yaw works.
+    mb_yaw = newton.ModelBuilder()
+    drone_y = mb_yaw.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.5), wp.quat_identity()), mass=1.0, label="/vehicle/body"
+    )
+    mb_yaw.add_shape_box(body=drone_y, hx=0.05, hy=0.05, hz=0.05)
+    wall_y = mb_yaw.add_body(
+        xform=wp.transform(wp.vec3(0.0, 5.0, 1.5), wp.quat_identity()), mass=0.0, label="/world/wall_y"
+    )
+    mb_yaw.add_shape_box(body=wall_y, hx=10.0, hy=0.1, hz=4.0)
+    yaw_model = mb_yaw.finalize()
+    yaw_state = yaw_model.state()
+    newton.eval_fk(yaw_model, yaw_model.joint_q, yaw_model.joint_qd, yaw_state)
+
+    lidar_clean = WarpLidarSensor(
+        yaw_model,
         "/vehicle/body/Lidar",
         stage=_mounted_stage(offset=(0.0, 0.0, 0.1), yaw_deg=90.0),
-        channels=1,
-        azimuth_steps=4,
-        fov_v=(0.0, 0.0),
-        min_range=0.0,
+        channels=8,
+        azimuth_steps=16,
+        fov_v=(-10.0, 10.0),
+        min_range=0.3,
+        max_range=50.0,
+        range_noise_sigma=0.0,
+        rate=10.0,
+        acquisition_time=True,
+    )
+    # Column 0 alone hits the +Y wall at y = 4.9 when yaw = +90 deg (ignoring yaw would miss it).
+    col0_hits = lidar_clean._trace_columns(yaw_state, 0, 1)
+    assert len(col0_hits) == 8 and np.allclose(col0_hits[:, 1], 4.9, atol=1e-3)
+
+    # Seeded range noise perturbs returns relative to the noiseless scan and is reproducible.
+    lidar_rot = WarpLidarSensor(
+        yaw_model,
+        "/vehicle/body/Lidar",
+        stage=_mounted_stage(offset=(0.0, 0.0, 0.1), yaw_deg=90.0),
+        channels=8,
+        azimuth_steps=16,
+        fov_v=(-10.0, 10.0),
+        min_range=0.3,
         max_range=50.0,
         range_noise_sigma=0.05,
         seed=7,
@@ -148,38 +224,46 @@ def test_warp_lidar_min_range_zero_noise_yaw_reset_and_optix_bvh(monkeypatch) ->
         acquisition_time=True,
     )
     lidar_rot.out.buffer = lidar_rot.out._allocate()
-    pts_rot = lidar_rot.scan_snapshot(state)
-    wall_rot = pts_rot[(pts_rot[:, 0] > 4.0) & (pts_rot[:, 2] > 0.5)]
-    assert len(wall_rot) == 1
-    assert abs(float(wall_rot[0, 0]) - 4.9) < 0.3
-
-    # Start a rolling sweep, accumulate a partial chunk, then reset and ensure no pre-reset points leak.
-    lidar_rot.sample(state, SimTime(time_ns=0, step_index=0))
-    lidar_rot.sample(state, SimTime(time_ns=50_000_000, step_index=1))
+    clean_pts = lidar_clean.scan_snapshot(yaw_state)
+    noisy_pts = lidar_rot.scan_snapshot(yaw_state)
+    assert noisy_pts.shape == clean_pts.shape and len(noisy_pts) > 8
+    assert not np.allclose(noisy_pts[:, 1], clean_pts[:, 1], atol=1e-3)
+    assert float(np.std(noisy_pts[:, 1] - clean_pts[:, 1])) > 0.01
     lidar_rot.on_reset()
-    assert lidar_rot._chunks == [] and lidar_rot._next_col == 0 and lidar_rot._sweep_start_ns is None
-    lidar_rot.sample(state, SimTime(time_ns=0, step_index=0))
-    lidar_rot.sample(state, SimTime(time_ns=100_000_000, step_index=2))
-    assert lidar_rot.out.buffer.writes == 1
-    # Second revolution wraps cleanly and emits a second PointCloud.
-    lidar_rot.sample(state, SimTime(time_ns=200_000_000, step_index=3))
+    assert np.allclose(lidar_rot.scan_snapshot(yaw_state), noisy_pts)
+
+    # Start a rolling sweep, prove pre-reset chunks actually contain hits, then reset mid-sweep.
+    lidar_rot.sample(yaw_state, SimTime(time_ns=0, step_index=0))
+    lidar_rot.sample(yaw_state, SimTime(time_ns=25_000_000, step_index=1))
+    assert len(lidar_rot._chunks) > 0 and sum(len(c) for c in lidar_rot._chunks) > 0
+    lidar_rot.on_reset()
+    assert lidar_rot._chunks == [] and lidar_rot._total_col == 0 and lidar_rot._sweep_origin_ns is None
+
+    # Complete two revolutions, then reset and confirm the stale PointCloud clears while writes counter stays intact.
+    lidar_rot.sample(yaw_state, SimTime(time_ns=0, step_index=0))
+    lidar_rot.sample(yaw_state, SimTime(time_ns=100_000_000, step_index=2))
+    assert lidar_rot.out.buffer.writes == 1 and lidar_rot.out.read() is not None
+    lidar_rot.sample(yaw_state, SimTime(time_ns=200_000_000, step_index=3))
+    assert lidar_rot.out.buffer.writes == 2 and lidar_rot.out.read() is not None
+    lidar_rot.on_reset()
+    assert lidar_rot.out.read() is None
     assert lidar_rot.out.buffer.writes == 2
 
     # Verify _sync_bvh builds optix_shapes once and refits on later calls.
     calls: list[tuple[str, str]] = []
     lidar_rot.backend = "optix"
-    monkeypatch.setattr(model, "optix_shapes", None, raising=False)
+    monkeypatch.setattr(yaw_model, "optix_shapes", None, raising=False)
     monkeypatch.setattr(
-        model,
+        yaw_model,
         "bvh_build_shapes",
         lambda st, *, backend="warp", **kw: (
             calls.append(("build", backend)),
-            setattr(model, "optix_shapes", object()),
+            setattr(yaw_model, "optix_shapes", object()),
         ),
     )
-    monkeypatch.setattr(model, "bvh_refit_shapes", lambda st, *, backend="warp": calls.append(("refit", backend)))
-    lidar_rot._sync_bvh(state)
-    lidar_rot._sync_bvh(state)
+    monkeypatch.setattr(yaw_model, "bvh_refit_shapes", lambda st, *, backend="warp": calls.append(("refit", backend)))
+    lidar_rot._sync_bvh(yaw_state)
+    lidar_rot._sync_bvh(yaw_state)
     assert calls == [("build", "optix"), ("refit", "optix")]
 
 
@@ -241,6 +325,69 @@ def test_warp_lidar_acquisition_time_rolling_sweep_captures_mid_sweep_motion() -
     assert neg_hit[0] == pytest.approx([-4.9, 0.0, 2.6], abs=1e-3)
 
 
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_exact_cadence_and_boundary_overflow_pose() -> None:
+    """Rolling sweeps obey exact fixed-origin cadence (15 Hz) and trace boundary-crossing overflow at the live pose."""
+    # Exact cadence: at 15 Hz on a 250 Hz (4 ms) loop, the third scan completes at exactly 200 ms (not 204 ms).
+    model, state = _wall_model_and_state()
+    lidar_15 = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=_mounted_stage(offset=(0.0, 0.0, 0.1)),
+        rate=15.0,
+        channels=1,
+        azimuth_steps=16,
+        fov_v=(0.0, 0.0),
+        acquisition_time=True,
+    )
+    lidar_15.out.buffer = lidar_15.out._allocate()
+    emit_times_ms: list[int] = []
+    prev_writes = 0
+    for step in range(52):
+        ms = step * 4
+        lidar_15.sample(state, SimTime(time_ns=ms * 1_000_000, step_index=step))
+        if lidar_15.out.buffer.writes > prev_writes:
+            prev_writes = lidar_15.out.buffer.writes
+            emit_times_ms.append(ms)
+    assert emit_times_ms == [68, 136, 200]
+
+    # Boundary-crossing overflow: at 20 Hz on a 250 Hz loop, the tick at 52 ms finishes rev 0 and covers cols [0, 40)
+    # of rev 1 (1024 cols/rev). Moving the drone after 52 ms must leave those overflow cols at the 52 ms pose.
+    lidar_20 = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=_mounted_stage(offset=(0.0, 0.0, 0.1)),
+        rate=20.0,
+        channels=1,
+        azimuth_steps=1024,
+        fov_v=(0.0, 0.0),
+        acquisition_time=True,
+    )
+    lidar_20.out.buffer = lidar_20.out._allocate()
+    lidar_20.sample(state, SimTime(time_ns=0, step_index=0))
+    lidar_20.sample(state, SimTime(time_ns=48_000_000, step_index=12))
+    assert lidar_20.out.buffer.writes == 0
+    # At 52 ms, drone is at z = 1.5 m (sensor z = 1.6 m); rev 0 emits and rev 1 traces cols [0, 40) including col 0 (+X).
+    lidar_20.sample(state, SimTime(time_ns=52_000_000, step_index=13))
+    assert lidar_20.out.buffer.writes == 1
+    assert lidar_20._total_col == 1064
+    # Climb the drone by +1.0 m BEFORE the 56 ms tick and finish rev 1 at 100 ms.
+    body_q = state.body_q.numpy().copy()
+    body_q[0] = [0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 1.0]
+    state.body_q.assign(body_q)
+    lidar_20.sample(state, SimTime(time_ns=56_000_000, step_index=14))
+    lidar_20.sample(state, SimTime(time_ns=100_000_000, step_index=25))
+    assert lidar_20.out.buffer.writes == 2
+    rev1_pts = lidar_20.out.read().points
+    wall_hits = rev1_pts[(rev1_pts[:, 0] > 4.0) & (rev1_pts[:, 2] > 0.5)]
+    # Cols 0..39 (y in [0, 4.9 * tan(39 * 2*pi / 1024)] ~= [0, 1.20 m]) trace at 52 ms (z = 1.6 m),
+    # while col 40 onward (y > 1.21 m and negative-y tail) trace after the climb (z = 2.6 m).
+    early_hits = wall_hits[(wall_hits[:, 1] >= 0.0) & (wall_hits[:, 1] < 1.21)]
+    late_hits = wall_hits[(wall_hits[:, 1] > 1.21) | (wall_hits[:, 1] < -0.5)]
+    assert len(early_hits) == 40 and np.allclose(early_hits[:, 2], 1.6, atol=1e-3)
+    assert len(late_hits) >= 40 and np.allclose(late_hits[:, 2], 2.6, atol=1e-3)
+
+
 @pytest.mark.gpu
 def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
     """CUDA ray-tracing refits moved obstacles and runs rolling-shutter sweeps without ``ovrtx`` or ``ovstage``."""
@@ -278,11 +425,11 @@ def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
         assert len(moved_wall) >= 8 and np.allclose(moved_wall[:, 0], 7.9, atol=1e-3)
         # on_reset normalizes Warp GPU arrays via as_env_ids.
         lidar.sample(state, SimTime(time_ns=150_000_000, step_index=3))
-        assert lidar._sweep_start_ns is not None
+        assert lidar._sweep_origin_ns is not None
         lidar.on_reset(wp.array([1], dtype=wp.int32, device="cuda:0"))
-        assert lidar._sweep_start_ns is not None
+        assert lidar._sweep_origin_ns is not None
         lidar.on_reset(wp.array([0], dtype=wp.int32, device="cuda:0"))
-        assert lidar._sweep_start_ns is None and lidar._next_col == 0
+        assert lidar._sweep_origin_ns is None and lidar._total_col == 0 and lidar.out.read() is None
         # backend="optix" forwards to Newton's OptiX renderer (runs live if warp_optix installed, else raises).
         optix_model, optix_state = _wall_model_and_state()
         if importlib.util.find_spec("warp_optix") is None:

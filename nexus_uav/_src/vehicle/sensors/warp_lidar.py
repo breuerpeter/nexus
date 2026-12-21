@@ -10,6 +10,7 @@ spinning hardware.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import Any, Literal
 
 import numpy as np
@@ -214,9 +215,11 @@ class WarpLidarSensor(Component):
         self._slice_cache: dict[int, tuple[wp.array, wp.array]] = {}
         self._rng = np.random.default_rng(self.seed)
 
-        self._period_ns = round(1e9 / self.rate) if self.rate > 0.0 else 0
-        self._sweep_start_ns: int | None = None
-        self._next_col = 0
+        rate_frac = Fraction(str(self.rate)) if self.rate > 0.0 else Fraction(0)
+        self._col_num = rate_frac.numerator * self.azimuth_steps
+        self._col_den = rate_frac.denominator * 1_000_000_000
+        self._sweep_origin_ns: int | None = None
+        self._total_col = 0
         self._chunks: list[np.ndarray] = []
         self._snap_start_ns: int | None = None
         self._snap_taken = 0
@@ -226,15 +229,17 @@ class WarpLidarSensor(Component):
         )
 
     def on_reset(self, env_ids: Any = None) -> None:
-        """Reset sweep accumulation, rate counters, and noise generator when environment 0 resets."""
+        """Reset sweep accumulation, held scan value, rate counters, and noise generator when env 0 resets."""
         ids = as_env_ids(env_ids, device="cpu")
         if ids is None or 0 in ids.numpy().tolist():
-            self._sweep_start_ns = None
-            self._next_col = 0
+            self._sweep_origin_ns = None
+            self._total_col = 0
             self._chunks.clear()
             self._snap_start_ns = None
             self._snap_taken = 0
             self._rng = np.random.default_rng(self.seed)
+            if self.out.buffer is not None:
+                self.out.buffer.value = None
 
     def _sync_bvh(self, state: Any) -> None:
         """Build or refit Newton's shape bounding volume hierarchy for ``state`` before tracing."""
@@ -311,7 +316,7 @@ class WarpLidarSensor(Component):
     def sample(self, state: Any, t: Any) -> None:
         """Advance the rolling sweep or shoot a due snapshot, emitting ``PointCloud`` on completion."""
         now_ns = int(t.time_ns)
-        if not self.acquisition_time or self._period_ns == 0:
+        if not self.acquisition_time or self.rate == 0.0:
             elapsed = 0 if self._snap_start_ns is None else now_ns - self._snap_start_ns
             if not due_rule.is_due(elapsed, self._snap_taken, self.rate):
                 return
@@ -321,31 +326,39 @@ class WarpLidarSensor(Component):
             self.out.write(PointCloud(float(t.sim_time), self.scan_snapshot(state)))
             return
 
-        if self._sweep_start_ns is None:
-            self._sweep_start_ns = now_ns
-            self._next_col = 0
+        if self._sweep_origin_ns is None:
+            self._sweep_origin_ns = now_ns
+            self._total_col = 0
             self._chunks.clear()
             return
-        elapsed = now_ns - self._sweep_start_ns
+        elapsed = now_ns - self._sweep_origin_ns
         if elapsed <= 0:
             return
-        target = (
-            self.azimuth_steps
-            if elapsed >= self._period_ns
-            else min(self.azimuth_steps, (elapsed * self.azimuth_steps) // self._period_ns)
-        )
-        if target > self._next_col:
-            pts = self._trace_columns(state, self._next_col, target)
+        target_total = (elapsed * self._col_num) // self._col_den
+        if target_total <= self._total_col:
+            return
+        n_cols = self.azimuth_steps
+        prev_rev, prev_col = divmod(self._total_col, n_cols)
+        new_rev, new_col = divmod(target_total, n_cols)
+        if new_rev == prev_rev:
+            pts = self._trace_columns(state, prev_col, new_col)
             if pts.size > 0:
                 self._chunks.append(pts)
-            self._next_col = target
-        if self._next_col >= self.azimuth_steps:
-            cloud = np.concatenate(self._chunks, axis=0) if self._chunks else np.empty((0, 3), dtype=np.float32)
+        else:
+            if new_rev > prev_rev + 1:
+                cloud = self._trace_columns(state, 0, n_cols)
+            else:
+                tail = self._trace_columns(state, prev_col, n_cols)
+                if tail.size > 0:
+                    self._chunks.append(tail)
+                cloud = np.concatenate(self._chunks, axis=0) if self._chunks else np.empty((0, 3), dtype=np.float32)
             self.out.write(PointCloud(float(t.sim_time), cloud))
             self._chunks.clear()
-            self._next_col = 0
-            next_start = self._sweep_start_ns + self._period_ns
-            self._sweep_start_ns = now_ns if now_ns - next_start >= self._period_ns else next_start
+            if new_col > 0:
+                head = self._trace_columns(state, 0, new_col)
+                if head.size > 0:
+                    self._chunks.append(head)
+        self._total_col = target_total
 
 
 __all__ = ["WarpLidarSensor"]
