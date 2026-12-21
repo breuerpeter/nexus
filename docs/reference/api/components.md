@@ -40,6 +40,13 @@ on CPU or CUDA through Newton's built-in `SensorCamera` without `ovrtx` or Rerun
 
 ::: nexus_uav.WarpCameraSensor
 
+## Warp lidar sensor
+
+Map `NexusLidarAPI` to `WarpLidarSensor` in a `Registry` to ray-trace spinning multi-beam lidar
+point clouds on CPU or CUDA via Newton's `SensorCamera` without an `ovrtx` render stage.
+
+::: nexus_uav.WarpLidarSensor
+
 ## Batched rotor propulsion
 
 `RotorPropulsion` composes the ESC, motor, and propeller Warp kernels over `(num_envs, num_rotors)` tensors for both direct batched stepping and ring execution.

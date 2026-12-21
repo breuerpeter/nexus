@@ -101,6 +101,7 @@ PINNED = [
     "TestCameraSensor",
     "Tick",
     "WarpCameraSensor",
+    "WarpLidarSensor",
     "Waypoints",
     "ensure_image",
     "logger",
