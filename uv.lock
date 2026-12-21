@@ -928,7 +928,7 @@ wheels = [
 
 [[package]]
 name = "nexus-uav"
-version = "0.14.0"
+version = "0.15.0"
 source = { editable = "." }
 dependencies = [
     { name = "newton", extra = ["sim"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
