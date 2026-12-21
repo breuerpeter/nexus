@@ -68,6 +68,7 @@ class ProcessPeer(Peer):
         self._proc: subprocess.Popen[bytes] | None = None
         self._claimed_log: Path | None = None
         self._starting = False
+        self._stop_requested = False
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -121,14 +122,6 @@ class ProcessPeer(Peer):
         poll_interval = _check_timing("ready_poll_interval", self.ready_poll_interval, strictly_positive=True)
         _check_timing("stop_grace", self.stop_grace)
 
-        raw_cmd = self.command()
-        if isinstance(raw_cmd, str | bytes):
-            raise TypeError(f"{label} command() must return a sequence of arguments, not {type(raw_cmd).__name__}")
-        cmd = [str(part) for part in raw_cmd]
-        if not cmd:
-            raise ValueError(f"{label} command() returned an empty argument vector")
-
-        self.dir.mkdir(parents=True, exist_ok=True)
         log_key = self.log_path.resolve()
         with _ACTIVE_LOGS_LOCK:
             if self._starting or self.alive():
@@ -139,26 +132,48 @@ class ProcessPeer(Peer):
             _ACTIVE_LOGS[log_key] = self
             self._claimed_log = log_key
             self._starting = True
+            self._stop_requested = False
 
         try:
+            raw_cmd = self.command()
+            if isinstance(raw_cmd, str | bytes):
+                raise TypeError(f"{label} command() must return a sequence of arguments, not {type(raw_cmd).__name__}")
+            cmd = [str(part) for part in raw_cmd]
+            if not cmd:
+                raise ValueError(f"{label} command() returned an empty argument vector")
+
+            self.dir.mkdir(parents=True, exist_ok=True)
             kwargs = dict(self.popen_kwargs())
             kwargs.setdefault("stdin", subprocess.DEVNULL)
+            with _ACTIVE_LOGS_LOCK:
+                if self._stop_requested:
+                    raise RunError(f"{label} start was cancelled by stop()")
             with open(self.log_path, "wb", buffering=0) as log_file:
                 kwargs["stdout"] = log_file
                 kwargs["stderr"] = subprocess.STDOUT
-                self._proc = subprocess.Popen(cmd, **kwargs)
+                proc = subprocess.Popen(cmd, **kwargs)
+                self._proc = proc
+            with _ACTIVE_LOGS_LOCK:
+                if self._stop_requested:
+                    raise RunError(f"{label} start was cancelled by stop()")
 
             deadline = time.monotonic() + start_timeout
             first_probe = True
             while True:
-                rc = self._proc.poll()
+                with _ACTIVE_LOGS_LOCK:
+                    if self._stop_requested:
+                        raise RunError(f"{label} start was cancelled by stop()")
+                rc = proc.poll()
                 if rc is not None:
                     raise RunError(f"{label} exited with code {rc} before becoming ready; see {self.log_path}")
                 if not first_probe and time.monotonic() > deadline:
                     raise RunError(f"{label} did not become ready within {start_timeout:g}s; see {self.log_path}")
                 first_probe = False
                 if self.ready():
-                    rc = self._proc.poll()
+                    with _ACTIVE_LOGS_LOCK:
+                        if self._stop_requested:
+                            raise RunError(f"{label} start was cancelled by stop()")
+                    rc = proc.poll()
                     if rc is not None:
                         raise RunError(f"{label} exited with code {rc} before becoming ready; see {self.log_path}")
                     if start_timeout > 0.0 and time.monotonic() > deadline:
@@ -168,9 +183,12 @@ class ProcessPeer(Peer):
                 if remaining <= 0:
                     raise RunError(f"{label} did not become ready within {start_timeout:g}s; see {self.log_path}")
                 try:
-                    rc = self._proc.wait(timeout=min(poll_interval, remaining))
+                    rc = proc.wait(timeout=min(poll_interval, remaining))
                 except subprocess.TimeoutExpired:
                     continue
+                with _ACTIVE_LOGS_LOCK:
+                    if self._stop_requested:
+                        raise RunError(f"{label} start was cancelled by stop()")
                 raise RunError(f"{label} exited with code {rc} before becoming ready; see {self.log_path}")
         except BaseException as exc:
             try:
@@ -183,6 +201,11 @@ class ProcessPeer(Peer):
         finally:
             with _ACTIVE_LOGS_LOCK:
                 self._starting = False
+                self._stop_requested = False
+                if self._proc is None and self._claimed_log is not None:
+                    if _ACTIVE_LOGS.get(self._claimed_log) is self:
+                        _ACTIVE_LOGS.pop(self._claimed_log, None)
+                    self._claimed_log = None
 
     def alive(self) -> bool:
         """Return whether the subprocess is still running, without blocking."""
@@ -194,12 +217,19 @@ class ProcessPeer(Peer):
         Keeps the child handle if forced reaping times out so :meth:`alive` stays true and a later :meth:`stop`
         can retry reaping.
         """
-        proc = self._proc
+        with _ACTIVE_LOGS_LOCK:
+            if self._starting:
+                self._stop_requested = True
+                if self._proc is None:
+                    return
+            proc = self._proc
         if proc is None:
             self._release_log_claim()
             return
         if proc.poll() is not None:
-            self._proc = None
+            with _ACTIVE_LOGS_LOCK:
+                if self._proc is proc:
+                    self._proc = None
             self._release_log_claim()
             return
         try:
@@ -218,7 +248,9 @@ class ProcessPeer(Peer):
             except OSError:
                 pass
             proc.wait(timeout=max(grace, 1.0))
-        self._proc = None
+        with _ACTIVE_LOGS_LOCK:
+            if self._proc is proc:
+                self._proc = None
         self._release_log_claim()
 
     def artifacts(self) -> dict[str, str]:
@@ -227,13 +259,15 @@ class ProcessPeer(Peer):
         return {key: str(self.log_path)}
 
     def _release_log_claim(self) -> None:
-        key = self._claimed_log
-        if key is None:
-            return
         with _ACTIVE_LOGS_LOCK:
+            if self._starting:
+                return
+            key = self._claimed_log
+            if key is None:
+                return
             if _ACTIVE_LOGS.get(key) is self:
                 _ACTIVE_LOGS.pop(key, None)
-        self._claimed_log = None
+            self._claimed_log = None
 
     def __enter__(self) -> ProcessPeer:
         return self

@@ -231,6 +231,117 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
         first.stop()
     assert err_holder == []
 
+    # 5b. Calling stop() while start() waits in popen_kwargs() cancels spawning without dropping the log claim early.
+    cancel_entered = threading.Event()
+    cancel_release = threading.Event()
+
+    class _CancelStartPeer(_ScriptPeer):
+        def popen_kwargs(self):
+            cancel_entered.set()
+            cancel_release.wait(timeout=5.0)
+            return {}
+
+    cancelling = _CancelStartPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_cancel")
+    rival_cancel = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_cancel")
+    cancel_errs: list[BaseException] = []
+
+    def _run_cancel() -> None:
+        try:
+            cancelling.start()
+        except BaseException as exc:
+            cancel_errs.append(exc)
+
+    ct = threading.Thread(target=_run_cancel)
+    ct.start()
+    try:
+        assert cancel_entered.wait(timeout=2.0)
+        cancelling.stop()
+        # Claim remains held until the cancelled start() exits; rival can't slip in and collide.
+        with pytest.raises(RunError, match="already in use"):
+            rival_cancel.start()
+    finally:
+        cancel_release.set()
+        ct.join(timeout=5.0)
+    assert len(cancel_errs) == 1 and isinstance(cancel_errs[0], RunError)
+    assert not cancelling.alive()
+    # Once the cancelled start() finishes, a new peer can claim the log path cleanly.
+    rival_cancel.start()
+    rival_cancel.stop()
+
+    # 5c. Calling stop() while subprocess.Popen is in flight cancels and reaps the child before start() returns.
+    popen_entered = threading.Event()
+    popen_release = threading.Event()
+    real_popen = subprocess.Popen
+    spawned_during_cancel: list[subprocess.Popen[bytes]] = []
+
+    def _paused_popen(*args, **kwargs):
+        popen_entered.set()
+        popen_release.wait(timeout=5.0)
+        proc = real_popen(*args, **kwargs)
+        spawned_during_cancel.append(proc)
+        return proc
+
+    popen_peer = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_popen_cancel")
+    popen_errs: list[BaseException] = []
+
+    def _run_popen_cancel() -> None:
+        try:
+            popen_peer.start()
+        except BaseException as exc:
+            popen_errs.append(exc)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", _paused_popen)
+        pt = threading.Thread(target=_run_popen_cancel)
+        pt.start()
+        try:
+            assert popen_entered.wait(timeout=2.0)
+            popen_peer.stop()
+        finally:
+            popen_release.set()
+            pt.join(timeout=5.0)
+    assert len(popen_errs) == 1 and isinstance(popen_errs[0], RunError)
+    assert not popen_peer.alive()
+    assert spawned_during_cancel and spawned_during_cancel[0].poll() is not None
+    # Cancelling start() reaps the child and releases the log claim for later peers.
+    after_cancel = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_popen_cancel")
+    after_cancel.start()
+    after_cancel.stop()
+
+    # 7. Calling stop() while ready() runs raises RunError instead of AttributeError and keeps log claim until exit.
+    ready_entered = threading.Event()
+    ready_release = threading.Event()
+
+    class _SlowReadyPeer(_ScriptPeer):
+        def ready(self) -> bool:
+            ready_entered.set()
+            ready_release.wait(timeout=5.0)
+            return True
+
+    ready_peer = _SlowReadyPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_ready_cancel")
+    ready_errs: list[BaseException] = []
+
+    def _run_ready_cancel() -> None:
+        try:
+            ready_peer.start()
+        except BaseException as exc:
+            ready_errs.append(exc)
+
+    rt = threading.Thread(target=_run_ready_cancel)
+    rt.start()
+    try:
+        assert ready_entered.wait(timeout=2.0)
+        ready_peer.stop()
+        # Rival stays blocked while start() is still unwinding ready().
+        rival_ready = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_ready_cancel")
+        with pytest.raises(RunError, match="already in use"):
+            rival_ready.start()
+    finally:
+        ready_release.set()
+        rt.join(timeout=5.0)
+    assert len(ready_errs) == 1 and isinstance(ready_errs[0], RunError)
+    assert not ready_peer.alive()
+
     # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
     fail_peer = _ScriptPeer(
         "import time; time.sleep(30)",

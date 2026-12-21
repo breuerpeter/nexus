@@ -313,7 +313,7 @@ def test_link_fault_relay_cut_restore_atomicity_timeout_sockets_broken_pipe_and_
             sock.close()
 
 
-def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain():
+def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain(monkeypatch):
     """``shutdown(SHUT_WR)`` waits until ``restore()``, and ``restore()`` returns promptly under heavy datagram load."""
     c_app, c_relay = socket.socketpair()
     s_relay, s_app = socket.socketpair()
@@ -360,8 +360,11 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
         with LinkFaultRelay.udp(server.getsockname()) as relay:
             relay.cut()
             reads = {"n": 0}
+            escape_reader = threading.Event()
 
             def _infinite_reader() -> tuple[bytes, object]:
+                if escape_reader.is_set():
+                    raise BlockingIOError
                 reads["n"] += 1
                 return b"flood", ("127.0.0.1", 9999)
 
@@ -373,7 +376,7 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
             restore_thread.start()
             restore_thread.join(timeout=2.0)
             if restore_thread.is_alive():
-                relay.stop()
+                escape_reader.set()
                 restore_thread.join(timeout=2.0)
                 pytest.fail("restore() hung under a continuously readable datagram source")
             assert reads["n"] > 0
@@ -381,24 +384,36 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
     finally:
         server.close()
 
-    # 3b. A large (> 256 KiB) cut-period byte-stream backlog drains via FIONREAD before restore() resumes.
+    # 3b. A cut-period byte-stream backlog larger than the fallback drain budget drains via FIONREAD before restore() resumes.
+    import array
+    import fcntl
+    import termios
+
+    import nexus_uav._src.peers.relay as relay_mod
+
+    monkeypatch.setattr(relay_mod, "_MIN_RESTORE_DRAIN_BUDGET", 4096)
     s_app, s_relay = socket.socketpair()
     t_relay, t_app = socket.socketpair()
     try:
         s_app.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 524288)
         s_relay.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
         t_app.settimeout(2.0)
-        with LinkFaultRelay(s_relay, t_relay) as relay:
+        # Attach raw integer descriptors so SO_RCVBUF isn't queried and only FIONREAD can expand the 4 KiB budget.
+        with LinkFaultRelay(s_relay.fileno(), t_relay.fileno()) as relay:
             relay.cut()
-            # Stop the worker momentarily from draining s_relay so > 256 KiB sits in s_relay's receive buffer.
-            written_total = 0
-            s_app.settimeout(0.05)
-            try:
-                while written_total < 400_000:
-                    written_total += s_app.send(b"S" * 32768)
-            except TimeoutError:
-                pass
-            s_app.settimeout(2.0)
+            with relay._lock:
+                s_app.settimeout(0.05)
+                try:
+                    for _ in range(24):
+                        s_app.send(b"S" * 8192)
+                except TimeoutError:
+                    pass
+                s_app.settimeout(2.0)
+                queued = array.array("i", [0])
+                fcntl.ioctl(s_relay.fileno(), termios.FIONREAD, queued)
+                # Exceed one 64 KiB read chunk and confirm FIONREAD expands the 4 KiB fallback budget.
+                assert queued[0] > 65536
+                assert relay._drain_budget(0) >= queued[0]
             relay.restore()
             s_app.sendall(b"AFTER-BIG-STREAM")
             assert t_app.recv(64) == b"AFTER-BIG-STREAM"
@@ -406,7 +421,7 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
         for sock in (s_app, s_relay, t_relay, t_app):
             sock.close()
 
-    # 4. Reattaching an overlapping blocking socket after end-of-file keeps it nonblocking and restores on stop().
+    # 4. Natural worker exit restores endpoint modes before reattaching and clears readers so restore() won't block.
     a1, b1 = socket.socketpair()
     a2, b2 = socket.socketpair()
     a3, b3 = socket.socketpair()
@@ -418,13 +433,19 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
         while relay.alive() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert not relay.alive()
+        # Both endpoints restore immediately on natural worker exit, before any re-attach.
+        assert b1.gettimeout() is None
+        assert a2.gettimeout() is None
+        relay.cut()
+        t0 = time.monotonic()
+        relay.restore()  # must not block reading the restored blocking socket
+        assert time.monotonic() - t0 < 1.0
 
         # Reattach overlapping blocking b1 alongside fresh a3: b1 must remain nonblocking while attached.
         relay.attach(b1, a3)
         try:
             assert b1.gettimeout() == 0.0
             assert a3.gettimeout() == 0.0
-            assert a2.gettimeout() is None  # prior non-overlapping endpoint already restored
         finally:
             relay.stop()
         assert b1.gettimeout() is None

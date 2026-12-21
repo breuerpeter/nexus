@@ -176,6 +176,7 @@ nav:
       - reference/api/index.md
       - Simulation: reference/api/simulation.md
       - Components, registry, and peers: reference/api/components.md
+      - Peer and artifact SDK: reference/api/sdk.md
       - Signal types: reference/api/core.md
       - Configuration: reference/api/configuration.md
       - Estimator: reference/api/estimator.md
