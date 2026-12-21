@@ -75,6 +75,9 @@ def test_missing_rerun_names_rerun_extra(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "rerun.blueprint", None)
     monkeypatch.setitem(sys.modules, "rerun.archetypes", None)
     monkeypatch.delitem(sys.modules, "nexus_uav._src.logging.rerun_logging", raising=False)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.logging", raising=False)
+    monkeypatch.delitem(sys.modules["nexus_uav._src"].__dict__, "logging", raising=False)
+    monkeypatch.delitem(nx.__dict__, "RerunRecordingSink", raising=False)
 
     # Every public export resolves on a base install without rerun-sdk.
     for name in nx.__all__:
