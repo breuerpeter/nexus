@@ -155,6 +155,31 @@ class History:
         with self._lock:  # one consistent readback; .numpy() syncs, so it's the last completed tick's rows
             return int(self.counter.numpy()[0]), self.times.numpy(), self.values.numpy()
 
+    def backfill_zeros(self, times: np.ndarray) -> None:
+        """Align a newly tapped history to ``len(times)`` earlier rows filled with zeros."""
+        n = len(times)
+        if n == 0:
+            return
+        with self._lock:
+            full_blocks = n // self.staging
+            val_dtype = self.values.numpy().dtype
+            for b in range(full_blocks):
+                lo, hi = b * self.staging, (b + 1) * self.staging
+                self._blocks.append(
+                    (
+                        times[lo:hi].astype(np.float64, copy=True),
+                        np.zeros((self.staging, self._total_width), dtype=val_dtype),
+                    )
+                )
+            rem = n - full_blocks * self.staging
+            if rem > 0:
+                staged_t = np.zeros(self.staging, dtype=np.float64)
+                staged_t[:rem] = times[full_blocks * self.staging : n]
+                self.times.assign(staged_t)
+                self.values.zero_()
+            self.rows = n
+            self.counter.assign(np.array([n], dtype=np.int32))
+
     def history(self, *, env: int | None = None) -> np.ndarray:
         """Return every row, oldest first, as one structured array: ``t`` then each declared quantity, with the
         value's own type, ``rows["position"][:, 2]``.
@@ -287,7 +312,14 @@ class Recorder:
                 count = max(count, int(history.counter.numpy()[0]))
         return count
 
-    def tap(self, path: str, signal: Signal, *, source: str | None = None) -> History:
+    def tap(
+        self,
+        path: str,
+        signal: Signal,
+        *,
+        source: str | None = None,
+        fields: tuple[tuple[str, int], ...] | None = None,
+    ) -> History:
         """Register the history of a device signal a component writes, keyed ``<path>/<signal>``, and tap its
         buffer: each :meth:`record` copies what the signal holds into the history. The rows read as records
         of ``t`` then the quantities the signal's type declares, with the type's own dtypes.
@@ -296,6 +328,8 @@ class Recorder:
             path: The writer's path below the process root, such as ``vehicle/sensors/imu``.
             signal: The signal, wired: its buffer exists.
             source: The writing class's name, kind metadata for tools.
+            fields: Optional explicit ``(name, width)`` column schema overriding the default derived
+                from ``signal``.
 
         Raises:
             ValueError: The key is already registered.
@@ -308,7 +342,7 @@ class Recorder:
         src = signal.buffer if signal.buffer.ndim == 1 else signal.buffer.flatten()
         h = History(
             width,
-            _quantities(signal, width),
+            _quantities(signal, width) if fields is None else fields,
             staging=self.staging,
             dtype=signal.type,
             num_envs=num_envs,
@@ -316,9 +350,43 @@ class Recorder:
             path=path,
             row=signal.name,
         )
+        if self.rows > 0 and self.histories:
+            ref = next(iter(self.histories.values()))
+            ref_times, _ = ref._rows(0, self.rows)
+            h.backfill_zeros(ref_times)
         self.histories[key] = h
         self._taps.append((h, src))
         return h
+
+    def warm_compile(self, history: History) -> None:
+        """Compile the recorder kernel specialization for ``history.dtype`` outside CUDA graph capture."""
+        device = history.values.device
+        dummy_src = wp.zeros(history._total_width, dtype=history.dtype, device=device)
+        dummy_vals = wp.zeros((1, history._total_width), dtype=history.dtype, device=device)
+        dummy_times = wp.zeros(1, dtype=wp.float64, device=device)
+        dummy_time = wp.zeros(1, dtype=wp.float64, device=device)
+        dummy_counter = wp.zeros(1, dtype=int, device=device)
+        if history._total_width == 1:
+            wp.launch(
+                record_signal,
+                dim=1,
+                inputs=(dummy_src, dummy_time, 1, dummy_vals, dummy_times, dummy_counter),
+                device=device,
+            )
+        else:
+            wp.launch(
+                _record_values,
+                dim=history._total_width,
+                inputs=(dummy_src, 1, dummy_vals, dummy_counter),
+                device=device,
+            )
+            wp.launch(
+                _record_meta,
+                dim=1,
+                inputs=(dummy_time, 1, dummy_times, dummy_counter),
+                device=device,
+            )
+        wp.synchronize()
 
     def record(self, time: wp.array) -> None:
         """The record taps: snapshot every tapped signal into its history, device-only, so the launches join
