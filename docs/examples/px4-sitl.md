@@ -90,7 +90,7 @@ run fetches and builds the PX4 tree the peer pins, and `NEXUS_PX4_SITL_REF` name
 ## Regression gate
 
 `scripts/ci/evaluate_examples.py` runs this example on a GPU box of its own, one box per example,
-in the `gpu-examples` workflow via the shared `gpu-runner.yml`. The box fetches and builds the PX4
+in `.github/workflows/ci.yml` under `gpu-examples-pr` and `gpu-examples-main`, via the shared `gpu-runner.yml`. The box fetches and builds the PX4
 tree from the pin the peer ships, `nexus_uav/_src/peers/px4_sitl/pin.ref`, the way a
 user's first run does, and caches the tree and the `px4-sitl` image under that pin. The script then
 gates the fresh run against `scripts/ci/examples_baselines.json`. It fails if the closed-loop
