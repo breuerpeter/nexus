@@ -168,7 +168,7 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
     sv = importlib.import_module("tests.usd.sensor_vehicle")
     assert sv.BASE.is_file()
 
-    # Role-scoped element and sensor resolution on a PX4 vehicle skips importing PX4/MAVLink and Docker modules.
+    # Role-scoped element and sensor resolution on a PX4 vehicle with a PX4 peer skips importing peer/MAVLink modules.
     monkeypatch.setitem(sys.modules, "docker", None)
     monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4", raising=False)
     monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4.controller", raising=False)
@@ -180,10 +180,15 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
     from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.vehicle.sensors.declared import sensor_specs
 
-    element_specs = resolve_components(sv.BASE, only_roles=frozenset(ELEMENT_ROLES))
+    px4_dir = tmp_path / "px4"
+    px4_dir.mkdir()
+    px4_vehicle = sv.vehicle(px4_dir, px4=True)
+    element_specs = resolve_components(px4_vehicle, only_roles=frozenset(ELEMENT_ROLES))
     assert element_specs
     assert all(spec.role in ELEMENT_ROLES for spec in element_specs)
-    assert isinstance(sensor_specs(sv.BASE), list)
+    assert isinstance(sensor_specs(px4_vehicle), list)
+    assert "nexus_uav._src.peers.px4_sitl.runner" not in sys.modules
+    assert "nexus_uav._src.vehicle.controllers.px4.controller" not in sys.modules
 
     # Role-scoped resolution still rejects malformed non-peer schemas that state no role.
     class _NoRoleComp(Component):
@@ -193,6 +198,43 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
     bad_vehicle = sv.vehicle(tmp_path, body=sv.prim("Bad", "StandInNoRoleAPI"))
     with pytest.raises(ValueError, match="states no role"):
         sensor_specs(bad_vehicle, Registry({"StandInNoRoleAPI": _NoRoleComp}))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_missing_ulog_rrd_fails_before_px4_peer_starts(monkeypatch, tmp_path):
+    """With ``rerun-sdk`` installed and only ``ulog_rrd`` missing, file recording fails before PX4 starts or cleans its store."""
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from tests.usd import sensor_vehicle as sv
+
+    started: list[bool] = []
+
+    class _NoStartPx4(Px4Sitl):
+        def start(self) -> None:
+            started.append(True)
+
+    monkeypatch.setitem(sys.modules, "ulog_rrd", None)
+    px4_tree = tmp_path / "px4"
+    px4_tree.mkdir()
+    (px4_tree / "Makefile").write_text("px4_sitl:\n")
+    veh_dir = tmp_path / "veh"
+    veh_dir.mkdir()
+    vehicle = sv.vehicle(veh_dir, px4=True)
+    launch = LaunchConfig.from_dict(
+        {
+            "vehicle": str(vehicle),
+            "scene": sv.SCENE,
+            "peers": {"px4_sitl": str(px4_tree)},
+            "runtime": {"device": "cpu", "clean": True},
+            "output": {"log": True},
+        }
+    )
+    registry = sv.components(NexusPx4SitlAPI=_NoStartPx4)
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+        L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+    assert started == []
+    assert not (tmp_path / "run").exists()
 
 
 def test_public_sdk_and_rollout_import_without_optional_extras():

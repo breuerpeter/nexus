@@ -393,6 +393,19 @@ class Px4Sitl(ContainerPeer):
         ulogs = sorted(self.dir.glob("**/*.ulg"), key=lambda p: p.stat().st_mtime)
         return {"px4_log": str(self.log_path), "ulog": str(ulogs[-1]) if ulogs else None}
 
+    @classmethod
+    def check_recording(cls, *, log: bool, view: bool) -> None:
+        """Fail before peer startup when file recording needs ``ulog-rrd`` and it isn't installed."""
+        del view
+        if not log:
+            return
+        try:
+            import ulog_rrd  # noqa: F401
+        except ImportError as exc:
+            from nexus_uav._src.core.errors import MissingExtraError
+
+            raise MissingExtraError("merging PX4 ULogs into Rerun recordings needs nexus-uav[rerun]") from exc
+
     def record(
         self,
         rrd: str,
