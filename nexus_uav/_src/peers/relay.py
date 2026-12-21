@@ -59,6 +59,8 @@ class LinkFaultRelay:
         self._cut = False
         self._delay_s = 0.0
         self._drop_rate = 0.0
+        self._rate_bps: float | None = None
+        self._next_send_t = [0.0, 0.0]
         reverse_seed = None if seed is None else seed ^ _REVERSE_SEED_MASK
         self._rng: tuple[random.Random, random.Random] = (random.Random(seed), random.Random(reverse_seed))
         self._queue: list[tuple[float, int, int, bytes, Any]] = []
@@ -212,6 +214,7 @@ class LinkFaultRelay:
             self._pending_dgrams[0].clear()
             self._pending_dgrams[1].clear()
             self._last_due = [0.0, 0.0]
+            self._next_send_t = [0.0, 0.0]
 
     def restore(self) -> None:
         """Discard queued cut-period input from both endpoints (bounded) and resume forwarding."""
@@ -294,6 +297,38 @@ class LinkFaultRelay:
             raise ValueError(f"drop rate must be in [0.0, 1.0], got {rate!r}")
         with self._lock:
             self._drop_rate = float(rate)
+
+    def set_rate_kbps(self, kbps: float | None) -> None:
+        """Limit throughput in each direction to ``kbps`` kilobits per second, or ``None`` for unlimited.
+
+        Args:
+            kbps: Positive finite rate in kilobits per second, or ``None`` to clear rate limiting.
+
+        Raises:
+            ValueError: ``kbps`` is non-positive, boolean, non-numeric, or non-finite.
+        """
+        if kbps is None:
+            with self._lock:
+                self._rate_bps = None
+                self._next_send_t = [0.0, 0.0]
+            return
+        if isinstance(kbps, bool) or not isinstance(kbps, int | float) or not math.isfinite(kbps) or kbps <= 0:
+            raise ValueError(f"rate_kbps must be positive and finite (or None), got {kbps!r}")
+        with self._lock:
+            self._rate_bps = float(kbps) * 1000.0 / 8.0
+            self._next_send_t = [0.0, 0.0]
+
+    @property
+    def rate_kbps(self) -> float | None:
+        """Current per-direction rate limit in kilobits per second, or ``None`` when unlimited."""
+        with self._lock:
+            return None if self._rate_bps is None else self._rate_bps * 8.0 / 1000.0
+
+    @property
+    def is_stream(self) -> bool:
+        """True for byte-stream endpoints (serial/TCP) and False for datagram endpoints (UDP)."""
+        with self._lock:
+            return self._stream
 
     @property
     def is_cut(self) -> bool:
@@ -378,6 +413,7 @@ class LinkFaultRelay:
             self._write_closed = [False, False]
             self._shutdown_sent = [False, False]
             self._last_due = [0.0, 0.0]
+            self._next_send_t = [0.0, 0.0]
             self._readers = readers
             self._handles = handles
             self._stream = stream
@@ -451,8 +487,11 @@ class LinkFaultRelay:
                 if not self._eof[src] and (self._cut or has_room):
                     rlist.append(handles[src])
             if not self._cut:
+                now = time.monotonic()
                 for dst in (0, 1):
                     if self._write_closed[dst]:
+                        continue
+                    if self._rate_bps is not None and now < self._next_send_t[dst]:
                         continue
                     has_pending = bool(self._pending_stream[dst] if stream else self._pending_dgrams[dst])
                     if has_pending:
@@ -534,8 +573,15 @@ class LinkFaultRelay:
                     if stream:
                         buf = self._pending_stream[dst]
                         while buf:
+                            if self._rate_bps is not None and now < self._next_send_t[dst]:
+                                break
+                            if self._rate_bps is not None:
+                                max_bytes = max(1, min(len(buf), int(max(1.0, self._rate_bps * _IDLE_POLL_S))))
+                                chunk = bytes(buf[:max_bytes])
+                            else:
+                                chunk = bytes(buf)
                             try:
-                                written = writers[dst](bytes(buf), None)
+                                written = writers[dst](chunk, None)
                             except BlockingIOError:
                                 break
                             except OSError:
@@ -547,9 +593,14 @@ class LinkFaultRelay:
                                 self._write_closed[dst] = True
                                 break
                             del buf[:written]
+                            if self._rate_bps is not None:
+                                self._next_send_t[dst] = max(now, self._next_send_t[dst]) + written / self._rate_bps
+                                now = time.monotonic()
                     else:
                         q = self._pending_dgrams[dst]
                         while q:
+                            if self._rate_bps is not None and now < self._next_send_t[dst]:
+                                break
                             data, target = q[0]
                             try:
                                 writers[dst](data, target)
@@ -559,6 +610,11 @@ class LinkFaultRelay:
                                 q.popleft()
                                 continue
                             q.popleft()
+                            if self._rate_bps is not None:
+                                self._next_send_t[dst] = (
+                                    max(now, self._next_send_t[dst]) + max(len(data), 1) / self._rate_bps
+                                )
+                                now = time.monotonic()
 
             if stream:
                 if not self._cut:
@@ -587,10 +643,15 @@ class LinkFaultRelay:
             else:
                 done = False
 
+            timeout = _IDLE_POLL_S
+            now_after = time.monotonic()
             if self._queue:
-                timeout = max(0.0, min(_IDLE_POLL_S, self._queue[0][0] - time.monotonic()))
-            else:
-                timeout = _IDLE_POLL_S
+                timeout = max(0.0, min(timeout, self._queue[0][0] - now_after))
+            if self._rate_bps is not None and not self._cut:
+                for dst in (0, 1):
+                    has_pending = bool(self._pending_stream[dst] if stream else self._pending_dgrams[dst])
+                    if has_pending and self._next_send_t[dst] > now_after:
+                        timeout = max(0.0, min(timeout, self._next_send_t[dst] - now_after))
 
         return timeout, done
 

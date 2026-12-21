@@ -139,6 +139,7 @@ class SessionRunner:
         forces: Iterable[Component] = (),
         actuators: Iterable[Component] = (),
         links: Mapping[str, object] | None = None,
+        fault_links: Mapping[str, object] | None = None,
         peers: Iterable[Peer] = (),
         peer_inputs: Iterable[Component] = (),
         connections: Iterable[tuple[Component, str, Component]] | None = None,
@@ -191,6 +192,9 @@ class SessionRunner:
                 sensors require under ``ovrtx``, or a peer's link: the loop hands a component
                 the links of the peers its ``requires`` names when it connects it, and fails a component
                 that requires a peer with no link here. ``None`` holds no link.
+            fault_links: Optional mapping from link name to a faultable relay exposing ``cut``,
+                ``restore``, ``set_delay_ms``, ``set_drop_rate``, and ``set_rate_kbps`` for
+                :meth:`inject`. ``None`` registers no extra links beyond peer-exposed ones.
             peers: The peers the build started for this run, for example the PX4 Software In The
                 Loop (SITL) container. The loop stops each when the run ends, whether it ran out,
                 stopped early or never stepped; it starts none, since a peer boots while the build
@@ -248,6 +252,7 @@ class SessionRunner:
             num_envs=num_envs,
         )
         self.links = dict(links or {})
+        self._explicit_fault_links = dict(fault_links or {})
         self.peers = list(peers)
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
@@ -809,6 +814,45 @@ class SessionRunner:
             prof.close()
             self.run_stats["profile"] = prof.stats()
 
+    def _fault_link_registry(self) -> tuple[dict[str, tuple[Any, int]], tuple[str, ...], dict[str, list[str]]]:
+        """Collect all faultable link relays from explicit mappings and peers exposing ``fault_links()``."""
+        sources: list[Mapping[str, Any]] = [self._explicit_fault_links]
+        for peer in self.peers:
+            fn = getattr(peer, "fault_links", None)
+            if callable(fn):
+                sources.append(fn())
+        relay_names: dict[int, list[str]] = {}
+        relay_objs: dict[int, Any] = {}
+        name_owners: dict[str, list[int]] = {}
+        for mapping in sources:
+            for name, relay in mapping.items():
+                rid = id(relay)
+                relay_objs[rid] = relay
+                names = relay_names.setdefault(rid, [])
+                if name not in names:
+                    names.append(name)
+                owners = name_owners.setdefault(name, [])
+                if rid not in owners:
+                    owners.append(rid)
+
+        canonical: list[str] = []
+        by_id: dict[int, int] = {}
+        aliases: dict[str, tuple[Any, int]] = {}
+        for rid, names in relay_names.items():
+            unique = [n for n in names if len(name_owners[n]) == 1]
+            canon = unique[0] if unique else f"{names[0]}#{len(canonical)}"
+            while canon in canonical:
+                canon = f"{canon}#{len(canonical)}"
+            slot = len(canonical)
+            canonical.append(canon)
+            by_id[rid] = slot
+            for n in unique:
+                aliases[n] = (relay_objs[rid], slot)
+        ambiguous = {
+            name: [canonical[by_id[rid]] for rid in owners] for name, owners in name_owners.items() if len(owners) > 1
+        }
+        return aliases, tuple(canonical), ambiguous
+
     def inject(
         self,
         path: str,
@@ -817,8 +861,75 @@ class SessionRunner:
         bias: Any = None,
         rate: Any = None,
         value: Any = None,
+        delay_ms: float | None = None,
+        loss: float | None = None,
+        rate_kbps: float | None = None,
     ) -> None:
-        """Inject or clear a signal fault on ``path`` starting on the next tick."""
+        """Inject or clear a signal fault or link fault on ``path``."""
+        import math
+
+        if self.engine.tick is None:
+            raise RuntimeError("sim.inject() requires a started run (call sim.start() first)")
+        link_map, canonical, ambiguous = self._fault_link_registry()
+        if path in ambiguous:
+            raise ValueError(f"ambiguous link name {path!r}; specify one of {ambiguous[path]}")
+        if path in link_map:
+            if bias is not None or rate is not None or value is not None:
+                raise ValueError(f"link fault on {path!r} does not accept signal arguments bias=, rate=, or value=")
+            if mode not in ("ok", "off", "degrade"):
+                raise ValueError(f"unknown link fault mode {mode!r}; expected 'ok', 'off', or 'degrade'")
+            relay, slot = link_map[path]
+            if mode == "ok":
+                if delay_ms is not None or loss is not None or rate_kbps is not None:
+                    raise ValueError("link fault mode 'ok' does not accept delay_ms=, loss=, or rate_kbps=")
+                self.engine.record_link_fault(canonical, slot, 0)
+                relay.set_delay_ms(0.0)
+                relay.set_drop_rate(0.0)
+                relay.set_rate_kbps(None)
+                relay.restore()
+            elif mode == "off":
+                if delay_ms is not None or loss is not None or rate_kbps is not None:
+                    raise ValueError("link fault mode 'off' does not accept delay_ms=, loss=, or rate_kbps=")
+                self.engine.record_link_fault(canonical, slot, 1)
+                relay.cut()
+            else:
+                delay_val = 0.0 if delay_ms is None else delay_ms
+                loss_val = 0.0 if loss is None else loss
+                if (
+                    isinstance(delay_val, bool)
+                    or not isinstance(delay_val, int | float)
+                    or not math.isfinite(delay_val)
+                    or delay_val < 0.0
+                ):
+                    raise ValueError(f"delay_ms must be non-negative and finite, got {delay_ms!r}")
+                if (
+                    isinstance(loss_val, bool)
+                    or not isinstance(loss_val, int | float)
+                    or not math.isfinite(loss_val)
+                    or not 0.0 <= loss_val <= 1.0
+                ):
+                    raise ValueError(f"loss must be in [0.0, 1.0], got {loss!r}")
+                if loss_val > 0.0 and getattr(relay, "is_stream", False):
+                    raise ValueError(
+                        f"stream link {path!r} cannot drop bytes (loss={loss!r}); use delay_ms= or rate_kbps="
+                    )
+                if rate_kbps is not None and (
+                    isinstance(rate_kbps, bool)
+                    or not isinstance(rate_kbps, int | float)
+                    or not math.isfinite(rate_kbps)
+                    or rate_kbps <= 0.0
+                ):
+                    raise ValueError(f"rate_kbps must be positive and finite (or None), got {rate_kbps!r}")
+                self.engine.record_link_fault(canonical, slot, 2)
+                relay.set_delay_ms(float(delay_val))
+                relay.set_drop_rate(float(loss_val))
+                relay.set_rate_kbps(None if rate_kbps is None else float(rate_kbps))
+                relay.restore()
+            return
+        if path not in self.engine.signals:
+            raise KeyError(path)
+        if delay_ms is not None or loss is not None or rate_kbps is not None:
+            raise ValueError(f"signal fault on {path!r} does not accept link arguments delay_ms=, loss=, or rate_kbps=")
         self.engine.inject(path, mode, bias=bias, rate=rate, value=value)
 
     def step(self) -> bool:
