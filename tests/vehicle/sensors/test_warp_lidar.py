@@ -1,0 +1,381 @@
+"""Tests for ``WarpLidarSensor`` on CPU and CUDA, including acquisition-time rolling sweeps.
+
+Covers live Bounding Volume Hierarchy (BVH) refitting on CPU and CUDA.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import newton
+import numpy as np
+import pytest
+import warp as wp
+from pxr import Gf, Usd, UsdGeom
+
+import nexus_uav as nx
+from nexus_uav._src.core.schema import SimTime
+from nexus_uav._src.vehicle.sensors.warp_lidar import WarpLidarSensor
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _wall_model_and_state(*, body_pos: tuple[float, float, float] = (0.0, 0.0, 1.5)) -> tuple:
+    """Build a Newton model with a drone body at ``body_pos`` and a vertical wall box at ``x = 5.0``."""
+    mb = newton.ModelBuilder()
+    mb.add_ground_plane()
+    drone = mb.add_body(
+        xform=wp.transform(wp.vec3(*body_pos), wp.quat_identity()),
+        mass=1.0,
+        label="/vehicle/body",
+    )
+    mb.add_shape_box(body=drone, hx=0.1, hy=0.1, hz=0.05)
+    wall = mb.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.5), wp.quat_identity()), mass=0.0, label="/world/wall")
+    mb.add_shape_box(body=wall, hx=0.1, hy=10.0, hz=4.0)
+    gate = mb.add_body(
+        xform=wp.transform(wp.vec3(200.0, 200.0, 1.5), wp.quat_identity()), mass=0.0, label="/world/gate"
+    )
+    mb.add_shape_box(body=gate, hx=0.1, hy=2.0, hz=2.0)
+    model = mb.finalize()
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return model, state
+
+
+def _mounted_stage(offset: tuple[float, float, float] = (0.0, 0.0, 0.0), yaw_deg: float = 0.0) -> Usd.Stage:
+    """Author an in-memory Universal Scene Description (USD) stage with ``/vehicle/body/Lidar``."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    prim = UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar")
+    if any(offset):
+        prim.AddTranslateOp().Set(Gf.Vec3d(*offset))
+    if yaw_deg:
+        prim.AddRotateZOp().Set(float(yaw_deg))
+    return stage
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_snapshot_hits_wall_at_exact_world_plane_and_filters_self_hits() -> None:
+    """Snapshot scan hits the front wall plane at ``x = 4.9`` and filters hits closer than ``min_range``."""
+    model, state = _wall_model_and_state()
+    stage = _mounted_stage(offset=(0.0, 0.0, 0.1))
+    lidar = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=stage,
+        channels=8,
+        azimuth_steps=64,
+        fov_v=(-10.0, 10.0),
+        min_range=0.3,
+        max_range=50.0,
+        acquisition_time=False,
+    )
+    pts = lidar.scan_snapshot(state)
+    assert pts.ndim == 2 and pts.shape[1] == 3 and len(pts) > 0
+
+    # No point should lie inside min_range around the sensor origin (0, 0, 1.6).
+    origin = np.array([0.0, 0.0, 1.6], dtype=np.float32)
+    dists = np.linalg.norm(pts - origin, axis=1)
+    assert float(dists.min()) >= 0.3 - 1e-4
+
+    # Forward beams hit the front face of the wall at x = 4.9 m.
+    wall_hits = pts[(pts[:, 0] > 4.0) & (pts[:, 2] > 0.2)]
+    assert len(wall_hits) >= 8
+    assert np.allclose(wall_hits[:, 0], 4.9, atol=1e-3)
+
+    # Moving the wall and the drone updates BVH transforms with zero stale wall or ghost drone hits.
+    body_q = state.body_q.numpy().copy()
+    body_q[0] = [-2.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]
+    body_q[1] = [10.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]
+    state.body_q.assign(body_q)
+    pts_moved = lidar.scan_snapshot(state)
+    moved_wall = pts_moved[(pts_moved[:, 0] > 9.0) & (pts_moved[:, 2] > 0.2)]
+    assert len(moved_wall) >= 8
+    assert np.allclose(moved_wall[:, 0], 9.9, atol=1e-3)
+    ghost_hits = pts_moved[(pts_moved[:, 0] > -0.5) & (pts_moved[:, 0] < 5.5) & (pts_moved[:, 2] > 0.5)]
+    assert len(ghost_hits) == 0
+
+    # Moving an initially far off-beam obstacle into the beam proves _sync_bvh refreshes BVH bounds.
+    body_q[0] = [0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]
+    body_q[2] = [3.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]
+    state.body_q.assign(body_q)
+    pts_gate = lidar.scan_snapshot(state)
+    gate_hits = pts_gate[(pts_gate[:, 0] > 2.5) & (pts_gate[:, 0] < 3.5) & (pts_gate[:, 2] > 0.2)]
+    assert len(gate_hits) >= 8
+    assert np.allclose(gate_hits[:, 0], 2.9, atol=1e-3)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_min_range_zero_noise_yaw_reset_and_optix_bvh(monkeypatch) -> None:
+    """Covers min_range=0 miss filtering, range noise, mount yaw, mid-sweep reset, cloned body, and optix BVH."""
+    # min_range=0.0 on a zero-shape scene must emit zero points (clear_depth=-1 filters misses).
+    mb_empty = newton.ModelBuilder()
+    mb_empty.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.5), wp.quat_identity()), mass=1.0, label="/env_0/vehicle/body"
+    )
+    empty_model = mb_empty.finalize()
+    empty_state = empty_model.state()
+    lidar_empty = WarpLidarSensor(
+        empty_model,
+        "/vehicle/body/Lidar",
+        channels=2,
+        azimuth_steps=8,
+        min_range=0.0,
+        max_range=50.0,
+        rate=0.0,
+        acquisition_time=False,
+    )
+    assert len(lidar_empty.scan_snapshot(empty_state)) == 0
+
+    # Mount yaw (+90 deg) rotates beam column 0 (+X sensor) onto world +Y, so column 3 (-Y sensor) hits the +X wall.
+    model, state = _wall_model_and_state()
+    lidar_rot = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=_mounted_stage(offset=(0.0, 0.0, 0.1), yaw_deg=90.0),
+        channels=1,
+        azimuth_steps=4,
+        fov_v=(0.0, 0.0),
+        min_range=0.0,
+        max_range=50.0,
+        range_noise_sigma=0.05,
+        seed=7,
+        rate=10.0,
+        acquisition_time=True,
+    )
+    lidar_rot.out.buffer = lidar_rot.out._allocate()
+    pts_rot = lidar_rot.scan_snapshot(state)
+    wall_rot = pts_rot[(pts_rot[:, 0] > 4.0) & (pts_rot[:, 2] > 0.5)]
+    assert len(wall_rot) == 1
+    assert abs(float(wall_rot[0, 0]) - 4.9) < 0.3
+
+    # Start a rolling sweep, accumulate a partial chunk, then reset and ensure no pre-reset points leak.
+    lidar_rot.sample(state, SimTime(time_ns=0, step_index=0))
+    lidar_rot.sample(state, SimTime(time_ns=50_000_000, step_index=1))
+    lidar_rot.on_reset()
+    assert lidar_rot._chunks == [] and lidar_rot._next_col == 0 and lidar_rot._sweep_start_ns is None
+    lidar_rot.sample(state, SimTime(time_ns=0, step_index=0))
+    lidar_rot.sample(state, SimTime(time_ns=100_000_000, step_index=2))
+    assert lidar_rot.out.buffer.writes == 1
+    # Second revolution wraps cleanly and emits a second PointCloud.
+    lidar_rot.sample(state, SimTime(time_ns=200_000_000, step_index=3))
+    assert lidar_rot.out.buffer.writes == 2
+
+    # Verify _sync_bvh builds optix_shapes once and refits on later calls.
+    calls: list[tuple[str, str]] = []
+    lidar_rot.backend = "optix"
+    monkeypatch.setattr(model, "optix_shapes", None, raising=False)
+    monkeypatch.setattr(
+        model,
+        "bvh_build_shapes",
+        lambda st, *, backend="warp", **kw: (
+            calls.append(("build", backend)),
+            setattr(model, "optix_shapes", object()),
+        ),
+    )
+    monkeypatch.setattr(model, "bvh_refit_shapes", lambda st, *, backend="warp": calls.append(("refit", backend)))
+    lidar_rot._sync_bvh(state)
+    lidar_rot._sync_bvh(state)
+    assert calls == [("build", "optix"), ("refit", "optix")]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_acquisition_time_rolling_sweep_captures_mid_sweep_motion() -> None:
+    """Rolling-shutter acquisition traces azimuth slices at each tick's live pose before emitting the full scan."""
+    # Place walls on both +X (x = 4.9) and -X (x = -4.9) so azimuth 0 hits +X and azimuth pi hits -X.
+    mb = newton.ModelBuilder()
+    drone = mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.5), wp.quat_identity()), mass=1.0, label="/vehicle/body")
+    mb.add_shape_box(body=drone, hx=0.05, hy=0.05, hz=0.05)
+    for x_pos, name in ((5.0, "/world/wall_pos"), (-5.0, "/world/wall_neg")):
+        w = mb.add_body(xform=wp.transform(wp.vec3(x_pos, 0.0, 1.5), wp.quat_identity()), mass=0.0, label=name)
+        mb.add_shape_box(body=w, hx=0.1, hy=10.0, hz=4.0)
+    model = mb.finalize()
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+
+    stage = _mounted_stage(offset=(0.0, 0.0, 0.1))
+    lidar = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=stage,
+        rate=10.0,
+        channels=1,
+        azimuth_steps=4,  # columns: 0 -> +X, 1 -> +Y, 2 -> -X, 3 -> -Y
+        fov_v=(0.0, 0.0),
+        min_range=0.3,
+        max_range=50.0,
+        acquisition_time=True,
+    )
+    lidar.out.buffer = lidar.out._allocate()
+
+    # Start revolution at t = 0.0 s with drone at z = 1.5 m.
+    lidar.sample(state, SimTime(time_ns=0, step_index=0))
+    assert lidar.out.buffer.writes == 0
+
+    # At t = 25 ms, trace col 0 (+X wall) while drone is at z = 1.5 m.
+    lidar.sample(state, SimTime(time_ns=25_000_000, step_index=1))
+    assert lidar.out.buffer.writes == 0
+
+    # Climb the drone by +1.0 m to z = 2.5 m mid-sweep before the -X column traces.
+    body_q = state.body_q.numpy().copy()
+    body_q[0] = [0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 1.0]
+    state.body_q.assign(body_q)
+
+    # At t = 75 ms, trace cols 1..2 (-X wall) while drone is at z = 2.5 m.
+    lidar.sample(state, SimTime(time_ns=75_000_000, step_index=2))
+    assert lidar.out.buffer.writes == 0
+
+    # At t = 100 ms, finish revolution and emit one PointCloud carrying both acquisition poses.
+    lidar.sample(state, SimTime(time_ns=100_000_000, step_index=3))
+    assert lidar.out.buffer.writes == 1
+    cloud = lidar.out.read()
+    assert cloud.time == pytest.approx(0.1)
+    pos_hit = cloud.points[cloud.points[:, 0] > 0.0]
+    neg_hit = cloud.points[cloud.points[:, 0] < 0.0]
+    assert len(pos_hit) == 1 and len(neg_hit) == 1
+    assert pos_hit[0] == pytest.approx([4.9, 0.0, 1.6], abs=1e-3)
+    assert neg_hit[0] == pytest.approx([-4.9, 0.0, 2.6], abs=1e-3)
+
+
+@pytest.mark.gpu
+def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
+    """CUDA ray-tracing refits moved obstacles and runs rolling-shutter sweeps without ``ovrtx`` or ``ovstage``."""
+    with wp.ScopedDevice("cuda"):
+        model, state = _wall_model_and_state()
+        lidar = WarpLidarSensor(
+            model,
+            "/vehicle/body/Lidar",
+            stage=_mounted_stage(offset=(0.0, 0.0, 0.1)),
+            rate=10.0,
+            channels=8,
+            azimuth_steps=64,
+            fov_v=(-10.0, 10.0),
+            acquisition_time=True,
+        )
+        lidar.out.buffer = lidar.out._allocate()
+        lidar.sample(state, SimTime(time_ns=0, step_index=0))
+        lidar.sample(state, SimTime(time_ns=50_000_000, step_index=1))
+        body_q = state.body_q.numpy().copy()
+        body_q[1] = [8.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]
+        state.body_q.assign(body_q)
+        lidar.sample(state, SimTime(time_ns=100_000_000, step_index=2))
+        assert lidar.out.buffer.writes == 1
+        pts = lidar.out.read().points
+        wall_hits = pts[(pts[:, 0] > 4.0) & (pts[:, 2] > 0.2)]
+        assert len(wall_hits) >= 8
+        # Rolling sweep captures pre-move wall hits at x = 4.9 and post-move wall hits at x = 7.9 in one cloud.
+        assert np.any(np.isclose(wall_hits[:, 0], 4.9, atol=1e-3))
+        assert np.any(np.isclose(wall_hits[:, 0], 7.9, atol=1e-3))
+        # A full snapshot after the wall moves hits only x = 7.9.
+        snap = lidar.scan_snapshot(state)
+        moved_wall = snap[(snap[:, 0] > 4.0) & (snap[:, 2] > 0.2)]
+        assert len(moved_wall) >= 8 and np.allclose(moved_wall[:, 0], 7.9, atol=1e-3)
+        # on_reset normalizes Warp GPU arrays via as_env_ids.
+        lidar.sample(state, SimTime(time_ns=150_000_000, step_index=3))
+        assert lidar._sweep_start_ns is not None
+        lidar.on_reset(wp.array([1], dtype=wp.int32, device="cuda:0"))
+        assert lidar._sweep_start_ns is not None
+        lidar.on_reset(wp.array([0], dtype=wp.int32, device="cuda:0"))
+        assert lidar._sweep_start_ns is None and lidar._next_col == 0
+        # backend="optix" forwards to Newton's OptiX renderer (runs live if warp_optix installed, else raises).
+        optix_model, optix_state = _wall_model_and_state()
+        if importlib.util.find_spec("warp_optix") is None:
+            with pytest.raises(RuntimeError, match=r"newton\[optix\]"):
+                WarpLidarSensor(
+                    optix_model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16, backend="optix"
+                )
+        else:
+            optix_lidar = WarpLidarSensor(
+                optix_model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16, backend="optix"
+            )
+            optix_pts = optix_lidar.scan_snapshot(optix_state)
+            assert len(optix_pts) > 0
+    assert "ovrtx" not in sys.modules
+    assert "ovstage" not in sys.modules
+
+
+_SIM_CPU_WARP_LIDAR = """
+import importlib.util
+import json, sys, numpy as np
+from pathlib import Path
+from nexus_uav import PointCloud, Registry, Sim, WarpLidarSensor
+from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from tests.usd import sensor_vehicle as sv
+tmp = Path(sys.argv[1])
+vehicle = sv.vehicle(
+    tmp,
+    sv.prim("Lidar", "NexusLidarAPI", "float nexus:rate = 25.0", kind="OmniLidar", translate=(0.0, 0.0, 0.1)),
+    px4=True,
+)
+class _Sink:
+    def __init__(self): self.frames = []
+    def on_start(self, *, settings=None, sensors=()): pass
+    def write_block(self, histories, start, stop=None): pass
+    def log_frame(self, path, frame, *, metadata=None): self.frames.append((path, frame))
+    def on_stop(self, *, stats=None, sim_time=None): pass
+    def artifacts(self): return {}
+sink = _Sink()
+reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusLidarAPI": WarpLidarSensor})
+with Sim(vehicle, scene=sv.SCENE, device="cpu", log=False, sink=sink, registry=reg, run_dir=tmp / "run", max_steps=40) as sim:
+    sim.run()
+    cloud = sim.read("vehicle/sensors/lidar/lidar")
+forbidden = ("ovnewton", "ovrtx", "ovstage", "rerun", "nexus_uav._src.vehicle.sensors.rtx")
+loaded = sorted(m for m in sys.modules if any(m == f or m.startswith(f + ".") for f in forbidden))
+ok = isinstance(cloud, PointCloud) and cloud.points.ndim == 2 and cloud.points.shape[1] == 3 and len(sink.frames) >= 1
+print("RESULT:" + json.dumps({"loaded": loaded, "frames": len(sink.frames), "points": int(len(cloud.points)), "ok": bool(ok)}))
+"""
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_sim_flies_lidar_vehicle_on_cpu_with_warp_lidar_and_zero_rtx_or_rerun(tmp_path) -> None:
+    """End-to-end ``Sim`` runs a ``NexusLidarAPI`` vehicle with ``WarpLidarSensor`` on CPU and loads zero RTX or Rerun."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _SIM_CPU_WARP_LIDAR, str(tmp_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(next(line for line in proc.stdout.splitlines() if line.startswith("RESULT:"))[7:])
+    assert payload["loaded"] == []
+    assert payload["frames"] >= 1
+    assert payload["ok"] is True
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_validation_and_public_export() -> None:
+    """Invalid and non-finite parameters raise ``ValueError`` and ``WarpLidarSensor`` exports lazily."""
+    assert nx.WarpLidarSensor is WarpLidarSensor
+    model, _state = _wall_model_and_state()
+    with pytest.raises(ValueError, match="finalized Newton model"):
+        WarpLidarSensor(None, "/vehicle/body/Lidar")
+    with pytest.raises(ValueError, match="channels and azimuth_steps"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", channels=0)
+    with pytest.raises(ValueError, match="fov_v"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", fov_v=(10.0, -10.0))
+    with pytest.raises(ValueError, match="fov_v"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", fov_v=(float("nan"), 10.0))
+    with pytest.raises(ValueError, match="min_range"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", min_range=5.0, max_range=5.0)
+    with pytest.raises(ValueError, match="min_range"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", min_range=float("nan"), max_range=10.0)
+    with pytest.raises(ValueError, match="range_noise_sigma"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", range_noise_sigma=float("nan"))
+    with pytest.raises(ValueError, match="rate"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", rate=float("inf"))
+    with pytest.raises(ValueError, match="backend"):
+        WarpLidarSensor(model, "/vehicle/body/Lidar", backend="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="isn't a rigid body"):
+        WarpLidarSensor(model, "/vehicle/missing/Lidar")
+    with pytest.raises(ValueError, match="prim not found on stage"):
+        WarpLidarSensor(model, "/vehicle/body/MissingLidar", stage=_mounted_stage())
+    # Exact parent match wins even when a cloned sibling sits earlier in body_label.
+    mb_order = newton.ModelBuilder()
+    mb_order.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body")
+    mb_order.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    order_lidar = WarpLidarSensor(mb_order.finalize(), "/quad/body/Lidar", channels=4, azimuth_steps=16)
+    assert order_lidar.body == 1
