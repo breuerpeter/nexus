@@ -58,13 +58,20 @@ def _apply_value(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     set_val: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
 ):
     """Apply ``ok``, ``off``, ``stuck``, or ``set`` on any non-timed device signal."""
     k = wp.tid()
     m = modes[slot]
-    if has_writer != 0 or m == 0:
+    if has_writer != 0:
         clean[k] = buf[k]
+    elif m == 0:
+        if restore[k] != 0:
+            buf[k] = clean[k]
+            restore[k] = 0
+        else:
+            clean[k] = buf[k]
     if m == 1 or m == 2:
         buf[k] = latched[k]
     elif m == 4:
@@ -79,13 +86,21 @@ def _apply_timed(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
 ):
     """Apply ``ok``, ``off``, or ``stuck`` on any Warp struct with a ``time`` field."""
     k = wp.tid()
     m = modes[slot]
     sample = buf[k]
-    if has_writer != 0 or m == 0:
+    if has_writer != 0:
         clean[k] = sample
+    elif m == 0:
+        if restore[k] != 0:
+            sample = clean[k]
+            buf[k] = sample
+            restore[k] = 0
+        else:
+            clean[k] = sample
     else:
         sample = clean[k]
     if m == 1:
@@ -104,6 +119,7 @@ def _apply_gps(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     t_start: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     bias: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     rate: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
@@ -112,8 +128,15 @@ def _apply_gps(
     k = wp.tid()
     m = modes[slot]
     sample = buf[k]
-    if has_writer != 0 or m == 0:
+    if has_writer != 0:
         clean[k] = sample
+    elif m == 0:
+        if restore[k] != 0:
+            sample = clean[k]
+            buf[k] = sample
+            restore[k] = 0
+        else:
+            clean[k] = sample
     else:
         sample = clean[k]
     if m == 1:
@@ -144,6 +167,7 @@ def _apply_float_value(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     sim_time: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     t_start: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     bias: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
@@ -153,8 +177,14 @@ def _apply_float_value(
     """Apply ``ok``, ``off``, ``stuck``, ``offset``, or ``set`` on a scalar float device signal."""
     k = wp.tid()
     m = modes[slot]
-    if has_writer != 0 or m == 0:
+    if has_writer != 0:
         clean[k] = buf[k]
+    elif m == 0:
+        if restore[k] != 0:
+            buf[k] = clean[k]
+            restore[k] = 0
+        else:
+            clean[k] = buf[k]
     if m == 1 or m == 2:
         buf[k] = latched[k]
     elif m == 3:
@@ -294,13 +324,14 @@ class _DeviceFaultSlot:
         wp.copy(self.clean, self.flat_buf)
         wp.copy(self.latched, self.flat_buf)
         self._t_start = wp.zeros(1, dtype=wp.float64, device=self.device)
+        self._restore = wp.zeros(self.size, dtype=wp.int32, device=self.device)
         self._bias: wp.array | None = None
         self._rate: wp.array | None = None
         self._set_val: wp.array | None = None
         self._mode_code = FAULT_OK
 
         has_w = 1 if has_writer else 0
-        base = (self.flat_buf, self.clean, self.latched, modes_flat, slot_index, has_w)
+        base = (self.flat_buf, self.clean, self.latched, modes_flat, slot_index, has_w, self._restore)
         spec = _OFFSET_SPECS.get(signal.type)
         if spec is not None:
             w = len(spec.fields)
@@ -339,12 +370,16 @@ class _DeviceFaultSlot:
         wp.synchronize()
 
     def apply_parsed(self, parsed: ParsedFault, now: float) -> None:
-        """Write checked fault parameters into device arrays."""
+        """Write checked fault parameters into device arrays, deferring writerless ``ok`` restore to the next tick."""
         if not self.has_writer:
             if self._mode_code == FAULT_OK and parsed.mode_code != FAULT_OK:
-                wp.copy(self.clean, self.flat_buf)
+                # Only refresh clean from buf if no prior fault->ok restore is still pending on device.
+                if int(self._restore.numpy()[0]) == 0:
+                    wp.copy(self.clean, self.flat_buf)
+                else:
+                    self._restore.zero_()
             elif self._mode_code != FAULT_OK and parsed.mode_code == FAULT_OK:
-                wp.copy(self.flat_buf, self.clean)
+                self._restore.fill_(1)
         if parsed.mode_code == FAULT_OFFSET:
             assert self._bias is not None and self._rate is not None
             assert parsed.bias is not None and parsed.rate is not None
@@ -354,7 +389,7 @@ class _DeviceFaultSlot:
         elif parsed.mode_code == FAULT_SET:
             assert self._set_val is not None and parsed.value is not None
             self._set_val.assign(parsed.value)
-        elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+        elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self._mode_code:
             wp.copy(self.latched, self.clean)
         self._mode_code = parsed.mode_code
 
@@ -387,6 +422,7 @@ class _HostFaultSlot:
         self._emitted_value = self.latched_value
         self._last_out_writes = buf.writes
         self.mode_code = FAULT_OK
+        self._mode_dirty = False
         self.pre_stage: Stage | None = None
         self.post_stage = Stage(f"fault_apply:{path}", "host", lambda _tick: self._run_apply())
 
@@ -396,12 +432,16 @@ class _HostFaultSlot:
         if wrote:
             self.clean_value = _snapshot_host_value(buf.value)
             self.clean_writes += 1
+        dirty = self._mode_dirty
+        self._mode_dirty = False
         if self.mode_code == FAULT_OK:
-            buf.value, buf.writes = _snapshot_host_value(self.clean_value), self.clean_writes
-            self._emitted_value = self.clean_value
+            if wrote or dirty:
+                buf.value, buf.writes = _snapshot_host_value(self.clean_value), self.clean_writes
+                self._emitted_value = self.clean_value
         elif self.mode_code == FAULT_OFF:
-            buf.value, buf.writes = _snapshot_host_value(self.latched_value), self.latched_writes
-            self._emitted_value = self.latched_value
+            if wrote or dirty:
+                buf.value, buf.writes = _snapshot_host_value(self.latched_value), self.latched_writes
+                self._emitted_value = self.latched_value
         elif self.mode_code == FAULT_STUCK:
             if self.latched_value is None:
                 if wrote and self.clean_value is not None:
@@ -409,9 +449,9 @@ class _HostFaultSlot:
                     self.latched_writes = self.clean_writes
                     self._emitted_value = self.latched_value
                     buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
-                else:
+                elif wrote or dirty:
                     buf.value, buf.writes = None, self.latched_writes
-            else:
+            elif wrote or dirty:
                 if (
                     wrote
                     and self.clean_value is not None
@@ -423,9 +463,11 @@ class _HostFaultSlot:
         self._last_out_writes = buf.writes
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:
-        if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+        if parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self.mode_code:
             self.latched_value, self.latched_writes = _snapshot_host_value(self.clean_value), self.clean_writes
             self._emitted_value = self.latched_value
+        if parsed.mode_code != self.mode_code:
+            self._mode_dirty = True
         self.mode_code = parsed.mode_code
 
 
@@ -449,6 +491,31 @@ class FaultTable:
         sig = Signal("active", wp.int32, shape=(1, len(self.paths)))
         sig.buffer = self.modes
         return sig
+
+    def preload(self, signals: dict[str, Signal], writers: dict[str, Any], *, recorder: Any = None) -> None:
+        """Warm-compile fault kernel specializations and recorder tap before the run starts."""
+        seen: set[tuple[Any, bool]] = set()
+        for path, writer in writers.items():
+            sig = signals[path]
+            if not sig.device:
+                continue
+            key = (sig.type, writer is not None)
+            if key in seen:
+                continue
+            seen.add(key)
+            dummy = Signal(sig.name, sig.type, shape=(1,))
+            dummy.buffer = wp.zeros((1,), dtype=sig.type, device=self.device)
+            slot = _DeviceFaultSlot(
+                f"preload:{path}",
+                dummy,
+                0,
+                self._modes_flat,
+                self._sim_time,
+                has_writer=writer is not None,
+            )
+            slot.warm_compile()
+        if recorder is not None:
+            recorder.warm_compile_dtype(wp.int32, width=len(self.paths), device=self.device)
 
     def attach(self, path: str, signal: Signal, *, has_writer: bool) -> tuple[_DeviceFaultSlot | _HostFaultSlot, bool]:
         """Return the fault slot for ``path``, creating and warm-compiling it on first fault."""

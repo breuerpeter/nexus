@@ -322,12 +322,19 @@ class SessionRunner:
         """Flush ``[start, stop)`` to the active sink, backfilling ``[0, start)`` for any late-tapped histories."""
         assert self.sink is not None and self.recorder is not None
         histories = self.recorder.histories
+        late_err: Exception | None = None
         if start > 0:
             late = {k: h for k, h in histories.items() if k not in self._written_keys}
             if late:
-                self.sink.write_block(late, 0, start)
+                self._written_keys.update(late)
+                try:
+                    self.sink.write_block(late, 0, start)
+                except Exception as exc:
+                    late_err = exc
         self._written_keys.update(histories)
         self.sink.write_block(histories, start, stop)
+        if late_err is not None:
+            raise late_err
 
     def _flush_block(self, block: tuple[int, int] | None) -> None:
         """Write a drained recorder staging block to the active recording sink under held interrupts."""

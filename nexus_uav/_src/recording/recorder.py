@@ -365,12 +365,23 @@ class Recorder:
         src = signal.buffer if signal.buffer.ndim == 1 else signal.buffer.flatten()
         resolved_fields = _quantities(signal, width) if fields is None else fields
         if fields is not None and wp.types.type_is_struct(signal.type):
-            struct_names = set(np.dtype(signal.type.numpy_dtype()).names or ())
-            unknown = [name for name, _ in fields if name not in struct_names]
-            if unknown:
-                raise ValueError(
-                    f"unknown structured field override {unknown!r}; expected subset of {sorted(struct_names)}"
-                )
+            struct_dtype = np.dtype(signal.type.numpy_dtype())
+            expected = {
+                name: int(np.prod(struct_dtype[name].shape, dtype=int)) * width for name in struct_dtype.names or ()
+            }
+            seen_names: set[str] = set()
+            for name, field_width in fields:
+                if name in seen_names:
+                    raise ValueError(f"duplicate structured field override {name!r}")
+                seen_names.add(name)
+                if name not in expected:
+                    raise ValueError(
+                        f"unknown structured field override {name!r}; expected subset of {sorted(expected)}"
+                    )
+                if int(field_width) != expected[name]:
+                    raise ValueError(
+                        f"structured field override {name!r} has width {field_width}, expected {expected[name]}"
+                    )
         h = History(
             width,
             resolved_fields,
@@ -394,35 +405,40 @@ class Recorder:
         self._taps.append((h, src))
         return h
 
-    def warm_compile(self, history: History) -> None:
-        """Compile the recorder kernel specialization for ``history.dtype`` outside CUDA graph capture."""
-        device = history.values.device
-        dummy_src = wp.zeros(history._total_width, dtype=history.dtype, device=device)
-        dummy_vals = wp.zeros((1, history._total_width), dtype=history.dtype, device=device)
-        dummy_times = wp.zeros(1, dtype=wp.float64, device=device)
-        dummy_time = wp.zeros(1, dtype=wp.float64, device=device)
-        dummy_counter = wp.zeros(1, dtype=int, device=device)
-        if history._total_width == 1:
+    def warm_compile_dtype(self, dtype: Any, *, width: int = 1, device: Any = None) -> None:
+        """Compile the recorder kernel specialization for ``(dtype, width)`` outside CUDA graph capture."""
+        dev = wp.get_device(device)
+        total = max(int(width), 1)
+        dummy_src = wp.zeros(total, dtype=dtype, device=dev)
+        dummy_vals = wp.zeros((1, total), dtype=dtype, device=dev)
+        dummy_times = wp.zeros(1, dtype=wp.float64, device=dev)
+        dummy_time = wp.zeros(1, dtype=wp.float64, device=dev)
+        dummy_counter = wp.zeros(1, dtype=int, device=dev)
+        if total <= 64:
             wp.launch(
                 record_signal,
                 dim=1,
                 inputs=(dummy_src, dummy_time, 1, dummy_vals, dummy_times, dummy_counter),
-                device=device,
+                device=dev,
             )
         else:
             wp.launch(
                 _record_values,
-                dim=history._total_width,
+                dim=total,
                 inputs=(dummy_src, 1, dummy_vals, dummy_counter),
-                device=device,
+                device=dev,
             )
             wp.launch(
                 _record_meta,
                 dim=1,
                 inputs=(dummy_time, 1, dummy_times, dummy_counter),
-                device=device,
+                device=dev,
             )
-        wp.synchronize()
+        wp.synchronize_device(dev)
+
+    def warm_compile(self, history: History) -> None:
+        """Compile the recorder kernel specialization for ``history.dtype`` outside CUDA graph capture."""
+        self.warm_compile_dtype(history.dtype, width=history._total_width, device=history.values.device)
 
     def record(self, time: wp.array) -> None:
         """The record taps: snapshot every tapped signal into its history, device-only, so the launches join
@@ -436,7 +452,7 @@ class Recorder:
             return
         for h, src in self._taps:
             device = h.values.device
-            if h._total_width == 1:
+            if h._total_width <= 64:
                 wp.launch(
                     record_signal,
                     dim=1,

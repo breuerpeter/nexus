@@ -340,12 +340,14 @@ def test_host_camera_signal_off_and_stuck() -> None:
         sim.step()
         assert int(sim.read(cam_path).pixels[0, 0, 0]) == orig_val
 
-        # Cleared writerless signals preserve host Signal.write updates across ticks and future faults.
+        # Cleared writerless signals defer restore to the next tick and preserve later Signal.write updates.
         bus_path = "vehicle/commands/esc/bus_voltage"
         sim.inject(bus_path, "set", value=10.0)
         sim.step()
         assert float(sim.read(bus_path)) == pytest.approx(10.0, abs=1e-5)
         sim.inject(bus_path, "ok")
+        # Next-tick contract: before stepping, the buffer still reflects the prior tick's faulted value.
+        assert float(sim.read(bus_path)) == pytest.approx(10.0, abs=1e-5)
         sim.step()
         assert float(sim.read(bus_path)) == pytest.approx(22.2, abs=1e-5)
         sim._orch.engine.signals[bus_path].write(np.array([20.0], dtype=np.float32))
@@ -355,6 +357,7 @@ def test_host_camera_signal_off_and_stuck() -> None:
         sim.step()
         assert float(sim.read(bus_path)) == pytest.approx(18.0, abs=1e-5)
         sim.inject(bus_path, "ok")
+        assert float(sim.read(bus_path)) == pytest.approx(18.0, abs=1e-5)
         sim.step()
         assert float(sim.read(bus_path)) == pytest.approx(20.0, abs=1e-5)
 
@@ -493,3 +496,197 @@ def test_mid_run_cuda_graph_recapture_multi_segment_bus_and_host_camera() -> Non
             s_ok = sim.read(gps_path)
             assert s_ok.time > t_frozen
             assert s_ok.alt == pytest.approx(100.0 + 2.0 * s_ok.time, abs=1e-4)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_host_identity_preserved_unhashable_stage_capture_rollback_and_sink_prefix_errors(monkeypatch) -> None:
+    """Covers host object identity across idle ticks, unhashable Stage callables, capture rollback, failed prefix flush, and struct overrides."""
+    import dataclasses
+
+    @dataclasses.dataclass
+    class _MutableStageFn:
+        count: int = 0
+
+        def __call__(self, _tick) -> None:
+            self.count += 1
+
+    class _OnceWriter(Component):
+        name = "plan"
+
+        def __init__(self) -> None:
+            self.out = Signal("ref", object)
+            self._wrote = False
+            self._fn = _MutableStageFn()
+
+        def stages(self) -> list[Stage]:
+            def _run(tick) -> None:
+                self._fn(tick)
+                if not self._wrote:
+                    self._wrote = True
+                    self.out.write({"id": 1})
+
+            return [Stage("plan", "host", _run, writes=(self.out,))]
+
+    class _UnhashableDevice(Component):
+        name = "u"
+
+        def __init__(self) -> None:
+            self._fn = _MutableStageFn()
+
+        def stages(self) -> list[Stage]:
+            return [Stage("u", "device", self._fn)]
+
+    ref_path = "vehicle/sensors/plan/ref"
+    with _make_sim(extra_sensors=[_OnceWriter(), _UnhashableDevice()]) as sim:
+        sim.start()
+        sim.step()
+        obj_initial = sim.read(ref_path)
+        sim.inject(ref_path, "off")
+        sim.step()
+        obj_off = sim.read(ref_path)
+        sim.step()
+        assert sim.read(ref_path) is obj_off
+        sim.inject(ref_path, "ok")
+        sim.step()
+        obj_ok = sim.read(ref_path)
+        sim.step()
+        assert sim.read(ref_path) is obj_ok
+        assert obj_ok == obj_initial
+
+        # Simulate a failed CUDA re-capture: rollback leaves the engine steppable and retryable.
+        gps_path = "vehicle/sensors/gps/gps"
+        orig_capture = sim._orch.engine._capture_segments
+
+        def _fail_once(*args, **kwargs):
+            raise RuntimeError("simulated capture failure")
+
+        monkeypatch.setattr(sim._orch.engine, "_capture_segments", _fail_once)
+        with pytest.raises(RuntimeError, match="simulated capture failure"):
+            sim.inject(gps_path, "off")
+        assert gps_path not in sim._orch.engine._fault_table.slots
+        assert "faults/active" in sim  # already tapped from ref_path earlier
+        monkeypatch.setattr(sim._orch.engine, "_capture_segments", orig_capture)
+        sim.inject(gps_path, "off")
+        sim.step()
+
+    # Failed late-history prefix write still attempts ordinary block and avoids duplicating [0, 8) at teardown.
+    calls: list[tuple[frozenset[str], int, int | None]] = []
+    failed_once = False
+
+    class _FlakySink:
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            pass
+
+        def write_block(self, histories, start: int, stop: int | None = None) -> None:
+            nonlocal failed_once
+            keys = frozenset(histories)
+            calls.append((keys, start, stop))
+            if not failed_once and keys == frozenset({"faults/active"}) and start == 0:
+                failed_once = True
+                raise RuntimeError("prefix write failed")
+
+        def log_frame(self, path: str, frame, *, metadata=None) -> None:
+            pass
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            pass
+
+        def artifacts(self) -> dict:
+            return {}
+
+    with _make_sim(staging=4, sink=_FlakySink()) as sim:
+        sim.start()
+        for _ in range(4):
+            sim.step()
+        sim.inject("vehicle/sensors/gps/gps", "off")
+        # Step until block [4, 8) flushes: late prefix fails, ordinary [4, 8) still runs, error propagates.
+        with pytest.raises(RuntimeError, match="prefix write failed"):
+            for _ in range(5):
+                sim.step()
+    assert any(start == 4 and stop == 8 and "vehicle/sensors/gps/gps" in keys for keys, start, stop in calls)
+    # Teardown must never re-submit the failed [0, 8) prefix for faults/active.
+    assert sum(1 for keys, start, _ in calls if keys == frozenset({"faults/active"}) and start == 0) == 1
+
+    # Structured field override rejects duplicate names and wrong widths.
+    rec = Recorder()
+    sig = Signal("gps", GpsSample, shape=(1,))
+    sig.buffer = wp.zeros((1,), dtype=GpsSample)
+    with pytest.raises(ValueError, match="duplicate"):
+        rec.tap("s/gps", sig, fields=(("alt", 1), ("alt", 1)))
+    with pytest.raises(ValueError, match="width"):
+        rec.tap("s/gps", sig, fields=(("velocity", 1),))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+@pytest.mark.xdist_group("px4_ports")
+def test_px4_fake_gps_altitude_drift_preserves_hil_state_quaternion_and_plant_truth(tmp_path) -> None:
+    """Issue #465 first case: GPS altitude drift moves HIL_GPS while HIL_STATE_QUATERNION and plant truth stay clean."""
+    pytest.importorskip("pymavlink")
+    from nexus_uav import Registry, Sim
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    reg = Registry({"NexusPx4SitlAPI": Px4Fake})
+    with Sim("astro_max_base", scene="empty", device="cpu", log=False, registry=reg, run_dir=tmp_path / "run") as sim:
+        sim.start()
+        px4 = next(p for p in sim._orch.peers if isinstance(p, Px4Fake))
+        for _ in range(15):
+            sim.step()
+        base_gps_alt = px4.last["HIL_GPS"].alt / 1000.0
+        base_truth_alt = px4.last["HIL_STATE_QUATERNION"].alt / 1000.0
+        assert base_gps_alt == pytest.approx(base_truth_alt, abs=0.05)
+
+        sim.inject("vehicle/sensors/gps/gps", "offset", bias={"alt": 10.0}, rate={"alt": 2.0})
+        t_inject = sim.time
+        for _ in range(30):
+            sim.step()
+        drifted_gps_alt = px4.last["HIL_GPS"].alt / 1000.0
+        clean_truth_alt = px4.last["HIL_STATE_QUATERNION"].alt / 1000.0
+        dt = sim.time - t_inject
+        assert drifted_gps_alt - clean_truth_alt == pytest.approx(10.0 + 2.0 * dt, abs=0.5)
+        body_z = float(sim[f"vehicle/body/{sim.base_body}"].history()["position"][-1, 2])
+        assert abs(body_z) < 5.0
+
+        # Reasserting off must preserve the original latch without emitting a fresh HIL_GPS update.
+        sim.inject("vehicle/sensors/gps/gps", "off")
+        for _ in range(15):
+            sim.step()
+        gps_count_while_off = px4.received["HIL_GPS"]
+        sim.inject("vehicle/sensors/gps/gps", "off")
+        for _ in range(15):
+            sim.step()
+        assert px4.received["HIL_GPS"] == gps_count_while_off
+
+
+@pytest.mark.gpu
+@pytest.mark.xdist_group("px4_ports")
+def test_cuda_mid_run_recapture_beside_rtx_camera_and_live_viewer(tmp_path) -> None:
+    """Issue #465 stream safety: mid-run CUDA re-capture succeeds alongside ovrtx and a serving Rerun viewer."""
+    pytest.importorskip("ovrtx")
+    pytest.importorskip("pymavlink")
+    pytest.importorskip("rerun")
+    from nexus_uav import Registry, Sim
+    from nexus_uav._src.logging.rerun_logging import RerunRecordingSink
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    reg = Registry({"NexusPx4SitlAPI": Px4Fake})
+    sink = RerunRecordingSink(serve=True)
+    with Sim(
+        "astro_max_fpv",
+        scene="empty",
+        device="cuda",
+        log=False,
+        sink=sink,
+        registry=reg,
+        run_dir=tmp_path / "rtx_run",
+    ) as sim:
+        sim.start()
+        assert sim._orch.engine.captured
+        px4 = next(p for p in sim._orch.peers if isinstance(p, Px4Fake))
+        for _ in range(15):
+            sim.step()
+        sim.inject("vehicle/sensors/gps/gps", "offset", bias={"alt": 10.0})
+        for _ in range(25):
+            sim.step()
+        gps_alt = px4.last["HIL_GPS"].alt / 1000.0
+        truth_alt = px4.last["HIL_STATE_QUATERNION"].alt / 1000.0
+        assert gps_alt - truth_alt == pytest.approx(10.0, abs=0.2)
