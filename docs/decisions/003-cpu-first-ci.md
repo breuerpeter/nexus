@@ -1,7 +1,7 @@
 # Headless CPU testing and label-free CI
 
 Status: accepted.
-Rollout: `use_mujoco_cpu=True`, `MuJoCo` contact ownership, `TestCameraSensor`, and the three-tier `ci-gate` are live.
+Rollout: `use_mujoco_cpu=True`, `MuJoCo` contact ownership, `TestCameraSensor`, and the three-tier pipeline in `.github/workflows/ci.yml` are live with required checks `pr-title` and `ci-gate`. In the implemented tiers, docs-only pull requests run Tier 0, including `lint`, Vale, `docs-build`, and doc, API, tool, and license drift tests, and skip `cpu-pytest`, `cpu-sitl`, and all GPU legs.
 
 ## Context
 

@@ -196,14 +196,83 @@ def test_px4_example_helpers_and_mission_plan_trigger_cpu_sitl() -> None:
 
 
 def test_rl_parity_fixtures_and_eval_script_trigger_gpu_rl() -> None:
-    """USD test fixtures and the example evaluator used by run_rl_example.sh trigger gpu-rl."""
+    """USD test fixtures, guidance, logging, and the example evaluator used by run_rl_example.sh trigger gpu-rl."""
     for path in (
         "tests/usd/sensor_vehicle.py",
         "tests/usd/fixture_scene.usda",
         "tests/usd/fixture_vehicle.usda",
+        "nexus_uav/_src/guidance/mission.py",
+        "nexus_uav/_src/logging/rerun_logging.py",
         "scripts/ci/evaluate_examples.py",
     ):
         assert ci_scope.plan_scope([path]).gpu_rl is True, f"{path} missed gpu_rl"
+
+
+def test_offboard_client_and_device_isolation_targets_trigger_expected_gpu_legs() -> None:
+    """OffboardClient edits trigger gpu-examples, and tests/api or test_sensors edits trigger gpu-pytest."""
+    offboard_scope = ci_scope.plan_scope(["nexus_uav/_src/peers/px4_sitl/offboard.py"])
+    assert offboard_scope.cpu_sitl is True
+    assert offboard_scope.gpu_examples is True
+    assert offboard_scope.gpu_rl is False
+
+    for path in ("tests/api/test_sim.py", "tests/vehicle/sensors/test_sensors.py"):
+        assert ci_scope.plan_scope([path]).gpu_pytest is True, f"{path} missed gpu_pytest"
+
+
+def test_version_only_release_please_diff_skips_gpu_while_dependency_edit_runs_all(tmp_path: Path) -> None:
+    """Version-only nexus-uav bumps run CPU pytest without GPU legs; dependency edits still trigger all legs."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "nexus-uav"\nversion = "0.14.0"\n', encoding="utf-8")
+    (tmp_path / "uv.lock").write_text('[[package]]\nname = "nexus-uav"\nversion = "0.14.0"\n', encoding="utf-8")
+    (tmp_path / ".release-please-manifest.json").write_text('{".":"0.14.0"}\n', encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "nexus-uav"\nversion = "0.15.0"\n', encoding="utf-8")
+    (tmp_path / "uv.lock").write_text('[[package]]\nname = "nexus-uav"\nversion = "0.15.0"\n', encoding="utf-8")
+    (tmp_path / ".release-please-manifest.json").write_text('{".":"0.15.0"}\n', encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text("# 0.15.0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "release"], cwd=tmp_path, check=True)
+
+    rel_scope = ci_scope.plan_scope(
+        ["pyproject.toml", "uv.lock", ".release-please-manifest.json", "CHANGELOG.md"],
+        repo_root=tmp_path,
+        base_ref="HEAD~1",
+        head_ref="HEAD",
+    )
+    assert rel_scope == ci_scope.Scope(
+        cpu_pytest=True,
+        cpu_sitl=False,
+        gpu_pytest=False,
+        gpu_rl=False,
+        gpu_examples=False,
+    )
+
+    # A third-party package version change in uv.lock must still trigger all legs,
+    # even when a second hunk follows a legitimate nexus-uav version bump.
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nname = "nexus-uav"\nversion = "0.15.0"\n\n[[package]]\nname = "warp-lang"\nversion = "1.20.1"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "multi-base"], cwd=tmp_path, check=True)
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nname = "nexus-uav"\nversion = "0.16.0"\n\n[[package]]\nname = "warp-lang"\nversion = "1.20.2"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "dep"], cwd=tmp_path, check=True)
+    dep_scope = ci_scope.plan_scope(["uv.lock"], repo_root=tmp_path, base_ref="HEAD~1", head_ref="HEAD")
+    assert dep_scope == ci_scope.Scope(
+        cpu_pytest=True,
+        cpu_sitl=True,
+        gpu_pytest=True,
+        gpu_rl=True,
+        gpu_examples=True,
+    )
 
 
 def test_packaging_and_workflow_triggers_enable_all_legs() -> None:
@@ -230,7 +299,6 @@ def test_cpu_only_tests_do_not_trigger_gpu_or_sitl(tmp_path: Path) -> None:
     """Editing CPU-only tests never spins up a paid GPU runner or CPU SITL."""
     for rel in (
         "tests/suite/test_cpu_sample.py",
-        "tests/api/test_cpu_sample.py",
         "tests/examples/test_cpu_sample.py",
         "tests/ci/test_cpu_sample.py",
     ):
