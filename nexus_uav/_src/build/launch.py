@@ -242,6 +242,9 @@ def build_from_launch(
             from nexus_uav._src.logging import require_rerun
 
             require_rerun()
+            for cls in classes:
+                if callable(check := getattr(cls, "check_recording", None)):
+                    check(log=launch.output.log, view=launch.output.view)
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
         # The run numbers every address its declared peers use from one instance; with none, an autopilot started
