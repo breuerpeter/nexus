@@ -475,12 +475,12 @@ def test_a_log_parameter_outside_px4s_identifier_syntax_stops_the_replay_before_
 def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_picked_only_for_its_run(
     tmp_path, monkeypatch
 ):
-    """A replay adds its agent only when no layer declares one, and names its PX4 through the variable for its
-    run alone.
+    """A replay adds its agent only when no layer declares one, and passes its PX4 via ``peers`` without mutating
+    the process environment.
 
     Given a caller's layer that declares the agent on a prim of its own, when a script replays on a vehicle that
-    declares none, then the replay's layer adds no second agent. While the run builds, `NEXUS_PX4_SITL_REF` names
-    the PX4 the replay picked, and after the replay it holds what it held before.
+    declares none, then the replay's layer adds no second agent. The replay passes the picked PX4 in
+    ``Sim(peers=...)`` and leaves ``NEXUS_PX4_SITL_REF`` untouched.
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
@@ -495,6 +495,7 @@ def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_
     class Run:
         def __init__(self, vehicle, **keywords):
             seen["layer"] = open(keywords["layer"]).read()
+            seen["peers"] = keywords.get("peers")
             seen["variable"] = os.environ.get("NEXUS_PX4_SITL_REF")
 
         def __enter__(self):
@@ -524,9 +525,15 @@ def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_
 
     replay(ulog, sv.vehicle(tmp_path, px4=True), scene=sv.SCENE, px4=str(px4), layer=str(callers))
 
-    assert ('def Scope "XrceAgent"' in seen["layer"], seen["variable"], os.environ.get("NEXUS_PX4_SITL_REF")) == (
+    assert (
+        'def Scope "XrceAgent"' in seen["layer"],
+        seen["peers"],
+        seen["variable"],
+        os.environ.get("NEXUS_PX4_SITL_REF"),
+    ) == (
         False,
-        str(px4),
+        {"px4_sitl": str(px4)},
+        None,
         None,
     )
 

@@ -189,7 +189,9 @@ def build_from_launch(
         specs, all_declared = resolve_declarations(stage_data, registry)
         roles = {role: scope_specs(stage_data, role, registry, specs=specs) for role in SCOPE_ROLES}
         required_peers = _required(specs, registry)
-        declared, disabled_prims, disabled_names = _apply_peer_overrides(all_declared, required_peers, launch.peers)
+        declared, disabled_prims, disabled_names, peer_overrides = _apply_peer_overrides(
+            all_declared, required_peers, launch.peers
+        )
         # Every pin file beside a catalog names a peer the install knows, one shipped, one whose schema the registry
         # maps, or one the vehicle declares or requires, and the pin of each peer the run starts is in its form,
         # before any peer starts, so a stale or broken pin file fails each run, not only the runs of its peer.
@@ -200,8 +202,11 @@ def build_from_launch(
             {*pins.shipped(), *registered, *(s.cls.name for s in all_declared), *(c.name for c in classes)}
         )
         pins.check(layers, known_peers)
-        found = {cls.name: (cls, _resolve_peer_pin(cls.name, layers, launch.peers)) for cls in classes}
-        peer_pins = {name: cls.check_pin(pin) if pin is not None else None for name, (cls, pin) in found.items()}
+        found = {cls.name: (cls, _resolve_peer_pin(cls.name, layers, peer_overrides)) for cls in classes}
+        peer_pins = {
+            name: cls.check_pin(pin) if pin is not None and callable(getattr(cls, "check_pin", None)) else pin
+            for name, (cls, pin) in found.items()
+        }
         _check_clocks(classes, launch.runtime.rtf)
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
@@ -418,28 +423,34 @@ def _apply_peer_overrides(
     declared: list[PeerSpec],
     required_peers: dict[str, type],
     overrides: dict[str, str | None],
-) -> tuple[list[PeerSpec], set[str], list[str]]:
-    """Check ``launch.peers`` overrides and drop declared peers turned off before launch."""
+) -> tuple[list[PeerSpec], set[str], list[str], dict[str, str | None]]:
+    """Revalidate ``launch.peers`` overrides and drop declared peers turned off before launch."""
     if not overrides:
-        return declared, set(), []
+        return declared, set(), [], {}
+    cleaned = LaunchConfig._check_peers(overrides)
     declared_names = {spec.cls.name for spec in declared}
     required_names = {cls.name for cls in required_peers.values()}
+    pinnable_names = {
+        cls.name
+        for cls in [*(spec.cls for spec in declared), *required_peers.values()]
+        if callable(getattr(cls, "check_pin", None))
+    }
     available = sorted(declared_names | required_names)
     disabled_names: list[str] = []
-    for name, ref in sorted(overrides.items()):
+    for name, ref in sorted(cleaned.items()):
         if name not in declared_names and name not in required_names:
             known = ", ".join(available) if available else "none"
             raise ValueError(f"unknown peer {name!r} in peers; this vehicle's peers are: {known}")
         if ref is None:
-            if name in required_names:
-                raise ValueError(f"cannot disable required peer {name!r}; only declared peers can be disabled")
-            if name not in declared_names:
+            if name in required_names or name not in declared_names:
                 raise ValueError(f"cannot disable required peer {name!r}; only declared peers can be disabled")
             disabled_names.append(name)
+        elif name not in pinnable_names:
+            raise ValueError(f"peer {name!r} does not accept pin overrides")
     disabled_set = set(disabled_names)
     active = [spec for spec in declared if spec.cls.name not in disabled_set]
     disabled_prims = {spec.prim for spec in declared if spec.cls.name in disabled_set}
-    return active, disabled_prims, disabled_names
+    return active, disabled_prims, disabled_names, cleaned
 
 
 def _resolve_peer_pin(name: str, layers, overrides: dict[str, str | None]) -> PeerPin | None:

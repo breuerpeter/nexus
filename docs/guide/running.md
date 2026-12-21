@@ -187,7 +187,7 @@ or example flies on what an earlier run stored.
 `nexus_uav/_src/peers/px4_sitl/pin.ref`, which ships in the package. The first managed run on
 a machine fetches that commit into `px4_sitl/<commit>/` in the [cache root](#the-cache-root) and builds it there, minutes
 once. Later runs rebuild only what changed. Every peer resolves its pin the same way, so PX4 has
-the two overrides every peer has:
+the three overrides every peer has:
 
 - A project that keeps its own catalog, `nexus.catalog.yaml`, keeps its own pin beside it in
   `nexus.px4_sitl.ref`, of the same form, `owner/repo@<commit>`. Every vehicle of the project then
@@ -200,10 +200,10 @@ the two overrides every peer has:
 - `--peer px4_sitl=<ref>`, or `Sim(peers={"px4_sitl": "<ref>"})`, overrides the pin for one run and wins
   over environment variables and pin files alike.
 
-The file and the variable take the peer's folder name. A pin file beside a catalog
+The file, the variable, and the flag take the peer's folder name. A pin file beside a catalog
 that names no peer fails the run, and so does a pin not in its peer's form. The run's receipt records
-each peer's pin under `peers`, with the file or the variable it came from, and for a checkout its
-checked-out commit.
+each peer's pin under `peers`, with the file, the variable, or `"launch"` it came from, and for a
+checkout its checked-out commit.
 
 **The image.** The first run builds the `px4-sitl` image, the PX4 build toolchain, from the
 Dockerfile the package ships, and tags it with a hash of that folder. An update rebuilds it only

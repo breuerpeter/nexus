@@ -384,6 +384,51 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
     assert len(slow_errs) == 1 and isinstance(slow_errs[0], RunError)
     assert flushed.exists() and flushed.read_text() == "flushed"
 
+    # 9. A queued stop() aimed at an earlier child doesn't stop a newer child restarted after the first exits.
+    from nexus_uav._src.peers.process import _ACTIVE_LOGS, _ACTIVE_LOGS_LOCK
+
+    reused = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_reused")
+    waiting_on_lock = threading.Event()
+    real_stop_lock = reused._stop_lock
+
+    class _ObservedLock:
+        def __enter__(self):
+            waiting_on_lock.set()
+            real_stop_lock.acquire()
+            return self
+
+        def __exit__(self, *args):
+            real_stop_lock.release()
+            return False
+
+    reused._stop_lock = _ObservedLock()  # type: ignore[assignment]
+    reused.start()
+    proc_a = reused._proc
+    assert proc_a is not None
+    real_stop_lock.acquire()
+    stale_stopper = threading.Thread(target=reused.stop)
+    stale_stopper.start()
+    try:
+        assert waiting_on_lock.wait(timeout=2.0)
+        proc_a.terminate()
+        proc_a.wait(timeout=5.0)
+        with _ACTIVE_LOGS_LOCK:
+            reused._proc = None
+            if reused._claimed_log is not None:
+                _ACTIVE_LOGS.pop(reused._claimed_log, None)
+                reused._claimed_log = None
+        reused.start()
+        proc_b = reused._proc
+        assert proc_b is not None and proc_b is not proc_a
+    finally:
+        real_stop_lock.release()
+    stale_stopper.join(timeout=5.0)
+    try:
+        assert reused.alive() and proc_b.poll() is None
+    finally:
+        reused._stop_lock = real_stop_lock
+        reused.stop()
+
     # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
     fail_peer = _ScriptPeer(
         "import time; time.sleep(30)",

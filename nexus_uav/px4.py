@@ -100,6 +100,17 @@ def replay(
     from nexus_uav._src.config.catalog import catalog_sources
 
     sim.setdefault("clean", True)  # what an earlier run stored would boot PX4 on other parameters than the log's
+    raw_peers = sim.pop("peers", None)
+    if raw_peers is not None and not isinstance(raw_peers, Mapping):
+        raise TypeError(f"peers must be a mapping, got {type(raw_peers).__name__}")
+    caller_peers = LaunchConfig._check_peers(dict(raw_peers) if raw_peers is not None else {})
+    if _checkout.NAME in caller_peers:
+        peer_ref = caller_peers[_checkout.NAME]
+        if peer_ref is None:
+            raise ValueError(f"replay requires {_checkout.NAME!r}; cannot disable it via peers")
+        if px4 is not None and ("\n" in px4 or "\r" in px4 or px4.strip() != peer_ref):
+            raise ValueError(f"conflicting PX4 overrides: px4={px4!r} and peers[{_checkout.NAME!r}]={peer_ref!r}")
+        px4 = peer_ref
     log = _replay.read(ulog)
     launch = LaunchConfig()
     launch.set_vehicle(vehicle)
@@ -110,19 +121,11 @@ def replay(
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
     under = sim.pop("layer", None)
     launch.layer = under  # the vehicle the replay reads is the one the run builds: the caller's layer stacked over it
-    variable = _pins.variable(_checkout.NAME)
-    before = os.environ.get(variable)
-    os.environ[variable] = pin.ref  # the PX4 the run flies, which the peer reads as it reads any caller's choice
-    try:
-        with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder:
-            vehicle_file = resolve(launch, cache_dir=sim.get("cache_dir")).vehicle_usd_path
-            layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
-            with Sim(vehicle, scene=scene, layer=layer, **sim) as run:
-                run.start()
-                _replay.fly(run, log, tree, capped=sim.get("max_steps") is not None)
-            return run.artifacts()
-    finally:
-        if before is None:
-            os.environ.pop(variable, None)
-        else:
-            os.environ[variable] = before
+    caller_peers[_checkout.NAME] = pin.ref
+    with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder:
+        vehicle_file = resolve(launch, cache_dir=sim.get("cache_dir")).vehicle_usd_path
+        layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
+        with Sim(vehicle, scene=scene, layer=layer, peers=caller_peers, **sim) as run:
+            run.start()
+            _replay.fly(run, log, tree, capped=sim.get("max_steps") is not None)
+        return run.artifacts()

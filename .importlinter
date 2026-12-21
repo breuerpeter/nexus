@@ -32,9 +32,9 @@ source_modules =
 forbidden_modules =
     nexus_uav.examples
 
-; No generic part names PX4: the loop, the components and Sim carry no PX4 class, port or verb, so the
-; script that commands PX4 is what names it, through the public namespace nexus_uav.px4. The one import that
-; remains is the argument parser's, which prints the HIL port in a help string. A new one fails here.
+; No generic part names PX4: the loop, the components, the argument parser, and Sim carry no PX4 class,
+; port or verb, so the script that commands PX4 is what names it, through the public namespace nexus_uav.px4.
+; Any generic import of PX4 fails here.
 [importlinter:contract:no-px4-in-generic-code]
 name = no generic part names PX4
 type = forbidden

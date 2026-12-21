@@ -99,15 +99,19 @@ def parse_peer_args(peers: Sequence[str] = (), no_peers: Sequence[str] = ()) -> 
     """
     out: dict[str, str | None] = {}
     for raw in peers:
+        if "\n" in raw or "\r" in raw:
+            raise ValueError(f"invalid --peer entry {raw!r}; expected single-line NAME=REF")
         name, sep, ref = raw.partition("=")
         name = name.strip()
         ref = ref.strip()
-        if not sep or not name or not ref or "\n" in ref or "\r" in ref:
+        if not sep or not name or not ref:
             raise ValueError(f"invalid --peer entry {raw!r}; expected NAME=REF")
         if name in out:
             raise ValueError(f"duplicate peer argument for {name!r}")
         out[name] = ref
     for raw in no_peers:
+        if "\n" in raw or "\r" in raw:
+            raise ValueError(f"invalid --no-peer entry {raw!r}; expected a single-line peer name")
         name = raw.strip()
         if not name:
             raise ValueError(f"invalid --no-peer entry {raw!r}; expected a peer name")

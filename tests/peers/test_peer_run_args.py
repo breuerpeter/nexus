@@ -7,9 +7,11 @@ global environment variables.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+import yaml
 
 import nexus_uav._src.build.launch as L
 import nexus_uav._src.peers.containers as containers
@@ -170,6 +172,13 @@ def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path):
     with pytest.raises(ValueError, match="cannot disable required peer 'stub_render'"):
         L.build_from_launch(both_launch, components=both_registry, run_dir=tmp_path / "run_both")
 
+    # Passing a pin override for a peer that defines no check_pin raises ValueError rather than AttributeError.
+    pin_dir = tmp_path / "unpinnable"
+    pin_dir.mkdir()
+    pin_launch = _launch(pin_dir, body=sv.prim("Eye", "StandInSensorAPI"), peers={"stub_render": "/tmp/custom"})
+    with pytest.raises(ValueError, match="does not accept pin overrides"):
+        L.build_from_launch(pin_launch, components=registry, run_dir=tmp_path / "run_pin")
+
 
 def test_disabling_wired_companion_peer_drops_its_connections_and_serial_requirement(isolated_daemon, tmp_path):
     """Disabling a companion peer with serial and input connections lets PX4 run unthrottled without error."""
@@ -229,7 +238,7 @@ def test_cli_peer_and_no_peer_flags_flow_through_sim_from_args():
         parse_peer_args(peers=["missing-equals"])
     with pytest.raises(ValueError, match="expected NAME=REF"):
         parse_peer_args(peers=["px4_sitl="])
-    with pytest.raises(ValueError, match="expected NAME=REF"):
+    with pytest.raises(ValueError, match="expected single-line NAME=REF"):
         parse_peer_args(peers=["px4_sitl=line1\nline2"])
     with pytest.raises(ValueError, match="conflicting or duplicate"):
         parse_peer_args(peers=["px4_sitl=/x"], no_peers=["px4_sitl"])
@@ -238,12 +247,84 @@ def test_cli_peer_and_no_peer_flags_flow_through_sim_from_args():
     with pytest.raises(ValueError, match="expected a peer name"):
         parse_peer_args(no_peers=["  "])
 
-    # LaunchConfig validates blank names, blank refs, and duplicate stripped keys directly and through Sim(peers=).
+    # LaunchConfig validates blank names, blank refs, trailing newlines, duplicate stripped keys, and YAML duplicates.
     with pytest.raises(ValueError, match="non-empty"):
         LaunchConfig(peers={"  ": None})
+    with pytest.raises(ValueError, match="single-line"):
+        LaunchConfig(peers={"px4_sitl\n": None})
+    with pytest.raises(ValueError, match="single-line"):
+        LaunchConfig().set_peer("px4_sitl\n", None)
     with pytest.raises(ValueError, match="non-empty single line"):
         LaunchConfig().set_peer("px4_sitl", "   ")
+    with pytest.raises(ValueError, match="non-empty single line"):
+        LaunchConfig(peers={"px4_sitl": "/checkout\r\n"})
+    with pytest.raises(ValueError, match="single-line"):
+        parse_peer_args(no_peers=["px4_sitl\n"])
+    with pytest.raises(ValueError, match="single-line"):
+        parse_peer_args(peers=["px4_sitl=/checkout\n"])
     with pytest.raises(ValueError, match="duplicate peer entry"):
         LaunchConfig(peers={"px4_sitl": "a", " px4_sitl ": "b"})
     direct = Sim("astro_max_base", scene="empty", peers={" px4_sitl ": " /tmp/alt "})
     assert direct._launch is not None and direct._launch.peers == {"px4_sitl": "/tmp/alt"}
+
+
+def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_peers(isolated_daemon, tmp_path):
+    """YAML duplicate mapping keys fail at load and in-place ``launch.peers`` mutations fail before peer launch."""
+    dup_yaml = tmp_path / "dup.yaml"
+    dup_yaml.write_text("vehicle: astro_max_base\nscene: empty\npeers:\n  px4_sitl: /a\n  px4_sitl: null\n")
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        LaunchConfig.from_yaml(dup_yaml)
+
+    launch = _launch(tmp_path)
+    launch.peers["px4_sitl"] = "   "
+    with pytest.raises(ValueError, match="non-empty single line"):
+        L.build_from_launch(launch, run_dir=tmp_path / "run")
+    assert isolated_daemon.runs == []
+
+
+def test_px4_replay_passes_effective_peer_override_without_mutating_env(tmp_path, monkeypatch):
+    """``replay()`` passes a single effective ``px4_sitl`` override through ``Sim(peers=...)`` without env mutation."""
+    import nexus_uav._src.api.sim as sim_mod
+    import nexus_uav._src.peers.px4_sitl.replay as replay_mod
+    from nexus_uav.px4 import replay
+    from tests.peers.px4_sitl import ulog_file
+
+    tree = tmp_path / "px4-tree"
+    _checkout(tree)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "a" * 40})
+    vehicle = sv.vehicle(tmp_path, px4=True)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    with pytest.raises(ValueError, match="cannot disable"):
+        replay(ulog, str(vehicle), scene=sv.SCENE, peers={"px4_sitl": None})
+    with pytest.raises(ValueError, match="conflicting PX4 overrides"):
+        replay(ulog, str(vehicle), scene=sv.SCENE, px4=str(tree), peers={"px4_sitl": str(tmp_path / "other")})
+
+    seen: dict[str, object] = {}
+
+    class _FakeSim:
+        def __init__(self, _vehicle, **kwargs):
+            seen["peers"] = kwargs.get("peers")
+            seen["env_during_sim"] = os.environ.get("NEXUS_PX4_SITL_REF")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {"ulog": "ok.ulg"}
+
+    monkeypatch.setattr(sim_mod, "Sim", _FakeSim)
+    monkeypatch.setattr(replay_mod, "fly", lambda run, log, tree_path, capped: seen.setdefault("tree", tree_path))
+
+    out = replay(ulog, str(vehicle), scene=sv.SCENE, peers={"px4_sitl": str(tree), "companion": None})
+    assert out == {"ulog": "ok.ulg"}
+    assert seen["peers"] == {"px4_sitl": str(tree), "companion": None}
+    assert seen["tree"] == tree
+    assert seen["env_during_sim"] is None
+    assert "NEXUS_PX4_SITL_REF" not in os.environ

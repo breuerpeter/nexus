@@ -8,11 +8,41 @@ from __future__ import annotations
 
 import os
 import pathlib
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys instead of silently overwriting them."""
+
+
+def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+    loader.flatten_mapping(node)
+    mapping: dict = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, Hashable):
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                "found unhashable key",
+                key_node.start_mark,
+            )
+        if key in mapping:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
 
 
 class _Base(BaseModel):
@@ -159,9 +189,10 @@ class LaunchConfig(_Base):
             The validated ``LaunchConfig``.
 
         Raises:
+            yaml.YAMLError: If the YAML document fails to parse or repeats a mapping key.
             pydantic.ValidationError: If the parsed document fails validation.
         """
-        return cls.from_dict(yaml.safe_load(pathlib.Path(path).read_text()))
+        return cls.from_dict(yaml.load(pathlib.Path(path).read_text(), Loader=_UniqueKeyLoader))
 
     def set_vehicle(self, vehicle: str) -> LaunchConfig:
         """Set the vehicle to fly in place: a catalog ``name`` handle or a local ``.usd`` path.
@@ -197,6 +228,8 @@ class LaunchConfig(_Base):
     def _check_peers(cls, value: dict[str, str | None]) -> dict[str, str | None]:
         cleaned: dict[str, str | None] = {}
         for raw_name, raw_ref in value.items():
+            if not isinstance(raw_name, str) or "\n" in raw_name or "\r" in raw_name:
+                raise ValueError(f"peer name must be a non-empty single-line string, got {raw_name!r}")
             name = raw_name.strip()
             if not name:
                 raise ValueError(f"peer name must be a non-empty string, got {raw_name!r}")
@@ -205,8 +238,10 @@ class LaunchConfig(_Base):
             if raw_ref is None:
                 cleaned[name] = None
             else:
+                if not isinstance(raw_ref, str) or "\n" in raw_ref or "\r" in raw_ref:
+                    raise ValueError(f"peer {name!r} ref must be a non-empty single line, got {raw_ref!r}")
                 ref = raw_ref.strip()
-                if not ref or "\n" in ref or "\r" in ref:
+                if not ref:
                     raise ValueError(f"peer {name!r} ref must be a non-empty single line, got {raw_ref!r}")
                 cleaned[name] = ref
         return cleaned
@@ -221,8 +256,9 @@ class LaunchConfig(_Base):
         Returns:
             ``self``, so calls chain.
         """
+        if not isinstance(name, str) or "\n" in name or "\r" in name:
+            raise ValueError(f"peer name must be a non-empty single-line string, got {name!r}")
         updated = dict(self.peers)
-        clean_name = name.strip() if isinstance(name, str) else name
-        updated[clean_name] = ref
+        updated[name.strip()] = ref
         self.peers = updated
         return self
