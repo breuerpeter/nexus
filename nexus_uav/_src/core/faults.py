@@ -10,6 +10,7 @@ arrays with no graph re-capture.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -360,6 +361,20 @@ class _DeviceFaultSlot:
             wp.copy(self.latched, self.clean)
 
 
+def _snapshot_host_value(value: Any) -> Any:
+    """Detach mutable NumPy payloads inside a host sample so buffer reuse can't mutate latched frames."""
+    if value is None or isinstance(value, int | float | str | bytes | bool):
+        return value
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(
+            value,
+            **{f.name: _snapshot_host_value(getattr(value, f.name)) for f in dataclasses.fields(value)},
+        )
+    return copy.deepcopy(value)
+
+
 class _HostFaultSlot:
     """Host-resident state and stage for one faulted host signal (for example, a camera frame)."""
 
@@ -368,9 +383,10 @@ class _HostFaultSlot:
         buf = signal.buffer
         assert isinstance(buf, HostBuffer)
         self.buf = buf
-        self.clean_value, self.clean_writes = buf.value, buf.writes
-        self.latched_value, self.latched_writes = buf.value, buf.writes
-        self._emitted_value = buf.value
+        initial = _snapshot_host_value(buf.value)
+        self.clean_value, self.clean_writes = initial, buf.writes
+        self.latched_value, self.latched_writes = _snapshot_host_value(initial), buf.writes
+        self._emitted_value = self.latched_value
         self._last_out_writes = buf.writes
         self.mode_code = FAULT_OK
         self.pre_stage: Stage | None = None
@@ -380,7 +396,7 @@ class _HostFaultSlot:
         buf = self.buf
         wrote = buf.writes != self._last_out_writes
         if wrote:
-            self.clean_value = buf.value
+            self.clean_value = _snapshot_host_value(buf.value)
             self.clean_writes += 1
         if self.mode_code == FAULT_OK:
             buf.value, buf.writes = self.clean_value, self.clean_writes
@@ -391,9 +407,9 @@ class _HostFaultSlot:
         elif self.mode_code == FAULT_STUCK:
             if self.latched_value is None:
                 if wrote and self.clean_value is not None:
-                    self.latched_value = self.clean_value
+                    self.latched_value = _snapshot_host_value(self.clean_value)
                     self.latched_writes = self.clean_writes
-                    self._emitted_value = self.clean_value
+                    self._emitted_value = self.latched_value
                     buf.value, buf.writes = self._emitted_value, self.clean_writes
                 else:
                     buf.value, buf.writes = None, self.latched_writes
@@ -410,7 +426,7 @@ class _HostFaultSlot:
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:
         if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
-            self.latched_value, self.latched_writes = self.clean_value, self.clean_writes
+            self.latched_value, self.latched_writes = _snapshot_host_value(self.clean_value), self.clean_writes
             self._emitted_value = self.latched_value
         self.mode_code = parsed.mode_code
 

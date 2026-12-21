@@ -309,23 +309,27 @@ def test_fault_table_host_slot_off_stuck_nowrite_and_pre_first_sample() -> None:
     slot.post_stage.run(None)
     assert cam.read() is None and cam.buffer.writes == 0
 
-    # First real sample becomes the latched frame.
-    cam.write(Image(time=1.0, pixels=np.full((2, 2, 3), 10, dtype=np.uint8)))
+    # First real sample becomes the latched frame; mutating the writer's array in place must not alter latched pixels.
+    pixel_buf = np.full((2, 2, 3), 10, dtype=np.uint8)
+    cam.write(Image(time=1.0, pixels=pixel_buf))
     slot.post_stage.run(None)
+    pixel_buf.fill(99)
     first = cam.read()
     assert first is not None and first.time == pytest.approx(1.0) and int(first.pixels[0, 0, 0]) == 10
     assert cam.buffer.writes == 1
 
     # Second sample updates timestamp while keeping frozen pixels, and a no-write tick must not rewind time.
-    cam.write(Image(time=2.0, pixels=np.full((2, 2, 3), 20, dtype=np.uint8)))
+    pixel_buf_b = np.full((2, 2, 3), 20, dtype=np.uint8)
+    cam.write(Image(time=2.0, pixels=pixel_buf_b))
     slot.post_stage.run(None)
+    pixel_buf_b.fill(88)
     stuck_frame = cam.read()
     assert stuck_frame is not None and stuck_frame.time == pytest.approx(2.0) and int(stuck_frame.pixels[0, 0, 0]) == 10
     slot.post_stage.run(None)
     idle_frame = cam.read()
     assert idle_frame is not None and idle_frame.time == pytest.approx(2.0) and int(idle_frame.pixels[0, 0, 0]) == 10
 
-    # Off freezes both pixels and writes at the most recent clean sample.
+    # Off freezes both pixels and writes at the most recent clean sample, unaffected by buffer reuse.
     table.apply("vehicle/sensors/cam/camera", validate_fault_args(cam, "off"), now=2.0)
     cam.write(Image(time=3.0, pixels=np.full((2, 2, 3), 30, dtype=np.uint8)))
     slot.post_stage.run(None)
@@ -383,6 +387,30 @@ def test_recorder_late_tap_backfills_scalar_and_batched_vec3_across_blocks() -> 
     assert rows_v["wind"].shape == (10, 2, 3)
     np.testing.assert_allclose(rows_v["wind"][:6], 0.0)
     np.testing.assert_allclose(rows_v["wind"][6], 6.0)
+
+    # First history tapped after earlier commits on an empty Recorder still backfills timestamps and aligns drains.
+    empty_rec = Recorder(staging=2)
+    for tick in range(2):
+        sim_time.assign(np.array([0.25 * tick], dtype=np.float64))
+        empty_rec.record(sim_time)
+        assert empty_rec.commit() is None
+    first_table = FaultTable(["vehicle/sensors/cam/camera"], sim_time)
+    first_h = empty_rec.tap("faults", first_table.signal_for_recorder(), fields=(("vehicle/sensors/cam/camera", 1),))
+    empty_rec.warm_compile(first_h)
+    first_table._host_modes[0] = FAULT_STUCK
+    first_table.modes.assign(first_table._host_modes.reshape((1, -1)))
+    drained = None
+    for tick in range(2, 4):
+        sim_time.assign(np.array([0.25 * tick], dtype=np.float64))
+        empty_rec.record(sim_time)
+        drained = empty_rec.commit()
+    assert drained == (2, 4)
+    block = first_h.arrays(2, 4)
+    np.testing.assert_allclose(block["t"], [0.5, 0.75])
+    assert list(block["vehicle/sensors/cam/camera"]) == [FAULT_STUCK, FAULT_STUCK]
+    all_rows = first_h.history()
+    np.testing.assert_allclose(all_rows["t"], [0.0, 0.25, 0.5, 0.75])
+    assert list(all_rows["vehicle/sensors/cam/camera"]) == [FAULT_OK, FAULT_OK, FAULT_STUCK, FAULT_STUCK]
 
 
 @pytest.mark.gpu

@@ -324,6 +324,8 @@ class Recorder:
         self.histories: dict[str, History] = {}
         self.rows = 0  # rows committed so far, the same for every history
         self._taps: list[tuple[History, wp.array]] = []
+        self._last_time_buf: wp.array | None = None
+        self._empty_times: list[float] = []
 
     def recorded_rows(self) -> int:
         """Return the highest row count recorded on device or committed across all tapped histories."""
@@ -371,9 +373,15 @@ class Recorder:
             path=path,
             row=signal.name,
         )
-        if self.rows > 0 and self.histories:
-            ref = next(iter(self.histories.values()))
-            h.backfill_zeros(ref._times_only(0, self.rows))
+        if self.rows > 0:
+            if self.histories:
+                ref = next(iter(self.histories.values()))
+                ref_times = ref._times_only(0, self.rows)
+            else:
+                ref_times = np.asarray(self._empty_times[: self.rows], dtype=np.float64)
+                if len(ref_times) < self.rows:
+                    ref_times = np.pad(ref_times, (0, self.rows - len(ref_times)))
+            h.backfill_zeros(ref_times)
         self.histories[key] = h
         self._taps.append((h, src))
         return h
@@ -415,6 +423,9 @@ class Recorder:
         Args:
             time: The tick's sim time on the device, the device clock's signal ``time``, which stamps each row.
         """
+        if not self._taps:
+            self._last_time_buf = time
+            return
         for h, src in self._taps:
             device = h.values.device
             if h._total_width == 1:
@@ -445,6 +456,10 @@ class Recorder:
             The drained block as a row range ``(start, stop)``, or ``None`` when nothing drained.
         """
         self.rows += 1
+        if not self.histories:
+            t_val = float(self._last_time_buf.numpy()[0]) if self._last_time_buf is not None else 0.0
+            self._empty_times.append(t_val)
+            return None
         drained = [h.commit() for h in self.histories.values()]
         if not any(drained):
             return None
