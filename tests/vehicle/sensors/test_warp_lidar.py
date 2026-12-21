@@ -244,6 +244,8 @@ def test_warp_lidar_acquisition_time_rolling_sweep_captures_mid_sweep_motion() -
 @pytest.mark.gpu
 def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
     """CUDA ray-tracing refits moved obstacles and runs rolling-shutter sweeps without ``ovrtx`` or ``ovstage``."""
+    had_ovrtx = "ovrtx" in sys.modules
+    had_ovstage = "ovstage" in sys.modules
     with wp.ScopedDevice("cuda"):
         model, state = _wall_model_and_state()
         lidar = WarpLidarSensor(
@@ -294,8 +296,10 @@ def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
             )
             optix_pts = optix_lidar.scan_snapshot(optix_state)
             assert len(optix_pts) > 0
-    assert "ovrtx" not in sys.modules
-    assert "ovstage" not in sys.modules
+    if not had_ovrtx:
+        assert "ovrtx" not in sys.modules
+    if not had_ovstage:
+        assert "ovstage" not in sys.modules
 
 
 _SIM_CPU_WARP_LIDAR = """
