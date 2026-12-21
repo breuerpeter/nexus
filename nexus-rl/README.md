@@ -40,7 +40,9 @@ nexus-rl/
 Everything runs on the host via the project's own virtual environment: no container, no Isaac Sim
 install. `uv run --project nexus-rl <cmd>` resolves and installs Isaac Lab on the Newton backend,
 plus Newton, Warp, rsl_rl, and torch, on first use, then runs `<cmd>` in that environment. It needs a
-CUDA GPU, and runs on Linux-x86_64 only.
+CUDA GPU, and runs on Linux-x86_64 only. When upgrading an existing `nexus-rl/.venv` that had
+`usd-core` installed alongside `usd-exchange`, run `uv sync --locked --project nexus-rl --reinstall-package usd-exchange`
+once so `usd-exchange` restores its `pxr` files.
 
 The Astro Max Universal Scene Description (USD) file is a content-addressed catalog asset. It
 **auto-resolves** on the host, since the framework's pydantic and catalog dependencies are present,
