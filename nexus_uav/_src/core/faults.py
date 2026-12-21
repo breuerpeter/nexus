@@ -87,9 +87,11 @@ def _apply_timed(
     sample = buf[k]
     if has_writer != 0:
         clean[k] = sample
+    else:
+        sample = clean[k]
     m = modes[slot]
     if m == 0 and has_writer == 0:
-        buf[k] = clean[k]
+        buf[k] = sample
     elif m == 1:
         buf[k] = latched[k]
     elif m == 2:
@@ -115,9 +117,11 @@ def _apply_gps(
     sample = buf[k]
     if has_writer != 0:
         clean[k] = sample
+    else:
+        sample = clean[k]
     m = modes[slot]
     if m == 0 and has_writer == 0:
-        buf[k] = clean[k]
+        buf[k] = sample
     elif m == 1:
         buf[k] = latched[k]
     elif m == 2:
@@ -266,11 +270,11 @@ def validate_fault_args(
             raise TypeError(f"signal type {_type_name(signal.type)} does not define fault mode 'set'")
         if value is None:
             raise ValueError("fault mode 'set' requires value=...")
-        np_dtype = wp.dtype_to_numpy(signal.type)
-        elem_len = int(wp.types.type_size(signal.type))
-        target_shape = shape if elem_len == 1 else (*shape, elem_len)
+        np_dtype = wp.dtype_to_numpy(getattr(signal.type, "_wp_scalar_type_", signal.type))
+        elem_shape = tuple(getattr(signal.type, "_shape_", ()) or ())
+        target_shape = (*shape, *elem_shape)
         packed = _broadcast_numeric(value, target_shape, np_dtype, "value")
-        return ParsedFault(mode_code, value=packed.reshape((size,) if elem_len == 1 else (size, elem_len)))
+        return ParsedFault(mode_code, value=packed.reshape((size, *elem_shape)))
     return ParsedFault(mode_code)
 
 
@@ -366,6 +370,7 @@ class _HostFaultSlot:
         self.buf = buf
         self.clean_value, self.clean_writes = buf.value, buf.writes
         self.latched_value, self.latched_writes = buf.value, buf.writes
+        self._emitted_value = buf.value
         self._last_out_writes = buf.writes
         self.mode_code = FAULT_OK
         self.pre_stage: Stage | None = None
@@ -379,25 +384,34 @@ class _HostFaultSlot:
             self.clean_writes += 1
         if self.mode_code == FAULT_OK:
             buf.value, buf.writes = self.clean_value, self.clean_writes
+            self._emitted_value = buf.value
         elif self.mode_code == FAULT_OFF:
             buf.value, buf.writes = self.latched_value, self.latched_writes
+            self._emitted_value = buf.value
         elif self.mode_code == FAULT_STUCK:
-            if (
-                wrote
-                and self.latched_value is not None
-                and self.clean_value is not None
-                and hasattr(self.latched_value, "time")
-                and dataclasses.is_dataclass(self.latched_value)
-            ):
-                buf.value = dataclasses.replace(self.latched_value, time=self.clean_value.time)
+            if self.latched_value is None:
+                if wrote and self.clean_value is not None:
+                    self.latched_value = self.clean_value
+                    self.latched_writes = self.clean_writes
+                    self._emitted_value = self.clean_value
+                    buf.value, buf.writes = self._emitted_value, self.clean_writes
+                else:
+                    buf.value, buf.writes = None, self.latched_writes
             else:
-                buf.value = self.latched_value
-            buf.writes = self.clean_writes
+                if (
+                    wrote
+                    and self.clean_value is not None
+                    and hasattr(self.latched_value, "time")
+                    and dataclasses.is_dataclass(self.latched_value)
+                ):
+                    self._emitted_value = dataclasses.replace(self.latched_value, time=self.clean_value.time)
+                buf.value, buf.writes = self._emitted_value, self.clean_writes
         self._last_out_writes = buf.writes
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:
         if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
             self.latched_value, self.latched_writes = self.clean_value, self.clean_writes
+            self._emitted_value = self.latched_value
         self.mode_code = parsed.mode_code
 
 

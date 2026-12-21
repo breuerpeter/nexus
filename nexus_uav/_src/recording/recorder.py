@@ -162,13 +162,15 @@ class History:
             return
         with self._lock:
             full_blocks = n // self.staging
-            val_dtype = self.values.numpy().dtype
+            val_view = self.values.numpy()
+            block_shape = (self.staging, *val_view.shape[1:])
+            val_dtype = val_view.dtype
             for b in range(full_blocks):
                 lo, hi = b * self.staging, (b + 1) * self.staging
                 self._blocks.append(
                     (
                         times[lo:hi].astype(np.float64, copy=True),
-                        np.zeros((self.staging, self._total_width), dtype=val_dtype),
+                        np.zeros(block_shape, dtype=val_dtype),
                     )
                 )
             rem = n - full_blocks * self.staging
@@ -179,6 +181,25 @@ class History:
                 self.values.zero_()
             self.rows = n
             self.counter.assign(np.array([n], dtype=np.int32))
+
+    def _times_only(self, start: int, stop: int) -> np.ndarray:
+        """Read timestamps ``[start, stop)`` without copying or concatenating value blocks."""
+        with self._lock:
+            c = int(self.counter.numpy()[0])
+            staged_times = self.times.numpy()
+            blocks = [bt for bt, _ in self._blocks]
+        drained = len(blocks) * self.staging
+        stop = min(int(stop), c)
+        parts = []
+        for i, bt in enumerate(blocks):
+            lo, hi = i * self.staging, (i + 1) * self.staging
+            if hi > start and lo < stop:
+                parts.append(bt[max(start, lo) - lo : min(stop, hi) - lo])
+        if stop > drained:
+            parts.append(staged_times[max(start, drained) - drained : stop - drained])
+        if not parts:
+            return np.empty(0, dtype=np.float64)
+        return np.concatenate(parts)
 
     def history(self, *, env: int | None = None) -> np.ndarray:
         """Return every row, oldest first, as one structured array: ``t`` then each declared quantity, with the
@@ -352,8 +373,7 @@ class Recorder:
         )
         if self.rows > 0 and self.histories:
             ref = next(iter(self.histories.values()))
-            ref_times, _ = ref._rows(0, self.rows)
-            h.backfill_zeros(ref_times)
+            h.backfill_zeros(ref._times_only(0, self.rows))
         self.histories[key] = h
         self._taps.append((h, src))
         return h
