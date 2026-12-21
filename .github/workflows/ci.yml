@@ -29,8 +29,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && ((inputs.upload && github.ref == 'refs/heads/main') && 'refs/heads/main' || format('dispatch-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scope:
@@ -58,32 +58,40 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -n "$PR" ]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
-            base_ref="origin/$BASE_REF"
+            if merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null); then
+              git -c core.quotepath=false diff --name-only --no-renames "$merge_base" "$HEAD_SHA" > "$RUNNER_TEMP/changed"
+            else
+              merge_base="$BASE_SHA"
+              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
+            fi
             if [ "$IS_FORK" = "true" ]; then
-              # Never run an untrusted fork's copy of ci_scope.py; execute the base branch's trusted copy,
+              # Never run an untrusted fork's copy of ci_scope.py; execute the immutable base commit's copy,
               # failing closed to all legs if the planner does not exist on base yet.
-              if git cat-file -e "${base_ref}:scripts/ci/ci_scope.py" 2>/dev/null; then
-                git show "${base_ref}:scripts/ci/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
-                plan=$(python3 "$RUNNER_TEMP/ci_scope.py" --changed "$RUNNER_TEMP/changed" --base-ref "$base_ref" --repo-root "$GITHUB_WORKSPACE")
+              if git cat-file -e "${BASE_SHA}:scripts/ci/ci_scope.py" 2>/dev/null; then
+                git show "${BASE_SHA}:scripts/ci/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
+                plan=$(python3 "$RUNNER_TEMP/ci_scope.py" --changed "$RUNNER_TEMP/changed" --base-ref "$merge_base" --head-ref "$HEAD_SHA" --repo-root "$GITHUB_WORKSPACE")
               else
                 plan='{"cpu_pytest":true,"cpu_sitl":true,"gpu_pytest":true,"gpu_rl":true,"gpu_examples":true,"report":"### CI scope: Fork fallback (trusted planner absent on base)\n"}'
               fi
             else
-              plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$base_ref" --repo-root "$GITHUB_WORKSPACE")
+              plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$merge_base" --head-ref "$HEAD_SHA" --repo-root "$GITHUB_WORKSPACE")
             fi
           elif [ "$EVENT_NAME" = "push" ]; then
             # Diff against the last successful main ci.yml push run so a queued push replaced by concurrency
             # never drops its Tier 1/2 coverage, while a docs-only benchmark refresh skips GPU legs cleanly.
-            last_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
+            last_ok=""
+            if ! last_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null); then
+              last_ok=""
+            fi
             if [ -n "$last_ok" ] && git merge-base --is-ancestor "$last_ok" "$SHA" 2>/dev/null; then
               git -c core.quotepath=false diff --name-only --no-renames "$last_ok" "$SHA" > "$RUNNER_TEMP/changed"
-              plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$last_ok" --repo-root "$GITHUB_WORKSPACE")
+              plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$last_ok" --head-ref "$SHA" --repo-root "$GITHUB_WORKSPACE")
             else
               plan=$(python3 scripts/ci/ci_scope.py --all)
             fi
@@ -300,7 +308,7 @@ jobs:
     uses: ./.github/workflows/gpu-runner.yml
     with:
       cache-scope: rl
-      command: ${{ (github.event_name == 'push' || inputs.upload) && 'UPLOAD=1' || '' }} bash scripts/ci/run_rl_example.sh
+      command: ${{ (github.event_name == 'push' || (inputs.upload && github.ref == 'refs/heads/main')) && 'UPLOAD=1' || '' }} bash scripts/ci/run_rl_example.sh
       artifact-name: rl-example
       artifact-path: .rl-artifacts
     secrets: inherit
@@ -388,7 +396,7 @@ jobs:
         uv run --locked --group ci --extra examples python scripts/ci/evaluate_examples.py
         --only ${{ matrix.example }}
         ${{ inputs.update-baselines && '--update-baselines' || '' }}
-        ${{ (github.event_name == 'push' || inputs.upload) && '--upload' || '' }} &&
+        ${{ (github.event_name == 'push' || (inputs.upload && github.ref == 'refs/heads/main')) && '--upload' || '' }} &&
         ${{ matrix.teardown || 'true' }}
       artifact-name: examples-eval-${{ matrix.example }}
       artifact-path: .eval-artifacts
