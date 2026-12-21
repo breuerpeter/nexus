@@ -1,0 +1,365 @@
+"""Unit, geometric, and end-to-end tests for :class:`nexus_uav.WarpCameraSensor`.
+
+Covers live Bounding Volume Hierarchy (BVH) refitting on CPU and CUDA.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import newton
+import numpy as np
+import pytest
+import warp as wp
+from pxr import Gf, Usd, UsdGeom
+
+from nexus_uav import Image, SimTime, WarpCameraSensor
+from nexus_uav._src.core.signals import HostBuffer
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _box_scene(device: str):
+    """Build a Newton model with a ground plane, a moving camera body, and a red target box at +X."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        cam_body = builder.add_body(
+            xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()),
+            label="/vehicle/body",
+        )
+        builder.add_shape_box(cam_body, hx=0.05, hy=0.05, hz=0.05)
+        target_body = builder.add_body(
+            xform=wp.transform((3.0, 0.0, 1.0), wp.quat_identity()),
+            label="/target",
+        )
+        builder.add_shape_box(target_body, hx=0.5, hy=0.5, hz=0.5)
+        model = builder.finalize()
+        colors = model.shape_color.numpy()
+        colors[-1] = (1.0, 0.0, 0.0)
+        model.shape_color.assign(colors)
+        state = model.state()
+    return model, state
+
+
+def _forward_camera_stage():
+    """Author an in-memory Universal Scene Description (USD) stage with ``/vehicle/body/FpvCam`` along body ``+X``."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    cam = UsdGeom.Camera.Define(stage, "/vehicle/body/FpvCam")
+    cam.GetFocalLengthAttr().Set(18.0)
+    cam.GetHorizontalApertureAttr().Set(36.0)
+    cam.GetVerticalApertureAttr().Set(27.0)
+    # USD camera looks along -Z with +Y up and +X right -> point -Z along body +X, +Y along body +Z.
+    mount = Gf.Matrix4d(
+        0, -1, 0, 0,
+        0, 0, 1, 0,
+        -1, 0, 0, 0,
+        0.2, 0, 0, 1,
+    )  # fmt: skip
+    cam.AddTransformOp().Set(mount)
+    return stage
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_camera_renders_scene_geometry_tracks_body_motion_and_reports_metadata():
+    """``WarpCameraSensor`` ray-traces the red box along its mounted +X sightline and reacts when the body turns."""
+    model, state = _box_scene("cpu")
+    stage = _forward_camera_stage()
+    cam = WarpCameraSensor(
+        model,
+        "/vehicle/body/FpvCam",
+        stage=stage,
+        width=64,
+        height=48,
+        rate=25.0,
+        backend="warp",
+        clear_color=(10, 20, 240),
+    )
+    cam.out.buffer = HostBuffer()
+    assert cam.requires == ()
+    assert [(st.name, st.kind, st.writes) for st in cam.stages()] == [("fpvcam", "host", (cam.out,))]
+
+    meta = cam.recording_metadata()
+    assert (meta["kind"], meta["name"], meta["source"]) == ("cameras", "fpvcam", "WarpCameraSensor")
+    assert (meta["width"], meta["height"], meta["focal_length_mm"]) == (64, 48, 18.0)
+    assert meta["local_translation"] == pytest.approx([0.2, 0.0, 0.0])
+
+    # Facing +X toward the red target box: center pixel hits red box, top corner hits blue sky clear color.
+    cam.sample(state, SimTime(time_ns=4_000_000, step_index=1))
+    frame_facing = cam.out.read()
+    assert isinstance(frame_facing, Image)
+    assert frame_facing.pixels.shape == (48, 64, 3) and frame_facing.pixels.dtype == np.uint8
+    center_rgb = frame_facing.pixels[24, 32]
+    corner_rgb = frame_facing.pixels[0, 0]
+    assert int(center_rgb[0]) > 50 and int(center_rgb[1]) == 0 and int(center_rgb[2]) == 0
+    assert tuple(int(c) for c in corner_rgb) == (10, 20, 240)
+
+    # Move the red target box out of view and verify BVH refit updates the rendered frame immediately.
+    body_q_moved = state.body_q.numpy()
+    body_q_moved[1] = (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    state.body_q.assign(body_q_moved)
+    moved = cam.render_frame(state)
+    assert tuple(int(c) for c in moved[23, 32]) == (10, 20, 240)
+    assert int(moved[24, 32, 0]) < 50 and not np.array_equal(moved, frame_facing.pixels)
+    # Put target back before testing camera rotation + rate decimation.
+    body_q_moved[1] = (3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    state.body_q.assign(body_q_moved)
+
+    # Rotate the camera body 180 degrees around Z so upper rows show sky and lower rows show the ground plane.
+    body_q = state.body_q.numpy()
+    body_q[0] = (0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+    state.body_q.assign(body_q)
+    # Non-due tick writes nothing; next due tick (+40 ms at 25 Hz) writes the turned view.
+    writes_before = cam.out.buffer.writes
+    cam.sample(state, SimTime(time_ns=8_000_000, step_index=2))
+    assert cam.out.buffer.writes == writes_before
+    cam.sample(state, SimTime(time_ns=44_000_000, step_index=11))
+    frame_away = cam.out.read()
+    assert tuple(int(c) for c in frame_away.pixels[23, 32]) == (10, 20, 240)
+    assert int(frame_away.pixels[24, 32, 0]) < 50 and not np.array_equal(frame_away.pixels, frame_facing.pixels)
+
+    # Resetting clears rate decimation so rewinding simulation time to 0 emits again immediately.
+    cam.on_reset()
+    writes_after_reset = cam.out.buffer.writes
+    cam.sample(state, SimTime(time_ns=0, step_index=0))
+    assert cam.out.buffer.writes == writes_after_reset + 1
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_camera_handles_clones_zero_shapes_square_pixels_and_optix_bvh_build(monkeypatch):
+    """Covers prefixed body labels, zero-shape scenes, unauthored verticalAperture square pixels, and optix BVH build."""
+    # Cloned/prefixed body label + stage=None + zero shapes renders sky clear color cleanly.
+    with wp.ScopedDevice("cpu"):
+        builder = newton.ModelBuilder()
+        builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label="/env_0/vehicle/body")
+        empty_model = builder.finalize()
+        empty_state = empty_model.state()
+    cam_empty = WarpCameraSensor(
+        empty_model, "/vehicle/body/FpvCam", stage=None, width=16, height=12, clear_color=(5, 15, 25)
+    )
+    frame = cam_empty.render_frame(empty_state)
+    assert frame.shape == (12, 16, 3)
+    assert np.all(frame == np.array([5, 15, 25], dtype=np.uint8))
+
+    # Unauthored verticalAperture derives square pixels from horizontalAperture * height / width.
+    model, state = _box_scene("cpu")
+    # Exact parent match wins even when a cloned sibling sits earlier in body_label.
+    mb_order = newton.ModelBuilder()
+    mb_order.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body")
+    mb_order.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    order_model = mb_order.finalize()
+    order_cam = WarpCameraSensor(order_model, "/quad/body/FpvCam", width=16, height=12)
+    assert order_cam.body == 1
+
+    # Unauthored UsdGeom.Camera resolves USD's default focalLength (50 mm) and horizontalAperture (20.955 mm),
+    # while keeping square-pixel verticalAperture fallback.
+    stage_defaults = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage_defaults, "/vehicle/body")
+    UsdGeom.Camera.Define(stage_defaults, "/vehicle/body/FpvCam")
+    cam_defaults = WarpCameraSensor(model, "/vehicle/body/FpvCam", stage=stage_defaults, width=64, height=48)
+    assert cam_defaults._focal_mm == pytest.approx(50.0)
+    assert cam_defaults._h_aperture_mm == pytest.approx(20.955)
+    assert cam_defaults._v_aperture_mm is None
+
+    # Square-pixel fallback when authored focal/horizontal aperture leave verticalAperture unauthored.
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    usd_cam = UsdGeom.Camera.Define(stage, "/vehicle/body/FpvCam")
+    usd_cam.GetFocalLengthAttr().Set(12.0)
+    usd_cam.GetHorizontalApertureAttr().Set(36.0)
+    cam_sq = WarpCameraSensor(model, "/vehicle/body/FpvCam", stage=stage, width=64, height=48)
+    rays = cam_sq._rays.numpy()  # (48, 64, 1, 2, 3) -> [..., 1, :] are directions
+    top_center = rays[0, 32, 0, 1]
+    mid_right = rays[24, 63, 0, 1]
+    assert abs(top_center[1] / top_center[2]) == pytest.approx(abs(mid_right[0] / mid_right[2]) * (48 / 64), rel=0.05)
+
+    # Reject zero focalLength instead of generating NaN/Inf rays.
+    usd_cam.GetFocalLengthAttr().Set(0.0)
+    with pytest.raises(ValueError, match="focalLength"):
+        WarpCameraSensor(model, "/vehicle/body/FpvCam", stage=stage, width=16, height=12)
+
+    # Verify _sync_bvh builds optix_shapes on first call and refits thereafter.
+    calls: list[tuple[str, str]] = []
+    cam_sq.backend = "optix"
+    monkeypatch.setattr(model, "optix_shapes", None, raising=False)
+    monkeypatch.setattr(
+        model,
+        "bvh_build_shapes",
+        lambda st, *, backend="warp", **kw: (
+            calls.append(("build", backend)),
+            setattr(model, "optix_shapes", object()),
+        ),
+    )
+    monkeypatch.setattr(
+        model,
+        "bvh_refit_shapes",
+        lambda st, *, backend="warp": calls.append(("refit", backend)),
+    )
+    cam_sq._sync_bvh(state)
+    cam_sq._sync_bvh(state)
+    assert calls == [("build", "optix"), ("refit", "optix")]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_camera_validation():
+    """Constructor rejects missing model, bad dimensions, negative rate, bad backend, bad color, or unknown parent."""
+    model, _ = _box_scene("cpu")
+    with pytest.raises(ValueError, match="Newton model"):
+        WarpCameraSensor(None, "/vehicle/body/Cam")
+    with pytest.raises(ValueError, match="width and height"):
+        WarpCameraSensor(model, "/vehicle/body/Cam", width=0, height=16)
+    with pytest.raises(ValueError, match="/vehicle/body/Cam"):
+        WarpCameraSensor(model, "/vehicle/body/Cam", rate=-1.0)
+    with pytest.raises(ValueError, match="backend"):
+        WarpCameraSensor(model, "/vehicle/body/Cam", backend="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="clear_color"):
+        WarpCameraSensor(model, "/vehicle/body/Cam", clear_color=(0, 300, 0))
+    with pytest.raises(ValueError, match="rigid body"):
+        WarpCameraSensor(model, "/vehicle/missing/Cam")
+
+
+_SIM_CPU_WARP_CAMERA = """
+import json, sys, numpy as np
+from nexus_uav import Image, Registry, Sim, WarpCameraSensor
+from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+class _Sink:
+    def __init__(self): self.frames = []
+    def on_start(self, *, settings=None, sensors=()): pass
+    def write_block(self, histories, start, stop=None): pass
+    def log_frame(self, path, frame, *, metadata=None): self.frames.append((path, frame))
+    def on_stop(self, *, stats=None, sim_time=None): pass
+    def artifacts(self): return {}
+sink = _Sink()
+reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})
+with Sim("astro_max_fpv", scene="empty", device="cpu", log=False, sink=sink, registry=reg, run_dir=sys.argv[1], max_steps=15) as sim:
+    sim.run()
+    latest = sim.read("vehicle/sensors/fpvcam/camera")
+forbidden = ("ovnewton", "ovrtx", "ovstage", "rerun", "nexus_uav._src.vehicle.sensors.rtx")
+loaded = sorted(m for m in sys.modules if any(m == f or m.startswith(f + ".") for f in forbidden))
+ok = (
+    len(sink.frames) >= 1
+    and isinstance(latest, Image)
+    and latest.pixels.dtype == np.uint8
+    and latest.pixels.ndim == 3
+    and latest.pixels.shape[2] == 3
+    and np.array_equal(latest.pixels, sink.frames[-1][1].pixels)
+)
+print("RESULT:" + json.dumps({"loaded": loaded, "frames": len(sink.frames), "shape": list(latest.pixels.shape), "ok": bool(ok)}))
+"""
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_sim_flies_camera_vehicle_on_cpu_with_warp_camera_and_zero_rtx_or_rerun(tmp_path):
+    """End-to-end ``Sim`` renders ``astro_max_fpv`` with ``WarpCameraSensor`` on CPU and loads zero RTX or Rerun."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _SIM_CPU_WARP_CAMERA, str(tmp_path / "run")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(next(line for line in proc.stdout.splitlines() if line.startswith("RESULT:"))[7:])
+    assert payload["loaded"] == []
+    assert payload["frames"] >= 1
+    assert payload["ok"] is True
+
+
+@pytest.mark.gpu
+@pytest.mark.xdist_group("px4_ports")
+def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
+    """``WarpCameraSensor`` renders, refits moved bodies, and runs inside ``Sim`` on CUDA with the ``warp`` backend."""
+    from nexus_uav import Registry, Sim
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    model, state = _box_scene("cuda:0")
+    stage = _forward_camera_stage()
+    cam = WarpCameraSensor(
+        model,
+        "/vehicle/body/FpvCam",
+        stage=stage,
+        width=64,
+        height=48,
+        rate=25.0,
+        backend="warp",
+        clear_color=(10, 20, 240),
+    )
+    cam.out.buffer = HostBuffer()
+    cam.sample(state, SimTime(time_ns=0, step_index=0))
+    frame = cam.out.read()
+    assert isinstance(frame, Image)
+    assert frame.pixels.shape == (48, 64, 3) and frame.pixels.dtype == np.uint8
+    center_rgb = frame.pixels[24, 32]
+    assert int(center_rgb[0]) > 50 and int(center_rgb[1]) == 0 and int(center_rgb[2]) == 0
+    assert tuple(int(c) for c in frame.pixels[0, 0]) == (10, 20, 240)
+
+    # Moving target body on CUDA updates the rendered frame via bvh_refit_shapes.
+    body_q = state.body_q.numpy()
+    body_q[1] = (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    state.body_q.assign(body_q)
+    moved = cam.render_frame(state)
+    assert tuple(int(c) for c in moved[23, 32]) == (10, 20, 240)
+    assert int(moved[24, 32, 0]) < 50 and not np.array_equal(moved, frame.pixels)
+
+    # Verify on_reset normalizes Warp arrays and (when installed) PyTorch CUDA tensors via as_env_ids.
+    assert cam._taken == 1
+    cam.on_reset(wp.array([1], dtype=wp.int32, device="cuda:0"))
+    assert cam._taken == 1
+    cam.on_reset(wp.array([0], dtype=wp.int32, device="cuda:0"))
+    assert cam._taken == 0 and cam._start is None
+    try:
+        import torch
+    except ImportError:
+        torch = None
+    if torch is not None and torch.cuda.is_available():
+        cam.sample(state, SimTime(time_ns=0, step_index=0))
+        cam.on_reset(torch.tensor([0], dtype=torch.int32, device="cuda"))
+        assert cam._taken == 0 and cam._start is None
+
+    # Verify backend="optix" forwards to Newton's OptiX renderer: runs live with newton[optix],
+    # or raises Newton's missing-extra RuntimeError without it (proving it never silently falls back).
+    optix_model, optix_state = _box_scene("cuda:0")
+    try:
+        optix_cam = WarpCameraSensor(
+            optix_model,
+            "/vehicle/body/FpvCam",
+            stage=stage,
+            width=64,
+            height=48,
+            rate=25.0,
+            backend="optix",
+            clear_color=(10, 20, 240),
+        )
+    except RuntimeError as exc:
+        assert "optix" in str(exc).lower()
+    else:
+        optix_frame = optix_cam.render_frame(optix_state)
+        assert int(optix_frame[24, 32, 0]) > 50
+        bq = optix_state.body_q.numpy()
+        bq[1] = (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        optix_state.body_q.assign(bq)
+        optix_moved = optix_cam.render_frame(optix_state)
+        assert int(optix_moved[24, 32, 0]) < 50
+
+    # End-to-end CUDA Sim with WarpCameraSensor renders frames without CUDA-graph capture conflicts.
+    reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})
+    with Sim(
+        "astro_max_fpv",
+        scene="empty",
+        device="cuda",
+        log=False,
+        registry=reg,
+        run_dir=tmp_path / "cuda_run",
+        max_steps=15,
+    ) as sim:
+        sim.run()
+        live = sim.read("vehicle/sensors/fpvcam/camera")
+    assert (
+        isinstance(live, Image)
+        and live.pixels.dtype == np.uint8
+        and live.pixels.ndim == 3
+        and live.pixels.shape[2] == 3
+    )

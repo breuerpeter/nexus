@@ -1,7 +1,7 @@
 # Render adapters and Kit retirement
 
 Status: accepted.
-Rollout: Kit retirement, in-process `ovrtx` rendering, and the CPU `TestCameraSensor` stand-in landed. The Newton `SensorCamera` adapter remains planned for Wave 2.
+Rollout: Kit retirement, in-process `ovrtx` rendering, the CPU `TestCameraSensor` stand-in, and the single-view Newton `WarpCameraSensor` adapter landed. Multi-environment batched rendering remains open.
 
 ## Context
 

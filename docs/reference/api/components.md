@@ -33,6 +33,13 @@ frames on CPU without an `ovrtx` render stage, a GPU, or Rerun.
 
 ::: nexus_uav.TestCameraSensor
 
+## Warp camera sensor
+
+Map `NexusCameraAPI` to `WarpCameraSensor` in a `Registry` to ray-trace live Newton scene geometry
+on CPU or CUDA through Newton's built-in `SensorCamera` without `ovrtx` or Rerun.
+
+::: nexus_uav.WarpCameraSensor
+
 ## Batched rotor propulsion
 
 `RotorPropulsion` composes the ESC, motor, and propeller Warp kernels over `(num_envs, num_rotors)` tensors for both direct batched stepping and ring execution.

@@ -100,6 +100,7 @@ PINNED = [
     "Stage",
     "TestCameraSensor",
     "Tick",
+    "WarpCameraSensor",
     "Waypoints",
     "ensure_image",
     "logger",
