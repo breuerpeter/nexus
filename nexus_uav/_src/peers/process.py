@@ -224,10 +224,9 @@ class ProcessPeer(Peer):
                 if self._proc is None:
                     return
             target = self._proc
-        if target is None:
-            with _ACTIVE_LOGS_LOCK:
+            if target is None:
                 self._release_log_claim_locked()
-            return
+                return
         with self._stop_lock:
             with _ACTIVE_LOGS_LOCK:
                 if self._proc is not target:

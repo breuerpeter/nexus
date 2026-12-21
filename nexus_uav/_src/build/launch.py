@@ -203,10 +203,14 @@ def build_from_launch(
         )
         pins.check(layers, known_peers)
         found = {cls.name: (cls, _resolve_peer_pin(cls.name, layers, peer_overrides)) for cls in classes}
-        peer_pins = {
-            name: cls.check_pin(pin) if pin is not None and callable(getattr(cls, "check_pin", None)) else pin
-            for name, (cls, pin) in found.items()
-        }
+        peer_pins = {}
+        for name, (cls, pin) in found.items():
+            if pin is None:
+                peer_pins[name] = None
+            elif not callable(getattr(cls, "check_pin", None)):
+                raise ValueError(f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
+            else:
+                peer_pins[name] = cls.check_pin(pin)
         _check_clocks(classes, launch.runtime.rtf)
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)

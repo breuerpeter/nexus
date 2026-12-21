@@ -111,7 +111,7 @@ def test_unknown_peer_override_fails_before_starting_peers(isolated_daemon, tmp_
     assert isolated_daemon.runs == []
 
 
-def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path):
+def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path, monkeypatch):
     """Turning off a peer that a component requires raises ``ValueError``."""
 
     class _SensorNeedingRenderer(Component):
@@ -172,12 +172,20 @@ def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path):
     with pytest.raises(ValueError, match="cannot disable required peer 'stub_render'"):
         L.build_from_launch(both_launch, components=both_registry, run_dir=tmp_path / "run_both")
 
-    # Passing a pin override for a peer that defines no check_pin raises ValueError rather than AttributeError.
+    # Passing a pin override for a peer that defines no check_pin raises ValueError rather than AttributeError,
+    # both via launch.peers and via an environment variable.
     pin_dir = tmp_path / "unpinnable"
     pin_dir.mkdir()
     pin_launch = _launch(pin_dir, body=sv.prim("Eye", "StandInSensorAPI"), peers={"stub_render": "/tmp/custom"})
     with pytest.raises(ValueError, match="does not accept pin overrides"):
         L.build_from_launch(pin_launch, components=registry, run_dir=tmp_path / "run_pin")
+
+    env_dir = tmp_path / "unpinnable_env"
+    env_dir.mkdir()
+    monkeypatch.setenv("NEXUS_STUB_RENDER_REF", "bogus")
+    env_launch = _launch(env_dir, body=sv.prim("Eye", "StandInSensorAPI"))
+    with pytest.raises(ValueError, match="does not accept pin overrides"):
+        L.build_from_launch(env_launch, components=registry, run_dir=tmp_path / "run_env_pin")
 
 
 def test_disabling_wired_companion_peer_drops_its_connections_and_serial_requirement(isolated_daemon, tmp_path):
@@ -269,11 +277,16 @@ def test_cli_peer_and_no_peer_flags_flow_through_sim_from_args():
 
 
 def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_peers(isolated_daemon, tmp_path):
-    """YAML duplicate mapping keys fail at load and in-place ``launch.peers`` mutations fail before peer launch."""
+    """YAML duplicate mapping keys fail, YAML merges preserve overrides, and mutated ``launch.peers`` revalidates."""
     dup_yaml = tmp_path / "dup.yaml"
     dup_yaml.write_text("vehicle: astro_max_base\nscene: empty\npeers:\n  px4_sitl: /a\n  px4_sitl: null\n")
     with pytest.raises(yaml.YAMLError, match="duplicate key"):
         LaunchConfig.from_yaml(dup_yaml)
+
+    merge_yaml = tmp_path / "merge.yaml"
+    merge_yaml.write_text("vehicle: astro_max_base\nscene: empty\nruntime:\n  <<: {device: cpu, seed: 1}\n  seed: 7\n")
+    merged = LaunchConfig.from_yaml(merge_yaml)
+    assert (merged.runtime.device, merged.runtime.seed) == ("cpu", 7)
 
     launch = _launch(tmp_path)
     launch.peers["px4_sitl"] = "   "
@@ -322,9 +335,11 @@ def test_px4_replay_passes_effective_peer_override_without_mutating_env(tmp_path
     monkeypatch.setattr(sim_mod, "Sim", _FakeSim)
     monkeypatch.setattr(replay_mod, "fly", lambda run, log, tree_path, capped: seen.setdefault("tree", tree_path))
 
+    # An invalid default env var must not block an explicit peers={"px4_sitl": ...} override.
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tmp_path / "missing-default-px4"))
     out = replay(ulog, str(vehicle), scene=sv.SCENE, peers={"px4_sitl": str(tree), "companion": None})
     assert out == {"ulog": "ok.ulg"}
     assert seen["peers"] == {"px4_sitl": str(tree), "companion": None}
     assert seen["tree"] == tree
-    assert seen["env_during_sim"] is None
-    assert "NEXUS_PX4_SITL_REF" not in os.environ
+    assert seen["env_during_sim"] == str(tmp_path / "missing-default-px4")
+    assert os.environ.get("NEXUS_PX4_SITL_REF") == str(tmp_path / "missing-default-px4")
