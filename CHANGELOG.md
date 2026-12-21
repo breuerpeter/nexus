@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.15.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.14.0...nexus-uav-v0.15.0) (2026-12-21)
+
+
+### Features
+
+* **api:** add batched rollout_open_loop over RotorPropulsion and TickEngine ([#499](https://github.com/breuerpeter/nexus/issues/499)) ([1e46133](https://github.com/breuerpeter/nexus/commit/1e4613335537042026c9593b43776eee630fc420))
+* **assets:** add Apache-2.0 quad vehicle from USD primitives ([#501](https://github.com/breuerpeter/nexus/issues/501)) ([a6877c4](https://github.com/breuerpeter/nexus/commit/a6877c4a8c63cf37ad2f51f32d74d6a923404eb3))
+* **core:** add BuildContext, single-open USD reader, and uniform from_usd ([#492](https://github.com/breuerpeter/nexus/issues/492)) ([bee6031](https://github.com/breuerpeter/nexus/commit/bee60318b907ff1b5c243d162e3635d7924548d5))
+* **core:** add RecordingSink protocol and decouple Loop from Rerun ([#489](https://github.com/breuerpeter/nexus/issues/489)) ([25fcb16](https://github.com/breuerpeter/nexus/commit/25fcb16e511c7aab5782cc27a267085dbd1da67e))
+* **core:** generalize signals, outputs, physics, and recorder to (N,) ([#495](https://github.com/breuerpeter/nexus/issues/495)) ([cb63498](https://github.com/breuerpeter/nexus/commit/cb634981bd4ade2f35fc4a84c24d01f05b87bdc8))
+* **packaging:** move px4 and rerun to optional extras with base-only CI and ty ([#507](https://github.com/breuerpeter/nexus/issues/507)) ([5154b8e](https://github.com/breuerpeter/nexus/commit/5154b8e9af5a5673f57443c91ca946eeffe45eaa))
+* **peers:** add LinkFaultRelay and delegate SerialLink to it ([#503](https://github.com/breuerpeter/nexus/issues/503)) ([accf8ef](https://github.com/breuerpeter/nexus/commit/accf8ef0edbc3d0d9916d46ad0a48a246a37b724))
+* **peers:** add per-run peer overrides and external peer selection ([#506](https://github.com/breuerpeter/nexus/issues/506)) ([b417a06](https://github.com/breuerpeter/nexus/commit/b417a061e9433ea75681fc0f3146f18b1f7d5469))
+* **peers:** add ProcessPeer base class for host subprocess peers ([#504](https://github.com/breuerpeter/nexus/issues/504)) ([f14aa90](https://github.com/breuerpeter/nexus/commit/f14aa906e4ea756c303a5a932538471fab90740b))
+* **peers:** cross-user instance locks, multi-artifact pins, and package receipt ([#502](https://github.com/breuerpeter/nexus/issues/502)) ([6f8503d](https://github.com/breuerpeter/nexus/commit/6f8503d1676579286dcd2f5b7aa782b800133d12))
+* **rl:** migrate nexus-rl to RotorPropulsion and RerunRecordingSink ([#500](https://github.com/breuerpeter/nexus/issues/500)) ([bd36728](https://github.com/breuerpeter/nexus/commit/bd36728c4dc33e2bcfa010b84f881d01ed09b9a3))
+* **sdk:** expose lazy nexus_uav.sdk and nexus.sinks entry-point discovery ([#505](https://github.com/breuerpeter/nexus/issues/505)) ([70ab817](https://github.com/breuerpeter/nexus/commit/70ab817c80e5af45e5c11ca04c58c1049fedccd4))
+* **vehicle:** batch analytic sensors and GroundTruthEstimator across num_envs ([#498](https://github.com/breuerpeter/nexus/issues/498)) ([83f8478](https://github.com/breuerpeter/nexus/commit/83f84788a1754a8675e8abeb3e7d23058bfacd8a))
+* **vehicle:** batch propulsion components and export RotorPropulsion ([#497](https://github.com/breuerpeter/nexus/issues/497)) ([a1999ca](https://github.com/breuerpeter/nexus/commit/a1999ca271700e2b96e6f9de4bfacbb974e1d476))
+
+
+### Bug Fixes
+
+* **build:** check peer recording prerequisites before peer startup ([#510](https://github.com/breuerpeter/nexus/issues/510)) ([3d3fc33](https://github.com/breuerpeter/nexus/commit/3d3fc33031350a08a7108b27aa359dd64a0133d9))
+* **core:** tighten multi-world layout, partial reset guard, and CUDA stream ordering ([#496](https://github.com/breuerpeter/nexus/issues/496)) ([a9a06ff](https://github.com/breuerpeter/nexus/commit/a9a06ffe815098b1eb0b3b0f0b35e2c52fabaded))
+
 ## [0.14.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.13.0...nexus-uav-v0.14.0) (2026-12-19)
 
 
