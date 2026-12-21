@@ -399,6 +399,38 @@ class Sim:
     def __contains__(self, path: object) -> bool:
         return path in self._histories()
 
+    def inject(
+        self,
+        path: str,
+        mode: str,
+        *,
+        bias: Any = None,
+        rate: Any = None,
+        value: Any = None,
+    ) -> None:
+        """Inject or clear a fault on any component signal, taking effect on the next tick.
+
+        The modes are ``"ok"`` (clear), ``"off"`` (freeze the last good sample, its time included),
+        ``"stuck"`` (hold the last good values under each new sample time), ``"offset"`` (add a
+        constant ``bias`` and per-second drift ``rate``), and ``"set"`` (force a numeric value
+        signal to ``value``). Plant body and joint outputs and the clock stay unfaulted so the
+        recording preserves ground truth.
+
+        Args:
+            path: Signal path below the run root, as :meth:`read` takes it.
+            mode: Fault mode: ``"ok"``, ``"off"``, ``"stuck"``, ``"offset"``, or ``"set"``.
+            bias: Constant offset for ``mode="offset"`` (field dict for structs, scalar/array for floats).
+            rate: Per-second drift rate for ``mode="offset"`` (same shape as ``bias``).
+            value: Forced value for ``mode="set"`` on plain numeric signals.
+
+        Raises:
+            RuntimeError: Called before entering the ``Sim`` context or before :meth:`start`.
+            KeyError: No signal exists at ``path``.
+            ValueError: ``path`` is a plant truth output or clock, or ``mode``/arguments are invalid.
+            TypeError: The signal's type doesn't define ``mode``.
+        """
+        self._loop().inject(path, mode, bias=bias, rate=rate, value=value)
+
     def read(self, path: str, env: int | None = None) -> Any:
         """The live value of the signal at ``path``, typed by the signal: what its writer wrote on the last tick.
 

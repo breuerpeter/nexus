@@ -101,6 +101,7 @@ class History:
         source: str | None = None,
         path: str | None = None,
         row: str | None = None,
+        single_launch: bool = False,
     ):
         self.width = int(width)
         if isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1:
@@ -112,6 +113,7 @@ class History:
         self.source = source
         self.path = path
         self.row = row
+        self._single_launch = bool(single_launch)
         self._total_width = self.num_envs * self.width
         self.values = wp.zeros((self.staging, self._total_width), dtype=dtype)  # the staged rows' values
         self.times = wp.zeros(self.staging, dtype=wp.float64)  # the staged rows' sim times
@@ -155,8 +157,8 @@ class History:
         with self._lock:  # one consistent readback; .numpy() syncs, so it's the last completed tick's rows
             return int(self.counter.numpy()[0]), self.times.numpy(), self.values.numpy()
 
-    def backfill_zeros(self, times: np.ndarray) -> None:
-        """Align a newly tapped history to ``len(times)`` earlier rows filled with zeros."""
+    def backfill_zeros(self, times: np.ndarray, *, initial: np.ndarray | None = None) -> None:
+        """Align a newly tapped history to ``len(times)`` earlier rows filled with zeros or ``initial``."""
         n = len(times)
         if n == 0:
             return
@@ -165,20 +167,25 @@ class History:
             val_view = self.values.numpy()
             block_shape = (self.staging, *val_view.shape[1:])
             val_dtype = val_view.dtype
+            fill_row = None if initial is None else np.asarray(initial, dtype=val_dtype).reshape(val_view.shape[1:])
             for b in range(full_blocks):
                 lo, hi = b * self.staging, (b + 1) * self.staging
-                self._blocks.append(
-                    (
-                        times[lo:hi].astype(np.float64, copy=True),
-                        np.zeros(block_shape, dtype=val_dtype),
-                    )
-                )
+                if fill_row is None:
+                    block_vals = np.zeros(block_shape, dtype=val_dtype)
+                else:
+                    block_vals = np.broadcast_to(fill_row, block_shape).copy()
+                self._blocks.append((times[lo:hi].astype(np.float64, copy=True), block_vals))
             rem = n - full_blocks * self.staging
             if rem > 0:
                 staged_t = np.zeros(self.staging, dtype=np.float64)
                 staged_t[:rem] = times[full_blocks * self.staging : n]
                 self.times.assign(staged_t)
-                self.values.zero_()
+                if fill_row is None:
+                    self.values.zero_()
+                else:
+                    staged_v = np.zeros(block_shape, dtype=val_dtype)
+                    staged_v[:rem] = fill_row
+                    self.values.assign(staged_v)
             self.rows = n
             self.counter.assign(np.array([n], dtype=np.int32))
 
@@ -342,6 +349,8 @@ class Recorder:
         *,
         source: str | None = None,
         fields: tuple[tuple[str, int], ...] | None = None,
+        initial: np.ndarray | None = None,
+        single_launch: bool = False,
     ) -> History:
         """Register the history of a device signal a component writes, keyed ``<path>/<signal>``, and tap its
         buffer: each :meth:`record` copies what the signal holds into the history. The rows read as records
@@ -353,6 +362,8 @@ class Recorder:
             source: The writing class's name, kind metadata for tools.
             fields: Optional explicit ``(name, width)`` column schema overriding the default derived
                 from ``signal``.
+            initial: Optional constant row value used to backfill earlier rows when tapping mid-run.
+            single_launch: When ``True``, always record via a single kernel launch regardless of width.
 
         Raises:
             ValueError: The key is already registered.
@@ -363,15 +374,35 @@ class Recorder:
         num_envs = int(signal.buffer.shape[0])
         width = int(np.prod(signal.buffer.shape[1:], dtype=int)) if signal.buffer.ndim > 1 else 1
         src = signal.buffer if signal.buffer.ndim == 1 else signal.buffer.flatten()
+        resolved_fields = _quantities(signal, width) if fields is None else fields
+        if fields is not None and wp.types.type_is_struct(signal.type):
+            struct_dtype = np.dtype(signal.type.numpy_dtype())
+            expected = {
+                name: int(np.prod(struct_dtype[name].shape, dtype=int)) * width for name in struct_dtype.names or ()
+            }
+            seen_names: set[str] = set()
+            for name, field_width in fields:
+                if name in seen_names:
+                    raise ValueError(f"duplicate structured field override {name!r}")
+                seen_names.add(name)
+                if name not in expected:
+                    raise ValueError(
+                        f"unknown structured field override {name!r}; expected subset of {sorted(expected)}"
+                    )
+                if int(field_width) != expected[name]:
+                    raise ValueError(
+                        f"structured field override {name!r} has width {field_width}, expected {expected[name]}"
+                    )
         h = History(
             width,
-            _quantities(signal, width) if fields is None else fields,
+            resolved_fields,
             staging=self.staging,
             dtype=signal.type,
             num_envs=num_envs,
             source=source,
             path=path,
             row=signal.name,
+            single_launch=single_launch,
         )
         if self.rows > 0:
             if self.histories:
@@ -381,40 +412,52 @@ class Recorder:
                 ref_times = np.asarray(self._empty_times[: self.rows], dtype=np.float64)
                 if len(ref_times) < self.rows:
                     ref_times = np.pad(ref_times, (0, self.rows - len(ref_times)))
-            h.backfill_zeros(ref_times)
+            h.backfill_zeros(ref_times, initial=initial)
         self.histories[key] = h
         self._taps.append((h, src))
         return h
 
-    def warm_compile(self, history: History) -> None:
-        """Compile the recorder kernel specialization for ``history.dtype`` outside CUDA graph capture."""
-        device = history.values.device
-        dummy_src = wp.zeros(history._total_width, dtype=history.dtype, device=device)
-        dummy_vals = wp.zeros((1, history._total_width), dtype=history.dtype, device=device)
-        dummy_times = wp.zeros(1, dtype=wp.float64, device=device)
-        dummy_time = wp.zeros(1, dtype=wp.float64, device=device)
-        dummy_counter = wp.zeros(1, dtype=int, device=device)
-        if history._total_width == 1:
+    def warm_compile_dtype(
+        self, dtype: Any, *, width: int = 1, device: Any = None, single_launch: bool = False
+    ) -> None:
+        """Compile the recorder kernel specialization for ``(dtype, width)`` outside CUDA graph capture."""
+        dev = wp.get_device(device)
+        total = max(int(width), 1)
+        dummy_src = wp.zeros(total, dtype=dtype, device=dev)
+        dummy_vals = wp.zeros((1, total), dtype=dtype, device=dev)
+        dummy_times = wp.zeros(1, dtype=wp.float64, device=dev)
+        dummy_time = wp.zeros(1, dtype=wp.float64, device=dev)
+        dummy_counter = wp.zeros(1, dtype=int, device=dev)
+        if single_launch or total <= 64:
             wp.launch(
                 record_signal,
                 dim=1,
                 inputs=(dummy_src, dummy_time, 1, dummy_vals, dummy_times, dummy_counter),
-                device=device,
+                device=dev,
             )
         else:
             wp.launch(
                 _record_values,
-                dim=history._total_width,
+                dim=total,
                 inputs=(dummy_src, 1, dummy_vals, dummy_counter),
-                device=device,
+                device=dev,
             )
             wp.launch(
                 _record_meta,
                 dim=1,
                 inputs=(dummy_time, 1, dummy_times, dummy_counter),
-                device=device,
+                device=dev,
             )
-        wp.synchronize()
+        wp.synchronize_device(dev)
+
+    def warm_compile(self, history: History) -> None:
+        """Compile the recorder kernel specialization for ``history.dtype`` outside CUDA graph capture."""
+        self.warm_compile_dtype(
+            history.dtype,
+            width=history._total_width,
+            device=history.values.device,
+            single_launch=history._single_launch,
+        )
 
     def record(self, time: wp.array) -> None:
         """The record taps: snapshot every tapped signal into its history, device-only, so the launches join
@@ -428,7 +471,7 @@ class Recorder:
             return
         for h, src in self._taps:
             device = h.values.device
-            if h._total_width == 1:
+            if h._single_launch or h._total_width <= 64:
                 wp.launch(
                     record_signal,
                     dim=1,

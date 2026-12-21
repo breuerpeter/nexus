@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -41,13 +42,96 @@ FAULT_MODES: dict[str, int] = {
 _FLOAT_TYPES = (wp.float32, wp.float64)
 
 
-@wp.kernel
-def _copy_flat(
-    src: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    dst: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-):
-    k = wp.tid()
-    dst[k] = src[k]
+_STRUCT_MODULE_OWNERS: dict[str, Any] = {}
+_STRUCT_KERNELS: dict[tuple[str, Any], Any] = {}
+
+
+def _struct_module(prefix: str, dtype: Any) -> str:
+    """Return a Warp module name unique to ``dtype`` even when two ``@wp.struct`` classes share a name."""
+    cls = getattr(dtype, "cls", None)
+    fq = f"{cls.__module__}.{cls.__qualname__}" if cls is not None else repr(dtype)
+    name = f"{prefix}_{hashlib.sha1(fq.encode()).hexdigest()[:12]}"
+    owner = _STRUCT_MODULE_OWNERS.get(name)
+    if owner is None:
+        _STRUCT_MODULE_OWNERS[name] = dtype
+        return name
+    if owner is dtype:
+        return name
+    return f"{name}_{id(dtype)}"
+
+
+def _struct_kernel(kind: str, dtype: Any) -> Any:
+    """Compile a concrete ``_apply_value`` or ``_apply_timed`` kernel isolated to ``dtype``'s Warp module."""
+    key = (kind, dtype)
+    if (cached := _STRUCT_KERNELS.get(key)) is not None:
+        return cached
+    arr_t = wp.array(dtype=dtype)
+    mod = _struct_module(f"nexus_fault_{kind}", dtype)
+    if kind == "timed":
+
+        def _timed_fn(buf, clean, latched, modes, slot, has_writer, restore):
+            k = wp.tid()
+            m = modes[slot]
+            sample = buf[k]
+            if has_writer != 0:
+                clean[k] = sample
+            elif m == 0:
+                if restore[k] != 0:
+                    sample = clean[k]
+                    buf[k] = sample
+                    restore[k] = 0
+                else:
+                    clean[k] = sample
+            else:
+                sample = clean[k]
+            if m == 1:
+                buf[k] = latched[k]
+            elif m == 2:
+                out = latched[k]
+                out.time = sample.time
+                buf[k] = out
+
+        _timed_fn.__annotations__ = {
+            "buf": arr_t,
+            "clean": arr_t,
+            "latched": arr_t,
+            "modes": wp.array(dtype=wp.int32),
+            "slot": int,
+            "has_writer": int,
+            "restore": wp.array(dtype=wp.int32),
+        }
+        kernel = wp.kernel(_timed_fn, enable_backward=False, module=mod)
+    else:
+
+        def _value_fn(buf, clean, latched, modes, slot, has_writer, restore, set_val):
+            k = wp.tid()
+            m = modes[slot]
+            if has_writer != 0:
+                clean[k] = buf[k]
+            elif m == 0:
+                if restore[k] != 0:
+                    buf[k] = clean[k]
+                    restore[k] = 0
+                else:
+                    clean[k] = buf[k]
+            if m == 1 or m == 2:
+                buf[k] = latched[k]
+            elif m == 4:
+                buf[k] = set_val[k]
+
+        _value_fn.__annotations__ = {
+            "buf": arr_t,
+            "clean": arr_t,
+            "latched": arr_t,
+            "modes": wp.array(dtype=wp.int32),
+            "slot": int,
+            "has_writer": int,
+            "restore": wp.array(dtype=wp.int32),
+            "set_val": arr_t,
+        }
+        kernel = wp.kernel(_value_fn, enable_backward=False, module=mod)
+    _STRUCT_KERNELS[key] = kernel
+    return kernel
 
 
 @wp.kernel
@@ -58,47 +142,24 @@ def _apply_value(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     set_val: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
 ):
     """Apply ``ok``, ``off``, ``stuck``, or ``set`` on any non-timed device signal."""
     k = wp.tid()
+    m = modes[slot]
     if has_writer != 0:
         clean[k] = buf[k]
-    m = modes[slot]
-    if m == 0:
-        if has_writer == 0:
+    elif m == 0:
+        if restore[k] != 0:
             buf[k] = clean[k]
-    elif m == 1 or m == 2:
+            restore[k] = 0
+        else:
+            clean[k] = buf[k]
+    if m == 1 or m == 2:
         buf[k] = latched[k]
     elif m == 4:
         buf[k] = set_val[k]
-
-
-@wp.kernel
-def _apply_timed(
-    buf: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    clean: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    latched: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
-    slot: int,
-    has_writer: int,
-):
-    """Apply ``ok``, ``off``, or ``stuck`` on any Warp struct with a ``time`` field."""
-    k = wp.tid()
-    sample = buf[k]
-    if has_writer != 0:
-        clean[k] = sample
-    else:
-        sample = clean[k]
-    m = modes[slot]
-    if m == 0 and has_writer == 0:
-        buf[k] = sample
-    elif m == 1:
-        buf[k] = latched[k]
-    elif m == 2:
-        out = latched[k]
-        out.time = sample.time
-        buf[k] = out
 
 
 @wp.kernel
@@ -109,21 +170,27 @@ def _apply_gps(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     t_start: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     bias: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     rate: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
 ):
     """Apply ``ok``, ``off``, ``stuck``, or ``offset`` on a Global Positioning System (GPS) sample."""
     k = wp.tid()
+    m = modes[slot]
     sample = buf[k]
     if has_writer != 0:
         clean[k] = sample
+    elif m == 0:
+        if restore[k] != 0:
+            sample = clean[k]
+            buf[k] = sample
+            restore[k] = 0
+        else:
+            clean[k] = sample
     else:
         sample = clean[k]
-    m = modes[slot]
-    if m == 0 and has_writer == 0:
-        buf[k] = sample
-    elif m == 1:
+    if m == 1:
         buf[k] = latched[k]
     elif m == 2:
         out = latched[k]
@@ -151,6 +218,7 @@ def _apply_float_value(
     modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     slot: int,
     has_writer: int,
+    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     sim_time: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     t_start: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     bias: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
@@ -159,12 +227,16 @@ def _apply_float_value(
 ):
     """Apply ``ok``, ``off``, ``stuck``, ``offset``, or ``set`` on a scalar float device signal."""
     k = wp.tid()
+    m = modes[slot]
     if has_writer != 0:
         clean[k] = buf[k]
-    m = modes[slot]
-    if m == 0 and has_writer == 0:
-        buf[k] = clean[k]
-    elif m == 1 or m == 2:
+    elif m == 0:
+        if restore[k] != 0:
+            buf[k] = clean[k]
+            restore[k] = 0
+        else:
+            clean[k] = buf[k]
+    if m == 1 or m == 2:
         buf[k] = latched[k]
     elif m == 3:
         dt = wp.max(wp.float64(0.0), sim_time[0] - t_start[0])
@@ -303,12 +375,14 @@ class _DeviceFaultSlot:
         wp.copy(self.clean, self.flat_buf)
         wp.copy(self.latched, self.flat_buf)
         self._t_start = wp.zeros(1, dtype=wp.float64, device=self.device)
+        self._restore = wp.zeros(self.size, dtype=wp.int32, device=self.device)
         self._bias: wp.array | None = None
         self._rate: wp.array | None = None
         self._set_val: wp.array | None = None
+        self._mode_code = FAULT_OK
 
         has_w = 1 if has_writer else 0
-        base = (self.flat_buf, self.clean, self.latched, modes_flat, slot_index, has_w)
+        base = (self.flat_buf, self.clean, self.latched, modes_flat, slot_index, has_w, self._restore)
         spec = _OFFSET_SPECS.get(signal.type)
         if spec is not None:
             w = len(spec.fields)
@@ -322,11 +396,12 @@ class _DeviceFaultSlot:
             self._kernel = _apply_float_value
             self._inputs = (*base, sim_time, self._t_start, self._bias, self._rate, self._set_val)
         elif wp.types.type_is_struct(signal.type) and "time" in getattr(signal.type, "vars", {}):
-            self._kernel, self._inputs = _apply_timed, base
+            self._kernel, self._inputs = _struct_kernel("timed", signal.type), base
         else:
             if wp.types.type_is_value(signal.type):
                 self._set_val = wp.zeros(self.size, dtype=signal.type, device=self.device)
-            self._kernel, self._inputs = _apply_value, (*base, self._set_val or self.latched)
+            kernel = _struct_kernel("value", signal.type) if wp.types.type_is_struct(signal.type) else _apply_value
+            self._kernel, self._inputs = kernel, (*base, self._set_val or self.latched)
 
         self.pre_stage: Stage | None = (
             Stage(f"fault_restore:{path}", "device", lambda _tick: self._run_restore()) if has_writer else None
@@ -334,7 +409,7 @@ class _DeviceFaultSlot:
         self.post_stage = Stage(f"fault_apply:{path}", "device", lambda _tick: self._run_apply())
 
     def _run_restore(self) -> None:
-        wp.launch(_copy_flat, dim=self.size, inputs=(self.clean, self.flat_buf), device=self.device)
+        wp.copy(self.flat_buf, self.clean)
 
     def _run_apply(self) -> None:
         wp.launch(self._kernel, dim=self.size, inputs=self._inputs, device=self.device)
@@ -347,7 +422,16 @@ class _DeviceFaultSlot:
         wp.synchronize()
 
     def apply_parsed(self, parsed: ParsedFault, now: float) -> None:
-        """Write checked fault parameters into device arrays."""
+        """Write checked fault parameters into device arrays, deferring writerless ``ok`` restore to the next tick."""
+        if not self.has_writer:
+            if self._mode_code == FAULT_OK and parsed.mode_code != FAULT_OK:
+                # Only refresh clean from buf if no prior fault->ok restore is still pending on device.
+                if int(self._restore.numpy()[0]) == 0:
+                    wp.copy(self.clean, self.flat_buf)
+                else:
+                    self._restore.zero_()
+            elif self._mode_code != FAULT_OK and parsed.mode_code == FAULT_OK:
+                self._restore.fill_(1)
         if parsed.mode_code == FAULT_OFFSET:
             assert self._bias is not None and self._rate is not None
             assert parsed.bias is not None and parsed.rate is not None
@@ -357,8 +441,9 @@ class _DeviceFaultSlot:
         elif parsed.mode_code == FAULT_SET:
             assert self._set_val is not None and parsed.value is not None
             self._set_val.assign(parsed.value)
-        elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+        elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self._mode_code:
             wp.copy(self.latched, self.clean)
+        self._mode_code = parsed.mode_code
 
 
 def _snapshot_host_value(value: Any) -> Any:
@@ -375,6 +460,24 @@ def _snapshot_host_value(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+def _with_time(value: Any, new_time: Any) -> Any:
+    """Return a shallow copy of ``value`` with its ``time`` field updated to ``new_time``."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(value, time=new_time)
+    if (
+        isinstance(value, tuple)
+        and hasattr(value, "_replace")
+        and hasattr(value, "_fields")
+        and "time" in value._fields
+    ):
+        return value._replace(time=new_time)
+    if hasattr(value, "time"):
+        cloned = copy.copy(value)
+        cloned.time = new_time
+        return cloned
+    return value
+
+
 class _HostFaultSlot:
     """Host-resident state and stage for one faulted host signal (for example, a camera frame)."""
 
@@ -388,7 +491,9 @@ class _HostFaultSlot:
         self.latched_value, self.latched_writes = _snapshot_host_value(initial), buf.writes
         self._emitted_value = self.latched_value
         self._last_out_writes = buf.writes
+        self._published_is_clean = True
         self.mode_code = FAULT_OK
+        self._mode_dirty = False
         self.pre_stage: Stage | None = None
         self.post_stage = Stage(f"fault_apply:{path}", "host", lambda _tick: self._run_apply())
 
@@ -398,36 +503,55 @@ class _HostFaultSlot:
         if wrote:
             self.clean_value = _snapshot_host_value(buf.value)
             self.clean_writes += 1
+            self._published_is_clean = True
+        dirty = self._mode_dirty
+        self._mode_dirty = False
         if self.mode_code == FAULT_OK:
-            buf.value, buf.writes = self.clean_value, self.clean_writes
-            self._emitted_value = buf.value
+            if dirty and not wrote:
+                buf.value, buf.writes = _snapshot_host_value(self.clean_value), self.clean_writes
+                self._emitted_value = self.clean_value
+                self._published_is_clean = True
+            elif wrote:
+                buf.writes = self.clean_writes
+                self._emitted_value = self.clean_value
+                self._published_is_clean = True
         elif self.mode_code == FAULT_OFF:
-            buf.value, buf.writes = self.latched_value, self.latched_writes
-            self._emitted_value = buf.value
+            if wrote or dirty:
+                buf.value, buf.writes = _snapshot_host_value(self.latched_value), self.latched_writes
+                self._emitted_value = self.latched_value
+                self._published_is_clean = False
         elif self.mode_code == FAULT_STUCK:
             if self.latched_value is None:
                 if wrote and self.clean_value is not None:
                     self.latched_value = _snapshot_host_value(self.clean_value)
                     self.latched_writes = self.clean_writes
                     self._emitted_value = self.latched_value
-                    buf.value, buf.writes = self._emitted_value, self.clean_writes
-                else:
+                    buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
+                    self._published_is_clean = True
+                elif wrote or dirty:
                     buf.value, buf.writes = None, self.latched_writes
-            else:
+                    self._published_is_clean = False
+            elif wrote or dirty:
                 if (
                     wrote
                     and self.clean_value is not None
+                    and hasattr(self.clean_value, "time")
                     and hasattr(self.latched_value, "time")
-                    and dataclasses.is_dataclass(self.latched_value)
                 ):
-                    self._emitted_value = dataclasses.replace(self.latched_value, time=self.clean_value.time)
-                buf.value, buf.writes = self._emitted_value, self.clean_writes
+                    self._emitted_value = _with_time(self.latched_value, self.clean_value.time)
+                buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
+                self._published_is_clean = False
         self._last_out_writes = buf.writes
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:
-        if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+        if parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self.mode_code:
             self.latched_value, self.latched_writes = _snapshot_host_value(self.clean_value), self.clean_writes
             self._emitted_value = self.latched_value
+        if parsed.mode_code != self.mode_code:
+            if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+                self._mode_dirty = not (self.mode_code == FAULT_OK and self._published_is_clean)
+            else:
+                self._mode_dirty = not self._published_is_clean
         self.mode_code = parsed.mode_code
 
 
@@ -451,6 +575,31 @@ class FaultTable:
         sig = Signal("active", wp.int32, shape=(1, len(self.paths)))
         sig.buffer = self.modes
         return sig
+
+    def preload(self, signals: dict[str, Signal], writers: dict[str, Any], *, recorder: Any = None) -> None:
+        """Warm-compile fault kernel specializations and recorder tap before the run starts."""
+        seen: set[tuple[Any, bool]] = set()
+        for path, writer in writers.items():
+            sig = signals[path]
+            if not sig.device:
+                continue
+            key = (sig.type, writer is not None)
+            if key in seen:
+                continue
+            seen.add(key)
+            dummy = Signal(sig.name, sig.type, shape=(1,))
+            dummy.buffer = wp.zeros((1,), dtype=sig.type, device=self.device)
+            slot = _DeviceFaultSlot(
+                f"preload:{path}",
+                dummy,
+                0,
+                self._modes_flat,
+                self._sim_time,
+                has_writer=writer is not None,
+            )
+            slot.warm_compile()
+        if recorder is not None:
+            recorder.warm_compile_dtype(wp.int32, width=len(self.paths), device=self.device, single_launch=True)
 
     def attach(self, path: str, signal: Signal, *, has_writer: bool) -> tuple[_DeviceFaultSlot | _HostFaultSlot, bool]:
         """Return the fault slot for ``path``, creating and warm-compiling it on first fault."""

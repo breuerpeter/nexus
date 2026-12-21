@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import warp as wp
 
 from .clock import DeviceClock
+from .faults import FaultTable, validate_fault_args
 from .interfaces import Stage, Tick
 from .schema import Image, PointCloud, PoseTwist
 from .signals import HostBuffer, Signal, _declared, _device_list, as_env_ids, wire
@@ -106,6 +107,9 @@ class TickEngine:
 
         self._paths: dict[int, str] = {id(physics): "vehicle"}
         self.signals: dict[str, Signal] = {}
+        self._signal_writers: dict[str, Stage | None] = {}
+        self._signal_readers: dict[str, Stage] = {}
+        self._fault_table: FaultTable | None = None
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._device_clock = DeviceClock(self.clock.dt)
@@ -176,10 +180,15 @@ class TickEngine:
         ]
 
     def _tap_signals(self, ring: list[Bound]) -> None:
-        """Index written signals by path, tap device signals into the recorder, and track media signals."""
+        """Index written and defaulted-input signals by path, tap device signals into the recorder, and track media signals."""
         self._frame_signals, self._frame_writes = [], {}
+        self._signal_writers, self._signal_readers = {}, {}
+        written_buffers: set[int] = set()
         seen: set[int] = set()
         for bound in ring:
+            for signal in bound.stage.writes:
+                if signal.buffer is not None:
+                    written_buffers.add(id(signal.buffer))
             path = self._paths.get(id(bound.component))
             if path is None or id(bound.stage) in seen:  # the ring repeats the stages of each physics substep
                 continue
@@ -187,12 +196,39 @@ class TickEngine:
             for signal in bound.stage.writes:
                 full = f"{path}/{signal.name}"
                 self.signals[full] = signal
+                if bound.component is not self.physics and bound.role != "clock":
+                    self._signal_writers[full] = bound.stage
                 if signal.device and self.recorder is not None:
                     self.recorder.tap(path, signal, source=type(bound.component).__name__)
                 elif not signal.device and signal.type in (Image, PointCloud):
                     self._frame_signals.append((bound.component, full, signal))
                     buf = signal.buffer
                     self._frame_writes[full] = buf.writes if isinstance(buf, HostBuffer) else 0
+        # Index unwritten defaulted inputs (for example, an ESC's bus_voltage) so scripts can fault them.
+        seen_read: set[int] = set()
+        for bound in ring:
+            path = self._paths.get(id(bound.component))
+            if path is None or bound.component is self.physics or bound.role == "clock" or id(bound.stage) in seen_read:
+                continue
+            seen_read.add(id(bound.stage))
+            for signal in bound.stage.reads:
+                if signal.buffer is None or id(signal.buffer) in written_buffers or signal.default is None:
+                    continue
+                if isinstance(signal.buffer, list):
+                    continue
+                full = f"{path}/{signal.name}"
+                if full not in self.signals:
+                    self.signals[full] = signal
+                    self._signal_writers[full] = None
+                    self._signal_readers[full] = bound.stage
+        injectable = sorted(self._signal_writers)
+        if injectable:
+            self._fault_table = FaultTable(
+                injectable, self._device_clock.time.buffer, device=self._device_clock.time.buffer.device
+            )
+            self._fault_table.preload(self.signals, self._signal_writers, recorder=self.recorder)
+        else:
+            self._fault_table = None
 
     def _check_estimator(self, ring: list[Bound]) -> None:
         """Verify an estimator exists whenever a guidance or controller reads ``estimate``."""
@@ -588,7 +624,7 @@ class TickEngine:
             if seg.kind != "device":
                 graphs.append(None)
                 continue
-            with wp.ScopedCapture() as cap:
+            with wp.ScopedCapture(device=self._device_clock.time.buffer.device) as cap:
                 for st in seg.stages:
                     st.run(self.tick)
             graphs.append(cap.graph)
@@ -614,6 +650,166 @@ class TickEngine:
                     seen.add(id(component))
                     component.on_reset(ids)
 
+    def inject(
+        self,
+        path: str,
+        mode: str,
+        *,
+        bias: Any = None,
+        rate: Any = None,
+        value: Any = None,
+    ) -> None:
+        """Inject or clear a fault on ``path`` starting on the next tick.
+
+        Attaches the signal's restore and apply stages and taps ``faults/active`` on the first
+        fault, re-capturing only the changed CUDA graph segments. Later calls on the same
+        signal only update device fault-table arrays with no graph re-capture.
+        """
+        if self.tick is None:
+            raise RuntimeError("start the engine before injecting faults")
+        if path not in self.signals:
+            raise KeyError(path)
+        if path not in self._signal_writers:
+            raise ValueError(f"{path!r} is a plant truth or clock signal and cannot be faulted")
+        assert self._fault_table is not None
+        signal = self.signals[path]
+        parsed = validate_fault_args(signal, mode, bias=bias, rate=rate, value=value)
+        if self.captured:
+            wp.synchronize_device(self._device_clock.time.buffer.device)
+        writer_stage = self._signal_writers[path]
+        device = self._device_clock.time.buffer.device
+        was_fault_tapped = self._fault_table.tapped
+        added = False
+        tapped_keys: list[str] = []
+        tapped_hists: list[Any] = []
+        try:
+            slot, added = self._fault_table.attach(path, signal, has_writer=writer_stage is not None)
+            new_ring = self.ring
+            needs_recapture = False
+            if added:
+                built_ring: list[Bound] = []
+                if writer_stage is not None:
+                    for bound in self.ring:
+                        if bound.stage is writer_stage:
+                            if slot.pre_stage is not None:
+                                built_ring.append(Bound(slot.pre_stage, self._fault_table, "fault"))
+                            built_ring.append(bound)
+                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                        else:
+                            built_ring.append(bound)
+                elif slot.post_stage.kind == "device":
+                    # Defaulted device inputs have no writer; apply right after the clock stage so every
+                    # consumer in the ring (including observation sensors reading a shared Signal buffer)
+                    # reads the faulted value on the same tick with no extra device/host segment split.
+                    inserted = False
+                    for bound in self.ring:
+                        if not inserted and bound.role != "clock":
+                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                            inserted = True
+                        built_ring.append(bound)
+                    if not inserted:
+                        built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                else:
+                    reader_stage = self._signal_readers[path]
+                    inserted = False
+                    for bound in self.ring:
+                        if not inserted and bound.stage is reader_stage:
+                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                            inserted = True
+                        built_ring.append(bound)
+                new_ring = built_ring
+                needs_recapture = True
+            if (
+                writer_stage is None
+                and signal.device
+                and self.recorder is not None
+                and path not in self.recorder.histories
+            ):
+                parent_path = path.rsplit("/", 1)[0]
+                reader_stage = self._signal_readers[path]
+                reader_comp = self.owners.get(id(reader_stage))
+                source_name = type(reader_comp).__name__ if reader_comp is not None else None
+                pre_fault_val = signal.buffer.numpy().copy()
+                with wp.ScopedDevice(device):
+                    sig_hist = self.recorder.tap(
+                        parent_path,
+                        signal,
+                        source=source_name,
+                        initial=pre_fault_val,
+                    )
+                    tapped_keys.append(path)
+                    tapped_hists.append(sig_hist)
+                    self.recorder.warm_compile(sig_hist)
+                needs_recapture = True
+            if not self._fault_table.tapped and self.recorder is not None:
+                fields = tuple((p, 1) for p in self._fault_table.paths)
+                with wp.ScopedDevice(device):
+                    fault_hist = self.recorder.tap(
+                        "faults",
+                        self._fault_table.signal_for_recorder(),
+                        source="FaultTable",
+                        fields=fields,
+                        single_launch=True,
+                    )
+                    tapped_keys.append("faults/active")
+                    tapped_hists.append(fault_hist)
+                    self.recorder.warm_compile(fault_hist)
+                self._fault_table.tapped = True
+                needs_recapture = True
+            if needs_recapture:
+                new_segments, new_graphs = self._capture_segments(new_ring, recapture_record=bool(tapped_keys))
+                self.ring = new_ring
+                self.owners = {id(b.stage): b.component for b in self.ring}
+                self.segments = new_segments
+                self.graphs = new_graphs
+        except Exception:
+            if added:
+                self._fault_table.slots.pop(path, None)
+            if tapped_keys and self.recorder is not None:
+                for key in tapped_keys:
+                    self.recorder.histories.pop(key, None)
+                removed_ids = {id(h) for h in tapped_hists}
+                self.recorder._taps = [pair for pair in self.recorder._taps if id(pair[0]) not in removed_ids]
+            self._fault_table.tapped = was_fault_tapped
+            raise
+        self._fault_table.apply(path, parsed, float(self.tick.t.sim_time))
+
+    def _capture_segments(
+        self, ring: list[Bound], *, recapture_record: bool = False
+    ) -> tuple[list[Any], list[Any] | None]:
+        """Partition ``ring`` and re-capture only changed device segments on CUDA without mutating live state."""
+        new_segments = partition(ring)
+        if not self.captured or self.graphs is None:
+            return new_segments, self.graphs
+        assert self.tick is not None
+        old_by_ids = {
+            tuple(id(st) for st in seg.stages): graph for seg, graph in zip(self.segments, self.graphs, strict=True)
+        }
+        device = self._device_clock.time.buffer.device
+        wp.synchronize_device(device)
+        new_graphs: list[Any] = []
+        with wp.ScopedDevice(device):
+            for seg in new_segments:
+                if seg.kind != "device":
+                    new_graphs.append(None)
+                    continue
+                stage_ids = tuple(id(st) for st in seg.stages)
+                has_record = any(st.name == "record" for st in seg.stages)
+                if stage_ids in old_by_ids and not (recapture_record and has_record):
+                    new_graphs.append(old_by_ids[stage_ids])
+                    continue
+                with wp.ScopedCapture(device=device) as cap:
+                    for st in seg.stages:
+                        st.run(self.tick)
+                new_graphs.append(cap.graph)
+        return new_segments, new_graphs
+
+    def _rebuild_segments(self, *, recapture_record: bool = False) -> None:
+        """Re-partition ``self.ring`` and re-capture only changed device segments on CUDA."""
+        new_segments, new_graphs = self._capture_segments(self.ring, recapture_record=recapture_record)
+        self.segments = new_segments
+        self.graphs = new_graphs
+
     def release(self) -> None:
         """Release execution-only state (ring, segments, graphs, tick, owners) after teardown."""
         self.ring = []
@@ -621,6 +817,7 @@ class TickEngine:
         self.graphs = None
         self.tick = None
         self.owners = {}
+        self._fault_table = None
 
     def step_once(
         self,

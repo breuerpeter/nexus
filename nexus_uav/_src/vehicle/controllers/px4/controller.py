@@ -174,7 +174,11 @@ class Px4MavlinkController(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the PX4 controller from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(instance=ctx.run_instance, **attrs)
+        origin_arr = getattr(getattr(ctx.model, "nexus", None), "geodetic_origin", None)
+        gravity_arr = getattr(ctx.model, "gravity", None)
+        geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0]) if origin_arr is not None else None
+        gravity = tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81)
+        return cls(instance=ctx.run_instance, geodetic_origin=geodetic_origin, gravity=gravity, **attrs)
 
     def __init__(
         self,
@@ -183,6 +187,8 @@ class Px4MavlinkController(Component):
         ip: str = "0.0.0.0",
         sysid: int = 1,
         compid: int = 200,
+        geodetic_origin: tuple[float, float, float] | None = None,
+        gravity: tuple[float, float, float] = (0.0, 0.0, -9.81),
     ):
         """Configure the HIL link; nothing listens until ``connect``.
 
@@ -193,6 +199,9 @@ class Px4MavlinkController(Component):
             ip: The address the HIL server binds.
             sysid: This end's MAVLink system id.
             compid: This end's MAVLink component id.
+            geodetic_origin: World geodetic origin ``(lat_deg, lon_deg, alt_m)`` used to derive
+                clean ``HIL_STATE_QUATERNION`` ground truth from the plant pose.
+            gravity: World gravity vector ``(gx, gy, gz)`` in m/s^2 for ground-truth specific force.
         """
         self.instance = instance
         self.ip = ip
@@ -203,6 +212,13 @@ class Px4MavlinkController(Component):
         self.gps_fix_type = 3
         self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
         self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
+        self._geodetic_origin = geodetic_origin
+        self._gravity = np.asarray(gravity, dtype=np.float64)
+        self._true_lla: tuple[float, float, float] | None = None
+        self._true_vel_ned: tuple[float, float, float] | None = None
+        self._true_accel_body: tuple[float, float, float] | None = None
+        self._prev_vel: np.ndarray | None = None
+        self._prev_t: float | None = None
         self.mav = None
         self.proto = None
         # The sensors' samples the exchange serializes, each a signal that holds its default when the vehicle
@@ -285,10 +301,16 @@ class Px4MavlinkController(Component):
         self.controls.write(self._cmd)
         return True
 
+    def on_reset(self, env_ids: object = None) -> None:
+        """Clear finite-difference truth state when environment 0 resets."""
+        if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
+            self._prev_vel = None
+            self._prev_t = None
+
     def _truth(self, tick) -> None:
-        """Copy the base body's true attitude and rates to the host, in PX4's frames, for the ground truth
-        ``exchange`` sends: the vehicle's state the plant writes, not a sensor reading, so no sensor's mount
-        changes it.
+        """Copy the base body's true pose, rates, velocity, and specific force to the host in PX4's frames
+        for ``HIL_STATE_QUATERNION``: read directly from the plant so injected sensor faults never shift
+        ground truth.
         """
         pose = self.pose.read()
         q = transform.quat_from_xyzw(np.asarray(pose.orientation))
@@ -297,6 +319,26 @@ class Px4MavlinkController(Component):
         self._rates = tuple(
             float(x) for x in transform.world_to_body(q, omega_world)
         )  # the body's axes point forward, right and down
+        if self._geodetic_origin is not None:
+            pos = np.asarray(pose.position, dtype=np.float64)
+            vel = np.asarray(pose.linear_velocity, dtype=np.float64)
+            ref_lat, ref_lon, ref_alt = self._geodetic_origin
+            metres_per_degree = 111000.0
+            inv_lon_scale = 1.0 / (metres_per_degree * math.cos(math.radians(ref_lat)))
+            self._true_lla = (
+                ref_lat + float(pos[0]) / metres_per_degree,
+                ref_lon - float(pos[1]) * inv_lon_scale,
+                ref_alt + float(pos[2]),
+            )
+            self._true_vel_ned = (float(vel[0]), -float(vel[1]), -float(vel[2]))
+            t_now = float(tick.t.sim_time)
+            if self._prev_vel is not None and self._prev_t is not None and t_now > self._prev_t:
+                acc_world = (vel - self._prev_vel) / (t_now - self._prev_t)
+            else:
+                acc_world = np.zeros(3, dtype=np.float64)
+            self._prev_vel = vel.copy()
+            self._prev_t = t_now
+            self._true_accel_body = tuple(float(x) for x in transform.world_to_body(q, acc_world - self._gravity))
 
     def _fresh(self, kind: str, sample) -> float | None:
         """The sample's timestamp when `sample` of `kind` is new, else ``None``.
@@ -357,22 +399,39 @@ class Px4MavlinkController(Component):
                 _clamp_float(q, _FLOAT32_MIN, _FLOAT32_MAX, field="attitude", owner=owner) for q in self._attitude
             ]
             rates = [_clamp_float(r, _FLOAT32_MIN, _FLOAT32_MAX, field="rates", owner=owner) for r in self._rates]
-            xacc_mg, yacc_mg, zacc_mg = (
-                _clamp_int(a, _INT16_MIN, _INT16_MAX, scale=1000.0 / 9.81, field="imu.accel", owner=owner)
-                for a in raw_acc
-            )
+            if self._true_lla is not None and self._true_vel_ned is not None and self._true_accel_body is not None:
+                t_lat = _clamp_int(self._true_lla[0], _INT32_MIN, _INT32_MAX, scale=1e7, field="truth.lat", owner=owner)
+                t_lon = _clamp_int(self._true_lla[1], _INT32_MIN, _INT32_MAX, scale=1e7, field="truth.lon", owner=owner)
+                t_alt = _clamp_int(
+                    self._true_lla[2], _INT32_MIN, _INT32_MAX, scale=1000.0, field="truth.alt", owner=owner
+                )
+                t_vn, t_ve, t_vd = (
+                    _clamp_int(v, _INT16_MIN, _INT16_MAX, scale=100.0, field="truth.velocity", owner=owner)
+                    for v in self._true_vel_ned
+                )
+                xacc_mg, yacc_mg, zacc_mg = (
+                    _clamp_int(a, _INT16_MIN, _INT16_MAX, scale=1000.0 / 9.81, field="truth.accel", owner=owner)
+                    for a in self._true_accel_body
+                )
+            else:
+                t_lat, t_lon, t_alt = lat, lon, alt
+                t_vn, t_ve, t_vd = vn, ve, vd
+                xacc_mg, yacc_mg, zacc_mg = (
+                    _clamp_int(a, _INT16_MIN, _INT16_MAX, scale=1000.0 / 9.81, field="imu.accel", owner=owner)
+                    for a in raw_acc
+                )
             # MAVLink unknown sentinel 65535 for cog: course over ground isn't reported.
             gps_args = (time_usec, fix_type, lat, lon, alt, eph, epv, vel, vn, ve, vd, _UINT16_MAX, sats)
             state_args = (
                 time_usec,
                 attitude,
                 *rates,
-                lat,
-                lon,
-                alt,
-                vn,
-                ve,
-                vd,
+                t_lat,
+                t_lon,
+                t_alt,
+                t_vn,
+                t_ve,
+                t_vd,
                 0,
                 0,
                 xacc_mg,
