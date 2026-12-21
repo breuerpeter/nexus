@@ -326,9 +326,9 @@ class LinkFaultRelay:
         with self._lock:
             self._readers = None
             self._handles = None
-        self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
-        self._saved_fd_blocking = []
-        self._saved_sock_timeouts = []
+            saved_fds, self._saved_fd_blocking = self._saved_fd_blocking, []
+            saved_socks, self._saved_sock_timeouts = self._saved_sock_timeouts, []
+        self._restore_endpoints(saved_fds, saved_socks)
         for sock in self._owned_sockets:
             try:
                 sock.close()
@@ -411,23 +411,29 @@ class LinkFaultRelay:
         resolve_target: Callable[[int, Any], tuple[bool, Any]] | None,
     ) -> None:
         index = {handles[0]: 0, handles[1]: 1}
-        while not self._stop.is_set():
-            timeout, done = self._flush_due_and_pending(handles, writers, stream)
-            if done:
-                return
-            rlist, wlist = self._select_sets(handles, stream)
-            try:
-                ready_r, ready_w, _ = select.select(rlist, wlist, [], timeout)
-            except (OSError, ValueError):
-                return
-            for handle in ready_r:
-                src = index[handle]
-                dst = 1 - src
-                self._read_and_accept(src, dst, readers[src], stream, resolve_target)
-            if ready_w or ready_r:
-                _, done = self._flush_due_and_pending(handles, writers, stream)
+        try:
+            while not self._stop.is_set():
+                timeout, done = self._flush_due_and_pending(handles, writers, stream)
                 if done:
                     return
+                rlist, wlist = self._select_sets(handles, stream)
+                try:
+                    ready_r, ready_w, _ = select.select(rlist, wlist, [], timeout)
+                except (OSError, ValueError):
+                    return
+                for handle in ready_r:
+                    src = index[handle]
+                    dst = 1 - src
+                    self._read_and_accept(src, dst, readers[src], stream, resolve_target)
+                if ready_w or ready_r:
+                    _, done = self._flush_due_and_pending(handles, writers, stream)
+                    if done:
+                        return
+        finally:
+            with self._lock:
+                saved_fds, self._saved_fd_blocking = self._saved_fd_blocking, []
+                saved_socks, self._saved_sock_timeouts = self._saved_sock_timeouts, []
+            self._restore_endpoints(saved_fds, saved_socks)
 
     def _select_sets(self, handles: tuple[Any, Any], stream: bool) -> tuple[list[Any], list[Any]]:
         rlist: list[Any] = []

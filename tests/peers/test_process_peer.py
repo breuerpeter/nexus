@@ -231,6 +231,43 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
         first.stop()
     assert err_holder == []
 
+    # 5b. Calling stop() while start() waits in popen_kwargs() cancels spawning without dropping the log claim early.
+    cancel_entered = threading.Event()
+    cancel_release = threading.Event()
+
+    class _CancelStartPeer(_ScriptPeer):
+        def popen_kwargs(self):
+            cancel_entered.set()
+            cancel_release.wait(timeout=5.0)
+            return {}
+
+    cancelling = _CancelStartPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_cancel")
+    rival_cancel = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_cancel")
+    cancel_errs: list[BaseException] = []
+
+    def _run_cancel() -> None:
+        try:
+            cancelling.start()
+        except BaseException as exc:
+            cancel_errs.append(exc)
+
+    ct = threading.Thread(target=_run_cancel)
+    ct.start()
+    try:
+        assert cancel_entered.wait(timeout=2.0)
+        cancelling.stop()
+        # Claim remains held until the cancelled start() exits; rival can't slip in and collide.
+        with pytest.raises(RunError, match="already in use"):
+            rival_cancel.start()
+    finally:
+        cancel_release.set()
+        ct.join(timeout=5.0)
+    assert len(cancel_errs) == 1 and isinstance(cancel_errs[0], RunError)
+    assert not cancelling.alive()
+    # Once the cancelled start() finishes, a new peer can claim the log path cleanly.
+    rival_cancel.start()
+    rival_cancel.stop()
+
     # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
     fail_peer = _ScriptPeer(
         "import time; time.sleep(30)",
