@@ -47,8 +47,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Pull requests need only the head tree for marker inspection; pushes diff before..sha.
-          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
+          # Full history lets PRs inspect renamed/deleted test files at base and pushes diff from the last green run.
+          fetch-depth: 0
           persist-credentials: false
       - name: Plan Tier 1 and Tier 2 legs
         id: plan
@@ -56,23 +56,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
-          BEFORE: ${{ github.event.before }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ -n "$PR" ]; then
             gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
-            plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed")
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
-            git diff --name-only --no-renames "$BEFORE" "$SHA" > "$RUNNER_TEMP/changed"
-            plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed")
+            base_ref="origin/$BASE_REF"
+            if [ "$IS_FORK" = "true" ]; then
+              # Never run an untrusted fork's copy of ci_scope.py; execute the base branch's trusted copy,
+              # failing closed to all legs if the planner does not exist on base yet.
+              if git cat-file -e "${base_ref}:scripts/ci/ci_scope.py" 2>/dev/null; then
+                git show "${base_ref}:scripts/ci/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
+                plan=$(python3 "$RUNNER_TEMP/ci_scope.py" --changed "$RUNNER_TEMP/changed" --base-ref "$base_ref" --repo-root "$GITHUB_WORKSPACE")
+              else
+                plan='{"cpu_pytest":true,"cpu_sitl":true,"gpu_pytest":true,"gpu_rl":true,"gpu_examples":true,"report":"### CI scope: Fork fallback (trusted planner absent on base)\n"}'
+              fi
+            else
+              plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$base_ref" --repo-root "$GITHUB_WORKSPACE")
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            # Diff against the last successful main ci.yml push run so a queued push replaced by concurrency
+            # never drops its Tier 1/2 coverage, while a docs-only benchmark refresh skips GPU legs cleanly.
+            last_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)
+            if [ -n "$last_ok" ] && git merge-base --is-ancestor "$last_ok" "$SHA" 2>/dev/null; then
+              git diff --name-only --no-renames "$last_ok" "$SHA" > "$RUNNER_TEMP/changed"
+              plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$last_ok" --repo-root "$GITHUB_WORKSPACE")
+            else
+              plan=$(python3 scripts/ci/ci_scope.py --all)
+            fi
           else
             plan=$(python3 scripts/ci/ci_scope.py --all)
           fi
           for key in cpu_pytest cpu_sitl gpu_pytest gpu_rl gpu_examples; do
-            echo "$key=$(jq -r ".$key" <<<"$plan")" >> "$GITHUB_OUTPUT"
+            val=$(jq -er --arg k "$key" '.[$k] | if type == "boolean" then tostring else error("non-boolean " + $k) end' <<<"$plan")
+            echo "$key=$val" >> "$GITHUB_OUTPUT"
           done
-          jq -r .report <<<"$plan" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -er '.report | if type == "string" then . else error("non-string report") end' <<<"$plan" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # ---- Tier 0: Fast static, packaging, docs, and prose checks (every PR and push) ----
 
@@ -210,17 +231,21 @@ jobs:
       - name: Compute PX4 cache key
         id: px4-key
         run: |
-          hash=$(git hash-object nexus_uav/_src/peers/px4_sitl/pin.ref nexus_uav/_src/peers/px4_sitl/checkout.py nexus_uav/_src/peers/px4_sitl/image/Dockerfile | sha256sum | awk '{print substr($1,1,16)}')
-          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          # Separate checkout/image logic from pin.ref so pin bumps keep incremental restores while
+          # checkout.py or Dockerfile changes never reuse a stale patched PX4 tree.
+          logic=$(git hash-object nexus_uav/_src/peers/px4_sitl/checkout.py nexus_uav/_src/peers/px4_sitl/image/Dockerfile | sha256sum | awk '{print substr($1,1,16)}')
+          pin=$(git hash-object nexus_uav/_src/peers/px4_sitl/pin.ref | sha256sum | awk '{print substr($1,1,16)}')
+          echo "logic=$logic" >> "$GITHUB_OUTPUT"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
       - name: Restore PX4 tree and image cache
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/nexus/px4_sitl
             ~/.cache/nexus/ci/px4-sitl.tar
-          key: px4-sitl-cpu-${{ steps.px4-key.outputs.hash }}
+          key: px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-${{ steps.px4-key.outputs.pin }}
           restore-keys: |
-            px4-sitl-cpu-
+            px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-
       - name: Prepare PX4 SITL image and tree
         run: |
           bash scripts/ci/px4_image_cache.sh load
@@ -444,20 +469,35 @@ jobs:
               fail=1
             fi
           }
+          require_bool() {
+            local name="$1" val="$2"
+            if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+              echo "::error::scope output $name is '$val' (expected 'true' or 'false')"
+              fail=1
+            fi
+          }
           check_scoped() {
             local name="$1" expected="$2" result="$3"
             if [ "$expected" = "true" ]; then
               require_success "$name" "$result"
-            else
+            elif [ "$expected" = "false" ]; then
               echo "  $name: $result (not requested)"
               if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
                 echo "::error::$name ended with '$result'"
                 fail=1
               fi
+            else
+              echo "::error::invalid expected flag '$expected' for $name"
+              fail=1
             fi
           }
 
           require_success scope "$SCOPE_RESULT"
+          require_bool cpu-pytest "$CPU_PYTEST_EXPECTED"
+          require_bool cpu-sitl "$CPU_SITL_EXPECTED"
+          require_bool gpu-pytest "$GPU_PYTEST_EXPECTED"
+          require_bool gpu-rl "$GPU_RL_EXPECTED"
+          require_bool gpu-examples "$GPU_EXAMPLES_EXPECTED"
           require_success lint "$LINT_RESULT"
           require_success docs-build "$DOCS_RESULT"
           if [ "$EVENT_NAME" = "pull_request" ]; then

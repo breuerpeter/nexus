@@ -4,20 +4,21 @@ Each pull request and main push runs Tier 0 (lint, typecheck, import boundaries,
 install, doc/surface/license tests, Vale, and MkDocs build) unconditionally. This script reads
 the diff's repo-relative paths and decides which heavier legs the change affects so docs-only,
 benchmark-refresh, and CPU-only changes never spin up a paid GPU instance, while physics,
-vehicle, API, asset, RL, and example changes automatically run every affected leg without a
-manual ``gpu`` label.
+vehicle, API, guidance, asset, RL, and example changes automatically run every affected leg
+without a manual ``gpu`` label.
 
 Usage::
 
-    python3 scripts/ci/ci_scope.py --changed <file>   # diff changed paths, one per line
-    python3 scripts/ci/ci_scope.py --all              # manual dispatch or fallback
+    python3 scripts/ci/ci_scope.py --changed <file> [--base-ref <ref>] [--repo-root <dir>]
+    python3 scripts/ci/ci_scope.py --all
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
-import re
+import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
@@ -73,6 +74,7 @@ _CPU_SITL_EXACT = frozenset(
         "nexus_uav/__init__.py",
         "nexus_uav/px4.py",
         "nexus_uav/sdk.py",
+        "nexus_uav/_src/diagnostics.py",
         "nexus_uav/_src/transform.py",
         "scripts/assets/author_quad_vehicle.py",
         "scripts/ci/px4_image_cache.sh",
@@ -89,17 +91,23 @@ _GPU_PYTEST_PREFIXES = (
     "nexus_uav/_src/build/",
     "nexus_uav/_src/config/",
     "nexus_uav/_src/core/",
+    "nexus_uav/_src/guidance/",
+    "nexus_uav/_src/logging/",
     "nexus_uav/_src/physics/",
     "nexus_uav/_src/recording/",
     "nexus_uav/_src/scene/",
     "nexus_uav/_src/usd/",
     "nexus_uav/_src/vehicle/",
     "nexus_uav/examples/_lib/",
+    "nexus_uav/examples/controllers/pid/",
+    "nexus_uav/examples/controllers/policy/",
 )
 _GPU_PYTEST_EXACT = frozenset(
     {
         "nexus_uav/__init__.py",
         "nexus_uav/sdk.py",
+        "nexus_uav/_src/diagnostics.py",
+        "nexus_uav/_src/peers/px4_sitl/fake.py",
         "nexus_uav/_src/transform.py",
         "tests/conftest.py",
         "tests/recording/_flight.py",
@@ -107,16 +115,15 @@ _GPU_PYTEST_EXACT = frozenset(
         "tests/vehicle/quad.py",
     }
 )
-_NON_GPU_TEST_PREFIXES = (
+_NON_GPU_FIXTURE_PREFIXES = (
     "tests/docs/",
     "tests/ci/",
     "tests/packaging/",
     "tests/peers/",
 )
-_NON_SITL_TEST_PREFIXES = (
-    "tests/docs/",
-    "tests/ci/",
-    "tests/packaging/",
+_SITL_FIXTURE_PREFIXES = (
+    "tests/usd/",
+    "tests/peers/",
 )
 
 _GPU_RL_PREFIXES = (
@@ -138,6 +145,7 @@ _GPU_RL_EXACT = frozenset(
     {
         "nexus_uav/__init__.py",
         "nexus_uav/sdk.py",
+        "nexus_uav/_src/diagnostics.py",
         "nexus_uav/_src/transform.py",
         "tests/examples/test_rl_plant_parity.py",
         "tests/examples/test_rl_rotor_chain.py",
@@ -166,6 +174,7 @@ _GPU_EXAMPLES_EXACT = frozenset(
         "nexus_uav/__init__.py",
         "nexus_uav/px4.py",
         "nexus_uav/sdk.py",
+        "nexus_uav/_src/diagnostics.py",
         "nexus_uav/_src/transform.py",
         "nexus_uav/_src/peers/px4_sitl/pin.ref",
         "scripts/ci/evaluate_examples.py",
@@ -174,9 +183,6 @@ _GPU_EXAMPLES_EXACT = frozenset(
         "scripts/ci/merge_eval_parts.py",
     }
 )
-
-_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.gpu\b")
-_PX4_MARKER_RE = re.compile(r"\bpytest\.mark\.px4_sitl\b")
 
 
 @dataclass(frozen=True)
@@ -213,23 +219,72 @@ def _matches(path: str, prefixes: tuple[str, ...], exact: frozenset[str] = froze
     return path in exact or path.startswith(prefixes)
 
 
-def _test_has_marker(
-    path: str,
-    marker_re: re.Pattern[str],
-    repo_root: Path,
-    excluded_prefixes: tuple[str, ...],
-    *,
-    fallback_missing: bool,
-) -> bool:
-    if not path.startswith("tests/") or not path.endswith(".py") or path.startswith(excluded_prefixes):
+def _source_has_marker(source: str, marker: str) -> bool:
+    """Return True if Python's syntax tree references ``<...>.mark.<marker>`` or an imported ``mark.<marker>``."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
         return False
+    mark_aliases: set[str] = {"mark"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "pytest":
+            for alias in node.names:
+                if alias.name == "mark":
+                    mark_aliases.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == marker:
+            parent = node.value
+            if isinstance(parent, ast.Name) and parent.id in mark_aliases:
+                return True
+            if isinstance(parent, ast.Attribute) and parent.attr == "mark":
+                return True
+    return False
+
+
+def _read_test_source(path: str, repo_root: Path, base_ref: str | None) -> str | None:
     candidate = repo_root / path
     if candidate.is_file():
-        return bool(marker_re.search(candidate.read_text(encoding="utf-8", errors="ignore")))
-    return fallback_missing
+        return candidate.read_text(encoding="utf-8", errors="ignore")
+    if base_ref:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{base_ref}:{path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+    return None
 
 
-def plan_scope(changed: Iterable[str], *, repo_root: Path = ROOT) -> Scope:
+def _test_path_needs_gpu(path: str, repo_root: Path, base_ref: str | None) -> bool:
+    if not path.startswith("tests/"):
+        return False
+    if not path.endswith(".py"):
+        return not path.startswith(_NON_GPU_FIXTURE_PREFIXES)
+    source = _read_test_source(path, repo_root, base_ref)
+    if source is not None:
+        return _source_has_marker(source, "gpu")
+    return not path.startswith(_NON_GPU_FIXTURE_PREFIXES)
+
+
+def _test_path_needs_sitl(path: str, repo_root: Path, base_ref: str | None) -> bool:
+    if not path.startswith("tests/"):
+        return False
+    if not path.endswith(".py"):
+        return path.startswith(_SITL_FIXTURE_PREFIXES)
+    source = _read_test_source(path, repo_root, base_ref)
+    if source is not None:
+        return _source_has_marker(source, "px4_sitl")
+    return False
+
+
+def plan_scope(
+    changed: Iterable[str],
+    *,
+    repo_root: Path = ROOT,
+    base_ref: str | None = None,
+) -> Scope:
     """Compute the Tier 1 and Tier 2 CI legs required for ``changed`` repo-relative paths."""
     paths = _normalize(changed)
     code_paths = [p for p in paths if not _is_docs_only(p)]
@@ -240,12 +295,11 @@ def plan_scope(changed: Iterable[str], *, repo_root: Path = ROOT) -> Scope:
 
     cpu_sitl = any(
         (not p.startswith(_RTX_PREFIX) and _matches(p, _CPU_SITL_PREFIXES, _CPU_SITL_EXACT))
-        or _test_has_marker(p, _PX4_MARKER_RE, repo_root, _NON_SITL_TEST_PREFIXES, fallback_missing=False)
+        or _test_path_needs_sitl(p, repo_root, base_ref)
         for p in code_paths
     )
     gpu_pytest = any(
-        _matches(p, _GPU_PYTEST_PREFIXES, _GPU_PYTEST_EXACT)
-        or _test_has_marker(p, _GPU_MARKER_RE, repo_root, _NON_GPU_TEST_PREFIXES, fallback_missing=True)
+        _matches(p, _GPU_PYTEST_PREFIXES, _GPU_PYTEST_EXACT) or _test_path_needs_gpu(p, repo_root, base_ref)
         for p in code_paths
     )
     gpu_rl = any(
@@ -287,15 +341,23 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--changed", metavar="FILE", help="File with changed repo-relative paths, one per line")
     mode.add_argument("--all", action="store_true", help="Enable all Tier 1 and Tier 2 legs")
+    parser.add_argument("--base-ref", default=None, help="Git ref used to inspect renamed or deleted test files")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Repository root directory (defaults to the repo holding this script, or cwd when standalone)",
+    )
     args = parser.parse_args()
 
+    repo_root = args.repo_root if args.repo_root is not None else (ROOT if (ROOT / "tests").is_dir() else Path.cwd())
     if args.all:
         scope = Scope(cpu_pytest=True, cpu_sitl=True, gpu_pytest=True, gpu_rl=True, gpu_examples=True)
         report = format_report(scope, count=None)
     else:
         changed = Path(args.changed).read_text(encoding="utf-8").splitlines()
         normalized = _normalize(changed)
-        scope = plan_scope(normalized)
+        scope = plan_scope(normalized, repo_root=repo_root, base_ref=args.base_ref)
         report = format_report(scope, count=len(normalized))
 
     payload = {**asdict(scope), "report": report}
