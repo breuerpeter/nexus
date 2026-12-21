@@ -7,12 +7,15 @@ and packet drops.
 
 from __future__ import annotations
 
+import array
+import fcntl
 import heapq
 import math
 import os
 import random
 import select
 import socket
+import termios
 import threading
 import time
 from collections import deque
@@ -22,6 +25,8 @@ from typing import Any
 _CHUNK = 65536
 _IDLE_POLL_S = 0.02
 _MAX_PENDING_DGRAMS = 64
+_MIN_RESTORE_DRAIN_BUDGET = 262144
+_MIN_DGRAM_BUDGET_STEP = 64
 _REVERSE_SEED_MASK = 0x9E3779B97F4A7C15
 
 
@@ -67,6 +72,7 @@ class LinkFaultRelay:
         self._last_due = [0.0, 0.0]
         self._seq = 0
         self._readers: tuple[Callable[[], tuple[bytes, Any]], Callable[[], tuple[bytes, Any]]] | None = None
+        self._handles: tuple[Any, Any] | None = None
         self._stream = True
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -169,6 +175,12 @@ class LinkFaultRelay:
         if left_dgram != right_dgram:
             raise ValueError("cannot pair a datagram endpoint with a byte-stream endpoint")
 
+        # Restore any earlier stopped pair before saving/configuring the new endpoints (handles overlapping fds).
+        if self._saved_fd_blocking or self._saved_sock_timeouts:
+            self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
+            self._saved_fd_blocking = []
+            self._saved_sock_timeouts = []
+
         saved_fds: list[tuple[int, bool]] = []
         saved_socks: list[tuple[socket.socket, float | None]] = []
         try:
@@ -202,13 +214,17 @@ class LinkFaultRelay:
             self._last_due = [0.0, 0.0]
 
     def restore(self) -> None:
-        """Discard any unread cut-period input from both endpoints and resume forwarding atomically."""
+        """Discard queued cut-period input from both endpoints (bounded) and resume forwarding."""
         with self._lock:
             if self._cut and self._readers is not None:
                 for src in (0, 1):
                     if self._eof[src]:
                         continue
-                    while True:
+                    budget = self._drain_budget(src)
+                    drained = 0
+                    while drained < budget:
+                        if self._stop.is_set():
+                            break
                         try:
                             data, _ = self._readers[src]()
                         except BlockingIOError:
@@ -220,7 +236,28 @@ class LinkFaultRelay:
                         if self._stream and not data:
                             self._eof[src] = True
                             break
+                        drained += len(data) if self._stream else max(len(data), _MIN_DGRAM_BUDGET_STEP)
             self._cut = False
+
+    def _drain_budget(self, src: int) -> int:
+        budget = _MIN_RESTORE_DRAIN_BUDGET
+        if self._handles is None:
+            return budget
+        handle = self._handles[src]
+        if isinstance(handle, socket.socket):
+            try:
+                budget = max(budget, int(handle.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)))
+            except OSError:
+                pass
+        if self._stream:
+            fd = handle if isinstance(handle, int) else handle.fileno()
+            try:
+                queued = array.array("i", [0])
+                fcntl.ioctl(fd, termios.FIONREAD, queued)
+                budget = max(budget, int(queued[0]))
+            except OSError:
+                pass
+        return budget
 
     def set_delay_ms(self, ms: float) -> None:
         """Set one-way propagation delay in milliseconds.
@@ -288,6 +325,7 @@ class LinkFaultRelay:
             thread.join(timeout=5.0)
         with self._lock:
             self._readers = None
+            self._handles = None
         self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
         self._saved_fd_blocking = []
         self._saved_sock_timeouts = []
@@ -341,6 +379,7 @@ class LinkFaultRelay:
             self._shutdown_sent = [False, False]
             self._last_due = [0.0, 0.0]
             self._readers = readers
+            self._handles = handles
             self._stream = stream
         self._stop.clear()
         self._thread = threading.Thread(
@@ -466,7 +505,6 @@ class LinkFaultRelay:
         stream: bool,
     ) -> tuple[float, bool]:
         now = time.monotonic()
-        shutdown_targets: list[socket.socket] = []
         with self._lock:
             while self._queue and self._queue[0][0] <= now:
                 _, _, dst, data, target = heapq.heappop(self._queue)
@@ -515,19 +553,24 @@ class LinkFaultRelay:
                             q.popleft()
 
             if stream:
-                for src in (0, 1):
-                    dst = 1 - src
-                    if (
-                        self._eof[src]
-                        and not self._shutdown_sent[dst]
-                        and not self._pending_stream[dst]
-                        and not any(item[2] == dst for item in self._queue)
-                    ):
-                        self._shutdown_sent[dst] = True
-                        if isinstance(handles[dst], socket.socket):
-                            shutdown_targets.append(handles[dst])
+                if not self._cut:
+                    for src in (0, 1):
+                        dst = 1 - src
+                        if (
+                            self._eof[src]
+                            and not self._shutdown_sent[dst]
+                            and not self._pending_stream[dst]
+                            and not any(item[2] == dst for item in self._queue)
+                        ):
+                            self._shutdown_sent[dst] = True
+                            if isinstance(handles[dst], socket.socket):
+                                try:
+                                    handles[dst].shutdown(socket.SHUT_WR)
+                                except OSError:
+                                    pass
                 done = (
-                    self._eof[0]
+                    not self._cut
+                    and self._eof[0]
                     and self._eof[1]
                     and not self._queue
                     and not self._pending_stream[0]
@@ -541,11 +584,6 @@ class LinkFaultRelay:
             else:
                 timeout = _IDLE_POLL_S
 
-        for sock in shutdown_targets:
-            try:
-                sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
         return timeout, done
 
 
