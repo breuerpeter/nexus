@@ -113,8 +113,7 @@ def Xform "Vehicle"
     {
         float nexus:capacity = 10
         float nexus:internalResistance = 0.03
-        float[] nexus:ocvCharge = [0, 0.5, 1]
-        float[] nexus:ocvVoltage = [19.8, 22.8, 25.2]
+        float2[] nexus:ocvCurve = [(0, 19.8), (0.5, 22.8), (1, 25.2)]
     }
 }
 

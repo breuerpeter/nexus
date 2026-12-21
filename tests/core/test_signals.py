@@ -551,13 +551,32 @@ def test_writer_default_takes_precedence_over_reader_default_at_wiring():
     assert float(w_none.sig.read()) == pytest.approx(24.0, abs=1e-5)
     assert float(r_fallback.sig.read()) == pytest.approx(24.0, abs=1e-5)
 
-    # Host signal: same precedence holds for host buffers.
+    # Host signal: same precedence holds for host buffers, without advancing HostBuffer.writes.
+    from nexus_uav._src.core.peer_inputs import PeerInputs
+
+    class _FakePeer:
+        def __init__(self) -> None:
+            self.received: list[tuple[str, str, object]] = []
+
+        def take(self, signal: str, writer: str, value: object) -> None:
+            self.received.append((signal, writer, value))
+
     w_host = _DefaultWriter(Signal("tag", str, default="from_writer"))
     r_host = _DefaultReader(Signal("tag", str, default="from_reader"))
-    wire([Bound(s, c, "command") for c in (w_host, r_host) for s in c.stages()])
+    peer = _FakePeer()
+    peer_in = PeerInputs(peer, {"tag": [w_host.sig]})
+    wire([Bound(s, c, "command") for c in (w_host, r_host) for s in c.stages()] + [Bound(s, peer_in, "link") for s in peer_in.stages()])
     assert r_host.sig.read() == "from_writer"
+    assert w_host.sig.buffer.writes == 0
+    # PeerInputs must not deliver a seeded default placeholder before the writer emits a real sample.
+    peer_in.stages()[0].run(None)
+    assert peer.received == []
+    w_host.sig.write("live_sample")
+    peer_in.stages()[0].run(None)
+    assert len(peer.received) == 1 and peer.received[0][2] == "live_sample"
 
     w_host_none = _DefaultWriter(Signal("tag", str))
     r_host_fallback = _DefaultReader(Signal("tag", str, default="from_reader"))
     wire([Bound(s, c, "command") for c in (w_host_none, r_host_fallback) for s in c.stages()])
     assert r_host_fallback.sig.read() == "from_reader"
+    assert r_host_fallback.sig.buffer.writes == 0

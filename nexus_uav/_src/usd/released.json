@@ -38,15 +38,10 @@
       "type": "float",
       "units": "V"
     },
-    "nexus:ocvCharge": {
-      "fallback": "[0, 1]",
-      "type": "float[]",
-      "units": "none"
-    },
-    "nexus:ocvVoltage": {
-      "fallback": "[0, 0]",
-      "type": "float[]",
-      "units": "V"
+    "nexus:ocvCurve": {
+      "fallback": "[(0, 19.2), (1, 25.2)]",
+      "type": "float2[]",
+      "units": "(none, V)"
     }
   },
   "NexusCameraAPI": {

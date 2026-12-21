@@ -13,6 +13,7 @@ signal, of the width its actuators take.
 
 from __future__ import annotations
 
+import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -66,6 +67,18 @@ SUBSTEP_ROLES = ("command", "actuator", "force")
 TICK_ROLES = ("sensor", "estimator", "guidance", "controller", "link")
 
 
+def _order_role(bounds: list[Bound]) -> list[Bound]:
+    """Place components reading a ``list[T]`` signal written within the same role after those writers."""
+    role_writes = {sig.name for b in bounds for sig in b.stage.writes}
+    if not role_writes:
+        return bounds
+
+    def _is_aggregator(b: Bound) -> bool:
+        return any(typing.get_origin(sig.type) is list and sig.name in role_writes for sig in b.stage.reads)
+
+    return sorted(bounds, key=_is_aggregator)
+
+
 def build_ring(*, clock, physics, roles: Mapping[str, Sequence], record: Stage, substeps: int) -> list[Bound]:
     """Every component's stages in the canonical order the domain fixes: the clock, then ``clear`` -> each
     substep role's components -> ``step`` unrolled ``substeps`` times, then ``state``, which writes the plant's
@@ -85,7 +98,11 @@ def build_ring(*, clock, physics, roles: Mapping[str, Sequence], record: Stage, 
     phys = {b.stage.name: b for b in stages_of(physics, "physics")}
     if any(name not in phys for name in ("clear", "step", "state")):
         raise ValueError(f"{type(physics).__name__} states {sorted(phys)}, not the clear, step and state stages")
-    inner = [b for role in SUBSTEP_ROLES for c in roles.get(role, ()) for b in stages_of(c, role)]
+    inner = [
+        b
+        for role in SUBSTEP_ROLES
+        for b in _order_role([bound for c in roles.get(role, ()) for bound in stages_of(c, role)])
+    ]
     for _ in range(substeps):
         ring += [phys["clear"], *inner, phys["step"]]
     ring.append(phys["state"])

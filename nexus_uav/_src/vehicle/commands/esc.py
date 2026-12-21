@@ -64,20 +64,22 @@ def _esc_step(
     idle_duty: wp.array(dtype=float),
     max_duty: wp.array(dtype=float),
     efficiency: float,
+    prev_duty: wp.array(dtype=float),
     voltage: wp.array2d(dtype=float),
     bus_current: wp.array(dtype=float),
 ):
-    """Compute rotor terminal voltage and reflected DC bus current ``duty * max(I_motor, 0) / eta``."""
+    """Reflect the prior substep's motor current with its producing duty, then compute new terminal voltage."""
     v = wp.tid()
+    bus_current[v] = prev_duty[v] * wp.max(motor_current[v], 0.0) / efficiency
     c = cmd[v, channels[0]]
     if wp.isnan(c):
         voltage[v, 0] = 0.0
-        bus_current[v] = 0.0
+        prev_duty[v] = 0.0
     else:
         u = wp.clamp(c, 0.0, 1.0)
         duty = idle_duty[0] + (max_duty[0] - idle_duty[0]) * u
         voltage[v, 0] = duty * bus[v, 0]
-        bus_current[v] = duty * wp.max(motor_current[v], 0.0) / efficiency
+        prev_duty[v] = duty
 
 
 class Escs:
@@ -203,6 +205,7 @@ class Esc(Component):
         self.efficiency = eff
         device = getattr(model, "device", None)
         self._escs = Escs(channels=[self.channel], idle_duty=[idle_duty], max_duty=[max_duty], device=device)
+        self._prev_duty = wp.zeros(self.num_envs, dtype=float, device=self._escs._channels.device)
         # The controller's commands, of which this ESC reads one: the builder checks that the controller writes
         # at least that many, as PX4 streams 16 HIL_ACTUATOR_CONTROLS channels.
         self.controls = Signal("controls", wp.float32, shape=(self.num_envs, self.channel + 1))
@@ -222,13 +225,11 @@ class Esc(Component):
         self.bus_current = Signal("bus_current", wp.float32, shape=(self.num_envs,))
 
     def on_reset(self, env_ids=None) -> None:
-        """Zero output terminal voltage and bus current for reset environments once wiring allocates buffers."""
+        """Zero cached duty, output terminal voltage, and bus current for reset environments."""
         buf = self.voltage.buffer
         device = buf.device if buf is not None else self._escs._channels.device
         ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
-        if buf is None and self.bus_current.buffer is None:
-            return
-        for out in (self.voltage.buffer, self.bus_current.buffer):
+        for out in (self._prev_duty, self.voltage.buffer, self.bus_current.buffer):
             if out is None:
                 continue
             if ids is None:
@@ -254,6 +255,7 @@ class Esc(Component):
                         self._escs._idle_duty,
                         self._escs._max_duty,
                         self.efficiency,
+                        self._prev_duty,
                     ),
                     outputs=(
                         self.voltage.buffer.reshape((self.num_envs, 1)),

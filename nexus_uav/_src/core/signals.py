@@ -311,6 +311,14 @@ def _type(signal_type: Any) -> str:
     return getattr(signal_type, "__name__", str(signal_type))
 
 
+def _seed_default(signal: Signal, value: Any) -> None:
+    """Populate a signal's initial default buffer without advancing a host buffer's write count."""
+    if signal.device:
+        signal.write(value)
+    else:
+        signal.buffer.value = value
+
+
 def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str]] | None = None) -> None:
     """Wire every signal the ring's stages declare, before any stage runs, and check each pair.
 
@@ -342,7 +350,7 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str
         for _, output in written:
             output.buffer = output._allocate()
             if output.default is not None:
-                output.write(output.default)
+                _seed_default(output, output.default)
                 defaulted.add(id(output))
     links = list(connections or ())
     for name, readers in reads.items():
@@ -425,13 +433,13 @@ def _take_one(
     else:
         _unwritten(bound, signal)
         signal.buffer = signal._allocate()
-        signal.write(signal.default)
+        _seed_default(signal, signal.default)
         return
     _check(writer, output, bound, signal, signal.type)
     signal.buffer = output.buffer
     if signal.default is not None and id(output) not in defaulted:
         defaulted.add(id(output))
-        signal.write(signal.default)
+        _seed_default(signal, signal.default)
 
 
 def _take_all(bound: Bound, signal: Signal, writes: dict, named: list) -> None:

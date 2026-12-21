@@ -255,17 +255,11 @@ class "NexusBatteryAPI" (
         Range: [0, inf)
         Units: ohms"""
     )
-    float[] nexus:ocvCharge = [0, 1] (
-        doc = """Strictly ascending state-of-charge breakpoints for the open-circuit voltage table; must start at 0 and end at 1.
+    float2[] nexus:ocvCurve = [(0, 19.2), (1, 25.2)] (
+        doc = """Piecewise-linear open-circuit voltage table as (charge fraction, volts) pairs: charge fractions must be strictly ascending from 0 to 1, and voltages finite, positive, and non-decreasing.
 
-        Range: [0, 1]
-        Units: none"""
-    )
-    float[] nexus:ocvVoltage = [0, 0] (
-        doc = """Non-decreasing pack open-circuit voltage at each breakpoint of `nexus:ocvCharge`.
-
-        Range: (0, inf)
-        Units: V"""
+        Range: ([0, 1], (0, inf))
+        Units: (none, V)"""
     )
     float nexus:initialCharge = 1 (
         doc = """Initial state of charge at reset.

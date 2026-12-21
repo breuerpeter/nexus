@@ -61,6 +61,7 @@ def _reset_pack_state(
     env_ids: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     initial_soc: wp.float64,
     initial_voltage: wp.float32,
+    initial_cutoff: wp.int32,
     soc: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     cutoff: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     pol: wp.array2d(dtype=wp.float32),  # ty: ignore[invalid-type-form]
@@ -69,7 +70,7 @@ def _reset_pack_state(
 ):
     e = env_ids[wp.tid()]
     soc[e] = initial_soc
-    cutoff[e] = 0
+    cutoff[e] = initial_cutoff
     voltage[e] = initial_voltage
     current[e] = 0.0
     for k in range(pol.shape[1]):
@@ -98,6 +99,27 @@ def _as_float(path: str, name: str, value: Any) -> float:
     return float(value)
 
 
+def _parse_ocv_curve(path: str, ocv_curve: Sequence[Any]) -> tuple[list[float], list[float]]:
+    """Parse ``(charge_fraction, volts)`` pairs from ``nexus:ocvCurve`` into charge and voltage lists."""
+    entries = list(ocv_curve)
+    if len(entries) < 2:
+        raise ValueError(f"{path}: ocv_curve must contain at least 2 (charge, voltage) pairs")
+    charges: list[float] = []
+    volts: list[float] = []
+    for entry in entries:
+        try:
+            pair = list(entry)
+        except TypeError as exc:
+            raise ValueError(f"{path}: each ocv_curve entry must be a (charge, voltage) pair, got {entry!r}") from exc
+        if len(pair) != 2:
+            raise ValueError(f"{path}: each ocv_curve entry must have length 2, got {entry!r}")
+        charges.append(_as_float(path, "ocv_curve charge", pair[0]))
+        volts.append(_as_float(path, "ocv_curve voltage", pair[1]))
+    if any(not (math.isfinite(v) and v > 0.0) for v in volts):
+        raise ValueError(f"{path}: ocv_curve voltages must all be finite and positive, got {volts!r}")
+    return charges, volts
+
+
 class Battery(Component):
     """Circuit battery pack backed by Newton's ``PowerSupplyBattery``.
 
@@ -110,10 +132,9 @@ class Battery(Component):
         path: Universal Scene Description (USD) prim path of the battery scope.
         capacity: Pack capacity in ampere-hours (``nexus:capacity``); must be positive.
         internal_resistance: Pack series resistance in ohms (``nexus:internalResistance``).
-        ocv_charge: Strictly ascending state-of-charge breakpoints spanning ``[0.0, ..., 1.0]`` with exact
-            endpoints ``0.0`` and ``1.0`` (``nexus:ocvCharge``).
-        ocv_voltage: Finite, positive, non-decreasing pack open-circuit voltage in volts at each breakpoint
-            (``nexus:ocvVoltage``).
+        ocv_curve: Sequence of ``(charge_fraction, volts)`` pairs (``nexus:ocvCurve``): charge
+            fractions must be strictly ascending from ``0.0`` to ``1.0``, and voltages finite,
+            positive, and non-decreasing.
         initial_charge: Initial state of charge in ``[0, 1]`` (``nexus:initialCharge``).
         min_voltage: Undervoltage cutoff in volts (``nexus:minVoltage``); ``0`` disables cutoff.
         num_envs: Number of parallel environments, or ``None`` to infer from ``model``.
@@ -134,8 +155,7 @@ class Battery(Component):
         *,
         capacity: float = 0.0,
         internal_resistance: float = 0.0,
-        ocv_charge: Sequence[float] = (0.0, 1.0),
-        ocv_voltage: Sequence[float] = (0.0, 0.0),
+        ocv_curve: Sequence[Any] = ((0.0, 19.2), (1.0, 25.2)),
         initial_charge: float = 1.0,
         min_voltage: float = 0.0,
         num_envs: int | None = None,
@@ -151,12 +171,7 @@ class Battery(Component):
             raise ValueError(f"{path}: num_envs={resolved} does not match model.world_count={world_count}")
         self.num_envs = resolved
         cap = _as_float(path, "capacity", capacity)
-        charges = [_as_float(path, "ocv_charge", x) for x in ocv_charge]
-        volts = [_as_float(path, "ocv_voltage", v) for v in ocv_voltage]
-        if len(charges) < 2 or len(charges) != len(volts):
-            raise ValueError(f"{path}: ocv_charge and ocv_voltage must have equal length >= 2")
-        if any(not (math.isfinite(v) and v > 0.0) for v in volts):
-            raise ValueError(f"{path}: ocv_voltage entries must all be finite and positive, got {volts!r}")
+        charges, volts = _parse_ocv_curve(path, ocv_curve)
         r_int = _as_float(path, "internal_resistance", internal_resistance)
         if not (math.isfinite(r_int) and r_int >= 0.0):
             raise ValueError(f"{path}: internal_resistance must be finite and non-negative, got {r_int:g}")
@@ -192,8 +207,19 @@ class Battery(Component):
         self._zero_conductance = wp.zeros(self.num_envs, dtype=float, device=self._device)
         self._zero_load_v = wp.zeros(self.num_envs, dtype=float, device=self._device)
         self._all_env_ids = wp.array(np.arange(self.num_envs, dtype=np.int32), dtype=wp.int32, device=self._device)
+        self.capacity = cap
+        self.internal_resistance = r_int
         self._initial_soc = init_soc
-        self._initial_voltage = float(np.interp(self._initial_soc, charges, volts))
+        ocv_init = float(np.interp(self._initial_soc, charges, volts))
+        if self._initial_soc <= 0.0:
+            self._initial_cutoff = int(PowerSupplyBattery.Cutoff.EMPTY)
+            self._initial_voltage = 0.0
+        elif min_v > 0.0 and ocv_init < min_v:
+            self._initial_cutoff = int(PowerSupplyBattery.Cutoff.UNDERVOLTAGE)
+            self._initial_voltage = 0.0
+        else:
+            self._initial_cutoff = int(PowerSupplyBattery.Cutoff.NONE)
+            self._initial_voltage = ocv_init
 
         self.bus_currents = Signal("bus_current", list[wp.float32], shape=(self.num_envs,), default=())
         self.bus_voltage = Signal(
@@ -209,6 +235,8 @@ class Battery(Component):
             shape=(self.num_envs,),
             default=np.full((self.num_envs,), self._initial_soc, dtype=np.float32),
         )
+        if self._initial_cutoff != int(PowerSupplyBattery.Cutoff.NONE):
+            self.on_reset()
 
     def _step(self, dt: float) -> None:
         wp.launch(_zero_1d, dim=self.num_envs, inputs=(self.pack_current.buffer,), device=self._device)
@@ -258,6 +286,7 @@ class Battery(Component):
                     ids,
                     wp.float64(self._initial_soc),
                     wp.float32(self._initial_voltage),
+                    wp.int32(self._initial_cutoff),
                     st.state_of_charge,
                     st.cutoff,
                     st.polarization_voltage,
