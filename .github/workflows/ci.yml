@@ -29,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'workflow_dispatch' && (inputs.upload && 'refs/heads/main' || format('dispatch-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && ((inputs.upload && github.ref == 'refs/heads/main') && 'refs/heads/main' || format('dispatch-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
