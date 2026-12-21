@@ -8,11 +8,38 @@ from __future__ import annotations
 
 import os
 import pathlib
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate authored mapping keys while preserving ``<<`` merges."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        seen: set[object] = set()
+        for key_node, _value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                )
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
 
 
 class _Base(BaseModel):
@@ -109,9 +136,15 @@ class LaunchConfig(_Base):
     the vehicle and the scene, the ``--layer`` value.
 
     Its opinions win over theirs: it changes a declared value, selects a variant, or drops a
-    declaration, such as the PX4 Software In The Loop (SITL) peer's to fly an autopilot started
-    elsewhere, or moves the scene's geodetic origin on its ``PhysicsScene`` prim. The receipt records
+    declaration, or moves the scene's geodetic origin on its ``PhysicsScene`` prim. The receipt records
     its sha256 beside the vehicle's. ``None`` flies the vehicle and the scene as their files declare them.
+    """
+    peers: dict[str, str | None] = Field(default_factory=dict)
+    """Per-run peer selection keyed by peer name, overriding environment variables and pin files.
+
+    A string value overrides that peer's pin reference for this run, such as a local checkout path or
+    a pinned commit. ``None`` disables launching that declared peer so an externally started process
+    stands behind it, with no temporary Universal Scene Description (USD) layer required.
     """
     runtime: Runtime = Field(default_factory=Runtime)
     """Solver, device, timestep, and seed settings for the run.
@@ -153,9 +186,10 @@ class LaunchConfig(_Base):
             The validated ``LaunchConfig``.
 
         Raises:
+            yaml.YAMLError: If the YAML document fails to parse or repeats a mapping key.
             pydantic.ValidationError: If the parsed document fails validation.
         """
-        return cls.from_dict(yaml.safe_load(pathlib.Path(path).read_text()))
+        return cls.from_dict(yaml.load(pathlib.Path(path).read_text(), Loader=_UniqueKeyLoader))
 
     def set_vehicle(self, vehicle: str) -> LaunchConfig:
         """Set the vehicle to fly in place: a catalog ``name`` handle or a local ``.usd`` path.
@@ -184,4 +218,44 @@ class LaunchConfig(_Base):
             ``self``, so calls chain.
         """
         self.scene = scene
+        return self
+
+    @field_validator("peers")
+    @classmethod
+    def _check_peers(cls, value: dict[str, str | None]) -> dict[str, str | None]:
+        cleaned: dict[str, str | None] = {}
+        for raw_name, raw_ref in value.items():
+            if not isinstance(raw_name, str) or "\n" in raw_name or "\r" in raw_name:
+                raise ValueError(f"peer name must be a non-empty single-line string, got {raw_name!r}")
+            name = raw_name.strip()
+            if not name:
+                raise ValueError(f"peer name must be a non-empty string, got {raw_name!r}")
+            if name in cleaned:
+                raise ValueError(f"duplicate peer entry after stripping whitespace: {name!r}")
+            if raw_ref is None:
+                cleaned[name] = None
+            else:
+                if not isinstance(raw_ref, str) or "\n" in raw_ref or "\r" in raw_ref:
+                    raise ValueError(f"peer {name!r} ref must be a non-empty single line, got {raw_ref!r}")
+                ref = raw_ref.strip()
+                if not ref:
+                    raise ValueError(f"peer {name!r} ref must be a non-empty single line, got {raw_ref!r}")
+                cleaned[name] = ref
+        return cleaned
+
+    def set_peer(self, name: str, ref: str | None) -> LaunchConfig:
+        """Override or turn off peer ``name`` for this run in place.
+
+        Args:
+            name: The peer's folder name, such as ``px4_sitl``.
+            ref: A pin reference override, or ``None`` to skip launching the declared peer.
+
+        Returns:
+            ``self``, so calls chain.
+        """
+        if not isinstance(name, str) or "\n" in name or "\r" in name:
+            raise ValueError(f"peer name must be a non-empty single-line string, got {name!r}")
+        updated = dict(self.peers)
+        updated[name.strip()] = ref
+        self.peers = updated
         return self

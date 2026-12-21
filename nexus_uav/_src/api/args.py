@@ -8,10 +8,10 @@ The ``nexus`` command-line tool parses args before the run builds, so the parser
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from nexus_uav._src.diagnostics import add_diagnostics_args  # stdlib-only, as is this module
-from nexus_uav._src.peers.px4_sitl import HIL_PORT  # a constant only
 
 if TYPE_CHECKING:
     from .sim import Sim
@@ -56,8 +56,16 @@ def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     p.add_argument(
         "--layer", default=None, metavar="PATH",
         help="an override layer, a local USD file composed over the vehicle and the scene: it changes a\n"
-        "declared value, such as the scene's nexus:geodeticOrigin, selects a variant, or drops a declaration;\n"
-        f"one that deactivates the PX4 SITL peer's scope flies an autopilot started elsewhere, which dials the HIL port {HIL_PORT}",
+        "declared value, such as the scene's nexus:geodeticOrigin, selects a variant, or drops a declaration",
+    )  # fmt: skip
+    p.add_argument(
+        "--peer", action="append", default=[], metavar="NAME=REF",
+        help="override peer NAME's pin for this run (repeatable), such as a local checkout path or commit;\n"
+        "wins over environment variables and pin files",
+    )  # fmt: skip
+    p.add_argument(
+        "--no-peer", action="append", default=[], metavar="NAME",
+        help="skip launching declared peer NAME for this run (repeatable) so an external process stands behind it",
     )  # fmt: skip
     p.add_argument(
         "--clean", action="store_true",
@@ -74,6 +82,43 @@ def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     p.add_argument("--rrd-out", default=None, help="copy the run's .rrd here (e.g. for a docs page)")
     add_diagnostics_args(p)  # the shared --profile and --trace flags; Sim.from_args reads them
     return p
+
+
+def parse_peer_args(peers: Sequence[str] = (), no_peers: Sequence[str] = ()) -> dict[str, str | None]:
+    """Parse repeatable ``--peer name=ref`` and ``--no-peer name`` flags into ``LaunchConfig.peers``.
+
+    Args:
+        peers: Values passed to ``--peer``, each ``name=ref``.
+        no_peers: Peer names passed to ``--no-peer``.
+
+    Returns:
+        Mapping from peer name to pin override string, or ``None`` for skipped peers.
+
+    Raises:
+        ValueError: An entry lacks ``=``, names an empty peer, or specifies one peer more than once.
+    """
+    out: dict[str, str | None] = {}
+    for raw in peers:
+        if "\n" in raw or "\r" in raw:
+            raise ValueError(f"invalid --peer entry {raw!r}; expected single-line NAME=REF")
+        name, sep, ref = raw.partition("=")
+        name = name.strip()
+        ref = ref.strip()
+        if not sep or not name or not ref:
+            raise ValueError(f"invalid --peer entry {raw!r}; expected NAME=REF")
+        if name in out:
+            raise ValueError(f"duplicate peer argument for {name!r}")
+        out[name] = ref
+    for raw in no_peers:
+        if "\n" in raw or "\r" in raw:
+            raise ValueError(f"invalid --no-peer entry {raw!r}; expected a single-line peer name")
+        name = raw.strip()
+        if not name:
+            raise ValueError(f"invalid --no-peer entry {raw!r}; expected a peer name")
+        if name in out:
+            raise ValueError(f"conflicting or duplicate peer argument for {name!r}")
+        out[name] = None
+    return out
 
 
 def save_run_artifacts(sim: Sim, args: argparse.Namespace, stats: dict | None = None) -> None:

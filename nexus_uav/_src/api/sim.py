@@ -15,7 +15,11 @@ import os
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from nexus_uav._src.api.args import save_run_artifacts, sim_argparser  # noqa: F401  # re-export; defs are import-light
+from nexus_uav._src.api.args import (  # noqa: F401  # re-export; defs are import-light
+    parse_peer_args,
+    save_run_artifacts,
+    sim_argparser,
+)
 from nexus_uav._src.build.launch import build_from_launch
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.core import logger
@@ -66,8 +70,9 @@ class Sim:
         layer: Path to an override layer, a local Universal Scene Description (USD) file the run
             composes over the vehicle and the scene: it changes a declared value, such as the scene's
             geodetic origin on its ``PhysicsScene`` prim, selects a variant, or drops a declaration.
-            A layer that deactivates the scope of the PX4 Software In The Loop (SITL) peer, ``Px4Sitl``, flies
-            an autopilot started elsewhere, which dials port 4560.
+        peers: Per-run peer overrides keyed by peer name. Pass a string to override a peer's pin for
+            this run (winning over environment variables and pin files), or ``None`` to skip launching
+            that declared peer so an externally started process stands behind it.
         registry: The :class:`~nexus_uav.Registry` the build resolves each schema with, its own rows first
             and the install's for the rest, so a test maps a schema to a stand-in or a peer to its fake;
             ``None`` takes the install alone.
@@ -112,6 +117,7 @@ class Sim:
         max_steps: int | None = None,
         rtf: float = 0.0,
         layer: str | None = None,
+        peers: Mapping[str, str | None] | None = None,
         registry: Registry | None = None,
         run_dir: str | os.PathLike | None = None,
         clean: bool | None = None,
@@ -121,6 +127,8 @@ class Sim:
         self._launch = LaunchConfig()
         self._launch.set_vehicle(vehicle)  # a catalog *name* or a local .usd path
         self._launch.layer = layer  # an override layer the run composes over the vehicle and the scene, or None
+        if peers is not None:
+            self._launch.peers = dict(peers)
         self._launch.catalog = catalog  # None: the run finds its own catalog, see load_catalog
         if solver is not None:  # physics integrator override: mujoco | semi_implicit | featherstone
             self._launch.runtime.solver = solver
@@ -220,6 +228,9 @@ class Sim:
             "layer": getattr(args, "layer", None),
             "clean": True if getattr(args, "clean", False) else None,
         }
+        parsed_peers = parse_peer_args(getattr(args, "peer", ()) or (), getattr(args, "no_peer", ()) or ())
+        if parsed_peers:
+            kw["peers"] = parsed_peers
         kw.update(overrides)
         return cls(**kw)
 

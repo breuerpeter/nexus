@@ -69,6 +69,7 @@ class ProcessPeer(Peer):
         self._claimed_log: Path | None = None
         self._starting = False
         self._stop_requested = False
+        self._stop_lock = threading.Lock()
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -222,52 +223,56 @@ class ProcessPeer(Peer):
                 self._stop_requested = True
                 if self._proc is None:
                     return
-            proc = self._proc
-        if proc is None:
-            self._release_log_claim()
-            return
-        if proc.poll() is not None:
+            target = self._proc
+            if target is None:
+                self._release_log_claim_locked()
+                return
+        with self._stop_lock:
+            with _ACTIVE_LOGS_LOCK:
+                if self._proc is not target:
+                    return
+                proc = target
+            if proc.poll() is not None:
+                with _ACTIVE_LOGS_LOCK:
+                    if self._proc is proc:
+                        self._proc = None
+                        self._release_log_claim_locked()
+                return
+            try:
+                grace = _check_timing("stop_grace", self.stop_grace)
+            except ValueError:
+                grace = 5.0
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait(timeout=max(grace, 1.0))
             with _ACTIVE_LOGS_LOCK:
                 if self._proc is proc:
                     self._proc = None
-            self._release_log_claim()
-            return
-        try:
-            grace = _check_timing("stop_grace", self.stop_grace)
-        except ValueError:
-            grace = 5.0
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            proc.wait(timeout=max(grace, 1.0))
-        with _ACTIVE_LOGS_LOCK:
-            if self._proc is proc:
-                self._proc = None
-        self._release_log_claim()
+                    self._release_log_claim_locked()
 
     def artifacts(self) -> dict[str, str]:
         """Expose the peer's console log path in the run's artifacts."""
         key = f"{self.name}_log" if self.name else "console_log"
         return {key: str(self.log_path)}
 
-    def _release_log_claim(self) -> None:
-        with _ACTIVE_LOGS_LOCK:
-            if self._starting:
-                return
-            key = self._claimed_log
-            if key is None:
-                return
-            if _ACTIVE_LOGS.get(key) is self:
-                _ACTIVE_LOGS.pop(key, None)
-            self._claimed_log = None
+    def _release_log_claim_locked(self) -> None:
+        if self._starting:
+            return
+        key = self._claimed_log
+        if key is None:
+            return
+        if _ACTIVE_LOGS.get(key) is self:
+            _ACTIVE_LOGS.pop(key, None)
+        self._claimed_log = None
 
     def __enter__(self) -> ProcessPeer:
         return self
