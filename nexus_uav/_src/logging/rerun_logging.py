@@ -68,10 +68,13 @@ _LVL2NAME = {
 }
 
 
-def _require_rerun() -> None:
+def require_rerun() -> None:
     """Raise :class:`MissingExtraError` when the optional ``rerun`` extra isn't installed."""
     if rr is None or rrb is None or TextLog is None:
         raise MissingExtraError("Rerun recording requires the rerun extra; install nexus-uav[rerun]")
+
+
+_require_rerun = require_rerun
 
 
 APP_ID = "nexus"

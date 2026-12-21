@@ -65,39 +65,95 @@ def test_missing_docker_client_names_px4_extra(monkeypatch, tmp_path):
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_missing_rerun_names_rerun_extra(monkeypatch, tmp_path):
-    """Importing ``RerunRecordingSink`` stays clean without Rerun, while using or launching recording fails loudly."""
+    """Importing ``RerunRecordingSink`` stays clean without Rerun, while recording fails before starting peers."""
     import nexus_uav as nx
     import nexus_uav._src.build.launch as L
     from nexus_uav._src.config import LaunchConfig
     from tests.usd import sensor_vehicle as sv
 
+    orig_logging_pkg = sys.modules.get("nexus_uav._src.logging")
+    orig_rerun_mod = sys.modules.get("nexus_uav._src.logging.rerun_logging")
+    src_pkg = sys.modules["nexus_uav._src"]
+    had_src_logging = "logging" in src_pkg.__dict__
+    orig_src_logging = src_pkg.__dict__.get("logging")
+    had_nx_sink = "RerunRecordingSink" in nx.__dict__
+    orig_nx_sink = nx.__dict__.get("RerunRecordingSink")
+
     monkeypatch.setitem(sys.modules, "rerun", None)
     monkeypatch.setitem(sys.modules, "rerun.blueprint", None)
     monkeypatch.setitem(sys.modules, "rerun.archetypes", None)
-    monkeypatch.delitem(sys.modules, "nexus_uav._src.logging.rerun_logging", raising=False)
-    monkeypatch.delitem(sys.modules, "nexus_uav._src.logging", raising=False)
-    monkeypatch.delitem(sys.modules["nexus_uav._src"].__dict__, "logging", raising=False)
-    monkeypatch.delitem(nx.__dict__, "RerunRecordingSink", raising=False)
+    sys.modules.pop("nexus_uav._src.logging.rerun_logging", None)
+    sys.modules.pop("nexus_uav._src.logging", None)
+    src_pkg.__dict__.pop("logging", None)
+    nx.__dict__.pop("RerunRecordingSink", None)
 
-    # Every public export resolves on a base install without rerun-sdk.
-    for name in nx.__all__:
-        assert getattr(nx, name) is not None
+    try:
+        # Every public export resolves on a base install without rerun-sdk.
+        for name in nx.__all__:
+            assert getattr(nx, name) is not None
 
-    rerun_logging = importlib.import_module("nexus_uav._src.logging.rerun_logging")
-    with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
-        rerun_logging.RerunRecordingSink()
+        rerun_logging = importlib.import_module("nexus_uav._src.logging.rerun_logging")
+        with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+            rerun_logging.RerunRecordingSink()
 
-    # Explicitly requesting recording propagates MissingExtraError instead of silently skipping the recording.
-    launch = LaunchConfig.from_dict(
-        {
-            "vehicle": str(sv.vehicle(tmp_path)),
-            "scene": sv.SCENE,
-            "runtime": {"device": "cpu"},
-            "output": {"log": True},
-        }
-    )
-    with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
-        L.build_from_launch(launch, components=sv.components(), run_dir=tmp_path / "run")
+        # Requesting recording fails before starting peers or letting clean=True wipe a peer's saved store.
+        store_sentinel = tmp_path / "peer-store" / "mission.bin"
+        store_sentinel.parent.mkdir()
+        store_sentinel.write_text("saved-mission")
+        events: list[str] = []
+
+        class _GuardedPeer:
+            name = "radio"
+            clock = "stepped"
+
+            def __init__(self, *, clean: bool = False, **_kwargs) -> None:
+                self._clean = clean
+                events.append("init")
+
+            def start(self) -> None:
+                events.append("start")
+                if self._clean and store_sentinel.exists():
+                    store_sentinel.unlink()
+
+            def stop(self) -> None:
+                events.append("stop")
+
+            def alive(self) -> bool:
+                return True
+
+        vehicle = sv.vehicle(tmp_path, root=sv.companion())
+        launch = LaunchConfig.from_dict(
+            {
+                "vehicle": str(vehicle),
+                "scene": sv.SCENE,
+                "runtime": {"device": "cpu", "clean": True},
+                "output": {"log": True},
+            }
+        )
+        registry = sv.components(StandInPeerAPI=_GuardedPeer)
+        with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+            L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+        assert events == []
+        assert store_sentinel.read_text() == "saved-mission"
+        assert not (tmp_path / "run").exists()
+    finally:
+        # Never leave a poisoned rr=None module cached for later tests in the same worker.
+        if orig_rerun_mod is None:
+            sys.modules.pop("nexus_uav._src.logging.rerun_logging", None)
+        else:
+            sys.modules["nexus_uav._src.logging.rerun_logging"] = orig_rerun_mod
+        if orig_logging_pkg is None:
+            sys.modules.pop("nexus_uav._src.logging", None)
+        else:
+            sys.modules["nexus_uav._src.logging"] = orig_logging_pkg
+        if had_src_logging:
+            src_pkg.__dict__["logging"] = orig_src_logging
+        else:
+            src_pkg.__dict__.pop("logging", None)
+        if had_nx_sink:
+            nx.__dict__["RerunRecordingSink"] = orig_nx_sink
+        else:
+            nx.__dict__.pop("RerunRecordingSink", None)
 
 
 def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):

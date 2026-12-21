@@ -19,6 +19,7 @@ _LAZY = {
     "attach_log_handler": "nexus_uav._src.logging.rerun_logging",
     "build_rerun_sink": "nexus_uav._src.logging.rerun_logging",
     "recording_path": "nexus_uav._src.logging.rerun_logging",
+    "require_rerun": "nexus_uav._src.logging.rerun_logging",
     "scene_only_blueprint": "nexus_uav._src.logging.rerun_logging",
     "SceneMesh": "nexus_uav._src.logging.scene",
     "ShapeBatch": "nexus_uav._src.logging.scene",
@@ -38,6 +39,7 @@ __all__ = [
     "build_rerun_sink",
     "extract_scene",
     "recording_path",
+    "require_rerun",
     "scene_only_blueprint",
 ]
 
@@ -52,6 +54,7 @@ if TYPE_CHECKING:
         attach_log_handler,
         build_rerun_sink,
         recording_path,
+        require_rerun,
         scene_only_blueprint,
     )
     from .scene import SceneMesh, ShapeBatch, extract_scene

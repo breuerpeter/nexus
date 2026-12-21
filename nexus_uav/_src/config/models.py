@@ -28,8 +28,17 @@ class _UniqueKeyLoader(yaml.SafeLoader):
             return
         self._checked_mappings[node_id] = node
         seen: set[object] = set()
+        seen_merge = False
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                if seen_merge:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found duplicate key '<<'",
+                        key_node.start_mark,
+                    )
+                seen_merge = True
                 if isinstance(value_node, yaml.MappingNode):
                     self._check_mapping_keys(value_node, deep=deep)
                 elif isinstance(value_node, yaml.SequenceNode):

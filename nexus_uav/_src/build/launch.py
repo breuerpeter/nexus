@@ -236,6 +236,12 @@ def build_from_launch(
             else:
                 peer_pins[name] = cls.check_pin(pin)
         _check_clocks(classes, launch.runtime.rtf)
+        # Fail missing optional recording extras before creating run dirs, claiming instances, or starting peers
+        # (so ``clean=True`` never wipes a peer's stored parameters or mission before aborting).
+        if sink is None and (launch.output.log or launch.output.view):
+            from nexus_uav._src.logging import require_rerun
+
+            require_rerun()
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
         # The run numbers every address its declared peers use from one instance; with none, an autopilot started

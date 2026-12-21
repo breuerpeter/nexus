@@ -295,6 +295,21 @@ def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_pee
     with pytest.raises(yaml.YAMLError, match="duplicate key"):
         LaunchConfig.from_yaml(dup_merge_yaml)
 
+    # Repeated merge directives in one mapping fail, while sequence merges stay allowed.
+    dup_merge_key_yaml = tmp_path / "dup_merge_key.yaml"
+    dup_merge_key_yaml.write_text(
+        "vehicle: astro_max_base\nscene: empty\npeers:\n  <<: {px4_sitl: /checkout}\n  <<: {px4_sitl: null}\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        LaunchConfig.from_yaml(dup_merge_key_yaml)
+
+    seq_merge_yaml = tmp_path / "seq_merge.yaml"
+    seq_merge_yaml.write_text(
+        "vehicle: astro_max_base\nscene: empty\nruntime:\n  <<: [{device: cpu}, {seed: 9}]\n  seed: 11\n"
+    )
+    seq_merged = LaunchConfig.from_yaml(seq_merge_yaml)
+    assert (seq_merged.runtime.device, seq_merged.runtime.seed) == ("cpu", 11)
+
     # A reused alias containing a merge override validates once before PyYAML flattens it in place.
     reused_alias_yaml = tmp_path / "reused_alias.yaml"
     reused_alias_yaml.write_text(
