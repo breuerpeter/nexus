@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -41,13 +42,96 @@ FAULT_MODES: dict[str, int] = {
 _FLOAT_TYPES = (wp.float32, wp.float64)
 
 
-@wp.kernel
-def _copy_flat(
-    src: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    dst: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-):
-    k = wp.tid()
-    dst[k] = src[k]
+_STRUCT_MODULE_OWNERS: dict[str, Any] = {}
+_STRUCT_KERNELS: dict[tuple[str, Any], Any] = {}
+
+
+def _struct_module(prefix: str, dtype: Any) -> str:
+    """Return a Warp module name unique to ``dtype`` even when two ``@wp.struct`` classes share a name."""
+    cls = getattr(dtype, "cls", None)
+    fq = f"{cls.__module__}.{cls.__qualname__}" if cls is not None else repr(dtype)
+    name = f"{prefix}_{hashlib.sha1(fq.encode()).hexdigest()[:12]}"
+    owner = _STRUCT_MODULE_OWNERS.get(name)
+    if owner is None:
+        _STRUCT_MODULE_OWNERS[name] = dtype
+        return name
+    if owner is dtype:
+        return name
+    return f"{name}_{id(dtype)}"
+
+
+def _struct_kernel(kind: str, dtype: Any) -> Any:
+    """Compile a concrete ``_apply_value`` or ``_apply_timed`` kernel isolated to ``dtype``'s Warp module."""
+    key = (kind, dtype)
+    if (cached := _STRUCT_KERNELS.get(key)) is not None:
+        return cached
+    arr_t = wp.array(dtype=dtype)
+    mod = _struct_module(f"nexus_fault_{kind}", dtype)
+    if kind == "timed":
+
+        def _timed_fn(buf, clean, latched, modes, slot, has_writer, restore):
+            k = wp.tid()
+            m = modes[slot]
+            sample = buf[k]
+            if has_writer != 0:
+                clean[k] = sample
+            elif m == 0:
+                if restore[k] != 0:
+                    sample = clean[k]
+                    buf[k] = sample
+                    restore[k] = 0
+                else:
+                    clean[k] = sample
+            else:
+                sample = clean[k]
+            if m == 1:
+                buf[k] = latched[k]
+            elif m == 2:
+                out = latched[k]
+                out.time = sample.time
+                buf[k] = out
+
+        _timed_fn.__annotations__ = {
+            "buf": arr_t,
+            "clean": arr_t,
+            "latched": arr_t,
+            "modes": wp.array(dtype=wp.int32),
+            "slot": int,
+            "has_writer": int,
+            "restore": wp.array(dtype=wp.int32),
+        }
+        kernel = wp.kernel(_timed_fn, enable_backward=False, module=mod)
+    else:
+
+        def _value_fn(buf, clean, latched, modes, slot, has_writer, restore, set_val):
+            k = wp.tid()
+            m = modes[slot]
+            if has_writer != 0:
+                clean[k] = buf[k]
+            elif m == 0:
+                if restore[k] != 0:
+                    buf[k] = clean[k]
+                    restore[k] = 0
+                else:
+                    clean[k] = buf[k]
+            if m == 1 or m == 2:
+                buf[k] = latched[k]
+            elif m == 4:
+                buf[k] = set_val[k]
+
+        _value_fn.__annotations__ = {
+            "buf": arr_t,
+            "clean": arr_t,
+            "latched": arr_t,
+            "modes": wp.array(dtype=wp.int32),
+            "slot": int,
+            "has_writer": int,
+            "restore": wp.array(dtype=wp.int32),
+            "set_val": arr_t,
+        }
+        kernel = wp.kernel(_value_fn, enable_backward=False, module=mod)
+    _STRUCT_KERNELS[key] = kernel
+    return kernel
 
 
 @wp.kernel
@@ -76,39 +160,6 @@ def _apply_value(
         buf[k] = latched[k]
     elif m == 4:
         buf[k] = set_val[k]
-
-
-@wp.kernel
-def _apply_timed(
-    buf: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    clean: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    latched: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
-    modes: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
-    slot: int,
-    has_writer: int,
-    restore: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
-):
-    """Apply ``ok``, ``off``, or ``stuck`` on any Warp struct with a ``time`` field."""
-    k = wp.tid()
-    m = modes[slot]
-    sample = buf[k]
-    if has_writer != 0:
-        clean[k] = sample
-    elif m == 0:
-        if restore[k] != 0:
-            sample = clean[k]
-            buf[k] = sample
-            restore[k] = 0
-        else:
-            clean[k] = sample
-    else:
-        sample = clean[k]
-    if m == 1:
-        buf[k] = latched[k]
-    elif m == 2:
-        out = latched[k]
-        out.time = sample.time
-        buf[k] = out
 
 
 @wp.kernel
@@ -345,11 +396,12 @@ class _DeviceFaultSlot:
             self._kernel = _apply_float_value
             self._inputs = (*base, sim_time, self._t_start, self._bias, self._rate, self._set_val)
         elif wp.types.type_is_struct(signal.type) and "time" in getattr(signal.type, "vars", {}):
-            self._kernel, self._inputs = _apply_timed, base
+            self._kernel, self._inputs = _struct_kernel("timed", signal.type), base
         else:
             if wp.types.type_is_value(signal.type):
                 self._set_val = wp.zeros(self.size, dtype=signal.type, device=self.device)
-            self._kernel, self._inputs = _apply_value, (*base, self._set_val or self.latched)
+            kernel = _struct_kernel("value", signal.type) if wp.types.type_is_struct(signal.type) else _apply_value
+            self._kernel, self._inputs = kernel, (*base, self._set_val or self.latched)
 
         self.pre_stage: Stage | None = (
             Stage(f"fault_restore:{path}", "device", lambda _tick: self._run_restore()) if has_writer else None
@@ -357,7 +409,7 @@ class _DeviceFaultSlot:
         self.post_stage = Stage(f"fault_apply:{path}", "device", lambda _tick: self._run_apply())
 
     def _run_restore(self) -> None:
-        wp.launch(_copy_flat, dim=self.size, inputs=(self.clean, self.flat_buf), device=self.device)
+        wp.copy(self.flat_buf, self.clean)
 
     def _run_apply(self) -> None:
         wp.launch(self._kernel, dim=self.size, inputs=self._inputs, device=self.device)

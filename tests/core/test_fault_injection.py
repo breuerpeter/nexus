@@ -690,3 +690,28 @@ def test_cuda_mid_run_recapture_beside_rtx_camera_and_live_viewer(tmp_path) -> N
         gps_alt = px4.last["HIL_GPS"].alt / 1000.0
         truth_alt = px4.last["HIL_STATE_QUATERNION"].alt / 1000.0
         assert gps_alt - truth_alt == pytest.approx(10.0, abs=0.2)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+def test_fault_preload_and_inject_isolate_distinct_structs_sharing_a_name(device: str) -> None:
+    """Two distinct ``@wp.struct`` classes with the same unqualified name warm-compile and fault without colliding."""
+    from nexus_uav._src.core.faults import FaultTable, validate_fault_args
+    from tests.core.test_loop_estimator import Count as LoopCount
+    from tests.core.test_signals import Count as SignalCount
+
+    with wp.ScopedDevice(device):
+        s1 = Signal("count", LoopCount, shape=(1,))
+        s2 = Signal("count", SignalCount, shape=(1,))
+        s1.buffer = wp.zeros(1, dtype=LoopCount, device=device)
+        s2.buffer = wp.zeros(1, dtype=SignalCount, device=device)
+        sim_time = wp.zeros(1, dtype=wp.float64, device=device)
+        table = FaultTable(["a/count", "b/count"], sim_time, device=device)
+        signals = {"a/count": s1, "b/count": s2}
+        writers = {"a/count": Stage("w1", "device", lambda _t: None), "b/count": Stage("w2", "device", lambda _t: None)}
+        table.preload(signals, writers)
+        for path, sig in signals.items():
+            slot, _ = table.attach(path, sig, has_writer=True)
+            table.apply(path, validate_fault_args(sig, "off"), now=0.1)
+            slot._run_restore()
+            slot._run_apply()
+        wp.synchronize()
