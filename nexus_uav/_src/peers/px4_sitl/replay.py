@@ -367,7 +367,8 @@ def fly(run, log, px4_tree: Path, *, capped: bool = False) -> None:
         raise ImportError(_EXTRA) from exc
     sent = log_samples(log)
     end = log.last_timestamp / 1e6
-    instance = run.ports["offboard"]["port"] - OFFBOARD_PORT
+    link = run.ports["offboard"]
+    instance = link.get("instance", link["port"] - OFFBOARD_PORT)
     participant = DomainParticipant(0)
     kinds = {topic: _message_type(px4_tree, message) for topic, message in _MESSAGES.items()}
     version = versions(px4_tree)

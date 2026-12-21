@@ -181,7 +181,10 @@ def _recording_tabs(recording: dict | None, cameras: dict | None) -> list:
         # Sensor instance tabs carry the impl class, as in imu followed by ImuSensor in parentheses:
         # provenance without a click layer; physics instances are all the one plant, so the suffix
         # would be noise there.
-        title = f"{parts[-1]} ({source})" if group == "Sensors" and source else parts[-1]
+        if len(parts) == 1 and "/" in key:
+            title = key.split("/", 1)[1]
+        else:
+            title = f"{parts[-1]} ({source})" if group == "Sensors" and source else parts[-1]
         inst = groups.setdefault(group, {})
         if title in inst:  # a body and a joint sharing a leaf name: disambiguate by the role segment
             title = f"{parts[-1]} ({role})"

@@ -489,6 +489,7 @@ class _HostFaultSlot:
         initial = _snapshot_host_value(buf.value)
         self.clean_value, self.clean_writes = initial, buf.writes
         self.latched_value, self.latched_writes = _snapshot_host_value(initial), buf.writes
+        self._off_published = _snapshot_host_value(self.latched_value)
         self._emitted_value = self.latched_value
         self._last_out_writes = buf.writes
         self._published_is_clean = True
@@ -502,7 +503,7 @@ class _HostFaultSlot:
         wrote = buf.writes != self._last_out_writes
         if wrote:
             self.clean_value = _snapshot_host_value(buf.value)
-            self.clean_writes += 1
+            self.clean_writes = max(self.clean_writes + 1, buf.writes)
             self._published_is_clean = True
         dirty = self._mode_dirty
         self._mode_dirty = False
@@ -517,7 +518,7 @@ class _HostFaultSlot:
                 self._published_is_clean = True
         elif self.mode_code == FAULT_OFF:
             if wrote or dirty:
-                buf.value, buf.writes = _snapshot_host_value(self.latched_value), self.latched_writes
+                buf.value, buf.writes = self._off_published, self.latched_writes
                 self._emitted_value = self.latched_value
                 self._published_is_clean = False
         elif self.mode_code == FAULT_STUCK:
@@ -544,11 +545,23 @@ class _HostFaultSlot:
         self._last_out_writes = buf.writes
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:
+        if self.mode_code == FAULT_OK and self.buf.writes != self._last_out_writes:
+            self.clean_value = _snapshot_host_value(self.buf.value)
+            self.clean_writes = max(self.clean_writes + 1, self.buf.writes)
+            self.buf.writes = self.clean_writes
+            self._last_out_writes = self.buf.writes
+            self._emitted_value = self.clean_value
+            self._published_is_clean = True
+            self._mode_dirty = False
         if parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self.mode_code:
             self.latched_value, self.latched_writes = _snapshot_host_value(self.clean_value), self.clean_writes
             self._emitted_value = self.latched_value
+            if parsed.mode_code == FAULT_OFF:
+                self._off_published = _snapshot_host_value(self.latched_value)
         if parsed.mode_code != self.mode_code:
-            if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+            if parsed.mode_code == FAULT_OFF:
+                self._mode_dirty = True
+            elif parsed.mode_code == FAULT_STUCK:
                 self._mode_dirty = not (self.mode_code == FAULT_OK and self._published_is_clean)
             else:
                 self._mode_dirty = not self._published_is_clean

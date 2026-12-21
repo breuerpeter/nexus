@@ -18,7 +18,10 @@ so capture is an RTF optimization layered over the same component semantics.
 
 from __future__ import annotations
 
+import math
+import socket
 import time
+from collections.abc import Mapping as MappingABC
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +33,7 @@ from .interrupts import hold_interrupts, stop_signals
 from .logging import logger
 from .ports import PortMap
 from .profiling import LoopProfiler
+from .relay import LinkFaultRelay, _SerialLinkBase
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -253,8 +257,11 @@ class SessionRunner:
         )
         self.links = dict(links or {})
         self._explicit_fault_links = dict(fault_links or {})
+        self._port_proxies: dict[str, Any] = {}
+        self._proxied_ports: dict[str, tuple[int, str]] = {}
         self._link_slots: dict[int, tuple[int, str]] = {}
         self._link_canonical: list[str] = []
+        self._link_disambig: dict[int, str] = {}
         self.peers = list(peers)
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
@@ -546,6 +553,7 @@ class SessionRunner:
                     if real is not None:
                         proxy.flush(real)
                 self._forward_frames()
+            self._setup_port_proxies()
             self._attach(tick, waiting)
             yield from self._loop(tick, waiting)
         except GeneratorExit:
@@ -563,6 +571,9 @@ class SessionRunner:
         """
         connected = list(self._connected)
         self._connected = []
+        proxies = list(self._port_proxies.values())
+        self._port_proxies = {}
+        self._proxied_ports = {}
         stopped_peers: list = []
 
         def close_logs() -> None:
@@ -572,6 +583,12 @@ class SessionRunner:
                     self._close_logs()
             finally:
                 self._suppress_sink_errors = False
+
+        def stop_proxy(proxy) -> None:
+            try:
+                proxy.stop()
+            except Exception as exc:
+                logger.warning(f"stopping a port fault proxy failed ({exc})")
 
         def stop_peer(peer) -> None:
             try:
@@ -586,6 +603,8 @@ class SessionRunner:
             stack.callback(lambda: self._record_peers(stopped_peers))
             for peer in reversed(self.peers):
                 stack.callback(stop_peer, peer)
+            for proxy in proxies:
+                stack.callback(stop_proxy, proxy)
             for component in connected:
                 stack.callback(component.close)
             stack.callback(close_logs)
@@ -647,12 +666,8 @@ class SessionRunner:
             )
         return {name: self.links[name] for name in component.requires}
 
-    @property
-    def ports(self) -> PortMap:
-        """The run's port map: each link that leaves the run, by name, to the address a script opens its client
-        on, as each component and then each peer states it, so a fake peer keeps out a link its component names.
-        The run owns every address: the build hands each its share.
-        """
+    def _raw_ports(self) -> PortMap:
+        """Collect the merged raw port map stated by components and peers with no socket side effects."""
         stated = [*self.components(), *self.peers]
         maps = []
         for source in stated:
@@ -660,6 +675,136 @@ class SessionRunner:
             if callable(ports_fn):
                 maps.append(ports_fn())
         return PortMap.merge(maps)
+
+    def _setup_port_proxies(self) -> None:
+        """Start fault-injection socket proxies for faultable Transmission Control Protocol (TCP) and
+        User Datagram Protocol (UDP) links published in :attr:`ports`.
+        """
+        raw = self._raw_ports()
+        reserved_ports: set[int] = {
+            entry["port"]
+            for entry in raw.values()
+            if isinstance(entry, MappingABC)
+            and isinstance(entry.get("port"), int)
+            and not isinstance(entry.get("port"), bool)
+        }
+        with ExitStack() as probe_stack:
+            for name, entry in raw.items():
+                if name == "hil" or not isinstance(entry, MappingABC):
+                    continue
+                if entry.get("faultable") is False:
+                    continue
+                proto = entry.get("protocol")
+                if not isinstance(proto, str):
+                    continue
+                proto_l = proto.lower()
+                if proto_l not in ("tcp", "udp"):
+                    continue
+                port = entry.get("port")
+                if isinstance(port, bool) or not isinstance(port, int) or not (0 < port <= 65535):
+                    continue
+                raw_host = entry.get("host")
+                host_str = str(raw_host) if isinstance(raw_host, str) and raw_host else ""
+                if proto_l == "tcp":
+                    upstream_host = (
+                        "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
+                    )
+                    bind_host = (
+                        "0.0.0.0"
+                        if host_str == "0.0.0.0"
+                        else "::"
+                        if host_str == "::"
+                        else "::1"
+                        if ":" in upstream_host
+                        else "127.0.0.1"
+                    )
+                    proxy: Any = LinkFaultRelay.tcp_proxy(
+                        (upstream_host, port),
+                        bind=(bind_host, 0),
+                        name=f"port-proxy-{name}",
+                    )
+                    published_port = int(proxy.local_addr[1])
+                    published_host = bind_host
+                    reserved_ports.add(published_port)
+                elif entry.get("direction") == "push":
+                    bind_host = host_str or "0.0.0.0"
+                    client_host = "::1" if ":" in bind_host else "127.0.0.1"
+                    family = socket.AF_INET6 if ":" in client_host else socket.AF_INET
+                    # Hold rejected probes open until bind returns an unused port outside reserved_ports, then close them.
+                    rejected: list[socket.socket] = []
+                    probe: socket.socket | None = None
+                    try:
+                        while True:
+                            cand = socket.socket(family, socket.SOCK_DGRAM)
+                            try:
+                                cand.bind((client_host, 0))
+                                cand_port = int(cand.getsockname()[1])
+                            except BaseException:
+                                cand.close()
+                                raise
+                            if cand_port not in reserved_ports:
+                                probe = cand
+                                published_port = cand_port
+                                break
+                            rejected.append(cand)
+                    finally:
+                        for sock in rejected:
+                            sock.close()
+                    assert probe is not None
+                    probe_stack.enter_context(probe)
+                    reserved_ports.add(published_port)
+                    published_host = host_str if host_str in ("0.0.0.0", "::") else client_host
+                    proxy = LinkFaultRelay.udp_push(
+                        (bind_host, port),
+                        (client_host, published_port),
+                        name=f"port-proxy-{name}",
+                    )
+                else:
+                    upstream_host = (
+                        "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
+                    )
+                    bind_host = (
+                        "0.0.0.0"
+                        if host_str == "0.0.0.0"
+                        else "::"
+                        if host_str == "::"
+                        else "::1"
+                        if ":" in upstream_host
+                        else "127.0.0.1"
+                    )
+                    proxy = LinkFaultRelay.udp(
+                        (upstream_host, port),
+                        bind=(bind_host, 0),
+                        name=f"port-proxy-{name}",
+                    )
+                    assert proxy.local_addr is not None
+                    published_port = int(proxy.local_addr[1])
+                    published_host = bind_host
+                    reserved_ports.add(published_port)
+                self._port_proxies[name] = proxy
+                self._proxied_ports[name] = (published_port, published_host)
+
+    @property
+    def ports(self) -> PortMap:
+        """The run's port map: each link that leaves the run, by name, to the address a script opens its client
+        on, as each component and then each peer states it, so a fake peer keeps out a link its component names.
+        The run owns every address: the build hands each its share, and active runs rewrite faultable links to
+        their fault-proxy endpoints.
+        """
+        raw = self._raw_ports()
+        rewritten: dict[str, Any] = {}
+        for name, entry in raw.items():
+            if not isinstance(entry, MappingABC):
+                rewritten[name] = entry
+                continue
+            copied = dict(entry)
+            if name in self._proxied_ports:
+                published_port, published_host = self._proxied_ports[name]
+                copied["port"] = published_port
+                if "host" in copied:
+                    copied["host"] = published_host
+            rewritten[name] = copied
+        return PortMap(rewritten, missing=raw._missing)
 
     def roles(self) -> dict[str, list]:
         """Each role's components, by role, each list in the order its components run."""
@@ -817,8 +962,8 @@ class SessionRunner:
             self.run_stats["profile"] = prof.stats()
 
     def _fault_link_registry(self) -> tuple[dict[str, tuple[Any, int]], tuple[str, ...], dict[str, list[str]]]:
-        """Collect all faultable link relays from explicit mappings and peers exposing ``fault_links()``."""
-        sources: list[Mapping[str, Any]] = [self._explicit_fault_links]
+        """Collect all faultable link relays from explicit mappings, port proxies, and peers exposing ``fault_links()``."""
+        sources: list[Mapping[str, Any]] = [self._explicit_fault_links, self._port_proxies]
         for peer in self.peers:
             fn = getattr(peer, "fault_links", None)
             if callable(fn):
@@ -828,7 +973,7 @@ class SessionRunner:
         name_owners: dict[str, list[int]] = {}
         for mapping in sources:
             for name, raw_relay in mapping.items():
-                relay = getattr(raw_relay, "relay", raw_relay)
+                relay = raw_relay.relay if isinstance(raw_relay, _SerialLinkBase) else raw_relay
                 rid = id(relay)
                 relay_objs[rid] = relay
                 names = relay_names.setdefault(rid, [])
@@ -838,12 +983,13 @@ class SessionRunner:
                 if rid not in owners:
                     owners.append(rid)
 
-        taken = set(name_owners) | set(self._link_canonical)
+        taken = set(name_owners) | set(self._link_canonical) | set(self._link_disambig.values())
+        reserved_canon = set(self._link_canonical) | set(self._link_disambig.values())
         for rid, names in relay_names.items():
             if rid in self._link_slots:
                 continue
             unique = [n for n in names if len(name_owners[n]) == 1]
-            if unique and unique[0] not in self._link_canonical:
+            if unique and unique[0] not in reserved_canon:
                 canon = unique[0]
             else:
                 k = 0
@@ -854,18 +1000,42 @@ class SessionRunner:
             self._link_canonical.append(canon)
             self._link_slots[rid] = (slot, canon)
             taken.add(canon)
+            reserved_canon.add(canon)
+
+        ambiguous_names = {name for name, owners in name_owners.items() if len(owners) > 1}
+        primary_alias: dict[int, str] = {}
+        for rid, names in relay_names.items():
+            _slot, canon = self._link_slots[rid]
+            canon_ok = canon not in ambiguous_names and (canon not in name_owners or name_owners[canon] == [rid])
+            if canon_ok:
+                primary_alias[rid] = canon
+                continue
+            alt = next((n for n in names if n not in ambiguous_names and len(name_owners[n]) == 1), None)
+            if alt is not None:
+                primary_alias[rid] = alt
+                continue
+            existing = self._link_disambig.get(rid)
+            if existing is not None and existing not in name_owners:
+                primary_alias[rid] = existing
+                continue
+            k = 0
+            while (cand := f"{canon}#{k}") in taken:
+                k += 1
+            self._link_disambig[rid] = cand
+            taken.add(cand)
+            primary_alias[rid] = cand
 
         aliases: dict[str, tuple[Any, int]] = {}
         for rid, names in relay_names.items():
             slot, canon = self._link_slots[rid]
-            aliases[canon] = (relay_objs[rid], slot)
+            aliases[primary_alias[rid]] = (relay_objs[rid], slot)
+            if canon not in ambiguous_names and (canon not in name_owners or name_owners[canon] == [rid]):
+                aliases[canon] = (relay_objs[rid], slot)
             for n in names:
                 if len(name_owners[n]) == 1:
                     aliases[n] = (relay_objs[rid], slot)
         ambiguous = {
-            name: [self._link_slots[rid][1] for rid in owners]
-            for name, owners in name_owners.items()
-            if len(owners) > 1
+            name: [primary_alias[rid] for rid in owners] for name, owners in name_owners.items() if len(owners) > 1
         }
         return aliases, tuple(self._link_canonical), ambiguous
 
@@ -882,8 +1052,6 @@ class SessionRunner:
         rate_kbps: float | None = None,
     ) -> None:
         """Inject or clear a signal fault or link fault on ``path``."""
-        import math
-
         if self.engine.tick is None:
             raise RuntimeError("sim.inject() requires a started run (call sim.start() first)")
         link_map, canonical, ambiguous = self._fault_link_registry()
@@ -908,19 +1076,11 @@ class SessionRunner:
             if mode not in ("ok", "off", "degrade"):
                 raise ValueError(f"unknown link fault mode {mode!r}; expected 'ok', 'off', or 'degrade'")
             relay, slot = link_map[target]
-            if mode == "ok":
+            if mode in ("ok", "off"):
                 if delay_ms is not None or loss is not None or rate_kbps is not None:
-                    raise ValueError("link fault mode 'ok' does not accept delay_ms=, loss=, or rate_kbps=")
-                self.engine.record_link_fault(canonical, slot, 0)
-                relay.set_delay_ms(0.0)
-                relay.set_drop_rate(0.0)
-                relay.set_rate_kbps(None)
-                relay.restore()
-            elif mode == "off":
-                if delay_ms is not None or loss is not None or rate_kbps is not None:
-                    raise ValueError("link fault mode 'off' does not accept delay_ms=, loss=, or rate_kbps=")
-                self.engine.record_link_fault(canonical, slot, 1)
-                relay.cut()
+                    raise ValueError(f"link fault mode {mode!r} does not accept delay_ms=, loss=, or rate_kbps=")
+                mode_code = 0 if mode == "ok" else 1
+                delay_f, loss_f, rate_opt = 0.0, 0.0, None
             else:
                 delay_val = 0.0 if delay_ms is None else delay_ms
                 loss_val = 0.0 if loss is None else loss
@@ -949,11 +1109,61 @@ class SessionRunner:
                     or rate_kbps <= 0.0
                 ):
                     raise ValueError(f"rate_kbps must be positive and finite (or None), got {rate_kbps!r}")
-                self.engine.record_link_fault(canonical, slot, 2)
-                relay.set_delay_ms(float(delay_val))
-                relay.set_drop_rate(float(loss_val))
-                relay.set_rate_kbps(None if rate_kbps is None else float(rate_kbps))
-                relay.restore()
+                mode_code = 2
+                delay_f = float(delay_val)
+                loss_f = float(loss_val)
+                rate_opt = None if rate_kbps is None else float(rate_kbps)
+
+            prev_cut = getattr(relay, "is_cut", None)
+            prev_delay = getattr(relay, "delay_ms", None)
+            prev_drop = getattr(relay, "drop_rate", None)
+            has_rate = hasattr(relay, "rate_kbps")
+            prev_rate = getattr(relay, "rate_kbps", None) if has_rate else None
+
+            def _rollback_relay() -> None:
+                steps: list[Callable[[], Any]] = []
+                if isinstance(prev_delay, int | float) and not isinstance(prev_delay, bool):
+                    steps.append(lambda: relay.set_delay_ms(float(prev_delay)))
+                if isinstance(prev_drop, int | float) and not isinstance(prev_drop, bool):
+                    steps.append(lambda: relay.set_drop_rate(float(prev_drop)))
+                if has_rate and (
+                    prev_rate is None or (isinstance(prev_rate, int | float) and not isinstance(prev_rate, bool))
+                ):
+                    steps.append(lambda: relay.set_rate_kbps(None if prev_rate is None else float(prev_rate)))
+                if prev_cut is True:
+                    steps.append(relay.cut)
+                elif prev_cut is False:
+                    steps.append(relay.restore)
+                for step in steps:
+                    try:
+                        step()
+                    except Exception as exc:
+                        logger.warning(f"rolling back relay state for {target!r} failed ({exc})")
+
+            try:
+                if mode == "ok":
+                    relay.set_delay_ms(0.0)
+                    relay.set_drop_rate(0.0)
+                    relay.set_rate_kbps(None)
+                    relay.restore()
+                elif mode == "off":
+                    relay.cut()
+                else:
+                    relay.set_delay_ms(delay_f)
+                    relay.set_drop_rate(loss_f)
+                    relay.set_rate_kbps(rate_opt)
+                    relay.restore()
+                self.engine.record_link_fault(
+                    canonical,
+                    slot,
+                    mode_code,
+                    delay_ms=delay_f,
+                    loss=loss_f,
+                    rate_kbps=0.0 if rate_opt is None else rate_opt,
+                )
+            except BaseException:
+                _rollback_relay()
+                raise
             return
         if not in_signals:
             raise KeyError(path)

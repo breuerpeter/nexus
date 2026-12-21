@@ -389,7 +389,7 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain(m
     import fcntl
     import termios
 
-    import nexus_uav._src.peers.relay as relay_mod
+    import nexus_uav._src.core.relay as relay_mod
 
     monkeypatch.setattr(relay_mod, "_MIN_RESTORE_DRAIN_BUDGET", 4096)
     s_app, s_relay = socket.socketpair()

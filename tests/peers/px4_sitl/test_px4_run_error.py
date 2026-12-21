@@ -113,7 +113,16 @@ class _NoOffboard(Px4Fake):
     port = _free_udp_port()
 
     def ports(self) -> PortMap:
-        return PortMap({"offboard": {"protocol": "udp", "port": self.port, "system_id": self.instance + 1}})
+        return PortMap(
+            {
+                "offboard": {
+                    "protocol": "udp",
+                    "port": self.port,
+                    "system_id": self.instance + 1,
+                    "direction": "push",
+                }
+            }
+        )
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -128,9 +137,10 @@ def test_offboard_connect_raises_the_run_error_when_no_heartbeat_comes_in_time(t
     registry = nx.Registry({"NexusPx4SitlAPI": _NoOffboard})
     with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry) as sim:
         sim.start(timeout=10.0)
+        published_port = sim.ports["offboard"]["port"]
         t0 = sim.time
         error = _raised(lambda: OffboardClient.connect(sim, 1.0).close())
         waited = sim.time - t0
 
-    named = str(_NoOffboard.port) in str(error)
+    named = str(published_port) in str(error)
     assert (_caught_as_run_error(error), named, waited >= 1.0) == (True, True, True), (error, waited)

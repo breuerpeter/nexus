@@ -349,7 +349,15 @@ class Px4MavlinkController(Component):
         instance, over the User Datagram Protocol (UDP), and PX4's MAVLink system id. A script opens
         ``nexus_uav.px4.OffboardClient`` on it, whether the run started PX4 or it runs elsewhere.
         """
-        return {"offboard": {"protocol": "udp", "port": OFFBOARD_PORT + self.instance, "system_id": self.target_system}}
+        return {
+            "offboard": {
+                "protocol": "udp",
+                "port": OFFBOARD_PORT + self.instance,
+                "system_id": self.target_system,
+                "direction": "push",
+                "instance": self.instance,
+            }
+        }
 
     def connect(self, links) -> None:
         conn_string = f"tcpin:{self.ip}:{self.port}"

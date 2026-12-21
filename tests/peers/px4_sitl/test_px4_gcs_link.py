@@ -45,7 +45,6 @@ pytestmark = [
     ),
 ]
 
-_OFFBOARD_LINK = "udpin:0.0.0.0:14540"  # PX4's offboard and onboard API instance sends here
 _GCS_LINK = "udpin:0.0.0.0:14550"  # PX4's GCS instance, :18570, sends here, where QGroundControl listens
 _DATALINK_TIMEOUT_S = 10.0  # COM_DL_LOSS_T at its default: how long PX4 waits before it counts a GCS as lost
 _SET_MODE = mavutil.mavlink.MAV_CMD_DO_SET_MODE
@@ -155,7 +154,7 @@ def run_with_no_gcs(px4_vehicle):
     """
     with nx.Sim(px4_vehicle, scene=sv.SCENE, log=True, rtf=1.0) as sim:
         sim.start(timeout=120.0)
-        link = _Peer(_OFFBOARD_LINK, heartbeat=False)
+        link = _Peer(f"udpin:0.0.0.0:{sim.ports['offboard']['port']}", heartbeat=False)
         try:
             sim.wait_until(lambda: link.px4 is not None, sim_timeout=60.0)
             _retry_until(

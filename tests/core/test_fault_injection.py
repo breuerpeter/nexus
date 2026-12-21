@@ -548,16 +548,19 @@ def test_host_identity_preserved_unhashable_stage_capture_rollback_and_sink_pref
         sim.start()
         sim.step()
         obj_initial = sim.read(ref_path)
+        writes_initial = sim._orch.engine.signals[ref_path].buffer.writes
         sim.inject(ref_path, "off")
         sim.step()
         obj_off = sim.read(ref_path)
-        assert obj_off is obj_initial  # entering off without a new write preserves published identity
+        assert obj_off == obj_initial
+        assert obj_off is not obj_initial  # entering off publishes a detached snapshot immediately
+        assert sim._orch.engine.signals[ref_path].buffer.writes == writes_initial
         sim.step()
         assert sim.read(ref_path) is obj_off
         sim.inject(ref_path, "ok")
         sim.step()
         obj_ok = sim.read(ref_path)
-        assert obj_ok is obj_initial
+        assert obj_ok == obj_initial
         sim.step()
         assert sim.read(ref_path) is obj_ok
         assert obj_ok == obj_initial
@@ -691,7 +694,10 @@ def test_px4_fake_gps_altitude_drift_preserves_hil_state_quaternion_and_plant_tr
 @pytest.mark.xdist_group("px4_ports")
 def test_cuda_mid_run_recapture_beside_rtx_camera_and_live_viewer(tmp_path) -> None:
     """Issue #465 stream safety: mid-run CUDA re-capture succeeds alongside ovrtx and a serving Rerun viewer."""
-    pytest.importorskip("ovrtx")
+    import importlib.util
+
+    if importlib.util.find_spec("ovrtx") is None:
+        pytest.skip("ovrtx is not installed")
     pytest.importorskip("pymavlink")
     pytest.importorskip("rerun")
     from nexus_uav import Registry, Sim
@@ -885,3 +891,148 @@ def test_defaulted_input_history_early_consumer_rollback_namedtuple_stuck_and_wi
     monkeypatch.setattr(wp, "launch", _spy_launch)
     rec.record(sim_time)
     assert launches == [record_signal]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_host_fault_slot_keeps_off_identity_across_suppressed_writes_and_preserves_writerless_pending_ok_write() -> (
+    None
+):
+    """Suppressed writes during ``off`` keep published object identity stable, and an intervening ``Signal.write``
+    on a writerless host signal while an ``ok`` restore is pending preserves the newly written value.
+    """
+    cam_path = "vehicle/sensors/cam/camera"
+    with _make_sim(camera=True) as sim:
+        sim.start()
+        sim.step()
+        sim.inject(cam_path, "off")
+        sim.step()
+        first_off = sim.read(cam_path)
+        sim.step()
+        second_off = sim.read(cam_path)
+        sim.step()
+        third_off = sim.read(cam_path)
+        assert second_off is first_off
+        assert third_off is first_off
+
+    class _HostConfigReader(Component):
+        name = "cfg_reader"
+
+        def __init__(self) -> None:
+            self.cfg = Signal("cfg", object, default={"version": 0})
+            self.seen: list[object] = []
+
+        def stages(self) -> list[Stage]:
+            return [Stage("read_cfg", "host", lambda _tick: self.seen.append(self.cfg.read()), reads=(self.cfg,))]
+
+    reader = _HostConfigReader()
+    cfg_path = "vehicle/sensors/cfg_reader/cfg"
+    with _make_sim(extra_sensors=[reader]) as sim:
+        sim.start()
+        assert reader.seen[-1] == {"version": 0}
+
+        # Write during off so _published_is_clean becomes False and clean_value holds version 1.
+        sim.inject(cfg_path, "off")
+        sim._orch.engine.signals[cfg_path].write({"version": 1})
+        sim.step()
+        assert reader.seen[-1] == {"version": 0}
+
+        # Clear to ok (restore pending), then perform an intervening Signal.write(version 2) before stepping.
+        sim.inject(cfg_path, "ok")
+        fresh = {"version": 2}
+        sim._orch.engine.signals[cfg_path].write(fresh)
+        sim.step()
+        assert reader.seen[-1] is fresh
+        assert sim.read(cfg_path) is fresh
+
+        # Same pending-ok intervening write followed immediately by re-faulting to off must latch the new value.
+        sim.inject(cfg_path, "off")
+        sim._orch.engine.signals[cfg_path].write({"version": 3})
+        sim.step()
+        assert reader.seen[-1] == {"version": 2}
+
+        sim.inject(cfg_path, "ok")
+        newer = {"version": 4}
+        sim._orch.engine.signals[cfg_path].write(newer)
+        sim.inject(cfg_path, "off")
+        sim.step()
+        assert reader.seen[-1] == {"version": 4}
+        assert sim.read(cfg_path) == {"version": 4}
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_host_off_subrate_publishes_detached_identity_without_duplicate_frames() -> None:
+    """Entering ``off`` on an idle tick of a sub-rate host writer immediately publishes a detached snapshot
+    without incrementing ``writes`` (no duplicate ``iter_frames`` emission) and preserves exact object identity
+    when a suppressed write arrives on a later tick.
+    """
+
+    class _SubRateFrameWriter(Component):
+        name = "subcam"
+
+        def __init__(self) -> None:
+            self.frame = Signal("camera", Image)
+            self.backing = np.zeros((2, 2, 3), dtype=np.uint8)
+            self._tick_n = 0
+
+        def stages(self) -> list[Stage]:
+            def _run(tick) -> None:
+                self._tick_n += 1
+                if self._tick_n % 2 == 1:
+                    self.backing[:] = self._tick_n * 10
+                    self.frame.write(Image(time=float(tick.t.sim_time), pixels=self.backing))
+
+            return [Stage("subcam", "host", _run, writes=(self.frame,))]
+
+    logged: list[tuple[str, np.ndarray]] = []
+
+    class _FrameCaptureSink:
+        def on_start(self, *, settings=None, sensors=()) -> None:
+            pass
+
+        def write_block(self, histories, start: int, stop: int | None = None) -> None:
+            pass
+
+        def log_frame(self, path: str, frame, *, metadata=None) -> None:
+            logged.append((path, np.array(frame.pixels, copy=True)))
+
+        def on_stop(self, *, stats=None, sim_time=None) -> None:
+            pass
+
+        def artifacts(self) -> dict:
+            return {}
+
+    writer = _SubRateFrameWriter()
+    frame_path = "vehicle/sensors/subcam/camera"
+    with _make_sim(extra_sensors=[writer], sink=_FrameCaptureSink()) as sim:
+        # start() runs tick 0 (odd, _tick_n == 1): writer emits value 10.
+        sim.start()
+        initial_obj = sim.read(frame_path)
+        initial_writes = sim._orch.engine.signals[frame_path].buffer.writes
+        assert np.all(initial_obj.pixels == 10)
+        assert len(logged) == 1
+
+        # Tick 1 (even, idle): entering off publishes a detached snapshot without bumping writes or logging a frame.
+        sim.inject(frame_path, "off")
+        sim.step()
+        off_idle = sim.read(frame_path)
+        assert off_idle is not initial_obj
+        assert off_idle.pixels is not writer.backing
+        assert np.all(off_idle.pixels == 10)
+        assert sim._orch.engine.signals[frame_path].buffer.writes == initial_writes
+        assert len(logged) == 1
+
+        # Tick 2 (odd, suppressed write mutating backing array to 30): identity and frozen pixels stay intact.
+        sim.step()
+        off_suppressed = sim.read(frame_path)
+        assert off_suppressed is off_idle
+        assert np.all(off_suppressed.pixels == 10)
+        assert sim._orch.engine.signals[frame_path].buffer.writes == initial_writes
+        assert len(logged) == 1
+
+        # Tick 3 (even, idle restore): ok exposes the newest clean frame (30) and logs it once.
+        sim.inject(frame_path, "ok")
+        sim.step()
+        restored = sim.read(frame_path)
+        assert np.all(restored.pixels == 30)
+        assert len(logged) == 2
+        assert np.all(logged[-1][1] == 30)

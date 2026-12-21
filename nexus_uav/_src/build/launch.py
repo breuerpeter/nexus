@@ -555,7 +555,7 @@ def _serial_links(
     links: list[SerialLink] = []
     ends: dict[str, dict[str, str]] = {}
     for prim, line, target in wanted:
-        link = SerialLink(f"{prim}.nexus:serial:{line}")
+        link = SerialLink(f"{prim}.nexus:serial:{line}", link_name=line)
         links.append(link)
         ends.setdefault(prim, {})[line] = link.ends[0]
         ends.setdefault(target, {})[prim.rsplit("/", 1)[-1]] = link.ends[1]
