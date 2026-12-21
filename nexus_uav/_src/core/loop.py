@@ -253,6 +253,8 @@ class SessionRunner:
         )
         self.links = dict(links or {})
         self._explicit_fault_links = dict(fault_links or {})
+        self._link_slots: dict[int, tuple[int, str]] = {}
+        self._link_canonical: list[str] = []
         self.peers = list(peers)
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
@@ -835,23 +837,36 @@ class SessionRunner:
                 if rid not in owners:
                     owners.append(rid)
 
-        canonical: list[str] = []
-        by_id: dict[int, int] = {}
+        taken = set(name_owners) | set(self._link_canonical)
+        for rid, names in relay_names.items():
+            if rid in self._link_slots:
+                continue
+            unique = [n for n in names if len(name_owners[n]) == 1]
+            if unique and unique[0] not in self._link_canonical:
+                canon = unique[0]
+            else:
+                k = 0
+                while (cand := f"{names[0]}#{k}") in taken:
+                    k += 1
+                canon = cand
+            slot = len(self._link_canonical)
+            self._link_canonical.append(canon)
+            self._link_slots[rid] = (slot, canon)
+            taken.add(canon)
+
         aliases: dict[str, tuple[Any, int]] = {}
         for rid, names in relay_names.items():
-            unique = [n for n in names if len(name_owners[n]) == 1]
-            canon = unique[0] if unique else f"{names[0]}#{len(canonical)}"
-            while canon in canonical:
-                canon = f"{canon}#{len(canonical)}"
-            slot = len(canonical)
-            canonical.append(canon)
-            by_id[rid] = slot
-            for n in unique:
-                aliases[n] = (relay_objs[rid], slot)
+            slot, canon = self._link_slots[rid]
+            aliases[canon] = (relay_objs[rid], slot)
+            for n in names:
+                if len(name_owners[n]) == 1:
+                    aliases[n] = (relay_objs[rid], slot)
         ambiguous = {
-            name: [canonical[by_id[rid]] for rid in owners] for name, owners in name_owners.items() if len(owners) > 1
+            name: [self._link_slots[rid][1] for rid in owners]
+            for name, owners in name_owners.items()
+            if len(owners) > 1
         }
-        return aliases, tuple(canonical), ambiguous
+        return aliases, tuple(self._link_canonical), ambiguous
 
     def inject(
         self,
@@ -909,7 +924,7 @@ class SessionRunner:
                     or not 0.0 <= loss_val <= 1.0
                 ):
                     raise ValueError(f"loss must be in [0.0, 1.0], got {loss!r}")
-                if loss_val > 0.0 and getattr(relay, "is_stream", False):
+                if loss_val > 0.0 and getattr(relay, "is_stream", True):
                     raise ValueError(
                         f"stream link {path!r} cannot drop bytes (loss={loss!r}); use delay_ms= or rate_kbps="
                     )

@@ -304,5 +304,90 @@ def test_sim_inject_link_fault_recaptures_cuda_record_segment_cleanly() -> None:
             sim.inject("autopilot", "ok")
             sim.step()
             rows = sim["faults/links"].history()
-            assert list(rows["autopilot"])[-4:] == [1, 2, 0, 0] or set(rows["autopilot"]) >= {0, 1, 2}
+            assert list(rows["autopilot"])[-4:] == [0, 1, 2, 0]
             assert len(rows) == len(sim["vehicle/body/body"].history())
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_link_faults_rate_decrease_serial_loss_order_stability_disambiguated_alias_and_reserved_t() -> None:
+    """Cover rate deadline preservation, SerialLink stream loss guard, stable slot assignment across
+    reordered peer mappings, callable generated disambiguation names, and link name ``t``.
+    """
+    # 1. Keeping or lowering rate_kbps preserves the existing send deadline; raising or clearing resets it.
+    r_left, r_right = socket.socketpair()
+    try:
+        with LinkFaultRelay(r_left, r_right, name="rate-preserve") as relay:
+            relay.set_rate_kbps(10.0)
+            with relay._lock:
+                future = time.monotonic() + 5.0
+                relay._next_send_t = [future, future]
+            relay.set_rate_kbps(10.0)
+            assert relay._next_send_t[0] == future
+            relay.set_rate_kbps(5.0)
+            assert relay._next_send_t[0] == future
+            relay.set_rate_kbps(20.0)
+            assert relay._next_send_t == [0.0, 0.0]
+            with relay._lock:
+                relay._next_send_t = [future, future]
+            relay.set_rate_kbps(None)
+            assert relay._next_send_t == [0.0, 0.0]
+    finally:
+        r_left.close()
+        r_right.close()
+
+    # 2. Explicit SerialLink rejects loss > 0; generated `#0` alias is callable; reserved `"t"` doesn't clash with timestamps.
+    s_explicit = SerialLink("/vehicle/Explicit.nexus:serial:uart")
+    s_peer = SerialLink("/vehicle/Peer.nexus:serial:uart")
+    s_reserved = SerialLink("/vehicle/Timer.nexus:serial:t")
+
+    class _ReorderingPeer:
+        def __init__(self) -> None:
+            self.a = LinkFaultRelay(name="swap-a")
+            self.b = LinkFaultRelay(name="swap-b")
+            self.flip = False
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+        def fault_links(self) -> dict[str, LinkFaultRelay]:
+            self.flip = not self.flip
+            return {"a": self.a, "b": self.b} if self.flip else {"b": self.b, "a": self.a}
+
+    swap = _ReorderingPeer()
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        peers=[s_peer, swap],
+        fault_links={"uart": s_explicit, "t": s_reserved},
+        recorder=Recorder(),
+    )
+    with nx.Sim._from_loop(loop) as sim:
+        sim.start()
+        with pytest.raises(ValueError, match="uart#0"):
+            sim.inject("uart", "off")
+        # Generated fallback alias works and rejects stream loss > 0 on SerialLink.
+        with pytest.raises(ValueError, match="cannot drop bytes"):
+            sim.inject("uart#0", "degrade", loss=0.5)
+        sim.inject("uart#0", "off")
+        assert s_explicit.relay.is_cut is True
+
+        # Reordered peer mappings keep stable recording slots for a and b.
+        sim.inject("a", "off")
+        sim.inject("b", "degrade", delay_ms=10.0)
+        # Reserved link name "t" disambiguates to "link:t" without corrupting timestamps.
+        sim.inject("t", "off")
+        sim.step()
+        rows = sim["faults/links"].history()
+        assert int(rows["uart#0"][-1]) == 1
+        assert int(rows["a"][-1]) == 1
+        assert int(rows["b"][-1]) == 2
+        assert int(rows["link:t"][-1]) == 1
+        assert float(rows["t"][-1]) == pytest.approx(sim.time, abs=1e-6)

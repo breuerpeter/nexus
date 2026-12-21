@@ -84,6 +84,11 @@ class SerialLink:
         """Limit per-direction serial throughput in kilobits per second, or ``None`` for unlimited."""
         self.relay.set_rate_kbps(kbps)
 
+    @property
+    def is_stream(self) -> bool:
+        """Serial lines are byte streams and can't drop individual datagrams."""
+        return self.relay.is_stream
+
     def fault_links(self) -> dict[str, LinkFaultRelay]:
         """Expose this serial link's relay under its short USD name and full relationship path."""
         return {self.link_name: self.relay, self.line: self.relay}

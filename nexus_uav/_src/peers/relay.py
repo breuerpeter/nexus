@@ -314,9 +314,12 @@ class LinkFaultRelay:
             return
         if isinstance(kbps, bool) or not isinstance(kbps, int | float) or not math.isfinite(kbps) or kbps <= 0:
             raise ValueError(f"rate_kbps must be positive and finite (or None), got {kbps!r}")
+        new_bps = float(kbps) * 1000.0 / 8.0
         with self._lock:
-            self._rate_bps = float(kbps) * 1000.0 / 8.0
-            self._next_send_t = [0.0, 0.0]
+            prev_bps = self._rate_bps
+            self._rate_bps = new_bps
+            if prev_bps is not None and new_bps > prev_bps:
+                self._next_send_t = [0.0, 0.0]
 
     @property
     def rate_kbps(self) -> float | None:

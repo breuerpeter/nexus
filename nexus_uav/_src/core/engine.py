@@ -793,7 +793,17 @@ class TickEngine:
         if not self._link_modes_tapped and self.recorder is not None:
             sig = Signal("links", wp.int32, shape=(1, len(link_names)))
             sig.buffer = self._link_modes
-            fields = tuple((name, 1) for name in link_names)
+            field_names: list[str] = []
+            used_fields: set[str] = {"t"}
+            for name in link_names:
+                field = name if name not in used_fields else f"link:{name}"
+                k = 0
+                while field in used_fields:
+                    field = f"link:{name}#{k}"
+                    k += 1
+                used_fields.add(field)
+                field_names.append(field)
+            fields = tuple((field, 1) for field in field_names)
             hist: Any = None
             try:
                 with wp.ScopedDevice(device):
