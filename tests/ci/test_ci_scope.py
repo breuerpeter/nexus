@@ -226,19 +226,26 @@ def test_version_only_release_please_diff_skips_gpu_while_dependency_edit_runs_a
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "nexus-uav"\nversion = "0.14.0"\n', encoding="utf-8")
     (tmp_path / "uv.lock").write_text('[[package]]\nname = "nexus-uav"\nversion = "0.14.0"\n', encoding="utf-8")
+    (tmp_path / "nexus-rl").mkdir()
+    (tmp_path / "nexus-rl" / "uv.lock").write_text(
+        '[[package]]\nname = "nexus-uav"\nversion = "0.14.0"\n', encoding="utf-8"
+    )
     (tmp_path / ".release-please-manifest.json").write_text('{".":"0.14.0"}\n', encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
 
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "nexus-uav"\nversion = "0.15.0"\n', encoding="utf-8")
     (tmp_path / "uv.lock").write_text('[[package]]\nname = "nexus-uav"\nversion = "0.15.0"\n', encoding="utf-8")
+    (tmp_path / "nexus-rl" / "uv.lock").write_text(
+        '[[package]]\nname = "nexus-uav"\nversion = "0.15.0"\n', encoding="utf-8"
+    )
     (tmp_path / ".release-please-manifest.json").write_text('{".":"0.15.0"}\n', encoding="utf-8")
     (tmp_path / "CHANGELOG.md").write_text("# 0.15.0\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "release"], cwd=tmp_path, check=True)
 
     rel_scope = ci_scope.plan_scope(
-        ["pyproject.toml", "uv.lock", ".release-please-manifest.json", "CHANGELOG.md"],
+        ["pyproject.toml", "uv.lock", "nexus-rl/uv.lock", ".release-please-manifest.json", "CHANGELOG.md"],
         repo_root=tmp_path,
         base_ref="HEAD~1",
         head_ref="HEAD",
@@ -248,6 +255,22 @@ def test_version_only_release_please_diff_skips_gpu_while_dependency_edit_runs_a
         cpu_sitl=False,
         gpu_pytest=False,
         gpu_rl=False,
+        gpu_examples=False,
+    )
+
+    # An isolated third-party dependency change in nexus-rl/uv.lock rejects the version exemption and runs gpu-rl.
+    (tmp_path / "nexus-rl" / "uv.lock").write_text(
+        '[[package]]\nname = "filelock"\nversion = "3.17.0"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "rl-dep"], cwd=tmp_path, check=True)
+    rl_dep_scope = ci_scope.plan_scope(["nexus-rl/uv.lock"], repo_root=tmp_path, base_ref="HEAD~1", head_ref="HEAD")
+    assert rl_dep_scope == ci_scope.Scope(
+        cpu_pytest=True,
+        cpu_sitl=False,
+        gpu_pytest=False,
+        gpu_rl=True,
         gpu_examples=False,
     )
 
@@ -338,7 +361,7 @@ def test_unicode_paths_from_git_diff_plan_accurately(tmp_path: Path) -> None:
     assert doc_diff == ["docs/café.md"]
     assert ci_scope.plan_scope(doc_diff, repo_root=tmp_path).cpu_pytest is False
 
-    gpu_file = tmp_path / "tests" / "api" / "test_café.py"
+    gpu_file = tmp_path / "tests" / "ci" / "test_café.py"
     gpu_file.parent.mkdir(parents=True)
     gpu_file.write_text("import pytest\n\n@pytest.mark.gpu\ndef test_u():\n    pass\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
@@ -348,7 +371,7 @@ def test_unicode_paths_from_git_diff_plan_accurately(tmp_path: Path) -> None:
         cwd=tmp_path,
         text=True,
     ).splitlines()
-    assert gpu_diff == ["tests/api/test_café.py"]
+    assert gpu_diff == ["tests/ci/test_café.py"]
     assert ci_scope.plan_scope(gpu_diff, repo_root=tmp_path).gpu_pytest is True
 
 
@@ -367,7 +390,7 @@ def test_renamed_cpu_test_and_deleted_gpu_test_use_base_ref(tmp_path: Path) -> N
     subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
     cpu_old = tmp_path / "tests" / "suite" / "test_old_cpu.py"
-    gpu_old = tmp_path / "tests" / "api" / "test_old_gpu.py"
+    gpu_old = tmp_path / "tests" / "ci" / "test_old_gpu.py"
     cpu_old.parent.mkdir(parents=True)
     gpu_old.parent.mkdir(parents=True)
     cpu_old.write_text("def test_cpu():\n    assert True\n", encoding="utf-8")
@@ -388,7 +411,7 @@ def test_renamed_cpu_test_and_deleted_gpu_test_use_base_ref(tmp_path: Path) -> N
     assert renamed_scope.gpu_pytest is False
 
     deleted_gpu_scope = ci_scope.plan_scope(
-        ["tests/api/test_old_gpu.py"],
+        ["tests/ci/test_old_gpu.py"],
         repo_root=tmp_path,
         base_ref="HEAD",
     )

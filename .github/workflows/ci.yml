@@ -29,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && (inputs.upload && 'refs/heads/main' || format('dispatch-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -45,7 +45,6 @@ jobs:
       gpu_pytest: ${{ steps.plan.outputs.gpu_pytest }}
       gpu_rl: ${{ steps.plan.outputs.gpu_rl }}
       gpu_examples: ${{ steps.plan.outputs.gpu_examples }}
-      is_main_tip: ${{ steps.plan.outputs.is_main_tip }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,7 +63,6 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          is_main_tip=false
           if [ -n "$PR" ]; then
             if merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null); then
               git -c core.quotepath=false diff --name-only --no-renames "$merge_base" "$HEAD_SHA" > "$RUNNER_TEMP/changed"
@@ -85,10 +83,6 @@ jobs:
               plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$merge_base" --head-ref "$HEAD_SHA" --repo-root "$GITHUB_WORKSPACE")
             fi
           elif [ "$EVENT_NAME" = "push" ]; then
-            main_tip=$(git ls-remote origin refs/heads/main 2>/dev/null | awk '{print $1}')
-            if [ "$main_tip" = "$SHA" ]; then
-              is_main_tip=true
-            fi
             # Diff against the last successful main ci.yml push run so a queued push replaced by concurrency
             # never drops its Tier 1/2 coverage, while a docs-only benchmark refresh skips GPU legs cleanly.
             last_ok=""
@@ -104,7 +98,6 @@ jobs:
           else
             plan=$(python3 scripts/ci/ci_scope.py --all)
           fi
-          echo "is_main_tip=$is_main_tip" >> "$GITHUB_OUTPUT"
           for key in cpu_pytest cpu_sitl gpu_pytest gpu_rl gpu_examples; do
             val=$(jq -er --arg k "$key" '.[$k] | if type == "boolean" then tostring else error("non-boolean " + $k) end' <<<"$plan")
             echo "$key=$val" >> "$GITHUB_OUTPUT"
@@ -315,7 +308,7 @@ jobs:
     uses: ./.github/workflows/gpu-runner.yml
     with:
       cache-scope: rl
-      command: ${{ ((github.event_name == 'push' && needs.scope.outputs.is_main_tip == 'true') || inputs.upload) && 'UPLOAD=1' || '' }} bash scripts/ci/run_rl_example.sh
+      command: ${{ (github.event_name == 'push' || (inputs.upload && github.ref == 'refs/heads/main')) && 'UPLOAD=1' || '' }} bash scripts/ci/run_rl_example.sh
       artifact-name: rl-example
       artifact-path: .rl-artifacts
     secrets: inherit
@@ -403,7 +396,7 @@ jobs:
         uv run --locked --group ci --extra examples python scripts/ci/evaluate_examples.py
         --only ${{ matrix.example }}
         ${{ inputs.update-baselines && '--update-baselines' || '' }}
-        ${{ ((github.event_name == 'push' && needs.scope.outputs.is_main_tip == 'true') || inputs.upload) && '--upload' || '' }} &&
+        ${{ (github.event_name == 'push' || (inputs.upload && github.ref == 'refs/heads/main')) && '--upload' || '' }} &&
         ${{ matrix.teardown || 'true' }}
       artifact-name: examples-eval-${{ matrix.example }}
       artifact-path: .eval-artifacts
@@ -429,8 +422,8 @@ jobs:
           retention-days: 14
 
   data-refresh:
-    needs: [scope, merge-examples]
-    if: ${{ !cancelled() && needs.merge-examples.result == 'success' && github.event_name == 'push' && needs.scope.outputs.is_main_tip == 'true' }}
+    needs: merge-examples
+    if: ${{ !cancelled() && needs.merge-examples.result == 'success' && github.event_name == 'push' }}
     permissions:
       contents: write
       pull-requests: write
