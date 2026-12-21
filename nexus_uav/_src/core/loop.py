@@ -18,12 +18,20 @@ so capture is an RTF optimization layered over the same component semantics.
 
 from __future__ import annotations
 
+import errno
+import fcntl
+import ipaddress
 import math
+import os
 import socket
+import stat
+import tempfile
+import threading
 import time
 from collections.abc import Mapping as MappingABC
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any
 
 from nexus_uav._src.diagnostics import diagnostics
 
@@ -58,6 +66,110 @@ def _label(component) -> str:
 def _peer_name(peer) -> str:
     """A peer's name, which is optional: its ``name``, else its class's name."""
     return str(getattr(peer, "name", None) or type(peer).__name__)
+
+
+_PUSH_PORT_LOCK = threading.Lock()
+_CLAIMED_PUSH_PORTS: set[int] = set()
+_PUSH_PORT_MAX_ATTEMPTS = 1024
+_PUSH_LOCK_RACE_ATTEMPTS = 20
+_PUSH_LOCK_RACE_DELAY_S = 0.01
+
+
+def _push_port_lock_dir() -> Path:
+    """Return the directory holding cross-process User Datagram Protocol (UDP) push client-port locks."""
+    if env := os.environ.get("NEXUS_INSTANCE_LOCK_DIR"):
+        return Path(env).expanduser().absolute()
+    return Path(tempfile.gettempdir()) / "nexus" / "push_ports"
+
+
+def _open_push_lock_file(directory: Path, name: str) -> IO[bytes]:
+    """Open regular lock file ``name`` inside ``directory`` without following symlinks."""
+    created_dir = not directory.exists()
+    directory.mkdir(parents=True, exist_ok=True)
+    if created_dir:
+        try:
+            os.chmod(directory, 0o1777)
+        except OSError:
+            pass
+    path = str(directory / name)
+    create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
+    readonly_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    for attempt in range(_PUSH_LOCK_RACE_ATTEMPTS):
+        try:
+            fd = os.open(path, create_flags, 0o666)
+        except (FileExistsError, PermissionError):
+            try:
+                fd = os.open(path, readonly_flags)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if attempt + 1 < _PUSH_LOCK_RACE_ATTEMPTS:
+                    time.sleep(_PUSH_LOCK_RACE_DELAY_S)
+                    continue
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(f"push port lock {name!r} is not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+            return os.fdopen(fd, "rb")
+        else:
+            try:
+                os.fchmod(fd, 0o666)
+            except OSError:
+                pass
+            return os.fdopen(fd, "rb")
+    raise PermissionError(f"could not open push port lock {name!r}")
+
+
+class _PushPortClaim:
+    """Run-wide in-process and cross-process reservation for a published UDP push client port."""
+
+    def __init__(self, port: int, lock_file: IO[bytes]) -> None:
+        self.port = port
+        self._lock_file: IO[bytes] | None = lock_file
+
+    def release(self) -> None:
+        lock_file = self._lock_file
+        if lock_file is None:
+            return
+        self._lock_file = None
+        try:
+            lock_file.close()
+        finally:
+            with _PUSH_PORT_LOCK:
+                _CLAIMED_PUSH_PORTS.discard(self.port)
+
+
+def _try_claim_push_port(port: int) -> _PushPortClaim | None:
+    """Claim ``port`` without blocking across threads and processes, or return ``None`` if already held."""
+    with _PUSH_PORT_LOCK:
+        if port in _CLAIMED_PUSH_PORTS:
+            return None
+        _CLAIMED_PUSH_PORTS.add(port)
+    lock_file: IO[bytes] | None = None
+    try:
+        lock_file = _open_push_lock_file(_push_port_lock_dir(), f"push-port-{port}.lock")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                lock_file.close()
+                with _PUSH_PORT_LOCK:
+                    _CLAIMED_PUSH_PORTS.discard(port)
+                return None
+            raise
+        return _PushPortClaim(port, lock_file)
+    except BaseException:
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except OSError:
+                pass
+        with _PUSH_PORT_LOCK:
+            _CLAIMED_PUSH_PORTS.discard(port)
+        raise
 
 
 class _DeferredScope:
@@ -259,9 +371,11 @@ class SessionRunner:
         self._explicit_fault_links = dict(fault_links or {})
         self._port_proxies: dict[str, Any] = {}
         self._proxied_ports: dict[str, tuple[int, str]] = {}
+        self._push_port_claims: list[_PushPortClaim] = []
         self._link_slots: dict[int, tuple[int, str]] = {}
         self._link_canonical: list[str] = []
         self._link_disambig: dict[int, str] = {}
+        self._link_state: dict[int, tuple[str, float, float, float | None]] = {}
         self.peers = list(peers)
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
@@ -574,6 +688,9 @@ class SessionRunner:
         proxies = list(self._port_proxies.values())
         self._port_proxies = {}
         self._proxied_ports = {}
+        claims = list(self._push_port_claims)
+        self._push_port_claims = []
+        self._link_state = {}
         stopped_peers: list = []
 
         def close_logs() -> None:
@@ -590,6 +707,12 @@ class SessionRunner:
             except Exception as exc:
                 logger.warning(f"stopping a port fault proxy failed ({exc})")
 
+        def release_claim(claim: _PushPortClaim) -> None:
+            try:
+                claim.release()
+            except Exception as exc:
+                logger.warning(f"releasing a push port claim failed ({exc})")
+
         def stop_peer(peer) -> None:
             try:
                 peer.stop()
@@ -603,6 +726,8 @@ class SessionRunner:
             stack.callback(lambda: self._record_peers(stopped_peers))
             for peer in reversed(self.peers):
                 stack.callback(stop_peer, peer)
+            for claim in claims:
+                stack.callback(release_claim, claim)
             for proxy in proxies:
                 stack.callback(stop_proxy, proxy)
             for component in connected:
@@ -666,21 +791,35 @@ class SessionRunner:
             )
         return {name: self.links[name] for name in component.requires}
 
-    def _raw_ports(self) -> PortMap:
-        """Collect the merged raw port map stated by components and peers with no socket side effects."""
+    def _raw_ports_with_owners(self) -> tuple[PortMap, dict[str, Any]]:
+        """Collect the merged raw port map and the component or peer owning each exported key."""
         stated = [*self.components(), *self.peers]
-        maps = []
+        merged = PortMap()
+        owners: dict[str, Any] = {}
         for source in stated:
             ports_fn = getattr(source, "ports", None)
-            if callable(ports_fn):
-                maps.append(ports_fn())
-        return PortMap.merge(maps)
+            if not callable(ports_fn):
+                continue
+            mapping = ports_fn()
+            for key, reason in getattr(mapping, "_missing", {}).items():
+                merged.pop(key, None)
+                owners.pop(key, None)
+                merged._missing[key] = reason
+            for key, entry in mapping.items():
+                merged[key] = entry
+                owners[key] = source
+                merged._missing.pop(key, None)
+        return merged, owners
+
+    def _raw_ports(self) -> PortMap:
+        """Collect the merged raw port map stated by components and peers with no socket side effects."""
+        return self._raw_ports_with_owners()[0]
 
     def _setup_port_proxies(self) -> None:
         """Start fault-injection socket proxies for faultable Transmission Control Protocol (TCP) and
         User Datagram Protocol (UDP) links published in :attr:`ports`.
         """
-        raw = self._raw_ports()
+        raw, owners = self._raw_ports_with_owners()
         reserved_ports: set[int] = {
             entry["port"]
             for entry in raw.values()
@@ -688,101 +827,175 @@ class SessionRunner:
             and isinstance(entry.get("port"), int)
             and not isinstance(entry.get("port"), bool)
         }
-        with ExitStack() as probe_stack:
-            for name, entry in raw.items():
-                if name == "hil" or not isinstance(entry, MappingABC):
-                    continue
-                if entry.get("faultable") is False:
-                    continue
-                proto = entry.get("protocol")
-                if not isinstance(proto, str):
-                    continue
-                proto_l = proto.lower()
-                if proto_l not in ("tcp", "udp"):
-                    continue
-                port = entry.get("port")
-                if isinstance(port, bool) or not isinstance(port, int) or not (0 < port <= 65535):
-                    continue
-                raw_host = entry.get("host")
-                host_str = str(raw_host) if isinstance(raw_host, str) and raw_host else ""
-                if proto_l == "tcp":
-                    upstream_host = (
-                        "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
-                    )
-                    bind_host = (
-                        "0.0.0.0"
-                        if host_str == "0.0.0.0"
-                        else "::"
-                        if host_str == "::"
-                        else "::1"
-                        if ":" in upstream_host
-                        else "127.0.0.1"
-                    )
-                    proxy: Any = LinkFaultRelay.tcp_proxy(
-                        (upstream_host, port),
-                        bind=(bind_host, 0),
-                        name=f"port-proxy-{name}",
-                    )
-                    published_port = int(proxy.local_addr[1])
-                    published_host = bind_host
-                    reserved_ports.add(published_port)
-                elif entry.get("direction") == "push":
-                    bind_host = host_str or "0.0.0.0"
-                    client_host = "::1" if ":" in bind_host else "127.0.0.1"
-                    family = socket.AF_INET6 if ":" in client_host else socket.AF_INET
-                    # Hold rejected probes open until bind returns an unused port outside reserved_ports, then close them.
-                    rejected: list[socket.socket] = []
-                    probe: socket.socket | None = None
-                    try:
-                        while True:
-                            cand = socket.socket(family, socket.SOCK_DGRAM)
+        started_proxies: list[Any] = []
+        started_claims: list[_PushPortClaim] = []
+        try:
+            with ExitStack() as probe_stack:
+                for name, entry in raw.items():
+                    if name == "hil" or not isinstance(entry, MappingABC):
+                        continue
+                    if entry.get("faultable") is False:
+                        continue
+                    owner = owners.get(name)
+                    owner_fault_links = getattr(owner, "fault_links", None)
+                    if callable(owner_fault_links) and name in owner_fault_links():
+                        continue
+                    proto = entry.get("protocol")
+                    if not isinstance(proto, str):
+                        continue
+                    proto_l = proto.lower()
+                    if proto_l not in ("tcp", "udp"):
+                        continue
+                    port = entry.get("port")
+                    if isinstance(port, bool) or not isinstance(port, int) or not (0 < port <= 65535):
+                        continue
+                    raw_host = entry.get("host")
+                    host_str = str(raw_host) if isinstance(raw_host, str) and raw_host else ""
+                    if proto_l == "tcp":
+                        upstream_host = (
+                            "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
+                        )
+                        bind_host = (
+                            "0.0.0.0"
+                            if host_str == "0.0.0.0"
+                            else "::"
+                            if host_str == "::"
+                            else "::1"
+                            if ":" in upstream_host
+                            else "127.0.0.1"
+                        )
+                        try:
+                            proxy: Any = LinkFaultRelay.tcp_proxy(
+                                (upstream_host, port),
+                                bind=(bind_host, 0),
+                                name=f"port-proxy-{name}",
+                            )
+                        except OSError as exc:
+                            raise RunError(f"cannot proxy link {name!r} on {bind_host}:{port}: {exc}") from exc
+                        started_proxies.append(proxy)
+                        published_port = int(proxy.local_addr[1])
+                        published_host = bind_host
+                        reserved_ports.add(published_port)
+                    elif entry.get("direction") == "push":
+                        raw_peer_host = entry.get("peer_host")
+                        peer_host_str = (
+                            str(raw_peer_host).strip()
+                            if isinstance(raw_peer_host, str) and raw_peer_host.strip()
+                            else ""
+                        )
+                        raw_peer_port = entry.get("peer_port")
+                        peer_port_val: int | None = None
+                        if raw_peer_port is not None:
+                            if (
+                                isinstance(raw_peer_port, bool)
+                                or not isinstance(raw_peer_port, int)
+                                or not (0 < raw_peer_port <= 65535)
+                            ):
+                                raise ValueError(f"invalid peer_port for link {name!r}: {raw_peer_port!r}")
+                            peer_port_val = raw_peer_port
+                        if host_str:
+                            bind_host = host_str
+                        elif not peer_host_str:
+                            bind_host = "127.0.0.1"
+                        elif peer_host_str in ("0.0.0.0", "::"):
+                            bind_host = peer_host_str
+                        else:
                             try:
-                                cand.bind((client_host, 0))
-                                cand_port = int(cand.getsockname()[1])
-                            except BaseException:
-                                cand.close()
-                                raise
-                            if cand_port not in reserved_ports:
-                                probe = cand
-                                published_port = cand_port
-                                break
-                            rejected.append(cand)
-                    finally:
-                        for sock in rejected:
-                            sock.close()
-                    assert probe is not None
-                    probe_stack.enter_context(probe)
-                    reserved_ports.add(published_port)
-                    published_host = host_str if host_str in ("0.0.0.0", "::") else client_host
-                    proxy = LinkFaultRelay.udp_push(
-                        (bind_host, port),
-                        (client_host, published_port),
-                        name=f"port-proxy-{name}",
-                    )
-                else:
-                    upstream_host = (
-                        "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
-                    )
-                    bind_host = (
-                        "0.0.0.0"
-                        if host_str == "0.0.0.0"
-                        else "::"
-                        if host_str == "::"
-                        else "::1"
-                        if ":" in upstream_host
-                        else "127.0.0.1"
-                    )
-                    proxy = LinkFaultRelay.udp(
-                        (upstream_host, port),
-                        bind=(bind_host, 0),
-                        name=f"port-proxy-{name}",
-                    )
-                    assert proxy.local_addr is not None
-                    published_port = int(proxy.local_addr[1])
-                    published_host = bind_host
-                    reserved_ports.add(published_port)
-                self._port_proxies[name] = proxy
-                self._proxied_ports[name] = (published_port, published_host)
+                                parsed_ip = ipaddress.ip_address(peer_host_str.split("%", 1)[0])
+                                bind_host = (
+                                    peer_host_str
+                                    if parsed_ip.is_loopback
+                                    else ("::" if parsed_ip.version == 6 else "0.0.0.0")
+                                )
+                            except ValueError:
+                                bind_host = "127.0.0.1" if peer_host_str == "localhost" else "0.0.0.0"
+                        effective_peer_host = peer_host_str or bind_host
+                        client_host = "::1" if ":" in bind_host else "127.0.0.1"
+                        family = socket.AF_INET6 if ":" in client_host else socket.AF_INET
+                        try:
+                            # Hold rejected probes open until bind returns a free, unreserved, claimable port.
+                            rejected: list[socket.socket] = []
+                            probe: socket.socket | None = None
+                            claim: _PushPortClaim | None = None
+                            published_port = 0
+                            try:
+                                for _ in range(_PUSH_PORT_MAX_ATTEMPTS):
+                                    cand = socket.socket(family, socket.SOCK_DGRAM)
+                                    try:
+                                        cand.bind((client_host, 0))
+                                        cand_port = int(cand.getsockname()[1])
+                                    except BaseException:
+                                        cand.close()
+                                        raise
+                                    if cand_port in reserved_ports:
+                                        rejected.append(cand)
+                                        continue
+                                    cand_claim = _try_claim_push_port(cand_port)
+                                    if cand_claim is None:
+                                        rejected.append(cand)
+                                        continue
+                                    probe = cand
+                                    claim = cand_claim
+                                    published_port = cand_port
+                                    break
+                                else:
+                                    raise OSError("no free UDP push client port available")
+                            finally:
+                                for sock in rejected:
+                                    sock.close()
+                            assert probe is not None and claim is not None
+                            started_claims.append(claim)
+                            self._push_port_claims.append(claim)
+                            probe_stack.enter_context(probe)
+                            reserved_ports.add(published_port)
+                            published_host = host_str if host_str in ("0.0.0.0", "::") else client_host
+                            proxy = LinkFaultRelay.udp_push(
+                                (bind_host, port),
+                                (client_host, published_port),
+                                peer_host=effective_peer_host,
+                                peer_port=peer_port_val,
+                                name=f"port-proxy-{name}",
+                            )
+                        except OSError as exc:
+                            raise RunError(f"cannot proxy link {name!r} on {bind_host}:{port}: {exc}") from exc
+                        started_proxies.append(proxy)
+                    else:
+                        upstream_host = (
+                            "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
+                        )
+                        bind_host = (
+                            "0.0.0.0"
+                            if host_str == "0.0.0.0"
+                            else "::"
+                            if host_str == "::"
+                            else "::1"
+                            if ":" in upstream_host
+                            else "127.0.0.1"
+                        )
+                        try:
+                            proxy = LinkFaultRelay.udp_server(
+                                (upstream_host, port),
+                                bind=(bind_host, 0),
+                                name=f"port-proxy-{name}",
+                            )
+                        except OSError as exc:
+                            raise RunError(f"cannot proxy link {name!r} on {bind_host}:{port}: {exc}") from exc
+                        started_proxies.append(proxy)
+                        published_port = int(proxy.local_addr[1])
+                        published_host = bind_host
+                        reserved_ports.add(published_port)
+                    self._port_proxies[name] = proxy
+                    self._proxied_ports[name] = (published_port, published_host)
+        except BaseException:
+            self._port_proxies = {}
+            self._proxied_ports = {}
+            self._push_port_claims = []
+            with ExitStack() as cleanup:
+                for claim in started_claims:
+                    cleanup.callback(claim.release)
+                for proxy in started_proxies:
+                    cleanup.callback(proxy.stop)
+            raise
 
     @property
     def ports(self) -> PortMap:
@@ -962,10 +1175,10 @@ class SessionRunner:
             self.run_stats["profile"] = prof.stats()
 
     def _fault_link_registry(self) -> tuple[dict[str, tuple[Any, int]], tuple[str, ...], dict[str, list[str]]]:
-        """Collect all faultable link relays from explicit mappings, port proxies, and peers exposing ``fault_links()``."""
+        """Collect all faultable link relays from explicit mappings, port proxies, components, and peers exposing ``fault_links()``."""
         sources: list[Mapping[str, Any]] = [self._explicit_fault_links, self._port_proxies]
-        for peer in self.peers:
-            fn = getattr(peer, "fault_links", None)
+        for source in (*self.components(), *self.peers):
+            fn = getattr(source, "fault_links", None)
             if callable(fn):
                 sources.append(fn())
         relay_names: dict[int, list[str]] = {}
@@ -1114,26 +1327,42 @@ class SessionRunner:
                 loss_f = float(loss_val)
                 rate_opt = None if rate_kbps is None else float(rate_kbps)
 
-            prev_cut = getattr(relay, "is_cut", None)
-            prev_delay = getattr(relay, "delay_ms", None)
-            prev_drop = getattr(relay, "drop_rate", None)
-            has_rate = hasattr(relay, "rate_kbps")
-            prev_rate = getattr(relay, "rate_kbps", None) if has_rate else None
+            # Prepare fallible recording setup (first-fault tapping and CUDA re-capture) before mutating the live relay.
+            self.engine.prepare_link_fault(canonical, slot)
+
+            rid = id(relay)
+            if rid in self._link_state:
+                prev_mode, prev_delay, prev_loss, prev_rate = self._link_state[rid]
+            else:
+                raw_cut = getattr(relay, "is_cut", None)
+                raw_delay = getattr(relay, "delay_ms", None)
+                raw_drop = getattr(relay, "drop_rate", None)
+                raw_rate = getattr(relay, "rate_kbps", None) if hasattr(relay, "rate_kbps") else None
+                prev_delay = (
+                    float(raw_delay) if isinstance(raw_delay, int | float) and not isinstance(raw_delay, bool) else 0.0
+                )
+                prev_loss = (
+                    float(raw_drop) if isinstance(raw_drop, int | float) and not isinstance(raw_drop, bool) else 0.0
+                )
+                prev_rate = (
+                    float(raw_rate)
+                    if isinstance(raw_rate, int | float) and not isinstance(raw_rate, bool) and raw_rate > 0.0
+                    else None
+                )
+                if raw_cut is True:
+                    prev_mode = "off"
+                elif prev_delay > 0.0 or prev_loss > 0.0 or prev_rate is not None:
+                    prev_mode = "degrade"
+                else:
+                    prev_mode = "ok"
 
             def _rollback_relay() -> None:
-                steps: list[Callable[[], Any]] = []
-                if isinstance(prev_delay, int | float) and not isinstance(prev_delay, bool):
-                    steps.append(lambda: relay.set_delay_ms(float(prev_delay)))
-                if isinstance(prev_drop, int | float) and not isinstance(prev_drop, bool):
-                    steps.append(lambda: relay.set_drop_rate(float(prev_drop)))
-                if has_rate and (
-                    prev_rate is None or (isinstance(prev_rate, int | float) and not isinstance(prev_rate, bool))
-                ):
-                    steps.append(lambda: relay.set_rate_kbps(None if prev_rate is None else float(prev_rate)))
-                if prev_cut is True:
-                    steps.append(relay.cut)
-                elif prev_cut is False:
-                    steps.append(relay.restore)
+                steps: list[Callable[[], Any]] = [
+                    lambda: relay.set_delay_ms(prev_delay),
+                    lambda: relay.set_drop_rate(prev_loss),
+                    lambda: relay.set_rate_kbps(prev_rate),
+                    relay.cut if prev_mode == "off" else relay.restore,
+                ]
                 for step in steps:
                     try:
                         step()
@@ -1153,8 +1382,7 @@ class SessionRunner:
                     relay.set_drop_rate(loss_f)
                     relay.set_rate_kbps(rate_opt)
                     relay.restore()
-                self.engine.record_link_fault(
-                    canonical,
+                self.engine.write_link_fault(
                     slot,
                     mode_code,
                     delay_ms=delay_f,
@@ -1164,6 +1392,10 @@ class SessionRunner:
             except BaseException:
                 _rollback_relay()
                 raise
+            if mode == "off":
+                self._link_state[rid] = ("off", prev_delay, prev_loss, prev_rate)
+            else:
+                self._link_state[rid] = (mode, delay_f, loss_f, rate_opt)
             return
         if not in_signals:
             raise KeyError(path)

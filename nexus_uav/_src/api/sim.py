@@ -267,9 +267,12 @@ class Sim:
         """The run's port map: each link that leaves the run, by name, to the address a script opens
         its client on. The run owns every address. The builder builds a link's end inside the run
         from them, and names here each link whose other end a script holds. An entry is a plain
-        mapping of what that client takes, such as ``{"protocol": "udp", "port": 14540,
+        mapping of what that client takes, such as ``{"protocol": "udp", "port": <port>,
         "system_id": 1}`` for the ``"offboard"`` link of a PX4 run, which the PX4 page of the
-        reference documents. Open a client after ``sim.start()``, and step the sim while it waits
+        reference documents. After ``sim.start()``, faultable links publish the run's proxied client
+        port (PX4 still pushes to ``14540 + instance``, which the run's fault proxy binds), so read
+        ``sim.ports["offboard"]["port"]`` or use ``OffboardClient.connect(sim, ...)``. Open a client
+        after ``sim.start()``, and step the sim while it waits
         for an autopilot that runs on the sim's clock. A link with nothing behind it stays out of
         the map, and its lookup raises with the reason.
 

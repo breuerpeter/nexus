@@ -2,8 +2,8 @@
 
 A :class:`LinkFaultRelay` copies chunks between two selectable endpoints (file descriptors, connected sockets,
 or User Datagram Protocol (UDP) sockets) while supporting thread-safe link cuts, restoration, one-way latency,
-rate limiting, and packet drops. :class:`TcpFaultProxy` layers live fault injection over multi-client
-Transmission Control Protocol (TCP) listener ports via one child relay per connection.
+rate limiting, and packet drops. :class:`TcpFaultProxy` and :class:`UdpServerFaultProxy` layer live fault
+injection over multi-client Transmission Control Protocol (TCP) and UDP server ports.
 """
 
 from __future__ import annotations
@@ -20,13 +20,14 @@ import socket
 import termios
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Any
 
 _CHUNK = 65536
 _IDLE_POLL_S = 0.02
 _MAX_PENDING_DGRAMS = 64
+_DEFAULT_UDP_MAX_CLIENTS = 64
 _MIN_RESTORE_DRAIN_BUDGET = 262144
 _MIN_DGRAM_BUDGET_STEP = 64
 _REVERSE_SEED_MASK = 0x9E3779B97F4A7C15
@@ -63,6 +64,83 @@ def _normalize_dial_addr(addr: tuple[str, int]) -> tuple[str, int]:
     return (host, port)
 
 
+class _SharedRateLimiter:
+    """Thread-safe directional pacer shared across one relay or all connections of a proxy."""
+
+    def __init__(self, rate_bps: float | None = None) -> None:
+        self._lock = threading.Lock()
+        self._rate_bps: float | None = rate_bps
+        self._next_send_t: float = 0.0
+
+    @property
+    def rate_bps(self) -> float | None:
+        with self._lock:
+            return self._rate_bps
+
+    @property
+    def next_send_t(self) -> float:
+        with self._lock:
+            return self._next_send_t
+
+    @next_send_t.setter
+    def next_send_t(self, value: float) -> None:
+        with self._lock:
+            self._next_send_t = float(value)
+
+    def set_rate_bps(self, new_bps: float | None) -> None:
+        with self._lock:
+            if new_bps is None:
+                self._rate_bps = None
+                self._next_send_t = 0.0
+                return
+            prev_bps = self._rate_bps
+            self._rate_bps = new_bps
+            if prev_bps is not None and new_bps > prev_bps:
+                self._next_send_t = 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._next_send_t = 0.0
+
+    def wait_time(self, now: float) -> float:
+        """Return seconds until the limiter permits the next send, or ``0.0`` when ready or unlimited."""
+        with self._lock:
+            if self._rate_bps is None or now >= self._next_send_t:
+                return 0.0
+            return self._next_send_t - now
+
+    def reserve_stream(self, now: float, available: int) -> tuple[int, float | None]:
+        """Reserve up to one pacing slice of bytes for a stream write."""
+        with self._lock:
+            rate = self._rate_bps
+            if rate is None:
+                return available, None
+            if now < self._next_send_t:
+                return 0, rate
+            max_bytes = max(1, min(available, int(max(1.0, rate * _IDLE_POLL_S))))
+            self._next_send_t = max(now, self._next_send_t) + max_bytes / rate
+            return max_bytes, rate
+
+    def reserve_dgram(self, now: float, length: int) -> tuple[bool, float | None]:
+        """Reserve pacing budget for one datagram of ``length`` bytes."""
+        with self._lock:
+            rate = self._rate_bps
+            if rate is None:
+                return True, None
+            if now < self._next_send_t:
+                return False, rate
+            self._next_send_t = max(now, self._next_send_t) + max(length, 1) / rate
+            return True, rate
+
+    def refund(self, unused_bytes: int, reserved_rate_bps: float | None, now: float) -> None:
+        """Return unused pacing budget when a write sent fewer bytes than reserved."""
+        if unused_bytes <= 0 or reserved_rate_bps is None:
+            return
+        with self._lock:
+            if self._rate_bps == reserved_rate_bps and self._next_send_t > now:
+                self._next_send_t = max(now, self._next_send_t - unused_bytes / reserved_rate_bps)
+
+
 class _SerialLinkBase:
     """Internal marker base for serial-link wrappers that own one :class:`LinkFaultRelay`."""
 
@@ -91,6 +169,7 @@ class LinkFaultRelay:
         *,
         seed: int | None = None,
         name: str = "link-fault-relay",
+        _rate_limiters: tuple[_SharedRateLimiter, _SharedRateLimiter] | None = None,
     ) -> None:
         if (left is None) != (right is None):
             raise ValueError("left and right endpoints must both be provided or both omitted")
@@ -99,8 +178,10 @@ class LinkFaultRelay:
         self._cut = False
         self._delay_s = 0.0
         self._drop_rate = 0.0
-        self._rate_bps: float | None = None
-        self._next_send_t = [0.0, 0.0]
+        self._owns_limiters = _rate_limiters is None
+        self._rate_limiters: tuple[_SharedRateLimiter, _SharedRateLimiter] = (
+            _rate_limiters if _rate_limiters is not None else (_SharedRateLimiter(), _SharedRateLimiter())
+        )
         reverse_seed = None if seed is None else seed ^ _REVERSE_SEED_MASK
         self._rng: tuple[random.Random, random.Random] = (random.Random(seed), random.Random(reverse_seed))
         self._queue: list[tuple[float, int, int, bytes, Any]] = []
@@ -215,25 +296,36 @@ class LinkFaultRelay:
         bind: tuple[str, int],
         client_addr: tuple[str, int],
         *,
+        peer_host: str | None = None,
+        peer_port: int | None = None,
         seed: int | None = None,
         name: str = "udp-push-fault-relay",
     ) -> LinkFaultRelay:
         """Create and start a UDP push fault relay forwarding peer-pushed datagrams to ``client_addr``.
 
-        Socket A binds ``bind`` (exposed on :attr:`local_addr`), receives peer-pushed datagrams, and learns the
-        peer's sender address. Socket B binds an ephemeral local port (loopback for loopback clients, wildcard
-        otherwise), forwards peer datagrams to ``client_addr``, and forwards replies from ``client_addr`` back to
-        the learned peer sender via Socket A.
+        Socket A binds ``bind`` (exposed on :attr:`local_addr`), receives peer-pushed datagrams, and pins the
+        peer's sender address. When you pass ``peer_port``, only datagrams from ``(peer_host, peer_port)`` pass.
+        When ``peer_port`` is ``None``, datagrams must arrive from ``peer_host`` (unless wildcard) and the first
+        valid peer sender pins the return address so later unrelated senders can't redirect client replies.
+        Socket B binds an ephemeral local port (loopback for loopback clients, wildcard otherwise), forwards peer
+        datagrams to ``client_addr``, and forwards replies from ``client_addr`` back to the pinned peer sender.
 
         Args:
             bind: Local ``(host, port)`` where the peer pushes datagrams.
             client_addr: Client ``(host, port)`` receiving forwarded peer datagrams.
+            peer_host: Optional peer IP or host allowed to push to ``bind``; defaults to ``bind[0]``. Wildcards
+                (``""``, ``"0.0.0.0"``, ``"::"``) allow any IP on the first datagram before pinning.
+            peer_port: Optional exact peer source port. When set, the relay accepts only datagrams from this port.
             seed: Optional random seed for deterministic per-direction drops under :meth:`set_drop_rate`.
             name: Relay thread name.
 
         Returns:
             A running :class:`LinkFaultRelay` owning both UDP sockets.
         """
+        if peer_port is not None and (
+            isinstance(peer_port, bool) or not isinstance(peer_port, int) or not 1 <= peer_port <= 65535
+        ):
+            raise ValueError(f"peer_port must be an integer in 1..65535, got {peer_port!r}")
         relay = cls(seed=seed, name=name)
         norm_client = _normalize_dial_addr(client_addr)
         left_family = socket.AF_INET6 if ":" in bind[0] else socket.AF_INET
@@ -247,6 +339,19 @@ class LinkFaultRelay:
         else:
             right_bind_host = "127.0.0.1" if is_loopback else "0.0.0.0"
 
+        effective_peer_host = bind[0] if peer_host is None else peer_host
+        expected_peer_ip: str | None = None
+        expected_peer_scope: int | None = None
+        initial_peer_addr: Any = None
+        if effective_peer_host not in ("", "0.0.0.0", "::"):
+            resolved_peer = socket.getaddrinfo(effective_peer_host, peer_port or 0, left_family, socket.SOCK_DGRAM)[0][
+                4
+            ]
+            expected_peer_ip = str(resolved_peer[0])
+            expected_peer_scope = int(resolved_peer[3]) if len(resolved_peer) >= 4 else None
+            if peer_port is not None:
+                initial_peer_addr = resolved_peer
+
         left: socket.socket | None = None
         right: socket.socket | None = None
         try:
@@ -258,7 +363,7 @@ class LinkFaultRelay:
             right.setblocking(False)
             relay._owned_sockets = [left, right]
             relay.local_addr = left.getsockname()[:2]
-            peer_addr: list[Any] = [None]
+            peer_addr: list[Any] = [initial_peer_addr]
             left_sock, right_sock = left, right
 
             def read_left() -> tuple[bytes, Any]:
@@ -279,7 +384,27 @@ class LinkFaultRelay:
 
             def resolve_target(src: int, sender: Any) -> tuple[bool, Any]:
                 if src == 0:
-                    peer_addr[0] = sender
+                    sender_ip, sender_port = str(sender[0]), int(sender[1])
+                    sender_scope = int(sender[3]) if len(sender) >= 4 else None
+                    if expected_peer_ip is not None and sender_ip != expected_peer_ip:
+                        return False, None
+                    if (
+                        expected_peer_scope is not None
+                        and sender_scope is not None
+                        and sender_scope != expected_peer_scope
+                    ):
+                        return False, None
+                    if peer_port is not None and sender_port != peer_port:
+                        return False, None
+                    pinned = peer_addr[0]
+                    if pinned is None:
+                        peer_addr[0] = sender
+                    else:
+                        pinned_scope = int(pinned[3]) if len(pinned) >= 4 else None
+                        if (sender_ip, sender_port) != (str(pinned[0]), int(pinned[1])) or (
+                            pinned_scope is not None and sender_scope is not None and sender_scope != pinned_scope
+                        ):
+                            return False, None
                     return True, resolved_client
                 if sender[:2] != target_client:
                     return False, None
@@ -307,6 +432,30 @@ class LinkFaultRelay:
                         pass
             raise
         return relay
+
+    @classmethod
+    def udp_server(
+        cls,
+        remote: tuple[str, int],
+        *,
+        bind: tuple[str, int] = ("127.0.0.1", 0),
+        max_clients: int = _DEFAULT_UDP_MAX_CLIENTS,
+        seed: int | None = None,
+        name: str = "udp-server-fault-proxy",
+    ) -> UdpServerFaultProxy:
+        """Create and start a multi-client UDP server fault proxy with one upstream socket per client.
+
+        Args:
+            remote: Upstream ``(host, port)`` UDP server address.
+            bind: Local ``(host, port)`` listening address; port ``0`` picks an ephemeral port.
+            max_clients: Limit on concurrent client associations kept before evicting the least recently used.
+            seed: Optional random seed for deterministic per-direction drops under :meth:`set_drop_rate`.
+            name: Proxy worker thread name.
+
+        Returns:
+            A running :class:`UdpServerFaultProxy` exposing :attr:`UdpServerFaultProxy.local_addr`.
+        """
+        return UdpServerFaultProxy(remote, bind=bind, max_clients=max_clients, seed=seed, name=name)
 
     @classmethod
     def tcp_proxy(
@@ -390,7 +539,9 @@ class LinkFaultRelay:
             self._pending_dgrams[0].clear()
             self._pending_dgrams[1].clear()
             self._last_due = [0.0, 0.0]
-            self._next_send_t = [0.0, 0.0]
+            if self._owns_limiters:
+                self._rate_limiters[0].reset()
+                self._rate_limiters[1].reset()
 
     def restore(self) -> None:
         """Discard queued cut-period input from both endpoints (bounded) and resume forwarding."""
@@ -477,23 +628,25 @@ class LinkFaultRelay:
             ValueError: ``kbps`` is non-positive, boolean, non-numeric, or non-finite.
         """
         checked = _validate_rate_kbps(kbps)
-        if checked is None:
-            with self._lock:
-                self._rate_bps = None
-                self._next_send_t = [0.0, 0.0]
-            return
-        new_bps = checked * 1000.0 / 8.0
+        new_bps = None if checked is None else checked * 1000.0 / 8.0
         with self._lock:
-            prev_bps = self._rate_bps
-            self._rate_bps = new_bps
-            if prev_bps is not None and new_bps > prev_bps:
-                self._next_send_t = [0.0, 0.0]
+            self._rate_limiters[0].set_rate_bps(new_bps)
+            self._rate_limiters[1].set_rate_bps(new_bps)
+
+    @property
+    def _next_send_t(self) -> list[float]:
+        return [self._rate_limiters[0].next_send_t, self._rate_limiters[1].next_send_t]
+
+    @_next_send_t.setter
+    def _next_send_t(self, values: list[float]) -> None:
+        self._rate_limiters[0].next_send_t = values[0]
+        self._rate_limiters[1].next_send_t = values[1]
 
     @property
     def rate_kbps(self) -> float | None:
         """Current per-direction rate limit in kilobits per second, or ``None`` when unlimited."""
-        with self._lock:
-            return None if self._rate_bps is None else self._rate_bps * 8.0 / 1000.0
+        rate_bps = self._rate_limiters[0].rate_bps
+        return None if rate_bps is None else rate_bps * 8.0 / 1000.0
 
     @property
     def is_stream(self) -> bool:
@@ -584,7 +737,9 @@ class LinkFaultRelay:
             self._write_closed = [False, False]
             self._shutdown_sent = [False, False]
             self._last_due = [0.0, 0.0]
-            self._next_send_t = [0.0, 0.0]
+            if self._owns_limiters:
+                self._rate_limiters[0].reset()
+                self._rate_limiters[1].reset()
             self._readers = readers
             self._handles = handles
             self._stream = stream
@@ -662,7 +817,7 @@ class LinkFaultRelay:
                 for dst in (0, 1):
                     if self._write_closed[dst]:
                         continue
-                    if self._rate_bps is not None and now < self._next_send_t[dst]:
+                    if self._rate_limiters[dst].wait_time(now) > 0.0:
                         continue
                     has_pending = bool(self._pending_stream[dst] if stream else self._pending_dgrams[dst])
                     if has_pending:
@@ -694,13 +849,13 @@ class LinkFaultRelay:
                 return
             if self._cut or self._write_closed[dst]:
                 return
-            if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng[src].random() < self._drop_rate):
-                return
             target: Any = None
             if resolve_target is not None:
                 ok, target = resolve_target(src, sender)
                 if not ok:
                     return
+            if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng[src].random() < self._drop_rate):
+                return
             delay_s = self._delay_s
             if delay_s > 0.0 or self._last_due[dst] > now or any(item[2] == dst for item in self._queue):
                 # Keep chunks in arrival order per direction even if delay decreases or expires mid-stream.
@@ -741,50 +896,53 @@ class LinkFaultRelay:
                         self._pending_stream[dst].clear()
                         self._pending_dgrams[dst].clear()
                         continue
+                    limiter = self._rate_limiters[dst]
                     if stream:
                         buf = self._pending_stream[dst]
                         while buf:
-                            if self._rate_bps is not None and now < self._next_send_t[dst]:
+                            max_bytes, reserved_rate = limiter.reserve_stream(now, len(buf))
+                            if max_bytes <= 0:
                                 break
-                            if self._rate_bps is not None:
-                                max_bytes = max(1, min(len(buf), int(max(1.0, self._rate_bps * _IDLE_POLL_S))))
-                                chunk = bytes(buf[:max_bytes])
-                            else:
-                                chunk = bytes(buf)
+                            chunk = bytes(buf[:max_bytes])
                             try:
                                 written = writers[dst](chunk, None)
                             except BlockingIOError:
+                                limiter.refund(max_bytes, reserved_rate, now)
                                 break
                             except OSError:
+                                limiter.refund(max_bytes, reserved_rate, now)
                                 buf.clear()
                                 self._write_closed[dst] = True
                                 break
                             if written <= 0:
+                                limiter.refund(max_bytes, reserved_rate, now)
                                 buf.clear()
                                 self._write_closed[dst] = True
                                 break
                             del buf[:written]
-                            if self._rate_bps is not None:
-                                self._next_send_t[dst] = max(now, self._next_send_t[dst]) + written / self._rate_bps
+                            if reserved_rate is not None:
+                                if written < max_bytes:
+                                    limiter.refund(max_bytes - written, reserved_rate, now)
                                 now = time.monotonic()
                     else:
                         q = self._pending_dgrams[dst]
                         while q:
-                            if self._rate_bps is not None and now < self._next_send_t[dst]:
-                                break
                             data, target = q[0]
+                            dgram_len = max(len(data), 1)
+                            ok, reserved_rate = limiter.reserve_dgram(now, dgram_len)
+                            if not ok:
+                                break
                             try:
                                 writers[dst](data, target)
                             except BlockingIOError:
+                                limiter.refund(dgram_len, reserved_rate, now)
                                 break
                             except OSError:
+                                limiter.refund(dgram_len, reserved_rate, now)
                                 q.popleft()
                                 continue
                             q.popleft()
-                            if self._rate_bps is not None:
-                                self._next_send_t[dst] = (
-                                    max(now, self._next_send_t[dst]) + max(len(data), 1) / self._rate_bps
-                                )
+                            if reserved_rate is not None:
                                 now = time.monotonic()
 
             if stream:
@@ -822,13 +980,383 @@ class LinkFaultRelay:
             now_after = time.monotonic()
             if self._queue:
                 timeout = max(0.0, min(timeout, self._queue[0][0] - now_after))
-            if self._rate_bps is not None and not self._cut:
+            if not self._cut:
                 for dst in (0, 1):
                     has_pending = bool(self._pending_stream[dst] if stream else self._pending_dgrams[dst])
-                    if has_pending and self._next_send_t[dst] > now_after:
-                        timeout = max(0.0, min(timeout, self._next_send_t[dst] - now_after))
+                    if has_pending:
+                        wait_s = self._rate_limiters[dst].wait_time(now_after)
+                        if wait_s > 0.0:
+                            timeout = max(0.0, min(timeout, wait_s))
 
         return timeout, done
+
+
+class UdpServerFaultProxy:
+    """Multi-client UDP server fault proxy mapping each client address to its own upstream UDP socket.
+
+    Listens on ``bind`` (exposed on :attr:`local_addr`), opens a connected upstream UDP socket per client address
+    (bounded by ``max_clients`` with least recently used eviction), and routes replies from each upstream socket
+    strictly back to its owning client so concurrent clients never receive each other's responses.
+
+    Args:
+        remote: Upstream ``(host, port)`` server address (``"0.0.0.0"`` and ``""`` map to ``"127.0.0.1"``;
+            ``"::"`` maps to ``"::1"``).
+        bind: Local ``(host, port)`` listening address; port ``0`` picks an ephemeral port.
+        max_clients: Limit on concurrent client associations kept before evicting the least recently used.
+        seed: Optional random seed for deterministic per-direction drops under :meth:`set_drop_rate`.
+        name: Proxy worker thread name.
+    """
+
+    def __init__(
+        self,
+        remote: tuple[str, int],
+        *,
+        bind: tuple[str, int] = ("127.0.0.1", 0),
+        max_clients: int = _DEFAULT_UDP_MAX_CLIENTS,
+        seed: int | None = None,
+        name: str = "udp-server-fault-proxy",
+    ) -> None:
+        if isinstance(max_clients, bool) or not isinstance(max_clients, int) or max_clients < 1:
+            raise ValueError(f"max_clients must be a positive integer, got {max_clients!r}")
+        self.name = name
+        self._remote = _normalize_dial_addr(remote)
+        self._max_clients = max_clients
+        self._left_family = socket.AF_INET6 if ":" in bind[0] else socket.AF_INET
+        self._right_family = socket.AF_INET6 if ":" in self._remote[0] else socket.AF_INET
+        self._lock = threading.Lock()
+        self._cut = False
+        self._delay_s = 0.0
+        self._drop_rate = 0.0
+        self._rate_limiters: tuple[_SharedRateLimiter, _SharedRateLimiter] = (
+            _SharedRateLimiter(),
+            _SharedRateLimiter(),
+        )
+        reverse_seed = None if seed is None else seed ^ _REVERSE_SEED_MASK
+        self._rng: tuple[random.Random, random.Random] = (random.Random(seed), random.Random(reverse_seed))
+        self._queue: list[tuple[float, int, int, bytes, Any]] = []
+        self._queued_dgrams = [0, 0]
+        self._pending: list[deque[tuple[bytes, Any]]] = [deque(), deque()]
+        self._last_due = [0.0, 0.0]
+        self._seq = 0
+        self._clients: OrderedDict[Any, socket.socket] = OrderedDict()
+        self._sock_to_client: dict[socket.socket, Any] = {}
+        self._stop = threading.Event()
+        self._left: socket.socket | None = None
+
+        left = socket.socket(self._left_family, socket.SOCK_DGRAM)
+        try:
+            left.bind(bind)
+            left.setblocking(False)
+            self._left = left
+            self.local_addr: tuple[str, int] = left.getsockname()[:2]
+            self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._left = None
+            left.close()
+            raise
+
+    def cut(self) -> None:
+        """Block traffic in both directions and discard queued and pending datagrams atomically."""
+        with self._lock:
+            self._cut = True
+            self._queue.clear()
+            self._queued_dgrams = [0, 0]
+            self._pending[0].clear()
+            self._pending[1].clear()
+            self._last_due = [0.0, 0.0]
+            self._rate_limiters[0].reset()
+            self._rate_limiters[1].reset()
+
+    def restore(self) -> None:
+        """Drain cut-period input (bounded) from the listener and active upstream sockets and resume forwarding."""
+        with self._lock:
+            if self._cut:
+                sockets: list[socket.socket] = []
+                if self._left is not None:
+                    sockets.append(self._left)
+                sockets.extend(self._clients.values())
+                for sock in sockets:
+                    budget = _MIN_RESTORE_DRAIN_BUDGET
+                    try:
+                        budget = max(budget, int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)))
+                    except OSError:
+                        pass
+                    drained = 0
+                    while drained < budget and not self._stop.is_set():
+                        try:
+                            data, _ = sock.recvfrom(_CHUNK)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        drained += max(len(data), _MIN_DGRAM_BUDGET_STEP)
+            self._cut = False
+
+    def set_delay_ms(self, ms: float) -> None:
+        """Set one-way propagation delay in milliseconds."""
+        checked = _validate_delay_ms(ms)
+        with self._lock:
+            self._delay_s = checked / 1000.0
+
+    def set_drop_rate(self, rate: float) -> None:
+        """Set the probability of dropping each forwarded datagram."""
+        checked = _validate_drop_rate(rate)
+        with self._lock:
+            self._drop_rate = checked
+
+    def set_rate_kbps(self, kbps: float | None) -> None:
+        """Limit total throughput in each direction to ``kbps`` kilobits per second, or ``None`` for unlimited."""
+        checked = _validate_rate_kbps(kbps)
+        new_bps = None if checked is None else checked * 1000.0 / 8.0
+        with self._lock:
+            self._rate_limiters[0].set_rate_bps(new_bps)
+            self._rate_limiters[1].set_rate_bps(new_bps)
+
+    @property
+    def is_stream(self) -> bool:
+        """UDP server proxies forward datagrams, not byte streams."""
+        return False
+
+    @property
+    def is_cut(self) -> bool:
+        """True while :meth:`cut` blocks traffic on this proxy."""
+        with self._lock:
+            return self._cut
+
+    @property
+    def delay_ms(self) -> float:
+        """Current one-way propagation delay in milliseconds."""
+        with self._lock:
+            return self._delay_s * 1000.0
+
+    @property
+    def drop_rate(self) -> float:
+        """Current datagram drop probability."""
+        with self._lock:
+            return self._drop_rate
+
+    @property
+    def rate_kbps(self) -> float | None:
+        """Current per-direction rate limit in kilobits per second, or ``None`` when unlimited."""
+        rate_bps = self._rate_limiters[0].rate_bps
+        return None if rate_bps is None else rate_bps * 8.0 / 1000.0
+
+    def alive(self) -> bool:
+        """Return whether the proxy worker thread is running."""
+        return self._thread.is_alive()
+
+    def stop(self) -> None:
+        """Stop the worker thread and close the listener and all per-client upstream sockets. Idempotent."""
+        self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=5.0)
+        with self._lock:
+            left, self._left = self._left, None
+            socks = list(self._clients.values())
+            self._clients.clear()
+            self._sock_to_client.clear()
+        for sock in ([left] if left is not None else []) + socks:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> UdpServerFaultProxy:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    def _get_or_create_upstream(self, client_addr: Any) -> socket.socket | None:
+        sock = self._clients.get(client_addr)
+        if sock is not None:
+            self._clients.move_to_end(client_addr)
+            return sock
+        new_sock: socket.socket | None = None
+        try:
+            new_sock = socket.socket(self._right_family, socket.SOCK_DGRAM)
+            new_sock.connect(self._remote)
+            new_sock.setblocking(False)
+        except OSError:
+            if new_sock is not None:
+                try:
+                    new_sock.close()
+                except OSError:
+                    pass
+            return None
+        self._clients[client_addr] = new_sock
+        self._sock_to_client[new_sock] = client_addr
+        while len(self._clients) > self._max_clients:
+            _old_client, old_sock = self._clients.popitem(last=False)
+            self._sock_to_client.pop(old_sock, None)
+            try:
+                old_sock.close()
+            except OSError:
+                pass
+        return new_sock
+
+    def _enqueue(self, now: float, dst: int, data: bytes, target: Any) -> None:
+        delay_s = self._delay_s
+        if delay_s > 0.0 or self._last_due[dst] > now or any(item[2] == dst for item in self._queue):
+            due = max(now + delay_s, self._last_due[dst])
+            self._last_due[dst] = due
+            self._seq += 1
+            heapq.heappush(self._queue, (due, self._seq, dst, data, target))
+            self._queued_dgrams[dst] += 1
+            return
+        self._pending[dst].append((data, target))
+
+    def _select_sets(self) -> tuple[list[socket.socket], list[socket.socket]]:
+        rlist: list[socket.socket] = []
+        wlist: list[socket.socket] = []
+        with self._lock:
+            left = self._left
+            if left is None:
+                return rlist, wlist
+            can_read_client = self._cut or (len(self._pending[1]) + self._queued_dgrams[1]) < _MAX_PENDING_DGRAMS
+            if can_read_client:
+                rlist.append(left)
+            can_read_upstream = self._cut or (len(self._pending[0]) + self._queued_dgrams[0]) < _MAX_PENDING_DGRAMS
+            if can_read_upstream:
+                rlist.extend(self._clients.values())
+            if not self._cut:
+                now = time.monotonic()
+                if self._pending[0] and self._rate_limiters[0].wait_time(now) <= 0.0:
+                    wlist.append(left)
+                if self._pending[1] and self._rate_limiters[1].wait_time(now) <= 0.0:
+                    head_sock = self._pending[1][0][1]
+                    if head_sock in self._sock_to_client:
+                        wlist.append(head_sock)
+        return rlist, wlist
+
+    def _read_from_client(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            left = self._left
+            if left is None:
+                return
+            try:
+                data, client_addr = left.recvfrom(_CHUNK)
+            except (BlockingIOError, OSError):
+                return
+            if self._cut:
+                return
+            if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng[0].random() < self._drop_rate):
+                return
+            upstream = self._get_or_create_upstream(client_addr)
+            if upstream is None:
+                return
+            self._enqueue(now, 1, data, upstream)
+
+    def _read_from_upstream(self, upstream: socket.socket) -> None:
+        now = time.monotonic()
+        with self._lock:
+            client_addr = self._sock_to_client.get(upstream)
+            if client_addr is None:
+                return
+            try:
+                data = upstream.recv(_CHUNK)
+            except (BlockingIOError, OSError):
+                return
+            if client_addr in self._clients:
+                self._clients.move_to_end(client_addr)
+            if self._cut:
+                return
+            if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng[1].random() < self._drop_rate):
+                return
+            self._enqueue(now, 0, data, client_addr)
+
+    def _flush_due_and_pending(self) -> float:
+        now = time.monotonic()
+        with self._lock:
+            left = self._left
+            if left is None:
+                return _IDLE_POLL_S
+            while self._queue and self._queue[0][0] <= now:
+                _, _, dst, data, target = heapq.heappop(self._queue)
+                self._queued_dgrams[dst] -= 1
+                if self._cut:
+                    continue
+                self._pending[dst].append((data, target))
+
+            if not self._cut:
+                # dst 0: upstream -> client via left.sendto
+                q0 = self._pending[0]
+                lim0 = self._rate_limiters[0]
+                while q0:
+                    data, client_addr = q0[0]
+                    dgram_len = max(len(data), 1)
+                    ok, reserved_rate = lim0.reserve_dgram(now, dgram_len)
+                    if not ok:
+                        break
+                    try:
+                        left.sendto(data, client_addr)
+                    except BlockingIOError:
+                        lim0.refund(dgram_len, reserved_rate, now)
+                        break
+                    except OSError:
+                        lim0.refund(dgram_len, reserved_rate, now)
+                        q0.popleft()
+                        continue
+                    q0.popleft()
+                    if reserved_rate is not None:
+                        now = time.monotonic()
+
+                # dst 1: client -> upstream via per-client upstream.send
+                q1 = self._pending[1]
+                lim1 = self._rate_limiters[1]
+                while q1:
+                    data, upstream = q1[0]
+                    if upstream not in self._sock_to_client:
+                        q1.popleft()
+                        continue
+                    dgram_len = max(len(data), 1)
+                    ok, reserved_rate = lim1.reserve_dgram(now, dgram_len)
+                    if not ok:
+                        break
+                    try:
+                        upstream.send(data)
+                    except BlockingIOError:
+                        lim1.refund(dgram_len, reserved_rate, now)
+                        break
+                    except OSError:
+                        lim1.refund(dgram_len, reserved_rate, now)
+                        q1.popleft()
+                        continue
+                    q1.popleft()
+                    if reserved_rate is not None:
+                        now = time.monotonic()
+
+            timeout = _IDLE_POLL_S
+            now_after = time.monotonic()
+            if self._queue:
+                timeout = max(0.0, min(timeout, self._queue[0][0] - now_after))
+            if not self._cut:
+                for dst in (0, 1):
+                    if self._pending[dst]:
+                        wait_s = self._rate_limiters[dst].wait_time(now_after)
+                        if wait_s > 0.0:
+                            timeout = max(0.0, min(timeout, wait_s))
+        return timeout
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            timeout = self._flush_due_and_pending()
+            if self._left is None:
+                return
+            rlist, wlist = self._select_sets()
+            try:
+                ready_r, ready_w, _ = select.select(rlist, wlist, [], timeout)
+            except (OSError, ValueError):
+                return
+            for sock in ready_r:
+                if sock is self._left:
+                    self._read_from_client()
+                else:
+                    self._read_from_upstream(sock)
+            if ready_w or ready_r:
+                self._flush_due_and_pending()
 
 
 class TcpFaultProxy:
@@ -863,6 +1391,10 @@ class TcpFaultProxy:
         self._delay_ms = 0.0
         self._drop_rate = 0.0
         self._rate_kbps: float | None = None
+        self._rate_limiters: tuple[_SharedRateLimiter, _SharedRateLimiter] = (
+            _SharedRateLimiter(),
+            _SharedRateLimiter(),
+        )
         self._children: list[tuple[LinkFaultRelay, socket.socket, socket.socket]] = []
         self._conn_seq = 0
         self._stop = threading.Event()
@@ -888,6 +1420,8 @@ class TcpFaultProxy:
         """Drop traffic on all active connections immediately and reject new connections until restored."""
         with self._lock:
             self._cut = True
+            self._rate_limiters[0].reset()
+            self._rate_limiters[1].reset()
             for child, _, _ in self._children:
                 child.cut()
 
@@ -915,12 +1449,13 @@ class TcpFaultProxy:
                 child.set_drop_rate(checked)
 
     def set_rate_kbps(self, kbps: float | None) -> None:
-        """Limit per-direction throughput in kilobits per second for active and future connections."""
+        """Limit total per-direction throughput in kilobits per second across active and future connections."""
         checked = _validate_rate_kbps(kbps)
+        new_bps = None if checked is None else checked * 1000.0 / 8.0
         with self._lock:
             self._rate_kbps = checked
-            for child, _, _ in self._children:
-                child.set_rate_kbps(checked)
+            self._rate_limiters[0].set_rate_bps(new_bps)
+            self._rate_limiters[1].set_rate_bps(new_bps)
 
     @property
     def is_stream(self) -> bool:
@@ -1059,13 +1594,15 @@ class TcpFaultProxy:
             else:
                 close_both = False
                 child_seed = None if self._seed is None else self._seed ^ ((conn_id + 1) * _TCP_CHILD_SEED_STEP)
-                child = LinkFaultRelay(seed=child_seed, name=f"{self.name}-{conn_id}")
+                child = LinkFaultRelay(
+                    seed=child_seed,
+                    name=f"{self.name}-{conn_id}",
+                    _rate_limiters=self._rate_limiters,
+                )
                 if self._delay_ms > 0.0:
                     child.set_delay_ms(self._delay_ms)
                 if self._drop_rate > 0.0:
                     child.set_drop_rate(self._drop_rate)
-                if self._rate_kbps is not None:
-                    child.set_rate_kbps(self._rate_kbps)
                 try:
                     child.attach(client_sock, upstream_sock)
                 except Exception:
@@ -1088,4 +1625,4 @@ class TcpFaultProxy:
             raise fatal_exc
 
 
-__all__ = ["LinkFaultRelay", "TcpFaultProxy"]
+__all__ = ["LinkFaultRelay", "TcpFaultProxy", "UdpServerFaultProxy"]

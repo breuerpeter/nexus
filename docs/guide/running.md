@@ -241,14 +241,16 @@ the run before it flies: docker reports `bind source path does not exist` and th
 4560 + N, streams its offboard link to 14540 + N, sends its gimbal link to 13280 + N, and takes N + 1
 as its MAVLink system id. The run
 picks the lowest instance free on this machine and derives its own addresses from the same number,
-so two runs on one machine take two instances and never collide. A script reads the address of a
-link it opens itself from the run's port map: `sim.ports["offboard"]` holds the offboard link's
-port and PX4's system id, which [`nexus_uav.px4.OffboardClient`](../reference/api/px4.md) takes.
+so two runs on one machine take two instances and never collide. During `sim.start()`, the run binds
+`14540 + N` behind its fault proxy and publishes the proxied UDP client port in
+`sim.ports["offboard"]`, along with PX4's system id. Open
+[`nexus_uav.px4.OffboardClient`](../reference/api/px4.md) with `OffboardClient.connect(sim, ...)` or
+read `sim.ports["offboard"]["port"]` instead of binding `14540 + N` directly.
 
 | Port      | Protocol | Link |
 |-----------|----------|------|
 | 4560 + N  | TCP      | PX4 → nexus, lockstep HIL: sensors in, actuators back |
-| 14540 + N | UDP      | PX4 → a script's `nexus_uav.px4.OffboardClient`, the offboard link `sim.ports["offboard"]` names |
+| 14540 + N | UDP      | PX4 → the run's offboard fault proxy, forwarding to the proxied client port in `sim.ports["offboard"]` |
 | 13280 + N | UDP      | PX4's gimbal manager → the gimbal controller, a MAVLink gimbal device, on a vehicle that carries one |
 | 14550     | UDP      | MAVLink telemetry and commands from PX4 to QGroundControl, every instance, omitted when a vehicle wires a serial line to PX4 |
 | 9876      | gRPC     | Rerun recording, which nexus **serves** and the viewer **connects** to |

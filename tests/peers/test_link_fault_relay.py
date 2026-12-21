@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from nexus_uav._src.peers.relay import LinkFaultRelay, TcpFaultProxy
+from nexus_uav._src.peers.relay import LinkFaultRelay, TcpFaultProxy, UdpServerFaultProxy
 
 
 class _TcpEchoServer:
@@ -399,6 +399,249 @@ def test_tcp_fault_proxy_reaps_half_dead_write_only_server_child() -> None:
                 assert _recv_exact(cli2, 13) == b"stream-chunk!"
             finally:
                 cli2.close()
+    finally:
+        stop_srv.set()
+        srv_thread.join(timeout=2.0)
+        server_sock.close()
+        for conn in srv_conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def test_udp_push_pins_first_peer_and_enforces_optional_peer_host_and_port() -> None:
+    """``LinkFaultRelay.udp_push`` pins the first valid peer sender and honors optional ``peer_host`` and ``peer_port``."""
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hijacker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    alt_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        client.bind(("127.0.0.1", 0))
+        peer.bind(("127.0.0.1", 0))
+        hijacker.bind(("127.0.0.1", 0))
+        alt_peer.bind(("127.0.0.2", 0))
+        client.settimeout(2.0)
+        peer.settimeout(2.0)
+        hijacker.settimeout(0.15)
+        alt_peer.settimeout(2.0)
+        client_addr = client.getsockname()[:2]
+        peer_port = int(peer.getsockname()[1])
+
+        for bad_port in (0, 65536, -1, True):
+            with pytest.raises(ValueError, match="peer_port"):
+                LinkFaultRelay.udp_push(("127.0.0.1", 0), client_addr, peer_port=bad_port)
+
+        # 1. Without peer_port: first valid sender pins peer_addr; later unrelated senders can't hijack replies.
+        with LinkFaultRelay.udp_push(("127.0.0.1", 0), client_addr) as relay:
+            assert relay.local_addr is not None
+            peer.sendto(b"hb-legit", relay.local_addr)
+            got, sock_b_addr = client.recvfrom(4096)
+            assert got == b"hb-legit"
+
+            # Relay drops an unrelated loopback sender on another port and doesn't overwrite peer_addr.
+            hijacker.sendto(b"hb-hijack", relay.local_addr)
+            client.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                client.recvfrom(4096)
+            client.settimeout(2.0)
+
+            client.sendto(b"cmd-to-legit", sock_b_addr)
+            assert peer.recvfrom(4096)[0] == b"cmd-to-legit"
+            with pytest.raises(TimeoutError):
+                hijacker.recvfrom(4096)
+
+        # 2. With explicit peer_port: the relay rejects unrelated senders even before the legitimate peer speaks.
+        with LinkFaultRelay.udp_push(
+            ("127.0.0.1", 0), client_addr, peer_host="127.0.0.1", peer_port=peer_port
+        ) as pinned:
+            assert pinned.local_addr is not None
+            hijacker.sendto(b"early-spoof", pinned.local_addr)
+            client.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                client.recvfrom(4096)
+            client.settimeout(2.0)
+
+            peer.sendto(b"exact-peer", pinned.local_addr)
+            got, sock_b_addr = client.recvfrom(4096)
+            assert got == b"exact-peer"
+            client.sendto(b"exact-reply", sock_b_addr)
+            assert peer.recvfrom(4096)[0] == b"exact-reply"
+
+        # 3. With explicit peer_host on wildcard bind: the relay rejects other hosts until the expected host speaks.
+        with LinkFaultRelay.udp_push(("0.0.0.0", 0), client_addr, peer_host="127.0.0.2") as host_filtered:
+            assert host_filtered.local_addr is not None
+            hijacker.sendto(b"wrong-host", ("127.0.0.1", host_filtered.local_addr[1]))
+            client.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                client.recvfrom(4096)
+            client.settimeout(2.0)
+
+            alt_peer.sendto(b"right-host", ("127.0.0.2", host_filtered.local_addr[1]))
+            got, sock_b_addr = client.recvfrom(4096)
+            assert got == b"right-host"
+            client.sendto(b"ack-right-host", sock_b_addr)
+            assert alt_peer.recvfrom(4096)[0] == b"ack-right-host"
+    finally:
+        client.close()
+        peer.close()
+        hijacker.close()
+        alt_peer.close()
+
+
+def test_udp_server_fault_proxy_isolates_concurrent_clients_and_evicts_lru() -> None:
+    """``UdpServerFaultProxy`` keeps per-client upstream UDP sockets so interleaved replies always reach their caller."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        server.bind(("127.0.0.1", 0))
+        client_a.bind(("127.0.0.1", 0))
+        client_b.bind(("127.0.0.1", 0))
+        client_c.bind(("127.0.0.1", 0))
+        for sock in (server, client_a, client_b, client_c):
+            sock.settimeout(2.0)
+
+        with LinkFaultRelay.udp_server(server.getsockname()[:2], max_clients=2, seed=11) as proxy:
+            assert isinstance(proxy, UdpServerFaultProxy)
+            assert proxy.is_stream is False
+            assert proxy.alive() is True
+
+            # Interleave A and B before the server answers either request.
+            client_a.sendto(b"req-A", proxy.local_addr)
+            req_a, up_a = server.recvfrom(4096)
+            client_b.sendto(b"req-B", proxy.local_addr)
+            req_b, up_b = server.recvfrom(4096)
+            assert (req_a, req_b) == (b"req-A", b"req-B")
+            assert up_a != up_b
+
+            # Server replies to A first and B second; each client receives only its own reply.
+            server.sendto(b"reply-A", up_a)
+            server.sendto(b"reply-B", up_b)
+            assert client_a.recvfrom(4096)[0] == b"reply-A"
+            assert client_b.recvfrom(4096)[0] == b"reply-B"
+
+            # Reverse reply order (B before A) also routes cleanly.
+            client_a.sendto(b"req-A2", proxy.local_addr)
+            assert server.recvfrom(4096) == (b"req-A2", up_a)
+            client_b.sendto(b"req-B2", proxy.local_addr)
+            assert server.recvfrom(4096) == (b"req-B2", up_b)
+            server.sendto(b"reply-B2", up_b)
+            server.sendto(b"reply-A2", up_a)
+            assert client_b.recvfrom(4096)[0] == b"reply-B2"
+            assert client_a.recvfrom(4096)[0] == b"reply-A2"
+
+            # A third client evicts the least recently used client so the table stays bounded at max_clients.
+            client_c.sendto(b"req-C", proxy.local_addr)
+            req_c, up_c = server.recvfrom(4096)
+            assert req_c == b"req-C"
+            server.sendto(b"reply-C", up_c)
+            assert client_c.recvfrom(4096)[0] == b"reply-C"
+            with proxy._lock:
+                assert len(proxy._clients) == 2
+
+            # Cut blocks traffic and restore resumes cleanly.
+            proxy.cut()
+            assert proxy.is_cut is True
+            client_c.sendto(b"dropped", proxy.local_addr)
+            server.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                server.recvfrom(4096)
+            server.settimeout(2.0)
+            proxy.restore()
+            assert proxy.is_cut is False
+            client_c.sendto(b"after-restore", proxy.local_addr)
+            assert server.recvfrom(4096)[0] == b"after-restore"
+
+        assert proxy.alive() is False
+    finally:
+        server.close()
+        client_a.close()
+        client_b.close()
+        client_c.close()
+
+
+def test_tcp_fault_proxy_shares_directional_rate_budget_across_concurrent_connections() -> None:
+    """Two simultaneous TCP connections through one ``TcpFaultProxy`` share a single directional rate cap."""
+    payload_size = 3000
+    rate_kbps = 80.0  # 10,000 bytes/s total -> 6,000 bytes across 2 clients takes >= 0.60 s
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.listen(8)
+    server_sock.settimeout(0.05)
+    stop_srv = threading.Event()
+    srv_conns: list[socket.socket] = []
+
+    def _sink_conn(conn: socket.socket) -> None:
+        conn.settimeout(3.0)
+        try:
+            got = 0
+            while got < payload_size and not stop_srv.is_set():
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                got += len(chunk)
+            if got == payload_size:
+                conn.sendall(b"K")
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve() -> None:
+        while not stop_srv.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            srv_conns.append(conn)
+            threading.Thread(target=_sink_conn, args=(conn,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+    try:
+        with LinkFaultRelay.tcp_proxy(server_sock.getsockname()[:2]) as proxy:
+            proxy.set_rate_kbps(rate_kbps)
+            c1 = socket.create_connection(proxy.local_addr, timeout=2.0)
+            c2 = socket.create_connection(proxy.local_addr, timeout=2.0)
+            results: list[bytes] = []
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(2)
+
+            def _send_and_wait(sock: socket.socket, byte_val: bytes) -> None:
+                try:
+                    barrier.wait(timeout=2.0)
+                    sock.sendall(byte_val * payload_size)
+                    results.append(_recv_exact(sock, 1, timeout=4.0))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            try:
+                t1 = threading.Thread(target=_send_and_wait, args=(c1, b"A"))
+                t2 = threading.Thread(target=_send_and_wait, args=(c2, b"B"))
+                t0 = time.monotonic()
+                t1.start()
+                t2.start()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                elapsed = time.monotonic() - t0
+            finally:
+                c1.close()
+                c2.close()
+
+            assert errors == []
+            assert results == [b"K", b"K"]
+            # Total 6,000 B at 10,000 B/s needs ~0.60 s (two unshared caps would finish in ~0.30 s).
+            assert elapsed >= 0.48
+            aggregate_kbps = (2 * payload_size * 8.0) / (elapsed * 1000.0)
+            assert aggregate_kbps <= rate_kbps * 1.25
     finally:
         stop_srv.set()
         srv_thread.join(timeout=2.0)

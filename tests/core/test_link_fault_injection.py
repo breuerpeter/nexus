@@ -283,6 +283,7 @@ def test_exported_ports_proxies_tcp_udp_server_udp_push_and_numeric_recording() 
 
         # After start(), the run proxies faultable links while hil, faultable=False, and grpc stay untouched.
         live_ports = sim.ports
+        assert loop._port_proxies["offboard"].local_addr[0] == "127.0.0.1"
         assert live_ports["video"]["port"] != tcp_peer.raw_port
         assert live_ports["video"]["codec"] == "h264"
         assert tcp_peer._raw_entry["port"] == tcp_peer.raw_port  # raw dict untouched
@@ -481,10 +482,11 @@ def test_setup_port_proxy_failure_stops_earlier_proxies_cleanly() -> None:
             recorder=Recorder(),
         )
         with nx.Sim._from_loop(loop) as sim:
-            with pytest.raises(OSError):
+            with pytest.raises(nx.RunError, match=rf"cannot proxy link 'busy' on 127\.0\.0\.1:{busy_port}"):
                 sim.start()
         assert loop._port_proxies == {}
         assert loop._proxied_ports == {}
+        assert loop._push_port_claims == []
     finally:
         blocker.close()
 
@@ -1019,3 +1021,340 @@ def test_port_proxy_host_rewrite_defensive_copies_and_udp_push_reserved_ports(mo
             tcp_cli.close()
             udp_cli.close()
             push_cli.close()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_concurrent_runs_reserve_distinct_udp_push_client_ports_and_release_on_close(tmp_path, monkeypatch) -> None:
+    """Two concurrent runs starting back-to-back with no bound client receive distinct UDP push client ports,
+    hold cross-process advisory locks until teardown, and release their port claims on close.
+    """
+    import fcntl
+
+    from nexus_uav._src.core import loop as loop_mod
+
+    lock_dir = tmp_path / "push_locks"
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(lock_dir))
+
+    push_a = _UdpPushPeer("offboard", instance=0)
+    push_b = _UdpPushPeer("offboard", instance=1)
+    loop_a = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        peers=[push_a],
+        recorder=Recorder(),
+    )
+    loop_b = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        peers=[push_b],
+        recorder=Recorder(),
+    )
+
+    with nx.Sim._from_loop(loop_a) as sim_a:
+        sim_a.start()
+        port_a = int(sim_a.ports["offboard"]["port"])
+        assert port_a in loop_mod._CLAIMED_PUSH_PORTS
+
+        # Run A holds the cross-process flock on push-port-<port_a>.lock while open.
+        lock_path_a = lock_dir / f"push-port-{port_a}.lock"
+        assert lock_path_a.is_file()
+        with open(lock_path_a, "rb") as probe_file:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Force run B's first ephemeral probe to mimic OS reuse of port_a; run B must skip it and pick another port.
+        real_socket_cls = socket.socket
+        reuse_state = {"intercepted": False}
+
+        class _ReuseFirstProbeSocket(real_socket_cls):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._fake_reuse = False
+
+            def bind(self, address) -> None:
+                super().bind(address)
+                if (
+                    not reuse_state["intercepted"]
+                    and self.type == socket.SOCK_DGRAM
+                    and isinstance(address, tuple)
+                    and len(address) >= 2
+                    and address[1] == 0
+                ):
+                    reuse_state["intercepted"] = True
+                    self._fake_reuse = True
+
+            def getsockname(self):
+                addr = super().getsockname()
+                if self._fake_reuse:
+                    return (addr[0], port_a)
+                return addr
+
+        monkeypatch.setattr(loop_mod.socket, "socket", _ReuseFirstProbeSocket)
+        with nx.Sim._from_loop(loop_b) as sim_b:
+            sim_b.start()
+            port_b = int(sim_b.ports["offboard"]["port"])
+            assert reuse_state["intercepted"] is True
+            assert port_b != port_a
+            assert port_b in loop_mod._CLAIMED_PUSH_PORTS
+
+            # Close run A while run B remains open: run A releases port_a while run B still holds port_b.
+            sim_a.stop()
+            loop_a.close()
+            assert port_a not in loop_mod._CLAIMED_PUSH_PORTS
+            with open(lock_path_a, "rb") as probe_file:
+                fcntl.flock(probe_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe_file, fcntl.LOCK_UN)
+            assert port_b in loop_mod._CLAIMED_PUSH_PORTS
+
+        assert port_b not in loop_mod._CLAIMED_PUSH_PORTS
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_peer_exporting_same_key_in_ports_and_fault_links_reuses_peer_relay() -> None:
+    """A peer exposing ``video`` in both ``ports()`` and ``fault_links()`` keeps its own relay without ambiguity."""
+
+    class _SelfFaultedVideoPeer(_TcpEchoPeer):
+        name = "self_video"
+
+        def __init__(self) -> None:
+            super().__init__("video")
+            self.proxy = LinkFaultRelay.tcp_proxy(("127.0.0.1", self.raw_port), name="peer-owned-video")
+            self.exposed_port = int(self.proxy.local_addr[1])
+
+        def ports(self) -> dict[str, dict]:
+            return {"video": {"protocol": "tcp", "host": "127.0.0.1", "port": self.exposed_port}}
+
+        def fault_links(self) -> dict[str, Any]:
+            return {"video": self.proxy}
+
+        def stop(self) -> None:
+            self.proxy.stop()
+            super().stop()
+
+    peer = _SelfFaultedVideoPeer()
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        peers=[peer],
+        recorder=Recorder(),
+    )
+    with nx.Sim._from_loop(loop) as sim:
+        sim.start()
+        assert "video" not in loop._port_proxies
+        assert sim.ports["video"]["port"] == peer.exposed_port
+
+        sim.inject("video", "off")
+        sim.step()
+        assert peer.proxy.is_cut is True
+
+        sim.inject("video", "degrade", delay_ms=25.0)
+        sim.step()
+        assert peer.proxy.is_cut is False
+        assert peer.proxy.delay_ms == pytest.approx(25.0)
+
+        modes = sim["faults/links"].history()
+        assert [n for n in modes.dtype.names if n != "t"] == ["video"]
+        assert list(modes["video"])[-2:] == [1, 2]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_method_only_custom_relay_never_mutated_on_capture_failure_and_rolls_back_on_write_failure(
+    monkeypatch,
+) -> None:
+    """A method-only custom relay with no readable properties stays untouched if first-fault capture fails
+    and rolls back to its tracked prior state if buffer writes or later setters fail.
+    """
+    calls: list[tuple[str, Any]] = []
+    fail_rate = {"enabled": False}
+
+    class _MethodOnlyRelay:
+        is_stream = False
+
+        def cut(self) -> None:
+            calls.append(("cut", None))
+
+        def restore(self) -> None:
+            calls.append(("restore", None))
+
+        def set_delay_ms(self, ms: float) -> None:
+            calls.append(("set_delay_ms", ms))
+
+        def set_drop_rate(self, rate: float) -> None:
+            calls.append(("set_drop_rate", rate))
+
+        def set_rate_kbps(self, kbps: float | None) -> None:
+            if fail_rate["enabled"]:
+                raise RuntimeError("rate setter failed")
+            calls.append(("set_rate_kbps", kbps))
+
+    custom = _MethodOnlyRelay()
+    for attr in ("is_cut", "delay_ms", "drop_rate", "rate_kbps"):
+        assert not hasattr(custom, attr)
+
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        fault_links={"custom": custom},
+        recorder=Recorder(),
+    )
+    with nx.Sim._from_loop(loop) as sim:
+        sim.start()
+
+        # 1. Capture failure on first fault never invokes cut() or any setter on the live relay.
+        orig_capture = loop.engine._capture_segments
+        monkeypatch.setattr(
+            loop.engine, "_capture_segments", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("cap fail"))
+        )
+        with pytest.raises(RuntimeError, match="cap fail"):
+            sim.inject("custom", "off")
+        assert calls == []
+        assert "faults/links" not in sim
+        monkeypatch.setattr(loop.engine, "_capture_segments", orig_capture)
+
+        # 2. Commit a degrade state; a later write failure on cut rolls back to degrade without reading relay attrs.
+        sim.inject("custom", "degrade", delay_ms=30.0, loss=0.2, rate_kbps=128.0)
+        calls.clear()
+
+        orig_write = loop.engine.write_link_fault
+        monkeypatch.setattr(
+            loop.engine, "write_link_fault", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("write fail"))
+        )
+        with pytest.raises(RuntimeError, match="write fail"):
+            sim.inject("custom", "off")
+        assert calls == [
+            ("cut", None),
+            ("set_delay_ms", 30.0),
+            ("set_drop_rate", 0.2),
+            ("set_rate_kbps", 128.0),
+            ("restore", None),
+        ]
+        monkeypatch.setattr(loop.engine, "write_link_fault", orig_write)
+
+        # 3. Commit off, then fail mid-degrade: rollback replays cut() and restores prior parameters.
+        sim.inject("custom", "off")
+        calls.clear()
+        fail_rate["enabled"] = True
+        with pytest.raises(RuntimeError, match="rate setter failed"):
+            sim.inject("custom", "degrade", delay_ms=99.0, loss=0.5, rate_kbps=64.0)
+        fail_rate["enabled"] = False
+        assert calls[-1] == ("cut", None)
+        assert ("set_delay_ms", 30.0) in calls
+        assert ("set_drop_rate", 0.2) in calls
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_write_link_fault_rolls_back_all_four_buffers_atomically_on_partial_failure() -> None:
+    """If writing the third link fault buffer fails after earlier writes succeeded, all four host and device buffers
+    roll back to their exact prior values on both base and late-link slots.
+    """
+
+    class _FailingBufferWrapper:
+        def __init__(self, inner: wp.array, fail_once: bool = True) -> None:
+            self._inner = inner
+            self._fail_once = fail_once
+            self._failed = False
+
+        def assign(self, value: Any) -> None:
+            if not self._failed:
+                self._failed = True
+                raise RuntimeError("simulated buffer write failure")
+            self._inner.assign(value)
+
+        def numpy(self) -> Any:
+            return self._inner.numpy()
+
+    class _LatePeer:
+        name = "late_peer"
+        clock = "stepped"
+
+        def __init__(self) -> None:
+            self.base = LinkFaultRelay(name="base-relay")
+            self.late = LinkFaultRelay(name="late-relay")
+            self.expose_late = False
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            self.base.stop()
+            self.late.stop()
+
+        def alive(self) -> bool:
+            return True
+
+        def fault_links(self) -> dict[str, Any]:
+            out: dict[str, Any] = {"base_link": self.base}
+            if self.expose_late:
+                out["late_link"] = self.late
+            return out
+
+    peer = _LatePeer()
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        peers=[peer],
+        recorder=Recorder(),
+    )
+    with nx.Sim._from_loop(loop) as sim:
+        sim.start()
+        # Base slot initial committed state: (2, 20.0, 0.1, 256.0).
+        sim.inject("base_link", "degrade", delay_ms=20.0, rate_kbps=256.0)
+        loop.engine.write_link_fault(0, 2, delay_ms=20.0, loss=0.1, rate_kbps=256.0)
+
+        real_loss_buf = loop.engine._link_loss
+        assert real_loss_buf is not None
+        loop.engine._link_loss = _FailingBufferWrapper(real_loss_buf)  # type: ignore[assignment]
+        try:
+            with pytest.raises(RuntimeError, match="simulated buffer write failure"):
+                loop.engine.write_link_fault(0, 1, delay_ms=99.0, loss=0.9, rate_kbps=999.0)
+        finally:
+            loop.engine._link_loss = real_loss_buf
+
+        assert int(loop.engine._host_link_modes[0]) == 2
+        assert float(loop.engine._host_link_delay_ms[0]) == pytest.approx(20.0)
+        assert float(loop.engine._host_link_loss[0]) == pytest.approx(0.1)
+        assert float(loop.engine._host_link_rate_kbps[0]) == pytest.approx(256.0)
+        assert loop.engine._link_modes is not None and int(loop.engine._link_modes.numpy()[0, 0]) == 2
+        assert loop.engine._link_delay_ms is not None and float(
+            loop.engine._link_delay_ms.numpy()[0, 0]
+        ) == pytest.approx(20.0)
+        assert float(real_loss_buf.numpy()[0, 0]) == pytest.approx(0.1)
+        assert loop.engine._link_rate_kbps is not None and float(
+            loop.engine._link_rate_kbps.numpy()[0, 0]
+        ) == pytest.approx(256.0)
+
+        # Late dynamic slot initial committed state: (2, 40.0, 0.2, 512.0).
+        peer.expose_late = True
+        sim.inject("late_link", "degrade", delay_ms=40.0, rate_kbps=512.0)
+        aliases, _, _ = loop._fault_link_registry()
+        late_slot = aliases["late_link"][1]
+        loop.engine.write_link_fault(late_slot, 2, delay_ms=40.0, loss=0.2, rate_kbps=512.0)
+
+        m_buf, d_buf, l_buf, r_buf = loop.engine._late_link_buffers[late_slot]
+        loop.engine._late_link_buffers[late_slot] = (
+            m_buf,
+            d_buf,
+            _FailingBufferWrapper(l_buf),  # type: ignore[assignment]
+            r_buf,
+        )
+        try:
+            with pytest.raises(RuntimeError, match="simulated buffer write failure"):
+                loop.engine.write_link_fault(late_slot, 0, delay_ms=0.0, loss=0.0, rate_kbps=0.0)
+        finally:
+            loop.engine._late_link_buffers[late_slot] = (m_buf, d_buf, l_buf, r_buf)
+
+        assert loop.engine._late_link_values[late_slot] == (2, 40.0, 0.2, 512.0)
+        assert int(m_buf.numpy()[0, 0]) == 2
+        assert float(d_buf.numpy()[0, 0]) == pytest.approx(40.0)
+        assert float(l_buf.numpy()[0, 0]) == pytest.approx(0.2)
+        assert float(r_buf.numpy()[0, 0]) == pytest.approx(512.0)

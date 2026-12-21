@@ -120,6 +120,7 @@ class TickEngine:
         self._host_link_rate_kbps: Any = None
         self._link_modes_tapped = False
         self._late_link_buffers: dict[int, tuple[wp.array, wp.array, wp.array, wp.array]] = {}
+        self._late_link_values: dict[int, tuple[int, float, float, float]] = {}
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._device_clock = DeviceClock(self.clock.dt)
@@ -805,17 +806,8 @@ class TickEngine:
             raise
         self._fault_table.apply(path, parsed, float(self.tick.t.sim_time))
 
-    def record_link_fault(
-        self,
-        link_names: tuple[str, ...],
-        slot: int,
-        mode_code: int,
-        *,
-        delay_ms: float = 0.0,
-        loss: float = 0.0,
-        rate_kbps: float = 0.0,
-    ) -> None:
-        """Record a link fault mode code and degradation parameters, lazily tapping histories on first link fault."""
+    def prepare_link_fault(self, link_names: tuple[str, ...], slot: int) -> None:
+        """Create and tap link fault recording buffers and re-capture device segments before mutating a relay."""
         import numpy as np
 
         if self.tick is None:
@@ -902,68 +894,136 @@ class TickEngine:
             self._link_rate_kbps = rate_dev
             self._host_link_rate_kbps = rate_host
 
-        if slot >= len(self._host_link_modes):
+        if slot >= len(self._host_link_modes) and slot not in self._late_link_buffers:
             # Dynamic peer link added after tapping faults/links: record in its own 1-wide histories
             # so the already-tapped faults/links schemas stay fixed and never raise IndexError.
-            late_entry = self._late_link_buffers.get(slot)
-            if late_entry is None:
-                m_buf = wp.zeros((1, 1), dtype=wp.int32, device=device)
-                d_buf = wp.zeros((1, 1), dtype=wp.float32, device=device)
-                l_buf = wp.zeros((1, 1), dtype=wp.float32, device=device)
-                r_buf = wp.zeros((1, 1), dtype=wp.float32, device=device)
-                if self.recorder is not None:
-                    name = link_names[slot] if slot < len(link_names) else f"link_{slot}"
-                    field = "link:t" if name == "t" else name
-                    extra_specs = (
-                        (f"links_extra_{slot}", wp.int32, m_buf),
-                        (f"link_delay_ms_extra_{slot}", wp.float32, d_buf),
-                        (f"link_loss_extra_{slot}", wp.float32, l_buf),
-                        (f"link_rate_kbps_extra_{slot}", wp.float32, r_buf),
-                    )
-                    extra_keys: list[str] = []
-                    extra_hists: list[Any] = []
+            m_buf = wp.zeros((1, 1), dtype=wp.int32, device=device)
+            d_buf = wp.zeros((1, 1), dtype=wp.float32, device=device)
+            l_buf = wp.zeros((1, 1), dtype=wp.float32, device=device)
+            r_buf = wp.zeros((1, 1), dtype=wp.float32, device=device)
+            if self.recorder is not None:
+                name = link_names[slot] if slot < len(link_names) else f"link_{slot}"
+                field = "link:t" if name == "t" else name
+                extra_specs = (
+                    (f"links_extra_{slot}", wp.int32, m_buf),
+                    (f"link_delay_ms_extra_{slot}", wp.float32, d_buf),
+                    (f"link_loss_extra_{slot}", wp.float32, l_buf),
+                    (f"link_rate_kbps_extra_{slot}", wp.float32, r_buf),
+                )
+                extra_keys: list[str] = []
+                extra_hists: list[Any] = []
+                try:
+                    with wp.ScopedDevice(device):
+                        for sig_name, dtype, buf in extra_specs:
+                            sig = Signal(sig_name, dtype, shape=(1, 1))
+                            sig.buffer = buf
+                            hist = self.recorder.tap(
+                                "faults",
+                                sig,
+                                source="LinkFaults",
+                                fields=((field, 1),),
+                                single_launch=True,
+                            )
+                            extra_keys.append(f"faults/{sig_name}")
+                            extra_hists.append(hist)
+                            self.recorder.warm_compile(hist)
+                    new_segments, new_graphs = self._capture_segments(self.ring, recapture_record=True)
+                except BaseException:
+                    for key in extra_keys:
+                        self.recorder.histories.pop(key, None)
+                    removed_ids = {id(h) for h in extra_hists}
+                    self.recorder._taps = [pair for pair in self.recorder._taps if id(pair[0]) not in removed_ids]
+                    raise
+                self.segments = new_segments
+                self.graphs = new_graphs
+            self._late_link_buffers[slot] = (m_buf, d_buf, l_buf, r_buf)
+            self._late_link_values[slot] = (0, 0.0, 0.0, 0.0)
+
+    def write_link_fault(
+        self,
+        slot: int,
+        mode_code: int,
+        *,
+        delay_ms: float = 0.0,
+        loss: float = 0.0,
+        rate_kbps: float = 0.0,
+    ) -> None:
+        """Atomically write all four link fault buffers for ``slot``, rolling back every buffer on failure."""
+        import numpy as np
+
+        if self.tick is None:
+            raise RuntimeError("sim.inject() requires a started run (call sim.start() first)")
+        assert self._link_modes is not None and self._host_link_modes is not None
+        assert self._link_delay_ms is not None and self._host_link_delay_ms is not None
+        assert self._link_loss is not None and self._host_link_loss is not None
+        assert self._link_rate_kbps is not None and self._host_link_rate_kbps is not None
+
+        if slot >= len(self._host_link_modes):
+            m_buf, d_buf, l_buf, r_buf = self._late_link_buffers[slot]
+            prev_m, prev_d, prev_l, prev_r = self._late_link_values[slot]
+            try:
+                m_buf.assign(np.array([[int(mode_code)]], dtype=np.int32))
+                d_buf.assign(np.array([[float(delay_ms)]], dtype=np.float32))
+                l_buf.assign(np.array([[float(loss)]], dtype=np.float32))
+                r_buf.assign(np.array([[float(rate_kbps)]], dtype=np.float32))
+            except BaseException:
+                for buf, prev_arr in (
+                    (m_buf, np.array([[int(prev_m)]], dtype=np.int32)),
+                    (d_buf, np.array([[float(prev_d)]], dtype=np.float32)),
+                    (l_buf, np.array([[float(prev_l)]], dtype=np.float32)),
+                    (r_buf, np.array([[float(prev_r)]], dtype=np.float32)),
+                ):
                     try:
-                        with wp.ScopedDevice(device):
-                            for sig_name, dtype, buf in extra_specs:
-                                sig = Signal(sig_name, dtype, shape=(1, 1))
-                                sig.buffer = buf
-                                hist = self.recorder.tap(
-                                    "faults",
-                                    sig,
-                                    source="LinkFaults",
-                                    fields=((field, 1),),
-                                    single_launch=True,
-                                )
-                                extra_keys.append(f"faults/{sig_name}")
-                                extra_hists.append(hist)
-                                self.recorder.warm_compile(hist)
-                        new_segments, new_graphs = self._capture_segments(self.ring, recapture_record=True)
-                    except BaseException:
-                        for key in extra_keys:
-                            self.recorder.histories.pop(key, None)
-                        removed_ids = {id(h) for h in extra_hists}
-                        self.recorder._taps = [pair for pair in self.recorder._taps if id(pair[0]) not in removed_ids]
-                        raise
-                    self.segments = new_segments
-                    self.graphs = new_graphs
-                late_entry = (m_buf, d_buf, l_buf, r_buf)
-                self._late_link_buffers[slot] = late_entry
-            m_buf, d_buf, l_buf, r_buf = late_entry
-            m_buf.assign(np.array([[int(mode_code)]], dtype=np.int32))
-            d_buf.assign(np.array([[float(delay_ms)]], dtype=np.float32))
-            l_buf.assign(np.array([[float(loss)]], dtype=np.float32))
-            r_buf.assign(np.array([[float(rate_kbps)]], dtype=np.float32))
+                        buf.assign(prev_arr)
+                    except Exception:
+                        pass
+                raise
+            self._late_link_values[slot] = (int(mode_code), float(delay_ms), float(loss), float(rate_kbps))
             return
 
-        assert self._link_delay_ms is not None and self._link_loss is not None and self._link_rate_kbps is not None
-        self._host_link_modes[slot] = int(mode_code)
-        self._link_modes.assign(self._host_link_modes.reshape((1, -1)))
-        self._host_link_delay_ms[slot] = float(delay_ms)
-        self._link_delay_ms.assign(self._host_link_delay_ms.reshape((1, -1)))
-        self._host_link_loss[slot] = float(loss)
-        self._link_loss.assign(self._host_link_loss.reshape((1, -1)))
-        self._host_link_rate_kbps[slot] = float(rate_kbps)
-        self._link_rate_kbps.assign(self._host_link_rate_kbps.reshape((1, -1)))
+        prev_mode = int(self._host_link_modes[slot])
+        prev_delay = float(self._host_link_delay_ms[slot])
+        prev_loss = float(self._host_link_loss[slot])
+        prev_rate = float(self._host_link_rate_kbps[slot])
+        try:
+            self._host_link_modes[slot] = int(mode_code)
+            self._link_modes.assign(self._host_link_modes.reshape((1, -1)))
+            self._host_link_delay_ms[slot] = float(delay_ms)
+            self._link_delay_ms.assign(self._host_link_delay_ms.reshape((1, -1)))
+            self._host_link_loss[slot] = float(loss)
+            self._link_loss.assign(self._host_link_loss.reshape((1, -1)))
+            self._host_link_rate_kbps[slot] = float(rate_kbps)
+            self._link_rate_kbps.assign(self._host_link_rate_kbps.reshape((1, -1)))
+        except BaseException:
+            self._host_link_modes[slot] = prev_mode
+            self._host_link_delay_ms[slot] = prev_delay
+            self._host_link_loss[slot] = prev_loss
+            self._host_link_rate_kbps[slot] = prev_rate
+            for dev_buf, host_buf in (
+                (self._link_modes, self._host_link_modes),
+                (self._link_delay_ms, self._host_link_delay_ms),
+                (self._link_loss, self._host_link_loss),
+                (self._link_rate_kbps, self._host_link_rate_kbps),
+            ):
+                try:
+                    dev_buf.assign(host_buf.reshape((1, -1)))
+                except Exception:
+                    pass
+            raise
+
+    def record_link_fault(
+        self,
+        link_names: tuple[str, ...],
+        slot: int,
+        mode_code: int,
+        *,
+        delay_ms: float = 0.0,
+        loss: float = 0.0,
+        rate_kbps: float = 0.0,
+    ) -> None:
+        """Record a link fault mode code and degradation parameters, lazily tapping histories on first link fault."""
+        self.prepare_link_fault(link_names, slot)
+        self.write_link_fault(slot, mode_code, delay_ms=delay_ms, loss=loss, rate_kbps=rate_kbps)
 
     def _capture_segments(
         self, ring: list[Bound], *, recapture_record: bool = False
@@ -1019,6 +1079,7 @@ class TickEngine:
         self._host_link_rate_kbps = None
         self._link_modes_tapped = False
         self._late_link_buffers = {}
+        self._late_link_values = {}
 
     def step_once(
         self,

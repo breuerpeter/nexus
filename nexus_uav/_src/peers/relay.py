@@ -5,6 +5,7 @@ from __future__ import annotations
 from nexus_uav._src.core.relay import (
     LinkFaultRelay,
     TcpFaultProxy,
+    UdpServerFaultProxy,
 )
 
-__all__ = ["LinkFaultRelay", "TcpFaultProxy"]
+__all__ = ["LinkFaultRelay", "TcpFaultProxy", "UdpServerFaultProxy"]

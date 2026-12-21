@@ -356,6 +356,7 @@ class Px4MavlinkController(Component):
                 "system_id": self.target_system,
                 "direction": "push",
                 "instance": self.instance,
+                "peer_host": "127.0.0.1",
             }
         }
 

@@ -7,13 +7,15 @@ the thread that drives the sim. A script waits on the result instead,
 ``sim.wait_until(op.at_target, …)``. The arm and mode recipe is the proven headless one: switch
 mode before arming, and wait until armable before hammering arm.
 
-The name refers to the **link**: PX4's offboard and onboard API on User Datagram Protocol (UDP)
-port ``:14540``, where MAVSDK connects with ``-m onboard``, *not* PX4's OFFBOARD flight mode. It's
-a separate link from the controller's Hardware In The Loop (HIL) lockstep on ``:4560``, mirroring
-the real topology, the PX4 link map. The link leaves the run: the loop never calls this class. A
-script opens it after the sim has started with :meth:`OffboardClient.connect`, which listens on the
-address the run's port map names, ``sim.ports["offboard"]``, and steps the sim while it waits for
-PX4's heartbeat, since PX4 runs on the sim's clock. The public import is ``nexus_uav.px4``.
+The name refers to the **link**: PX4's offboard and onboard API where PX4 pushes
+User Datagram Protocol (UDP) traffic to ``14540 + instance``, where MAVSDK connects with ``-m onboard``,
+*not* PX4's OFFBOARD flight mode. During ``sim.start()``, the run binds ``14540 + instance`` behind its
+fault proxy and publishes the proxied UDP client port in ``sim.ports["offboard"]``. It's a separate link
+from the controller's Hardware In The Loop (HIL) lockstep on ``:4560``, mirroring the real topology, the
+PX4 link map. The link leaves the run: the loop never calls this class. A script opens it after the sim
+has started with :meth:`OffboardClient.connect` (or reads ``sim.ports["offboard"]["port"]``), which
+listens on the proxied port and steps the sim while it waits for PX4's heartbeat, since PX4 runs on the
+sim's clock. The public import is ``nexus_uav.px4``.
 """
 
 from __future__ import annotations
@@ -273,7 +275,7 @@ class OffboardClient:
         learned the peer's system id, so every verb has somewhere to send.
 
         Returns:
-            ``True`` once the first PX4 heartbeat has arrived on ``:14540``.
+            ``True`` once the first PX4 heartbeat has arrived on the offboard link.
         """
         return self._sysid is not None
 
