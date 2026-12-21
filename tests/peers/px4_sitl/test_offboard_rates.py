@@ -1,0 +1,390 @@
+"""Tests for Collective Thrust and Body Rates (CTBR) offboard streaming and open ``quad`` RL readiness."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+import pytest
+
+pytest.importorskip("pymavlink")
+
+# Import OffboardClient before pymavlink.mavutil so it pins MAVLINK20=1 and MAVLINK_DIALECT=common first.
+from nexus_uav._src.peers.px4_sitl import offboard as px4mod
+from nexus_uav._src.peers.px4_sitl.offboard import OffboardClient
+
+
+class _FakeMav:
+    def __init__(self) -> None:
+        self.att_targets: list[tuple] = []
+        self.heartbeats: list[tuple] = []
+        self.commands: list[tuple] = []
+        self.overlap_errors = 0
+        self._active = 0
+        self._guard = threading.Lock()
+
+    def _enter(self) -> None:
+        with self._guard:
+            self._active += 1
+            if self._active > 1:
+                self.overlap_errors += 1
+
+    def _leave(self) -> None:
+        with self._guard:
+            self._active -= 1
+
+    def heartbeat_send(self, *args) -> None:
+        self._enter()
+        try:
+            self.heartbeats.append(args)
+        finally:
+            self._leave()
+
+    def set_attitude_target_send(self, *args) -> None:
+        self._enter()
+        try:
+            self.att_targets.append(args)
+        finally:
+            self._leave()
+
+    def command_long_send(self, *args) -> None:
+        self._enter()
+        try:
+            self.commands.append(args)
+        finally:
+            self._leave()
+
+
+class _FakeConn:
+    def __init__(self, *, recv_sleep: float = 0.005) -> None:
+        self.mav = _FakeMav()
+        self.target_system = 1
+        self.target_component = 1
+        self._recv_sleep = recv_sleep
+
+    def recv_match(self, *, blocking: bool = True, timeout: float = 0.01):
+        del blocking
+        time.sleep(min(timeout, self._recv_sleep))
+        return None
+
+    def close(self) -> None:
+        pass
+
+
+def _connected_client(*, recv_sleep: float = 0.005) -> tuple[OffboardClient, _FakeConn]:
+    client = OffboardClient("udp:127.0.0.1:0")
+    conn = _FakeConn(recv_sleep=recv_sleep)
+    client._mav = conn
+    client._sysid = 1
+    client._compid = 1
+    return client, conn
+
+
+def test_offboard_client_streams_body_rates_and_clamps_thrust() -> None:
+    """``set_body_rates`` streams ``SET_ATTITUDE_TARGET`` with attitude ignored and thrust clamped to ``[0, 1]``."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    client.set_body_rates(roll_rate=0.5, pitch_rate=-0.25, yaw_rate=1.0, thrust=1.5)
+    # First packet goes on the wire right away before the pump starts.
+    assert len(conn.mav.att_targets) == 1
+
+    client._thread = threading.Thread(target=client._pump, daemon=True)
+    client._thread.start()
+    try:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and len(conn.mav.att_targets) < 2:
+            time.sleep(0.01)
+        assert len(conn.mav.att_targets) >= 2
+        _boot_ms, sysid, compid, mask, quat, rr, pr, yr, thrust = conn.mav.att_targets[-1]
+        assert (sysid, compid) == (1, 1)
+        assert mask == mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE
+        assert quat == [1.0, 0.0, 0.0, 0.0]
+        assert (rr, pr, yr, thrust) == pytest.approx((0.5, -0.25, 1.0, 1.0))
+
+        # Negative thrust clamps to 0.0 and stop_body_rates halts further packets.
+        client.set_body_rates(roll_rate=0.0, pitch_rate=0.0, yaw_rate=0.0, thrust=-0.4)
+        assert conn.mav.att_targets[-1][-1] == pytest.approx(0.0)
+
+        client.stop_body_rates()
+        count_after_stop = len(conn.mav.att_targets)
+        time.sleep(0.08)
+        assert len(conn.mav.att_targets) == count_after_stop
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("field", ["roll_rate", "pitch_rate", "yaw_rate", "thrust"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_set_body_rates_rejects_non_finite_without_mutating_state(field: str, bad_value: float) -> None:
+    """Non-finite rates or thrust raise ``ValueError`` before changing ``_body_rates`` or sending."""
+    client, conn = _connected_client()
+    base = {"roll_rate": 0.2, "pitch_rate": -0.1, "yaw_rate": 0.3, "thrust": 0.45}
+
+    # Uninitialized client stays clean when given a non-finite value.
+    invalid = {**base, field: bad_value}
+    with pytest.raises(ValueError, match=field):
+        client.set_body_rates(**invalid)
+    assert client._body_rates is None
+    assert not conn.mav.att_targets
+
+    # Active setpoint remains intact and nothing goes on the wire when a later call is non-finite.
+    client.set_body_rates(**base)
+    saved = client._body_rates
+    sent_before = len(conn.mav.att_targets)
+    with pytest.raises(ValueError, match=field):
+        client.set_body_rates(**invalid)
+    assert client._body_rates == saved
+    assert len(conn.mav.att_targets) == sent_before
+
+
+@pytest.mark.parametrize("field", ["roll_rate", "pitch_rate", "yaw_rate", "thrust"])
+@pytest.mark.parametrize("bad_value", [True, False])
+def test_set_body_rates_rejects_bool_without_mutating_state(field: str, bad_value: bool) -> None:
+    """Boolean rates or thrust raise ``ValueError`` before changing ``_body_rates`` or sending."""
+    client, conn = _connected_client()
+    base: dict[str, float | bool] = {"roll_rate": 0.2, "pitch_rate": -0.1, "yaw_rate": 0.3, "thrust": 0.45}
+
+    invalid = {**base, field: bad_value}
+    with pytest.raises(ValueError, match=field):
+        client.set_body_rates(**invalid)  # type: ignore[arg-type]
+    assert client._body_rates is None
+    assert not conn.mav.att_targets
+
+    client.set_body_rates(**base)  # type: ignore[arg-type]
+    saved = client._body_rates
+    sent_before = len(conn.mav.att_targets)
+    with pytest.raises(ValueError, match=field):
+        client.set_body_rates(**invalid)  # type: ignore[arg-type]
+    assert client._body_rates == saved
+    assert len(conn.mav.att_targets) == sent_before
+
+
+def test_close_clears_target_ids_and_disconnects() -> None:
+    """Closing the client resets target system and component ids so ``connected`` goes ``False``."""
+    client, conn = _connected_client()
+    assert client.connected
+
+    client.close()
+    assert not client.connected
+    assert client._sysid is None
+    assert client._compid is None
+    assert client._mav is None
+
+    # Buffering body rates after close updates state without sending on the closed link.
+    client.set_body_rates(roll_rate=0.1, pitch_rate=0.0, yaw_rate=0.0, thrust=0.5)
+    assert client._body_rates == pytest.approx((0.1, 0.0, 0.0, 0.5))
+    assert not conn.mav.att_targets
+
+
+def test_set_body_rates_sends_every_update_at_once_without_pump_wait() -> None:
+    """Rapid updates in unthrottled runs each go on the wire right away with monotonic timestamps."""
+    client, conn = _connected_client()
+    n_updates = 20
+    for idx in range(n_updates):
+        client.set_body_rates(
+            roll_rate=0.1 * idx,
+            pitch_rate=-0.05 * idx,
+            yaw_rate=0.02 * idx,
+            thrust=idx / n_updates,
+        )
+
+    assert len(conn.mav.att_targets) == n_updates
+    boot_times = [pkt[0] for pkt in conn.mav.att_targets]
+    assert boot_times == sorted(boot_times)
+    sent_rolls = [pkt[5] for pkt in conn.mav.att_targets]
+    assert sent_rolls == pytest.approx([0.1 * idx for idx in range(n_updates)])
+
+
+def test_set_body_rates_buffers_until_connected_then_pump_streams() -> None:
+    """Calling ``set_body_rates`` before connection stores the setpoint and streams once connected."""
+    client = OffboardClient("udp:127.0.0.1:0")
+    client.set_body_rates(roll_rate=0.25, pitch_rate=0.0, yaw_rate=-0.5, thrust=0.6)
+    assert client._body_rates == pytest.approx((0.25, 0.0, -0.5, 0.6))
+
+    conn = _FakeConn()
+    client._mav = conn
+    client._sysid = 1
+    client._compid = 1
+    client._thread = threading.Thread(target=client._pump, daemon=True)
+    client._thread.start()
+    try:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not conn.mav.att_targets:
+            time.sleep(0.01)
+        assert conn.mav.att_targets
+        assert conn.mav.att_targets[0][5:9] == pytest.approx((0.25, 0.0, -0.5, 0.6))
+    finally:
+        client.close()
+
+
+def test_set_body_rates_and_pump_serialize_mavlink_writes() -> None:
+    """Concurrent ``set_body_rates`` calls and ``_pump`` never overlap MAVLink sends."""
+    client, conn = _connected_client(recv_sleep=0.002)
+    client._thread = threading.Thread(target=client._pump, daemon=True)
+    client._thread.start()
+    errors: list[BaseException] = []
+
+    def _writer(tid: int) -> None:
+        try:
+            for step in range(40):
+                client.set_body_rates(
+                    roll_rate=0.01 * (tid + step),
+                    pitch_rate=-0.01 * step,
+                    yaw_rate=0.0,
+                    thrust=0.5,
+                )
+                time.sleep(0.001)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(3)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert not errors
+        assert conn.mav.overlap_errors == 0
+        assert len(conn.mav.att_targets) >= 120
+
+        client.stop_body_rates()
+        count_after_stop = len(conn.mav.att_targets)
+        time.sleep(0.06)
+        assert len(conn.mav.att_targets) == count_after_stop
+    finally:
+        client.close()
+
+
+def test_set_mode_new_mode_sends_without_waiting_on_prior_cooldown() -> None:
+    """Switching to a different mode sends right away even within 1 s of a prior mode switch."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    assert len(conn.mav.commands) == 1
+    assert conn.mav.commands[-1][2] == mavutil.mavlink.MAV_CMD_DO_SET_MODE
+
+    # Telemetry confirms Offboard, then 0.2 s later caller transitions to Hold.
+    client._mode = "Offboard"
+    client._service_requests(10.1, state)
+    client.set_mode("Hold")
+    client._service_requests(10.2, state)
+    assert len(conn.mav.commands) == 2
+    assert conn.mav.commands[-1][2] == mavutil.mavlink.MAV_CMD_DO_SET_MODE
+    assert conn.mav.commands[-1][5] == 4  # PX4 main mode auto
+    assert conn.mav.commands[-1][6] == 3  # PX4 sub-mode loiter (Hold)
+
+
+def test_set_mode_unconfirmed_same_mode_respects_cooldown() -> None:
+    """An unconfirmed repeat of the same mode waits out the 1 s retry cooldown."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    assert len(conn.mav.commands) == 1
+    assert conn.mav.commands[-1][2] == mavutil.mavlink.MAV_CMD_DO_SET_MODE
+
+    # Within the 1 s cooldown and still unconfirmed, no duplicate command goes out.
+    client._service_requests(10.5, state)
+    assert len(conn.mav.commands) == 1
+
+    # Once the cooldown passes while still unconfirmed, the pump retries.
+    client._service_requests(11.1, state)
+    assert len(conn.mav.commands) == 2
+    assert conn.mav.commands[-1][5] == 6  # PX4 main mode offboard
+
+
+def test_set_mode_unconfirmed_mode_change_sends_at_once() -> None:
+    """Switching to a different mode while the earlier mode is still unconfirmed sends right away."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    assert len(conn.mav.commands) == 1
+    assert conn.mav.commands[-1][5] == 6  # PX4 main mode offboard
+
+    # Without telemetry confirming Offboard, switching to Land sends within the 1 s cooldown.
+    client.set_mode("Land")
+    client._service_requests(10.1, state)
+    assert len(conn.mav.commands) == 2
+    assert conn.mav.commands[-1][2] == mavutil.mavlink.MAV_CMD_DO_SET_MODE
+    assert conn.mav.commands[-1][5] == 4  # PX4 main mode auto
+    assert conn.mav.commands[-1][6] == 6  # PX4 sub-mode land
+
+
+def test_set_mode_confirmation_does_not_clobber_newer_request() -> None:
+    """A new ``set_mode`` lodged while an earlier mode confirms stays pending."""
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    assert len(conn.mav.commands) == 1
+
+    # Simulate a newer request arriving between snapshot and confirmation clear.
+    client._mode = "Offboard"
+    real_lock = client._lock
+    swapped = False
+
+    class _InterleaveLock:
+        def __enter__(self):
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            nonlocal swapped
+            real_lock.release()
+            if not swapped:
+                swapped = True
+                client.set_mode("Hold")
+
+    client._lock = _InterleaveLock()  # type: ignore[assignment]
+    try:
+        client._service_requests(10.1, state)
+    finally:
+        client._lock = real_lock
+
+    assert client._want_mode == "Hold"
+    client._service_requests(10.2, state)
+    assert len(conn.mav.commands) == 2
+    assert conn.mav.commands[-1][5] == 4  # PX4 main mode auto
+    assert conn.mav.commands[-1][6] == 3  # PX4 sub-mode loiter (Hold)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_quad_catalog_vehicle_builds_rotor_propulsion_and_allocation() -> None:
+    """The bundled open ``quad`` vehicle loads into ``RotorPropulsion`` with consecutive channels ``0..3``."""
+    import newton
+
+    from nexus_uav import Catalog, RotorPropulsion
+    from nexus_uav.examples._lib import build_allocation
+
+    usd_path = str(Catalog.from_yaml().fetch_vehicle("quad"))
+    mb = newton.ModelBuilder()
+    mb.add_usd(usd_path, floating=True)
+    model = mb.finalize()
+    chain = RotorPropulsion(model, usd_path)
+    assert chain.num_rotors == 4
+    assert [r.channel for r in chain.rotors] == [0, 1, 2, 3]
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    body_q = state.body_q.numpy()
+    B, B_inv, spins = build_allocation(
+        body_q[:, :3],
+        body_q[:, 3:7],
+        int(chain.rotor_bases[0, 0]),
+        chain.rotor_bodies[0],
+        [r.propeller["cd"] for r in chain.rotors],
+    )
+    assert B.shape == (4, 4) and B_inv.shape == (4, 4)
+    assert np.all(np.isfinite(B)) and np.all(np.isfinite(B_inv))
+    assert np.allclose(B @ B_inv, np.eye(4), atol=1e-6)
+    assert np.array_equal(spins, np.array([1.0, 1.0, -1.0, -1.0]))
+    assert usd_path.endswith(".usdz")

@@ -86,6 +86,7 @@ class _RequestState:
     """
 
     last_mode: float = 0.0
+    last_mode_name: str | None = None  # mode name last put on the wire; a new mode goes out without waiting
     last_arm: float = 0.0
     last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
     last_restart: float = 0.0  # when MISSION_SET_CURRENT last went out, starting a mission
@@ -187,11 +188,14 @@ class OffboardClient:
         self._battery_remaining: float | None = None  # fraction in [0, 1], from PX4 BATTERY_STATUS / SYS_STATUS
         self._last_fail = 0.0
         self._rc: tuple[int, int, int, int] | None = None  # streamed MANUAL_CONTROL setpoint
+        self._t0 = time.monotonic()  # monotonic epoch for SET_ATTITUDE_TARGET time_boot_ms
+        self._last_rates_sent = -math.inf  # last SET_ATTITUDE_TARGET send time, guarded by _lock
+        self._body_rates: tuple[float, float, float, float] | None = None  # streamed body rates, guarded by _lock
         # Outstanding requests, serviced by the pump; see _service_requests. Each clears the
         # moment telemetry confirms it, so the pump never re-commands a state PX4 has already
         # left of its own accord: Takeoff mode hands over to Hold on arrival, and PX4 disarms
         # itself after landing; a latched request would fight the first and re-arm after the second.
-        self._want_mode: str | None = None
+        self._want_mode: str | None = None  # guarded by _lock
         self._want_arm = False
         self._arm_gesture = False  # the outstanding arm is a stick gesture, not a command
         self._arm_since = 0.0  # when the caller requested the arm; the settle window starts here
@@ -266,7 +270,10 @@ class OffboardClient:
             ``self``, so it chains.
         """
         self._stop.clear()
-        self._mav = mavutil.mavlink_connection(self._conn_str, source_system=255, source_component=240)
+        with self._lock:
+            self._t0 = time.monotonic()
+            self._last_rates_sent = -math.inf
+            self._mav = mavutil.mavlink_connection(self._conn_str, source_system=255, source_component=240)
         self._thread = threading.Thread(target=self._pump, name="px4-offboard", daemon=True)
         self._thread.start()
         return self
@@ -301,11 +308,33 @@ class OffboardClient:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
-        if self._mav is not None:
-            self._mav.close()
-            self._mav = None
+        with self._lock:
+            if self._mav is not None:
+                self._mav.close()
+                self._mav = None
+            self._sysid = None
+            self._compid = None
 
     # ---- background pump: heartbeat + RC streaming + request service + telemetry cache ----
+    def _send_body_rates_locked(self, rates: tuple[float, float, float, float], ts: float) -> bool:
+        """Put one ``SET_ATTITUDE_TARGET`` body-rate packet on the wire while holding ``self._lock``."""
+        if self._mav is None or self._sysid is None or self._compid is None:
+            return False
+        boot_ms = int((ts - self._t0) * 1000.0) & 0xFFFFFFFF
+        self._mav.mav.set_attitude_target_send(
+            boot_ms,
+            self._sysid,
+            self._compid,
+            mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE,
+            [1.0, 0.0, 0.0, 0.0],
+            rates[0],
+            rates[1],
+            rates[2],
+            rates[3],
+        )
+        self._last_rates_sent = ts
+        return True
+
     def _pump(self) -> None:
         last_hb = last_rc = 0.0
         state = _RequestState()
@@ -322,8 +351,14 @@ class OffboardClient:
                 with self._lock:
                     self._mav.mav.manual_control_send(self._sysid, rc[0], rc[1], rc[2], rc[3], 0)
                 last_rc = now
+            with self._lock:
+                rates = self._body_rates
+                if rates is not None:
+                    ts = time.monotonic()
+                    if ts - self._last_rates_sent >= 0.02:  # ~50 Hz keepalive while idle
+                        self._send_body_rates_locked(rates, ts)
             self._service_requests(now, state)
-            msg = self._mav.recv_match(blocking=True, timeout=0.1)
+            msg = self._mav.recv_match(blocking=True, timeout=0.01)
             if msg is not None:
                 self._on_msg(msg)
 
@@ -355,11 +390,16 @@ class OffboardClient:
             with self._lock:
                 self._mav.mav.mission_set_current_send(self._sysid, self._compid, 0)
             state.last_restart = now
-        if self._want_mode is not None:
-            if self._mode == self._want_mode:
-                self._want_mode = None  # confirmed: stop commanding it
-            elif now - state.last_mode > 1.0:
-                main_name, sub = _MODES[self._want_mode]
+        with self._lock:
+            want_mode = self._want_mode
+        if want_mode is not None:
+            if self._mode == want_mode:
+                with self._lock:
+                    if self._want_mode == want_mode:
+                        self._want_mode = None  # confirmed: stop commanding it
+                state.last_mode_name = None
+            elif want_mode != state.last_mode_name or now - state.last_mode > 1.0:
+                main_name, sub = _MODES[want_mode]
                 self._cmd(
                     mavutil.mavlink.MAV_CMD_DO_SET_MODE,
                     mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
@@ -367,6 +407,7 @@ class OffboardClient:
                     sub,
                 )
                 state.last_mode = now
+                state.last_mode_name = want_mode
         if not self._want_arm:
             return
         if self._armed:
@@ -383,9 +424,11 @@ class OffboardClient:
         # arming during the convergence transient trips the strict pre-arm health check, so the pump
         # doesn't hammer it. The request counts as "just failed" so the *first* try waits out a full
         # settle period.
+        with self._lock:
+            mode_pending = self._want_mode is not None
         clear_for = now - max(self._last_fail, self._arm_since)
         armable = (
-            self._want_mode is None
+            not mode_pending
             and not self._want_restart
             and self._rel_alt is not None
             and clear_for >= self._wait_clear_s
@@ -413,7 +456,8 @@ class OffboardClient:
         t = msg.get_type()
         if t == "HEARTBEAT" and msg.get_srcSystem() == self._system_id:
             if self._sysid is None:
-                self._sysid, self._compid = self._mav.target_system, self._mav.target_component
+                with self._lock:
+                    self._sysid, self._compid = self._mav.target_system, self._mav.target_component
             self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
             self._mode = self._decode_mode(msg.custom_mode)
         elif t == "GLOBAL_POSITION_INT":
@@ -583,7 +627,8 @@ class OffboardClient:
         # ensure the neutral MANUAL_CONTROL stream is running; the pump streams self._rc.
         if mode in _MANUAL_MODES and self._rc is None:
             self.set_rc(roll=0.0, pitch=0.0, throttle=0.5, yaw=0.0)
-        self._want_mode = mode
+        with self._lock:
+            self._want_mode = mode
 
     def arm(self, *, gesture: bool = False) -> None:
         """Request arming. Returns at once; the pump arms once the vehicle is armable.
@@ -643,6 +688,56 @@ class OffboardClient:
     def stop_rc(self) -> None:
         """Stop streaming the MANUAL_CONTROL setpoint; the pump goes quiet until ``set_rc``."""
         self._rc = None
+
+    def set_body_rates(
+        self,
+        *,
+        roll_rate: float = 0.0,
+        pitch_rate: float = 0.0,
+        yaw_rate: float = 0.0,
+        thrust: float = 0.0,
+    ) -> None:
+        """Stream a Collective Thrust and Body Rates (CTBR) ``SET_ATTITUDE_TARGET`` setpoint for PX4 Offboard mode.
+
+        Validates that all four values are finite, clamps normalized collective thrust to ``[0, 1]``,
+        stores the setpoint, and writes ``SET_ATTITUDE_TARGET`` with
+        ``ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE`` right away when connected so unthrottled runs
+        deliver every update without waiting on the pump's wall-clock interval. The background pump
+        keeps re-sending the stored setpoint at ~50 Hz when idle until cleared with
+        :meth:`stop_body_rates`.
+
+        Args:
+            roll_rate: Commanded body-X roll rate [rad/s] in Forward Right Down (FRD).
+            pitch_rate: Commanded body-Y pitch rate [rad/s] in FRD.
+            yaw_rate: Commanded body-Z yaw rate [rad/s] in FRD.
+            thrust: Normalized collective thrust in ``[0, 1]``.
+
+        Raises:
+            ValueError: If any body rate or thrust is a bool or non-finite.
+        """
+        values: list[float] = []
+        for name, raw in (
+            ("roll_rate", roll_rate),
+            ("pitch_rate", pitch_rate),
+            ("yaw_rate", yaw_rate),
+            ("thrust", thrust),
+        ):
+            if isinstance(raw, bool):
+                raise ValueError(f"{name} must be a finite number, not bool: {raw!r}")
+            value = float(raw)
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {value!r}")
+            values.append(value)
+        rr, pr, yr, thr = values
+        rates = (rr, pr, yr, max(0.0, min(1.0, thr)))
+        with self._lock:
+            self._body_rates = rates
+            self._send_body_rates_locked(rates, time.monotonic())
+
+    def stop_body_rates(self) -> None:
+        """Stop streaming the ``SET_ATTITUDE_TARGET`` body-rate setpoint."""
+        with self._lock:
+            self._body_rates = None
 
     def param_set(self, name: str, value: float) -> None:
         """Set a REAL32 PX4 parameter: a fire-and-forget ``PARAM_SET`` that awaits no acknowledgement.
