@@ -452,24 +452,59 @@ class Px4Sitl(ContainerPeer):
         if ulog is None:
             logger.info("PX4 left no flight log to add to the recording")
             return
-        try:
-            import ulog_rrd
-        except ImportError as exc:
-            from nexus_uav._src.core.errors import MissingExtraError
-
-            raise MissingExtraError("merging PX4 ULogs into Rerun recordings needs nexus-uav[rerun]") from exc
-        ulog_rrd.append(
+        append_ulog_to_rrd(
             ulog,
             rrd,
+            entity_path_prefix=f"{NAME}/logs",
             application_id=application_id,
             recording_id=recording_id,
-            entity_path_prefix=f"{NAME}/logs",
             timeline=timeline,
-            translation=origin,
-            rotation=ULOG_TO_WORLD,
-            scalars=True,
+            origin=origin,
         )
-        logger.info(f"Rerun: PX4's flight log {Path(ulog).name} added under {NAME}/logs")
+
+
+def append_ulog_to_rrd(
+    ulog: str | os.PathLike,
+    rrd: str,
+    *,
+    entity_path_prefix: str,
+    application_id: str,
+    recording_id: str,
+    timeline: str,
+    origin: tuple[float, float, float] | None = None,
+) -> None:
+    """Append a PX4 ULog to an existing Rerun ``.rrd`` recording under ``entity_path_prefix``.
+
+    Args:
+        ulog: Path to the ``.ulg`` file to append.
+        rrd: Target ``.rrd`` recording file.
+        entity_path_prefix: Rerun entity prefix, such as ``px4_sitl/logs`` or ``real/logs``.
+        application_id: The recording's ``application_id``, which rows carry to join it.
+        recording_id: The recording's id.
+        timeline: The recording's timeline, which the ULog stamps sit on unchanged.
+        origin: Vehicle start position in world metres, or ``None`` for the world origin.
+
+    Raises:
+        MissingExtraError: The optional ``nexus-uav[rerun]`` dependency ``ulog-rrd`` isn't installed.
+    """
+    try:
+        import ulog_rrd
+    except ImportError as exc:
+        from nexus_uav._src.core.errors import MissingExtraError
+
+        raise MissingExtraError("merging PX4 ULogs into Rerun recordings needs nexus-uav[rerun]") from exc
+    ulog_rrd.append(
+        str(ulog),
+        rrd,
+        application_id=application_id,
+        recording_id=recording_id,
+        entity_path_prefix=entity_path_prefix,
+        timeline=timeline,
+        translation=origin,
+        rotation=ULOG_TO_WORLD,
+        scalars=True,
+    )
+    logger.info(f"Rerun: flight log {Path(ulog).name} added under {entity_path_prefix}")
 
 
 def _logical_shell_commands(text: str) -> list[str]:
@@ -618,4 +653,4 @@ def _alive(pid: int) -> bool:
     return True
 
 
-__all__ = ["IMAGE", "IMAGE_DIR", "Px4Sitl", "build", "prepare"]
+__all__ = ["IMAGE", "IMAGE_DIR", "Px4Sitl", "append_ulog_to_rrd", "build", "prepare"]

@@ -87,7 +87,8 @@ def replay(
             nothing an earlier run stored, unless ``clean`` is ``False``.
 
     Returns:
-        The run's artifacts, PX4's own ULog among them as ``ulog``.
+        The run's artifacts, PX4's own ULog among them as ``ulog``. When ``log=True``, the recording ``rrd``
+        holds both the replayed flight under ``px4_sitl/logs`` and the source flight under ``real/logs``.
 
     Raises:
         ImportError: The extra ``nexus-uav[replay]`` isn't installed.
@@ -132,7 +133,20 @@ def replay(
     with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder:
         vehicle_file = resolve(launch, cache_dir=sim.get("cache_dir")).vehicle_usd_path
         layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
-        with Sim(vehicle, scene=scene, layer=layer, peers=caller_peers, **sim) as run:
-            run.start()
-            _replay.fly(run, log, tree, capped=sim.get("max_steps") is not None)
+        run = Sim(vehicle, scene=scene, layer=layer, peers=caller_peers, **sim)
+        try:
+            with run:
+                run.start()
+                _replay.fly(run, log, tree, capped=sim.get("max_steps") is not None)
+        finally:
+            orch = getattr(run, "_orch", None)
+            sink = getattr(orch, "sink", None)
+            record_peers = getattr(sink, "record_peers", None)
+            if callable(record_peers):
+                try:
+                    record_peers([_replay.SourceLogRecord(ulog)])
+                except Exception as exc:
+                    from nexus_uav._src.core import logger
+
+                    logger.warning(f"adding the source flight log to the recording failed ({exc})")
         return run.artifacts()
