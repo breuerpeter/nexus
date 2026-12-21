@@ -339,11 +339,32 @@ def test_link_faults_rate_decrease_serial_loss_order_stability_disambiguated_ali
     s_explicit = SerialLink("/vehicle/Explicit.nexus:serial:uart")
     s_peer = SerialLink("/vehicle/Peer.nexus:serial:uart")
     s_reserved = SerialLink("/vehicle/Timer.nexus:serial:t")
+    unknown_stream_relay = LinkFaultRelay(name="unknown-stream")
+
+    class _NoStreamAttrRelay:
+        is_stream = None
+
+        def cut(self) -> None:
+            pass
+
+        def restore(self) -> None:
+            pass
+
+        def set_delay_ms(self, _ms: float) -> None:
+            pass
+
+        def set_drop_rate(self, _r: float) -> None:
+            pass
+
+        def set_rate_kbps(self, _k: float | None) -> None:
+            pass
 
     class _ReorderingPeer:
         def __init__(self) -> None:
             self.a = LinkFaultRelay(name="swap-a")
             self.b = LinkFaultRelay(name="swap-b")
+            self.late = LinkFaultRelay(name="swap-late")
+            self.expose_late = False
             self.flip = False
 
         def start(self) -> None:
@@ -357,37 +378,73 @@ def test_link_faults_rate_decrease_serial_loss_order_stability_disambiguated_ali
 
         def fault_links(self) -> dict[str, LinkFaultRelay]:
             self.flip = not self.flip
-            return {"a": self.a, "b": self.b} if self.flip else {"b": self.b, "a": self.a}
+            base = {"a": self.a, "b": self.b} if self.flip else {"b": self.b, "a": self.a}
+            if self.expose_late:
+                base["late"] = self.late
+            return base
 
     swap = _ReorderingPeer()
+    ctrl_path = "vehicle/controllers/ctrl/controls"
     loop = Loop(
         clock=Clock(dt=0.1),
         physics=_StubPhysics(),
         sensors=[],
         controllers=[_NoopController()],
         peers=[s_peer, swap],
-        fault_links={"uart": s_explicit, "t": s_reserved},
+        fault_links={
+            "uart": s_explicit,
+            "t": s_reserved,
+            "peer_alias": s_peer,
+            "ambig_stream": _NoStreamAttrRelay(),
+            ctrl_path: unknown_stream_relay,
+        },
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
-        sim.start()
-        with pytest.raises(ValueError, match="uart#0"):
-            sim.inject("uart", "off")
-        # Generated fallback alias works and rejects stream loss > 0 on SerialLink.
-        with pytest.raises(ValueError, match="cannot drop bytes"):
-            sim.inject("uart#0", "degrade", loss=0.5)
-        sim.inject("uart#0", "off")
-        assert s_explicit.relay.is_cut is True
+    try:
+        with nx.Sim._from_loop(loop) as sim:
+            sim.start()
+            with pytest.raises(ValueError, match="uart#0"):
+                sim.inject("uart", "off")
+            # Generated fallback alias works and rejects stream loss > 0 on SerialLink and is_stream=None relays.
+            with pytest.raises(ValueError, match="can't drop bytes"):
+                sim.inject("uart#0", "degrade", loss=0.5)
+            with pytest.raises(ValueError, match="can't drop bytes"):
+                sim.inject("ambig_stream", "degrade", loss=0.5)
+            sim.inject("uart#0", "off")
+            assert s_explicit.relay.is_cut is True
 
-        # Reordered peer mappings keep stable recording slots for a and b.
-        sim.inject("a", "off")
-        sim.inject("b", "degrade", delay_ms=10.0)
-        # Reserved link name "t" disambiguates to "link:t" without corrupting timestamps.
-        sim.inject("t", "off")
-        sim.step()
-        rows = sim["faults/links"].history()
-        assert int(rows["uart#0"][-1]) == 1
-        assert int(rows["a"][-1]) == 1
-        assert int(rows["b"][-1]) == 2
-        assert int(rows["link:t"][-1]) == 1
-        assert float(rows["t"][-1]) == pytest.approx(sim.time, abs=1e-6)
+            # SerialLink registered in both peers= and fault_links= shares one physical relay and one recording slot.
+            sim.inject("peer_alias", "off")
+            assert s_peer.relay.is_cut is True
+            sim.inject("/vehicle/Peer.nexus:serial:uart", "ok")
+            assert s_peer.relay.is_cut is False
+
+            # Signal/link name collision raises ValueError unless disambiguated with signal: or link:.
+            with pytest.raises(ValueError, match="matches both a signal and a link"):
+                sim.inject(ctrl_path, "off")
+            sim.inject(f"link:{ctrl_path}", "off")
+            assert unknown_stream_relay.is_cut is True
+            sim.inject(f"signal:{ctrl_path}", "off")
+
+            # Reordered peer mappings keep stable recording slots for a and b.
+            sim.inject("a", "off")
+            sim.inject("b", "degrade", delay_ms=10.0)
+            # Reserved link name "t" disambiguates to "link:t" without corrupting timestamps.
+            sim.inject("t", "off")
+            sim.step()
+            rows = sim["faults/links"].history()
+            assert int(rows["uart#0"][-1]) == 1
+            assert int(rows["peer_alias"][-1]) == 0
+            assert int(rows["a"][-1]) == 1
+            assert int(rows["b"][-1]) == 2
+            assert int(rows["link:t"][-1]) == 1
+            assert float(rows["t"][-1]) == pytest.approx(sim.time, abs=1e-6)
+
+            # Dynamic late link added after tapping faults/links records cleanly without IndexError.
+            swap.expose_late = True
+            sim.inject("late", "off")
+            sim.step()
+            assert swap.late.is_cut is True
+    finally:
+        s_explicit.stop()
+        s_reserved.stop()

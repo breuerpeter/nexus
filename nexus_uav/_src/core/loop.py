@@ -827,7 +827,8 @@ class SessionRunner:
         relay_objs: dict[int, Any] = {}
         name_owners: dict[str, list[int]] = {}
         for mapping in sources:
-            for name, relay in mapping.items():
+            for name, raw_relay in mapping.items():
+                relay = getattr(raw_relay, "relay", raw_relay)
                 rid = id(relay)
                 relay_objs[rid] = relay
                 names = relay_names.setdefault(rid, [])
@@ -886,14 +887,27 @@ class SessionRunner:
         if self.engine.tick is None:
             raise RuntimeError("sim.inject() requires a started run (call sim.start() first)")
         link_map, canonical, ambiguous = self._fault_link_registry()
-        if path in ambiguous:
-            raise ValueError(f"ambiguous link name {path!r}; specify one of {ambiguous[path]}")
-        if path in link_map:
+        force_kind: str | None = None
+        target = path
+        if path.startswith("signal:"):
+            force_kind, target = "signal", path.removeprefix("signal:")
+        elif path.startswith("link:"):
+            force_kind, target = "link", path.removeprefix("link:")
+        if force_kind != "signal" and target in ambiguous:
+            raise ValueError(f"ambiguous link name {target!r}; specify one of {ambiguous[target]}")
+        in_links = force_kind != "signal" and target in link_map
+        in_signals = force_kind != "link" and target in self.engine.signals
+        if in_links and in_signals:
+            raise ValueError(
+                f"ambiguous target {path!r}: matches both a signal and a link; "
+                f"prefix with 'signal:{target}' or 'link:{target}'"
+            )
+        if in_links:
             if bias is not None or rate is not None or value is not None:
-                raise ValueError(f"link fault on {path!r} does not accept signal arguments bias=, rate=, or value=")
+                raise ValueError(f"link fault on {target!r} does not accept signal arguments bias=, rate=, or value=")
             if mode not in ("ok", "off", "degrade"):
                 raise ValueError(f"unknown link fault mode {mode!r}; expected 'ok', 'off', or 'degrade'")
-            relay, slot = link_map[path]
+            relay, slot = link_map[target]
             if mode == "ok":
                 if delay_ms is not None or loss is not None or rate_kbps is not None:
                     raise ValueError("link fault mode 'ok' does not accept delay_ms=, loss=, or rate_kbps=")
@@ -924,9 +938,9 @@ class SessionRunner:
                     or not 0.0 <= loss_val <= 1.0
                 ):
                     raise ValueError(f"loss must be in [0.0, 1.0], got {loss!r}")
-                if loss_val > 0.0 and getattr(relay, "is_stream", True):
+                if loss_val > 0.0 and getattr(relay, "is_stream", None) is not False:
                     raise ValueError(
-                        f"stream link {path!r} cannot drop bytes (loss={loss!r}); use delay_ms= or rate_kbps="
+                        f"stream link {target!r} can't drop bytes (loss={loss!r}); use delay_ms= or rate_kbps="
                     )
                 if rate_kbps is not None and (
                     isinstance(rate_kbps, bool)
@@ -941,11 +955,13 @@ class SessionRunner:
                 relay.set_rate_kbps(None if rate_kbps is None else float(rate_kbps))
                 relay.restore()
             return
-        if path not in self.engine.signals:
+        if not in_signals:
             raise KeyError(path)
         if delay_ms is not None or loss is not None or rate_kbps is not None:
-            raise ValueError(f"signal fault on {path!r} does not accept link arguments delay_ms=, loss=, or rate_kbps=")
-        self.engine.inject(path, mode, bias=bias, rate=rate, value=value)
+            raise ValueError(
+                f"signal fault on {target!r} does not accept link arguments delay_ms=, loss=, or rate_kbps="
+            )
+        self.engine.inject(target, mode, bias=bias, rate=rate, value=value)
 
     def step(self) -> bool:
         """Advance the run one control tick, returning ``True`` if a tick ran or ``False`` when the run has

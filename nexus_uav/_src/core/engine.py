@@ -113,6 +113,7 @@ class TickEngine:
         self._link_modes: wp.array | None = None
         self._host_link_modes: Any = None
         self._link_modes_tapped = False
+        self._late_link_modes: dict[int, wp.array] = {}
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._device_clock = DeviceClock(self.clock.dt)
@@ -824,6 +825,40 @@ class TickEngine:
             self._link_modes_tapped = True
             self.segments = new_segments
             self.graphs = new_graphs
+        if slot >= len(self._host_link_modes):
+            # Dynamic peer link added after tapping faults/links: record in its own 1-wide history
+            # so the already-tapped faults/links schema stays fixed and never raises IndexError.
+            buf = self._late_link_modes.get(slot)
+            if buf is None:
+                buf = wp.zeros((1, 1), dtype=wp.int32, device=device)
+                if self.recorder is not None:
+                    name = link_names[slot] if slot < len(link_names) else f"link_{slot}"
+                    field = "link:t" if name == "t" else name
+                    key = f"faults/links_extra_{slot}"
+                    sig = Signal(f"links_extra_{slot}", wp.int32, shape=(1, 1))
+                    sig.buffer = buf
+                    hist = None
+                    try:
+                        with wp.ScopedDevice(device):
+                            hist = self.recorder.tap(
+                                "faults",
+                                sig,
+                                source="LinkFaults",
+                                fields=((field, 1),),
+                                single_launch=True,
+                            )
+                            self.recorder.warm_compile(hist)
+                        new_segments, new_graphs = self._capture_segments(self.ring, recapture_record=True)
+                    except Exception:
+                        if hist is not None:
+                            self.recorder.histories.pop(key, None)
+                            self.recorder._taps = [pair for pair in self.recorder._taps if pair[0] is not hist]
+                        raise
+                    self.segments = new_segments
+                    self.graphs = new_graphs
+                self._late_link_modes[slot] = buf
+            buf.assign(np.array([[int(mode_code)]], dtype=np.int32))
+            return
         self._host_link_modes[slot] = int(mode_code)
         self._link_modes.assign(self._host_link_modes.reshape((1, -1)))
 
@@ -874,6 +909,7 @@ class TickEngine:
         self._link_modes = None
         self._host_link_modes = None
         self._link_modes_tapped = False
+        self._late_link_modes = {}
 
     def step_once(
         self,
