@@ -8,7 +8,8 @@ recording-sink streaming, and ``ExitStack`` teardown live in
 
 from __future__ import annotations
 
-import sys
+import dis
+import functools
 import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -329,72 +330,229 @@ class TickEngine:
         return self.commit()
 
     def _preload_cpu_modules(self) -> None:
-        """Compile Warp kernel modules owned or imported by device stages before peers attach on CPU."""
+        """Compile Warp kernel modules referenced by device stages before peers attach on CPU."""
         kernel_type = getattr(wp, "Kernel", None)
         if kernel_type is None:
             return
-        seen_ids: set[int] = set()
-        seen_mods: set[str] = set()
+        seen_fns: set[tuple[int, int]] = set()
         found_modules: dict[str, Any] = {}
 
         def _add_wp_module(mod_obj: Any) -> None:
             if mod_obj is not None and getattr(mod_obj, "kernels", None):
                 found_modules.setdefault(mod_obj.name, mod_obj)
 
-        def _scan_namespace(ns: dict[str, Any], pkg_root: str | None, *, mod_depth: int = 0) -> None:
-            for val in ns.values():
-                if isinstance(val, kernel_type):
-                    _add_wp_module(getattr(val, "module", None))
-                elif (
-                    mod_depth < 4
-                    and isinstance(val, types.ModuleType)
-                    and pkg_root
-                    and (val.__name__ == pkg_root or val.__name__.startswith(f"{pkg_root}."))
-                    and val.__name__ not in seen_mods
-                ):
-                    seen_mods.add(val.__name__)
-                    _scan_namespace(vars(val), pkg_root, mod_depth=mod_depth + 1)
+        def _extract_accesses(code: types.CodeType) -> tuple[dict[str, set[tuple[str, ...]]], set[str]]:
+            """Collect ``LOAD_GLOBAL`` attribute chains and non-global ``LOAD_ATTR`` names from ``code``."""
+            global_chains: dict[str, set[tuple[str, ...]]] = {}
+            attr_names: set[str] = set()
 
-        def _collect_module(name: str | None) -> None:
-            if not isinstance(name, str) or name in seen_mods:
-                return
-            seen_mods.add(name)
-            py_mod = sys.modules.get(name)
-            if py_mod is None:
-                return
-            pkg_root = name.split(".", 1)[0] if "." in name else name
-            _scan_namespace(vars(py_mod), pkg_root)
+            def _scan_code(co: types.CodeType) -> None:
+                active_global: str | None = None
+                chain: list[str] = []
 
-        def _collect_callable(fn: Any) -> None:
-            target = getattr(fn, "__func__", fn)
-            _collect_module(getattr(target, "__module__", None))
-            globs = getattr(target, "__globals__", None)
-            if isinstance(globs, dict):
-                mod_name = getattr(target, "__module__", "")
-                pkg_root = mod_name.split(".", 1)[0] if isinstance(mod_name, str) and mod_name else None
-                _scan_namespace(globs, pkg_root)
-            for cell in getattr(target, "__closure__", None) or ():
+                def _flush_global() -> None:
+                    nonlocal active_global, chain
+                    if active_global is not None:
+                        global_chains.setdefault(active_global, set()).add(tuple(chain))
+                        active_global = None
+                        chain = []
+
+                for ins in dis.get_instructions(co):
+                    op = ins.opname
+                    if op in ("LOAD_GLOBAL", "LOAD_NAME") and isinstance(ins.argval, str):
+                        _flush_global()
+                        active_global = ins.argval
+                        chain = []
+                    elif op in ("LOAD_ATTR", "LOAD_METHOD", "LOAD_SUPER_ATTR") and isinstance(ins.argval, str):
+                        if active_global is not None:
+                            chain.append(ins.argval)
+                        else:
+                            attr_names.add(ins.argval)
+                    else:
+                        _flush_global()
+                _flush_global()
+                for const in co.co_consts:
+                    if isinstance(const, types.CodeType):
+                        _scan_code(const)
+
+            _scan_code(code)
+            return global_chains, attr_names
+
+        def _skip_module(mod_name: str | None) -> bool:
+            if not isinstance(mod_name, str) or not mod_name:
+                return False
+            if mod_name == "warp" or mod_name.startswith("warp."):
+                return True
+            return mod_name == "newton" or (
+                mod_name.startswith("newton.") and not mod_name.startswith("newton._src.actuators.")
+            )
+
+        def _visit_chain(val: Any, chain: tuple[str, ...], attr_names: set[str], seen_vals: set[int]) -> None:
+            if not chain:
+                _visit_value(val, attr_names, seen_vals)
+                return
+            if val is None or isinstance(val, bool | int | float | str | bytes):
+                return
+            if isinstance(val, types.ModuleType) and _skip_module(val.__name__):
+                return
+            head, *rest = chain
+            rest_tuple = tuple(rest)
+            if isinstance(val, types.ModuleType):
+                mod_dict = vars(val)
+                if head in mod_dict:
+                    _visit_chain(mod_dict[head], rest_tuple, attr_names, seen_vals)
+                return
+            owner_cls = val if isinstance(val, type) else type(val)
+            if _skip_module(getattr(owner_cls, "__module__", None)):
+                return
+            inst_dict = getattr(val, "__dict__", None)
+            if isinstance(inst_dict, dict) and head in inst_dict:
+                _visit_chain(inst_dict[head], rest_tuple, attr_names, seen_vals)
+                return
+            for cls in owner_cls.__mro__:
+                if _skip_module(getattr(cls, "__module__", None)):
+                    continue
+                if head not in cls.__dict__:
+                    continue
+                member = cls.__dict__[head]
+                if not rest_tuple:
+                    _visit_member(val, owner_cls, head, member, attr_names, seen_vals)
+                elif isinstance(member, types.MemberDescriptorType) and not isinstance(val, type):
+                    try:
+                        slot_val = getattr(val, head)
+                    except AttributeError:
+                        return
+                    _visit_chain(slot_val, rest_tuple, attr_names, seen_vals)
+                else:
+                    _visit_chain(member, rest_tuple, attr_names, seen_vals)
+                return
+
+        def _visit_member(
+            val: Any,
+            owner_cls: type,
+            name: str,
+            member: Any,
+            names: set[str],
+            seen_vals: set[int],
+        ) -> None:
+            if isinstance(member, types.FunctionType):
+                _visit_callable(member, bound_self=None if isinstance(val, type) else val)
+            elif isinstance(member, classmethod):
+                _visit_callable(member.__func__, bound_self=owner_cls)
+            elif isinstance(member, staticmethod):
+                _visit_callable(member.__func__)
+            elif isinstance(member, property) and isinstance(member.fget, types.FunctionType):
+                _visit_callable(member.fget, bound_self=None if isinstance(val, type) else val)
+            elif isinstance(member, types.MemberDescriptorType) and not isinstance(val, type):
+                try:
+                    slot_val = getattr(val, name)
+                except AttributeError:
+                    return
+                _visit_value(slot_val, names, seen_vals)
+            else:
+                _visit_value(member, names, seen_vals)
+
+        def _visit_value(val: Any, names: set[str], seen_vals: set[int]) -> None:
+            if val is None or isinstance(val, bool | int | float | str | bytes):
+                return
+            if isinstance(val, kernel_type):
+                _add_wp_module(getattr(val, "module", None))
+                return
+            vid = id(val)
+            if vid in seen_vals:
+                return
+            seen_vals.add(vid)
+            if isinstance(val, functools.partial):
+                _visit_callable(val)
+                return
+            if isinstance(val, types.FunctionType | types.MethodType):
+                _visit_callable(val)
+                return
+            if isinstance(val, types.ModuleType):
+                if _skip_module(val.__name__):
+                    return
+                mod_dict = vars(val)
+                for name in names:
+                    if name in mod_dict:
+                        _visit_value(mod_dict[name], names, seen_vals)
+                return
+            if isinstance(val, list | tuple | set | frozenset):
+                for item in val:
+                    _visit_value(item, names, seen_vals)
+                return
+            if isinstance(val, dict):
+                for item in val.values():
+                    _visit_value(item, names, seen_vals)
+                return
+            owner_cls = val if isinstance(val, type) else type(val)
+            if _skip_module(getattr(owner_cls, "__module__", None)):
+                return
+            inst_dict = getattr(val, "__dict__", None)
+            if isinstance(inst_dict, dict):
+                for name in names:
+                    if name in inst_dict:
+                        _visit_value(inst_dict[name], names, seen_vals)
+            for cls in owner_cls.__mro__:
+                if _skip_module(getattr(cls, "__module__", None)):
+                    continue
+                cls_dict = cls.__dict__
+                for name in names:
+                    if name in cls_dict:
+                        _visit_member(val, owner_cls, name, cls_dict[name], names, seen_vals)
+            if callable(val) and not isinstance(val, type):
+                call_fn = type(val).__call__
+                if isinstance(call_fn, types.FunctionType):
+                    _visit_callable(call_fn, bound_self=val)
+
+        def _visit_callable(fn: Any, *, bound_self: Any = None) -> None:
+            if isinstance(fn, functools.partial):
+                _visit_callable(fn.func)
+                target = fn.func.__func__ if isinstance(fn.func, types.MethodType) else fn.func
+                _, partial_attrs = (
+                    _extract_accesses(target.__code__) if isinstance(target, types.FunctionType) else ({}, set())
+                )
+                seen_partial: set[int] = set()
+                for item in (*fn.args, *fn.keywords.values()):
+                    _visit_value(item, partial_attrs, seen_partial)
+                return
+            if isinstance(fn, types.MethodType):
+                bound_self = fn.__self__
+                fn = fn.__func__
+            if not isinstance(fn, types.FunctionType):
+                if callable(fn) and not isinstance(fn, type):
+                    call_fn = type(fn).__call__
+                    if isinstance(call_fn, types.FunctionType):
+                        _visit_callable(call_fn, bound_self=fn)
+                return
+            if _skip_module(fn.__module__):
+                return
+            key = (id(fn), id(bound_self))
+            if key in seen_fns:
+                return
+            seen_fns.add(key)
+            global_chains, attr_names = _extract_accesses(fn.__code__)
+            seen_vals: set[int] = set()
+            globs = fn.__globals__
+            for root_name, chains in global_chains.items():
+                if root_name not in globs:
+                    continue
+                root_val = globs[root_name]
+                for chain in chains:
+                    _visit_chain(root_val, chain, attr_names, seen_vals)
+            if bound_self is not None:
+                _visit_value(bound_self, attr_names, seen_vals)
+            for default_val in fn.__defaults__ or ():
+                _visit_value(default_val, attr_names, seen_vals)
+            for default_val in (fn.__kwdefaults__ or {}).values():
+                _visit_value(default_val, attr_names, seen_vals)
+            for cell in fn.__closure__ or ():
                 try:
                     val = cell.cell_contents
                 except ValueError:
                     continue
-                if isinstance(val, kernel_type):
-                    _add_wp_module(getattr(val, "module", None))
-                else:
-                    _collect(val, 1)
+                _visit_value(val, attr_names, seen_vals)
 
-        def _collect(obj: Any, depth: int = 0) -> None:
-            if obj is None or isinstance(obj, bool | int | float | str | bytes | dict | set):
-                return
-            if isinstance(obj, kernel_type):
-                _add_wp_module(getattr(obj, "module", None))
-                return
-            oid = id(obj)
-            if oid in seen_ids:
-                return
-            seen_ids.add(oid)
-            if callable(obj) and (hasattr(obj, "__globals__") or hasattr(obj, "__func__")):
-                _collect_callable(obj)
+        def _collect_explicit(obj: Any) -> None:
             explicit = getattr(obj, "warp_modules", None)
             if isinstance(explicit, list | tuple | set | frozenset):
                 for entry in explicit:
@@ -404,26 +562,15 @@ class TickEngine:
                         _add_wp_module(wp.get_module(entry.__name__))
                     else:
                         _add_wp_module(entry)
-            _collect_module(getattr(obj, "__module__", None))
-            if depth >= 4:
-                return
-            if isinstance(obj, list | tuple):
-                for item in obj:
-                    _collect(item, depth + 1)
-                return
-            attrs = getattr(obj, "__dict__", None)
-            if attrs is not None:
-                for val in attrs.values():
-                    _collect(val, depth + 1)
 
         for seg in self.segments:
             if seg.kind != "device":
                 continue
             for st in seg.stages:
-                _collect(st.run)
+                _visit_callable(st.run)
                 owner = self.owners.get(id(st))
-                if owner is not None and owner is not self.physics:
-                    _collect(owner)
+                if owner is not None:
+                    _collect_explicit(owner)
 
         if found_modules:
             wp.force_load(device=wp.get_device(), modules=list(found_modules.values()))

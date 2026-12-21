@@ -26,8 +26,8 @@ so CI caches a peer's box by that one rule. A peer with such a store starts from
 the keyword ``clean`` among the run's values: then the peer empties it first. This folder itself holds the contract,
 :mod:`.containers`, the container peer every container peer subclasses and the image a peer builds from a
 folder, both public, :mod:`.pins`, which finds every peer's pin the same way, :mod:`.instance`, which claims
-the instance a run numbers its peers' ports from, :mod:`.files`, the files a run's peers read, and
-:mod:`.serial`, the serial link the run makes between two peers. The peers are the
+the instance a run numbers its peers' ports from, :mod:`.files`, the files a run's peers read,
+:mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`, the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, and the Micro XRCE-DDS agent, :mod:`.xrce_agent`.
 """
 
