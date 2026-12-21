@@ -28,7 +28,10 @@ echo "===== PLANT PARITY + TRAIN (concurrent, host, kitless, nexus-rl project) =
 # `uv sync --locked --project nexus-rl` installs Isaac Lab on the Newton backend from nexus-rl/uv.lock
 # (own venv, no container); a stale lock fails here instead of being re-locked. Both runs below then share
 # that environment and neither syncs it.
-( cd "$REPO" && uv sync --locked --project nexus-rl )
+( cd "$REPO" && uv sync --locked --project nexus-rl && (
+  uv run --no-sync --project nexus-rl python -c "import usdex.core; from pxr import Plug, Sdf, Usd, UsdGeom, UsdPhysics, Vt" 2>/dev/null ||
+  uv sync --locked --project nexus-rl --reinstall-package usd-exchange
+) )
 # The RL task and the core fly one plant: tests/examples/test_rl_plant_parity.py needs Isaac Lab, which only
 # the nexus-rl environment holds, so the core's suites skip it and this leg runs it. It reads nothing training
 # writes, so the two share the box.
