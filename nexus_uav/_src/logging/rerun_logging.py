@@ -1046,10 +1046,11 @@ class RerunRecordingSink:
                 block.append((key, path, getattr(h, "source", None), tuple(fields), arrays, per_world_arrays))
             if not block:
                 return
+            new_meta = {key: (path, source, [n for n, _ in fields]) for key, path, source, fields, _, _ in block}
             if self._recording is None:
-                self.show_recording(
-                    {key: (path, source, [n for n, _ in fields]) for key, path, source, fields, _, _ in block}
-                )
+                self.show_recording(new_meta)
+            elif any(k not in self._recording for k in new_meta):
+                self.show_recording({**self._recording, **new_meta})
             if self._writer is None:
                 self._writes = queue.Queue()
                 self._writer = threading.Thread(target=self._write_loop, name="rrd-write", daemon=True)

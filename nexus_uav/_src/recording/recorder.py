@@ -363,9 +363,17 @@ class Recorder:
         num_envs = int(signal.buffer.shape[0])
         width = int(np.prod(signal.buffer.shape[1:], dtype=int)) if signal.buffer.ndim > 1 else 1
         src = signal.buffer if signal.buffer.ndim == 1 else signal.buffer.flatten()
+        resolved_fields = _quantities(signal, width) if fields is None else fields
+        if fields is not None and wp.types.type_is_struct(signal.type):
+            struct_names = set(np.dtype(signal.type.numpy_dtype()).names or ())
+            unknown = [name for name, _ in fields if name not in struct_names]
+            if unknown:
+                raise ValueError(
+                    f"unknown structured field override {unknown!r}; expected subset of {sorted(struct_names)}"
+                )
         h = History(
             width,
-            _quantities(signal, width) if fields is None else fields,
+            resolved_fields,
             staging=self.staging,
             dtype=signal.type,
             num_envs=num_envs,

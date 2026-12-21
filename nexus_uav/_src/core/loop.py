@@ -258,6 +258,7 @@ class SessionRunner:
         self._sensor_meta: dict[int, dict] = {}
         self._loggables: list = []
         self._written = 0  # rows of every history written to the sink so far
+        self._written_keys: set[str] = set()  # history keys already flushed up to self._written
         self.engine.resolve_paths(on_new=self.add_loggable)
         # Live-RTF anchors, wall and sim: a rolling window the width of the ~1 s emission interval.
         self._rtf_wall_prev: float | None = None
@@ -317,13 +318,24 @@ class SessionRunner:
                     raise
                 logger.warning(f"forwarding frame {full} to recording sink failed ({exc})")
 
+    def _write_sink_block(self, start: int, stop: int | None) -> None:
+        """Flush ``[start, stop)`` to the active sink, backfilling ``[0, start)`` for any late-tapped histories."""
+        assert self.sink is not None and self.recorder is not None
+        histories = self.recorder.histories
+        if start > 0:
+            late = {k: h for k, h in histories.items() if k not in self._written_keys}
+            if late:
+                self.sink.write_block(late, 0, start)
+        self._written_keys.update(histories)
+        self.sink.write_block(histories, start, stop)
+
     def _flush_block(self, block: tuple[int, int] | None) -> None:
         """Write a drained recorder staging block to the active recording sink under held interrupts."""
         if block is not None and self.sink is not None and self._sink_started and self.recorder is not None:
             with hold_interrupts():
                 start = self._written
                 self._written = block[1]
-                self.sink.write_block(self.recorder.histories, start, block[1])
+                self._write_sink_block(start, block[1])
 
     def _begin_log(self, t) -> None:
         """Set the shared ``time`` timeline once at the start of each tick, right after the clock advances
@@ -392,7 +404,12 @@ class SessionRunner:
                     if pending > self._written:
                         start = self._written
                         self._written = pending
-                        self.sink.write_block(self.recorder.histories, start)  # the last block: the staged rows
+                        self._write_sink_block(start, None)  # the last block: the staged rows
+                    elif self._written > 0:
+                        late = {k: h for k, h in self.recorder.histories.items() if k not in self._written_keys}
+                        if late:
+                            self._written_keys.update(late)
+                            self.sink.write_block(late, 0, self._written)
                 except Exception as exc:
                     if suppress_errors:
                         logger.warning(f"flushing final recording block failed ({exc})")
@@ -784,6 +801,18 @@ class SessionRunner:
             self._record_rtf(count, t0, t_warm, steps_warm)
             prof.close()
             self.run_stats["profile"] = prof.stats()
+
+    def inject(
+        self,
+        path: str,
+        mode: str,
+        *,
+        bias: Any = None,
+        rate: Any = None,
+        value: Any = None,
+    ) -> None:
+        """Inject or clear a signal fault on ``path`` starting on the next tick."""
+        self.engine.inject(path, mode, bias=bias, rate=rate, value=value)
 
     def step(self) -> bool:
         """Advance the run one control tick, returning ``True`` if a tick ran or ``False`` when the run has

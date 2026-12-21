@@ -62,13 +62,10 @@ def _apply_value(
 ):
     """Apply ``ok``, ``off``, ``stuck``, or ``set`` on any non-timed device signal."""
     k = wp.tid()
-    if has_writer != 0:
-        clean[k] = buf[k]
     m = modes[slot]
-    if m == 0:
-        if has_writer == 0:
-            buf[k] = clean[k]
-    elif m == 1 or m == 2:
+    if has_writer != 0 or m == 0:
+        clean[k] = buf[k]
+    if m == 1 or m == 2:
         buf[k] = latched[k]
     elif m == 4:
         buf[k] = set_val[k]
@@ -85,15 +82,13 @@ def _apply_timed(
 ):
     """Apply ``ok``, ``off``, or ``stuck`` on any Warp struct with a ``time`` field."""
     k = wp.tid()
+    m = modes[slot]
     sample = buf[k]
-    if has_writer != 0:
+    if has_writer != 0 or m == 0:
         clean[k] = sample
     else:
         sample = clean[k]
-    m = modes[slot]
-    if m == 0 and has_writer == 0:
-        buf[k] = sample
-    elif m == 1:
+    if m == 1:
         buf[k] = latched[k]
     elif m == 2:
         out = latched[k]
@@ -115,15 +110,13 @@ def _apply_gps(
 ):
     """Apply ``ok``, ``off``, ``stuck``, or ``offset`` on a Global Positioning System (GPS) sample."""
     k = wp.tid()
+    m = modes[slot]
     sample = buf[k]
-    if has_writer != 0:
+    if has_writer != 0 or m == 0:
         clean[k] = sample
     else:
         sample = clean[k]
-    m = modes[slot]
-    if m == 0 and has_writer == 0:
-        buf[k] = sample
-    elif m == 1:
+    if m == 1:
         buf[k] = latched[k]
     elif m == 2:
         out = latched[k]
@@ -159,12 +152,10 @@ def _apply_float_value(
 ):
     """Apply ``ok``, ``off``, ``stuck``, ``offset``, or ``set`` on a scalar float device signal."""
     k = wp.tid()
-    if has_writer != 0:
-        clean[k] = buf[k]
     m = modes[slot]
-    if m == 0 and has_writer == 0:
-        buf[k] = clean[k]
-    elif m == 1 or m == 2:
+    if has_writer != 0 or m == 0:
+        clean[k] = buf[k]
+    if m == 1 or m == 2:
         buf[k] = latched[k]
     elif m == 3:
         dt = wp.max(wp.float64(0.0), sim_time[0] - t_start[0])
@@ -306,6 +297,7 @@ class _DeviceFaultSlot:
         self._bias: wp.array | None = None
         self._rate: wp.array | None = None
         self._set_val: wp.array | None = None
+        self._mode_code = FAULT_OK
 
         has_w = 1 if has_writer else 0
         base = (self.flat_buf, self.clean, self.latched, modes_flat, slot_index, has_w)
@@ -348,6 +340,11 @@ class _DeviceFaultSlot:
 
     def apply_parsed(self, parsed: ParsedFault, now: float) -> None:
         """Write checked fault parameters into device arrays."""
+        if not self.has_writer:
+            if self._mode_code == FAULT_OK and parsed.mode_code != FAULT_OK:
+                wp.copy(self.clean, self.flat_buf)
+            elif self._mode_code != FAULT_OK and parsed.mode_code == FAULT_OK:
+                wp.copy(self.flat_buf, self.clean)
         if parsed.mode_code == FAULT_OFFSET:
             assert self._bias is not None and self._rate is not None
             assert parsed.bias is not None and parsed.rate is not None
@@ -359,6 +356,7 @@ class _DeviceFaultSlot:
             self._set_val.assign(parsed.value)
         elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
             wp.copy(self.latched, self.clean)
+        self._mode_code = parsed.mode_code
 
 
 def _snapshot_host_value(value: Any) -> Any:
@@ -399,18 +397,18 @@ class _HostFaultSlot:
             self.clean_value = _snapshot_host_value(buf.value)
             self.clean_writes += 1
         if self.mode_code == FAULT_OK:
-            buf.value, buf.writes = self.clean_value, self.clean_writes
-            self._emitted_value = buf.value
+            buf.value, buf.writes = _snapshot_host_value(self.clean_value), self.clean_writes
+            self._emitted_value = self.clean_value
         elif self.mode_code == FAULT_OFF:
-            buf.value, buf.writes = self.latched_value, self.latched_writes
-            self._emitted_value = buf.value
+            buf.value, buf.writes = _snapshot_host_value(self.latched_value), self.latched_writes
+            self._emitted_value = self.latched_value
         elif self.mode_code == FAULT_STUCK:
             if self.latched_value is None:
                 if wrote and self.clean_value is not None:
                     self.latched_value = _snapshot_host_value(self.clean_value)
                     self.latched_writes = self.clean_writes
                     self._emitted_value = self.latched_value
-                    buf.value, buf.writes = self._emitted_value, self.clean_writes
+                    buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
                 else:
                     buf.value, buf.writes = None, self.latched_writes
             else:
@@ -421,7 +419,7 @@ class _HostFaultSlot:
                     and dataclasses.is_dataclass(self.latched_value)
                 ):
                     self._emitted_value = dataclasses.replace(self.latched_value, time=self.clean_value.time)
-                buf.value, buf.writes = self._emitted_value, self.clean_writes
+                buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
         self._last_out_writes = buf.writes
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:

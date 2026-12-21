@@ -1,0 +1,495 @@
+"""Tests for signal fault injection (`sim.inject` and `FaultTable`, #465) over Global Positioning System (GPS) and other signals."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import warp as wp
+
+import nexus_uav as nx
+from nexus_uav._src.core import Component, Loop
+from nexus_uav._src.core.clock import Clock
+from nexus_uav._src.core.faults import FAULT_OFF, FAULT_OFFSET, FAULT_OK, FAULT_SET, FAULT_STUCK
+from nexus_uav._src.core.interfaces import Stage
+from nexus_uav._src.core.schema import GpsSample, Image, ImuSample, PoseTwist
+from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.recording import Recorder
+
+
+@wp.kernel
+def _write_gps_sample(
+    time: wp.array(dtype=wp.float64),
+    step_out: wp.array(dtype=wp.int32),
+    out: wp.array(dtype=GpsSample),
+    period_ticks: int,
+):
+    c = step_out[0]
+    step_out[0] = c + 1
+    if period_ticks > 1 and (c % period_ticks) != 0:
+        return
+    t = time[0]
+    s = GpsSample()
+    s.time = t
+    s.lat = wp.float64(47.0) + t * wp.float64(1e-4)
+    s.lon = wp.float64(-122.0)
+    s.alt = wp.float64(100.0) + t * wp.float64(2.0)
+    s.velocity = wp.vec3(1.0, 2.0, -0.5)
+    s.ground_speed = wp.sqrt(5.0)
+    s.fix_type = 3
+    out[0] = s
+
+
+@wp.kernel
+def _write_imu_sample(time: wp.array(dtype=wp.float64), out: wp.array(dtype=ImuSample)):
+    t = time[0]
+    s = ImuSample()
+    s.time = t
+    s.accel = wp.vec3(wp.float32(t), 0.0, -9.81)
+    s.gyro = wp.vec3(0.0, wp.float32(wp.float64(2.0) * t), 0.0)
+    out[0] = s
+
+
+@wp.kernel
+def _write_pose(time: wp.array(dtype=wp.float64), out: wp.array(dtype=PoseTwist)):
+    t = time[0]
+    p = PoseTwist()
+    p.position = wp.vec3(0.0, 0.0, wp.float32(wp.float64(10.0) + t))
+    p.orientation = wp.quat_identity()
+    p.linear_velocity = wp.vec3(0.0, 0.0, 1.0)
+    p.angular_velocity = wp.vec3(0.0, 0.0, 0.0)
+    out[0] = p
+
+
+@wp.kernel
+def _scale_bus(bus: wp.array(dtype=wp.float32), out: wp.array(dtype=wp.float32)):
+    out[0] = bus[0] * wp.float32(0.5)
+
+
+class _StubPhysics:
+    base_body = "body"
+    num_envs = 1
+
+    def __init__(self) -> None:
+        self.time = Signal("time", wp.float64, shape=(1,))
+        self.body = Signal("body/body", PoseTwist, shape=(1,))
+
+    def reset(self):
+        return object()
+
+    def stages(self) -> list[Stage]:
+        return [
+            Stage("clear", "device", lambda _tick: None),
+            Stage("step", "device", lambda _tick: None),
+            Stage(
+                "state",
+                "device",
+                lambda _tick: wp.launch(_write_pose, dim=1, inputs=(self.time.buffer, self.body.buffer)),
+                reads=(self.time,),
+                writes=(self.body,),
+            ),
+        ]
+
+
+class _FakeGps(Component):
+    name = "gps"
+
+    def __init__(self, *, period_ticks: int = 1) -> None:
+        self.period_ticks = period_ticks
+        self.time = Signal("time", wp.float64, shape=(1,))
+        self.out = Signal("gps", GpsSample, shape=(1,))
+        self._steps = wp.zeros(1, dtype=wp.int32)
+
+    def stages(self) -> list[Stage]:
+        return [
+            Stage(
+                "gps",
+                "device",
+                lambda _tick: wp.launch(
+                    _write_gps_sample,
+                    dim=1,
+                    inputs=(self.time.buffer, self._steps, self.out.buffer, self.period_ticks),
+                ),
+                reads=(self.time,),
+                writes=(self.out,),
+            )
+        ]
+
+
+class _FakeImu(Component):
+    name = "imu"
+
+    def __init__(self) -> None:
+        self.time = Signal("time", wp.float64, shape=(1,))
+        self.out = Signal("imu", ImuSample, shape=(1,))
+
+    def stages(self) -> list[Stage]:
+        return [
+            Stage(
+                "imu",
+                "device",
+                lambda _tick: wp.launch(_write_imu_sample, dim=1, inputs=(self.time.buffer, self.out.buffer)),
+                reads=(self.time,),
+                writes=(self.out,),
+            )
+        ]
+
+
+class _FakeEsc(Component):
+    name = "esc"
+
+    def __init__(self, bus_voltage: float = 22.2) -> None:
+        self.bus_voltage = Signal(
+            "bus_voltage",
+            wp.float32,
+            shape=(1,),
+            default=np.array([bus_voltage], dtype=np.float32),
+        )
+        self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+    def stages(self) -> list[Stage]:
+        return [
+            Stage(
+                "esc",
+                "device",
+                lambda _tick: wp.launch(_scale_bus, dim=1, inputs=(self.bus_voltage.buffer, self.voltage.buffer)),
+                reads=(self.bus_voltage,),
+                writes=(self.voltage,),
+            )
+        ]
+
+
+class _FakeCamera(Component):
+    name = "cam"
+
+    def __init__(self) -> None:
+        self.out = Signal("camera", Image)
+        self._count = 0
+
+    def stages(self) -> list[Stage]:
+        def _run(tick) -> None:
+            self._count += 1
+            frame = np.full((2, 2, 3), self._count, dtype=np.uint8)
+            self.out.write(Image(time=float(tick.t.sim_time), pixels=frame))
+
+        return [Stage("cam", "host", _run, writes=(self.out,))]
+
+
+class _NoopController(Component):
+    name = "ctrl"
+
+    def __init__(self) -> None:
+        self.controls = Signal("controls", wp.float32, shape=(1, 1))
+
+    def stages(self) -> list[Stage]:
+        return [Stage("ctrl", "device", lambda _tick: None, writes=(self.controls,))]
+
+
+def _make_sim(
+    *,
+    gps_period: int = 1,
+    camera: bool = False,
+    staging: int | None = None,
+    sink: object | None = None,
+    extra_sensors: list[Component] | None = None,
+) -> nx.Sim:
+    sensors: list[Component] = [_FakeGps(period_ticks=gps_period), _FakeImu()]
+    if camera:
+        sensors.append(_FakeCamera())
+    if extra_sensors:
+        sensors.extend(extra_sensors)
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        commands=[_FakeEsc()],
+        sensors=sensors,
+        controllers=[_NoopController()],
+        recorder=Recorder() if staging is None else Recorder(staging=staging),
+        sink=sink,
+    )
+    return nx.Sim._from_loop(loop)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_gps_offset_stuck_after_offset_off_and_ok_on_rate_decimated_sensor() -> None:
+    """Rate-decimated GPS applies bias+rate without double-applying, latches clean on stuck, freezes time on off."""
+    gps_path = "vehicle/sensors/gps/gps"
+    with _make_sim(gps_period=2) as sim:
+        sim.start()
+        assert "faults/active" not in sim  # zero recorder overhead before first fault
+
+        # Step a few clean ticks first.
+        sim.step()
+        sim.step()
+        clean_before = sim.read(gps_path)
+        t_inject = sim.time
+
+        # Offset with constant bias + linear altitude drift rate.
+        sim.inject(gps_path, "offset", bias={"alt": 5.0}, rate={"alt": -1.0})
+        assert "faults/active" in sim
+        sim.step()  # tick where GPS might or might not be due
+        sim.step()  # next due tick guaranteed within 2 steps
+        s1 = sim.read(gps_path)
+        expected_alt = 100.0 + 2.0 * s1.time + 5.0 - 1.0 * max(0.0, s1.time - t_inject)
+        assert s1.alt == pytest.approx(expected_alt, abs=1e-5)
+
+        # Non-due tick must not double-apply the bias.
+        sim.step()
+        s2 = sim.read(gps_path)
+        expected_alt_2 = 100.0 + 2.0 * s2.time + 5.0 - 1.0 * max(0.0, s2.time - t_inject)
+        assert s2.alt == pytest.approx(expected_alt_2, abs=1e-5)
+
+        # Switching offset -> stuck latches the clean sample, not the offset one, and advances time.
+        clean_alt_at_latch = 100.0 + 2.0 * s2.time
+        sim.inject(gps_path, "stuck")
+        sim.step()
+        sim.step()
+        s_stuck = sim.read(gps_path)
+        assert s_stuck.time > s2.time
+        assert s_stuck.alt == pytest.approx(clean_alt_at_latch, abs=1e-5)
+
+        # Off holds both values and sample time frozen.
+        sim.inject(gps_path, "off")
+        sim.step()
+        frozen_t = sim.read(gps_path).time
+        sim.step()
+        sim.step()
+        s_off = sim.read(gps_path)
+        assert s_off.time == pytest.approx(frozen_t, abs=1e-9)
+
+        # Mode 'ok' restores clean live samples immediately.
+        sim.inject(gps_path, "ok")
+        sim.step()
+        sim.step()
+        s_ok = sim.read(gps_path)
+        assert s_ok.time > frozen_t
+        assert s_ok.alt == pytest.approx(100.0 + 2.0 * s_ok.time, abs=1e-5)
+
+        # Fault history is row-aligned from tick 0 through the end of the run.
+        fault_rows = sim["faults/active"].history()
+        body_rows = sim["vehicle/body/body"].history()
+        assert len(fault_rows) == len(body_rows)
+        modes = fault_rows[gps_path]
+        assert modes[0] == FAULT_OK
+        assert FAULT_OFFSET in modes
+        assert FAULT_STUCK in modes
+        assert FAULT_OFF in modes
+        assert modes[-1] == FAULT_OK
+        assert clean_before.alt == pytest.approx(100.0 + 2.0 * clean_before.time, abs=1e-5)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_unwritten_defaulted_input_bus_voltage_set_and_restore() -> None:
+    """An unwritten defaulted input (ESC bus_voltage) switches to 0 V and restores cleanly."""
+    bus_path = "vehicle/commands/esc/bus_voltage"
+    volt_path = "vehicle/commands/esc/voltage"
+    with _make_sim() as sim:
+        sim.start()
+        assert float(sim.read(volt_path)) == pytest.approx(11.1, abs=1e-4)
+
+        sim.inject(bus_path, "set", value=0.0)
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(0.0, abs=1e-6)
+        assert float(sim.read(volt_path)) == pytest.approx(0.0, abs=1e-6)
+
+        sim.inject(bus_path, "ok")
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(22.2, abs=1e-4)
+        assert float(sim.read(volt_path)) == pytest.approx(11.1, abs=1e-4)
+
+        fault_modes = sim["faults/active"].history()[bus_path]
+        assert FAULT_SET in fault_modes and fault_modes[-1] == FAULT_OK
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_host_camera_signal_off_and_stuck() -> None:
+    """Host signals (camera frames) support off (suppress writes) and stuck (frozen pixels, fresh time)."""
+    cam_path = "vehicle/sensors/cam/camera"
+    with _make_sim(camera=True) as sim:
+        sim.start()
+        sim.step()
+        f1 = sim.read(cam_path)
+        assert f1 is not None
+        val1 = int(f1.pixels[0, 0, 0])
+
+        sim.inject(cam_path, "stuck")
+        sim.step()
+        f_stuck = sim.read(cam_path)
+        assert f_stuck.time > f1.time
+        assert int(f_stuck.pixels[0, 0, 0]) == val1
+
+        sim.inject(cam_path, "off")
+        sim.step()
+        f_off_a = sim.read(cam_path)
+        sim.step()
+        f_off_b = sim.read(cam_path)
+        assert f_off_b.time == pytest.approx(f_off_a.time, abs=1e-9)
+        assert int(f_off_b.pixels[0, 0, 0]) == int(f_off_a.pixels[0, 0, 0])
+
+        sim.inject(cam_path, "ok")
+        sim.step()
+        f_ok = sim.read(cam_path)
+        assert f_ok.time > f_off_b.time
+        assert int(f_ok.pixels[0, 0, 0]) > val1
+
+        # Mutating a published stuck frame's pixel buffer in place must not corrupt the private latch.
+        sim.inject(cam_path, "stuck")
+        sim.step()
+        published = sim.read(cam_path)
+        orig_val = int(published.pixels[0, 0, 0])
+        published.pixels.fill(255)
+        sim.step()
+        assert int(sim.read(cam_path).pixels[0, 0, 0]) == orig_val
+
+        # Cleared writerless signals preserve host Signal.write updates across ticks and future faults.
+        bus_path = "vehicle/commands/esc/bus_voltage"
+        sim.inject(bus_path, "set", value=10.0)
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(10.0, abs=1e-5)
+        sim.inject(bus_path, "ok")
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(22.2, abs=1e-5)
+        sim._orch.engine.signals[bus_path].write(np.array([20.0], dtype=np.float32))
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(20.0, abs=1e-5)
+        sim.inject(bus_path, "offset", bias=-2.0)
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(18.0, abs=1e-5)
+        sim.inject(bus_path, "ok")
+        sim.step()
+        assert float(sim.read(bus_path)) == pytest.approx(20.0, abs=1e-5)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_inject_errors_unknown_path_plant_truth_and_unsupported_mode() -> None:
+    """Unknown paths raise KeyError, plant truth raises ValueError, unsupported modes raise TypeError naming the type."""
+    with _make_sim(camera=True) as sim:
+        sim.start()
+        with pytest.raises(KeyError):
+            sim.inject("vehicle/sensors/missing/gps", "off")
+        with pytest.raises(ValueError, match="plant truth"):
+            sim.inject("vehicle/body/body", "off")
+        with pytest.raises(ValueError, match="unknown fault mode"):
+            sim.inject("vehicle/sensors/imu/imu", "explode")
+        with pytest.raises(TypeError, match="ImuSample"):
+            sim.inject("vehicle/sensors/imu/imu", "set", value=1.0)
+        with pytest.raises(TypeError, match="ImuSample"):
+            sim.inject("vehicle/sensors/imu/imu", "offset", bias={"accel": 1.0})
+        with pytest.raises(TypeError, match="Image"):
+            sim.inject("vehicle/sensors/cam/camera", "offset", bias=1.0)
+        with pytest.raises(ValueError, match="bogus"):
+            sim.inject("vehicle/sensors/gps/gps", "offset", rate={"bogus": 1.0})
+        # Failed injections never mutate the ring or tap faults/active.
+        assert "faults/active" not in sim
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_clock_wired_defaulted_input_is_not_injectable() -> None:
+    """Clock buffers stay in ``written_buffers`` so a defaulted ``time`` input can't mutate the run clock."""
+
+    class _ClockReader(Component):
+        name = "reader"
+
+        def __init__(self) -> None:
+            self.time = Signal("time", wp.float64, shape=(1,), default=np.array([0.0], dtype=np.float64))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("reader", "device", lambda _tick: None, reads=(self.time,))]
+
+    with _make_sim(extra_sensors=[_ClockReader()]) as sim:
+        sim.start()
+        with pytest.raises(KeyError):
+            sim.inject("vehicle/sensors/reader/time", "set", value=99.0)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_late_fault_after_block_drain_flushes_all_rows_and_updates_rerun_blueprint(tmp_path) -> None:
+    """First fault after a drained staging block writes rows ``[0, N)`` to the sink and updates the blueprint."""
+    pytest.importorskip("rerun")
+    from rerun.chunk import RrdReader
+
+    from nexus_uav._src.logging.rerun_logging import RerunRecordingSink
+
+    rrd_path = tmp_path / "late_fault.rrd"
+    sink = RerunRecordingSink(record_to_rrd=str(rrd_path), serve=False)
+    gps_path = "vehicle/sensors/gps/gps"
+    with _make_sim(staging=4, sink=sink) as sim:
+        sim.start()
+        # Step past block 0 drain (staging=4) so self._written > 0 before the first fault.
+        for _ in range(5):
+            sim.step()
+        assert sim._orch._written >= 4
+        sim.inject(gps_path, "off")
+        for _ in range(3):
+            sim.step()
+        total_rows = len(sim[gps_path].history())
+        assert len(sim["faults/active"].history()) == total_rows
+
+    assert sink._recording is not None and "faults/active" in sink._recording
+    entity = f"/sim/faults/active/{gps_path}"
+    written_rows = sum(
+        chunk.num_rows
+        for chunk in RrdReader(str(rrd_path)).stream()
+        if chunk.entity_path == entity and not chunk.is_static
+    )
+    assert written_rows == total_rows
+
+
+@pytest.mark.gpu
+def test_mid_run_cuda_graph_recapture_multi_segment_bus_and_host_camera() -> None:
+    """On CUDA, first inject re-captures only changed segments, preserving untouched graphs, bus defaults, and host cameras."""
+    gps_path = "vehicle/sensors/gps/gps"
+    bus_path = "vehicle/commands/esc/bus_voltage"
+    cam_path = "vehicle/sensors/cam/camera"
+    with wp.ScopedDevice("cuda"):
+        with _make_sim(camera=True) as sim:
+            sim.start()
+            assert sim._orch.engine.captured
+            assert len([g for g in (sim._orch.engine.graphs or ()) if g is not None]) >= 2
+            sim.step()
+            sim.step()
+
+            sim.inject(gps_path, "offset", bias={"alt": 10.0})
+            graphs_after_gps = list(sim._orch.engine.graphs or ())
+            sim.step()
+            s1 = sim.read(gps_path)
+            assert s1.alt == pytest.approx(100.0 + 2.0 * s1.time + 10.0, abs=1e-4)
+
+            # Updating offset or switching to off/ok must reuse the exact same captured graph objects.
+            sim.inject(gps_path, "offset", bias={"alt": -3.0})
+            assert list(sim._orch.engine.graphs or ()) == graphs_after_gps
+            sim.step()
+            s2 = sim.read(gps_path)
+            assert s2.alt == pytest.approx(100.0 + 2.0 * s2.time - 3.0, abs=1e-4)
+
+            # Faulting an unwritten defaulted input in segment 0 preserves the untouched second device segment.
+            sim.inject(bus_path, "set", value=12.0)
+            graphs_after_bus = list(sim._orch.engine.graphs or ())
+            assert graphs_after_bus[-1] is graphs_after_gps[-1]
+            sim.step()
+            assert float(sim.read("vehicle/commands/esc/voltage")) == pytest.approx(6.0, abs=1e-4)
+            sim.inject(bus_path, "ok")
+            sim.step()
+            assert float(sim.read("vehicle/commands/esc/voltage")) == pytest.approx(11.1, abs=1e-4)
+
+            # Host camera stuck/off/ok on CUDA preserves the captured device graphs.
+            f_live = sim.read(cam_path)
+            sim.inject(cam_path, "stuck")
+            sim.step()
+            f_stuck = sim.read(cam_path)
+            assert f_stuck.time > f_live.time
+            assert int(f_stuck.pixels[0, 0, 0]) == int(f_live.pixels[0, 0, 0])
+            sim.inject(cam_path, "ok")
+            sim.step()
+            assert int(sim.read(cam_path).pixels[0, 0, 0]) > int(f_live.pixels[0, 0, 0])
+
+            sim.inject(gps_path, "off")
+            sim.step()
+            t_frozen = sim.read(gps_path).time
+            sim.step()
+            assert sim.read(gps_path).time == pytest.approx(t_frozen, abs=1e-9)
+
+            sim.inject(gps_path, "ok")
+            sim.step()
+            s_ok = sim.read(gps_path)
+            assert s_ok.time > t_frozen
+            assert s_ok.alt == pytest.approx(100.0 + 2.0 * s_ok.time, abs=1e-4)
