@@ -48,6 +48,7 @@ _GLOBAL_TRIGGERS = frozenset(
         ".github/workflows/ci.yml",
         ".github/workflows/gpu-runner.yml",
         "scripts/ci/ci_scope.py",
+        "scripts/ci/discover_aws_runner_config.py",
     }
 )
 
@@ -67,6 +68,7 @@ _CPU_SITL_PREFIXES = (
     "nexus_uav/_src/scene/",
     "nexus_uav/_src/usd/",
     "nexus_uav/_src/vehicle/",
+    "nexus_uav/examples/controllers/px4/",
     "tests/peers/px4_sitl/",
 )
 _CPU_SITL_EXACT = frozenset(
@@ -76,12 +78,14 @@ _CPU_SITL_EXACT = frozenset(
         "nexus_uav/sdk.py",
         "nexus_uav/_src/diagnostics.py",
         "nexus_uav/_src/transform.py",
+        "nexus_uav/examples/_lib/origin.py",
         "scripts/assets/author_quad_vehicle.py",
         "scripts/ci/px4_image_cache.sh",
         "tests/conftest.py",
         "tests/assets/test_quad_vehicle.py",
         "tests/peers/test_container_peer.py",
         "tests/usd/sensor_vehicle.py",
+        "tests/vehicle/quad.py",
     }
 )
 
@@ -149,6 +153,10 @@ _GPU_RL_EXACT = frozenset(
         "nexus_uav/_src/transform.py",
         "tests/examples/test_rl_plant_parity.py",
         "tests/examples/test_rl_rotor_chain.py",
+        "tests/usd/sensor_vehicle.py",
+        "tests/usd/fixture_scene.usda",
+        "tests/usd/fixture_vehicle.usda",
+        "scripts/ci/evaluate_examples.py",
         "scripts/ci/run_rl_example.sh",
         "scripts/ci/check_rl_stats.py",
     }

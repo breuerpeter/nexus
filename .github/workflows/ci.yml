@@ -36,6 +36,7 @@ jobs:
   scope:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -79,9 +80,9 @@ jobs:
           elif [ "$EVENT_NAME" = "push" ]; then
             # Diff against the last successful main ci.yml push run so a queued push replaced by concurrency
             # never drops its Tier 1/2 coverage, while a docs-only benchmark refresh skips GPU legs cleanly.
-            last_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)
+            last_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')
             if [ -n "$last_ok" ] && git merge-base --is-ancestor "$last_ok" "$SHA" 2>/dev/null; then
-              git diff --name-only --no-renames "$last_ok" "$SHA" > "$RUNNER_TEMP/changed"
+              git -c core.quotepath=false diff --name-only --no-renames "$last_ok" "$SHA" > "$RUNNER_TEMP/changed"
               plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed" --base-ref "$last_ok" --repo-root "$GITHUB_WORKSPACE")
             else
               plan=$(python3 scripts/ci/ci_scope.py --all)
@@ -250,6 +251,11 @@ jobs:
         run: |
           bash scripts/ci/px4_image_cache.sh load
           uv run --locked python -c "from nexus_uav._src.peers.px4_sitl.runner import prepare; prepare()"
+          # Keep only the active PX4 tree so weekly pin bumps never accumulate multiple ~2 GB checkouts.
+          pin_sha=$(head -n 1 nexus_uav/_src/peers/px4_sitl/pin.ref | cut -d@ -f2)
+          if [ -n "$pin_sha" ] && [ -d "$HOME/.cache/nexus/px4_sitl" ]; then
+            find "$HOME/.cache/nexus/px4_sitl" -mindepth 1 -maxdepth 1 ! -name "$pin_sha" -exec rm -rf {} +
+          fi
           bash scripts/ci/px4_image_cache.sh save
       - name: Run PX4 SITL tests on CPU
         run: >-

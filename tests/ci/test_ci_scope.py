@@ -183,14 +183,38 @@ def test_non_python_test_fixtures_trigger_consumer_legs() -> None:
         assert scope.cpu_sitl is True
 
 
+def test_px4_example_helpers_and_mission_plan_trigger_cpu_sitl() -> None:
+    """Example mission, warning, and origin helpers imported by PX4 SITL tests trigger cpu-sitl."""
+    for path in (
+        "nexus_uav/examples/_lib/origin.py",
+        "nexus_uav/examples/controllers/px4/box.plan",
+        "nexus_uav/examples/controllers/px4/mission.py",
+        "nexus_uav/examples/controllers/px4/log_warnings.py",
+        "tests/vehicle/quad.py",
+    ):
+        assert ci_scope.plan_scope([path]).cpu_sitl is True, f"{path} missed cpu_sitl"
+
+
+def test_rl_parity_fixtures_and_eval_script_trigger_gpu_rl() -> None:
+    """USD test fixtures and the example evaluator used by run_rl_example.sh trigger gpu-rl."""
+    for path in (
+        "tests/usd/sensor_vehicle.py",
+        "tests/usd/fixture_scene.usda",
+        "tests/usd/fixture_vehicle.usda",
+        "scripts/ci/evaluate_examples.py",
+    ):
+        assert ci_scope.plan_scope([path]).gpu_rl is True, f"{path} missed gpu_rl"
+
+
 def test_packaging_and_workflow_triggers_enable_all_legs() -> None:
-    """Dependency lock, planner, and CI workflow edits trigger every Tier 1 and Tier 2 leg."""
+    """Dependency lock, planner, runner discovery, and CI workflow edits trigger every Tier 1 and Tier 2 leg."""
     for trigger in (
         "pyproject.toml",
         "uv.lock",
         ".github/workflows/ci.yml",
         ".github/workflows/gpu-runner.yml",
         "scripts/ci/ci_scope.py",
+        "scripts/ci/discover_aws_runner_config.py",
     ):
         scope = ci_scope.plan_scope([trigger])
         assert scope == ci_scope.Scope(
@@ -202,23 +226,62 @@ def test_packaging_and_workflow_triggers_enable_all_legs() -> None:
         )
 
 
-def test_cpu_only_tests_do_not_trigger_gpu_or_sitl() -> None:
+def test_cpu_only_tests_do_not_trigger_gpu_or_sitl(tmp_path: Path) -> None:
     """Editing CPU-only tests never spins up a paid GPU runner or CPU SITL."""
-    for path in (
-        "tests/suite/test_layout.py",
-        "tests/suite/test_tools.py",
-        "tests/api/test_sim.py",
-        "tests/examples/test_pid.py",
-        "tests/ci/test_ci_scope.py",
+    for rel in (
+        "tests/suite/test_cpu_sample.py",
+        "tests/api/test_cpu_sample.py",
+        "tests/examples/test_cpu_sample.py",
+        "tests/ci/test_cpu_sample.py",
     ):
-        scope = ci_scope.plan_scope([path])
+        file = tmp_path / rel
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("def test_plain():\n    assert True\n", encoding="utf-8")
+        scope = ci_scope.plan_scope([rel], repo_root=tmp_path)
         assert scope == ci_scope.Scope(
             cpu_pytest=True,
             cpu_sitl=False,
             gpu_pytest=False,
             gpu_rl=False,
             gpu_examples=False,
-        ), f"CPU-only test {path} unexpectedly triggered heavy legs: {scope}"
+        ), f"CPU-only test {rel} unexpectedly triggered heavy legs: {scope}"
+
+
+def test_unicode_paths_from_git_diff_plan_accurately(tmp_path: Path) -> None:
+    """Unquoted UTF-8 paths from ``git -c core.quotepath=false diff`` plan docs and GPU tests accurately."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    base = tmp_path / "README.md"
+    base.write_text("# Base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+
+    doc_file = tmp_path / "docs" / "café.md"
+    doc_file.parent.mkdir(parents=True)
+    doc_file.write_text("# Café\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "doc"], cwd=tmp_path, check=True)
+    doc_diff = subprocess.check_output(
+        ["git", "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "HEAD~1", "HEAD"],
+        cwd=tmp_path,
+        text=True,
+    ).splitlines()
+    assert doc_diff == ["docs/café.md"]
+    assert ci_scope.plan_scope(doc_diff, repo_root=tmp_path).cpu_pytest is False
+
+    gpu_file = tmp_path / "tests" / "api" / "test_café.py"
+    gpu_file.parent.mkdir(parents=True)
+    gpu_file.write_text("import pytest\n\n@pytest.mark.gpu\ndef test_u():\n    pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "gpu"], cwd=tmp_path, check=True)
+    gpu_diff = subprocess.check_output(
+        ["git", "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "HEAD~1", "HEAD"],
+        cwd=tmp_path,
+        text=True,
+    ).splitlines()
+    assert gpu_diff == ["tests/api/test_café.py"]
+    assert ci_scope.plan_scope(gpu_diff, repo_root=tmp_path).gpu_pytest is True
 
 
 def test_imported_mark_alias_in_ci_tests_is_detected(tmp_path: Path) -> None:
