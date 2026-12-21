@@ -973,6 +973,7 @@ def test_substep_role_ordering_preserves_multistage_component_order() -> None:
     assert cmd_names == ["write_w0", "write_w1", "aggregate", "apply"]
 
 
+@pytest.mark.xdist_group("px4_ports")
 @pytest.mark.usefixtures("warp_cpu")
 def test_px4_schema_accepts_explicit_battery_input_relationships_in_usd(tmp_path) -> None:
     """``NexusPx4API_1`` authors ``nexus:inputs:bus_voltage`` (and companion signals) to select one pack in a two-pack vehicle."""

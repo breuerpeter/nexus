@@ -166,8 +166,12 @@ def test_holding_udp_14280_marks_px4_instance_0_busy_and_claims_instance_1(monke
     holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     holder.bind(("0.0.0.0", PAYLOAD_PORT))
     try:
+        from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
         assert Px4Sitl.instance_free(0) is False
         assert Px4Sitl.instance_free(1) is True
+        assert Px4Fake.instance_free(0) is False
+        assert Px4Fake.instance_free(1) is True
         with claim_instance([Px4Sitl]) as claimed:
             assert isinstance(claimed, InstanceClaim)
             assert claimed.instance == 1

@@ -36,7 +36,7 @@ except ImportError as exc:
 from nexus_uav._src.core.ports import PortMap
 
 from . import HIL_PORT, bind_serial_slots, checkout, has_declared_battery, parse_params
-from .instance import hil_free
+from .instance import hil_free, payload_free
 
 HOVER = 0.5
 # The mode of each answer: an armed PX4 in a custom mode, so the controller takes the command and not no output.
@@ -62,7 +62,11 @@ class Px4Fake:
     name = checkout.NAME
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
-    instance_free = staticmethod(hil_free)
+
+    @staticmethod
+    def instance_free(instance: int) -> bool:
+        """Whether ``instance`` is free for the fake: no process holds its HIL or onboard payload port."""
+        return hil_free(instance) and payload_free(instance)
 
     @classmethod
     def from_usd(cls, ctx, attrs):
