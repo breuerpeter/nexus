@@ -12,6 +12,7 @@ import pathlib
 from dataclasses import dataclass
 from typing import Any
 
+from nexus_uav._src.usd import peer_names
 from nexus_uav._src.usd.reader import ROLES, StageData, read_declarations, roles
 
 from .registry import Registry
@@ -99,13 +100,18 @@ def resolve_declarations(
     """
     if registry is None:
         registry = Registry()
+    known_peer_schemas = peer_names() if only_roles is not None else {}
     components, peers = [], []
     for prim, schema, kwargs in read_declarations(source):
         if skip_schemas and schema in skip_schemas:
             continue
         stated = roles(schema)
-        if only_roles is not None and not any(role in only_roles for role in stated):
-            continue
+        if only_roles is not None:
+            if stated:
+                if not any(role in only_roles for role in stated):
+                    continue
+            elif schema in known_peer_schemas:
+                continue
         cls = registry.resolve(schema)
         if cls is None:
             raise ValueError(f"{prim}: no class claims {schema}; map it with register or a nexus.registry entry point")

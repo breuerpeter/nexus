@@ -33,12 +33,14 @@ def test_base_dependencies_omit_px4_rerun_s3_rtx_and_policy_extras():
     assert {"pymavlink", "docker"}.issubset(extras["px4"])
     assert {"rerun-sdk", "ulog-rrd"}.issubset(extras["rerun"])
     assert any(dep.lower() == "nexus-uav[px4]" for dep in project["optional-dependencies"]["replay"])
-    assert any(dep.lower() == "nexus-uav[rerun]" for dep in project["optional-dependencies"]["examples"])
+    for extra_name in ("examples", "policy", "acados"):
+        assert any(dep.lower() == "nexus-uav[rerun]" for dep in project["optional-dependencies"][extra_name])
 
 
 def test_missing_docker_client_names_px4_extra(monkeypatch, tmp_path):
-    """Container helpers without Docker installed raise ``RuntimeError`` naming ``nexus-uav[px4]``."""
+    """Container helpers and PX4 peer startup without Docker raise ``RuntimeError`` naming ``nexus-uav[px4]``."""
     import nexus_uav._src.peers.containers as containers
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
 
     monkeypatch.setattr(containers, "_client", None)
     monkeypatch.setitem(sys.modules, "docker", None)
@@ -55,17 +57,47 @@ def test_missing_docker_client_names_px4_extra(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
         containers.ensure_image(tmp_path, "example")
 
+    peer = Px4Sitl(airframe="astro_max", pin=None, instance=0, log_dir=tmp_path / "run")
+    assert peer.errors() == []
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        peer._clear_leftovers()
 
-def test_missing_rerun_names_rerun_extra(monkeypatch):
-    """Importing ``rerun_logging`` without Rerun installed raises ``RuntimeError`` naming ``nexus-uav[rerun]``."""
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_missing_rerun_names_rerun_extra(monkeypatch, tmp_path):
+    """Importing ``RerunRecordingSink`` stays clean without Rerun, while using or launching recording fails loudly."""
+    import nexus_uav as nx
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from tests.usd import sensor_vehicle as sv
+
     monkeypatch.setitem(sys.modules, "rerun", None)
+    monkeypatch.setitem(sys.modules, "rerun.blueprint", None)
+    monkeypatch.setitem(sys.modules, "rerun.archetypes", None)
     monkeypatch.delitem(sys.modules, "nexus_uav._src.logging.rerun_logging", raising=False)
 
+    # Every public export resolves on a base install without rerun-sdk.
+    for name in nx.__all__:
+        assert getattr(nx, name) is not None
+
+    rerun_logging = importlib.import_module("nexus_uav._src.logging.rerun_logging")
     with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
-        importlib.import_module("nexus_uav._src.logging.rerun_logging")
+        rerun_logging.RerunRecordingSink()
+
+    # Explicitly requesting recording propagates MissingExtraError instead of silently skipping the recording.
+    launch = LaunchConfig.from_dict(
+        {
+            "vehicle": str(sv.vehicle(tmp_path)),
+            "scene": sv.SCENE,
+            "runtime": {"device": "cpu"},
+            "output": {"log": True},
+        }
+    )
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+        L.build_from_launch(launch, components=sv.components(), run_dir=tmp_path / "run")
 
 
-def test_missing_pymavlink_names_px4_extra(monkeypatch):
+def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
     """Importing ``offboard`` without ``pymavlink`` installed raises ``RuntimeError`` naming ``nexus-uav[px4]``."""
     monkeypatch.setitem(sys.modules, "pymavlink", None)
     monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.offboard", raising=False)
@@ -85,12 +117,23 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch):
 
     from nexus_uav._src.build.assembly import ELEMENT_ROLES
     from nexus_uav._src.core.components import resolve_components
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.vehicle.sensors.declared import sensor_specs
 
     element_specs = resolve_components(sv.BASE, only_roles=frozenset(ELEMENT_ROLES))
     assert element_specs
     assert all(spec.role in ELEMENT_ROLES for spec in element_specs)
     assert isinstance(sensor_specs(sv.BASE), list)
+
+    # Role-scoped resolution still rejects malformed non-peer schemas that state no role.
+    class _NoRoleComp(Component):
+        def stages(self) -> list[Stage]:
+            return []
+
+    bad_vehicle = sv.vehicle(tmp_path, body=sv.prim("Bad", "StandInNoRoleAPI"))
+    with pytest.raises(ValueError, match="states no role"):
+        sensor_specs(bad_vehicle, Registry({"StandInNoRoleAPI": _NoRoleComp}))
 
 
 def test_public_sdk_and_rollout_import_without_optional_extras():

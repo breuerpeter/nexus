@@ -295,6 +295,17 @@ def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_pee
     with pytest.raises(yaml.YAMLError, match="duplicate key"):
         LaunchConfig.from_yaml(dup_merge_yaml)
 
+    # A reused alias containing a merge override validates once before PyYAML flattens it in place.
+    reused_alias_yaml = tmp_path / "reused_alias.yaml"
+    reused_alias_yaml.write_text(
+        "vehicle: astro_max_base\n"
+        "scene: empty\n"
+        "<<: {runtime: &r {<<: {seed: 1}, seed: 7}}\n"
+        "runtime: {<<: *r, device: cpu}\n"
+    )
+    reused = LaunchConfig.from_yaml(reused_alias_yaml)
+    assert (reused.runtime.device, reused.runtime.seed) == ("cpu", 7)
+
     # The command-line tool surfaces malformed --peer syntax via argparse usage error (exit code 2), not a traceback.
     import sys
 

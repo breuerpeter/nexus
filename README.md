@@ -54,23 +54,25 @@ If you don't have `uv`, [install it](https://docs.astral.sh/uv/getting-started/i
 
 ```bash
 uv venv --python 3.12
-uv pip install nexus-uav
+uv pip install 'nexus-uav[px4,rerun]'
 ```
 
-Optional extras: `policy` adds PyTorch, `examples` adds jerk-limited trajectories,
-`acados` adds Nonlinear Model Predictive Control (NMPC) code generation, `rtx` adds the RTX sensors'
-renderer, `replay` adds the replay of a flight's ULog into PX4, `s3` adds the fetch of an asset a
-catalog names by `s3://` URL, and `all` equals `policy` plus `examples`.
+Base `nexus-uav` ships the headless physics and simulation core. Optional extras add integrations on demand.
+`px4` adds `pymavlink` and Docker peers for PX4 Software In The Loop (SITL), and `rerun` adds Rerun `.rrd`
+recording and ULog merging. `policy` adds PyTorch, `examples` adds jerk-limited trajectories, and
+`acados` adds Nonlinear Model Predictive Control (NMPC) code generation. `rtx` adds the RTX sensors'
+renderer, `replay` adds ULog replay into PX4, `s3` adds `s3://` catalog fetches, and `all` installs
+`px4`, `rerun`, `policy`, and `examples`.
 
 ## Quickstart
 
-Run the command-line tool with a vehicle and a scene. `quad` declares PX4 as its controller, and `empty` is flat ground:
+Run the command-line tool with a vehicle and a scene using `nexus-uav[px4]`. `quad` declares PX4 as its controller, and `empty` is flat ground:
 
 ```bash
 uv run nexus run --vehicle quad --scene empty
 ```
 
-Run a self-contained example. Every example records a Rerun `.rrd`, and `--list` names them:
+Run a self-contained example using `nexus-uav[examples]` or `nexus-uav[all]`. Every example records a Rerun `.rrd`, and `--list` names them:
 
 ```bash
 uv run -m nexus_uav.examples sampling_mpc

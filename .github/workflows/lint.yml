@@ -40,10 +40,7 @@ jobs:
           installed = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
           leaked = sorted(forbidden_dists & installed)
           assert not leaked, f'optional extras leaked into base install: {leaked}'
-          for name in (
-              'Sim', 'LaunchConfig', 'Catalog', 'Component', 'Stage', 'Signal',
-              'Registry', 'BuildContext', 'RecordingSink', 'RotorPropulsion', 'rollout_open_loop',
-          ):
+          for name in nexus_uav.__all__:
               getattr(nexus_uav, name)
           for name in nexus_uav.sdk.__all__:
               getattr(nexus_uav.sdk, name)

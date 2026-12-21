@@ -321,8 +321,6 @@ class Px4Sitl(ContainerPeer):
         later start would clear it by name. Two live PX4s on one instance would share every port, so
         a live holder fails this start instead of losing its autopilot.
         """
-        from docker.errors import NotFound
-
         # Through the module, not a name imported here, so a stand-in daemon a test patches in reaches it.
         held = containers.client().containers.list(
             all=True, filters={"label": [f"{LABEL}={NAME}", f"{_INSTANCE}={self.instance}"]}
@@ -337,8 +335,13 @@ class Px4Sitl(ContainerPeer):
             logger.info(f"removing the leftover PX4 container {other.name}: process {owner} has exited")
             try:
                 other.remove(force=True)
-            except NotFound:
-                pass
+            except Exception as exc:
+                try:
+                    from docker.errors import NotFound
+                except ImportError:
+                    NotFound = ()  # type: ignore[assignment]
+                if not isinstance(exc, NotFound):
+                    raise
 
     def errors(self) -> list[str]:
         """PX4's own error lines so far: each console line that starts with PX4's error tag, such as the
@@ -355,9 +358,13 @@ class Px4Sitl(ContainerPeer):
         """Everything PX4 has printed: a bounded container read while the daemon is reachable, else its log file."""
         import threading
 
-        from docker.errors import DockerException
-
         if self._container is not None and self.lost_reason is None:
+            try:
+                from docker.errors import DockerException
+
+                read_errors: tuple[type[BaseException], ...] = (DockerException, OSError)
+            except ImportError:
+                read_errors = (OSError,)
             container = self._container
             done = threading.Event()
             out: list[str] = []
@@ -365,7 +372,7 @@ class Px4Sitl(ContainerPeer):
             def fetch() -> None:
                 try:
                     out.append(container.logs().decode(errors="replace"))
-                except (DockerException, OSError):
+                except read_errors:
                     pass
                 finally:
                     done.set()
@@ -414,7 +421,9 @@ class Px4Sitl(ContainerPeer):
         try:
             import ulog_rrd
         except ImportError as exc:
-            raise RuntimeError("merging PX4 ULogs into Rerun recordings needs nexus-uav[rerun]") from exc
+            from nexus_uav._src.core.errors import MissingExtraError
+
+            raise MissingExtraError("merging PX4 ULogs into Rerun recordings needs nexus-uav[rerun]") from exc
         ulog_rrd.append(
             ulog,
             rrd,

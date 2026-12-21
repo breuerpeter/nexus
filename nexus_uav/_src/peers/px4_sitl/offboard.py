@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.errors import MissingExtraError, RunError
 from nexus_uav._src.core.schema import Setpoint, as_position_goal
 
 from . import OFFBOARD_PORT
@@ -43,7 +43,7 @@ os.environ.setdefault("MAVLINK_DIALECT", "common")
 try:
     from pymavlink import mavutil
 except ImportError as exc:
-    raise RuntimeError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
+    raise MissingExtraError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
 
 if TYPE_CHECKING:
     from nexus_uav._src.api.sim import Sim

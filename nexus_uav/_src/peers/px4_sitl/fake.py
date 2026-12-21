@@ -22,6 +22,8 @@ import threading
 import tty
 from collections.abc import Mapping, Sequence
 
+from nexus_uav._src.core.errors import MissingExtraError
+
 # Set the MAVLink dialect before importing mavutil, as the controller does.
 os.environ.setdefault("MAVLINK20", "1")
 os.environ.setdefault("MAVLINK_DIALECT", "common")
@@ -29,7 +31,7 @@ os.environ.setdefault("MAVLINK_DIALECT", "common")
 try:
     from pymavlink import mavutil
 except ImportError as exc:
-    raise RuntimeError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
+    raise MissingExtraError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
 
 from nexus_uav._src.core.ports import PortMap
 

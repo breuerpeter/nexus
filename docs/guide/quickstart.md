@@ -21,17 +21,18 @@ If you don't have `uv`, [install it](https://docs.astral.sh/uv/getting-started/i
 
 ```bash
 uv venv --python 3.12
-uv pip install nexus-uav
+uv pip install 'nexus-uav[px4,rerun]'
 ```
 
-Optional extras add transport, recording, and rendering stacks on demand.
+Base `nexus-uav` ships the headless physics and simulation core. Optional extras add transport,
+recording, and rendering stacks on demand.
 `px4` adds `pymavlink` and Docker peers for PX4 Software In The Loop (SITL), and `rerun` adds
 Rerun `.rrd` recording and ULog merging.
 `rtx` adds in-process RTX sensors, `policy` adds PyTorch, `examples` adds jerk-limited
 trajectories, `acados` adds Nonlinear Model Predictive Control (NMPC) code generation, and `s3`
 adds boto3 to fetch [`s3://` assets](your-own-assets.md#what-a-catalog-looks-like).
 The `all` extra installs `px4`, `rerun`, `policy`, and `examples`.
-Install extras with `uv pip install 'nexus-uav[px4,rerun]'`.
+Install the core without optional extras with `uv pip install nexus-uav`.
 
 For development, clone the repo and sync it:
 
@@ -52,16 +53,16 @@ uv run nexus run --vehicle quad --scene empty
 This starts PX4 Software In The Loop (SITL) in a container and the physics simulation, and PX4
 connects back over TCP port 4560. Add `--view` to serve the Rerun recording on gRPC port 9876,
 or `--log` to write it to an `.rrd` file. One command,
-no second terminal. It needs Docker and nothing else: the first run fetches the PX4-Autopilot
-commit the framework pins into `~/.cache/nexus/px4_sitl/`, in the [cache root](running.md#the-cache-root), and builds it there, which takes minutes once,
-and builds the small `px4-sitl` image. Set `NEXUS_PX4_SITL_REF` to the path of a PX4 checkout of your
+no second terminal. Besides the `px4` extra, it needs Docker and nothing else. The first run fetches the pinned PX4-Autopilot
+commit into `~/.cache/nexus/px4_sitl/`, in the [cache root](running.md#the-cache-root), and builds it there, which takes minutes once.
+It also builds the small `px4-sitl` image. Set `NEXUS_PX4_SITL_REF` to the path of a PX4 checkout of your
 own to fly it instead.
 Pick a different vehicle with `--vehicle`. PX4 is the first-class flight controller, and the other
 flight controllers are self-contained examples.
 
 ## Run an example
 
-Fly the sampling Model Predictive Control (MPC) obstacle slalom, then open its recording in the
+Fly the sampling Model Predictive Control (MPC) obstacle slalom with `nexus-uav[examples]` or `nexus-uav[all]` installed, then open its recording in the
 [Rerun](https://rerun.io) viewer:
 
 ```bash

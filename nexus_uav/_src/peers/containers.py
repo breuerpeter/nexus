@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.core import logger
+from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.peers import LABEL, Peer
 
 if TYPE_CHECKING:
@@ -48,7 +49,7 @@ def client():
         import docker
         from docker.errors import DockerException
     except ImportError as exc:
-        raise RuntimeError("container peers need the Docker client; install nexus-uav[px4]") from exc
+        raise MissingExtraError("container peers need the Docker client; install nexus-uav[px4]") from exc
 
     try:
         _client = docker.from_env()
@@ -134,7 +135,7 @@ def _stop_container_sync(target: str | Any, grace: float | None = None) -> None:
     try:
         from docker.errors import APIError, NotFound
     except ImportError as exc:
-        raise RuntimeError("container peers need the Docker client; install nexus-uav[px4]") from exc
+        raise MissingExtraError("container peers need the Docker client; install nexus-uav[px4]") from exc
 
     try:
         container = client().containers.get(target) if isinstance(target, str) else target

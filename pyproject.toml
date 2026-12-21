@@ -44,12 +44,12 @@ dependencies = [
 px4      = ["pymavlink>=2.4.49", "docker>=7.1.0"]
 # Rerun recording sink and PX4 ULog-to-.rrd merger (ulog-rrd pins rerun-sdk to one matching version).
 rerun    = ["rerun-sdk>=0.41.0,<0.42", "ulog-rrd>=0.2.1,<0.3"]
-policy   = ["torch"]
+policy   = ["nexus-uav[rerun]", "torch"]
 examples = ["nexus-uav[rerun]", "ruckig>=0.14"]  # jerk-limited reference trajectory and Rerun recording for examples
 # The acados_nmpc example: casadi and ruckig are its own, and matplotlib and Deprecated are what
 # acados' Python interface imports. The interface itself is not on PyPI: it ships inside the acados
 # tree the example provisions, and the example finds it there. The casadi bound is that interface's.
-acados   = ["casadi>=3.6,<=3.8.1", "ruckig>=0.14", "matplotlib", "Deprecated"]
+acados   = ["nexus-uav[rerun]", "casadi>=3.6,<=3.8.1", "ruckig>=0.14", "matplotlib", "Deprecated"]
 # The replay of a flight's ULog into PX4, `nexus_uav.px4.replay`: pyulog reads the log, cyclonedds writes
 # each logged input to PX4's bridge, and the px4 extra provides MAVLink and Docker for PX4 SITL.
 replay   = ["nexus-uav[px4]", "pyulog>=1.2", "cyclonedds>=0.10.5"]

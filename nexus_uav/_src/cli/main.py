@@ -32,11 +32,11 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
-    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.errors import MissingExtraError, RunError
 
     try:
         _run(args)
-    except RunError as exc:  # the run never started or lost a peer: say why, no traceback
+    except (RunError, MissingExtraError) as exc:  # missing optional extra or lost peer: say why, no traceback
         raise SystemExit(f"nexus: {exc}") from None
 
 

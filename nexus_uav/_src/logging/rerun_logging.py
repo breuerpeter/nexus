@@ -42,19 +42,37 @@ from typing import Any
 
 import numpy as np
 
-try:
-    import rerun as rr
-    import rerun.blueprint as rrb
-    from rerun.archetypes import TextLog
-except ImportError as exc:
-    raise RuntimeError("Rerun recording requires the rerun extra; install nexus-uav[rerun]") from exc
-
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.labels import leaf_keys
 from nexus_uav._src.core.schema import Image, PointCloud
 
 from .scene import ShapeBatch, extract_scene
+
+try:
+    import rerun as rr
+    import rerun.blueprint as rrb
+    from rerun.archetypes import TextLog
+except ImportError:
+    rr = None  # type: ignore[assignment]
+    rrb = None  # type: ignore[assignment]
+    TextLog = None  # type: ignore[assignment]
+
+_LVL2NAME = {
+    logging.CRITICAL: "CRITICAL",
+    logging.ERROR: "ERROR",
+    logging.WARNING: "WARN",
+    logging.INFO: "INFO",
+    logging.DEBUG: "DEBUG",
+}
+
+
+def _require_rerun() -> None:
+    """Raise :class:`MissingExtraError` when the optional ``rerun`` extra isn't installed."""
+    if rr is None or rrb is None or TextLog is None:
+        raise MissingExtraError("Rerun recording requires the rerun extra; install nexus-uav[rerun]")
+
 
 APP_ID = "nexus"
 RECORDING_ID = "nexus"
@@ -202,6 +220,7 @@ def _blueprint(
     TRACKS the vehicle mesh, so the flight stays centered, and the flown path's entity shows every
     segment from the start of the run to the time cursor, so the trail grows with the vehicle.
     """
+    _require_rerun()
     tabs = _recording_tabs(recording, cameras)
     bottom = rrb.Tabs(*tabs) if tabs else rrb.Spatial2DView(origin=SENSORS_ENTITY, name="FPV")
     log_tabs: list = [
@@ -265,6 +284,7 @@ def scene_only_blueprint() -> rrb.Blueprint:
     """Just the 3D scene: no event-log panel, side panels collapsed. A clean layout for
     docs/example recordings where the timeline scene is the whole story.
     """
+    _require_rerun()
     return rrb.Blueprint(
         rrb.Spatial3DView(origin="/", name="Scene"),
         collapse_panels=True,
@@ -296,24 +316,28 @@ def _quat_conj(q: np.ndarray) -> np.ndarray:
     return q * np.array([-1.0, -1.0, -1.0, 1.0], dtype=q.dtype)
 
 
-class _RerunHandler(rr.LoggingHandler):
+class _RerunHandler(logging.Handler):
     """Route the stdlib ``newton`` logger into the recording: each record lands at
     ``sim/logs/<module>``, the module that emitted it, and its text is the bare message.
     """
 
+    def __init__(self, entity_path: str = LOG_ENTITY) -> None:
+        super().__init__()
+        self._entity_path = entity_path
+
     def emit(self, record: logging.LogRecord) -> None:
         if getattr(record, "console_only", False):
             return  # for example the profiler/RTF end-of-run reports: the Profile tab carries them in-viewer
-        level = self.LVL2NAME.get(record.levelno)
-        if level is None:
-            level = rr.components.TextLogLevel(record.levelname)
-        rr.log(f"{LOG_ENTITY}/{record.module}", TextLog(record.getMessage(), level=level))
+        _require_rerun()
+        level = rr.components.TextLogLevel(_LVL2NAME.get(record.levelno, record.levelname))
+        rr.log(f"{self._entity_path}/{record.module}", TextLog(record.getMessage(), level=level))
 
 
 def attach_log_handler() -> None:
     """Tee the ``newton`` logger into the active recording; idempotent. Call after
     the recording exists; ``RerunRecordingSink`` does this for you.
     """
+    _require_rerun()
     if not any(isinstance(h, _RerunHandler) for h in logger.handlers):
         logger.addHandler(_RerunHandler(LOG_ENTITY))
 
@@ -349,6 +373,7 @@ class RerunRecordingSink:
         settings: Any = None,
         visible_worlds: Sequence[int] | None = None,
     ):
+        _require_rerun()
         # Camera frames: the producing SENSOR owns the rate, by sim-time decimation; log_image just hands
         # the frame to a background encode worker: the JPEG compress, ~10-20 ms at 720p, must never run
         # on the lockstep thread, and a per-entity bounded mailbox drops stale frames per camera only.

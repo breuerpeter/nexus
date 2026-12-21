@@ -946,7 +946,9 @@ acados = [
     { name = "casadi", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "deprecated", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "matplotlib", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "rerun-sdk", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "ruckig", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "ulog-rrd", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 all = [
     { name = "docker", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -962,7 +964,9 @@ examples = [
     { name = "ulog-rrd", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 policy = [
+    { name = "rerun-sdk", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "ulog-rrd", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 px4 = [
     { name = "docker", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -1019,7 +1023,9 @@ requires-dist = [
     { name = "newton-usd-schemas", specifier = ">=0.5.0" },
     { name = "nexus-uav", extras = ["px4"], marker = "extra == 'replay'" },
     { name = "nexus-uav", extras = ["px4", "rerun", "policy", "examples"], marker = "extra == 'all'" },
+    { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'acados'" },
     { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'examples'" },
+    { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'policy'" },
     { name = "numpy" },
     { name = "ovnewton", marker = "extra == 'rtx'", specifier = "==0.3.0", index = "https://pypi.nvidia.com/" },
     { name = "ovrtx", marker = "extra == 'rtx'", specifier = "==0.7.0.1794596436", index = "https://pypi.nvidia.com/" },

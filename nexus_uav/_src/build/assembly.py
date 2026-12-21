@@ -25,6 +25,7 @@ import warp as wp
 
 from nexus_uav._src.core import BuildContext, Clock, Loop, SeedTree, logger
 from nexus_uav._src.core.components import ComponentSpec, check_siblings, resolve_components
+from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
@@ -212,6 +213,8 @@ def assemble(
                 physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
                 settings=settings,
             )  # fmt: skip
+        except MissingExtraError:
+            raise
         except Exception as exc:
             from nexus_uav._src.core import logger
 
@@ -507,6 +510,8 @@ def build_loop(
                 settings=settings,
             )  # fmt: skip
             owned_sink = True
+        except MissingExtraError:
+            raise
         except Exception as exc:
             logger.warning(f"Rerun recording disabled (logging stack unavailable): {exc}")
     try:

@@ -20,3 +20,7 @@ class RunError(RuntimeError):
         except nexus_uav.RunError:
             ...  # the run broke: report an error, not a failed check
     """
+
+
+class MissingExtraError(RuntimeError):
+    """A requested feature needs an optional ``nexus-uav[...]`` extra that isn't installed."""
