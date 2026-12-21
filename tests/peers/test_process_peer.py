@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -74,11 +76,12 @@ def test_process_peer_starts_waits_for_ready_logs_output_and_stops_idempotently(
     assert "stdout hello" in console and "stderr hello" in console
 
 
-def test_process_peer_fails_fast_on_early_exit_naming_log_path(tmp_path):
-    """An immediate child exit fails ``start()`` quickly with ``RunError`` naming ``log_path``."""
+def test_process_peer_fails_fast_on_early_exit_even_with_long_poll_interval(tmp_path):
+    """An early child exit wakes ``start()`` promptly via ``wait()`` even when ``ready_poll_interval`` is large."""
     marker = tmp_path / "never.flag"
-    code = "import sys; print('fatal startup error', file=sys.stderr); sys.exit(7)"
+    code = "import sys, time; time.sleep(0.05); print('fatal startup error', file=sys.stderr); sys.exit(7)"
     peer = _ScriptPeer(code, log_dir=tmp_path / "run", ready_file=marker, start_timeout=10.0)
+    peer.ready_poll_interval = 10.0
 
     t0 = time.monotonic()
     with pytest.raises(RunError) as exc_info:
@@ -92,20 +95,45 @@ def test_process_peer_fails_fast_on_early_exit_naming_log_path(tmp_path):
     assert "fatal startup error" in peer.log_path.read_text()
 
 
-def test_process_peer_times_out_when_never_ready_and_cleans_up(tmp_path):
-    """If ``ready()`` stays ``False`` past ``start_timeout``, ``start()`` stops the child and names ``log_path``."""
+def test_process_peer_times_out_when_never_ready_or_probe_overruns_deadline(tmp_path):
+    """Timeout or late-returning ``ready()`` stops the child process and names ``log_path``."""
     marker = tmp_path / "never.flag"
     peer = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run", ready_file=marker, start_timeout=0.15)
+    spawned: list[subprocess.Popen[bytes]] = []
+    orig_ready = peer.ready
 
+    def _capture_ready() -> bool:
+        if peer._proc is not None and not spawned:
+            spawned.append(peer._proc)
+        return orig_ready()
+
+    peer.ready = _capture_ready  # type: ignore[method-assign]
     with pytest.raises(RunError) as exc_info:
         peer.start()
 
     assert str(peer.log_path) in str(exc_info.value)
     assert not peer.alive()
+    assert spawned and spawned[0].poll() is not None
+
+    # A readiness probe that succeeds only after start_timeout has already elapsed fails and cleans up the child.
+    late = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_late", start_timeout=0.05)
+    late_proc: list[subprocess.Popen[bytes]] = []
+
+    def _late_ready() -> bool:
+        if late._proc is not None and not late_proc:
+            late_proc.append(late._proc)
+        time.sleep(0.12)
+        return True
+
+    late.ready = _late_ready  # type: ignore[method-assign]
+    with pytest.raises(RunError, match="did not become ready"):
+        late.start()
+    assert not late.alive()
+    assert late_proc and late_proc[0].poll() is not None
 
 
-def test_process_peer_stop_falls_back_to_kill_when_child_ignores_sigterm(tmp_path):
-    """``stop()`` escalates from cooperative stop to forced stop even when ``stop_grace`` is zero."""
+def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflict(tmp_path, monkeypatch):
+    """``stop()`` escalates to ``SIGKILL``, preserves handle on reap timeout, context-exits cleanly, and rejects live log collisions."""
     marker = tmp_path / "armed.flag"
     code = (
         "import pathlib, signal, time\n"
@@ -113,15 +141,59 @@ def test_process_peer_stop_falls_back_to_kill_when_child_ignores_sigterm(tmp_pat
         f"pathlib.Path({str(marker)!r}).write_text('armed')\n"
         "time.sleep(30)\n"
     )
-    with _ScriptPeer(code, log_dir=tmp_path / "run", ready_file=marker, stop_grace=0.0) as peer:
-        peer.start()
-        assert peer.alive()
-        t0 = time.monotonic()
-        peer.stop()
-        elapsed = time.monotonic() - t0
-
+    # 1. Forced SIGKILL verified directly on the retained Popen handle with stop_grace=0.0.
+    peer = _ScriptPeer(code, log_dir=tmp_path / "run", ready_file=marker, stop_grace=0.0)
+    peer.start()
+    proc = peer._proc
+    assert proc is not None and peer.alive()
+    t0 = time.monotonic()
+    peer.stop()
+    assert time.monotonic() - t0 < 3.0
     assert not peer.alive()
-    assert elapsed < 3.0
+    assert proc.poll() == -signal.SIGKILL
+
+    # 2. Context manager exit stops the child without an explicit stop() call.
+    ctx_marker = tmp_path / "ctx.flag"
+    ctx_code = (
+        "import pathlib, time\n"
+        "print('ctx-live', flush=True)\n"
+        f"pathlib.Path({str(ctx_marker)!r}).write_text('ok')\n"
+        "time.sleep(30)\n"
+    )
+    with _ScriptPeer(ctx_code, log_dir=tmp_path / "run_ctx", ready_file=ctx_marker) as ctx_peer:
+        ctx_peer.start()
+        ctx_proc = ctx_peer._proc
+        assert ctx_proc is not None and ctx_peer.alive()
+        # 3. A second peer targeting the same live log destination fails before spawning or truncating.
+        colliding = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_ctx")
+        with pytest.raises(RunError, match="already in use"):
+            colliding.start()
+        assert not colliding.alive()
+    assert not ctx_peer.alive()
+    assert ctx_proc.poll() is not None
+    assert "ctx-live" in ctx_peer.log_path.read_text()
+
+    # 4. If forced reap times out, stop() preserves _proc so alive() stays true and a retry can reap it.
+    retry_peer = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_retry", stop_grace=0.05)
+    retry_peer.start()
+    retry_proc = retry_peer._proc
+    assert retry_proc is not None
+    real_wait = retry_proc.wait
+    calls = {"n": 0}
+
+    def _flaky_wait(timeout=None):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 0.0)
+        return real_wait(timeout=timeout)
+
+    monkeypatch.setattr(retry_proc, "wait", _flaky_wait)
+    with pytest.raises(subprocess.TimeoutExpired):
+        retry_peer.stop()
+    assert retry_peer._proc is retry_proc
+    retry_peer.stop()
+    assert not retry_peer.alive()
+    assert retry_proc.poll() is not None
 
 
 def test_process_peer_rejects_empty_command_string_command_and_invalid_timings(tmp_path):

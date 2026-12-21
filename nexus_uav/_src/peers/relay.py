@@ -22,7 +22,8 @@ from typing import Any
 _CHUNK = 65536
 _IDLE_POLL_S = 0.02
 _MAX_PENDING_DGRAMS = 64
-_MAX_RESTORE_DRAIN = 256
+_MIN_RESTORE_DRAIN_BUDGET = 262144
+_MIN_DGRAM_BUDGET_STEP = 64
 _REVERSE_SEED_MASK = 0x9E3779B97F4A7C15
 
 
@@ -68,6 +69,7 @@ class LinkFaultRelay:
         self._last_due = [0.0, 0.0]
         self._seq = 0
         self._readers: tuple[Callable[[], tuple[bytes, Any]], Callable[[], tuple[bytes, Any]]] | None = None
+        self._handles: tuple[Any, Any] | None = None
         self._stream = True
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -170,6 +172,12 @@ class LinkFaultRelay:
         if left_dgram != right_dgram:
             raise ValueError("cannot pair a datagram endpoint with a byte-stream endpoint")
 
+        # Restore any earlier stopped pair before saving/configuring the new endpoints (handles overlapping fds).
+        if self._saved_fd_blocking or self._saved_sock_timeouts:
+            self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
+            self._saved_fd_blocking = []
+            self._saved_sock_timeouts = []
+
         saved_fds: list[tuple[int, bool]] = []
         saved_socks: list[tuple[socket.socket, float | None]] = []
         try:
@@ -183,10 +191,6 @@ class LinkFaultRelay:
         except BaseException:
             self._restore_endpoints(saved_fds, saved_socks)
             raise
-        if self._saved_fd_blocking or self._saved_sock_timeouts:
-            self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
-            self._saved_fd_blocking = []
-            self._saved_sock_timeouts = []
         self._saved_fd_blocking = saved_fds
         self._saved_sock_timeouts = saved_socks
         readers = (self._make_reader(left), self._make_reader(right))
@@ -207,13 +211,15 @@ class LinkFaultRelay:
             self._last_due = [0.0, 0.0]
 
     def restore(self) -> None:
-        """Discard queued cut-period input from both endpoints (bounded) and resume forwarding atomically."""
+        """Discard queued cut-period input up to each endpoint's receive-buffer capacity and resume forwarding."""
         with self._lock:
             if self._cut and self._readers is not None:
                 for src in (0, 1):
                     if self._eof[src]:
                         continue
-                    for _ in range(_MAX_RESTORE_DRAIN):
+                    budget = self._drain_budget(src)
+                    drained = 0
+                    while drained < budget:
                         if self._stop.is_set():
                             break
                         try:
@@ -227,7 +233,17 @@ class LinkFaultRelay:
                         if self._stream and not data:
                             self._eof[src] = True
                             break
+                        drained += max(len(data), _MIN_DGRAM_BUDGET_STEP)
             self._cut = False
+
+    def _drain_budget(self, src: int) -> int:
+        if self._handles is not None and isinstance(self._handles[src], socket.socket):
+            try:
+                rcvbuf = int(self._handles[src].getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+            except OSError:
+                rcvbuf = 0
+            return max(rcvbuf, _MIN_RESTORE_DRAIN_BUDGET)
+        return _MIN_RESTORE_DRAIN_BUDGET
 
     def set_delay_ms(self, ms: float) -> None:
         """Set one-way propagation delay in milliseconds.
@@ -295,6 +311,7 @@ class LinkFaultRelay:
             thread.join(timeout=5.0)
         with self._lock:
             self._readers = None
+            self._handles = None
         self._restore_endpoints(self._saved_fd_blocking, self._saved_sock_timeouts)
         self._saved_fd_blocking = []
         self._saved_sock_timeouts = []
@@ -348,6 +365,7 @@ class LinkFaultRelay:
             self._shutdown_sent = [False, False]
             self._last_due = [0.0, 0.0]
             self._readers = readers
+            self._handles = handles
             self._stream = stream
         self._stop.clear()
         self._thread = threading.Thread(

@@ -332,7 +332,28 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
         for sock in (c_app, c_relay, s_relay, s_app):
             sock.close()
 
-    # Sustained UDP flood while cut doesn't block restore() indefinitely.
+    # 2. restore() drains a 320-datagram cut-period backlog before resuming forwarding.
+    backlog_server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    backlog_server.bind(("127.0.0.1", 0))
+    backlog_server.settimeout(2.0)
+    try:
+        with LinkFaultRelay.udp(backlog_server.getsockname()) as relay:
+            assert relay.local_addr is not None
+            sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                relay.cut()
+                for idx in range(320):
+                    sender.sendto(f"stale-{idx:03d}".encode(), relay.local_addr)
+                relay.restore()
+                sender.sendto(b"fresh-after-320", relay.local_addr)
+                got = backlog_server.recvfrom(4096)[0]
+                assert got == b"fresh-after-320"
+            finally:
+                sender.close()
+    finally:
+        backlog_server.close()
+
+    # 3. Sustained UDP flood while cut doesn't block restore() indefinitely.
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))
     stop_flood = threading.Event()
@@ -362,3 +383,30 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
                 sender.close()
     finally:
         server.close()
+
+    # 4. Reattaching an overlapping blocking socket after end-of-file keeps it nonblocking and restores on stop().
+    a1, b1 = socket.socketpair()
+    a2, b2 = socket.socketpair()
+    a3, b3 = socket.socketpair()
+    try:
+        relay = LinkFaultRelay(b1, a2)
+        a1.shutdown(socket.SHUT_WR)
+        b2.shutdown(socket.SHUT_WR)
+        deadline = time.monotonic() + 2.0
+        while relay.alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not relay.alive()
+
+        # Reattach overlapping blocking b1 alongside fresh a3: b1 must remain nonblocking while attached.
+        relay.attach(b1, a3)
+        try:
+            assert b1.gettimeout() == 0.0
+            assert a3.gettimeout() == 0.0
+            assert a2.gettimeout() is None  # prior non-overlapping endpoint already restored
+        finally:
+            relay.stop()
+        assert b1.gettimeout() is None
+        assert a3.gettimeout() is None
+    finally:
+        for sock in (a1, b1, a2, b2, a3, b3):
+            sock.close()

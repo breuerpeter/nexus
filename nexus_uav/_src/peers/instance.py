@@ -140,6 +140,8 @@ def _open_lock_dir(path: Path, *, shared_default: bool) -> int:
             try:
                 next_fd = os.open(part, traverse_flags, dir_fd=cur_fd)
             except FileNotFoundError:
+                if pending and pending[0] == "..":
+                    raise
                 next_fd = _open_or_create_subdir(cur_fd, part, sticky=False)
             except OSError as exc:
                 if exc.errno not in (errno.ELOOP, errno.ENOTDIR):

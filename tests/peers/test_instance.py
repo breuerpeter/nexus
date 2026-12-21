@@ -306,13 +306,15 @@ def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existin
     var_dir.mkdir()
     rel_link = var_dir / "lock"
     rel_link.symlink_to(Path("..") / "run_lock")
-    monkeypatch.setattr(instance_mod, "_is_trusted_system_symlink", lambda _p, _l: True)
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(rel_link / "nexus_locks"))
-    with claim_instance() as claimed:
-        assert claimed.instance == 0
-    assert (real_root / "nexus_locks" / "0.lock").is_file()
+    with monkeypatch.context() as mp:
+        mp.setattr(instance_mod, "_is_trusted_system_symlink", lambda _p, _l: True)
+        mp.setenv("NEXUS_INSTANCE_LOCK_DIR", str(rel_link / "nexus_locks"))
+        with claim_instance() as claimed:
+            assert claimed.instance == 0
+        assert (real_root / "nexus_locks" / "0.lock").is_file()
 
-    # 7. Relative '..' parent segments inside NEXUS_INSTANCE_LOCK_DIR resolve safely while keeping symlink checks.
+    # 7. Relative '..' parent segments inside NEXUS_INSTANCE_LOCK_DIR resolve safely with real symlink checks active,
+    #    refuse untrusted symlinks, and don't create stray missing directories before '..'.
     sub_cwd = tmp_path / "project_subdir"
     sub_cwd.mkdir()
     monkeypatch.chdir(sub_cwd)
@@ -320,3 +322,13 @@ def test_claim_instance_rejects_named_pipe_without_hanging_and_preserves_existin
     with claim_instance() as claimed:
         assert claimed.instance == 0
     assert (tmp_path / "relative_shared_locks" / "0.lock").is_file()
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", "../world_writable_parent/team_link/via_rel")
+    with pytest.raises(OSError):
+        claim_instance()
+    assert not (real_root / "via_rel").exists()
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "typo_missing" / ".." / "locks"))
+    with pytest.raises(FileNotFoundError):
+        claim_instance()
+    assert not (tmp_path / "typo_missing").exists()
