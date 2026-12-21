@@ -301,10 +301,11 @@ class Px4MavlinkController(Component):
         self.controls.write(self._cmd)
         return True
 
-    def on_reset(self) -> None:
-        """Clear finite-difference truth state when the simulation resets."""
-        self._prev_vel = None
-        self._prev_t = None
+    def on_reset(self, env_ids: object = None) -> None:
+        """Clear finite-difference truth state when environment 0 resets."""
+        if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
+            self._prev_vel = None
+            self._prev_t = None
 
     def _truth(self, tick) -> None:
         """Copy the base body's true pose, rates, velocity, and specific force to the host in PX4's frames

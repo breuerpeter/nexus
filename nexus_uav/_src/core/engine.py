@@ -677,61 +677,101 @@ class TickEngine:
         if self.captured:
             wp.synchronize_device(self._device_clock.time.buffer.device)
         writer_stage = self._signal_writers[path]
-        slot, added = self._fault_table.attach(path, signal, has_writer=writer_stage is not None)
-        new_ring = self.ring
-        needs_recapture = False
-        if added:
-            built_ring: list[Bound] = []
-            if writer_stage is not None:
-                for bound in self.ring:
-                    if bound.stage is writer_stage:
-                        if slot.pre_stage is not None:
-                            built_ring.append(Bound(slot.pre_stage, self._fault_table, "fault"))
+        device = self._device_clock.time.buffer.device
+        was_fault_tapped = self._fault_table.tapped
+        added = False
+        tapped_keys: list[str] = []
+        tapped_hists: list[Any] = []
+        try:
+            slot, added = self._fault_table.attach(path, signal, has_writer=writer_stage is not None)
+            new_ring = self.ring
+            needs_recapture = False
+            if added:
+                built_ring: list[Bound] = []
+                if writer_stage is not None:
+                    for bound in self.ring:
+                        if bound.stage is writer_stage:
+                            if slot.pre_stage is not None:
+                                built_ring.append(Bound(slot.pre_stage, self._fault_table, "fault"))
+                            built_ring.append(bound)
+                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                        else:
+                            built_ring.append(bound)
+                elif slot.post_stage.kind == "device":
+                    # Defaulted device inputs have no writer; apply right after the clock stage so every
+                    # consumer in the ring (including observation sensors reading a shared Signal buffer)
+                    # reads the faulted value on the same tick with no extra device/host segment split.
+                    inserted = False
+                    for bound in self.ring:
+                        if not inserted and bound.role != "clock":
+                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                            inserted = True
                         built_ring.append(bound)
+                    if not inserted:
                         built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
-                    else:
+                else:
+                    reader_stage = self._signal_readers[path]
+                    inserted = False
+                    for bound in self.ring:
+                        if not inserted and bound.stage is reader_stage:
+                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                            inserted = True
                         built_ring.append(bound)
-            else:
+                new_ring = built_ring
+                needs_recapture = True
+            if (
+                writer_stage is None
+                and signal.device
+                and self.recorder is not None
+                and path not in self.recorder.histories
+            ):
+                parent_path = path.rsplit("/", 1)[0]
                 reader_stage = self._signal_readers[path]
-                inserted = False
-                for bound in self.ring:
-                    if not inserted and bound.stage is reader_stage:
-                        built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
-                        inserted = True
-                    built_ring.append(bound)
-            new_ring = built_ring
-            needs_recapture = True
-        just_tapped = False
-        tapped_key: str | None = None
-        if not self._fault_table.tapped and self.recorder is not None:
-            fields = tuple((p, 1) for p in self._fault_table.paths)
-            with wp.ScopedDevice(self._device_clock.time.buffer.device):
-                hist = self.recorder.tap(
-                    "faults",
-                    self._fault_table.signal_for_recorder(),
-                    source="FaultTable",
-                    fields=fields,
-                )
-                self.recorder.warm_compile(hist)
-            tapped_key = "faults/active"
-            self._fault_table.tapped = True
-            needs_recapture = True
-            just_tapped = True
-        if needs_recapture:
-            try:
-                new_segments, new_graphs = self._capture_segments(new_ring, recapture_record=just_tapped)
-            except Exception:
-                if added:
-                    self._fault_table.slots.pop(path, None)
-                if just_tapped and tapped_key is not None and self.recorder is not None:
-                    self.recorder.histories.pop(tapped_key, None)
-                    self.recorder._taps = [pair for pair in self.recorder._taps if pair[0] is not hist]
-                    self._fault_table.tapped = False
-                raise
-            self.ring = new_ring
-            self.owners = {id(b.stage): b.component for b in self.ring}
-            self.segments = new_segments
-            self.graphs = new_graphs
+                reader_comp = self.owners.get(id(reader_stage))
+                source_name = type(reader_comp).__name__ if reader_comp is not None else None
+                pre_fault_val = signal.buffer.numpy().copy()
+                with wp.ScopedDevice(device):
+                    sig_hist = self.recorder.tap(
+                        parent_path,
+                        signal,
+                        source=source_name,
+                        initial=pre_fault_val,
+                    )
+                    tapped_keys.append(path)
+                    tapped_hists.append(sig_hist)
+                    self.recorder.warm_compile(sig_hist)
+                needs_recapture = True
+            if not self._fault_table.tapped and self.recorder is not None:
+                fields = tuple((p, 1) for p in self._fault_table.paths)
+                with wp.ScopedDevice(device):
+                    fault_hist = self.recorder.tap(
+                        "faults",
+                        self._fault_table.signal_for_recorder(),
+                        source="FaultTable",
+                        fields=fields,
+                        single_launch=True,
+                    )
+                    tapped_keys.append("faults/active")
+                    tapped_hists.append(fault_hist)
+                    self.recorder.warm_compile(fault_hist)
+                self._fault_table.tapped = True
+                needs_recapture = True
+            if needs_recapture:
+                new_segments, new_graphs = self._capture_segments(new_ring, recapture_record=bool(tapped_keys))
+                self.ring = new_ring
+                self.owners = {id(b.stage): b.component for b in self.ring}
+                self.segments = new_segments
+                self.graphs = new_graphs
+        except Exception:
+            if added:
+                self._fault_table.slots.pop(path, None)
+            if tapped_keys and self.recorder is not None:
+                for key in tapped_keys:
+                    self.recorder.histories.pop(key, None)
+                removed_ids = {id(h) for h in tapped_hists}
+                self.recorder._taps = [pair for pair in self.recorder._taps if id(pair[0]) not in removed_ids]
+            self._fault_table.tapped = was_fault_tapped
+            raise
         self._fault_table.apply(path, parsed, float(self.tick.t.sim_time))
 
     def _capture_segments(

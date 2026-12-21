@@ -460,6 +460,24 @@ def _snapshot_host_value(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+def _with_time(value: Any, new_time: Any) -> Any:
+    """Return a shallow copy of ``value`` with its ``time`` field updated to ``new_time``."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(value, time=new_time)
+    if (
+        isinstance(value, tuple)
+        and hasattr(value, "_replace")
+        and hasattr(value, "_fields")
+        and "time" in value._fields
+    ):
+        return value._replace(time=new_time)
+    if hasattr(value, "time"):
+        cloned = copy.copy(value)
+        cloned.time = new_time
+        return cloned
+    return value
+
+
 class _HostFaultSlot:
     """Host-resident state and stage for one faulted host signal (for example, a camera frame)."""
 
@@ -473,6 +491,7 @@ class _HostFaultSlot:
         self.latched_value, self.latched_writes = _snapshot_host_value(initial), buf.writes
         self._emitted_value = self.latched_value
         self._last_out_writes = buf.writes
+        self._published_is_clean = True
         self.mode_code = FAULT_OK
         self._mode_dirty = False
         self.pre_stage: Stage | None = None
@@ -484,16 +503,23 @@ class _HostFaultSlot:
         if wrote:
             self.clean_value = _snapshot_host_value(buf.value)
             self.clean_writes += 1
+            self._published_is_clean = True
         dirty = self._mode_dirty
         self._mode_dirty = False
         if self.mode_code == FAULT_OK:
-            if wrote or dirty:
+            if dirty and not wrote:
                 buf.value, buf.writes = _snapshot_host_value(self.clean_value), self.clean_writes
                 self._emitted_value = self.clean_value
+                self._published_is_clean = True
+            elif wrote:
+                buf.writes = self.clean_writes
+                self._emitted_value = self.clean_value
+                self._published_is_clean = True
         elif self.mode_code == FAULT_OFF:
             if wrote or dirty:
                 buf.value, buf.writes = _snapshot_host_value(self.latched_value), self.latched_writes
                 self._emitted_value = self.latched_value
+                self._published_is_clean = False
         elif self.mode_code == FAULT_STUCK:
             if self.latched_value is None:
                 if wrote and self.clean_value is not None:
@@ -501,17 +527,20 @@ class _HostFaultSlot:
                     self.latched_writes = self.clean_writes
                     self._emitted_value = self.latched_value
                     buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
+                    self._published_is_clean = True
                 elif wrote or dirty:
                     buf.value, buf.writes = None, self.latched_writes
+                    self._published_is_clean = False
             elif wrote or dirty:
                 if (
                     wrote
                     and self.clean_value is not None
+                    and hasattr(self.clean_value, "time")
                     and hasattr(self.latched_value, "time")
-                    and dataclasses.is_dataclass(self.latched_value)
                 ):
-                    self._emitted_value = dataclasses.replace(self.latched_value, time=self.clean_value.time)
+                    self._emitted_value = _with_time(self.latched_value, self.clean_value.time)
                 buf.value, buf.writes = _snapshot_host_value(self._emitted_value), self.clean_writes
+                self._published_is_clean = False
         self._last_out_writes = buf.writes
 
     def apply_parsed(self, parsed: ParsedFault, _now: float) -> None:
@@ -519,7 +548,10 @@ class _HostFaultSlot:
             self.latched_value, self.latched_writes = _snapshot_host_value(self.clean_value), self.clean_writes
             self._emitted_value = self.latched_value
         if parsed.mode_code != self.mode_code:
-            self._mode_dirty = True
+            if parsed.mode_code in (FAULT_OFF, FAULT_STUCK):
+                self._mode_dirty = not (self.mode_code == FAULT_OK and self._published_is_clean)
+            else:
+                self._mode_dirty = not self._published_is_clean
         self.mode_code = parsed.mode_code
 
 
@@ -567,7 +599,7 @@ class FaultTable:
             )
             slot.warm_compile()
         if recorder is not None:
-            recorder.warm_compile_dtype(wp.int32, width=len(self.paths), device=self.device)
+            recorder.warm_compile_dtype(wp.int32, width=len(self.paths), device=self.device, single_launch=True)
 
     def attach(self, path: str, signal: Signal, *, has_writer: bool) -> tuple[_DeviceFaultSlot | _HostFaultSlot, bool]:
         """Return the fault slot for ``path``, creating and warm-compiling it on first fault."""

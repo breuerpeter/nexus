@@ -191,6 +191,7 @@ def _make_sim(
     staging: int | None = None,
     sink: object | None = None,
     extra_sensors: list[Component] | None = None,
+    controller: Component | None = None,
 ) -> nx.Sim:
     sensors: list[Component] = [_FakeGps(period_ticks=gps_period), _FakeImu()]
     if camera:
@@ -202,7 +203,7 @@ def _make_sim(
         physics=_StubPhysics(),
         commands=[_FakeEsc()],
         sensors=sensors,
-        controllers=[_NoopController()],
+        controllers=[controller or _NoopController()],
         recorder=Recorder() if staging is None else Recorder(staging=staging),
         sink=sink,
     )
@@ -464,12 +465,18 @@ def test_mid_run_cuda_graph_recapture_multi_segment_bus_and_host_camera() -> Non
             s2 = sim.read(gps_path)
             assert s2.alt == pytest.approx(100.0 + 2.0 * s2.time - 3.0, abs=1e-4)
 
-            # Faulting an unwritten defaulted input in segment 0 preserves the untouched second device segment.
+            # Faulting another already-tapped sensor in segment 0 preserves the untouched second device segment.
+            sim.inject("vehicle/sensors/imu/imu", "off")
+            graphs_after_imu = list(sim._orch.engine.graphs or ())
+            assert graphs_after_imu[-1] is graphs_after_gps[-1]
+
+            # Faulting an unwritten defaulted input re-captures segment 0 and record, preserving pre-fault defaults.
             sim.inject(bus_path, "set", value=12.0)
-            graphs_after_bus = list(sim._orch.engine.graphs or ())
-            assert graphs_after_bus[-1] is graphs_after_gps[-1]
             sim.step()
             assert float(sim.read("vehicle/commands/esc/voltage")) == pytest.approx(6.0, abs=1e-4)
+            bus_hist = sim[bus_path].history()["bus_voltage"]
+            assert np.allclose(bus_hist[:-1], 22.2, atol=1e-4)
+            assert float(bus_hist[-1]) == pytest.approx(12.0, abs=1e-4)
             sim.inject(bus_path, "ok")
             sim.step()
             assert float(sim.read("vehicle/commands/esc/voltage")) == pytest.approx(11.1, abs=1e-4)
@@ -544,11 +551,13 @@ def test_host_identity_preserved_unhashable_stage_capture_rollback_and_sink_pref
         sim.inject(ref_path, "off")
         sim.step()
         obj_off = sim.read(ref_path)
+        assert obj_off is obj_initial  # entering off without a new write preserves published identity
         sim.step()
         assert sim.read(ref_path) is obj_off
         sim.inject(ref_path, "ok")
         sim.step()
         obj_ok = sim.read(ref_path)
+        assert obj_ok is obj_initial
         sim.step()
         assert sim.read(ref_path) is obj_ok
         assert obj_ok == obj_initial
@@ -637,14 +646,35 @@ def test_px4_fake_gps_altitude_drift_preserves_hil_state_quaternion_and_plant_tr
 
         sim.inject("vehicle/sensors/gps/gps", "offset", bias={"alt": 10.0}, rate={"alt": 2.0})
         t_inject = sim.time
-        for _ in range(30):
+
+        def _wait_fresh_gps() -> tuple[float, float, float, float]:
+            prev_n = px4.received["HIL_GPS"]
+            for _ in range(100):
+                sim.step()
+                if px4.received["HIL_GPS"] > prev_n:
+                    gps_alt_m = px4.last["HIL_GPS"].alt / 1000.0
+                    truth_alt_m = px4.last["HIL_STATE_QUATERNION"].alt / 1000.0
+                    plant_z_m = float(sim[f"vehicle/body/{sim.base_body}"].history()["position"][-1, 2])
+                    return float(px4.last["HIL_GPS"].time_usec) / 1e6, gps_alt_m, truth_alt_m, plant_z_m
+            raise AssertionError("no fresh HIL_GPS received")
+
+        t1, gps1, truth1, z1 = _wait_fresh_gps()
+        for _ in range(125):  # >= 0.5 s -> >= 1.0 m extra altitude drift at 2.0 m/s
             sim.step()
-        drifted_gps_alt = px4.last["HIL_GPS"].alt / 1000.0
-        clean_truth_alt = px4.last["HIL_STATE_QUATERNION"].alt / 1000.0
-        dt = sim.time - t_inject
-        assert drifted_gps_alt - clean_truth_alt == pytest.approx(10.0 + 2.0 * dt, abs=0.5)
-        body_z = float(sim[f"vehicle/body/{sim.base_body}"].history()["position"][-1, 2])
-        assert abs(body_z) < 5.0
+        t2, gps2, truth2, z2 = _wait_fresh_gps()
+        assert t2 - t1 >= 0.4
+        drift1 = gps1 - truth1
+        drift2 = gps2 - truth2
+        assert drift1 == pytest.approx(10.0 + 2.0 * (t1 - t_inject), abs=0.15)
+        assert drift2 == pytest.approx(10.0 + 2.0 * (t2 - t_inject), abs=0.15)
+        assert (drift2 - drift1) == pytest.approx(2.0 * (t2 - t1), abs=0.15)
+        origin_alt = float(sim._orch.controllers[0]._geodetic_origin[2])
+        assert abs((truth1 - origin_alt) - z1) < 0.05
+        assert abs((truth2 - origin_alt) - z2) < 0.05
+
+        # Resetting environments via SessionRunner.reset_envs must accept env_ids on Px4MavlinkController.
+        sim._orch.reset_envs()
+        sim._orch.reset_envs([0])
 
         # Reasserting off must preserve the original latch without emitting a fresh HIL_GPS update.
         sim.inject("vehicle/sensors/gps/gps", "off")
@@ -715,3 +745,143 @@ def test_fault_preload_and_inject_isolate_distinct_structs_sharing_a_name(device
             slot._run_restore()
             slot._run_apply()
         wp.synchronize()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_defaulted_input_history_early_consumer_rollback_namedtuple_stuck_and_wide_fault_table(monkeypatch) -> None:
+    """Cover defaulted-input history backfill, early stage visibility, tap/warm-compile rollback,
+    NamedTuple stuck timestamps, and single-launch recording for >64 fault paths.
+    """
+    from typing import NamedTuple
+
+    from nexus_uav._src.core.faults import FaultTable
+    from nexus_uav._src.recording.recorder import Recorder, record_signal
+
+    # 1. First fault taps a defaulted device input with pre-fault default values preserved, and
+    #    applies before an earlier sensor that reads the shared Signal buffer (no 1-tick lag).
+    shared_goal = Signal("setpoint", wp.vec3, shape=(1,), default=(1.0, 2.0, 3.0))
+
+    class _EarlyGoalReader(Component):
+        name = "obs"
+
+        def __init__(self) -> None:
+            self.seen: list[tuple[float, float, float]] = []
+
+        def stages(self) -> list[Stage]:
+            def _read(_tick) -> None:
+                val = shared_goal.buffer.numpy()[0]
+                self.seen.append((float(val[0]), float(val[1]), float(val[2])))
+
+            return [Stage("obs", "host", _read)]
+
+    class _GoalConsumer(Component):
+        name = "ctl"
+
+        def __init__(self) -> None:
+            self.setpoint = shared_goal
+            self.controls = Signal("controls", wp.float32, shape=(1, 1))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act", "device", lambda _t: None, reads=(self.setpoint,), writes=(self.controls,))]
+
+    class _NamedFrame(NamedTuple):
+        time: float
+        tag: str
+
+    class _NamedProducer(Component):
+        name = "ntcam"
+
+        def __init__(self) -> None:
+            self.out = Signal("frame", object)
+            self._n = 0
+
+        def stages(self) -> list[Stage]:
+            def _run(tick) -> None:
+                self._n += 1
+                self.out.write(_NamedFrame(time=float(tick.t.sim_time), tag=f"f{self._n}"))
+
+            return [Stage("nt", "host", _run, writes=(self.out,))]
+
+    early = _EarlyGoalReader()
+    ctl = _GoalConsumer()
+    nt = _NamedProducer()
+    goal_path = "vehicle/controllers/ctl/setpoint"
+    nt_path = "vehicle/sensors/ntcam/frame"
+    with _make_sim(extra_sensors=[early, nt], controller=ctl) as sim:
+        sim.start()
+        for _ in range(3):
+            sim.step()
+        # Untouched defaulted input isn't in the recorder yet.
+        assert goal_path not in sim
+        assert early.seen[-1] == pytest.approx((1.0, 2.0, 3.0))
+
+        # Roll back cleanly if recorder.tap or warm_compile raises on the first fault.
+        orig_tap = sim._orch.recorder.tap
+
+        def _fail_tap(*args, **kwargs):
+            raise RuntimeError("oom during tap")
+
+        monkeypatch.setattr(sim._orch.recorder, "tap", _fail_tap)
+        with pytest.raises(RuntimeError, match="oom during tap"):
+            sim.inject(goal_path, "set", value=(9.0, 8.0, 7.0))
+        assert goal_path not in sim._orch.engine._fault_table.slots
+        assert goal_path not in sim
+        assert "faults/active" not in sim
+        assert not sim._orch.engine._fault_table.tapped
+        monkeypatch.setattr(sim._orch.recorder, "tap", orig_tap)
+
+        orig_warm = sim._orch.recorder.warm_compile
+
+        def _fail_warm(*args, **kwargs):
+            raise RuntimeError("compile failed")
+
+        monkeypatch.setattr(sim._orch.recorder, "warm_compile", _fail_warm)
+        with pytest.raises(RuntimeError, match="compile failed"):
+            sim.inject(goal_path, "set", value=(9.0, 8.0, 7.0))
+        assert goal_path not in sim._orch.engine._fault_table.slots
+        assert goal_path not in sim
+        assert "faults/active" not in sim
+        assert not sim._orch.engine._fault_table.tapped
+        monkeypatch.setattr(sim._orch.recorder, "warm_compile", orig_warm)
+
+        # Retry succeeds: early observer reads the new value on the next tick, and history keeps pre-fault default.
+        n_before = len(sim["vehicle/sensors/gps/gps"].history())
+        sim.inject(goal_path, "set", value=(9.0, 8.0, 7.0))
+        sim.step()
+        assert early.seen[-1] == pytest.approx((9.0, 8.0, 7.0))
+        hist = sim[goal_path].history()["setpoint"]
+        assert hist.shape[0] == n_before + 1
+        assert np.allclose(hist[:n_before], [[1.0, 2.0, 3.0]] * n_before)
+        assert np.allclose(hist[-1], [9.0, 8.0, 7.0])
+
+        # NamedTuple host signal advances timestamp while holding frozen tag under stuck.
+        first_nt = sim.read(nt_path)
+        sim.inject(nt_path, "stuck")
+        sim.step()
+        stuck_nt = sim.read(nt_path)
+        assert isinstance(stuck_nt, _NamedFrame)
+        assert stuck_nt.tag == first_nt.tag
+        assert stuck_nt.time > first_nt.time
+
+    # 2. Single-launch recording for faults/active even when injectable paths exceed 64 (70 paths).
+    paths_70 = [f"s/p{i}/v" for i in range(70)]
+    sim_time = wp.zeros(1, dtype=wp.float64, device="cpu")
+    table = FaultTable(paths_70, sim_time, device="cpu")
+    rec = Recorder()
+    rec.tap(
+        "faults",
+        table.signal_for_recorder(),
+        source="FaultTable",
+        fields=tuple((p, 1) for p in paths_70),
+        single_launch=True,
+    )
+    launches: list[object] = []
+    orig_launch = wp.launch
+
+    def _spy_launch(kernel, *args, **kwargs):
+        launches.append(kernel)
+        return orig_launch(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(wp, "launch", _spy_launch)
+    rec.record(sim_time)
+    assert launches == [record_signal]
