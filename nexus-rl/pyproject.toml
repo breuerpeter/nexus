@@ -15,9 +15,6 @@ authors = [{ name = "Peter Breuer" }]
 dependencies = [
     "nexus-uav[rerun]",
     "isaaclab==3.1.0",
-    # usd-exchange 3.0.1 (pulled in by isaaclab 3.1.0) ships OpenUSD 26.8 binaries under site-packages/pxr;
-    # pinning usd-core to 26.8 avoids a parallel wheel-unpack ABI mismatch with usd-core 26.11.
-    "usd-core==26.8",
     # isaaclab 3.1.0 requires prerelease hydra-core (which requires prerelease omegaconf); listing
     # both directly opts only those two packages into prereleases without a global prerelease flag.
     "hydra-core>=1.4.0rc3",
@@ -37,6 +34,10 @@ nexus-uav = { path = "..", editable = true }
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]  # isaaclab ships only this env
+# usd-exchange 3.0.1 (pulled in by isaaclab 3.1.0) ships the full OpenUSD 26.8 pxr package backed by
+# non-monolithic usd_exchange.libs/libusd_*.so. Excluding usd-core prevents parallel wheel extraction
+# from interleaving monolithic libusd_ms.so binaries into site-packages/pxr and segfaulting pxr.Vt.
+exclude-dependencies = ["usd-core"]
 
 [tool.uv.build-backend]
 module-name = "nexus_rl"
