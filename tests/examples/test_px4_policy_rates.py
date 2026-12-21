@@ -1,0 +1,793 @@
+"""Tests for streaming a Collective Thrust and Body Rates (CTBR) policy to PX4 Offboard mode in Forward Right Down (FRD) coordinates."""
+
+from __future__ import annotations
+
+import select
+import socket
+import threading
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import pytest
+
+from nexus_uav.examples.controllers.px4.policy_rates import (
+    CtbrPolicyOffboard,
+    build_ctbr_observation,
+    ctbr_to_px4_rates,
+    fly_policy_offboard,
+)
+
+
+@dataclass
+class _PoseSnapshot:
+    position: tuple[float, float, float]
+    orientation: tuple[float, float, float, float]
+    linear_velocity: tuple[float, float, float]
+    angular_velocity: tuple[float, float, float]
+
+
+class _FakeClient:
+    def __init__(
+        self,
+        *,
+        initial_mode: str = "Hold",
+        confirm_after: int = 0,
+        exit_confirm_after: int = 0,
+    ) -> None:
+        self.events: list[tuple[str, object]] = []
+        self._mode = initial_mode
+        self._pending_mode: str | None = None
+        self._confirm_after = confirm_after
+        self._exit_confirm_after = exit_confirm_after
+        self._pending_needed = 0
+        self._rates_since_mode = 0
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_body_rates(
+        self,
+        *,
+        roll_rate: float = 0.0,
+        pitch_rate: float = 0.0,
+        yaw_rate: float = 0.0,
+        thrust: float = 0.0,
+    ) -> None:
+        self.events.append(("rates", (roll_rate, pitch_rate, yaw_rate, thrust)))
+        if self._pending_mode is not None:
+            self._rates_since_mode += 1
+            if self._rates_since_mode >= self._pending_needed:
+                self._mode = self._pending_mode
+                self._pending_mode = None
+
+    def set_mode(self, mode: str) -> None:
+        self.events.append(("mode", mode))
+        needed = self._confirm_after if mode == "Offboard" else self._exit_confirm_after
+        if needed == 0:
+            self._mode = mode
+            self._pending_mode = None
+        else:
+            self._pending_mode = mode
+            self._pending_needed = needed
+            self._rates_since_mode = 0
+
+    def stop_body_rates(self) -> None:
+        self.events.append(("stop", None))
+
+
+class _FakeSim:
+    base_body = "body_frd"
+
+    def __init__(
+        self,
+        pose: _PoseSnapshot,
+        *,
+        tick_dt: float = 0.004,
+        max_steps: int | None = None,
+    ) -> None:
+        self._pose = pose
+        self._tick_dt = tick_dt
+        self._max_steps = max_steps
+        self.steps = 0
+        self.time = 0.0
+        self.read_paths: list[str] = []
+
+    def read(self, path: str) -> _PoseSnapshot:
+        self.read_paths.append(path)
+        return self._pose
+
+    def step(self) -> bool:
+        if self._max_steps is not None and self.steps >= self._max_steps:
+            return False
+        self.steps += 1
+        self.time = round(self.steps * self._tick_dt, 9)
+        return True
+
+
+def _level_pose() -> _PoseSnapshot:
+    return _PoseSnapshot(
+        position=(0.0, 0.0, 1.0),
+        orientation=(1.0, 0.0, 0.0, 0.0),  # FRD level (180 deg about X)
+        linear_velocity=(0.0, 0.0, 0.0),
+        angular_velocity=(0.0, 0.0, 0.0),
+    )
+
+
+def test_ctbr_to_px4_rates_matches_hover_and_bounds() -> None:
+    """Action mapping matches hover calibration and clamps thrust and body rates."""
+    # Exact hover occurs when (a0 + 1) / 2 * thrust_to_weight == 1 -> a0 = 2 / 1.9 - 1.
+    hover_a0 = 2.0 / 1.9 - 1.0
+    roll, pitch, yaw, thrust = ctbr_to_px4_rates(
+        [hover_a0, 0.5, -0.25, 1.0],
+        omega_max=6.0,
+        thrust_to_weight=1.9,
+        hover_thrust=0.45,
+    )
+    assert roll == pytest.approx(3.0)
+    assert pitch == pytest.approx(-1.5)
+    assert yaw == pytest.approx(6.0)
+    assert thrust == pytest.approx(0.45)
+
+    # Clamping beyond [-1, 1] keeps rates within +/-omega_max and thrust inside [0, 1].
+    lo = ctbr_to_px4_rates([-3.0, -2.0, 2.0, -5.0], omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.6)
+    assert lo == pytest.approx((-4.0, 4.0, -4.0, 0.0))
+    hi = ctbr_to_px4_rates([3.0, 2.0, -2.0, 5.0], omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.6)
+    assert hi == pytest.approx((4.0, -4.0, 4.0, 1.0))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("index", [0, 1, 2, 3])
+def test_non_finite_action_rejected_without_poisoning_prev_action(bad: float, index: int) -> None:
+    """Non-finite actions raise ``ValueError`` before mutating ``_prev_action`` or calling the client."""
+    bad_action = [0.1, 0.2, -0.3, 0.4]
+    bad_action[index] = bad
+    with pytest.raises(ValueError, match="finite"):
+        ctbr_to_px4_rates(bad_action)
+
+    outputs = [
+        np.array([0.2, -0.1, 0.3, 0.0], dtype=np.float32),
+        np.array(bad_action, dtype=np.float32),
+    ]
+    call_idx = 0
+
+    def _policy(_obs: np.ndarray) -> np.ndarray:
+        nonlocal call_idx
+        out = outputs[call_idx]
+        call_idx += 1
+        return out
+
+    driver = CtbrPolicyOffboard(_policy)
+    client = _FakeClient()
+    pose = _level_pose()
+
+    driver.step(pose, (0.0, 0.0, 2.0), client)
+    saved_prev = driver._prev_action.copy()
+    events_before = len(client.events)
+
+    with pytest.raises(ValueError, match="finite"):
+        driver.step(pose, (0.0, 0.0, 2.0), client)
+
+    np.testing.assert_array_equal(driver._prev_action, saved_prev)
+    assert len(client.events) == events_before
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"omega_max": 0.0},
+        {"omega_max": -1.0},
+        {"omega_max": float("nan")},
+        {"omega_max": float("inf")},
+        {"thrust_to_weight": 1.0},
+        {"thrust_to_weight": 0.5},
+        {"thrust_to_weight": float("nan")},
+        {"thrust_to_weight": float("inf")},
+        {"hover_thrust": 0.0},
+        {"hover_thrust": 1.0},
+        {"hover_thrust": -0.2},
+        {"hover_thrust": float("nan")},
+        {"action_clip": 0.0},
+        {"action_clip": -0.5},
+        {"action_clip": 1.01},
+        {"action_clip": 2.0},
+        {"action_clip": float("inf")},
+        {"omega_max": True},
+        {"omega_max": False},
+        {"thrust_to_weight": True},
+        {"hover_thrust": True},
+        {"action_clip": True},
+        {"action_clip": False},
+    ],
+)
+def test_driver_validates_constructor_parameters(kwargs: dict[str, float | bool]) -> None:
+    """Out-of-range, boolean, or non-finite constructor parameters raise ``ValueError``."""
+    with pytest.raises(ValueError):
+        CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32), **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"omega_max": True},
+        {"thrust_to_weight": True},
+        {"hover_thrust": True},
+    ],
+)
+def test_ctbr_to_px4_rates_rejects_bool_scaling_parameters(kwargs: dict[str, bool]) -> None:
+    """Boolean scaling parameters raise ``ValueError`` in ``ctbr_to_px4_rates``."""
+    with pytest.raises(ValueError):
+        ctbr_to_px4_rates([0.0, 0.0, 0.0, 0.0], **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"duration_s": -0.1},
+        {"duration_s": float("nan")},
+        {"duration_s": float("inf")},
+        {"duration_s": True},
+        {"duration_s": False},
+        {"prestream_s": -0.1},
+        {"prestream_s": float("nan")},
+        {"prestream_s": True},
+        {"prestream_s": False},
+        {"policy_dt": 0.0},
+        {"policy_dt": -0.02},
+        {"policy_dt": float("nan")},
+        {"policy_dt": True},
+        {"offboard_timeout_s": 0.0},
+        {"offboard_timeout_s": -1.0},
+        {"offboard_timeout_s": float("inf")},
+        {"offboard_timeout_s": True},
+    ],
+)
+def test_fly_policy_offboard_validates_timing_parameters(kwargs: dict[str, float | bool]) -> None:
+    """Invalid timing arguments fail fast before touching the sim or client."""
+    sim = _FakeSim(_level_pose())
+    client = _FakeClient()
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+    params: dict[str, float | bool] = {
+        "duration_s": 0.04,
+        "policy_dt": 0.02,
+        "prestream_s": 0.02,
+        "offboard_timeout_s": 1.0,
+    }
+    params.update(kwargs)
+    with pytest.raises(ValueError):
+        fly_policy_offboard(sim, client, driver, (0.0, 0.0, 2.0), **params)  # type: ignore[arg-type]
+    assert not client.events
+    assert sim.steps == 0
+
+
+def test_build_ctbr_observation_matches_torch_reference() -> None:
+    """NumPy observation builder matches observation.build_observation bit-closely."""
+    pytest.importorskip("torch")
+    from nexus_uav.examples._lib.observation import build_observation
+
+    # 90 deg rotation around Z combined with an FRD 180 deg roll about X.
+    q = np.array([0.5, 0.5, -0.5, 0.5], dtype=np.float64)
+    q = q / np.linalg.norm(q)
+    pos = (1.2, -0.4, 2.5)
+    lin = (0.3, -0.7, 0.1)
+    ang = (0.05, -0.1, 0.2)
+    goal = (2.0, 1.0, 3.0)
+    prev = (0.1, -0.2, 0.3, -0.4)
+
+    actual = build_ctbr_observation(pos, q, lin, ang, goal, prev_action=prev)
+    expected = build_observation(pos, q, lin, ang, goal, prev_action=prev)
+    assert actual.shape == (16,)
+    assert actual.dtype == np.float32
+    np.testing.assert_allclose(actual, expected, atol=1e-6)
+
+
+def test_build_ctbr_observation_zero_norm_quat_falls_back_to_identity() -> None:
+    """A zero-norm quaternion falls back to the identity rotation matrix."""
+    obs = build_ctbr_observation(
+        pos_w=(1.0, 2.0, 3.0),
+        quat_xyzw=(0.0, 0.0, 0.0, 0.0),
+        lin_vel_w=(0.5, -0.25, 0.75),
+        ang_vel_w=(0.1, -0.2, 0.3),
+        goal_w=(4.0, 6.0, 8.0),
+    )
+    assert obs.shape == (12,)
+    assert obs.dtype == np.float32
+    np.testing.assert_allclose(obs[0:3], [0.5, -0.25, 0.75], atol=1e-6)
+    np.testing.assert_allclose(obs[3:6], [0.1, -0.2, 0.3], atol=1e-6)
+    np.testing.assert_allclose(obs[6:9], [0.0, 0.0, -1.0], atol=1e-6)
+    np.testing.assert_allclose(obs[9:12], [3.0, 4.0, 5.0], atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "field,bad_vec",
+    [
+        ("pos_w", (float("nan"), 0.0, 1.0)),
+        ("quat_xyzw", (0.0, float("inf"), 0.0, 1.0)),
+        ("lin_vel_w", (0.0, float("-inf"), 0.0)),
+        ("ang_vel_w", (0.0, 0.0, float("nan"))),
+        ("goal_w", (float("inf"), 0.0, 2.0)),
+        ("gravity_dir_w", (0.0, 0.0, float("nan"))),
+        ("prev_action", (0.0, 0.0, float("inf"), 0.0)),
+    ],
+)
+def test_build_ctbr_observation_rejects_non_finite_inputs(field: str, bad_vec: tuple[float, ...]) -> None:
+    """Any non-finite state, quaternion, gravity, goal, or prior action raises ``ValueError``."""
+    kwargs: dict[str, object] = {
+        "pos_w": (0.0, 0.0, 1.0),
+        "quat_xyzw": (0.0, 0.0, 0.0, 1.0),
+        "lin_vel_w": (0.0, 0.0, 0.0),
+        "ang_vel_w": (0.0, 0.0, 0.0),
+        "goal_w": (0.0, 0.0, 2.0),
+        "gravity_dir_w": (0.0, 0.0, -1.0),
+        "prev_action": (0.0, 0.0, 0.0, 0.0),
+    }
+    kwargs[field] = bad_vec
+    with pytest.raises(ValueError, match=field):
+        build_ctbr_observation(**kwargs)  # type: ignore[arg-type]
+
+
+def test_driver_include_prev_action_false_emits_12d_observation() -> None:
+    """Setting ``include_prev_action=False`` feeds a 12-D observation without prior action."""
+    seen_obs: list[np.ndarray] = []
+
+    def _policy(obs: np.ndarray) -> np.ndarray:
+        seen_obs.append(obs.copy())
+        return np.array([0.1, 0.2, -0.2, 0.0], dtype=np.float32)
+
+    driver = CtbrPolicyOffboard(_policy, include_prev_action=False)
+    client = _FakeClient()
+    pose = _level_pose()
+
+    driver.step(pose, (0.0, 0.0, 2.0), client)
+    driver.step(pose, (0.0, 0.0, 2.0), client)
+
+    assert len(seen_obs) == 2
+    assert all(obs.shape == (12,) and obs.dtype == np.float32 for obs in seen_obs)
+    np.testing.assert_array_equal(seen_obs[0], seen_obs[1])
+
+
+def test_driver_tracks_prev_action_and_fly_policy_prestreams_resets_and_exits_cleanly() -> None:
+    """Helper resets before and after pre-stream, confirms Offboard, and exits into Hold before stopping."""
+    seen_obs: list[np.ndarray] = []
+
+    def _policy(obs: np.ndarray) -> np.ndarray:
+        seen_obs.append(obs.copy())
+        return np.array([0.2, 0.5, -0.5, 0.0], dtype=np.float32)
+
+    pose = _level_pose()
+    sim = _FakeSim(pose, tick_dt=0.004)
+    client = _FakeClient(confirm_after=0)
+    driver = CtbrPolicyOffboard(_policy, omega_max=6.0, thrust_to_weight=1.9, hover_thrust=0.5)
+    # Seed stale prev_action to prove fly_policy_offboard resets at start.
+    driver._prev_action[:] = [0.9, -0.9, 0.9, -0.9]
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.06,
+        policy_dt=0.02,
+        prestream_s=0.04,
+    )
+
+    assert len(commands) == 5  # 2 prestream + 3 flight steps
+    assert sim.read_paths == ["vehicle/body/body_frd"] * 5
+    assert sim.steps == 25  # 5 policy steps * 5 ticks at 250 Hz
+    # Pre-streamed 2 rate commands, entered Offboard, flew 3 steps, switched to Hold, then stopped stream.
+    assert [ev[0] for ev in client.events] == ["rates", "rates", "mode", "rates", "rates", "rates", "mode", "stop"]
+    assert client.events[2] == ("mode", "Offboard")
+    assert client.events[-2] == ("mode", "Hold")
+    # Prestream step 0 starts clean; prestream step 1 gets step 0; flight step 0 resets clean again.
+    np.testing.assert_allclose(seen_obs[0][12:16], [0.0, 0.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(seen_obs[1][12:16], [0.2, 0.5, -0.5, 0.0], atol=1e-6)
+    np.testing.assert_allclose(seen_obs[2][12:16], [0.0, 0.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(seen_obs[3][12:16], [0.2, 0.5, -0.5, 0.0], atol=1e-6)
+    # In FRD level orientation, +Z world goal delta (+1 m up) is -1 m along body +Z (down).
+    np.testing.assert_allclose(seen_obs[0][9:12], [0.0, 0.0, -1.0], atol=1e-6)
+
+
+def test_fly_policy_offboard_waits_for_confirmation_and_supports_exit_mode_none() -> None:
+    """Helper streams while waiting for Offboard confirmation and skips exit mode when ``exit_mode=None``."""
+    sim = _FakeSim(_level_pose(), tick_dt=0.01)
+    client = _FakeClient(initial_mode="Hold", confirm_after=2)
+    driver = CtbrPolicyOffboard(lambda _obs: np.array([0.1, 0.0, 0.0, 0.0], dtype=np.float32))
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.04,
+        policy_dt=0.02,
+        prestream_s=0.02,
+        offboard_timeout_s=0.5,
+        exit_mode=None,
+    )
+
+    # 1 prestream + 2 confirmation wait steps + 2 flight steps.
+    assert len(commands) == 5
+    assert client.mode() == "Offboard"
+    assert client.events[1] == ("mode", "Offboard")
+    assert client.events[-1] == ("stop", None)
+    assert all(ev != ("mode", "Hold") for ev in client.events)
+
+
+def test_fly_policy_offboard_times_out_when_px4_never_confirms_offboard() -> None:
+    """Raises ``TimeoutError`` when Offboard mode never confirms and still transitions out cleanly."""
+    sim = _FakeSim(_level_pose(), tick_dt=0.01)
+    client = _FakeClient(initial_mode="Hold", confirm_after=999)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    with pytest.raises(TimeoutError, match="Offboard"):
+        fly_policy_offboard(
+            sim,
+            client,
+            driver,
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.1,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            offboard_timeout_s=0.04,
+        )
+
+    assert client.events[-2:] == [("mode", "Hold"), ("stop", None)]
+
+
+def test_fly_policy_offboard_stops_early_when_sim_ends() -> None:
+    """Exits at once without spinning when ``sim.step()`` returns ``False`` before ``duration_s``."""
+    # Allow only 3 ticks of 0.02 s (1 prestream + 2 flight ticks), far below duration_s=10.0.
+    sim = _FakeSim(_level_pose(), tick_dt=0.02, max_steps=3)
+    client = _FakeClient(confirm_after=0)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=10.0,
+        policy_dt=0.02,
+        prestream_s=0.02,
+    )
+
+    # 1 prestream + 3 flight attempts (the third exits right away when sim.step() returns False).
+    assert len(commands) == 4
+    assert sim.steps == 3
+    assert client.events[-2:] == [("mode", "Hold"), ("stop", None)]
+
+
+def test_fly_policy_offboard_supports_zero_prestream_zero_duration_and_sub_step_duration() -> None:
+    """Zero prestream, zero duration, and positive sub-step duration run the expected step counts."""
+    # prestream_s=0.0 skips straight to Offboard mode before flying 2 flight steps.
+    sim_no_pre = _FakeSim(_level_pose(), tick_dt=0.02)
+    client_no_pre = _FakeClient(confirm_after=0)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+    cmds_no_pre = fly_policy_offboard(
+        sim_no_pre,
+        client_no_pre,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.04,
+        policy_dt=0.02,
+        prestream_s=0.0,
+    )
+    assert len(cmds_no_pre) == 2
+    assert [ev[0] for ev in client_no_pre.events] == ["mode", "rates", "rates", "mode", "stop"]
+    assert client_no_pre.events[0] == ("mode", "Offboard")
+
+    # duration_s=0.0 runs 0 flight steps after prestream and Offboard confirmation.
+    sim_zero_dur = _FakeSim(_level_pose(), tick_dt=0.02)
+    client_zero_dur = _FakeClient(confirm_after=0)
+    cmds_zero_dur = fly_policy_offboard(
+        sim_zero_dur,
+        client_zero_dur,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.0,
+        policy_dt=0.02,
+        prestream_s=0.02,
+    )
+    assert len(cmds_zero_dur) == 1
+    assert [ev[0] for ev in client_zero_dur.events] == ["rates", "mode", "mode", "stop"]
+
+    # 0 < duration_s < 0.5 * policy_dt runs 1 flight step rather than rounding down to 0.
+    sim_tiny_dur = _FakeSim(_level_pose(), tick_dt=0.02)
+    client_tiny_dur = _FakeClient(confirm_after=0)
+    cmds_tiny_dur = fly_policy_offboard(
+        sim_tiny_dur,
+        client_tiny_dur,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.005,
+        policy_dt=0.02,
+        prestream_s=0.0,
+    )
+    assert len(cmds_tiny_dur) == 1
+    assert [ev[0] for ev in client_tiny_dur.events] == ["mode", "rates", "mode", "stop"]
+
+
+def test_fly_policy_offboard_stops_early_during_prestream_without_requesting_exit_mode() -> None:
+    """When ``sim.step()`` ends during prestream, the helper skips ``exit_mode`` and stops streaming."""
+    sim = _FakeSim(_level_pose(), tick_dt=0.02, max_steps=0)
+    client = _FakeClient(initial_mode="Hold", confirm_after=0)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.1,
+        policy_dt=0.02,
+        prestream_s=0.04,
+        exit_mode="Land",
+    )
+
+    assert len(commands) == 1
+    assert client.events == [("rates", commands[0]), ("stop", None)]
+    assert client.mode() == "Hold"
+
+
+def test_fly_policy_offboard_stops_early_during_offboard_wait_and_requests_exit_mode() -> None:
+    """When ``sim.step()`` ends while waiting for Offboard, the helper requests ``exit_mode`` before stopping."""
+    # Allow 1 tick for prestream; the first Offboard wait tick returns False.
+    sim = _FakeSim(_level_pose(), tick_dt=0.02, max_steps=1)
+    client = _FakeClient(initial_mode="Hold", confirm_after=5)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.1,
+        policy_dt=0.02,
+        prestream_s=0.02,
+        exit_mode="Hold",
+    )
+
+    assert len(commands) == 2
+    assert [ev[0] for ev in client.events] == ["rates", "mode", "rates", "mode", "stop"]
+    assert client.events[1] == ("mode", "Offboard")
+    assert client.events[-2] == ("mode", "Hold")
+
+
+def test_fly_policy_offboard_cleans_up_when_driver_step_raises_mid_flight() -> None:
+    """If ``driver.step()`` raises mid-flight, ``finally`` requests ``exit_mode`` and stops streaming."""
+    calls = 0
+
+    def _flaky_policy(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError("policy inference failed")
+        return np.zeros(4, dtype=np.float32)
+
+    sim = _FakeSim(_level_pose(), tick_dt=0.02)
+    client = _FakeClient(confirm_after=0)
+    driver = CtbrPolicyOffboard(_flaky_policy)
+
+    with pytest.raises(RuntimeError, match="policy inference failed"):
+        fly_policy_offboard(
+            sim,
+            client,
+            driver,
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.06,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            exit_mode="Hold",
+        )
+
+    assert client.events[-2:] == [("mode", "Hold"), ("stop", None)]
+    assert client.mode() == "Hold"
+
+
+def test_fly_policy_offboard_streams_until_exit_mode_confirmed_and_bounds_wait() -> None:
+    """Normal exit keeps streaming body rates until ``exit_mode`` confirms or the timeout elapses."""
+    sim = _FakeSim(_level_pose(), tick_dt=0.02)
+    client = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=2)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.04,
+        policy_dt=0.02,
+        prestream_s=0.02,
+        offboard_timeout_s=0.5,
+        exit_mode="Hold",
+    )
+
+    # 1 prestream + 2 flight + 2 exit-handoff wait steps.
+    assert len(commands) == 5
+    assert client.mode() == "Hold"
+    assert [ev[0] for ev in client.events] == ["rates", "mode", "rates", "rates", "mode", "rates", "rates", "stop"]
+    assert client.events[4] == ("mode", "Hold")
+
+    # When exit_mode never confirms, wait stops after offboard_timeout_s and still stops body rates.
+    sim_timeout = _FakeSim(_level_pose(), tick_dt=0.02)
+    client_timeout = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=999)
+    cmds_timeout = fly_policy_offboard(
+        sim_timeout,
+        client_timeout,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.02,
+        policy_dt=0.02,
+        prestream_s=0.0,
+        offboard_timeout_s=0.04,
+        exit_mode="Hold",
+    )
+    # 1 flight + 2 bounded exit wait steps (0.04 s / 0.02 s).
+    assert len(cmds_timeout) == 3
+    assert client_timeout.events[-1] == ("stop", None)
+
+
+def test_from_torchscript_validates_params_before_loading(tmp_path) -> None:
+    """Invalid scaling or clip parameters raise ``ValueError`` before touching ``policy_path``."""
+    missing = tmp_path / "does_not_exist.pt"
+    with pytest.raises(ValueError, match="omega_max"):
+        CtbrPolicyOffboard.from_torchscript(missing, omega_max=-1.0)
+    with pytest.raises(ValueError, match="action_clip"):
+        CtbrPolicyOffboard.from_torchscript(missing, action_clip=1.5)
+    with pytest.raises(ValueError, match="hover_thrust"):
+        CtbrPolicyOffboard.from_torchscript(missing, hover_thrust=True)  # type: ignore[arg-type]
+
+
+def test_from_torchscript_loads_and_streams(tmp_path) -> None:
+    """CtbrPolicyOffboard.from_torchscript runs an exported module end-to-end."""
+    torch = pytest.importorskip("torch")
+
+    class _ConstPolicy(torch.nn.Module):
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros((obs.shape[0], 4), dtype=obs.dtype, device=obs.device)
+            out[:, 0] = 0.0
+            out[:, 1] = 0.25
+            return out
+
+    pt = tmp_path / "policy.pt"
+    torch.jit.script(_ConstPolicy()).save(str(pt))
+
+    driver = CtbrPolicyOffboard.from_torchscript(pt, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
+    client = _FakeClient()
+    roll, pitch, yaw, thrust = driver.step(_level_pose(), (0.0, 0.0, 1.0), client)
+    assert (roll, pitch, yaw, thrust) == pytest.approx((1.0, 0.0, 0.0, 0.5))
+    assert client.events == [("rates", (roll, pitch, yaw, thrust))]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+@pytest.mark.xdist_group("px4_ports")
+def test_fly_policy_offboard_integration_with_real_sim_and_offboard_client(tmp_path) -> None:
+    """End-to-end Central Processing Unit (CPU) check with real ``Sim``, ``Px4Fake``, and ``OffboardClient``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    pytest.importorskip("pymavlink")
+
+    import nexus_uav as nx
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav.px4 import OffboardClient
+    from tests.usd import sensor_vehicle as sv
+
+    stop_peer = threading.Event()
+    wire_events: list[tuple[str, tuple]] = []
+    wire_lock = threading.Lock()
+
+    # Import mavutil after OffboardClient sets MAVLINK20=1 and MAVLINK_DIALECT=common.
+    from pymavlink import mavutil
+
+    def _serve_offboard_peer(port: int) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        mav = mavutil.mavlink.MAVLink(None, srcSystem=1, srcComponent=1)
+        custom_mode = (4 << 16) | (3 << 24)  # Hold (auto loiter)
+        base_mode = mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+
+        def _send_hb() -> None:
+            pkt = mav.heartbeat_encode(
+                mavutil.mavlink.MAV_TYPE_QUADROTOR,
+                mavutil.mavlink.MAV_AUTOPILOT_PX4,
+                base_mode,
+                custom_mode,
+                mavutil.mavlink.MAV_STATE_ACTIVE,
+            ).pack(mav)
+            sock.sendto(pkt, ("127.0.0.1", port))
+
+        last_hb = 0.0
+        try:
+            while not stop_peer.is_set():
+                now = time.monotonic()
+                if now - last_hb >= 0.02:
+                    _send_hb()
+                    last_hb = now
+                if not select.select([sock], [], [], 0.01)[0]:
+                    continue
+                data, _addr = sock.recvfrom(65536)
+                for msg in mav.parse_buffer(data) or []:
+                    kind = msg.get_type()
+                    if kind == "SET_ATTITUDE_TARGET":
+                        with wire_lock:
+                            wire_events.append(
+                                (
+                                    "rates",
+                                    (
+                                        msg.type_mask,
+                                        msg.body_roll_rate,
+                                        msg.body_pitch_rate,
+                                        msg.body_yaw_rate,
+                                        msg.thrust,
+                                    ),
+                                )
+                            )
+                    elif kind == "COMMAND_LONG" and msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE:
+                        main_mode = round(msg.param2)
+                        sub_mode = round(msg.param3)
+                        custom_mode = (main_mode << 16) | (sub_mode << 24)
+                        with wire_lock:
+                            wire_events.append(("mode", (main_mode, sub_mode)))
+                        _send_hb()
+        finally:
+            sock.close()
+
+    seen_obs: list[np.ndarray] = []
+
+    def _hover_policy(obs: np.ndarray) -> np.ndarray:
+        seen_obs.append(obs.copy())
+        return np.array([0.0, 0.25, -0.125, 0.0], dtype=np.float32)
+
+    vehicle = sv.vehicle(tmp_path, px4=True)
+    registry = nx.Registry({"NexusPx4SitlAPI": Px4Fake})
+    driver = CtbrPolicyOffboard(_hover_policy, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
+
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, registry=registry) as sim:
+        sim.start(timeout=30.0)
+        with OffboardClient("udpin:127.0.0.1:0", system_id=1) as client:
+            port = client._mav.port.getsockname()[1]
+            peer = threading.Thread(target=_serve_offboard_peer, args=(port,), daemon=True)
+            peer.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not (client.connected and client.mode() == "Hold"):
+                    time.sleep(0.01)
+                assert client.connected and client.mode() == "Hold"
+
+                commands = fly_policy_offboard(
+                    sim,
+                    client,
+                    driver,
+                    goal_w=(0.0, 0.0, 2.0),
+                    duration_s=0.06,
+                    policy_dt=0.02,
+                    prestream_s=0.04,
+                    offboard_timeout_s=2.0,
+                )
+                assert client.mode() == "Hold"
+
+                with wire_lock:
+                    events_snapshot = list(wire_events)
+                    rates_after_exit = sum(1 for k, _ in events_snapshot if k == "rates")
+                time.sleep(0.06)
+                with wire_lock:
+                    assert sum(1 for k, _ in wire_events if k == "rates") == rates_after_exit
+            finally:
+                stop_peer.set()
+                peer.join(timeout=2.0)
+
+    assert len(commands) >= 5
+    assert len(seen_obs) == len(commands)
+    assert all(obs.shape == (16,) and obs.dtype == np.float32 and np.all(np.isfinite(obs)) for obs in seen_obs)
+
+    mode_indices = [(idx, payload) for idx, (kind, payload) in enumerate(events_snapshot) if kind == "mode"]
+    assert mode_indices[0][1] == (6, 0)  # Offboard
+    assert mode_indices[-1][1] == (4, 3)  # Hold (auto loiter)
+    offboard_idx = mode_indices[0][0]
+    pre_rates = [payload for kind, payload in events_snapshot[:offboard_idx] if kind == "rates"]
+    post_rates = [payload for kind, payload in events_snapshot[offboard_idx + 1 :] if kind == "rates"]
+    assert len(pre_rates) >= 2
+    assert len(post_rates) >= 3
+    mask, rr, pr, yr, thr = post_rates[-1]
+    assert mask == mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE
+    assert (rr, pr, yr, thr) == pytest.approx((1.0, -0.5, 0.0, 0.5))
