@@ -109,16 +109,32 @@ def elements(
     physics, vehicle_usd, components=None, instance: int = 0, *, seed: int | None = None
 ) -> tuple[list, list, list, list]:
     """The command elements, the actuators and the force elements the vehicle declares, each rotor's ESC, motor
-    and propeller among them, as the three lists a loop takes, then the connections each takes from its own prim,
-    as :func:`same_prim_links` gives them: what an example's own assembly builds beside its controller.
+    and propeller among them, as the three lists a loop takes, then the same-prim and authored element connections:
+    what an example's own assembly builds beside its controller.
     """
     source = (
         getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or vehicle_usd.cfg["usd_path"]
     )
+    data = read_stage(source)
     run_seed = seed if seed is not None else getattr(physics, "cfg", {}).get("seed", 42)
-    built = declared_elements(physics, source, components, instance, seedtree=SeedTree(run_seed))
+    built = declared_elements(physics, data, components, instance, seedtree=SeedTree(run_seed))
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
-    return (*lists, same_prim_links(_by_prim((spec.prim, component) for spec, component in built)))
+    by_prim = _by_prim((spec.prim, component) for spec, component in built)
+    declared_non_elements = {prim for prim, _, _ in data.declarations if prim not in by_prim}
+    element_conns: dict[str, dict[str, list[str]]] = {}
+    for reader_prim, inputs in data.connections.items():
+        if reader_prim not in by_prim:
+            continue
+        kept = {
+            sig: targets
+            for sig, targets in inputs.items()
+            if not (targets and all(t in declared_non_elements for t in targets))
+        }
+        if kept:
+            element_conns[reader_prim] = kept
+    links = same_prim_links(by_prim, element_conns)
+    links.extend(_resolve_authored_links(by_prim, element_conns, physics))
+    return (*lists, links)
 
 
 def assemble(
@@ -369,6 +385,59 @@ def build_physics(vehicle: str, cfg: dict, vehicle_usd):
     return physics
 
 
+def _resolve_authored_links(by_prim: dict[str, list], connections: dict | None, physics: Any) -> list[tuple]:
+    """Resolve authored ``nexus:inputs:*`` connections against built components and physics outputs."""
+    links: list[tuple] = []
+    phys_outputs = getattr(getattr(physics, "outputs", None), "by_label", {})
+    for reader, inputs in (connections or {}).items():
+        for signal, writers in inputs.items():
+            if reader not in by_prim:
+                raise ValueError(
+                    f"{reader} connects {signal!r} to {' and '.join(writers)}, and declares no component itself"
+                )
+            reading = _reader(by_prim, reader, signal)
+            read_sig = _read_signal(reading, signal)
+            is_list = read_sig is not None and typing.get_origin(read_sig.type) is list
+            if read_sig is not None and len(writers) > 1 and not is_list:
+                reader_name = getattr(reading, "name", None) or type(reading).__name__
+                raise ValueError(
+                    f"{reader_name} on {reader} connects {signal!r} to {' and '.join(writers)}: a connection on an "
+                    "input of one value names one writer, and a list input takes several"
+                )
+            expected_type = (
+                typing.get_args(read_sig.type)[0] if is_list else (read_sig.type if read_sig is not None else None)
+            )
+            for writer in writers:
+                component = _writer(by_prim, writer, signal)
+                if component is not None:
+                    links.append((reading, signal, component, signal))
+                elif writer in phys_outputs and (expected_type is None or phys_outputs[writer].type is expected_type):
+                    links.append((reading, signal, physics, phys_outputs[writer].name))
+                elif writer in by_prim:
+                    target_comp = by_prim[writer][0]
+                    target_name = getattr(target_comp, "name", None) or type(target_comp).__name__
+                    reader_name = getattr(reading, "name", None) or type(reading).__name__
+                    raise ValueError(
+                        f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, "
+                        f"which writes no {signal!r}"
+                    )
+                elif writer in phys_outputs:
+                    reader_name = getattr(reading, "name", None) or type(reading).__name__
+                    out_type = phys_outputs[writer].type
+                    raise ValueError(
+                        f"{reader_name} on {reader} connects {signal!r} to {writer}, whose output is "
+                        f"{getattr(out_type, '__name__', out_type)}, not "
+                        f"{getattr(expected_type, '__name__', expected_type)}"
+                    )
+                else:
+                    who = type(reading).__name__
+                    raise ValueError(
+                        f"{who} on {reader} connects {signal!r} to {writer}, which declares no component and is no "
+                        "body or joint of the model"
+                    )
+    return links
+
+
 def build_loop(
     vehicle: str,
     cfg: dict,
@@ -451,54 +520,7 @@ def build_loop(
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
     by_prim.update({prim: [end] for prim, end in ends.items()})
     links = same_prim_links(by_prim, connections)
-    for reader, inputs in (connections or {}).items():
-        for signal, writers in inputs.items():
-            if reader not in by_prim:
-                raise ValueError(
-                    f"{reader} connects {signal!r} to {' and '.join(writers)}, and declares no component itself"
-                )
-            reading = _reader(by_prim, reader, signal)
-            read_sig = _read_signal(reading, signal)
-            is_list = read_sig is not None and typing.get_origin(read_sig.type) is list
-            if read_sig is not None and len(writers) > 1 and not is_list:
-                reader_name = getattr(reading, "name", None) or type(reading).__name__
-                raise ValueError(
-                    f"{reader_name} on {reader} connects {signal!r} to {' and '.join(writers)}: a connection on an "
-                    "input of one value names one writer, and a list input takes several"
-                )
-            expected_type = (
-                typing.get_args(read_sig.type)[0] if is_list else (read_sig.type if read_sig is not None else None)
-            )
-            for writer in writers:
-                component = _writer(by_prim, writer, signal)
-                if component is not None:
-                    links.append((reading, signal, component, signal))
-                elif writer in physics.outputs.by_label and (
-                    expected_type is None or physics.outputs.by_label[writer].type is expected_type
-                ):
-                    links.append((reading, signal, physics, physics.outputs.by_label[writer].name))
-                elif writer in by_prim:
-                    target_comp = by_prim[writer][0]
-                    target_name = getattr(target_comp, "name", None) or type(target_comp).__name__
-                    reader_name = getattr(reading, "name", None) or type(reading).__name__
-                    raise ValueError(
-                        f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, "
-                        f"which writes no {signal!r}"
-                    )
-                elif writer in physics.outputs.by_label:
-                    reader_name = getattr(reading, "name", None) or type(reading).__name__
-                    out_type = physics.outputs.by_label[writer].type
-                    raise ValueError(
-                        f"{reader_name} on {reader} connects {signal!r} to {writer}, whose output is "
-                        f"{getattr(out_type, '__name__', out_type)}, not "
-                        f"{getattr(expected_type, '__name__', expected_type)}"
-                    )
-                else:
-                    who = type(reading).__name__
-                    raise ValueError(
-                        f"{who} on {reader} connects {signal!r} to {writer}, which declares no component and is no "
-                        "body or joint of the model"
-                    )
+    links.extend(_resolve_authored_links(by_prim, connections, physics))
     active_sink = a.sink
     owned_sink = False
     if active_sink is None and rerun:

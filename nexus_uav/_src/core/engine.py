@@ -12,7 +12,7 @@ import dis
 import functools
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_origin
 
 import warp as wp
 
@@ -172,16 +172,37 @@ class TickEngine:
                         on_new(component, path)
 
     def _default_links(self, ring: list[Bound]) -> list[tuple]:
-        """Return default base-body pose links for readers with no explicit connection."""
+        """Return default base-body pose links and same-prim links for unconnected readers."""
         writes, reads = _declared(ring)
         named = {(id(reader), name) for reader, name, *_ in self.connections}
-        return [
+        links: list[tuple] = [
             (bound.component, name, self.physics, f"body/{self.physics.base_body}")
             for name, readers in reads.items()
             if name not in writes
             for bound, signal in readers
             if signal.type is PoseTwist and (id(bound.component), name) not in named
         ]
+        for name, readers in reads.items():
+            writers = writes.get(name, ())
+            if len(writers) <= 1:
+                continue
+            for bound, signal in readers:
+                if get_origin(signal.type) is list or (id(bound.component), name) in named:
+                    continue
+                reader_path = getattr(bound.component, "path", None)
+                if not reader_path:
+                    continue
+                same_prim = list(
+                    {
+                        id(w.component): w.component
+                        for w, _ in writers
+                        if w.component is not bound.component and getattr(w.component, "path", None) == reader_path
+                    }.values()
+                )
+                if len(same_prim) == 1:
+                    links.append((bound.component, name, same_prim[0], name))
+                    named.add((id(bound.component), name))
+        return links
 
     def _tap_signals(self, ring: list[Bound]) -> None:
         """Index written and defaulted-input signals by path, tap device signals into the recorder, and track media signals."""

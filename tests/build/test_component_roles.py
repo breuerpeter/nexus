@@ -920,6 +920,15 @@ def test_every_shipped_schema_whose_class_reads_the_controls_declares_the_connec
         quad.author(tmp_path / "quad.usda", gimbal=True),
         applied={quad.GIMBAL_JOINT: ("NexusTorqueMotorAPI", TORQUE_MOTOR)},
     )
+    stage = Usd.Stage.Open(path)
+    battery = UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Battery").GetPrim()
+    battery.ApplyAPI("NexusBatteryAPI")
+    battery.GetAttribute("nexus:capacity").Set(10.0)
+    battery.GetAttribute("nexus:internalResistance").Set(0.03)
+    from pxr import Gf
+
+    battery.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 20.0), Gf.Vec2f(1.0, 25.2)])
+    stage.GetRootLayer().Save()
     loop = quad.build(path, controller=quad.Commands((*FULL, 0.0)))
     elements = [*loop.commands, *loop.actuators, *loop.forces]
     reading = {type(c) for c in elements if any(s.name == "controls" for stage in c.stages() for s in stage.reads)}

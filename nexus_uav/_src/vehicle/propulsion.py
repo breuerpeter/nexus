@@ -86,6 +86,12 @@ class RotorPropulsion(Component):
         else:
             stage_src = source.stage_source() if callable(getattr(source, "stage_source", None)) else source
             data = read_stage(stage_src)
+            batteries = [prim for prim, schema, _ in data.declarations if schema == "NexusBatteryAPI"]
+            if batteries:
+                raise ValueError(
+                    f"{batteries[0]}: RotorPropulsion does not support NexusBatteryAPI ({batteries}); "
+                    "use per-rotor Esc and Battery components"
+                )
             declared = tuple(rotors(data))
             for r in declared:
                 voltage_targets = data.connections.get(r.body, {}).get("voltage", ())

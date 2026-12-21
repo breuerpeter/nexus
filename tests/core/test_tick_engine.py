@@ -529,3 +529,73 @@ def test_tick_engine_capture_compiles_cpu_device_modules(tmp_path, monkeypatch) 
         for name in list(sys.modules):
             if name == "acme_lift_pkg" or name.startswith("acme_lift_pkg."):
                 sys.modules.pop(name, None)
+
+
+def test_default_links_disambiguates_same_prim_writers_and_respects_explicit_override() -> None:
+    """``_default_links`` auto-links scalar readers to the unique writer on their prim, skips lists, and honors overrides."""
+
+    class _PrimWriter(Component):
+        def __init__(self, path: str, name: str, value: float) -> None:
+            self.path = path
+            self.name = name
+            self.out = Signal("current", wp.float32, shape=(1,), default=[value])
+
+        def stages(self) -> list[Stage]:
+            return [Stage("write", "device", lambda tick: None, writes=(self.out,))]
+
+    class _PrimReader(Component):
+        def __init__(self, path: str, name: str, *, as_list: bool = False) -> None:
+            self.path = path
+            self.name = name
+            self.inp = Signal("current", list[wp.float32] if as_list else wp.float32, shape=(1,))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("read", "device", lambda tick: None, reads=(self.inp,))]
+
+    w0 = _PrimWriter("/Vehicle/rotor_0", "motor_0", 11.0)
+    w1 = _PrimWriter("/Vehicle/rotor_1", "motor_1", 22.0)
+    r0 = _PrimReader("/Vehicle/rotor_0", "esc_0")
+    r1 = _PrimReader("/Vehicle/rotor_1", "esc_1")
+    r_all = _PrimReader("/Vehicle/rotor_0", "bat", as_list=True)
+
+    # 1. Unconnected scalar readers auto-link to their same-prim writer; list readers still see all writers.
+    eng = TickEngine(
+        clock=_Clock(),
+        physics=_Physics(),
+        commands=[r0, r1, r_all],
+        actuators=[w0, w1],
+        controllers=[_HostController()],
+    )
+    eng.build()
+    assert float(r0.inp.read()) == pytest.approx(11.0)
+    assert float(r1.inp.read()) == pytest.approx(22.0)
+    assert [float(v) for v in r_all.inp.read()] == [pytest.approx(11.0), pytest.approx(22.0)]
+    eng.release()
+
+    # 2. Explicit connection overrides same-prim disambiguation for the targeted reader.
+    r0_override = _PrimReader("/Vehicle/rotor_0", "esc_0")
+    r1_default = _PrimReader("/Vehicle/rotor_1", "esc_1")
+    eng_override = TickEngine(
+        clock=_Clock(),
+        physics=_Physics(),
+        commands=[r0_override, r1_default],
+        actuators=[w0, w1],
+        controllers=[_HostController()],
+        connections=[(r0_override, "current", w1, "current")],
+    )
+    eng_override.build()
+    assert float(r0_override.inp.read()) == pytest.approx(22.0)
+    assert float(r1_default.inp.read()) == pytest.approx(22.0)
+    eng_override.release()
+
+    # 3. An unconnected reader on a different prim with no same-prim writer still fails ambiguity validation.
+    r_other = _PrimReader("/Vehicle/other", "esc_other")
+    eng_ambig = TickEngine(
+        clock=_Clock(),
+        physics=_Physics(),
+        commands=[r_other],
+        actuators=[w0, w1],
+        controllers=[_HostController()],
+    )
+    with pytest.raises(ValueError, match=r"motor_0.*motor_1"):
+        eng_ambig.build()

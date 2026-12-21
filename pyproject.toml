@@ -83,6 +83,7 @@ NexusThermalCameraAPI = "nexus_uav._src.vehicle.sensors.rtx.thermal:RtxThermalSe
 NexusLidarAPI = "nexus_uav._src.vehicle.sensors.rtx.lidar:RtxLidarSensor"
 NexusPropellerAPI = "nexus_uav._src.vehicle.forces.propellers:Propeller"
 NexusEscAPI = "nexus_uav._src.vehicle.commands.esc:Esc"
+NexusBatteryAPI = "nexus_uav._src.vehicle.commands.battery:Battery"
 NexusMotorAPI = "nexus_uav._src.vehicle.actuators.motor:Motor"
 NexusTorqueMotorAPI = "nexus_uav._src.vehicle.actuators.torque_motor:TorqueMotor"
 NexusGimbalControllerAPI = "nexus_uav._src.vehicle.controllers.gimbal:GimbalController"

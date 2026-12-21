@@ -221,8 +221,60 @@ class "NexusEscAPI" (
         Range: (0, inf)
         Units: V"""
     )
+    float nexus:efficiency = 1 (
+        doc = """Drive efficiency from DC bus power to motor terminal power when computing the reflected bus current `I_bus = duty * I_motor / efficiency`.
+
+        Range: (0, 1]
+        Units: none"""
+    )
+    rel nexus:inputs:bus_voltage (
+        doc = "The prim whose battery writes the bus voltage this ESC switches. Unauthored, the vehicle's one battery, or the ESC's own `nexus:busVoltage` when no battery is declared; a vehicle with two or more batteries authors it on every ESC."
+    )
     rel nexus:inputs:controls (
         doc = "The prim whose controller writes the controls this ESC reads. Unauthored, the vehicle's one controller; a vehicle with two or more controllers authors it on every ESC."
+    )
+    rel nexus:inputs:current (
+        doc = "The prim whose motor writes the phase current this ESC reflects onto the DC bus. Unauthored, the motor on the ESC's own prim."
+    )
+}
+
+class "NexusBatteryAPI" (
+    doc = "An equivalent-circuit battery pack on a scope of the vehicle, backed by Newton's PowerSupplyBattery: sums connected ESC bus currents, integrates charge and internal-resistance sag, and publishes `bus_voltage`, `pack_current`, and `state_of_charge`."
+    prepend apiSchemas = ["NexusCommandRoleAPI"]
+)
+{
+    float nexus:capacity = 0 (
+        doc = """Total pack capacity. The build fails a value that is not positive.
+
+        Range: (0, inf)
+        Units: ampere-hours"""
+    )
+    float nexus:internalResistance = 0 (
+        doc = """Series internal resistance of the pack.
+
+        Range: [0, inf)
+        Units: ohms"""
+    )
+    float2[] nexus:ocvCurve = [(0, 19.2), (1, 25.2)] (
+        doc = """Piecewise-linear open-circuit voltage table as (charge fraction, volts) pairs: charge fractions must be strictly ascending from 0 to 1, and voltages finite, positive, and non-decreasing.
+
+        Range: ([0, 1], (0, inf))
+        Units: (none, V)"""
+    )
+    float nexus:initialCharge = 1 (
+        doc = """Initial state of charge at reset.
+
+        Range: [0, 1]
+        Units: none"""
+    )
+    float nexus:minVoltage = 0 (
+        doc = """Undervoltage cutoff threshold; zero disables cutoff.
+
+        Range: [0, inf)
+        Units: V"""
+    )
+    rel nexus:inputs:bus_current (
+        doc = "The ESC prims whose `bus_current` this battery supplies. Unauthored, every ESC in the vehicle."
     )
 }
 
@@ -335,6 +387,18 @@ class "NexusPx4API_1" (
     )
     rel nexus:inputs:gps (
         doc = "The Global Positioning System (GPS) receiver whose sample PX4 receives, where the vehicle declares more than one."
+    )
+    rel nexus:inputs:bus_voltage (
+        doc = "The battery pack or packs whose bus voltage PX4 receives, where a vehicle selects a subset of packs."
+    )
+    rel nexus:inputs:pack_current (
+        doc = "The battery pack or packs whose pack current PX4 receives, where a vehicle selects a subset of packs."
+    )
+    rel nexus:inputs:state_of_charge (
+        doc = "The battery pack or packs whose state of charge PX4 receives, where a vehicle selects a subset of packs."
+    )
+    rel nexus:inputs:discharged_mah (
+        doc = "The battery pack or packs whose discharged charge in mAh PX4 receives, where a vehicle selects a subset of packs."
     )
 }
 

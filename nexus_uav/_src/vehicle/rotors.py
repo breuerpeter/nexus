@@ -53,7 +53,7 @@ class Rotor:
         joint: The path of the revolute joint that has the body as its child.
         parent: The joint's parent body, the airframe.
         channel: The entry of the controls the ESC reads.
-        esc: The ESC's values: ``idle_duty``, ``max_duty`` and ``bus_voltage``.
+        esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, and ``efficiency``.
         motor: The motor's values: ``kv``, ``resistance`` and ``current_limit``.
         propeller: The propeller's values: ``ct``, ``cd``, ``aero_h`` and ``aero_hforce``.
     """

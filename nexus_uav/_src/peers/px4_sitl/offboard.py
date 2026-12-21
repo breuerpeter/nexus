@@ -178,6 +178,9 @@ class OffboardClient:
         self._lon: float | None = None  # deg
         self._amsl: float | None = None  # m over mean sea level, the frame DO_REPOSITION resolves in
         self._yaw: float | None = None  # rad, world heading from ATTITUDE
+        self._battery_voltage: float | None = None  # V, from PX4 BATTERY_STATUS / SYS_STATUS
+        self._battery_current: float | None = None  # A, from PX4 BATTERY_STATUS / SYS_STATUS
+        self._battery_remaining: float | None = None  # fraction in [0, 1], from PX4 BATTERY_STATUS / SYS_STATUS
         self._last_fail = 0.0
         self._rc: tuple[int, int, int, int] | None = None  # streamed MANUAL_CONTROL setpoint
         # Outstanding requests, serviced by the pump; see _service_requests. Each clears the
@@ -418,6 +421,32 @@ class OffboardClient:
             self._yaw = msg.yaw
         elif t == "EXTENDED_SYS_STATE":
             self._landed = _LANDED.get(msg.landed_state, "UNKNOWN")
+        elif (
+            t == "BATTERY_STATUS"
+            and msg.get_srcSystem() == self._system_id
+            and msg.get_srcComponent() == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+            and getattr(msg, "id", 0) == 0
+        ):
+            # Only cache PX4's own primary-battery telemetry (component 1, id 0), not forwarded external packets or secondary packs.
+            cells = [v for v in msg.voltages if v < 65535]
+            ext = [v for v in getattr(msg, "voltages_ext", ()) if 0 < v < 65535]
+            if cells:
+                self._battery_voltage = (sum(cells) + sum(ext)) / 1000.0
+            if msg.current_battery != -1:
+                self._battery_current = msg.current_battery / 100.0
+            if msg.battery_remaining >= 0:
+                self._battery_remaining = msg.battery_remaining / 100.0
+        elif (
+            t == "SYS_STATUS"
+            and msg.get_srcSystem() == self._system_id
+            and msg.get_srcComponent() == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+        ):
+            if msg.voltage_battery < 65535 and (self._battery_voltage is None or self._battery_voltage <= 65.534):
+                self._battery_voltage = msg.voltage_battery / 1000.0
+            if msg.current_battery != -1:
+                self._battery_current = msg.current_battery / 100.0
+            if msg.battery_remaining >= 0:
+                self._battery_remaining = msg.battery_remaining / 100.0
         elif t == "STATUSTEXT":
             txt = msg.text if isinstance(msg.text, str) else msg.text.decode(errors="ignore")
             if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
@@ -878,3 +907,30 @@ class OffboardClient:
             position has arrived yet.
         """
         return self._rel_alt
+
+    def battery_voltage(self) -> float | None:
+        """Report the cached battery pack voltage in volts from PX4 telemetry.
+
+        Reads PX4's own ``BATTERY_STATUS`` and ``SYS_STATUS`` messages (from ``MAV_COMP_ID_AUTOPILOT1``),
+        never forwarded external sensor packets.
+
+        Returns:
+            Battery pack voltage in volts, or ``None`` before telemetry arrives.
+        """
+        return self._battery_voltage
+
+    def battery_current(self) -> float | None:
+        """Report the cached battery pack current in amperes from PX4 telemetry.
+
+        Returns:
+            Battery pack current in amperes, or ``None`` when unavailable or before telemetry arrives.
+        """
+        return self._battery_current
+
+    def battery_remaining(self) -> float | None:
+        """Report the cached remaining battery charge fraction from PX4 telemetry.
+
+        Returns:
+            Remaining charge fraction in ``[0, 1]``, or ``None`` when unavailable or before telemetry arrives.
+        """
+        return self._battery_remaining

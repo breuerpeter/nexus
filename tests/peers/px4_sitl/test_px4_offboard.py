@@ -821,3 +821,113 @@ def test_entering_the_client_opens_the_link_and_returns_before_px4_answers():
         connected = client.connected
 
     assert (entered_in < 5.0, connected) == (True, False)
+
+
+def test_battery_telemetry_caches_autopilot_messages_only_and_guards_high_voltage():
+    """``OffboardClient`` caches ``BATTERY_STATUS`` and ``SYS_STATUS`` from ``MAV_COMP_ID_AUTOPILOT1`` only."""
+    from pymavlink import mavutil
+
+    class _SrcMsg(_FakeMsg):
+        def __init__(self, type_, *, sysid=1, compid=1, **fields):
+            super().__init__(type_, **fields)
+            self._sysid = sysid
+            self._compid = compid
+
+        def get_srcSystem(self):
+            return self._sysid
+
+        def get_srcComponent(self):
+            return self._compid
+
+    p = _pilot()
+    assert (p.battery_voltage(), p.battery_current(), p.battery_remaining()) == (None, None, None)
+
+    # Ignore forwarded external battery components (180) and messages from other system ids.
+    p._on_msg(
+        _SrcMsg(
+            "BATTERY_STATUS",
+            sysid=1,
+            compid=mavutil.mavlink.MAV_COMP_ID_BATTERY,
+            voltages=[4000] * 6 + [65535] * 4,
+            current_battery=1234,
+            battery_remaining=88,
+        )
+    )
+    p._on_msg(
+        _SrcMsg(
+            "SYS_STATUS",
+            sysid=2,
+            compid=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1,
+            voltage_battery=24000,
+            current_battery=1000,
+            battery_remaining=80,
+        )
+    )
+    assert (p.battery_voltage(), p.battery_current(), p.battery_remaining()) == (None, None, None)
+
+    # Autopilot SYS_STATUS populates voltage, current, and remaining fraction.
+    p._on_msg(
+        _SrcMsg(
+            "SYS_STATUS",
+            sysid=1,
+            compid=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1,
+            voltage_battery=22456,
+            current_battery=1532,
+            battery_remaining=73,
+        )
+    )
+    assert (p.battery_voltage(), p.battery_current(), p.battery_remaining()) == (
+        pytest.approx(22.456),
+        pytest.approx(15.32),
+        pytest.approx(0.73),
+    )
+
+    # Autopilot BATTERY_STATUS handles >65.534 V packs and SYS_STATUS doesn't clobber them with wrapped uint16.
+    p._on_msg(
+        _SrcMsg(
+            "BATTERY_STATUS",
+            sysid=1,
+            compid=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1,
+            voltages=[7200] * 10,
+            current_battery=4500,
+            battery_remaining=62,
+        )
+    )
+    assert (p.battery_voltage(), p.battery_current(), p.battery_remaining()) == (
+        pytest.approx(72.0),
+        pytest.approx(45.0),
+        pytest.approx(0.62),
+    )
+    p._on_msg(
+        _SrcMsg(
+            "SYS_STATUS",
+            sysid=1,
+            compid=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1,
+            voltage_battery=6464,  # 72000 mod 65536
+            current_battery=4600,
+            battery_remaining=61,
+        )
+    )
+    assert (p.battery_voltage(), p.battery_current(), p.battery_remaining()) == (
+        pytest.approx(72.0),
+        pytest.approx(46.0),
+        pytest.approx(0.61),
+    )
+
+    # Secondary battery (id=1) doesn't overwrite the cached primary battery (id=0) telemetry.
+    p._on_msg(
+        _SrcMsg(
+            "BATTERY_STATUS",
+            sysid=1,
+            compid=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1,
+            id=1,
+            voltages=[3700] * 4 + [65535] * 6,
+            current_battery=800,
+            battery_remaining=25,
+        )
+    )
+    assert (p.battery_voltage(), p.battery_current(), p.battery_remaining()) == (
+        pytest.approx(72.0),
+        pytest.approx(46.0),
+        pytest.approx(0.61),
+    )

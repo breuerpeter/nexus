@@ -164,6 +164,7 @@ class TorqueMotor(Component):
             raise ValueError(
                 f"{path}: nexus:channel is {channel}, and a torque motor reads an entry of the controls, 0 or above"
             )
+        self.path = str(path)
         self.channel = int(channel)
         dofs = _joint_dofs(model, path, num_envs=num_envs)
         self.num_envs = len(dofs)

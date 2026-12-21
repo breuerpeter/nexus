@@ -35,7 +35,7 @@ except ImportError as exc:
 
 from nexus_uav._src.core.ports import PortMap
 
-from . import HIL_PORT, bind_serial_slots, checkout, parse_params
+from . import HIL_PORT, bind_serial_slots, checkout, has_declared_battery, parse_params
 from .instance import hil_free
 
 HOVER = 0.5
@@ -73,6 +73,7 @@ class Px4Fake:
             "log_dir": ctx.run_dir,
             "cache_dir": ctx.cache_dir,
             "clean": ctx.clean,
+            "has_battery": has_declared_battery(ctx.stage),
         }
         if ctx.serial:
             extra["serial"] = dict(ctx.serial)
@@ -85,12 +86,14 @@ class Px4Fake:
         serial: Mapping[str, str] = (),
         serial_slots: Sequence[str] = (),
         params: Sequence[str] = (),
+        has_battery: bool = False,
         **run,
     ) -> None:
         self.instance = instance
         self.serial_slots = bind_serial_slots(serial, serial_slots)
         self.serial = dict(self.serial_slots.values())
         self.params = parse_params(params)
+        self.has_battery = bool(has_battery)
         self.received: collections.Counter[str] = collections.Counter()
         """How many of each MAVLink message the fake received, by type."""
         self.last: dict[str, object] = {}

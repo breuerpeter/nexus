@@ -27,6 +27,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 HIL_PORT = 4560
 """The TCP port of instance 0's HIL link: the sim listens, PX4 dials."""
@@ -34,6 +35,8 @@ OFFBOARD_PORT = 14540
 """The User Datagram Protocol (UDP) port instance 0 streams its offboard link to, where a script's client listens."""
 GCS_PORT = 18570
 """The UDP port instance 0 sends its ground-station link from, on a vehicle that wires no serial line to PX4."""
+PAYLOAD_PORT = 14280
+"""The local UDP port instance 0 binds for its onboard payload link, where simulated battery telemetry arrives."""
 SERIAL_SLOTS = (1, 2)
 """The PX4 serial MAVLink parameter slots, ``MAV_1`` and ``MAV_2``, since ``MAV_0`` belongs to the radio."""
 
@@ -181,13 +184,24 @@ def bind_serial_slots(
     )
 
 
+def has_declared_battery(stage: Any) -> bool:
+    """Return whether an open Universal Scene Description (USD) stage has an active ``NexusBatteryAPI`` prim."""
+    if stage is None:
+        return False
+    from pxr import Usd
+
+    return any("NexusBatteryAPI" in prim.GetAppliedSchemas() for prim in stage.Traverse(Usd.TraverseInstanceProxies()))
+
+
 __all__ = [
     "GCS_PORT",
     "HIL_PORT",
     "OFFBOARD_PORT",
+    "PAYLOAD_PORT",
     "SERIAL_SLOTS",
     "bind_serial_slots",
     "check_param",
+    "has_declared_battery",
     "normalize_param",
     "parse_params",
 ]

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from nexus_uav._src.peers.instance import port_free
 
-from . import HIL_PORT, OFFBOARD_PORT
+from . import HIL_PORT, OFFBOARD_PORT, PAYLOAD_PORT
 
 
 def hil_free(instance: int) -> bool:
@@ -22,3 +22,8 @@ def hil_free(instance: int) -> bool:
 def offboard_free(instance: int) -> bool:
     """Whether no process holds the User Datagram Protocol (UDP) offboard port of ``instance``."""
     return port_free("0.0.0.0", OFFBOARD_PORT + instance, proto="udp")
+
+
+def payload_free(instance: int) -> bool:
+    """Whether no process holds the UDP onboard payload port of ``instance``, where battery telemetry arrives."""
+    return port_free("0.0.0.0", PAYLOAD_PORT + instance, proto="udp")

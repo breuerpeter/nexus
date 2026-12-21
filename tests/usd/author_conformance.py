@@ -57,6 +57,11 @@ def author(out: Path) -> None:
     gimbal.ApplyAPI("NexusGimbalControllerAPI")
     gimbal.GetAttribute("nexus:attitudeGain").Set(40.0)
     gimbal.GetAttribute("nexus:rateLimit").Set(2.5)
+    battery = UsdGeom.Scope.Define(stage, "/Vehicle/Battery").GetPrim()
+    battery.ApplyAPI("NexusBatteryAPI")
+    battery.GetAttribute("nexus:capacity").Set(10.0)
+    battery.GetAttribute("nexus:internalResistance").Set(0.03)
+    battery.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(0.5, 22.8), Gf.Vec2f(1.0, 25.2)])
     stage.GetRootLayer().Save()
 
 

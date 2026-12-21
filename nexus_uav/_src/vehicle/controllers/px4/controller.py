@@ -26,6 +26,7 @@ import errno
 import glob
 import math
 import os
+import socket
 
 import numpy as np
 import warp as wp
@@ -45,7 +46,8 @@ except ImportError as exc:
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import BaroSample, GpsSample, ImuSample, MagSample, PoseTwist
 from nexus_uav._src.core.signals import Signal
-from nexus_uav._src.peers.px4_sitl import HIL_PORT, OFFBOARD_PORT
+from nexus_uav._src.peers.px4_sitl import HIL_PORT, OFFBOARD_PORT, PAYLOAD_PORT
+from nexus_uav._src.vehicle.sensors import rate as due_rule
 
 # What PX4 receives for a sensor the vehicle doesn't declare, as the sample its signal holds: a sample with no
 # time, which is never new, so HIL_SENSOR marks none of its fields updated and no HIL_GPS goes out. Its values
@@ -84,6 +86,13 @@ _UINT16_KNOWN_MAX = _UINT16_MAX - 1
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 _UINT64_MAX = (1 << 64) - 1
+
+# Sim-time cadence [Hz] and wire encoding bounds for MAVLink BATTERY_STATUS sent to PX4's onboard payload port.
+# PX4 sums voltages[0..cell_count-1] until the first UINT16_MAX (65535) sentinel, capping each slot at 65534 mV.
+_BATTERY_RATE_HZ = 10.0
+_BATTERY_MAX_CELLS = 10
+_BATTERY_NOMINAL_CELL_MV = 4200
+_BATTERY_MAX_TOTAL_MV = _BATTERY_MAX_CELLS * _UINT16_KNOWN_MAX
 
 
 def _clamp_float(
@@ -148,6 +157,59 @@ def _clamp_int(
     return int(scaled)
 
 
+def _clamp_round_int(
+    value: int | float,
+    lo: int,
+    hi: int,
+    *,
+    scale: float = 1.0,
+    field: str = "value",
+    owner: str = "Px4MavlinkController",
+) -> int:
+    """Scale finite ``value`` by ``scale``, round to the nearest integer, and clamp inside ``[lo, hi]``."""
+    if not isinstance(value, int) and not math.isfinite(value):
+        raise RunError(f"{owner}: non-finite wire value for {field}")
+    if scale == 1.0:
+        if value <= lo:
+            return lo
+        if value >= hi:
+            return hi
+        return round(value)
+    src_lo = lo / scale
+    src_hi = hi / scale
+    if value <= src_lo:
+        return lo
+    if value >= src_hi:
+        return hi
+    scaled = round(float(value) * scale)
+    return lo if scaled < lo else (hi if scaled > hi else scaled)
+
+
+def _encode_battery_voltages(
+    voltage_v: float,
+    *,
+    min_cells: int | None = None,
+    owner: str = "Px4MavlinkController",
+) -> tuple[list[int], int]:
+    """Encode pack ``voltage_v`` [V] into MAVLink ``BATTERY_STATUS.voltages`` (10 ``uint16`` millivolt slots).
+
+    Distributes ``round(voltage_v * 1000)`` evenly across ``n_cells`` active slots (1..10, each ``<= 65534`` mV)
+    and fills unused slots with ``UINT16_MAX`` (65535), so PX4's ``handle_message_battery_status`` sums the cells
+    back to ``voltage_v`` within 1 mV up to 655.34 V without ``uint16`` overflow. ``min_cells`` keeps a pack's
+    cell count stable as terminal voltage sags during discharge.
+    """
+    total_mv = _clamp_round_int(voltage_v, 0, _BATTERY_MAX_TOTAL_MV, scale=1000.0, field="battery.voltage", owner=owner)
+    min_slots = max(1, (total_mv + _UINT16_KNOWN_MAX - 1) // _UINT16_KNOWN_MAX)
+    inferred = min(
+        _BATTERY_MAX_CELLS, max(min_slots, (total_mv + _BATTERY_NOMINAL_CELL_MV - 1) // _BATTERY_NOMINAL_CELL_MV)
+    )
+    n_cells = inferred if min_cells is None else min(_BATTERY_MAX_CELLS, max(min_slots, int(min_cells), inferred))
+    base, rem = divmod(total_mv, n_cells)
+    cells = [base + (1 if i < rem else 0) for i in range(n_cells)]
+    cells.extend([_UINT16_MAX] * (_BATTERY_MAX_CELLS - n_cells))
+    return cells, n_cells
+
+
 def _listener(port: int) -> int | None:
     """The process that listens on TCP `port` on this machine, from Linux's `/proc`; `None` when it finds none."""
     inodes = set()
@@ -189,6 +251,9 @@ class Px4MavlinkController(Component):
         compid: int = 200,
         geodetic_origin: tuple[float, float, float] | None = None,
         gravity: tuple[float, float, float] = (0.0, 0.0, -9.81),
+        battery_rate: float = _BATTERY_RATE_HZ,
+        battery_host: str | None = None,
+        battery_port: int | None = None,
     ):
         """Configure the HIL link; nothing listens until ``connect``.
 
@@ -202,6 +267,12 @@ class Px4MavlinkController(Component):
             geodetic_origin: World geodetic origin ``(lat_deg, lon_deg, alt_m)`` used to derive
                 clean ``HIL_STATE_QUATERNION`` ground truth from the plant pose.
             gravity: World gravity vector ``(gx, gy, gz)`` in m/s^2 for ground-truth specific force.
+            battery_rate: Sim-time rate in hertz for ``BATTERY_STATUS`` datagrams when a battery feeds the controller.
+            battery_host: Destination IPv4 address for ``BATTERY_STATUS`` User Datagram Protocol (UDP) datagrams, or
+                ``None`` to derive the destination from the accepted HIL Transmission Control Protocol (TCP) peer
+                address (falling back to ``127.0.0.1`` when the link exposes no peer socket address).
+            battery_port: Destination UDP port for ``BATTERY_STATUS`` datagrams; defaults to
+                ``PAYLOAD_PORT + instance``.
         """
         self.instance = instance
         self.ip = ip
@@ -209,6 +280,21 @@ class Px4MavlinkController(Component):
         self.sysid = sysid
         self.compid = compid
         self.target_system = instance + 1
+        if isinstance(battery_rate, bool) or not math.isfinite(float(battery_rate)):
+            raise ValueError(
+                f"Px4MavlinkController: battery_rate must be finite and non-negative, got {battery_rate!r}"
+            )
+        self.battery_rate = due_rule.checked_rate(battery_rate, "Px4MavlinkController")
+        if battery_host is not None and (not isinstance(battery_host, str) or not battery_host.strip()):
+            raise ValueError(f"Px4MavlinkController: battery_host must be a non-empty string, got {battery_host!r}")
+        self.battery_host = None if battery_host is None else battery_host.strip()
+        if battery_port is None:
+            resolved_bat_port = PAYLOAD_PORT + instance
+        elif isinstance(battery_port, bool) or not isinstance(battery_port, int) or not (1 <= battery_port <= 65535):
+            raise ValueError(f"Px4MavlinkController: battery_port must be an integer in 1..65535, got {battery_port!r}")
+        else:
+            resolved_bat_port = battery_port
+        self.battery_port = resolved_bat_port
         self.gps_fix_type = 3
         self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
         self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
@@ -221,12 +307,23 @@ class Px4MavlinkController(Component):
         self._prev_t: float | None = None
         self.mav = None
         self.proto = None
+        self._bat_sock: socket.socket | None = None
+        self._bat_mav = None
+        self._bat_start: int | None = None
+        self._bat_sent: int = 0
+        self._bat_cells: dict[int, int] = {}
         # The sensors' samples the exchange serializes, each a signal that holds its default when the vehicle
         # declares no such sensor.
         self.imu = Signal("imu", ImuSample, shape=(1,), default=_NO_IMU)
         self.mag = Signal("mag", MagSample, shape=(1,), default=_NO_MAG)
         self.baro = Signal("baro", BaroSample, shape=(1,), default=_NO_BARO)
         self.gps = Signal("gps", GpsSample, shape=(1,), default=_NO_GPS)
+        # Optional battery pack telemetry signals: list inputs take every wired battery (or none on a battery-less
+        # vehicle) without introducing unwritten defaulted inputs or failing on multi-battery vehicles.
+        self.bus_voltage = Signal("bus_voltage", list[wp.float32], shape=(1,), default=())
+        self.pack_current = Signal("pack_current", list[wp.float32], shape=(1,), default=())
+        self.state_of_charge = Signal("state_of_charge", list[wp.float32], shape=(1,), default=())
+        self.discharged_mah = Signal("discharged_mah", list[wp.float32], shape=(1,), default=())
         # The vehicle's true pose and twist, the plant's output for the base body: the ground truth the
         # exchange sends.
         self.pose = Signal("pose", PoseTwist, shape=(1,))
@@ -275,6 +372,20 @@ class Px4MavlinkController(Component):
         logger.info(
             f"MAVLink source {self.sysid}/{self.compid} -> target {self.target_system}/{self.mav.target_component}"
         )
+        # Open the battery telemetry UDP socket only when a battery writes bus_voltage; battery-less vehicles keep zero
+        # extra sockets and send no BATTERY_STATUS datagrams.
+        if self._bat_sock is not None:
+            try:
+                self._bat_sock.close()
+            except Exception:
+                pass
+            self._bat_sock = None
+            self._bat_mav = None
+        if self.bus_voltage.writers:
+            self._bat_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._bat_mav = mavutil.mavlink.MAVLink(
+                None, srcSystem=self.target_system, srcComponent=mavutil.mavlink.MAV_COMP_ID_BATTERY
+            )
         # mavlink_connection("tcpin:") binds and *listens* in the constructor, and the accept is lazy,
         # on the first recv. The peer started at build, so PX4 might already be dialing: it retries that
         # connect forever, so the only real constraint is that it comes up inside the sim's preroll window.
@@ -282,9 +393,18 @@ class Px4MavlinkController(Component):
     def stages(self):
         """The ``truth`` and ``exchange`` host stages: the MAVLink lockstep round-trip blocks on the peer, so
         it runs between graph replays. The ``truth`` stage reads the base body's pose, and the ``exchange``
-        stage reads the four sensors' samples and writes the controls.
+        stage reads the four sensors' samples and optional battery telemetry and writes the controls.
         """
-        reads = (self.imu, self.mag, self.baro, self.gps)
+        reads = (
+            self.imu,
+            self.mag,
+            self.baro,
+            self.gps,
+            self.bus_voltage,
+            self.pack_current,
+            self.state_of_charge,
+            self.discharged_mah,
+        )
         return [
             Stage("truth", "host", self._truth, reads=(self.pose,)),
             Stage("exchange", "host", self._exchange, reads=reads, writes=(self.controls,)),
@@ -302,10 +422,13 @@ class Px4MavlinkController(Component):
         return True
 
     def on_reset(self, env_ids: object = None) -> None:
-        """Clear finite-difference truth state when environment 0 resets."""
+        """Clear finite-difference truth and battery telemetry decimation state when environment 0 resets."""
         if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
             self._prev_vel = None
             self._prev_t = None
+            self._bat_start = None
+            self._bat_sent = 0
+            self._bat_cells.clear()
 
     def _truth(self, tick) -> None:
         """Copy the base body's true pose, rates, velocity, and specific force to the host in PX4's frames
@@ -354,6 +477,93 @@ class Px4MavlinkController(Component):
     def _owner_label(self) -> str:
         cls = type(self).__name__
         return f"{self.name} ({cls})" if self.name and self.name != cls else cls
+
+    def _resolve_battery_host(self) -> str:
+        """Resolve the IPv4 destination for ``BATTERY_STATUS`` datagrams from ``battery_host`` or the HIL peer."""
+        if self.battery_host is not None:
+            return self.battery_host
+        peer_sock = getattr(self.mav, "port", None)
+        if peer_sock is not None and callable(getattr(peer_sock, "getpeername", None)):
+            try:
+                peer = peer_sock.getpeername()
+                if isinstance(peer, tuple) and peer and isinstance(peer[0], str) and peer[0]:
+                    host = peer[0]
+                    return host[7:] if host.startswith("::ffff:") else host
+            except OSError:
+                pass
+        return "127.0.0.1"
+
+    def _battery_packets(self, t, owner: str) -> tuple[list[bytes], dict[int, int]] | None:
+        """Build MAVLink ``BATTERY_STATUS`` datagrams when wired and due at ``self.battery_rate``."""
+        if self._bat_sock is None or self._bat_mav is None or not self.bus_voltage.writers:
+            return None
+        now_ns = int(t.time_ns)
+        elapsed_ns = 0 if self._bat_start is None else now_ns - self._bat_start
+        if not due_rule.is_due(elapsed_ns, self._bat_sent, self.battery_rate):
+            return None
+        voltages = self.bus_voltage.read()
+        currents = dict(zip(self.pack_current.writers, self.pack_current.read(), strict=True))
+        socs = dict(zip(self.state_of_charge.writers, self.state_of_charge.read(), strict=True))
+        consumed = dict(zip(self.discharged_mah.writers, self.discharged_mah.read(), strict=True))
+        packets: list[bytes] = []
+        updated_cells: dict[int, int] = {}
+        for idx, writer in enumerate(self.bus_voltage.writers):
+            cells, n_cells = _encode_battery_voltages(
+                float(np.asarray(voltages[idx]).reshape(-1)[0]), min_cells=self._bat_cells.get(idx), owner=owner
+            )
+            cur_raw = currents.get(writer)
+            current_ca = (
+                -1
+                if cur_raw is None
+                else _clamp_round_int(
+                    float(np.asarray(cur_raw).reshape(-1)[0]),
+                    0,
+                    _INT16_MAX,
+                    scale=100.0,
+                    field="battery.current",
+                    owner=owner,
+                )
+            )
+            soc_raw = socs.get(writer)
+            remaining_pct = (
+                -1
+                if soc_raw is None
+                else _clamp_round_int(
+                    float(np.asarray(soc_raw).reshape(-1)[0]),
+                    0,
+                    100,
+                    scale=100.0,
+                    field="battery.remaining",
+                    owner=owner,
+                )
+            )
+            mah_raw = consumed.get(writer)
+            consumed_mah = (
+                -1
+                if mah_raw is None
+                else _clamp_round_int(
+                    float(np.asarray(mah_raw).reshape(-1)[0]),
+                    0,
+                    _INT32_MAX,
+                    scale=1.0,
+                    field="battery.discharged_mah",
+                    owner=owner,
+                )
+            )
+            msg = self._bat_mav.battery_status_encode(
+                id=min(idx, _UINT8_MAX),
+                battery_function=mavutil.mavlink.MAV_BATTERY_FUNCTION_ALL,
+                type=mavutil.mavlink.MAV_BATTERY_TYPE_LIPO,
+                temperature=_INT16_MAX,
+                voltages=cells,
+                current_battery=current_ca,
+                current_consumed=consumed_mah,
+                energy_consumed=-1,
+                battery_remaining=remaining_pct,
+            )
+            packets.append(msg.pack(self._bat_mav))
+            updated_cells[idx] = n_cells
+        return packets, updated_cells
 
     def exchange(self, t, timeout):
         owner = self._owner_label()
@@ -440,6 +650,7 @@ class Px4MavlinkController(Component):
             )
             updated["gps"] = gps_t
 
+        battery_batch = self._battery_packets(t, owner)
         self._sent.update(updated)
         # HIL_SENSOR every tick, which marks a sensor's fields updated only on a new sample of it, as PX4's Gazebo
         # Classic bridge does: PX4 publishes a sensor only on a message that marks its fields, so at its rate.
@@ -464,6 +675,16 @@ class Px4MavlinkController(Component):
         msg = self.mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=timeout)
         if msg is None:
             return None
+        # Send battery telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.
+        if battery_batch is not None and self._bat_sock is not None:
+            packets, updated_cells = battery_batch
+            if self._bat_start is None:
+                self._bat_start = int(t.time_ns)
+            self._bat_sent += 1
+            self._bat_cells.update(updated_cells)
+            dest = (self._resolve_battery_host(), self.battery_port)
+            for packet in packets:
+                self._bat_sock.sendto(packet, dest)
         controls = np.asarray(msg.controls, dtype=np.float32)
         # PX4 sends 0 on every channel while disarmed and at its lowest armed output alike, and only the armed flag
         # of the mode differs. While disarmed, every channel reads NaN, no output, so no rotor turns.
@@ -472,10 +693,18 @@ class Px4MavlinkController(Component):
         return controls
 
     def close(self) -> None:
-        # The peer is the run's to stop; this end only closes its socket. It tolerates failure, the same
+        # The peer is the run's to stop; this end only closes its sockets. It tolerates failure, the same
         # as every other teardown step: the loop still has to flush the recording.
         try:
             if self.mav is not None:
                 self.mav.close()
         except Exception:
             pass
+        try:
+            if self._bat_sock is not None:
+                self._bat_sock.close()
+        except Exception:
+            pass
+        finally:
+            self._bat_sock = None
+            self._bat_mav = None
