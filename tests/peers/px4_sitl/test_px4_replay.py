@@ -565,14 +565,15 @@ def _stick_positions(ulog) -> set[tuple[float, float, float, float]]:
 def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_holds_the_logs_stick_rows(
     px4_vehicle, tmp_path
 ):
-    """A replayed flight takes each command within 0.05 s of its log, arms on its sticks within 0.3 s and disarms
+    """A replayed flight takes each command within 0.05 s of its log, arms on its sticks within 0.5 s and disarms
     after landing within 1 s, and its ULog holds the log's stick rows unchanged.
 
     Given the ULog of a flight the pinned PX4 flew in SITL on sticks, armed by the stick gesture in Altitude mode,
     climbed 2 m, switched to Position mode and landed, when a script replays it on the same vehicle with no PX4
     named, then the replay's ULog holds the same six arming and mode steps and the same stick positions. A step a
     replayed command drives, each of the three mode changes, is within 0.05 s of the log's. The arming, which the
-    sticks drive, is within 0.3 s: the log holds the sticks at 5 Hz. The first status and the disarm after
+    sticks drive, is within 0.5 s: the log holds the sticks at 5 Hz (0.2 s), so quantization at both the gesture
+    start and the 1 s hysteresis check adds up to two periods. The first status and the disarm after
     touchdown, which the sim's flight produces, are within 1 s.
     """
     pytest.importorskip("pymavlink")
@@ -584,8 +585,13 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 30.0) as op:
             op.set_mode("Altitude")
-            op.arm(gesture=True)
+            # Hold the stick gesture past arming by 0.4 s (two 5 Hz ULog periods) so replay always
+            # receives a gesture sample past COM_RC_ARM_HYST (1 s) even on slower CPU runs near 1x real time.
+            sim.wait_until(lambda: op.mode() == "Altitude" and op.relative_altitude() is not None, sim_timeout=60.0)
+            sim.sleep(5.0)
+            op.set_rc(roll=0.0, pitch=0.0, throttle=0.0, yaw=1.0)
             sim.wait_until(op.is_armed, sim_timeout=120.0)
+            sim.sleep(0.4)
             ground = op.relative_altitude() or 0.0
             op.set_rc(throttle=0.8)
             sim.wait_until(lambda: (op.relative_altitude() or ground) - ground >= 2.0, sim_timeout=60.0)
@@ -601,7 +607,7 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
 
     log, again = _steps(flown), _steps(replayed) if replayed else []
     # The six steps in order: the first status, Altitude, the arming, Position, Land and the disarm.
-    bounds = (1.0, 0.05, 0.3, 0.05, 0.05, 1.0)
+    bounds = (1.0, 0.05, 0.5, 0.05, 0.05, 1.0)
     in_step = len(log) == len(again) == len(bounds) and all(
         a[1:] == b[1:] and abs(a[0] - b[0]) <= bound for a, b, bound in zip(log, again, bounds, strict=True)
     )
