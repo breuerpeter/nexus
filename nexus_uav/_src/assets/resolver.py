@@ -136,7 +136,30 @@ def fetch(
     Returns the cached local path. Idempotent and offline after the first fetch.
     """
     cache = Path(cache_dir) if cache_dir else default_cache()
-    name = filename or os.path.basename(urllib.parse.urlparse(url).path) or "asset"
+    if (
+        not isinstance(sha256, str)
+        or not sha256
+        or sha256 in (".", "..")
+        or Path(sha256).is_absolute()
+        or "/" in sha256
+        or "\\" in sha256
+        or Path(sha256).name != sha256
+    ):
+        raise ValueError(f"invalid asset sha256 {sha256!r}: must be a single safe path segment")
+    if filename is not None:
+        name = filename
+    else:
+        name = os.path.basename(urllib.parse.urlparse(url).path) or "asset"
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or Path(name).is_absolute()
+        or "/" in name
+        or "\\" in name
+        or Path(name).name != name
+    ):
+        raise ValueError(f"invalid cache filename {name!r}: must be a bare filename inside the cache")
     dst = cache / sha256 / name
     if dst.exists() and sha256_file(dst) == sha256:
         return dst

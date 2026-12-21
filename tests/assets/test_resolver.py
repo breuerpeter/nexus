@@ -187,3 +187,20 @@ def test_fetch_offline_cache_hit_and_s3_credentials_hook(tmp_path, monkeypatch, 
     assert first == second
     assert second.read_bytes() == data
     assert calls == [1]
+
+
+def test_fetch_rejects_path_escaping_filename_and_sha256(tmp_path):
+    """Absolute or path-traversing ``filename`` or ``sha256`` raises ``ValueError`` without touching disk."""
+    src, digest = _make(tmp_path, b"safe-payload")
+    cache = tmp_path / "cache"
+    outside = tmp_path / "outside.bin"
+
+    for bad_name in (str(outside), "../escape.bin", "sub/nested.bin", "..", ".", ""):
+        with pytest.raises(ValueError, match="invalid cache filename"):
+            fetch(src.as_uri(), digest, cache_dir=cache, filename=bad_name)
+    for bad_sha in ("../escape", "/abs", "a/b", "..", "."):
+        with pytest.raises(ValueError, match="invalid asset sha256"):
+            fetch(src.as_uri(), bad_sha, cache_dir=cache)
+
+    assert not outside.exists()
+    assert not cache.exists()

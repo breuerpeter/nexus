@@ -342,6 +342,48 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
     assert len(ready_errs) == 1 and isinstance(ready_errs[0], RunError)
     assert not ready_peer.alive()
 
+    # 8. Cancelling startup sends SIGTERM once so a child that resets SIG_DFL mid-flush finishes cleanly.
+    flushed = tmp_path / "flushed.flag"
+    armed = tmp_path / "slow_term.armed"
+    slow_code = (
+        "import pathlib, signal, sys, time\n"
+        "def _on_term(_sig, _frame):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+        "    time.sleep(0.25)\n"
+        f"    pathlib.Path({str(flushed)!r}).write_text('flushed')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        f"pathlib.Path({str(armed)!r}).write_text('armed')\n"
+        "time.sleep(30)\n"
+    )
+    slow_peer = _ScriptPeer(
+        slow_code,
+        log_dir=tmp_path / "run_slow_term",
+        ready_file=tmp_path / "never_slow.flag",
+        start_timeout=5.0,
+        stop_grace=5.0,
+    )
+    slow_errs: list[BaseException] = []
+
+    def _run_slow() -> None:
+        try:
+            slow_peer.start()
+        except BaseException as exc:
+            slow_errs.append(exc)
+
+    st = threading.Thread(target=_run_slow)
+    st.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not armed.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert armed.exists()
+        slow_peer.stop()
+    finally:
+        st.join(timeout=5.0)
+    assert len(slow_errs) == 1 and isinstance(slow_errs[0], RunError)
+    assert flushed.exists() and flushed.read_text() == "flushed"
+
     # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
     fail_peer = _ScriptPeer(
         "import time; time.sleep(30)",
