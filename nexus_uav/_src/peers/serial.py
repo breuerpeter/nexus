@@ -31,6 +31,8 @@ class SerialLink:
     """
 
     def __init__(self, line: str, *, relay: LinkFaultRelay | None = None) -> None:
+        self.line = line
+        self.link_name = line.rsplit(":", 1)[-1]
         self.name = f"serial link {line}"
         self._masters: list[int] = []
         self._slaves: list[int] = []
@@ -77,6 +79,19 @@ class SerialLink:
     def set_drop_rate(self, rate: float) -> None:
         """Set the chunk drop probability on the serial link."""
         self.relay.set_drop_rate(rate)
+
+    def set_rate_kbps(self, kbps: float | None) -> None:
+        """Limit per-direction serial throughput in kilobits per second, or ``None`` for unlimited."""
+        self.relay.set_rate_kbps(kbps)
+
+    @property
+    def is_stream(self) -> bool:
+        """Serial lines are byte streams and can't drop individual datagrams."""
+        return self.relay.is_stream
+
+    def fault_links(self) -> dict[str, LinkFaultRelay]:
+        """Expose this serial link's relay under its short USD name and full relationship path."""
+        return {self.link_name: self.relay, self.line: self.relay}
 
     def artifacts(self) -> dict:
         """No file: the link writes none."""

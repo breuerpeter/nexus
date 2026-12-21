@@ -407,29 +407,48 @@ class Sim:
         bias: Any = None,
         rate: Any = None,
         value: Any = None,
+        delay_ms: float | None = None,
+        loss: float | None = None,
+        rate_kbps: float | None = None,
     ) -> None:
-        """Inject or clear a fault on any component signal, taking effect on the next tick.
+        """Inject or clear a fault on any component signal or faultable link.
 
-        The modes are ``"ok"`` (clear), ``"off"`` (freeze the last good sample, its time included),
+        Signal modes are ``"ok"`` (clear), ``"off"`` (freeze the last good sample, its time included),
         ``"stuck"`` (hold the last good values under each new sample time), ``"offset"`` (add a
         constant ``bias`` and per-second drift ``rate``), and ``"set"`` (force a numeric value
         signal to ``value``). Plant body and joint outputs and the clock stay unfaulted so the
         recording preserves ground truth.
 
+        Link modes (for serial links or peer relays) are ``"ok"`` (clear), ``"off"`` (drop all
+        traffic), and ``"degrade"`` (apply ``delay_ms``, datagram ``loss``, or ``rate_kbps``).
+
         Args:
-            path: Signal path below the run root, as :meth:`read` takes it.
-            mode: Fault mode: ``"ok"``, ``"off"``, ``"stuck"``, ``"offset"``, or ``"set"``.
-            bias: Constant offset for ``mode="offset"`` (field dict for structs, scalar/array for floats).
-            rate: Per-second drift rate for ``mode="offset"`` (same shape as ``bias``).
-            value: Forced value for ``mode="set"`` on plain numeric signals.
+            path: Signal path below the run root, as :meth:`read` takes it, or a faultable link name.
+            mode: Fault mode: signal (``"ok"``, ``"off"``, ``"stuck"``, ``"offset"``, ``"set"``) or
+                link (``"ok"``, ``"off"``, ``"degrade"``).
+            bias: Constant offset for signal ``mode="offset"`` (field dict for structs, scalar/array for floats).
+            rate: Per-second drift rate for signal ``mode="offset"`` (same shape as ``bias``).
+            value: Forced value for signal ``mode="set"`` on plain numeric signals.
+            delay_ms: One-way wall-clock delay in milliseconds for link ``mode="degrade"``.
+            loss: Datagram drop probability in ``[0.0, 1.0]`` for datagram link ``mode="degrade"``.
+            rate_kbps: Per-direction throughput cap in kilobits per second for link ``mode="degrade"``.
 
         Raises:
             RuntimeError: Called before entering the ``Sim`` context or before :meth:`start`.
-            KeyError: No signal exists at ``path``.
+            KeyError: No signal or link exists at ``path``.
             ValueError: ``path`` is a plant truth output or clock, or ``mode``/arguments are invalid.
             TypeError: The signal's type doesn't define ``mode``.
         """
-        self._loop().inject(path, mode, bias=bias, rate=rate, value=value)
+        self._loop().inject(
+            path,
+            mode,
+            bias=bias,
+            rate=rate,
+            value=value,
+            delay_ms=delay_ms,
+            loss=loss,
+            rate_kbps=rate_kbps,
+        )
 
     def read(self, path: str, env: int | None = None) -> Any:
         """The live value of the signal at ``path``, typed by the signal: what its writer wrote on the last tick.

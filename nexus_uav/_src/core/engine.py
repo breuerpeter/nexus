@@ -110,6 +110,10 @@ class TickEngine:
         self._signal_writers: dict[str, Stage | None] = {}
         self._signal_readers: dict[str, Stage] = {}
         self._fault_table: FaultTable | None = None
+        self._link_modes: wp.array | None = None
+        self._host_link_modes: Any = None
+        self._link_modes_tapped = False
+        self._late_link_modes: dict[int, wp.array] = {}
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._device_clock = DeviceClock(self.clock.dt)
@@ -774,6 +778,90 @@ class TickEngine:
             raise
         self._fault_table.apply(path, parsed, float(self.tick.t.sim_time))
 
+    def record_link_fault(self, link_names: tuple[str, ...], slot: int, mode_code: int) -> None:
+        """Record a link fault mode code under ``faults/links``, lazily tapping on first link fault."""
+        import numpy as np
+
+        if self.tick is None:
+            raise RuntimeError("sim.inject() requires a started run (call sim.start() first)")
+        device = self._device_clock.time.buffer.device
+        if self.captured:
+            wp.synchronize_device(device)
+        if self._link_modes is None:
+            width = max(len(link_names), 1)
+            self._link_modes = wp.zeros((1, width), dtype=wp.int32, device=device)
+            self._host_link_modes = np.zeros(width, dtype=np.int32)
+        if not self._link_modes_tapped and self.recorder is not None:
+            sig = Signal("links", wp.int32, shape=(1, len(link_names)))
+            sig.buffer = self._link_modes
+            field_names: list[str] = []
+            used_fields: set[str] = {"t"}
+            for name in link_names:
+                field = name if name not in used_fields else f"link:{name}"
+                k = 0
+                while field in used_fields:
+                    field = f"link:{name}#{k}"
+                    k += 1
+                used_fields.add(field)
+                field_names.append(field)
+            fields = tuple((field, 1) for field in field_names)
+            hist: Any = None
+            try:
+                with wp.ScopedDevice(device):
+                    hist = self.recorder.tap(
+                        "faults",
+                        sig,
+                        source="LinkFaults",
+                        fields=fields,
+                        single_launch=True,
+                    )
+                    self.recorder.warm_compile(hist)
+                new_segments, new_graphs = self._capture_segments(self.ring, recapture_record=True)
+            except Exception:
+                if hist is not None:
+                    self.recorder.histories.pop("faults/links", None)
+                    self.recorder._taps = [pair for pair in self.recorder._taps if pair[0] is not hist]
+                raise
+            self._link_modes_tapped = True
+            self.segments = new_segments
+            self.graphs = new_graphs
+        if slot >= len(self._host_link_modes):
+            # Dynamic peer link added after tapping faults/links: record in its own 1-wide history
+            # so the already-tapped faults/links schema stays fixed and never raises IndexError.
+            buf = self._late_link_modes.get(slot)
+            if buf is None:
+                buf = wp.zeros((1, 1), dtype=wp.int32, device=device)
+                if self.recorder is not None:
+                    name = link_names[slot] if slot < len(link_names) else f"link_{slot}"
+                    field = "link:t" if name == "t" else name
+                    key = f"faults/links_extra_{slot}"
+                    sig = Signal(f"links_extra_{slot}", wp.int32, shape=(1, 1))
+                    sig.buffer = buf
+                    hist = None
+                    try:
+                        with wp.ScopedDevice(device):
+                            hist = self.recorder.tap(
+                                "faults",
+                                sig,
+                                source="LinkFaults",
+                                fields=((field, 1),),
+                                single_launch=True,
+                            )
+                            self.recorder.warm_compile(hist)
+                        new_segments, new_graphs = self._capture_segments(self.ring, recapture_record=True)
+                    except Exception:
+                        if hist is not None:
+                            self.recorder.histories.pop(key, None)
+                            self.recorder._taps = [pair for pair in self.recorder._taps if pair[0] is not hist]
+                        raise
+                    self.segments = new_segments
+                    self.graphs = new_graphs
+                self._late_link_modes[slot] = buf
+            buf.assign(np.array([[int(mode_code)]], dtype=np.int32))
+            return
+        self._host_link_modes[slot] = int(mode_code)
+        self._link_modes.assign(self._host_link_modes.reshape((1, -1)))
+
     def _capture_segments(
         self, ring: list[Bound], *, recapture_record: bool = False
     ) -> tuple[list[Any], list[Any] | None]:
@@ -818,6 +906,10 @@ class TickEngine:
         self.tick = None
         self.owners = {}
         self._fault_table = None
+        self._link_modes = None
+        self._host_link_modes = None
+        self._link_modes_tapped = False
+        self._late_link_modes = {}
 
     def step_once(
         self,
