@@ -399,19 +399,6 @@ wheels = [
 ]
 
 [[package]]
-name = "docker"
-version = "7.2.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "requests", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "urllib3", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/88/7f/731ff914b0255d3d065f45fd4e626d4b8c95dbcbaada049f337a6ac16410/docker-7.2.0.tar.gz", hash = "sha256:cebb93773d334f778e023a7ee352a8d6e13ab1bd3b863a4d4a59dec897df43ac", size = 118731, upload-time = "2026-07-09T14:53:46.39Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/75/23/529140fe1aab80fc6992f93a706deec709140a6397439139a054e1515c45/docker-7.2.0-py3-none-any.whl", hash = "sha256:a3f45fdeb9165e2d25d9a1d02ddf3bc70fb572cf5ebbf9b58558c22caf29b71f", size = 148775, upload-time = "2026-07-09T14:53:45.224Z" },
-]
-
-[[package]]
 name = "eigenpy"
 version = "3.13.0"
 source = { registry = "https://pypi.org/simple" }
@@ -477,21 +464,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f3/0a/b943887803aefecd01d30cd150bd2a6f03d90b96886e3befdcc5d4276c98/fast_simplification-0.2.0.tar.gz", hash = "sha256:ed02ea6f4968ec98f963f2d3665dbafd0297ec12aea9e4d0a87c4b3c14d608a8", size = 31865, upload-time = "2026-08-12T19:53:50.49Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3a/3e/27802de2a242b6e97716c6f42a708310e1309bba823ea685891d553b6846/fast_simplification-0.2.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fd0d9657902a47c04c9a837257de9cc8020b002e894c5ce26e7b424857af4f76", size = 286806, upload-time = "2026-08-12T19:53:35.763Z" },
-]
-
-[[package]]
-name = "fastcrc"
-version = "0.5.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/58/bd/791d8656cd672cc2bc06fda83f5ce369ab5d3b8bf902ee270034d2cae4e8/fastcrc-0.5.0.tar.gz", hash = "sha256:e02cdf379d7371f0bd9d7cac957c67f0696e62292d73eebe02ff6393eef05b50", size = 21473, upload-time = "2026-09-16T13:58:45.09Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/5c/08/eacf0b0e7bd96d6127daa6f8130aa719d0039353d5787a43697238d60da9/fastcrc-0.5.0-cp312-cp312-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:77aca8bd7d587f33bc663cff4aed527e5f4c3db0460710d8aa64637259d65c3e", size = 987535, upload-time = "2026-09-16T13:55:00.198Z" },
-    { url = "https://files.pythonhosted.org/packages/76/c9/1722c606b7a2ffa16f8be37c419088e9b9ed5bfa1541b877e8d94937f988/fastcrc-0.5.0-cp312-cp312-manylinux_2_17_ppc64le.manylinux2014_ppc64le.whl", hash = "sha256:bc125bb9469deb0c6b0d1451d52f49c4d07ba6f0b203550ef948a448e040fce6", size = 993252, upload-time = "2026-09-16T13:55:01.678Z" },
-    { url = "https://files.pythonhosted.org/packages/08/f2/29946c022625b8ab2aa6cd11a28ce73f74e917db90ff284a241747a7d070/fastcrc-0.5.0-cp312-cp312-manylinux_2_17_s390x.manylinux2014_s390x.whl", hash = "sha256:aad09e6e1e5e966d9ac73fbab9b4998f7ffb5580e389cf3d855c16cd84ae6e92", size = 999137, upload-time = "2026-09-16T13:55:03.213Z" },
-    { url = "https://files.pythonhosted.org/packages/f0/08/5fe22150ef93fa126d43e9428aeb04b221552917fd20dcc9f276253f7fe4/fastcrc-0.5.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:5b408763b66c86ad493ccad836348ee18adc53d5f0072ce158e783b9bbd48eba", size = 1003486, upload-time = "2026-09-16T13:55:04.489Z" },
-    { url = "https://files.pythonhosted.org/packages/33/77/5fc8dcaf50c6fe0ef88c6cbd512d7f01eda9ddc3b3f92cc2378d2c0304af/fastcrc-0.5.0-cp312-cp312-manylinux_2_31_riscv64.whl", hash = "sha256:70ac6f627bb1e40cfab88be0827613dffa6e200db1f2cc792512080292859341", size = 986190, upload-time = "2026-09-16T13:55:06.136Z" },
-    { url = "https://files.pythonhosted.org/packages/61/d5/de67aea76cb7f1dfcfb500e3be5526dc24a5d316a7f6c75ad77dc3d2174d/fastcrc-0.5.0-cp312-cp312-musllinux_1_2_armv7l.whl", hash = "sha256:53b8e3312f8eac63d058a612bc02d340caf1cd851e0f7c8e94b81394fb71257e", size = 1265386, upload-time = "2026-09-16T13:55:10.609Z" },
-    { url = "https://files.pythonhosted.org/packages/e4/dc/ad36d2d29536fe4d4d618530bd7d434076d4a6b5e1033a02af5a70fe5654/fastcrc-0.5.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:5ab177509378fd36e6d579345966491a38ab4b28a039deb79244141ea77a9601", size = 1216204, upload-time = "2026-09-16T13:55:13.362Z" },
 ]
 
 [[package]]
@@ -857,23 +829,6 @@ wheels = [
 ]
 
 [[package]]
-name = "lxml"
-version = "6.2.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7c/b6/bf9f4746ced527642368ca56a9afe7f8c640fbf672c0f3d64d90f3d4a11f/lxml-6.2.1.tar.gz", hash = "sha256:6cb01e7459e7a99d0e446ef323ec4e2c50549407d606756d1ed5f3e0dc82b8c6", size = 4483231, upload-time = "2026-11-29T18:01:38.145Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/63/88/924e0dc08694237ebc66e2ac79b20900a9aa86954bf9ee789ead8d24ed7d/lxml-6.2.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:dbddc40890ba9aa021709f81f74ece3af741cdcc49c2e385822c455695ad37d8", size = 5114015, upload-time = "2026-11-29T18:06:12.227Z" },
-    { url = "https://files.pythonhosted.org/packages/60/fd/6436eef4635d0a0a24106c082c5a198267d94d8e4a7f8681e707c131947e/lxml-6.2.1-cp312-cp312-manylinux_2_26_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:79585d8b7818c8ead3575490e5c8017fa460caa110781245ed54efbbff53d077", size = 5667238, upload-time = "2026-11-29T18:06:16.45Z" },
-    { url = "https://files.pythonhosted.org/packages/34/63/2a5d801dd93a07a04e68fa90dd6ea666c4137607600bc2f4cd341f6be1d0/lxml-6.2.1-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0871dd64bfd2e230a8ed6d05edcd94add024f8449f973a19dfec53708917ffc8", size = 5274593, upload-time = "2026-11-29T18:06:18.376Z" },
-    { url = "https://files.pythonhosted.org/packages/c6/14/c1716d891d2ff91c68b06423c2314d30b456c046fb6f3777cbb878963dde/lxml-6.2.1-cp312-cp312-manylinux_2_31_armv7l.whl", hash = "sha256:489ba6b8164635518f23759f5b86f680f8c9b98184f0da52ca2d1b43c379a1af", size = 4740854, upload-time = "2026-11-29T18:06:22.842Z" },
-    { url = "https://files.pythonhosted.org/packages/16/55/c2db07bf7a6ea22bcfee413778717757aba64ba3927922a2c37300764605/lxml-6.2.1-cp312-cp312-manylinux_2_38_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:d47aa6982dbcf9a4d80c64ab7425f1541f76e8e758a3d85ea3795d26bafb4ba7", size = 5275075, upload-time = "2026-11-29T18:06:25.07Z" },
-    { url = "https://files.pythonhosted.org/packages/b8/d9/ec8178cba57b1cc0f6c357211f52b279e9fa63b4b9eedb2181977264fdc7/lxml-6.2.1-cp312-cp312-musllinux_1_2_armv7l.whl", hash = "sha256:25e71de389aa79e1a52b989f5fc492b2f0f9d121e37b8ac0ea1e0435c0b50ebe", size = 4817567, upload-time = "2026-11-29T18:06:29.132Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/8c/c4738ef707b5a341dba92fd731f9dcf24246bc046c5526266c8707397de7/lxml-6.2.1-cp312-cp312-musllinux_1_2_ppc64le.whl", hash = "sha256:c925f2b6df68890511166f54b7a22f1b0707bbe711826b9a45b8e67db69920fc", size = 5697437, upload-time = "2026-11-29T18:06:31.723Z" },
-    { url = "https://files.pythonhosted.org/packages/d8/22/7197c91b58c47b6f82fb9fd59f67133cbf5d985cc0c991406540f5fc18e7/lxml-6.2.1-cp312-cp312-musllinux_1_2_riscv64.whl", hash = "sha256:3ece1d9744c2fb1f19576a88cca2023853ceed80830e96f25a1b071c39139daa", size = 5270465, upload-time = "2026-11-29T18:06:33.825Z" },
-    { url = "https://files.pythonhosted.org/packages/7b/22/53d6f2d27a3d5e2057299352251a535b341e50a28123b6e8f873a8df21e5/lxml-6.2.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:d1d84cc7a5a8cf59fb0b5de054802e505ccf7b2d2b4c5a0b218511560fcf42fa", size = 5295711, upload-time = "2026-11-29T18:06:35.688Z" },
-]
-
-[[package]]
 name = "markdown"
 version = "3.11.4"
 source = { registry = "https://pypi.org/simple" }
@@ -1044,8 +999,9 @@ source = { editable = "." }
 dependencies = [
     { name = "hydra-core", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "isaaclab", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "nexus-uav", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "nexus-uav", extra = ["rerun"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "omegaconf", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "usd-core", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 
 [package.dev-dependencies]
@@ -1058,8 +1014,9 @@ dev = [
 requires-dist = [
     { name = "hydra-core", specifier = ">=1.4.0rc3" },
     { name = "isaaclab", specifier = "==3.1.0" },
-    { name = "nexus-uav", editable = "../" },
+    { name = "nexus-uav", extras = ["rerun"], editable = "../" },
     { name = "omegaconf", specifier = ">=2.4.1rc1" },
+    { name = "usd-core", specifier = "==26.8" },
 ]
 
 [package.metadata.requires-dev]
@@ -1073,18 +1030,20 @@ name = "nexus-uav"
 version = "0.14.0"
 source = { editable = "../" }
 dependencies = [
-    { name = "docker", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "newton", extra = ["sim"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "newton-usd-schemas", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "numpy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "pydantic", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "pymavlink", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "pyyaml", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "rerun-sdk", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "scipy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "ulog-rrd", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "usd-core", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "warp-lang", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
+
+[package.optional-dependencies]
+rerun = [
+    { name = "rerun-sdk", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "ulog-rrd", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 
 [package.metadata]
@@ -1093,35 +1052,39 @@ requires-dist = [
     { name = "casadi", marker = "extra == 'acados'", specifier = ">=3.6,<=3.8.1" },
     { name = "cyclonedds", marker = "extra == 'replay'", specifier = ">=0.10.5" },
     { name = "deprecated", marker = "extra == 'acados'" },
-    { name = "docker", specifier = ">=7.1.0" },
+    { name = "docker", marker = "extra == 'px4'", specifier = ">=7.1.0" },
     { name = "matplotlib", marker = "extra == 'acados'" },
     { name = "newton", extras = ["sim"], specifier = "==1.9.0" },
     { name = "newton-usd-schemas", specifier = ">=0.5.0" },
-    { name = "nexus-uav", extras = ["policy", "examples"], marker = "extra == 'all'" },
+    { name = "nexus-uav", extras = ["px4"], marker = "extra == 'replay'" },
+    { name = "nexus-uav", extras = ["px4", "rerun", "policy", "examples"], marker = "extra == 'all'" },
+    { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'acados'" },
+    { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'examples'" },
+    { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'policy'" },
     { name = "numpy" },
     { name = "ovnewton", marker = "extra == 'rtx'", specifier = "==0.3.0", index = "https://pypi.nvidia.com/" },
     { name = "ovrtx", marker = "extra == 'rtx'", specifier = "==0.7.0.1794596436", index = "https://pypi.nvidia.com/" },
     { name = "ovstage", marker = "extra == 'rtx'", specifier = "==0.4.0.1794520352", index = "https://pypi.nvidia.com/" },
     { name = "pydantic", specifier = ">=2.0.0" },
-    { name = "pymavlink", specifier = ">=2.4.49" },
+    { name = "pymavlink", marker = "extra == 'px4'", specifier = ">=2.4.49" },
     { name = "pyulog", marker = "extra == 'replay'", specifier = ">=1.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "rerun-sdk", specifier = ">=0.41.0,<0.42" },
+    { name = "rerun-sdk", marker = "extra == 'rerun'", specifier = ">=0.41.0,<0.42" },
     { name = "ruckig", marker = "extra == 'acados'", specifier = ">=0.14" },
     { name = "ruckig", marker = "extra == 'examples'", specifier = ">=0.14" },
     { name = "scipy", specifier = ">=1.11.0" },
     { name = "torch", marker = "extra == 'policy'" },
-    { name = "ulog-rrd", specifier = ">=0.2.1,<0.3" },
+    { name = "ulog-rrd", marker = "extra == 'rerun'", specifier = ">=0.2.1,<0.3" },
     { name = "usd-core", specifier = ">=25.8,<26.12" },
     { name = "warp-lang", specifier = ">=1.20.1,<1.21", index = "https://pypi.nvidia.com/" },
 ]
-provides-extras = ["policy", "examples", "acados", "replay", "s3", "rtx", "all"]
+provides-extras = ["px4", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "all"]
 
 [package.metadata.requires-dev]
 ci = [{ name = "evo", specifier = ">=1.36" }]
 dev = [
     { name = "import-linter", specifier = ">=2.15" },
-    { name = "nexus-uav", extras = ["s3", "replay"] },
+    { name = "nexus-uav", extras = ["px4", "rerun", "s3", "replay"] },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-xdist", specifier = ">=3.8" },
@@ -1528,22 +1491,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/49/2e/ced460408999b33da6b31b0021b0f37d329e202d4169aeb164493778f25b/pygments-2.21.0.tar.gz", hash = "sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c", size = 5005329, upload-time = "2026-08-17T08:02:48.824Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl", hash = "sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9", size = 1250147, upload-time = "2026-08-17T08:02:44.912Z" },
-]
-
-[[package]]
-name = "pymavlink"
-version = "2.4.50"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "fastcrc", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "lxml", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/3c/4e/212af84fdb81b62e934faf1ae579cc5ffbb32d2756e9c7c63feff9a62877/pymavlink-2.4.50.tar.gz", hash = "sha256:8d65a8b05b2971babeef4b6ca74a247a72276f62f7559466c64e96ece7f10062", size = 6900381, upload-time = "2026-09-24T00:51:49.545Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/fd/ec/115bea23012cec8928a572f2a0c42d41aa584e234cff1ce446edcc56cfce/pymavlink-2.4.50-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:570d22774bc7e53f55a637f46b9defa78321924c6a2e50a5790fb22b0e6a0709", size = 7189005, upload-time = "2026-09-24T00:49:53.327Z" },
-    { url = "https://files.pythonhosted.org/packages/af/3c/4bcf85686924d3e0a97e59eb1200a2d40bc247b6ee0de8b450ee7a89cf73/pymavlink-2.4.50-cp312-cp312-manylinux_2_31_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:28b34edc598709e11eb03fbf25a05ea385be59edc7c7dace384a62b67a3903d9", size = 7142138, upload-time = "2026-09-24T00:49:55.564Z" },
-    { url = "https://files.pythonhosted.org/packages/59/31/efc1e42b84b439bff8a617c892ab9f0d8e324919aa3a85caec862edd6a2d/pymavlink-2.4.50-cp312-cp312-musllinux_1_2_riscv64.whl", hash = "sha256:5d90969a2872a8647d7f60396394b52d2077bba7a66e5c6e368712b37a86092a", size = 7140835, upload-time = "2026-09-24T00:50:02.474Z" },
-    { url = "https://files.pythonhosted.org/packages/14/d5/3da38f83e1f10af3322d43f468e5bf8dd232edacef3cf52c2f55c3647af3/pymavlink-2.4.50-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:10d2e353404af8f7d97eb5f270543b711f85deffc1f773baf65be1cb7ce12ef4", size = 7184200, upload-time = "2026-09-24T00:50:04.618Z" },
 ]
 
 [[package]]
@@ -2056,10 +2003,10 @@ wheels = [
 
 [[package]]
 name = "usd-core"
-version = "26.11"
+version = "26.8"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/37/01c0d76d58fc95e24d786e8399cffe352eb147e8d41dea49a923fca9c961/usd_core-26.11-cp312-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c412fa1d2a5dd0c7bc65484ffe34add8f3fc7b03510867e7e019bcaf06b76177", size = 28776103, upload-time = "2026-10-21T05:54:15.768Z" },
+    { url = "https://files.pythonhosted.org/packages/19/0b/efe5c0d7c273149ac94083831e5b36649925a621a73cd2ddf9616e160c8c/usd_core-26.8-cp312-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:204fb1ef1fc977b827c491f4e9fa39b57518504ed0cacfe12e026e95123cacf1", size = 29530957, upload-time = "2026-07-20T14:32:24.255Z" },
 ]
 
 [[package]]

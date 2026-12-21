@@ -288,6 +288,53 @@ def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_pee
     merged = LaunchConfig.from_yaml(merge_yaml)
     assert (merged.runtime.device, merged.runtime.seed) == ("cpu", 7)
 
+    dup_merge_yaml = tmp_path / "dup_merge.yaml"
+    dup_merge_yaml.write_text(
+        "vehicle: astro_max_base\nscene: empty\npeers:\n  <<: {px4_sitl: /checkout, px4_sitl: null}\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        LaunchConfig.from_yaml(dup_merge_yaml)
+
+    # Repeated merge directives in one mapping fail, while sequence merges stay allowed.
+    dup_merge_key_yaml = tmp_path / "dup_merge_key.yaml"
+    dup_merge_key_yaml.write_text(
+        "vehicle: astro_max_base\nscene: empty\npeers:\n  <<: {px4_sitl: /checkout}\n  <<: {px4_sitl: null}\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        LaunchConfig.from_yaml(dup_merge_key_yaml)
+
+    seq_merge_yaml = tmp_path / "seq_merge.yaml"
+    seq_merge_yaml.write_text(
+        "vehicle: astro_max_base\nscene: empty\nruntime:\n  <<: [{device: cpu}, {seed: 9}]\n  seed: 11\n"
+    )
+    seq_merged = LaunchConfig.from_yaml(seq_merge_yaml)
+    assert (seq_merged.runtime.device, seq_merged.runtime.seed) == ("cpu", 11)
+
+    # A reused alias containing a merge override validates once before PyYAML flattens it in place.
+    reused_alias_yaml = tmp_path / "reused_alias.yaml"
+    reused_alias_yaml.write_text(
+        "vehicle: astro_max_base\n"
+        "scene: empty\n"
+        "<<: {runtime: &r {<<: {seed: 1}, seed: 7}}\n"
+        "runtime: {<<: *r, device: cpu}\n"
+    )
+    reused = LaunchConfig.from_yaml(reused_alias_yaml)
+    assert (reused.runtime.device, reused.runtime.seed) == ("cpu", 7)
+
+    # The command-line tool surfaces malformed --peer syntax via argparse usage error (exit code 2), not a traceback.
+    import sys
+
+    from nexus_uav._src.cli.main import main as cli_main
+
+    saved_argv = sys.argv
+    try:
+        sys.argv = ["nexus", "run", "--vehicle", "astro_max_base", "--scene", "empty", "--peer", "px4_sitl"]
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main()
+        assert exc_info.value.code == 2
+    finally:
+        sys.argv = saved_argv
+
     launch = _launch(tmp_path)
     launch.peers["px4_sitl"] = "   "
     with pytest.raises(ValueError, match="non-empty single line"):

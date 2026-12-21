@@ -25,6 +25,7 @@ import warp as wp
 
 from nexus_uav._src.core import BuildContext, Clock, Loop, SeedTree, logger
 from nexus_uav._src.core.components import ComponentSpec, check_siblings, resolve_components
+from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
@@ -78,7 +79,9 @@ def declared_elements(
             attributes; the message names the prim and both schemas.
     """
     data = read_stage(source)
-    all_specs = specs if specs is not None else resolve_components(data, components)
+    all_specs = (
+        specs if specs is not None else resolve_components(data, components, only_roles=frozenset(ELEMENT_ROLES))
+    )
     elements = [spec for spec in all_specs if spec.role in ELEMENT_ROLES]
     num_envs = int(getattr(physics, "num_envs", 1))
     base_ctx = (
@@ -165,7 +168,11 @@ def assemble(
         )
     )
     resolved_seedtree = seedtree if seedtree is not None else SeedTree(cfg.get("seed", 42))
-    resolved_specs = specs if specs is not None else resolve_components(data, components)
+    resolved_specs = (
+        specs
+        if specs is not None
+        else resolve_components(data, components, only_roles=frozenset((*ELEMENT_ROLES, "sensor")))
+    )
     built = declared_elements(
         physics,
         data,
@@ -206,6 +213,8 @@ def assemble(
                 physics.model, viewer=viewer, base=physics.base_index, record_to_rrd=record_to_rrd, debug=debug,
                 settings=settings,
             )  # fmt: skip
+        except MissingExtraError:
+            raise
         except Exception as exc:
             from nexus_uav._src.core import logger
 
@@ -501,6 +510,8 @@ def build_loop(
                 settings=settings,
             )  # fmt: skip
             owned_sink = True
+        except MissingExtraError:
+            raise
         except Exception as exc:
             logger.warning(f"Rerun recording disabled (logging stack unavailable): {exc}")
     try:

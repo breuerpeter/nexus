@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 # The signals that end a run as Ctrl-C does: a termination request, a container's stop, a closed terminal.
@@ -27,7 +27,7 @@ def _restore(previous: dict) -> None:
 
 
 @contextmanager
-def stop_signals() -> Iterator[None]:
+def stop_signals() -> Generator[None, None, None]:
     """Make SIGTERM and SIGHUP raise ``KeyboardInterrupt``, as SIGINT does, for the span of the block,
     and put the handlers back after it. So a run ended by any of the three runs its teardown.
     """
@@ -42,7 +42,7 @@ def stop_signals() -> Iterator[None]:
 
 
 @contextmanager
-def hold_interrupts() -> Iterator[None]:
+def hold_interrupts() -> Generator[None, None, None]:
     """Hold SIGINT, SIGTERM and SIGHUP for the span of the block: the handler notes a signal that lands
     inside, the block runs to its end, and then one ``KeyboardInterrupt`` goes up. So a second Ctrl-C
     during the recording's write waits until the file closes.

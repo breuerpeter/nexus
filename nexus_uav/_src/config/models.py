@@ -18,10 +18,33 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects duplicate authored mapping keys while preserving ``<<`` merges."""
 
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+    def __init__(self, stream) -> None:
+        super().__init__(stream)
+        self._checked_mappings: dict[int, yaml.MappingNode] = {}
+
+    def _check_mapping_keys(self, node: yaml.MappingNode, deep: bool = False) -> None:
+        node_id = id(node)
+        if node_id in self._checked_mappings:
+            return
+        self._checked_mappings[node_id] = node
         seen: set[object] = set()
-        for key_node, _value_node in node.value:
+        seen_merge = False
+        for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
+                if seen_merge:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found duplicate key '<<'",
+                        key_node.start_mark,
+                    )
+                seen_merge = True
+                if isinstance(value_node, yaml.MappingNode):
+                    self._check_mapping_keys(value_node, deep=deep)
+                elif isinstance(value_node, yaml.SequenceNode):
+                    for subnode in value_node.value:
+                        if isinstance(subnode, yaml.MappingNode):
+                            self._check_mapping_keys(subnode, deep=deep)
                 continue
             key = self.construct_object(key_node, deep=deep)
             if not isinstance(key, Hashable):
@@ -39,6 +62,9 @@ class _UniqueKeyLoader(yaml.SafeLoader):
                     key_node.start_mark,
                 )
             seen.add(key)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        self._check_mapping_keys(node, deep=deep)
         return super().construct_mapping(node, deep=deep)
 
 

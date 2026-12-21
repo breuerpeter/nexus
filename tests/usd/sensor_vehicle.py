@@ -24,7 +24,6 @@ from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.signals import Signal, wire
 from nexus_uav._src.core.stages import Bound
-from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
 BASE = Path(__file__).with_name("fixture_vehicle.usda")
 # The scene a fixture run flies in: an empty world, local, so a test fetches nothing.
@@ -220,12 +219,26 @@ class _Every(dict):
         super().__setitem__(kind, msg)
 
 
-class KeepingFake(Px4Fake):
-    """The fake PX4 peer, which keeps every message it receives, in order, in `last.every`, beside the last of each kind."""
+_KEEPING_FAKE: type | None = None
 
-    def __init__(self, **run):
-        super().__init__(**run)
-        self.last = _Every()
+
+def __getattr__(name: str):
+    """Load PX4-dependent test helpers on demand so non-PX4 environments, including ``nexus-rl``, import cleanly."""
+    global _KEEPING_FAKE
+    if name == "KeepingFake":
+        if _KEEPING_FAKE is None:
+            from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+            class KeepingFake(Px4Fake):
+                """The fake PX4 peer, which keeps every message it receives, in order, in `last.every`, beside the last of each kind."""
+
+                def __init__(self, **run):
+                    super().__init__(**run)
+                    self.last = _Every()
+
+            _KEEPING_FAKE = KeepingFake
+        return _KEEPING_FAKE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def estimator(*reads: Signal) -> type:

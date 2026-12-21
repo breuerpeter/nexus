@@ -31,3 +31,18 @@ jobs:
           SKIP: vale-added
       - run: uvx --from rust-just==1.59.0 just --summary
       - run: uvx --from rust-just==1.59.0 just imports
+      - run: uvx --from rust-just==1.59.0 just typecheck
+      - name: Verify base-only install imports without optional extras
+        run: |
+          uv run --isolated --locked --no-dev python -c "
+          import importlib.metadata, nexus_uav, nexus_uav.sdk
+          forbidden_dists = {'pymavlink', 'docker', 'rerun-sdk', 'ulog-rrd', 'boto3', 'ovnewton', 'ovrtx', 'ovstage', 'torch'}
+          installed = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
+          leaked = sorted(forbidden_dists & installed)
+          assert not leaked, f'optional extras leaked into base install: {leaked}'
+          for name in nexus_uav.__all__:
+              getattr(nexus_uav, name)
+          for name in nexus_uav.sdk.__all__:
+              getattr(nexus_uav.sdk, name)
+          assert 'rerun' in nexus_uav.sdk.list_sinks()
+          "

@@ -32,32 +32,27 @@ dependencies = [
     "numpy",
     "pyyaml>=6.0.2",
     "pydantic>=2.0.0",
-    "pymavlink>=2.4.49",
     "usd-core>=25.8,<26.12",
     "newton-usd-schemas>=0.5.0",
     # Newton's USD importer (`ModelBuilder.add_usd`) calls `scipy.spatial.ConvexHull` for
     # `convex_hull` collision meshes; without it, Newton warns and falls back to bounding boxes.
     "scipy>=1.11.0",
-    "rerun-sdk>=0.41.0,<0.42",
-    # PX4's flight log into the recording: the converter pulsar runs in the browser, as a wheel. It encodes
-    # for one Rerun version, so its own dependency pins rerun-sdk with it.
-    "ulog-rrd>=0.2.1,<0.3",
-    # The docker daemon client: the framework starts container peers such as PX4 SITL
-    # (nexus_uav/_src/peers/containers.py). Pure Python over requests/urllib3, which
-    # are already in the tree.
-    "docker>=7.1.0",
 ]
 
 [project.optional-dependencies]
-policy   = ["torch"]
-examples = ["ruckig>=0.14"]  # jerk-limited reference trajectory the MPC examples track
+# Flight-stack peers and MAVLink controllers (PX4 SITL, Micro XRCE-DDS container peers, OffboardClient, gimbal).
+px4      = ["pymavlink>=2.4.49", "docker>=7.1.0"]
+# Rerun recording sink and PX4 ULog-to-.rrd merger (ulog-rrd pins rerun-sdk to one matching version).
+rerun    = ["rerun-sdk>=0.41.0,<0.42", "ulog-rrd>=0.2.1,<0.3"]
+policy   = ["nexus-uav[rerun]", "torch"]
+examples = ["nexus-uav[rerun]", "ruckig>=0.14"]  # jerk-limited reference trajectory and Rerun recording for examples
 # The acados_nmpc example: casadi and ruckig are its own, and matplotlib and Deprecated are what
 # acados' Python interface imports. The interface itself is not on PyPI: it ships inside the acados
 # tree the example provisions, and the example finds it there. The casadi bound is that interface's.
-acados   = ["casadi>=3.6,<=3.8.1", "ruckig>=0.14", "matplotlib", "Deprecated"]
-# The replay of a flight's ULog into PX4, `nexus_uav.px4.replay`: pyulog reads the log, and cyclonedds writes
-# each logged input to PX4's bridge.
-replay   = ["pyulog>=1.2", "cyclonedds>=0.10.5"]
+acados   = ["nexus-uav[rerun]", "casadi>=3.6,<=3.8.1", "ruckig>=0.14", "matplotlib", "Deprecated"]
+# The replay of a flight's ULog into PX4, `nexus_uav.px4.replay`: pyulog reads the log, cyclonedds writes
+# each logged input to PX4's bridge, and the px4 extra provides MAVLink and Docker for PX4 SITL.
+replay   = ["nexus-uav[px4]", "pyulog>=1.2", "cyclonedds>=0.10.5"]
 # Fetches an asset whose catalog names it by `s3://` URL, through the standard AWS credential chain.
 # A package whose catalog lists such assets depends on `nexus-uav[s3]`. 1.28 is the first boto3 that
 # reads `AWS_ENDPOINT_URL`.
@@ -71,7 +66,7 @@ s3       = ["boto3>=1.28"]
 rtx      = ["ovnewton==0.3.0", "ovstage==0.4.0.1794520352", "ovrtx==0.7.0.1794596436"]
 # Isaac Lab RL training is NOT an extra of the core — it lives in the separate `nexus-rl` uv
 # project (own venv), so the heavy Isaac Lab stack stays out of this environment.
-all      = ["nexus-uav[policy,examples]"]
+all      = ["nexus-uav[px4,rerun,policy,examples]"]
 
 [project.scripts]
 nexus = "nexus_uav._src.cli.main:main"
@@ -147,8 +142,8 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8",
-    # The resolver tests fetch `s3://` assets from a stand-in bucket, and the replay tests read and write ULogs.
-    "nexus-uav[s3,replay]",
+    # The test suite exercises PX4/MAVLink, Rerun recording, s3:// resolution, and ULog replay.
+    "nexus-uav[px4,rerun,s3,replay]",
 ]
 docs = [
     "mkdocs-awesome-pages-plugin>=2.10.1",

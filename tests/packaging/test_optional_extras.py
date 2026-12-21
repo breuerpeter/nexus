@@ -1,0 +1,206 @@
+"""Base ``nexus-uav`` stays free of optional extras, and missing extras fail with install guidance."""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
+_OPTIONAL_DISTS = frozenset(
+    {"pymavlink", "docker", "rerun-sdk", "ulog-rrd", "boto3", "ovnewton", "ovrtx", "ovstage", "torch"}
+)
+
+
+def _dist_name(spec: str) -> str:
+    for sep in ("[", "<", ">", "=", "!", "~", ";", " "):
+        spec = spec.split(sep, 1)[0]
+    return spec.strip().lower()
+
+
+def test_base_dependencies_omit_px4_rerun_s3_rtx_and_policy_extras():
+    """Base ``dependencies`` names none of the optional extra distributions, and extras list them cleanly."""
+    project = tomllib.loads(PYPROJECT.read_text())["project"]
+    base = {_dist_name(dep) for dep in project["dependencies"]}
+    extras = {
+        name: {_dist_name(dep) for dep in deps} for name, deps in project.get("optional-dependencies", {}).items()
+    }
+
+    assert sorted(base & _OPTIONAL_DISTS) == []
+    assert {"pymavlink", "docker"}.issubset(extras["px4"])
+    assert {"rerun-sdk", "ulog-rrd"}.issubset(extras["rerun"])
+    assert any(dep.lower() == "nexus-uav[px4]" for dep in project["optional-dependencies"]["replay"])
+    for extra_name in ("examples", "policy", "acados"):
+        assert any(dep.lower() == "nexus-uav[rerun]" for dep in project["optional-dependencies"][extra_name])
+
+
+def test_missing_docker_client_names_px4_extra(monkeypatch, tmp_path):
+    """Container helpers and PX4 peer startup without Docker raise ``RuntimeError`` naming ``nexus-uav[px4]``."""
+    import nexus_uav._src.peers.containers as containers
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+
+    monkeypatch.setattr(containers, "_client", None)
+    monkeypatch.setitem(sys.modules, "docker", None)
+    monkeypatch.setitem(sys.modules, "docker.errors", None)
+    monkeypatch.setitem(sys.modules, "docker.types", None)
+
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.client()
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.run_container(image="example:latest")
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.stop_container("example")
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        containers.ensure_image(tmp_path, "example")
+
+    peer = Px4Sitl(airframe="astro_max", pin=None, instance=0, log_dir=tmp_path / "run")
+    assert peer.errors() == []
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        peer._clear_leftovers()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_missing_rerun_names_rerun_extra(monkeypatch, tmp_path):
+    """Importing ``RerunRecordingSink`` stays clean without Rerun, while recording fails before starting peers."""
+    import nexus_uav as nx
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from tests.usd import sensor_vehicle as sv
+
+    orig_logging_pkg = sys.modules.get("nexus_uav._src.logging")
+    orig_rerun_mod = sys.modules.get("nexus_uav._src.logging.rerun_logging")
+    src_pkg = sys.modules["nexus_uav._src"]
+    had_src_logging = "logging" in src_pkg.__dict__
+    orig_src_logging = src_pkg.__dict__.get("logging")
+    had_nx_sink = "RerunRecordingSink" in nx.__dict__
+    orig_nx_sink = nx.__dict__.get("RerunRecordingSink")
+
+    monkeypatch.setitem(sys.modules, "rerun", None)
+    monkeypatch.setitem(sys.modules, "rerun.blueprint", None)
+    monkeypatch.setitem(sys.modules, "rerun.archetypes", None)
+    sys.modules.pop("nexus_uav._src.logging.rerun_logging", None)
+    sys.modules.pop("nexus_uav._src.logging", None)
+    src_pkg.__dict__.pop("logging", None)
+    nx.__dict__.pop("RerunRecordingSink", None)
+
+    try:
+        # Every public export resolves on a base install without rerun-sdk.
+        for name in nx.__all__:
+            assert getattr(nx, name) is not None
+
+        rerun_logging = importlib.import_module("nexus_uav._src.logging.rerun_logging")
+        with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+            rerun_logging.RerunRecordingSink()
+
+        # Requesting recording fails before starting peers or letting clean=True wipe a peer's saved store.
+        store_sentinel = tmp_path / "peer-store" / "mission.bin"
+        store_sentinel.parent.mkdir()
+        store_sentinel.write_text("saved-mission")
+        events: list[str] = []
+
+        class _GuardedPeer:
+            name = "radio"
+            clock = "stepped"
+
+            def __init__(self, *, clean: bool = False, **_kwargs) -> None:
+                self._clean = clean
+                events.append("init")
+
+            def start(self) -> None:
+                events.append("start")
+                if self._clean and store_sentinel.exists():
+                    store_sentinel.unlink()
+
+            def stop(self) -> None:
+                events.append("stop")
+
+            def alive(self) -> bool:
+                return True
+
+        vehicle = sv.vehicle(tmp_path, root=sv.companion())
+        launch = LaunchConfig.from_dict(
+            {
+                "vehicle": str(vehicle),
+                "scene": sv.SCENE,
+                "runtime": {"device": "cpu", "clean": True},
+                "output": {"log": True},
+            }
+        )
+        registry = sv.components(StandInPeerAPI=_GuardedPeer)
+        with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
+            L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+        assert events == []
+        assert store_sentinel.read_text() == "saved-mission"
+        assert not (tmp_path / "run").exists()
+    finally:
+        # Never leave a poisoned rr=None module cached for later tests in the same worker.
+        if orig_rerun_mod is None:
+            sys.modules.pop("nexus_uav._src.logging.rerun_logging", None)
+        else:
+            sys.modules["nexus_uav._src.logging.rerun_logging"] = orig_rerun_mod
+        if orig_logging_pkg is None:
+            sys.modules.pop("nexus_uav._src.logging", None)
+        else:
+            sys.modules["nexus_uav._src.logging"] = orig_logging_pkg
+        if had_src_logging:
+            src_pkg.__dict__["logging"] = orig_src_logging
+        else:
+            src_pkg.__dict__.pop("logging", None)
+        if had_nx_sink:
+            nx.__dict__["RerunRecordingSink"] = orig_nx_sink
+        else:
+            nx.__dict__.pop("RerunRecordingSink", None)
+
+
+def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
+    """Importing ``offboard`` without ``pymavlink`` installed raises ``RuntimeError`` naming ``nexus-uav[px4]``."""
+    monkeypatch.setitem(sys.modules, "pymavlink", None)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.offboard", raising=False)
+    monkeypatch.delitem(sys.modules, "tests.usd.sensor_vehicle", raising=False)
+
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
+        importlib.import_module("nexus_uav._src.peers.px4_sitl.offboard")
+    # Shared Universal Scene Description (USD) test fixtures stay importable without pymavlink, as nexus-rl needs.
+    sv = importlib.import_module("tests.usd.sensor_vehicle")
+    assert sv.BASE.is_file()
+
+    # Role-scoped element and sensor resolution on a PX4 vehicle skips importing PX4/MAVLink and Docker modules.
+    monkeypatch.setitem(sys.modules, "docker", None)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4", raising=False)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4.controller", raising=False)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.runner", raising=False)
+
+    from nexus_uav._src.build.assembly import ELEMENT_ROLES
+    from nexus_uav._src.core.components import resolve_components
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.sensors.declared import sensor_specs
+
+    element_specs = resolve_components(sv.BASE, only_roles=frozenset(ELEMENT_ROLES))
+    assert element_specs
+    assert all(spec.role in ELEMENT_ROLES for spec in element_specs)
+    assert isinstance(sensor_specs(sv.BASE), list)
+
+    # Role-scoped resolution still rejects malformed non-peer schemas that state no role.
+    class _NoRoleComp(Component):
+        def stages(self) -> list[Stage]:
+            return []
+
+    bad_vehicle = sv.vehicle(tmp_path, body=sv.prim("Bad", "StandInNoRoleAPI"))
+    with pytest.raises(ValueError, match="states no role"):
+        sensor_specs(bad_vehicle, Registry({"StandInNoRoleAPI": _NoRoleComp}))
+
+
+def test_public_sdk_and_rollout_import_without_optional_extras():
+    """``nexus_uav.sdk`` exports and ``rollout_open_loop`` resolve cleanly on the base package."""
+    import nexus_uav
+    import nexus_uav.sdk as sdk
+
+    assert callable(nexus_uav.rollout_open_loop)
+    for name in sdk.__all__:
+        assert getattr(sdk, name) is not None
+    assert "rerun" in sdk.list_sinks()

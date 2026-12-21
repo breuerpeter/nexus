@@ -13,8 +13,11 @@ authors = [{ name = "Peter Breuer" }]
 # environment while sharing one Newton 1.9.0 / Warp 1.20.1 stack with no overrides. It depends
 # on the core via an editable path source (see [tool.uv.sources]).
 dependencies = [
-    "nexus-uav",
+    "nexus-uav[rerun]",
     "isaaclab==3.1.0",
+    # usd-exchange 3.0.1 (pulled in by isaaclab 3.1.0) ships OpenUSD 26.8 binaries under site-packages/pxr;
+    # pinning usd-core to 26.8 avoids a parallel wheel-unpack ABI mismatch with usd-core 26.11.
+    "usd-core==26.8",
     # isaaclab 3.1.0 requires prerelease hydra-core (which requires prerelease omegaconf); listing
     # both directly opts only those two packages into prereleases without a global prerelease flag.
     "hydra-core>=1.4.0rc3",

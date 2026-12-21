@@ -64,7 +64,11 @@ class Clock:
 
 
 @wp.kernel
-def _add_tick(dt_ns: wp.int64, ns: wp.array(dtype=wp.int64), seconds: wp.array(dtype=wp.float64)):
+def _add_tick(
+    dt_ns: wp.int64,
+    ns: wp.array(dtype=wp.int64),  # ty: ignore[invalid-type-form]
+    seconds: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
+):
     ns[0] = ns[0] + dt_ns
     seconds[0] = wp.float64(ns[0]) / wp.float64(1.0e9)
 

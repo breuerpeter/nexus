@@ -659,7 +659,7 @@ class TickEngine:
                         )
                 if on_mark is not None:
                     on_mark(st.name)
-            elif replay is not None:
+            elif replay is not None and graphs is not None:
                 if on_gpu_begin is not None:
                     on_gpu_begin()
                 replay(graphs[i])

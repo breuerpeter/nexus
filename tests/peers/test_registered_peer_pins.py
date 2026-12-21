@@ -86,7 +86,9 @@ import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
 from tests.usd import sensor_vehicle as sv
 
-launch = LaunchConfig.from_dict({"vehicle": sv.vehicle(TMP), "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+launch = LaunchConfig.from_dict(
+    {"vehicle": sv.vehicle(TMP, root=ROOT_PRIM), "scene": sv.SCENE, "runtime": {"device": "cpu"}, "peers": PEERS}
+)
 try:
     L.build_from_launch(launch, components=sv.components(), run_dir=TMP / "run").close()
     error = ""
@@ -116,7 +118,13 @@ def _install(site: Path, files: dict[str, str]) -> Path:
     return folder
 
 
-def _build(tmp_path: Path, files: dict[str, str]) -> str:
+def _build(
+    tmp_path: Path,
+    files: dict[str, str],
+    *,
+    root_prim: str = "",
+    peers: dict[str, str | None] | None = None,
+) -> str:
     """Install the package with `files` beside its catalog under `tmp_path`, build the run in a child process, and
     return the build's message, empty when it raised none.
     """
@@ -124,7 +132,10 @@ def _build(tmp_path: Path, files: dict[str, str]) -> str:
     _install(site, files)
     env = {k: v for k, v in os.environ.items() if not (k.startswith("NEXUS_") and k.endswith("_REF"))}
     env |= {"PYTHONPATH": os.pathsep.join([str(site), str(ROOT)]), "HOME": str(tmp_path / "home")}
-    code = f"from pathlib import Path\nTMP = Path({str(tmp_path)!r})\n" + _BUILD
+    code = (
+        f"from pathlib import Path\nTMP = Path({str(tmp_path)!r})\n"
+        f"ROOT_PRIM = {root_prim!r}\nPEERS = {dict(peers or {})!r}\n" + _BUILD
+    )
     r = subprocess.run([sys.executable, "-c", code], check=False, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     return next(line[2:] for line in r.stdout.splitlines() if line.startswith("> "))
@@ -148,6 +159,15 @@ def test_a_run_imports_nothing_of_a_registered_peer_it_doesnt_start(tmp_path):
     """
     _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"})
 
+    assert not (tmp_path / "site-packages" / "acme_radio" / "imported").exists()
+
+
+def test_a_run_imports_nothing_of_a_declared_peer_it_disables(tmp_path):
+    """Disabling a declared peer with ``peers={"radio": None}`` skips importing its implementation module."""
+    root_prim = '    def Scope "Radio" (\n        prepend apiSchemas = ["AcmeRadioAPI"]\n    )\n    {\n    }\n'
+    error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"}, root_prim=root_prim, peers={"radio": None})
+
+    assert error == ""
     assert not (tmp_path / "site-packages" / "acme_radio" / "imported").exists()
 
 

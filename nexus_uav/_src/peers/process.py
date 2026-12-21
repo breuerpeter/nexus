@@ -65,7 +65,7 @@ class ProcessPeer(Peer):
         self.instance = instance
         self.dir = Path(log_dir) / self.name if self.name else Path(log_dir)
         self.log_path = self.dir / "console.log"
-        self._proc: subprocess.Popen[bytes] | None = None
+        self._proc: subprocess.Popen[Any] | None = None
         self._claimed_log: Path | None = None
         self._starting = False
         self._stop_requested = False

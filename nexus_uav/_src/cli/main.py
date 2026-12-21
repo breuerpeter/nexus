@@ -7,7 +7,7 @@ renders them in the run's own process, through its render stage.
 
 from __future__ import annotations
 
-from nexus_uav._src.api.args import sim_argparser  # import-light: parses before the run builds
+from nexus_uav._src.api.args import parse_peer_args, sim_argparser  # import-light: parses before the run builds
 
 
 def _run(args) -> None:
@@ -27,12 +27,16 @@ def main() -> None:
 
     if args.log and args.view:  # serve or file, never both: a live server and a complete .rrd can't coexist in-process
         parser.error("--log (write .rrd) and --view (serve viewer) are mutually exclusive, pick one")
+    try:
+        parse_peer_args(getattr(args, "peer", ()), getattr(args, "no_peer", ()))
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.errors import MissingExtraError, RunError
 
     try:
         _run(args)
-    except RunError as exc:  # the run never started or lost a peer: say why, no traceback
+    except (RunError, MissingExtraError) as exc:  # missing optional extra or lost peer: say why, no traceback
         raise SystemExit(f"nexus: {exc}") from None
 
 

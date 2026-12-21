@@ -185,3 +185,33 @@ ignore_imports =
     ; On-demand lazy imports inside functions only (verified import-free at module load by tests/api/test_sdk.py).
     nexus_uav._src.peers.containers -> docker
     nexus_uav._src.assets.resolver -> boto3
+
+; Base core modules stay free of optional extra packages (px4, rerun, s3, policy).
+; assets.resolver imports boto3 lazily inside _download_s3 for s3:// URLs;
+; tests/packaging/test_optional_extras.py proves base imports load none of these.
+[importlinter:contract:base-core-stays-free-of-optional-extras]
+name = base core stays free of optional extras
+type = forbidden
+as_packages = False
+source_modules =
+    nexus_uav._src.api.**
+    nexus_uav._src.assets.**
+    nexus_uav._src.build.**
+    nexus_uav._src.cli.**
+    nexus_uav._src.config.**
+    nexus_uav._src.core.**
+    nexus_uav._src.physics.**
+    nexus_uav._src.recording.**
+    nexus_uav._src.scene.**
+    nexus_uav._src.usd.**
+forbidden_modules =
+    pymavlink
+    docker
+    rerun
+    ulog_rrd
+    boto3
+    botocore
+    torch
+ignore_imports =
+    nexus_uav._src.assets.resolver -> boto3
+    nexus_uav._src.assets.resolver -> botocore

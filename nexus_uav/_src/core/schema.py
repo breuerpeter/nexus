@@ -123,7 +123,7 @@ class GpsSample:
 
 
 @cache
-def joint_struct(nq: int, nqd: int) -> type:
+def joint_struct(nq: int, nqd: int) -> Any:
     """The Warp struct of a joint with ``nq`` coordinates and ``nqd`` velocities, what the plant writes per joint
     as the signal ``joints/<label>`` of shape ``(1,)``: ``q`` and ``qd`` as fixed vectors of float32. One type
     per width, so two joints of one width share it and its kernel, and a reader of a revolute joint declares
