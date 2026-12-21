@@ -45,7 +45,7 @@ from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
 from . import bind_serial_slots, checkout, has_declared_battery, parse_params
-from .instance import hil_free, offboard_free
+from .instance import hil_free, offboard_free, payload_free
 
 IMAGE = "nexus-px4-sitl"
 NAME = checkout.NAME  # the peer's kind: its label, its container's name and its folder in the run's folder
@@ -55,6 +55,8 @@ IMAGE_DIR = Path(__file__).with_name("image")
 _GCS_START = re.compile(r'^\s*mavlink\s+start\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
 _GCS_STREAM = re.compile(r'^\s*mavlink\s+stream\b.*\s-u\s+"?\$\{?udp_gcs_port_local\}?"?(?:\s|$)', re.DOTALL)
 _GCS_PORT_REF = re.compile(r"\$\{?udp_gcs_port_local\}?(?![A-Za-z0-9_])")
+_BAT_SIM_START = re.compile(r"^\s*battery_simulator\s+start(?:\s.*)?$", re.DOTALL)
+_BAT_SIM_REF = re.compile(r"\bbattery_simulator\b")
 _SHELL_COMPOUND = re.compile(r"[;&|`()<>#]")
 # Seconds PX4 gets to stop on its own: the logger closes the ULog on the way out, and a forced removal
 # would cut the file where the last write landed.
@@ -145,9 +147,9 @@ class Px4Sitl(ContainerPeer):
             ``MAV_2``. The peer skips entries for inactive or not-wired peers.
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
-        has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true, sets
-            ``SIM_BAT_DRAIN=0`` unless ``params`` already overrides ``SIM_BAT_DRAIN``, disabling PX4's
-            synthetic ``battery_simulator`` so the simulated pack drives uORB ``battery_status``.
+        has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true and ``params``
+            doesn't override ``SIM_BAT_DRAIN``, the run mounts a filtered ``rcS`` that omits
+            ``battery_simulator start`` for this run alone without persisting any parameter change to the store.
         clean: Whether the run starts clean: the start empties the store of the airframe and the instance, so PX4
             boots with no parameter and no mission an earlier run stored.
         **run: The run's other values, which the peer needs none of.
@@ -201,8 +203,7 @@ class Px4Sitl(ContainerPeer):
         self.serial = dict(self.serial_slots.values())
         self.clean = clean
         self.params = parse_params(params)
-        if has_battery and "SIM_BAT_DRAIN" not in self.params:
-            self.params["SIM_BAT_DRAIN"] = "0"
+        self.has_battery = bool(has_battery)
 
     def start(self) -> None:
         """Fetch the PX4 tree, then build the image and the tree if this machine lacks them, then start
@@ -272,6 +273,15 @@ class Px4Sitl(ContainerPeer):
                 kwargs["volumes"][str(boot)] = {"bind": str(hook), "mode": "ro"}
             else:
                 kwargs["environment"].update({f"PX4_PARAM_{k}": v for k, v in self.params.items()})
+        filtered_rcs = work / "rcS"
+        if self.has_battery and "SIM_BAT_DRAIN" not in self.params:
+            # Suppress PX4's synthetic battery_simulator for this run alone by bind-mounting a filtered rcS over the
+            # tree's copy, leaving the persisted parameter store untouched for later battery-less runs.
+            rc_s = self.tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "rcS"
+            filtered_rcs.write_text(_strip_battery_simulator(rc_s))
+            kwargs["volumes"][str(filtered_rcs)] = {"bind": str(rc_s), "mode": "ro"}
+        else:
+            filtered_rcs.unlink(missing_ok=True)
         if self.serial:
             # Suppress PX4's stock UDP ground-station link before it ever starts by bind-mounting a run-owned copy of
             # `px4-rc.mavlink` over the tree's copy with the `$udp_gcs_port_local` link and its streams removed,
@@ -313,10 +323,10 @@ class Px4Sitl(ContainerPeer):
 
     @staticmethod
     def instance_free(instance: int) -> bool:
-        """Whether ``instance`` is free for PX4: no process holds its Hardware In The Loop (HIL) port or its
-        offboard port, and no live process's container holds it.
+        """Whether ``instance`` is free for PX4: no process holds its Hardware In The Loop (HIL), offboard, or
+        onboard payload port, and no live process's container holds it.
         """
-        if not hil_free(instance) or not offboard_free(instance):
+        if not hil_free(instance) or not offboard_free(instance) or not payload_free(instance):
             return False
         held = containers.client().containers.list(
             all=True, filters={"label": [f"{LABEL}={NAME}", f"{_INSTANCE}={instance}"]}
@@ -516,6 +526,42 @@ def _strip_gcs_mavlink(source: Path) -> str:
     if not stripped_start:
         raise RuntimeError(
             f"{source} has no `mavlink start` for `$udp_gcs_port_local`: cannot suppress PX4's stock UDP ground-station link"
+        )
+    return "".join(kept)
+
+
+def _strip_battery_simulator(source: Path) -> str:
+    """Return PX4's ``rcS`` with ``battery_simulator start`` replaced by a shell no-op for a battery-equipped run.
+
+    Raises:
+        RuntimeError: ``source`` is missing, holds no ``battery_simulator start``, or retains any unhandled or
+            compound command referencing ``battery_simulator``.
+    """
+    if not source.is_file():
+        raise RuntimeError(
+            f"PX4 tree lacks {source}: cannot suppress PX4's synthetic battery_simulator for a battery-equipped vehicle"
+        )
+    kept: list[str] = []
+    stripped_start = False
+    for raw_cmd in _logical_shell_commands(source.read_text()):
+        if raw_cmd.lstrip().startswith("#"):
+            kept.append(raw_cmd)
+            continue
+        joined = re.sub(r"\\\r?\n", "", raw_cmd)
+        indent = raw_cmd[: len(raw_cmd) - len(raw_cmd.lstrip(" \t"))]
+        if not _SHELL_COMPOUND.search(joined) and _BAT_SIM_START.match(joined):
+            stripped_start = True
+            kept.append(f"{indent}:\n")
+            continue
+        if _BAT_SIM_REF.search(joined):
+            raise RuntimeError(
+                f"{source} retains unhandled `battery_simulator` command {raw_cmd.strip()!r}: "
+                "cannot guarantee PX4's synthetic battery_simulator is suppressed"
+            )
+        kept.append(raw_cmd)
+    if not stripped_start:
+        raise RuntimeError(
+            f"{source} has no `battery_simulator start`: cannot suppress PX4's synthetic battery_simulator"
         )
     return "".join(kept)
 

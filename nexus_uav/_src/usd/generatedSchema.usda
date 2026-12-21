@@ -388,6 +388,18 @@ class "NexusPx4API_1" (
     rel nexus:inputs:gps (
         doc = "The Global Positioning System (GPS) receiver whose sample PX4 receives, where the vehicle declares more than one."
     )
+    rel nexus:inputs:bus_voltage (
+        doc = "The battery pack or packs whose bus voltage PX4 receives, where a vehicle selects a subset of packs."
+    )
+    rel nexus:inputs:pack_current (
+        doc = "The battery pack or packs whose pack current PX4 receives, where a vehicle selects a subset of packs."
+    )
+    rel nexus:inputs:state_of_charge (
+        doc = "The battery pack or packs whose state of charge PX4 receives, where a vehicle selects a subset of packs."
+    )
+    rel nexus:inputs:discharged_mah (
+        doc = "The battery pack or packs whose discharged charge in mAh PX4 receives, where a vehicle selects a subset of packs."
+    )
 }
 
 class "NexusPx4SitlAPI" (

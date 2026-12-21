@@ -13,6 +13,7 @@ signal, of the width its actuators take.
 
 from __future__ import annotations
 
+import heapq
 import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -68,15 +69,80 @@ TICK_ROLES = ("sensor", "estimator", "guidance", "controller", "link")
 
 
 def _order_role(bounds: list[Bound]) -> list[Bound]:
-    """Place components reading a ``list[T]`` signal written within the same role after those writers."""
-    role_writes = {sig.name for b in bounds for sig in b.stage.writes}
-    if not role_writes:
+    """Schedule stages within one substep role by cross-component signal dependencies while strictly preserving each
+    component's declared ``Component.stages()`` order and original declaration order where unconstrained.
+    """
+    n = len(bounds)
+    if n <= 1:
         return bounds
 
-    def _is_aggregator(b: Bound) -> bool:
-        return any(typing.get_origin(sig.type) is list and sig.name in role_writes for sig in b.stage.reads)
+    # 1. Hard edges preserving each component's internal Component.stages() declaration order.
+    internal_adj: list[list[int]] = [[] for _ in range(n)]
+    internal_in = [0] * n
+    last_by_comp: dict[int, int] = {}
+    for i, b in enumerate(bounds):
+        cid = id(b.component)
+        if cid in last_by_comp:
+            prev = last_by_comp[cid]
+            internal_adj[prev].append(i)
+            internal_in[i] += 1
+        last_by_comp[cid] = i
 
-    return sorted(bounds, key=_is_aggregator)
+    # 2. Cross-component signal dataflow edges (writer -> reader within the same role).
+    writers_of: dict[str, list[int]] = {}
+    for i, b in enumerate(bounds):
+        for sig in b.stage.writes:
+            writers_of.setdefault(sig.name, []).append(i)
+    if not writers_of:
+        return bounds
+
+    data_adj: list[list[int]] = [[] for _ in range(n)]
+    data_in = [0] * n
+    list_data_in = [0] * n
+    seen_edges: set[tuple[int, int]] = set()
+    for v, b in enumerate(bounds):
+        for sig in b.stage.reads:
+            is_list = typing.get_origin(sig.type) is list
+            for u in writers_of.get(sig.name, ()):
+                if bounds[u].component is b.component or (u, v) in seen_edges:
+                    continue
+                seen_edges.add((u, v))
+                data_adj[u].append(v)
+                data_in[v] += 1
+                if is_list:
+                    list_data_in[v] += 1
+
+    if not seen_edges:
+        return bounds
+
+    # Stable Kahn's topological sort using original index as tie-breaker.
+    ready: list[int] = [i for i in range(n) if internal_in[i] == 0 and data_in[i] == 0]
+    heapq.heapify(ready)
+    emitted = [False] * n
+    ordered: list[Bound] = []
+
+    while len(ordered) < n:
+        if ready:
+            u = heapq.heappop(ready)
+        else:
+            # Break any cyclic cross-component signal dependency without ever violating internal component order,
+            # preferring non-list-aggregators before list aggregators and preserving declaration order.
+            candidates = [i for i in range(n) if not emitted[i] and internal_in[i] == 0]
+            u = min(candidates, key=lambda i: (list_data_in[i] > 0, i))
+        if emitted[u]:
+            continue
+        emitted[u] = True
+        ordered.append(bounds[u])
+        for v in internal_adj[u]:
+            internal_in[v] -= 1
+            if not emitted[v] and internal_in[v] == 0 and data_in[v] == 0:
+                heapq.heappush(ready, v)
+        for v in data_adj[u]:
+            data_in[v] -= 1
+            if not emitted[v] and internal_in[v] == 0 and data_in[v] == 0:
+                heapq.heappush(ready, v)
+
+    return ordered
 
 
 def build_ring(*, clock, physics, roles: Mapping[str, Sequence], record: Stage, substeps: int) -> list[Bound]:

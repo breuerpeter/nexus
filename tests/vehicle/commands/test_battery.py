@@ -877,3 +877,149 @@ def test_esc_efficiency_validation(efficiency) -> None:
     """Invalid ESC efficiency values (out of range, non-finite, or bool) raise ``ValueError``."""
     with pytest.raises(ValueError, match="efficiency"):
         Esc(None, "/Vehicle/rotor", channel=0, bus_voltage=25.2, efficiency=efficiency)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_esc_terminal_voltage_reflects_sag_and_cutoff_with_one_substep_lag() -> None:
+    """Motor terminal voltage reflects sag and cutoff on the next substep (exact one-substep lag)."""
+    bat = Battery(
+        None,
+        "/Vehicle/Battery",
+        capacity=100.0,
+        internal_resistance=0.05,
+        ocv_curve=((0.0, 24.0), (1.0, 24.0)),
+        initial_charge=1.0,
+        min_voltage=0.0,
+    )
+    esc = Esc(None, "/Vehicle/rotor", channel=0, idle_duty=0.0, max_duty=1.0, bus_voltage=24.0, efficiency=1.0)
+    esc.name = "rotor"
+    motor = _LoadMotor(40.0)
+    ctrl = _LoadController(1.0)
+    loop = _make_loop(bat, esc, motor, ctrl, dt=0.01)
+    try:
+        # Substep 1: motor draws 40 A after receiving full 24.0 V terminal voltage.
+        assert loop.step()
+        assert float(bat.bus_voltage.read()) == pytest.approx(24.0, abs=1e-4)
+        assert float(esc.voltage.read()) == pytest.approx(24.0, abs=1e-4)
+        # Substep 2: sagged 22.0 V bus immediately reaches motor terminal voltage on the next substep.
+        assert loop.step()
+        assert float(bat.pack_current.read()) == pytest.approx(40.0, abs=1e-4)
+        assert float(bat.bus_voltage.read()) == pytest.approx(22.0, abs=1e-3)
+        assert float(esc.voltage.read()) == pytest.approx(22.0, abs=1e-3)
+    finally:
+        loop.close()
+
+    # Cutoff trips on substep 2 (22.0 V < 22.5 V min_voltage) and cuts motor terminal voltage to 0 V on substep 2 itself.
+    cut_bat = Battery(
+        None,
+        "/Vehicle/Battery",
+        capacity=100.0,
+        internal_resistance=0.05,
+        ocv_curve=((0.0, 24.0), (1.0, 24.0)),
+        initial_charge=1.0,
+        min_voltage=22.5,
+    )
+    cut_esc = Esc(None, "/Vehicle/rotor", channel=0, idle_duty=0.0, max_duty=1.0, bus_voltage=24.0, efficiency=1.0)
+    cut_esc.name = "rotor"
+    cut_loop = _make_loop(cut_bat, cut_esc, _LoadMotor(40.0), _LoadController(1.0), dt=0.01)
+    try:
+        assert cut_loop.step()
+        assert float(cut_esc.voltage.read()) == pytest.approx(24.0, abs=1e-4)
+        assert cut_loop.step()
+        assert float(cut_bat.bus_voltage.read()) == pytest.approx(0.0, abs=1e-6)
+        assert float(cut_esc.voltage.read()) == pytest.approx(0.0, abs=1e-6)
+    finally:
+        cut_loop.close()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_substep_role_ordering_preserves_multistage_component_order() -> None:
+    """``build_ring`` runs cross-component writers before a list reader without inverting that component's own stages."""
+    from nexus_uav._src.core.stages import build_ring
+
+    order: list[str] = []
+
+    class _LoadWriter(Component):
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.load = Signal("load", wp.float32, shape=(1,))
+
+        def stages(self) -> list[Stage]:
+            return [Stage(f"write_{self.tag}", "device", lambda t: order.append(self.tag), writes=(self.load,))]
+
+    class _Limiter(Component):
+        def __init__(self) -> None:
+            self.loads = Signal("load", list[wp.float32], shape=(1,), default=())
+            self.out = Signal("limited", wp.float32, shape=(1,))
+
+        def stages(self) -> list[Stage]:
+            return [
+                Stage("aggregate", "device", lambda t: order.append("aggregate"), reads=(self.loads,)),
+                Stage("apply", "device", lambda t: order.append("apply"), writes=(self.out,)),
+            ]
+
+    class _DummyClock(Component):
+        def stages(self) -> list[Stage]:
+            return [Stage("clock", "device", lambda t: None)]
+
+    ring = build_ring(
+        clock=_DummyClock(),
+        physics=_StubPhysics(),
+        roles={"command": [_Limiter(), _LoadWriter("w0"), _LoadWriter("w1")]},
+        record=Stage("record", "device", lambda t: None),
+        substeps=1,
+    )
+    cmd_names = [b.stage.name for b in ring if b.role == "command"]
+    assert cmd_names == ["write_w0", "write_w1", "aggregate", "apply"]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_px4_schema_accepts_explicit_battery_input_relationships_in_usd(tmp_path) -> None:
+    """``NexusPx4API_1`` authors ``nexus:inputs:bus_voltage`` (and companion signals) to select one pack in a two-pack vehicle."""
+    pytest.importorskip("newton")
+    pxr = pytest.importorskip("pxr")
+    from nexus_uav._src.api.sim import Sim
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from tests.usd import sensor_vehicle as sv
+    from tests.vehicle import quad
+
+    path = quad.author(tmp_path / "px4_select_pack.usda")
+    stage = pxr.Usd.Stage.Open(str(path))
+    ctrl_prim = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim()
+    ctrl_prim.AddAppliedSchema("NexusPx4API_1")
+    sitl_prim = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Px4Sitl").GetPrim()
+    sitl_prim.ApplyAPI("NexusPx4SitlAPI")
+    sitl_prim.GetAttribute("nexus:airframe").Set("astro_max")
+    for bat_name, init_soc, rotors in (("BatteryA", 0.9, (0, 1)), ("BatteryB", 0.3, (2, 3))):
+        bp = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/{bat_name}").GetPrim()
+        bp.ApplyAPI("NexusBatteryAPI")
+        bp.GetAttribute("nexus:capacity").Set(2.0)
+        bp.GetAttribute("nexus:internalResistance").Set(0.05)
+        bp.GetAttribute("nexus:ocvCurve").Set([pxr.Gf.Vec2f(0.0, 20.0), pxr.Gf.Vec2f(1.0, 25.2)])
+        bp.GetAttribute("nexus:initialCharge").Set(init_soc)
+        rotor_paths = [pxr.Sdf.Path(f"{quad.ROOT}/rotor_{k}") for k in rotors]
+        bp.GetRelationship("nexus:inputs:bus_current").SetTargets(rotor_paths)
+        for rp in rotor_paths:
+            stage.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets(
+                [pxr.Sdf.Path(f"{quad.ROOT}/{bat_name}")]
+            )
+    bat_a = [pxr.Sdf.Path(f"{quad.ROOT}/BatteryA")]
+    for sig in ("bus_voltage", "pack_current", "state_of_charge", "discharged_mah"):
+        ctrl_prim.GetRelationship(f"nexus:inputs:{sig}").SetTargets(bat_a)
+    stage.GetRootLayer().Save()
+
+    with Sim(
+        str(path),
+        scene=sv.SCENE,
+        device="cpu",
+        max_steps=1,
+        registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+    ) as sim:
+        sim.run()
+        px4_ctrl = next(c for c in sim._orch.controllers if isinstance(c, Px4MavlinkController))
+        assert px4_ctrl.bus_voltage.writers == ("batterya",)
+        assert px4_ctrl.pack_current.writers == ("batterya",)
+        assert px4_ctrl.state_of_charge.writers == ("batterya",)
+        assert px4_ctrl.discharged_mah.writers == ("batterya",)

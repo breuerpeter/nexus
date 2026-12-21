@@ -745,3 +745,56 @@ def test_sim_with_battery_and_px4_fake_emits_battery_status_over_udp(tmp_path, w
         assert last.current_battery / 100.0 == pytest.approx(i_last, abs=0.5)
         assert last.battery_remaining == pytest.approx(round(s_last * 100.0), abs=1)
         assert last.current_consumed == pytest.approx(round(m_last), abs=5)
+
+
+def test_battery_host_derives_from_hil_peer_socket_and_validates_overrides(link, monkeypatch, warp_cpu):
+    """Unset ``battery_host`` routes ``BATTERY_STATUS`` to the connected HIL peer IP and validates overrides."""
+
+    class _RemotePort:
+        def __init__(self, ip: str) -> None:
+            self._ip = ip
+
+        def getpeername(self):
+            return (self._ip, 54321)
+
+    class _CaptureSock:
+        def __init__(self) -> None:
+            self.sent: list[tuple[bytes, tuple[str, int]]] = []
+
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+            self.sent.append((data, addr))
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    capture = _CaptureSock()
+    monkeypatch.setattr(ctrl.socket, "socket", lambda *a, **kw: capture)
+    bat = _BatteryReadings(voltage=24.0, current=10.0, soc=0.8, discharged_mah=100.0)
+    controller = ctrl.Px4MavlinkController(instance=1)
+    try:
+        link.port = _RemotePort("192.0.2.42")
+        _exchange(bat, ticks=1, controller=controller)
+        assert len(capture.sent) == 1
+        assert capture.sent[0][1] == ("192.0.2.42", ctrl.PAYLOAD_PORT + 1)
+
+        # IPv4-mapped IPv6 peer addresses unwrap cleanly, and explicit battery_host overrides peer lookup.
+        link.port = _RemotePort("::ffff:198.51.100.7")
+        assert controller._resolve_battery_host() == "198.51.100.7"
+        explicit = ctrl.Px4MavlinkController(battery_host="10.20.30.40")
+        explicit.mav = link
+        assert explicit._resolve_battery_host() == "10.20.30.40"
+    finally:
+        controller.close()
+
+    for bad_kw in (
+        {"battery_host": ""},
+        {"battery_host": "   "},
+        {"battery_rate": True},
+        {"battery_rate": float("inf")},
+        {"battery_port": True},
+        {"battery_port": 0},
+        {"battery_port": 70000},
+    ):
+        with pytest.raises(ValueError):
+            ctrl.Px4MavlinkController(**bad_kw)

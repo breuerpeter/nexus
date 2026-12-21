@@ -1026,32 +1026,98 @@ def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions(
         parse_params(["MAV_1_RATE=1e10000000000"])
 
 
-def test_has_battery_sets_sim_bat_drain_zero_unless_user_overrides_on_px4_sitl_and_fake(daemon, tree, tmp_path):
-    """``has_battery=True`` disables PX4's ``battery_simulator`` via ``SIM_BAT_DRAIN=0`` unless explicitly overridden."""
-    _peer(tree, tmp_path, has_battery=True).start()
-    with_bat = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
-    assert _hook_values(with_bat, tree) == {"SIM_BAT_DRAIN": 0.0}
+_RCS_SAMPLE = """#!/bin/sh
+# stock startup script excerpt
+if param greater SIM_BAT_DRAIN 0
+then
+\tbattery_simulator start
+fi
+system_power_simulator start
+"""
+
+
+def _rcs_file(tree: pathlib.Path, text: str = _RCS_SAMPLE) -> pathlib.Path:
+    """Create a stand-in built ``rcS`` inside ``tree`` for battery-simulator suppression tests."""
+    rc_s = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "rcS"
+    rc_s.parent.mkdir(parents=True, exist_ok=True)
+    rc_s.write_text(text)
+    return rc_s
+
+
+def _rcs_mount(launch: dict, tree: pathlib.Path) -> pathlib.Path | None:
+    """Return the host file bind-mounted over ``rcS`` in ``launch``, or ``None`` if stock ``rcS`` runs."""
+    target = str(tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "rcS")
+    for mount in launch.get("mounts") or ():
+        if mount.get("Target") == target:
+            return pathlib.Path(mount["Source"])
+    return None
+
+
+def test_has_battery_suppresses_battery_simulator_per_run_without_persisting_param(daemon, tree, tmp_path):
+    """``has_battery=True`` mounts a filtered ``rcS`` for that run alone and leaves ``SIM_BAT_DRAIN`` unpersisted across ``clean=False`` runs."""
+    _rcs_file(tree)
+
+    # Run 1: battery-equipped run mounts filtered rcS without touching SIM_BAT_DRAIN in params or env.
+    _peer(tree, tmp_path, has_battery=True, clean=False).start()
+    run1 = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    mounted1 = _rcs_mount(run1, tree)
+    assert mounted1 is not None and mounted1.is_file()
+    filtered_text = mounted1.read_text()
+    assert "battery_simulator" not in filtered_text
+    assert "\t:\n" in filtered_text
+    assert "system_power_simulator start" in filtered_text
+    assert _hook_values(run1, tree) == {}
+    assert "PX4_PARAM_SIM_BAT_DRAIN" not in run1["environment"]
     daemon.clear()
 
+    # Run 2 on the same retained store (clean=False) without a battery restores stock rcS and unlinks stale filtered rcS.
+    _peer(tree, tmp_path, has_battery=False, clean=False).start()
+    run2 = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert _rcs_mount(run2, tree) is None
+    assert not mounted1.exists()
+    assert _hook_values(run2, tree) == {}
+    assert "PX4_PARAM_SIM_BAT_DRAIN" not in run2["environment"]
+    daemon.clear()
+
+    # Explicit SIM_BAT_DRAIN override keeps stock rcS so the user's explicit parameter governs battery_simulator.
     _peer(tree, tmp_path, has_battery=True, params=["SIM_BAT_DRAIN=120", "MPC_XY_VEL_MAX=5"]).start()
     overridden = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert _rcs_mount(overridden, tree) is None
     assert _hook_values(overridden, tree) == {"SIM_BAT_DRAIN": 120.0, "MPC_XY_VEL_MAX": 5.0}
-    daemon.clear()
 
-    _peer(tree, tmp_path, has_battery=False).start()
-    without_bat = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
-    assert _hook_values(without_bat, tree) == {}
-
-    assert Px4Fake(instance=0, has_battery=True).params == {"SIM_BAT_DRAIN": "0"}
+    assert (Px4Fake(instance=0, has_battery=True).has_battery, Px4Fake(instance=0, has_battery=True).params) == (
+        True,
+        {},
+    )
     assert Px4Fake(instance=0, has_battery=True, params=["SIM_BAT_DRAIN=90"]).params == {"SIM_BAT_DRAIN": "90"}
-    assert Px4Fake(instance=0, has_battery=False).params == {}
+    assert Px4Fake(instance=0, has_battery=False).has_battery is False
+
+
+def test_strip_battery_simulator_fails_closed_on_missing_or_unhandled_rcs(tmp_path):
+    """``_strip_battery_simulator`` fails closed on missing ``rcS``, missing start line, or compound commands."""
+    from nexus_uav._src.peers.px4_sitl.runner import _strip_battery_simulator
+
+    with pytest.raises(RuntimeError, match="lacks"):
+        _strip_battery_simulator(tmp_path / "missing_rcS")
+
+    no_start = tmp_path / "no_start"
+    no_start.write_text("#!/bin/sh\nsystem_power_simulator start\n")
+    with pytest.raises(RuntimeError, match="no `battery_simulator start`"):
+        _strip_battery_simulator(no_start)
+
+    compound = tmp_path / "compound"
+    compound.write_text("#!/bin/sh\nbattery_simulator start && echo done\n")
+    with pytest.raises(RuntimeError, match="unhandled"):
+        _strip_battery_simulator(compound)
 
 
 @pytest.mark.xdist_group("px4_ports")
 @pytest.mark.usefixtures("warp_cpu")
-def test_build_from_launch_sets_sim_bat_drain_only_when_battery_schema_is_active(daemon, tree, tmp_path, monkeypatch):
-    """``Px4Sitl.from_usd`` injects ``SIM_BAT_DRAIN=0`` for active ``NexusBatteryAPI`` packs and leaves battery-less
-    or deactivated-battery vehicles untouched.
+def test_build_from_launch_suppresses_battery_simulator_only_when_battery_schema_is_active(
+    daemon, tree, tmp_path, monkeypatch
+):
+    """``Px4Sitl.from_usd`` mounts filtered ``rcS`` for active ``NexusBatteryAPI`` packs and leaves battery-less or
+    deactivated-battery runs on stock ``rcS`` across a retained store.
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
@@ -1059,6 +1125,7 @@ def test_build_from_launch_sets_sim_bat_drain_only_when_battery_schema_is_active
     from nexus_uav._src.config import LaunchConfig
     from tests.usd import sensor_vehicle as sv
 
+    _rcs_file(tree)
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
     bat_prim = sv.prim(
         "Battery",
@@ -1069,7 +1136,7 @@ def test_build_from_launch_sets_sim_bat_drain_only_when_battery_schema_is_active
         kind="Scope",
     )
 
-    def _run_case(case: str, *, root: str = "", layer_text: str | None = None) -> dict[str, float]:
+    def _run_case(case: str, *, root: str = "", layer_text: str | None = None) -> bool:
         daemon.clear()
         folder = tmp_path / case
         folder.mkdir()
@@ -1082,17 +1149,19 @@ def test_build_from_launch_sets_sim_bat_drain_only_when_battery_schema_is_active
         loop = L.build_from_launch(LaunchConfig.from_dict(spec), preroll_timeout=10.0)
         try:
             launch_kw = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
-            return _hook_values(launch_kw, tree)
+            assert _hook_values(launch_kw, tree) == {}
+            return _rcs_mount(launch_kw, tree) is not None
         finally:
             loop.close()
 
-    assert _run_case("no_battery") == {}
-    assert _run_case("with_battery", root=bat_prim) == {"SIM_BAT_DRAIN": 0.0}
+    assert _run_case("with_battery", root=bat_prim) is True
+    # Later battery-less and deactivated-battery runs reuse the same store without suppressing battery_simulator.
+    assert _run_case("no_battery") is False
     assert (
         _run_case(
             "deactivated_battery",
             root=bat_prim,
             layer_text='#usda 1.0\n\nover "vehicle"\n{\n    over "Battery" (\n        active = false\n    )\n    {\n    }\n}\n',
         )
-        == {}
+        is False
     )

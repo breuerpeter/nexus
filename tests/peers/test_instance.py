@@ -14,7 +14,7 @@ import pytest
 
 import nexus_uav._src.peers.containers as containers
 from nexus_uav._src.peers.instance import InstanceClaim, claim_instance, lock_dir, port_free
-from nexus_uav._src.peers.px4_sitl import OFFBOARD_PORT
+from nexus_uav._src.peers.px4_sitl import OFFBOARD_PORT, PAYLOAD_PORT
 from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
 
 
@@ -144,6 +144,33 @@ def test_holding_udp_14540_marks_px4_instance_0_busy_and_claims_instance_1(monke
             assert claimed.instance == 1
             assert claimed.alive() is True
         assert claimed.alive() is False
+    finally:
+        holder.close()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_holding_udp_14280_marks_px4_instance_0_busy_and_claims_instance_1(monkeypatch, tmp_path):
+    """Holding UDP 14280 (onboard payload port) makes ``Px4Sitl.instance_free(0)`` return ``False`` and claims 1."""
+
+    class _EmptyDaemon:
+        class _Containers:
+            @staticmethod
+            def list(**kwargs):
+                return []
+
+        containers = _Containers()
+
+    monkeypatch.setattr(containers, "client", lambda: _EmptyDaemon())
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    holder.bind(("0.0.0.0", PAYLOAD_PORT))
+    try:
+        assert Px4Sitl.instance_free(0) is False
+        assert Px4Sitl.instance_free(1) is True
+        with claim_instance([Px4Sitl]) as claimed:
+            assert isinstance(claimed, InstanceClaim)
+            assert claimed.instance == 1
     finally:
         holder.close()
 

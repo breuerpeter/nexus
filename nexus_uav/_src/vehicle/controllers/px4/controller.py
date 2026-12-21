@@ -252,7 +252,7 @@ class Px4MavlinkController(Component):
         geodetic_origin: tuple[float, float, float] | None = None,
         gravity: tuple[float, float, float] = (0.0, 0.0, -9.81),
         battery_rate: float = _BATTERY_RATE_HZ,
-        battery_host: str = "127.0.0.1",
+        battery_host: str | None = None,
         battery_port: int | None = None,
     ):
         """Configure the HIL link; nothing listens until ``connect``.
@@ -268,7 +268,9 @@ class Px4MavlinkController(Component):
                 clean ``HIL_STATE_QUATERNION`` ground truth from the plant pose.
             gravity: World gravity vector ``(gx, gy, gz)`` in m/s^2 for ground-truth specific force.
             battery_rate: Sim-time rate in hertz for ``BATTERY_STATUS`` datagrams when a battery feeds the controller.
-            battery_host: Destination IPv4 address for ``BATTERY_STATUS`` User Datagram Protocol (UDP) datagrams.
+            battery_host: Destination IPv4 address for ``BATTERY_STATUS`` User Datagram Protocol (UDP) datagrams, or
+                ``None`` to derive the destination from the accepted HIL Transmission Control Protocol (TCP) peer
+                address (falling back to ``127.0.0.1`` when the link exposes no peer socket address).
             battery_port: Destination UDP port for ``BATTERY_STATUS`` datagrams; defaults to
                 ``PAYLOAD_PORT + instance``.
         """
@@ -283,7 +285,9 @@ class Px4MavlinkController(Component):
                 f"Px4MavlinkController: battery_rate must be finite and non-negative, got {battery_rate!r}"
             )
         self.battery_rate = due_rule.checked_rate(battery_rate, "Px4MavlinkController")
-        self.battery_host = battery_host
+        if battery_host is not None and (not isinstance(battery_host, str) or not battery_host.strip()):
+            raise ValueError(f"Px4MavlinkController: battery_host must be a non-empty string, got {battery_host!r}")
+        self.battery_host = None if battery_host is None else battery_host.strip()
         if battery_port is None:
             resolved_bat_port = PAYLOAD_PORT + instance
         elif isinstance(battery_port, bool) or not isinstance(battery_port, int) or not (1 <= battery_port <= 65535):
@@ -474,6 +478,21 @@ class Px4MavlinkController(Component):
         cls = type(self).__name__
         return f"{self.name} ({cls})" if self.name and self.name != cls else cls
 
+    def _resolve_battery_host(self) -> str:
+        """Resolve the IPv4 destination for ``BATTERY_STATUS`` datagrams from ``battery_host`` or the HIL peer."""
+        if self.battery_host is not None:
+            return self.battery_host
+        peer_sock = getattr(self.mav, "port", None)
+        if peer_sock is not None and callable(getattr(peer_sock, "getpeername", None)):
+            try:
+                peer = peer_sock.getpeername()
+                if isinstance(peer, tuple) and peer and isinstance(peer[0], str) and peer[0]:
+                    host = peer[0]
+                    return host[7:] if host.startswith("::ffff:") else host
+            except OSError:
+                pass
+        return "127.0.0.1"
+
     def _battery_packets(self, t, owner: str) -> tuple[list[bytes], dict[int, int]] | None:
         """Build MAVLink ``BATTERY_STATUS`` datagrams when wired and due at ``self.battery_rate``."""
         if self._bat_sock is None or self._bat_mav is None or not self.bus_voltage.writers:
@@ -651,20 +670,21 @@ class Px4MavlinkController(Component):
         if gps_args is not None:
             self.proto.hil_gps_send(*gps_args, id=0, yaw=0)
             self.proto.hil_state_quaternion_send(*state_args)
+
+        # Block for actuator controls, the lockstep. None on timeout -> run ends.
+        msg = self.mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=timeout)
+        if msg is None:
+            return None
+        # Send battery telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.
         if battery_batch is not None and self._bat_sock is not None:
             packets, updated_cells = battery_batch
             if self._bat_start is None:
                 self._bat_start = int(t.time_ns)
             self._bat_sent += 1
             self._bat_cells.update(updated_cells)
-            dest = (self.battery_host, self.battery_port)
+            dest = (self._resolve_battery_host(), self.battery_port)
             for packet in packets:
                 self._bat_sock.sendto(packet, dest)
-
-        # Block for actuator controls, the lockstep. None on timeout -> run ends.
-        msg = self.mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=timeout)
-        if msg is None:
-            return None
         controls = np.asarray(msg.controls, dtype=np.float32)
         # PX4 sends 0 on every channel while disarmed and at its lowest armed output alike, and only the armed flag
         # of the mode differs. While disarmed, every channel reads NaN, no output, so no rotor turns.

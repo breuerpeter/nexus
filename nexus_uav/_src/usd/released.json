@@ -275,6 +275,16 @@
       "type": "relationship",
       "units": ""
     },
+    "nexus:inputs:bus_voltage": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:inputs:discharged_mah": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
     "nexus:inputs:gps": {
       "fallback": null,
       "type": "relationship",
@@ -286,6 +296,16 @@
       "units": ""
     },
     "nexus:inputs:mag": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:inputs:pack_current": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:inputs:state_of_charge": {
       "fallback": null,
       "type": "relationship",
       "units": ""

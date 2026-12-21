@@ -93,8 +93,7 @@ class Px4Fake:
         self.serial_slots = bind_serial_slots(serial, serial_slots)
         self.serial = dict(self.serial_slots.values())
         self.params = parse_params(params)
-        if has_battery and "SIM_BAT_DRAIN" not in self.params:
-            self.params["SIM_BAT_DRAIN"] = "0"
+        self.has_battery = bool(has_battery)
         self.received: collections.Counter[str] = collections.Counter()
         """How many of each MAVLink message the fake received, by type."""
         self.last: dict[str, object] = {}

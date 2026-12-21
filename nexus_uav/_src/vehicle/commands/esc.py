@@ -56,21 +56,29 @@ def _terminal_voltage(
 
 
 @wp.kernel
-def _esc_step(
+def _reflect_bus_current(
+    motor_current: wp.array(dtype=float),
+    prev_duty: wp.array(dtype=float),
+    efficiency: float,
+    bus_current: wp.array(dtype=float),
+):
+    """Reflect the prior substep's motor phase current onto the DC bus using its producing duty."""
+    v = wp.tid()
+    bus_current[v] = prev_duty[v] * wp.max(motor_current[v], 0.0) / efficiency
+
+
+@wp.kernel
+def _apply_bus_voltage(
     cmd: wp.array2d(dtype=float),
     bus: wp.array2d(dtype=float),
-    motor_current: wp.array(dtype=float),
     channels: wp.array(dtype=wp.int32),
     idle_duty: wp.array(dtype=float),
     max_duty: wp.array(dtype=float),
-    efficiency: float,
     prev_duty: wp.array(dtype=float),
     voltage: wp.array2d(dtype=float),
-    bus_current: wp.array(dtype=float),
 ):
-    """Reflect the prior substep's motor current with its producing duty, then compute new terminal voltage."""
+    """Compute rotor terminal voltage from settled bus voltage and latch producing duty for the next substep."""
     v = wp.tid()
-    bus_current[v] = prev_duty[v] * wp.max(motor_current[v], 0.0) / efficiency
     c = cmd[v, channels[0]]
     if wp.isnan(c):
         voltage[v, 0] = 0.0
@@ -239,33 +247,40 @@ class Esc(Component):
                 wp.launch(_zero_rows_1d, dim=len(out_ids), inputs=(out_ids,), outputs=(out,), device=out.device)
 
     def stages(self) -> list[Stage]:
-        """One device stage, ``esc``, writing rotor terminal voltage and reflected DC bus current."""
+        """Two device stages: ``esc_current`` reflects prior motor current onto the bus, then ``esc`` applies the settled bus voltage."""
         return [
+            Stage(
+                "esc_current",
+                "device",
+                lambda tick: wp.launch(
+                    _reflect_bus_current,
+                    dim=self.num_envs,
+                    inputs=(self.current.buffer, self._prev_duty, self.efficiency),
+                    outputs=(self.bus_current.buffer,),
+                    device=self._escs._channels.device,
+                ),
+                reads=(self.current,),
+                writes=(self.bus_current,),
+            ),
             Stage(
                 "esc",
                 "device",
                 lambda tick: wp.launch(
-                    _esc_step,
+                    _apply_bus_voltage,
                     dim=self.num_envs,
                     inputs=(
                         self.controls.buffer,
                         self.bus_voltage.buffer.reshape((self.num_envs, 1)),
-                        self.current.buffer,
                         self._escs._channels,
                         self._escs._idle_duty,
                         self._escs._max_duty,
-                        self.efficiency,
-                        self._prev_duty,
                     ),
-                    outputs=(
-                        self.voltage.buffer.reshape((self.num_envs, 1)),
-                        self.bus_current.buffer,
-                    ),
+                    outputs=(self._prev_duty, self.voltage.buffer.reshape((self.num_envs, 1))),
                     device=self._escs._channels.device,
                 ),
-                reads=(self.controls, self.bus_voltage, self.current),
-                writes=(self.voltage, self.bus_current),
-            )
+                reads=(self.controls, self.bus_voltage),
+                writes=(self.voltage,),
+            ),
         ]
 
 
