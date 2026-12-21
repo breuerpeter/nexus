@@ -585,12 +585,20 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 30.0) as op:
             op.set_mode("Altitude")
-            # Hold the stick gesture past arming by 0.4 s (two 5 Hz ULog periods) so replay always
-            # receives a gesture sample past COM_RC_ARM_HYST (1 s) even on slower CPU runs near 1x real time.
+            # Cycle hold (3 s) -> neutral (0.5 s) so a denied preflight edge always retries, and
+            # hold 0.4 s past arming (two 5 Hz ULog periods) so replay always receives > 1 s.
             sim.wait_until(lambda: op.mode() == "Altitude" and op.relative_altitude() is not None, sim_timeout=60.0)
             sim.sleep(5.0)
-            op.set_rc(roll=0.0, pitch=0.0, throttle=0.0, yaw=1.0)
-            sim.wait_until(op.is_armed, sim_timeout=120.0)
+            for _ in range(35):
+                op.set_rc(roll=0.0, pitch=0.0, throttle=0.0, yaw=1.0)
+                try:
+                    sim.wait_until(op.is_armed, sim_timeout=3.0)
+                    break
+                except TimeoutError:
+                    op.set_rc(roll=0.0, pitch=0.0, throttle=0.5, yaw=0.0)
+                    sim.sleep(0.5)
+            else:
+                raise TimeoutError("vehicle did not arm on stick gesture within 120 s")
             sim.sleep(0.4)
             ground = op.relative_altitude() or 0.0
             op.set_rc(throttle=0.8)
