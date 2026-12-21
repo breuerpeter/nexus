@@ -9,7 +9,7 @@ without a manual ``gpu`` label.
 
 Usage::
 
-    python3 scripts/ci/ci_scope.py --changed <file> [--base-ref <ref>] [--repo-root <dir>]
+    python3 scripts/ci/ci_scope.py --changed <file> [--base-ref <ref>] [--head-ref <ref>] [--repo-root <dir>]
     python3 scripts/ci/ci_scope.py --all
 """
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -105,6 +106,7 @@ _GPU_PYTEST_PREFIXES = (
     "nexus_uav/examples/_lib/",
     "nexus_uav/examples/controllers/pid/",
     "nexus_uav/examples/controllers/policy/",
+    "tests/api/",
 )
 _GPU_PYTEST_EXACT = frozenset(
     {
@@ -117,6 +119,7 @@ _GPU_PYTEST_EXACT = frozenset(
         "tests/recording/_flight.py",
         "tests/usd/sensor_vehicle.py",
         "tests/vehicle/quad.py",
+        "tests/vehicle/sensors/test_sensors.py",
     }
 )
 _NON_GPU_FIXTURE_PREFIXES = (
@@ -139,6 +142,8 @@ _GPU_RL_PREFIXES = (
     "nexus_uav/_src/build/",
     "nexus_uav/_src/config/",
     "nexus_uav/_src/core/",
+    "nexus_uav/_src/guidance/",
+    "nexus_uav/_src/logging/",
     "nexus_uav/_src/physics/",
     "nexus_uav/_src/recording/",
     "nexus_uav/_src/scene/",
@@ -184,6 +189,7 @@ _GPU_EXAMPLES_EXACT = frozenset(
         "nexus_uav/sdk.py",
         "nexus_uav/_src/diagnostics.py",
         "nexus_uav/_src/transform.py",
+        "nexus_uav/_src/peers/px4_sitl/offboard.py",
         "nexus_uav/_src/peers/px4_sitl/pin.ref",
         "scripts/ci/evaluate_examples.py",
         "scripts/ci/examples_baselines.json",
@@ -287,17 +293,73 @@ def _test_path_needs_sitl(path: str, repo_root: Path, base_ref: str | None) -> b
     return False
 
 
+_VERSION_ONLY_FILES = frozenset(
+    {
+        ".release-please-manifest.json",
+        "pyproject.toml",
+        "uv.lock",
+        "nexus-rl/uv.lock",
+    }
+)
+_VERSION_LINE_RE = re.compile(r'^[+-]version = "\d+\.\d+\.\d+[^"]*"$')
+_MANIFEST_LINE_RE = re.compile(r'^[+-]\{"\.":"\d+\.\d+\.\d+[^"]*"\}$')
+
+
+def _is_version_only_release_diff(
+    code_paths: list[str],
+    repo_root: Path,
+    base_ref: str | None,
+    head_ref: str | None,
+) -> bool:
+    """Return True when ``code_paths`` only bump the ``nexus-uav`` release version string."""
+    if not base_ref or not head_ref or not set(code_paths).issubset(_VERSION_ONLY_FILES):
+        return False
+    for path in code_paths:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "-U1", base_ref, head_ref, "--", path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        lines = proc.stdout.splitlines()
+        changed_lines = [line for line in lines if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
+        if not changed_lines:
+            continue
+        if path == ".release-please-manifest.json":
+            if not all(_MANIFEST_LINE_RE.match(line) for line in changed_lines):
+                return False
+            continue
+        prev_context = ""
+        for line in lines:
+            if line.startswith("@@"):
+                prev_context = ""
+                continue
+            if line.startswith(("+++", "---", "diff ", "index ")):
+                continue
+            if line.startswith(" "):
+                prev_context = line
+                continue
+            if not _VERSION_LINE_RE.match(line) or prev_context.strip() != 'name = "nexus-uav"':
+                return False
+    return True
+
+
 def plan_scope(
     changed: Iterable[str],
     *,
     repo_root: Path = ROOT,
     base_ref: str | None = None,
+    head_ref: str | None = None,
 ) -> Scope:
     """Compute the Tier 1 and Tier 2 CI legs required for ``changed`` repo-relative paths."""
     paths = _normalize(changed)
     code_paths = [p for p in paths if not _is_docs_only(p)]
     if not code_paths:
         return Scope(cpu_pytest=False, cpu_sitl=False, gpu_pytest=False, gpu_rl=False, gpu_examples=False)
+    if _is_version_only_release_diff(code_paths, repo_root, base_ref, head_ref):
+        return Scope(cpu_pytest=True, cpu_sitl=False, gpu_pytest=False, gpu_rl=False, gpu_examples=False)
     if any(p in _GLOBAL_TRIGGERS for p in code_paths):
         return Scope(cpu_pytest=True, cpu_sitl=True, gpu_pytest=True, gpu_rl=True, gpu_examples=True)
 
@@ -350,6 +412,7 @@ def main() -> int:
     mode.add_argument("--changed", metavar="FILE", help="File with changed repo-relative paths, one per line")
     mode.add_argument("--all", action="store_true", help="Enable all Tier 1 and Tier 2 legs")
     parser.add_argument("--base-ref", default=None, help="Git ref used to inspect renamed or deleted test files")
+    parser.add_argument("--head-ref", default=None, help="Git ref of the target commit for version-only diff checks")
     parser.add_argument(
         "--repo-root",
         type=Path,
@@ -365,7 +428,7 @@ def main() -> int:
     else:
         changed = Path(args.changed).read_text(encoding="utf-8").splitlines()
         normalized = _normalize(changed)
-        scope = plan_scope(normalized, repo_root=repo_root, base_ref=args.base_ref)
+        scope = plan_scope(normalized, repo_root=repo_root, base_ref=args.base_ref, head_ref=args.head_ref)
         report = format_report(scope, count=len(normalized))
 
     payload = {**asdict(scope), "report": report}

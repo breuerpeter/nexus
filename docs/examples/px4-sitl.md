@@ -89,15 +89,7 @@ run fetches and builds the PX4 tree the peer pins, and `NEXUS_PX4_SITL_REF` name
 
 ## Regression gate
 
-`scripts/ci/evaluate_examples.py` runs this example on a GPU box of its own, one box per example,
-in `.github/workflows/ci.yml` under `gpu-examples-pr` and `gpu-examples-main`, via the shared `gpu-runner.yml`. The box fetches and builds the PX4
-tree from the pin the peer ships, `nexus_uav/_src/peers/px4_sitl/pin.ref`, the way a
-user's first run does, and caches the tree and the `px4-sitl` image under that pin. The script then
-gates the fresh run against `scripts/ci/examples_baselines.json`. It fails if the closed-loop
-takeoff stops working,
-checked by `takeoff_confirmed` and `climb_m`, or if PX4 warns about the sim, checked by
-`px4_warnings`. It also fails if the with-PX4 sim falls behind its recorded speed, checked by `rtf`.
-The same harness evaluates every example. See [Benchmarking](../reference/benchmarking.md).
+`scripts/ci/evaluate_examples.py` gates this example in `.github/workflows/ci.yml` via the shared `gpu-runner.yml`. On pull requests, `gpu-examples-pr` runs all examples with `--shared` on one GPU box and gates closed-loop correctness, `takeoff_confirmed`, `climb_m`, `px4_warnings`, `east_leg_reached`, and `east_err_m`, against `scripts/ci/examples_baselines.json`. On `main` pushes, `gpu-examples-main` runs each example on its own box and gates the same correctness rows plus speed, `rtf`. Each box fetches and builds the PX4 tree from `nexus_uav/_src/peers/px4_sitl/pin.ref` and caches the tree and `px4-sitl` image under that pin. The same harness evaluates every example. See [Benchmarking](../reference/benchmarking.md).
 
 CI-measured on the pinned runner:
 
