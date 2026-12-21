@@ -147,6 +147,25 @@ def test_warp_camera_handles_clones_zero_shapes_square_pixels_and_optix_bvh_buil
 
     # Unauthored verticalAperture derives square pixels from horizontalAperture * height / width.
     model, state = _box_scene("cpu")
+    # Exact parent match wins even when a cloned sibling sits earlier in body_label.
+    mb_order = newton.ModelBuilder()
+    mb_order.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body")
+    mb_order.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    order_model = mb_order.finalize()
+    order_cam = WarpCameraSensor(order_model, "/quad/body/FpvCam", width=16, height=12)
+    assert order_cam.body == 1
+
+    # Unauthored UsdGeom.Camera resolves USD's default focalLength (50 mm) and horizontalAperture (20.955 mm),
+    # while keeping square-pixel verticalAperture fallback.
+    stage_defaults = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage_defaults, "/vehicle/body")
+    UsdGeom.Camera.Define(stage_defaults, "/vehicle/body/FpvCam")
+    cam_defaults = WarpCameraSensor(model, "/vehicle/body/FpvCam", stage=stage_defaults, width=64, height=48)
+    assert cam_defaults._focal_mm == pytest.approx(50.0)
+    assert cam_defaults._h_aperture_mm == pytest.approx(20.955)
+    assert cam_defaults._v_aperture_mm is None
+
+    # Square-pixel fallback when authored focal/horizontal aperture leave verticalAperture unauthored.
     stage = Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(stage, "/vehicle/body")
     usd_cam = UsdGeom.Camera.Define(stage, "/vehicle/body/FpvCam")
@@ -284,6 +303,46 @@ def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
     moved = cam.render_frame(state)
     assert tuple(int(c) for c in moved[23, 32]) == (10, 20, 240)
     assert int(moved[24, 32, 0]) < 50 and not np.array_equal(moved, frame.pixels)
+
+    # Verify on_reset normalizes Warp arrays and (when installed) PyTorch CUDA tensors via as_env_ids.
+    assert cam._taken == 1
+    cam.on_reset(wp.array([1], dtype=wp.int32, device="cuda:0"))
+    assert cam._taken == 1
+    cam.on_reset(wp.array([0], dtype=wp.int32, device="cuda:0"))
+    assert cam._taken == 0 and cam._start is None
+    try:
+        import torch
+    except ImportError:
+        torch = None
+    if torch is not None and torch.cuda.is_available():
+        cam.sample(state, SimTime(time_ns=0, step_index=0))
+        cam.on_reset(torch.tensor([0], dtype=torch.int32, device="cuda"))
+        assert cam._taken == 0 and cam._start is None
+
+    # Verify backend="optix" forwards to Newton's OptiX renderer: runs live with newton[optix],
+    # or raises Newton's missing-extra RuntimeError without it (proving it never silently falls back).
+    optix_model, optix_state = _box_scene("cuda:0")
+    try:
+        optix_cam = WarpCameraSensor(
+            optix_model,
+            "/vehicle/body/FpvCam",
+            stage=stage,
+            width=64,
+            height=48,
+            rate=25.0,
+            backend="optix",
+            clear_color=(10, 20, 240),
+        )
+    except RuntimeError as exc:
+        assert "optix" in str(exc).lower()
+    else:
+        optix_frame = optix_cam.render_frame(optix_state)
+        assert int(optix_frame[24, 32, 0]) > 50
+        bq = optix_state.body_q.numpy()
+        bq[1] = (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        optix_state.body_q.assign(bq)
+        optix_moved = optix_cam.render_frame(optix_state)
+        assert int(optix_moved[24, 32, 0]) < 50
 
     # End-to-end CUDA Sim with WarpCameraSensor renders frames without CUDA-graph capture conflicts.
     reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})

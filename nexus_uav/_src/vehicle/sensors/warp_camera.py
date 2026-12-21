@@ -17,7 +17,7 @@ import warp as wp
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import Image
-from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.core.signals import Signal, as_env_ids
 from nexus_uav._src.vehicle.rotors import _match_labels
 
 from . import rate as due_rule
@@ -113,13 +113,16 @@ class WarpCameraSensor(Component):
 
         bodies = [str(label) for label in model.body_label]
         parent = _parent_path(self.path)
-        matched = _match_labels(bodies, parent)
-        if not matched:
-            raise ValueError(
-                f"{self.path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
-                "put the sensor prim under the body it rides"
-            )
-        self.body = matched[0]
+        if parent in bodies:
+            self.body = bodies.index(parent)
+        else:
+            matched = _match_labels(bodies, parent)
+            if not matched:
+                raise ValueError(
+                    f"{self.path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
+                    "put the sensor prim under the body it rides"
+                )
+            self.body = matched[0]
         self.model = model
         self.seed = int(seed)
         self.backend = backend
@@ -148,12 +151,16 @@ class WarpCameraSensor(Component):
                     focal_attr = prim.GetAttribute("focalLength")
                     h_ap_attr = prim.GetAttribute("horizontalAperture")
                     v_ap_attr = prim.GetAttribute("verticalAperture")
-                    if focal_attr and focal_attr.HasAuthoredValueOpinion():
-                        self._focal_mm = float(focal_attr.Get())
-                    if h_ap_attr and h_ap_attr.HasAuthoredValueOpinion():
-                        self._h_aperture_mm = float(h_ap_attr.Get())
+                    focal_val = focal_attr.Get() if focal_attr else None
+                    if focal_val is not None:
+                        self._focal_mm = float(focal_val)
+                    h_ap_val = h_ap_attr.Get() if h_ap_attr else None
+                    if h_ap_val is not None:
+                        self._h_aperture_mm = float(h_ap_val)
                     if v_ap_attr and v_ap_attr.HasAuthoredValueOpinion():
-                        self._v_aperture_mm = float(v_ap_attr.Get())
+                        v_ap_val = v_ap_attr.Get()
+                        if v_ap_val is not None:
+                            self._v_aperture_mm = float(v_ap_val)
                     if not (math.isfinite(self._focal_mm) and self._focal_mm > 0.0):
                         raise ValueError(f"{self.path}: focalLength must be finite and positive, got {self._focal_mm}")
                     if not (math.isfinite(self._h_aperture_mm) and self._h_aperture_mm > 0.0):
@@ -194,7 +201,8 @@ class WarpCameraSensor(Component):
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Reset rate-decimation counters when environment 0 resets."""
-        if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
+        ids = as_env_ids(env_ids, device="cpu")
+        if ids is None or 0 in ids.numpy().tolist():
             self._start = None
             self._taken = 0
 
