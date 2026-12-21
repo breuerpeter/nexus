@@ -268,6 +268,46 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
     rival_cancel.start()
     rival_cancel.stop()
 
+    # 5c. Calling stop() while subprocess.Popen is in flight cancels and reaps the child before start() returns.
+    popen_entered = threading.Event()
+    popen_release = threading.Event()
+    real_popen = subprocess.Popen
+    spawned_during_cancel: list[subprocess.Popen[bytes]] = []
+
+    def _paused_popen(*args, **kwargs):
+        popen_entered.set()
+        popen_release.wait(timeout=5.0)
+        proc = real_popen(*args, **kwargs)
+        spawned_during_cancel.append(proc)
+        return proc
+
+    popen_peer = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_popen_cancel")
+    popen_errs: list[BaseException] = []
+
+    def _run_popen_cancel() -> None:
+        try:
+            popen_peer.start()
+        except BaseException as exc:
+            popen_errs.append(exc)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", _paused_popen)
+        pt = threading.Thread(target=_run_popen_cancel)
+        pt.start()
+        try:
+            assert popen_entered.wait(timeout=2.0)
+            popen_peer.stop()
+        finally:
+            popen_release.set()
+            pt.join(timeout=5.0)
+    assert len(popen_errs) == 1 and isinstance(popen_errs[0], RunError)
+    assert not popen_peer.alive()
+    assert spawned_during_cancel and spawned_during_cancel[0].poll() is not None
+    # Cancelling start() reaps the child and releases the log claim for later peers.
+    after_cancel = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_popen_cancel")
+    after_cancel.start()
+    after_cancel.stop()
+
     # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
     fail_peer = _ScriptPeer(
         "import time; time.sleep(30)",

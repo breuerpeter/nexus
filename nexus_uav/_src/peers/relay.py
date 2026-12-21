@@ -431,6 +431,8 @@ class LinkFaultRelay:
                         return
         finally:
             with self._lock:
+                self._readers = None
+                self._handles = None
                 saved_fds, self._saved_fd_blocking = self._saved_fd_blocking, []
                 saved_socks, self._saved_sock_timeouts = self._saved_sock_timeouts, []
             self._restore_endpoints(saved_fds, saved_socks)

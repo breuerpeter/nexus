@@ -118,8 +118,9 @@ def test_sink_discovery_resolves_rerun_and_supports_custom_registration(monkeypa
         sdk.resolve_sink("   ")
     with pytest.raises(ValueError, match="non-empty"):
         sdk.register_sink("  ", _CustomSink)
-    with pytest.raises(ValueError, match="module:Class"):
-        sdk.register_sink("bad_path", "not_a_colon_path")
+    for bad_path in ("not_a_colon_path", "package::Sink", "a:b:c", ":Sink", "mod:", "1bad:Sink"):
+        with pytest.raises(ValueError, match="module:Class"):
+            sdk.register_sink("bad_path", bad_path)
     with pytest.raises(TypeError, match="sink target"):
         sdk.register_sink("bad_type", 123)  # type: ignore[arg-type]
 

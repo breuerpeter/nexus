@@ -151,11 +151,18 @@ class ProcessPeer(Peer):
             with open(self.log_path, "wb", buffering=0) as log_file:
                 kwargs["stdout"] = log_file
                 kwargs["stderr"] = subprocess.STDOUT
-                self._proc = subprocess.Popen(cmd, **kwargs)
+                proc = subprocess.Popen(cmd, **kwargs)
+            with _ACTIVE_LOGS_LOCK:
+                self._proc = proc
+                if self._stop_requested:
+                    raise RunError(f"{label} start was cancelled by stop()")
 
             deadline = time.monotonic() + start_timeout
             first_probe = True
             while True:
+                with _ACTIVE_LOGS_LOCK:
+                    if self._stop_requested:
+                        raise RunError(f"{label} start was cancelled by stop()")
                 rc = self._proc.poll()
                 if rc is not None:
                     raise RunError(f"{label} exited with code {rc} before becoming ready; see {self.log_path}")
@@ -163,6 +170,9 @@ class ProcessPeer(Peer):
                     raise RunError(f"{label} did not become ready within {start_timeout:g}s; see {self.log_path}")
                 first_probe = False
                 if self.ready():
+                    with _ACTIVE_LOGS_LOCK:
+                        if self._stop_requested:
+                            raise RunError(f"{label} start was cancelled by stop()")
                     rc = self._proc.poll()
                     if rc is not None:
                         raise RunError(f"{label} exited with code {rc} before becoming ready; see {self.log_path}")

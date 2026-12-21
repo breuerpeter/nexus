@@ -67,12 +67,16 @@ def _normalize_name(name: str) -> str:
     return name.strip()
 
 
+def _is_dotted_ident(text: str) -> bool:
+    return bool(text) and all(part.isidentifier() for part in text.split("."))
+
+
 def _check_target(target: type | str) -> None:
     if isinstance(target, type):
         return
     if isinstance(target, str):
         mod, sep, attr = target.partition(":")
-        if sep and mod.strip() and attr.strip():
+        if sep and _is_dotted_ident(mod) and _is_dotted_ident(attr):
             return
         raise ValueError(f"sink import path must look like 'module:Class', got {target!r}")
     raise TypeError(f"sink target must be a class or 'module:Class' string, got {type(target).__name__}")

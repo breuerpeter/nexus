@@ -278,6 +278,9 @@ flushes. The built-in `RerunRecordingSink` writes the Recorder's histories and s
 Rerun `.rrd` file or a live viewer, and hands each component a `ScopedLogger` view for live
 overlays, [Logging](../reference/api/logging.md#entity-paths). Pass a custom sink through
 `Sim(..., sink=...)`, or omit `log`, `view`, and `sink` for a headless run that never imports Rerun.
+External packages advertise recording sinks through the `nexus.sinks` entry-point group, which ships
+with `rerun`, and scripts override or add sinks in process via `register_sink`, discovered lazily
+through `list_sinks` and `resolve_sink` in `nexus_uav.sdk`.
 
 ### Recorder
 
