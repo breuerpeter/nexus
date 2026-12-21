@@ -257,10 +257,10 @@ read `sim.ports["offboard"]["port"]` instead of binding `14540 + N` directly.
 
 When a vehicle wires a serial line to PX4, as a companion computer's, the run mounts a filtered
 `px4-rc.mavlink` over PX4's startup copy. That copy omits the stock UDP ground-station link to
-port 14550. PX4 never opens that link, so zero packets leave it during boot or flight. The offboard
-link on `14540 + N` stays active, and `OffboardClient` on it still sends `MAV_TYPE_GCS` heartbeats
-at 1 Hz. Link-loss tests that expect no ground-station heartbeat must not hold an `OffboardClient`
-open.
+port 14550. PX4 never opens that link, so zero packets leave it during boot or flight. PX4's offboard
+link stays active through the run's fault proxy on `14540 + N`, and `OffboardClient` on the proxied
+port published in `sim.ports["offboard"]` still sends `MAV_TYPE_GCS` heartbeats at 1 Hz. Link-loss
+tests that expect no ground-station heartbeat must not hold an `OffboardClient` open.
 
 PX4 starts up to two serial lines at 3000000 baud, each in the mode and at the data rate of its
 parameter slot: `MAV_1_MODE` and `MAV_1_RATE` for slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for

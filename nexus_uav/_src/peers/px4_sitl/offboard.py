@@ -149,8 +149,10 @@ class OffboardClient:
 
         Args:
             conn: pymavlink connection string for the PX4 offboard link. The default
-                listens on ``OFFBOARD_PORT``, the PX4 offboard and GCS API port of instance 0; the
-                run passes ``OFFBOARD_PORT + instance``.
+                listens on ``OFFBOARD_PORT``, the raw PX4 offboard port of instance 0.
+                :meth:`OffboardClient.connect` passes the proxied UDP client port from
+                ``sim.ports["offboard"]`` instead, because the run's fault proxy holds raw
+                ``OFFBOARD_PORT + instance`` while the simulation is active.
             system_id: PX4's MAVLink system id, ``instance + 1``: the heartbeat this client waits
                 for and the system every verb addresses.
             arrive_m: 3D arrival radius for :meth:`at_target` after a :meth:`goto`, in meters.

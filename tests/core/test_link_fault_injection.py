@@ -1030,6 +1030,7 @@ def test_concurrent_runs_reserve_distinct_udp_push_client_ports_and_release_on_c
     """
     import fcntl
 
+    from nexus_uav._src.core import locks as locks_mod
     from nexus_uav._src.core import loop as loop_mod
 
     lock_dir = tmp_path / "push_locks"
@@ -1057,7 +1058,7 @@ def test_concurrent_runs_reserve_distinct_udp_push_client_ports_and_release_on_c
     with nx.Sim._from_loop(loop_a) as sim_a:
         sim_a.start()
         port_a = int(sim_a.ports["offboard"]["port"])
-        assert port_a in loop_mod._CLAIMED_PUSH_PORTS
+        assert port_a in locks_mod._CLAIMED_PUSH_PORTS
 
         # Run A holds the cross-process flock on push-port-<port_a>.lock while open.
         lock_path_a = lock_dir / f"push-port-{port_a}.lock"
@@ -1099,18 +1100,18 @@ def test_concurrent_runs_reserve_distinct_udp_push_client_ports_and_release_on_c
             port_b = int(sim_b.ports["offboard"]["port"])
             assert reuse_state["intercepted"] is True
             assert port_b != port_a
-            assert port_b in loop_mod._CLAIMED_PUSH_PORTS
+            assert port_b in locks_mod._CLAIMED_PUSH_PORTS
 
             # Close run A while run B remains open: run A releases port_a while run B still holds port_b.
             sim_a.stop()
             loop_a.close()
-            assert port_a not in loop_mod._CLAIMED_PUSH_PORTS
+            assert port_a not in locks_mod._CLAIMED_PUSH_PORTS
             with open(lock_path_a, "rb") as probe_file:
                 fcntl.flock(probe_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(probe_file, fcntl.LOCK_UN)
-            assert port_b in loop_mod._CLAIMED_PUSH_PORTS
+            assert port_b in locks_mod._CLAIMED_PUSH_PORTS
 
-        assert port_b not in loop_mod._CLAIMED_PUSH_PORTS
+        assert port_b not in locks_mod._CLAIMED_PUSH_PORTS
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -1219,7 +1220,7 @@ def test_method_only_custom_relay_never_mutated_on_capture_failure_and_rolls_bac
         assert "faults/links" not in sim
         monkeypatch.setattr(loop.engine, "_capture_segments", orig_capture)
 
-        # 2. Commit a degrade state; a later write failure on cut rolls back to degrade without reading relay attrs.
+        # 2. Commit a degrade state; a later write failure on cut never mutates or cuts the live relay.
         sim.inject("custom", "degrade", delay_ms=30.0, loss=0.2, rate_kbps=128.0)
         calls.clear()
 
@@ -1229,17 +1230,12 @@ def test_method_only_custom_relay_never_mutated_on_capture_failure_and_rolls_bac
         )
         with pytest.raises(RuntimeError, match="write fail"):
             sim.inject("custom", "off")
-        assert calls == [
-            ("cut", None),
-            ("set_delay_ms", 30.0),
-            ("set_drop_rate", 0.2),
-            ("set_rate_kbps", 128.0),
-            ("restore", None),
-        ]
+        assert calls == []
         monkeypatch.setattr(loop.engine, "write_link_fault", orig_write)
 
-        # 3. Commit off, then fail mid-degrade: rollback replays cut() and restores prior parameters.
+        # 3. Commit off, then fail mid-degrade: rollback replays cut() and restores prior parameters and recorded state.
         sim.inject("custom", "off")
+        assert loop.engine.read_link_fault(0) == (1, 0.0, 0.0, 0.0)
         calls.clear()
         fail_rate["enabled"] = True
         with pytest.raises(RuntimeError, match="rate setter failed"):
@@ -1248,6 +1244,7 @@ def test_method_only_custom_relay_never_mutated_on_capture_failure_and_rolls_bac
         assert calls[-1] == ("cut", None)
         assert ("set_delay_ms", 30.0) in calls
         assert ("set_drop_rate", 0.2) in calls
+        assert loop.engine.read_link_fault(0) == (1, 0.0, 0.0, 0.0)
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -1358,3 +1355,387 @@ def test_write_link_fault_rolls_back_all_four_buffers_atomically_on_partial_fail
         assert float(d_buf.numpy()[0, 0]) == pytest.approx(40.0)
         assert float(l_buf.numpy()[0, 0]) == pytest.approx(0.2)
         assert float(r_buf.numpy()[0, 0]) == pytest.approx(512.0)
+
+
+def test_push_port_claims_share_instance_lock_dir_and_reject_symlinks(tmp_path, monkeypatch) -> None:
+    """Push-port claims live inside the shared verified ``lock_dir()`` and reject symlinks and named pipes."""
+    import os
+    import stat
+    import tempfile
+
+    from nexus_uav._src.core.locks import lock_dir, try_claim_push_port
+
+    # 1. Default shared tempdir creates nexus (0o755) + instances (0o1777) under restrictive umask.
+    old_umask = os.umask(0o077)
+    try:
+        fresh_tmp = tmp_path / "fresh_tmp"
+        fresh_tmp.mkdir()
+        monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
+        monkeypatch.setattr(tempfile, "tempdir", str(fresh_tmp))
+        claim = try_claim_push_port(51234)
+        assert claim is not None
+        try:
+            assert lock_dir() == fresh_tmp / "nexus" / "instances"
+            assert (fresh_tmp / "nexus" / "instances" / "push-port-51234.lock").is_file()
+            assert stat.S_IMODE((fresh_tmp / "nexus").stat().st_mode) == 0o755
+            assert stat.S_IMODE((fresh_tmp / "nexus" / "instances").stat().st_mode) == 0o1777
+        finally:
+            claim.release()
+    finally:
+        os.umask(old_umask)
+
+    # 2. Symlinked lock file (existing and dangling) fails without touching target permissions or creating targets.
+    private = tmp_path / "secret_target"
+    private.write_text("keep-private")
+    os.chmod(private, 0o600)
+    locks = tmp_path / "custom_instances"
+    locks.mkdir()
+    (locks / "push-port-51235.lock").symlink_to(private)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(locks))
+    with pytest.raises(OSError):
+        try_claim_push_port(51235)
+    assert stat.S_IMODE(private.stat().st_mode) == 0o600
+
+    dangling = tmp_path / "never_created_push"
+    (locks / "push-port-51236.lock").symlink_to(dangling)
+    with pytest.raises(OSError):
+        try_claim_push_port(51236)
+    assert not dangling.exists()
+
+    # 3. Named pipe lock file fails promptly without hanging.
+    os.mkfifo(locks / "push-port-51237.lock")
+    t0 = time.monotonic()
+    with pytest.raises(OSError, match="not a regular file"):
+        try_claim_push_port(51237)
+    assert time.monotonic() - t0 < 2.0
+
+    # 4. Symlinked shared instances directory under TMPDIR fails without modifying target permissions.
+    shared_tmp = tmp_path / "sym_tmp"
+    (shared_tmp / "nexus").mkdir(parents=True)
+    victim_dir = tmp_path / "victim_dir"
+    victim_dir.mkdir()
+    os.chmod(victim_dir, 0o700)
+    (shared_tmp / "nexus" / "instances").symlink_to(victim_dir)
+    monkeypatch.delenv("NEXUS_INSTANCE_LOCK_DIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(shared_tmp))
+    with pytest.raises(OSError):
+        try_claim_push_port(51238)
+    assert stat.S_IMODE(victim_dir.stat().st_mode) == 0o700
+
+
+def test_ephemeral_udp_proxies_skip_claimed_push_ports_in_process_and_cross_process(tmp_path, monkeypatch) -> None:
+    """``udp_push`` return sockets and ``udp_server`` listeners/upstreams skip claimed push ports without creating lockfiles."""
+    import fcntl
+
+    from nexus_uav._src.core import locks as locks_mod
+
+    lock_folder = tmp_path / "shared_locks"
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(lock_folder))
+
+    # Claim port_inproc in-process, and simulate another live process holding flock on port_crossproc.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as p1, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as p2:
+        p1.bind(("127.0.0.1", 0))
+        p2.bind(("127.0.0.1", 0))
+        port_inproc = int(p1.getsockname()[1])
+        port_crossproc = int(p2.getsockname()[1])
+
+    claim_a = locks_mod.try_claim_push_port(port_inproc)
+    assert claim_a is not None
+    cross_lock_path = lock_folder / f"push-port-{port_crossproc}.lock"
+    cross_file = open(cross_lock_path, "wb")
+    fcntl.flock(cross_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    try:
+        assert locks_mod.is_push_port_claimed(port_inproc) is True
+        assert locks_mod.is_push_port_claimed(port_crossproc) is True
+        unclaimed_port = 59999 if 59999 not in (port_inproc, port_crossproc) else 59998
+        assert locks_mod.is_push_port_claimed(unclaimed_port) is False
+        assert not (lock_folder / f"push-port-{unclaimed_port}.lock").exists()
+
+        # Force ephemeral UDP binds to return port_inproc then port_crossproc first; relays must skip both.
+        real_socket_cls = socket.socket
+        forced_ports = [port_inproc, port_crossproc]
+        seen_skips: list[int] = []
+
+        class _ForcedCollisionUdpSocket(real_socket_cls):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._forced_port: int | None = None
+
+            def bind(self, address) -> None:
+                super().bind(address)
+                if (
+                    self.type == socket.SOCK_DGRAM
+                    and isinstance(address, tuple)
+                    and len(address) >= 2
+                    and address[1] == 0
+                    and forced_ports
+                ):
+                    self._forced_port = forced_ports.pop(0)
+                    seen_skips.append(self._forced_port)
+
+            def getsockname(self):
+                addr = super().getsockname()
+                if self._forced_port is not None:
+                    return (addr[0], self._forced_port)
+                return addr
+
+        monkeypatch.setattr(locks_mod.socket, "socket", _ForcedCollisionUdpSocket)
+
+        # 1. LinkFaultRelay.udp_push return socket skips both in-process and cross-process claimed ports.
+        with LinkFaultRelay.udp_push(("127.0.0.1", 0), ("127.0.0.1", 55555)) as push_relay:
+            return_port = int(push_relay._owned_sockets[1].getsockname()[1])
+            assert return_port not in (port_inproc, port_crossproc)
+            assert seen_skips == [port_inproc, port_crossproc]
+
+        # 2. UdpServerFaultProxy listener and per-client upstream socket skip claimed ports too.
+        forced_ports.extend([port_inproc, port_crossproc])
+        seen_skips.clear()
+        srv = real_socket_cls(socket.AF_INET, socket.SOCK_DGRAM)
+        cli = real_socket_cls(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.settimeout(2.0)
+            cli.settimeout(2.0)
+            with LinkFaultRelay.udp_server(srv.getsockname()[:2]) as udp_proxy:
+                assert udp_proxy.local_addr[1] not in (port_inproc, port_crossproc)
+                # Force the next ephemeral bind (the per-client upstream socket) to hit port_crossproc too.
+                forced_ports.append(port_crossproc)
+                cli.sendto(b"probe", udp_proxy.local_addr)
+                data, up_addr = srv.recvfrom(64)
+                assert data == b"probe"
+                assert up_addr[1] not in (port_inproc, port_crossproc)
+                assert len(seen_skips) == 3
+        finally:
+            srv.close()
+            cli.close()
+    finally:
+        cross_file.close()
+        claim_a.release()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_wildcard_offboard_proxy_binds_all_interfaces_pins_first_peer_and_narrows_after_attach() -> None:
+    """A wildcard ``host="0.0.0.0"`` push entry accepts remote/non-127.0.0.1 autopilots, pins the first valid
+    sender against hijacking, and narrows to the connected peer IP once a waiting controller attaches.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("0.0.0.0", 0))
+        raw_port = int(probe.getsockname()[1])
+
+    class _WildcardPushController(Component):
+        name = "wild_ctrl"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 1))
+            self._attached = False
+            self._peer_ip: str | None = None
+
+        @property
+        def attached(self) -> bool:
+            return self._attached
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            entry: dict[str, Any] = {
+                "protocol": "udp",
+                "host": "0.0.0.0",
+                "port": raw_port,
+                "direction": "push",
+            }
+            if self._peer_ip is not None:
+                entry["peer_host"] = self._peer_ip
+            return {"offboard": entry}
+
+        def stages(self) -> list[Stage]:
+            def _poll(_tick) -> None:
+                self._peer_ip = "127.0.0.2"
+                self._attached = True
+
+            return [Stage("exchange", "host", _poll, writes=(self.controls,))]
+
+    ctrl_comp = _WildcardPushController()
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[ctrl_comp],
+        recorder=Recorder(),
+    )
+    remote_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hijacker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    same_host_spoof = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        remote_peer.bind(("127.0.0.2", 0))
+        hijacker.bind(("127.0.0.1", 0))
+        same_host_spoof.bind(("127.0.0.2", 0))
+        for sock in (remote_peer, hijacker, same_host_spoof, client):
+            sock.settimeout(2.0)
+
+        with nx.Sim._from_loop(loop) as sim:
+            sim.start()
+            proxy = loop._port_proxies["offboard"]
+            assert proxy.local_addr == ("0.0.0.0", raw_port)
+            client.bind(("0.0.0.0", sim.ports["offboard"]["port"]))
+
+            # Post-attach peer_host narrowed to 127.0.0.2: the proxy rejects 127.0.0.1 even before remote_peer speaks.
+            hijacker.sendto(b"wrong-host", ("127.0.0.1", raw_port))
+            client.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                client.recvfrom(64)
+            client.settimeout(2.0)
+
+            # Non-127.0.0.1 autopilot reaches the 0.0.0.0 proxy and pins its sender address.
+            remote_peer.sendto(b"remote-hb", ("127.0.0.2", raw_port))
+            got, reply_addr = client.recvfrom(64)
+            assert got == b"remote-hb"
+
+            # Another sender even on the same host (127.0.0.2) can't hijack the pinned peer_addr.
+            same_host_spoof.sendto(b"same-host-hijack", ("127.0.0.2", raw_port))
+            client.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                client.recvfrom(64)
+            client.settimeout(2.0)
+
+            client.sendto(b"remote-cmd", reply_addr)
+            assert remote_peer.recvfrom(64)[0] == b"remote-cmd"
+            same_host_spoof.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                same_host_spoof.recvfrom(64)
+    finally:
+        for sock in (remote_peer, hijacker, same_host_spoof, client):
+            sock.close()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_explicit_fault_link_skips_auto_proxy_without_ambiguity() -> None:
+    """When a caller passes ``fault_links={"video": relay}`` for a key also in ``ports()``, setup skips
+    auto-proxying ``video`` so ``sim.inject("video", ...)`` resolves cleanly with zero ambiguity.
+    """
+    peer = _TcpEchoPeer("video")
+    explicit_relay = LinkFaultRelay(name="caller-video-relay")
+    try:
+        loop = Loop(
+            clock=Clock(dt=0.1),
+            physics=_StubPhysics(),
+            sensors=[],
+            controllers=[_NoopController()],
+            peers=[peer],
+            fault_links={"video": explicit_relay},
+            recorder=Recorder(),
+        )
+        with nx.Sim._from_loop(loop) as sim:
+            sim.start()
+            assert "video" not in loop._port_proxies
+            assert sim.ports["video"]["port"] == peer.raw_port
+
+            sim.inject("video", "off")
+            sim.step()
+            assert explicit_relay.is_cut is True
+
+            sim.inject("video", "ok")
+            sim.step()
+            assert explicit_relay.is_cut is False
+    finally:
+        explicit_relay.stop()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_failed_write_link_fault_preserves_delayed_tcp_frame_in_flight(monkeypatch) -> None:
+    """If ``write_link_fault`` raises during ``sim.inject("video", "off")``, the live TCP proxy is never cut
+    and delayed frames already queued in flight are still delivered intact.
+    """
+    peer = _TcpEchoPeer("video")
+    loop = Loop(
+        clock=Clock(dt=0.1),
+        physics=_StubPhysics(),
+        sensors=[],
+        controllers=[_NoopController()],
+        peers=[peer],
+        recorder=Recorder(),
+    )
+    with nx.Sim._from_loop(loop) as sim:
+        sim.start()
+        live_port = int(sim.ports["video"]["port"])
+        tcp_cli = socket.create_connection(("127.0.0.1", live_port), timeout=2.0)
+        try:
+            sim.inject("video", "degrade", delay_ms=160.0)
+            tcp_cli.sendall(b"queued-frame")
+            time.sleep(0.03)  # frame is now sitting inside the TCP proxy's delay queue
+
+            monkeypatch.setattr(
+                loop.engine,
+                "write_link_fault",
+                lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("simulated buffer failure")),
+            )
+            with pytest.raises(RuntimeError, match="simulated buffer failure"):
+                sim.inject("video", "off")
+
+            assert loop._port_proxies["video"].is_cut is False
+            assert _recv_exact(tcp_cli, 12, timeout=2.0) == b"queued-frame"
+        finally:
+            tcp_cli.close()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_waiting_component_publishing_port_after_attach_is_proxied_and_faultable() -> None:
+    """A waiting component whose ``ports()`` is empty until ``attached`` turns ``True`` gets a proxy after attach
+    and supports live ``sim.inject(name, ...)`` cuts and restores.
+    """
+    echo = _TcpEchoPeer("late_stream")
+
+    class _LatePortController(Component):
+        name = "late_ctrl"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 1))
+            self._attached = False
+
+        @property
+        def attached(self) -> bool:
+            return self._attached
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            if not self._attached:
+                return {}
+            return {"late_stream": {"protocol": "tcp", "host": "127.0.0.1", "port": echo.raw_port}}
+
+        def stages(self) -> list[Stage]:
+            def _poll(_tick) -> None:
+                self._attached = True
+
+            return [Stage("exchange", "host", _poll, writes=(self.controls,))]
+
+    try:
+        loop = Loop(
+            clock=Clock(dt=0.1),
+            physics=_StubPhysics(),
+            sensors=[],
+            controllers=[_LatePortController()],
+            recorder=Recorder(),
+        )
+        with nx.Sim._from_loop(loop) as sim:
+            assert "late_stream" not in sim.ports
+            sim.start()
+            assert "late_stream" in loop._port_proxies
+            live = sim.ports["late_stream"]
+            assert live["port"] != echo.raw_port
+
+            cli = socket.create_connection((live["host"], live["port"]), timeout=2.0)
+            try:
+                cli.sendall(b"live1")
+                assert _recv_exact(cli, 5) == b"live1"
+
+                sim.inject("late_stream", "off")
+                cli.sendall(b"drop1")
+                cli.settimeout(0.12)
+                with pytest.raises(TimeoutError):
+                    cli.recv(64)
+
+                sim.inject("late_stream", "ok")
+                cli.sendall(b"live2")
+                assert _recv_exact(cli, 5) == b"live2"
+            finally:
+                cli.close()
+    finally:
+        echo.stop()

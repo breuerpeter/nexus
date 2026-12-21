@@ -453,3 +453,42 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain(m
     finally:
         for sock in (a1, b1, a2, b2, a3, b3):
             sock.close()
+
+
+def test_link_fault_relay_udp_dropped_packet_from_second_client_preserves_original_client_addr():
+    """A datagram dropped under 100% loss never overwrites the learned client return address."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        server.bind(("127.0.0.1", 0))
+        client_a.bind(("127.0.0.1", 0))
+        client_b.bind(("127.0.0.1", 0))
+        server.settimeout(2.0)
+        client_a.settimeout(2.0)
+        client_b.settimeout(0.15)
+
+        with LinkFaultRelay.udp(server.getsockname()[:2]) as relay:
+            assert relay.local_addr is not None
+            client_a.sendto(b"req-A", relay.local_addr)
+            req, relay_right_addr = server.recvfrom(4096)
+            assert req == b"req-A"
+
+            # Under 100% loss, the relay drops B's datagram and doesn't hijack A's return address.
+            relay.set_drop_rate(1.0)
+            client_b.sendto(b"dropped-B", relay.local_addr)
+            server.settimeout(0.12)
+            with pytest.raises(TimeoutError):
+                server.recvfrom(4096)
+            server.settimeout(2.0)
+
+            # Once loss clears and server replies to A's request, A receives it and B receives nothing.
+            relay.set_drop_rate(0.0)
+            server.sendto(b"reply-A", relay_right_addr)
+            assert client_a.recvfrom(4096)[0] == b"reply-A"
+            with pytest.raises(TimeoutError):
+                client_b.recvfrom(4096)
+    finally:
+        server.close()
+        client_a.close()
+        client_b.close()

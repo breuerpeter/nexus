@@ -18,26 +18,20 @@ so capture is an RTF optimization layered over the same component semantics.
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import ipaddress
 import math
-import os
 import socket
-import stat
-import tempfile
-import threading
 import time
 from collections.abc import Mapping as MappingABC
 from contextlib import ExitStack
-from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.diagnostics import diagnostics
 
 from .engine import ROLE_FOLDERS, TickEngine, instance_label
 from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
+from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
 from .ports import PortMap
 from .profiling import LoopProfiler
@@ -68,108 +62,7 @@ def _peer_name(peer) -> str:
     return str(getattr(peer, "name", None) or type(peer).__name__)
 
 
-_PUSH_PORT_LOCK = threading.Lock()
-_CLAIMED_PUSH_PORTS: set[int] = set()
 _PUSH_PORT_MAX_ATTEMPTS = 1024
-_PUSH_LOCK_RACE_ATTEMPTS = 20
-_PUSH_LOCK_RACE_DELAY_S = 0.01
-
-
-def _push_port_lock_dir() -> Path:
-    """Return the directory holding cross-process User Datagram Protocol (UDP) push client-port locks."""
-    if env := os.environ.get("NEXUS_INSTANCE_LOCK_DIR"):
-        return Path(env).expanduser().absolute()
-    return Path(tempfile.gettempdir()) / "nexus" / "push_ports"
-
-
-def _open_push_lock_file(directory: Path, name: str) -> IO[bytes]:
-    """Open regular lock file ``name`` inside ``directory`` without following symlinks."""
-    created_dir = not directory.exists()
-    directory.mkdir(parents=True, exist_ok=True)
-    if created_dir:
-        try:
-            os.chmod(directory, 0o1777)
-        except OSError:
-            pass
-    path = str(directory / name)
-    create_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
-    readonly_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    for attempt in range(_PUSH_LOCK_RACE_ATTEMPTS):
-        try:
-            fd = os.open(path, create_flags, 0o666)
-        except (FileExistsError, PermissionError):
-            try:
-                fd = os.open(path, readonly_flags)
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                if attempt + 1 < _PUSH_LOCK_RACE_ATTEMPTS:
-                    time.sleep(_PUSH_LOCK_RACE_DELAY_S)
-                    continue
-                raise
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError(f"push port lock {name!r} is not a regular file")
-            except BaseException:
-                os.close(fd)
-                raise
-            return os.fdopen(fd, "rb")
-        else:
-            try:
-                os.fchmod(fd, 0o666)
-            except OSError:
-                pass
-            return os.fdopen(fd, "rb")
-    raise PermissionError(f"could not open push port lock {name!r}")
-
-
-class _PushPortClaim:
-    """Run-wide in-process and cross-process reservation for a published UDP push client port."""
-
-    def __init__(self, port: int, lock_file: IO[bytes]) -> None:
-        self.port = port
-        self._lock_file: IO[bytes] | None = lock_file
-
-    def release(self) -> None:
-        lock_file = self._lock_file
-        if lock_file is None:
-            return
-        self._lock_file = None
-        try:
-            lock_file.close()
-        finally:
-            with _PUSH_PORT_LOCK:
-                _CLAIMED_PUSH_PORTS.discard(self.port)
-
-
-def _try_claim_push_port(port: int) -> _PushPortClaim | None:
-    """Claim ``port`` without blocking across threads and processes, or return ``None`` if already held."""
-    with _PUSH_PORT_LOCK:
-        if port in _CLAIMED_PUSH_PORTS:
-            return None
-        _CLAIMED_PUSH_PORTS.add(port)
-    lock_file: IO[bytes] | None = None
-    try:
-        lock_file = _open_push_lock_file(_push_port_lock_dir(), f"push-port-{port}.lock")
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                lock_file.close()
-                with _PUSH_PORT_LOCK:
-                    _CLAIMED_PUSH_PORTS.discard(port)
-                return None
-            raise
-        return _PushPortClaim(port, lock_file)
-    except BaseException:
-        if lock_file is not None:
-            try:
-                lock_file.close()
-            except OSError:
-                pass
-        with _PUSH_PORT_LOCK:
-            _CLAIMED_PUSH_PORTS.discard(port)
-        raise
 
 
 class _DeferredScope:
@@ -371,7 +264,8 @@ class SessionRunner:
         self._explicit_fault_links = dict(fault_links or {})
         self._port_proxies: dict[str, Any] = {}
         self._proxied_ports: dict[str, tuple[int, str]] = {}
-        self._push_port_claims: list[_PushPortClaim] = []
+        self._port_proxy_owners: dict[str, Any] = {}
+        self._push_port_claims: list[PushPortClaim] = []
         self._link_slots: dict[int, tuple[int, str]] = {}
         self._link_canonical: list[str] = []
         self._link_disambig: dict[int, str] = {}
@@ -669,6 +563,8 @@ class SessionRunner:
                 self._forward_frames()
             self._setup_port_proxies()
             self._attach(tick, waiting)
+            if waiting:
+                self._setup_port_proxies()
             yield from self._loop(tick, waiting)
         except GeneratorExit:
             raise
@@ -688,6 +584,7 @@ class SessionRunner:
         proxies = list(self._port_proxies.values())
         self._port_proxies = {}
         self._proxied_ports = {}
+        self._port_proxy_owners = {}
         claims = list(self._push_port_claims)
         self._push_port_claims = []
         self._link_state = {}
@@ -707,7 +604,7 @@ class SessionRunner:
             except Exception as exc:
                 logger.warning(f"stopping a port fault proxy failed ({exc})")
 
-        def release_claim(claim: _PushPortClaim) -> None:
+        def release_claim(claim: PushPortClaim) -> None:
             try:
                 claim.release()
             except Exception as exc:
@@ -818,6 +715,10 @@ class SessionRunner:
     def _setup_port_proxies(self) -> None:
         """Start fault-injection socket proxies for faultable Transmission Control Protocol (TCP) and
         User Datagram Protocol (UDP) links published in :attr:`ports`.
+
+        Idempotent across repeated calls (such as once before and once after waiting components attach):
+        already-proxied entries keep their live proxy and reconcile updated ``peer_host`` constraints on
+        UDP push proxies, while newly published ports receive fresh proxies.
         """
         raw, owners = self._raw_ports_with_owners()
         reserved_ports: set[int] = {
@@ -827,14 +728,22 @@ class SessionRunner:
             and isinstance(entry.get("port"), int)
             and not isinstance(entry.get("port"), bool)
         }
+        reserved_ports.update(published_port for published_port, _ in self._proxied_ports.values())
+        for existing_proxy in self._port_proxies.values():
+            local_addr = getattr(existing_proxy, "local_addr", None)
+            if isinstance(local_addr, tuple) and len(local_addr) >= 2 and isinstance(local_addr[1], int):
+                reserved_ports.add(local_addr[1])
+        started_names: list[str] = []
         started_proxies: list[Any] = []
-        started_claims: list[_PushPortClaim] = []
+        started_claims: list[PushPortClaim] = []
         try:
             with ExitStack() as probe_stack:
                 for name, entry in raw.items():
                     if name == "hil" or not isinstance(entry, MappingABC):
                         continue
                     if entry.get("faultable") is False:
+                        continue
+                    if name in self._explicit_fault_links:
                         continue
                     owner = owners.get(name)
                     owner_fault_links = getattr(owner, "fault_links", None)
@@ -848,6 +757,28 @@ class SessionRunner:
                         continue
                     port = entry.get("port")
                     if isinstance(port, bool) or not isinstance(port, int) or not (0 < port <= 65535):
+                        continue
+                    if name in self._port_proxies:
+                        existing = self._port_proxies[name]
+                        if (
+                            self._port_proxy_owners.get(name) is owner
+                            and proto_l == "udp"
+                            and entry.get("direction") == "push"
+                            and callable(getattr(existing, "set_peer_host", None))
+                        ):
+                            raw_peer_host = entry.get("peer_host")
+                            peer_host_str = (
+                                str(raw_peer_host).strip()
+                                if isinstance(raw_peer_host, str) and raw_peer_host.strip()
+                                else ""
+                            )
+                            if peer_host_str and peer_host_str not in ("0.0.0.0", "::"):
+                                try:
+                                    existing.set_peer_host(peer_host_str)
+                                except OSError as exc:
+                                    raise RunError(
+                                        f"cannot restrict link {name!r} to peer host {peer_host_str!r}: {exc}"
+                                    ) from exc
                         continue
                     raw_host = entry.get("host")
                     host_str = str(raw_host) if isinstance(raw_host, str) and raw_host else ""
@@ -916,7 +847,7 @@ class SessionRunner:
                             # Hold rejected probes open until bind returns a free, unreserved, claimable port.
                             rejected: list[socket.socket] = []
                             probe: socket.socket | None = None
-                            claim: _PushPortClaim | None = None
+                            claim: PushPortClaim | None = None
                             published_port = 0
                             try:
                                 for _ in range(_PUSH_PORT_MAX_ATTEMPTS):
@@ -930,7 +861,7 @@ class SessionRunner:
                                     if cand_port in reserved_ports:
                                         rejected.append(cand)
                                         continue
-                                    cand_claim = _try_claim_push_port(cand_port)
+                                    cand_claim = try_claim_push_port(cand_port)
                                     if cand_claim is None:
                                         rejected.append(cand)
                                         continue
@@ -986,10 +917,15 @@ class SessionRunner:
                         reserved_ports.add(published_port)
                     self._port_proxies[name] = proxy
                     self._proxied_ports[name] = (published_port, published_host)
+                    self._port_proxy_owners[name] = owner
+                    started_names.append(name)
         except BaseException:
-            self._port_proxies = {}
-            self._proxied_ports = {}
-            self._push_port_claims = []
+            for started_name in started_names:
+                self._port_proxies.pop(started_name, None)
+                self._proxied_ports.pop(started_name, None)
+                self._port_proxy_owners.pop(started_name, None)
+            started_claim_ids = {id(c) for c in started_claims}
+            self._push_port_claims = [c for c in self._push_port_claims if id(c) not in started_claim_ids]
             with ExitStack() as cleanup:
                 for claim in started_claims:
                     cleanup.callback(claim.release)
@@ -1356,7 +1292,28 @@ class SessionRunner:
                 else:
                     prev_mode = "ok"
 
-            def _rollback_relay() -> None:
+            # Commit recording writes BEFORE mutating the live relay so a failed buffer write never cuts
+            # the relay or discards delayed frames queued in flight; roll back both if the relay rejects it.
+            prev_rec_mode, prev_rec_delay, prev_rec_loss, prev_rec_rate = self.engine.read_link_fault(slot)
+            self.engine.write_link_fault(
+                slot,
+                mode_code,
+                delay_ms=delay_f,
+                loss=loss_f,
+                rate_kbps=0.0 if rate_opt is None else rate_opt,
+            )
+
+            def _rollback_all() -> None:
+                try:
+                    self.engine.write_link_fault(
+                        slot,
+                        prev_rec_mode,
+                        delay_ms=prev_rec_delay,
+                        loss=prev_rec_loss,
+                        rate_kbps=prev_rec_rate,
+                    )
+                except Exception as exc:
+                    logger.warning(f"rolling back recorded link fault for {target!r} failed ({exc})")
                 steps: list[Callable[[], Any]] = [
                     lambda: relay.set_delay_ms(prev_delay),
                     lambda: relay.set_drop_rate(prev_loss),
@@ -1382,15 +1339,8 @@ class SessionRunner:
                     relay.set_drop_rate(loss_f)
                     relay.set_rate_kbps(rate_opt)
                     relay.restore()
-                self.engine.write_link_fault(
-                    slot,
-                    mode_code,
-                    delay_ms=delay_f,
-                    loss=loss_f,
-                    rate_kbps=0.0 if rate_opt is None else rate_opt,
-                )
             except BaseException:
-                _rollback_relay()
+                _rollback_all()
                 raise
             if mode == "off":
                 self._link_state[rid] = ("off", prev_delay, prev_loss, prev_rate)

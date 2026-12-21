@@ -939,6 +939,23 @@ class TickEngine:
             self._late_link_buffers[slot] = (m_buf, d_buf, l_buf, r_buf)
             self._late_link_values[slot] = (0, 0.0, 0.0, 0.0)
 
+    def read_link_fault(self, slot: int) -> tuple[int, float, float, float]:
+        """Return the current recorded ``(mode_code, delay_ms, loss, rate_kbps)`` for ``slot``."""
+        if self.tick is None:
+            raise RuntimeError("sim.inject() requires a started run (call sim.start() first)")
+        assert self._host_link_modes is not None
+        assert self._host_link_delay_ms is not None
+        assert self._host_link_loss is not None
+        assert self._host_link_rate_kbps is not None
+        if slot >= len(self._host_link_modes):
+            return self._late_link_values[slot]
+        return (
+            int(self._host_link_modes[slot]),
+            float(self._host_link_delay_ms[slot]),
+            float(self._host_link_loss[slot]),
+            float(self._host_link_rate_kbps[slot]),
+        )
+
     def write_link_fault(
         self,
         slot: int,

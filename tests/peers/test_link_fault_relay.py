@@ -651,3 +651,133 @@ def test_tcp_fault_proxy_shares_directional_rate_budget_across_concurrent_connec
                 conn.close()
             except OSError:
                 pass
+
+
+def test_tcp_fault_proxy_cut_epoch_invalidates_inflight_and_queued_connects(monkeypatch) -> None:
+    """A ``cut()`` + ``restore()`` cycle closes both in-flight upstream connects and cut-period clients so zero
+    cut-period bytes ever reach upstream after ``restore()``.
+    """
+    received_bytes: list[bytes] = []
+    rec_lock = threading.Lock()
+    stop_srv = threading.Event()
+    srv_conns: list[socket.socket] = []
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    srv.settimeout(0.05)
+
+    def _echo_and_record(conn: socket.socket) -> None:
+        conn.settimeout(0.1)
+        try:
+            while not stop_srv.is_set():
+                try:
+                    data = conn.recv(65536)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                with rec_lock:
+                    received_bytes.append(data)
+                conn.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve() -> None:
+        while not stop_srv.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            srv_conns.append(conn)
+            threading.Thread(target=_echo_and_record, args=(conn,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    real_create_connection = socket.create_connection
+    entered_connect = threading.Event()
+    release_connect = threading.Event()
+    stall_state = {"armed": True}
+    srv_addr = srv.getsockname()[:2]
+
+    def _stalled_create_connection(address, *args, **kwargs):
+        if address == srv_addr and stall_state["armed"]:
+            stall_state["armed"] = False
+            entered_connect.set()
+            release_connect.wait(timeout=3.0)
+        return real_create_connection(address, *args, **kwargs)
+
+    try:
+        with LinkFaultRelay.tcp_proxy(srv_addr) as proxy:
+            monkeypatch.setattr(socket, "create_connection", _stalled_create_connection)
+
+            # 1. Start a client whose upstream connect stalls inside create_connection.
+            c_inflight = real_create_connection(proxy.local_addr, timeout=2.0)
+            c_during_cut: socket.socket | None = None
+            c_after: socket.socket | None = None
+            try:
+                c_inflight.sendall(b"STALE-INFLIGHT")
+                assert entered_connect.wait(timeout=2.0)
+
+                # 2. Cut while c_inflight is connecting upstream: c_inflight closes immediately, and a client
+                #    connecting during cut closes even while the first connect worker is still stalled.
+                proxy.cut()
+                c_inflight.settimeout(0.5)
+                try:
+                    assert c_inflight.recv(64) == b""
+                except ConnectionResetError:
+                    pass
+
+                c_during_cut = real_create_connection(proxy.local_addr, timeout=2.0)
+                try:
+                    c_during_cut.sendall(b"STALE-CUT")
+                except OSError:
+                    pass
+                c_during_cut.settimeout(0.5)
+                try:
+                    assert c_during_cut.recv(64) == b""
+                except ConnectionResetError:
+                    pass
+
+                # 3. Restore BEFORE releasing c_inflight's stalled create_connection; epoch mismatch must still drop it.
+                proxy.restore()
+                release_connect.set()
+                time.sleep(0.08)
+
+                # 4. A fresh post-restore connection succeeds cleanly.
+                c_after = real_create_connection(proxy.local_addr, timeout=2.0)
+                c_after.sendall(b"FRESH-OK")
+                assert _recv_exact(c_after, 8) == b"FRESH-OK"
+            finally:
+                release_connect.set()
+                for sock in (c_inflight, c_during_cut, c_after):
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+    finally:
+        stop_srv.set()
+        srv_thread.join(timeout=2.0)
+        srv.close()
+        for conn in srv_conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    combined = b"".join(received_bytes)
+    assert b"STALE-INFLIGHT" not in combined
+    assert b"STALE-CUT" not in combined
+    assert combined == b"FRESH-OK"

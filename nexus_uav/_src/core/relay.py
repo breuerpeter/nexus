@@ -24,10 +24,13 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Any
 
+from .locks import bind_unclaimed_udp
+
 _CHUNK = 65536
 _IDLE_POLL_S = 0.02
 _MAX_PENDING_DGRAMS = 64
 _DEFAULT_UDP_MAX_CLIENTS = 64
+_MAX_INFLIGHT_CONNECTS = 64
 _MIN_RESTORE_DRAIN_BUDGET = 262144
 _MIN_DGRAM_BUDGET_STEP = 64
 _REVERSE_SEED_MASK = 0x9E3779B97F4A7C15
@@ -62,6 +65,22 @@ def _normalize_dial_addr(addr: tuple[str, int]) -> tuple[str, int]:
     elif host == "::":
         host = "::1"
     return (host, port)
+
+
+def _ephemeral_bind_host(target: tuple[str, int], family: int) -> str:
+    """Return a loopback or wildcard local bind host compatible with ``target`` and ``family``."""
+    host = target[0]
+    try:
+        is_loopback = ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        try:
+            resolved = socket.getaddrinfo(host, target[1], family, socket.SOCK_DGRAM)[0][4]
+            is_loopback = ipaddress.ip_address(str(resolved[0]).split("%", 1)[0]).is_loopback
+        except (OSError, ValueError):
+            is_loopback = host == "localhost"
+    if family == socket.AF_INET6:
+        return "::1" if is_loopback else "::"
+    return "127.0.0.1" if is_loopback else "0.0.0.0"
 
 
 class _SharedRateLimiter:
@@ -202,9 +221,28 @@ class LinkFaultRelay:
         self._owned_sockets: list[socket.socket] = []
         self._saved_fd_blocking: list[tuple[int, bool]] = []
         self._saved_sock_timeouts: list[tuple[socket.socket, float | None]] = []
+        self._peer_host_updater: Callable[[str | None], None] | None = None
         self.local_addr: tuple[str, int] | None = None
         if left is not None and right is not None:
             self.attach(left, right, name=name)
+
+    def set_peer_host(self, peer_host: str | None) -> None:
+        """Update the allowed peer IP or host on a UDP push relay.
+
+        If an existing pinned peer sender doesn't match the new ``peer_host``, the pin clears so only
+        datagrams from the updated host can establish the return address.
+
+        Args:
+            peer_host: Allowed peer IP or host, or ``None`` / wildcard (``""``, ``"0.0.0.0"``, ``"::"``)
+                to accept any host until the first valid peer sender pins the return address.
+
+        Raises:
+            RuntimeError: This relay wasn't created with :meth:`udp_push`.
+        """
+        updater = self._peer_host_updater
+        if updater is None:
+            raise RuntimeError("set_peer_host() is only supported on relays created with LinkFaultRelay.udp_push()")
+        updater(peer_host)
 
     @classmethod
     def udp(
@@ -237,9 +275,12 @@ class LinkFaultRelay:
         left: socket.socket | None = None
         right: socket.socket | None = None
         try:
-            left = socket.socket(left_family, socket.SOCK_DGRAM)
-            right = socket.socket(right_family, socket.SOCK_DGRAM)
-            left.bind(bind)
+            if bind[1] == 0:
+                left = bind_unclaimed_udp(bind[0])
+            else:
+                left = socket.socket(left_family, socket.SOCK_DGRAM)
+                left.bind(bind)
+            right = bind_unclaimed_udp(_ephemeral_bind_host(remote_addr, right_family))
             right.connect(remote_addr)
             left.setblocking(False)
             right.setblocking(False)
@@ -263,13 +304,16 @@ class LinkFaultRelay:
             def write_right(data: bytes, _target: Any) -> int:
                 return right_sock.send(data)
 
-            def resolve_target(src: int, sender: Any) -> tuple[bool, Any]:
+            def resolve_target(src: int, _sender: Any) -> tuple[bool, Any]:
                 if src == 0:
-                    client_addr[0] = sender
                     return True, None
                 if client_addr[0] is None:
                     return False, None
                 return True, client_addr[0]
+
+            def commit_sender(src: int, sender: Any) -> None:
+                if src == 0:
+                    client_addr[0] = sender
 
             relay._start_loop(
                 (left_sock, right_sock),
@@ -278,6 +322,7 @@ class LinkFaultRelay:
                 name=name,
                 stream=False,
                 resolve_target=resolve_target,
+                commit_sender=commit_sender,
             )
         except BaseException:
             relay._owned_sockets = []
@@ -340,31 +385,58 @@ class LinkFaultRelay:
             right_bind_host = "127.0.0.1" if is_loopback else "0.0.0.0"
 
         effective_peer_host = bind[0] if peer_host is None else peer_host
-        expected_peer_ip: str | None = None
-        expected_peer_scope: int | None = None
-        initial_peer_addr: Any = None
-        if effective_peer_host not in ("", "0.0.0.0", "::"):
-            resolved_peer = socket.getaddrinfo(effective_peer_host, peer_port or 0, left_family, socket.SOCK_DGRAM)[0][
-                4
-            ]
-            expected_peer_ip = str(resolved_peer[0])
-            expected_peer_scope = int(resolved_peer[3]) if len(resolved_peer) >= 4 else None
-            if peer_port is not None:
-                initial_peer_addr = resolved_peer
+
+        def _resolve_peer_filter(host: str | None) -> tuple[str | None, int | None, Any]:
+            if host is None or host in ("", "0.0.0.0", "::"):
+                return None, None, None
+            lookup_host = host
+            if left_family == socket.AF_INET6 and ":" not in host:
+                try:
+                    if ipaddress.ip_address(host).version == 4:
+                        lookup_host = f"::ffff:{host}"
+                except ValueError:
+                    pass
+            resolved_peer = socket.getaddrinfo(lookup_host, peer_port or 0, left_family, socket.SOCK_DGRAM)[0][4]
+            ip_str = str(resolved_peer[0])
+            scope = int(resolved_peer[3]) if len(resolved_peer) >= 4 else None
+            initial = resolved_peer if peer_port is not None else None
+            return ip_str, scope, initial
+
+        expected_peer_ip, expected_peer_scope, initial_peer_addr = _resolve_peer_filter(effective_peer_host)
 
         left: socket.socket | None = None
         right: socket.socket | None = None
         try:
-            left = socket.socket(left_family, socket.SOCK_DGRAM)
-            right = socket.socket(right_family, socket.SOCK_DGRAM)
-            left.bind(bind)
-            right.bind((right_bind_host, 0))
+            if bind[1] == 0:
+                left = bind_unclaimed_udp(bind[0])
+            else:
+                left = socket.socket(left_family, socket.SOCK_DGRAM)
+                left.bind(bind)
+            right = bind_unclaimed_udp(right_bind_host)
             left.setblocking(False)
             right.setblocking(False)
             relay._owned_sockets = [left, right]
             relay.local_addr = left.getsockname()[:2]
+            peer_filter: list[Any] = [expected_peer_ip, expected_peer_scope]
             peer_addr: list[Any] = [initial_peer_addr]
             left_sock, right_sock = left, right
+
+            def _update_peer_host(new_host: str | None) -> None:
+                new_ip, new_scope, new_initial = _resolve_peer_filter(new_host)
+                with relay._lock:
+                    peer_filter[0] = new_ip
+                    peer_filter[1] = new_scope
+                    if new_initial is not None:
+                        peer_addr[0] = new_initial
+                    elif new_ip is not None and peer_addr[0] is not None:
+                        pinned = peer_addr[0]
+                        pinned_scope = int(pinned[3]) if len(pinned) >= 4 else None
+                        if str(pinned[0]) != new_ip or (
+                            new_scope is not None and pinned_scope is not None and pinned_scope != new_scope
+                        ):
+                            peer_addr[0] = None
+
+            relay._peer_host_updater = _update_peer_host
 
             def read_left() -> tuple[bytes, Any]:
                 return left_sock.recvfrom(_CHUNK)
@@ -386,20 +458,15 @@ class LinkFaultRelay:
                 if src == 0:
                     sender_ip, sender_port = str(sender[0]), int(sender[1])
                     sender_scope = int(sender[3]) if len(sender) >= 4 else None
-                    if expected_peer_ip is not None and sender_ip != expected_peer_ip:
+                    exp_ip, exp_scope = peer_filter[0], peer_filter[1]
+                    if exp_ip is not None and sender_ip != exp_ip:
                         return False, None
-                    if (
-                        expected_peer_scope is not None
-                        and sender_scope is not None
-                        and sender_scope != expected_peer_scope
-                    ):
+                    if exp_scope is not None and sender_scope is not None and sender_scope != exp_scope:
                         return False, None
                     if peer_port is not None and sender_port != peer_port:
                         return False, None
                     pinned = peer_addr[0]
-                    if pinned is None:
-                        peer_addr[0] = sender
-                    else:
+                    if pinned is not None:
                         pinned_scope = int(pinned[3]) if len(pinned) >= 4 else None
                         if (sender_ip, sender_port) != (str(pinned[0]), int(pinned[1])) or (
                             pinned_scope is not None and sender_scope is not None and sender_scope != pinned_scope
@@ -414,6 +481,10 @@ class LinkFaultRelay:
                     return False, None
                 return True, peer_addr[0]
 
+            def commit_sender(src: int, sender: Any) -> None:
+                if src == 0 and peer_addr[0] is None:
+                    peer_addr[0] = sender
+
             relay._start_loop(
                 (left_sock, right_sock),
                 (read_left, read_right),
@@ -421,6 +492,7 @@ class LinkFaultRelay:
                 name=name,
                 stream=False,
                 resolve_target=resolve_target,
+                commit_sender=commit_sender,
             )
         except BaseException:
             relay._owned_sockets = []
@@ -726,6 +798,7 @@ class LinkFaultRelay:
         name: str,
         stream: bool,
         resolve_target: Callable[[int, Any], tuple[bool, Any]] | None = None,
+        commit_sender: Callable[[int, Any], None] | None = None,
     ) -> None:
         with self._lock:
             self._queue.clear()
@@ -746,7 +819,7 @@ class LinkFaultRelay:
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run,
-            args=(handles, readers, writers, stream, resolve_target),
+            args=(handles, readers, writers, stream, resolve_target, commit_sender),
             name=name,
             daemon=True,
         )
@@ -771,6 +844,7 @@ class LinkFaultRelay:
         writers: tuple[Callable[[bytes, Any], int], Callable[[bytes, Any], int]],
         stream: bool,
         resolve_target: Callable[[int, Any], tuple[bool, Any]] | None,
+        commit_sender: Callable[[int, Any], None] | None,
     ) -> None:
         index = {handles[0]: 0, handles[1]: 1}
         try:
@@ -786,7 +860,7 @@ class LinkFaultRelay:
                 for handle in ready_r:
                     src = index[handle]
                     dst = 1 - src
-                    self._read_and_accept(src, dst, readers[src], stream, resolve_target)
+                    self._read_and_accept(src, dst, readers[src], stream, resolve_target, commit_sender)
                 if ready_w or ready_r:
                     _, done = self._flush_due_and_pending(handles, writers, stream)
                     if done:
@@ -831,6 +905,7 @@ class LinkFaultRelay:
         reader: Callable[[], tuple[bytes, Any]],
         stream: bool,
         resolve_target: Callable[[int, Any], tuple[bool, Any]] | None,
+        commit_sender: Callable[[int, Any], None] | None,
     ) -> None:
         now = time.monotonic()
         with self._lock:
@@ -856,6 +931,8 @@ class LinkFaultRelay:
                     return
             if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng[src].random() < self._drop_rate):
                 return
+            if commit_sender is not None:
+                commit_sender(src, sender)
             delay_s = self._delay_s
             if delay_s > 0.0 or self._last_due[dst] > now or any(item[2] == dst for item in self._queue):
                 # Keep chunks in arrival order per direction even if delay decreases or expires mid-stream.
@@ -1023,6 +1100,7 @@ class UdpServerFaultProxy:
         self._max_clients = max_clients
         self._left_family = socket.AF_INET6 if ":" in bind[0] else socket.AF_INET
         self._right_family = socket.AF_INET6 if ":" in self._remote[0] else socket.AF_INET
+        self._right_bind_host = _ephemeral_bind_host(self._remote, self._right_family)
         self._lock = threading.Lock()
         self._cut = False
         self._delay_s = 0.0
@@ -1043,9 +1121,13 @@ class UdpServerFaultProxy:
         self._stop = threading.Event()
         self._left: socket.socket | None = None
 
-        left = socket.socket(self._left_family, socket.SOCK_DGRAM)
+        left: socket.socket | None = None
         try:
-            left.bind(bind)
+            if bind[1] == 0:
+                left = bind_unclaimed_udp(bind[0])
+            else:
+                left = socket.socket(self._left_family, socket.SOCK_DGRAM)
+                left.bind(bind)
             left.setblocking(False)
             self._left = left
             self.local_addr: tuple[str, int] = left.getsockname()[:2]
@@ -1053,7 +1135,8 @@ class UdpServerFaultProxy:
             self._thread.start()
         except BaseException:
             self._left = None
-            left.close()
+            if left is not None:
+                left.close()
             raise
 
     def cut(self) -> None:
@@ -1175,7 +1258,7 @@ class UdpServerFaultProxy:
             return sock
         new_sock: socket.socket | None = None
         try:
-            new_sock = socket.socket(self._right_family, socket.SOCK_DGRAM)
+            new_sock = bind_unclaimed_udp(self._right_bind_host)
             new_sock.connect(self._remote)
             new_sock.setblocking(False)
         except OSError:
@@ -1388,6 +1471,7 @@ class TcpFaultProxy:
         self._seed = seed
         self._lock = threading.Lock()
         self._cut = False
+        self._cut_epoch = 0
         self._delay_ms = 0.0
         self._drop_rate = 0.0
         self._rate_kbps: float | None = None
@@ -1396,6 +1480,8 @@ class TcpFaultProxy:
             _SharedRateLimiter(),
         )
         self._children: list[tuple[LinkFaultRelay, socket.socket, socket.socket]] = []
+        self._pending_clients: dict[int, socket.socket] = {}
+        self._connect_threads: set[threading.Thread] = set()
         self._conn_seq = 0
         self._stop = threading.Event()
         self._server: socket.socket | None = None
@@ -1416,21 +1502,51 @@ class TcpFaultProxy:
             server.close()
             raise
 
+    def _drain_backlog_locked(self) -> list[socket.socket]:
+        rejected: list[socket.socket] = []
+        server = self._server
+        if server is not None:
+            while True:
+                try:
+                    client_sock, _ = server.accept()
+                except (BlockingIOError, OSError):
+                    break
+                rejected.append(client_sock)
+        return rejected
+
     def cut(self) -> None:
-        """Drop traffic on all active connections immediately and reject new connections until restored."""
+        """Drop traffic on active connections immediately and reject queued, connecting, and new clients until restored."""
+        rejected: list[socket.socket] = []
         with self._lock:
             self._cut = True
+            self._cut_epoch += 1
             self._rate_limiters[0].reset()
             self._rate_limiters[1].reset()
             for child, _, _ in self._children:
                 child.cut()
+            rejected.extend(self._pending_clients.values())
+            self._pending_clients.clear()
+            rejected.extend(self._drain_backlog_locked())
+        for sock in rejected:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def restore(self) -> None:
-        """Resume forwarding on all active connections and allow new connections."""
+        """Discard queued cut-period connections, resume active connections, and allow new connections."""
+        rejected: list[socket.socket] = []
         with self._lock:
+            if self._cut:
+                rejected.extend(self._drain_backlog_locked())
             self._cut = False
             for child, _, _ in self._children:
                 child.restore()
+        for sock in rejected:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def set_delay_ms(self, ms: float) -> None:
         """Set one-way propagation delay in milliseconds for active and future connections."""
@@ -1493,6 +1609,15 @@ class TcpFaultProxy:
     def stop(self) -> None:
         """Stop the acceptor thread, close the listening socket, and stop all child connection relays. Idempotent."""
         self._stop.set()
+        with self._lock:
+            self._cut_epoch += 1
+            pending = list(self._pending_clients.values())
+            self._pending_clients.clear()
+        for sock in pending:
+            try:
+                sock.close()
+            except OSError:
+                pass
         if self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=5.0)
         server, self._server = self._server, None
@@ -1501,6 +1626,13 @@ class TcpFaultProxy:
                 server.close()
             except OSError:
                 pass
+        with self._lock:
+            workers = list(self._connect_threads)
+        deadline = time.monotonic() + 2.5
+        current = threading.current_thread()
+        for worker in workers:
+            if worker.is_alive() and worker is not current:
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._lock:
             children, self._children = self._children, []
         for child, c_sock, u_sock in children:
@@ -1547,52 +1679,89 @@ class TcpFaultProxy:
             if not ready:
                 continue
             while not self._stop.is_set():
-                try:
-                    client_sock, _ = server.accept()
-                except BlockingIOError:
-                    break
-                except OSError:
-                    return
-                self._handle_client(client_sock)
-
-    def _handle_client(self, client_sock: socket.socket) -> None:
-        with self._lock:
-            if self._stop.is_set() or self._cut:
-                reject = True
+                rejected_sock: socket.socket | None = None
                 conn_id = -1
-            else:
-                reject = False
-                conn_id = self._conn_seq
-                self._conn_seq += 1
-        if reject:
-            try:
-                client_sock.close()
-            except OSError:
-                pass
-            return
+                epoch = 0
+                with self._lock:
+                    try:
+                        client_sock, _ = server.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        return
+                    if self._stop.is_set() or self._cut or len(self._connect_threads) >= _MAX_INFLIGHT_CONNECTS:
+                        rejected_sock = client_sock
+                    else:
+                        conn_id = self._conn_seq
+                        self._conn_seq += 1
+                        epoch = self._cut_epoch
+                        self._pending_clients[conn_id] = client_sock
+                if rejected_sock is not None:
+                    try:
+                        rejected_sock.close()
+                    except OSError:
+                        pass
+                    continue
+                self._spawn_connect(client_sock, conn_id, epoch)
 
-        try:
-            upstream_sock = socket.create_connection(self._remote, timeout=2.0)
-        except OSError:
-            try:
-                client_sock.close()
-            except OSError:
-                pass
-            return
-
-        for sock in (client_sock, upstream_sock):
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-
-        fatal_exc: BaseException | None = None
+    def _spawn_connect(self, client_sock: socket.socket, conn_id: int, epoch: int) -> None:
+        worker = threading.Thread(
+            target=self._connect_client,
+            args=(client_sock, conn_id, epoch),
+            name=f"{self.name}-connect-{conn_id}",
+            daemon=True,
+        )
         with self._lock:
-            if self._stop.is_set() or self._cut:
-                close_both = True
-                child: LinkFaultRelay | None = None
+            if self._stop.is_set() or self._cut or self._cut_epoch != epoch:
+                self._pending_clients.pop(conn_id, None)
+                rejected = True
             else:
-                close_both = False
+                self._connect_threads.add(worker)
+                rejected = False
+        if rejected:
+            try:
+                client_sock.close()
+            except OSError:
+                pass
+            return
+        try:
+            worker.start()
+        except BaseException:
+            with self._lock:
+                self._connect_threads.discard(worker)
+                self._pending_clients.pop(conn_id, None)
+            try:
+                client_sock.close()
+            except OSError:
+                pass
+            raise
+
+    def _connect_client(self, client_sock: socket.socket, conn_id: int, epoch: int) -> None:
+        current = threading.current_thread()
+        upstream_sock: socket.socket | None = None
+        child: LinkFaultRelay | None = None
+        attached = False
+        try:
+            with self._lock:
+                if self._stop.is_set() or self._cut or self._cut_epoch != epoch:
+                    self._pending_clients.pop(conn_id, None)
+                    return
+
+            try:
+                upstream_sock = socket.create_connection(self._remote, timeout=2.0)
+            except OSError:
+                return
+
+            for sock in (client_sock, upstream_sock):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+            with self._lock:
+                self._pending_clients.pop(conn_id, None)
+                if self._stop.is_set() or self._cut or self._cut_epoch != epoch:
+                    return
                 child_seed = None if self._seed is None else self._seed ^ ((conn_id + 1) * _TCP_CHILD_SEED_STEP)
                 child = LinkFaultRelay(
                     seed=child_seed,
@@ -1606,23 +1775,22 @@ class TcpFaultProxy:
                 try:
                     child.attach(client_sock, upstream_sock)
                 except Exception:
-                    close_both = True
-                except BaseException as exc:
-                    close_both = True
-                    fatal_exc = exc
-                else:
-                    self._children.append((child, client_sock, upstream_sock))
-
-        if close_both:
-            if child is not None:
-                child.stop()
-            for sock in (client_sock, upstream_sock):
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-        if fatal_exc is not None:
-            raise fatal_exc
+                    return
+                self._children.append((child, client_sock, upstream_sock))
+                attached = True
+        finally:
+            with self._lock:
+                self._pending_clients.pop(conn_id, None)
+                self._connect_threads.discard(current)
+            if not attached:
+                if child is not None:
+                    child.stop()
+                for sock in (client_sock, upstream_sock):
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
 
 
 __all__ = ["LinkFaultRelay", "TcpFaultProxy", "UdpServerFaultProxy"]
