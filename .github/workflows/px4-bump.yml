@@ -3,9 +3,9 @@ name: px4-bump
 # Keeps the PX4 pin fresh with attribution instead of floating: reads the pin the PX4 peer
 # ships, nexus_uav/_src/peers/px4_sitl/pin.ref (line 1 = `repo@sha`, line 2 =
 # `track=<branch>`), checks the tracked branch's tip, and when
-# it moved opens a bump PR on `ci/px4-bump`. The `gpu` label is added by hand (never by the
-# workflow — GPU spend is a manual call): label the PR to make the flight gate fly the new
-# PX4 before the bump merges; merging is what records the tested pin. The pin
+# it moved opens a bump PR on `ci/px4-bump`. `ci.yml` automatically flies `cpu-sitl` and the
+# `px4_sitl` example baseline in `gpu-examples-pr` on the PR with no label; merging is what records
+# the tested pin. The pin
 # file is data, not policy: this checkout tracks breuerpeter/newton, and upstream main once
 # that work merges, tracked in #88. Dispatch after
 # pushing PX4 changes for an immediate bump; otherwise weekly.
@@ -66,7 +66,7 @@ jobs:
             --title "fix(px4): bump the PX4 pin to $TRACK @ ${TIP:0:12}" \
             --body "Automated PX4 pin bump: \`$REPO\` branch \`$TRACK\` moved \`${CUR_SHA:0:12}\` → \`${TIP:0:12}\`.
 
-          Add the \`gpu\` label to make the flight gate fly this PX4 before merge."); then
+          \`ci.yml\` automatically runs \`cpu-sitl\` and \`gpu-examples-pr\` on this PR with no label."); then
             PR_NUM="${PR_URL##*/}"
           else
             # Only the PR-already-exists case is benign (branch was force-updated above).
@@ -77,4 +77,4 @@ jobs:
             fi
             echo "PR already open (#$PR_NUM) — branch force-updated"
           fi
-          echo "bump PR #$PR_NUM opened — add the gpu label to fly it"
+          echo "bump PR #$PR_NUM opened — ci.yml runs cpu-sitl and gpu-examples-pr automatically"

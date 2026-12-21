@@ -370,8 +370,8 @@ jobs:
       - name: Run
         env:
           REPO_READ_TOKEN: ${{ steps.read-token.outputs.token }}
-          # The artifacts bucket an --upload run writes to: a name in the account, so a setting.
-          NEXUS_BUCKET: ${{ secrets.NEXUS_BUCKET }}
+          # The artifacts bucket an --upload run writes to: exposed only on trusted upload events.
+          NEXUS_BUCKET: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && secrets.NEXUS_BUCKET || '' }}
           # The one profile a PR run may carry: the caller's read-only one, on pull_request alone.
           PR_INSTANCE_PROFILE: ${{ github.event_name == 'pull_request' && secrets.AWS_GPU_PR_INSTANCE_PROFILE || '' }}
         # A PR run, same-repo or fork, must reach the command with no

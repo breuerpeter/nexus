@@ -9,7 +9,7 @@ ci:
   # Both lockfiles' freshness is checked by a separate CI workflow instead.
   skip:
     - uv-lock
-    # pre-commit.ci has no Vale; vale.yml makes the check on a pull request.
+    # pre-commit.ci has no Vale; ci.yml runs vale-changed on pull requests.
     - vale-added
 
 # See https://pre-commit.com for more information

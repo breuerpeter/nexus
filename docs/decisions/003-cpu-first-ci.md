@@ -1,7 +1,7 @@
 # Headless CPU testing and label-free CI
 
 Status: accepted.
-Rollout: `use_mujoco_cpu=True`, `MuJoCo` contact ownership, `TestCameraSensor`, and the three-tier `ci-gate` with `fork-gpu-gate` for fork pull requests are live.
+Rollout: `use_mujoco_cpu=True`, `MuJoCo` contact ownership, `TestCameraSensor`, and the three-tier `ci-gate` are live.
 
 ## Context
 

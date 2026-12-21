@@ -2,11 +2,11 @@ name: ci
 
 # Label-free three-tier CI pipeline with a single required merge gate (`ci-gate`):
 #   scope  -> diff-based planner (`scripts/ci/ci_scope.py`), ~5 s on CPU
-#   Tier 0 -> lint, typecheck, import-linter, base-only install, doc tests, Vale, MkDocs build
+#   Tier 0 -> lint, typecheck, import-linter, base-only install, doc/surface/license tests, Vale, MkDocs
 #   Tier 1 -> cpu-pytest and real PX4 SITL (`cpu-sitl`) on standard ubuntu-latest CPU
 #   Tier 2 -> auto-triggered ephemeral GPU legs (gpu-pytest, gpu-rl, gpu-examples) with no `gpu` label
-#             for same-repo PRs and main pushes; fork PR GPU runs stay behind `fork-gpu.yml`'s
-#             `external-pr-approval` environment.
+#             for same-repo PRs and main pushes; fork PRs touching GPU-scoped paths fail closed in
+#             `ci-gate` because fork pull requests carry no AWS runner credentials.
 #   ci-gate -> single required status check enforcing that every planned leg succeeded.
 
 on:
@@ -47,15 +47,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Pull requests need only the head tree for marker inspection; pushes diff before..sha.
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
           persist-credentials: false
       - name: Plan Tier 1 and Tier 2 legs
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if [ -n "$PR" ]; then
             gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed"
+            plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed")
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
+            git diff --name-only --no-renames "$BEFORE" "$SHA" > "$RUNNER_TEMP/changed"
             plan=$(python3 scripts/ci/ci_scope.py --changed "$RUNNER_TEMP/changed")
           else
             plan=$(python3 scripts/ci/ci_scope.py --all)
@@ -78,8 +87,15 @@ jobs:
       - run: uvx --from rust-just==1.59.0 just --summary
       - run: uvx --from rust-just==1.59.0 just imports
       - run: uvx --from rust-just==1.59.0 just typecheck
-      - name: Run documentation and script drift tests
-        run: uv run --locked pytest tests/docs/ -q
+      - name: Run documentation, API surface, tool, and license drift tests
+        run: >-
+          uv run --locked pytest
+          tests/docs/
+          tests/api/test_sdk.py
+          tests/api/test_public_surface.py
+          tests/suite/test_tools.py
+          tests/packaging/test_notices.py
+          -q
       - name: Verify base-only install imports without optional extras
         run: |
           uv run --isolated --locked --no-dev python -c "
@@ -106,6 +122,22 @@ jobs:
           filter_mode: added
           fail_level: any
           glob: "!CHANGELOG.md"
+
+  vale-all:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vale-cli/vale-action@v3
+        with:
+          version: 3.20.0
+          filter_mode: nofilter
+          fail_level: any
+          reporter: github-check
+          glob: "!{.vale/**,CHANGELOG.md}"
 
   docs-build:
     runs-on: ubuntu-latest
@@ -370,6 +402,7 @@ jobs:
       - scope
       - lint
       - vale-changed
+      - vale-all
       - docs-build
       - cpu-pytest
       - cpu-sitl
@@ -384,7 +417,8 @@ jobs:
       IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true }}
       SCOPE_RESULT: ${{ needs.scope.result }}
       LINT_RESULT: ${{ needs.lint.result }}
-      VALE_RESULT: ${{ needs.vale-changed.result }}
+      VALE_CHANGED_RESULT: ${{ needs.vale-changed.result }}
+      VALE_ALL_RESULT: ${{ needs.vale-all.result }}
       DOCS_RESULT: ${{ needs.docs-build.result }}
       CPU_PYTEST_EXPECTED: ${{ needs.scope.outputs.cpu_pytest }}
       CPU_PYTEST_RESULT: ${{ needs.cpu-pytest.result }}
@@ -427,14 +461,21 @@ jobs:
           require_success lint "$LINT_RESULT"
           require_success docs-build "$DOCS_RESULT"
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            require_success vale-changed "$VALE_RESULT"
+            require_success vale-changed "$VALE_CHANGED_RESULT"
+          else
+            require_success vale-all "$VALE_ALL_RESULT"
           fi
 
           check_scoped cpu-pytest "$CPU_PYTEST_EXPECTED" "$CPU_PYTEST_RESULT"
           check_scoped cpu-sitl "$CPU_SITL_EXPECTED" "$CPU_SITL_RESULT"
 
           if [ "$IS_FORK" = "true" ]; then
-            echo "  fork PR: Tier 2 GPU runs require maintainer approval in fork-gpu.yml"
+            if [ "$GPU_PYTEST_EXPECTED" = "true" ] || [ "$GPU_RL_EXPECTED" = "true" ] || [ "$GPU_EXAMPLES_EXPECTED" = "true" ]; then
+              echo "::error::fork PR affects GPU-scoped paths (gpu-pytest=$GPU_PYTEST_EXPECTED, gpu-rl=$GPU_RL_EXPECTED, gpu-examples=$GPU_EXAMPLES_EXPECTED); a maintainer must test it from a same-repo branch so Tier 2 GPU legs run before merge"
+              fail=1
+            else
+              echo "  fork PR: no Tier 2 GPU legs required"
+            fi
           else
             check_scoped gpu-pytest "$GPU_PYTEST_EXPECTED" "$GPU_PYTEST_RESULT"
             check_scoped gpu-rl "$GPU_RL_EXPECTED" "$GPU_RL_RESULT"
