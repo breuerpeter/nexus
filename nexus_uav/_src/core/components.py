@@ -82,12 +82,15 @@ def resolve_declarations(
     registry: Registry | None = None,
     *,
     skip_schemas: set[str] | frozenset[str] | None = None,
+    only_roles: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[ComponentSpec], list[PeerSpec]]:
     """One record per applied nexus schema in the vehicle stage `source`, a component's or a peer's, in the
     order of the prims.
 
     Creates nothing. With no `registry`, the install resolves each schema. Schemas named in ``skip_schemas``
-    bypass resolution so peers turned off for a run don't import their implementation modules.
+    bypass resolution so peers turned off for a run don't import their implementation modules. With
+    ``only_roles``, schemas whose USD metadata states none of those roles skip resolution so
+    role-scoped callers don't import unrelated optional-extra modules.
 
     Raises:
         ValueError: A prim applies a schema no class claims, a component schema that states no role or more
@@ -100,10 +103,12 @@ def resolve_declarations(
     for prim, schema, kwargs in read_declarations(source):
         if skip_schemas and schema in skip_schemas:
             continue
+        stated = roles(schema)
+        if only_roles is not None and not any(role in only_roles for role in stated):
+            continue
         cls = registry.resolve(schema)
         if cls is None:
             raise ValueError(f"{prim}: no class claims {schema}; map it with register or a nexus.registry entry point")
-        stated = roles(schema)
         if is_peer(cls):
             if stated:
                 raise ValueError(f"{prim}: {schema} declares a peer, {cls.__name__}, and states the {stated[0]} role")
@@ -123,9 +128,12 @@ def resolve_declarations(
 
 
 def resolve_components(
-    source: str | pathlib.Path | StageData | Any, registry: Registry | None = None
+    source: str | pathlib.Path | StageData | Any,
+    registry: Registry | None = None,
+    *,
+    only_roles: set[str] | frozenset[str] | None = None,
 ) -> list[ComponentSpec]:
     """One record per component the vehicle stage `source` declares: its prim, class, keyword arguments and
     role. :func:`resolve_declarations` states what fails.
     """
-    return resolve_declarations(source, registry)[0]
+    return resolve_declarations(source, registry, only_roles=only_roles)[0]

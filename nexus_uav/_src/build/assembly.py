@@ -78,7 +78,9 @@ def declared_elements(
             attributes; the message names the prim and both schemas.
     """
     data = read_stage(source)
-    all_specs = specs if specs is not None else resolve_components(data, components)
+    all_specs = (
+        specs if specs is not None else resolve_components(data, components, only_roles=frozenset(ELEMENT_ROLES))
+    )
     elements = [spec for spec in all_specs if spec.role in ELEMENT_ROLES]
     num_envs = int(getattr(physics, "num_envs", 1))
     base_ctx = (
@@ -165,7 +167,11 @@ def assemble(
         )
     )
     resolved_seedtree = seedtree if seedtree is not None else SeedTree(cfg.get("seed", 42))
-    resolved_specs = specs if specs is not None else resolve_components(data, components)
+    resolved_specs = (
+        specs
+        if specs is not None
+        else resolve_components(data, components, only_roles=frozenset((*ELEMENT_ROLES, "sensor")))
+    )
     built = declared_elements(
         physics,
         data,

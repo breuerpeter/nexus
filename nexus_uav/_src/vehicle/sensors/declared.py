@@ -36,7 +36,7 @@ def sensor_specs(source: str | Path | StageData | Any, registry: Registry | None
         ValueError: A prim applies a schema no class claims, a schema that doesn't apply to its type, or
             a schema that states no role or more than one; the message names the prim.
     """
-    return [spec for spec in resolve_components(source, registry) if spec.role == "sensor"]
+    return resolve_components(source, registry, only_roles={"sensor"})
 
 
 def requires(spec: ComponentSpec, peer: str) -> bool:

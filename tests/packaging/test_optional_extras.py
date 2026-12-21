@@ -74,7 +74,23 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch):
     with pytest.raises(RuntimeError, match=r"nexus-uav\[px4\]"):
         importlib.import_module("nexus_uav._src.peers.px4_sitl.offboard")
     # Shared Universal Scene Description (USD) test fixtures stay importable without pymavlink, as nexus-rl needs.
-    assert importlib.import_module("tests.usd.sensor_vehicle").BASE.is_file()
+    sv = importlib.import_module("tests.usd.sensor_vehicle")
+    assert sv.BASE.is_file()
+
+    # Role-scoped element and sensor resolution on a PX4 vehicle skips importing PX4/MAVLink and Docker modules.
+    monkeypatch.setitem(sys.modules, "docker", None)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4", raising=False)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4.controller", raising=False)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.runner", raising=False)
+
+    from nexus_uav._src.build.assembly import ELEMENT_ROLES
+    from nexus_uav._src.core.components import resolve_components
+    from nexus_uav._src.vehicle.sensors.declared import sensor_specs
+
+    element_specs = resolve_components(sv.BASE, only_roles=frozenset(ELEMENT_ROLES))
+    assert element_specs
+    assert all(spec.role in ELEMENT_ROLES for spec in element_specs)
+    assert isinstance(sensor_specs(sv.BASE), list)
 
 
 def test_public_sdk_and_rollout_import_without_optional_extras():
