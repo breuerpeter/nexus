@@ -4,6 +4,7 @@ sensor's fields as updated only on a new sample of it.
 """
 
 import math
+import socket
 import types
 
 import numpy as np
@@ -505,3 +506,242 @@ def test_while_px4_is_disarmed_every_control_reads_nan(monkeypatch, warp_cpu):
     controls = _exchange(ticks=1)
 
     assert np.isnan(controls).all()
+
+
+class _BatteryReadings(Component):
+    """A stand-in battery pack writing device battery telemetry signals on each tick."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "battery",
+        voltage: float = 22.456,
+        current: float | None = 15.32,
+        soc: float | None = 0.734,
+        discharged_mah: float | None = 420.6,
+    ):
+        self.name = name
+        self.voltage_val = voltage
+        self.current_val = current
+        self.soc_val = soc
+        self.mah_val = discharged_mah
+        self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1,))
+        self.pack_current = None if current is None else Signal("pack_current", wp.float32, shape=(1,))
+        self.state_of_charge = None if soc is None else Signal("state_of_charge", wp.float32, shape=(1,))
+        self.discharged_mah = None if discharged_mah is None else Signal("discharged_mah", wp.float32, shape=(1,))
+
+    def stages(self):
+        writes = tuple(
+            s for s in (self.bus_voltage, self.pack_current, self.state_of_charge, self.discharged_mah) if s is not None
+        )
+        return [Stage("battery", "device", lambda tick: None, writes=writes)]
+
+    def sample_wp(self, state, t):
+        self.bus_voltage.write(np.array([self.voltage_val], dtype=np.float32))
+        if self.pack_current is not None:
+            self.pack_current.write(np.array([self.current_val], dtype=np.float32))
+        if self.state_of_charge is not None:
+            self.state_of_charge.write(np.array([self.soc_val], dtype=np.float32))
+        if self.discharged_mah is not None:
+            self.discharged_mah.write(np.array([self.mah_val], dtype=np.float32))
+
+
+def _drain_udp(rx: socket.socket) -> list:
+    """Read and parse every pending MAVLink packet from a local User Datagram Protocol (UDP) test socket."""
+    rx.setblocking(False)
+    parser = ctrl.mavutil.mavlink.MAVLink(None)
+    msgs = []
+    while True:
+        try:
+            data, _ = rx.recvfrom(65535)
+        except BlockingIOError:
+            break
+        msgs.extend(parser.parse_buffer(data) or ())
+    return msgs
+
+
+def test_battery_less_vehicle_opens_no_battery_socket_and_sends_zero_packets(link, warp_cpu):
+    """A battery-less vehicle opens no battery UDP socket and transmits zero ``BATTERY_STATUS`` packets."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", 0))
+        controller = ctrl.Px4MavlinkController(battery_port=rx.getsockname()[1])
+        try:
+            _exchange(ticks=30, controller=controller)
+            assert controller._bat_sock is None
+            assert controller._bat_mav is None
+            assert _drain_udp(rx) == []
+        finally:
+            controller.close()
+
+
+def test_battery_telemetry_encodes_decimates_latches_cells_and_closes_socket(link, warp_cpu):
+    """A wired battery sends decimated ``BATTERY_STATUS`` packets with exact millivolt sum and closes cleanly."""
+    bat = _BatteryReadings(voltage=22.456, current=15.32, soc=0.734, discharged_mah=420.6)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", 0))
+        controller = ctrl.Px4MavlinkController(instance=2, battery_port=rx.getsockname()[1])
+        try:
+            _exchange(bat, ticks=51, controller=controller)  # 0.000..0.200 s at 4 ms -> 3 packets at 10 Hz
+            sock = controller._bat_sock
+            assert sock is not None and sock.fileno() >= 0
+            msgs = _drain_udp(rx)
+            assert len(msgs) == 3
+            for msg in msgs:
+                assert msg.get_type() == "BATTERY_STATUS"
+                assert msg.get_srcSystem() == 3  # instance + 1 == target_system
+                assert msg.get_srcComponent() == ctrl.mavutil.mavlink.MAV_COMP_ID_BATTERY
+                assert msg.id == 0
+                cells = [v for v in msg.voltages if v < 65535]
+                assert len(cells) == 6
+                assert sum(cells) == 22456
+                assert msg.voltages[6:] == [65535] * 4
+                assert msg.current_battery == 1532
+                assert msg.battery_remaining == 73
+                assert msg.current_consumed == 421
+                assert msg.temperature == 32767
+                assert msg.energy_consumed == -1
+
+            # Sagging down to 20.5 V and then cutoff (0.0 V) preserves the latched 6-cell count.
+            bat.voltage_val, bat.current_val, bat.soc_val, bat.mah_val = 20.5, 20.0, 0.25, 1500.0
+            bat.sample_wp(_AtRest(), SimTime(300_000_000, 75))
+            controller.exchange(SimTime(300_000_000, 75), timeout=0.1)
+            bat.voltage_val, bat.current_val, bat.soc_val, bat.mah_val = 0.0, 0.0, 0.0, 2000.0
+            bat.sample_wp(_AtRest(), SimTime(400_000_000, 100))
+            controller.exchange(SimTime(400_000_000, 100), timeout=0.1)
+            sag, cutoff = _drain_udp(rx)
+            assert ([v for v in sag.voltages if v < 65535], sum(v for v in sag.voltages if v < 65535)) == (
+                [3417, 3417, 3417, 3417, 3416, 3416],
+                20500,
+            )
+            assert (cutoff.voltages, cutoff.current_battery, cutoff.battery_remaining, cutoff.current_consumed) == (
+                [0] * 6 + [65535] * 4,
+                0,
+                0,
+                2000,
+            )
+
+            # Reset clears decimation timing so t = 0 immediately emits a fresh packet.
+            controller.on_reset([0])
+            bat.voltage_val = 25.2
+            bat.sample_wp(_AtRest(), SimTime(0, 0))
+            controller.exchange(SimTime(0, 0), timeout=0.1)
+            after_reset = _drain_udp(rx)
+            assert len(after_reset) == 1 and sum(v for v in after_reset[0].voltages if v < 65535) == 25200
+        finally:
+            controller.close()
+        assert sock.fileno() == -1
+        assert controller._bat_sock is None
+        controller.close()  # idempotent second close
+
+
+def test_battery_voltage_encoding_handles_cutoff_high_voltage_and_saturation():
+    """``_encode_battery_voltages`` encodes zero, standard, >65 V, and >400 V packs accurately without uint16 overflow."""
+    mav = ctrl.mavutil.mavlink.MAVLink(None, srcSystem=1, srcComponent=ctrl.mavutil.mavlink.MAV_COMP_ID_BATTERY)
+    for volts, expected_mv, expected_cells in (
+        (0.0, 0, 1),
+        (-3.0, 0, 1),
+        (25.2, 25200, 6),
+        (72.0, 72000, 10),
+        (100.555, 100555, 10),
+        (420.0, 420000, 10),
+        (655.34, 655340, 10),
+        (900.0, 655340, 10),
+        (1e308, 655340, 10),
+    ):
+        cells, n_cells = ctrl._encode_battery_voltages(volts)
+        active = [v for v in cells if v < 65535]
+        assert len(cells) == 10 and n_cells == expected_cells and len(active) == expected_cells
+        assert all(0 <= v <= 65534 for v in active)
+        assert sum(active) == expected_mv
+        pkt = mav.battery_status_encode(0, 0, 1, 32767, cells, 0, 0, -1, 100).pack(mav)
+        assert len(pkt) > 0
+
+
+def test_partial_battery_writer_sends_unknown_sentinels_for_missing_signals(link, warp_cpu):
+    """A battery writing only voltage and state of charge encodes current and consumed mAh as ``-1``."""
+    bat = _BatteryReadings(voltage=24.0, current=None, soc=0.80, discharged_mah=None)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", 0))
+        controller = ctrl.Px4MavlinkController(battery_port=rx.getsockname()[1])
+        try:
+            _exchange(bat, ticks=1, controller=controller)
+            (msg,) = _drain_udp(rx)
+            assert sum(v for v in msg.voltages if v < 65535) == 24000
+            assert (msg.current_battery, msg.current_consumed, msg.battery_remaining) == (-1, -1, 80)
+        finally:
+            controller.close()
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf], ids=["nan", "+inf", "-inf"])
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"voltage": None}, "battery.voltage"),
+        ({"current": None}, "battery.current"),
+        ({"soc": None}, "battery.remaining"),
+        ({"discharged_mah": None}, "battery.discharged_mah"),
+    ],
+    ids=["voltage", "current", "remaining", "discharged_mah"],
+)
+def test_non_finite_battery_signal_raises_run_error_atomically_before_any_send(link, warp_cpu, bad, kwargs, field):
+    """Non-finite battery values raise ``RunError`` with zero HIL or UDP packets sent and unchanged decimation state."""
+    bat_kw = dict.fromkeys(kwargs, bad)
+    bat = _BatteryReadings(**bat_kw)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", 0))
+        controller = ctrl.Px4MavlinkController(battery_port=rx.getsockname()[1])
+        try:
+            with pytest.raises(RunError, match=f"Px4MavlinkController.*{field.replace('.', '\\.')}"):
+                _exchange(bat, ticks=1, controller=controller)
+            assert link.sent == {"HIL_SENSOR": [], "HIL_GPS": [], "HIL_STATE_QUATERNION": []}
+            assert _drain_udp(rx) == []
+            assert (controller._bat_start, controller._bat_sent) == (None, 0)
+        finally:
+            controller.close()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_sim_with_battery_and_px4_fake_emits_battery_status_over_udp(tmp_path, warp_cpu):
+    """An end-to-end ``Sim`` with ``NexusBatteryAPI`` and ``Px4Fake`` sends matching ``BATTERY_STATUS`` datagrams."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import nexus_uav as nx
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    bat_scope = sv.prim(
+        "Battery",
+        "NexusBatteryAPI",
+        "float nexus:capacity = 2.0\n"
+        "float nexus:internalResistance = 0.05\n"
+        "float2[] nexus:ocvCurve = [(0.0, 19.8), (0.5, 22.8), (1.0, 25.2)]\n"
+        "float nexus:initialCharge = 0.5\n",
+        kind="Scope",
+    )
+    veh = sv.vehicle(tmp_path, root=bat_scope, px4=True)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", 0))
+        rx_port = rx.getsockname()[1]
+
+        class _TestPx4Controller(ctrl.Px4MavlinkController):
+            def __init__(self, **kw):
+                super().__init__(battery_port=rx_port, **kw)
+
+        registry = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusPx4API_1": _TestPx4Controller})
+        with nx.Sim(veh, scene=sv.SCENE, device="cpu", max_steps=60, registry=registry) as sim:
+            sim.run()
+            v_last = float(sim["vehicle/commands/battery/bus_voltage"].history()["bus_voltage"][-1])
+            s_last = float(sim["vehicle/commands/battery/state_of_charge"].history()["state_of_charge"][-1])
+            i_last = float(sim["vehicle/commands/battery/pack_current"].history()["pack_current"][-1])
+            m_last = float(sim["vehicle/commands/battery/discharged_mah"].history()["discharged_mah"][-1])
+
+        msgs = _drain_udp(rx)
+        assert len(msgs) >= 2
+        last = msgs[-1]
+        assert last.get_type() == "BATTERY_STATUS"
+        assert last.get_srcComponent() == ctrl.mavutil.mavlink.MAV_COMP_ID_BATTERY
+        assert sum(v for v in last.voltages if v < 65535) / 1000.0 == pytest.approx(v_last, abs=0.15)
+        assert last.current_battery / 100.0 == pytest.approx(i_last, abs=0.5)
+        assert last.battery_remaining == pytest.approx(round(s_last * 100.0), abs=1)
+        assert last.current_consumed == pytest.approx(round(m_last), abs=5)

@@ -1024,3 +1024,75 @@ def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions(
         parse_params(["MAV_1_MODE=2.5"])
     with pytest.raises(ValueError, match="MAV_1_RATE"):
         parse_params(["MAV_1_RATE=1e10000000000"])
+
+
+def test_has_battery_sets_sim_bat_drain_zero_unless_user_overrides_on_px4_sitl_and_fake(daemon, tree, tmp_path):
+    """``has_battery=True`` disables PX4's ``battery_simulator`` via ``SIM_BAT_DRAIN=0`` unless explicitly overridden."""
+    _peer(tree, tmp_path, has_battery=True).start()
+    with_bat = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert _hook_values(with_bat, tree) == {"SIM_BAT_DRAIN": 0.0}
+    daemon.clear()
+
+    _peer(tree, tmp_path, has_battery=True, params=["SIM_BAT_DRAIN=120", "MPC_XY_VEL_MAX=5"]).start()
+    overridden = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert _hook_values(overridden, tree) == {"SIM_BAT_DRAIN": 120.0, "MPC_XY_VEL_MAX": 5.0}
+    daemon.clear()
+
+    _peer(tree, tmp_path, has_battery=False).start()
+    without_bat = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+    assert _hook_values(without_bat, tree) == {}
+
+    assert Px4Fake(instance=0, has_battery=True).params == {"SIM_BAT_DRAIN": "0"}
+    assert Px4Fake(instance=0, has_battery=True, params=["SIM_BAT_DRAIN=90"]).params == {"SIM_BAT_DRAIN": "90"}
+    assert Px4Fake(instance=0, has_battery=False).params == {}
+
+
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_build_from_launch_sets_sim_bat_drain_only_when_battery_schema_is_active(daemon, tree, tmp_path, monkeypatch):
+    """``Px4Sitl.from_usd`` injects ``SIM_BAT_DRAIN=0`` for active ``NexusBatteryAPI`` packs and leaves battery-less
+    or deactivated-battery vehicles untouched.
+    """
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
+    bat_prim = sv.prim(
+        "Battery",
+        "NexusBatteryAPI",
+        "float nexus:capacity = 5.0\n"
+        "float nexus:internalResistance = 0.03\n"
+        "float2[] nexus:ocvCurve = [(0.0, 20.0), (1.0, 25.2)]\n",
+        kind="Scope",
+    )
+
+    def _run_case(case: str, *, root: str = "", layer_text: str | None = None) -> dict[str, float]:
+        daemon.clear()
+        folder = tmp_path / case
+        folder.mkdir()
+        veh = sv.vehicle(folder, root=root, px4=True)
+        spec: dict = {"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu"}}
+        if layer_text is not None:
+            layer_path = folder / "override.usda"
+            layer_path.write_text(layer_text)
+            spec["layer"] = str(layer_path)
+        loop = L.build_from_launch(LaunchConfig.from_dict(spec), preroll_timeout=10.0)
+        try:
+            launch_kw = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+            return _hook_values(launch_kw, tree)
+        finally:
+            loop.close()
+
+    assert _run_case("no_battery") == {}
+    assert _run_case("with_battery", root=bat_prim) == {"SIM_BAT_DRAIN": 0.0}
+    assert (
+        _run_case(
+            "deactivated_battery",
+            root=bat_prim,
+            layer_text='#usda 1.0\n\nover "vehicle"\n{\n    over "Battery" (\n        active = false\n    )\n    {\n    }\n}\n',
+        )
+        == {}
+    )

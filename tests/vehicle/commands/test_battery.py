@@ -189,13 +189,17 @@ def test_battery_sags_by_exact_r_int_step_and_discharges_over_ticks() -> None:
         rows_v = hist_v["bus_voltage"]
         rows_i = loop.recorder.histories["vehicle/commands/battery/pack_current"].history()["pack_current"]
         rows_s = loop.recorder.histories["vehicle/commands/battery/state_of_charge"].history()["state_of_charge"]
-        assert (hist_v["t"][0], rows_v[0], rows_s[0], rows_i[0]) == (
+        rows_m = loop.recorder.histories["vehicle/commands/battery/discharged_mah"].history()["discharged_mah"]
+        # Row 0 at t = 0 reflects initial state of charge, open-circuit voltage, and consumed mAh from full.
+        assert (hist_v["t"][0], rows_v[0], rows_s[0], rows_i[0], rows_m[0]) == (
             pytest.approx(0.0),
             pytest.approx(22.8, abs=1e-4),
             pytest.approx(0.5, abs=1e-5),
             pytest.approx(0.0, abs=1e-6),
+            pytest.approx(500.0, abs=1e-3),
         )
         assert (rows_s[-2] - rows_s[-1]) == pytest.approx(40.0 / 3600.0, abs=1e-5)
+        assert (rows_m[-1] - rows_m[-2]) == pytest.approx(40.0 / 3.6, abs=1e-3)
     finally:
         loop.close()
 
@@ -253,7 +257,7 @@ def test_single_substep_throttle_pulse_charges_battery_with_producing_duty() -> 
         rows_s = loop.recorder.histories["vehicle/commands/battery/state_of_charge"].history()["state_of_charge"]
         assert rows_i[-1] == pytest.approx(22.8 / 0.5, rel=1e-4)
         assert rows_s[-1] < 0.5
-        # Tick 3 sees zero motor current from tick 2's zero duty.
+        # Tick 3 observes zero motor current from tick 2's zero duty.
         assert loop.step()
         assert float(bat.pack_current.read()) == pytest.approx(0.0, abs=1e-6)
     finally:
@@ -305,14 +309,16 @@ def test_battery_declared_between_escs_matches_all_orders_identically() -> None:
     for other in (between, after):
         for a, b in zip(before, other, strict=True):
             np.testing.assert_array_equal(a, b)
-    # Both identical ESCs see the exact same voltage on every tick.
+    # Both matching ESCs read the same voltage on every tick.
     np.testing.assert_array_equal(between[2], between[3])
 
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_initially_disconnected_pack_starts_at_zero_voltage_before_substep_one_and_after_reset() -> None:
     """A pack starting below ``min_voltage`` or at zero charge delivers 0 V from substep 0 and after partial reset."""
-    bat = _make_battery(capacity=1.0, resistance=0.05, initial_charge=0.5, min_voltage=23.0, num_envs=2)  # OCV 22.8 < 23.0
+    bat = _make_battery(
+        capacity=1.0, resistance=0.05, initial_charge=0.5, min_voltage=23.0, num_envs=2
+    )  # open-circuit voltage 22.8 V < 23.0 V
     esc = Esc(None, "/Vehicle/rotor", channel=0, bus_voltage=24.0, num_envs=2)
     esc.name = "rotor"
     loop = _make_loop(bat, esc, _LoadMotor(20.0, num_envs=2), _LoadController(1.0, num_envs=2), dt=0.1, num_envs=2)
@@ -566,7 +572,8 @@ def test_hover_drifts_down_as_pack_empties_and_altitude_controller_raises_comman
     pxr = pytest.importorskip("pxr")
     from nexus_uav._src.api.sim import Sim
     from nexus_uav._src.core.registry import Registry
-    from nexus_uav._src.vehicle.rotors import command_lines, rotors as read_rotors
+    from nexus_uav._src.vehicle.rotors import command_lines
+    from nexus_uav._src.vehicle.rotors import rotors as read_rotors
     from tests.usd import sensor_vehicle as sv
     from tests.vehicle import quad
 
@@ -592,7 +599,7 @@ def test_hover_drifts_down_as_pack_empties_and_altitude_controller_raises_comman
     omega_hover = np.sqrt((1.08 * 9.81 / 4.0) / declared[0].propeller["ct"]) * (2.0 * np.pi / 60.0)
     u_hover = float(np.clip(lines[0, 0] * omega_hover + lines[0, 1] * omega_hover**2 - lines[0, 2], 0.0, 1.0))
 
-    # Climb smoothly to z = 1.5 m under PID altitude hold, settle, then compare fixed hover throttle vs active hold.
+    # Climb smoothly to z = 1.5 m under altitude hold, settle, then compare fixed hover throttle against active hold.
     class _ClimbThenHover(Component):
         def __init__(self, *, hold_after: bool, fixed_u: float | None = None) -> None:
             self.hold_after = hold_after
@@ -691,7 +698,7 @@ def test_usd_two_batteries_explicit_bus_current_and_bus_voltage_subset_wiring(tm
             stage.GetPrimAtPath(r_path).GetRelationship("nexus:inputs:bus_voltage").SetTargets([pxr.Sdf.Path(bat_path)])
     stage.GetRootLayer().Save()
 
-    # assembly.elements() used by PID/MPC/policy assemblies also resolves authored two-pack connections cleanly.
+    # assembly.elements() used by example controllers also resolves authored two-pack connections cleanly.
     from nexus_uav._src.build.assembly import build_physics, build_scenario, elements
     from nexus_uav._src.physics.vehicle import VehicleUsd
 

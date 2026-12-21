@@ -44,7 +44,7 @@ from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_con
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
-from . import bind_serial_slots, checkout, parse_params
+from . import bind_serial_slots, checkout, has_declared_battery, parse_params
 from .instance import hil_free, offboard_free
 
 IMAGE = "nexus-px4-sitl"
@@ -145,6 +145,9 @@ class Px4Sitl(ContainerPeer):
             ``MAV_2``. The peer skips entries for inactive or not-wired peers.
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
+        has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true, sets
+            ``SIM_BAT_DRAIN=0`` unless ``params`` already overrides ``SIM_BAT_DRAIN``, disabling PX4's
+            synthetic ``battery_simulator`` so the simulated pack drives uORB ``battery_status``.
         clean: Whether the run starts clean: the start empties the store of the airframe and the instance, so PX4
             boots with no parameter and no mission an earlier run stored.
         **run: The run's other values, which the peer needs none of.
@@ -160,6 +163,11 @@ class Px4Sitl(ContainerPeer):
     clock = "stepped"
     stop_grace = STOP_GRACE_S
 
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the PX4 SITL peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return super().from_usd(ctx, {**attrs, "has_battery": has_declared_battery(ctx.stage)})
+
     def __init__(
         self,
         *,
@@ -171,6 +179,7 @@ class Px4Sitl(ContainerPeer):
         serial_slots: Sequence[str] = (),
         clean: bool = False,
         params: Sequence[str] = (),
+        has_battery: bool = False,
         **run,
     ) -> None:
         if not airframe:
@@ -192,6 +201,8 @@ class Px4Sitl(ContainerPeer):
         self.serial = dict(self.serial_slots.values())
         self.clean = clean
         self.params = parse_params(params)
+        if has_battery and "SIM_BAT_DRAIN" not in self.params:
+            self.params["SIM_BAT_DRAIN"] = "0"
 
     def start(self) -> None:
         """Fetch the PX4 tree, then build the image and the tree if this machine lacks them, then start

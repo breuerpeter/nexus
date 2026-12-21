@@ -3,8 +3,8 @@
 Sums the bus currents every connected Electronic Speed Controller (ESC) draws, advances Newton's
 circuit battery model (open-circuit voltage table, internal resistance, coulomb
 counting, and undervoltage/empty cutoffs), and publishes the settled ``bus_voltage``,
-``pack_current``, and ``state_of_charge`` signals on the device so CUDA graphs replay the full
-propulsion-plus-battery loop with zero host sync.
+``pack_current``, ``state_of_charge``, and ``discharged_mah`` signals on the device so CUDA graphs
+replay the full propulsion-plus-battery loop with zero host sync.
 """
 
 from __future__ import annotations
@@ -36,11 +36,13 @@ def _accum_1d(src: wp.array(dtype=float), dst: wp.array(dtype=float)):  # ty: ig
 def _commit_battery_state(
     next_soc: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     next_cutoff: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
+    capacity_mah: wp.float64,
     cur_soc: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     cur_cutoff: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     bus_voltage: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
     pack_current: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
     soc_out: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
+    discharged_mah: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
 ):
     """Commit double-buffered Newton battery state, enforce zero current on cutoff, and publish charge."""
     e = wp.tid()
@@ -54,6 +56,7 @@ def _commit_battery_state(
     else:
         bus_voltage[e] = wp.max(bus_voltage[e], 0.0)
     soc_out[e] = wp.float32(s)
+    discharged_mah[e] = wp.float32(wp.max(wp.float64(1.0) - s, wp.float64(0.0)) * capacity_mah)
 
 
 @wp.kernel
@@ -82,14 +85,17 @@ def _reset_battery_outputs(
     env_ids: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     initial_soc: wp.float32,
     initial_voltage: wp.float32,
+    initial_discharged_mah: wp.float32,
     bus_voltage: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
     pack_current: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
     soc_out: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
+    discharged_mah: wp.array(dtype=wp.float32),  # ty: ignore[invalid-type-form]
 ):
     e = env_ids[wp.tid()]
     bus_voltage[e] = initial_voltage
     pack_current[e] = 0.0
     soc_out[e] = initial_soc
+    discharged_mah[e] = initial_discharged_mah
 
 
 def _as_float(path: str, name: str, value: Any) -> float:
@@ -125,7 +131,7 @@ class Battery(Component):
 
     Reads the ``bus_current`` list signal emitted by connected ESCs, integrates state of charge and
     terminal voltage ``V_bus = U_oc(soc) - R_int * I_bus`` per physics substep, and publishes
-    ``bus_voltage``, ``pack_current``, and ``state_of_charge``.
+    ``bus_voltage``, ``pack_current``, ``state_of_charge``, and ``discharged_mah``.
 
     Args:
         model: Finalized Newton model used to infer Warp device and ``world_count``.
@@ -220,6 +226,8 @@ class Battery(Component):
         else:
             self._initial_cutoff = int(PowerSupplyBattery.Cutoff.NONE)
             self._initial_voltage = ocv_init
+        self._capacity_mah = cap * 1000.0
+        self._initial_discharged_mah = max(1.0 - self._initial_soc, 0.0) * self._capacity_mah
 
         self.bus_currents = Signal("bus_current", list[wp.float32], shape=(self.num_envs,), default=())
         self.bus_voltage = Signal(
@@ -234,6 +242,12 @@ class Battery(Component):
             wp.float32,
             shape=(self.num_envs,),
             default=np.full((self.num_envs,), self._initial_soc, dtype=np.float32),
+        )
+        self.discharged_mah = Signal(
+            "discharged_mah",
+            wp.float32,
+            shape=(self.num_envs,),
+            default=np.full((self.num_envs,), self._initial_discharged_mah, dtype=np.float32),
         )
         if self._initial_cutoff != int(PowerSupplyBattery.Cutoff.NONE):
             self.on_reset()
@@ -262,11 +276,13 @@ class Battery(Component):
             inputs=(
                 self._state_next.state_of_charge,
                 self._state_next.cutoff,
+                wp.float64(self._capacity_mah),
                 self._state_cur.state_of_charge,
                 self._state_cur.cutoff,
                 self.bus_voltage.buffer,
                 self.pack_current.buffer,
                 self.state_of_charge.buffer,
+                self.discharged_mah.buffer,
             ),
             device=self._device,
         )
@@ -295,7 +311,12 @@ class Battery(Component):
                 ),
                 device=self._device,
             )
-        if self.bus_voltage.buffer is None or self.pack_current.buffer is None or self.state_of_charge.buffer is None:
+        if (
+            self.bus_voltage.buffer is None
+            or self.pack_current.buffer is None
+            or self.state_of_charge.buffer is None
+            or self.discharged_mah.buffer is None
+        ):
             return
         out_device = self.bus_voltage.buffer.device
         out_ids = ids if out_device == ids.device else as_env_ids(ids, device=out_device)
@@ -306,9 +327,11 @@ class Battery(Component):
                 out_ids,
                 wp.float32(self._initial_soc),
                 wp.float32(self._initial_voltage),
+                wp.float32(self._initial_discharged_mah),
                 self.bus_voltage.buffer,
                 self.pack_current.buffer,
                 self.state_of_charge.buffer,
+                self.discharged_mah.buffer,
             ),
             device=out_device,
         )
@@ -321,7 +344,7 @@ class Battery(Component):
                 "device",
                 lambda tick: self._step(tick.dt),
                 reads=(self.bus_currents,),
-                writes=(self.bus_voltage, self.pack_current, self.state_of_charge),
+                writes=(self.bus_voltage, self.pack_current, self.state_of_charge, self.discharged_mah),
             )
         ]
 

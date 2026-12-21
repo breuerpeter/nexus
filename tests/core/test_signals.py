@@ -565,7 +565,10 @@ def test_writer_default_takes_precedence_over_reader_default_at_wiring():
     r_host = _DefaultReader(Signal("tag", str, default="from_reader"))
     peer = _FakePeer()
     peer_in = PeerInputs(peer, {"tag": [w_host.sig]})
-    wire([Bound(s, c, "command") for c in (w_host, r_host) for s in c.stages()] + [Bound(s, peer_in, "link") for s in peer_in.stages()])
+    wire(
+        [Bound(s, c, "command") for c in (w_host, r_host) for s in c.stages()]
+        + [Bound(s, peer_in, "link") for s in peer_in.stages()]
+    )
     assert r_host.sig.read() == "from_writer"
     assert w_host.sig.buffer.writes == 0
     # PeerInputs must not deliver a seeded default placeholder before the writer emits a real sample.
