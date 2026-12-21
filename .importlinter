@@ -175,9 +175,15 @@ forbidden_modules =
     nexus_uav._src.vehicle.controllers.px4
     nexus_uav._src.vehicle.controllers.px4.**
     nexus_uav.px4
+    docker
+    boto3
     newton
     warp
     pymavlink
     rerun
     ovrtx
     torch
+ignore_imports =
+    ; On-demand lazy imports inside functions only (verified import-free at module load by tests/api/test_sdk.py).
+    nexus_uav._src.peers.containers -> docker
+    nexus_uav._src.assets.resolver -> boto3

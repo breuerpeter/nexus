@@ -308,6 +308,40 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
     after_cancel.start()
     after_cancel.stop()
 
+    # 7. Calling stop() while ready() runs raises RunError instead of AttributeError and keeps log claim until exit.
+    ready_entered = threading.Event()
+    ready_release = threading.Event()
+
+    class _SlowReadyPeer(_ScriptPeer):
+        def ready(self) -> bool:
+            ready_entered.set()
+            ready_release.wait(timeout=5.0)
+            return True
+
+    ready_peer = _SlowReadyPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_ready_cancel")
+    ready_errs: list[BaseException] = []
+
+    def _run_ready_cancel() -> None:
+        try:
+            ready_peer.start()
+        except BaseException as exc:
+            ready_errs.append(exc)
+
+    rt = threading.Thread(target=_run_ready_cancel)
+    rt.start()
+    try:
+        assert ready_entered.wait(timeout=2.0)
+        ready_peer.stop()
+        # Rival stays blocked while start() is still unwinding ready().
+        rival_ready = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_ready_cancel")
+        with pytest.raises(RunError, match="already in use"):
+            rival_ready.start()
+    finally:
+        ready_release.set()
+        rt.join(timeout=5.0)
+    assert len(ready_errs) == 1 and isinstance(ready_errs[0], RunError)
+    assert not ready_peer.alive()
+
     # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
     fail_peer = _ScriptPeer(
         "import time; time.sleep(30)",
