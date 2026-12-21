@@ -47,8 +47,9 @@ _LAZY_EXPORTS = {
     # Recording sink contract and the built-in Rerun sink.
     "RecordingSink": "nexus_uav._src.core.sink",
     "RerunRecordingSink": "nexus_uav._src.logging",
-    # CPU synthetic camera stand-in in the sensor role.
+    # CPU synthetic camera stand-in and Newton SensorCamera ray-traced adapter in the sensor role.
     "TestCameraSensor": "nexus_uav._src.vehicle.sensors.test_camera",
+    "WarpCameraSensor": "nexus_uav._src.vehicle.sensors.warp_camera",
     # Unified batched multirotor propulsion (ESC + motor + propeller).
     "RotorPropulsion": "nexus_uav._src.vehicle.propulsion",
     # The signal value types a component reads or writes: the tick's time, the estimate, the setpoints
@@ -100,6 +101,7 @@ __all__ = [
     "Stage",
     "TestCameraSensor",
     "Tick",
+    "WarpCameraSensor",
     "Waypoints",
     "ensure_image",
     "logger",
@@ -147,6 +149,7 @@ if TYPE_CHECKING:
     from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
     from nexus_uav._src.vehicle.propulsion import RotorPropulsion
     from nexus_uav._src.vehicle.sensors.test_camera import TestCameraSensor
+    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
 
 
 def __getattr__(name: str):
