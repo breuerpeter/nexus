@@ -353,36 +353,58 @@ def test_link_fault_relay_defers_half_close_while_cut_and_bounds_restore_drain()
     finally:
         backlog_server.close()
 
-    # 3. Sustained UDP flood while cut doesn't block restore() indefinitely.
+    # 3. Deterministic continuously readable datagram source doesn't hang restore(), verified via bounded join.
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     server.bind(("127.0.0.1", 0))
-    stop_flood = threading.Event()
     try:
         with LinkFaultRelay.udp(server.getsockname()) as relay:
-            assert relay.local_addr is not None
             relay.cut()
-            sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            reads = {"n": 0}
 
-            def _flood() -> None:
-                while not stop_flood.is_set():
-                    try:
-                        sender.sendto(b"flood", relay.local_addr)
-                    except OSError:
-                        return
+            def _infinite_reader() -> tuple[bytes, object]:
+                reads["n"] += 1
+                return b"flood", ("127.0.0.1", 9999)
 
-            flood_thread = threading.Thread(target=_flood, daemon=True)
-            flood_thread.start()
-            try:
-                time.sleep(0.02)
-                t0 = time.monotonic()
-                relay.restore()
-                assert time.monotonic() - t0 < 2.0
-            finally:
-                stop_flood.set()
-                flood_thread.join(timeout=2.0)
-                sender.close()
+            with relay._lock:
+                assert relay._readers is not None
+                relay._readers = (_infinite_reader, relay._readers[1])
+
+            restore_thread = threading.Thread(target=relay.restore, daemon=True)
+            restore_thread.start()
+            restore_thread.join(timeout=2.0)
+            if restore_thread.is_alive():
+                relay.stop()
+                restore_thread.join(timeout=2.0)
+                pytest.fail("restore() hung under a continuously readable datagram source")
+            assert reads["n"] > 0
+            assert not relay.is_cut
     finally:
         server.close()
+
+    # 3b. A large (> 256 KiB) cut-period byte-stream backlog drains via FIONREAD before restore() resumes.
+    s_app, s_relay = socket.socketpair()
+    t_relay, t_app = socket.socketpair()
+    try:
+        s_app.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 524288)
+        s_relay.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+        t_app.settimeout(2.0)
+        with LinkFaultRelay(s_relay, t_relay) as relay:
+            relay.cut()
+            # Stop the worker momentarily from draining s_relay so > 256 KiB sits in s_relay's receive buffer.
+            written_total = 0
+            s_app.settimeout(0.05)
+            try:
+                while written_total < 400_000:
+                    written_total += s_app.send(b"S" * 32768)
+            except TimeoutError:
+                pass
+            s_app.settimeout(2.0)
+            relay.restore()
+            s_app.sendall(b"AFTER-BIG-STREAM")
+            assert t_app.recv(64) == b"AFTER-BIG-STREAM"
+    finally:
+        for sock in (s_app, s_relay, t_relay, t_app):
+            sock.close()
 
     # 4. Reattaching an overlapping blocking socket after end-of-file keeps it nonblocking and restores on stop().
     a1, b1 = socket.socketpair()

@@ -7,12 +7,15 @@ and packet drops.
 
 from __future__ import annotations
 
+import array
+import fcntl
 import heapq
 import math
 import os
 import random
 import select
 import socket
+import termios
 import threading
 import time
 from collections import deque
@@ -211,7 +214,7 @@ class LinkFaultRelay:
             self._last_due = [0.0, 0.0]
 
     def restore(self) -> None:
-        """Discard queued cut-period input up to each endpoint's receive-buffer capacity and resume forwarding."""
+        """Discard queued cut-period input from both endpoints (bounded) and resume forwarding."""
         with self._lock:
             if self._cut and self._readers is not None:
                 for src in (0, 1):
@@ -233,17 +236,28 @@ class LinkFaultRelay:
                         if self._stream and not data:
                             self._eof[src] = True
                             break
-                        drained += max(len(data), _MIN_DGRAM_BUDGET_STEP)
+                        drained += len(data) if self._stream else max(len(data), _MIN_DGRAM_BUDGET_STEP)
             self._cut = False
 
     def _drain_budget(self, src: int) -> int:
-        if self._handles is not None and isinstance(self._handles[src], socket.socket):
+        budget = _MIN_RESTORE_DRAIN_BUDGET
+        if self._handles is None:
+            return budget
+        handle = self._handles[src]
+        if isinstance(handle, socket.socket):
             try:
-                rcvbuf = int(self._handles[src].getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+                budget = max(budget, int(handle.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)))
             except OSError:
-                rcvbuf = 0
-            return max(rcvbuf, _MIN_RESTORE_DRAIN_BUDGET)
-        return _MIN_RESTORE_DRAIN_BUDGET
+                pass
+        if self._stream:
+            fd = handle if isinstance(handle, int) else handle.fileno()
+            try:
+                queued = array.array("i", [0])
+                fcntl.ioctl(fd, termios.FIONREAD, queued)
+                budget = max(budget, int(queued[0]))
+            except OSError:
+                pass
+        return budget
 
     def set_delay_ms(self, ms: float) -> None:
         """Set one-way propagation delay in milliseconds.
@@ -491,7 +505,6 @@ class LinkFaultRelay:
         stream: bool,
     ) -> tuple[float, bool]:
         now = time.monotonic()
-        shutdown_targets: list[socket.socket] = []
         with self._lock:
             while self._queue and self._queue[0][0] <= now:
                 _, _, dst, data, target = heapq.heappop(self._queue)
@@ -551,7 +564,10 @@ class LinkFaultRelay:
                         ):
                             self._shutdown_sent[dst] = True
                             if isinstance(handles[dst], socket.socket):
-                                shutdown_targets.append(handles[dst])
+                                try:
+                                    handles[dst].shutdown(socket.SHUT_WR)
+                                except OSError:
+                                    pass
                 done = (
                     not self._cut
                     and self._eof[0]
@@ -568,11 +584,6 @@ class LinkFaultRelay:
             else:
                 timeout = _IDLE_POLL_S
 
-        for sock in shutdown_targets:
-            try:
-                sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
         return timeout, done
 
 

@@ -67,6 +67,7 @@ class ProcessPeer(Peer):
         self.log_path = self.dir / "console.log"
         self._proc: subprocess.Popen[bytes] | None = None
         self._claimed_log: Path | None = None
+        self._starting = False
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -116,8 +117,6 @@ class ProcessPeer(Peer):
                 or readiness exceeded :attr:`start_timeout`. The error message names ``log_path``.
         """
         label = self.name or type(self).__name__
-        if self.alive():
-            raise RuntimeError(f"{label} is already running")
         start_timeout = _check_timing("start_timeout", self.start_timeout)
         poll_interval = _check_timing("ready_poll_interval", self.ready_poll_interval, strictly_positive=True)
         _check_timing("stop_grace", self.stop_grace)
@@ -132,11 +131,14 @@ class ProcessPeer(Peer):
         self.dir.mkdir(parents=True, exist_ok=True)
         log_key = self.log_path.resolve()
         with _ACTIVE_LOGS_LOCK:
+            if self._starting or self.alive():
+                raise RuntimeError(f"{label} is already running")
             owner = _ACTIVE_LOGS.get(log_key)
-            if owner is not None and owner is not self and owner.alive():
+            if owner is not None and owner is not self and (owner._starting or owner.alive()):
                 raise RunError(f"{label} log destination {self.log_path} is already in use by another running peer")
             _ACTIVE_LOGS[log_key] = self
             self._claimed_log = log_key
+            self._starting = True
 
         try:
             kwargs = dict(self.popen_kwargs())
@@ -170,10 +172,17 @@ class ProcessPeer(Peer):
                 except subprocess.TimeoutExpired:
                     continue
                 raise RunError(f"{label} exited with code {rc} before becoming ready; see {self.log_path}")
-        except BaseException:
-            self.stop()
-            self._release_log_claim()
+        except BaseException as exc:
+            try:
+                self.stop()
+            except Exception as stop_exc:
+                exc.add_note(
+                    f"cleanup stop() also failed ({type(stop_exc).__name__}: {stop_exc}); child handle kept for retry"
+                )
             raise
+        finally:
+            with _ACTIVE_LOGS_LOCK:
+                self._starting = False
 
     def alive(self) -> bool:
         """Return whether the subprocess is still running, without blocking."""

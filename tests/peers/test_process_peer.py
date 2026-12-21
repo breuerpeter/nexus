@@ -195,6 +195,64 @@ def test_process_peer_stop_falls_back_to_kill_context_exit_retry_and_log_conflic
     assert not retry_peer.alive()
     assert retry_proc.poll() is not None
 
+    # 5. Concurrent startup reserves log_path before Popen returns, rejecting competing starts on same or rival peer.
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _PausedStartPeer(_ScriptPeer):
+        def popen_kwargs(self):
+            entered.set()
+            release.wait(timeout=5.0)
+            return {}
+
+    first = _PausedStartPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_race")
+    rival = _ScriptPeer("import time; time.sleep(30)", log_dir=tmp_path / "run_race")
+    err_holder: list[BaseException] = []
+
+    def _run_first() -> None:
+        try:
+            first.start()
+        except BaseException as exc:
+            err_holder.append(exc)
+
+    t = threading.Thread(target=_run_first)
+    t.start()
+    try:
+        assert entered.wait(timeout=2.0)
+        with pytest.raises(RuntimeError, match="already running"):
+            first.start()
+        with pytest.raises(RunError, match="already in use"):
+            rival.start()
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+        first.stop()
+    assert err_holder == []
+
+    # 6. If cleanup stop() raises during a startup failure, the original RunError propagates with a note and keeps _proc.
+    fail_peer = _ScriptPeer(
+        "import time; time.sleep(30)",
+        log_dir=tmp_path / "run_fail_reap",
+        ready_file=tmp_path / "never_exists.flag",
+        start_timeout=0.05,
+        stop_grace=0.05,
+    )
+    orig_stop = fail_peer.stop
+
+    def _failing_stop() -> None:
+        raise subprocess.TimeoutExpired(cmd="worker", timeout=0.05)
+
+    monkeypatch.setattr(fail_peer, "stop", _failing_stop)
+    with pytest.raises(RunError, match="did not become ready") as exc_info:
+        fail_peer.start()
+    assert any("cleanup stop() also failed" in note for note in getattr(exc_info.value, "__notes__", ()))
+    assert fail_peer._proc is not None and fail_peer.alive()
+    monkeypatch.setattr(fail_peer, "stop", orig_stop)
+    fail_peer.stop()
+    assert not fail_peer.alive()
+
 
 def test_process_peer_rejects_empty_command_string_command_and_invalid_timings(tmp_path):
     """An empty command, bare string command, or invalid timing raises before spawning."""
