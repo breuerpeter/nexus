@@ -165,6 +165,11 @@ class Component:
     def ports(self) -> Mapping[str, dict]:
         """The links the component knows of that leave the run, by name, each to the address a script opens its
         client on, which the run's port map, ``Sim.ports``, lists. Empty by default.
+
+        Entries carry ``protocol`` (``"tcp"`` or ``"udp"``) and ``port``. Optional keys control fault proxying:
+        ``faultable`` (defaults to ``True`` for TCP/UDP entries), ``direction`` (set ``"push"`` when the peer
+        pushes User Datagram Protocol (UDP) datagrams to ``port`` and the client binds the published port),
+        ``host`` (bind address), and ``peer_host`` (expected peer IP address).
         """
         return {}
 

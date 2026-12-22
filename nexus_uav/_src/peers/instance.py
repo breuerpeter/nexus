@@ -21,6 +21,7 @@ from typing import IO, Literal
 
 from nexus_uav._src.core.locks import (
     _is_trusted_system_symlink,
+    is_push_port_claimed,
     lock_dir,
     open_lock_dir,
     open_lock_in,
@@ -52,6 +53,8 @@ def port_free(host: str, port: int, *, proto: Literal["tcp", "udp"] = "tcp") -> 
     if proto == "tcp":
         kind = socket.SOCK_STREAM
     elif proto == "udp":
+        if is_push_port_claimed(port):
+            return False
         kind = socket.SOCK_DGRAM
     else:
         raise ValueError(f"unsupported protocol {proto!r}; expected 'tcp' or 'udp'")

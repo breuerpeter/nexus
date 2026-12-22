@@ -422,8 +422,9 @@ class Sim:
         signal to ``value``). Plant body and joint outputs and the clock stay unfaulted so the
         recording preserves ground truth.
 
-        Link modes (for serial links or peer relays) are ``"ok"`` (clear), ``"off"`` (drop all
-        traffic), and ``"degrade"`` (apply ``delay_ms``, datagram ``loss``, or ``rate_kbps``).
+        Link modes (for serial links, peer relays, and proxied ``sim.ports`` links) are ``"ok"``
+        (clear), ``"off"`` (drop all traffic), and ``"degrade"`` (apply ``delay_ms``, datagram
+        ``loss``, or ``rate_kbps``).
 
         Args:
             path: Signal path below the run root, as :meth:`read` takes it, or a faultable link name.
