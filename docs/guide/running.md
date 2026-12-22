@@ -20,8 +20,10 @@ and hands it its ports, see [PX4 as a peer](#px4-as-a-peer).
   with `rerun-sdk`, so you need no separate Rerun install.
 - QGroundControl installed, with **Virtual Joystick** enabled under
   `Application Settings` → `General` → `Virtual Joystick`.
-- Docker. The first PX4 run on a machine builds the small `px4-sitl` image from the Dockerfile
-  the package ships, and fetches and builds the PX4 tree, see [PX4 as a peer](#px4-as-a-peer).
+- Docker, the Linux default, or a native host PX4 build toolchain, the macOS default. On Linux, the
+  first container run builds the small `px4-sitl` image from the Dockerfile the package ships and
+  fetches and builds the PX4 tree. On macOS, or on Linux with `NEXUS_PX4_BACKEND=native`, the peer
+  builds and runs PX4 directly on the host with no container runtime, see [PX4 as a peer](#px4-as-a-peer).
 - For a vehicle with a camera or lidar: an NVIDIA GPU with RTX and the extra `nexus-uav[rtx]`. See
   [RTX cameras and lidar](#rtx-cameras-and-lidar).
 
@@ -205,9 +207,18 @@ that names no peer fails the run, and so does a pin not in its peer's form. The 
 each peer's pin under `peers`, with the file, the variable, or `"launch"` it came from, and for a
 checkout its checked-out commit.
 
-**The image.** The first run builds the `px4-sitl` image, the PX4 build toolchain, from the
-Dockerfile the package ships, and tags it with a hash of that folder. An update rebuilds it only
-when the Dockerfile changes.
+**The image and native host backend.** `NEXUS_PX4_BACKEND` selects how the peer runs PX4: `auto`,
+the default, `docker`, or `native`. Under `auto`, macOS runs natively on the host through
+`ProcessPeer` and Linux runs in a Docker container.
+
+- On the `docker` backend, the first run builds the `px4-sitl` toolchain image from the Dockerfile the
+  package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
+- On the `native` backend, the peer runs `make px4_sitl_default` directly on the host, stages a
+  per-run startup overlay under `px4_sitl/etc`, and launches `build/px4_sitl_default/bin/px4` with no
+  container runtime. Native builds need `make`, `cmake`, `ninja`, a C++ compiler toolchain, and PX4's
+  Python build packages (`empy`, `jinja2`, `future`, `jsonschema`, `kconfiglib`, `lark`,
+  `pyros-genmsg`, and `pyyaml`) on the host `PATH`. Switching between container and native builds on
+  one checkout clears stale foreign build output before rebuilding.
 
 **A script in a container.** The daemon that starts PX4 reads each folder the PX4 container mounts
 on its own host. Take a script that runs in a container of its own and starts PX4 on the host's

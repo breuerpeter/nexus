@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import platform as platform_mod
 import stat
 import subprocess
 import sys
@@ -17,9 +19,11 @@ from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.px4_sitl import native, runner
 from nexus_uav._src.peers.px4_sitl.native import (
     BACKEND_ENV,
+    HOST_STAMP_NAME,
     NativePx4Process,
     build_native,
     native_lock_free,
+    prepare_work_dir,
     resolve_backend,
 )
 from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl, build
@@ -71,6 +75,16 @@ def _peer(tree: Path, log_dir: Path, **kw: object) -> Px4Sitl:
     return Px4Sitl(airframe="astro_max", pin=pin, log_dir=log_dir, backend="native", **kw)  # type: ignore[arg-type]
 
 
+def _hold_lock(lock_file: Path) -> subprocess.Popen[str]:
+    script = (
+        f"import fcntl, time; f = open({str(lock_file)!r}, 'a+'); "
+        "fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB); print('locked', flush=True); time.sleep(30)"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout is not None and proc.stdout.readline().strip() == "locked"
+    return proc
+
+
 def test_resolve_backend_defaults_overrides_and_rejects_invalid(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -105,13 +119,15 @@ def test_resolve_backend_defaults_overrides_and_rejects_invalid(
         )
 
 
-def test_native_etc_staging_overlays_params_battery_and_serial_ptys(
+def test_native_etc_staging_overlays_params_battery_serial_and_scrubs_px4_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Staging symlinks untouched startup entries and writes filtered scripts plus direct host pseudo-terminal paths."""
+    """Staging symlinks untouched startup entries, scrubs ambient ``PX4_*`` vars, and writes host pseudo-terminals."""
     _forbid_docker(monkeypatch)
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("PX4_SIM_MODEL", "leaked_model")
+    monkeypatch.setenv("PX4_NET_INTERFACE", "eth9")
+    monkeypatch.setenv("PX4_ESTIMATOR", "ekf2")
     monkeypatch.setenv("PX4_PARAM_STALE", "999")
     tree = _make_fake_tree(tmp_path / "px4", script="#!/bin/sh\nexit 0\n", with_params_hook=True)
     peer = _peer(
@@ -152,7 +168,7 @@ def test_native_etc_staging_overlays_params_battery_and_serial_ptys(
         str(AGENT_PORT + 2),
         "px4_2",
     )
-    assert "PX4_PARAM_STALE" not in env and "PX4_PARAM_MAV_1_MODE" not in env
+    assert not ({"PX4_PARAM_STALE", "PX4_PARAM_MAV_1_MODE", "PX4_NET_INTERFACE", "PX4_ESTIMATOR"} & env.keys())
 
     # Newer trees lacking px4-rc.params receive parameters through PX4_PARAM_* environment variables instead.
     modern_tree = _make_fake_tree(tmp_path / "px4_modern", script="#!/bin/sh\nexit 0\n", with_params_hook=False)
@@ -167,7 +183,9 @@ def test_native_etc_staging_overlays_params_battery_and_serial_ptys(
 def test_native_lifecycle_artifacts_ulog_and_stop_idempotency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Native start, alive, confirm_alive, ULog artifact discovery, console capture, and idempotent stop work."""
     _forbid_docker(monkeypatch)
+    monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("PX4_NET_INTERFACE", "eth9")
     dump_path = tmp_path / "invocation.json"
     fake_px4 = (
         f"#!{sys.executable}\n"
@@ -177,7 +195,8 @@ def test_native_lifecycle_artifacts_ulog_and_stop_idempotency(monkeypatch: pytes
         "signal.signal(signal.SIGTERM, stop)\n"
         f"pathlib.Path({str(dump_path)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'cwd': os.getcwd(), "
         "'model': os.environ.get('PX4_SIM_MODEL'), 'host': os.environ.get('PX4_SIM_HOSTNAME'), "
-        "'dds_port': os.environ.get('PX4_UXRCE_DDS_PORT'), 'dds_ns': os.environ.get('PX4_UXRCE_DDS_NS')}))\n"
+        "'dds_port': os.environ.get('PX4_UXRCE_DDS_PORT'), 'dds_ns': os.environ.get('PX4_UXRCE_DDS_NS'), "
+        "'net_if': os.environ.get('PX4_NET_INTERFACE')}))\n"
         "ulog = pathlib.Path('fs/log/2026-12-22/12_00_00.ulg')\n"
         "ulog.parent.mkdir(parents=True, exist_ok=True)\n"
         "ulog.write_bytes(b'ULog-native')\n"
@@ -198,11 +217,12 @@ def test_native_lifecycle_artifacts_ulog_and_stop_idempotency(monkeypatch: pytes
         work = (tmp_path / "cache/px4_sitl/store/astro_max/1").resolve()
         assert info["argv"] == ["-i", "1", "-d", "-w", str(work), str((peer.dir / "etc").resolve())]
         assert Path(info["cwd"]).resolve() == work
-        assert (info["model"], info["host"], info["dds_port"], info["dds_ns"]) == (
+        assert (info["model"], info["host"], info["dds_port"], info["dds_ns"], info["net_if"]) == (
             "none_astro_max",
             "127.0.0.1",
             str(AGENT_PORT + 1),
             "px4_1",
+            None,
         )
     finally:
         peer.stop()
@@ -218,6 +238,7 @@ def test_native_lifecycle_artifacts_ulog_and_stop_idempotency(monkeypatch: pytes
 def test_native_early_exit_detection_and_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Native runs detect early crashes both during startup and after launch and surface PX4 error lines."""
     _forbid_docker(monkeypatch)
+    monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     delayed = f'#!{sys.executable}\nimport sys, time\ntime.sleep(0.1)\nprint("ERROR [init] Unknown model none_missing", flush=True)\nsys.exit(1)\n'
     peer = _peer(_make_fake_tree(tmp_path / "px4_delayed", script=delayed), tmp_path / "run_delayed", instance=0)
@@ -239,11 +260,12 @@ def test_native_early_exit_detection_and_errors(monkeypatch: pytest.MonkeyPatch,
     assert not fast_peer.alive()
 
 
-def test_native_clean_flag_and_stale_symlinks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """``clean=False`` preserves stored state while clearing stale links; ``clean=True`` wipes the store."""
+def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Work staging honors ``clean``, blocks storage-root escapes, and refuses deleting non-empty log folders."""
     _forbid_docker(monkeypatch)
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     tree = _make_fake_tree(tmp_path / "px4", script="#!/bin/sh\nexit 0\n")
+
     first = _peer(tree, tmp_path / "run1", instance=0, clean=False)
     work1, _, _ = first._stage_native(tree)
     stored = work1 / "fs/parameters.bson"
@@ -262,53 +284,170 @@ def test_native_clean_flag_and_stale_symlinks(monkeypatch: pytest.MonkeyPatch, t
     work3, _, _ = third._stage_native(tree)
     assert work3 == work1 and not stored.exists() and (work3 / "fs/log").resolve() == third.dir.resolve()
 
+    # Reject absolute or escaping storage roots before touching the filesystem.
+    guarded = tmp_path / "guarded_work"
+    guarded.mkdir()
+    keep_file = guarded / "keep.txt"
+    keep_file.write_text("keep")
+    for bad_root in ("/var", "../../escape", "fs/../../escape"):
+        with pytest.raises(ValueError, match="storage root"):
+            prepare_work_dir(guarded, log_dir=tmp_path / "bad_log", storage_root=bad_root, clean=True)
+    assert keep_file.read_text() == "keep"
 
-def test_native_build_prebuilt_and_makefile_invocation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Native build skips ``make`` for a prebuilt binary, invokes ``make px4_sitl_default`` when missing, and checks errors."""
+    # Replace an empty log dir (such as a Docker bind mount point), and refuse a non-empty dir or file.
+    empty_log = guarded / "fs/log"
+    empty_log.mkdir(parents=True)
+    prepare_work_dir(guarded, log_dir=tmp_path / "log_ok", storage_root="./fs", clean=False)
+    assert empty_log.is_symlink()
+    empty_log.unlink()
+    empty_log.mkdir(parents=True)
+    precious = empty_log / "keep.ulg"
+    precious.write_bytes(b"precious")
+    with pytest.raises(RuntimeError, match="non-empty"):
+        prepare_work_dir(guarded, log_dir=tmp_path / "log_refused", storage_root="./fs", clean=False)
+    assert precious.read_bytes() == b"precious"
+
+
+def test_native_build_prebuilt_incremental_and_foreign_clean(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Prebuilt-only skips ``make``; source checkouts rebuild incrementally and wipe foreign/unstamped build dirs."""
     _forbid_docker(monkeypatch)
+    monkeypatch.setenv("PX4_NET_INTERFACE", "eth9")
+
+    # 1. Prebuilt-only tree (no Makefile) reuses executable bin/px4 without invoking make.
     prebuilt = _make_fake_tree(tmp_path / "prebuilt", script="#!/bin/sh\nexit 0\n")
     calls: list[list[str]] = []
     monkeypatch.setattr(native.subprocess, "run", lambda cmd, **kw: calls.append(list(cmd)))
     build(prebuilt, backend="native")
     assert calls == []
 
+    # 2. Missing tree (no Makefile and no bin/px4) raises RuntimeError.
     missing = tmp_path / "missing"
     missing.mkdir()
     with pytest.raises(RuntimeError, match="no PX4 tree"):
         build_native(missing)
 
-    unbuilt = tmp_path / "unbuilt"
-    unbuilt.mkdir()
-    (unbuilt / "Makefile").write_text("px4_sitl_default:\n")
-    seen_env: dict[str, str] = {}
+    # 3. Source checkout with unstamped foreign build dir clears it before invoking make and writes the host stamp.
+    checkout_tree = _make_fake_tree(tmp_path / "checkout", script="#!/bin/sh\nexit 0\n")
+    (checkout_tree / "Makefile").write_text("px4_sitl_default:\n")
+    foreign_marker = checkout_tree / "build/px4_sitl_default/foreign_docker.txt"
+    foreign_marker.write_text("from-docker")
+    make_calls: list[tuple[bool, dict[str, str]]] = []
 
     def fake_make(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
-        assert cmd == ["make", "px4_sitl_default"] and cwd == unbuilt and check is False
-        seen_env.update(env)
-        _make_executable(unbuilt / "build/px4_sitl_default/bin/px4", "#!/bin/sh\nexit 0\n")
+        assert cmd == ["make", "px4_sitl_default"] and cwd == checkout_tree and check is False
+        make_calls.append((foreign_marker.exists(), dict(env)))
+        _make_executable(checkout_tree / "build/px4_sitl_default/bin/px4", "#!/bin/sh\nexit 0\n")
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(native.subprocess, "run", fake_make)
-    assert build_native(unbuilt) == unbuilt / "build/px4_sitl_default/bin/px4" and seen_env["NO_PX4_CONTAINERS"] == "1"
+    produced = build_native(checkout_tree)
+    stamp = checkout_tree / "build/px4_sitl_default" / HOST_STAMP_NAME
+    expected_stamp = f"{sys.platform}:{platform_mod.machine()}:{checkout_tree.resolve()}"
+    assert produced == checkout_tree / "build/px4_sitl_default/bin/px4"
+    assert stamp.read_text().strip() == expected_stamp
+    assert len(make_calls) == 1 and make_calls[0][0] is False  # build_native wiped the foreign dir before make
+    assert make_calls[0][1]["NO_PX4_CONTAINERS"] == "1" and "PX4_NET_INTERFACE" not in make_calls[0][1]
+
+    # 4. A later run on the stamped source checkout still invokes incremental make without wiping build dir.
+    incremental_marker = checkout_tree / "build/px4_sitl_default/incremental.o"
+    incremental_marker.write_text("obj")
+    build_native(checkout_tree)
+    assert len(make_calls) == 2 and incremental_marker.exists()
 
 
-def test_native_instance_free_checks_lock_without_docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """In native mode ``instance_free`` avoids Docker and detects a live child holding ``px4_lock-<instance>``."""
+def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Starting on a locked native instance raises before ``clean=True`` wipes its store (pre- and post-build)."""
     _forbid_docker(monkeypatch)
-    monkeypatch.setenv(BACKEND_ENV, "native")
-    for fn in ("hil_free", "offboard_free", "payload_free"):
-        monkeypatch.setattr(runner, fn, lambda instance: True)
-    lock_file = tmp_path / "px4_lock-7"
-    assert native_lock_free(7, lock_dir=tmp_path) and Px4Sitl.instance_free(7)
-    script = (
-        f"import fcntl, time; f = open({str(lock_file)!r}, 'a+'); "
-        "fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB); print('locked', flush=True); time.sleep(30)"
-    )
-    holder = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    monkeypatch.setattr(native, "LOCK_DIR", locks)
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    tree = _make_fake_tree(tmp_path / "px4", script="#!/bin/sh\nsleep 30\n")
+    store = tmp_path / "cache/px4_sitl/store/astro_max/4"
+    stored = store / "fs/parameters.bson"
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"live-instance-state")
+
+    holder = _hold_lock(locks / "px4_lock-4")
     try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "locked"
-        assert not native_lock_free(7, lock_dir=tmp_path)
+        peer = _peer(tree, tmp_path / "run_pre", instance=4, clean=True)
+        with pytest.raises(RuntimeError, match="instance 4 is in use"):
+            peer.start()
+        assert stored.read_bytes() == b"live-instance-state"
     finally:
         holder.terminate()
         holder.wait(timeout=5.0)
-    assert native_lock_free(7, lock_dir=tmp_path)
+
+    # Also verify the post-build recheck catches a lock acquired while build_native was running.
+    post_holder: list[subprocess.Popen[str]] = []
+
+    def build_while_lock_taken(t: Path) -> Path:
+        post_holder.append(_hold_lock(locks / "px4_lock-4"))
+        return t / "build/px4_sitl_default/bin/px4"
+
+    monkeypatch.setattr(native, "build_native", build_while_lock_taken)
+    try:
+        peer2 = _peer(tree, tmp_path / "run_post", instance=4, clean=True)
+        with pytest.raises(RuntimeError, match="instance 4 is in use"):
+            peer2.start()
+        assert stored.read_bytes() == b"live-instance-state"
+    finally:
+        for proc in post_holder:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+
+def test_native_instance_free_lock_permission_and_backend_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``instance_free`` isolates locks, treats unreadable lock files as busy, and honors instance ``backend``."""
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    monkeypatch.setattr(native, "LOCK_DIR", locks)
+    for fn in ("hil_free", "offboard_free", "payload_free"):
+        monkeypatch.setattr(runner, fn, lambda instance: True)
+
+    _forbid_docker(monkeypatch)
+    monkeypatch.setenv(BACKEND_ENV, "native")
+    assert Px4Sitl.instance_free(7) is True
+    holder = _hold_lock(locks / "px4_lock-7")
+    try:
+        assert Px4Sitl.instance_free(7) is False
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5.0)
+    assert Px4Sitl.instance_free(7) is True
+
+    # PermissionError opening an existing lock file must return False (never free).
+    monkeypatch.setattr(os, "open", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("denied")))
+    assert native_lock_free(7, lock_dir=locks) is False
+
+    # Instance-level instance_free honors explicit peer.backend regardless of env or platform.
+    monkeypatch.undo()
+    monkeypatch.setattr(native, "LOCK_DIR", locks)
+    for fn in ("hil_free", "offboard_free", "payload_free"):
+        monkeypatch.setattr(runner, fn, lambda instance: True)
+
+    monkeypatch.setenv(BACKEND_ENV, "docker")
+    _forbid_docker(monkeypatch)
+    native_peer = _peer(tmp_path, tmp_path / "run_native", instance=0)
+    assert native_peer.instance_free(7) is True
+
+    docker_calls: list[str] = []
+
+    class _Client:
+        class containers:
+            @staticmethod
+            def list(**kwargs: object) -> list[object]:
+                docker_calls.append("list")
+                return []
+
+    monkeypatch.setenv(BACKEND_ENV, "native")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(containers, "client", lambda: _Client())
+    docker_peer = Px4Sitl(
+        airframe="astro_max", pin=PeerPin(ref=str(tmp_path), source="t"), instance=0, log_dir=tmp_path, backend="docker"
+    )
+    assert docker_peer.instance_free(7) is True and docker_calls == ["list"]

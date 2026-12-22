@@ -9,7 +9,9 @@ of the pin tests and the network cut.
 """
 
 import os
+import re
 import select
+import shlex
 import socket
 import struct
 import threading
@@ -34,6 +36,7 @@ import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.peers.px4_sitl import GCS_PORT, checkout
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav._src.peers.px4_sitl.native import resolve_backend
 from nexus_uav.px4 import OffboardClient
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
@@ -65,6 +68,22 @@ def isolated_px4_store(tmp_path, monkeypatch):
 def _end(companion: type):
     """The path of the companion's end of its serial line `autopilot`, as the build handed it, or `None`."""
     return dict(companion.built[0].get("serial") or {}).get("autopilot") if companion.built else None
+
+
+def _expected_serial_devices(px4_log: str, names_by_slot: dict[int, str]) -> dict[int, str]:
+    """Return the serial device path PX4 logs per MAVLink slot on the active backend."""
+    if resolve_backend() != "native":
+        return {slot: f"/dev/serial/{name}" for slot, name in names_by_slot.items()}
+    airframes = Path(px4_log).parent / "etc/init.d-posix/airframes"
+    posts = sorted(airframes.glob("*_none_*.post"))
+    assert len(posts) == 1, f"expected one staged .post file under {airframes}, got {posts}"
+    devices: dict[int, str] = {}
+    for line in posts[0].read_text().splitlines():
+        if match := re.search(r"mavlink start -d (\S+) .*-m p:MAV_(\d+)_MODE", line):
+            dev = shlex.split(match.group(1))[0]
+            assert dev.startswith("/dev/") and not dev.startswith("/dev/serial/"), dev
+            devices[int(match.group(2))] = dev
+    return devices
 
 
 def _sensors() -> str:
@@ -285,13 +304,15 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
             mav_1_mode = end.params.get("MAV_1_MODE")
         finally:
             end.close()
-        console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+        px4_log = sim.artifacts()["px4_log"]
+        console = Path(px4_log).read_text(errors="replace")
+        devices = _expected_serial_devices(px4_log, {1: "Companion"})
 
     assert end.error is None
     assert offboard_connected
     assert mav_1_mode == 2
     assert "remote port 14550" not in console
-    assert "mode: Onboard, data rate: 150000 B/s on /dev/serial/Companion @ 3000000B" in console
+    assert f"mode: Onboard, data rate: 150000 B/s on {devices[1]} @ 3000000B" in console
 
 
 @pytest.mark.px4_sitl
@@ -375,11 +396,13 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
         finally:
             for end in ends:
                 end.close()
-        console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+        px4_log = sim.artifacts()["px4_log"]
+        console = Path(px4_log).read_text(errors="replace")
+        devices = _expected_serial_devices(px4_log, {1: "Companion", 2: "Radio"})
 
     assert [end.error for end in ends] == [None, None]
     assert offboard_connected
     assert heartbeats == [True, True], peers.built
     assert "remote port 14550" not in console
-    assert "mode: OnboardLowBandwidth, data rate: 50000 B/s on /dev/serial/Companion @ 3000000B" in console
-    assert "mode: Minimal, data rate: 20000 B/s on /dev/serial/Radio @ 3000000B" in console
+    assert f"mode: OnboardLowBandwidth, data rate: 50000 B/s on {devices[1]} @ 3000000B" in console
+    assert f"mode: Minimal, data rate: 20000 B/s on {devices[2]} @ 3000000B" in console

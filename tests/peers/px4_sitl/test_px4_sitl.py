@@ -67,6 +67,7 @@ def daemon(monkeypatch, tmp_path):
     """
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
     calls = _Calls()
 
     class Images:

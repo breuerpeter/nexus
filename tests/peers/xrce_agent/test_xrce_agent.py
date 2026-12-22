@@ -19,6 +19,7 @@ def daemon(monkeypatch, tmp_path):
     names they removed. Home is a test folder, so a start empties no real instance's store.
     """
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
     runs, removed = [], []
 
     class Container:

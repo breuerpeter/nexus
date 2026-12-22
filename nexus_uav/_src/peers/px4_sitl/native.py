@@ -6,9 +6,9 @@ supporting Apple Silicon macOS and container-free Linux hosts.
 
 from __future__ import annotations
 
-import errno
 import fcntl
 import os
+import platform as platform_mod
 import shutil
 import subprocess
 import sys
@@ -25,17 +25,8 @@ from . import checkout
 Backend = Literal["docker", "native"]
 BACKEND_ENV = "NEXUS_PX4_BACKEND"
 BACKENDS: tuple[str, ...] = ("auto", "docker", "native")
-_CONTROLLED_ENV_KEYS = frozenset(
-    {
-        "PX4_SIM_MODEL",
-        "PX4_SYS_AUTOSTART",
-        "PX4_SIMULATOR",
-        "PX4_SIM_HOSTNAME",
-        "PX4_SIM_HOST_ADDR",
-        "PX4_UXRCE_DDS_PORT",
-        "PX4_UXRCE_DDS_NS",
-    }
-)
+HOST_STAMP_NAME = ".nexus_native_host"
+LOCK_DIR = Path("/tmp")
 
 
 def resolve_backend(backend: str | None = None, *, platform: str | None = None) -> Backend:
@@ -63,18 +54,41 @@ def px4_binary(tree: Path) -> Path:
     return tree / "build/px4_sitl_default/bin/px4"
 
 
+def _host_stamp(tree: Path) -> str:
+    return f"{sys.platform}:{platform_mod.machine()}:{tree.resolve()}"
+
+
 def _clean_host_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copy ``base_env`` without ambient ``PX4_*`` variables so shell state never leaks into builds or runs."""
     source = os.environ if base_env is None else base_env
-    return {k: v for k, v in source.items() if k not in _CONTROLLED_ENV_KEYS and not k.startswith("PX4_PARAM_")}
+    return {k: v for k, v in source.items() if not k.startswith("PX4_")}
 
 
 def build_native(tree: Path, *, rebuild: bool = False) -> Path:
-    """Return an executable native ``px4`` binary for ``tree``, running ``make px4_sitl_default`` when missing."""
+    """Build or verify the native ``px4`` binary for ``tree``.
+
+    Source checkouts (trees with a ``Makefile``) always run incremental ``make px4_sitl_default`` so local edits and
+    commit switches rebuild cleanly, first clearing any build folder that lacks a matching host stamp (such as one
+    built inside a container or moved from another host). Prebuilt-only trees without a ``Makefile`` reuse an existing
+    executable ``build/px4_sitl_default/bin/px4`` unless ``rebuild`` is true.
+    """
+    build_dir = tree / "build/px4_sitl_default"
     binary = px4_binary(tree)
-    if not rebuild and binary.is_file() and os.access(binary, os.X_OK):
-        return binary
     if not (tree / "Makefile").is_file():
+        if not rebuild and binary.is_file() and os.access(binary, os.X_OK):
+            return binary
         raise RuntimeError(f"no PX4 tree at {tree}: point the PX4 pin at a checkout, or at a commit to fetch")
+
+    stamp_file = build_dir / HOST_STAMP_NAME
+    expected_stamp = _host_stamp(tree)
+    if build_dir.is_symlink():
+        build_dir.unlink()
+    elif build_dir.exists():
+        current_stamp = stamp_file.read_text().strip() if stamp_file.is_file() else None
+        if current_stamp != expected_stamp:
+            logger.info(f"clearing unstamped or foreign PX4 build folder {build_dir} before native build")
+            shutil.rmtree(build_dir)
+
     logger.info(f"building native PX4 SITL in {tree} (incremental; a cold build takes minutes) ...")
     env = {**_clean_host_env(), "NO_PX4_CONTAINERS": "1"}
     try:
@@ -85,6 +99,7 @@ def build_native(tree: Path, *, rebuild: bool = False) -> Path:
         raise RuntimeError(f"native PX4 SITL build failed in {tree} (exit code {result.returncode})")
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         raise RuntimeError(f"native PX4 SITL build in {tree} produced no executable {binary}")
+    stamp_file.write_text(f"{expected_stamp}\n")
     return binary
 
 
@@ -125,7 +140,19 @@ def stage_etc(source_etc: Path, dest_etc: Path, overlays: Mapping[Path, str] | N
 
 
 def prepare_work_dir(work: Path, *, log_dir: Path, storage_root: str, clean: bool) -> Path:
-    """Prepare the native PX4 working store and symlink ``<work>/<storage_root>/log`` to ``log_dir``."""
+    """Prepare the native PX4 working store and symlink ``<work>/<storage_root>/log`` to ``log_dir``.
+
+    Checks that ``storage_root`` stays inside ``work`` before changing the filesystem, and refuses to delete an
+    existing non-empty log directory or regular file at the log path.
+    """
+    root_path = Path(storage_root)
+    if root_path.is_absolute():
+        raise ValueError(f"PX4 storage root {storage_root!r} must stay relative inside working store {work}")
+    work_resolved = work.resolve()
+    candidate = Path(os.path.normpath(work_resolved / root_path / "log"))
+    if not candidate.is_relative_to(work_resolved) or candidate == work_resolved:
+        raise ValueError(f"PX4 storage root {storage_root!r} escapes working store {work}")
+
     if clean:
         shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
@@ -133,12 +160,24 @@ def prepare_work_dir(work: Path, *, log_dir: Path, storage_root: str, clean: boo
         if entry.is_symlink():
             entry.unlink()
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_link = work / Path(storage_root) / "log"
+    log_link = work_resolved / candidate.relative_to(work_resolved)
     log_link.parent.mkdir(parents=True, exist_ok=True)
-    if log_link.is_symlink() or log_link.is_file():
+    if not log_link.parent.resolve().is_relative_to(work_resolved):
+        raise ValueError(f"PX4 log directory parent {log_link.parent} escapes working store {work}")
+    if log_link.is_symlink():
         log_link.unlink()
-    elif log_link.is_dir():
-        shutil.rmtree(log_link)
+    elif log_link.exists():
+        if log_link.is_dir():
+            try:
+                log_link.rmdir()
+            except OSError as exc:
+                raise RuntimeError(
+                    f"refusing to replace non-empty PX4 log directory {log_link}; clear it or pass clean=True"
+                ) from exc
+        else:
+            raise RuntimeError(
+                f"refusing to replace existing file at PX4 log path {log_link}; remove it or pass clean=True"
+            )
     log_link.symlink_to(log_dir.resolve())
     return work
 
@@ -164,18 +203,28 @@ def build_native_env(
     return env
 
 
-def native_lock_free(instance: int, *, lock_dir: Path = Path("/tmp")) -> bool:
-    """Return whether PX4's own ``px4_lock-<instance>`` file lock is free on the host."""
+def native_lock_free(instance: int, *, lock_dir: Path | None = None) -> bool:
+    """Return whether PX4's own ``px4_lock-<instance>`` file lock is free on the host.
+
+    Returns ``True`` only when the lock file doesn't exist or an exclusive non-blocking lock probe succeeds. Treats
+    ``PermissionError`` and any other ``OSError`` on an existing lock file as busy.
+    """
+    base = LOCK_DIR if lock_dir is None else lock_dir
     try:
-        fd = os.open(lock_dir / f"px4_lock-{instance}", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+        fd = os.open(base / f"px4_lock-{instance}", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
         return True
+    except OSError:
+        return False
     try:
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            return exc.errno not in (errno.EAGAIN, errno.EACCES)
-        fcntl.lockf(fd, fcntl.LOCK_UN)
+        except OSError:
+            return False
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         return True
     finally:
         os.close(fd)
@@ -210,6 +259,8 @@ class NativePx4Process(ProcessPeer):
 __all__ = [
     "BACKENDS",
     "BACKEND_ENV",
+    "HOST_STAMP_NAME",
+    "LOCK_DIR",
     "Backend",
     "NativePx4Process",
     "build_native",
