@@ -59,7 +59,7 @@ The tests run in parallel. The worker count is one per logical CPU, or as many a
 
 ### Peer fakes
 
-A fake is a stand-in in this process that speaks a peer's or service's contract and starts no external process or renderer. `Px4Fake`, in `nexus_uav/_src/peers/px4_sitl/fake.py`, answers each `HIL_SENSOR` with one fixed `HIL_ACTUATOR_CONTROLS` over the Hardware In The Loop (HIL) lockstep. `RenderStageFake`, in `nexus_uav/_src/vehicle/sensors/rtx/fake.py`, answers each camera or lidar request with a synthetic frame or point cloud and needs no GPU.
+A fake is a stand-in in this process that speaks a peer's or service's contract and starts no external process or renderer. `Px4Fake`, in `nexus_uav/_src/peers/px4_sitl/fake.py`, answers each `HIL_SENSOR` with one fixed `HIL_ACTUATOR_CONTROLS` over the Hardware In The Loop (HIL) lockstep. `CompanionFake`, in `nexus_uav/_src/peers/companion/fake.py`, records wired camera frames and optionally exchanges serial heartbeats without `mavp2p`, `mediamtx`, or `ffmpeg`. `RenderStageFake`, in `nexus_uav/_src/vehicle/sensors/rtx/fake.py`, answers each camera or lidar request with a synthetic frame or point cloud and needs no GPU.
 
 A test maps a peer or service to its fake with a row of its own registry. A declared peer uses its schema, and a required service uses the name a class requires it by:
 

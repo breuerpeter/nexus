@@ -65,7 +65,11 @@ s3       = ["boto3>=1.28"]
 # Note: ovnewton==0.3.0 caps newton-usd-schemas>=0.5.0,<0.7, holding the core lock at 0.6.0 / usd-core 26.3
 # (none of the nine schemas added in 0.9.0 are named by nexus today). Because isaaclab==3.1.0 requires
 # newton-usd-schemas>=0.9.0, nexus-uav[rtx] cannot co-install beside isaaclab==3.1.0 until ovnewton lifts the cap.
-rtx      = ["ovnewton==0.3.0", "ovstage==0.4.0.1794520352", "ovrtx==0.7.0.1794596436"]
+rtx = [
+    "ovnewton==0.3.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "ovstage==0.4.0.1794520352; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "ovrtx==0.7.0.1794596436; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 # Isaac Lab RL training is NOT an extra of the core — it lives in the separate `nexus-rl` uv
 # project (own venv), so the heavy Isaac Lab stack stays out of this environment.
 all      = ["nexus-uav[px4,companion,rerun,policy,examples]"]
@@ -108,10 +112,13 @@ Issues = "https://github.com/breuerpeter/nexus/issues"
 Changelog = "https://github.com/breuerpeter/nexus/blob/main/CHANGELOG.md"
 
 [tool.uv]
-# The framework is Linux-x86_64 only in practice (CUDA GPU, PX4 SITL, ovrtx), so restrict the
-# universal lock to that environment to keep resolution deterministic. (Isaac Lab and its lock live
-# in nexus-rl, which is the only consumer of isaaclab.)
-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# Restrict universal lock resolution to Linux x86_64 and macOS arm64 to keep resolution
+# deterministic across supported host environments. (Isaac Lab and its lock live in nexus-rl,
+# which is Linux x86_64 CUDA only.)
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 # ruckig ships sdist-only (no wheels since 0.9.2) and its pyproject still uses the pre-0.10
 # `cmake.targets` key, which scikit-build-core >= 0.10 rejects as an error — every fresh install
 # fails to build it. Pin the build backend until upstream releases a fixed pyproject.
