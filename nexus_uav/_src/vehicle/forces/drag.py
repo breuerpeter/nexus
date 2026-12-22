@@ -108,34 +108,46 @@ def _check_air_density(path: str, air_density: Any) -> float:
     return rho
 
 
-def _match_vehicle_bodies(candidates: Sequence[tuple[int, str]], target: str) -> list[int]:
-    """Match ``target`` or genuine vehicle-root clones, never arbitrary scene-body path suffixes.
+_ENV_SEG = re.compile(r"^env_?\d+$")
 
-    Prefers exact path matches (for example ``/Vehicle/body`` in single- or replicated-world
-    models). When no exact match exists, matches prefixed or renamed-root vehicle clones such as
-    ``/env_0/Vehicle/body`` or ``/World/Vehicle_0/body``, while refusing unrelated prefixes such as
-    ``/World/Crate/body``.
+
+def _match_vehicle_bodies(candidates: Sequence[tuple[int, str]], target: str) -> list[int]:
+    """Match ``target`` and identifiable vehicle clones, never arbitrary scene-body prefixes.
+
+    Pass 1 collects every exact path (``/Vehicle/body``), top-level numeric clone
+    (``/Vehicle_1/body``), and environment-prefixed vehicle clone (``/env_0/Vehicle/body`` or
+    ``/World/envs/env_0/Vehicle/body``) together, so mixed layouts preserve every copy while
+    refusing unrelated scene prefixes such as ``/World/Vehicle/body`` or ``/World/Crate/body``.
+    When Pass 1 finds no match and ``target`` has segments below its root prim, Pass 2 falls back
+    to a single unambiguous environment-mounted renamed root such as
+    ``/World/envs/env_0/Robot/body``.
     """
-    exact = [i for i, label in candidates if label == target]
-    if exact:
-        return exact
     target_parts = tuple(p for p in target.split("/") if p)
     if not target_parts:
-        return []
+        return [i for i, label in candidates if label == target]
     depth = len(target_parts)
     root, rest = target_parts[0], target_parts[1:]
-    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_?\d+)?$")
     matched: list[int] = []
     for i, label in candidates:
         parts = tuple(p for p in label.split("/") if p)
         root_pos = len(parts) - depth
-        if (
-            root_pos >= 0
-            and parts[root_pos + 1 :] == rest
-            and (parts[root_pos] == root or clone_root.match(parts[root_pos]))
-        ):
+        if root_pos < 0 or parts[root_pos + 1 :] != rest or not clone_root.match(parts[root_pos]):
+            continue
+        if root_pos == 0 or _ENV_SEG.match(parts[root_pos - 1]):
             matched.append(i)
-    return matched
+    if matched or not rest:
+        return matched
+    tail_len = len(rest)
+    groups: dict[tuple[int, str], list[int]] = {}
+    for i, label in candidates:
+        parts = tuple(p for p in label.split("/") if p)
+        if len(parts) < tail_len + 2 or parts[-tail_len:] != rest:
+            continue
+        if not _ENV_SEG.match(parts[-tail_len - 2]):
+            continue
+        groups.setdefault((len(parts), parts[-tail_len - 1]), []).append(i)
+    return next(iter(groups.values())) if len(groups) == 1 else []
 
 
 def _body_indices(model: Any, path: str, *, num_envs: int | None = None) -> np.ndarray:

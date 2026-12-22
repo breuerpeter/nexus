@@ -406,6 +406,79 @@ def test_non_rigid_prim_and_scene_body_sharing_suffix_are_rejected(tmp_path):
     np.testing.assert_array_equal(forces[1], np.zeros(6))
     np.testing.assert_allclose(forces[2, :3], [-5.0, 0.0, 0.0], rtol=1e-6)
 
+    # Without an exact match: /env_0/Vehicle/body matches while scene /World/Vehicle/body and /World/Vehicle_crate/body
+    # stay untouched (both when inferring num_envs and with explicit num_envs=1).
+    env_only = newton.ModelBuilder()
+    env_only.gravity = (0.0, 0.0, 0.0)
+    for label in ("/World/Vehicle/body", "/World/Vehicle_crate/body", "/env_0/Vehicle/body"):
+        link = env_only.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        env_only.add_articulation([env_only.add_joint_free(link)])
+    env_only_model = env_only.finalize(device="cpu")
+    env_state = env_only_model.state()
+    env_state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1)))
+    env_state.body_qd.assign(np.tile(np.array([4.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)))
+    env_state.body_f.zero_()
+    drag_env = AirframeDrag(env_only_model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0))
+    assert drag_env.num_envs == 1
+    drag_env.add(env_state)
+    env_forces = env_state.body_f.numpy()
+    np.testing.assert_array_equal(env_forces[0], np.zeros(6))
+    np.testing.assert_array_equal(env_forces[1], np.zeros(6))
+    np.testing.assert_allclose(env_forces[2, :3], [-4.0, 0.0, 0.0], rtol=1e-6)
+    assert AirframeDrag(env_only_model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0), num_envs=1).num_envs == 1
+
+
+def test_mixed_exact_and_clone_layouts_and_renamed_env_mounts_all_receive_drag():
+    """Exact + prefixed + numeric clones and Isaac-style ``/World/envs/env_N/Robot`` mounts all bind cleanly."""
+    # Mixed layout matching test_propulsion.py: exact + env_1 prefixed + numeric suffix clone, plus a scene bystander.
+    mixed = newton.ModelBuilder()
+    mixed.gravity = (0.0, 0.0, 0.0)
+    labels = ("/quad/Physics/base", "/env_1/quad/Physics/base", "/quad_1/Physics/base", "/World/quad/Physics/base")
+    for label in labels:
+        link = mixed.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        mixed.add_articulation([mixed.add_joint_free(link)])
+    model = mixed.finalize(device="cpu")
+    drag = AirframeDrag(model, "/quad/Physics/base", linear_drag=(2.0, 0.0, 0.0), num_envs=3)
+    assert drag.num_envs == 3
+    state = model.state()
+    state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (4, 1)))
+    state.body_qd.assign(
+        np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [9.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+    )
+    state.body_f.zero_()
+    drag.add(state)
+    forces = state.body_f.numpy()
+    np.testing.assert_allclose(forces[0, :3], [-2.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(forces[1, :3], [-4.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(forces[2, :3], [-6.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_array_equal(forces[3], np.zeros(6))
+
+    # Root-renamed env mounts (/World/envs/env_N/Robot/body_frd) bind while scene /World/Crate/body_frd stays untouched.
+    rl = newton.ModelBuilder()
+    rl.gravity = (0.0, 0.0, 0.0)
+    for label in ("/World/Crate/body_frd", "/World/envs/env_0/Robot/body_frd", "/World/envs/env_1/Robot/body_frd"):
+        link = rl.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        rl.add_articulation([rl.add_joint_free(link)])
+    rl_model = rl.finalize(device="cpu")
+    rl_drag = AirframeDrag(rl_model, "/astro_max/body_frd", linear_drag=(1.5, 0.0, 0.0), num_envs=2)
+    rl_state = rl_model.state()
+    rl_state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1)))
+    rl_state.body_qd.assign(np.tile(np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)))
+    rl_state.body_f.zero_()
+    rl_drag.add(rl_state)
+    rl_forces = rl_state.body_f.numpy()
+    np.testing.assert_array_equal(rl_forces[0], np.zeros(6))
+    np.testing.assert_allclose(rl_forces[1, :3], [-3.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(rl_forces[2, :3], [-3.0, 0.0, 0.0], rtol=1e-6)
+
 
 def test_rotor_propulsion_rejects_nexus_drag_api(tmp_path):
     """``RotorPropulsion`` refuses a vehicle declaring ``NexusDragAPI`` instead of silently omitting drag."""
