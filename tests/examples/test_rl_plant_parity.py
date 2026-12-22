@@ -126,3 +126,57 @@ def test_astro_max_config_defers_catalog_fetch_until_spawn(monkeypatch):
     importlib.reload(astro_mod)
     cfg = load_cfg_from_registry(TASK, "env_cfg_entry_point")
     assert cfg.scene.robot.spawn.usd_path == ""
+
+
+def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypatch):
+    """``Nexus-Quad-GoTo-Direct-v0`` registers, resolves both configs without fetching, disables root_joint, and flies."""
+    import importlib
+
+    import gymnasium as gym
+    import nexus_rl  # noqa: F401  registers tasks
+    from isaaclab.app.sim_launcher import launch_simulation, validate_launch
+    from isaaclab_tasks.utils import load_cfg_from_registry
+
+    quad_task = "Nexus-Quad-GoTo-Direct-v0"
+    spec = gym.spec(quad_task)
+    assert spec.id == quad_task
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("Catalog.fetch_vehicle must not run at config import or load time")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(nx.Catalog, "fetch_vehicle", _forbid)
+        import nexus_rl.tasks.direct.goto.config.quad as quad_mod
+
+        importlib.reload(quad_mod)
+        cfg = load_cfg_from_registry(quad_task, "env_cfg_entry_point")
+        ppo_cfg = load_cfg_from_registry(quad_task, "rsl_rl_cfg_entry_point")
+        assert cfg.scene.robot.spawn.usd_path == ""
+        assert cfg.base_body == "body_frd"
+        assert cfg.thrust_sign == -1.0
+        assert ppo_cfg.max_iterations > 0
+
+    cfg.init_randomize = False
+    cfg.scene.num_envs = 1
+    cfg.sim.device = "cuda:0"
+    launcher = {"headless": True, "device": "cuda:0", "enable_cameras": False}
+    validate_launch(cfg, launcher)
+    with launch_simulation(cfg, launcher):
+        env = gym.make(quad_task, cfg=cfg, render_mode=None)
+        try:
+            env.reset()
+            robot = env.unwrapped.scene["robot"]
+            pos_init = robot.data.root_pos_w.torch[0].cpu().numpy().copy()
+            climb_action = torch.tensor([(0.8, 0.2, -0.15, 0.3)], device=env.unwrapped.device)
+            for _ in range(25):
+                env.step(climb_action)
+            pos_end = robot.data.root_pos_w.torch[0].cpu().numpy()
+            lin_vel = robot.data.root_lin_vel_b.torch[0].cpu().numpy()
+            ang_vel = robot.data.root_ang_vel_b.torch[0].cpu().numpy()
+        finally:
+            env.close()
+
+    assert np.all(np.isfinite(pos_end)) and np.all(np.isfinite(lin_vel)) and np.all(np.isfinite(ang_vel))
+    assert float(pos_end[2] - pos_init[2]) > 0.10
+    assert float(np.linalg.norm(lin_vel)) > 0.2
+    assert float(np.linalg.norm(ang_vel)) > 0.1
