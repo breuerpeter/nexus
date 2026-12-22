@@ -139,10 +139,13 @@ def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
 
 def _px4_instance_free(instance: int, *, backend: str | None = None) -> bool:
     """Return whether ``instance`` is free for PX4 on ``backend``."""
+    resolved = resolve_backend(backend)
     if not hil_free(instance) or not offboard_free(instance) or not payload_free(instance):
         return False
-    if resolve_backend(backend) == "native":
-        return native.native_lock_free(instance)
+    if not native.native_lock_free(instance):
+        return False
+    if resolved == "native":
+        return True
     held = containers.client().containers.list(
         all=True, filters={"label": [f"{LABEL}={NAME}", f"{_INSTANCE}={instance}"]}
     )
@@ -281,11 +284,13 @@ class Px4Sitl(ContainerPeer):
 
     def _stage_native(self, build_dir: Path) -> tuple[Path, Path, dict[str, str]]:
         """Stage the native store, log symlink, per-run startup overlay, and launch environment for ``build_dir``."""
+        store_root = cache_root() / NAME
         work = native.prepare_work_dir(
-            cache_root() / NAME / "store" / self.airframe / str(self.instance),
+            store_root / "store" / self.airframe / str(self.instance),
             log_dir=self.dir,
             storage_root=_storage_root_from_build(build_dir),
             clean=self.clean,
+            store_root=store_root,
         )
         source_etc = build_dir / "etc"
         overlays: dict[Path, str] = {}
@@ -316,11 +321,11 @@ class Px4Sitl(ContainerPeer):
 
     def _ensure_native_lock_free(self) -> None:
         if not native.native_lock_free(self.instance):
-            lock_path = native.LOCK_DIR / f"px4_lock-{self.instance}"
+            lock_path = native.native_lock_dir() / f"px4_lock-{self.instance}"
             raise RuntimeError(
-                f"PX4 instance {self.instance} is in use by another native PX4 process "
-                f"(lock held on {lock_path}): stop any orphaned `px4` process holding {lock_path}, "
-                "or start this run again so it claims the next free instance"
+                f"PX4 instance {self.instance} is unavailable on the host "
+                f"(lock held or unreadable at {lock_path}): stop any orphaned `px4` process or clear a stale "
+                f"lock at {lock_path}, or start this run again so it claims the next free instance"
             )
 
     def _start_native(self) -> None:
@@ -409,11 +414,17 @@ class Px4Sitl(ContainerPeer):
         # which this run holds with the instance, so the tree keeps nothing of this run's. PX4 wipes its stored
         # parameters at a boot on another airframe, so each airframe keeps a store of its own. A clean start
         # empties the store, so a run killed before its stop leaves a clean run nothing either.
-        work = cache_root() / NAME / "store" / self.airframe / str(self.instance)
+        store_root = cache_root() / NAME
+        work = store_root / "store" / self.airframe / str(self.instance)
         storage_root = _storage_root(self.tree)
+        self._ensure_native_lock_free()
+        native.validate_work_dir(work, store_root=store_root)
         native.resolve_log_path(work, storage_root)
         if self.clean:
-            shutil.rmtree(work, ignore_errors=True)
+            try:
+                shutil.rmtree(work)
+            except FileNotFoundError:
+                pass
         work.mkdir(parents=True, exist_ok=True)
         # PX4 links the store to the tree at each boot, but keeps a link at ./test_data that points into a tree
         # since removed and then fails to make its own. It makes both again, so the start removes every link.
