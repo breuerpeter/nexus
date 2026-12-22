@@ -443,6 +443,12 @@ class "NexusCompanionAPI" (
     doc = """A host companion peer, on a `Scope` of its own under the vehicle's root prim, named `Companion` by convention: the run starts a MAVLink router on the host to serve a ground station over Transmission Control Protocol (TCP) and User Datagram Protocol (UDP), serves wired cameras as Real Time Streaming Protocol (RTSP) streams, and stops them with the run."""
 )
 {
+    bool nexus:overlayClock = false (
+        doc = """Burn the Coordinated Universal Time (UTC) wall clock onto the top-left corner of streamed and captured camera frames.
+
+        Range: true, false
+        Units: none"""
+    )
     rel nexus:serial:autopilot (
         doc = "The companion's serial line to the flight controller: the prim of the autopilot peer at the line's other end. The run joins the two ends, and the MAVLink router opens the companion's end."
     )

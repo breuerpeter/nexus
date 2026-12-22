@@ -21,13 +21,16 @@ import select
 import shutil
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tarfile
 import threading
 import time
 import tty
+import zlib
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import numpy as np
@@ -55,6 +58,7 @@ from nexus_uav._src.peers.companion.camera import (
     select_codec,
 )
 from nexus_uav._src.peers.companion.fake import CompanionFake as CompanionFakeFromModule
+from nexus_uav._src.peers.companion.media import TlogWriter, burn_clock, format_utc_timestamp, write_png
 from nexus_uav._src.peers.companion.runner import Companion
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.serial import SerialLink
@@ -185,9 +189,11 @@ class _StandInAutopilot:
             os.close(fd)
 
 
-def _companion_scope(*camera_prims: str) -> str:
+def _companion_scope(*camera_prims: str, overlay_clock: bool = False) -> str:
     """Author a ``Companion`` scope wired to ``Px4Sitl`` and any given camera prim paths."""
     rels = [f"        rel nexus:serial:autopilot = <{sv.PX4_PRIM}>"]
+    if overlay_clock:
+        rels.append("        bool nexus:overlayClock = true")
     if camera_prims:
         targets = ", ".join(f"<{path}>" for path in camera_prims)
         rels.append(f"        rel nexus:inputs:camera = [{targets}]")
@@ -197,13 +203,13 @@ def _companion_scope(*camera_prims: str) -> str:
 
 def _clear_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear companion environment overrides so unit tests start from a clean environment."""
-    for var in ("NEXUS_COMPANION_REF", "NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST"):
+    for var in ("NEXUS_COMPANION_REF", "NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST", "NEXUS_COMPANION_CLOCK"):
         monkeypatch.delenv(var, raising=False)
 
 
 def _prepare_live_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prepare env for live ``mavp2p`` and ``mediamtx`` tests; on macOS keep a local ``NEXUS_COMPANION_REF``."""
-    for var in ("NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST"):
+    for var in ("NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST", "NEXUS_COMPANION_CLOCK"):
         monkeypatch.delenv(var, raising=False)
     if sys.platform == "darwin":
         if not os.environ.get("NEXUS_COMPANION_REF"):
@@ -212,7 +218,9 @@ def _prepare_live_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("NEXUS_COMPANION_REF", raising=False)
 
 
-def _vehicle_with_companion(tmp_path: Path, cameras: tuple[str, ...] = (), *, rate: float = 24.0) -> str:
+def _vehicle_with_companion(
+    tmp_path: Path, cameras: tuple[str, ...] = (), *, rate: float = 24.0, overlay_clock: bool = False
+) -> str:
     """Write a local fixture vehicle declaring ``Px4Sitl``, ``Companion``, and optional cameras."""
     body_prims = "".join(
         sv.prim(
@@ -224,7 +232,9 @@ def _vehicle_with_companion(tmp_path: Path, cameras: tuple[str, ...] = (), *, ra
         for name in cameras
     )
     camera_paths = tuple(f"{sv.BODY}/{name}" for name in cameras)
-    return sv.vehicle(tmp_path, body=body_prims, root=_companion_scope(*camera_paths), px4=True)
+    return sv.vehicle(
+        tmp_path, body=body_prims, root=_companion_scope(*camera_paths, overlay_clock=overlay_clock), px4=True
+    )
 
 
 def _listening(port: int) -> bool:
@@ -402,10 +412,15 @@ def fake_ffmpeg(tmp_path, monkeypatch):
 
 
 def test_companion_schema_and_entry_point_register_peer():
-    """``NexusCompanionAPI`` registers its relationships, peer name, and ``nexus.registry`` class."""
+    """``NexusCompanionAPI`` registers its attributes, relationships, peer name, and ``nexus.registry`` class."""
     definition = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("NexusCompanionAPI")
     assert definition is not None
-    assert sorted(definition.GetPropertyNames()) == ["nexus:inputs:camera", "nexus:serial:autopilot"]
+    assert sorted(definition.GetPropertyNames()) == [
+        "nexus:inputs:camera",
+        "nexus:overlayClock",
+        "nexus:serial:autopilot",
+    ]
+    assert definition.GetAttributeFallbackValue("nexus:overlayClock") is False
     assert peer_names()["NexusCompanionAPI"] == "companion"
     assert Registry().resolve("NexusCompanionAPI") is Companion
 
@@ -624,6 +639,7 @@ def test_companion_ports_artifacts_command_and_validation(tmp_path):
     assert peer.artifacts() == {
         "companion_console": str(tmp_path / "companion" / "console.log"),
         "companion_mediamtx": str(tmp_path / "companion" / "mediamtx.log"),
+        "companion_tlog": str(tmp_path / "companion" / "telemetry.tlog"),
     }
     assert runner.command(Path("mavp2p"), "/dev/pts/7", 3, 40000) == [
         "mavp2p",
@@ -738,6 +754,7 @@ def test_advertiser_heartbeats_and_answers_camera_and_stream_info_in_component_o
     assert bytes(infos[0].vendor_name).rstrip(b"\0") == b"nexus"
     assert bytes(infos[0].model_name).rstrip(b"\0") == b"cam0"
     assert (infos[0].resolution_h, infos[0].resolution_v) == (640, 480)
+    assert infos[0].flags == (mavlink2.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM | mavlink2.CAMERA_CAP_FLAGS_CAPTURE_IMAGE)
     assert len(streams) == 1 and streams[0].get_srcComponent() == CAM1_COMP
     assert streams[0].uri == f"rtsp://127.0.0.1:{RTSP_PORT}/cam1"
 
@@ -1194,7 +1211,7 @@ def test_odd_camera_dimensions_pad_for_yuv420p_and_advertise_encoded_size(tmp_pa
             self.argv = argv
             self.log_path = log_path
 
-        def put(self, _pixels):
+        def put(self, _pixels, *, copy=True):
             pass
 
         def alive(self):
@@ -1257,7 +1274,7 @@ def test_companion_framerate_window_stabilizes_decimated_30hz_and_24hz_cadences(
         def __init__(self, argv, log_path):
             self.log_path = log_path
 
-        def put(self, _pixels):
+        def put(self, _pixels, *, copy=True):
             pass
 
         def alive(self):
@@ -1350,9 +1367,38 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     with pytest.raises(RunError, match="ffmpeg"):
         Companion(**wired, inputs={"camera": ("cam0",)})
     monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "bogus")
-    with pytest.raises(ValueError, match="unsupported encoder codec"):
+    with pytest.raises(RunError, match="unsupported encoder codec"):
         Companion(**wired, inputs={"camera": ("cam0",)})
+    with pytest.raises(RunError, match="unsupported encoder codec"):
+        Companion(**wired)
     monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
+    with pytest.raises(RunError, match="unsupported encoder codec"):
+        Companion(**wired, codec="bogus")
+
+    # Probe feeds one raw rgb24 frame with -fps_mode and no lavfi, rejecting builds without -fps_mode.
+    probe_dir = tmp_path / "probe_bin"
+    probe_dir.mkdir()
+    probe_log = tmp_path / "probe.json"
+    probe_ff = probe_dir / "ffmpeg"
+    probe_ff.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"open({str(probe_log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'nbytes': len(sys.stdin.buffer.read())}}))\n"
+        "sys.exit(1 if (os.environ.get('REJECT_FPS_MODE') and '-fps_mode' in sys.argv) else 0)\n"
+    )
+    probe_ff.chmod(0o755)
+    monkeypatch.undo()
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setenv("PATH", f"{probe_dir}{os.pathsep}{os.environ['PATH']}")
+    assert camera_mod._encoder_available("libx264") is True
+    probed = json.loads(probe_log.read_text())
+    assert probed["nbytes"] == 64 * 64 * 3 and "lavfi" not in probed["argv"]
+    assert {"-f", "rawvideo", "-fps_mode", "-enc_time_base"}.issubset(probed["argv"])
+
+    monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setenv("REJECT_FPS_MODE", "1")
+    assert camera_mod._encoder_available("libx264") is False
+    monkeypatch.delenv("REJECT_FPS_MODE")
 
     # Even with ffmpeg present, an unavailable explicit encoder fails eagerly before any peer starts.
     fail_dir = tmp_path / "no_vt_bin"
@@ -1360,8 +1406,6 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     fail_ff = fail_dir / "ffmpeg"
     fail_ff.write_text("#!/bin/sh\nexit 1\n")
     fail_ff.chmod(0o755)
-    monkeypatch.undo()
-    _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
     monkeypatch.setenv("PATH", f"{fail_dir}{os.pathsep}{os.environ['PATH']}")
     with pytest.raises(RunError, match="h264_videotoolbox"):
@@ -1390,22 +1434,31 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     with pytest.raises(RunError, match="h264_videotoolbox"):
         launch_builder.build_from_launch(launch, components=reg, run_dir=tmp_path / "run")
     assert started == []
+    # Oversize NEXUS_COMPANION_HOST also fails eagerly with RunError before any peer starts or cleans state.
+    monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
+    monkeypatch.setenv("NEXUS_COMPANION_HOST", "a" * 160)
+    with pytest.raises(RunError, match="160-byte"):
+        launch_builder.build_from_launch(launch, components=reg, run_dir=tmp_path / "run_host")
+    assert started == []
 
 
 @pytest.mark.parametrize(
     ("mount", "expected_path"),
     [
-        ("caméra", "cam%C3%A9ra"),
+        ("cam_0.main-1:a~b", "cam_0.main-1:a~b"),
+        ("caméra", f"cam-{hashlib.sha256('caméra'.encode()).hexdigest()[:16]}"),
+        ("front cam/left", f"cam-{hashlib.sha256(b'front cam/left').hexdigest()[:16]}"),
+        ("..", f"cam-{hashlib.sha256(b'..').hexdigest()[:16]}"),
         (
             "机身前方高清可见光防抖云台摄像头",
             f"cam-{hashlib.sha256('机身前方高清可见光防抖云台摄像头'.encode()).hexdigest()[:16]}",
         ),
     ],
-    ids=["accented", "long-multibyte"],
+    ids=["safe-ascii", "accented", "space-and-slash", "dotdot", "long-multibyte"],
 )
-def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_path, monkeypatch, mount, expected_path):
-    """Unicode and long mounts map to one bounded path across ``Advertiser``, ``DESCRIBE``, and ``Encoder``."""
-    monkeypatch.delenv("NEXUS_COMPANION_HOST", raising=False)
+def test_unsafe_and_unicode_camera_mounts_hash_to_mediamtx_safe_slugs(tmp_path, monkeypatch, mount, expected_path):
+    """Safe mounts stay intact while Unicode, spaces, slashes, dots, and long names hash to MediaMTX-safe slugs."""
+    _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
     uri_host_calls: list[int] = []
     real_uri_host = camera_mod.uri_host
@@ -1417,7 +1470,7 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
     monkeypatch.setattr(camera_mod, "uri_host", _spy_uri_host)
     requests: list[bytes] = []
     assert camera_mod.rtsp_path(mount) == expected_path
-    assert expected_path.isascii() and len(expected_path) <= camera_mod.MAX_RTSP_PATH_BYTES
+    assert "%" not in expected_path and expected_path.isascii() and len(expected_path) <= camera_mod.MAX_RTSP_PATH_BYTES
     other_long = camera_mod.rtsp_path("机身下方高清可见光防抖云台摄像头")
     assert other_long.isascii() and len(other_long) <= camera_mod.MAX_RTSP_PATH_BYTES and other_long != expected_path
 
@@ -1462,12 +1515,14 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
     assert all(req.startswith(f"DESCRIBE {expected_uri} RTSP/1.0\r\n".encode("ascii")) for req in requests)
 
     seen_argv: list[list[str]] = []
+    seen_logs: list[Path] = []
 
     class _SpyEncoder:
         def __init__(self, argv, log_path):
             seen_argv.append(argv)
+            seen_logs.append(log_path)
 
-        def put(self, _pixels):
+        def put(self, _pixels, *, copy=True):
             pass
 
     monkeypatch.setattr(runner, "Encoder", _SpyEncoder)
@@ -1479,22 +1534,31 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
     finally:
         peer._advertiser.stop()
     assert seen_argv and seen_argv[0][-1] == f"rtsp://127.0.0.1:{RTSP_PORT}/{expected_path}"
+    assert seen_logs and seen_logs[0].name == f"ffmpeg-{expected_path}.log"
 
 
-def test_advertiser_denies_oversize_uri_without_crashing_and_validates_host(tmp_path):
-    """An oversize stream URI replies ``MAV_RESULT_DENIED`` without killing ``Advertiser``, and bad hosts fail early."""
+def test_advertiser_denies_oversize_uri_without_crashing_and_validates_host(tmp_path, monkeypatch):
+    """Oversize stream URIs reply ``MAV_RESULT_DENIED`` without crashing, and bad hosts fail eagerly at init."""
+    _clear_companion_env(monkeypatch)
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
     with pytest.raises(ValueError, match="160-byte"):
         Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host="a" * 160)
-    with pytest.raises(ValueError, match="160-byte"):
-        Companion(
-            pin=PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC}),
-            instance=0,
-            log_dir=tmp_path,
-            serial={"autopilot": "/dev/null"},
-            advertise_host="a" * 160,
-        )
+    with pytest.raises(RunError, match="160-byte"):
+        Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, advertise_host="a" * 160)
+    monkeypatch.setenv("NEXUS_COMPANION_HOST", "a" * 160)
+    with pytest.raises(RunError, match="160-byte"):
+        Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"})
+    # Explicit empty advertise_host forces automatic host detection and ignores NEXUS_COMPANION_HOST at init and start.
+    auto_peer = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, advertise_host="")
+    assert auto_peer._advertise_host == ""
+    auto_adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host=auto_peer._advertise_host)
+    try:
+        assert auto_adv._advertise_host is None
+    finally:
+        auto_adv.stop()
+    monkeypatch.delenv("NEXUS_COMPANION_HOST")
 
-    # 80-byte host + 8-char Chinese mount (72-byte encoded path) exceeds 160 bytes, while "cam0" fits.
+    # 80-byte host plus 75-byte mount (168-byte URI) exceeds 160 bytes, while "cam0" fits.
     host_80 = "a" * 80
     advertiser = Advertiser(
         gcs_port=GCS_PORT,
@@ -1502,7 +1566,7 @@ def test_advertiser_denies_oversize_uri_without_crashing_and_validates_host(tmp_
         advertise_host=host_80,
         stream_ready=lambda _port, _mount: True,
     )
-    advertiser.add("机身前方高清可见", 320, 240)
+    advertiser.add("c" * 75, 320, 240)
     advertiser.add("cam0", 320, 240)
     advertiser.start()
     try:
@@ -2067,3 +2131,506 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
     frame = np.frombuffer(decoded, dtype=np.uint8).reshape((height, width, 3))
     mean_rgb = frame.mean(axis=(0, 1))
     assert mean_rgb[1] > 180.0 and mean_rgb[0] < 60.0 and mean_rgb[2] < 80.0, mean_rgb
+
+
+# --- Wall-clock overlay, .tlog recording, and MAVLink Camera Protocol v2 ---
+
+
+def _decode_png_rgb(path: Path) -> np.ndarray:
+    """Decode a filter-0 Red Green Blue (RGB) Portable Network Graphics (PNG) file without extra libraries."""
+    raw = path.read_bytes()
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+    pos, width, height, idat = 8, 0, 0, bytearray()
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        tag, chunk = raw[pos + 4 : pos + 8], raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if tag == b"IHDR":
+            width, height = struct.unpack(">II", chunk[:8])
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+    rows = np.frombuffer(zlib.decompress(bytes(idat)), dtype=np.uint8).reshape((height, width * 3 + 1))
+    assert np.all(rows[:, 0] == 0)
+    return rows[:, 1:].reshape((height, width, 3))
+
+
+def _read_tlog(path: Path) -> list[Any]:
+    """Read MAVLink records from ``path`` after pinning the MAVLink v2 common dialect."""
+    os.environ.setdefault("MAVLINK20", "1")
+    os.environ.setdefault("MAVLINK_DIALECT", "common")
+    from pymavlink import mavutil
+
+    conn = mavutil.mavlink_connection(str(path))
+    try:
+        messages: list[Any] = []
+        while (msg := conn.recv_match(blocking=False)) is not None:
+            messages.append(msg)
+        return messages
+    finally:
+        conn.close()
+
+
+def test_clock_overlay_stamps_copy_without_mutating_caller_and_honors_usd_and_env(tmp_path, monkeypatch):
+    """Wall-clock burn-in modifies only the top-left banner on a copy and honors parameter, env, and USD schema."""
+    _clear_companion_env(monkeypatch)
+    assert format_utc_timestamp(1700000000.1234) == "2023-11-14 22:13:20.123 UTC"
+
+    src = np.full((240, 320, 3), 120, dtype=np.uint8)
+    stamped = burn_clock(src, timestamp=1700000000.1234)
+    assert np.all(src == 120) and np.any(stamped[:15, :170] == 255) and np.all(stamped[20:, :] == 120)
+    hd = burn_clock(np.zeros((480, 640, 3), dtype=np.uint8), timestamp=1700000000.0)
+    assert np.any(hd[:25, :340] == 255) and np.all(hd[30:, :] == 0)
+    small = burn_clock(np.full((12, 16, 3), 50, dtype=np.uint8), timestamp=1700000000.0)
+    assert small.shape == (12, 16, 3) and np.any(small == 255)
+
+    captured: list[np.ndarray] = []
+
+    class _SpyEncoder:
+        def __init__(self, argv, log_path):
+            pass
+
+        def put(self, pixels, *, copy=True):
+            assert copy is False
+            captured.append(pixels)
+
+    monkeypatch.setattr(runner, "Encoder", _SpyEncoder)
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
+    raw = np.full((64, 200, 3), 80, dtype=np.uint8)
+    for enabled in (False, True):
+        captured.clear()
+        peer = Companion(
+            pin=pin, instance=0, log_dir=tmp_path / f"ov_{enabled}", serial={"autopilot": "/dev/null"},
+            device="cpu", overlay_clock=enabled,
+        )  # fmt: skip
+        peer._advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+        try:
+            peer.take("camera", "cam0", nx.Image(0.0, raw))
+            cam_frame = peer._cameras["cam0"][0].last_frame
+        finally:
+            peer._advertiser.stop()
+        assert np.all(raw == 80) and len(captured) == 1
+        assert captured[0] is cam_frame and not captured[0].flags.writeable
+        if enabled:
+            assert np.any(captured[0][:15, :170] == 255) and np.all(captured[0][20:, :] == 80)
+        else:
+            assert np.array_equal(captured[0], raw)
+
+    ctx = nx.BuildContext(
+        pin=pin, run_instance=0, run_dir=tmp_path / "env_on", serial={"autopilot": "/dev/null"}, device="cpu"
+    )
+    monkeypatch.setenv("NEXUS_COMPANION_CLOCK", "1")
+    assert Companion.from_usd(ctx, {"overlay_clock": False})._overlay_clock is True
+    monkeypatch.setenv("NEXUS_COMPANION_CLOCK", "0")
+    assert Companion.from_usd(ctx, {"overlay_clock": True})._overlay_clock is False
+    monkeypatch.setenv("NEXUS_COMPANION_CLOCK", "bogus")
+    with pytest.raises(RunError, match="NEXUS_COMPANION_CLOCK"):
+        Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"})
+    monkeypatch.delenv("NEXUS_COMPANION_CLOCK")
+
+    usd_dir = tmp_path / "usd_clock"
+    usd_dir.mkdir()
+    from nexus_uav._src.usd.reader import read_declarations
+
+    (kwargs,) = [
+        kw for _, sc, kw in read_declarations(_vehicle_with_companion(usd_dir, overlay_clock=True))
+        if sc == "NexusCompanionAPI"
+    ]  # fmt: skip
+    assert kwargs == {"overlay_clock": True}
+
+
+def test_advertiser_records_valid_tlog_and_answers_camera_protocol_v2_and_capture(tmp_path, monkeypatch):
+    """``Advertiser`` writes valid ``.tlog`` packets and answers settings, storage, status, and still captures."""
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+    tlog_path, captures_dir = tmp_path / "telemetry.tlog", tmp_path / "captures"
+    advertiser = Advertiser(
+        gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, stream_ready=lambda _p, _m: True,
+        tlog_path=tlog_path, captures_dir=captures_dir,
+    )  # fmt: skip
+    cam = advertiser.add("cam0", 64, 48)
+    cam.framerate = 30.0
+    advertiser.start()
+    try:
+        ap = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
+        gcs = mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+        beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+        corrupt = bytearray(beat)
+        corrupt[-1] ^= 0xFF
+        req = lambda mid, p2=0.0: gcs.command_long_encode(  # noqa: E731
+            1, CAM0_COMP, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mid, p2, 0, 0, 0, 0, 0
+        ).pack(gcs)
+        cap_cmd = gcs.command_long_encode(1, CAM0_COMP, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, 0, 0, 1, 0, 0, 0, 0).pack(gcs)  # fmt: skip
+
+        # Concatenated datagram with corrupt bytes filters BAD_DATA; capture before first frame rejects cleanly.
+        early = _send_and_collect(advertiser, [beat + bytes(corrupt) + beat, cap_cmd], want_types={"COMMAND_ACK"})
+        assert early[0].result == mavlink2.MAV_RESULT_TEMPORARILY_REJECTED and not captures_dir.exists()
+
+        queries = [
+            req(mavlink2.MAVLINK_MSG_ID_CAMERA_SETTINGS),
+            req(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 1),
+            req(mavlink2.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS),
+            req(mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS, 1),
+        ]
+        replies = _send_and_collect(
+            advertiser, queries,
+            want_types={"CAMERA_SETTINGS", "STORAGE_INFORMATION", "CAMERA_CAPTURE_STATUS", "VIDEO_STREAM_STATUS"},
+            expected=4,
+        )  # fmt: skip
+        by_type = {m.get_type(): m for m in replies}
+        assert by_type["CAMERA_SETTINGS"].mode_id == mavlink2.CAMERA_MODE_IMAGE
+        st = by_type["STORAGE_INFORMATION"]
+        assert (st.storage_id, st.storage_count, st.status) == (1, 1, mavlink2.STORAGE_STATUS_READY)
+        assert st.total_capacity > 0.0 and st.available_capacity > 0.0
+        assert by_type["CAMERA_CAPTURE_STATUS"].image_count == 0
+        vs = by_type["VIDEO_STREAM_STATUS"]
+        assert (vs.stream_id, vs.resolution_h, vs.resolution_v, vs.flags) == (
+            1, 64, 48, mavlink2.VIDEO_STREAM_STATUS_FLAGS_RUNNING,
+        )  # fmt: skip
+
+        denied = _send_and_collect(
+            advertiser,
+            [req(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 2), req(mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS, 2)],
+            want_types={"COMMAND_ACK"}, expected=2,
+        )  # fmt: skip
+        assert [m.result for m in denied] == [mavlink2.MAV_RESULT_DENIED, mavlink2.MAV_RESULT_DENIED]
+
+        advertiser.set_frame(cam, np.full((48, 64, 3), (10, 220, 30), dtype=np.uint8))
+        cap_replies = _send_and_collect(
+            advertiser, [cap_cmd, cap_cmd, req(mavlink2.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS)],
+            want_types={"CAMERA_IMAGE_CAPTURED", "CAMERA_CAPTURE_STATUS"}, expected=3,
+        )  # fmt: skip
+        captured = [m for m in cap_replies if m.get_type() == "CAMERA_IMAGE_CAPTURED"]
+        assert [(m.image_index, m.capture_result) for m in captured] == [(0, 1), (1, 1)]
+        assert [m for m in cap_replies if m.get_type() == "CAMERA_CAPTURE_STATUS"][-1].image_count == 2
+        assert captured[0].file_url.endswith("cam0-0000.png")
+        assert tuple(int(c) for c in _decode_png_rgb(captures_dir / "cam0-0000.png")[0, 0]) == (10, 220, 30)
+        assert (captures_dir / "cam0-0001.png").is_file()
+    finally:
+        advertiser.stop()
+
+    recorded_types = [m.get_type() for m in _read_tlog(tlog_path)]
+    assert "BAD_DATA" not in recorded_types and recorded_types.count("HEARTBEAT") >= 2
+    assert "CAMERA_IMAGE_CAPTURED" in recorded_types
+    with pytest.raises(ValueError, match="RGB"):
+        write_png(tmp_path / "bad.png", np.zeros((4, 4), dtype=np.uint8))
+
+
+def test_capture_limits_idempotency_legacy_failures_and_fault_tolerant_teardown(tmp_path, monkeypatch):
+    """Capture enforces single-shot mode, sequence idempotency, caps, relative paths, and fault-tolerant teardown."""
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+    monkeypatch.chdir(tmp_path)
+
+    ap = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
+    gcs = mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+    beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+    cap = lambda p2=0.0, p3=1.0, p4=0.0: gcs.command_long_encode(  # noqa: E731
+        1, CAM0_COMP, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, 0, p2, p3, p4, 0, 0, 0
+    ).pack(gcs)
+
+    # Relative captures_dir resolves to a valid file URI; cap, single-shot validation, and param4 retries all hold.
+    rel_dir = Path("rel_captures")
+    adv = Advertiser(
+        gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, stream_ready=lambda _p, _m: True,
+        captures_dir=rel_dir, max_captures=2,
+    )  # fmt: skip
+    cam = adv.add("cam0", 32, 24)
+    adv.set_frame(cam, np.full((24, 32, 3), (5, 100, 200), dtype=np.uint8))
+    adv.start()
+    try:
+        # Legacy request commands answer identically to MAV_CMD_REQUEST_MESSAGE.
+        legacy = [
+            gcs.command_long_encode(1, CAM0_COMP, cmd, 0, 0, 0, 0, 0, 0, 0, 0).pack(gcs)
+            for cmd in (
+                mavlink2.MAV_CMD_REQUEST_CAMERA_SETTINGS,
+                mavlink2.MAV_CMD_REQUEST_STORAGE_INFORMATION,
+                mavlink2.MAV_CMD_REQUEST_CAMERA_CAPTURE_STATUS,
+                mavlink2.MAV_CMD_REQUEST_VIDEO_STREAM_STATUS,
+            )
+        ]
+        got_legacy = _send_and_collect(
+            adv, [beat, *legacy],
+            want_types={"CAMERA_SETTINGS", "STORAGE_INFORMATION", "CAMERA_CAPTURE_STATUS", "VIDEO_STREAM_STATUS"},
+            expected=4,
+        )  # fmt: skip
+        assert len({m.get_type() for m in got_legacy}) == 4
+
+        # Unsupported multi-image, continuous, interval, and NaN capture modes reject without writing files.
+        bad_modes = [cap(p3=5.0), cap(p3=0.0), cap(p2=1.0, p3=1.0), cap(p3=float("nan"))]
+        bad_acks = _send_and_collect(adv, bad_modes, want_types={"COMMAND_ACK"}, expected=4)
+        assert [m.result for m in bad_acks] == [mavlink2.MAV_RESULT_UNSUPPORTED] * 4
+        assert not rel_dir.exists()
+
+        # Sequence param4=7 is idempotent across retries and replays its original capture timestamps.
+        seq_first = _send_and_collect(adv, [cap(p4=7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
+        heard_after_first = len(adv._heard)
+        time.sleep(0.02)
+        seq_retry = _send_and_collect(adv, [cap(p4=7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
+        second = _send_and_collect(adv, [cap(p4=8.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
+        assert len(adv._heard) == heard_after_first
+        assert seq_first[0].file_url.startswith("file:///") and seq_first[0].file_url == seq_retry[0].file_url
+        assert (seq_first[0].time_boot_ms, seq_first[0].time_utc) == (seq_retry[0].time_boot_ms, seq_retry[0].time_utc)
+        assert (seq_first[0].image_index, seq_retry[0].image_index, second[0].image_index) == (0, 0, 1)
+        assert cam.image_count == 2 and len(list(rel_dir.glob("*.png"))) == 2
+
+        denied = _send_and_collect(adv, [cap(p4=9.0)], want_types={"COMMAND_ACK"}, expected=1)
+        assert denied[0].result == mavlink2.MAV_RESULT_DENIED and cam.image_count == 2
+        retry_at_cap = _send_and_collect(adv, [cap(p4=8.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
+        assert retry_at_cap[0].image_index == 1 and retry_at_cap[0].file_url == second[0].file_url
+        assert (retry_at_cap[0].time_boot_ms, retry_at_cap[0].time_utc) == (second[0].time_boot_ms, second[0].time_utc)
+
+        # Invalid storage and stream ids share one constant _heard key regardless of requested id value.
+        req_msg = lambda mid, p2: gcs.command_long_encode(  # noqa: E731
+            1, CAM0_COMP, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mid, p2, 0, 0, 0, 0, 0
+        ).pack(gcs)
+        _send_and_collect(
+            adv,
+            [req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 2), req_msg(mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS, 2)],
+            want_types={"COMMAND_ACK"}, expected=2,
+        )  # fmt: skip
+        heard_after_invalid = len(adv._heard)
+        more_denied = _send_and_collect(
+            adv,
+            [
+                req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 3),
+                req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 99),
+                req_msg(mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS, 4),
+            ],
+            want_types={"COMMAND_ACK"}, expected=3,
+        )  # fmt: skip
+        assert [m.result for m in more_denied] == [mavlink2.MAV_RESULT_DENIED] * 3
+        assert len(adv._heard) == heard_after_invalid
+
+        # Storage probe OSError replies MAV_RESULT_FAILED without MAV_RESULT_ACCEPTED and keeps Advertiser alive.
+        with monkeypatch.context() as mp:
+            mp.setattr(shutil, "disk_usage", lambda _p: (_ for _ in ()).throw(OSError("stale mount")))
+            probe_replies = _send_and_collect(
+                adv,
+                [
+                    req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 0),
+                    req_msg(mavlink2.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS, 0),
+                ],
+                want_types={"COMMAND_ACK", "STORAGE_INFORMATION", "CAMERA_CAPTURE_STATUS"},
+                expected=2,
+            )
+        assert [m.get_type() for m in probe_replies] == ["COMMAND_ACK", "COMMAND_ACK"]
+        assert [m.result for m in probe_replies] == [mavlink2.MAV_RESULT_FAILED, mavlink2.MAV_RESULT_FAILED]
+        assert adv.alive() is True
+    finally:
+        adv.stop()
+
+    # Default copy=True copies even read-only views backed by a mutable buffer in both set_frame and Encoder.put.
+    backing = np.full((256, 256, 3), 42, dtype=np.uint8)
+    ro_view = backing.view()
+    ro_view.setflags(write=False)
+    iso_adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    iso_cam = iso_adv.add("cam0", 256, 256)
+    iso_enc = Encoder([sys.executable, "-c", "import time; time.sleep(5)"], tmp_path / "ro_enc.log")
+    try:
+        iso_adv.set_frame(iso_cam, ro_view)
+        # First 192 KiB frame blocks _feed in pipe write so ro_view stays queued in _slot during backing mutation.
+        iso_enc.put(np.ones((256, 256, 3), dtype=np.uint8))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with iso_enc._ready:
+                if iso_enc._slot is None:
+                    break
+            time.sleep(0.005)
+        iso_enc.put(ro_view)
+        backing.fill(99)
+        assert iso_cam.last_frame is not None and iso_cam.last_frame is not ro_view
+        assert int(iso_cam.last_frame.min()) == 42
+        with iso_enc._ready:
+            assert iso_enc._slot is not None and iso_enc._slot is not ro_view
+            assert int(iso_enc._slot.min()) == 42
+    finally:
+        iso_enc.close()
+        iso_adv.stop()
+
+    # Missing captures_dir replies DENIED; non-3-channel frame replies FAILED + capture_result=0 without crashing.
+    no_dir = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    no_dir.add("cam0", 16, 16)
+    no_dir.start()
+    try:
+        acks = _send_and_collect(no_dir, [beat, cap()], want_types={"COMMAND_ACK"}, expected=1)
+        assert acks[0].result == mavlink2.MAV_RESULT_DENIED
+    finally:
+        no_dir.stop()
+
+    bad_img = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=tmp_path / "fail_cap")
+    bad_cam = bad_img.add("cam0", 16, 16)
+    bad_img.set_frame(bad_cam, np.zeros((16, 16), dtype=np.uint8))
+    bad_img.start()
+    try:
+        fail_replies = _send_and_collect(
+            bad_img, [beat, cap()], want_types={"COMMAND_ACK", "CAMERA_IMAGE_CAPTURED"}, expected=2
+        )
+        ack = next(m for m in fail_replies if m.get_type() == "COMMAND_ACK")
+        ev = next(m for m in fail_replies if m.get_type() == "CAMERA_IMAGE_CAPTURED")
+        assert ack.result == mavlink2.MAV_RESULT_FAILED and ev.capture_result == 0
+        assert bad_cam.image_count == 0 and bad_img.alive() is True
+    finally:
+        bad_img.stop()
+
+    # TlogWriter handles write errors without crashing; close errors still release socket, encoders, and mediamtx.
+    tw = TlogWriter(tmp_path / "diskfull.tlog")
+    assert tw._file is not None
+    tw._file.close()
+    tw_closed: list[bool] = []
+
+    class _FailWriter:
+        def write(self, _data: bytes) -> int:
+            raise OSError("disk full")
+
+        def close(self) -> None:
+            tw_closed.append(True)
+
+    tw._file = _FailWriter()  # type: ignore[assignment]
+    tw.write(b"\xfd\x01")
+    assert tw._file is None and tw_closed == [True]
+    tw.close()
+
+    closed_steps: list[str] = []
+    adv_teardown = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, tlog_path=tmp_path / "close_err.tlog")
+    adv_teardown.start()
+    assert adv_teardown._tlog is not None
+    real_close = adv_teardown._tlog.close
+
+    def _boom_close() -> None:
+        real_close()
+        raise OSError("ENOSPC on close")
+
+    monkeypatch.setattr(adv_teardown._tlog, "close", _boom_close)
+
+    class _StubHandle:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def close(self) -> None:
+            closed_steps.append(self.label)
+
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
+    peer = Companion(pin=pin, instance=0, log_dir=tmp_path / "td", serial={"autopilot": "/dev/null"})
+    peer._advertiser = adv_teardown
+    peer._cameras["cam0"] = (cam, _StubHandle("encoder"), runner.deque())  # type: ignore[assignment]
+    peer._mediamtx = object()  # type: ignore[assignment]
+    peer._mediamtx_log = _StubHandle("mediamtx_log")
+    monkeypatch.setattr(runner, "end_process", lambda _p: closed_steps.append("mediamtx"))
+    with pytest.raises(OSError, match="ENOSPC"):
+        peer.stop()
+    assert adv_teardown._sock.fileno() == -1
+    assert closed_steps == ["encoder", "mediamtx", "mediamtx_log"]
+
+
+def test_live_unicode_mount_publishes_to_real_mediamtx_and_answers_describe(tmp_path, monkeypatch):
+    """A Unicode mount hashes to a MediaMTX-safe slug that publishes via real ``ffmpeg`` and answers ``200 OK``."""
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is required for real MediaMTX Unicode streaming verification")
+    _prepare_live_companion_env(monkeypatch)
+    rtsp_bin = runner.mediamtx_binary(runner.check_pin(pins.resolve("companion")))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    mount = "caméra"
+    slug = camera_mod.rtsp_path(mount)
+    assert "%" not in slug and slug.startswith("cam-")
+    cfg = tmp_path / "mediamtx.yml"
+    cfg.write_text(mediamtx_config(port))
+    mtx_log = open(tmp_path / "mediamtx.log", "wb")
+    mtx = subprocess.Popen(
+        [str(rtsp_bin), str(cfg)], stdout=mtx_log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
+    )
+    encoder: Encoder | None = None
+    try:
+        runner._await_server(mtx, "mediamtx", port, tmp_path / "mediamtx.log")
+        encoder = Encoder(
+            encoder_command(64, 64, f"rtsp://127.0.0.1:{port}/{slug}", codec="libx264"), tmp_path / "ffmpeg.log"
+        )
+        frame = np.full((64, 64, 3), (20, 180, 40), dtype=np.uint8)
+        deadline, ready = time.monotonic() + 10.0, False
+        while time.monotonic() < deadline and not ready:
+            encoder.put(frame)
+            ready = camera_mod._rtsp_stream_ready(port, mount, timeout=0.3)
+            if not ready:
+                time.sleep(0.05)
+        assert ready is True and _rtsp_status("127.0.0.1", port, "DESCRIBE", slug).startswith("RTSP/1.0 200")
+    finally:
+        if encoder is not None:
+            encoder.close()
+        camera_mod.end_process(mtx)
+        mtx_log.close()
+
+
+@pytest.mark.xdist_group("companion_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_live_companion_tlog_and_camera_protocol_v2_capture(tmp_path, monkeypatch, fake_ffmpeg):
+    """A live companion run records a parseable ``.tlog`` and answers Camera Protocol v2 queries and image capture."""
+    if _listening(GCS_PORT) or _listening(RTSP_PORT):
+        pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
+    _prepare_live_companion_env(monkeypatch)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0",), rate=25.0)
+    registry = nx.Registry(
+        {"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController, "NexusCameraAPI": _GreenCamera}
+    )
+    want = {
+        "CAMERA_SETTINGS", "STORAGE_INFORMATION", "CAMERA_CAPTURE_STATUS",
+        "VIDEO_STREAM_STATUS", "CAMERA_IMAGE_CAPTURED",
+    }  # fmt: skip
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener:
+        udp_listener.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(runner, "PUSH_PORT", udp_listener.getsockname()[1])
+        with nx.Sim(
+            vehicle, scene=sv.SCENE, device="cpu", rtf=1.0, registry=registry, run_dir=str(tmp_path / "run")
+        ) as sim:
+            sim.start()
+            sim.sleep(0.2)
+            got: dict[str, Any] = {}
+            with socket.create_connection(("127.0.0.1", GCS_PORT), timeout=2.0) as sock:
+                out = sock.makefile("wb", buffering=0)
+                mav = mavlink2.MAVLink(out, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+                cam_src: tuple[int, int] | None = None
+                sent, deadline = False, time.monotonic() + 15.0
+                while time.monotonic() < deadline and len(got) < len(want):
+                    mav.heartbeat_send(mavlink2.MAV_TYPE_GCS, mavlink2.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+                    if cam_src is not None and not sent:
+                        sent = True
+                        for mid in (260, 261, 262, 270):
+                            mav.command_long_send(*cam_src, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mid, 0, 0, 0, 0, 0, 0)
+                        mav.command_long_send(*cam_src, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, 0, 0, 1, 0, 0, 0, 0)
+                    if not select.select([sock], [], [], 0.2)[0]:
+                        continue
+                    for msg in mav.parse_buffer(sock.recv(65536)) or []:
+                        kind = msg.get_type()
+                        if kind == "HEARTBEAT" and msg.type == mavlink2.MAV_TYPE_CAMERA and cam_src is None:
+                            cam_src = (msg.get_srcSystem(), msg.get_srcComponent())
+                        elif kind in want:
+                            got[kind] = msg
+            artifacts = sim.artifacts()
+
+    assert set(got) == want
+    assert got["CAMERA_IMAGE_CAPTURED"].capture_result == 1 and got["CAMERA_IMAGE_CAPTURED"].image_index == 0
+    png_file = Path(artifacts["companion_captures"]) / "cam0-0000.png"
+    parsed = _decode_png_rgb(png_file)
+    assert parsed.shape == (240, 320, 3) and tuple(int(c) for c in parsed[10, 10]) == (10, 220, 30)
+    real_path = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != str(fake_ffmpeg.parent))
+    if (real_ffmpeg := shutil.which("ffmpeg", path=real_path)) is not None:
+        raw_rgb = subprocess.run(
+            [real_ffmpeg, "-v", "error", "-i", str(png_file), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+            capture_output=True, check=True,
+        ).stdout  # fmt: skip
+        assert tuple(int(c) for c in np.frombuffer(raw_rgb, dtype=np.uint8).reshape((240, 320, 3))[10, 10]) == (
+            10, 220, 30,
+        )  # fmt: skip
+
+    tlog_path = Path(artifacts["companion_tlog"])
+    assert tlog_path.is_file() and tlog_path.stat().st_size > 0
+    ap_hbs = sum(
+        1
+        for msg in _read_tlog(tlog_path)
+        if msg.get_type() == "HEARTBEAT"
+        and msg.get_srcComponent() == mavlink2.MAV_COMP_ID_AUTOPILOT1
+        and msg.autopilot == mavlink2.MAV_AUTOPILOT_PX4
+    )
+    assert ap_hbs >= 1
