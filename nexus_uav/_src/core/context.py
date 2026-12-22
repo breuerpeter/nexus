@@ -54,6 +54,7 @@ class BuildContext:
         vehicle_file: Resolved root USD path for the vehicle, or ``None``.
         scene_file: Resolved root USD path for the scene, or ``None``.
         scene_start: Scene-frame origin offset ``(x, y, z)``, or ``None``.
+        device: Runtime compute device chosen for this run (``"cpu"`` or ``"cuda"``), or ``None``.
     """
 
     stage: Any = None
@@ -74,6 +75,7 @@ class BuildContext:
     vehicle_file: str | None = None
     scene_file: str | None = None
     scene_start: tuple[float, float, float] | None = None
+    device: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "num_envs", int(self.num_envs))

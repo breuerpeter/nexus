@@ -11,12 +11,14 @@ the host address a ground station connected to, see :func:`uri_host`.
 from __future__ import annotations
 
 import ipaddress
+import os
 import select
+import shutil
 import socket
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ import numpy as np
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.errors import MissingExtraError
+from nexus_uav._src.core.locks import bind_unclaimed_udp
 
 try:
     from pymavlink.dialects.v20 import common as mavlink
@@ -37,6 +40,14 @@ KEYFRAME_INTERVAL = 24
 """Frames between keyframes, roughly one second at 24 Hz."""
 HEARTBEAT_PERIOD = 1.0
 """Seconds between camera heartbeats on MAVLink (1 Hz)."""
+CODECS = ("h264_nvenc", "libx264")
+"""Supported H.264 encoder codecs: hardware NVENC or CPU ``libx264``."""
+ENCODER_ENV = "NEXUS_COMPANION_ENCODER"
+"""Environment variable overriding the selected H.264 encoder codec."""
+HOST_ENV = "NEXUS_COMPANION_HOST"
+"""Environment variable pinning the host address advertised in RTSP stream URIs."""
+
+_NVENC_CACHE: dict[str, bool] = {}
 
 # Supported camera protocol requests mapped to the MAVLink message id they ask for.
 _INFORMATION = {mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION, mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION}
@@ -93,25 +104,105 @@ paths:
 """
 
 
+def encoded_dimensions(width: int, height: int) -> tuple[int, int]:
+    """Return even H.264 ``yuv420p`` dimensions matching ``width`` and ``height``, rounding odd axes up by 1."""
+    return width + (width % 2), height + (height % 2)
+
+
+def _nvenc_available() -> bool:
+    """Return whether ``ffmpeg`` on ``PATH`` can encode a frame with ``h264_nvenc`` (cached per binary path)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return False
+    if ffmpeg in _NVENC_CACHE:
+        return _NVENC_CACHE[ffmpeg]
+    try:
+        probe = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        ok = probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _NVENC_CACHE[ffmpeg] = ok
+    return ok
+
+
+def select_codec(device: str | None = None, *, preferred: str | None = None) -> str:
+    """Choose the H.264 encoder codec for companion camera streams.
+
+    Honors ``preferred`` or :data:`ENCODER_ENV` first. Uses ``libx264`` on ``"cpu"`` runs so CPU simulations need
+    no GPU encoder. Otherwise probes ``h264_nvenc`` once per ``ffmpeg`` binary and falls back to ``libx264``.
+
+    Raises:
+        ValueError: ``preferred`` or :data:`ENCODER_ENV` names an unsupported codec.
+    """
+    chosen = preferred if preferred is not None else ((os.environ.get(ENCODER_ENV) or "").strip() or None)
+    if chosen is not None:
+        if chosen not in CODECS:
+            raise ValueError(f"unsupported encoder codec {chosen!r}; expected one of {CODECS}")
+        return chosen
+    if device == "cpu":
+        return "libx264"
+    return "h264_nvenc" if _nvenc_available() else "libx264"
+
+
+def _rtsp_stream_ready(port: int, mount: str, *, timeout: float = 0.5) -> bool:
+    """Return whether ``mediamtx`` on loopback ``port`` answers ``200`` to ``DESCRIBE`` for ``mount``."""
+    request = f"DESCRIBE rtsp://127.0.0.1:{port}/{mount} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode("ascii")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(request)
+            lines = sock.recv(256).decode("ascii", errors="replace").splitlines()
+            return bool(lines) and lines[0].startswith("RTSP/1.0 200")
+    except OSError:
+        return False
+
+
 def encoder_command(width: int, height: int, destination: str, *, codec: str = "h264_nvenc") -> list[str]:
     """Return the ``ffmpeg`` command line for low-latency H.264 RTSP streaming.
 
     Reads raw ``rgb24`` frames of ``width`` by ``height`` from standard input with a 1 kHz input time base so
-    wall-clock timestamps preserve 30 Hz and higher rates without 25 Hz quantization. Encodes with ``codec``
-    (``h264_nvenc`` by default, or ``libx264`` on CPU hosts) using baseline profile, 6 megabits per second, and
-    no B-frames, publishing to ``destination`` over TCP RTSP.
+    wall-clock timestamps preserve 30 Hz and higher rates without 25 Hz quantization. Pads odd dimensions by one
+    pixel for ``yuv420p`` compatibility. Encodes with ``codec`` (``h264_nvenc`` by default, or ``libx264`` on CPU
+    hosts) using baseline profile, 6 megabits per second, and no B-frames, publishing to ``destination`` over TCP
+    RTSP.
     """
     if codec == "h264_nvenc":
         codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-profile:v", "baseline"]
     elif codec == "libx264":
         codec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline"]
     else:
-        raise ValueError(f"unsupported encoder codec {codec!r}; expected 'h264_nvenc' or 'libx264'")
+        raise ValueError(f"unsupported encoder codec {codec!r}; expected one of {CODECS}")
+    enc_w, enc_h = encoded_dimensions(width, height)
+    pad_args = ["-vf", f"pad={enc_w}:{enc_h}:0:0"] if (enc_w, enc_h) != (width, height) else []
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "warning",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
         "-framerate", "1000", "-use_wallclock_as_timestamps", "1",
         "-i", "pipe:0", "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+        *pad_args,
         *codec_args,
         "-pix_fmt", "yuv420p", "-b:v", "6M", "-bf", "0", "-g", str(KEYFRAME_INTERVAL),
         "-f", "rtsp", "-rtsp_transport", "tcp", destination,
@@ -190,13 +281,14 @@ class Encoder:
 
 @dataclass
 class Camera:
-    """Metadata for one advertised camera: component id, stream mount, frame dimensions, and frame rate."""
+    """Metadata for one advertised camera: component id, stream mount, frame dimensions, rate, and readiness."""
 
     component: int
     mount: str
     width: int
     height: int
     framerate: float = 0.0
+    running: bool = False
 
 
 class Advertiser:
@@ -209,17 +301,31 @@ class Advertiser:
         gcs_port: TCP port (or ports, including any fault proxy) serving ground stations, used to resolve the
             advertised host address.
         rtsp_port: TCP port on which ``mediamtx`` serves camera streams.
+        advertise_host: Explicit host address for advertised RTSP URIs, overriding :data:`HOST_ENV` and automatic
+            connection inspection on multi-homed hosts.
+        stream_ready: Optional predicate ``(rtsp_port, mount) -> bool`` checking whether a stream is ready for
+            playback; defaults to probing ``mediamtx`` with RTSP ``DESCRIBE``.
     """
 
-    def __init__(self, gcs_port: int | Iterable[int], rtsp_port: int) -> None:
+    def __init__(
+        self,
+        gcs_port: int | Iterable[int],
+        rtsp_port: int,
+        *,
+        advertise_host: str | None = None,
+        stream_ready: Callable[[int, str], bool] | None = None,
+    ) -> None:
         ports = [gcs_port] if isinstance(gcs_port, int) else list(gcs_port)
         self.gcs_port = ports[0]
         self._gcs_ports: list[int] = list(dict.fromkeys(ports))
         self._ports_lock = threading.Lock()
         self.rtsp_port = rtsp_port
+        raw_host = advertise_host if advertise_host is not None else (os.environ.get(HOST_ENV) or "")
+        stripped = raw_host.strip().strip("[]")
+        self._advertise_host: str | None = stripped or None
+        self._stream_ready = stream_ready if stream_ready is not None else _rtsp_stream_ready
         self.cameras: list[Camera] = []
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.bind(("127.0.0.1", 0))
+        self._sock = bind_unclaimed_udp("127.0.0.1")
         self.port: int = self._sock.getsockname()[1]
         """Loopback UDP port the MAVLink router dials."""
         self._router: tuple[str, int] | None = None
@@ -256,9 +362,12 @@ class Advertiser:
 
     def uri(self, camera: Camera) -> str:
         """Return the RTSP stream URI for ``camera``."""
-        with self._ports_lock:
-            ports = tuple(self._gcs_ports)
-        host = uri_host(ports)
+        if self._advertise_host is not None:
+            host = self._advertise_host
+        else:
+            with self._ports_lock:
+                ports = tuple(self._gcs_ports)
+            host = uri_host(ports)
         return f"rtsp://{f'[{host}]' if ':' in host else host}:{self.rtsp_port}/{camera.mount}"
 
     def alive(self) -> bool:
@@ -355,8 +464,11 @@ class Advertiser:
                 mavlink.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM, 0, b"",
             )  # fmt: skip
         else:
+            if not camera.running and self._stream_ready(self.rtsp_port, camera.mount):
+                camera.running = True
+            flags = mavlink.VIDEO_STREAM_STATUS_FLAGS_RUNNING if camera.running else 0
             link.video_stream_information_send(
-                1, 1, mavlink.VIDEO_STREAM_TYPE_RTSP, mavlink.VIDEO_STREAM_STATUS_FLAGS_RUNNING,
+                1, 1, mavlink.VIDEO_STREAM_TYPE_RTSP, flags,
                 camera.framerate, camera.width, camera.height, 0, 0, 0,
                 camera.mount.encode()[:32], self.uri(camera).encode(), mavlink.VIDEO_STREAM_ENCODING_H264,
             )  # fmt: skip
@@ -409,14 +521,19 @@ def _local_addresses(port: int | Iterable[int]) -> Iterator[str]:
 
 
 __all__ = [
+    "CODECS",
     "COMPONENT",
+    "ENCODER_ENV",
     "HEARTBEAT_PERIOD",
+    "HOST_ENV",
     "KEYFRAME_INTERVAL",
     "Advertiser",
     "Camera",
     "Encoder",
+    "encoded_dimensions",
     "encoder_command",
     "end_process",
     "mediamtx_config",
+    "select_codec",
     "uri_host",
 ]

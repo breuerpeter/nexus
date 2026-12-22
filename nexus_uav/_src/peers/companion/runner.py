@@ -29,6 +29,7 @@ import subprocess
 import tarfile
 import time
 import urllib.request
+from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,17 @@ from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
 
 from . import GCS_PORT, RTSP_PORT
-from .camera import COMPONENT, Advertiser, Camera, Encoder, encoder_command, end_process, mediamtx_config
+from .camera import (
+    COMPONENT,
+    Advertiser,
+    Camera,
+    Encoder,
+    encoded_dimensions,
+    encoder_command,
+    end_process,
+    mediamtx_config,
+    select_codec,
+)
 
 NAME = "companion"
 """Peer folder name, pin filename stem, and environment variable token."""
@@ -65,6 +76,8 @@ FETCH_TIMEOUT = 30.0
 """Timeout in seconds for downloading pinned release archives."""
 MEDIAMTX_ARTIFACT = "mediamtx"
 """Secondary artifact key in ``pin.ref`` naming the ``mediamtx`` release archive or binary."""
+FRAMERATE_WINDOW = 16
+"""Number of frame timestamps kept per camera for sliding-window framerate estimation."""
 
 _PIN_FILE = Path(__file__).with_name("pin.ref")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -159,10 +172,13 @@ class Companion:
         log_dir: Run output directory; peer logs land under ``companion/``.
         serial: Mapping from serial line name to pseudo-terminal path; must include ``autopilot``.
         inputs: Mapping from input signal name to ordered writer names; ``camera`` sets component id order.
+        device: Runtime compute device (``"cpu"`` or ``"cuda"``), used to pick ``libx264`` on CPU runs.
+        codec: Optional explicit H.264 encoder codec (``"h264_nvenc"`` or ``"libx264"``).
+        advertise_host: Optional host address advertised in RTSP URIs on multi-homed machines.
         **run: Extra run context values ignored by this peer.
 
     Raises:
-        ValueError: No pin exists, or ``serial`` lacks an ``autopilot`` line.
+        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``codec`` isn't supported.
     """
 
     name = NAME
@@ -179,6 +195,7 @@ class Companion:
             log_dir=ctx.run_dir,
             serial=dict(ctx.serial),
             inputs=ctx.input_names,
+            device=getattr(ctx, "device", None),
         )
 
     def __init__(
@@ -189,6 +206,9 @@ class Companion:
         log_dir: str | os.PathLike[str],
         serial: Mapping[str, str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
+        device: str | None = None,
+        codec: str | None = None,
+        advertise_host: str | None = None,
         **run: Any,
     ) -> None:
         if pin is None:
@@ -201,8 +221,14 @@ class Companion:
             raise ValueError(
                 f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
             )
+        if codec is not None:
+            select_codec(device, preferred=codec)
         self.pin = pin
         self.instance = instance
+        self.device = device
+        self._preferred_codec = codec
+        self._resolved_codec: str | None = None
+        self._advertise_host = advertise_host
         self.serial_end = ends[LINE]
         self.dir = Path(log_dir) / NAME
         self.log_path = self.dir / "console.log"
@@ -211,7 +237,7 @@ class Companion:
         self._mediamtx: subprocess.Popen[Any] | None = None
         self._mediamtx_log: Any = None
         self._advertiser: Advertiser | None = None
-        self._cameras: dict[str, tuple[Camera, Encoder, float]] = {}
+        self._cameras: dict[str, tuple[Camera, Encoder, deque[float]]] = {}
         self._encoder_logs: dict[str, Path] = {}
         self._proxied_gcs_ports: list[int] = []
         self._components = {name: COMPONENT + i for i, name in enumerate(dict(inputs or ()).get(SIGNAL, ()))}
@@ -260,6 +286,7 @@ class Companion:
         router, rtsp = binary(self.pin), mediamtx_binary(self.pin)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._encoder_logs = {}
+        self._resolved_codec = None
         try:
             config = self.dir / "mediamtx.yml"
             config.write_text(mediamtx_config(RTSP_PORT + self.instance))
@@ -275,6 +302,7 @@ class Companion:
             self._advertiser = Advertiser(
                 [GCS_PORT + self.instance, *self._proxied_gcs_ports],
                 RTSP_PORT + self.instance,
+                advertise_host=self._advertise_host,
             )
             self._advertiser.start()
             logger.info(
@@ -292,6 +320,12 @@ class Companion:
             self.stop()
             raise
 
+    def _resolve_codec(self) -> str:
+        """Return the H.264 encoder codec for this run, resolving once per start."""
+        if self._resolved_codec is None:
+            self._resolved_codec = select_codec(self.device, preferred=self._preferred_codec)
+        return self._resolved_codec
+
     def take(self, signal: str, writer: str, value: Any) -> None:
         """Deliver one camera frame to its encoder, starting the encoder and advertisement on the first frame.
 
@@ -303,18 +337,24 @@ class Companion:
         if self._advertiser is None:
             raise RuntimeError("companion peer is not started")
         height, width = value.pixels.shape[:2]
+        enc_w, enc_h = encoded_dimensions(width, height)
+        stamp = float(value.time)
         if writer not in self._cameras:
-            camera = self._advertiser.add(writer, width, height, self._components.get(writer))
+            camera = self._advertiser.add(writer, enc_w, enc_h, self._components.get(writer))
             url = f"rtsp://127.0.0.1:{RTSP_PORT + self.instance}/{writer}"
             log_path = self.dir / f"ffmpeg-{writer}.log"
-            encoder = Encoder(encoder_command(width, height, url), log_path)
+            codec = self._resolve_codec()
+            encoder = Encoder(encoder_command(width, height, url, codec=codec), log_path)
             self._encoder_logs[writer] = log_path
-            logger.info(f"companion: streaming camera {writer} ({width}x{height}) at {url}")
+            times: deque[float] = deque((stamp,), maxlen=FRAMERATE_WINDOW)
+            self._cameras[writer] = (camera, encoder, times)
+            logger.info(f"companion: streaming camera {writer} ({enc_w}x{enc_h}, {codec}) at {url}")
         else:
-            camera, encoder, last = self._cameras[writer]
-            if value.time > last:
-                camera.framerate = 1.0 / (value.time - last)
-        self._cameras[writer] = (camera, encoder, value.time)
+            camera, encoder, times = self._cameras[writer]
+            if not times or stamp > times[-1]:
+                times.append(stamp)
+                if len(times) >= 2 and times[-1] > times[0]:
+                    camera.framerate = (len(times) - 1) / (times[-1] - times[0])
         encoder.put(value.pixels)
 
     def stop(self) -> None:
@@ -444,6 +484,7 @@ def _fetch(url: str, sha: str, folder: Path, program: str, *, root: Path) -> Non
 __all__ = [
     "BAUD",
     "FETCH_TIMEOUT",
+    "FRAMERATE_WINDOW",
     "HOST",
     "IDLE_TIMEOUT",
     "LINE",

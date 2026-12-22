@@ -263,6 +263,7 @@ def build_from_launch(
             vehicle_file=usd,
             scene_file=resolved.scene_usd_path,
             scene_start=resolved.tested_config.scene_start,
+            device=resolved.tested_config.runtime.device,
         )
         resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
         resolved.tested_config.disabled_peers = disabled_names
@@ -416,6 +417,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
         vehicle_file=usd,
         scene_file=cfg.get("scene_usd_path"),
         scene_start=cfg.get("scene_start"),
+        device="cpu" if cfg.get("physics", {}).get("force_cpu") else None,
     )
     started: list = []
     needed = {}

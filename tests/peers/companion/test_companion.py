@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import functools
 import hashlib
 import json
 import os
@@ -40,10 +39,20 @@ import nexus_uav as nx
 import nexus_uav._src.build.launch as launch_builder
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.locks import is_push_port_claimed, try_claim_push_port
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.companion import GCS_PORT, RTSP_PORT, runner
-from nexus_uav._src.peers.companion.camera import COMPONENT, Advertiser, Encoder, encoder_command, mediamtx_config
+from nexus_uav._src.peers.companion import camera as camera_mod
+from nexus_uav._src.peers.companion.camera import (
+    COMPONENT,
+    Advertiser,
+    Encoder,
+    encoded_dimensions,
+    encoder_command,
+    mediamtx_config,
+    select_codec,
+)
 from nexus_uav._src.peers.companion.runner import Companion
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.serial import SerialLink
@@ -97,12 +106,20 @@ class _StandInCamera(nx.Component):
 
     def stages(self):
         def render(tick):
-            if tick.t.sim_time >= self._due:
-                self._due = tick.t.sim_time + self._period
+            if tick.t.sim_time + 1e-9 >= self._due:
+                self._due += self._period
                 self.camera.write(nx.Image(tick.t.sim_time, self._pixels))
             return True
 
         return [nx.Stage("camera", "host", render, writes=(self.camera,))]
+
+
+class _GreenCamera(_StandInCamera):
+    """Synthetic CPU camera writing bright green color frames for end-to-end streaming verification."""
+
+    def __init__(self, model, path, **kwargs):
+        super().__init__(model, path, **kwargs)
+        self._pixels[:, :] = (10, 220, 30)
 
 
 class _DelayedCam0(_StandInCamera):
@@ -175,13 +192,19 @@ def _companion_scope(*camera_prims: str) -> str:
     return f'    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n    {{\n{body}\n    }}\n'
 
 
-def _vehicle_with_companion(tmp_path: Path, cameras: tuple[str, ...] = ()) -> str:
+def _clear_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear companion environment overrides so live tests use shipped pins and default host/codec behavior."""
+    for var in ("NEXUS_COMPANION_REF", "NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def _vehicle_with_companion(tmp_path: Path, cameras: tuple[str, ...] = (), *, rate: float = 24.0) -> str:
     """Write a local fixture vehicle declaring ``Px4Sitl``, ``Companion``, and optional cameras."""
     body_prims = "".join(
         sv.prim(
             name,
             "NexusCameraAPI",
-            "int nexus:width = 320\nint nexus:height = 240\nfloat nexus:rate = 24",
+            f"int nexus:width = 320\nint nexus:height = 240\nfloat nexus:rate = {rate:g}",
             kind="Camera",
         )
         for name in cameras
@@ -293,6 +316,48 @@ def _request_streams(host: str, port: int, expected: int, timeout: float = 15.0)
                 elif kind == "VIDEO_STREAM_INFORMATION":
                     uris[source[1]] = msg.uri
     return info_ids, uris
+
+
+def _request_running_stream(host: str, port: int, timeout: float = 15.0) -> str | None:
+    """Poll MAVLink ``VIDEO_STREAM_INFORMATION`` until ``VIDEO_STREAM_STATUS_FLAGS_RUNNING`` arrives and return URI."""
+    try:
+        sock = socket.create_connection((host, port), timeout=2.0)
+    except OSError:
+        return None
+    camera_source: tuple[int, int] | None = None
+    with sock:
+        out = sock.makefile("wb", buffering=0)
+        mav = mavlink2.MAVLink(out, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+        deadline = time.monotonic() + timeout
+        last_ask = 0.0
+        while time.monotonic() < deadline:
+            mav.heartbeat_send(mavlink2.MAV_TYPE_GCS, mavlink2.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+            if camera_source is not None and time.monotonic() - last_ask >= 0.15:
+                last_ask = time.monotonic()
+                mav.command_long_send(
+                    *camera_source,
+                    mavlink2.MAV_CMD_REQUEST_MESSAGE,
+                    0,
+                    mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            if not select.select([sock], [], [], 0.15)[0]:
+                continue
+            data = sock.recv(65536)
+            if not data:
+                break
+            for msg in mav.parse_buffer(data) or []:
+                kind = msg.get_type()
+                if kind == "HEARTBEAT" and msg.type == mavlink2.MAV_TYPE_CAMERA and camera_source is None:
+                    camera_source = (msg.get_srcSystem(), msg.get_srcComponent())
+                elif kind == "VIDEO_STREAM_INFORMATION" and (msg.flags & mavlink2.VIDEO_STREAM_STATUS_FLAGS_RUNNING):
+                    return msg.uri
+    return None
 
 
 def _rtsp_status(host: str, port: int, method: str, path: str = "probe") -> str:
@@ -909,7 +974,7 @@ def test_companion_alive_and_artifacts_track_encoder_exit_between_frames(tmp_pat
     if _listening(GCS_PORT) or _listening(RTSP_PORT):
         pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
 
-    monkeypatch.delenv("NEXUS_COMPANION_REF", raising=False)
+    _clear_companion_env(monkeypatch)
     gate = tmp_path / "die_gate"
     bin_dir = tmp_path / "exit_bin"
     bin_dir.mkdir()
@@ -946,6 +1011,240 @@ def test_companion_alive_and_artifacts_track_encoder_exit_between_frames(tmp_pat
     assert peer.artifacts()["companion_ffmpeg_cam0"] == str(tmp_path / "run" / "companion" / "ffmpeg-cam0.log")
 
 
+def test_select_codec_handles_cpu_env_override_and_nvenc_fallback(tmp_path, monkeypatch):
+    """``select_codec`` picks ``libx264`` on CPU, honors env overrides, and falls back when ``h264_nvenc`` fails."""
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_NVENC_CACHE", {})
+
+    assert select_codec("cpu") == "libx264"
+
+    monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "h264_nvenc")
+    assert select_codec("cpu") == "h264_nvenc"
+
+    monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "bogus")
+    with pytest.raises(ValueError, match="unsupported encoder codec"):
+        select_codec("cpu")
+    monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
+
+    fail_dir = tmp_path / "fail_bin"
+    fail_dir.mkdir()
+    fail_ffmpeg = fail_dir / "ffmpeg"
+    fail_ffmpeg.write_text("#!/bin/sh\nexit 1\n")
+    fail_ffmpeg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fail_dir}{os.pathsep}{os.environ['PATH']}")
+    assert select_codec("cuda") == "libx264"
+    assert select_codec(None) == "libx264"
+
+    ok_dir = tmp_path / "ok_bin"
+    ok_dir.mkdir()
+    ok_ffmpeg = ok_dir / "ffmpeg"
+    ok_ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+    ok_ffmpeg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{ok_dir}{os.pathsep}{os.environ['PATH']}")
+    assert select_codec("cuda") == "h264_nvenc"
+
+
+def test_advertiser_binds_udp_through_bind_unclaimed_udp(tmp_path, monkeypatch):
+    """``Advertiser`` binds its loopback UDP port via ``bind_unclaimed_udp`` and avoids claimed push ports."""
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    calls: list[str] = []
+    real_bind = camera_mod.bind_unclaimed_udp
+
+    def _spy_bind(host: str, **kwargs):
+        calls.append(host)
+        return real_bind(host, **kwargs)
+
+    monkeypatch.setattr(camera_mod, "bind_unclaimed_udp", _spy_bind)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        claimed_port = probe.getsockname()[1]
+    claim = try_claim_push_port(claimed_port)
+    assert claim is not None
+    advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    try:
+        assert calls == ["127.0.0.1"]
+        assert advertiser.port != claimed_port
+        assert not is_push_port_claimed(advertiser.port)
+    finally:
+        advertiser.stop()
+        claim.release()
+
+
+def test_advertiser_gates_running_flag_on_stream_readiness():
+    """``VIDEO_STREAM_INFORMATION`` clears ``VIDEO_STREAM_STATUS_FLAGS_RUNNING`` until MediaMTX serves the mount."""
+    ready = [False]
+    advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, stream_ready=lambda _port, _mount: ready[0])
+    advertiser.add("cam0", 320, 240)
+    advertiser.start()
+    try:
+        autopilot = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
+        ground = mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+        beat = autopilot.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(
+            autopilot
+        )
+        req = ground.command_long_encode(
+            1,
+            CAM0_COMP,
+            mavlink2.MAV_CMD_REQUEST_MESSAGE,
+            0,
+            mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ).pack(ground)
+
+        before = _send_and_collect(advertiser, [beat, req], want_types={"VIDEO_STREAM_INFORMATION"}, expected=1)
+        ready[0] = True
+        after = _send_and_collect(advertiser, [req], want_types={"VIDEO_STREAM_INFORMATION"}, expected=1)
+    finally:
+        advertiser.stop()
+
+    assert len(before) == 1 and before[0].flags == 0
+    assert len(after) == 1 and after[0].flags == mavlink2.VIDEO_STREAM_STATUS_FLAGS_RUNNING
+
+
+def test_advertiser_and_companion_honor_advertise_host_and_env_including_ipv6(monkeypatch):
+    """Explicit ``advertise_host`` and ``NEXUS_COMPANION_HOST`` override ``/proc/net`` host detection."""
+    monkeypatch.setattr(camera_mod, "uri_host", lambda _ports: (_ for _ in ()).throw(AssertionError("unexpected call")))
+
+    monkeypatch.setenv("NEXUS_COMPANION_HOST", "10.20.30.40")
+    adv_env = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    try:
+        cam = adv_env.add("cam0", 320, 240)
+        assert adv_env.uri(cam) == f"rtsp://10.20.30.40:{RTSP_PORT}/cam0"
+    finally:
+        adv_env.stop()
+
+    monkeypatch.setenv("NEXUS_COMPANION_HOST", "fd00::2")
+    adv_v6_env = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    try:
+        cam = adv_v6_env.add("cam0", 320, 240)
+        assert adv_v6_env.uri(cam) == f"rtsp://[fd00::2]:{RTSP_PORT}/cam0"
+    finally:
+        adv_v6_env.stop()
+
+    for raw in ("fd00::1", "[fd00::1]"):
+        adv_explicit = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host=raw)
+        try:
+            cam = adv_explicit.add("cam0", 320, 240)
+            assert adv_explicit.uri(cam) == f"rtsp://[fd00::1]:{RTSP_PORT}/cam0"
+        finally:
+            adv_explicit.stop()
+
+
+def test_odd_camera_dimensions_pad_for_yuv420p_and_advertise_encoded_size(tmp_path, monkeypatch):
+    """Odd camera dimensions pad by one pixel for ``yuv420p`` encoding and advertise the even encoded resolution."""
+    assert encoded_dimensions(720, 405) == (720, 406)
+    assert encoded_dimensions(721, 405) == (722, 406)
+    assert encoded_dimensions(640, 480) == (640, 480)
+
+    even_cmd = encoder_command(640, 480, "rtsp://127.0.0.1:8554/cam0", codec="libx264")
+    assert "-vf" not in even_cmd
+    odd_cmd = encoder_command(720, 405, "rtsp://127.0.0.1:8554/cam0", codec="libx264")
+    assert odd_cmd[odd_cmd.index("-vf") + 1] == "pad=720:406:0:0"
+
+    # Verify Companion.take registers the padded even resolution with Advertiser.
+    class _FakeEncoder:
+        def __init__(self, argv, log_path):
+            self.argv = argv
+            self.log_path = log_path
+
+        def put(self, _pixels):
+            pass
+
+        def alive(self):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner, "Encoder", _FakeEncoder)
+    pin = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
+    peer = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, device="cpu")
+    peer._advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    try:
+        peer.take("camera", "cam0", nx.Image(0.0, np.zeros((405, 720, 3), dtype=np.uint8)))
+        camera, _, _ = peer._cameras["cam0"]
+        assert (camera.width, camera.height) == (720, 406)
+    finally:
+        peer._advertiser.stop()
+
+    if shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None:
+        odd_out = tmp_path / "odd.mkv"
+        rtsp_flag = odd_cmd.index("-f", odd_cmd.index("-c:v"))
+        local_cmd = [*odd_cmd[:rtsp_flag], "-y", str(odd_out)]
+        proc = subprocess.Popen(local_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None and proc.stderr is not None
+        frame = np.full((405, 720, 3), 90, dtype=np.uint8).tobytes()
+        for _ in range(3):
+            proc.stdin.write(frame)
+            proc.stdin.flush()
+            time.sleep(0.033)
+        proc.stdin.close()
+        err = proc.stderr.read()
+        proc.wait(timeout=10.0)
+        assert proc.returncode == 0, err.decode(errors="replace")
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "json",
+                str(odd_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        stream = json.loads(probe.stdout)["streams"][0]
+        assert (stream["width"], stream["height"]) == (720, 406)
+
+
+def test_companion_framerate_window_stabilizes_decimated_30hz_and_24hz_cadences(tmp_path, monkeypatch):
+    """Multi-frame framerate averaging keeps decimated 4 ms sim-tick cadences within 0.5 Hz of 30 Hz and 24 Hz."""
+
+    class _FakeEncoder:
+        def __init__(self, argv, log_path):
+            self.log_path = log_path
+
+        def put(self, _pixels):
+            pass
+
+        def alive(self):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner, "Encoder", _FakeEncoder)
+    pin = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
+    pixels = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    for target_hz, pattern in ((30.0, (0.032, 0.032, 0.036)), (24.0, (0.040, 0.044, 0.040, 0.044, 0.040))):
+        peer = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, device="cpu")
+        peer._advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+        try:
+            t = 0.0
+            peer.take("camera", "cam0", nx.Image(t, pixels))
+            rates: list[float] = []
+            for idx in range(30):
+                t += pattern[idx % len(pattern)]
+                peer.take("camera", "cam0", nx.Image(t, pixels))
+                if idx >= 15:
+                    rates.append(peer._cameras["cam0"][0].framerate)
+            assert all(abs(rate - target_hz) <= 0.5 for rate in rates), (target_hz, rates)
+        finally:
+            peer._advertiser.stop()
+
+
 # --- Live mavp2p + mediamtx integration tests on CPU ---
 
 
@@ -956,6 +1255,7 @@ def test_live_companion_bridges_gcs_faults_udp_push_cameras_and_unproxied_rtsp(t
     if _listening(GCS_PORT) or _listening(RTSP_PORT):
         pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
 
+    _clear_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0", "Cam1"))
     registry = nx.Registry(
@@ -1053,6 +1353,7 @@ def test_live_companion_bumps_instance_when_base_port_is_busy(tmp_path, monkeypa
     if _listening(GCS_PORT) or _listening(GCS_PORT + 1) or _listening(RTSP_PORT + 1):
         pytest.skip("companion instance 0 or 1 ports are busy on this machine")
 
+    _clear_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     vehicle = _vehicle_with_companion(tmp_path)
     registry = nx.Registry({"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController})
@@ -1088,17 +1389,20 @@ def test_live_companion_bumps_instance_when_base_port_is_busy(tmp_path, monkeypa
 
 
 @pytest.mark.xdist_group("companion_ports")
+@pytest.mark.usefixtures("warp_cpu")
 def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080p(tmp_path, monkeypatch):
-    """Real ``ffmpeg`` (``libx264``) into ``mediamtx`` streams playable 30 Hz video with fine timestamps and handles 1080p."""
+    """``nx.Sim(device='cpu')`` naturally selects ``libx264``, gates readiness on MAVLink, and streams 30 Hz video."""
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("ffmpeg and ffprobe are required for real RTSP streaming verification")
     if _listening(GCS_PORT) or _listening(RTSP_PORT):
         pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
 
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
     # Verify 1920x1080 encoding succeeds without a hardcoded H.264 level cap.
     hd_out = tmp_path / "hd.mkv"
     hd_cmd = encoder_command(1920, 1080, str(hd_out), codec="libx264")
-    # Replace the RTSP output flags with a local container file for the 1080p codec check.
     rtsp_flag = hd_cmd.index("-f", hd_cmd.index("-c:v"))
     hd_cmd = [*hd_cmd[:rtsp_flag], "-y", str(hd_out)]
     hd_proc = subprocess.Popen(hd_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -1113,75 +1417,47 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
     hd_proc.wait(timeout=10.0)
     assert hd_proc.returncode == 0, hd_err.decode(errors="replace")
 
-    monkeypatch.delenv("NEXUS_COMPANION_REF", raising=False)
-    monkeypatch.setattr(runner, "encoder_command", functools.partial(encoder_command, codec="libx264"))
-
     width, height = 320, 240
-    green = np.empty((height, width, 3), dtype=np.uint8)
-    green[:, :] = (10, 220, 30)
-    stop_feed = threading.Event()
-    feed_errors: list[BaseException] = []
+    vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0",), rate=30.0)
+    registry = nx.Registry(
+        {
+            "NexusPx4SitlAPI": _StandInAutopilot,
+            "NexusPx4API_1": _StandInController,
+            "NexusCameraAPI": _GreenCamera,
+        }
+    )
+
+    clip = tmp_path / "captured.mkv"
+    discovered: list[str | None] = []
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener:
         udp_listener.bind(("127.0.0.1", 0))
         monkeypatch.setattr(runner, "PUSH_PORT", udp_listener.getsockname()[1])
-        link = SerialLink("test-rtsp-30hz", link_name="autopilot")
-        autopilot = _StandInAutopilot(serial={"Companion": link.ends[1]})
-        pin = runner.check_pin(pins.resolve("companion"))
-        peer = Companion(
-            pin=pin,
-            instance=0,
-            log_dir=tmp_path / "run",
-            serial={"autopilot": link.ends[0]},
-            inputs={"camera": ("cam0",)},
-        )
-        feeder: threading.Thread | None = None
-        try:
-            autopilot.start()
-            peer.start()
-            # Seed the first frame so the encoder and advertisement start immediately.
-            peer.take("camera", "cam0", nx.Image(0.0, green))
 
-            def _feed_30hz() -> None:
-                step = 1
-                next_at = time.monotonic()
-                while not stop_feed.is_set():
-                    next_at += 1.0 / 30.0
-                    wait = next_at - time.monotonic()
-                    if wait > 0:
-                        stop_feed.wait(wait)
-                    if stop_feed.is_set():
-                        break
-                    try:
-                        peer.take("camera", "cam0", nx.Image(step / 30.0, green))
-                    except BaseException as exc:  # pragma: no cover
-                        feed_errors.append(exc)
-                        return
-                    step += 1
+        with nx.Sim(
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=1.0,
+            registry=registry,
+            run_dir=str(tmp_path / "run"),
+        ) as sim:
+            sim.start()
+            # Discover URI and wait strictly via MAVLink VIDEO_STREAM_STATUS_FLAGS_RUNNING while stepping sim.
+            discover_thread = threading.Thread(
+                target=lambda: discovered.append(_request_running_stream("127.0.0.1", GCS_PORT, timeout=15.0)),
+                daemon=True,
+            )
+            discover_thread.start()
+            deadline = time.monotonic() + 15.0
+            while discover_thread.is_alive() and time.monotonic() < deadline:
+                sim.step()
+            discover_thread.join(timeout=2.0)
+            assert discovered and discovered[0] == f"rtsp://127.0.0.1:{RTSP_PORT}/cam0"
+            uri = discovered[0]
 
-            feeder = threading.Thread(target=_feed_30hz, daemon=True)
-            feeder.start()
-
-            info_ids, uris = _request_streams("127.0.0.1", GCS_PORT, expected=1, timeout=15.0)
-            assert info_ids == {CAM0_COMP}
-            uri = uris[CAM0_COMP]
-            assert uri == f"rtsp://127.0.0.1:{RTSP_PORT}/cam0"
-
-            # Wait for ffmpeg's RTSP publish handshake to complete before pulling the stream.
-            ready_deadline = time.monotonic() + 10.0
-            while time.monotonic() < ready_deadline:
-                if not peer.alive():
-                    log_text = Path(peer.artifacts()["companion_ffmpeg_cam0"]).read_text(errors="replace")
-                    pytest.fail(f"encoder exited before stream published: {log_text}")
-                if _rtsp_status("127.0.0.1", RTSP_PORT, "DESCRIBE", path="cam0").startswith("RTSP/1.0 200"):
-                    break
-                time.sleep(0.1)
-            else:
-                log_text = Path(peer.artifacts()["companion_ffmpeg_cam0"]).read_text(errors="replace")
-                pytest.fail(f"RTSP stream never became ready on {uri}: {log_text}")
-
-            clip = tmp_path / "captured.mkv"
-            pull = subprocess.run(
+            # Immediately pull 32 frames from the advertised URI with no separate MediaMTX readiness loop.
+            pull = subprocess.Popen(
                 [
                     "ffmpeg",
                     "-y",
@@ -1195,24 +1471,27 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
                     "-c",
                     "copy",
                     "-frames:v",
-                    "12",
+                    "32",
                     str(clip),
                 ],
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=15.0,
-                check=False,
             )
-            assert pull.returncode == 0, pull.stderr
-        finally:
-            stop_feed.set()
-            if feeder is not None:
-                feeder.join(timeout=5.0)
-            peer.stop()
-            autopilot.stop()
-            link.stop()
-
-    assert feed_errors == []
+            try:
+                pull_deadline = time.monotonic() + 15.0
+                while pull.poll() is None and time.monotonic() < pull_deadline:
+                    sim.step()
+                if pull.poll() is None:
+                    pull.terminate()
+                assert pull.stderr is not None
+                pull_err = pull.stderr.read()
+                pull.wait(timeout=5.0)
+                assert pull.returncode == 0, pull_err
+            finally:
+                if pull.poll() is None:
+                    pull.kill()
+                    pull.wait(timeout=5.0)
 
     probe = subprocess.run(
         [
@@ -1235,11 +1514,13 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
     stream = meta["streams"][0]
     assert (stream["width"], stream["height"]) == (width, height)
     timestamps = [float(p["pts_time"]) for p in meta["packets"] if "pts_time" in p]
-    assert len(timestamps) >= 10
+    assert len(timestamps) >= 30
     deltas_ms = [(timestamps[i + 1] - timestamps[i]) * 1000.0 for i in range(len(timestamps) - 1)]
     assert all(delta > 0.0 for delta in deltas_ms), deltas_ms
     median_ms = statistics.median(deltas_ms)
-    assert 20.0 <= median_ms <= 50.0, deltas_ms
+    assert 25.0 <= median_ms <= 37.5, deltas_ms
+    avg_fps = (len(timestamps) - 1) / (timestamps[-1] - timestamps[0])
+    assert 26.0 <= avg_fps <= 34.0, (avg_fps, deltas_ms)
 
     decoded = subprocess.run(
         [
