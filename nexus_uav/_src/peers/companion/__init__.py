@@ -9,9 +9,11 @@ counts upward from the run's instance using the base ports below.
 
 from __future__ import annotations
 
+from .fake import CompanionFake
+
 GCS_PORT = 5790
 """Host TCP port for instance 0's Ground Control Station (GCS) link, bound on all interfaces."""
 RTSP_PORT = 8554
 """Host TCP port for instance 0's Real Time Streaming Protocol (RTSP) server, bound on all interfaces."""
 
-__all__ = ["GCS_PORT", "RTSP_PORT"]
+__all__ = ["GCS_PORT", "RTSP_PORT", "CompanionFake"]

@@ -102,6 +102,11 @@ def resolve_vehicle_usd(
     return vehicle_usd, resolved
 
 
+def _effective_device(cfg: dict) -> str:
+    """Return the resolved runtime compute device (``"cpu"`` or ``"cuda"``) matching :func:`resolve_device`."""
+    return "cpu" if cfg.get("physics", {}).get("force_cpu") or not wp.is_cuda_available() else "cuda"
+
+
 def _scenario_from_receipt(rt: Runtime) -> dict:
     """Map the receipt's runtime fields onto the scenario cfg dict, so the run applies what its receipt
     records: dt, device, solver, rtf and seed. ``max_steps`` goes to the loop.
@@ -263,7 +268,7 @@ def build_from_launch(
             vehicle_file=usd,
             scene_file=resolved.scene_usd_path,
             scene_start=resolved.tested_config.scene_start,
-            device=resolved.tested_config.runtime.device,
+            device=_effective_device(cfg),
         )
         resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
         resolved.tested_config.disabled_peers = disabled_names
@@ -417,7 +422,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
         vehicle_file=usd,
         scene_file=cfg.get("scene_usd_path"),
         scene_start=cfg.get("scene_start"),
-        device="cpu" if cfg.get("physics", {}).get("force_cpu") else None,
+        device=_effective_device(cfg),
     )
     started: list = []
     needed = {}
@@ -452,7 +457,9 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
         return [], {}, []
-    ctx = BuildContext(stage=data.stage, model=physics.model, run_instance=0, vehicle_file=usd)
+    ctx = BuildContext(
+        stage=data.stage, model=physics.model, run_instance=0, vehicle_file=usd, device=_effective_device(cfg)
+    )
     sensors = build_sensors(specs, build_ctx=ctx, seedtree=SeedTree(cfg.get("seed", 42)))
     needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data)
     return sensors, needed, started

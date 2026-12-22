@@ -16,12 +16,14 @@ import select
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
 
@@ -40,14 +42,14 @@ KEYFRAME_INTERVAL = 24
 """Frames between keyframes, roughly one second at 24 Hz."""
 HEARTBEAT_PERIOD = 1.0
 """Seconds between camera heartbeats on MAVLink (1 Hz)."""
-CODECS = ("h264_nvenc", "libx264")
-"""Supported H.264 encoder codecs: hardware NVENC or CPU ``libx264``."""
+CODECS = ("h264_nvenc", "h264_videotoolbox", "libx264")
+"""Supported H.264 encoder codecs: hardware NVENC, Apple VideoToolbox, or CPU ``libx264``."""
 ENCODER_ENV = "NEXUS_COMPANION_ENCODER"
 """Environment variable overriding the selected H.264 encoder codec."""
 HOST_ENV = "NEXUS_COMPANION_HOST"
 """Environment variable pinning the host address advertised in RTSP stream URIs."""
 
-_NVENC_CACHE: dict[str, bool] = {}
+_ENCODER_CACHE: dict[tuple[str, str], bool] = {}
 
 # Supported camera protocol requests mapped to the MAVLink message id they ask for.
 _INFORMATION = {mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION, mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION}
@@ -109,13 +111,19 @@ def encoded_dimensions(width: int, height: int) -> tuple[int, int]:
     return width + (width % 2), height + (height % 2)
 
 
-def _nvenc_available() -> bool:
-    """Return whether ``ffmpeg`` on ``PATH`` can encode a frame with ``h264_nvenc`` (cached per binary path)."""
+def rtsp_path(mount: str) -> str:
+    """Return the percent-encoded RTSP path segment for ``mount``."""
+    return quote(mount, safe="")
+
+
+def _encoder_available(codec: str) -> bool:
+    """Return whether ``ffmpeg`` on ``PATH`` can encode a frame with ``codec`` (cached per binary and codec)."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         return False
-    if ffmpeg in _NVENC_CACHE:
-        return _NVENC_CACHE[ffmpeg]
+    key = (ffmpeg, codec)
+    if key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[key]
     try:
         probe = subprocess.run(
             [
@@ -130,7 +138,7 @@ def _nvenc_available() -> bool:
                 "-frames:v",
                 "1",
                 "-c:v",
-                "h264_nvenc",
+                codec,
                 "-f",
                 "null",
                 "-",
@@ -144,7 +152,7 @@ def _nvenc_available() -> bool:
         ok = probe.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
-    _NVENC_CACHE[ffmpeg] = ok
+    _ENCODER_CACHE[key] = ok
     return ok
 
 
@@ -152,7 +160,8 @@ def select_codec(device: str | None = None, *, preferred: str | None = None) -> 
     """Choose the H.264 encoder codec for companion camera streams.
 
     Honors ``preferred`` or :data:`ENCODER_ENV` first. Uses ``libx264`` on ``"cpu"`` runs so CPU simulations need
-    no GPU encoder. Otherwise probes ``h264_nvenc`` once per ``ffmpeg`` binary and falls back to ``libx264``.
+    no hardware encoder. Otherwise probes ``h264_videotoolbox`` on macOS or ``h264_nvenc`` on Linux once per
+    ``ffmpeg`` binary and falls back to ``libx264``.
 
     Raises:
         ValueError: ``preferred`` or :data:`ENCODER_ENV` names an unsupported codec.
@@ -164,12 +173,13 @@ def select_codec(device: str | None = None, *, preferred: str | None = None) -> 
         return chosen
     if device == "cpu":
         return "libx264"
-    return "h264_nvenc" if _nvenc_available() else "libx264"
+    hardware = "h264_videotoolbox" if sys.platform == "darwin" else "h264_nvenc"
+    return hardware if _encoder_available(hardware) else "libx264"
 
 
 def _rtsp_stream_ready(port: int, mount: str, *, timeout: float = 0.5) -> bool:
     """Return whether ``mediamtx`` on loopback ``port`` answers ``200`` to ``DESCRIBE`` for ``mount``."""
-    request = f"DESCRIBE rtsp://127.0.0.1:{port}/{mount} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode("ascii")
+    request = f"DESCRIBE rtsp://127.0.0.1:{port}/{rtsp_path(mount)} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode("ascii")
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
             sock.settimeout(timeout)
@@ -185,12 +195,14 @@ def encoder_command(width: int, height: int, destination: str, *, codec: str = "
 
     Reads raw ``rgb24`` frames of ``width`` by ``height`` from standard input with a 1 kHz input time base so
     wall-clock timestamps preserve 30 Hz and higher rates without 25 Hz quantization. Pads odd dimensions by one
-    pixel for ``yuv420p`` compatibility. Encodes with ``codec`` (``h264_nvenc`` by default, or ``libx264`` on CPU
-    hosts) using baseline profile, 6 megabits per second, and no B-frames, publishing to ``destination`` over TCP
-    RTSP.
+    pixel for ``yuv420p`` compatibility. Encodes with ``codec`` (``h264_nvenc``, ``h264_videotoolbox``, or
+    ``libx264``) using baseline profile, 6 megabits per second, and no B-frames, publishing to ``destination`` over
+    TCP RTSP.
     """
     if codec == "h264_nvenc":
         codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-profile:v", "baseline"]
+    elif codec == "h264_videotoolbox":
+        codec_args = ["-c:v", "h264_videotoolbox", "-realtime", "1", "-profile:v", "baseline"]
     elif codec == "libx264":
         codec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline"]
     else:
@@ -234,15 +246,16 @@ class Encoder:
         self._thread.start()
 
     def put(self, pixels: np.ndarray) -> None:
-        """Queue ``pixels`` for encoding, replacing any frame not yet written to ``ffmpeg``.
+        """Snapshot and queue ``pixels`` for encoding, replacing any frame not yet written to ``ffmpeg``.
 
         Raises:
             RuntimeError: ``ffmpeg`` exited; the message names its log path.
         """
         if self._process.poll() is not None:
             raise RuntimeError(f"ffmpeg exited with code {self._process.returncode}; see {self.log_path}")
+        snapshot = np.array(pixels, dtype=np.uint8, copy=True, order="C")
         with self._ready:
-            self._slot = pixels
+            self._slot = snapshot
             self._ready.notify()
 
     def _feed(self) -> None:
@@ -368,7 +381,7 @@ class Advertiser:
             with self._ports_lock:
                 ports = tuple(self._gcs_ports)
             host = uri_host(ports)
-        return f"rtsp://{f'[{host}]' if ':' in host else host}:{self.rtsp_port}/{camera.mount}"
+        return f"rtsp://{f'[{host}]' if ':' in host else host}:{self.rtsp_port}/{rtsp_path(camera.mount)}"
 
     def alive(self) -> bool:
         """Return whether the background responder thread is running."""
@@ -464,8 +477,7 @@ class Advertiser:
                 mavlink.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM, 0, b"",
             )  # fmt: skip
         else:
-            if not camera.running and self._stream_ready(self.rtsp_port, camera.mount):
-                camera.running = True
+            camera.running = bool(self._stream_ready(self.rtsp_port, camera.mount))
             flags = mavlink.VIDEO_STREAM_STATUS_FLAGS_RUNNING if camera.running else 0
             link.video_stream_information_send(
                 1, 1, mavlink.VIDEO_STREAM_TYPE_RTSP, flags,
@@ -500,9 +512,43 @@ def uri_host(port: int | Iterable[int]) -> str:
     return remote[0] if remote else "127.0.0.1"
 
 
+def _darwin_local_addresses(wanted: set[int]) -> Iterator[str]:
+    """Yield local addresses for established TCP connections on ``wanted`` ports through ``lsof`` on macOS."""
+    for port in sorted(wanted):
+        try:
+            result = subprocess.run(
+                ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:ESTABLISHED", "-F", "n"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        for line in result.stdout.splitlines():
+            if not line.startswith("n") or "->" not in line:
+                continue
+            local = line[1:].partition("->")[0].strip()
+            raw_host, sep, port_str = local.rpartition(":")
+            if not sep:
+                continue
+            try:
+                if int(port_str) != port:
+                    continue
+                ip = ipaddress.ip_address(raw_host.strip("[]").split("%", 1)[0])
+            except ValueError:
+                continue
+            mapped = getattr(ip, "ipv4_mapped", None)
+            yield str(mapped or ip)
+
+
 def _local_addresses(port: int | Iterable[int]) -> Iterator[str]:
-    """Yield this host's local address for each established TCP connection on ``port`` from ``/proc/net``."""
+    """Yield this host's local address for each established TCP connection on ``port``."""
     wanted = {port} if isinstance(port, int) else set(port)
+    if sys.platform == "darwin":
+        yield from _darwin_local_addresses(wanted)
+        return
     for table, size in (("/proc/net/tcp", 4), ("/proc/net/tcp6", 16)):
         try:
             rows = Path(table).read_text().splitlines()[1:]
@@ -534,6 +580,7 @@ __all__ = [
     "encoder_command",
     "end_process",
     "mediamtx_config",
+    "rtsp_path",
     "select_codec",
     "uri_host",
 ]
