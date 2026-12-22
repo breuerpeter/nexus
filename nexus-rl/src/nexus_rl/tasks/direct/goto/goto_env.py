@@ -109,14 +109,27 @@ class GoToEnv(QuadcopterNewtonEnv):
         # The action the callback holds over a policy step, a persistent buffer the mixer reads through a view.
         self._held_action = torch.zeros((n, 4), device=self.device)
         self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4)
+        self._delay_steps = int(cfg.action_delay_steps)
+        if self._delay_steps < 0:
+            raise ValueError(f"action_delay_steps must be non-negative, got {cfg.action_delay_steps!r}")
+        self._action_queue = (
+            torch.zeros((self._delay_steps, n, 4), device=self.device) if self._delay_steps > 0 else None
+        )
         self._quat = wp.zeros(n, dtype=wp.quat, device=self.device)
         self._omega_w = wp.zeros(n, dtype=wp.vec3, device=self.device)
         self._cmd = wp.zeros((n, self._nr), dtype=float, device=self.device)  # each rotor's command, mixer → chain
         pm.register_state_force_callback(self._step_rotors)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self._prev_actions.copy_(self._actions)
         self._actions = actions.clone().clamp(-1.0, 1.0)
-        self._held_action.copy_(self._actions)
+        if self._action_queue is None:
+            self._held_action.copy_(self._actions)
+        else:
+            self._held_action.copy_(self._action_queue[0])
+            if self._delay_steps > 1:
+                self._action_queue[:-1].copy_(self._action_queue[1:].clone())
+            self._action_queue[-1].copy_(self._actions)
 
     def _apply_action(self) -> None:
         """Nothing: the rotors lift the vehicle, through :meth:`_step_rotors` before each solver step."""
@@ -168,4 +181,7 @@ class GoToEnv(QuadcopterNewtonEnv):
 
     def _reset_idx(self, env_ids) -> None:
         super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
+        if self._action_queue is not None:
+            ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
+            self._action_queue[:, ids] = 0.0
         self._chain.on_reset(env_ids)

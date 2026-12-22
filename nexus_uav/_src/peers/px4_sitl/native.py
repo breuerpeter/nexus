@@ -30,6 +30,13 @@ BackendMode = Literal["auto", "docker", "native"]
 BACKEND_ENV = "NEXUS_PX4_BACKEND"
 BACKENDS: tuple[str, ...] = ("auto", "docker", "native")
 LOCK_DIR = Path("/tmp")
+LOCK_DIR_ENV = "NEXUS_PX4_LOCK_DIR"
+
+
+def native_lock_dir() -> Path:
+    """Return the host directory holding PX4's ``px4_lock-<instance>`` files."""
+    override = (os.environ.get(LOCK_DIR_ENV) or "").strip()
+    return Path(override) if override else LOCK_DIR
 
 
 def backend_mode(backend: str | None = None) -> BackendMode:
@@ -190,6 +197,40 @@ def stage_etc(source_etc: Path, dest_etc: Path, overlays: Mapping[Path, str] | N
     return dest_etc
 
 
+def validate_work_dir(work: Path, *, store_root: Path | None = None) -> Path:
+    """Check that ``work`` and every ancestor under ``store_root`` stay inside ``store_root`` with no symlinks."""
+    if store_root is not None:
+        if store_root.exists() and not store_root.is_dir():
+            raise ValueError(f"PX4 store root {store_root} must be a directory")
+        try:
+            rel = work.relative_to(store_root)
+        except ValueError as exc:
+            raise ValueError(f"PX4 working store {work} escapes store root {store_root}") from exc
+        if ".." in rel.parts:
+            raise ValueError(f"PX4 working store {work} escapes store root {store_root}")
+        root_resolved = store_root.resolve()
+        cur = root_resolved
+        for part in rel.parts:
+            if part == ".":
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"PX4 working store {work} traverses symlink {cur} inside store root {store_root}")
+            if cur.exists():
+                if not cur.is_dir():
+                    raise ValueError(
+                        f"PX4 working store {work} traverses non-directory {cur} inside store root {store_root}"
+                    )
+                if not cur.resolve().is_relative_to(root_resolved):
+                    raise ValueError(f"PX4 working store {work} escapes store root {store_root}")
+        return cur
+    if work.is_symlink():
+        raise ValueError(f"PX4 working store {work} must not be a symlink")
+    if work.exists() and not work.is_dir():
+        raise ValueError(f"PX4 working store {work} must be a directory")
+    return work.resolve()
+
+
 def resolve_log_path(work: Path, storage_root: str) -> Path:
     """Check ``storage_root`` and return ``<work>/<storage_root>/log`` inside ``work``.
 
@@ -219,15 +260,21 @@ def resolve_log_path(work: Path, storage_root: str) -> Path:
     return cur / "log"
 
 
-def prepare_work_dir(work: Path, *, log_dir: Path, storage_root: str, clean: bool) -> Path:
+def prepare_work_dir(
+    work: Path, *, log_dir: Path, storage_root: str, clean: bool, store_root: Path | None = None
+) -> Path:
     """Prepare the native PX4 working store and symlink ``<work>/<storage_root>/log`` to ``log_dir``.
 
-    Checks that ``storage_root`` and all existing ancestors stay inside ``work`` before changing the filesystem, and
-    refuses to delete an existing non-empty log directory or regular file at the log path.
+    Checks that ``work`` (and its ancestors under ``store_root``) plus ``storage_root`` stay symlink-free
+    before changing the filesystem, and refuses to delete an existing non-empty log directory or regular file.
     """
+    validate_work_dir(work, store_root=store_root)
     resolve_log_path(work, storage_root)
     if clean:
-        shutil.rmtree(work, ignore_errors=True)
+        try:
+            shutil.rmtree(work)
+        except FileNotFoundError:
+            pass
     work.mkdir(parents=True, exist_ok=True)
     for entry in work.iterdir():
         if entry.is_symlink():
@@ -280,7 +327,7 @@ def native_lock_free(instance: int, *, lock_dir: Path | None = None) -> bool:
     Returns ``True`` only when the lock file doesn't exist or an exclusive non-blocking lock probe succeeds. Treats
     ``PermissionError`` and any other ``OSError`` on an existing lock file as busy.
     """
-    base = LOCK_DIR if lock_dir is None else lock_dir
+    base = native_lock_dir() if lock_dir is None else lock_dir
     try:
         fd = os.open(base / f"px4_lock-{instance}", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
@@ -331,6 +378,7 @@ __all__ = [
     "BACKENDS",
     "BACKEND_ENV",
     "LOCK_DIR",
+    "LOCK_DIR_ENV",
     "Backend",
     "BackendMode",
     "NativePx4Process",
@@ -340,10 +388,12 @@ __all__ = [
     "native_build_dir",
     "native_build_lock",
     "native_build_lock_path",
+    "native_lock_dir",
     "native_lock_free",
     "prepare_work_dir",
     "px4_binary",
     "resolve_backend",
     "resolve_log_path",
     "stage_etc",
+    "validate_work_dir",
 ]

@@ -377,6 +377,7 @@ def fly_policy_offboard(
     exit_mode: str | None = "Hold",
     expected_initial_mode: str | None = None,
     state_path: str | None = None,
+    on_active_end: Callable[[float, Any], None] | None = None,
 ) -> list[tuple[float, float, float, float]]:
     """Pre-stream CTBR setpoints, confirm PX4 Offboard mode, and step ``driver`` for ``duration_s``.
 
@@ -408,18 +409,21 @@ def fly_policy_offboard(
             requesting Offboard, or ``None`` to accept whatever mode PX4 reports at entry.
         state_path: Registered estimator ``estimate`` signal path; defaults to the run's single
             ``vehicle/estimators/*/estimate`` signal.
+        on_active_end: Optional callback ``(elapsed_s, estimate) -> None`` invoked once after the
+            final active flight step completes and before requesting ``exit_mode``.
 
     Returns:
         List of ``(roll_rate, pitch_rate, yaw_rate, thrust)`` tuples streamed during the call.
 
     Raises:
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
+        TypeError: If ``on_active_end`` isn't ``None`` and isn't callable.
         ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
             name, ``expected_initial_mode`` isn't a known PX4 mode name, two or more estimators match, or
             ``state_path`` isn't a registered estimator signal.
         RuntimeError: If PX4 leaves ``expected_initial_mode`` before Offboard entry, leaves Offboard mode
-            during active flight, or enters an unexpected mode while waiting for Offboard entry or
-            ``exit_mode``.
+            during active flight or before exit handback, or enters an unexpected mode while waiting for
+            Offboard entry or ``exit_mode``.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
     """
@@ -443,6 +447,8 @@ def fly_policy_offboard(
         raise ValueError(
             f"invalid expected_initial_mode {expected_initial_mode!r}; known modes: {sorted(_KNOWN_MODES)}"
         )
+    if on_active_end is not None and not callable(on_active_end):
+        raise TypeError(f"on_active_end must be callable or None, got {type(on_active_end).__name__}")
 
     path = _resolve_estimate_path(sim, state_path)
     commands: list[tuple[float, float, float, float]] = []
@@ -551,6 +557,11 @@ def fly_policy_offboard(
         if client.mode() != "Offboard":
             mode_lost = True
             raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
+        if on_active_end is not None:
+            on_active_end(max(0.0, float(sim.time) - flight_start), sim.read(path))
+            if client.mode() != "Offboard":
+                mode_lost = True
+                raise RuntimeError(f"PX4 left Offboard mode before exit handback (mode={client.mode()!r})")
         if exit_mode is not None and not sim_ended:
             client.set_mode(exit_mode)
             exit_requested = True
