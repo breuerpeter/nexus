@@ -16,7 +16,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -93,18 +93,26 @@ paths:
 """
 
 
-def encoder_command(width: int, height: int, destination: str) -> list[str]:
+def encoder_command(width: int, height: int, destination: str, *, codec: str = "h264_nvenc") -> list[str]:
     """Return the ``ffmpeg`` command line for low-latency H.264 RTSP streaming.
 
-    Reads raw ``rgb24`` frames of ``width`` by ``height`` from standard input, timestamps frames on arrival,
-    encodes with ``h264_nvenc`` (baseline profile level 3.1, 6 megabits per second, no B-frames), and publishes
-    to ``destination`` over TCP RTSP.
+    Reads raw ``rgb24`` frames of ``width`` by ``height`` from standard input with a 1 kHz input time base so
+    wall-clock timestamps preserve 30 Hz and higher rates without 25 Hz quantization. Encodes with ``codec``
+    (``h264_nvenc`` by default, or ``libx264`` on CPU hosts) using baseline profile, 6 megabits per second, and
+    no B-frames, publishing to ``destination`` over TCP RTSP.
     """
+    if codec == "h264_nvenc":
+        codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-profile:v", "baseline"]
+    elif codec == "libx264":
+        codec_args = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline"]
+    else:
+        raise ValueError(f"unsupported encoder codec {codec!r}; expected 'h264_nvenc' or 'libx264'")
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "warning",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-use_wallclock_as_timestamps", "1",
-        "-i", "pipe:0", "-fps_mode", "passthrough",
-        "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-profile:v", "baseline", "-level", "3.1",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+        "-framerate", "1000", "-use_wallclock_as_timestamps", "1",
+        "-i", "pipe:0", "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+        *codec_args,
         "-pix_fmt", "yuv420p", "-b:v", "6M", "-bf", "0", "-g", str(KEYFRAME_INTERVAL),
         "-f", "rtsp", "-rtsp_transport", "tcp", destination,
     ]  # fmt: skip
@@ -161,6 +169,10 @@ class Encoder:
             except (BrokenPipeError, OSError, ValueError):
                 return  # ffmpeg exited, which the next put reports
 
+    def alive(self) -> bool:
+        """Return whether the ``ffmpeg`` subprocess is still running."""
+        return self._process.poll() is None
+
     def close(self) -> None:
         """Stop ``ffmpeg`` and its feeder thread. Idempotent."""
         with self._ready:
@@ -194,12 +206,16 @@ class Advertiser:
     camera discovery requests for every registered camera.
 
     Args:
-        gcs_port: TCP port of the router's ground station server, used to resolve the advertised host address.
+        gcs_port: TCP port (or ports, including any fault proxy) serving ground stations, used to resolve the
+            advertised host address.
         rtsp_port: TCP port on which ``mediamtx`` serves camera streams.
     """
 
-    def __init__(self, gcs_port: int, rtsp_port: int) -> None:
-        self.gcs_port = gcs_port
+    def __init__(self, gcs_port: int | Iterable[int], rtsp_port: int) -> None:
+        ports = [gcs_port] if isinstance(gcs_port, int) else list(gcs_port)
+        self.gcs_port = ports[0]
+        self._gcs_ports: list[int] = list(dict.fromkeys(ports))
+        self._ports_lock = threading.Lock()
         self.rtsp_port = rtsp_port
         self.cameras: list[Camera] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -232,9 +248,17 @@ class Advertiser:
         self.cameras.append(camera)
         return camera
 
+    def add_gcs_port(self, port: int) -> None:
+        """Register an extra ground station TCP port (such as a fault proxy) for remote host address detection."""
+        with self._ports_lock:
+            if port not in self._gcs_ports:
+                self._gcs_ports.append(port)
+
     def uri(self, camera: Camera) -> str:
         """Return the RTSP stream URI for ``camera``."""
-        host = uri_host(self.gcs_port)
+        with self._ports_lock:
+            ports = tuple(self._gcs_ports)
+        host = uri_host(ports)
         return f"rtsp://{f'[{host}]' if ':' in host else host}:{self.rtsp_port}/{camera.mount}"
 
     def alive(self) -> bool:
@@ -285,7 +309,7 @@ class Advertiser:
         ):
             self._system = msg.get_srcSystem()
             logger.info(f"companion: cameras speak as components of system {self._system}, the autopilot's")
-        if self._system is None or getattr(msg, "target_system", None) != self._system:
+        if self._system is None or getattr(msg, "target_system", None) not in (0, self._system):
             return
         for camera in list(self.cameras):
             if getattr(msg, "target_component", None) not in (0, camera.component):
@@ -310,6 +334,14 @@ class Advertiser:
                 self._ack(camera, msg, mavlink.MAV_RESULT_UNSUPPORTED)
                 self._log(camera, msg, f"{asked}, refused as unsupported")
             return
+        if wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION:
+            raw_stream_id = msg.param2 if msg.command == mavlink.MAV_CMD_REQUEST_MESSAGE else msg.param1
+            stream_id = int(raw_stream_id) if float(raw_stream_id).is_integer() else None
+            if stream_id not in (0, 1):
+                if msg.target_component == camera.component:
+                    self._ack(camera, msg, mavlink.MAV_RESULT_DENIED)
+                    self._log(camera, msg, f"{asked} for stream {raw_stream_id}, denied")
+                return
         self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
         stream = wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION
         self._log(camera, msg, f"{asked}, answered" + (f" with {self.uri(camera)}" if stream else ""))
@@ -344,19 +376,21 @@ class Advertiser:
         )
 
 
-def uri_host(port: int) -> str:
+def uri_host(port: int | Iterable[int]) -> str:
     """Return the host address for RTSP stream URIs.
 
-    Inspects established TCP connections on ``port`` and prefers a non-loopback Local Area Network (LAN) address so
-    both remote and local ground stations can reach the stream. Falls back to ``127.0.0.1`` when none exist.
+    Inspects established TCP connections on ``port`` (one port or a collection of ports) and prefers a
+    non-loopback Local Area Network (LAN) address so remote and local ground stations can reach the stream.
+    Falls back to ``127.0.0.1`` when none exist.
     """
     hosts = list(_local_addresses(port))
     remote = [host for host in hosts if not ipaddress.ip_address(host).is_loopback]
     return remote[0] if remote else "127.0.0.1"
 
 
-def _local_addresses(port: int) -> Iterator[str]:
+def _local_addresses(port: int | Iterable[int]) -> Iterator[str]:
     """Yield this host's local address for each established TCP connection on ``port`` from ``/proc/net``."""
+    wanted = {port} if isinstance(port, int) else set(port)
     for table, size in (("/proc/net/tcp", 4), ("/proc/net/tcp6", 16)):
         try:
             rows = Path(table).read_text().splitlines()[1:]
@@ -365,7 +399,7 @@ def _local_addresses(port: int) -> Iterator[str]:
         for row in rows:
             fields = row.split()
             address, _, local_port = fields[1].partition(":")
-            if fields[3] != _ESTABLISHED or int(local_port, 16) != port:
+            if fields[3] != _ESTABLISHED or int(local_port, 16) not in wanted:
                 continue
             # Linux prints each 32-bit address word in host byte order (little-endian on x86_64).
             packed = b"".join(bytes.fromhex(address[i : i + 8])[::-1] for i in range(0, size * 2, 8))

@@ -76,9 +76,14 @@ def cache_dir() -> Path:
     return cache_root() / NAME
 
 
+def _is_archive_ref(ref: str) -> bool:
+    """Return whether ``ref`` uses the ``<URL>@<sha256>`` archive syntax rather than a local path."""
+    return "@" in ref and not ref.startswith(("/", "./", "../", "~"))
+
+
 def _check_ref(ref: str, source: str, program: str) -> None:
     """Check one binary pin: ``<URL>@<sha256>`` on ``https://`` or ``file://``, or an executable path."""
-    if "@" in ref and not ref.startswith("/"):
+    if _is_archive_ref(ref):
         url, _, sha = ref.rpartition("@")
         if urlparse(url).scheme not in _SCHEMES or not _SHA256.match(sha):
             raise ValueError(
@@ -94,15 +99,21 @@ def _check_ref(ref: str, source: str, program: str) -> None:
 
 
 def check_pin(pin: PeerPin) -> PeerPin:
-    """Check the companion pin's ``mavp2p`` reference and optional ``mediamtx`` artifact entry.
+    """Check the companion pin's ``mavp2p`` reference and resolve the effective ``mediamtx`` artifact pin.
+
+    When ``mediamtx`` is missing from ``pin.artifacts`` (for example, when ``NEXUS_COMPANION_REF`` overrides only
+    ``mavp2p``), fills it from the shipped ``pin.ref`` so the run receipt records both effective binaries.
 
     Raises:
         ValueError: Either reference has an invalid format or points to no executable file.
     """
     _check_ref(pin.ref, pin.source, "mavp2p")
     mediamtx = pin.artifacts.get(MEDIAMTX_ARTIFACT)
-    if mediamtx is not None:
-        _check_ref(mediamtx, pin.source, MEDIAMTX_ARTIFACT)
+    if mediamtx is None:
+        shipped = _shipped_mediamtx()
+        _check_ref(shipped, str(_PIN_FILE), MEDIAMTX_ARTIFACT)
+        return pin.model_copy(update={"artifacts": {**pin.artifacts, MEDIAMTX_ARTIFACT: shipped}})
+    _check_ref(mediamtx, pin.source, MEDIAMTX_ARTIFACT)
     return pin
 
 
@@ -201,6 +212,8 @@ class Companion:
         self._mediamtx_log: Any = None
         self._advertiser: Advertiser | None = None
         self._cameras: dict[str, tuple[Camera, Encoder, float]] = {}
+        self._encoder_logs: dict[str, Path] = {}
+        self._proxied_gcs_ports: list[int] = []
         self._components = {name: COMPONENT + i for i, name in enumerate(dict(inputs or ()).get(SIGNAL, ()))}
 
     @staticmethod
@@ -212,18 +225,31 @@ class Companion:
         """Return the peer's served TCP ports for Ground Control Station (GCS) and RTSP.
 
         Active runs wrap ``gcs`` in a fault proxy so local fault injection (``sim.inject("gcs", ...)``) works,
-        while remote ground stations can still connect directly to ``5790 + instance`` so the camera advertiser
-        resolves the host's Local Area Network (LAN) address. ``rtsp`` sets ``faultable=False`` so no proxy
-        forwards LAN traffic over loopback, preserving ``mediamtx``'s loopback-only publish restriction.
+        and :meth:`on_port_proxied` registers the proxy port with the camera advertiser so remote ground stations
+        connecting through either ``sim.ports["gcs"]`` or ``5790 + instance`` receive the host's
+        Local Area Network (LAN) address. ``rtsp`` sets ``faultable=False`` so no proxy forwards remote traffic
+        over loopback, preserving ``mediamtx``'s loopback-only publish restriction.
         """
         return {
             "gcs": {"protocol": "tcp", "host": HOST, "port": GCS_PORT + self.instance},
             "rtsp": {"protocol": "tcp", "host": HOST, "port": RTSP_PORT + self.instance, "faultable": False},
         }
 
+    def on_port_proxied(self, name: str, host: str, port: int) -> None:
+        """Record a fault-proxied GCS port so camera stream URIs detect remote clients connected through it."""
+        if name != "gcs":
+            return
+        if port not in self._proxied_gcs_ports:
+            self._proxied_gcs_ports.append(port)
+        if self._advertiser is not None:
+            self._advertiser.add_gcs_port(port)
+
     def artifacts(self) -> dict[str, str]:
-        """Return log artifact paths for ``mavp2p`` and ``mediamtx``."""
-        return {"companion_console": str(self.log_path), "companion_mediamtx": str(self.dir / "mediamtx.log")}
+        """Return log artifact paths for ``mavp2p``, ``mediamtx``, and any started camera encoders."""
+        out = {"companion_console": str(self.log_path), "companion_mediamtx": str(self.dir / "mediamtx.log")}
+        for writer, log_path in self._encoder_logs.items():
+            out[f"companion_ffmpeg_{writer}"] = str(log_path)
+        return out
 
     def start(self) -> None:
         """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, and ``mavp2p``, and wait until ready.
@@ -233,6 +259,7 @@ class Companion:
         """
         router, rtsp = binary(self.pin), mediamtx_binary(self.pin)
         self.dir.mkdir(parents=True, exist_ok=True)
+        self._encoder_logs = {}
         try:
             config = self.dir / "mediamtx.yml"
             config.write_text(mediamtx_config(RTSP_PORT + self.instance))
@@ -245,7 +272,10 @@ class Companion:
                 stdin=subprocess.DEVNULL,
             )
             _await_server(self._mediamtx, "mediamtx", RTSP_PORT + self.instance, self.dir / "mediamtx.log")
-            self._advertiser = Advertiser(GCS_PORT + self.instance, RTSP_PORT + self.instance)
+            self._advertiser = Advertiser(
+                [GCS_PORT + self.instance, *self._proxied_gcs_ports],
+                RTSP_PORT + self.instance,
+            )
             self._advertiser.start()
             logger.info(
                 f"starting mavp2p on {HOST}:{GCS_PORT + self.instance} (instance {self.instance}) -> {self.log_path}"
@@ -276,7 +306,9 @@ class Companion:
         if writer not in self._cameras:
             camera = self._advertiser.add(writer, width, height, self._components.get(writer))
             url = f"rtsp://127.0.0.1:{RTSP_PORT + self.instance}/{writer}"
-            encoder = Encoder(encoder_command(width, height, url), self.dir / f"ffmpeg-{writer}.log")
+            log_path = self.dir / f"ffmpeg-{writer}.log"
+            encoder = Encoder(encoder_command(width, height, url), log_path)
+            self._encoder_logs[writer] = log_path
             logger.info(f"companion: streaming camera {writer} ({width}x{height}) at {url}")
         else:
             camera, encoder, last = self._cameras[writer]
@@ -299,6 +331,7 @@ class Companion:
         for _, encoder, _ in self._cameras.values():
             encoder.close()
         self._cameras = {}
+        self._proxied_gcs_ports = []
         if self._mediamtx is not None:
             end_process(self._mediamtx)
             self._mediamtx = None
@@ -307,9 +340,10 @@ class Companion:
             self._mediamtx_log = None
 
     def alive(self) -> bool:
-        """Return whether ``mavp2p``, ``mediamtx``, and the camera advertiser are all running."""
+        """Return whether ``mavp2p``, ``mediamtx``, the camera advertiser, and every encoder are running."""
         running = all(p is not None and p.poll() is None for p in (self._router, self._mediamtx))
-        return running and self._advertiser is not None and self._advertiser.alive()
+        encoders = all(encoder.alive() for _, encoder, _ in self._cameras.values())
+        return running and encoders and self._advertiser is not None and self._advertiser.alive()
 
 
 def _await_server(process: subprocess.Popen[Any], name: str, port: int, log: Path) -> None:
@@ -353,8 +387,8 @@ def prepare(pin: PeerPin | None = None, *, cache: Path | None = None) -> tuple[P
 
 def _binary(ref: str, program: str, *, cache: Path | None = None) -> Path:
     """Resolve ``program`` from a local executable path or a cached ``<URL>@<sha256>`` archive."""
-    if "@" not in ref or ref.startswith("/"):
-        return Path(ref).expanduser()
+    if not _is_archive_ref(ref):
+        return Path(os.path.abspath(Path(ref).expanduser()))
     url, _, sha = ref.rpartition("@")
     root = cache if cache is not None else cache_dir()
     folder = root / sha

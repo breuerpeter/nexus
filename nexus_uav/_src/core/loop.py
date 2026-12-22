@@ -736,6 +736,7 @@ class SessionRunner:
         started_names: list[str] = []
         started_proxies: list[Any] = []
         started_claims: list[PushPortClaim] = []
+        started_notifications: list[tuple[Any, str, str, int]] = []
         try:
             with ExitStack() as probe_stack:
                 for name, entry in raw.items():
@@ -919,6 +920,11 @@ class SessionRunner:
                     self._proxied_ports[name] = (published_port, published_host)
                     self._port_proxy_owners[name] = owner
                     started_names.append(name)
+                    started_notifications.append((owner, name, published_host, published_port))
+            for owner, name, published_host, published_port in started_notifications:
+                notify = getattr(owner, "on_port_proxied", None)
+                if callable(notify):
+                    notify(name, published_host, published_port)
         except BaseException:
             for started_name in started_names:
                 self._port_proxies.pop(started_name, None)
