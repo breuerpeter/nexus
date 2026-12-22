@@ -7,7 +7,6 @@ which builds and launches PX4 from the tree on this machine, so it needs docker 
 airframe the sim flies; it skips without one.
 """
 
-import os
 import subprocess
 import sys
 
@@ -15,7 +14,7 @@ import pytest
 
 import nexus_uav._src.peers.containers as containers
 from nexus_uav._src.peers.pins import PeerPin
-from nexus_uav._src.peers.px4_sitl import checkout
+from nexus_uav._src.peers.px4_sitl import checkout, native
 from nexus_uav._src.peers.px4_sitl.replay import Sample, address, boot_params, px4_pin, samples
 from nexus_uav.px4 import replay
 from tests.peers.px4_sitl import ulog_file
@@ -152,11 +151,14 @@ def test_a_log_whose_commit_the_pins_repo_lacks_fails_before_any_peer_starts(tmp
     monkeypatch.delenv("NEXUS_CACHE_DIR", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
     run = subprocess.run
+    fetch_calls = []
 
     def no_such_commit(args, *a, **kw):
         """The network's answer to a fetch of a commit no repository holds; every other command runs."""
         if args[0] == "git" and "fetch" in args:
+            fetch_calls.append(list(args))
             raise subprocess.CalledProcessError(128, args, stderr="fatal: remote error: not our ref")
         return run(args, *a, **kw)
 
@@ -175,7 +177,12 @@ def test_a_log_whose_commit_the_pins_repo_lacks_fails_before_any_peer_starts(tmp
     except Exception as exc:  # the test reads which error the replay raised
         error = exc
 
-    assert (commit in str(error), "px4" in str(error), daemon_calls) == (True, True, []), error
+    assert (commit in str(error), "px4" in str(error), bool(fetch_calls), daemon_calls) == (
+        True,
+        True,
+        True,
+        [],
+    ), error
 
 
 def test_a_sample_for_another_instance_goes_to_its_topics_and_a_command_targets_its_system_id():
@@ -834,8 +841,8 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
             sim.wait_until(lambda: not op.is_armed(), sim_timeout=120.0)
             sim.sleep(1.0)
     flown = sim.artifacts()["ulog"]
-    if sys.platform == "darwin" and not os.environ.get("NEXUS_PX4_BACKEND"):
-        monkeypatch.setenv("NEXUS_PX4_BACKEND", "native")
+    if sys.platform == "darwin" and native.backend_mode() == "auto":
+        monkeypatch.setenv(native.BACKEND_ENV, "native")
 
     replayed = replay(flown, px4_vehicle, scene=sv.SCENE, run_dir=tmp_path / "replay").get("ulog")
 

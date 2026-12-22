@@ -309,6 +309,114 @@ def test_fly_waypoint_tour_scores_active_boundary_separates_drift_and_keeps_part
     assert progress["commands_sent"] == 5
     json.dumps(progress, allow_nan=False)
 
+    # (d) Final active step moves the vehicle onto the goal before Hold drifts away -> final leg scores the
+    #     post-step active pose (0.15 m, reached=1 at t=0.06) rather than pre-step (0.9 m) or Hold (1.0 m).
+    sim_last = _FakeSim(
+        _PoseSnapshot((0.1, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+
+    def _move_on_final_active_step(step: int) -> None:
+        # Step 1: prestream; step 2: active tick 0; step 3: final active step -> arrives; steps 4..5: Hold drifts.
+        if step == 3:
+            sim_last._pose = _PoseSnapshot((0.85, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        elif step >= 4:
+            sim_last._pose = _PoseSnapshot((0.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    sim_last._on_step = _move_on_final_active_step
+    tour_last = pf.fly_waypoint_tour(
+        sim_last,
+        _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=2),
+        CtbrPolicyOffboard(_const_policy),
+        ((1.0, 0.0, 2.5),),
+        leg_duration_s=0.04,
+        prestream_s=0.02,
+        arrival_tol_m=0.5,
+    )
+    assert tour_last["waypoint_errors_m"] == pytest.approx([0.15])
+    assert tour_last["final_tracking_error_m"] == pytest.approx(0.15)
+    assert tour_last["reached"] == 1 and tour_last["arrival_times"] == pytest.approx([0.06])
+
+    # (e) Synthetic NaN estimator coordinate mid-flight raises ValueError but leaves progress strictly JSON-finite.
+    sim_nan = _FakeSim(
+        _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+
+    def _inject_nan(step: int) -> None:
+        if step == 2:
+            sim_nan._pose = _PoseSnapshot(
+                (float("nan"), 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+            )
+
+    sim_nan._on_step = _inject_nan
+    nan_progress: dict[str, object] = {}
+    with pytest.raises(ValueError, match="finite"):
+        pf.fly_waypoint_tour(
+            sim_nan,
+            _FakeClient(initial_mode="Hold", confirm_after=0),
+            CtbrPolicyOffboard(_const_policy),
+            ((1.0, 0.0, 2.5), (2.0, 0.0, 2.5)),
+            leg_duration_s=0.04,
+            prestream_s=0.02,
+            arrival_tol_m=0.5,
+            progress=nan_progress,
+        )
+    assert nan_progress["reached"] == 1 and nan_progress["waypoint_errors_m"] == pytest.approx([0.0])
+    json.dumps(nan_progress, allow_nan=False)
+
+    # NaN on the first active tick leaves progress empty and strictly JSON-finite too.
+    sim_nan0 = _FakeSim(
+        _PoseSnapshot((float("nan"), 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+    nan0_progress: dict[str, object] = {}
+    with pytest.raises(ValueError, match="finite"):
+        pf.fly_waypoint_tour(
+            sim_nan0,
+            _FakeClient(initial_mode="Hold", confirm_after=0),
+            CtbrPolicyOffboard(_const_policy),
+            ((1.0, 0.0, 2.5),),
+            leg_duration_s=0.04,
+            prestream_s=0.0,
+            arrival_tol_m=0.5,
+            progress=nan0_progress,
+        )
+    assert nan0_progress["reached"] == 0 and nan0_progress["waypoint_errors_m"] == []
+    assert nan0_progress["max_waypoint_error_m"] is None and nan0_progress["final_tracking_error_m"] is None
+    json.dumps(nan0_progress, allow_nan=False)
+
+    # (f) Mode flip to RTL during on_active_end raises RuntimeError without requesting Hold over recovery.
+    from nexus_uav.examples._lib.policy_rates import fly_policy_offboard
+
+    sim_cb_rtl = _FakeSim(
+        _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+    client_cb_rtl = _FakeClient(initial_mode="Hold", confirm_after=0)
+    with pytest.raises(RuntimeError, match="RTL"):
+        fly_policy_offboard(
+            sim_cb_rtl,
+            client_cb_rtl,
+            CtbrPolicyOffboard(_const_policy),
+            (1.0, 0.0, 2.5),
+            duration_s=0.04,
+            prestream_s=0.0,
+            exit_mode="Hold",
+            on_active_end=lambda _t, _est: setattr(client_cb_rtl, "_mode", "RTL"),
+        )
+    assert client_cb_rtl.mode() == "RTL" and ("mode", "Hold") not in client_cb_rtl.events
+    assert client_cb_rtl.events[-1] == ("stop", None)
+
+    # (g) Non-finite waypoint coordinates fail upfront before writing invalid JSON to progress.
+    bad_progress: dict[str, object] = {}
+    with pytest.raises(ValueError, match="finite"):
+        pf.fly_waypoint_tour(
+            sim_cb_rtl,
+            _FakeClient(initial_mode="Hold", confirm_after=0),
+            CtbrPolicyOffboard(_const_policy),
+            ((float("nan"), 0.0, 2.5),),
+            leg_duration_s=0.04,
+            progress=bad_progress,
+        )
+    assert bad_progress == {}
+
 
 def test_px4_policy_registered_and_help_exits_zero() -> None:
     """``px4_policy`` sits in ``_EXAMPLES`` and ``--help`` exits cleanly."""

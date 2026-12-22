@@ -8,8 +8,8 @@ The first end-to-end nexus workflow: fly the simulated vehicle from a ground
 station, QGroundControl with virtual joysticks, over PX4 Software In The Loop (SITL).
 
 Everything runs on `127.0.0.1`. The **nexus** sim runs the physics, hosts the Rerun
-recording, and starts **PX4 SITL** as a container that connects back over **TCP
-4560** for lockstep Hardware In The Loop (HIL). PX4 talks MAVLink over the User Datagram
+recording, and starts **PX4 SITL** in a container on Linux, or natively on the host on macOS,
+connecting back over **TCP 4560** for lockstep Hardware In The Loop (HIL). PX4 talks MAVLink over the User Datagram
 Protocol (UDP) to **QGroundControl** on **UDP 14550**. An optional **Rerun viewer** watches
 the live recording over **gRPC 9876**. PX4 is a peer of the run: the run starts it, stops it,
 and hands it its ports, see [PX4 as a peer](#px4-as-a-peer).
@@ -38,7 +38,7 @@ PX4 sends a heartbeat.
 uv run nexus run --vehicle astro_max_base --scene empty
 ```
 
-Builds PX4 SITL, starts the PX4 container, then the physics sim, and stops the container again
+Builds PX4 SITL, starts PX4 in a container on Linux or natively on macOS, then starts the physics sim, and stops PX4 again
 on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observability in Rerun](#observability-in-rerun). The `astro_max_base` vehicle's
 Universal Scene Description (USD) file declares PX4 and its airframe. Every file a run writes lands in one folder for the run,
 `logs/<stamp>-<pid>/` in the [cache root](#the-cache-root), or the folder a script names with `Sim(run_dir=)`. It holds the recording, `nexus.rrd`, and each peer's files under a folder named for it. PX4's console is `px4_sitl/console.log`, and its `.ulg` flight log lands beside it, `px4_sitl/<date>/<time>.ulg`.
@@ -158,8 +158,8 @@ run.
 The PX4 autopilot is a **peer** of the run: a process the run starts, speaks to over MAVLink, and
 stops. The vehicle's USD declares it: `NexusPx4SitlAPI` on a scope of its own, `/astro_max/Px4Sitl`,
 with the airframe PX4 boots in `nexus:airframe`. PX4's controller, `NexusPx4API_1`, sits on the
-controller's scope, `/astro_max/Controller`. A run of a vehicle that declares the peer starts the PX4
-SITL container and stops it on exit.
+controller's scope, `/astro_max/Controller`. A run of a vehicle that declares the peer starts PX4
+SITL, in a container on Linux or natively on macOS, and stops it on exit.
 
 **An autopilot started elsewhere.** To fly a PX4 SITL of your own, or a real autopilot on a bench,
 skip launching the declared peer with `--no-peer`, or `Sim(peers={"px4_sitl": None})`, without writing
@@ -247,7 +247,10 @@ with Sim("astro_max_base", scene="empty", log=True, run_dir=f"{os.environ['RESUL
 
 The run creates the folder, and refuses one that holds files already. It writes its recording,
 PX4's console and PX4's `.ulg` flight log there and nothing else. A folder the host doesn't have fails
-the run before it flies: docker reports `bind source path does not exist` and the path.
+the run before it flies: docker reports `bind source path does not exist` and the path. When a
+containerized launcher shares the host with native PX4 runs, mount the host's `/tmp` directory, such
+as `/tmp:/host-tmp`, and set `NEXUS_PX4_LOCK_DIR=/host-tmp` so lock probing reads the host's
+`px4_lock-<instance>` files.
 
 **Ports.** PX4 SITL numbers every link from its **instance** N. It dials the sim's HIL server on
 4560 + N, streams its offboard link to 14540 + N, sends its gimbal link to 13280 + N, and takes N + 1
@@ -340,9 +343,11 @@ The PX4 container mounts the PX4 tree, the store, and the run's folder at the sa
     `nexus-px4_sitl-<pid>-<instance>`, and the run removes it on exit, so a second run stops nothing
     of the first. A second run takes the next free instance. A run killed without its teardown, a
     closed terminal or a harness's timeout, leaves its PX4 container running, and the next run on
-    that instance removes it. On the native backend, an orphaned `px4` process holds its lock file
-    `/tmp/px4_lock-<instance>` until it exits, so a new run skips that instance. Stop the orphaned
-    `px4` process directly to free the instance. Two runs that fly autopilots started elsewhere both
+    that instance removes it. An orphaned native `px4` process holds its host lock file
+    `/tmp/px4_lock-<instance>` until it exits, or leaves an unreadable lock behind. Later runs on
+    either backend skip that instance when they share that lock directory. Set `NEXUS_PX4_LOCK_DIR`
+    in containerized launchers. Stop the orphaned `px4` process or remove the
+    stale lock to free the instance. Two runs that fly autopilots started elsewhere both
     need port 4560, so the second fails and names the process that holds it.
 
 !!! note "Use `uv run rerun --connect …`, never a bare `rerun`"

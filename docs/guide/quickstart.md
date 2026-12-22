@@ -51,13 +51,16 @@ Run the command-line tool with a vehicle and a scene. `quad` is the openly licen
 uv run nexus run --vehicle quad --scene empty
 ```
 
-This starts PX4 Software In The Loop (SITL) in a container and the physics simulation, and PX4
+This starts PX4 Software In The Loop (SITL) and the physics simulation, and PX4
 connects back over TCP port 4560. Add `--view` to serve the Rerun recording on gRPC port 9876,
 or `--log` to write it to an `.rrd` file. One command,
-no second terminal. Besides the `px4` extra, it needs Docker and nothing else. The first run fetches the pinned PX4-Autopilot
-commit into `~/.cache/nexus/px4_sitl/`, in the [cache root](running.md#the-cache-root), and builds it there, which takes minutes once.
-It also builds the small `px4-sitl` image. Set `NEXUS_PX4_SITL_REF` to the path of a PX4 checkout of your
-own to fly it instead.
+no second terminal. On Linux, PX4 runs in a Docker container by default, needing the `px4` extra and
+Docker. The first run fetches the pinned PX4-Autopilot commit into `~/.cache/nexus/px4_sitl/`, in the
+[cache root](running.md#the-cache-root), builds the small `px4-sitl` image, and builds PX4 once. On
+macOS, PX4 builds and runs natively on the host by default with no container runtime, see
+[PX4 as a peer](running.md#px4-as-a-peer). Set `NEXUS_PX4_BACKEND` to `docker` or `native` to
+override the platform default. Set `NEXUS_PX4_SITL_REF` to the path of a PX4 checkout of your own to
+fly it instead.
 Pick a different vehicle with `--vehicle`. PX4 is the first-class flight controller, and the other
 flight controllers are self-contained examples.
 
