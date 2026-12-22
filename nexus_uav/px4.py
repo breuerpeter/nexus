@@ -139,14 +139,15 @@ def replay(
                 run.start()
                 _replay.fly(run, log, tree, capped=sim.get("max_steps") is not None)
         finally:
-            orch = getattr(run, "_orch", None)
-            sink = getattr(orch, "sink", None)
-            record_peers = getattr(sink, "record_peers", None)
-            if callable(record_peers):
-                try:
-                    record_peers([_replay.SourceLogRecord(ulog)])
-                except Exception as exc:
-                    from nexus_uav._src.core import logger
+            if sim.get("log"):
+                orch = getattr(run, "_orch", None)
+                sink = getattr(orch, "sink", None)
+                record_peers = getattr(sink, "record_peers", None)
+                if callable(record_peers):
+                    try:
+                        record_peers([_replay.SourceLogRecord(ulog)])
+                    except Exception as exc:
+                        from nexus_uav._src.core import logger
 
-                    logger.warning(f"adding the source flight log to the recording failed ({exc})")
+                        logger.warning(f"adding the source flight log to the recording failed ({exc})")
         return run.artifacts()

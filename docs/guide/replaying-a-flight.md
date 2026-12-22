@@ -18,7 +18,7 @@ artifacts = replay(
 print(artifacts["ulog"])  # PX4's own log of the replayed flight
 ```
 
-Install the extra first: `uv add "nexus-uav[replay]"`. It brings `pyulog`, which reads the log, and `cyclonedds`, which writes the inputs.
+Install the extra first: `uv add "nexus-uav[replay]"`. It brings `pyulog`, which reads the log, and `cyclonedds`, which writes the inputs. Add the `rerun` extra too when passing `log=True` to write side-by-side Rerun recordings: `uv add "nexus-uav[replay,rerun]"`.
 
 ## How it differs from PX4's own replay
 

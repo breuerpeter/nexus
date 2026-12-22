@@ -630,24 +630,17 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     monkeypatch.setattr(api, "Sim", FakeRun)
     monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
 
-    out = replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4))
+    out = replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
     assert out == {"rrd": str(tmp_path / "replay.rrd")}
     assert len(recorded) == 1
     assert isinstance(recorded[0], module.SourceLogRecord)
     assert recorded[0]._ulog == str(ulog)
 
-    # log=False (sink=None) completes cleanly without appending anything.
+    # log=False and omitted log are no-ops even when the run carries a recording-capable sink.
     recorded.clear()
-
-    class NoSinkRun(FakeRun):
-        def __init__(self, vehicle, **keywords):
-            self._orch = types.SimpleNamespace(sink=None)
-
-        def artifacts(self):
-            return {}
-
-    monkeypatch.setattr(api, "Sim", NoSinkRun)
-    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=False) == {}
+    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=False) == {"rrd": str(tmp_path / "replay.rrd")}
+    assert recorded == []
+    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4)) == {"rrd": str(tmp_path / "replay.rrd")}
     assert recorded == []
 
     # Failed Sim.__enter__ before Sim sets _orch propagates cleanly without error masking or record_peers calls.
@@ -663,7 +656,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
 
     monkeypatch.setattr(api, "Sim", EnterFailsRun)
     with pytest.raises(RuntimeError, match="sim enter failed"):
-        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4))
+        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
     assert recorded == []
 
     monkeypatch.setattr(api, "Sim", FakeRun)
@@ -673,7 +666,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
 
     monkeypatch.setattr(module, "fly", _boom)
     with pytest.raises(RunError, match="stopped early"):
-        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4))
+        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
     assert len(recorded) == 1
     assert recorded[0]._ulog == str(ulog)
 
@@ -688,7 +681,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     monkeypatch.setattr(api, "Sim", BrokenSinkRun)
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="nexus"), pytest.raises(RunError, match="stopped early"):
-        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4))
+        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
     assert "disk full" in caplog.text and "source flight log" in caplog.text
 
 
