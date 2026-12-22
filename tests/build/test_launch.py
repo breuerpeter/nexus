@@ -760,3 +760,81 @@ def test_build_from_launch_rejects_custom_sink_combined_with_log_or_view(tmp_pat
         L.build_from_launch(lc, catalog=_catalog(tmp_path), cache_dir=tmp_path / "cache", sink=object())
 
     assert daemon == []
+
+
+def test_build_context_device_resolves_auto_cfg_override_and_required(tmp_path, monkeypatch, warp_cpu):
+    """``BuildContext.device`` receives resolved ``"cpu"`` or ``"cuda"``, never ``"auto"`` or ``None``."""
+    import warp as wp
+
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.build.assembly import build_scenario
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.physics import VehicleUsd
+    from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+
+    seen: list[str | None] = []
+
+    class _SpyPeer:
+        name = "radio"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen.append(ctx.device)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    # Case 1: launch.runtime.device="auto" without CUDA resolves to "cpu" (never "auto").
+    monkeypatch.setattr(wp, "is_cuda_available", lambda: False)
+    veh = sv.vehicle(tmp_path, root=sv.companion())
+    lc = LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "auto"}})
+    loop = L.build_from_launch(lc, components=sv.components(StandInPeerAPI=_SpyPeer), run_dir=tmp_path / "run_auto")
+    loop.close()
+
+    # Case 2: explicit cfg force_cpu=True overrides CUDA detection to "cpu" in context and receipt.
+    monkeypatch.setattr(wp, "is_cuda_available", lambda: True)
+    cfg_cpu = build_scenario()
+    cfg_cpu["physics"]["force_cpu"] = True
+    loop = L.build_from_launch(
+        lc, cfg=cfg_cpu, components=sv.components(StandInPeerAPI=_SpyPeer), run_dir=tmp_path / "run_cfg"
+    )
+    receipt_device = loop.settings["runtime"]["device"]
+    loop.close()
+    assert receipt_device == "cpu"
+
+    # Case 3: required() resolves "cuda" when CUDA is available and force_cpu is False, else "cpu".
+    cam_dir = tmp_path / "cam"
+    cam_dir.mkdir()
+    cam_veh = sv.vehicle(
+        cam_dir,
+        sv.prim(
+            "Cam", "NexusCameraAPI", "int nexus:width = 8\nint nexus:height = 6\nfloat nexus:rate = 25", kind="Camera"
+        ),
+    )
+    req_devices: list[str | None] = []
+
+    class _SpyRender(RenderStageFake):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            req_devices.append(ctx.device)
+            return super().from_usd(ctx, attrs)
+
+    vusd = VehicleUsd({"usd_path": cam_veh})
+    for has_cuda, expected in ((True, "cuda"), (False, "cpu")):
+        monkeypatch.setattr(wp, "is_cuda_available", lambda flag=has_cuda: flag)
+        cfg = build_scenario()
+        cfg["physics"]["force_cpu"] = False
+        _, started = L.required(vusd, cfg, components=Registry({"ovrtx": _SpyRender}))
+        for item in started:
+            item.stop()
+        assert req_devices[-1] == expected
+
+    assert seen == ["cpu", "cpu"]
