@@ -211,6 +211,22 @@ def _find_estimate_path(sim: Any, state_path: str | None) -> str:
     return matches[0]
 
 
+class _CountingDriver:
+    """Thin proxy counting successful ``driver.step`` calls so partial progress survives failure."""
+
+    def __init__(self, inner: CtbrPolicyOffboard) -> None:
+        self._inner = inner
+        self.count = 0
+
+    def reset(self) -> None:
+        self._inner.reset()
+
+    def step(self, estimate: Any, goal_w: Any, client: Any) -> tuple[float, float, float, float]:
+        cmd = self._inner.step(estimate, goal_w, client)
+        self.count += 1
+        return cmd
+
+
 def fly_waypoint_tour(
     sim: Any,
     client: Any,
@@ -223,9 +239,15 @@ def fly_waypoint_tour(
     offboard_timeout_s: float = OFFBOARD_TIMEOUT_S,
     arrival_tol_m: float = WAYPOINT_TOL_M,
     exit_mode: str | None = "Hold",
+    expected_initial_mode: str | None = "Hold",
     state_path: str | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Fly world-frame waypoints in one continuous :func:`fly_policy_offboard` rollout."""
+    """Fly world-frame waypoints in one continuous :func:`fly_policy_offboard` rollout.
+
+    Pass a mutable ``progress`` mapping to capture partial or final tour metrics in ``finally``
+    even when :func:`fly_policy_offboard` raises mid-rollout.
+    """
     goals = [tuple(float(c) for c in wp) for wp in waypoints]
     if not goals:
         raise ValueError("waypoints must contain at least one target position")
@@ -240,66 +262,80 @@ def fly_waypoint_tour(
     first_arrival: list[float | None] = [None] * len(goals)
     leg_end_errors: list[float | None] = [None] * len(goals)
     active_leg: int | None = None
+    last_active_pos: np.ndarray | None = None
+    last_active_t: float | None = None
+    counter = _CountingDriver(driver)
 
-    def _record_leg_end(idx: int, pos: np.ndarray) -> None:
+    def _record_leg_end(idx: int, pos: np.ndarray, timestamp: float) -> None:
         end_err = float(np.linalg.norm(pos - np.asarray(goals[idx], dtype=float)))
         leg_end_errors[idx] = round(end_err, 4)
         if first_arrival[idx] is None and end_err <= tol:
-            first_arrival[idx] = round(float(sim.time), 3)
+            first_arrival[idx] = round(timestamp, 3)
         nx.logger.info(
             f"[px4_policy] waypoint {idx + 1}/{len(goals)} {goals[idx]}: pos={np.round(pos, 3)} err={end_err:.3f} m"
         )
 
     def _select_goal(elapsed_s: float | None, estimate: Any) -> tuple[float, float, float]:
-        nonlocal active_leg
+        nonlocal active_leg, last_active_pos, last_active_t
         if elapsed_s is None:
             return goals[0]
         idx = min(math.floor((elapsed_s + 1e-9) / leg_dur), len(goals) - 1)
         pos = np.asarray(estimate.position, dtype=float)
+        now = float(sim.time)
         if active_leg is not None and idx > active_leg:
             for finished in range(active_leg, idx):
-                _record_leg_end(finished, pos)
+                _record_leg_end(finished, pos, now)
         err = float(np.linalg.norm(pos - np.asarray(goals[idx], dtype=float)))
         if first_arrival[idx] is None and err <= tol:
-            first_arrival[idx] = round(float(sim.time), 3)
+            first_arrival[idx] = round(now, 3)
         active_leg = idx
+        last_active_pos = pos.copy()
+        last_active_t = now
         return goals[idx]
 
-    cmds = fly_policy_offboard(
-        sim,
-        client,
-        driver,
-        _select_goal,
-        duration_s=leg_dur * len(goals),
-        policy_dt=policy_dt,
-        prestream_s=prestream_s,
-        offboard_timeout_s=offboard_timeout_s,
-        exit_mode=exit_mode,
-        state_path=state_path,
-    )
-    final_pos = np.asarray(sim.read(est_path).position, dtype=float)
-    if active_leg is not None and leg_end_errors[active_leg] is None:
-        _record_leg_end(active_leg, final_pos)
-    errors = [
-        err if err is not None else round(float(np.linalg.norm(final_pos - np.asarray(goal, dtype=float))), 4)
-        for err, goal in zip(leg_end_errors, goals, strict=True)
-    ]
-    # Keep arrival_times aligned as a contiguous prefix of reached waypoints so arrival_times[i] pairs with waypoints[i].
-    arrival_times: list[float] = []
-    for t_arr, end_err in zip(first_arrival, errors, strict=True):
-        if t_arr is None or end_err > tol:
-            break
-        arrival_times.append(t_arr)
-
-    return {
-        "waypoints": goals,
-        "reached": len(arrival_times),
-        "waypoint_errors_m": errors,
-        "max_waypoint_error_m": round(max(errors), 4),
-        "final_tracking_error_m": errors[-1],
-        "arrival_times": arrival_times,
-        "commands_sent": len(cmds),
-    }
+    summary: dict[str, Any] = {}
+    try:
+        fly_policy_offboard(
+            sim,
+            client,
+            counter,  # type: ignore[arg-type]
+            _select_goal,
+            duration_s=leg_dur * len(goals),
+            policy_dt=policy_dt,
+            prestream_s=prestream_s,
+            offboard_timeout_s=offboard_timeout_s,
+            exit_mode=exit_mode,
+            expected_initial_mode=expected_initial_mode,
+            state_path=state_path,
+        )
+    finally:
+        # Score the final active leg at the active-flight boundary, never crediting post-flight Hold motion.
+        if active_leg is not None and leg_end_errors[active_leg] is None:
+            boundary_pos = (
+                last_active_pos if last_active_pos is not None else np.asarray(sim.read(est_path).position, dtype=float)
+            )
+            boundary_t = last_active_t if last_active_t is not None else float(sim.time)
+            _record_leg_end(active_leg, boundary_pos, boundary_t)
+        recorded_errors = [err for err in leg_end_errors if err is not None]
+        # Keep arrival_times as the contiguous prefix of first arrivals independent of end-of-leg drift.
+        arrival_times: list[float] = []
+        for t_arr in first_arrival:
+            if t_arr is None:
+                break
+            arrival_times.append(t_arr)
+        summary = {
+            "waypoints": goals,
+            "reached": len(arrival_times),
+            "waypoint_errors_m": recorded_errors,
+            "max_waypoint_error_m": round(max(recorded_errors), 4) if recorded_errors else None,
+            "final_tracking_error_m": recorded_errors[-1] if recorded_errors else None,
+            "arrival_times": arrival_times,
+            "commands_sent": counter.count,
+        }
+        if progress is not None:
+            progress.clear()
+            progress.update(summary)
+    return summary
 
 
 def _build_argparser() -> argparse.ArgumentParser:
@@ -333,6 +369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     tour_waypoints: list[tuple[float, float, float]] = []
     arrival_times: list[float] = []
+    tour_progress: dict[str, Any] = {}
     flight_ok, sim = False, None
 
     try:
@@ -351,13 +388,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sim.sleep(0.5)
                 anchor = np.asarray(sim.read(est_path).position, dtype=float)
                 tour_waypoints = [(anchor[0] + dx, anchor[1] + dy, z) for dx, dy, z in WAYPOINT_OFFSETS]
-                tour = fly_waypoint_tour(sim, op, driver, tour_waypoints, state_path=est_path)
-                arrival_times = tour["arrival_times"]
-                stats.update(
-                    reached=tour["reached"],
-                    max_waypoint_error_m=tour["max_waypoint_error_m"],
-                    final_tracking_error_m=tour["final_tracking_error_m"],
-                    commands_sent=tour["commands_sent"],
+                fly_waypoint_tour(
+                    sim,
+                    op,
+                    driver,
+                    tour_waypoints,
+                    expected_initial_mode="Hold",
+                    state_path=est_path,
+                    progress=tour_progress,
                 )
                 op.land()
                 sim.wait_until(lambda: op.landed_state() == "ON_GROUND", sim_timeout=LAND_TIMEOUT_S)
@@ -365,6 +403,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (TimeoutError, RuntimeError) as exc:
         nx.logger.info(f"[px4_policy] flight FAIL: {exc}")
     finally:
+        if tour_progress:
+            arrival_times = list(tour_progress["arrival_times"])
+            stats.update(
+                reached=tour_progress["reached"],
+                max_waypoint_error_m=tour_progress["max_waypoint_error_m"],
+                final_tracking_error_m=tour_progress["final_tracking_error_m"],
+                commands_sent=tour_progress["commands_sent"],
+            )
         if sim is not None:
             warn_lines = px4_warnings(sim.artifacts()["px4_log"])
             stats["px4_warnings"] = len(warn_lines)
@@ -375,7 +421,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sim, "px4_policy", stats=stats, waypoints=tour_waypoints or None, arrival_times=arrival_times or None
             )
 
-    ok = flight_ok and stats["px4_warnings"] == 0 and stats["reached"] == len(WAYPOINT_OFFSETS) and stats["landed"]
+    ok = (
+        flight_ok
+        and stats["px4_warnings"] == 0
+        and stats["reached"] == len(WAYPOINT_OFFSETS)
+        and stats["max_waypoint_error_m"] is not None
+        and stats["max_waypoint_error_m"] <= WAYPOINT_TOL_M
+        and stats["landed"]
+    )
     nx.logger.info(f"[px4_policy] {json.dumps(stats, allow_nan=False)} -> {'FLIGHT OK' if ok else 'FAIL'}")
     return 0 if ok else 1
 

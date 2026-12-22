@@ -4,6 +4,7 @@ through stock PX4 Software In The Loop (SITL) in Forward Right Down (FRD) and Fo
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -216,6 +217,97 @@ def test_fly_waypoint_tour_preserves_prev_action_detects_rtl_and_aligns_arrival_
     )
     assert tour_miss["waypoint_errors_m"] == pytest.approx([1.0, 0.0])
     assert tour_miss["arrival_times"] == [] and tour_miss["reached"] == 0
+
+
+def test_fly_waypoint_tour_scores_active_boundary_separates_drift_and_keeps_partial_progress() -> None:
+    """Final leg scores before Hold handback, early arrival survives drift, and partial progress survives RTL."""
+    pytest.importorskip("torch")
+
+    def _const_policy(_obs: np.ndarray) -> np.ndarray:
+        return np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # (a) Vehicle stays 0.9 m away through active flight and moves to 0.1 m during Hold handback -> recorded error is 0.9 m.
+    sim_hold = _FakeSim(
+        _PoseSnapshot((0.1, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+
+    def _move_during_hold(step: int) -> None:
+        # Step 1 finishes prestream; steps 2..3 run active flight; Hold handback runs at steps 4..5.
+        if step >= 4:
+            sim_hold._pose = _PoseSnapshot((0.9, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    sim_hold._on_step = _move_during_hold
+    client_hold = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=2)
+    tour_hold = pf.fly_waypoint_tour(
+        sim_hold,
+        client_hold,
+        CtbrPolicyOffboard(_const_policy),
+        ((1.0, 0.0, 2.5),),
+        leg_duration_s=0.04,
+        prestream_s=0.02,
+        arrival_tol_m=0.5,
+    )
+    assert tour_hold["waypoint_errors_m"] == pytest.approx([0.9])
+    assert tour_hold["final_tracking_error_m"] == pytest.approx(0.9)
+    assert tour_hold["reached"] == 0 and tour_hold["arrival_times"] == []
+
+    # (b) Waypoint 0 arrives early at 0.2 m then drifts to 0.8 m at leg end -> arrival_times keeps wp0, errors reports 0.8 m.
+    sim_drift = _FakeSim(
+        _PoseSnapshot((0.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+
+    def _arrive_then_drift(step: int) -> None:
+        if step == 1:
+            sim_drift._pose = _PoseSnapshot((0.8, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        elif step == 3:
+            sim_drift._pose = _PoseSnapshot((0.2, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        elif step >= 4:
+            sim_drift._pose = _PoseSnapshot((2.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    sim_drift._on_step = _arrive_then_drift
+    tour_drift = pf.fly_waypoint_tour(
+        sim_drift,
+        _FakeClient(initial_mode="Hold", confirm_after=0),
+        CtbrPolicyOffboard(_const_policy),
+        ((1.0, 0.0, 2.5), (2.0, 0.0, 2.5)),
+        leg_duration_s=0.06,
+        prestream_s=0.0,
+        arrival_tol_m=0.5,
+    )
+    assert tour_drift["arrival_times"] == pytest.approx([0.02, 0.08])
+    assert tour_drift["reached"] == 2
+    assert tour_drift["waypoint_errors_m"] == pytest.approx([0.8, 0.0])
+    assert tour_drift["max_waypoint_error_m"] == pytest.approx(0.8)
+
+    # (c) RTL during leg 2 after leg 0 completed still populates progress with partial arrival and streamed command count.
+    sim_part = _FakeSim(
+        _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+
+    def _move_for_leg1(step: int) -> None:
+        if step >= 4:
+            sim_part._pose = _PoseSnapshot((1.5, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    sim_part._on_step = _move_for_leg1
+    # Rate 1: prestream; rates 2..3: leg 0; rate 4: leg 1 tick 0 (closes leg 0 at 0 m); rate 5: leg 1 tick 1 drops to RTL.
+    client_part = _FakeClient(initial_mode="Hold", confirm_after=0, drop_to_mode_on_rate=(5, "RTL"))
+    progress: dict[str, object] = {}
+    with pytest.raises(RuntimeError, match="RTL"):
+        pf.fly_waypoint_tour(
+            sim_part,
+            client_part,
+            CtbrPolicyOffboard(_const_policy),
+            ((1.0, 0.0, 2.5), (2.0, 0.0, 2.5), (3.0, 0.0, 2.5)),
+            leg_duration_s=0.04,
+            prestream_s=0.02,
+            arrival_tol_m=0.2,
+            progress=progress,
+        )
+    assert progress["reached"] == 1
+    assert progress["arrival_times"] == pytest.approx([0.02])
+    assert progress["waypoint_errors_m"] == pytest.approx([0.0, 0.5])
+    assert progress["commands_sent"] == 5
+    json.dumps(progress, allow_nan=False)
 
 
 def test_px4_policy_registered_and_help_exits_zero() -> None:

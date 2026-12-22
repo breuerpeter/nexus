@@ -1187,6 +1187,69 @@ def test_fly_policy_offboard_fails_promptly_on_unexpected_mode_during_entry_or_e
     assert sim_exit.steps == expected_steps and client_exit.events[-1] == ("stop", None)
 
 
+def test_fly_policy_offboard_enforces_expected_initial_mode_before_and_during_prestream() -> None:
+    """``expected_initial_mode`` stops without requesting Offboard if PX4 flips mode before or during pre-stream."""
+    pytest.importorskip("torch")
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    # Reject unknown mode names up front.
+    with pytest.raises(ValueError, match="expected_initial_mode"):
+        fly_policy_offboard(
+            _FakeSim(_level_pose()),
+            _FakeClient(initial_mode="Hold"),
+            driver,
+            (0.0, 0.0, 2.0),
+            duration_s=0.02,
+            expected_initial_mode="NotAMode",
+        )
+
+    # Mode already flipped to RTL before pre-stream starts -> fail immediately, zero rates, zero Offboard requests.
+    client_before = _FakeClient(initial_mode="RTL", confirm_after=0)
+    with pytest.raises(RuntimeError, match="RTL"):
+        fly_policy_offboard(
+            _FakeSim(_level_pose(), tick_dt=0.02),
+            client_before,
+            driver,
+            (0.0, 0.0, 2.0),
+            duration_s=0.04,
+            prestream_s=0.04,
+            expected_initial_mode="Hold",
+        )
+    assert ("mode", "Offboard") not in client_before.events
+    assert client_before.events == [("stop", None)]
+
+    # Mode flips to RTL mid-pre-stream (rate #1 of a 2-tick pre-stream) -> stop before tick 2 and never request Offboard.
+    client_mid = _FakeClient(initial_mode="Hold", confirm_after=0, drop_to_mode_on_rate=(1, "RTL"))
+    sim_mid = _FakeSim(_level_pose(), tick_dt=0.02)
+    with pytest.raises(RuntimeError, match="RTL"):
+        fly_policy_offboard(
+            sim_mid,
+            client_mid,
+            driver,
+            (0.0, 0.0, 2.0),
+            duration_s=0.04,
+            prestream_s=0.04,
+            expected_initial_mode="Hold",
+        )
+    assert ("mode", "Offboard") not in client_mid.events
+    assert sim_mid.steps == 1 and client_mid.events[-1] == ("stop", None)
+
+    # Mode flips to RTL on the final pre-stream tick right before set_mode("Offboard"), including when sim ends.
+    for max_steps in (None, 0):
+        client_end = _FakeClient(initial_mode="Hold", confirm_after=0, drop_to_mode_on_rate=(1, "RTL"))
+        with pytest.raises(RuntimeError, match="RTL"):
+            fly_policy_offboard(
+                _FakeSim(_level_pose(), tick_dt=0.02, max_steps=max_steps),
+                client_end,
+                driver,
+                (0.0, 0.0, 2.0),
+                duration_s=0.04,
+                prestream_s=0.02,
+                expected_initial_mode="Hold",
+            )
+        assert ("mode", "Offboard") not in client_end.events and client_end.events[-1] == ("stop", None)
+
+
 def test_from_torchscript_validates_params_before_loading(tmp_path) -> None:
     """Invalid scaling or clip parameters raise ``ValueError`` before touching ``policy_path``."""
     missing = tmp_path / "does_not_exist.pt"
