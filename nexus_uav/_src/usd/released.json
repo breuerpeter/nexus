@@ -68,6 +68,11 @@
       "type": "relationship",
       "units": ""
     },
+    "nexus:overlayClock": {
+      "fallback": "False",
+      "type": "bool",
+      "units": "none"
+    },
     "nexus:serial:autopilot": {
       "fallback": null,
       "type": "relationship",

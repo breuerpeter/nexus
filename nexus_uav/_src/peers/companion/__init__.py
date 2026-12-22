@@ -3,9 +3,10 @@
 :mod:`.runner` runs ``mavp2p``, a MAVLink router that serves a ground station over Transmission Control Protocol
 (TCP), bridges it to the autopilot over the run's serial link, and pushes vehicle telemetry to User Datagram
 Protocol (UDP) port 14550 on the host. :mod:`.camera` runs ``mediamtx`` and ``ffmpeg`` to expose wired cameras as
-Real Time Streaming Protocol (RTSP) streams and advertise them on the MAVLink camera protocol. :mod:`.fake` ships
-:class:`CompanionFake`, the in-process stand-in for tests without external binaries. Each served port counts upward
-from the run's instance using the base ports below.
+Real Time Streaming Protocol (RTSP) streams and advertise them on the MAVLink camera protocol. :mod:`.media` holds
+pure-Python clock overlays, Portable Network Graphics (PNG) capture writing, and ``.tlog`` telemetry recording.
+:mod:`.fake` ships :class:`CompanionFake`, the in-process stand-in for tests without external binaries. Each served
+port counts upward from the run's instance using the base ports below.
 """
 
 from __future__ import annotations

@@ -53,14 +53,16 @@ from .camera import (
     Camera,
     Encoder,
     _encoder_available,
-    _validate_advertise_host,
     encoded_dimensions,
     encoder_command,
     end_process,
     mediamtx_config,
+    resolve_advertise_host,
+    resolve_overlay_clock,
     rtsp_path,
     select_codec,
 )
+from .media import burn_clock
 
 NAME = "companion"
 """Peer folder name, pin filename stem, and environment variable token."""
@@ -255,13 +257,16 @@ class Companion:
         device: Runtime compute device (``"cpu"`` or ``"cuda"``), used to pick ``libx264`` on CPU runs.
         codec: Optional explicit H.264 encoder codec (``"h264_nvenc"``, ``"h264_videotoolbox"``, or ``"libx264"``).
         advertise_host: Optional host address advertised in RTSP URIs on multi-homed machines.
+        overlay_clock: When true, burn the Coordinated Universal Time (UTC) wall clock onto streamed and captured
+            frames; ``NEXUS_COMPANION_CLOCK`` overrides this flag when set.
         **run: Extra run context values ignored by this peer.
 
     Raises:
-        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, ``advertise_host`` leaves no room in the
-            MAVLink URI field, or the selected ``codec`` isn't supported.
-        RunError: The vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from ``PATH``
-            or can't encode with the selected codec.
+        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``advertise_host`` (or
+            ``NEXUS_COMPANION_HOST``) leaves no room in the MAVLink URI field.
+        RunError: The selected ``codec`` (or ``NEXUS_COMPANION_ENCODER``) isn't supported, ``NEXUS_COMPANION_CLOCK``
+            is invalid, or the vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from
+            ``PATH`` or can't encode with the selected codec.
     """
 
     name = NAME
@@ -292,6 +297,7 @@ class Companion:
         device: str | None = None,
         codec: str | None = None,
         advertise_host: str | None = None,
+        overlay_clock: bool = False,
         **run: Any,
     ) -> None:
         if pin is None:
@@ -304,12 +310,18 @@ class Companion:
             raise ValueError(
                 f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
             )
-        if advertise_host is not None:
-            _validate_advertise_host(advertise_host.strip().strip("[]") or None, RTSP_PORT + instance)
+        resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + instance)
+        try:
+            self._overlay_clock = resolve_overlay_clock(overlay_clock)
+        except ValueError as exc:
+            raise RunError(str(exc)) from exc
         self._components = {name: COMPONENT + i for i, name in enumerate(dict(inputs or ()).get(SIGNAL, ()))}
         self._resolved_codec: str | None = None
         if self._components:
-            self._resolved_codec = select_codec(device, preferred=codec)
+            try:
+                self._resolved_codec = select_codec(device, preferred=codec)
+            except ValueError as exc:
+                raise RunError(str(exc)) from exc
             if shutil.which("ffmpeg") is None:
                 raise RunError("ffmpeg not found on PATH; install ffmpeg to stream companion cameras")
             if not _encoder_available(self._resolved_codec):
@@ -317,13 +329,16 @@ class Companion:
                     f"ffmpeg on PATH cannot encode with {self._resolved_codec!r}; install an ffmpeg build "
                     f"supporting {self._resolved_codec!r} or set {ENCODER_ENV} to another supported codec"
                 )
-        elif codec is not None:
-            select_codec(device, preferred=codec)
+        elif codec is not None or (os.environ.get(ENCODER_ENV) or "").strip():
+            try:
+                select_codec(device, preferred=codec)
+            except ValueError as exc:
+                raise RunError(str(exc)) from exc
         self.pin = pin
         self.instance = instance
         self.device = device
         self._preferred_codec = codec
-        self._advertise_host = advertise_host
+        self._advertise_host = resolved_host
         self.serial_end = ends[LINE]
         self.dir = Path(log_dir) / NAME
         self.log_path = self.dir / "console.log"
@@ -365,10 +380,17 @@ class Companion:
             self._advertiser.add_gcs_port(port)
 
     def artifacts(self) -> dict[str, str]:
-        """Return log artifact paths for ``mavp2p``, ``mediamtx``, and any started camera encoders."""
-        out = {"companion_console": str(self.log_path), "companion_mediamtx": str(self.dir / "mediamtx.log")}
+        """Return artifact paths for ``mavp2p``, ``mediamtx``, telemetry, started camera encoders, and captures."""
+        out = {
+            "companion_console": str(self.log_path),
+            "companion_mediamtx": str(self.dir / "mediamtx.log"),
+            "companion_tlog": str(self.dir / "telemetry.tlog"),
+        }
         for writer, log_path in self._encoder_logs.items():
             out[f"companion_ffmpeg_{writer}"] = str(log_path)
+        captures_dir = self.dir / "captures"
+        if captures_dir.is_dir() and any(captures_dir.iterdir()):
+            out["companion_captures"] = str(captures_dir)
         return out
 
     def start(self) -> None:
@@ -398,6 +420,8 @@ class Companion:
                 [GCS_PORT + self.instance, *self._proxied_gcs_ports],
                 RTSP_PORT + self.instance,
                 advertise_host=self._advertise_host,
+                tlog_path=self.dir / "telemetry.tlog",
+                captures_dir=self.dir / "captures",
             )
             self._advertiser.start()
             logger.info(
@@ -418,7 +442,10 @@ class Companion:
     def _resolve_codec(self) -> str:
         """Return the H.264 encoder codec for this run, resolving once per start."""
         if self._resolved_codec is None:
-            self._resolved_codec = select_codec(self.device, preferred=self._preferred_codec)
+            try:
+                self._resolved_codec = select_codec(self.device, preferred=self._preferred_codec)
+            except ValueError as exc:
+                raise RunError(str(exc)) from exc
         return self._resolved_codec
 
     def take(self, signal: str, writer: str, value: Any) -> None:
@@ -450,7 +477,9 @@ class Companion:
                 times.append(stamp)
                 if len(times) >= 2 and times[-1] > times[0]:
                     camera.framerate = (len(times) - 1) / (times[-1] - times[0])
-        encoder.put(value.pixels)
+        frame = burn_clock(value.pixels) if self._overlay_clock else value.pixels
+        self._advertiser.set_frame(camera, frame)
+        encoder.put(frame)
 
     def stop(self) -> None:
         """Stop ``mavp2p``, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
