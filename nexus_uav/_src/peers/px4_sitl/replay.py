@@ -33,7 +33,7 @@ from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.pins import PeerPin
 
-from . import OFFBOARD_PORT, checkout, normalize_param
+from . import OFFBOARD_PORT, checkout, native, normalize_param
 
 SKIPPED = {
     "CAL_*": "the real sensors' calibration: PX4 reports the simulated accelerometer, gyro and compass uncalibrated",
@@ -198,6 +198,23 @@ def address(sample: Sample, instance: int, version: int = 0) -> Sample:
     if sample.topic == "vehicle_command":
         values = {**values, "target_system": instance + 1}
     return Sample(sample.time, f"rt/{prefix}fmu/in/{sample.topic}{suffix}", values)
+
+
+def is_log_pin(pin: PeerPin) -> bool:
+    """Return whether ``pin`` names a PX4 commit read from an input flight log."""
+    return pin.source.endswith(f": {_FROM_LOG}")
+
+
+def check_backend_for_pin(pin: PeerPin, *, backend: str | None = None) -> None:
+    """Refuse implicit native host builds for a PX4 commit read from an input flight log."""
+    if not is_log_pin(pin):
+        return
+    if native.backend_mode(backend) == "auto" and native.resolve_backend(backend) == "native":
+        raise ValueError(
+            f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
+            f"commits from {pin.source} stay container-isolated unless {native.BACKEND_ENV}=native "
+            "is set explicitly or a trusted PX4 is passed via px4"
+        )
 
 
 def log_pin(log, ulog, px4: str | None, default: PeerPin) -> PeerPin:

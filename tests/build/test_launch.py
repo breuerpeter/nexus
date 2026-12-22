@@ -61,6 +61,7 @@ def daemon(monkeypatch, tmp_path):
     px4.mkdir()
     (px4 / "Makefile").write_text("px4_sitl:\n")
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(px4))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
     return runs
 
 

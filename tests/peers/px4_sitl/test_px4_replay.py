@@ -7,7 +7,9 @@ which builds and launches PX4 from the tree on this machine, so it needs docker 
 airframe the sim flies; it skips without one.
 """
 
+import os
 import subprocess
+import sys
 
 import pytest
 
@@ -785,7 +787,7 @@ def _stick_positions(ulog) -> set[tuple[float, float, float, float]]:
 @pytest.mark.xdist_group("px4_ports")
 @_NEEDS_TREE
 def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_holds_the_logs_stick_rows(
-    px4_vehicle, tmp_path
+    px4_vehicle, tmp_path, monkeypatch
 ):
     """A replayed flight takes each command within 0.05 s of its log, arms on its sticks within 0.5 s and disarms
     after landing within 1 s, and its ULog holds the log's stick rows unchanged.
@@ -832,6 +834,8 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
             sim.wait_until(lambda: not op.is_armed(), sim_timeout=120.0)
             sim.sleep(1.0)
     flown = sim.artifacts()["ulog"]
+    if sys.platform == "darwin" and not os.environ.get("NEXUS_PX4_BACKEND"):
+        monkeypatch.setenv("NEXUS_PX4_BACKEND", "native")
 
     replayed = replay(flown, px4_vehicle, scene=sv.SCENE, run_dir=tmp_path / "replay").get("ulog")
 

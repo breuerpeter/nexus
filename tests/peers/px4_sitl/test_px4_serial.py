@@ -16,6 +16,7 @@ import threading
 import time
 import tty
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -34,6 +35,7 @@ import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.peers.px4_sitl import GCS_PORT, checkout
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
 from nexus_uav.px4 import OffboardClient
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
@@ -65,6 +67,32 @@ def isolated_px4_store(tmp_path, monkeypatch):
 def _end(companion: type):
     """The path of the companion's end of its serial line `autopilot`, as the build handed it, or `None`."""
     return dict(companion.built[0].get("serial") or {}).get("autopilot") if companion.built else None
+
+
+def _spy_px4_peer():
+    """Return a thin :class:`Px4Sitl` subclass that records the raw ``serial`` links passed to it."""
+
+    class _SpyPx4Sitl(Px4Sitl):
+        seen: ClassVar[list[tuple[Px4Sitl, dict[str, str]]]] = []
+
+        def __init__(self, **kwargs):
+            raw_serial = dict(kwargs.get("serial") or {})
+            super().__init__(**kwargs)
+            self.seen.append((self, raw_serial))
+
+    return _SpyPx4Sitl
+
+
+def _expected_serial_devices(
+    px4_peer: Px4Sitl, raw_serial: dict[str, str], names_by_slot: dict[int, str]
+) -> dict[int, str]:
+    """Return the serial device path PX4 logs per MAVLink slot directly from the raw ``serial`` mapping."""
+    assert set(raw_serial) == set(names_by_slot.values())
+    if px4_peer.backend == "native":
+        devices = {slot: raw_serial[name] for slot, name in names_by_slot.items()}
+        assert all(dev.startswith("/dev/") and not dev.startswith("/dev/serial/") for dev in devices.values()), devices
+        return devices
+    return {slot: f"/dev/serial/{name}" for slot, name in names_by_slot.items()}
 
 
 def _sensors() -> str:
@@ -253,12 +281,14 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
     over the serial link receives a matching ``PARAM_VALUE`` reply of 2 (onboard mode) over the same serial link.
     """
     companion = sv.radio()
+    px4_spy = _spy_px4_peer()
     path = sv.vehicle(tmp_path, _sensors(), root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
 
     offboard_connected = False
     mav_1_mode = None
     console = ""
-    with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": companion}), clean=True) as sim:
+    registry = nx.Registry({"NexusPx4SitlAPI": px4_spy, "StandInPeerAPI": companion})
+    with nx.Sim(path, scene=sv.SCENE, registry=registry, clean=True) as sim:
         sim.start(timeout=120.0)
         system_id = sim.ports["offboard"]["system_id"]
         with OffboardClient.connect(sim, 10.0) as client:
@@ -286,12 +316,13 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
         finally:
             end.close()
         console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+        devices = _expected_serial_devices(*px4_spy.seen[0], {1: "Companion"})
 
     assert end.error is None
     assert offboard_connected
     assert mav_1_mode == 2
     assert "remote port 14550" not in console
-    assert "mode: Onboard, data rate: 150000 B/s on /dev/serial/Companion @ 3000000B" in console
+    assert f"mode: Onboard, data rate: 150000 B/s on {devices[1]} @ 3000000B" in console
 
 
 @pytest.mark.px4_sitl
@@ -345,6 +376,7 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
     parameters, and both stream autopilot heartbeats alongside ``OffboardClient``.
     """
     peers = sv.radio()
+    px4_spy = _spy_px4_peer()
     px4_prim = sv.prim(
         "Px4Sitl",
         "NexusPx4SitlAPI",
@@ -363,7 +395,8 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
     offboard_connected = False
     heartbeats = []
     console = ""
-    with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": peers}), clean=True) as sim:
+    registry = nx.Registry({"NexusPx4SitlAPI": px4_spy, "StandInPeerAPI": peers})
+    with nx.Sim(path, scene=sv.SCENE, registry=registry, clean=True) as sim:
         sim.start(timeout=120.0)
         system_id = sim.ports["offboard"]["system_id"]
         ends = [_Companion(built["serial"]["autopilot"], system_id=system_id) for built in peers.built]
@@ -376,10 +409,11 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
             for end in ends:
                 end.close()
         console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+        devices = _expected_serial_devices(*px4_spy.seen[0], {1: "Companion", 2: "Radio"})
 
     assert [end.error for end in ends] == [None, None]
     assert offboard_connected
     assert heartbeats == [True, True], peers.built
     assert "remote port 14550" not in console
-    assert "mode: OnboardLowBandwidth, data rate: 50000 B/s on /dev/serial/Companion @ 3000000B" in console
-    assert "mode: Minimal, data rate: 20000 B/s on /dev/serial/Radio @ 3000000B" in console
+    assert f"mode: OnboardLowBandwidth, data rate: 50000 B/s on {devices[1]} @ 3000000B" in console
+    assert f"mode: Minimal, data rate: 20000 B/s on {devices[2]} @ 3000000B" in console

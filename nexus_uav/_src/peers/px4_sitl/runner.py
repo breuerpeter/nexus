@@ -1,23 +1,29 @@
-"""The PX4 Software In The Loop (SITL) peer's container, on the peer contract of
-:mod:`nexus_uav._src.peers`.
+"""The PX4 Software In The Loop (SITL) peer, on the peer contract of :mod:`nexus_uav._src.peers`.
 
 The run hands the peer its instance, ``px4 -i``, and PX4 numbers every link from it with its own
 compiled base ports, which :mod:`nexus_uav._src.peers.px4_sitl` mirrors. This module passes PX4
-``PX4_UXRCE_DDS_PORT`` for the Micro XRCE-DDS bridge and no MAVLink port. The container runs on
-host networking, so those are the host's ports, and two runs on one machine take two instances. Each
-run's container carries its own name, so one run's stop never touches another's.
+``PX4_UXRCE_DDS_PORT`` for the Micro XRCE-DDS bridge and no MAVLink port. The peer selects between
+two backends through ``NEXUS_PX4_BACKEND``, ``auto``, ``docker``, or ``native``: the Docker
+container backend, default on Linux, runs on host networking with a per-run container name so one
+run's stop never touches another's; the native host backend in :mod:`.native`, default on macOS,
+runs PX4 directly on the host through :class:`~nexus_uav._src.peers.process.ProcessPeer` without a
+container runtime. On both backends, ports are the host's ports, and two runs on one machine take
+two instances.
 
-The image is the px4-sitl build toolchain, built on this machine from ``image/`` beside this module,
-package data, and tagged with a hash of that folder. The PX4 tree comes from :mod:`.checkout`: the
-pinned commit fetched into a cache folder, or a checkout the pin names. ``start`` builds the tree incrementally
-before it launches, since a launch must reach the sim inside its 30 s preroll window and a cold
-build never does. PX4 works in a store outside the tree, one per airframe and instance, and boots with the
-parameters and the mission an earlier run there stored, as a real vehicle does across a reboot. A run that starts
-clean empties the store first.
+On the container backend, the image is the px4-sitl build toolchain, built on this machine from
+``image/`` beside this module, package data, and tagged with a hash of that folder, building into
+``tree/build/px4_sitl_default``. On the native backend, the peer configures and builds out-of-tree
+under ``<cache_root>/px4_sitl/native_build/`` with ``cmake`` and stages a per-run startup overlay
+under the peer's folder, leaving the tree and any container build untouched. The PX4 tree comes from
+:mod:`.checkout`: the pinned commit fetched into a cache folder, or a checkout the pin names.
+``start`` builds the tree incrementally before it launches, since a launch must reach the sim inside
+its 30 s preroll window and a cold build never does. PX4 works in a store outside the tree, one per
+airframe and instance, and boots with the parameters and the mission an earlier run there stored, as
+a real vehicle does across a reboot. A run that starts clean empties the store first.
 
-This module is the one definition of the PX4 SITL container. It used to be one of three: a compose
+This module is the one definition of the PX4 SITL peer. It used to be one of three: a compose
 service and a CI shell script held their own copies, which drifted, see GH #86. So a change to the
-mounts, the user or the environment belongs here and nowhere else.
+mounts, overlays, the user or the environment belongs here and nowhere else.
 
 PX4 keeps its own record of the flight, the ULog it writes into the peer's folder. The peer's
 ``record`` adds it to the run's recording after the stop, through ``ulog_rrd``, under
@@ -33,19 +39,23 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import LABEL, containers
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_container
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
-from . import bind_serial_slots, checkout, has_declared_battery, parse_params
+from . import bind_serial_slots, checkout, has_declared_battery, native, parse_params, replay
 from .instance import hil_free, offboard_free, payload_free
+from .native import BACKEND_ENV, BACKENDS, resolve_backend
 
 IMAGE = "nexus-px4-sitl"
 NAME = checkout.NAME  # the peer's kind: its label, its container's name and its folder in the run's folder
@@ -86,14 +96,19 @@ def _container_kwargs(tree: Path) -> dict:
     }
 
 
-def build(tree: Path) -> None:
-    """``make px4_sitl`` over ``tree``, a build and no launch: incremental, so a second call is a
-    no-op that fits the sim's preroll window while a cold build takes minutes.
+def build(tree: Path, *, backend: str | None = None) -> None:
+    """Build PX4 SITL over ``tree`` for ``backend`` (container or native host), with no launch.
+
+    Incremental on both backends, so a second call fits the sim's preroll window while a cold build takes minutes.
 
     Raises:
-        RuntimeError: There is no PX4 tree at ``tree``, or the docker daemon is unreachable.
-        docker.errors.ContainerError: The build itself failed.
+        ValueError: ``backend`` (or :data:`BACKEND_ENV`) isn't a supported backend.
+        RuntimeError: There is no PX4 tree at ``tree``, the native build failed, or the docker daemon is unreachable.
+        docker.errors.ContainerError: The container build itself failed.
     """
+    if resolve_backend(backend) == "native":
+        native.build_native(tree)
+        return
     if not (tree / "Makefile").is_file():
         # Without this, docker creates the empty mount and `make` reports "No rule to make target
         # 'px4_sitl'" as the error, which reads as a broken image rather than a missing checkout.
@@ -107,19 +122,47 @@ def build(tree: Path) -> None:
         print(out.decode(errors="replace"), flush=True)
 
 
-def prepare(pin: PeerPin | None = None) -> Path:
+def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
     """Resolve the PX4 tree and build it, the way a run's first use does, and return the tree.
 
     For a caller that wants the cold work done outside a run's own budget: the CI harness before a
     timed example, or a machine's first setup. ``None`` takes the pin with no project catalog.
     """
+    if pin is not None:
+        replay.check_backend_for_pin(pin, backend=backend)
     tree = checkout.tree(pin)
-    build(tree)
+    if tree is None:
+        raise RuntimeError("PX4 pin resolved to no checkout directory")
+    build(tree, backend=backend)
     return tree
 
 
+def _px4_instance_free(instance: int, *, backend: str | None = None) -> bool:
+    """Return whether ``instance`` is free for PX4 on ``backend``."""
+    if not hil_free(instance) or not offboard_free(instance) or not payload_free(instance):
+        return False
+    if resolve_backend(backend) == "native":
+        return native.native_lock_free(instance)
+    held = containers.client().containers.list(
+        all=True, filters={"label": [f"{LABEL}={NAME}", f"{_INSTANCE}={instance}"]}
+    )
+    return not any((owner := int(c.labels.get(_OWNER) or 0)) and _alive(owner) for c in held)
+
+
+class _InstanceFreeDescriptor:
+    """Descriptor exposing ``instance_free`` on both :class:`Px4Sitl` and its instances."""
+
+    def __get__(self, obj: Px4Sitl | None, owner: type[Px4Sitl] | None = None):
+        default_backend = None if obj is None else obj.backend
+
+        def instance_free(instance: int, *, backend: str | None = None) -> bool:
+            return _px4_instance_free(instance, backend=default_backend if backend is None else backend)
+
+        return instance_free
+
+
 class Px4Sitl(ContainerPeer):
-    """One PX4 SITL container for one run, a :class:`ContainerPeer`.
+    """One PX4 SITL autopilot for one run, running in a container or natively on the host.
 
     Args:
         airframe: The airframe's make target without PX4's ``none_`` prefix, ``astro_max``: the
@@ -129,18 +172,19 @@ class Px4Sitl(ContainerPeer):
         instance: The run's instance, which numbers PX4's ports and its system id.
         log_dir: The run's folder: the peer's files live under ``px4_sitl/`` there, PX4's console as
             ``console.log``, the ``px4_log`` artifact, and its ULog as ``<date>/<time>.ulg``, the ``ulog`` artifact.
-        serial: The path of PX4's end of each serial line a peer's prim wires to PX4's, by that prim's name. PX4
-            opens each as ``/dev/serial/<name>`` and starts a MAVLink instance on it at 3 Mbaud with MAVLink's file
-            transfer, the link stock SITL doesn't start. Each instance reads its mode and data rate from PX4's own
-            parameters for its slot: ``MAV_1_MODE`` and ``MAV_1_RATE`` for slot 1, ``MAV_2_MODE`` and ``MAV_2_RATE``
-            for slot 2. A single wired line binds to slot 1 by default; two wired lines require ``serial_slots``. On a
-            clean store, PX4's defaults give slot 1 onboard mode at 150000 B/s and slot 2 normal mode at 150000 B/s; a
-            persisted store keeps prior parameter writes unless ``clean`` is true. Each instance forwards, as PX4's
-            network links do, so a ground station on the line gets the messages of each device behind PX4, such as a
-            gimbal, once it has sent PX4 a message of its own. With a line, the run mounts a filtered
-            ``px4-rc.mavlink`` that omits PX4's stock User Datagram Protocol (UDP) ground-station link to port 14550,
-            so PX4 never opens it. The offboard link stays active, and ``OffboardClient`` on it still sends
-            ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
+        serial: The path of PX4's end of each serial line a peer's prim wires to PX4's, by that prim's name. On the
+            container backend, PX4 bind-mounts each line at ``/dev/serial/<name>``; on the native host backend,
+            ``<airframe>.post`` opens each host pseudo-terminal path directly. Each line starts a MAVLink instance at
+            3 Mbaud with MAVLink's file transfer, the link stock SITL doesn't start. Each instance reads its mode and
+            data rate from PX4's own parameters for its slot: ``MAV_1_MODE`` and ``MAV_1_RATE`` for slot 1,
+            ``MAV_2_MODE`` and ``MAV_2_RATE`` for slot 2. A single wired line binds to slot 1 by default; two wired
+            lines require ``serial_slots``. On a clean store, PX4's defaults give slot 1 onboard mode at 150000 B/s
+            and slot 2 normal mode at 150000 B/s; a persisted store keeps prior parameter writes unless ``clean`` is
+            true. Each instance forwards, as PX4's network links do, so a ground station on the line gets the messages
+            of each device behind PX4, such as a gimbal, once it has sent PX4 a message of its own. With a line, the
+            run overlays a filtered ``px4-rc.mavlink`` that omits PX4's stock User Datagram Protocol (UDP)
+            ground-station link to port 14550, so PX4 never opens it. The offboard link stays active, and
+            ``OffboardClient`` on it still sends ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
         serial_slots: Explicit slot bindings for wired serial peers, each ``name=slot`` with slot ``1`` or ``2``: the
             ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required when two serial lines wire to PX4 so
             stacking or deactivating Universal Scene Description (USD) layers never moves a peer between ``MAV_1`` and
@@ -148,16 +192,18 @@ class Px4Sitl(ContainerPeer):
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
         has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true and ``params``
-            doesn't override ``SIM_BAT_DRAIN``, the run mounts a filtered ``rcS`` that omits
+            doesn't override ``SIM_BAT_DRAIN``, the run overlays a filtered ``rcS`` that omits
             ``battery_simulator start`` for this run alone without persisting any parameter change to the store.
         clean: Whether the run starts clean: the start empties the store of the airframe and the instance, so PX4
             boots with no parameter and no mission an earlier run stored.
+        backend: Execution backend selector (``"auto"``, ``"docker"``, or ``"native"``), or ``None`` to read
+            :data:`BACKEND_ENV` and fall back to ``"auto"`` (``"native"`` on macOS, ``"docker"`` elsewhere).
         **run: The run's other values, which the peer needs none of.
 
     Raises:
-        ValueError: The vehicle authors no airframe, one that holds a path, invalid ``params`` or ``serial_slots``,
-            two serial lines without ``serial_slots``, or more than two serial lines; raised as the build makes the
-            peer, before any peer starts.
+        ValueError: The vehicle authors no airframe, one that holds a path, invalid ``params``, ``serial_slots``, or
+            ``backend``, two serial lines without ``serial_slots``, or more than two serial lines; raised as the build
+            makes the peer, before any peer starts.
     """
 
     name = NAME
@@ -182,6 +228,7 @@ class Px4Sitl(ContainerPeer):
         clean: bool = False,
         params: Sequence[str] = (),
         has_battery: bool = False,
+        backend: str | None = None,
         **run,
     ) -> None:
         if not airframe:
@@ -195,8 +242,12 @@ class Px4Sitl(ContainerPeer):
                 f"NexusPx4SitlAPI authors the nexus:airframe {airframe!r}, which is no airframe's name; name the PX4 "
                 "SITL airframe the peer boots, such as astro_max"
             )
+        backend_mode = native.backend_mode(backend)
+        resolved_backend = resolve_backend(backend_mode)
         super().__init__(instance=instance, log_dir=log_dir)
         self.pin = pin
+        self._backend_mode = backend_mode
+        self.backend = resolved_backend
         self.tree: Path | None = None  # resolved at start, which can fetch it
         self.airframe = airframe
         self.serial_slots = bind_serial_slots(serial, serial_slots)
@@ -204,24 +255,138 @@ class Px4Sitl(ContainerPeer):
         self.clean = clean
         self.params = parse_params(params)
         self.has_battery = bool(has_battery)
+        self._process: native.NativePx4Process | None = None
 
     def start(self) -> None:
-        """Fetch the PX4 tree, then build the image and the tree if this machine lacks them, then start
-        PX4; it boots in the background and dials the sim's Hardware In The Loop (HIL) server.
+        """Fetch the PX4 tree, build if needed for the active backend, and launch PX4 in the background.
 
         Raises:
-            RuntimeError: A live process holds this instance, or there is no PX4 tree, or the image
-                build failed, or the docker daemon is unreachable, or this process can't make PX4's user the
-                owner of a serial end; the message names the end and the user.
-            docker.errors.ContainerError: The PX4 build failed.
+            RuntimeError: A live process holds this instance, or there is no PX4 tree, or the build failed,
+                or the docker daemon is unreachable, or this process can't make PX4's user the owner of a serial end.
+            RunError: The native PX4 subprocess exited before startup completed.
+            docker.errors.ContainerError: The container PX4 build failed.
         """
+        if self.backend == "native":
+            self._start_native()
+            return
         self._clear_leftovers()
         self.tree = checkout.tree(self.pin)
-        build(self.tree)
+        if self.tree is None:
+            raise RuntimeError("PX4 pin resolved to no checkout directory")
+        build(self.tree, backend="docker")
         logger.info(
             f"launching PX4 SITL {self.container} (none_{self.airframe}, instance {self.instance}) -> {self.log_path}"
         )
         super().start()
+
+    def _stage_native(self, build_dir: Path) -> tuple[Path, Path, dict[str, str]]:
+        """Stage the native store, log symlink, per-run startup overlay, and launch environment for ``build_dir``."""
+        work = native.prepare_work_dir(
+            cache_root() / NAME / "store" / self.airframe / str(self.instance),
+            log_dir=self.dir,
+            storage_root=_storage_root_from_build(build_dir),
+            clean=self.clean,
+        )
+        source_etc = build_dir / "etc"
+        overlays: dict[Path, str] = {}
+        use_param_env = False
+        if self.params:
+            if (source_etc / "init.d-posix" / "px4-rc.params").exists():
+                overlays[Path("init.d-posix/px4-rc.params")] = "#!/bin/sh\n" + "".join(
+                    f"param set {k} {v}\n" for k, v in self.params.items()
+                )
+            else:
+                use_param_env = True
+        if self.has_battery and "SIM_BAT_DRAIN" not in self.params:
+            overlays[Path("init.d-posix/rcS")] = _strip_battery_simulator(source_etc / "init.d-posix" / "rcS")
+        if self.serial_slots:
+            overlays[Path("init.d-posix/px4-rc.mavlink")] = _strip_gcs_mavlink(
+                source_etc / "init.d-posix" / "px4-rc.mavlink"
+            )
+            post_name = f"{_airframe_file_in(build_dir, self.airframe).name}.post"
+            overlays[Path("init.d-posix/airframes") / post_name] = "".join(
+                f"mavlink start -d {shlex.quote(path)} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE -x -f\n"
+                for slot, (_, path) in self.serial_slots.items()
+            )
+        staged_etc = native.stage_etc(source_etc, self.dir / "etc", overlays)
+        env = native.build_native_env(
+            airframe=self.airframe, instance=self.instance, params=self.params, use_param_env=use_param_env
+        )
+        return work, staged_etc, env
+
+    def _ensure_native_lock_free(self) -> None:
+        if not native.native_lock_free(self.instance):
+            lock_path = native.LOCK_DIR / f"px4_lock-{self.instance}"
+            raise RuntimeError(
+                f"PX4 instance {self.instance} is in use by another native PX4 process "
+                f"(lock held on {lock_path}): stop any orphaned `px4` process holding {lock_path}, "
+                "or start this run again so it claims the next free instance"
+            )
+
+    def _start_native(self) -> None:
+        if self._process is not None and self._process.alive():
+            raise RuntimeError(f"{NAME} is already running")
+        replay.check_backend_for_pin(self.pin, backend=self._backend_mode)
+        self._ensure_native_lock_free()
+        tree = checkout.tree(self.pin)
+        if tree is None:
+            raise RuntimeError("PX4 pin resolved to no checkout directory")
+        self.tree = tree
+        build_dir = native.build_native(tree)
+        binary = native.px4_binary(build_dir)
+        lock_ctx = (
+            native.native_build_lock(build_dir, exclusive=False)
+            if (tree / "CMakeLists.txt").is_file()
+            else nullcontext()
+        )
+        with lock_ctx:
+            self._ensure_native_lock_free()
+            work, staged_etc, env = self._stage_native(build_dir)
+            cmd = [
+                str(binary.resolve()),
+                "-i",
+                str(self.instance),
+                "-d",
+                "-w",
+                str(work.resolve()),
+                str(staged_etc.resolve()),
+            ]
+            grace = STOP_GRACE_S if self.stop_grace is None else float(self.stop_grace)
+            self._process = native.NativePx4Process(
+                instance=self.instance,
+                log_dir=self.dir.parent,
+                cmd=cmd,
+                cwd=work.resolve(),
+                env=env,
+                stop_grace=grace,
+            )
+            logger.info(
+                f"launching native PX4 SITL (none_{self.airframe}, instance {self.instance}) -> {self.log_path}"
+            )
+            try:
+                self._process.start()
+            except RunError as exc:
+                if errs := self.errors():
+                    raise RunError(f"{exc}{''.join(f'\n{NAME}: {line}' for line in errs)}") from exc
+                raise
+
+    def stop(self) -> None:
+        """Stop the PX4 container or native host subprocess after ``stop_grace``. Idempotent."""
+        if self.backend == "native":
+            if self._process is not None:
+                self._process.stop()
+            return
+        super().stop()
+
+    def alive(self) -> bool:
+        """Return whether the PX4 container or native host subprocess is still running, without blocking."""
+        if self.backend == "native":
+            return self._process is not None and self._process.alive()
+        return super().alive()
+
+    def confirm_alive(self, timeout: float | None = None) -> bool:
+        """Confirm PX4 liveness before declaring a run cleanly complete."""
+        return self.alive() if self.backend == "native" else super().confirm_alive(timeout=timeout)
 
     def run_options(self) -> dict:
         """PX4's binary on its instance over the built tree, on host networking, with the store of its airframe and
@@ -245,6 +410,8 @@ class Px4Sitl(ContainerPeer):
         # parameters at a boot on another airframe, so each airframe keeps a store of its own. A clean start
         # empties the store, so a run killed before its stop leaves a clean run nothing either.
         work = cache_root() / NAME / "store" / self.airframe / str(self.instance)
+        storage_root = _storage_root(self.tree)
+        native.resolve_log_path(work, storage_root)
         if self.clean:
             shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True, exist_ok=True)
@@ -259,9 +426,13 @@ class Px4Sitl(ContainerPeer):
         # PX4 writes its ULog to the log folder of its storage root there, as <date>/<time>.ulg. The peer's
         # folder mounts there in turn, so it holds this run's ULog alone, beside the console. This process makes
         # each mount point, so docker makes none as root.
-        log = Path(_storage_root(self.tree)) / "log"
-        (work / log).mkdir(parents=True, exist_ok=True)
-        kwargs["volumes"][str(self.dir)] = {"bind": str(instance_dir / log), "mode": "rw"}
+        log_dir = native.resolve_log_path(work, storage_root)
+        log_rel = log_dir.relative_to(work.resolve())
+        log_dir.parent.mkdir(parents=True, exist_ok=True)
+        if log_dir.is_symlink():
+            log_dir.unlink()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        kwargs["volumes"][str(self.dir)] = {"bind": str(instance_dir / log_rel), "mode": "rw"}
         if self.params:
             # PX4's own boot hook sets each parameter before any module starts. A tree whose startup folder
             # holds `px4-rc.params` sources that file, so a file of this run's mounts over it. Any other tree
@@ -321,17 +492,7 @@ class Px4Sitl(ContainerPeer):
             **kwargs,
         }
 
-    @staticmethod
-    def instance_free(instance: int) -> bool:
-        """Whether ``instance`` is free for PX4: no process holds its Hardware In The Loop (HIL), offboard, or
-        onboard payload port, and no live process's container holds it.
-        """
-        if not hil_free(instance) or not offboard_free(instance) or not payload_free(instance):
-            return False
-        held = containers.client().containers.list(
-            all=True, filters={"label": [f"{LABEL}={NAME}", f"{_INSTANCE}={instance}"]}
-        )
-        return not any((owner := int(c.labels.get(_OWNER) or 0)) and _alive(owner) for c in held)
+    instance_free = _InstanceFreeDescriptor()
 
     def _clear_leftovers(self) -> None:
         """Remove a PX4 container of this instance whose process has exited, and fail while a live one
@@ -601,26 +762,36 @@ def _strip_battery_simulator(source: Path) -> str:
     return "".join(kept)
 
 
-def _storage_root(tree: Path) -> str:
-    """PX4's storage root inside its working folder, where it keeps its logs and its parameters: the
-    ``CONFIG_BOARD_ROOT_PATH`` the built tree's board states, ``.`` or ``./fs`` by the PX4 commit; ``.`` when the
-    tree states none.
-    """
+def _storage_root_from_build(build_dir: Path) -> str:
+    """PX4's storage root inside its working folder from ``build_dir/boardconfig``; ``.`` when missing."""
     try:
-        board = (tree / "build" / "px4_sitl_default" / "boardconfig").read_text()
+        board = (build_dir / "boardconfig").read_text()
     except FileNotFoundError:
         return "."
     stated = re.search(r'^CONFIG_BOARD_ROOT_PATH="(.*)"$', board, re.MULTILINE)
     return stated.group(1) if stated else "."
 
 
+def _storage_root(tree: Path) -> str:
+    """PX4's storage root inside its working folder, where it keeps its logs and its parameters: the
+    ``CONFIG_BOARD_ROOT_PATH`` the built tree's board states, ``.`` or ``./fs`` by the PX4 commit; ``.`` when the
+    tree states none.
+    """
+    return _storage_root_from_build(tree / "build" / "px4_sitl_default")
+
+
+def _airframe_file_in(build_dir: Path, airframe: str) -> Path:
+    """The file in ``build_dir``'s startup folder that PX4 runs for ``airframe``."""
+    airframes = build_dir / "etc" / "init.d-posix" / "airframes"
+    found = sorted(airframes.glob(f"*_none_{airframe}"))
+    return found[0] if found else airframes / f"0_none_{airframe}"
+
+
 def _airframe_file(tree: Path, airframe: str) -> Path:
     """The file in the built tree's startup folder that PX4 runs for `airframe`, ``<id>_none_<airframe>``, and reads
     ``.post`` beside; with none built, a name PX4 never reads, so PX4's own `Unknown model` line names the fault.
     """
-    airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
-    found = sorted(airframes.glob(f"*_none_{airframe}"))
-    return found[0] if found else airframes / f"0_none_{airframe}"
+    return _airframe_file_in(tree / "build" / "px4_sitl_default", airframe)
 
 
 def _give(path: str, uid: int) -> None:
@@ -653,4 +824,14 @@ def _alive(pid: int) -> bool:
     return True
 
 
-__all__ = ["IMAGE", "IMAGE_DIR", "Px4Sitl", "append_ulog_to_rrd", "build", "prepare"]
+__all__ = [
+    "BACKENDS",
+    "BACKEND_ENV",
+    "IMAGE",
+    "IMAGE_DIR",
+    "Px4Sitl",
+    "append_ulog_to_rrd",
+    "build",
+    "prepare",
+    "resolve_backend",
+]

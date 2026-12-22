@@ -158,6 +158,7 @@ def daemon(monkeypatch, tmp_path):
     px4.mkdir()
     (px4 / "Makefile").write_text("px4_sitl:\n")  # what marks a folder as a PX4 tree
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(px4))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "assets"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))

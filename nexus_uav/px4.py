@@ -92,8 +92,9 @@ def replay(
 
     Raises:
         ImportError: The extra ``nexus-uav[replay]`` isn't installed.
-        ValueError: The fetch of the log's commit failed, or the log names none, or the vehicle declares no
-            PX4 SITL peer.
+        ValueError: The fetch of the log's commit failed, the log names none, the vehicle declares no
+            PX4 SITL peer, or a log-selected commit would run natively under ``backend="auto"`` without
+            an explicit ``NEXUS_PX4_BACKEND=native`` opt-in.
         nexus_uav.RunError: The run failed.
     """
     from nexus_uav._src.api.sim import Sim
@@ -126,6 +127,7 @@ def replay(
     else:
         default = _checkout.check(_pins.resolve(_checkout.NAME, catalog_sources(launch.catalog)))
         pin = _replay.log_pin(log, ulog, None, default)
+    _replay.check_backend_for_pin(pin)
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
     under = sim.pop("layer", None)
     launch.layer = under  # the vehicle the replay reads is the one the run builds: the caller's layer stacked over it
