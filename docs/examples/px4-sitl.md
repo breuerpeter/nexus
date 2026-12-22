@@ -26,7 +26,7 @@ Hardware In The Loop (HIL) link on `:4560`.
 | **Sim speed with PX4** | **~3.7×** real-time on the GPU with the captured strategy, RTX 5080, for the full takeoff+yaw profile with recording on |
 
 **Clean log gate.** The flight asserts **zero PX4 warnings**, the `px4_warnings` metric gated to 0.
-A healthy closed-loop SITL run must not log a single `WARN` or `ERROR` line about the sim. Three
+A healthy closed-loop SITL run must not log a single `WARN` or `ERROR` line about the sim. Four
 known-benign lines are content-allowlisted. The first is the boot-time `Parameter <name> not found.`
 line for a parameter the airframe sets and this PX4 build lacks, and every other `param` failure
 still gates. The second is the pre-arm "no heading reference" transient while PX4's EKF2 estimator
@@ -34,7 +34,9 @@ converges, and the takeoff script's failure-free wait rides it out. The third is
 `Too many subscriptions, failed to add: <topic>` line. PX4's default logging in SITL asks for more
 topics than the logger's 255-entry cap. The logger then refuses the topics it adds last, and which
 ones changes from boot to boot. A refused topic is a logging limit, not a sim problem, so the gate
-forgives the line whatever topic it names. The gate caught a real fidelity bug. The environment
+forgives the line whatever topic it names. The fourth is the logger's
+`No log directories found to clean up` warning on a fresh run folder when the host volume sits
+under PX4's free-space cleanup threshold and holds no old log folders to delete. The gate caught a real fidelity bug. The environment
 fed the magnetometer a *Zurich* World Magnetic Model (WMM) field while the
 Global Positioning System (GPS) origin is *Seattle*, so PX4's strict mag check, `EKF2_MAG_CHK_STR`,
 intermittently failed with `Strong magnetic interference`. The fix computes the field at the GPS
@@ -95,9 +97,14 @@ The `px4_policy` example flies a Collective Thrust and Body Rates (CTBR) policy 
 # Built-in deterministic analytic CTBR fallback, zero required arguments
 uv run --extra px4 --extra policy -m nexus_uav.examples px4_policy
 
-# Deploy a TorchScript policy exported from Nexus-Quad-GoTo-Direct-v0
+# Train and export a quad policy with nexus-rl
+uv run --project nexus-rl python nexus-rl/scripts/rsl_rl/train.py \
+  --task Nexus-Quad-GoTo-Direct-v0 --num_envs 2048 --max_iterations 500 \
+  --log_dir .rl-artifacts/quad-rl
+
+# Deploy the exported TorchScript policy on quad through stock PX4 SITL
 uv run --extra px4 --extra policy -m nexus_uav.examples px4_policy \
-  --policy .rl-artifacts/rl/exported/policy.pt --vehicle quad
+  --policy .rl-artifacts/quad-rl/exported/policy.pt --vehicle quad
 ```
 
 ## Regression gate

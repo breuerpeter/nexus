@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from nexus_uav import examples
-from nexus_uav.examples._lib.policy_rates import build_ctbr_observation, ctbr_to_px4_rates
+from nexus_uav.examples._lib.policy_rates import CtbrPolicyOffboard, build_ctbr_observation, ctbr_to_px4_rates
 from nexus_uav.examples.controllers.px4 import policy_flight as pf
 from tests.examples.test_px4_policy_rates import ESTIMATE_PATH, _FakeClient, _FakeSim, _PoseSnapshot
 
@@ -51,7 +51,9 @@ def test_analytic_ctbr_policy_bounds_signs_and_reduces_position_error() -> None:
     assert a12[0] == pytest.approx(hover_a0, abs=1e-5) and tuple(a12[1:4]) == pytest.approx((0.0, 0.0, 0.0), abs=1e-5)
 
     # Goal higher, forward (+X), and right (-Y in FLU world) -> thrust > hover, roll > 0, pitch < 0 (nose down).
-    a_step = policy(build_ctbr_observation((0.0, 0.0, 2.0), level_q, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, -1.0, 3.0)))
+    a_step = policy(
+        build_ctbr_observation((0.0, 0.0, 2.0), level_q, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, -1.0, 3.0))
+    )
     assert np.all(np.abs(a_step) <= 1.0) and a_step[0] > hover_a0 and a_step[1] > 0.0 and a_step[2] < 0.0
 
     # Closed-loop 6-DoF rigid-body hover check starting with 0.7 rad yaw offset.
@@ -90,6 +92,27 @@ def test_load_policy_driver_wraps_16d_and_12d_torchscript_and_drives_tour(tmp_pa
     ).save(str(pt12))
     assert pf.load_policy_driver(pt12, device="cpu", hover_thrust=0.586).include_prev_action is False
 
+    # 12-D scripted policy with explicit width guard (raises torch.jit.Error on 16-D) selects 12-D.
+    class _Guarded12(torch.nn.Module):
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            if obs.shape[1] != 12:
+                raise RuntimeError("expected 12-D observation")
+            return torch.zeros((obs.shape[0], 4), dtype=obs.dtype, device=obs.device)
+
+    pt_guarded = tmp_path / "policy_guarded_12d.pt"
+    torch.jit.script(_Guarded12()).save(str(pt_guarded))
+    assert pf.load_policy_driver(pt_guarded, device="cpu").include_prev_action is False
+
+    # Width-dependent shape export returning bad width on 16-D and (1, 4) on 12-D falls back to 12-D.
+    class _ShapeSwitch12(torch.nn.Module):
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            cols = 4 if obs.shape[1] == 12 else 3
+            return torch.zeros((obs.shape[0], cols), dtype=obs.dtype, device=obs.device)
+
+    pt_switch = tmp_path / "policy_switch_12d.pt"
+    torch.jit.script(_ShapeSwitch12()).save(str(pt_switch))
+    assert pf.load_policy_driver(pt_switch, device="cpu").include_prev_action is False
+
     bad_out = tmp_path / "bad_out.pt"
     torch.jit.script(torch.nn.Linear(16, 3)).save(str(bad_out))
     with pytest.raises(ValueError, match="expected"):
@@ -100,10 +123,99 @@ def test_load_policy_driver_wraps_16d_and_12d_torchscript_and_drives_tour(tmp_pa
     pose = _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     sim, client = _FakeSim(pose, tick_dt=0.02), _FakeClient(initial_mode="Hold", confirm_after=0)
     tour = pf.fly_waypoint_tour(
-        sim, client, driver16, ((1.0, 0.0, 2.5), (1.2, 0.0, 2.5)), leg_duration_s=0.04, prestream_s=0.02, arrival_tol_m=0.5
+        sim,
+        client,
+        driver16,
+        ((1.0, 0.0, 2.5), (1.2, 0.0, 2.5)),
+        leg_duration_s=0.04,
+        prestream_s=0.02,
+        arrival_tol_m=0.5,
     )
     assert tour["reached"] == 2 and tour["commands_sent"] == 5
+    assert client.events.count(("mode", "Offboard")) == 1
     assert client.mode() == "Hold" and client.events[-1] == ("stop", None) and set(sim.read_paths) == {ESTIMATE_PATH}
+
+
+def test_fly_waypoint_tour_preserves_prev_action_detects_rtl_and_aligns_arrival_times() -> None:
+    """Continuous tour keeps prev_action across legs, stops on Return To Launch (RTL), and aligns prefix arrivals."""
+    pytest.importorskip("torch")
+    seen_prev: list[np.ndarray] = []
+    seen_goal_b: list[np.ndarray] = []
+
+    def _spy_policy(obs: np.ndarray) -> np.ndarray:
+        seen_goal_b.append(obs[9:12].copy())
+        seen_prev.append(obs[12:16].copy())
+        return np.array([0.25, 0.1, -0.1, 0.0], dtype=np.float32)
+
+    # (a) Continuous Offboard rollout preserves non-zero prev_action across the leg 0 -> leg 1 switch,
+    #     records exact early first-arrival sim timestamps, and holds the final goal during exit wait.
+    waypoints = ((1.0, 0.0, 2.5), (2.0, 0.0, 2.5))
+    sim = _FakeSim(_PoseSnapshot((0.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02)
+
+    def _move_pose(step: int) -> None:
+        # Prestream is step 1 (t=0.02). Active leg 0 runs t=0.02..0.08 (steps 2..4); arrive early at step 2 (t=0.04).
+        # Active leg 1 runs t=0.08..0.14 (steps 5..7); arrive early at step 5 (t=0.10). Exit wait follows at steps 8..9.
+        if step in (2, 3, 4):
+            sim._pose = _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        elif step >= 5:
+            sim._pose = _PoseSnapshot((2.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    sim._on_step = _move_pose
+    client = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=2)
+    tour = pf.fly_waypoint_tour(
+        sim,
+        client,
+        CtbrPolicyOffboard(_spy_policy),
+        waypoints,
+        leg_duration_s=0.06,
+        prestream_s=0.02,
+        arrival_tol_m=0.2,
+    )
+    assert client.events.count(("mode", "Offboard")) == 1
+    assert tour["reached"] == 2
+    assert tour["arrival_times"] == pytest.approx([0.04, 0.10])
+    # Active step 0 (seen_prev[1]) starts clean after prestream; leg-1 step 0 (seen_prev[4]) preserves non-zero prev_action.
+    np.testing.assert_allclose(seen_prev[1], [0.0, 0.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(seen_prev[4], [0.25, 0.1, -0.1, 0.0], atol=1e-6)
+    # Exit wait (last two calls) holds waypoints[-1] (zero relative goal error), not waypoints[0].
+    assert len(seen_goal_b) == 9
+    np.testing.assert_allclose(seen_goal_b[-2], [0.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(seen_goal_b[-1], [0.0, 0.0, 0.0], atol=1e-6)
+
+    # (b) RTL drop at the leg boundary raises RuntimeError immediately without re-requesting Offboard.
+    client_rtl = _FakeClient(initial_mode="Hold", confirm_after=0, drop_to_mode_on_rate=(3, "RTL"))
+    sim_rtl = _FakeSim(
+        _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+    with pytest.raises(RuntimeError, match="RTL"):
+        pf.fly_waypoint_tour(
+            sim_rtl,
+            client_rtl,
+            CtbrPolicyOffboard(_spy_policy),
+            waypoints,
+            leg_duration_s=0.04,
+            prestream_s=0.02,
+            arrival_tol_m=0.2,
+        )
+    assert client_rtl.mode() == "RTL" and client_rtl.events.count(("mode", "Offboard")) == 1
+    assert ("mode", "Hold") not in client_rtl.events and client_rtl.events[-1] == ("stop", None)
+
+    # (c) Missing waypoint 0 while hitting waypoint 1 keeps arrival_times empty (contiguous prefix alignment).
+    sim_miss = _FakeSim(
+        _PoseSnapshot((2.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+    client_miss = _FakeClient(initial_mode="Hold", confirm_after=0)
+    tour_miss = pf.fly_waypoint_tour(
+        sim_miss,
+        client_miss,
+        CtbrPolicyOffboard(_spy_policy),
+        waypoints,
+        leg_duration_s=0.04,
+        prestream_s=0.0,
+        arrival_tol_m=0.2,
+    )
+    assert tour_miss["waypoint_errors_m"] == pytest.approx([1.0, 0.0])
+    assert tour_miss["arrival_times"] == [] and tour_miss["reached"] == 0
 
 
 def test_px4_policy_registered_and_help_exits_zero() -> None:

@@ -361,11 +361,14 @@ class CtbrPolicyOffboard:
         return (roll_rate, pitch_rate, yaw_rate, thrust)
 
 
+GoalSpec = Sequence[float] | np.ndarray | Callable[[float | None, Any], Sequence[float] | np.ndarray]
+
+
 def fly_policy_offboard(
     sim: Any,
     client: Any,
     driver: CtbrPolicyOffboard,
-    goal_w: Sequence[float] | np.ndarray,
+    goal_w: GoalSpec,
     *,
     duration_s: float,
     policy_dt: float = 0.02,
@@ -391,7 +394,9 @@ def fly_policy_offboard(
         client: :class:`~nexus_uav.px4.OffboardClient` exposing ``set_body_rates``, ``set_mode``,
             ``mode``, and ``stop_body_rates``.
         driver: Stateful :class:`CtbrPolicyOffboard` instance.
-        goal_w: Target world position in meters.
+        goal_w: Fixed target world position in meters, or a callable ``(elapsed_s, estimate) -> goal``
+            receiving ``elapsed_s=None`` during pre-stream and entry wait and active flight elapsed
+            sim seconds (``>= 0``) during active flight. Exit waits hold the last active goal.
         duration_s: Active Offboard flight duration in sim seconds.
         policy_dt: Policy step interval in sim seconds.
         prestream_s: Sim seconds to pre-stream before requesting Offboard mode.
@@ -437,6 +442,17 @@ def fly_policy_offboard(
     exit_confirmed = False
     mode_lost = False
     sim_ended = False
+    goal_fn = goal_w if callable(goal_w) else None
+    last_goal: Sequence[float] | np.ndarray | None = None if goal_fn is not None else goal_w
+
+    def _goal_for(elapsed_s: float | None, estimate: Any) -> Sequence[float] | np.ndarray:
+        nonlocal last_goal
+        if goal_fn is None:
+            assert last_goal is not None
+            return last_goal
+        resolved = goal_fn(elapsed_s, estimate)
+        last_goal = resolved
+        return resolved
 
     driver.reset()
     try:
@@ -444,7 +460,8 @@ def fly_policy_offboard(
         pre_end = pre_start + pre
         deadline = pre_start + dt
         while float(sim.time) < pre_end - 1e-9:
-            commands.append(driver.step(sim.read(path), goal_w, client))
+            est = sim.read(path)
+            commands.append(driver.step(est, _goal_for(None, est), client))
             if not _advance_step(sim, min(deadline, pre_end)):
                 sim_ended = True
                 return commands
@@ -465,7 +482,8 @@ def fly_policy_offboard(
                     raise TimeoutError(
                         f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={live_mode!r})"
                     )
-                commands.append(driver.step(sim.read(path), goal_w, client))
+                est = sim.read(path)
+                commands.append(driver.step(est, _goal_for(None, est), client))
                 target_t = min(deadline, wait_start + timeout)
                 if not _advance_step(sim, target_t):
                     sim_ended = True
@@ -486,7 +504,9 @@ def fly_policy_offboard(
             if client.mode() != "Offboard":
                 mode_lost = True
                 raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
-            commands.append(driver.step(sim.read(path), goal_w, client))
+            est = sim.read(path)
+            elapsed = max(0.0, float(sim.time) - flight_start)
+            commands.append(driver.step(est, _goal_for(elapsed, est), client))
             if not _advance_step(sim, min(deadline, flight_end)):
                 sim_ended = True
                 break
@@ -515,7 +535,9 @@ def fly_policy_offboard(
                             f"PX4 didn't confirm exit mode {exit_mode!r} within {timeout}s of sim time "
                             f"(mode={live_mode!r})"
                         )
-                    commands.append(driver.step(sim.read(path), goal_w, client))
+                    est = sim.read(path)
+                    exit_goal = last_goal if last_goal is not None else _goal_for(None, est)
+                    commands.append(driver.step(est, exit_goal, client))
                     target_t = min(deadline, exit_start + timeout)
                     if not _advance_step(sim, target_t):
                         sim_ended = True

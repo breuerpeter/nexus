@@ -6,7 +6,7 @@ Flies the openly licensed ``quad`` vehicle (or another PX4-declared catalog vehi
 ``astro_max_base``) through stock PX4 SITL via :func:`nexus_uav.examples._lib.policy_rates.fly_policy_offboard`:
 takeoff under PX4, switch to Offboard CTBR control to track a short waypoint tour, hand back to Hold,
 and land. Pass ``--policy <path-to>/exported/policy.pt`` to deploy a TorchScript export from
-``Nexus-Quad-GoTo-Direct-v0`` (16-D with prior action or 12-D kinematic observation -> 4-D CTBR
+``Nexus-Quad-GoTo-Direct-v0`` (16-D with earlier action or 12-D kinematic observation -> 4-D CTBR
 action ``[thrust, wx, wy, wz]``); with no ``--policy``, :class:`AnalyticCtbrPolicy` runs offline.
 
     uv run --extra px4 --extra policy -m nexus_uav.examples px4_policy
@@ -35,6 +35,7 @@ from nexus_uav.examples._lib.policy_rates import (
     DEFAULT_OMEGA_MAX,
     DEFAULT_THRUST_TO_WEIGHT,
     CtbrPolicyOffboard,
+    build_ctbr_observation,
     fly_policy_offboard,
 )
 from nexus_uav.examples.controllers.px4.log_warnings import px4_warnings
@@ -118,24 +119,27 @@ def default_hover_thrust(vehicle: str) -> float:
 
 def _probe_torchscript_obs_dim(module: Any, torch_mod: Any, device: str) -> int:
     """Probe an exported TorchScript module for 16-D or 12-D CTBR observation width and 4-D output."""
+    jit_error = getattr(getattr(torch_mod, "jit", None), "Error", RuntimeError)
+    probe_errors = (RuntimeError, ValueError, jit_error)
     errors: list[str] = []
     for obs_dim in (POLICY_OBS_DIM, OBS_DIM):
         sample = torch_mod.zeros((1, obs_dim), dtype=torch_mod.float32, device=device)
         try:
             with torch_mod.no_grad():
                 out = module(sample)
-        except RuntimeError as exc:
+        except probe_errors as exc:
             errors.append(f"{obs_dim}-D: {exc}")
             continue
         if not isinstance(out, torch_mod.Tensor):
-            raise ValueError(f"TorchScript policy must return a tensor, got {type(out).__name__}")
+            errors.append(f"{obs_dim}-D: expected a tensor output, got {type(out).__name__}")
+            continue
         shape = tuple(int(dim) for dim in out.shape)
         if shape not in ((1, ACTION_DIM), (ACTION_DIM,)):
-            raise ValueError(
-                f"TorchScript policy returned shape {shape} for (1, {obs_dim}) input; expected (1, {ACTION_DIM})"
-            )
+            errors.append(f"{obs_dim}-D: returned shape {shape}, expected (1, {ACTION_DIM})")
+            continue
         if not bool(torch_mod.isfinite(out).all().item()):
-            raise ValueError("TorchScript policy produced non-finite values during shape check")
+            errors.append(f"{obs_dim}-D: produced non-finite values during shape check")
+            continue
         return obs_dim
     raise ValueError(
         f"TorchScript policy rejected both {POLICY_OBS_DIM}-D and {OBS_DIM}-D inputs ({'; '.join(errors)})"
@@ -152,14 +156,17 @@ def load_policy_driver(
     action_clip: float = 1.0,
 ) -> CtbrPolicyOffboard:
     """Build a :class:`CtbrPolicyOffboard` from an exported TorchScript file or the analytic fallback."""
-    kwargs = dict(
-        omega_max=omega_max, thrust_to_weight=thrust_to_weight, hover_thrust=hover_thrust, action_clip=action_clip
-    )
     if policy_path is None:
+        # Warm up observation dependencies (including lazy torch import) before PX4 lockstep starts
+        # so the first Offboard tick never trips PX4's 1 s lockstep poll timeout.
+        build_ctbr_observation((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         return CtbrPolicyOffboard(
             AnalyticCtbrPolicy(omega_max=omega_max, thrust_to_weight=thrust_to_weight),
+            omega_max=omega_max,
+            thrust_to_weight=thrust_to_weight,
+            hover_thrust=hover_thrust,
+            action_clip=action_clip,
             include_prev_action=True,
-            **kwargs,
         )
     path = Path(policy_path)
     if not path.is_file():
@@ -177,7 +184,14 @@ def load_policy_driver(
             tensor = torch.from_numpy(np.asarray(obs, dtype=np.float32).reshape(1, obs_dim)).to(torch_device)
             return module(tensor).cpu().numpy().reshape(ACTION_DIM)
 
-    return CtbrPolicyOffboard(_infer, include_prev_action=(obs_dim == POLICY_OBS_DIM), **kwargs)
+    return CtbrPolicyOffboard(
+        _infer,
+        omega_max=omega_max,
+        thrust_to_weight=thrust_to_weight,
+        hover_thrust=hover_thrust,
+        action_clip=action_clip,
+        include_prev_action=(obs_dim == POLICY_OBS_DIM),
+    )
 
 
 def attach_default_estimator(sim: nx.Sim) -> None:
@@ -211,43 +225,80 @@ def fly_waypoint_tour(
     exit_mode: str | None = "Hold",
     state_path: str | None = None,
 ) -> dict[str, Any]:
-    """Fly world-frame waypoints through :func:`fly_policy_offboard`, keeping Offboard across legs."""
+    """Fly world-frame waypoints in one continuous :func:`fly_policy_offboard` rollout."""
     goals = [tuple(float(c) for c in wp) for wp in waypoints]
     if not goals:
         raise ValueError("waypoints must contain at least one target position")
+    if isinstance(leg_duration_s, bool) or not math.isfinite(float(leg_duration_s)) or float(leg_duration_s) <= 0.0:
+        raise ValueError(f"leg_duration_s must be finite and positive, got {leg_duration_s!r}")
+    if isinstance(arrival_tol_m, bool) or not math.isfinite(float(arrival_tol_m)) or float(arrival_tol_m) < 0.0:
+        raise ValueError(f"arrival_tol_m must be finite and non-negative, got {arrival_tol_m!r}")
+    leg_dur = float(leg_duration_s)
+    tol = float(arrival_tol_m)
     est_path = _find_estimate_path(sim, state_path)
 
-    errors, arrival_times, reached, commands_sent = [], [], 0, 0
-    for idx, goal in enumerate(goals):
-        cmds = fly_policy_offboard(
-            sim,
-            client,
-            driver,
-            goal,
-            duration_s=leg_duration_s,
-            policy_dt=policy_dt,
-            prestream_s=prestream_s if idx == 0 else 0.0,
-            offboard_timeout_s=offboard_timeout_s,
-            exit_mode=exit_mode if idx == len(goals) - 1 else None,
-            state_path=state_path,
+    first_arrival: list[float | None] = [None] * len(goals)
+    leg_end_errors: list[float | None] = [None] * len(goals)
+    active_leg: int | None = None
+
+    def _record_leg_end(idx: int, pos: np.ndarray) -> None:
+        end_err = float(np.linalg.norm(pos - np.asarray(goals[idx], dtype=float)))
+        leg_end_errors[idx] = round(end_err, 4)
+        if first_arrival[idx] is None and end_err <= tol:
+            first_arrival[idx] = round(float(sim.time), 3)
+        nx.logger.info(
+            f"[px4_policy] waypoint {idx + 1}/{len(goals)} {goals[idx]}: pos={np.round(pos, 3)} err={end_err:.3f} m"
         )
-        commands_sent += len(cmds)
-        pos = np.asarray(sim.read(est_path).position, dtype=float)
-        err = float(np.linalg.norm(pos - np.asarray(goal, dtype=float)))
-        errors.append(round(err, 4))
-        if err <= arrival_tol_m:
-            reached += 1
-            arrival_times.append(round(float(sim.time), 3))
-        nx.logger.info(f"[px4_policy] waypoint {idx + 1}/{len(goals)} {goal}: pos={np.round(pos, 3)} err={err:.3f} m")
+
+    def _select_goal(elapsed_s: float | None, estimate: Any) -> tuple[float, float, float]:
+        nonlocal active_leg
+        if elapsed_s is None:
+            return goals[0]
+        idx = min(math.floor((elapsed_s + 1e-9) / leg_dur), len(goals) - 1)
+        pos = np.asarray(estimate.position, dtype=float)
+        if active_leg is not None and idx > active_leg:
+            for finished in range(active_leg, idx):
+                _record_leg_end(finished, pos)
+        err = float(np.linalg.norm(pos - np.asarray(goals[idx], dtype=float)))
+        if first_arrival[idx] is None and err <= tol:
+            first_arrival[idx] = round(float(sim.time), 3)
+        active_leg = idx
+        return goals[idx]
+
+    cmds = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        _select_goal,
+        duration_s=leg_dur * len(goals),
+        policy_dt=policy_dt,
+        prestream_s=prestream_s,
+        offboard_timeout_s=offboard_timeout_s,
+        exit_mode=exit_mode,
+        state_path=state_path,
+    )
+    final_pos = np.asarray(sim.read(est_path).position, dtype=float)
+    if active_leg is not None and leg_end_errors[active_leg] is None:
+        _record_leg_end(active_leg, final_pos)
+    errors = [
+        err if err is not None else round(float(np.linalg.norm(final_pos - np.asarray(goal, dtype=float))), 4)
+        for err, goal in zip(leg_end_errors, goals, strict=True)
+    ]
+    # Keep arrival_times aligned as a contiguous prefix of reached waypoints so arrival_times[i] pairs with waypoints[i].
+    arrival_times: list[float] = []
+    for t_arr, end_err in zip(first_arrival, errors, strict=True):
+        if t_arr is None or end_err > tol:
+            break
+        arrival_times.append(t_arr)
 
     return {
         "waypoints": goals,
-        "reached": reached,
+        "reached": len(arrival_times),
         "waypoint_errors_m": errors,
         "max_waypoint_error_m": round(max(errors), 4),
         "final_tracking_error_m": errors[-1],
         "arrival_times": arrival_times,
-        "commands_sent": commands_sent,
+        "commands_sent": len(cmds),
     }
 
 
@@ -273,8 +324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": policy_label,
         "waypoints": len(WAYPOINT_OFFSETS),
         "reached": 0,
-        "max_waypoint_error_m": float("nan"),
-        "final_tracking_error_m": float("nan"),
+        "max_waypoint_error_m": None,
+        "final_tracking_error_m": None,
         "commands_sent": 0,
         "landed": False,
         "px4_warnings": 0,
@@ -315,12 +366,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         nx.logger.info(f"[px4_policy] flight FAIL: {exc}")
     finally:
         if sim is not None:
-            stats["px4_warnings"] = len(px4_warnings(sim.artifacts()["px4_log"]))
+            warn_lines = px4_warnings(sim.artifacts()["px4_log"])
+            stats["px4_warnings"] = len(warn_lines)
+            for line in sorted(set(warn_lines))[:10]:
+                nx.logger.info(f"[px4_policy] PX4 warning: {line}")
             stats["rtf"] = round(float(sim.results().get("rtf", 0.0)), 2)
-            dump_run(sim, "px4_policy", stats=stats, waypoints=tour_waypoints or None, arrival_times=arrival_times or None)
+            dump_run(
+                sim, "px4_policy", stats=stats, waypoints=tour_waypoints or None, arrival_times=arrival_times or None
+            )
 
     ok = flight_ok and stats["px4_warnings"] == 0 and stats["reached"] == len(WAYPOINT_OFFSETS) and stats["landed"]
-    nx.logger.info(f"[px4_policy] {json.dumps(stats)} -> {'FLIGHT OK' if ok else 'FAIL'}")
+    nx.logger.info(f"[px4_policy] {json.dumps(stats, allow_nan=False)} -> {'FLIGHT OK' if ok else 'FAIL'}")
     return 0 if ok else 1
 
 
