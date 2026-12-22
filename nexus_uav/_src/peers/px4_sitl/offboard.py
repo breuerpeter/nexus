@@ -90,6 +90,8 @@ class _RequestState:
     last_mode: float = 0.0
     last_mode_name: str | None = None  # mode name last put on the wire; a new mode goes out without waiting
     mode_cmd_times: list[float] = field(default_factory=list)  # recent DO_SET_MODE send times while unconfirmed
+    mode_cmds_sent: int = 0  # total DO_SET_MODE commands sent in the active unconfirmed streak
+    streak_ack_base: int = 0  # _mode_ack_seq when the active unconfirmed streak began
     conflict_ack_target: int = 0  # target _mode_ack_seq required after overriding an unconfirmed mode
     last_arm: float = 0.0
     last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
@@ -287,6 +289,23 @@ class OffboardClient:
         with self._lock:
             self._t0 = time.monotonic()
             self._last_rates_sent = -math.inf
+            # Reset cached telemetry and navigation state for a fresh session while leaving close() reads intact.
+            self._armed = False
+            self._mode = ""
+            self._landed = "UNKNOWN"
+            self._rel_alt = None
+            self._lat = None
+            self._lon = None
+            self._amsl = None
+            self._yaw = None
+            self._battery_voltage = None
+            self._battery_current = None
+            self._battery_remaining = None
+            self._last_fail = 0.0
+            self._anchor = None
+            self._target = None
+            self._reached = -1
+            self._mission_current = 0
             self._mav = mavutil.mavlink_connection(self._conn_str, source_system=255, source_component=240)
         self._thread = threading.Thread(target=self._pump, name="px4-offboard", daemon=True)
         self._thread.start()
@@ -340,6 +359,8 @@ class OffboardClient:
             self._arm_gesture = False
             self._want_upload = False
             self._want_restart = False
+            self._mission_items = ()
+            self._mission_ack = None
 
     # ---- background pump: heartbeat + RC streaming + request service + telemetry cache ----
     def _send_body_rates_locked(self, rates: tuple[float, float, float, float], ts: float) -> bool:
@@ -421,6 +442,8 @@ class OffboardClient:
         if want_mode is None:
             state.last_mode_name = None
             state.mode_cmd_times.clear()
+            state.mode_cmds_sent = 0
+            state.streak_ack_base = 0
             state.conflict_ack_target = 0
         else:
             mode_matches_cmd = state.last_mode_name is None or state.last_mode_name == want_mode
@@ -435,13 +458,19 @@ class OffboardClient:
                         self._want_mode = None  # confirmed: stop commanding it
                 state.last_mode_name = None
                 state.mode_cmd_times.clear()
+                state.mode_cmds_sent = 0
+                state.streak_ack_base = 0
                 state.conflict_ack_target = 0
             elif want_mode != state.last_mode_name or now - state.last_mode > 1.0:
                 if state.last_mode_name is None:
                     state.mode_cmd_times.clear()
+                    state.mode_cmds_sent = 0
+                    state.streak_ack_base = self._mode_ack_seq
                     state.conflict_ack_target = 0
                 elif state.last_mode_name != want_mode:
-                    in_flight = max(1, sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S))
+                    unacked = max(0, state.mode_cmds_sent - (self._mode_ack_seq - state.streak_ack_base))
+                    recent = sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S)
+                    in_flight = min(unacked, max(1, recent))
                     state.conflict_ack_target = max(state.conflict_ack_target, self._mode_ack_seq + in_flight + 1)
                 main_name, sub = _MODES[want_mode]
                 self._cmd(
@@ -452,6 +481,7 @@ class OffboardClient:
                 )
                 state.last_mode = now
                 state.last_mode_name = want_mode
+                state.mode_cmds_sent += 1
                 state.mode_cmd_times = [ts for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S]
                 state.mode_cmd_times.append(now)
         if not self._want_arm:
@@ -503,7 +533,9 @@ class OffboardClient:
         if t == "HEARTBEAT" and msg.get_srcSystem() == self._system_id:
             if self._sysid is None:
                 with self._lock:
-                    self._sysid, self._compid = self._mav.target_system, self._mav.target_component
+                    src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
+                    target_comp = self._mav.target_component or src_comp or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+                    self._sysid, self._compid = self._mav.target_system, target_comp
             self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
             self._mode = self._decode_mode(msg.custom_mode)
             self._hb_seq += 1
@@ -545,7 +577,7 @@ class OffboardClient:
         elif (
             t == "COMMAND_ACK"
             and msg.get_srcSystem() == self._system_id
-            and (self._compid is None or msg.get_srcComponent() == self._compid)
+            and msg.get_srcComponent() == (self._compid or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1)
             and msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE
             and msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS
         ):
@@ -575,11 +607,17 @@ class OffboardClient:
                 self._want_restart = False  # PX4 is at the first item: the mission can arm
 
     def _send_mission_item(self, seq: int) -> None:
-        """Answer PX4's request for one mission item; a no-op if it asks outside the mission."""
-        if not 0 <= seq < len(self._mission_items):
-            return
-        it = self._mission_items[seq]
+        """Answer PX4's request for one mission item; a no-op outside an active connected upload."""
         with self._lock:
+            if (
+                not self._want_upload
+                or self._mav is None
+                or self._sysid is None
+                or self._compid is None
+                or not 0 <= seq < len(self._mission_items)
+            ):
+                return
+            it = self._mission_items[seq]
             self._mav.mav.mission_item_int_send(
                 self._sysid,
                 self._compid,

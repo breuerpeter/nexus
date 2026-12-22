@@ -20,6 +20,7 @@ class _FakeMav:
         self.att_targets: list[tuple] = []
         self.heartbeats: list[tuple] = []
         self.commands: list[tuple] = []
+        self.mission_items: list[tuple] = []
         self.overlap_errors = 0
         self._active = 0
         self._guard = threading.Lock()
@@ -52,6 +53,13 @@ class _FakeMav:
         self._enter()
         try:
             self.commands.append(args)
+        finally:
+            self._leave()
+
+    def mission_item_int_send(self, *args) -> None:
+        self._enter()
+        try:
+            self.mission_items.append(args)
         finally:
             self._leave()
 
@@ -511,6 +519,113 @@ def test_mode_cancellation_survives_delayed_heartbeat_and_lost_replacement() -> 
     client._on_msg(_heartbeat("Hold"))
     client._service_requests(12.4, state)
     assert client._want_mode is None
+
+
+def test_mode_ack_accepted_when_target_component_is_broadcast_zero() -> None:
+    """Broadcast ``target_component=0`` still accepts autopilot component-1 mode replies."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    conn.target_component = 0
+    client._compid = 0
+    state = px4mod._RequestState()
+    client._on_msg(_heartbeat("Hold"))
+
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    client.set_mode("Hold")
+    client._service_requests(10.1, state)
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED, src_comp=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1))
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED, src_comp=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(10.2, state)
+    assert client._want_mode is None
+
+
+def test_mode_override_after_prior_replies_does_not_overcount_in_flight() -> None:
+    """Already answered mode sends don't inflate the reply target on a later override."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client._on_msg(_heartbeat("Hold"))
+
+    # Four denied Offboard attempts all produce replies before the caller switches back to Hold.
+    client.set_mode("Offboard")
+    for idx in range(4):
+        client._service_requests(10.0 + idx * 1.1, state)
+        client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED))
+    assert len(conn.mav.commands) == 4
+
+    # Switching to Hold needs only Hold's own accepted reply plus a fresh heartbeat, with no extra retry.
+    client.set_mode("Hold")
+    client._service_requests(13.8, state)
+    assert len(conn.mav.commands) == 5
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(13.9, state)
+    assert client._want_mode is None
+
+
+def test_close_clears_mission_items_and_guards_stale_mission_requests() -> None:
+    """Closing clears uploaded mission items so stale ``MISSION_REQUEST_INT`` packets never crash or replay."""
+    from nexus_uav._src.peers.px4_sitl.qgc_plan import MissionItem
+
+    client, _ = _connected_client()
+    client._mission_items = (
+        MissionItem(seq=0, frame=3, command=22, autocontinue=True, params=(0, 0, 0, 0), x=0, y=0, z=5.0),
+    )
+    client._want_upload = True
+    client.close()
+    assert client._mission_items == ()
+    assert client._mission_ack is None
+
+    # Before the first heartbeat after reopen (_sysid/_compid are None), a stale request is a safe no-op.
+    conn2 = _FakeConn()
+    client._mav = conn2
+    client._on_msg(_FakeMsg("MISSION_REQUEST_INT", seq=0))
+    assert not conn2.mav.mission_items
+
+    # Even if items are later populated without an active upload, requests stay ignored until upload_mission().
+    client._sysid = 1
+    client._compid = 1
+    client._mission_items = (
+        MissionItem(seq=0, frame=3, command=22, autocontinue=True, params=(0, 0, 0, 0), x=0, y=0, z=5.0),
+    )
+    client._on_msg(_FakeMsg("MISSION_REQUEST_INT", seq=0))
+    assert not conn2.mav.mission_items
+
+
+def test_open_resets_navigation_cache_while_close_preserves_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``close()`` keeps telemetry readable after exit, while ``open()`` resets the anchor and position cache."""
+    from pymavlink import mavutil
+
+    client, _ = _connected_client()
+    client._armed = True
+    client._mode = "Hold"
+    client._lat = 47.397742
+    client._lon = 8.545594
+    client._amsl = 488.0
+    client._rel_alt = 5.0
+    client._anchor = (47.397742, 8.545594, 483.0)
+
+    client.close()
+    assert client.mode() == "Hold"
+    assert client.is_armed() is True
+
+    conn2 = _FakeConn()
+    monkeypatch.setattr(mavutil, "mavlink_connection", lambda *a, **kw: conn2)
+    client.open()
+    try:
+        assert client._anchor is None
+        assert client._lat is None
+        assert client._lon is None
+        assert client._amsl is None
+        assert client._rel_alt is None
+        assert client.mode() == ""
+        assert client.is_armed() is False
+    finally:
+        client.close()
 
 
 @pytest.mark.usefixtures("warp_cpu")
