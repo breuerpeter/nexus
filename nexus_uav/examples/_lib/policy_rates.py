@@ -28,6 +28,10 @@ from nexus_uav.examples._lib.observation import ACTION_DIM, build_observation
 DEFAULT_OMEGA_MAX = 6.0  # rad/s, matching QuadcopterNewtonEnvCfg.omega_max
 DEFAULT_THRUST_TO_WEIGHT = 1.9  # matching QuadcopterNewtonEnvCfg.thrust_to_weight
 DEFAULT_HOVER_THRUST = 0.5  # normalized PX4 hover collective (MPC_THR_HOVER)
+# Friendly PX4 mode names matching OffboardClient's mode table.
+_KNOWN_MODES = frozenset(
+    {"Manual", "Altitude", "Position", "Stabilized", "Offboard", "Hold", "Takeoff", "Mission", "RTL", "Land"}
+)
 
 
 def _as_finite_float(name: str, raw: float) -> float:
@@ -41,11 +45,15 @@ def _as_finite_float(name: str, raw: float) -> float:
 
 
 def _as_finite_vec(name: str, raw: Sequence[float] | np.ndarray, size: int) -> np.ndarray:
-    """Convert a sequence or array to a finite 1-D ``float32`` vector of length ``size``."""
-    arr = np.asarray(raw)
-    if arr.dtype == np.bool_:
-        raise ValueError(f"{name} must contain real numbers, not bool")
-    vec = arr.astype(np.float32, copy=False).reshape(size)
+    """Convert a sequence or array to a finite 1-D ``float32`` vector of length ``size``, rejecting booleans."""
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == np.bool_:
+            raise ValueError(f"{name} must contain real numbers, not bool")
+    else:
+        flat = np.asarray(raw, dtype=object).reshape(-1)
+        if any(isinstance(v, bool | np.bool_) for v in flat):
+            raise ValueError(f"{name} must contain real numbers, not bool")
+    vec = np.asarray(raw, dtype=np.float32).reshape(size)
     if not np.all(np.isfinite(vec)):
         raise ValueError(f"{name} must be finite, got {vec.tolist()}")
     return vec
@@ -86,17 +94,31 @@ def _advance_until(sim: Any, target_t: float) -> bool:
     return True
 
 
+def _mode_settled(client: Any, target_mode: str) -> bool:
+    """Return ``True`` once ``client`` reports ``target_mode`` with no mode request still pending."""
+    if client.mode() != target_mode:
+        return False
+    return getattr(client, "_want_mode", None) is None
+
+
 def _resolve_estimate_path(sim: Any, state_path: str | None) -> str:
-    """Resolve the estimator ``estimate`` signal path, refusing ground-truth body state."""
+    """Resolve and check the estimator ``estimate`` signal path against the run's registered estimators."""
+    matches = [p for p in sim if p.startswith("vehicle/estimators/") and p.endswith("/estimate")]
     if state_path is not None:
         if state_path.startswith("vehicle/body/"):
             raise ValueError(f"state_path must name an estimator signal, not physics state: {state_path!r}")
+        if not matches:
+            raise KeyError(
+                f"no estimator signal found under 'vehicle/estimators/*/estimate' for {state_path!r}; "
+                "configure an estimator"
+            )
+        if state_path not in matches:
+            raise ValueError(f"state_path {state_path!r} is not a registered estimator signal (available: {matches})")
         return state_path
-    matches = [p for p in sim if p.startswith("vehicle/estimators/") and p.endswith("/estimate")]
     if not matches:
         raise KeyError("no estimator signal found under 'vehicle/estimators/*/estimate'; configure an estimator")
     if len(matches) > 1:
-        raise ValueError(f"multiple estimator signals found ({matches}); pass state_path to choose one")
+        raise ValueError(f"two or more estimator signals found ({matches}); pass state_path to choose one")
     return matches[0]
 
 
@@ -129,7 +151,7 @@ def build_ctbr_observation(
         1-D ``float32`` observation array of length 12 (when ``prev_action`` is ``None``) or 16.
 
     Raises:
-        ValueError: If any input has the wrong element count or has non-finite values.
+        ValueError: If any input has the wrong element count, has booleans, or has non-finite values.
     """
     pos = _as_finite_vec("pos_w", pos_w, 3)
     quat = _as_finite_vec("quat_xyzw", quat_xyzw, 4)
@@ -160,7 +182,7 @@ def ctbr_to_px4_rates(
         Tuple ``(roll_rate, pitch_rate, yaw_rate, thrust)`` in FRD radians per second and ``[0, 1]``.
 
     Raises:
-        ValueError: If ``action`` has non-finite values or any scaling parameter is invalid.
+        ValueError: If ``action`` has booleans or non-finite values, or any scaling parameter is invalid.
     """
     omega, ttw, hover = _validate_rate_params(
         omega_max=omega_max,
@@ -293,7 +315,7 @@ class CtbrPolicyOffboard:
             Streamed tuple ``(roll_rate, pitch_rate, yaw_rate, thrust)``.
 
         Raises:
-            ValueError: If the policy produces a non-finite action; ``_prev_action`` stays intact.
+            ValueError: If the policy returns booleans or non-finite values; ``_prev_action`` stays intact.
         """
         obs = build_ctbr_observation(
             estimate.position,
@@ -303,9 +325,7 @@ class CtbrPolicyOffboard:
             goal_w,
             prev_action=self._prev_action if self.include_prev_action else None,
         )
-        raw = np.asarray(self._policy(obs), dtype=np.float32).reshape(ACTION_DIM)
-        if not np.all(np.isfinite(raw)):
-            raise ValueError(f"policy returned non-finite action {raw.tolist()}")
+        raw = _as_finite_vec("policy action", self._policy(obs), ACTION_DIM)
         clamped = np.clip(raw, -self.action_clip, self.action_clip).astype(np.float32)
         roll_rate, pitch_rate, yaw_rate, thrust = ctbr_to_px4_rates(
             clamped,
@@ -339,13 +359,14 @@ def fly_policy_offboard(
     """Pre-stream CTBR setpoints, confirm PX4 Offboard mode, and step ``driver`` for ``duration_s``.
 
     PX4 rejects switching into Offboard mode unless a live setpoint stream is already arriving. This
-    helper reads state from an estimator ``estimate`` signal (never physics ground truth), resets
-    ``driver``, streams ``prestream_s`` of policy outputs on cumulative sim-time deadlines, requests
-    ``"Offboard"`` and streams until ``client.mode()`` confirms it, resets ``driver`` again so
-    pre-stream outputs don't leak into active flight observations, then flies for ``duration_s``.
-    Mid-flight loss of Offboard mode stops the rollout without overriding PX4's recovery mode. On
-    exit it transitions PX4 to ``exit_mode`` and waits up to ``offboard_timeout_s`` for confirmation
-    before stopping the body-rate stream.
+    helper reads state from an estimator ``estimate`` signal (never physics ground truth), checks
+    timing arguments and ``exit_mode`` up front, resets ``driver``, streams ``prestream_s`` of
+    policy outputs on cumulative sim-time deadlines, requests ``"Offboard"`` and streams until
+    ``client.mode()`` confirms it, resets ``driver`` again so pre-stream outputs don't leak into
+    active flight observations, then flies for ``duration_s``. Mid-flight loss of Offboard mode
+    stops the rollout without overriding PX4's recovery mode. On exit it transitions PX4 to
+    ``exit_mode`` and waits up to ``offboard_timeout_s`` for confirmation before stopping the
+    body-rate stream.
 
     Args:
         sim: Running :class:`~nexus_uav.Sim` exposing ``__iter__``, ``read``, ``time``, and ``step``.
@@ -357,17 +378,18 @@ def fly_policy_offboard(
         policy_dt: Policy step interval in sim seconds.
         prestream_s: Sim seconds to pre-stream before requesting Offboard mode.
         offboard_timeout_s: Sim-time budget for PX4 to confirm Offboard entry and exit modes.
-        exit_mode: Flight mode requested before stopping the rate stream on exit, or ``None`` to skip.
-        state_path: Estimator ``estimate`` signal path; defaults to the run's single
+        exit_mode: Known PX4 flight mode requested before stopping the rate stream on exit, or
+            ``None`` to stay in Offboard after flight.
+        state_path: Registered estimator ``estimate`` signal path; defaults to the run's single
             ``vehicle/estimators/*/estimate`` signal.
 
     Returns:
         List of ``(roll_rate, pitch_rate, yaw_rate, thrust)`` tuples streamed during the call.
 
     Raises:
-        KeyError: If no estimator ``estimate`` signal exists when the caller omits ``state_path``.
-        ValueError: If any timing parameter is invalid, two or more estimators match, or ``state_path``
-            targets ``vehicle/body/``.
+        KeyError: If no estimator ``estimate`` signal exists on ``sim``.
+        ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known PX4 mode name,
+            two or more estimators match, or ``state_path`` isn't a registered estimator signal.
         RuntimeError: If PX4 leaves Offboard mode during active flight.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
@@ -384,13 +406,18 @@ def fly_policy_offboard(
     timeout = _as_finite_float("offboard_timeout_s", offboard_timeout_s)
     if timeout <= 0.0:
         raise ValueError(f"offboard_timeout_s must be finite and positive, got {offboard_timeout_s!r}")
+    if exit_mode is not None and (not isinstance(exit_mode, str) or exit_mode not in _KNOWN_MODES):
+        raise ValueError(f"unknown exit_mode {exit_mode!r}; known: {sorted(_KNOWN_MODES)}")
 
     path = _resolve_estimate_path(sim, state_path)
     commands: list[tuple[float, float, float, float]] = []
     prestream_steps = 0 if pre == 0.0 else max(1, round(pre / dt))
     flight_steps = 0 if dur == 0.0 else max(1, round(dur / dt))
+    initial_mode = client.mode()
     offboard_requested = False
+    offboard_entered = False
     exit_requested = False
+    exit_confirmed = False
     mode_lost = False
     sim_ended = False
 
@@ -402,12 +429,13 @@ def fly_policy_offboard(
             if not _advance_until(sim, pre_start + (idx + 1) * dt):
                 sim_ended = True
                 return commands
+        initial_mode = client.mode()
         client.set_mode("Offboard")
         offboard_requested = True
-        if client.mode() != "Offboard":
+        if not _mode_settled(client, "Offboard"):
             wait_start = float(sim.time)
             wait_idx = 0
-            while client.mode() != "Offboard":
+            while not _mode_settled(client, "Offboard"):
                 if float(sim.time) - wait_start >= timeout - 1e-9:
                     raise TimeoutError(
                         f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={client.mode()!r})"
@@ -418,6 +446,7 @@ def fly_policy_offboard(
                 if not _advance_until(sim, target_t):
                     sim_ended = True
                     return commands
+        offboard_entered = True
         # Clear pre-stream actions so flight step 0 starts from a clean zero prev_action.
         driver.reset()
         flight_start = float(sim.time)
@@ -429,17 +458,18 @@ def fly_policy_offboard(
             if not _advance_until(sim, flight_start + (idx + 1) * dt):
                 sim_ended = True
                 break
-        if offboard_requested and exit_mode is not None and not sim_ended and not mode_lost:
-            if client.mode() != "Offboard":
-                mode_lost = True
-                raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
+        if client.mode() != "Offboard":
+            mode_lost = True
+            raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
+        if exit_mode is not None and not sim_ended:
             client.set_mode(exit_mode)
             exit_requested = True
-            if client.mode() != exit_mode:
+            if not _mode_settled(client, exit_mode):
                 exit_start = float(sim.time)
                 exit_idx = 0
-                while client.mode() != exit_mode:
+                while not _mode_settled(client, exit_mode):
                     if float(sim.time) - exit_start >= timeout - 1e-9:
+                        exit_confirmed = True  # timed out already; finally only stops rates
                         raise TimeoutError(
                             f"PX4 didn't confirm exit mode {exit_mode!r} within {timeout}s of sim time "
                             f"(mode={client.mode()!r})"
@@ -450,27 +480,40 @@ def fly_policy_offboard(
                     if not _advance_until(sim, target_t):
                         sim_ended = True
                         break
+            if not sim_ended:
+                exit_confirmed = True
     finally:
         try:
-            if offboard_requested and exit_mode is not None and not exit_requested and not mode_lost:
-                client.set_mode(exit_mode)
-                if not sim_ended and client.mode() != exit_mode:
-                    # Keep the last valid setpoint live while stepping a bounded handoff so PX4 confirms exit_mode.
-                    cleanup_start = float(sim.time)
-                    cleanup_idx = 0
-                    try:
-                        while client.mode() != exit_mode:
-                            if float(sim.time) - cleanup_start >= timeout - 1e-9:
-                                break
-                            if commands:
-                                rr, pr, yr, thr = commands[-1]
-                                client.set_body_rates(roll_rate=rr, pitch_rate=pr, yaw_rate=yr, thrust=thr)
-                            cleanup_idx += 1
-                            target_t = min(cleanup_start + cleanup_idx * dt, cleanup_start + timeout)
-                            if not _advance_until(sim, target_t):
-                                break
-                    except Exception:
-                        pass
+            if offboard_requested and not mode_lost and not exit_confirmed:
+                if exit_mode is not None:
+                    handoff_mode: str | None = exit_mode
+                elif not offboard_entered:
+                    # Cancel an unconfirmed Offboard entry request so the client won't switch later.
+                    handoff_mode = (
+                        initial_mode if initial_mode in _KNOWN_MODES and initial_mode != "Offboard" else "Hold"
+                    )
+                else:
+                    handoff_mode = None
+                if handoff_mode is not None:
+                    if not exit_requested:
+                        client.set_mode(handoff_mode)
+                    if not sim_ended:
+                        # Keep the last valid setpoint live while stepping a bounded handoff until settled.
+                        cleanup_start = float(sim.time)
+                        cleanup_idx = 0
+                        try:
+                            while not _mode_settled(client, handoff_mode):
+                                if float(sim.time) - cleanup_start >= timeout - 1e-9:
+                                    break
+                                if commands:
+                                    rr, pr, yr, thr = commands[-1]
+                                    client.set_body_rates(roll_rate=rr, pitch_rate=pr, yaw_rate=yr, thrust=thr)
+                                cleanup_idx += 1
+                                target_t = min(cleanup_start + cleanup_idx * dt, cleanup_start + timeout)
+                                if not _advance_until(sim, target_t):
+                                    break
+                        except Exception:
+                            pass
         finally:
             client.stop_body_rates()
     return commands

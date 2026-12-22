@@ -41,7 +41,7 @@ class _FakeClient:
     ) -> None:
         self.events: list[tuple[str, object]] = []
         self._mode = initial_mode
-        self._pending_mode: str | None = None
+        self._want_mode: str | None = None
         self._confirm_after = confirm_after
         self._exit_confirm_after = exit_confirm_after
         self._pending_needed = 0
@@ -66,22 +66,22 @@ class _FakeClient:
             drop_at, recovery_mode = self._drop_to_mode_on_rate
             if self._rate_count == drop_at:
                 self._mode = recovery_mode
-                self._pending_mode = None
+                self._want_mode = None
                 return
-        if self._pending_mode is not None:
+        if self._want_mode is not None:
             self._rates_since_mode += 1
             if self._rates_since_mode >= self._pending_needed:
-                self._mode = self._pending_mode
-                self._pending_mode = None
+                self._mode = self._want_mode
+                self._want_mode = None
 
     def set_mode(self, mode: str) -> None:
         self.events.append(("mode", mode))
         needed = self._confirm_after if mode == "Offboard" else self._exit_confirm_after
         if needed == 0:
             self._mode = mode
-            self._pending_mode = None
+            self._want_mode = None
         else:
-            self._pending_mode = mode
+            self._want_mode = mode
             self._pending_needed = needed
             self._rates_since_mode = 0
 
@@ -265,14 +265,17 @@ def test_ctbr_to_px4_rates_rejects_bool_scaling_parameters(kwargs: dict[str, boo
         {"offboard_timeout_s": -1.0},
         {"offboard_timeout_s": float("inf")},
         {"offboard_timeout_s": True},
+        {"exit_mode": "Loiter"},
+        {"exit_mode": "hold"},
+        {"exit_mode": 123},
     ],
 )
-def test_fly_policy_offboard_validates_timing_parameters(kwargs: dict[str, float | bool]) -> None:
-    """Invalid timing arguments fail fast before touching the sim or client."""
+def test_fly_policy_offboard_validates_timing_parameters(kwargs: dict[str, object]) -> None:
+    """Invalid timing or ``exit_mode`` arguments fail fast before touching the sim or client."""
     sim = _FakeSim(_level_pose())
     client = _FakeClient()
     driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
-    params: dict[str, float | bool] = {
+    params: dict[str, object] = {
         "duration_s": 0.04,
         "policy_dt": 0.02,
         "prestream_s": 0.02,
@@ -283,6 +286,41 @@ def test_fly_policy_offboard_validates_timing_parameters(kwargs: dict[str, float
         fly_policy_offboard(sim, client, driver, (0.0, 0.0, 2.0), **params)  # type: ignore[arg-type]
     assert not client.events
     assert sim.steps == 0
+
+
+@pytest.mark.parametrize(
+    "bad_action",
+    [
+        [True, True, False, False],
+        [True, 0.0, 0.0, 0.0],
+        np.array([True, False, False, False], dtype=np.bool_),
+    ],
+)
+def test_driver_step_rejects_boolean_policy_outputs_before_conversion(bad_action: object) -> None:
+    """Boolean policy outputs raise ``ValueError`` without reaching the client or mutating ``_prev_action``."""
+    pytest.importorskip("torch")
+    outputs: list[object] = [np.array([0.2, -0.1, 0.3, 0.0], dtype=np.float32), bad_action]
+    idx = 0
+
+    def _policy(_obs: np.ndarray) -> object:
+        nonlocal idx
+        out = outputs[idx]
+        idx += 1
+        return out
+
+    driver = CtbrPolicyOffboard(_policy)  # type: ignore[arg-type]
+    client = _FakeClient()
+    pose = _level_pose()
+
+    driver.step(pose, (0.0, 0.0, 2.0), client)
+    saved_prev = driver._prev_action.copy()
+    events_before = len(client.events)
+
+    with pytest.raises(ValueError, match="bool"):
+        driver.step(pose, (0.0, 0.0, 2.0), client)
+
+    np.testing.assert_array_equal(driver._prev_action, saved_prev)
+    assert len(client.events) == events_before
 
 
 def test_build_ctbr_observation_matches_torch_reference_bit_for_bit() -> None:
@@ -391,7 +429,7 @@ def test_fly_policy_offboard_requires_estimator_and_rejects_ground_truth() -> No
         estimate_paths=("vehicle/estimators/a/estimate", "vehicle/estimators/b/estimate"),
     )
     client_multi = _FakeClient()
-    with pytest.raises(ValueError, match="multiple estimator"):
+    with pytest.raises(ValueError, match="two or more estimator"):
         fly_policy_offboard(sim_multi, client_multi, driver, (0.0, 0.0, 2.0), duration_s=0.04, prestream_s=0.0)
     fly_policy_offboard(
         sim_multi,
@@ -417,6 +455,30 @@ def test_fly_policy_offboard_requires_estimator_and_rejects_ground_truth() -> No
             prestream_s=0.0,
             state_path="vehicle/body/body_frd",
         )
+    assert not client_ok.events
+
+    # Explicit sensor signal outside vehicle/estimators/*/estimate fails both with and without an estimator.
+    with pytest.raises(KeyError, match="estimator"):
+        fly_policy_offboard(
+            sim_none,
+            client_none,
+            driver,
+            (0.0, 0.0, 2.0),
+            duration_s=0.02,
+            prestream_s=0.0,
+            state_path="vehicle/sensors/navigation/estimate",
+        )
+    with pytest.raises(ValueError, match="registered estimator signal"):
+        fly_policy_offboard(
+            sim_ok,
+            client_ok,
+            driver,
+            (0.0, 0.0, 2.0),
+            duration_s=0.02,
+            prestream_s=0.0,
+            state_path="vehicle/sensors/navigation/estimate",
+        )
+    assert not client_none.events
     assert not client_ok.events
 
 
@@ -681,8 +743,18 @@ def test_fly_policy_offboard_detects_mid_flight_mode_loss_without_overriding_rec
     assert client.events[-1] == ("stop", None)
 
 
-def test_fly_policy_offboard_detects_mode_loss_on_final_flight_tick() -> None:
-    """If PX4 enters Land on the final flight tick, raise and leave Land untouched."""
+@pytest.mark.parametrize(
+    "exit_mode,max_steps",
+    [
+        ("Hold", None),
+        (None, None),
+        ("Hold", 2),
+    ],
+)
+def test_fly_policy_offboard_detects_mode_loss_on_final_flight_tick(
+    exit_mode: str | None, max_steps: int | None
+) -> None:
+    """If PX4 enters Land on the final flight tick, raise and leave Land untouched regardless of exit settings."""
     pytest.importorskip("torch")
     client = _FakeClient(initial_mode="Hold", confirm_after=0)
 
@@ -690,7 +762,7 @@ def test_fly_policy_offboard_detects_mode_loss_on_final_flight_tick() -> None:
         if step_num == 2:
             client._mode = "Land"
 
-    sim = _FakeSim(_level_pose(), tick_dt=0.02, on_step=_drop_on_last_tick)
+    sim = _FakeSim(_level_pose(), tick_dt=0.02, max_steps=max_steps, on_step=_drop_on_last_tick)
     driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
 
     with pytest.raises(RuntimeError, match="Land"):
@@ -702,12 +774,99 @@ def test_fly_policy_offboard_detects_mode_loss_on_final_flight_tick() -> None:
             duration_s=0.04,
             policy_dt=0.02,
             prestream_s=0.0,
-            exit_mode="Hold",
+            exit_mode=exit_mode,
         )
 
     assert client.mode() == "Land"
     assert ("mode", "Hold") not in client.events
     assert client.events[-1] == ("stop", None)
+
+
+def test_fly_policy_offboard_exception_during_exit_wait_continues_handoff() -> None:
+    """If inference fails during the ``exit_mode`` wait, ``finally`` finishes the handoff with the last command."""
+    pytest.importorskip("torch")
+    calls = 0
+
+    def _fail_on_exit_wait(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        if calls == 3:  # 1 prestream + 1 flight + fail on first Hold-wait step
+            raise RuntimeError("exit wait inference failed")
+        return np.array([0.2, 0.1, -0.1, 0.0], dtype=np.float32)
+
+    sim = _FakeSim(_level_pose(), tick_dt=0.02)
+    client = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=2)
+    with pytest.raises(RuntimeError, match="exit wait inference failed"):
+        fly_policy_offboard(
+            sim,
+            client,
+            CtbrPolicyOffboard(_fail_on_exit_wait),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.02,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            offboard_timeout_s=0.2,
+            exit_mode="Hold",
+        )
+    assert client.mode() == "Hold"
+    assert client._want_mode is None
+    assert client.events.count(("mode", "Hold")) == 1
+    assert client.events[-1] == ("stop", None)
+
+
+def test_fly_policy_offboard_entry_failure_settles_cancellation_and_handles_exit_mode_none() -> None:
+    """Failed Offboard entry settles cancellation instead of clearing on stale Hold, even with ``exit_mode=None``."""
+    pytest.importorskip("torch")
+    calls = 0
+
+    def _fail_during_entry(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # 1 prestream + fail on first Offboard-wait step while mode() is still Hold
+            raise RuntimeError("entry inference failed")
+        return np.array([0.1, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # Case 1: mode() is still Hold, but Hold cancellation requires 2 rate sends to clear _want_mode.
+    sim = _FakeSim(_level_pose(), tick_dt=0.02)
+    client = _FakeClient(initial_mode="Hold", confirm_after=999, exit_confirm_after=2)
+    with pytest.raises(RuntimeError, match="entry inference failed"):
+        fly_policy_offboard(
+            sim,
+            client,
+            CtbrPolicyOffboard(_fail_during_entry),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.04,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            offboard_timeout_s=0.2,
+            exit_mode="Hold",
+        )
+    assert client.mode() == "Hold"
+    assert client._want_mode is None
+    hold_idx = client.events.index(("mode", "Hold"))
+    cleanup_rates = [ev for ev in client.events[hold_idx + 1 : -1] if ev[0] == "rates"]
+    assert len(cleanup_rates) == 2
+    assert client.events[-1] == ("stop", None)
+
+    # Case 2: entry timeout with exit_mode=None still cancels the pending Offboard request back to Hold.
+    sim_none = _FakeSim(_level_pose(), tick_dt=0.02)
+    client_none = _FakeClient(initial_mode="Hold", confirm_after=999, exit_confirm_after=1)
+    with pytest.raises(TimeoutError, match="Offboard"):
+        fly_policy_offboard(
+            sim_none,
+            client_none,
+            CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32)),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.04,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            offboard_timeout_s=0.04,
+            exit_mode=None,
+        )
+    assert client_none.mode() == "Hold"
+    assert client_none._want_mode is None
+    assert ("mode", "Hold") in client_none.events
+    assert client_none.events[-1] == ("stop", None)
 
 
 def test_fly_policy_offboard_exception_cleanup_completes_async_exit_handoff_and_preserves_error() -> None:
