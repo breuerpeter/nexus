@@ -17,6 +17,8 @@ from typing import BinaryIO
 
 import numpy as np
 
+from nexus_uav._src.core import logger
+
 # 5x7 monochrome bitmap glyphs for Coordinated Universal Time (UTC) timestamps with millisecond precision.
 _FONT_5X7: dict[str, tuple[int, ...]] = {
     "0": (0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110),
@@ -106,18 +108,27 @@ class TlogWriter:
 
     def write(self, packet: bytes, *, timestamp_us: int | None = None) -> None:
         """Append one complete MAVLink packet prefixed with its big-endian 64-bit microsecond Unix timestamp."""
-        if self._file is not None and packet:
-            stamp = int(time.time() * 1e6) if timestamp_us is None else timestamp_us
+        if self._file is None or not packet:
+            return
+        stamp = int(time.time() * 1e6) if timestamp_us is None else timestamp_us
+        try:
             self._file.write(struct.pack(">Q", stamp) + packet)
+        except OSError as exc:
+            logger.warning(f"companion: telemetry log write failed ({exc}); disabling {self.path}")
+            fh, self._file = self._file, None
+            try:
+                fh.close()
+            except OSError:
+                pass
 
     def close(self) -> None:
         """Flush and close the recording file. Idempotent."""
         if self._file is not None:
+            fh, self._file = self._file, None
             try:
-                self._file.flush()
+                fh.flush()
             finally:
-                self._file.close()
-                self._file = None
+                fh.close()
 
 
 __all__ = ["TlogWriter", "burn_clock", "format_utc_timestamp", "write_png"]

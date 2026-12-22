@@ -19,6 +19,7 @@ shared lock. Setting ``NEXUS_COMPANION_REF`` overrides the ``mavp2p`` binary whi
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import hashlib
@@ -38,6 +39,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import numpy as np
+
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
@@ -49,6 +52,7 @@ from . import GCS_PORT, RTSP_PORT
 from .camera import (
     COMPONENT,
     ENCODER_ENV,
+    MAX_CAPTURES,
     Advertiser,
     Camera,
     Encoder,
@@ -256,16 +260,18 @@ class Companion:
         inputs: Mapping from input signal name to ordered writer names; ``camera`` sets component id order.
         device: Runtime compute device (``"cpu"`` or ``"cuda"``), used to pick ``libx264`` on CPU runs.
         codec: Optional explicit H.264 encoder codec (``"h264_nvenc"``, ``"h264_videotoolbox"``, or ``"libx264"``).
-        advertise_host: Optional host address advertised in RTSP URIs on multi-homed machines.
+        advertise_host: Optional host address advertised in RTSP URIs on multi-homed machines; pass ``""`` to force
+            automatic host detection even when ``NEXUS_COMPANION_HOST`` exists in the environment.
         overlay_clock: When true, burn the Coordinated Universal Time (UTC) wall clock onto streamed and captured
             frames; ``NEXUS_COMPANION_CLOCK`` overrides this flag when set.
+        max_captures: Cap on still images written per camera (default :data:`MAX_CAPTURES`).
         **run: Extra run context values ignored by this peer.
 
     Raises:
-        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``advertise_host`` (or
-            ``NEXUS_COMPANION_HOST``) leaves no room in the MAVLink URI field.
-        RunError: The selected ``codec`` (or ``NEXUS_COMPANION_ENCODER``) isn't supported, ``NEXUS_COMPANION_CLOCK``
-            is invalid, or the vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from
+        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``max_captures`` is negative.
+        RunError: ``advertise_host`` (or ``NEXUS_COMPANION_HOST``) leaves no room in the MAVLink URI field, the
+            selected ``codec`` (or ``NEXUS_COMPANION_ENCODER``) isn't supported, ``NEXUS_COMPANION_CLOCK`` is
+            invalid, or the vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from
             ``PATH`` or can't encode with the selected codec.
     """
 
@@ -298,6 +304,7 @@ class Companion:
         codec: str | None = None,
         advertise_host: str | None = None,
         overlay_clock: bool = False,
+        max_captures: int = MAX_CAPTURES,
         **run: Any,
     ) -> None:
         if pin is None:
@@ -310,8 +317,10 @@ class Companion:
             raise ValueError(
                 f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
             )
-        resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + instance)
+        if max_captures < 0:
+            raise ValueError(f"max_captures must be non-negative, got {max_captures}")
         try:
+            resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + instance)
             self._overlay_clock = resolve_overlay_clock(overlay_clock)
         except ValueError as exc:
             raise RunError(str(exc)) from exc
@@ -338,7 +347,9 @@ class Companion:
         self.instance = instance
         self.device = device
         self._preferred_codec = codec
-        self._advertise_host = resolved_host
+        # Keep empty string when resolved to None so Advertiser never re-reads NEXUS_COMPANION_HOST at start().
+        self._advertise_host = resolved_host or ""
+        self._max_captures = int(max_captures)
         self.serial_end = ends[LINE]
         self.dir = Path(log_dir) / NAME
         self.log_path = self.dir / "console.log"
@@ -422,6 +433,7 @@ class Companion:
                 advertise_host=self._advertise_host,
                 tlog_path=self.dir / "telemetry.tlog",
                 captures_dir=self.dir / "captures",
+                max_captures=self._max_captures,
             )
             self._advertiser.start()
             logger.info(
@@ -463,8 +475,9 @@ class Companion:
         stamp = float(value.time)
         if writer not in self._cameras:
             camera = self._advertiser.add(writer, enc_w, enc_h, self._components.get(writer))
-            url = f"rtsp://127.0.0.1:{RTSP_PORT + self.instance}/{rtsp_path(writer)}"
-            log_path = self.dir / f"ffmpeg-{writer}.log"
+            slug = rtsp_path(writer)
+            url = f"rtsp://127.0.0.1:{RTSP_PORT + self.instance}/{slug}"
+            log_path = self.dir / f"ffmpeg-{slug}.log"
             codec = self._resolve_codec()
             encoder = Encoder(encoder_command(width, height, url, codec=codec), log_path)
             self._encoder_logs[writer] = log_path
@@ -477,31 +490,37 @@ class Companion:
                 times.append(stamp)
                 if len(times) >= 2 and times[-1] > times[0]:
                     camera.framerate = (len(times) - 1) / (times[-1] - times[0])
-        frame = burn_clock(value.pixels) if self._overlay_clock else value.pixels
+        frame = (
+            burn_clock(value.pixels)
+            if self._overlay_clock
+            else np.array(value.pixels, dtype=np.uint8, copy=True, order="C")
+        )
+        frame.setflags(write=False)
         self._advertiser.set_frame(camera, frame)
         encoder.put(frame)
 
     def stop(self) -> None:
         """Stop ``mavp2p``, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
-        if self._router is not None:
-            end_process(self._router)
-            self._router = None
-        if self._console is not None:
-            self._console.close()
-            self._console = None
-        if self._advertiser is not None:
-            self._advertiser.stop()
-            self._advertiser = None
-        for _, encoder, _ in self._cameras.values():
-            encoder.close()
-        self._cameras = {}
-        self._proxied_gcs_ports = []
-        if self._mediamtx is not None:
-            end_process(self._mediamtx)
-            self._mediamtx = None
-        if self._mediamtx_log is not None:
-            self._mediamtx_log.close()
-            self._mediamtx_log = None
+        with contextlib.ExitStack() as stack:
+            if (log := self._mediamtx_log) is not None:
+                self._mediamtx_log = None
+                stack.callback(log.close)
+            if (mediamtx := self._mediamtx) is not None:
+                self._mediamtx = None
+                stack.callback(end_process, mediamtx)
+            cameras, self._cameras = list(self._cameras.values()), {}
+            for _, encoder, _ in reversed(cameras):
+                stack.callback(encoder.close)
+            self._proxied_gcs_ports = []
+            if (advertiser := self._advertiser) is not None:
+                self._advertiser = None
+                stack.callback(advertiser.stop)
+            if (console := self._console) is not None:
+                self._console = None
+                stack.callback(console.close)
+            if (router := self._router) is not None:
+                self._router = None
+                stack.callback(end_process, router)
 
     def alive(self) -> bool:
         """Return whether ``mavp2p``, ``mediamtx``, the camera advertiser, and every encoder are running."""
