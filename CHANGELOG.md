@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.16.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.15.0...nexus-uav-v0.16.0) (2026-12-22)
+
+
+### Features
+
+* **core:** add FaultTable device slots and late Recorder backfill ([#515](https://github.com/breuerpeter/nexus/issues/515)) ([cbe2c95](https://github.com/breuerpeter/nexus/commit/cbe2c95f61fe4e7cbd6f37dce70d18817104e3ad))
+* **examples:** add CTBR policy-to-PX4 Offboard body-rate driver ([#523](https://github.com/breuerpeter/nexus/issues/523)) ([2838eb6](https://github.com/breuerpeter/nexus/commit/2838eb623e535fcbdd2874757229ac34e03ba573))
+* **px4:** append source flight ULog beside replay in Rerun recordings ([#524](https://github.com/breuerpeter/nexus/issues/524)) ([b38a983](https://github.com/breuerpeter/nexus/commit/b38a9834b28ff79c8e831b9285ccf15cf2fb7f96))
+* **rl:** register Nexus-Quad-GoTo-Direct-v0 and add OffboardClient body-rate streaming ([#522](https://github.com/breuerpeter/nexus/issues/522)) ([6592737](https://github.com/breuerpeter/nexus/commit/65927377bb3ad9b20934995ad94dc2e413ee8b73))
+* **sensors:** add WarpCameraSensor adapter over Newton SensorCamera ([#518](https://github.com/breuerpeter/nexus/issues/518)) ([8c92148](https://github.com/breuerpeter/nexus/commit/8c9214897c456e8b248d922e896dc24558de6729))
+* **sensors:** add WarpLidarSensor with acquisition-time rolling sweeps ([#519](https://github.com/breuerpeter/nexus/issues/519)) ([b908ded](https://github.com/breuerpeter/nexus/commit/b908deda8f8ca4aa7a0e3cd55e706b7a4b793f20))
+* **sim:** proxy exported sim.ports links and record numeric link degradation ([#521](https://github.com/breuerpeter/nexus/issues/521)) ([7f110f4](https://github.com/breuerpeter/nexus/commit/7f110f4df8469509899684fd710697e293d020f3))
+* **sim:** support link fault injection and rate_kbps limiting via Sim.inject ([#517](https://github.com/breuerpeter/nexus/issues/517)) ([121037b](https://github.com/breuerpeter/nexus/commit/121037bd08b8c9ca22d30f567317a847a3f7393d))
+* **sim:** wire Sim.inject signal fault injection with mid-run CUDA re-capture ([#516](https://github.com/breuerpeter/nexus/issues/516)) ([ce64133](https://github.com/breuerpeter/nexus/commit/ce6413330a354c294da53bed71b8289beda1e90d))
+* **vehicle:** add Battery component and PX4 battery telemetry ([#520](https://github.com/breuerpeter/nexus/issues/520)) ([ffa9ec2](https://github.com/breuerpeter/nexus/commit/ffa9ec23f1944a2059855c6ece12b7a3dedd8a96))
+
+
+### Bug Fixes
+
+* **rl:** exclude duplicate usd-core wheel to prevent pxr ABI segfaults ([#513](https://github.com/breuerpeter/nexus/issues/513)) ([0074299](https://github.com/breuerpeter/nexus/commit/007429965177f932ad0175b2a968be18991a25fc))
+* **sim:** polish lidar azimuths, battery test isolation, link proxies, offboard ACKs, and CTBR policy handoffs ([#525](https://github.com/breuerpeter/nexus/issues/525)) ([d22c106](https://github.com/breuerpeter/nexus/commit/d22c1061bdf862147584ffaf6c5c6f78fdc887c7))
+* **tests:** eliminate 5 Hz stick-arming quantization flake in PX4 replay test ([#512](https://github.com/breuerpeter/nexus/issues/512)) ([b6d43bc](https://github.com/breuerpeter/nexus/commit/b6d43bcf058d628c3837cec7128e7f7990874244))
+
 ## [0.15.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.14.0...nexus-uav-v0.15.0) (2026-12-21)
 
 
