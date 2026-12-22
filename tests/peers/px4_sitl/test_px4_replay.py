@@ -538,6 +538,211 @@ def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_
     )
 
 
+def test_source_log_record_appends_under_real_logs_and_checks_rerun_extra(tmp_path, monkeypatch):
+    """SourceLogRecord appends the source ULog under ``real/logs`` using the shared world rotation."""
+    ulog_rrd = pytest.importorskip("ulog_rrd")
+    import builtins
+
+    from nexus_uav._src.core.errors import MissingExtraError
+    from nexus_uav._src.peers.px4_sitl import runner
+    from nexus_uav._src.peers.px4_sitl.replay import SOURCE_LOG_PREFIX, SourceLogRecord
+
+    ulog = tmp_path / "real_flight.ulg"
+    ulog.write_bytes(b"ULog")
+    calls = []
+    monkeypatch.setattr(ulog_rrd, "append", lambda src, rrd, **kw: calls.append((src, rrd, kw)))
+
+    SourceLogRecord(ulog).record(
+        "replay.rrd",
+        application_id="nexus",
+        recording_id="nexus",
+        timeline="time",
+        origin=(1.0, 2.0, 0.25),
+    )
+
+    assert calls == [
+        (
+            str(ulog),
+            "replay.rrd",
+            {
+                "application_id": "nexus",
+                "recording_id": "nexus",
+                "entity_path_prefix": SOURCE_LOG_PREFIX,
+                "timeline": "time",
+                "translation": (1.0, 2.0, 0.25),
+                "rotation": runner.ULOG_TO_WORLD,
+                "scalars": True,
+            },
+        )
+    ]
+
+    real_import = builtins.__import__
+
+    def _block_ulog_rrd(name, *args, **kwargs):
+        if name == "ulog_rrd":
+            raise ImportError("no ulog_rrd")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_ulog_rrd)
+    with pytest.raises(MissingExtraError, match=r"nexus-uav\[rerun\]"):
+        SourceLogRecord(ulog).record("replay.rrd", application_id="nexus", recording_id="nexus", timeline="time")
+
+
+def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path, monkeypatch, caplog):
+    """``replay`` appends the source ULog via ``sink.record_peers`` after teardown, even if ``fly`` fails."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import logging
+    import types
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    recorded = []
+
+    class FakeSink:
+        def record_peers(self, peers):
+            recorded.extend(peers)
+
+    class FakeRun:
+        def __init__(self, vehicle, **keywords):
+            self._orch = types.SimpleNamespace(sink=FakeSink())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {"rrd": str(tmp_path / "replay.rrd")}
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+    vehicle = sv.vehicle(tmp_path, px4=True)
+    monkeypatch.setattr(api, "Sim", FakeRun)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
+
+    out = replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+    assert out == {"rrd": str(tmp_path / "replay.rrd")}
+    assert len(recorded) == 1
+    assert isinstance(recorded[0], module.SourceLogRecord)
+    assert recorded[0]._ulog == str(ulog)
+
+    # log=False and omitted log are no-ops even when the run carries a recording-capable sink.
+    recorded.clear()
+    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=False) == {"rrd": str(tmp_path / "replay.rrd")}
+    assert recorded == []
+    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4)) == {"rrd": str(tmp_path / "replay.rrd")}
+    assert recorded == []
+
+    # Failed Sim.__enter__ before Sim sets _orch propagates cleanly without error masking or record_peers calls.
+    class EnterFailsRun:
+        def __init__(self, vehicle, **keywords):
+            pass
+
+        def __enter__(self):
+            raise RuntimeError("sim enter failed")
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(api, "Sim", EnterFailsRun)
+    with pytest.raises(RuntimeError, match="sim enter failed"):
+        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+    assert recorded == []
+
+    monkeypatch.setattr(api, "Sim", FakeRun)
+
+    def _boom(*args, **kwargs):
+        raise RunError("stopped early")
+
+    monkeypatch.setattr(module, "fly", _boom)
+    with pytest.raises(RunError, match="stopped early"):
+        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+    assert len(recorded) == 1
+    assert recorded[0]._ulog == str(ulog)
+
+    class BrokenSink:
+        def record_peers(self, peers):
+            raise RuntimeError("disk full")
+
+    class BrokenSinkRun(FakeRun):
+        def __init__(self, vehicle, **keywords):
+            self._orch = types.SimpleNamespace(sink=BrokenSink())
+
+    monkeypatch.setattr(api, "Sim", BrokenSinkRun)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="nexus"), pytest.raises(RunError, match="stopped early"):
+        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+    assert "disk full" in caplog.text and "source flight log" in caplog.text
+
+
+def test_source_log_record_writes_real_logs_into_rerun_rrd(tmp_path):
+    """End-to-end Rerun round-trip: ``px4_sitl/logs`` and ``real/logs`` both survive in one ``.rrd`` with non-zero origin."""
+    pytest.importorskip("rerun")
+    ulog_rrd = pytest.importorskip("ulog_rrd")
+    import numpy as np
+    from rerun.chunk import RrdReader
+
+    from nexus_uav._src.logging.rerun_logging import RerunRecordingSink
+    from nexus_uav._src.peers.px4_sitl.replay import SourceLogRecord
+    from nexus_uav._src.peers.px4_sitl.runner import append_ulog_to_rrd
+
+    rrd_path = tmp_path / "replay.rrd"
+    sim_ulog = ulog_file.write(
+        tmp_path / "sim.ulg",
+        topics={"manual_control_setpoint": (_STICK, [_stick(1_000_000, 0.1), _stick(2_000_000, 0.2)])},
+    )
+    source_ulog = ulog_file.write(
+        tmp_path / "source.ulg",
+        topics={"manual_control_setpoint": (_STICK, [_stick(1_000_000, 0.25), _stick(2_000_000, -0.25)])},
+    )
+
+    class _SimPeer:
+        def record(self, rrd, *, application_id, recording_id, timeline, origin=None):
+            append_ulog_to_rrd(
+                sim_ulog,
+                rrd,
+                entity_path_prefix="px4_sitl/logs",
+                application_id=application_id,
+                recording_id=recording_id,
+                timeline=timeline,
+                origin=origin,
+            )
+
+    sink = RerunRecordingSink(record_to_rrd=str(rrd_path), serve=False)
+    try:
+        sink._origin = np.array([1.5, -2.5, 0.75], dtype=np.float32)
+    finally:
+        sink.on_stop(sim_time=2.0)
+
+    assert sink.origin == (1.5, -2.5, 0.75)
+    size_before = rrd_path.stat().st_size
+
+    sink.record_peers([_SimPeer()])
+    sink.record_peers([SourceLogRecord(source_ulog)])
+
+    assert rrd_path.stat().st_size > size_before
+    paths = {chunk.entity_path for chunk in RrdReader(str(rrd_path)).stream()}
+    assert any(path.startswith("/px4_sitl/logs") for path in paths), f"missing /px4_sitl/logs in {sorted(paths)}"
+    assert any(path.startswith("/real/logs") for path in paths), f"missing /real/logs in {sorted(paths)}"
+
+    logs = {log.prefix: log for log in ulog_rrd.read(rrd_path.read_bytes())}
+    assert {"px4_sitl/logs", "real/logs"} <= set(logs)
+    sim_rolls = next(t for t in logs["px4_sitl/logs"].topics if t.name == "manual_control_setpoint").columns["roll"]
+    real_rolls = next(t for t in logs["real/logs"].topics if t.name == "manual_control_setpoint").columns["roll"]
+    assert list(sim_rolls) == pytest.approx([0.1, 0.2], abs=1e-5)
+    assert list(real_rolls) == pytest.approx([0.25, -0.25], abs=1e-5)
+
+
 def _steps(ulog) -> list[tuple[float, int, int]]:
     """Each change of PX4's arming state or mode in `ulog`: its time in seconds, then the two states."""
     from pyulog import ULog

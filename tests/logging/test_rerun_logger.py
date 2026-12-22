@@ -132,6 +132,9 @@ def test_blueprint_layout_and_eye_tracking():
     top0, bottom0 = bp0.root_container.contents
     assert getattr(bottom0, "name", None) == "FPV"
     assert [getattr(v, "name", None) for v in top0.contents[1].contents] == ["Logs"]
+    logs_contents = top0.contents[1].contents[0].contents
+    assert "+ /sim/logs/**" in logs_contents
+    assert "+ /real/logs/**" in logs_contents
 
 
 def test_blueprint_recording_tabs_mirror_history_keys():

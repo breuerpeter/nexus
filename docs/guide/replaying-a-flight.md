@@ -4,7 +4,7 @@ description: "Replay a real flight's ULog into PX4 Software In The Loop (SITL): 
 
 # Replaying a flight
 
-A replay flies PX4 Software In The Loop (SITL) on the inputs a real flight had. It reads them from the flight's ULog, and its run keeps PX4's own ULog. Open the two logs side by side to see how the flight would have gone with one parameter changed.
+A replay flies PX4 Software In The Loop (SITL) on the inputs a real flight had. It reads them from the flight's ULog, and its run keeps PX4's own ULog. Open the two logs side by side to see how the flight would have gone with one parameter changed. Pass `log=True` to write one Rerun `.rrd` recording with the source flight under `real/logs` beside the replayed flight under `px4_sitl/logs`.
 
 ```python
 from nexus_uav.px4 import replay
@@ -18,7 +18,7 @@ artifacts = replay(
 print(artifacts["ulog"])  # PX4's own log of the replayed flight
 ```
 
-Install the extra first: `uv add "nexus-uav[replay]"`. It brings `pyulog`, which reads the log, and `cyclonedds`, which writes the inputs.
+Install the extra first: `uv add "nexus-uav[replay]"`. It brings `pyulog`, which reads the log, and `cyclonedds`, which writes the inputs. Add the `rerun` extra too when passing `log=True` to write side-by-side Rerun recordings: `uv add "nexus-uav[replay,rerun]"`.
 
 ## How it differs from PX4's own replay
 

@@ -61,6 +61,43 @@ _FROM_LOG = "ver_sw"  # the end of the source of a pin the log names
 _MATCH_HOLD_S = 2.0  # wall seconds the run holds for a due sample whose writer no reader has matched
 _DRAIN_S = 0.5  # seconds of the run's time it steps on after the last send, so PX4 takes the final samples
 _EXTRA = "the replay needs the extra nexus-uav[replay], which installs pyulog and cyclonedds"
+SOURCE_LOG_PREFIX = "real/logs"
+"""Entity path prefix under which a replay recording stores its source flight ULog."""
+
+
+class SourceLogRecord:
+    """Record adapter that appends the source ULog beside ``px4_sitl/logs`` in a replay recording.
+
+    Args:
+        ulog: Path to the source flight's ULog file.
+        prefix: Entity path prefix in the Rerun recording; defaults to ``real/logs``.
+    """
+
+    def __init__(self, ulog: str | os.PathLike, *, prefix: str = SOURCE_LOG_PREFIX) -> None:
+        self._ulog = str(ulog)
+        self._prefix = prefix
+
+    def record(
+        self,
+        rrd: str,
+        *,
+        application_id: str,
+        recording_id: str,
+        timeline: str,
+        origin: tuple[float, float, float] | None = None,
+    ) -> None:
+        """Append the source ULog to ``rrd`` on the replay's timeline and origin."""
+        from .runner import append_ulog_to_rrd
+
+        append_ulog_to_rrd(
+            self._ulog,
+            rrd,
+            entity_path_prefix=self._prefix,
+            application_id=application_id,
+            recording_id=recording_id,
+            timeline=timeline,
+            origin=origin,
+        )
 
 
 class Sample(NamedTuple):

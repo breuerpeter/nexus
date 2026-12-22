@@ -233,9 +233,9 @@ def _blueprint(
         rrb.TextLogView(
             origin="/",
             name="Logs",
-            # One pane gathers the sim's log rows and each peer's. The EntityPath column says who wrote
-            # a row: sim/logs/<module>, or a peer's <name>/logs.
-            contents=[f"+ /{root}/logs/**" for root in (ROOT, *_peer_roots())],
+            # One pane gathers the sim's log rows, any replayed real-flight rows, and each peer's.
+            # The EntityPath column says who wrote a row: sim/logs/<module>, real/logs, or <peer>/logs.
+            contents=[f"+ /{root}/logs/**" for root in (ROOT, "real", *_peer_roots())],
             columns=rrb.TextLogColumns(text_log_columns=["entitypath", "loglevel", "body"]),
         )
     ]

@@ -89,6 +89,7 @@ path.
 | `sim/guidance/<name>/waypoints/wp_<i>`, `sim/guidance/<name>/reference` | A guidance's mission: its waypoints and its tracked reference |
 | `sim/model/shapes/…` | The scene: each shape's mesh once, posed from the bodies' histories |
 | `<peer>/logs` | A peer's own rows, under the name of its folder. PX4's flight log, which the peer appends at teardown: `px4_sitl/logs/vehicle` and the rest of what [ulog-rrd](https://github.com/breuerpeter/ulog-rrd) draws in 3D, its text log at `px4_sitl/logs/log`, and each topic as a series under `px4_sitl/logs/timeseries` |
+| `real/logs` | Source flight ULog appended by `nexus_uav.px4.replay` beside `px4_sitl/logs` when `log=True` on the replay timeline and vehicle origin |
 
 ## Custom recording sinks
 
