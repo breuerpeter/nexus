@@ -241,24 +241,26 @@ the run before it flies: docker reports `bind source path does not exist` and th
 4560 + N, streams its offboard link to 14540 + N, sends its gimbal link to 13280 + N, and takes N + 1
 as its MAVLink system id. The run
 picks the lowest instance free on this machine and derives its own addresses from the same number,
-so two runs on one machine take two instances and never collide. A script reads the address of a
-link it opens itself from the run's port map: `sim.ports["offboard"]` holds the offboard link's
-port and PX4's system id, which [`nexus_uav.px4.OffboardClient`](../reference/api/px4.md) takes.
+so two runs on one machine take two instances and never collide. During `sim.start()`, the run binds
+`14540 + N` behind its fault proxy and publishes the proxied UDP client port in
+`sim.ports["offboard"]`, along with PX4's system id. Open
+[`nexus_uav.px4.OffboardClient`](../reference/api/px4.md) with `OffboardClient.connect(sim, ...)` or
+read `sim.ports["offboard"]["port"]` instead of binding `14540 + N` directly.
 
 | Port      | Protocol | Link |
 |-----------|----------|------|
 | 4560 + N  | TCP      | PX4 → nexus, lockstep HIL: sensors in, actuators back |
-| 14540 + N | UDP      | PX4 → a script's `nexus_uav.px4.OffboardClient`, the offboard link `sim.ports["offboard"]` names |
+| 14540 + N | UDP      | PX4 → the run's offboard fault proxy, forwarding to the proxied client port in `sim.ports["offboard"]` |
 | 13280 + N | UDP      | PX4's gimbal manager → the gimbal controller, a MAVLink gimbal device, on a vehicle that carries one |
 | 14550     | UDP      | MAVLink telemetry and commands from PX4 to QGroundControl, every instance, omitted when a vehicle wires a serial line to PX4 |
 | 9876      | gRPC     | Rerun recording, which nexus **serves** and the viewer **connects** to |
 
 When a vehicle wires a serial line to PX4, as a companion computer's, the run mounts a filtered
 `px4-rc.mavlink` over PX4's startup copy. That copy omits the stock UDP ground-station link to
-port 14550. PX4 never opens that link, so zero packets leave it during boot or flight. The offboard
-link on `14540 + N` stays active, and `OffboardClient` on it still sends `MAV_TYPE_GCS` heartbeats
-at 1 Hz. Link-loss tests that expect no ground-station heartbeat must not hold an `OffboardClient`
-open.
+port 14550. PX4 never opens that link, so zero packets leave it during boot or flight. PX4's offboard
+link stays active through the run's fault proxy on `14540 + N`, and `OffboardClient` on the proxied
+port published in `sim.ports["offboard"]` still sends `MAV_TYPE_GCS` heartbeats at 1 Hz. Link-loss
+tests that expect no ground-station heartbeat must not hold an `OffboardClient` open.
 
 PX4 starts up to two serial lines at 3000000 baud, each in the mode and at the data rate of its
 parameter slot: `MAV_1_MODE` and `MAV_1_RATE` for slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for

@@ -349,7 +349,20 @@ class Px4MavlinkController(Component):
         instance, over the User Datagram Protocol (UDP), and PX4's MAVLink system id. A script opens
         ``nexus_uav.px4.OffboardClient`` on it, whether the run started PX4 or it runs elsewhere.
         """
-        return {"offboard": {"protocol": "udp", "port": OFFBOARD_PORT + self.instance, "system_id": self.target_system}}
+        entry: dict[str, object] = {
+            "protocol": "udp",
+            "host": self.ip,
+            "port": OFFBOARD_PORT + self.instance,
+            "system_id": self.target_system,
+            "direction": "push",
+            "instance": self.instance,
+        }
+        peer_host = self._hil_peer_host()
+        if peer_host is not None:
+            entry["peer_host"] = peer_host
+        elif self.ip not in ("", "0.0.0.0", "::"):
+            entry["peer_host"] = self.ip
+        return {"offboard": entry}
 
     def connect(self, links) -> None:
         conn_string = f"tcpin:{self.ip}:{self.port}"
@@ -478,10 +491,8 @@ class Px4MavlinkController(Component):
         cls = type(self).__name__
         return f"{self.name} ({cls})" if self.name and self.name != cls else cls
 
-    def _resolve_battery_host(self) -> str:
-        """Resolve the IPv4 destination for ``BATTERY_STATUS`` datagrams from ``battery_host`` or the HIL peer."""
-        if self.battery_host is not None:
-            return self.battery_host
+    def _hil_peer_host(self) -> str | None:
+        """Return the connected HIL TCP peer's IP address, or ``None`` before the autopilot attaches."""
         peer_sock = getattr(self.mav, "port", None)
         if peer_sock is not None and callable(getattr(peer_sock, "getpeername", None)):
             try:
@@ -491,7 +502,13 @@ class Px4MavlinkController(Component):
                     return host[7:] if host.startswith("::ffff:") else host
             except OSError:
                 pass
-        return "127.0.0.1"
+        return None
+
+    def _resolve_battery_host(self) -> str:
+        """Resolve the IPv4 destination for ``BATTERY_STATUS`` datagrams from ``battery_host`` or the HIL peer."""
+        if self.battery_host is not None:
+            return self.battery_host
+        return self._hil_peer_host() or "127.0.0.1"
 
     def _battery_packets(self, t, owner: str) -> tuple[list[bytes], dict[int, int]] | None:
         """Build MAVLink ``BATTERY_STATUS`` datagrams when wired and due at ``self.battery_rate``."""

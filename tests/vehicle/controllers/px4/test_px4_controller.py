@@ -798,3 +798,34 @@ def test_battery_host_derives_from_hil_peer_socket_and_validates_overrides(link,
     ):
         with pytest.raises(ValueError):
             ctrl.Px4MavlinkController(**bad_kw)
+
+
+def test_offboard_ports_matches_hil_bind_ip_and_narrows_peer_host_on_hil_attach():
+    """``ports()['offboard']`` advertises ``host=self.ip``, omits ``peer_host`` on wildcards until HIL attaches,
+    and reports the connected HIL peer IP once attached.
+    """
+
+    class _RemotePort:
+        def __init__(self, ip: str) -> None:
+            self._ip = ip
+
+        def getpeername(self):
+            return (self._ip, 45601)
+
+    wildcard = ctrl.Px4MavlinkController(instance=2)
+    before = wildcard.ports()["offboard"]
+    assert before["host"] == "0.0.0.0"
+    assert before["port"] == ctrl.OFFBOARD_PORT + 2
+    assert "peer_host" not in before
+
+    # Once a remote autopilot connects over HIL, ports() reports its IP as peer_host.
+    wildcard.mav = types.SimpleNamespace(port=_RemotePort("192.0.2.42"))
+    after = wildcard.ports()["offboard"]
+    assert after["host"] == "0.0.0.0"
+    assert after["peer_host"] == "192.0.2.42"
+
+    # Explicit non-wildcard ip advertises both host and peer_host even before HIL attaches.
+    loopback = ctrl.Px4MavlinkController(ip="127.0.0.1", instance=1)
+    lo_entry = loopback.ports()["offboard"]
+    assert lo_entry["host"] == "127.0.0.1"
+    assert lo_entry["peer_host"] == "127.0.0.1"

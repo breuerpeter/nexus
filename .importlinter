@@ -160,6 +160,8 @@ source_modules =
     nexus_uav._src.config.receipt
     nexus_uav._src.core.cache_root
     nexus_uav._src.core.errors
+    nexus_uav._src.core.locks
+    nexus_uav._src.core.relay
     nexus_uav._src.core.sink
     nexus_uav._src.peers.containers
     nexus_uav._src.peers.instance

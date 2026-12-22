@@ -11,10 +11,21 @@ from __future__ import annotations
 import os
 import tty
 
+from nexus_uav._src.core.relay import _SerialLinkBase
 from nexus_uav._src.peers.relay import LinkFaultRelay
 
 
-class SerialLink:
+def _extract_link_name(line: str) -> str:
+    """Extract the short link name from a USD serial relationship path, preserving multi-segment suffixes."""
+    _, sep, suffix = line.partition(".nexus:serial:")
+    if sep:
+        return suffix
+    if line.startswith("nexus:serial:"):
+        return line.removeprefix("nexus:serial:")
+    return line.rsplit(":", 1)[-1]
+
+
+class SerialLink(_SerialLinkBase):
     """Two pseudo-terminals whose bytes cross over a live relay, standing for one serial line the run owns.
 
     The link's ``name`` is ``serial link <line>``, where ``line`` is the USD property path of the
@@ -28,11 +39,18 @@ class SerialLink:
     Args:
         line: The USD name of the line the link stands for, which names the relay's thread.
         relay: Optional :class:`LinkFaultRelay` to attach; creates a fresh one when omitted.
+        link_name: Optional short link name overriding the suffix parsed from ``line``.
     """
 
-    def __init__(self, line: str, *, relay: LinkFaultRelay | None = None) -> None:
+    def __init__(
+        self,
+        line: str,
+        *,
+        relay: LinkFaultRelay | None = None,
+        link_name: str | None = None,
+    ) -> None:
         self.line = line
-        self.link_name = line.rsplit(":", 1)[-1]
+        self.link_name = _extract_link_name(line) if link_name is None else link_name
         self.name = f"serial link {line}"
         self._masters: list[int] = []
         self._slaves: list[int] = []
