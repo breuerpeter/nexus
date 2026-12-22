@@ -93,10 +93,11 @@ def test_offboard_client_streams_body_rates_and_clamps_thrust() -> None:
     client._thread = threading.Thread(target=client._pump, daemon=True)
     client._thread.start()
     try:
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and len(conn.mav.att_targets) < 2:
+        # Idle keepalive streams at ~50 Hz: expect at least 4 pump resends within 0.2 s.
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline and len(conn.mav.att_targets) < 5:
             time.sleep(0.01)
-        assert len(conn.mav.att_targets) >= 2
+        assert len(conn.mav.att_targets) >= 5
         _boot_ms, sysid, compid, mask, quat, rr, pr, yr, thrust = conn.mav.att_targets[-1]
         assert (sysid, compid) == (1, 1)
         assert mask == mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE
@@ -116,9 +117,9 @@ def test_offboard_client_streams_body_rates_and_clamps_thrust() -> None:
 
 
 @pytest.mark.parametrize("field", ["roll_rate", "pitch_rate", "yaw_rate", "thrust"])
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
-def test_set_body_rates_rejects_non_finite_without_mutating_state(field: str, bad_value: float) -> None:
-    """Non-finite rates or thrust raise ``ValueError`` before changing ``_body_rates`` or sending."""
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40])
+def test_set_body_rates_rejects_non_finite_or_overflow_without_mutating_state(field: str, bad_value: float) -> None:
+    """Non-finite or float32-overflowing rates or thrust raise ``ValueError`` before mutating state or sending."""
     client, conn = _connected_client()
     base = {"roll_rate": 0.2, "pitch_rate": -0.1, "yaw_rate": 0.3, "thrust": 0.45}
 
@@ -161,11 +162,15 @@ def test_set_body_rates_rejects_bool_without_mutating_state(field: str, bad_valu
     assert len(conn.mav.att_targets) == sent_before
 
 
-def test_close_clears_target_ids_and_body_rates_across_reopen() -> None:
-    """Closing the client clears target ids and active body rates so reopening never resends prior thrust."""
+def test_close_clears_target_ids_body_rates_and_pending_requests_across_reopen() -> None:
+    """Closing the client clears target ids, active streams, and pending flight requests across reopen."""
     client, conn = _connected_client()
     assert client.connected
     client.set_body_rates(roll_rate=0.2, pitch_rate=-0.1, yaw_rate=0.0, thrust=0.9)
+    client.set_mode("Offboard")
+    client.arm()
+    client._want_upload = True
+    client._want_restart = True
     assert len(conn.mav.att_targets) == 1
 
     client.close()
@@ -174,18 +179,29 @@ def test_close_clears_target_ids_and_body_rates_across_reopen() -> None:
     assert client._compid is None
     assert client._mav is None
     assert client._body_rates is None
+    assert client._rc is None
+    assert client._want_mode is None
+    assert client._want_arm is False
+    assert client._arm_gesture is False
+    assert client._want_upload is False
+    assert client._want_restart is False
+    assert client._mode_ack_seq == 0
+    assert client._last_mode_ack_hb == 0
 
-    # Reopening on a fresh connection without a new command streams zero stale SET_ATTITUDE_TARGET packets.
+    # Reopening on a fresh connection in another mode sends zero stale body rates or flight commands.
     conn2 = _FakeConn()
     client._stop.clear()
     client._mav = conn2
     client._sysid = 1
     client._compid = 1
+    client._mode = "Position"
+    client._rel_alt = 0.0
     client._thread = threading.Thread(target=client._pump, daemon=True)
     client._thread.start()
     try:
         time.sleep(0.08)
         assert not conn2.mav.att_targets
+        assert not conn2.mav.commands
     finally:
         client.close()
 
@@ -375,21 +391,61 @@ def test_set_mode_confirmation_does_not_clobber_newer_request() -> None:
     assert conn.mav.commands[-1][6] == 3  # PX4 sub-mode loiter (Hold)
 
 
-def test_mode_cancellation_before_fresh_heartbeat_sends_replacement_instead_of_clearing() -> None:
-    """Cancelling back to the prior mode before a fresh heartbeat sends the replacement mode instead of clearing."""
+class _FakeMsg:
+    def __init__(self, msg_type: str, *, src_sys: int = 1, src_comp: int = 1, **attrs) -> None:
+        self._type = msg_type
+        self._src_sys = src_sys
+        self._src_comp = src_comp
+        for key, value in attrs.items():
+            setattr(self, key, value)
+
+    def get_type(self) -> str:
+        return self._type
+
+    def get_srcSystem(self) -> int:
+        return self._src_sys
+
+    def get_srcComponent(self) -> int:
+        return self._src_comp
+
+
+def _heartbeat(mode_name: str, *, armed: bool = False, src_sys: int = 1) -> _FakeMsg:
+    from pymavlink import mavutil
+
+    main_name, sub = px4mod._MODES[mode_name]
+    custom_mode = (px4mod._PX4_MAIN[main_name] << 16) | (sub << 24)
+    base_mode = mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED if armed else 0
+    return _FakeMsg("HEARTBEAT", src_sys=src_sys, base_mode=base_mode, custom_mode=custom_mode)
+
+
+def _mode_ack(result: int, *, src_sys: int = 1, src_comp: int = 1) -> _FakeMsg:
+    from pymavlink import mavutil
+
+    return _FakeMsg(
+        "COMMAND_ACK",
+        src_sys=src_sys,
+        src_comp=src_comp,
+        command=mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+        result=result,
+    )
+
+
+def test_mode_cancellation_before_ack_and_heartbeat_sends_replacement_instead_of_clearing() -> None:
+    """Cancelling back to the prior mode sends the replacement and waits for both replies plus a fresh heartbeat."""
+    from pymavlink import mavutil
+
     client, conn = _connected_client()
     state = px4mod._RequestState()
-    client._mode = "Hold"
-    client._hb_seq = 5
+    client._on_msg(_heartbeat("Hold"))
 
-    # Request Offboard -> command goes out immediately at hb_seq 5.
+    # Request Offboard -> command goes out right away.
     client.set_mode("Offboard")
     client._service_requests(10.0, state)
     assert len(conn.mav.commands) == 1
     assert conn.mav.commands[-1][5] == 6  # OFFBOARD
 
-    # Cancel back to Hold before a fresh heartbeat arrives: cached _mode is still "Hold", so stale telemetry
-    # must not clear the cancellation; Hold must go on the wire right away to override the in-flight Offboard.
+    # Cancel back to Hold before Offboard confirms: stale cached _mode ("Hold") must not clear it;
+    # Hold goes on the wire right away to override the in-flight Offboard.
     client.set_mode("Hold")
     client._service_requests(10.1, state)
     assert len(conn.mav.commands) == 2
@@ -397,14 +453,63 @@ def test_mode_cancellation_before_fresh_heartbeat_sends_replacement_instead_of_c
     assert conn.mav.commands[-1][6] == 3  # PX4 sub-mode loiter (Hold)
     assert client._want_mode == "Hold"
 
-    # Another poll before a fresh heartbeat keeps _want_mode pending without spamming Hold.
+    # Both commands get accepted replies, then a fresh Hold heartbeat arrives -> clears cleanly.
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    # Before a heartbeat newer than the second reply arrives, keep pending.
     client._service_requests(10.15, state)
     assert client._want_mode == "Hold"
     assert len(conn.mav.commands) == 2
 
-    # A fresh heartbeat confirming Hold clears _want_mode cleanly.
-    client._hb_seq = 6
+    client._on_msg(_heartbeat("Hold"))
     client._service_requests(10.2, state)
+    assert client._want_mode is None
+
+
+def test_mode_cancellation_survives_delayed_heartbeat_and_lost_replacement() -> None:
+    """A delayed pre-override heartbeat can't clear a lost replacement mode command."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client._on_msg(_heartbeat("Hold"))
+
+    # Switch to Offboard, then cancel back to Hold right away; suppose the Hold packet drops.
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    client.set_mode("Hold")
+    client._service_requests(10.1, state)
+    assert len(conn.mav.commands) == 2
+
+    # PX4 processes Offboard (sending reply #1) while a delayed pre-Offboard HEARTBEAT(Hold) arrives.
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(10.2, state)
+    assert client._want_mode == "Hold"
+
+    # After 1 s cooldown the pump retries Hold.
+    client._service_requests(11.2, state)
+    assert len(conn.mav.commands) == 3
+    assert conn.mav.commands[-1][5] == 4
+    assert conn.mav.commands[-1][6] == 3
+
+    # IN_PROGRESS and rejected replies must not clear the conflict even with a Hold heartbeat.
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_IN_PROGRESS))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(11.3, state)
+    assert client._want_mode == "Hold"
+
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(11.4, state)
+    assert client._want_mode == "Hold"
+
+    # A second retry succeeds and a fresh Hold heartbeat arrives -> clears.
+    client._service_requests(12.3, state)
+    assert len(conn.mav.commands) == 4
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(12.4, state)
     assert client._want_mode is None
 
 

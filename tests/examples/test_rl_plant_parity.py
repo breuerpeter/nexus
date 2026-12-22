@@ -138,6 +138,8 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
     from isaaclab_tasks.utils import load_cfg_from_registry
 
     quad_task = "Nexus-Quad-GoTo-Direct-v0"
+    spec = gym.spec(quad_task)
+    assert spec.id == quad_task
 
     def _forbid(*args, **kwargs):
         raise AssertionError("Catalog.fetch_vehicle must not run at config import or load time")
@@ -147,8 +149,6 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
         import nexus_rl.tasks.direct.goto.config.quad as quad_mod
 
         importlib.reload(quad_mod)
-        spec = gym.spec(quad_task)
-        assert spec.id == quad_task
         cfg = load_cfg_from_registry(quad_task, "env_cfg_entry_point")
         ppo_cfg = load_cfg_from_registry(quad_task, "rsl_rl_cfg_entry_point")
         assert cfg.scene.robot.spawn.usd_path == ""

@@ -26,7 +26,7 @@ import struct
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -89,12 +89,19 @@ class _RequestState:
 
     last_mode: float = 0.0
     last_mode_name: str | None = None  # mode name last put on the wire; a new mode goes out without waiting
-    conflict_hb: int = -1  # heartbeat sequence when a replacement mode overrode a different in-flight mode
+    mode_cmd_times: list[float] = field(default_factory=list)  # recent DO_SET_MODE send times while unconfirmed
+    conflict_ack_target: int = 0  # target _mode_ack_seq required after overriding an unconfirmed mode
     last_arm: float = 0.0
     last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
     last_restart: float = 0.0  # when MISSION_SET_CURRENT last went out, starting a mission
     gesture_since: float = 0.0  # when the current stick phase started; 0.0 = nothing held yet
     gesture_held: bool = False  # True = streaming the gesture, False = streaming neutral
+
+
+# Largest finite 32-bit float value accepted by MAVLink float wire fields.
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+# Window over which earlier unconfirmed DO_SET_MODE commands can still be in flight.
+_MODE_IN_FLIGHT_WINDOW_S = 5.0
 
 
 # Spherical-earth radius for the local tangent-plane conversion [m].
@@ -181,6 +188,9 @@ class OffboardClient:
         self._armed = False
         self._mode = ""
         self._hb_seq = 0  # count of target-system HEARTBEAT messages received
+        self._mode_ack_seq = 0  # count of final COMMAND_ACK replies for MAV_CMD_DO_SET_MODE
+        self._last_mode_ack_hb = 0  # _hb_seq when the most recent mode COMMAND_ACK arrived
+        self._last_mode_ack_ok = False  # whether the most recent mode COMMAND_ACK succeeded
         self._landed = "UNKNOWN"
         self._rel_alt: float | None = None
         self._lat: float | None = None  # deg, from GLOBAL_POSITION_INT
@@ -322,6 +332,14 @@ class OffboardClient:
             self._last_rates_sent = -math.inf
             self._rc = None
             self._hb_seq = 0
+            self._mode_ack_seq = 0
+            self._last_mode_ack_hb = 0
+            self._last_mode_ack_ok = False
+            self._want_mode = None
+            self._want_arm = False
+            self._arm_gesture = False
+            self._want_upload = False
+            self._want_restart = False
 
     # ---- background pump: heartbeat + RC streaming + request service + telemetry cache ----
     def _send_body_rates_locked(self, rates: tuple[float, float, float, float], ts: float) -> bool:
@@ -400,17 +418,31 @@ class OffboardClient:
             state.last_restart = now
         with self._lock:
             want_mode = self._want_mode
-        if want_mode is not None:
+        if want_mode is None:
+            state.last_mode_name = None
+            state.mode_cmd_times.clear()
+            state.conflict_ack_target = 0
+        else:
             mode_matches_cmd = state.last_mode_name is None or state.last_mode_name == want_mode
-            fresh_after_conflict = state.conflict_hb < 0 or self._hb_seq > state.conflict_hb
-            if self._mode == want_mode and mode_matches_cmd and fresh_after_conflict:
+            conflict_settled = state.conflict_ack_target == 0 or (
+                self._mode_ack_seq >= state.conflict_ack_target
+                and self._last_mode_ack_ok
+                and self._hb_seq > self._last_mode_ack_hb
+            )
+            if self._mode == want_mode and mode_matches_cmd and conflict_settled:
                 with self._lock:
                     if self._want_mode == want_mode:
                         self._want_mode = None  # confirmed: stop commanding it
                 state.last_mode_name = None
-                state.conflict_hb = -1
+                state.mode_cmd_times.clear()
+                state.conflict_ack_target = 0
             elif want_mode != state.last_mode_name or now - state.last_mode > 1.0:
-                replacing_conflict = state.last_mode_name is not None and state.last_mode_name != want_mode
+                if state.last_mode_name is None:
+                    state.mode_cmd_times.clear()
+                    state.conflict_ack_target = 0
+                elif state.last_mode_name != want_mode:
+                    in_flight = max(1, sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S))
+                    state.conflict_ack_target = max(state.conflict_ack_target, self._mode_ack_seq + in_flight + 1)
                 main_name, sub = _MODES[want_mode]
                 self._cmd(
                     mavutil.mavlink.MAV_CMD_DO_SET_MODE,
@@ -420,8 +452,8 @@ class OffboardClient:
                 )
                 state.last_mode = now
                 state.last_mode_name = want_mode
-                if replacing_conflict:
-                    state.conflict_hb = self._hb_seq
+                state.mode_cmd_times = [ts for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S]
+                state.mode_cmd_times.append(now)
         if not self._want_arm:
             return
         if self._armed:
@@ -510,6 +542,16 @@ class OffboardClient:
                 self._battery_current = msg.current_battery / 100.0
             if msg.battery_remaining >= 0:
                 self._battery_remaining = msg.battery_remaining / 100.0
+        elif (
+            t == "COMMAND_ACK"
+            and msg.get_srcSystem() == self._system_id
+            and (self._compid is None or msg.get_srcComponent() == self._compid)
+            and msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE
+            and msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS
+        ):
+            self._mode_ack_seq += 1
+            self._last_mode_ack_hb = self._hb_seq
+            self._last_mode_ack_ok = msg.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
         elif t == "STATUSTEXT":
             txt = msg.text if isinstance(msg.text, str) else msg.text.decode(errors="ignore")
             if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
@@ -728,7 +770,7 @@ class OffboardClient:
             thrust: Normalized collective thrust in ``[0, 1]``.
 
         Raises:
-            ValueError: If any body rate or thrust is a bool or non-finite.
+            ValueError: If any body rate or thrust is a bool, non-finite, or outside 32-bit float range.
         """
         values: list[float] = []
         for name, raw in (
@@ -740,8 +782,8 @@ class OffboardClient:
             if isinstance(raw, (bool, np.bool_)):
                 raise ValueError(f"{name} must be a finite number, not bool: {raw!r}")
             value = float(raw)
-            if not math.isfinite(value):
-                raise ValueError(f"{name} must be finite, got {value!r}")
+            if not math.isfinite(value) or abs(value) > _FLOAT32_MAX:
+                raise ValueError(f"{name} must be a finite 32-bit float, got {value!r}")
             values.append(value)
         rr, pr, yr, thr = values
         rates = (rr, pr, yr, max(0.0, min(1.0, thr)))
