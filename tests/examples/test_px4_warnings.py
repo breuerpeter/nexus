@@ -124,3 +124,9 @@ def test_every_other_sim_warning_still_gates(tmp_path):
     assert px4_warnings(_write(tmp_path, log)) == [
         "WARN  [health] Preflight Fail: Strong magnetic interference",
     ]
+
+
+def test_empty_log_cleanup_warning_is_forgiven(tmp_path):
+    """The gate forgives PX4's empty-cleanup notice on a fresh run directory when host disk space is low."""
+    log = "WARN  [logger] No log directories found to clean up\n"
+    assert px4_warnings(_write(tmp_path, log)) == []

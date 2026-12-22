@@ -361,17 +361,21 @@ class CtbrPolicyOffboard:
         return (roll_rate, pitch_rate, yaw_rate, thrust)
 
 
+GoalSpec = Sequence[float] | np.ndarray | Callable[[float | None, Any], Sequence[float] | np.ndarray]
+
+
 def fly_policy_offboard(
     sim: Any,
     client: Any,
     driver: CtbrPolicyOffboard,
-    goal_w: Sequence[float] | np.ndarray,
+    goal_w: GoalSpec,
     *,
     duration_s: float,
     policy_dt: float = 0.02,
     prestream_s: float = 0.5,
     offboard_timeout_s: float = 5.0,
     exit_mode: str | None = "Hold",
+    expected_initial_mode: str | None = None,
     state_path: str | None = None,
 ) -> list[tuple[float, float, float, float]]:
     """Pre-stream CTBR setpoints, confirm PX4 Offboard mode, and step ``driver`` for ``duration_s``.
@@ -391,13 +395,17 @@ def fly_policy_offboard(
         client: :class:`~nexus_uav.px4.OffboardClient` exposing ``set_body_rates``, ``set_mode``,
             ``mode``, and ``stop_body_rates``.
         driver: Stateful :class:`CtbrPolicyOffboard` instance.
-        goal_w: Target world position in meters.
+        goal_w: Fixed target world position in meters, or a callable ``(elapsed_s, estimate) -> goal``
+            receiving ``elapsed_s=None`` during pre-stream and entry wait and active flight elapsed
+            sim seconds (``>= 0``) during active flight. Exit waits hold the last active goal.
         duration_s: Active Offboard flight duration in sim seconds.
         policy_dt: Policy step interval in sim seconds.
         prestream_s: Sim seconds to pre-stream before requesting Offboard mode.
         offboard_timeout_s: Sim-time budget for PX4 to confirm Offboard entry and exit modes.
         exit_mode: Known non-Offboard PX4 flight mode requested before stopping the rate stream on exit, or
             ``None`` to stay in Offboard after flight.
+        expected_initial_mode: Known PX4 flight mode required before and throughout pre-stream before
+            requesting Offboard, or ``None`` to accept whatever mode PX4 reports at entry.
         state_path: Registered estimator ``estimate`` signal path; defaults to the run's single
             ``vehicle/estimators/*/estimate`` signal.
 
@@ -407,8 +415,11 @@ def fly_policy_offboard(
     Raises:
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
         ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
-            name, two or more estimators match, or ``state_path`` isn't a registered estimator signal.
-        RuntimeError: If PX4 leaves Offboard mode during active flight.
+            name, ``expected_initial_mode`` isn't a known PX4 mode name, two or more estimators match, or
+            ``state_path`` isn't a registered estimator signal.
+        RuntimeError: If PX4 leaves ``expected_initial_mode`` before Offboard entry, leaves Offboard mode
+            during active flight, or enters an unexpected mode while waiting for Offboard entry or
+            ``exit_mode``.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
     """
@@ -426,43 +437,98 @@ def fly_policy_offboard(
         raise ValueError(f"offboard_timeout_s must be finite and positive, got {offboard_timeout_s!r}")
     if exit_mode is not None and (not isinstance(exit_mode, str) or exit_mode not in _EXIT_MODES):
         raise ValueError(f"invalid exit_mode {exit_mode!r}; known non-Offboard modes: {sorted(_EXIT_MODES)}")
+    if expected_initial_mode is not None and (
+        not isinstance(expected_initial_mode, str) or expected_initial_mode not in _KNOWN_MODES
+    ):
+        raise ValueError(
+            f"invalid expected_initial_mode {expected_initial_mode!r}; known modes: {sorted(_KNOWN_MODES)}"
+        )
 
     path = _resolve_estimate_path(sim, state_path)
     commands: list[tuple[float, float, float, float]] = []
-    initial_mode = client.mode()
+    initial_mode = expected_initial_mode if expected_initial_mode is not None else client.mode()
     offboard_requested = False
     offboard_entered = False
     exit_requested = False
     exit_confirmed = False
     mode_lost = False
     sim_ended = False
+    goal_fn = goal_w if callable(goal_w) else None
+    last_goal: Sequence[float] | np.ndarray | None = None if goal_fn is not None else goal_w
+
+    def _goal_for(elapsed_s: float | None, estimate: Any) -> Sequence[float] | np.ndarray:
+        nonlocal last_goal
+        if goal_fn is None:
+            assert last_goal is not None
+            return last_goal
+        resolved = goal_fn(elapsed_s, estimate)
+        last_goal = resolved
+        return resolved
 
     driver.reset()
     try:
+        if expected_initial_mode is not None and client.mode() != expected_initial_mode:
+            mode_lost = True
+            raise RuntimeError(
+                f"PX4 entered unexpected mode {client.mode()!r} before pre-stream (expected {expected_initial_mode!r})"
+            )
         pre_start = float(sim.time)
         pre_end = pre_start + pre
         deadline = pre_start + dt
         while float(sim.time) < pre_end - 1e-9:
-            commands.append(driver.step(sim.read(path), goal_w, client))
+            if expected_initial_mode is not None and client.mode() != expected_initial_mode:
+                mode_lost = True
+                raise RuntimeError(
+                    f"PX4 entered unexpected mode {client.mode()!r} during pre-stream "
+                    f"(expected {expected_initial_mode!r})"
+                )
+            est = sim.read(path)
+            commands.append(driver.step(est, _goal_for(None, est), client))
             if not _advance_step(sim, min(deadline, pre_end)):
                 sim_ended = True
+                if expected_initial_mode is not None and client.mode() != expected_initial_mode:
+                    mode_lost = True
+                    raise RuntimeError(
+                        f"PX4 entered unexpected mode {client.mode()!r} during pre-stream "
+                        f"(expected {expected_initial_mode!r})"
+                    )
                 return commands
             deadline = _next_deadline(pre_start, float(sim.time), dt)
-        initial_mode = client.mode()
+        if expected_initial_mode is not None:
+            live_mode = client.mode()
+            if live_mode != expected_initial_mode:
+                mode_lost = True
+                raise RuntimeError(
+                    f"PX4 entered unexpected mode {live_mode!r} during pre-stream (expected {expected_initial_mode!r})"
+                )
+            initial_mode = expected_initial_mode
+        else:
+            initial_mode = client.mode()
         client.set_mode("Offboard")
         offboard_requested = True
         if not _mode_settled(client, "Offboard"):
             wait_start = float(sim.time)
             deadline = wait_start + dt
             while not _mode_settled(client, "Offboard"):
+                live_mode = client.mode()
+                if live_mode not in (initial_mode, "Offboard"):
+                    mode_lost = True
+                    _cancel_mode(client)
+                    raise RuntimeError(f"PX4 entered unexpected mode {live_mode!r} while waiting for Offboard mode")
                 if float(sim.time) - wait_start >= timeout - 1e-9:
                     raise TimeoutError(
-                        f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={client.mode()!r})"
+                        f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={live_mode!r})"
                     )
-                commands.append(driver.step(sim.read(path), goal_w, client))
+                est = sim.read(path)
+                commands.append(driver.step(est, _goal_for(None, est), client))
                 target_t = min(deadline, wait_start + timeout)
                 if not _advance_step(sim, target_t):
                     sim_ended = True
+                    live_mode = client.mode()
+                    if live_mode not in (initial_mode, "Offboard"):
+                        mode_lost = True
+                        _cancel_mode(client)
+                        raise RuntimeError(f"PX4 entered unexpected mode {live_mode!r} while waiting for Offboard mode")
                     return commands
                 deadline = _next_deadline(wait_start, float(sim.time), dt)
         offboard_entered = True
@@ -475,7 +541,9 @@ def fly_policy_offboard(
             if client.mode() != "Offboard":
                 mode_lost = True
                 raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
-            commands.append(driver.step(sim.read(path), goal_w, client))
+            est = sim.read(path)
+            elapsed = max(0.0, float(sim.time) - flight_start)
+            commands.append(driver.step(est, _goal_for(elapsed, est), client))
             if not _advance_step(sim, min(deadline, flight_end)):
                 sim_ended = True
                 break
@@ -490,17 +558,33 @@ def fly_policy_offboard(
                 exit_start = float(sim.time)
                 deadline = exit_start + dt
                 while not _mode_settled(client, exit_mode):
+                    live_mode = client.mode()
+                    if live_mode not in ("Offboard", exit_mode):
+                        mode_lost = True
+                        _cancel_mode(client)
+                        raise RuntimeError(
+                            f"PX4 entered unexpected mode {live_mode!r} while waiting for exit mode {exit_mode!r}"
+                        )
                     if float(sim.time) - exit_start >= timeout - 1e-9:
                         _cancel_mode(client)
                         exit_confirmed = True  # timed out already; finally only stops rates
                         raise TimeoutError(
                             f"PX4 didn't confirm exit mode {exit_mode!r} within {timeout}s of sim time "
-                            f"(mode={client.mode()!r})"
+                            f"(mode={live_mode!r})"
                         )
-                    commands.append(driver.step(sim.read(path), goal_w, client))
+                    est = sim.read(path)
+                    exit_goal = last_goal if last_goal is not None else _goal_for(None, est)
+                    commands.append(driver.step(est, exit_goal, client))
                     target_t = min(deadline, exit_start + timeout)
                     if not _advance_step(sim, target_t):
                         sim_ended = True
+                        live_mode = client.mode()
+                        if live_mode not in ("Offboard", exit_mode):
+                            mode_lost = True
+                            _cancel_mode(client)
+                            raise RuntimeError(
+                                f"PX4 entered unexpected mode {live_mode!r} while waiting for exit mode {exit_mode!r}"
+                            )
                         break
                     deadline = _next_deadline(exit_start, float(sim.time), dt)
             if not sim_ended:
