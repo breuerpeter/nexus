@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.17.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.16.0...nexus-uav-v0.17.0) (2026-12-22)
+
+
+### Features
+
+* **companion:** add CompanionFake, macOS arm64 lock, and stream polish ([#530](https://github.com/breuerpeter/nexus/issues/530)) ([8161dfc](https://github.com/breuerpeter/nexus/commit/8161dfc162433ba75f703ec633647fe8c85f2c3e))
+* **companion:** add generic MAVLink router and RTSP camera companion peer ([#526](https://github.com/breuerpeter/nexus/issues/526)) ([1b0edc9](https://github.com/breuerpeter/nexus/commit/1b0edc9b921ab8b6671fc953b660d4b77cd893c5))
+* **examples:** add px4_policy CTBR offboard demo on quad ([#529](https://github.com/breuerpeter/nexus/issues/529)) ([b7095c8](https://github.com/breuerpeter/nexus/commit/b7095c84eeaf8c783f4d5c31784289c20edffea2))
+* **px4:** add native host ProcessPeer backend for Px4Sitl ([#528](https://github.com/breuerpeter/nexus/issues/528)) ([99fccb7](https://github.com/breuerpeter/nexus/commit/99fccb752336e7f1096d24756cf552c7320d1cf3))
+
 ## [0.16.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.15.0...nexus-uav-v0.16.0) (2026-12-22)
 
 
