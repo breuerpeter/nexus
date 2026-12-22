@@ -198,13 +198,13 @@ class "NexusDragAPI" (
 )
 {
     float3 nexus:linearDrag = (0, 0, 0) (
-        doc = """Linear drag coefficient along each body axis: opposes body-frame velocity as `-linearDrag * v_body`.
+        doc = """Linear drag coefficient along each body axis `i` in `{x, y, z}`: opposes body-frame velocity component-wise as `-linearDrag_i * v_i`.
 
         Range: [0, inf)
         Units: N·s/m"""
     )
     float3 nexus:dragArea = (0, 0, 0) (
-        doc = """Effective quadratic drag area (drag coefficient times projected area) along each body axis: opposes body-frame velocity as `-0.5 * rho * dragArea * |v_body| * v_body` at standard sea-level air density `1.225 kg/m³`.
+        doc = """Effective quadratic drag area (drag coefficient times projected area) along each body axis `i` in `{x, y, z}`: opposes body-frame velocity component-wise as `-0.5 * rho * dragArea_i * |v_i| * v_i` at standard sea-level air density `1.225 kg/m³`.
 
         Range: [0, inf)
         Units: m²"""

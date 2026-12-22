@@ -19,11 +19,13 @@ from pxr import Gf, Usd, UsdGeom, UsdPhysics
 from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.build.assembly import build_loop
 from nexus_uav._src.build.components import resolve_components
+from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.physics.physics import NewtonPhysics
 from nexus_uav._src.physics.vehicle import VehicleUsd
 from nexus_uav._src.usd.reader import read_declarations
 from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY, AirframeDrag, airframe_drag_force
+from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import hover_joint_velocities, quat_to_R
 from tests.usd import sensor_vehicle as sv
 from tests.vehicle import quad
@@ -338,3 +340,77 @@ def test_usd_schema_resolution_and_parameter_validation(tmp_path):
     sc_stage.GetRootLayer().Save()
     with pytest.raises(ValueError, match="Xformable"):
         read_declarations(bad_scope)
+
+
+def test_non_rigid_prim_and_scene_body_sharing_suffix_are_rejected(tmp_path):
+    """Non-rigid declaring prims fail in ``from_usd``, and scene bodies sharing a path suffix are never bound."""
+    # Vehicle has a non-rigid /Vehicle/body Xform holding a rigid /Vehicle/body/body_frd; scene has /World/Crate/body.
+    vehicle_usd = tmp_path / "nested_body.usda"
+    stage = Usd.Stage.CreateNew(str(vehicle_usd))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    root = UsdGeom.Xform.Define(stage, "/Vehicle").GetPrim()
+    stage.SetDefaultPrim(root)
+    UsdPhysics.ArticulationRootAPI.Apply(root)
+    parent = UsdGeom.Xform.Define(stage, "/Vehicle/body").GetPrim()
+    parent.ApplyAPI("NexusDragAPI")
+    parent.GetAttribute("nexus:dragArea").Set(Gf.Vec3f(0.2, 0.2, 0.2))
+    child = UsdGeom.Cube.Define(stage, "/Vehicle/body/body_frd").GetPrim()
+    UsdPhysics.RigidBodyAPI.Apply(child)
+    UsdPhysics.MassAPI.Apply(child).GetMassAttr().Set(2.0)
+    stage.GetRootLayer().Save()
+
+    builder = newton.ModelBuilder()
+    builder.gravity = (0.0, 0.0, 0.0)
+    crate = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.05), label="/World/Crate/body")
+    builder.add_articulation([builder.add_joint_free(crate)])
+    airframe = builder.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label="/Vehicle/body/body_frd")
+    builder.add_articulation([builder.add_joint_free(airframe)])
+    model = builder.finalize(device="cpu")
+
+    # Direct construction refuses to bind /World/Crate/body via path-suffix fallback.
+    with pytest.raises(ValueError, match="no rigid body of that path"):
+        AirframeDrag(model, "/Vehicle/body", drag_area=(0.2, 0.2, 0.2))
+
+    # from_usd also rejects the non-rigid declaring prim before matching.
+    ctx = BuildContext(stage=Usd.Stage.Open(str(vehicle_usd)), model=model, num_envs=1).for_prim("/Vehicle/body")
+    with pytest.raises(ValueError, match="RigidBodyAPI"):
+        AirframeDrag.from_usd(ctx, {"linear_drag": (0.0, 0.0, 0.0), "drag_area": (0.2, 0.2, 0.2)})
+
+    # A rigid body with rigidBodyEnabled set to false also fails in from_usd.
+    disabled_usd = _author_free_body(tmp_path / "disabled_body.usda")
+    dstage = Usd.Stage.Open(str(disabled_usd))
+    dbody = dstage.GetPrimAtPath("/Vehicle/body")
+    dbody.ApplyAPI("NexusDragAPI")
+    UsdPhysics.RigidBodyAPI(dbody).CreateRigidBodyEnabledAttr(False)
+    dstage.GetRootLayer().Save()
+    dctx = BuildContext(stage=Usd.Stage.Open(str(disabled_usd)), model=model, num_envs=1).for_prim("/Vehicle/body")
+    with pytest.raises(ValueError, match="rigidBodyEnabled"):
+        AirframeDrag.from_usd(dctx, {"linear_drag": (0.0, 0.0, 0.0), "drag_area": (0.2, 0.2, 0.2)})
+
+    # When /Vehicle/body is a real rigid body alongside scene bodies /World/Crate/body and /World/Vehicle/body,
+    # only /Vehicle/body receives the drag wrench.
+    mixed = newton.ModelBuilder()
+    mixed.gravity = (0.0, 0.0, 0.0)
+    for label in ("/World/Crate/body", "/World/Vehicle/body", "/Vehicle/body"):
+        link = mixed.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        mixed.add_articulation([mixed.add_joint_free(link)])
+    mixed_model = mixed.finalize(device="cpu")
+    state = mixed_model.state()
+    state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1)))
+    state.body_qd.assign(np.tile(np.array([5.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)))
+    state.body_f.zero_()
+    AirframeDrag(mixed_model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0)).add(state)
+    forces = state.body_f.numpy()
+    np.testing.assert_array_equal(forces[0], np.zeros(6))
+    np.testing.assert_array_equal(forces[1], np.zeros(6))
+    np.testing.assert_allclose(forces[2, :3], [-5.0, 0.0, 0.0], rtol=1e-6)
+
+
+def test_rotor_propulsion_rejects_nexus_drag_api(tmp_path):
+    """``RotorPropulsion`` refuses a vehicle declaring ``NexusDragAPI`` instead of silently omitting drag."""
+    base = quad.author(tmp_path / "quad.usda")
+    composed = _author_drag_overlay(tmp_path / "quad_drag.usda", base, drag_area=(0.3, 0.3, 0.5))
+    phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(composed)}), cfg=_FREE_CFG, use_mujoco_cpu=False)
+    with pytest.raises(ValueError, match="NexusDragAPI"):
+        RotorPropulsion(phys.model, composed)

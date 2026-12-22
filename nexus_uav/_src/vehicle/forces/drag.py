@@ -6,9 +6,9 @@ rotates the body's world linear velocity into body axes, computes the opposing l
 drag force via :func:`airframe_drag_force`, rotates that force back to the world frame, and adds it
 into ``state.body_f`` at the body's center of mass across all ``num_envs`` copies.
 
-The drag law in body axes is component-wise:
+The drag law in body axes is component-wise along each axis ``i`` in ``{x, y, z}``:
 
-    F_b = -linear_drag * v_b - 0.5 * air_density * drag_area * |v_b| * v_b
+    F_i = -linear_drag_i * v_i - 0.5 * air_density * drag_area_i * |v_i| * v_i
 
 where ``linear_drag`` is in N·s/m, ``drag_area`` is the effective drag area ``C_d * A`` in m²,
 and ``air_density`` defaults to standard sea-level air density, ``1.225`` kg/m³.
@@ -17,6 +17,7 @@ and ``air_density`` defaults to standard sea-level air density, ``1.225`` kg/m³
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -24,7 +25,7 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
+from nexus_uav._src.vehicle.rotors import _order_by_world
 
 STANDARD_AIR_DENSITY = 1.225  # kg/m^3 at standard sea level
 
@@ -107,16 +108,50 @@ def _check_air_density(path: str, air_density: Any) -> float:
     return rho
 
 
+def _match_vehicle_bodies(candidates: Sequence[tuple[int, str]], target: str) -> list[int]:
+    """Match ``target`` or genuine vehicle-root clones, never arbitrary scene-body path suffixes.
+
+    Prefers exact path matches (for example ``/Vehicle/body`` in single- or replicated-world
+    models). When no exact match exists, matches prefixed or renamed-root vehicle clones such as
+    ``/env_0/Vehicle/body`` or ``/World/Vehicle_0/body``, while refusing unrelated prefixes such as
+    ``/World/Crate/body``.
+    """
+    exact = [i for i, label in candidates if label == target]
+    if exact:
+        return exact
+    target_parts = tuple(p for p in target.split("/") if p)
+    if not target_parts:
+        return []
+    depth = len(target_parts)
+    root, rest = target_parts[0], target_parts[1:]
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    matched: list[int] = []
+    for i, label in candidates:
+        parts = tuple(p for p in label.split("/") if p)
+        root_pos = len(parts) - depth
+        if (
+            root_pos >= 0
+            and parts[root_pos + 1 :] == rest
+            and (parts[root_pos] == root or clone_root.match(parts[root_pos]))
+        ):
+            matched.append(i)
+    return matched
+
+
 def _body_indices(model: Any, path: str, *, num_envs: int | None = None) -> np.ndarray:
     """Find every environment copy of the rigid body at ``path`` in ``model``."""
     if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
         raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
     labels = [str(label) for label in model.body_label]
     world_count = max(int(getattr(model, "world_count", 1)), 1)
-    matched = _match_labels(labels, path, world_count)
+    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    if body_worlds is not None and world_count > 1:
+        candidates = [(i, label) for i, label in enumerate(labels) if int(body_worlds[i]) >= 0]
+    else:
+        candidates = list(enumerate(labels))
+    matched = _match_vehicle_bodies(candidates, path)
     if not matched:
         raise ValueError(f"{path}: the model has no rigid body of that path; NexusDragAPI applies to a rigid body prim")
-    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     matched = _order_by_world(matched, body_worlds, world_count, path, "body")
     if num_envs is not None and len(matched) != num_envs:
         raise ValueError(f"{path}: found {len(matched)} matching rigid bodies for num_envs={num_envs}")
@@ -148,6 +183,21 @@ class AirframeDrag(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the airframe drag force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        if not ctx.prim_path:
+            raise ValueError("NexusDragAPI requires a declaring prim path")
+        if ctx.stage is not None:
+            from pxr import UsdPhysics
+
+            prim = ctx.stage.GetPrimAtPath(ctx.prim_path)
+            if not prim or not prim.IsValid() or not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                raise ValueError(
+                    f"{ctx.prim_path}: NexusDragAPI applies to a rigid body prim (missing UsdPhysics.RigidBodyAPI)"
+                )
+            if UsdPhysics.RigidBodyAPI(prim).GetRigidBodyEnabledAttr().Get() is False:
+                raise ValueError(
+                    f"{ctx.prim_path}: NexusDragAPI applies to an enabled rigid body prim "
+                    "(physics:rigidBodyEnabled is false)"
+                )
         return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
 
     def __init__(
