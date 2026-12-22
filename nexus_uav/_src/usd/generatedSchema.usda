@@ -192,6 +192,25 @@ class "NexusPropellerAPI" (
     )
 }
 
+class "NexusDragAPI" (
+    doc = "Aerodynamic drag on a rigid body, such as the vehicle's airframe: body-frame linear drag and quadratic drag opposing the body's velocity at its center of mass."
+    prepend apiSchemas = ["NexusForceRoleAPI"]
+)
+{
+    float3 nexus:linearDrag = (0, 0, 0) (
+        doc = """Linear drag coefficient along each body axis: opposes body-frame velocity as `-linearDrag * v_body`.
+
+        Range: [0, inf)
+        Units: N·s/m"""
+    )
+    float3 nexus:dragArea = (0, 0, 0) (
+        doc = """Effective quadratic drag area (drag coefficient times projected area) along each body axis: opposes body-frame velocity as `-0.5 * rho * dragArea * |v_body| * v_body` at standard sea-level air density `1.225 kg/m³`.
+
+        Range: [0, inf)
+        Units: m²"""
+    )
+}
+
 class "NexusEscAPI" (
     doc = "An Electronic Speed Controller (ESC) on its rotor's rigid body, beside the rotor's motor and propeller: it turns one entry of the controller's controls into the terminal voltage its duty map switches onto the motor, from the bus voltage a battery writes or its own constant."
     prepend apiSchemas = ["NexusCommandRoleAPI"]

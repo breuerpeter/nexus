@@ -1,0 +1,196 @@
+"""Airframe aerodynamic drag: linear and quadratic body-frame drag on a rigid body.
+
+A rigid body applies the ``NexusDragAPI`` schema in the vehicle's Universal Scene Description (USD)
+file, and the registry builds it as :class:`AirframeDrag`. Each physics substep, its device stage
+rotates the body's world linear velocity into body axes, computes the opposing linear and quadratic
+drag force via :func:`airframe_drag_force`, rotates that force back to the world frame, and adds it
+into ``state.body_f`` at the body's center of mass across all ``num_envs`` copies.
+
+The drag law in body axes is component-wise:
+
+    F_b = -linear_drag * v_b - 0.5 * air_density * drag_area * |v_b| * v_b
+
+where ``linear_drag`` is in N·s/m, ``drag_area`` is the effective drag area ``C_d * A`` in m²,
+and ``air_density`` defaults to standard sea-level air density, ``1.225`` kg/m³.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+import warp as wp
+
+from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
+
+STANDARD_AIR_DENSITY = 1.225  # kg/m^3 at standard sea level
+
+__all__ = ["STANDARD_AIR_DENSITY", "AirframeDrag", "airframe_drag_force"]
+
+
+@wp.func
+def airframe_drag_force(
+    v_body: wp.vec3,
+    linear_drag: wp.vec3,
+    drag_area: wp.vec3,
+    air_density: float,
+) -> wp.vec3:
+    """Body-frame aerodynamic drag force opposing ``v_body`` along each body axis.
+
+    Args:
+        v_body: Body-frame linear velocity at the body's center of mass in meters per second.
+        linear_drag: Body-frame linear drag coefficients in N·s/m.
+        drag_area: Body-frame effective quadratic drag areas ``C_d * A`` in m².
+        air_density: Ambient air density in kg/m³.
+
+    Returns:
+        Body-frame drag force vector in newtons.
+    """
+    half_rho = 0.5 * air_density
+    return wp.vec3(
+        -linear_drag[0] * v_body[0] - half_rho * drag_area[0] * wp.abs(v_body[0]) * v_body[0],
+        -linear_drag[1] * v_body[1] - half_rho * drag_area[1] * wp.abs(v_body[1]) * v_body[1],
+        -linear_drag[2] * v_body[2] - half_rho * drag_area[2] * wp.abs(v_body[2]) * v_body[2],
+    )
+
+
+@wp.kernel
+def _airframe_drag_wrench(
+    bodies: wp.array(dtype=wp.int32),  # (N,) each environment's rigid body index
+    linear_drag: wp.vec3,  # body-frame linear drag coefficients [N·s/m]
+    drag_area: wp.vec3,  # body-frame effective quadratic drag areas [m^2]
+    air_density: float,  # ambient air density [kg/m^3]
+    body_q: wp.array(dtype=wp.transform),  # per-body world poses
+    body_qd: wp.array(dtype=wp.spatial_vector),  # per-body world twists (linear top, angular bottom)
+    body_f: wp.array(dtype=wp.spatial_vector),  # world per-body wrench: force top, torque bottom
+):
+    """Add each environment's world-frame airframe drag force to ``body_f`` at the body's center of mass."""
+    bi = bodies[wp.tid()]
+    q = wp.transform_get_rotation(body_q[bi])
+    v_body = wp.quat_rotate_inv(q, wp.spatial_top(body_qd[bi]))
+    f_body = airframe_drag_force(v_body, linear_drag, drag_area, air_density)
+    force_world = wp.quat_rotate(q, f_body)
+    wp.atomic_add(body_f, bi, wp.spatial_vector(w=force_world, v=wp.vec3(0.0, 0.0, 0.0)))
+
+
+def _check_vec3_non_negative(path: str, attr: str, value: Any) -> tuple[float, float, float]:
+    """Check that a 3-element drag parameter vector is finite and non-negative on every axis."""
+    if isinstance(value, (str, bytes)):
+        raise ValueError(f"{path}: {attr} must be a 3-element numeric vector, got {value!r}")
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{path}: {attr} must be a 3-element numeric vector, got {value!r}") from exc
+    if len(items) != 3:
+        raise ValueError(f"{path}: {attr} must have 3 elements, got {len(items)}")
+    out: list[float] = []
+    for axis, raw in zip(("x", "y", "z"), items, strict=True):
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.integer, np.floating)):
+            raise ValueError(f"{path}: {attr}.{axis} must be a number, got {raw!r}")
+        val = float(raw)
+        if not (math.isfinite(val) and val >= 0.0):
+            raise ValueError(f"{path}: {attr}.{axis} must be finite and non-negative, got {val:g}")
+        out.append(val)
+    return (out[0], out[1], out[2])
+
+
+def _check_air_density(path: str, air_density: Any) -> float:
+    """Check that ambient air density is finite and non-negative."""
+    if isinstance(air_density, (bool, np.bool_)) or not isinstance(air_density, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{path}: air_density must be a number, got {air_density!r}")
+    rho = float(air_density)
+    if not (math.isfinite(rho) and rho >= 0.0):
+        raise ValueError(f"{path}: air_density must be finite and non-negative, got {rho:g}")
+    return rho
+
+
+def _body_indices(model: Any, path: str, *, num_envs: int | None = None) -> np.ndarray:
+    """Find every environment copy of the rigid body at ``path`` in ``model``."""
+    if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
+        raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
+    labels = [str(label) for label in model.body_label]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    matched = _match_labels(labels, path, world_count)
+    if not matched:
+        raise ValueError(f"{path}: the model has no rigid body of that path; NexusDragAPI applies to a rigid body prim")
+    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    matched = _order_by_world(matched, body_worlds, world_count, path, "body")
+    if num_envs is not None and len(matched) != num_envs:
+        raise ValueError(f"{path}: found {len(matched)} matching rigid bodies for num_envs={num_envs}")
+    return np.asarray(matched, dtype=np.int32)
+
+
+class AirframeDrag(Component):
+    """Aerodynamic drag force element on a rigid body, declared with ``NexusDragAPI``.
+
+    Adds body-frame linear and quadratic drag opposing the body's center-of-mass velocity to
+    ``state.body_f`` across all ``num_envs`` environment copies in one device stage,
+    ``airframe_drag``.
+
+    Args:
+        model: Finalized Newton model holding the rigid body across all environments.
+        path: Rigid body prim path applying ``NexusDragAPI``.
+        linear_drag: Body-frame linear drag coefficients ``(x, y, z)`` in N·s/m,
+            ``nexus:linearDrag``. Each entry must be finite and non-negative.
+        drag_area: Body-frame effective quadratic drag areas ``(x, y, z)`` in m²,
+            ``nexus:dragArea``. Each entry must be finite and non-negative.
+        air_density: Ambient air density in kg/m³. Defaults to :data:`STANDARD_AIR_DENSITY`.
+        num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
+
+    Raises:
+        ValueError: A drag parameter or air density is negative, non-finite, or malformed, or
+            ``path`` matches no rigid body in ``model``.
+    """
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the airframe drag force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
+
+    def __init__(
+        self,
+        model: Any,
+        path: str,
+        *,
+        linear_drag: Sequence[float] = (0.0, 0.0, 0.0),
+        drag_area: Sequence[float] = (0.0, 0.0, 0.0),
+        air_density: float = STANDARD_AIR_DENSITY,
+        num_envs: int | None = None,
+    ) -> None:
+        self.path = str(path)
+        lin = _check_vec3_non_negative(self.path, "nexus:linearDrag", linear_drag)
+        area = _check_vec3_non_negative(self.path, "nexus:dragArea", drag_area)
+        rho = _check_air_density(self.path, air_density)
+        bodies = _body_indices(model, self.path, num_envs=num_envs)
+        self.num_envs = len(bodies)
+        self.linear_drag = lin
+        self.drag_area = area
+        self.air_density = rho
+        device = getattr(model, "device", None)
+        self._bodies = wp.array(bodies, dtype=wp.int32, device=device)
+        self._linear_drag = wp.vec3(*lin)
+        self._drag_area = wp.vec3(*area)
+
+    def add(self, state: Any) -> None:
+        """Add each environment's airframe drag force to its rigid body wrench in ``state.body_f``."""
+        wp.launch(
+            _airframe_drag_wrench,
+            dim=self.num_envs,
+            inputs=(
+                self._bodies,
+                self._linear_drag,
+                self._drag_area,
+                self.air_density,
+                state.body_q,
+                state.body_qd,
+            ),
+            outputs=(state.body_f,),
+            device=self._bodies.device,
+        )
+
+    def stages(self) -> list[Stage]:
+        """One device stage, ``airframe_drag``, over the live state."""
+        return [Stage("airframe_drag", "device", lambda tick: self.add(tick.state))]
