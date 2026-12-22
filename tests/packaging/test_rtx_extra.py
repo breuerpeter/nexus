@@ -21,7 +21,7 @@ def test_the_core_names_no_renderer_and_the_rtx_extra_pins_ovnewton_ovrtx_and_ov
     """
     project = tomllib.loads(PYPROJECT.read_text())["project"]
     core = {_name(r) for r in project["dependencies"]}
-    rtx = {_name(r): "==" in r for r in project.get("optional-dependencies", {}).get("rtx", [])}
+    rtx = {_name(r): "==" in r.split(";", 1)[0] for r in project.get("optional-dependencies", {}).get("rtx", [])}
     names = ("ovnewton", "ovrtx", "ovstage")
 
     assert (core & set(names), {k: rtx.get(k) for k in names}) == (

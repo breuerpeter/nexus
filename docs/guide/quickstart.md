@@ -8,11 +8,12 @@ Install nexus and fly your first drone with PX4 in a couple of minutes.
 
 ## Requirements
 
-The framework requires **Python 3.12** and **Linux**. It runs on a **CUDA-capable GPU** and, without
-one, on the CPU, where a PX4 flight runs slower than real time in the
-[benchmark](../reference/benchmarking.md#real-time-factor-matrix). GPU runs need a
-Turing-architecture or newer GPU with an NVIDIA R580-series or newer driver, as required by Warp
-1.18 and later.
+The framework requires **Python 3.12** on **Linux `x86_64`**, or headless CPU on **macOS `arm64`**.
+Linux runs use a **CUDA-capable GPU** when available and fall back to CPU, where a PX4 flight runs
+slower than real time in the [benchmark](../reference/benchmarking.md#real-time-factor-matrix).
+GPU runs and the `rtx` extra require Linux `x86_64` with a Turing-architecture or newer GPU and an
+NVIDIA R580-series or newer driver, as required by Warp 1.18 and later. On macOS, the `companion`
+peer needs a local `mavp2p` binary through `NEXUS_COMPANION_REF`.
 
 ## Install
 
