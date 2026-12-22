@@ -176,12 +176,22 @@ def test_a_pin_file_that_names_no_shipped_or_registered_peer_fails_listing_the_r
     pin files among those accepted.
 
     Given that package and a second pin file `nexus.nosuch.ref` beside its catalog, when a run builds, then it fails
-    before any peer starts naming `nexus.nosuch.ref`, `nexus.radio.ref`, `nexus.px4_sitl.ref` and `nexus.xrce_agent.ref`.
+    before any peer starts naming `nexus.nosuch.ref`, `nexus.radio.ref`, `nexus.companion.ref`, `nexus.px4_sitl.ref`
+    and `nexus.xrce_agent.ref`.
     """
     error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n", "nexus.nosuch.ref": "x\n"})
 
-    named = [s in error for s in ("nexus.nosuch.ref", "nexus.radio.ref", "nexus.px4_sitl.ref", "nexus.xrce_agent.ref")]
-    assert named == [True, True, True, True], error
+    named = [
+        s in error
+        for s in (
+            "nexus.nosuch.ref",
+            "nexus.radio.ref",
+            "nexus.companion.ref",
+            "nexus.px4_sitl.ref",
+            "nexus.xrce_agent.ref",
+        )
+    ]
+    assert named == [True, True, True, True, True], error
 
 
 def test_a_pin_file_for_a_peer_only_an_unmapped_schema_names_still_fails(tmp_path):

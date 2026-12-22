@@ -1057,7 +1057,7 @@ requires-dist = [
     { name = "newton", extras = ["sim"], specifier = "==1.9.0" },
     { name = "newton-usd-schemas", specifier = ">=0.5.0" },
     { name = "nexus-uav", extras = ["px4"], marker = "extra == 'replay'" },
-    { name = "nexus-uav", extras = ["px4", "rerun", "policy", "examples"], marker = "extra == 'all'" },
+    { name = "nexus-uav", extras = ["px4", "companion", "rerun", "policy", "examples"], marker = "extra == 'all'" },
     { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'acados'" },
     { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'examples'" },
     { name = "nexus-uav", extras = ["rerun"], marker = "extra == 'policy'" },
@@ -1066,6 +1066,7 @@ requires-dist = [
     { name = "ovrtx", marker = "extra == 'rtx'", specifier = "==0.7.0.1794596436", index = "https://pypi.nvidia.com/" },
     { name = "ovstage", marker = "extra == 'rtx'", specifier = "==0.4.0.1794520352", index = "https://pypi.nvidia.com/" },
     { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pymavlink", marker = "extra == 'companion'", specifier = ">=2.4.49" },
     { name = "pymavlink", marker = "extra == 'px4'", specifier = ">=2.4.49" },
     { name = "pyulog", marker = "extra == 'replay'", specifier = ">=1.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
@@ -1078,13 +1079,13 @@ requires-dist = [
     { name = "usd-core", specifier = ">=25.8,<26.12" },
     { name = "warp-lang", specifier = ">=1.20.1,<1.21", index = "https://pypi.nvidia.com/" },
 ]
-provides-extras = ["px4", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "all"]
+provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "all"]
 
 [package.metadata.requires-dev]
 ci = [{ name = "evo", specifier = ">=1.36" }]
 dev = [
     { name = "import-linter", specifier = ">=2.15" },
-    { name = "nexus-uav", extras = ["px4", "rerun", "s3", "replay"] },
+    { name = "nexus-uav", extras = ["px4", "companion", "rerun", "s3", "replay"] },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-xdist", specifier = ">=3.8" },

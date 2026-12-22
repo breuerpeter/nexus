@@ -41,7 +41,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # Flight-stack peers and MAVLink controllers (PX4 SITL, Micro XRCE-DDS container peers, OffboardClient, gimbal).
-px4      = ["pymavlink>=2.4.49", "docker>=7.1.0"]
+px4       = ["pymavlink>=2.4.49", "docker>=7.1.0"]
+# Host companion peer: MAVLink router and RTSP camera protocol advertiser.
+companion = ["pymavlink>=2.4.49"]
 # Rerun recording sink and PX4 ULog-to-.rrd merger (ulog-rrd pins rerun-sdk to one matching version).
 rerun    = ["rerun-sdk>=0.41.0,<0.42", "ulog-rrd>=0.2.1,<0.3"]
 policy   = ["nexus-uav[rerun]", "torch"]
@@ -66,7 +68,7 @@ s3       = ["boto3>=1.28"]
 rtx      = ["ovnewton==0.3.0", "ovstage==0.4.0.1794520352", "ovrtx==0.7.0.1794596436"]
 # Isaac Lab RL training is NOT an extra of the core — it lives in the separate `nexus-rl` uv
 # project (own venv), so the heavy Isaac Lab stack stays out of this environment.
-all      = ["nexus-uav[px4,rerun,policy,examples]"]
+all      = ["nexus-uav[px4,companion,rerun,policy,examples]"]
 
 [project.scripts]
 nexus = "nexus_uav._src.cli.main:main"
@@ -91,6 +93,7 @@ NexusPx4API_1 = "nexus_uav._src.vehicle.controllers.px4:Px4MavlinkController"
 # The peers: a declared one by its schema, a required one by the name a class requires it by.
 NexusPx4SitlAPI = "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"
 NexusXrceAgentAPI = "nexus_uav._src.peers.xrce_agent.runner:XrceAgent"
+NexusCompanionAPI = "nexus_uav._src.peers.companion.runner:Companion"
 ovrtx = "nexus_uav._src.vehicle.sensors.rtx.stage:RenderStage"
 
 # Recording sinks discovered lazily by name; a project beside nexus declares its own sinks in the same group.
@@ -143,8 +146,8 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8",
-    # The test suite exercises PX4/MAVLink, Rerun recording, s3:// resolution, and ULog replay.
-    "nexus-uav[px4,rerun,s3,replay]",
+    # The test suite exercises PX4/MAVLink, companion, Rerun recording, s3:// resolution, and ULog replay.
+    "nexus-uav[px4,companion,rerun,s3,replay]",
 ]
 docs = [
     "mkdocs-awesome-pages-plugin>=2.10.1",

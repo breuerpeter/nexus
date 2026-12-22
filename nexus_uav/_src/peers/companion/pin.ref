@@ -1,0 +1,5 @@
+https://github.com/bluenviron/mavp2p/releases/download/v1.3.4/mavp2p_v1.3.4_linux_amd64.tar.gz@510121bf7b7d71805ee1380fbe348b36bdab36ba0e50e9b0bea50066509695d5
+track=releases
+mediamtx = https://github.com/bluenviron/mediamtx/releases/download/v1.15.1/mediamtx_v1.15.1_linux_amd64.tar.gz@9e03c57e18f2357df1a27f7226f507117bb8b1bb1db6bd8a6a23bca81c5c3fdd
+# Line 1: mavp2p release archive (<URL>@<sha256>); line 2: upstream release track;
+# line 3: mediamtx release archive (<URL>@<sha256>) for RTSP camera streaming.

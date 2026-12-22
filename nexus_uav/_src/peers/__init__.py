@@ -29,7 +29,8 @@ folder, both public, :mod:`.process`, the base class for host subprocess peers, 
 peer's pin the same way, :mod:`.instance`, which claims the instance a run numbers its peers' ports from,
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
-PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, and the Micro XRCE-DDS agent, :mod:`.xrce_agent`.
+PX4 Software In The Loop (SITL) container, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
+and the host companion, :mod:`.companion`.
 """
 
 from __future__ import annotations

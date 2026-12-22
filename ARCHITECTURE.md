@@ -11,7 +11,7 @@ Read [architecture](docs/design/architecture.md), [concepts](docs/design/concept
 - **[`.importlinter`](.importlinter) layers:** top to bottom under [`nexus_uav/_src/`](nexus_uav/_src/): `cli`, `api`, `build`, same-level `physics` and `guidance`, `scene`, `vehicle`, `recording`, `logging`, `config`, `peers`, `assets`, `transform.py`, `core`, `usd`.
 - **Components and `NewtonPhysics`:** each `Component` builds via `from_usd(ctx, attrs)` from [`BuildContext`](nexus_uav/_src/core/context.py) and one stage open, declaring stages and signals such as `propellers.py` with one device stage. [`NewtonPhysics`](nexus_uav/_src/physics/physics.py) runs `SolverMuJoCo` with `use_mujoco_cpu=True` on single-world CPU and `mujoco-warp` on multi-world CPU or CUDA, plus `SolverSemiImplicit` and `SolverFeatherstone`, vehicle-free with rotors in [`rotors.py`](nexus_uav/_src/vehicle/rotors.py). [`TickEngine`](nexus_uav/_src/core/engine.py) owns deterministic stepping while [`SessionRunner`](nexus_uav/_src/core/loop.py) owns peers, pacing, sinks, and single-`ExitStack` teardown. Device signals lead with `(N,)`, while host signals have no batch axis. `nexus.registry`, `nexus.catalog`, `nexus:inputs:<signal>`, and `nexus:serial:<line>` wire parts.
 - **RTX, ray casting, and recording:** cameras and LiDAR render in-process in [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) via `ovnewton`, `ovstage`, and `ovrtx`, syncing poses on device with Kit retired. `TestCameraSensor` provides synthetic CPU frames, and single-view `WarpCameraSensor` and `WarpLidarSensor` ray-trace on CPU or CUDA without `ovrtx`. `Recorder` buffers histories and [`RecordingSink`](nexus_uav/_src/core/sink.py) decouples `SessionRunner` from `RerunRecordingSink`.
-- **External peers:** MAVLink, User Datagram Protocol (UDP), and Micro XRCE-DDS run via `Px4Sitl` and `XrceAgent` under [`peers/`](nexus_uav/_src/peers/). Wired serial peers drop UDP 14550 and bind up to two lines. A single peer defaults to slot 1, and two require `nexus:serialSlots`, see [running.md](docs/guide/running.md). Across PX4 tags `v1.14.4` to `v1.18.0`, `dds_topics.yaml` accepts no ESC, battery, or Global Positioning System (GPS) topic. Wave 3 plans `SimulatorMavlink` patches and receipt gap recording, see [004-px4-bridge-strategy.md](docs/decisions/004-px4-bridge-strategy.md).
+- **External peers:** MAVLink, User Datagram Protocol (UDP), Micro XRCE-DDS, and Real Time Streaming Protocol (RTSP) run via `Px4Sitl`, `XrceAgent`, and `Companion` under [`peers/`](nexus_uav/_src/peers/). Wired serial peers drop UDP 14550 and bind up to two lines. A single peer defaults to slot 1, and two require `nexus:serialSlots`, see [running.md](docs/guide/running.md). Across PX4 tags `v1.14.4` to `v1.18.0`, `dds_topics.yaml` accepts no ESC, battery, or Global Positioning System (GPS) topic. Wave 3 plans `SimulatorMavlink` patches and receipt gap recording, see [004-px4-bridge-strategy.md](docs/decisions/004-px4-bridge-strategy.md).
 
 ## Planned target architecture
 
@@ -19,8 +19,8 @@ Items not marked **Today** aren't on `main` yet.
 
 ```text
 Layer 3: External apps, hardware, CI, session runners
-         Today:   MAVLink, UDP, Micro XRCE-DDS (XrceAgent)
-         Planned: RTSP, WebRTC, ROS 2 /clock
+         Today:   MAVLink, UDP, Micro XRCE-DDS (XrceAgent), RTSP (Companion)
+         Planned: WebRTC, ROS 2 /clock
     |
 Layer 2: Plugins (Today: nexus.registry, nexus.catalog, nexus.sinks)
     |
@@ -62,7 +62,7 @@ Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Is
 ## Target non-goals and boundaries
 
 - Never rebuild Layer 0 solvers, stage sync, or ray tracers, and never add Omniverse Kit, streamed globe clients, or private vendor references.
-- Keep core protocols free of transport, container, renderer, and ML libraries. Optional extras in [`pyproject.toml`](pyproject.toml) hold `px4`, `rerun`, `rtx`, `s3`, and `policy`, while GPLv3 `evo` stays out of runtime. `.importlinter` and a base-only CI import job guard folders, and a package splits out only when an external consumer needs its own release clock.
+- Keep core protocols free of transport, container, renderer, and ML libraries. Optional extras in [`pyproject.toml`](pyproject.toml) hold `px4`, `companion`, `rerun`, `rtx`, `s3`, and `policy`, while GPLv3 `evo` stays out of runtime. `.importlinter` and a base-only CI import job guard folders, and a package splits out only when an external consumer needs its own release clock.
 - **Dependency rule:** core runs the `newton`, `warp-lang`, and `mujoco-warp` versions pinned by the newest released `isaaclab`, today `isaaclab==3.1.0`, `newton[sim]==1.9.0`, and `warp-lang==1.20.1`, so `nexus-rl` carries no `override-dependencies`. A nightly CI leg per `#130` installs the newest released set to signal the next bump. GPU hosts on `warp-lang>=1.18` need R580 or newer drivers and a Turing GPU or newer.
 - **Upstream watch:** track [`newton-physics/newton#5936`](https://github.com/newton-physics/newton/pull/5936), moving `body_f` from `State` to `Control` with persistent wrenches affecting every force stage.
 
@@ -70,5 +70,5 @@ Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | Is
 
 - **Wave 0, unblock:** Kit retirement, lean agent docs, CPU `use_mujoco_cpu=True`, and the Newton `1.9.0`, `warp-lang 1.20.1`, `ovnewton 0.3.0`, `ovrtx 0.7`, and `isaaclab 3.1.0` upgrades landed with no `nexus-rl` overrides.
 - **Wave 1, core contracts:** `TestCameraSensor`, `RecordingSink`, `nexus.sinks`, `BuildContext`, vehicle-free `NewtonPhysics`, `TickEngine`/`SessionRunner`, `(N,)` batching, open-loop `quad` rollout per `#473`, `LinkFaultRelay`, `FaultTable`, `Sim.inject`, `ProcessPeer`, `nexus_uav.sdk`, and per-run peer overrides landed.
-- **Wave 2, extras and CI:** extras guarded by `.importlinter` and a base-only CI import job, `WarpCameraSensor`, `WarpLidarSensor`, separate-lock [`nexus-rl/`](nexus-rl/), pinned `ty`, and three-tier `ci-gate` landed. Remaining: companion modules.
+- **Wave 2, extras and CI:** extras guarded by `.importlinter` and a base-only CI import job, `WarpCameraSensor`, `WarpLidarSensor`, `Companion`, separate-lock [`nexus-rl/`](nexus-rl/), pinned `ty`, and three-tier `ci-gate` landed.
 - **Wave 3, flight-stack and companion:** land upstream PX4 `SimulatorMavlink` patches with no `uORB` sensor-injection fallback. Add Robot Operating System (ROS) 2 `/clock` over `XrceAgent`, native host `Px4Sitl` debugging, and full companion wire-parity peers.

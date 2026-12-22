@@ -62,6 +62,18 @@
     }
   },
   "NexusCommandRoleAPI": {},
+  "NexusCompanionAPI": {
+    "nexus:inputs:camera": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:serial:autopilot": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    }
+  },
   "NexusControllerRoleAPI": {},
   "NexusEscAPI": {
     "nexus:busVoltage": {

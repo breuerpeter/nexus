@@ -1,0 +1,504 @@
+"""The companion peer runner: host ``mavp2p`` router and :mod:`.camera` service on the ``Peer`` contract.
+
+``mavp2p`` routes MAVLink between four endpoints: the peer's end of the run's ``autopilot`` serial link, a
+Transmission Control Protocol (TCP) server on all interfaces numbered from the run's instance, a loopback User
+Datagram Protocol (UDP) client dialing the camera advertiser, and a UDP client pushing vehicle traffic to
+:data:`PUSH_HOST` on :data:`PUSH_PORT` for local ground stations. Its own heartbeat stays off and its idle
+timeout is :data:`IDLE_TIMEOUT`, so listen-only clients stay connected.
+
+Wired cameras declared through ``nexus:inputs:camera`` reach the peer via :meth:`Companion.take`. Component ids
+follow the authored relationship order starting at 100. The first frame of each camera starts its encoder and
+MAVLink advertisement at the frame's resolution, while ``mediamtx`` serves Real Time Streaming Protocol (RTSP)
+streams from peer start.
+
+Both ``mavp2p`` and ``mediamtx`` pins live in ``pin.ref`` beside this module (``mediamtx`` as a secondary
+artifact entry). Each release archive downloads on first use into ``<cache_root>/companion/<sha256>/`` under a
+shared lock. Setting ``NEXUS_COMPANION_REF`` overrides the ``mavp2p`` binary while falling back to the shipped
+``mediamtx`` pin. Because ``mavp2p`` runs on wall time, ``clock = "free"`` requires ``--rtf 1``.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tarfile
+import time
+import urllib.request
+from collections import deque
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from nexus_uav._src.core import logger
+from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.peers import pins
+from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
+
+from . import GCS_PORT, RTSP_PORT
+from .camera import (
+    COMPONENT,
+    Advertiser,
+    Camera,
+    Encoder,
+    encoded_dimensions,
+    encoder_command,
+    end_process,
+    mediamtx_config,
+    select_codec,
+)
+
+NAME = "companion"
+"""Peer folder name, pin filename stem, and environment variable token."""
+LINE = "autopilot"
+"""Serial line name declared by ``nexus:serial:autopilot`` toward the flight controller."""
+BAUD = 921600
+"""Baud rate passed to ``mavp2p`` for the serial endpoint (ignored by pseudo-terminals)."""
+SIGNAL = "camera"
+"""Input signal name declared by ``nexus:inputs:camera`` for streamed cameras."""
+HOST = "0.0.0.0"
+"""Bind address for the Ground Control Station (GCS) and RTSP servers on all interfaces."""
+PUSH_HOST = "127.0.0.1"
+"""Host address for the local UDP ground station push endpoint."""
+PUSH_PORT = 14550
+"""Fixed UDP port for local ground station discovery across instances."""
+START_TIMEOUT = 10.0
+"""Maximum seconds :meth:`Companion.start` waits for each server to answer."""
+IDLE_TIMEOUT = "8760h"
+"""Router idle timeout for read-only TCP clients (one year, overriding ``mavp2p``'s 60 s default)."""
+FETCH_TIMEOUT = 30.0
+"""Timeout in seconds for downloading pinned release archives."""
+MEDIAMTX_ARTIFACT = "mediamtx"
+"""Secondary artifact key in ``pin.ref`` naming the ``mediamtx`` release archive or binary."""
+FRAMERATE_WINDOW = 16
+"""Number of frame timestamps kept per camera for sliding-window framerate estimation."""
+
+_PIN_FILE = Path(__file__).with_name("pin.ref")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SCHEMES = ("https", "file")
+
+
+def cache_dir() -> Path:
+    """Return the companion peer's cache folder under :func:`~nexus_uav._src.core.cache_root.cache_root`."""
+    return cache_root() / NAME
+
+
+def _is_archive_ref(ref: str) -> bool:
+    """Return whether ``ref`` uses the ``<URL>@<sha256>`` archive syntax rather than a local path."""
+    return "@" in ref and not ref.startswith(("/", "./", "../", "~"))
+
+
+def _check_ref(ref: str, source: str, program: str) -> None:
+    """Check one binary pin: ``<URL>@<sha256>`` on ``https://`` or ``file://``, or an executable path."""
+    if _is_archive_ref(ref):
+        url, _, sha = ref.rpartition("@")
+        if urlparse(url).scheme not in _SCHEMES or not _SHA256.match(sha):
+            raise ValueError(
+                f"{source}: the {program} pin {ref!r} is not in the form <URL>@<sha256>, the URL on "
+                f"{', '.join(f'{s}://' for s in _SCHEMES)}"
+            )
+        return
+    path = Path(ref).expanduser()
+    if not ref or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(
+            f"{source}: the {program} pin {ref!r} is neither <URL>@<sha256> nor an executable {program} binary"
+        )
+
+
+def check_pin(pin: PeerPin) -> PeerPin:
+    """Check the companion pin's ``mavp2p`` reference and resolve the effective ``mediamtx`` artifact pin.
+
+    When ``mediamtx`` is missing from ``pin.artifacts`` (for example, when ``NEXUS_COMPANION_REF`` overrides only
+    ``mavp2p``), fills it from the shipped ``pin.ref`` so the run receipt records both effective binaries.
+
+    Raises:
+        ValueError: Either reference has an invalid format or points to no executable file.
+    """
+    _check_ref(pin.ref, pin.source, "mavp2p")
+    mediamtx = pin.artifacts.get(MEDIAMTX_ARTIFACT)
+    if mediamtx is None:
+        shipped = _shipped_mediamtx()
+        _check_ref(shipped, str(_PIN_FILE), MEDIAMTX_ARTIFACT)
+        return pin.model_copy(update={"artifacts": {**pin.artifacts, MEDIAMTX_ARTIFACT: shipped}})
+    _check_ref(mediamtx, pin.source, MEDIAMTX_ARTIFACT)
+    return pin
+
+
+def _shipped_mediamtx() -> str:
+    """Read the shipped ``mediamtx`` artifact pin from ``pin.ref`` beside this module."""
+    _, artifacts = _parse_pin_file(_PIN_FILE.read_text(), _PIN_FILE)
+    ref = artifacts.get(MEDIAMTX_ARTIFACT)
+    if not ref:
+        raise RuntimeError(f"{_PIN_FILE}: missing required {MEDIAMTX_ARTIFACT!r} pin entry")
+    return ref
+
+
+def command(router_binary: Path, serial_end: str, instance: int, advertiser: int) -> list[str]:
+    """Return the ``mavp2p`` argument vector for one run.
+
+    Bridges ``serial_end`` to the TCP server on ``GCS_PORT + instance``, dials the loopback camera advertiser on
+    ``advertiser``, and pushes telemetry to ``PUSH_HOST:PUSH_PORT``.
+    """
+    return [
+        str(router_binary),
+        "--hb-disable",
+        f"--idle-timeout={IDLE_TIMEOUT}",
+        f"serial:{serial_end}:{BAUD}",
+        f"tcps:{HOST}:{GCS_PORT + instance}",
+        f"udpc:127.0.0.1:{advertiser}",
+        f"udpc:{PUSH_HOST}:{PUSH_PORT}",
+    ]
+
+
+def _answers(port: int) -> bool:
+    with socket.socket() as sock:
+        sock.settimeout(1.0)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+class Companion:
+    """Host MAVLink router and RTSP camera service on the :class:`~nexus_uav._src.peers.Peer` contract.
+
+    Args:
+        pin: Checked companion :class:`~nexus_uav._src.peers.pins.PeerPin` naming ``mavp2p`` and optionally
+            ``mediamtx`` in ``pin.artifacts``.
+        instance: Run instance index numbering the Ground Control Station (GCS) and RTSP ports.
+        log_dir: Run output directory; peer logs land under ``companion/``.
+        serial: Mapping from serial line name to pseudo-terminal path; must include ``autopilot``.
+        inputs: Mapping from input signal name to ordered writer names; ``camera`` sets component id order.
+        device: Runtime compute device (``"cpu"`` or ``"cuda"``), used to pick ``libx264`` on CPU runs.
+        codec: Optional explicit H.264 encoder codec (``"h264_nvenc"`` or ``"libx264"``).
+        advertise_host: Optional host address advertised in RTSP URIs on multi-homed machines.
+        **run: Extra run context values ignored by this peer.
+
+    Raises:
+        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``codec`` isn't supported.
+    """
+
+    name = NAME
+    check_pin = staticmethod(check_pin)
+    clock = "free"
+
+    @classmethod
+    def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> Companion:
+        """Construct the companion peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(
+            **attrs,
+            pin=ctx.pin,
+            instance=ctx.run_instance,
+            log_dir=ctx.run_dir,
+            serial=dict(ctx.serial),
+            inputs=ctx.input_names,
+            device=getattr(ctx, "device", None),
+        )
+
+    def __init__(
+        self,
+        *,
+        pin: PeerPin | None,
+        instance: int,
+        log_dir: str | os.PathLike[str],
+        serial: Mapping[str, str] | None = None,
+        inputs: Mapping[str, tuple[str, ...]] | None = None,
+        device: str | None = None,
+        codec: str | None = None,
+        advertise_host: str | None = None,
+        **run: Any,
+    ) -> None:
+        if pin is None:
+            raise ValueError(
+                f"no source pins the companion peer: nexus.{NAME}.ref beside a catalog, or {pins.variable(NAME)}, "
+                "names the mavp2p it runs"
+            )
+        ends = dict(serial or ())
+        if LINE not in ends:
+            raise ValueError(
+                f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
+            )
+        if codec is not None:
+            select_codec(device, preferred=codec)
+        self.pin = pin
+        self.instance = instance
+        self.device = device
+        self._preferred_codec = codec
+        self._resolved_codec: str | None = None
+        self._advertise_host = advertise_host
+        self.serial_end = ends[LINE]
+        self.dir = Path(log_dir) / NAME
+        self.log_path = self.dir / "console.log"
+        self._router: subprocess.Popen[Any] | None = None
+        self._console: Any = None
+        self._mediamtx: subprocess.Popen[Any] | None = None
+        self._mediamtx_log: Any = None
+        self._advertiser: Advertiser | None = None
+        self._cameras: dict[str, tuple[Camera, Encoder, deque[float]]] = {}
+        self._encoder_logs: dict[str, Path] = {}
+        self._proxied_gcs_ports: list[int] = []
+        self._components = {name: COMPONENT + i for i, name in enumerate(dict(inputs or ()).get(SIGNAL, ()))}
+
+    @staticmethod
+    def instance_free(instance: int) -> bool:
+        """Return whether both the Ground Control Station (GCS) and RTSP ports for ``instance`` are free to bind."""
+        return port_free(HOST, GCS_PORT + instance) and port_free(HOST, RTSP_PORT + instance)
+
+    def ports(self) -> dict[str, dict[str, Any]]:
+        """Return the peer's served TCP ports for Ground Control Station (GCS) and RTSP.
+
+        Active runs wrap ``gcs`` in a fault proxy so local fault injection (``sim.inject("gcs", ...)``) works,
+        and :meth:`on_port_proxied` registers the proxy port with the camera advertiser so remote ground stations
+        connecting through either ``sim.ports["gcs"]`` or ``5790 + instance`` receive the host's
+        Local Area Network (LAN) address. ``rtsp`` sets ``faultable=False`` so no proxy forwards remote traffic
+        over loopback, preserving ``mediamtx``'s loopback-only publish restriction.
+        """
+        return {
+            "gcs": {"protocol": "tcp", "host": HOST, "port": GCS_PORT + self.instance},
+            "rtsp": {"protocol": "tcp", "host": HOST, "port": RTSP_PORT + self.instance, "faultable": False},
+        }
+
+    def on_port_proxied(self, name: str, host: str, port: int) -> None:
+        """Record a fault-proxied GCS port so camera stream URIs detect remote clients connected through it."""
+        if name != "gcs":
+            return
+        if port not in self._proxied_gcs_ports:
+            self._proxied_gcs_ports.append(port)
+        if self._advertiser is not None:
+            self._advertiser.add_gcs_port(port)
+
+    def artifacts(self) -> dict[str, str]:
+        """Return log artifact paths for ``mavp2p``, ``mediamtx``, and any started camera encoders."""
+        out = {"companion_console": str(self.log_path), "companion_mediamtx": str(self.dir / "mediamtx.log")}
+        for writer, log_path in self._encoder_logs.items():
+            out[f"companion_ffmpeg_{writer}"] = str(log_path)
+        return out
+
+    def start(self) -> None:
+        """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, and ``mavp2p``, and wait until ready.
+
+        Raises:
+            RuntimeError: Fetching or verifying a binary failed, a process exited early, or a server timed out.
+        """
+        router, rtsp = binary(self.pin), mediamtx_binary(self.pin)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._encoder_logs = {}
+        self._resolved_codec = None
+        try:
+            config = self.dir / "mediamtx.yml"
+            config.write_text(mediamtx_config(RTSP_PORT + self.instance))
+            logger.info(f"starting mediamtx on {HOST}:{RTSP_PORT + self.instance} -> {self.dir / 'mediamtx.log'}")
+            self._mediamtx_log = open(self.dir / "mediamtx.log", "wb")
+            self._mediamtx = subprocess.Popen(
+                [str(rtsp), str(config)],
+                stdout=self._mediamtx_log,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+            _await_server(self._mediamtx, "mediamtx", RTSP_PORT + self.instance, self.dir / "mediamtx.log")
+            self._advertiser = Advertiser(
+                [GCS_PORT + self.instance, *self._proxied_gcs_ports],
+                RTSP_PORT + self.instance,
+                advertise_host=self._advertise_host,
+            )
+            self._advertiser.start()
+            logger.info(
+                f"starting mavp2p on {HOST}:{GCS_PORT + self.instance} (instance {self.instance}) -> {self.log_path}"
+            )
+            self._console = open(self.log_path, "wb")
+            self._router = subprocess.Popen(
+                command(router, self.serial_end, self.instance, self._advertiser.port),
+                stdout=self._console,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+            _await_server(self._router, "mavp2p", GCS_PORT + self.instance, self.log_path)
+        except BaseException:
+            self.stop()
+            raise
+
+    def _resolve_codec(self) -> str:
+        """Return the H.264 encoder codec for this run, resolving once per start."""
+        if self._resolved_codec is None:
+            self._resolved_codec = select_codec(self.device, preferred=self._preferred_codec)
+        return self._resolved_codec
+
+    def take(self, signal: str, writer: str, value: Any) -> None:
+        """Deliver one camera frame to its encoder, starting the encoder and advertisement on the first frame.
+
+        Raises:
+            RuntimeError: The peer isn't started, or the camera's encoder exited.
+        """
+        if signal != SIGNAL:
+            return
+        if self._advertiser is None:
+            raise RuntimeError("companion peer is not started")
+        height, width = value.pixels.shape[:2]
+        enc_w, enc_h = encoded_dimensions(width, height)
+        stamp = float(value.time)
+        if writer not in self._cameras:
+            camera = self._advertiser.add(writer, enc_w, enc_h, self._components.get(writer))
+            url = f"rtsp://127.0.0.1:{RTSP_PORT + self.instance}/{writer}"
+            log_path = self.dir / f"ffmpeg-{writer}.log"
+            codec = self._resolve_codec()
+            encoder = Encoder(encoder_command(width, height, url, codec=codec), log_path)
+            self._encoder_logs[writer] = log_path
+            times: deque[float] = deque((stamp,), maxlen=FRAMERATE_WINDOW)
+            self._cameras[writer] = (camera, encoder, times)
+            logger.info(f"companion: streaming camera {writer} ({enc_w}x{enc_h}, {codec}) at {url}")
+        else:
+            camera, encoder, times = self._cameras[writer]
+            if not times or stamp > times[-1]:
+                times.append(stamp)
+                if len(times) >= 2 and times[-1] > times[0]:
+                    camera.framerate = (len(times) - 1) / (times[-1] - times[0])
+        encoder.put(value.pixels)
+
+    def stop(self) -> None:
+        """Stop ``mavp2p``, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
+        if self._router is not None:
+            end_process(self._router)
+            self._router = None
+        if self._console is not None:
+            self._console.close()
+            self._console = None
+        if self._advertiser is not None:
+            self._advertiser.stop()
+            self._advertiser = None
+        for _, encoder, _ in self._cameras.values():
+            encoder.close()
+        self._cameras = {}
+        self._proxied_gcs_ports = []
+        if self._mediamtx is not None:
+            end_process(self._mediamtx)
+            self._mediamtx = None
+        if self._mediamtx_log is not None:
+            self._mediamtx_log.close()
+            self._mediamtx_log = None
+
+    def alive(self) -> bool:
+        """Return whether ``mavp2p``, ``mediamtx``, the camera advertiser, and every encoder are running."""
+        running = all(p is not None and p.poll() is None for p in (self._router, self._mediamtx))
+        encoders = all(encoder.alive() for _, encoder, _ in self._cameras.values())
+        return running and encoders and self._advertiser is not None and self._advertiser.alive()
+
+
+def _await_server(process: subprocess.Popen[Any], name: str, port: int, log: Path) -> None:
+    """Wait until ``process`` listens on ``port`` or fails within :data:`START_TIMEOUT`.
+
+    Raises:
+        RuntimeError: ``process`` exited early or never answered on ``port``; the message names ``log``.
+    """
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"{name} exited with code {process.returncode} at its start; see {log}")
+        if _answers(port):
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"{name}'s server never answered on port {port} in {START_TIMEOUT:g} s; see {log}")
+
+
+def binary(pin: PeerPin, *, cache: Path | None = None) -> Path:
+    """Resolve the ``mavp2p`` binary from ``pin``, downloading and verifying it on first use."""
+    return _binary(pin.ref, "mavp2p", cache=cache)
+
+
+def mediamtx_binary(pin: PeerPin, *, cache: Path | None = None) -> Path:
+    """Resolve the ``mediamtx`` binary from ``pin.artifacts``, falling back to the shipped ``pin.ref`` entry."""
+    ref = pin.artifacts.get(MEDIAMTX_ARTIFACT) or _shipped_mediamtx()
+    return _binary(ref, MEDIAMTX_ARTIFACT, cache=cache)
+
+
+def prepare(pin: PeerPin | None = None, *, cache: Path | None = None) -> tuple[Path, Path]:
+    """Download and verify both ``mavp2p`` and ``mediamtx`` outside a run's startup budget."""
+    candidate = pin if pin is not None else pins.resolve(NAME)
+    if candidate is None:
+        raise ValueError(
+            f"no source pins the companion peer: nexus.{NAME}.ref beside a catalog, or {pins.variable(NAME)}, "
+            "names the mavp2p it runs"
+        )
+    resolved = check_pin(candidate)
+    return binary(resolved, cache=cache), mediamtx_binary(resolved, cache=cache)
+
+
+def _binary(ref: str, program: str, *, cache: Path | None = None) -> Path:
+    """Resolve ``program`` from a local executable path or a cached ``<URL>@<sha256>`` archive."""
+    if not _is_archive_ref(ref):
+        return Path(os.path.abspath(Path(ref).expanduser()))
+    url, _, sha = ref.rpartition("@")
+    root = cache if cache is not None else cache_dir()
+    folder = root / sha
+    root.mkdir(parents=True, exist_ok=True)
+    # Runs share the cache directory, so coordinate each pin download under one advisory file lock.
+    with open(root / f"{sha}.lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        target = folder / program
+        if not (target.is_file() and os.access(target, os.X_OK)):
+            _fetch(url, sha, folder, program, root=root)
+    return folder / program
+
+
+def _fetch(url: str, sha: str, folder: Path, program: str, *, root: Path) -> None:
+    """Download an archive from the given URL, verify its sha256 against ``sha``, and unpack ``program`` into ``folder``.
+
+    Uses partial temporary names before replacing ``folder`` so an interrupted download leaves no corrupt cache.
+    """
+    archive = root / f"{sha}.tar.gz.partial"
+    staging = root / f"{sha}.partial"
+    logger.info(f"fetching {program} {url} -> {folder} (once per pin) ...")
+    try:
+        if urlparse(url).scheme == "https":
+            with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT) as response, open(archive, "wb") as sink:
+                shutil.copyfileobj(response, sink)
+        else:
+            shutil.copyfile(urllib.request.url2pathname(urlparse(url).path), archive)
+    except Exception as exc:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError(f"fetching {program} {url} failed: {exc}") from exc
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if digest != sha:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError(f"{program} {url} has sha256 {digest}, and the pin names {sha}")
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        with tarfile.open(archive) as tar:
+            tar.extractall(staging, filter="data")
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    finally:
+        archive.unlink(missing_ok=True)
+    extracted = staging / program
+    if not (extracted.is_file() and os.access(extracted, os.X_OK)):
+        shutil.rmtree(staging, ignore_errors=True)
+        raise RuntimeError(f"{program} {url} holds no executable {program} binary at its top")
+    if folder.exists():
+        shutil.rmtree(folder)
+    os.replace(staging, folder)
+
+
+__all__ = [
+    "BAUD",
+    "FETCH_TIMEOUT",
+    "FRAMERATE_WINDOW",
+    "HOST",
+    "IDLE_TIMEOUT",
+    "LINE",
+    "MEDIAMTX_ARTIFACT",
+    "NAME",
+    "PUSH_HOST",
+    "PUSH_PORT",
+    "SIGNAL",
+    "START_TIMEOUT",
+    "Companion",
+    "binary",
+    "cache_dir",
+    "check_pin",
+    "command",
+    "mediamtx_binary",
+    "prepare",
+]

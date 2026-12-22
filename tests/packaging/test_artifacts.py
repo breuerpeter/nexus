@@ -63,6 +63,7 @@ def test_the_wheel_holds_every_file_the_code_reads(wheel_files):
         "nexus_uav/_src/peers/px4_sitl/image/Dockerfile",
         "nexus_uav/_src/peers/xrce_agent/pin.ref",
         "nexus_uav/_src/peers/xrce_agent/image/Dockerfile",
+        "nexus_uav/_src/peers/companion/pin.ref",
         "nexus_uav/examples/controllers/px4/box.plan",
         "nexus_uav/py.typed",
     }
