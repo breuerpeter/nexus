@@ -417,12 +417,13 @@ def fly_policy_offboard(
 
     Raises:
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
+        TypeError: If ``on_active_end`` isn't ``None`` and isn't callable.
         ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
             name, ``expected_initial_mode`` isn't a known PX4 mode name, two or more estimators match, or
             ``state_path`` isn't a registered estimator signal.
         RuntimeError: If PX4 leaves ``expected_initial_mode`` before Offboard entry, leaves Offboard mode
-            during active flight, or enters an unexpected mode while waiting for Offboard entry or
-            ``exit_mode``.
+            during active flight or before exit handback, or enters an unexpected mode while waiting for
+            Offboard entry or ``exit_mode``.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
     """

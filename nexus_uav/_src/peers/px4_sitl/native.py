@@ -30,6 +30,13 @@ BackendMode = Literal["auto", "docker", "native"]
 BACKEND_ENV = "NEXUS_PX4_BACKEND"
 BACKENDS: tuple[str, ...] = ("auto", "docker", "native")
 LOCK_DIR = Path("/tmp")
+LOCK_DIR_ENV = "NEXUS_PX4_LOCK_DIR"
+
+
+def native_lock_dir() -> Path:
+    """Return the host directory holding PX4's ``px4_lock-<instance>`` files."""
+    override = (os.environ.get(LOCK_DIR_ENV) or "").strip()
+    return Path(override) if override else LOCK_DIR
 
 
 def backend_mode(backend: str | None = None) -> BackendMode:
@@ -320,7 +327,7 @@ def native_lock_free(instance: int, *, lock_dir: Path | None = None) -> bool:
     Returns ``True`` only when the lock file doesn't exist or an exclusive non-blocking lock probe succeeds. Treats
     ``PermissionError`` and any other ``OSError`` on an existing lock file as busy.
     """
-    base = LOCK_DIR if lock_dir is None else lock_dir
+    base = native_lock_dir() if lock_dir is None else lock_dir
     try:
         fd = os.open(base / f"px4_lock-{instance}", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
@@ -371,6 +378,7 @@ __all__ = [
     "BACKENDS",
     "BACKEND_ENV",
     "LOCK_DIR",
+    "LOCK_DIR_ENV",
     "Backend",
     "BackendMode",
     "NativePx4Process",
@@ -380,6 +388,7 @@ __all__ = [
     "native_build_dir",
     "native_build_lock",
     "native_build_lock_path",
+    "native_lock_dir",
     "native_lock_free",
     "prepare_work_dir",
     "px4_binary",

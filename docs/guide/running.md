@@ -247,7 +247,10 @@ with Sim("astro_max_base", scene="empty", log=True, run_dir=f"{os.environ['RESUL
 
 The run creates the folder, and refuses one that holds files already. It writes its recording,
 PX4's console and PX4's `.ulg` flight log there and nothing else. A folder the host doesn't have fails
-the run before it flies: docker reports `bind source path does not exist` and the path.
+the run before it flies: docker reports `bind source path does not exist` and the path. When a
+containerized launcher shares the host with native PX4 runs, mount the host's `/tmp` directory, such
+as `/tmp:/host-tmp`, and set `NEXUS_PX4_LOCK_DIR=/host-tmp` so lock probing reads the host's
+`px4_lock-<instance>` files.
 
 **Ports.** PX4 SITL numbers every link from its **instance** N. It dials the sim's HIL server on
 4560 + N, streams its offboard link to 14540 + N, sends its gimbal link to 13280 + N, and takes N + 1
@@ -341,8 +344,10 @@ The PX4 container mounts the PX4 tree, the store, and the run's folder at the sa
     of the first. A second run takes the next free instance. A run killed without its teardown, a
     closed terminal or a harness's timeout, leaves its PX4 container running, and the next run on
     that instance removes it. An orphaned native `px4` process holds its host lock file
-    `/tmp/px4_lock-<instance>` until it exits, so later runs on either backend skip that
-    instance. Stop the orphaned `px4` process directly to free the instance. Two runs that fly autopilots started elsewhere both
+    `/tmp/px4_lock-<instance>` until it exits, or leaves an unreadable lock behind. Later runs on
+    either backend skip that instance when they share that lock directory. Set `NEXUS_PX4_LOCK_DIR`
+    in containerized launchers. Stop the orphaned `px4` process or remove the
+    stale lock to free the instance. Two runs that fly autopilots started elsewhere both
     need port 4560, so the second fails and names the process that holds it.
 
 !!! note "Use `uv run rerun --connect …`, never a bare `rerun`"

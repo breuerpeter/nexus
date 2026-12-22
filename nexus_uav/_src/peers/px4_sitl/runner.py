@@ -321,11 +321,11 @@ class Px4Sitl(ContainerPeer):
 
     def _ensure_native_lock_free(self) -> None:
         if not native.native_lock_free(self.instance):
-            lock_path = native.LOCK_DIR / f"px4_lock-{self.instance}"
+            lock_path = native.native_lock_dir() / f"px4_lock-{self.instance}"
             raise RuntimeError(
-                f"PX4 instance {self.instance} is in use by another native PX4 process "
-                f"(lock held on {lock_path}): stop any orphaned `px4` process holding {lock_path}, "
-                "or start this run again so it claims the next free instance"
+                f"PX4 instance {self.instance} is unavailable on the host "
+                f"(lock held or unreadable at {lock_path}): stop any orphaned `px4` process or clear a stale "
+                f"lock at {lock_path}, or start this run again so it claims the next free instance"
             )
 
     def _start_native(self) -> None:

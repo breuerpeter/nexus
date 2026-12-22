@@ -277,6 +277,7 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     """Work staging honors ``clean``, blocks storage-root escapes, and refuses deleting non-empty log folders."""
     _forbid_docker(monkeypatch)
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("NEXUS_PX4_LOCK_DIR", str(tmp_path / "px4_locks"))
     tree = _make_fake_tree(tmp_path / "px4", script="#!/bin/sh\nexit 0\n")
 
     first = _peer(tree, tmp_path / "run1", instance=0, clean=False)
@@ -668,7 +669,7 @@ def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
     holder = _hold_lock(locks / "px4_lock-4")
     try:
         peer = _peer(tree, tmp_path / "run_pre", instance=4, clean=True)
-        with pytest.raises(RuntimeError, match=r"instance 4 is in use.*px4_lock-4.*orphaned"):
+        with pytest.raises(RuntimeError, match=r"instance 4 is unavailable.*px4_lock-4.*orphaned"):
             peer.start()
         assert stored.read_bytes() == b"live-instance-state"
     finally:
@@ -685,7 +686,7 @@ def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
     monkeypatch.setattr(native, "build_native", build_while_lock_taken)
     try:
         peer2 = _peer(tree, tmp_path / "run_post", instance=4, clean=True)
-        with pytest.raises(RuntimeError, match="instance 4 is in use"):
+        with pytest.raises(RuntimeError, match="instance 4 is unavailable"):
             peer2.start()
         assert stored.read_bytes() == b"live-instance-state"
     finally:
@@ -733,6 +734,11 @@ def test_native_instance_free_lock_permission_and_backend_dispatch(
     docker_calls: list[str] = []
 
     class _Client:
+        class images:
+            @staticmethod
+            def get(_tag: str) -> object:
+                return object()
+
         class containers:
             @staticmethod
             def list(**kwargs: object) -> list[object]:
@@ -747,11 +753,33 @@ def test_native_instance_free_lock_permission_and_backend_dispatch(
     )
     assert docker_peer.instance_free(7) is True and docker_calls == ["list"]
 
-    # Docker backend also honors the host native PX4 lock so an orphaned native PX4 never collides with a container.
+    # Docker backend also honors the host native PX4 lock (including via NEXUS_PX4_LOCK_DIR for containerized
+    # launchers) so an orphaned native PX4 never collides with a container or loses its store under clean=True.
     docker_calls.clear()
-    holder_docker = _hold_lock(locks / "px4_lock-7")
+    host_locks = tmp_path / "host_tmp_locks"
+    host_locks.mkdir()
+    monkeypatch.setenv(native.LOCK_DIR_ENV, str(host_locks))
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "docker_lock_cache"))
+    docker_tree = _make_fake_tree(tmp_path / "docker_lock_tree", script="#!/bin/sh\nexit 0\n")
+    stored = tmp_path / "docker_lock_cache/px4_sitl/store/astro_max/7/fs/parameters.bson"
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"live-native-params")
+    docker_clean = Px4Sitl(
+        airframe="astro_max",
+        pin=PeerPin(ref=str(docker_tree), source="t"),
+        instance=7,
+        log_dir=tmp_path / "docker_lock_run",
+        backend="docker",
+        clean=True,
+    )
+    docker_clean.tree = docker_tree
+
+    holder_docker = _hold_lock(host_locks / "px4_lock-7")
     try:
         assert docker_peer.instance_free(7) is False and docker_calls == []
+        with pytest.raises(RuntimeError, match="px4_lock-7"):
+            docker_clean.run_options()
+        assert stored.read_bytes() == b"live-native-params"
     finally:
         holder_docker.terminate()
         holder_docker.wait(timeout=5.0)
