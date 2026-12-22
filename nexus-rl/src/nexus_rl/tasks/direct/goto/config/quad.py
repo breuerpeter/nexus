@@ -64,7 +64,17 @@ QUAD_CFG = ArticulationCfg(
 
 @configclass
 class QuadGoToEnvCfg(GoToEnvCfg):
-    """The GoTo task on the openly licensed ``quad`` vehicle."""
+    """The GoTo task on the openly licensed ``quad`` vehicle, tuned for stock PX4 rate-loop transfer."""
+
+    # Match stock PX4 none_iris inner rate bandwidth (~20 1/s closed-loop on quad's 33 ms motors)
+    # and the ~1-step (20 ms) Offboard transport lag, while regularizing action chatter and rates so
+    # the policy emits smooth, sub-saturation body-rate commands without triggering PX4 limit cycles.
+    rate_gain: float = 20.0
+    action_delay_steps: int = 1
+    ang_vel_reward_scale: float = -0.3
+    action_rate_reward_scale: float = -2.5
+    rate_action_reward_scale: float = -1.5
+    yaw_rate_reward_scale: float = -1.0
 
     def __post_init__(self):
         super().__post_init__()

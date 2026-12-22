@@ -126,6 +126,8 @@ def test_astro_max_config_defers_catalog_fetch_until_spawn(monkeypatch):
     importlib.reload(astro_mod)
     cfg = load_cfg_from_registry(TASK, "env_cfg_entry_point")
     assert cfg.scene.robot.spawn.usd_path == ""
+    assert cfg.rate_gain == 3.0 and cfg.action_delay_steps == 0
+    assert (cfg.action_rate_reward_scale, cfg.rate_action_reward_scale, cfg.yaw_rate_reward_scale) == (0.0, 0.0, 0.0)
 
 
 def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypatch):
@@ -154,6 +156,10 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
         assert cfg.scene.robot.spawn.usd_path == ""
         assert cfg.base_body == "body_frd"
         assert cfg.thrust_sign == -1.0
+        assert cfg.rate_gain == 20.0 and cfg.action_delay_steps == 1
+        assert cfg.action_rate_reward_scale < 0.0
+        assert cfg.rate_action_reward_scale < 0.0
+        assert cfg.yaw_rate_reward_scale < 0.0
         assert ppo_cfg.max_iterations > 0
 
     cfg.init_randomize = False
@@ -165,17 +171,35 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
         env = gym.make(quad_task, cfg=cfg, render_mode=None)
         try:
             env.reset()
-            robot = env.unwrapped.scene["robot"]
+            unwrapped = env.unwrapped
+            robot = unwrapped.scene["robot"]
             pos_init = robot.data.root_pos_w.torch[0].cpu().numpy().copy()
-            climb_action = torch.tensor([(0.8, 0.2, -0.15, 0.3)], device=env.unwrapped.device)
-            for _ in range(25):
+            climb_action = torch.tensor([(0.8, 0.2, -0.15, 0.3)], device=unwrapped.device)
+            # With action_delay_steps=1, step 0 holds zeros and step 1 applies step 0's action.
+            env.step(climb_action)
+            held_step0 = unwrapped._held_action[0].cpu().numpy().copy()
+            env.step(climb_action)
+            held_step1 = unwrapped._held_action[0].cpu().numpy().copy()
+            for _ in range(23):
                 env.step(climb_action)
             pos_end = robot.data.root_pos_w.torch[0].cpu().numpy()
             lin_vel = robot.data.root_lin_vel_b.torch[0].cpu().numpy()
             ang_vel = robot.data.root_ang_vel_b.torch[0].cpu().numpy()
+            reg_sums = {
+                k: float(unwrapped._episode_sums[k][0].item()) for k in ("action_rate", "rate_action", "yaw_rate")
+            }
+            env.reset()
+            reset_zeros = (
+                float(unwrapped._prev_actions.abs().max().item()),
+                float(unwrapped._action_queue.abs().max().item()),
+            )
         finally:
             env.close()
 
+    np.testing.assert_allclose(held_step0, np.zeros(4), atol=1e-6)
+    np.testing.assert_allclose(held_step1, [0.8, 0.2, -0.15, 0.3], atol=1e-6)
+    assert all(val < 0.0 for val in reg_sums.values()), reg_sums
+    assert reset_zeros == (0.0, 0.0)
     assert np.all(np.isfinite(pos_end)) and np.all(np.isfinite(lin_vel)) and np.all(np.isfinite(ang_vel))
     assert float(pos_end[2] - pos_init[2]) > 0.10
     assert float(np.linalg.norm(lin_vel)) > 0.2

@@ -99,11 +99,16 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
     omega_max: float = 6.0  # max commanded body rate, rad/s
     rate_gain: float = 3.0  # inner rate-loop bandwidth, 1/s
     gyro_ff: bool = False  # ω×(Iω) gyroscopic feedforward, opt-in
+    action_delay_steps: int = 0  # policy-step command transport lag (0 preserves zero-delay baseline)
 
     # reward scales and hover success criteria
     lin_vel_reward_scale: float = -0.05
     ang_vel_reward_scale: float = -0.01
     distance_to_goal_reward_scale: float = 15.0
+    # Optional action and yaw regularization (0.0 preserves the Astro Max baseline unchanged).
+    action_rate_reward_scale: float = 0.0
+    rate_action_reward_scale: float = 0.0
+    yaw_rate_reward_scale: float = 0.0
     success_distance_threshold: float = 0.5  # [m]
     success_step_ratio: float = 0.25
 
@@ -141,9 +146,17 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         n, dev = self.num_envs, self.device
         n_actions = gym.spaces.flatdim(self.single_action_space)
         self._actions = torch.zeros((n, n_actions), device=dev)
+        self._prev_actions = torch.zeros((n, n_actions), device=dev)
         self._desired_pos_w = torch.zeros((n, 3), device=dev)  # goal
         self._success_step_count = torch.zeros(n, dtype=torch.int64, device=dev)
-        self._episode_sums = {name: torch.zeros(n, device=dev) for name in ("lin_vel", "ang_vel", "distance_to_goal")}
+        reward_keys = ["lin_vel", "ang_vel", "distance_to_goal"]
+        if self.cfg.action_rate_reward_scale != 0.0:
+            reward_keys.append("action_rate")
+        if self.cfg.rate_action_reward_scale != 0.0:
+            reward_keys.append("rate_action")
+        if self.cfg.yaw_rate_reward_scale != 0.0:
+            reward_keys.append("yaw_rate")
+        self._episode_sums = {name: torch.zeros(n, device=dev) for name in reward_keys}
         self._body_id = self._robot.find_bodies(self.cfg.base_body)[0]
         self._robot_mass = self._robot.data.body_mass.torch[0].sum()
         self._gravity_magnitude = torch.linalg.vector_norm(torch.tensor(self.sim.cfg.gravity, device=dev))
@@ -196,6 +209,15 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             "ang_vel": ang_vel * self.cfg.ang_vel_reward_scale * self.step_dt,
             "distance_to_goal": distance_to_goal_mapped * self.cfg.distance_to_goal_reward_scale * self.step_dt,
         }
+        if self.cfg.action_rate_reward_scale != 0.0:
+            action_delta = torch.sum(torch.square(self._actions - self._prev_actions), dim=1)
+            rewards["action_rate"] = action_delta * self.cfg.action_rate_reward_scale * self.step_dt
+        if self.cfg.rate_action_reward_scale != 0.0:
+            rate_cmd = torch.sum(torch.square(self._actions[:, 1:4]), dim=1)
+            rewards["rate_action"] = rate_cmd * self.cfg.rate_action_reward_scale * self.step_dt
+        if self.cfg.yaw_rate_reward_scale != 0.0:
+            yaw_rate_sq = torch.square(d.root_ang_vel_b.torch[:, 2])
+            rewards["yaw_rate"] = yaw_rate_sq * self.cfg.yaw_rate_reward_scale * self.step_dt
         reward = torch.sum(torch.stack(list(rewards.values())), dim=0)
         self._success_step_count += (distance_to_goal < self.cfg.success_distance_threshold).long()
         for key, value in rewards.items():
@@ -250,6 +272,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             self.episode_length_buf = torch.randint_like(self.episode_length_buf, high=int(self.max_episode_length))
 
         self._actions[env_ids] = 0.0
+        self._prev_actions[env_ids] = 0.0
         # Sample new goals
         self._desired_pos_w[env_ids, :2] = torch.zeros_like(self._desired_pos_w[env_ids, :2]).uniform_(-2.0, 2.0)
         self._desired_pos_w[env_ids, :2] += self._terrain.env_origins[env_ids, :2]
