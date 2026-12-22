@@ -26,6 +26,7 @@ _EXAMPLES = {
     "px4_sitl": "nexus_uav.examples.controllers.px4.flight",
     "px4_sitl_manual": "nexus_uav.examples.controllers.px4.flight_manual",
     "px4_mission": "nexus_uav.examples.controllers.px4.mission",
+    "px4_policy": "nexus_uav.examples.controllers.px4.policy_flight",
     "goto_policy": "nexus_uav.examples.controllers.policy.goto.flight",
     "gain_tuning": "nexus_uav.examples.design_opt.gain_tuning",
     "mass_recovery": "nexus_uav.examples.design_opt.mass_recovery",

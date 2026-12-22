@@ -26,10 +26,13 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 #   logger starts. A refused topic is a logging limit, not a sim problem, so the gate forgives the
 #   line whatever topic it names. The entry pins the level and the module, so only the logger's own
 #   warning matches. GH #139 tracks the room PX4 needs upstream.
+# - "No log directories found to clean up": printed on a fresh clean run folder when the host volume
+#   sits below PX4's free-space cleanup threshold and holds no old log folders to delete.
 WARN_ALLOWLIST: tuple[str, ...] = (
     r"Parameter \w+ not found\.",
     "Preflight Fail: no heading reference",
     r"\bWARN\s+\[logger\] Too many subscriptions, failed to add: \w+ \d+\s*$",
+    r"\bWARN\s+\[logger\] No log directories found to clean up\s*$",
 )
 
 

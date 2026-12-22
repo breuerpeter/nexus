@@ -184,9 +184,11 @@ def test_non_python_test_fixtures_trigger_consumer_legs() -> None:
 
 
 def test_px4_example_helpers_and_mission_plan_trigger_cpu_sitl() -> None:
-    """Example mission, warning, and origin helpers imported by PX4 SITL tests trigger cpu-sitl."""
+    """Example mission, policy, observation, warning, and origin helpers imported by PX4 SITL tests trigger cpu-sitl."""
     for path in (
+        "nexus_uav/examples/_lib/observation.py",
         "nexus_uav/examples/_lib/origin.py",
+        "nexus_uav/examples/_lib/policy_rates.py",
         "nexus_uav/examples/controllers/px4/box.plan",
         "nexus_uav/examples/controllers/px4/mission.py",
         "nexus_uav/examples/controllers/px4/log_warnings.py",
