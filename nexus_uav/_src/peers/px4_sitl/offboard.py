@@ -29,6 +29,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from nexus_uav._src.core.errors import MissingExtraError, RunError
 from nexus_uav._src.core.schema import Setpoint, as_position_goal
 
@@ -87,6 +89,7 @@ class _RequestState:
 
     last_mode: float = 0.0
     last_mode_name: str | None = None  # mode name last put on the wire; a new mode goes out without waiting
+    conflict_hb: int = -1  # heartbeat sequence when a replacement mode overrode a different in-flight mode
     last_arm: float = 0.0
     last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
     last_restart: float = 0.0  # when MISSION_SET_CURRENT last went out, starting a mission
@@ -177,6 +180,7 @@ class OffboardClient:
         # cached telemetry: the pump thread writes it, callers read it
         self._armed = False
         self._mode = ""
+        self._hb_seq = 0  # count of target-system HEARTBEAT messages received
         self._landed = "UNKNOWN"
         self._rel_alt: float | None = None
         self._lat: float | None = None  # deg, from GLOBAL_POSITION_INT
@@ -314,6 +318,10 @@ class OffboardClient:
                 self._mav = None
             self._sysid = None
             self._compid = None
+            self._body_rates = None
+            self._last_rates_sent = -math.inf
+            self._rc = None
+            self._hb_seq = 0
 
     # ---- background pump: heartbeat + RC streaming + request service + telemetry cache ----
     def _send_body_rates_locked(self, rates: tuple[float, float, float, float], ts: float) -> bool:
@@ -393,12 +401,16 @@ class OffboardClient:
         with self._lock:
             want_mode = self._want_mode
         if want_mode is not None:
-            if self._mode == want_mode:
+            mode_matches_cmd = state.last_mode_name is None or state.last_mode_name == want_mode
+            fresh_after_conflict = state.conflict_hb < 0 or self._hb_seq > state.conflict_hb
+            if self._mode == want_mode and mode_matches_cmd and fresh_after_conflict:
                 with self._lock:
                     if self._want_mode == want_mode:
                         self._want_mode = None  # confirmed: stop commanding it
                 state.last_mode_name = None
+                state.conflict_hb = -1
             elif want_mode != state.last_mode_name or now - state.last_mode > 1.0:
+                replacing_conflict = state.last_mode_name is not None and state.last_mode_name != want_mode
                 main_name, sub = _MODES[want_mode]
                 self._cmd(
                     mavutil.mavlink.MAV_CMD_DO_SET_MODE,
@@ -408,6 +420,8 @@ class OffboardClient:
                 )
                 state.last_mode = now
                 state.last_mode_name = want_mode
+                if replacing_conflict:
+                    state.conflict_hb = self._hb_seq
         if not self._want_arm:
             return
         if self._armed:
@@ -460,6 +474,7 @@ class OffboardClient:
                     self._sysid, self._compid = self._mav.target_system, self._mav.target_component
             self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
             self._mode = self._decode_mode(msg.custom_mode)
+            self._hb_seq += 1
         elif t == "GLOBAL_POSITION_INT":
             self._rel_alt = msg.relative_alt / 1000.0
             self._lat = msg.lat / 1e7
@@ -722,7 +737,7 @@ class OffboardClient:
             ("yaw_rate", yaw_rate),
             ("thrust", thrust),
         ):
-            if isinstance(raw, bool):
+            if isinstance(raw, (bool, np.bool_)):
                 raise ValueError(f"{name} must be a finite number, not bool: {raw!r}")
             value = float(raw)
             if not math.isfinite(value):

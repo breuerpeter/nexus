@@ -140,11 +140,11 @@ def test_set_body_rates_rejects_non_finite_without_mutating_state(field: str, ba
 
 
 @pytest.mark.parametrize("field", ["roll_rate", "pitch_rate", "yaw_rate", "thrust"])
-@pytest.mark.parametrize("bad_value", [True, False])
-def test_set_body_rates_rejects_bool_without_mutating_state(field: str, bad_value: bool) -> None:
-    """Boolean rates or thrust raise ``ValueError`` before changing ``_body_rates`` or sending."""
+@pytest.mark.parametrize("bad_value", [True, False, np.bool_(True), np.bool_(False)])
+def test_set_body_rates_rejects_bool_without_mutating_state(field: str, bad_value: bool | np.bool_) -> None:
+    """Python and NumPy boolean rates or thrust raise ``ValueError`` before changing ``_body_rates`` or sending."""
     client, conn = _connected_client()
-    base: dict[str, float | bool] = {"roll_rate": 0.2, "pitch_rate": -0.1, "yaw_rate": 0.3, "thrust": 0.45}
+    base: dict[str, float | bool | np.bool_] = {"roll_rate": 0.2, "pitch_rate": -0.1, "yaw_rate": 0.3, "thrust": 0.45}
 
     invalid = {**base, field: bad_value}
     with pytest.raises(ValueError, match=field):
@@ -161,21 +161,38 @@ def test_set_body_rates_rejects_bool_without_mutating_state(field: str, bad_valu
     assert len(conn.mav.att_targets) == sent_before
 
 
-def test_close_clears_target_ids_and_disconnects() -> None:
-    """Closing the client resets target system and component ids so ``connected`` goes ``False``."""
+def test_close_clears_target_ids_and_body_rates_across_reopen() -> None:
+    """Closing the client clears target ids and active body rates so reopening never resends prior thrust."""
     client, conn = _connected_client()
     assert client.connected
+    client.set_body_rates(roll_rate=0.2, pitch_rate=-0.1, yaw_rate=0.0, thrust=0.9)
+    assert len(conn.mav.att_targets) == 1
 
     client.close()
     assert not client.connected
     assert client._sysid is None
     assert client._compid is None
     assert client._mav is None
+    assert client._body_rates is None
+
+    # Reopening on a fresh connection without a new command streams zero stale SET_ATTITUDE_TARGET packets.
+    conn2 = _FakeConn()
+    client._stop.clear()
+    client._mav = conn2
+    client._sysid = 1
+    client._compid = 1
+    client._thread = threading.Thread(target=client._pump, daemon=True)
+    client._thread.start()
+    try:
+        time.sleep(0.08)
+        assert not conn2.mav.att_targets
+    finally:
+        client.close()
 
     # Buffering body rates after close updates state without sending on the closed link.
     client.set_body_rates(roll_rate=0.1, pitch_rate=0.0, yaw_rate=0.0, thrust=0.5)
     assert client._body_rates == pytest.approx((0.1, 0.0, 0.0, 0.5))
-    assert not conn.mav.att_targets
+    assert not conn2.mav.att_targets
 
 
 def test_set_body_rates_sends_every_update_at_once_without_pump_wait() -> None:
@@ -356,6 +373,39 @@ def test_set_mode_confirmation_does_not_clobber_newer_request() -> None:
     assert len(conn.mav.commands) == 2
     assert conn.mav.commands[-1][5] == 4  # PX4 main mode auto
     assert conn.mav.commands[-1][6] == 3  # PX4 sub-mode loiter (Hold)
+
+
+def test_mode_cancellation_before_fresh_heartbeat_sends_replacement_instead_of_clearing() -> None:
+    """Cancelling back to the prior mode before a fresh heartbeat sends the replacement mode instead of clearing."""
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client._mode = "Hold"
+    client._hb_seq = 5
+
+    # Request Offboard -> command goes out immediately at hb_seq 5.
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    assert len(conn.mav.commands) == 1
+    assert conn.mav.commands[-1][5] == 6  # OFFBOARD
+
+    # Cancel back to Hold before a fresh heartbeat arrives: cached _mode is still "Hold", so stale telemetry
+    # must not clear the cancellation; Hold must go on the wire right away to override the in-flight Offboard.
+    client.set_mode("Hold")
+    client._service_requests(10.1, state)
+    assert len(conn.mav.commands) == 2
+    assert conn.mav.commands[-1][5] == 4  # PX4 main mode auto
+    assert conn.mav.commands[-1][6] == 3  # PX4 sub-mode loiter (Hold)
+    assert client._want_mode == "Hold"
+
+    # Another poll before a fresh heartbeat keeps _want_mode pending without spamming Hold.
+    client._service_requests(10.15, state)
+    assert client._want_mode == "Hold"
+    assert len(conn.mav.commands) == 2
+
+    # A fresh heartbeat confirming Hold clears _want_mode cleanly.
+    client._hb_seq = 6
+    client._service_requests(10.2, state)
+    assert client._want_mode is None
 
 
 @pytest.mark.usefixtures("warp_cpu")
