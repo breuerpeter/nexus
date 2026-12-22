@@ -384,7 +384,7 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
             docker_linked.run_options()
         assert sentinel.read_text() == "must-survive"
 
-    # Direct prepare_work_dir(clean=True) on a symlinked work directory never swallows rmtree errors.
+    # Direct prepare_work_dir(clean=True) on a symlinked work directory fails in validate_work_dir before rmtree.
     direct_outside = tmp_path / "direct_outside"
     direct_outside.mkdir()
     direct_sentinel = direct_outside / "keep.txt"
@@ -394,6 +394,56 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     with pytest.raises(ValueError, match="symlink"):
         prepare_work_dir(direct_link, log_dir=tmp_path / "direct_log", storage_root="./fs", clean=True)
     assert direct_sentinel.read_text() == "keep" and not (direct_outside / "fs").exists()
+
+    # A relocated symlinked store_root (<cache>/px4_sitl -> /data/px4) stays valid when descendants aren't symlinks.
+    relocated_target = tmp_path / "relocated_px4"
+    relocated_target.mkdir()
+    relocated_cache = tmp_path / "relocated_cache"
+    relocated_cache.mkdir()
+    (relocated_cache / "px4_sitl").symlink_to(relocated_target)
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(relocated_cache))
+    relocated_work = relocated_cache / "px4_sitl/store/astro_max/5"
+    assert (
+        prepare_work_dir(
+            relocated_work,
+            log_dir=tmp_path / "relocated_log",
+            storage_root="./fs",
+            clean=True,
+            store_root=relocated_cache / "px4_sitl",
+        )
+        == relocated_work
+    )
+
+    # Actual rmtree failures (other than FileNotFoundError) propagate from both native and Docker clean=True paths.
+    clean_cache = tmp_path / "rmtree_cache"
+    clean_work = clean_cache / "px4_sitl/store/astro_max/5"
+    clean_work.mkdir(parents=True)
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(clean_cache))
+
+    def _deny_rmtree(_path: object) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(native.shutil, "rmtree", _deny_rmtree)
+    monkeypatch.setattr(runner.shutil, "rmtree", _deny_rmtree)
+    with pytest.raises(PermissionError, match="denied"):
+        prepare_work_dir(
+            clean_work,
+            log_dir=tmp_path / "rmtree_log",
+            storage_root="./fs",
+            clean=True,
+            store_root=clean_cache / "px4_sitl",
+        )
+    docker_denied = Px4Sitl(
+        airframe="astro_max",
+        pin=PeerPin(ref=str(tree), source="t"),
+        instance=5,
+        log_dir=tmp_path / "run_docker_denied",
+        backend="docker",
+        clean=True,
+    )
+    docker_denied.tree = tree
+    with pytest.raises(PermissionError, match="denied"):
+        docker_denied.run_options()
 
 
 def test_out_of_tree_native_build_isolates_docker_tree_and_serializes_locks(

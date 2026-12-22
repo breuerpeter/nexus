@@ -193,8 +193,6 @@ def stage_etc(source_etc: Path, dest_etc: Path, overlays: Mapping[Path, str] | N
 def validate_work_dir(work: Path, *, store_root: Path | None = None) -> Path:
     """Check that ``work`` and every ancestor under ``store_root`` stay inside ``store_root`` with no symlinks."""
     if store_root is not None:
-        if store_root.is_symlink():
-            raise ValueError(f"PX4 store root {store_root} must not be a symlink")
         if store_root.exists() and not store_root.is_dir():
             raise ValueError(f"PX4 store root {store_root} must be a directory")
         try:

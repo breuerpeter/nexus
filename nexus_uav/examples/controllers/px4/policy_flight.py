@@ -251,6 +251,9 @@ def fly_waypoint_tour(
     goals = [tuple(float(c) for c in wp) for wp in waypoints]
     if not goals:
         raise ValueError("waypoints must contain at least one target position")
+    for idx, goal in enumerate(goals):
+        if len(goal) != 3 or not all(math.isfinite(c) for c in goal):
+            raise ValueError(f"waypoint {idx} must be three finite coordinates, got {goal!r}")
     if isinstance(leg_duration_s, bool) or not math.isfinite(float(leg_duration_s)) or float(leg_duration_s) <= 0.0:
         raise ValueError(f"leg_duration_s must be finite and positive, got {leg_duration_s!r}")
     if isinstance(arrival_tol_m, bool) or not math.isfinite(float(arrival_tol_m)) or float(arrival_tol_m) < 0.0:
@@ -416,6 +419,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sim.wait_until(lambda: op.mode() == "Hold", sim_timeout=HOLD_TIMEOUT_S)
                 sim.sleep(0.5)
                 anchor = np.asarray(sim.read(est_path).position, dtype=float)
+                if anchor.shape != (3,) or not np.all(np.isfinite(anchor)):
+                    raise RuntimeError(f"estimator returned non-finite takeoff anchor {anchor.tolist()!r}")
                 tour_waypoints = [(anchor[0] + dx, anchor[1] + dy, z) for dx, dy, z in WAYPOINT_OFFSETS]
                 fly_waypoint_tour(
                     sim,

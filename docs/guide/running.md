@@ -340,9 +340,9 @@ The PX4 container mounts the PX4 tree, the store, and the run's folder at the sa
     `nexus-px4_sitl-<pid>-<instance>`, and the run removes it on exit, so a second run stops nothing
     of the first. A second run takes the next free instance. A run killed without its teardown, a
     closed terminal or a harness's timeout, leaves its PX4 container running, and the next run on
-    that instance removes it. On the native backend, an orphaned `px4` process holds its lock file
-    `/tmp/px4_lock-<instance>` until it exits, so a new run skips that instance. Stop the orphaned
-    `px4` process directly to free the instance. Two runs that fly autopilots started elsewhere both
+    that instance removes it. An orphaned native `px4` process holds its host lock file
+    `/tmp/px4_lock-<instance>` until it exits, so later runs on either backend skip that
+    instance. Stop the orphaned `px4` process directly to free the instance. Two runs that fly autopilots started elsewhere both
     need port 4560, so the second fails and names the process that holds it.
 
 !!! note "Use `uv run rerun --connect …`, never a bare `rerun`"

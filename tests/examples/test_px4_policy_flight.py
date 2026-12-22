@@ -383,6 +383,40 @@ def test_fly_waypoint_tour_scores_active_boundary_separates_drift_and_keeps_part
     assert nan0_progress["max_waypoint_error_m"] is None and nan0_progress["final_tracking_error_m"] is None
     json.dumps(nan0_progress, allow_nan=False)
 
+    # (f) Mode flip to RTL during on_active_end raises RuntimeError without requesting Hold over recovery.
+    from nexus_uav.examples._lib.policy_rates import fly_policy_offboard
+
+    sim_cb_rtl = _FakeSim(
+        _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), tick_dt=0.02
+    )
+    client_cb_rtl = _FakeClient(initial_mode="Hold", confirm_after=0)
+    with pytest.raises(RuntimeError, match="RTL"):
+        fly_policy_offboard(
+            sim_cb_rtl,
+            client_cb_rtl,
+            CtbrPolicyOffboard(_const_policy),
+            (1.0, 0.0, 2.5),
+            duration_s=0.04,
+            prestream_s=0.0,
+            exit_mode="Hold",
+            on_active_end=lambda _t, _est: setattr(client_cb_rtl, "_mode", "RTL"),
+        )
+    assert client_cb_rtl.mode() == "RTL" and ("mode", "Hold") not in client_cb_rtl.events
+    assert client_cb_rtl.events[-1] == ("stop", None)
+
+    # (g) Non-finite waypoint coordinates fail upfront before writing invalid JSON to progress.
+    bad_progress: dict[str, object] = {}
+    with pytest.raises(ValueError, match="finite"):
+        pf.fly_waypoint_tour(
+            sim_cb_rtl,
+            _FakeClient(initial_mode="Hold", confirm_after=0),
+            CtbrPolicyOffboard(_const_policy),
+            ((float("nan"), 0.0, 2.5),),
+            leg_duration_s=0.04,
+            progress=bad_progress,
+        )
+    assert bad_progress == {}
+
 
 def test_px4_policy_registered_and_help_exits_zero() -> None:
     """``px4_policy`` sits in ``_EXAMPLES`` and ``--help`` exits cleanly."""

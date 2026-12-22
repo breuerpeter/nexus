@@ -558,6 +558,9 @@ def fly_policy_offboard(
             raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
         if on_active_end is not None:
             on_active_end(max(0.0, float(sim.time) - flight_start), sim.read(path))
+            if client.mode() != "Offboard":
+                mode_lost = True
+                raise RuntimeError(f"PX4 left Offboard mode before exit handback (mode={client.mode()!r})")
         if exit_mode is not None and not sim_ended:
             client.set_mode(exit_mode)
             exit_requested = True

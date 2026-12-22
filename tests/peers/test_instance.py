@@ -163,7 +163,10 @@ def test_holding_udp_14540_marks_px4_instance_0_busy_and_claims_instance_1(monke
 
         containers = _Containers()
 
+    from nexus_uav._src.peers.px4_sitl import native as px4_native
+
     monkeypatch.setattr(containers, "client", lambda: _EmptyDaemon())
+    monkeypatch.setattr(px4_native, "LOCK_DIR", tmp_path / "px4_locks")
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
 
@@ -193,7 +196,10 @@ def test_holding_udp_14280_marks_px4_instance_0_busy_and_claims_instance_1(monke
 
         containers = _Containers()
 
+    from nexus_uav._src.peers.px4_sitl import native as px4_native
+
     monkeypatch.setattr(containers, "client", lambda: _EmptyDaemon())
+    monkeypatch.setattr(px4_native, "LOCK_DIR", tmp_path / "px4_locks")
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
 

@@ -417,6 +417,7 @@ class Px4Sitl(ContainerPeer):
         store_root = cache_root() / NAME
         work = store_root / "store" / self.airframe / str(self.instance)
         storage_root = _storage_root(self.tree)
+        self._ensure_native_lock_free()
         native.validate_work_dir(work, store_root=store_root)
         native.resolve_log_path(work, storage_root)
         if self.clean:
