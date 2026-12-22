@@ -725,6 +725,11 @@ class OffboardClient:
         with self._lock:
             self._want_mode = mode
 
+    def cancel_mode(self) -> None:
+        """Drop any unconfirmed mode request so the pump stops retrying it."""
+        with self._lock:
+            self._want_mode = None
+
     def arm(self, *, gesture: bool = False) -> None:
         """Request arming. Returns at once; the pump arms once the vehicle is armable.
 

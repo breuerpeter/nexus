@@ -85,6 +85,9 @@ class _FakeClient:
             self._pending_needed = needed
             self._rates_since_mode = 0
 
+    def cancel_mode(self) -> None:
+        self._want_mode = None
+
     def stop_body_rates(self) -> None:
         self.events.append(("stop", None))
 
@@ -267,6 +270,7 @@ def test_ctbr_to_px4_rates_rejects_bool_scaling_parameters(kwargs: dict[str, boo
         {"offboard_timeout_s": True},
         {"exit_mode": "Loiter"},
         {"exit_mode": "hold"},
+        {"exit_mode": "Offboard"},
         {"exit_mode": 123},
     ],
 )
@@ -294,6 +298,7 @@ def test_fly_policy_offboard_validates_timing_parameters(kwargs: dict[str, objec
         [True, True, False, False],
         [True, 0.0, 0.0, 0.0],
         np.array([True, False, False, False], dtype=np.bool_),
+        np.array([0.0, True, 0.0, 0.0], dtype=object),
     ],
 )
 def test_driver_step_rejects_boolean_policy_outputs_before_conversion(bad_action: object) -> None:
@@ -923,8 +928,66 @@ def test_fly_policy_offboard_exception_cleanup_completes_async_exit_handoff_and_
             exit_mode="Hold",
         )
     assert client_unconfirmed.events[-1] == ("stop", None)
+    assert client_unconfirmed._want_mode is None
     # 1 prestream + 1 flight + 2 bounded cleanup steps.
     assert sim_unconfirmed.steps == 4
+
+
+def test_fly_policy_offboard_inference_exception_during_rtl_leaves_recovery_untouched() -> None:
+    """If Return To Launch (RTL) arrives during a failing inference, cleanup leaves RTL untouched."""
+    pytest.importorskip("torch")
+    client = _FakeClient(initial_mode="Hold", confirm_after=0)
+    calls = 0
+
+    def _rtl_then_fail(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            client._mode = "RTL"
+            raise RuntimeError("inference failed after recovery")
+        return np.zeros(4, dtype=np.float32)
+
+    sim = _FakeSim(_level_pose(), tick_dt=0.02)
+    with pytest.raises(RuntimeError, match="inference failed after recovery"):
+        fly_policy_offboard(
+            sim,
+            client,
+            CtbrPolicyOffboard(_rtl_then_fail),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.06,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            exit_mode="Hold",
+        )
+    assert client.mode() == "RTL"
+    assert ("mode", "Hold") not in client.events
+    assert client.events[-1] == ("stop", None)
+
+
+def test_fly_policy_offboard_sub_tick_policy_dt_skips_missed_deadlines() -> None:
+    """Sub-tick ``policy_dt`` advances at least one tick per inference without repeating the same time."""
+    pytest.importorskip("torch")
+    seen_times: list[float] = []
+    sim = _FakeSim(_level_pose(), tick_dt=0.004)
+    client = _FakeClient(confirm_after=0)
+
+    def _record_time(_obs: np.ndarray) -> np.ndarray:
+        seen_times.append(sim.time)
+        return np.zeros(4, dtype=np.float32)
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        CtbrPolicyOffboard(_record_time),
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.012,
+        policy_dt=0.002,
+        prestream_s=0.0,
+    )
+    assert len(commands) == 3
+    assert seen_times == pytest.approx([0.0, 0.004, 0.008])
+    assert sim.steps == 3
+    assert sim.time == pytest.approx(0.012)
 
 
 def test_fly_policy_offboard_streams_until_exit_mode_confirmed_and_raises_on_exit_timeout() -> None:
@@ -967,8 +1030,9 @@ def test_fly_policy_offboard_streams_until_exit_mode_confirmed_and_raises_on_exi
             offboard_timeout_s=0.04,
             exit_mode="Hold",
         )
-    # 1 flight + 2 bounded exit wait steps (0.04 s / 0.02 s).
+    # 1 flight + 2 bounded exit wait steps (0.04 s / 0.02 s), and pending Hold request clears.
     assert sim_timeout.steps == 3
+    assert client_timeout._want_mode is None
     assert client_timeout.events[-1] == ("stop", None)
 
 

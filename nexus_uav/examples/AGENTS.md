@@ -22,7 +22,7 @@ in the script, and it records its flight `.rrd`. The launcher map is `_EXAMPLES`
 - [`nexus-rl/`](../../nexus-rl/) imports from [`_lib/`](_lib/) and [`_lib/observation.py`](_lib/observation.py), so a rename
   there changes [`nexus-rl/`](../../nexus-rl/) too.
 - The PX4 examples, [`controllers/px4/`](controllers/px4/), are plain scripts against `nexus_uav.px4.OffboardClient`,
-  with no separate flight driver. CI flies [`flight.py`](controllers/px4/flight.py) as `px4_sitl`.
+  with no separate flight driver. Shared Collective Thrust and Body Rates (CTBR) policy-streaming helpers live under [`_lib/policy_rates.py`](_lib/policy_rates.py). CI flies [`flight.py`](controllers/px4/flight.py) as `px4_sitl`.
 - **Examples CI**: an example dumps its trajectory and stats with [`_lib/eval_dump.py`](_lib/eval_dump.py), and
   [`evaluate_examples.py`](../../scripts/ci/evaluate_examples.py) scores each example in its `DEFAULT_SET` against
   [`examples_baselines.json`](../../scripts/ci/examples_baselines.json).

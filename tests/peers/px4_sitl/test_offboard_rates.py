@@ -658,3 +658,17 @@ def test_quad_catalog_vehicle_builds_rotor_propulsion_and_allocation() -> None:
     assert np.allclose(B @ B_inv, np.eye(4), atol=1e-6)
     assert np.array_equal(spins, np.array([1.0, 1.0, -1.0, -1.0]))
     assert usd_path.endswith(".usdz")
+
+
+def test_cancel_mode_stops_retrying_pending_mode() -> None:
+    """``cancel_mode()`` clears ``_want_mode`` so the pump stops resending ``DO_SET_MODE``."""
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client.set_mode("Hold")
+    client._service_requests(10.0, state)
+    assert len(conn.mav.commands) == 1
+
+    client.cancel_mode()
+    assert client._want_mode is None
+    client._service_requests(12.0, state)
+    assert len(conn.mav.commands) == 1
