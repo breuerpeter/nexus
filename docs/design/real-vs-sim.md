@@ -49,7 +49,7 @@ faults, and nothing maps one side's faults to the other's.
 
 | Cause | Origin | How a test injects it |
 |---|---|---|
-| The physical plane: a rotor that loses power, a sensor that drifts or stops, or a link that degrades | nexus | Nothing yet. The plan is a call from the script that names the signal or the link |
+| The physical plane: a rotor that loses power, a sensor that drifts or stops, or a link that degrades | nexus | `Sim.inject(path, mode, ...)` on any component signal, serial line, peer relay, or proxied `sim.ports` socket |
 | The firmware: a driver that stops publishing, a bus that goes down, an allocator that drops a motor | PX4 | PX4's own failure injection, the MAVLink command `MAV_CMD_INJECT_FAILURE`, which a script sends over the offboard link |
 
 - **A physical fault is the simulation's.** PX4 runs unmodified and can't tell the fault from a real
@@ -84,5 +84,5 @@ companion keeps its own wall clock. The other apps run as fast as they can.
 
 The sim replaces the physical plane in every case. The rest of the stack runs progressively more real
 code as an app moves from batch CI toward a human flying the sim from real hardware. The items
-still to build to complete each app are the companion emulation, link emulation, streaming,
+still to build to complete each app are the companion emulation, streaming,
 and Suite round-trip.

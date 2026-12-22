@@ -48,68 +48,75 @@ def _step_for(sim: nx.Sim, seconds: float) -> None:
 @pytest.fixture(scope="module")
 def battery_hover_flight(tmp_path_factory) -> SimpleNamespace:
     """Fly one hover flight on a small-capacity 6S pack under real PX4 SITL and capture sim + PX4 telemetry."""
-    sensors = (
-        sv.prim("Imu", "NexusImuAPI")
-        + sv.prim("Mag", "NexusMagAPI", "float nexus:rate = 100")
-        + sv.prim("Baro", "NexusBaroAPI", "float nexus:rate = 50")
-        + sv.prim("Gps", "NexusGpsAPI", "float nexus:rate = 30")
-    )
-    # 0.55 Ah 6S pack with R_int = 0.02 Ohm and initialCharge = 0.85 (open-circuit voltage = 25.25 V -> distinct from
-    # stock 4S 16.8 V battery_simulator). At ~65 A hover, drains ~3.3%/s: stays over BAT_LOW_THR (15%) across a 7 s
-    # hover window while sagging >1 V, then crosses BAT_LOW_THR in the tail to fire PX4's low-battery warning.
-    battery = sv.prim(
-        "Battery",
-        "NexusBatteryAPI",
-        "float nexus:capacity = 0.55\n"
-        "float nexus:internalResistance = 0.02\n"
-        "float2[] nexus:ocvCurve = [(0.0, 21.0), (1.0, 26.0)]\n"
-        "float nexus:initialCharge = 0.85\n"
-        "float nexus:minVoltage = 0.0\n",
-        kind="Scope",
-    )
-    veh = sv.vehicle(tmp_path_factory.mktemp("px4_battery"), sensors, root=battery, px4=True)
+    assert _TREE is not None
+    mp = pytest.MonkeyPatch()
+    mp.setenv("NEXUS_PX4_SITL_REF", str(_TREE))
+    mp.setenv("NEXUS_CACHE_DIR", str(tmp_path_factory.mktemp("px4_battery_cache")))
+    try:
+        sensors = (
+            sv.prim("Imu", "NexusImuAPI")
+            + sv.prim("Mag", "NexusMagAPI", "float nexus:rate = 100")
+            + sv.prim("Baro", "NexusBaroAPI", "float nexus:rate = 50")
+            + sv.prim("Gps", "NexusGpsAPI", "float nexus:rate = 30")
+        )
+        # 0.55 Ah 6S pack with R_int = 0.02 Ohm and initialCharge = 0.85 (open-circuit voltage = 25.25 V -> distinct from
+        # stock 4S 16.8 V battery_simulator). At ~65 A hover, drains ~3.3%/s: stays over BAT_LOW_THR (15%) across a 7 s
+        # hover window while sagging >1 V, then crosses BAT_LOW_THR in the tail to fire PX4's low-battery warning.
+        battery = sv.prim(
+            "Battery",
+            "NexusBatteryAPI",
+            "float nexus:capacity = 0.55\n"
+            "float nexus:internalResistance = 0.02\n"
+            "float2[] nexus:ocvCurve = [(0.0, 21.0), (1.0, 26.0)]\n"
+            "float nexus:initialCharge = 0.85\n"
+            "float nexus:minVoltage = 0.0\n",
+            kind="Scope",
+        )
+        veh = sv.vehicle(tmp_path_factory.mktemp("px4_battery"), sensors, root=battery, px4=True)
 
-    with nx.Sim(veh, scene=sv.SCENE, clean=True) as sim:
-        sim.start(timeout=120.0)
-        with OffboardClient.connect(sim, 30.0) as op:
-            sim.wait_until(
-                lambda: (
-                    op.battery_voltage() is not None
-                    and op.battery_remaining() is not None
-                    and op.battery_current() is not None
-                ),
-                sim_timeout=30.0,
-            )
-            disarmed_op = (op.battery_voltage(), op.battery_current(), op.battery_remaining())
-            disarmed_sim = (
-                float(sim.read("vehicle/commands/battery/bus_voltage")),
-                float(sim.read("vehicle/commands/battery/pack_current")),
-                float(sim.read("vehicle/commands/battery/state_of_charge")),
-            )
+        with nx.Sim(veh, scene=sv.SCENE, clean=True) as sim:
+            sim.start(timeout=120.0)
+            with OffboardClient.connect(sim, 30.0) as op:
+                sim.wait_until(
+                    lambda: (
+                        op.battery_voltage() is not None
+                        and op.battery_remaining() is not None
+                        and op.battery_current() is not None
+                    ),
+                    sim_timeout=30.0,
+                )
+                disarmed_op = (op.battery_voltage(), op.battery_current(), op.battery_remaining())
+                disarmed_sim = (
+                    float(sim.read("vehicle/commands/battery/bus_voltage")),
+                    float(sim.read("vehicle/commands/battery/pack_current")),
+                    float(sim.read("vehicle/commands/battery/state_of_charge")),
+                )
 
-            op.takeoff(3.0)
-            sim.wait_until(op.at_target, sim_timeout=60.0)
-            _step_for(sim, 1.5)  # settle into steady Hold hover
+                op.takeoff(3.0)
+                sim.wait_until(op.at_target, sim_timeout=60.0)
+                _step_for(sim, 1.5)  # settle into steady Hold hover
 
-            t_hover_start = sim.time
-            hover_start_op = (op.battery_voltage(), op.battery_current(), op.battery_remaining())
-            _step_for(sim, 7.0)
-            t_hover_end = sim.time
-            hover_end_op = (op.battery_voltage(), op.battery_current(), op.battery_remaining())
+                t_hover_start = sim.time
+                hover_start_op = (op.battery_voltage(), op.battery_current(), op.battery_remaining())
+                _step_for(sim, 7.0)
+                t_hover_end = sim.time
+                hover_end_op = (op.battery_voltage(), op.battery_current(), op.battery_remaining())
 
-            # Keep hovering briefly until remaining charge crosses PX4's default BAT_LOW_THR (15%) to verify warning.
-            sim.wait_until(
-                lambda: float(sim.read("vehicle/commands/battery/state_of_charge")) < 0.12,
-                sim_timeout=25.0,
-            )
-            _step_for(sim, 1.0)
+                # Keep hovering briefly until remaining charge crosses PX4's default BAT_LOW_THR (15%) to verify warning.
+                sim.wait_until(
+                    lambda: float(sim.read("vehicle/commands/battery/state_of_charge")) < 0.12,
+                    sim_timeout=25.0,
+                )
+                _step_for(sim, 1.0)
 
-        v_hist = sim["vehicle/commands/battery/bus_voltage"].history()
-        i_hist = sim["vehicle/commands/battery/pack_current"].history()
-        s_hist = sim["vehicle/commands/battery/state_of_charge"].history()
-        ctrl_hist = sim["vehicle/controllers/controller/controls"].history()
-        body_hist = sim["vehicle/body/body"].history()
-        artifacts = sim.artifacts()
+            v_hist = sim["vehicle/commands/battery/bus_voltage"].history()
+            i_hist = sim["vehicle/commands/battery/pack_current"].history()
+            s_hist = sim["vehicle/commands/battery/state_of_charge"].history()
+            ctrl_hist = sim["vehicle/controllers/controller/controls"].history()
+            body_hist = sim["vehicle/body/body"].history()
+            artifacts = sim.artifacts()
+    finally:
+        mp.undo()
 
     return SimpleNamespace(
         disarmed_op=disarmed_op,

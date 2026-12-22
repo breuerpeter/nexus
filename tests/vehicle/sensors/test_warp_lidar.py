@@ -606,3 +606,74 @@ def test_warp_lidar_validation_and_public_export() -> None:
     for width in range(1, 12):
         bounded._slice_buffers(width)
     assert len(bounded._slice_cache) <= 4
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_honors_usd_azimuth_without_elevation_and_cw_nonuniform_world_hits() -> None:
+    """Authored ``azimuthDeg`` works without ``elevationDeg``, and CW nonuniform scans hit expected world coordinates."""
+    from pxr import Sdf
+
+    model, state = _wall_model_and_state()
+
+    # Case 1: emitterState azimuthDeg authored without elevationDeg still sets channel count and horizontal offsets.
+    az_stage = _mounted_stage(offset=(0.0, 0.0, 0.1))
+    az_prim = az_stage.GetPrimAtPath("/vehicle/body/Lidar")
+    az_prim.CreateAttribute("omni:sensor:Core:emitterState:s001:azimuthDeg", Sdf.ValueTypeNames.FloatArray).Set(
+        [0.0, 15.0]
+    )
+    az_lidar = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=az_stage,
+        azimuth_steps=4,  # base azimuths 0, 90, 180, 270 deg -> only col 0 hits the wall at x = 4.9 m
+        fov_v=(0.0, 0.0),
+        acquisition_time=False,
+    )
+    assert az_lidar.channels == 2
+    pts = az_lidar.scan_snapshot(state)
+    wall = pts[(pts[:, 0] > 4.0) & (pts[:, 2] > 0.5)]
+    # Channel 0 shoots at 0 deg (y = 0); channel 1 shoots at +15 deg (y = 4.9 * tan(15 deg) ~= 1.313 m).
+    ys = np.sort(wall[:, 1])
+    assert len(ys) == 2
+    assert ys[0] == pytest.approx(0.0, abs=1e-3)
+    assert ys[1] == pytest.approx(4.9 * np.tan(np.deg2rad(15.0)), abs=5e-3)
+
+    # Case 2: CW rolling sweep with nonuniform elevationDeg and startAzimuthOffsetDeg hits expected world coordinates.
+    cw_stage = _mounted_stage(offset=(0.0, 0.0, 0.1))
+    cw_prim = cw_stage.GetPrimAtPath("/vehicle/body/Lidar")
+    cw_prim.CreateAttribute("omni:sensor:Core:rotationDirection", Sdf.ValueTypeNames.Token).Set("CW")
+    cw_prim.CreateAttribute("omni:sensor:Core:startAzimuthOffsetDeg", Sdf.ValueTypeNames.Float).Set(10.0)
+    cw_prim.CreateAttribute("omni:sensor:Core:emitterState:s001:elevationDeg", Sdf.ValueTypeNames.FloatArray).Set(
+        [-5.0, 0.0, 12.0]
+    )
+    cw_lidar = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=cw_stage,
+        rate=10.0,
+        azimuth_steps=36,  # 10 deg per column: CW col 0 = +10 deg, col 1 = 0 deg, col 2 = -10 deg
+        acquisition_time=True,
+    )
+    cw_lidar.out.buffer = cw_lidar.out._allocate()
+    # Trace first half of CW revolution (cols 0..17, covering +10, 0, -10 deg -> y > 0, y = 0, y < 0) at z = 1.6 m.
+    cw_lidar.sample(state, SimTime(time_ns=0, step_index=0))
+    cw_lidar.sample(state, SimTime(time_ns=50_000_000, step_index=1))
+    # Climb the drone by +1.0 m before the second half (cols 18..35, behind the drone, then back toward +20 deg).
+    body_q = state.body_q.numpy().copy()
+    body_q[0] = [0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 1.0]
+    state.body_q.assign(body_q)
+    cw_lidar.sample(state, SimTime(time_ns=100_000_000, step_index=2))
+    assert cw_lidar.out.buffer.writes == 1
+    cw_pts = cw_lidar.out.read().points
+    cw_wall = cw_pts[(cw_pts[:, 0] > 4.0) & (cw_pts[:, 2] > 0.2)]
+    # Col 1 (0 deg, y ~= 0) traces in the first half (sensor z = 1.6 m) across nonuniform elevations [-5, 0, +12] deg.
+    center_col = cw_wall[np.abs(cw_wall[:, 1]) < 0.05]
+    expected_z = np.sort(1.6 + 4.9 * np.tan(np.deg2rad([-5.0, 0.0, 12.0])))
+    assert len(center_col) == 3
+    assert np.allclose(np.sort(center_col[:, 2]), expected_z, atol=5e-3)
+    # In CW order, negative-y columns (-10 deg, col 2) trace in the first half (z = 1.6 m at el = 0),
+    # while +20 deg (col 35) traces in the second half after the climb (z = 2.6 m at el = 0).
+    neg_y_col = cw_wall[np.isclose(cw_wall[:, 1], -4.9 * np.tan(np.deg2rad(10.0)), atol=0.05)]
+    pos20_col = cw_wall[np.isclose(cw_wall[:, 1], 4.9 * np.tan(np.deg2rad(20.0)), atol=0.05)]
+    assert len(neg_y_col) == 3 and np.any(np.isclose(neg_y_col[:, 2], 1.6, atol=5e-3))
+    assert len(pos20_col) == 3 and np.any(np.isclose(pos20_col[:, 2], 2.6, atol=5e-3))

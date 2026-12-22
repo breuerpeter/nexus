@@ -9,6 +9,7 @@ injection over multi-client Transmission Control Protocol (TCP) and UDP server p
 from __future__ import annotations
 
 import array
+import errno
 import fcntl
 import heapq
 import ipaddress
@@ -1687,7 +1688,9 @@ class TcpFaultProxy:
                         client_sock, _ = server.accept()
                     except BlockingIOError:
                         break
-                    except OSError:
+                    except OSError as exc:
+                        if exc.errno in (errno.ECONNABORTED, errno.ECONNRESET, errno.EPROTO, errno.EINTR):
+                            continue
                         return
                     if self._stop.is_set() or self._cut or len(self._connect_threads) >= _MAX_INFLIGHT_CONNECTS:
                         rejected_sock = client_sock

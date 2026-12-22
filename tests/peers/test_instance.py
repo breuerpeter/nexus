@@ -119,6 +119,38 @@ def test_port_free_probes_both_tcp_and_udp_and_validates_inputs():
             port_free("0.0.0.0", bad_port)  # type: ignore[arg-type]
 
 
+def test_port_free_honors_claimed_udp_push_port(monkeypatch, tmp_path):
+    """``port_free(..., proto='udp')`` returns ``False`` while a push-port lock holds the port."""
+    from nexus_uav._src.core.locks import try_claim_push_port
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    # Pick a port free on both UDP and TCP so the TCP assertion can't race an unrelated listener.
+    port = 0
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_probe:
+            udp_probe.bind(("0.0.0.0", 0))
+            candidate = udp_probe.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_probe:
+                try:
+                    tcp_probe.bind(("0.0.0.0", candidate))
+                except OSError:
+                    continue
+                port = candidate
+                break
+    assert port > 0
+
+    assert port_free("0.0.0.0", port, proto="udp") is True
+    assert port_free("0.0.0.0", port, proto="tcp") is True
+    claim = try_claim_push_port(port)
+    assert claim is not None
+    try:
+        assert port_free("0.0.0.0", port, proto="udp") is False
+        assert port_free("0.0.0.0", port, proto="tcp") is True
+    finally:
+        claim.release()
+    assert port_free("0.0.0.0", port, proto="udp") is True
+
+
 @pytest.mark.xdist_group("px4_ports")
 def test_holding_udp_14540_marks_px4_instance_0_busy_and_claims_instance_1(monkeypatch, tmp_path):
     """Holding UDP 14540 makes ``Px4Sitl.instance_free(0)`` return ``False`` and ``claim_instance([Px4Sitl])`` pick 1."""
@@ -166,8 +198,12 @@ def test_holding_udp_14280_marks_px4_instance_0_busy_and_claims_instance_1(monke
     holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     holder.bind(("0.0.0.0", PAYLOAD_PORT))
     try:
+        from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
         assert Px4Sitl.instance_free(0) is False
         assert Px4Sitl.instance_free(1) is True
+        assert Px4Fake.instance_free(0) is False
+        assert Px4Fake.instance_free(1) is True
         with claim_instance([Px4Sitl]) as claimed:
             assert isinstance(claimed, InstanceClaim)
             assert claimed.instance == 1

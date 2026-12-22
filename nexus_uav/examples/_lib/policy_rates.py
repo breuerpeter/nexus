@@ -32,6 +32,7 @@ DEFAULT_HOVER_THRUST = 0.5  # normalized PX4 hover collective (MPC_THR_HOVER)
 _KNOWN_MODES = frozenset(
     {"Manual", "Altitude", "Position", "Stabilized", "Offboard", "Hold", "Takeoff", "Mission", "RTL", "Land"}
 )
+_EXIT_MODES = _KNOWN_MODES - {"Offboard"}
 
 
 def _as_finite_float(name: str, raw: float) -> float:
@@ -48,6 +49,8 @@ def _as_finite_vec(name: str, raw: Sequence[float] | np.ndarray, size: int) -> n
     """Convert a sequence or array to a finite 1-D ``float32`` vector of length ``size``, rejecting booleans."""
     if isinstance(raw, np.ndarray):
         if raw.dtype == np.bool_:
+            raise ValueError(f"{name} must contain real numbers, not bool")
+        if raw.dtype == object and any(isinstance(v, bool | np.bool_) for v in raw.reshape(-1)):
             raise ValueError(f"{name} must contain real numbers, not bool")
     else:
         flat = np.asarray(raw, dtype=object).reshape(-1)
@@ -86,12 +89,27 @@ def _validate_action_clip(action_clip: float) -> float:
     return clip
 
 
-def _advance_until(sim: Any, target_t: float) -> bool:
-    """Step ``sim`` until ``sim.time`` reaches ``target_t``; return ``False`` if the run stops early."""
+def _advance_step(sim: Any, target_t: float) -> bool:
+    """Step ``sim`` at least once and until ``sim.time`` reaches ``target_t``; return ``False`` on early stop."""
+    if not sim.step():
+        return False
     while float(sim.time) < target_t - 1e-9:
         if not sim.step():
             return False
     return True
+
+
+def _next_deadline(start_t: float, now_t: float, dt: float) -> float:
+    """Return the next cumulative ``start_t + k * dt`` strictly after ``now_t``, skipping missed sub-tick slots."""
+    steps_done = math.floor((now_t - start_t + 1e-9) / dt) + 1
+    return start_t + steps_done * dt
+
+
+def _cancel_mode(client: Any) -> None:
+    """Cancel any still-pending mode request on ``client`` when a handoff budget expires."""
+    cancel = getattr(client, "cancel_mode", None)
+    if callable(cancel):
+        cancel()
 
 
 def _mode_settled(client: Any, target_mode: str) -> bool:
@@ -378,7 +396,7 @@ def fly_policy_offboard(
         policy_dt: Policy step interval in sim seconds.
         prestream_s: Sim seconds to pre-stream before requesting Offboard mode.
         offboard_timeout_s: Sim-time budget for PX4 to confirm Offboard entry and exit modes.
-        exit_mode: Known PX4 flight mode requested before stopping the rate stream on exit, or
+        exit_mode: Known non-Offboard PX4 flight mode requested before stopping the rate stream on exit, or
             ``None`` to stay in Offboard after flight.
         state_path: Registered estimator ``estimate`` signal path; defaults to the run's single
             ``vehicle/estimators/*/estimate`` signal.
@@ -388,8 +406,8 @@ def fly_policy_offboard(
 
     Raises:
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
-        ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known PX4 mode name,
-            two or more estimators match, or ``state_path`` isn't a registered estimator signal.
+        ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
+            name, two or more estimators match, or ``state_path`` isn't a registered estimator signal.
         RuntimeError: If PX4 leaves Offboard mode during active flight.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
@@ -406,13 +424,11 @@ def fly_policy_offboard(
     timeout = _as_finite_float("offboard_timeout_s", offboard_timeout_s)
     if timeout <= 0.0:
         raise ValueError(f"offboard_timeout_s must be finite and positive, got {offboard_timeout_s!r}")
-    if exit_mode is not None and (not isinstance(exit_mode, str) or exit_mode not in _KNOWN_MODES):
-        raise ValueError(f"unknown exit_mode {exit_mode!r}; known: {sorted(_KNOWN_MODES)}")
+    if exit_mode is not None and (not isinstance(exit_mode, str) or exit_mode not in _EXIT_MODES):
+        raise ValueError(f"invalid exit_mode {exit_mode!r}; known non-Offboard modes: {sorted(_EXIT_MODES)}")
 
     path = _resolve_estimate_path(sim, state_path)
     commands: list[tuple[float, float, float, float]] = []
-    prestream_steps = 0 if pre == 0.0 else max(1, round(pre / dt))
-    flight_steps = 0 if dur == 0.0 else max(1, round(dur / dt))
     initial_mode = client.mode()
     offboard_requested = False
     offboard_entered = False
@@ -424,40 +440,46 @@ def fly_policy_offboard(
     driver.reset()
     try:
         pre_start = float(sim.time)
-        for idx in range(prestream_steps):
+        pre_end = pre_start + pre
+        deadline = pre_start + dt
+        while float(sim.time) < pre_end - 1e-9:
             commands.append(driver.step(sim.read(path), goal_w, client))
-            if not _advance_until(sim, pre_start + (idx + 1) * dt):
+            if not _advance_step(sim, min(deadline, pre_end)):
                 sim_ended = True
                 return commands
+            deadline = _next_deadline(pre_start, float(sim.time), dt)
         initial_mode = client.mode()
         client.set_mode("Offboard")
         offboard_requested = True
         if not _mode_settled(client, "Offboard"):
             wait_start = float(sim.time)
-            wait_idx = 0
+            deadline = wait_start + dt
             while not _mode_settled(client, "Offboard"):
                 if float(sim.time) - wait_start >= timeout - 1e-9:
                     raise TimeoutError(
                         f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={client.mode()!r})"
                     )
                 commands.append(driver.step(sim.read(path), goal_w, client))
-                wait_idx += 1
-                target_t = min(wait_start + wait_idx * dt, wait_start + timeout)
-                if not _advance_until(sim, target_t):
+                target_t = min(deadline, wait_start + timeout)
+                if not _advance_step(sim, target_t):
                     sim_ended = True
                     return commands
+                deadline = _next_deadline(wait_start, float(sim.time), dt)
         offboard_entered = True
         # Clear pre-stream actions so flight step 0 starts from a clean zero prev_action.
         driver.reset()
         flight_start = float(sim.time)
-        for idx in range(flight_steps):
+        flight_end = flight_start + dur
+        deadline = flight_start + dt
+        while float(sim.time) < flight_end - 1e-9:
             if client.mode() != "Offboard":
                 mode_lost = True
                 raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
             commands.append(driver.step(sim.read(path), goal_w, client))
-            if not _advance_until(sim, flight_start + (idx + 1) * dt):
+            if not _advance_step(sim, min(deadline, flight_end)):
                 sim_ended = True
                 break
+            deadline = _next_deadline(flight_start, float(sim.time), dt)
         if client.mode() != "Offboard":
             mode_lost = True
             raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
@@ -466,32 +488,40 @@ def fly_policy_offboard(
             exit_requested = True
             if not _mode_settled(client, exit_mode):
                 exit_start = float(sim.time)
-                exit_idx = 0
+                deadline = exit_start + dt
                 while not _mode_settled(client, exit_mode):
                     if float(sim.time) - exit_start >= timeout - 1e-9:
+                        _cancel_mode(client)
                         exit_confirmed = True  # timed out already; finally only stops rates
                         raise TimeoutError(
                             f"PX4 didn't confirm exit mode {exit_mode!r} within {timeout}s of sim time "
                             f"(mode={client.mode()!r})"
                         )
                     commands.append(driver.step(sim.read(path), goal_w, client))
-                    exit_idx += 1
-                    target_t = min(exit_start + exit_idx * dt, exit_start + timeout)
-                    if not _advance_until(sim, target_t):
+                    target_t = min(deadline, exit_start + timeout)
+                    if not _advance_step(sim, target_t):
                         sim_ended = True
                         break
+                    deadline = _next_deadline(exit_start, float(sim.time), dt)
             if not sim_ended:
                 exit_confirmed = True
     finally:
         try:
+            # Recheck live mode across entry, active flight, and exit waits so recovery never gets overwritten.
+            if offboard_entered and not exit_requested and client.mode() != "Offboard":
+                mode_lost = True
+            elif offboard_requested and not offboard_entered and client.mode() not in (initial_mode, "Offboard"):
+                mode_lost = True
+                _cancel_mode(client)
+            elif exit_requested and exit_mode is not None and client.mode() not in ("Offboard", exit_mode):
+                mode_lost = True
+                _cancel_mode(client)
             if offboard_requested and not mode_lost and not exit_confirmed:
                 if exit_mode is not None:
                     handoff_mode: str | None = exit_mode
                 elif not offboard_entered:
                     # Cancel an unconfirmed Offboard entry request so the client won't switch later.
-                    handoff_mode = (
-                        initial_mode if initial_mode in _KNOWN_MODES and initial_mode != "Offboard" else "Hold"
-                    )
+                    handoff_mode = initial_mode if initial_mode in _EXIT_MODES else "Hold"
                 else:
                     handoff_mode = None
                 if handoff_mode is not None:
@@ -500,18 +530,22 @@ def fly_policy_offboard(
                     if not sim_ended:
                         # Keep the last valid setpoint live while stepping a bounded handoff until settled.
                         cleanup_start = float(sim.time)
-                        cleanup_idx = 0
+                        deadline = cleanup_start + dt
                         try:
                             while not _mode_settled(client, handoff_mode):
+                                if client.mode() not in ("Offboard", initial_mode, handoff_mode):
+                                    _cancel_mode(client)
+                                    break
                                 if float(sim.time) - cleanup_start >= timeout - 1e-9:
+                                    _cancel_mode(client)
                                     break
                                 if commands:
                                     rr, pr, yr, thr = commands[-1]
                                     client.set_body_rates(roll_rate=rr, pitch_rate=pr, yaw_rate=yr, thrust=thr)
-                                cleanup_idx += 1
-                                target_t = min(cleanup_start + cleanup_idx * dt, cleanup_start + timeout)
-                                if not _advance_until(sim, target_t):
+                                target_t = min(deadline, cleanup_start + timeout)
+                                if not _advance_step(sim, target_t):
                                     break
+                                deadline = _next_deadline(cleanup_start, float(sim.time), dt)
                         except Exception:
                             pass
         finally:

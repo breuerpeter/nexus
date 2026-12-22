@@ -89,7 +89,7 @@ class _RequestState:
 
     last_mode: float = 0.0
     last_mode_name: str | None = None  # mode name last put on the wire; a new mode goes out without waiting
-    mode_cmd_times: list[float] = field(default_factory=list)  # recent DO_SET_MODE send times while unconfirmed
+    mode_cmd_times: list[float] = field(default_factory=list)  # recent DO_SET_MODE send times in this session
     conflict_ack_target: int = 0  # target _mode_ack_seq required after overriding an unconfirmed mode
     last_arm: float = 0.0
     last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
@@ -188,6 +188,7 @@ class OffboardClient:
         self._armed = False
         self._mode = ""
         self._hb_seq = 0  # count of target-system HEARTBEAT messages received
+        self._mode_cmds_sent = 0  # count of MAV_CMD_DO_SET_MODE commands sent in this session
         self._mode_ack_seq = 0  # count of final COMMAND_ACK replies for MAV_CMD_DO_SET_MODE
         self._last_mode_ack_hb = 0  # _hb_seq when the most recent mode COMMAND_ACK arrived
         self._last_mode_ack_ok = False  # whether the most recent mode COMMAND_ACK succeeded
@@ -287,6 +288,26 @@ class OffboardClient:
         with self._lock:
             self._t0 = time.monotonic()
             self._last_rates_sent = -math.inf
+            # Reset cached telemetry and navigation state for a fresh session while leaving close() reads intact.
+            self._armed = False
+            self._mode = ""
+            self._landed = "UNKNOWN"
+            self._rel_alt = None
+            self._lat = None
+            self._lon = None
+            self._amsl = None
+            self._yaw = None
+            self._battery_voltage = None
+            self._battery_current = None
+            self._battery_remaining = None
+            self._last_fail = 0.0
+            self._anchor = None
+            self._target = None
+            self._reached = -1
+            self._mission_current = 0
+            if not self._want_upload:
+                self._mission_items = ()
+                self._mission_ack = None
             self._mav = mavutil.mavlink_connection(self._conn_str, source_system=255, source_component=240)
         self._thread = threading.Thread(target=self._pump, name="px4-offboard", daemon=True)
         self._thread.start()
@@ -332,6 +353,7 @@ class OffboardClient:
             self._last_rates_sent = -math.inf
             self._rc = None
             self._hb_seq = 0
+            self._mode_cmds_sent = 0
             self._mode_ack_seq = 0
             self._last_mode_ack_hb = 0
             self._last_mode_ack_ok = False
@@ -420,7 +442,6 @@ class OffboardClient:
             want_mode = self._want_mode
         if want_mode is None:
             state.last_mode_name = None
-            state.mode_cmd_times.clear()
             state.conflict_ack_target = 0
         else:
             mode_matches_cmd = state.last_mode_name is None or state.last_mode_name == want_mode
@@ -434,32 +455,61 @@ class OffboardClient:
                     if self._want_mode == want_mode:
                         self._want_mode = None  # confirmed: stop commanding it
                 state.last_mode_name = None
-                state.mode_cmd_times.clear()
                 state.conflict_ack_target = 0
             elif want_mode != state.last_mode_name or now - state.last_mode > 1.0:
-                if state.last_mode_name is None:
-                    state.mode_cmd_times.clear()
-                    state.conflict_ack_target = 0
-                elif state.last_mode_name != want_mode:
-                    in_flight = max(1, sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S))
-                    state.conflict_ack_target = max(state.conflict_ack_target, self._mode_ack_seq + in_flight + 1)
                 main_name, sub = _MODES[want_mode]
-                self._cmd(
-                    mavutil.mavlink.MAV_CMD_DO_SET_MODE,
-                    mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                    _PX4_MAIN[main_name],
-                    sub,
-                )
-                state.last_mode = now
-                state.last_mode_name = want_mode
-                state.mode_cmd_times = [ts for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S]
-                state.mode_cmd_times.append(now)
-        if not self._want_arm:
+                sent = False
+                cmds_before = 0
+                with self._lock:
+                    if (
+                        self._want_mode == want_mode
+                        and self._mav is not None
+                        and self._sysid is not None
+                        and self._compid is not None
+                    ):
+                        self._mav.mav.command_long_send(
+                            self._sysid,
+                            self._compid,
+                            mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+                            0,
+                            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                            _PX4_MAIN[main_name],
+                            sub,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        )
+                        cmds_before = self._mode_cmds_sent
+                        self._mode_cmds_sent += 1
+                        sent = True
+                if sent:
+                    if state.last_mode_name is None:
+                        state.conflict_ack_target = 0
+                    elif state.last_mode_name != want_mode:
+                        unacked = max(0, cmds_before - self._mode_ack_seq)
+                        recent = sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S)
+                        in_flight = min(unacked, max(1, recent))
+                        state.conflict_ack_target = max(state.conflict_ack_target, self._mode_ack_seq + in_flight + 1)
+                    state.last_mode = now
+                    state.last_mode_name = want_mode
+                    state.mode_cmd_times = [ts for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S]
+                    state.mode_cmd_times.append(now)
+        with self._lock:
+            want_arm = self._want_arm
+            arm_gesture = self._arm_gesture
+            mode_pending = self._want_mode is not None
+            want_restart = self._want_restart
+        if not want_arm:
+            if state.gesture_held:
+                state.gesture_held, state.gesture_since = False, 0.0
             return
         if self._armed:
-            self._want_arm = False  # confirmed: never re-arm after PX4's own post-landing disarm
-            if self._arm_gesture:
+            with self._lock:
+                self._want_arm = False  # confirmed: never re-arm after PX4's own post-landing disarm
+                was_gesture = self._arm_gesture
                 self._arm_gesture = False
+            if was_gesture:
                 self.set_rc(**_NEUTRAL_RC)  # never leave the vehicle armed at throttle-down + full-right yaw
                 state.gesture_held, state.gesture_since = False, 0.0
             return
@@ -470,40 +520,67 @@ class OffboardClient:
         # arming during the convergence transient trips the strict pre-arm health check, so the pump
         # doesn't hammer it. The request counts as "just failed" so the *first* try waits out a full
         # settle period.
-        with self._lock:
-            mode_pending = self._want_mode is not None
         clear_for = now - max(self._last_fail, self._arm_since)
         armable = (
-            not mode_pending
-            and not self._want_restart
-            and self._rel_alt is not None
-            and clear_for >= self._wait_clear_s
+            not mode_pending and not want_restart and self._rel_alt is not None and clear_for >= self._wait_clear_s
         )
         if not armable:
-            if self._arm_gesture and state.gesture_held:
+            if arm_gesture and state.gesture_held:
                 self.set_rc(**_NEUTRAL_RC)  # a gesture PX4 can't act on burns the one edge it gets
                 state.gesture_held, state.gesture_since = False, 0.0
             return
-        if self._arm_gesture:
+        if arm_gesture:
             # Cycle the sticks so PX4 always has a fresh rising edge to arm on; see _GESTURE_HOLD_S.
             phase_s = now - state.gesture_since
             if not state.gesture_held and (state.gesture_since == 0.0 or phase_s >= _GESTURE_GAP_S):
-                self.set_rc(**_GESTURE_RC)  # the rising edge PX4 arms on
-                state.gesture_held, state.gesture_since = True, now
+                with self._lock:
+                    still_gesture = (
+                        self._want_arm and self._arm_gesture and self._want_mode is None and not self._want_restart
+                    )
+                if still_gesture:
+                    self.set_rc(**_GESTURE_RC)  # the rising edge PX4 arms on
+                    state.gesture_held, state.gesture_since = True, now
             elif state.gesture_held and phase_s >= _GESTURE_HOLD_S:
                 self.set_rc(**_NEUTRAL_RC)  # denied: drop the edge so the next hold re-creates it
                 state.gesture_held, state.gesture_since = False, now
             return
         if now - state.last_arm > 1.5:
-            self._cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1.0)
-            state.last_arm = now
+            with self._lock:
+                if (
+                    self._want_arm
+                    and not self._arm_gesture
+                    and self._want_mode is None
+                    and not self._want_restart
+                    and self._mav is not None
+                    and self._sysid is not None
+                    and self._compid is not None
+                ):
+                    self._mav.mav.command_long_send(
+                        self._sysid,
+                        self._compid,
+                        mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                        0,
+                        1.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    )
+                    state.last_arm = now
 
     def _on_msg(self, msg) -> None:
         t = msg.get_type()
         if t == "HEARTBEAT" and msg.get_srcSystem() == self._system_id:
+            src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
+            # Ignore same-system peripheral heartbeats (for example a gimbal on component 154).
+            if src_comp not in (0, mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1):
+                return
             if self._sysid is None:
                 with self._lock:
-                    self._sysid, self._compid = self._mav.target_system, self._mav.target_component
+                    target_comp = src_comp or self._mav.target_component or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+                    self._sysid, self._compid = self._system_id, target_comp
             self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
             self._mode = self._decode_mode(msg.custom_mode)
             self._hb_seq += 1
@@ -544,10 +621,12 @@ class OffboardClient:
                 self._battery_remaining = msg.battery_remaining / 100.0
         elif (
             t == "COMMAND_ACK"
+            and self._sysid is not None
             and msg.get_srcSystem() == self._system_id
-            and (self._compid is None or msg.get_srcComponent() == self._compid)
+            and msg.get_srcComponent() == (self._compid or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1)
             and msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE
             and msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS
+            and self._mode_ack_seq < self._mode_cmds_sent
         ):
             self._mode_ack_seq += 1
             self._last_mode_ack_hb = self._hb_seq
@@ -575,11 +654,17 @@ class OffboardClient:
                 self._want_restart = False  # PX4 is at the first item: the mission can arm
 
     def _send_mission_item(self, seq: int) -> None:
-        """Answer PX4's request for one mission item; a no-op if it asks outside the mission."""
-        if not 0 <= seq < len(self._mission_items):
-            return
-        it = self._mission_items[seq]
+        """Answer PX4's request for one mission item; a no-op outside an active connected upload."""
         with self._lock:
+            if (
+                not self._want_upload
+                or self._mav is None
+                or self._sysid is None
+                or self._compid is None
+                or not 0 <= seq < len(self._mission_items)
+            ):
+                return
+            it = self._mission_items[seq]
             self._mav.mav.mission_item_int_send(
                 self._sysid,
                 self._compid,
@@ -686,6 +771,17 @@ class OffboardClient:
             self.set_rc(roll=0.0, pitch=0.0, throttle=0.5, yaw=0.0)
         with self._lock:
             self._want_mode = mode
+
+    def cancel_mode(self) -> None:
+        """Drop any unconfirmed mode request and dependent arming or mission-start requests."""
+        with self._lock:
+            was_gesture = self._arm_gesture
+            self._want_mode = None
+            self._want_arm = False
+            self._arm_gesture = False
+            self._want_restart = False
+        if was_gesture:
+            self.set_rc(**_NEUTRAL_RC)
 
     def arm(self, *, gesture: bool = False) -> None:
         """Request arming. Returns at once; the pump arms once the vehicle is armable.

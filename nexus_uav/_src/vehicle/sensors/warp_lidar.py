@@ -167,6 +167,7 @@ def _read_omni_lidar_pattern(prim: Any, path: str) -> dict[str, Any]:
                 f"{path}: OmniLidar azimuthDeg length ({int(azimuth_offset_deg.size)}) disagrees with "
                 f"channel count ({n_channels})"
             )
+        n_channels = int(azimuth_offset_deg.size)
 
     azimuth_steps: int | None = None
     report_hz = _authored_attr(prim, "omni:sensor:Core:reportRateBaseHz")
@@ -294,7 +295,7 @@ class WarpLidarSensor(Component):
 
         use_usd_elev = channels is None and fov_v is None and usd_pattern.get("elevation_deg") is not None
         elevation_deg = usd_pattern["elevation_deg"] if use_usd_elev else None
-        azimuth_offset_deg = usd_pattern.get("azimuth_offset_deg") if use_usd_elev else None
+        azimuth_offset_deg = usd_pattern.get("azimuth_offset_deg") if channels is None else None
         eff_channels = (
             channels
             if channels is not None
