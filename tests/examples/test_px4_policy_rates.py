@@ -1072,6 +1072,39 @@ def test_fly_policy_offboard_recovery_during_entry_or_exit_wait_cancels_pending_
     assert client_exit._want_mode is None
     assert client_exit.events[-1] == ("stop", None)
 
+    # Case 3: RTL arrives mid-cleanup loop after an inference failure while still Offboard.
+    client_mid = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=999)
+    calls3 = 0
+
+    def _fail_then_rtl_in_cleanup(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls3
+        calls3 += 1
+        if calls3 == 2:
+            raise RuntimeError("flight failure before mid-cleanup recovery")
+        return np.zeros(4, dtype=np.float32)
+
+    def _switch_rtl_on_cleanup_tick(step_num: int) -> None:
+        if step_num == 2:  # first cleanup step after prestream tick
+            client_mid._mode = "RTL"
+
+    sim_mid = _FakeSim(_level_pose(), tick_dt=0.02, on_step=_switch_rtl_on_cleanup_tick)
+    with pytest.raises(RuntimeError, match="flight failure before mid-cleanup recovery"):
+        fly_policy_offboard(
+            sim_mid,
+            client_mid,
+            CtbrPolicyOffboard(_fail_then_rtl_in_cleanup),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.04,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            offboard_timeout_s=0.5,
+            exit_mode="Hold",
+        )
+    assert client_mid.mode() == "RTL"
+    assert client_mid._want_mode is None
+    assert sim_mid.steps == 2  # exited cleanup right away on RTL instead of waiting out 0.5 s timeout
+    assert client_mid.events[-1] == ("stop", None)
+
 
 def test_fly_policy_offboard_streams_until_exit_mode_confirmed_and_raises_on_exit_timeout() -> None:
     """Normal exit keeps streaming until ``exit_mode`` confirms, and raises ``TimeoutError`` if it never does."""

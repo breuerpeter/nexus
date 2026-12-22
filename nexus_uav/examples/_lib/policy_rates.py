@@ -396,7 +396,7 @@ def fly_policy_offboard(
         policy_dt: Policy step interval in sim seconds.
         prestream_s: Sim seconds to pre-stream before requesting Offboard mode.
         offboard_timeout_s: Sim-time budget for PX4 to confirm Offboard entry and exit modes.
-        exit_mode: Known PX4 flight mode requested before stopping the rate stream on exit, or
+        exit_mode: Known non-Offboard PX4 flight mode requested before stopping the rate stream on exit, or
             ``None`` to stay in Offboard after flight.
         state_path: Registered estimator ``estimate`` signal path; defaults to the run's single
             ``vehicle/estimators/*/estimate`` signal.
@@ -406,8 +406,8 @@ def fly_policy_offboard(
 
     Raises:
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
-        ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known PX4 mode name,
-            two or more estimators match, or ``state_path`` isn't a registered estimator signal.
+        ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
+            name, two or more estimators match, or ``state_path`` isn't a registered estimator signal.
         RuntimeError: If PX4 leaves Offboard mode during active flight.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
@@ -533,6 +533,9 @@ def fly_policy_offboard(
                         deadline = cleanup_start + dt
                         try:
                             while not _mode_settled(client, handoff_mode):
+                                if client.mode() not in ("Offboard", initial_mode, handoff_mode):
+                                    _cancel_mode(client)
+                                    break
                                 if float(sim.time) - cleanup_start >= timeout - 1e-9:
                                     _cancel_mode(client)
                                     break

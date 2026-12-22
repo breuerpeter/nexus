@@ -124,11 +124,23 @@ def test_port_free_honors_claimed_udp_push_port(monkeypatch, tmp_path):
     from nexus_uav._src.core.locks import try_claim_push_port
 
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    # Pick a port free on both UDP and TCP so the TCP assertion can't race an unrelated listener.
+    port = 0
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_probe:
+            udp_probe.bind(("0.0.0.0", 0))
+            candidate = udp_probe.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_probe:
+                try:
+                    tcp_probe.bind(("0.0.0.0", candidate))
+                except OSError:
+                    continue
+                port = candidate
+                break
+    assert port > 0
 
     assert port_free("0.0.0.0", port, proto="udp") is True
+    assert port_free("0.0.0.0", port, proto="tcp") is True
     claim = try_claim_push_port(port)
     assert claim is not None
     try:
