@@ -1,0 +1,17 @@
+"""The companion peer: host MAVLink routing and camera streaming without an emulator.
+
+:mod:`.runner` runs ``mavp2p``, a MAVLink router that serves a ground station over Transmission Control Protocol
+(TCP), bridges it to the autopilot over the run's serial link, and pushes vehicle telemetry to User Datagram
+Protocol (UDP) port 14550 on the host. :mod:`.camera` runs ``mediamtx`` and ``ffmpeg`` to expose wired cameras as
+Real Time Streaming Protocol (RTSP) streams and advertise them on the MAVLink camera protocol. Each served port
+counts upward from the run's instance using the base ports below.
+"""
+
+from __future__ import annotations
+
+GCS_PORT = 5790
+"""Host TCP port for instance 0's Ground Control Station (GCS) link, bound on all interfaces."""
+RTSP_PORT = 8554
+"""Host TCP port for instance 0's Real Time Streaming Protocol (RTSP) server, bound on all interfaces."""
+
+__all__ = ["GCS_PORT", "RTSP_PORT"]

@@ -31,7 +31,9 @@ def test_base_dependencies_omit_px4_rerun_s3_rtx_and_policy_extras():
 
     assert sorted(base & _OPTIONAL_DISTS) == []
     assert {"pymavlink", "docker"}.issubset(extras["px4"])
+    assert {"pymavlink"}.issubset(extras["companion"])
     assert {"rerun-sdk", "ulog-rrd"}.issubset(extras["rerun"])
+    assert any("companion" in dep.lower() for dep in project["optional-dependencies"]["all"])
     assert any(dep.lower() == "nexus-uav[px4]" for dep in project["optional-dependencies"]["replay"])
     for extra_name in ("examples", "policy", "acados"):
         assert any(dep.lower() == "nexus-uav[rerun]" for dep in project["optional-dependencies"][extra_name])
@@ -235,6 +237,23 @@ def test_missing_ulog_rrd_fails_before_px4_peer_starts(monkeypatch, tmp_path):
         L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
     assert started == []
     assert not (tmp_path / "run").exists()
+
+
+def test_missing_pymavlink_names_companion_extra(monkeypatch):
+    """Importing companion camera or runner without ``pymavlink`` raises ``RuntimeError`` naming ``nexus-uav[companion]``."""
+    monkeypatch.setitem(sys.modules, "pymavlink", None)
+    monkeypatch.setitem(sys.modules, "pymavlink.dialects", None)
+    monkeypatch.setitem(sys.modules, "pymavlink.dialects.v20", None)
+    monkeypatch.setitem(sys.modules, "pymavlink.dialects.v20.common", None)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.companion.camera", raising=False)
+    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.companion.runner", raising=False)
+
+    companion_pkg = importlib.import_module("nexus_uav._src.peers.companion")
+    assert (companion_pkg.GCS_PORT, companion_pkg.RTSP_PORT) == (5790, 8554)
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[companion\]"):
+        importlib.import_module("nexus_uav._src.peers.companion.camera")
+    with pytest.raises(RuntimeError, match=r"nexus-uav\[companion\]"):
+        importlib.import_module("nexus_uav._src.peers.companion.runner")
 
 
 def test_public_sdk_and_rollout_import_without_optional_extras():

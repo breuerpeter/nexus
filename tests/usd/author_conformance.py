@@ -25,6 +25,7 @@ def author(out: Path) -> None:
     peer.ApplyAPI("NexusPx4SitlAPI")
     peer.GetAttribute("nexus:airframe").Set("astro_max")
     UsdGeom.Scope.Define(stage, "/Vehicle/XrceAgent").GetPrim().ApplyAPI("NexusXrceAgentAPI")
+    UsdGeom.Scope.Define(stage, "/Vehicle/Companion").GetPrim().ApplyAPI("NexusCompanionAPI")
     UsdGeom.Xform.Define(stage, "/Vehicle/body")
     imu = UsdGeom.Sphere.Define(stage, "/Vehicle/body/Imu")
     imu.GetRadiusAttr().Set(0.01)

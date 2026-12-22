@@ -170,6 +170,8 @@ source_modules =
     nexus_uav._src.peers.relay
     nexus_uav._src.peers.serial
 forbidden_modules =
+    nexus_uav._src.peers.companion
+    nexus_uav._src.peers.companion.**
     nexus_uav._src.peers.px4_sitl
     nexus_uav._src.peers.px4_sitl.**
     nexus_uav._src.vehicle.controllers.px4
@@ -207,6 +209,8 @@ source_modules =
     nexus_uav._src.scene.**
     nexus_uav._src.usd.**
 forbidden_modules =
+    nexus_uav._src.peers.companion
+    nexus_uav._src.peers.companion.**
     pymavlink
     docker
     rerun
@@ -217,3 +221,24 @@ forbidden_modules =
 ignore_imports =
     nexus_uav._src.assets.resolver -> boto3
     nexus_uav._src.assets.resolver -> botocore
+
+; Companion peer stays free of PX4, Docker, renderer, Rerun, and ML stacks.
+[importlinter:contract:companion-stays-self-contained]
+name = companion peer stays free of px4, docker, renderer, rerun, and torch
+type = forbidden
+as_packages = False
+source_modules =
+    nexus_uav._src.peers.companion
+    nexus_uav._src.peers.companion.**
+forbidden_modules =
+    nexus_uav._src.peers.px4_sitl
+    nexus_uav._src.peers.px4_sitl.**
+    nexus_uav._src.vehicle.controllers.px4
+    nexus_uav._src.vehicle.controllers.px4.**
+    nexus_uav.px4
+    docker
+    ovnewton
+    ovrtx
+    ovstage
+    rerun
+    torch

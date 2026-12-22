@@ -439,6 +439,18 @@ class "NexusXrceAgentAPI" (
     )
 }
 
+class "NexusCompanionAPI" (
+    doc = """A host companion peer, on a `Scope` of its own under the vehicle's root prim, named `Companion` by convention: the run starts a MAVLink router on the host to serve a ground station over Transmission Control Protocol (TCP) and User Datagram Protocol (UDP), serves wired cameras as Real Time Streaming Protocol (RTSP) streams, and stops them with the run."""
+)
+{
+    rel nexus:serial:autopilot (
+        doc = "The companion's serial line to the flight controller: the prim of the autopilot peer at the line's other end. The run joins the two ends, and the MAVLink router opens the companion's end."
+    )
+    rel nexus:inputs:camera (
+        doc = "The cameras wired into the companion: the prims whose components write the signal `camera`. The companion serves each camera's frames as a Real Time Streaming Protocol (RTSP) stream and advertises it on the MAVLink camera protocol. None wired, it serves no stream."
+    )
+}
+
 class "NexusSceneAPI" (
     doc = """Where a scene sits on Earth and the world's values that follow from it, on the scene's `PhysicsScene` prim. A run's build fails on a scene whose `PhysicsScene` authors no origin, and an override layer moves it. Each value is an attribute of Newton's model at world frequency, in its `nexus` namespace, which the sensors read."""
 )

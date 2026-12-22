@@ -84,7 +84,7 @@ def daemon(monkeypatch, tmp_path, cut_network):
     monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    for var in ("PX4_DIR", "NEXUS_PX4_SITL_REF", "NEXUS_XRCE_AGENT_REF"):
+    for var in ("PX4_DIR", "NEXUS_PX4_SITL_REF", "NEXUS_XRCE_AGENT_REF", "NEXUS_COMPANION_REF"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)  # no project catalog unless a test writes one
     cut_network()
@@ -258,15 +258,15 @@ def test_a_pin_file_that_names_no_peer_fails_the_run_before_any_peer_starts(daem
     naming the file and the peer names it accepts.
 
     Given a project catalog with `nexus.px4.ref` beside it, when a PX4 run builds, then it raises naming
-    `nexus.px4.ref`, `px4_sitl` and `xrce_agent`, and no container starts.
+    `nexus.px4.ref`, `companion`, `px4_sitl` and `xrce_agent`, and no container starts.
     """
     _project(tmp_path, monkeypatch, **{"nexus.px4.ref": "example/px4@" + "a" * 40 + "\n"})
 
     outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
     message = str(outcome["error"] or "")
-    assert ([s in message for s in ("nexus.px4.ref", "px4_sitl", "xrce_agent")], daemon.runs) == (
-        [True, True, True],
+    assert ([s in message for s in ("nexus.px4.ref", "companion", "px4_sitl", "xrce_agent")], daemon.runs) == (
+        [True, True, True, True],
         [],
     )
 
@@ -417,8 +417,16 @@ def test_an_installed_packages_pin_file_that_names_no_peer_fails_the_run(daemon,
     outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
     message = str(outcome["error"] or "")
-    named = [s in message for s in (str(package / "nexus.nosuch.ref"), "nexus.px4_sitl.ref", "nexus.xrce_agent.ref")]
-    assert (named, daemon.runs) == ([True, True, True], [])
+    named = [
+        s in message
+        for s in (
+            str(package / "nexus.nosuch.ref"),
+            "nexus.companion.ref",
+            "nexus.px4_sitl.ref",
+            "nexus.xrce_agent.ref",
+        )
+    ]
+    assert (named, daemon.runs) == ([True, True, True, True], [])
 
 
 def test_a_peer_a_project_declares_flies_the_pin_its_package_ships(daemon, tmp_path, install_package):

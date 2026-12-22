@@ -26,6 +26,12 @@ def Xform "Vehicle"
     {
     }
 
+    def Scope "Companion" (
+        prepend apiSchemas = ["NexusCompanionAPI"]
+    )
+    {
+    }
+
     def Xform "body"
     {
         def Sphere "Imu" (
