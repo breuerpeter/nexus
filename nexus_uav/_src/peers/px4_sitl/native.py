@@ -29,8 +29,6 @@ Backend = Literal["docker", "native"]
 BackendMode = Literal["auto", "docker", "native"]
 BACKEND_ENV = "NEXUS_PX4_BACKEND"
 BACKENDS: tuple[str, ...] = ("auto", "docker", "native")
-BUILD_STAMP_NAME = ".nexus_build_stamp"
-DOCKER_BUILD_STAMP = "docker"
 LOCK_DIR = Path("/tmp")
 
 
@@ -64,63 +62,34 @@ def resolve_backend(backend: str | None = None, *, platform: str | None = None) 
     return choice
 
 
-def px4_binary(tree: Path) -> Path:
-    """Return the built native ``px4`` executable path under ``tree``."""
-    return tree / "build/px4_sitl_default/bin/px4"
+def px4_binary(build_dir: Path) -> Path:
+    """Return the built native ``px4`` executable path inside ``build_dir``."""
+    return build_dir / "bin/px4"
 
 
-def native_build_stamp(tree: Path) -> str:
-    """Return the build stamp identifying native host output for ``tree``."""
-    return f"native:{sys.platform}:{platform_mod.machine()}:{tree.resolve()}"
-
-
-def build_lock_path(tree: Path) -> Path:
-    """Return the cache-side build lock path for ``tree``, keeping the checkout clean."""
+def native_build_dir(tree: Path) -> Path:
+    """Return the out-of-tree native CMake build folder under the cache root for ``tree``."""
     digest = hashlib.sha256(str(tree.resolve()).encode()).hexdigest()[:16]
-    return cache_root() / checkout.NAME / "build_locks" / f"{digest}.lock"
+    return cache_root() / checkout.NAME / "native_build" / f"{digest}-{sys.platform}-{platform_mod.machine()}"
+
+
+def native_build_lock_path(build_dir: Path) -> Path:
+    """Return the sibling lock path paired with out-of-tree ``build_dir``."""
+    return build_dir.parent / f"{build_dir.name}.lock"
 
 
 @contextmanager
-def build_lock(tree: Path) -> Generator[None]:
-    """Serialize PX4 container and native builds sharing ``tree`` across processes."""
-    lock_path = build_lock_path(tree)
+def native_build_lock(build_dir: Path, *, exclusive: bool = True) -> Generator[None]:
+    """Hold an exclusive or shared flock on ``build_dir``'s sibling lock file."""
+    lock_path = native_build_lock_path(build_dir)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     with open(lock_path, "a+") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(lock_file.fileno(), mode)
         try:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-
-def prepare_build_dir(tree: Path, expected_stamp: str) -> Path:
-    """Clear unstamped or foreign output under ``build/px4_sitl_default`` while preserving ``rootfs``."""
-    build_dir = tree / "build/px4_sitl_default"
-    if build_dir.is_symlink():
-        build_dir.unlink()
-    elif build_dir.exists():
-        if not build_dir.is_dir():
-            build_dir.unlink()
-        else:
-            stamp_file = build_dir / BUILD_STAMP_NAME
-            current_stamp = stamp_file.read_text().strip() if stamp_file.is_file() else None
-            if current_stamp != expected_stamp:
-                logger.info(f"clearing unstamped or foreign PX4 build output in {build_dir} while keeping rootfs")
-                for entry in build_dir.iterdir():
-                    if entry.name == "rootfs":
-                        continue
-                    if entry.is_symlink() or not entry.is_dir():
-                        entry.unlink()
-                    else:
-                        shutil.rmtree(entry)
-    return build_dir
-
-
-def write_build_stamp(tree: Path, stamp: str) -> None:
-    """Record ``stamp`` inside ``build/px4_sitl_default`` after a build succeeds."""
-    build_dir = tree / "build/px4_sitl_default"
-    if build_dir.is_dir():
-        (build_dir / BUILD_STAMP_NAME).write_text(f"{stamp}\n")
 
 
 def _clean_host_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -130,34 +99,59 @@ def _clean_host_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]
 
 
 def build_native(tree: Path, *, rebuild: bool = False) -> Path:
-    """Build or verify the native ``px4`` binary for ``tree``.
+    """Build or verify the native ``px4`` output folder for ``tree`` and return that folder.
 
-    Source checkouts, trees with a ``Makefile``, always run incremental ``make px4_sitl_default`` under
-    :func:`build_lock` so local edits and commit switches rebuild cleanly, first clearing any foreign build output
-    while keeping ``rootfs``. Prebuilt-only trees without a ``Makefile`` reuse an existing executable
-    ``build/px4_sitl_default/bin/px4`` unless ``rebuild`` is true.
+    Source checkouts with a ``CMakeLists.txt`` configure and build out-of-tree under
+    ``<cache_root>/px4_sitl/native_build/`` using ``cmake``, leaving ``tree`` and any Docker
+    ``build/px4_sitl_default`` output untouched. Prebuilt-only trees without ``CMakeLists.txt``
+    reuse an existing executable ``build/px4_sitl_default/bin/px4`` unless ``rebuild`` is true.
     """
-    binary = px4_binary(tree)
-    if not (tree / "Makefile").is_file():
+    if not (tree / "CMakeLists.txt").is_file():
+        prebuilt_dir = tree / "build/px4_sitl_default"
+        binary = px4_binary(prebuilt_dir)
         if not rebuild and binary.is_file() and os.access(binary, os.X_OK):
-            return binary
+            return prebuilt_dir
         raise RuntimeError(f"no PX4 tree at {tree}: point the PX4 pin at a checkout, or at a commit to fetch")
 
-    expected_stamp = native_build_stamp(tree)
-    with build_lock(tree):
-        prepare_build_dir(tree, expected_stamp)
-        logger.info(f"building native PX4 SITL in {tree} (incremental; a cold build takes minutes) ...")
+    build_dir = native_build_dir(tree)
+    binary = px4_binary(build_dir)
+    with native_build_lock(build_dir, exclusive=True):
+        if rebuild:
+            if build_dir.is_symlink():
+                build_dir.unlink()
+            elif build_dir.exists():
+                shutil.rmtree(build_dir)
         env = {**_clean_host_env(), "NO_PX4_CONTAINERS": "1"}
+        configured = (build_dir / "CMakeCache.txt").is_file() and (
+            (build_dir / "build.ninja").is_file() or (build_dir / "Makefile").is_file()
+        )
+        if not configured:
+            if build_dir.is_symlink():
+                build_dir.unlink()
+            elif build_dir.exists():
+                shutil.rmtree(build_dir)
+            configure_cmd = ["cmake", "-S", str(tree.resolve()), "-B", str(build_dir)]
+            if shutil.which("ninja"):
+                configure_cmd.extend(["-G", "Ninja"])
+            configure_cmd.append("-DCONFIG=px4_sitl_default")
+            logger.info(f"configuring native PX4 SITL in {build_dir} from {tree} ...")
+            try:
+                cfg = subprocess.run(configure_cmd, env=env, check=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError(f"cannot build PX4 SITL natively in {tree}: 'cmake' was not found on PATH") from exc
+            if cfg.returncode != 0:
+                shutil.rmtree(build_dir, ignore_errors=True)
+                raise RuntimeError(f"native PX4 SITL CMake configure failed for {tree} (exit code {cfg.returncode})")
+        logger.info(f"building native PX4 SITL in {build_dir} (incremental; a cold build takes minutes) ...")
         try:
-            result = subprocess.run(["make", "px4_sitl_default"], cwd=tree, env=env, check=False)
+            result = subprocess.run(["cmake", "--build", str(build_dir), "--parallel"], env=env, check=False)
         except FileNotFoundError as exc:
-            raise RuntimeError(f"cannot build PX4 SITL natively in {tree}: 'make' was not found on PATH") from exc
+            raise RuntimeError(f"cannot build PX4 SITL natively in {tree}: 'cmake' was not found on PATH") from exc
         if result.returncode != 0:
-            raise RuntimeError(f"native PX4 SITL build failed in {tree} (exit code {result.returncode})")
+            raise RuntimeError(f"native PX4 SITL build failed in {build_dir} (exit code {result.returncode})")
         if not (binary.is_file() and os.access(binary, os.X_OK)):
-            raise RuntimeError(f"native PX4 SITL build in {tree} produced no executable {binary}")
-        write_build_stamp(tree, expected_stamp)
-    return binary
+            raise RuntimeError(f"native PX4 SITL build in {build_dir} produced no executable {binary}")
+    return build_dir
 
 
 def stage_etc(source_etc: Path, dest_etc: Path, overlays: Mapping[Path, str] | None = None) -> Path:
@@ -336,24 +330,20 @@ class NativePx4Process(ProcessPeer):
 __all__ = [
     "BACKENDS",
     "BACKEND_ENV",
-    "BUILD_STAMP_NAME",
-    "DOCKER_BUILD_STAMP",
     "LOCK_DIR",
     "Backend",
     "BackendMode",
     "NativePx4Process",
     "backend_mode",
-    "build_lock",
-    "build_lock_path",
     "build_native",
     "build_native_env",
-    "native_build_stamp",
+    "native_build_dir",
+    "native_build_lock",
+    "native_build_lock_path",
     "native_lock_free",
-    "prepare_build_dir",
     "prepare_work_dir",
     "px4_binary",
     "resolve_backend",
     "resolve_log_path",
     "stage_etc",
-    "write_build_stamp",
 ]

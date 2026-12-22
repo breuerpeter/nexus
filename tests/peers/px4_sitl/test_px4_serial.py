@@ -70,23 +70,26 @@ def _end(companion: type):
 
 
 def _spy_px4_peer():
-    """Return a thin :class:`Px4Sitl` subclass that records the constructed peer and its serial links."""
+    """Return a thin :class:`Px4Sitl` subclass that records the raw ``serial`` links passed to it."""
 
     class _SpyPx4Sitl(Px4Sitl):
-        seen: ClassVar[list[Px4Sitl]] = []
+        seen: ClassVar[list[tuple[Px4Sitl, dict[str, str]]]] = []
 
         def __init__(self, **kwargs):
+            raw_serial = dict(kwargs.get("serial") or {})
             super().__init__(**kwargs)
-            self.seen.append(self)
+            self.seen.append((self, raw_serial))
 
     return _SpyPx4Sitl
 
 
-def _expected_serial_devices(px4_peer: Px4Sitl, names_by_slot: dict[int, str]) -> dict[int, str]:
-    """Return the serial device path PX4 logs per MAVLink slot directly from ``px4_peer``'s wired serial links."""
-    assert {slot: name for slot, (name, _) in px4_peer.serial_slots.items()} == names_by_slot
+def _expected_serial_devices(
+    px4_peer: Px4Sitl, raw_serial: dict[str, str], names_by_slot: dict[int, str]
+) -> dict[int, str]:
+    """Return the serial device path PX4 logs per MAVLink slot directly from the raw ``serial`` mapping."""
+    assert set(raw_serial) == set(names_by_slot.values())
     if px4_peer.backend == "native":
-        devices = {slot: path for slot, (_, path) in px4_peer.serial_slots.items()}
+        devices = {slot: raw_serial[name] for slot, name in names_by_slot.items()}
         assert all(dev.startswith("/dev/") and not dev.startswith("/dev/serial/") for dev in devices.values()), devices
         return devices
     return {slot: f"/dev/serial/{name}" for slot, name in names_by_slot.items()}
@@ -313,7 +316,7 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
         finally:
             end.close()
         console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
-        devices = _expected_serial_devices(px4_spy.seen[0], {1: "Companion"})
+        devices = _expected_serial_devices(*px4_spy.seen[0], {1: "Companion"})
 
     assert end.error is None
     assert offboard_connected
@@ -406,7 +409,7 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
             for end in ends:
                 end.close()
         console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
-        devices = _expected_serial_devices(px4_spy.seen[0], {1: "Companion", 2: "Radio"})
+        devices = _expected_serial_devices(*px4_spy.seen[0], {1: "Companion", 2: "Radio"})
 
     assert [end.error for end in ends] == [None, None]
     assert offboard_connected

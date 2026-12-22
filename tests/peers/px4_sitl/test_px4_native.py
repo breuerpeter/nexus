@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform as platform_mod
 import stat
 import subprocess
 import sys
@@ -20,11 +19,10 @@ from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.px4_sitl import native, replay, runner
 from nexus_uav._src.peers.px4_sitl.native import (
     BACKEND_ENV,
-    BUILD_STAMP_NAME,
-    DOCKER_BUILD_STAMP,
     NativePx4Process,
-    build_lock_path,
     build_native,
+    native_build_dir,
+    native_build_lock_path,
     native_lock_free,
     prepare_work_dir,
     resolve_backend,
@@ -155,7 +153,7 @@ def test_native_etc_staging_overlays_params_battery_serial_and_scrubs_px4_env(
         has_battery=True,
         clean=True,
     )
-    work, staged, env = peer._stage_native(tree)
+    work, staged, env = peer._stage_native(tree / "build/px4_sitl_default")
 
     assert staged == peer.dir / "etc"
     assert (staged / "extras").is_symlink() and (staged / "init.d").is_symlink()
@@ -188,7 +186,7 @@ def test_native_etc_staging_overlays_params_battery_serial_and_scrubs_px4_env(
     # Newer trees lacking px4-rc.params receive parameters through PX4_PARAM_* environment variables instead.
     modern_tree = _make_fake_tree(tmp_path / "px4_modern", script="#!/bin/sh\nexit 0\n", with_params_hook=False)
     modern = _peer(modern_tree, tmp_path / "run_modern", instance=0, params=["SIM_BAT_DRAIN=10"], has_battery=True)
-    _, modern_etc, modern_env = modern._stage_native(modern_tree)
+    _, modern_etc, modern_env = modern._stage_native(modern_tree / "build/px4_sitl_default")
     assert modern_env["PX4_PARAM_SIM_BAT_DRAIN"] == "10" and "PX4_UXRCE_DDS_NS" not in modern_env
     assert (modern_etc / "init.d-posix").is_symlink() and "battery_simulator start" in (
         modern_etc / "init.d-posix/rcS"
@@ -282,7 +280,8 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     tree = _make_fake_tree(tmp_path / "px4", script="#!/bin/sh\nexit 0\n")
 
     first = _peer(tree, tmp_path / "run1", instance=0, clean=False)
-    work1, _, _ = first._stage_native(tree)
+    build_dir = tree / "build/px4_sitl_default"
+    work1, _, _ = first._stage_native(build_dir)
     stored = work1 / "fs/parameters.bson"
     stored.write_bytes(b"saved-params")
     (work1 / "test_data").symlink_to(tmp_path / "deleted_tree/test_data")
@@ -291,12 +290,12 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     old_ulog.write_bytes(b"old")
 
     second = _peer(tree, tmp_path / "run2", instance=0, clean=False)
-    work2, _, _ = second._stage_native(tree)
+    work2, _, _ = second._stage_native(build_dir)
     assert work2 == work1 and stored.read_bytes() == b"saved-params" and not (work2 / "test_data").is_symlink()
     assert (work2 / "fs/log").resolve() == second.dir.resolve() and second.artifacts()["ulog"] is None
 
     third = _peer(tree, tmp_path / "run3", instance=0, clean=True)
-    work3, _, _ = third._stage_native(tree)
+    work3, _, _ = third._stage_native(build_dir)
     assert work3 == work1 and not stored.exists() and (work3 / "fs/log").resolve() == third.dir.resolve()
 
     # Reject absolute, escaping, or symlink-traversing storage roots before creating dirs or unlinking files.
@@ -353,94 +352,117 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     assert precious.read_bytes() == b"precious"
 
 
-def test_native_and_docker_builds_share_stamp_lock_and_preserve_rootfs(
+def test_out_of_tree_native_build_isolates_docker_tree_and_serializes_locks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Native and Docker builds share a cache-side lock and stamp, wipe foreign output, and preserve ``rootfs``."""
+    """Native builds run out-of-tree under the cache root, leave Docker builds untouched, and serialize via flock."""
     _forbid_docker(monkeypatch)
+    real_run = subprocess.run
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("PX4_NET_INTERFACE", "eth9")
 
-    # 1. Prebuilt-only tree without a Makefile reuses executable bin/px4 without running make.
+    # 1. Prebuilt-only tree without CMakeLists.txt reuses executable bin/px4 without invoking cmake.
     prebuilt = _make_fake_tree(tmp_path / "prebuilt", script="#!/bin/sh\nexit 0\n")
     calls: list[list[str]] = []
     monkeypatch.setattr(native.subprocess, "run", lambda cmd, **kw: calls.append(list(cmd)))
     build(prebuilt, backend="native")
     assert calls == []
 
-    # 2. Missing tree with no Makefile and no bin/px4 raises RuntimeError.
+    # 2. Missing tree with no CMakeLists.txt and no bin/px4 raises RuntimeError.
     missing = tmp_path / "missing"
     missing.mkdir()
     with pytest.raises(RuntimeError, match="no PX4 tree"):
         build_native(missing)
 
-    # 3. Unstamped checkout keeps rootfs/0/parameters.bson while clearing foreign artifacts before native make.
+    # 3. Source checkout builds out-of-tree via CMake and leaves existing in-tree Docker artifacts untouched.
     checkout_tree = _make_fake_tree(tmp_path / "checkout", script="#!/bin/sh\nexit 0\n")
-    (checkout_tree / "Makefile").write_text("px4_sitl_default:\n")
-    rootfs_state = checkout_tree / "build/px4_sitl_default/rootfs/0/parameters.bson"
-    rootfs_state.parent.mkdir(parents=True)
-    rootfs_state.write_bytes(b"keep-rootfs")
-    foreign_marker = checkout_tree / "build/px4_sitl_default/foreign_docker.txt"
-    foreign_marker.write_text("from-docker")
-    make_calls: list[tuple[bool, bool, dict[str, str]]] = []
+    (checkout_tree / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n")
+    (checkout_tree / "Makefile").write_text("px4_sitl:\n")
+    docker_marker = checkout_tree / "build/px4_sitl_default/docker_artifact.o"
+    docker_marker.write_text("from-docker")
+    expected_out = native_build_dir(checkout_tree)
+    assert expected_out.is_relative_to((tmp_path / "cache/px4_sitl/native_build").resolve())
+    assert not expected_out.is_relative_to(checkout_tree.resolve())
 
-    def fake_make(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
-        assert cmd == ["make", "px4_sitl_default"] and cwd == checkout_tree and check is False
-        make_calls.append((foreign_marker.exists(), rootfs_state.exists(), dict(env)))
-        _make_executable(checkout_tree / "build/px4_sitl_default/bin/px4", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(native.shutil, "which", lambda tool: "/usr/bin/ninja" if tool == "ninja" else None)
+    cmake_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_cmake(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
+        assert check is False and env["NO_PX4_CONTAINERS"] == "1" and "PX4_NET_INTERFACE" not in env
+        cmake_calls.append((list(cmd), dict(env)))
+        if "-S" in cmd:
+            out_dir = Path(cmd[cmd.index("-B") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "CMakeCache.txt").write_text("CONFIG:STRING=px4_sitl_default\n")
+            (out_dir / "build.ninja").write_text("rule phony\n")
+        else:
+            out_dir = Path(cmd[cmd.index("--build") + 1])
+            _make_executable(out_dir / "bin/px4", "#!/bin/sh\nexit 0\n")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(native.subprocess, "run", fake_make)
-    produced = build_native(checkout_tree)
-    stamp = checkout_tree / "build/px4_sitl_default" / BUILD_STAMP_NAME
-    expected_native_stamp = f"native:{sys.platform}:{platform_mod.machine()}:{checkout_tree.resolve()}"
-    assert produced == checkout_tree / "build/px4_sitl_default/bin/px4"
-    assert stamp.read_text().strip() == expected_native_stamp
-    assert len(make_calls) == 1 and make_calls[0][:2] == (False, True)
-    assert rootfs_state.read_bytes() == b"keep-rootfs"
-    assert make_calls[0][2]["NO_PX4_CONTAINERS"] == "1" and "PX4_NET_INTERFACE" not in make_calls[0][2]
+    monkeypatch.setattr(native.subprocess, "run", fake_cmake)
+    produced_dir = build_native(checkout_tree)
+    assert produced_dir == expected_out
+    assert [cmd for cmd, _ in cmake_calls] == [
+        [
+            "cmake",
+            "-S",
+            str(checkout_tree.resolve()),
+            "-B",
+            str(expected_out),
+            "-G",
+            "Ninja",
+            "-DCONFIG=px4_sitl_default",
+        ],
+        ["cmake", "--build", str(expected_out), "--parallel"],
+    ]
+    assert docker_marker.read_text() == "from-docker"
 
-    # 4. A later native build on the stamped checkout runs incremental make without wiping build output.
-    native_obj = checkout_tree / "build/px4_sitl_default/incremental.o"
-    native_obj.write_text("native-obj")
+    # 4. A second native build reuses the configured out-of-tree build dir and runs incremental cmake --build only.
+    incremental_obj = expected_out / "incremental.o"
+    incremental_obj.write_text("obj")
     build_native(checkout_tree)
-    assert len(make_calls) == 2 and native_obj.exists()
+    assert len(cmake_calls) == 3 and cmake_calls[-1][0] == ["cmake", "--build", str(expected_out), "--parallel"]
+    assert incremental_obj.exists()
 
-    # 5. Switching native -> Docker clears stale native artifacts, keeps rootfs, and stamps "docker".
-    docker_seen: list[tuple[bool, bool]] = []
+    # 5. rebuild=True resets only the out-of-tree build dir and never touches Docker's in-tree artifacts.
+    build_native(checkout_tree, rebuild=True)
+    assert len(cmake_calls) == 5 and not incremental_obj.exists() and docker_marker.read_text() == "from-docker"
+
+    # 6. A Docker build on the same checkout leaves the out-of-tree native build untouched and writes no stamp.
     monkeypatch.setattr(runner, "ensure_image", lambda *a, **kw: "px4-img")
-
-    def fake_docker_build(**kw: object) -> bytes:
-        docker_seen.append((native_obj.exists(), rootfs_state.exists()))
-        (checkout_tree / "build/px4_sitl_default/docker.o").write_text("docker-obj")
-        return b""
-
-    monkeypatch.setattr(runner, "run_container", fake_docker_build)
+    monkeypatch.setattr(runner, "run_container", lambda **kw: b"")
     build(checkout_tree, backend="docker")
-    assert docker_seen == [(False, True)] and stamp.read_text().strip() == DOCKER_BUILD_STAMP
-    assert rootfs_state.read_bytes() == b"keep-rootfs"
+    assert (expected_out / "bin/px4").is_file() and docker_marker.read_text() == "from-docker"
 
-    # 6. Switching Docker -> native clears stale Docker artifacts, keeps rootfs, and rewrites native stamp.
-    docker_obj = checkout_tree / "build/px4_sitl_default/docker.o"
-    assert docker_obj.exists()
-    build_native(checkout_tree)
-    assert not docker_obj.exists() and stamp.read_text().strip() == expected_native_stamp
-    assert rootfs_state.read_bytes() == b"keep-rootfs"
+    # 7. A failed CMake configure cleans up the partial out-of-tree directory so the next run configures fresh.
+    bad_tree = tmp_path / "bad_cfg"
+    bad_tree.mkdir()
+    (bad_tree / "CMakeLists.txt").write_text("broken\n")
+    bad_out = native_build_dir(bad_tree)
 
-    # 7. Cache-side build lock stays outside the checkout and serializes concurrent builds across processes.
-    lock_file = build_lock_path(checkout_tree)
+    def failing_configure(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
+        Path(cmd[cmd.index("-B") + 1]).mkdir(parents=True, exist_ok=True)
+        (Path(cmd[cmd.index("-B") + 1]) / "CMakeCache.txt").write_text("partial\n")
+        return subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(native.subprocess, "run", failing_configure)
+    with pytest.raises(RuntimeError, match="CMake configure failed"):
+        build_native(bad_tree)
+    assert not bad_out.exists()
+
+    # 8. Out-of-tree sibling lock serializes concurrent builds and blocks builds during shared launch locking.
+    lock_file = native_build_lock_path(expected_out)
     assert not lock_file.is_relative_to(checkout_tree.resolve())
     started = threading.Event()
     finished = threading.Event()
 
-    def gated_make(
-        cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool
-    ) -> subprocess.CompletedProcess[bytes]:
+    def gated_build(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
         started.set()
-        _make_executable(checkout_tree / "build/px4_sitl_default/bin/px4", "#!/bin/sh\nexit 0\n")
+        _make_executable(expected_out / "bin/px4", "#!/bin/sh\nexit 0\n")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(native.subprocess, "run", gated_make)
+    monkeypatch.setattr(native.subprocess, "run", gated_build)
     holder = _hold_flock(lock_file)
     try:
         worker = threading.Thread(target=lambda: (build_native(checkout_tree), finished.set()))
@@ -451,6 +473,42 @@ def test_native_and_docker_builds_share_stamp_lock_and_preserve_rootfs(
         holder.wait(timeout=5.0)
     assert started.wait(timeout=5.0) and finished.wait(timeout=5.0)
     worker.join(timeout=5.0)
+
+    # 9. _start_native holds LOCK_SH across staging and launch so concurrent builds wait until start returns.
+    for rel, content in (
+        ("boardconfig", 'CONFIG_BOARD_ROOT_PATH="./fs"\n'),
+        ("etc/init.d-posix/rcS", _SAMPLE_RCS),
+        ("etc/init.d-posix/px4-rc.mavlink", _SAMPLE_MAVLINK),
+        ("etc/init.d-posix/airframes/80000_none_astro_max", "#!/bin/sh\n"),
+    ):
+        (expected_out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (expected_out / rel).write_text(content)
+    _make_executable(expected_out / "bin/px4", f"#!{sys.executable}\nimport time; time.sleep(30)\n")
+    monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
+    monkeypatch.setattr(native, "build_native", lambda t: expected_out)
+    lock_held_during_stage: list[bool] = []
+    real_stage = Px4Sitl._stage_native
+
+    def spy_stage(self: Px4Sitl, bdir: Path) -> tuple[Path, Path, dict[str, str]]:
+        probe = real_run(
+            [
+                sys.executable,
+                "-c",
+                f"import fcntl; f = open({str(lock_file)!r}, 'a+'); "
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+            ],
+            check=False,
+        )
+        lock_held_during_stage.append(probe.returncode != 0)
+        return real_stage(self, bdir)
+
+    monkeypatch.setattr(Px4Sitl, "_stage_native", spy_stage)
+    launch_peer = _peer(checkout_tree, tmp_path / "run_locked", instance=0)
+    launch_peer.start()
+    try:
+        assert lock_held_during_stage == [True]
+    finally:
+        launch_peer.stop()
 
 
 def test_auto_native_refuses_untrusted_replay_log_pin_while_explicit_native_allows_it(
@@ -528,7 +586,7 @@ def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
 
     def build_while_lock_taken(t: Path) -> Path:
         post_holder.append(_hold_lock(locks / "px4_lock-4"))
-        return t / "build/px4_sitl_default/bin/px4"
+        return t / "build/px4_sitl_default"
 
     monkeypatch.setattr(native, "build_native", build_while_lock_taken)
     try:

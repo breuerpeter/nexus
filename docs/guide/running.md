@@ -213,13 +213,13 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
 
 - On the `docker` backend, the first run builds the `px4-sitl` toolchain image from the Dockerfile the
   package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
-- On the `native` backend, the peer runs `make px4_sitl_default` directly on the host, stages a
-  per-run startup overlay under `px4_sitl/etc`, and launches `build/px4_sitl_default/bin/px4` with no
-  container runtime. Native builds need `make`, `cmake`, `ninja`, `ccache`, and a C++ compiler
-  toolchain on `PATH`, plus PX4's Python build packages, `empy>=3.3,<4`, `jinja2`, `future`,
-  `jsonschema`, `kconfiglib`, `lark`, `pyros-genmsg`, and `pyyaml`, available to the active `python3`
-  on `PATH`. Switching between container and native builds on one checkout clears stale foreign build
-  output while keeping `build/px4_sitl_default/rootfs`.
+- On the `native` backend, the peer configures and builds an out-of-tree `cmake` build under
+  `px4_sitl/native_build/` in the [cache root](#the-cache-root), stages a per-run startup overlay
+  under `px4_sitl/etc`, and launches `bin/px4` with no container runtime. Out-of-tree native builds
+  leave Docker's `build/px4_sitl_default` untouched. Native builds need `cmake`, `ninja`, a C++
+  compiler toolchain, `ccache` when the board enables `CONFIG_MODULES_ZENOH`, and PX4's Python build
+  packages, `empy>=3.3,<4`, `jinja2`, `future`, `jsonschema`, `kconfiglib`, `lark`, `pyros-genmsg`,
+  and `pyyaml`, available to the active `python3` on `PATH`.
 
 **A script in a container.** The daemon that starts PX4 reads each folder the PX4 container mounts
 on its own host. Take a script that runs in a container of its own and starts PX4 on the host's
@@ -325,6 +325,7 @@ Every file nexus keeps across runs lives in one folder, the cache root. It's `$N
 |---|---|
 | `logs/<stamp>-<pid>/` | each run's folder, when a script names none |
 | `px4_sitl/<commit>/` | the PX4 tree the peer fetched and built |
+| `px4_sitl/native_build/` | out-of-tree native host `cmake` builds |
 | `px4_sitl/store/<airframe>/<instance>/` | what PX4 stores across runs |
 | `ovrtx/` | the ovrtx driver's shader cache |
 | `assets/` | the asset cache of an installed package, which `$NEXUS_ASSET_CACHE` moves on its own |

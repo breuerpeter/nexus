@@ -11,15 +11,15 @@ container runtime. On both backends, ports are the host's ports, and two runs on
 two instances.
 
 On the container backend, the image is the px4-sitl build toolchain, built on this machine from
-``image/`` beside this module, package data, and tagged with a hash of that folder. On the native
-backend, the peer builds with the host toolchain and stages a per-run startup overlay under the
-peer's folder. The PX4 tree comes from :mod:`.checkout`: the pinned commit fetched into a cache
-folder, or a checkout the pin names. ``start`` builds the tree incrementally before it launches,
-since a launch must reach the sim inside its 30 s preroll window and a cold build never does,
-coordinating container and native builds on one tree under a shared build lock and stamp. PX4 works
-in a store outside the tree, one per airframe and instance, and boots with the parameters and the
-mission an earlier run there stored, as a real vehicle does across a reboot. A run that starts
-clean empties the store first.
+``image/`` beside this module, package data, and tagged with a hash of that folder, building into
+``tree/build/px4_sitl_default``. On the native backend, the peer configures and builds out-of-tree
+under ``<cache_root>/px4_sitl/native_build/`` with ``cmake`` and stages a per-run startup overlay
+under the peer's folder, leaving the tree and any container build untouched. The PX4 tree comes from
+:mod:`.checkout`: the pinned commit fetched into a cache folder, or a checkout the pin names.
+``start`` builds the tree incrementally before it launches, since a launch must reach the sim inside
+its 30 s preroll window and a cold build never does. PX4 works in a store outside the tree, one per
+airframe and instance, and boots with the parameters and the mission an earlier run there stored, as
+a real vehicle does across a reboot. A run that starts clean empties the store first.
 
 This module is the one definition of the PX4 SITL peer. It used to be one of three: a compose
 service and a CI shell script held their own copies, which drifted, see GH #86. So a change to the
@@ -42,6 +42,7 @@ import re
 import shlex
 import shutil
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 from nexus_uav._src.core import logger
@@ -112,16 +113,13 @@ def build(tree: Path, *, backend: str | None = None) -> None:
         # Without this, docker creates the empty mount and `make` reports "No rule to make target
         # 'px4_sitl'" as the error, which reads as a broken image rather than a missing checkout.
         raise RuntimeError(f"no PX4 tree at {tree}: point the PX4 pin at a checkout, or at a commit to fetch")
-    with native.build_lock(tree):
-        native.prepare_build_dir(tree, native.DOCKER_BUILD_STAMP)
-        logger.info(f"building PX4 SITL in {tree} (incremental; a cold build takes minutes) …")
-        # `--rm` on a FOREGROUND run is the client removing the container after it exits, which is what
-        # `remove` is. The daemon-side `auto_remove` races the client here: the container disappears
-        # before the client can read its logs, and every build, passing or failing, dies on a 404 instead.
-        out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **_container_kwargs(tree))
-        if out:  # the build log, as `subprocess.run` used to stream it; a failure raises with its stderr
-            print(out.decode(errors="replace"), flush=True)
-        native.write_build_stamp(tree, native.DOCKER_BUILD_STAMP)
+    logger.info(f"building PX4 SITL in {tree} (incremental; a cold build takes minutes) …")
+    # `--rm` on a FOREGROUND run is the client removing the container after it exits, which is what
+    # `remove` is. The daemon-side `auto_remove` races the client here: the container disappears
+    # before the client can read its logs, and every build, passing or failing, dies on a 404 instead.
+    out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **_container_kwargs(tree))
+    if out:  # the build log, as `subprocess.run` used to stream it; a failure raises with its stderr
+        print(out.decode(errors="replace"), flush=True)
 
 
 def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
@@ -281,15 +279,15 @@ class Px4Sitl(ContainerPeer):
         )
         super().start()
 
-    def _stage_native(self, tree: Path) -> tuple[Path, Path, dict[str, str]]:
-        """Stage the native store, log symlink, per-run startup overlay, and launch environment for ``tree``."""
+    def _stage_native(self, build_dir: Path) -> tuple[Path, Path, dict[str, str]]:
+        """Stage the native store, log symlink, per-run startup overlay, and launch environment for ``build_dir``."""
         work = native.prepare_work_dir(
             cache_root() / NAME / "store" / self.airframe / str(self.instance),
             log_dir=self.dir,
-            storage_root=_storage_root(tree),
+            storage_root=_storage_root_from_build(build_dir),
             clean=self.clean,
         )
-        source_etc = tree / "build" / "px4_sitl_default" / "etc"
+        source_etc = build_dir / "etc"
         overlays: dict[Path, str] = {}
         use_param_env = False
         if self.params:
@@ -305,7 +303,7 @@ class Px4Sitl(ContainerPeer):
             overlays[Path("init.d-posix/px4-rc.mavlink")] = _strip_gcs_mavlink(
                 source_etc / "init.d-posix" / "px4-rc.mavlink"
             )
-            post_name = f"{_airframe_file(tree, self.airframe).name}.post"
+            post_name = f"{_airframe_file_in(build_dir, self.airframe).name}.post"
             overlays[Path("init.d-posix/airframes") / post_name] = "".join(
                 f"mavlink start -d {shlex.quote(path)} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE -x -f\n"
                 for slot, (_, path) in self.serial_slots.items()
@@ -334,29 +332,43 @@ class Px4Sitl(ContainerPeer):
         if tree is None:
             raise RuntimeError("PX4 pin resolved to no checkout directory")
         self.tree = tree
-        binary = native.build_native(tree)
-        self._ensure_native_lock_free()
-        work, staged_etc, env = self._stage_native(tree)
-        cmd = [
-            str(binary.resolve()),
-            "-i",
-            str(self.instance),
-            "-d",
-            "-w",
-            str(work.resolve()),
-            str(staged_etc.resolve()),
-        ]
-        grace = STOP_GRACE_S if self.stop_grace is None else float(self.stop_grace)
-        self._process = native.NativePx4Process(
-            instance=self.instance, log_dir=self.dir.parent, cmd=cmd, cwd=work.resolve(), env=env, stop_grace=grace
+        build_dir = native.build_native(tree)
+        binary = native.px4_binary(build_dir)
+        lock_ctx = (
+            native.native_build_lock(build_dir, exclusive=False)
+            if (tree / "CMakeLists.txt").is_file()
+            else nullcontext()
         )
-        logger.info(f"launching native PX4 SITL (none_{self.airframe}, instance {self.instance}) -> {self.log_path}")
-        try:
-            self._process.start()
-        except RunError as exc:
-            if errs := self.errors():
-                raise RunError(f"{exc}{''.join(f'\n{NAME}: {line}' for line in errs)}") from exc
-            raise
+        with lock_ctx:
+            self._ensure_native_lock_free()
+            work, staged_etc, env = self._stage_native(build_dir)
+            cmd = [
+                str(binary.resolve()),
+                "-i",
+                str(self.instance),
+                "-d",
+                "-w",
+                str(work.resolve()),
+                str(staged_etc.resolve()),
+            ]
+            grace = STOP_GRACE_S if self.stop_grace is None else float(self.stop_grace)
+            self._process = native.NativePx4Process(
+                instance=self.instance,
+                log_dir=self.dir.parent,
+                cmd=cmd,
+                cwd=work.resolve(),
+                env=env,
+                stop_grace=grace,
+            )
+            logger.info(
+                f"launching native PX4 SITL (none_{self.airframe}, instance {self.instance}) -> {self.log_path}"
+            )
+            try:
+                self._process.start()
+            except RunError as exc:
+                if errs := self.errors():
+                    raise RunError(f"{exc}{''.join(f'\n{NAME}: {line}' for line in errs)}") from exc
+                raise
 
     def stop(self) -> None:
         """Stop the PX4 container or native host subprocess after ``stop_grace``. Idempotent."""
@@ -750,26 +762,36 @@ def _strip_battery_simulator(source: Path) -> str:
     return "".join(kept)
 
 
-def _storage_root(tree: Path) -> str:
-    """PX4's storage root inside its working folder, where it keeps its logs and its parameters: the
-    ``CONFIG_BOARD_ROOT_PATH`` the built tree's board states, ``.`` or ``./fs`` by the PX4 commit; ``.`` when the
-    tree states none.
-    """
+def _storage_root_from_build(build_dir: Path) -> str:
+    """PX4's storage root inside its working folder from ``build_dir/boardconfig``; ``.`` when missing."""
     try:
-        board = (tree / "build" / "px4_sitl_default" / "boardconfig").read_text()
+        board = (build_dir / "boardconfig").read_text()
     except FileNotFoundError:
         return "."
     stated = re.search(r'^CONFIG_BOARD_ROOT_PATH="(.*)"$', board, re.MULTILINE)
     return stated.group(1) if stated else "."
 
 
+def _storage_root(tree: Path) -> str:
+    """PX4's storage root inside its working folder, where it keeps its logs and its parameters: the
+    ``CONFIG_BOARD_ROOT_PATH`` the built tree's board states, ``.`` or ``./fs`` by the PX4 commit; ``.`` when the
+    tree states none.
+    """
+    return _storage_root_from_build(tree / "build" / "px4_sitl_default")
+
+
+def _airframe_file_in(build_dir: Path, airframe: str) -> Path:
+    """The file in ``build_dir``'s startup folder that PX4 runs for ``airframe``."""
+    airframes = build_dir / "etc" / "init.d-posix" / "airframes"
+    found = sorted(airframes.glob(f"*_none_{airframe}"))
+    return found[0] if found else airframes / f"0_none_{airframe}"
+
+
 def _airframe_file(tree: Path, airframe: str) -> Path:
     """The file in the built tree's startup folder that PX4 runs for `airframe`, ``<id>_none_<airframe>``, and reads
     ``.post`` beside; with none built, a name PX4 never reads, so PX4's own `Unknown model` line names the fault.
     """
-    airframes = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "airframes"
-    found = sorted(airframes.glob(f"*_none_{airframe}"))
-    return found[0] if found else airframes / f"0_none_{airframe}"
+    return _airframe_file_in(tree / "build" / "px4_sitl_default", airframe)
 
 
 def _give(path: str, uid: int) -> None:
