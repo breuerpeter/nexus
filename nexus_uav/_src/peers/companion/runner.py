@@ -496,8 +496,8 @@ class Companion:
             else np.array(value.pixels, dtype=np.uint8, copy=True, order="C")
         )
         frame.setflags(write=False)
-        self._advertiser.set_frame(camera, frame)
-        encoder.put(frame)
+        self._advertiser.set_frame(camera, frame, copy=False)
+        encoder.put(frame, copy=False)
 
     def stop(self) -> None:
         """Stop ``mavp2p``, the advertiser, every encoder, and ``mediamtx``. Idempotent."""

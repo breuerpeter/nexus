@@ -1211,7 +1211,7 @@ def test_odd_camera_dimensions_pad_for_yuv420p_and_advertise_encoded_size(tmp_pa
             self.argv = argv
             self.log_path = log_path
 
-        def put(self, _pixels):
+        def put(self, _pixels, *, copy=True):
             pass
 
         def alive(self):
@@ -1274,7 +1274,7 @@ def test_companion_framerate_window_stabilizes_decimated_30hz_and_24hz_cadences(
         def __init__(self, argv, log_path):
             self.log_path = log_path
 
-        def put(self, _pixels):
+        def put(self, _pixels, *, copy=True):
             pass
 
         def alive(self):
@@ -1522,7 +1522,7 @@ def test_unsafe_and_unicode_camera_mounts_hash_to_mediamtx_safe_slugs(tmp_path, 
             seen_argv.append(argv)
             seen_logs.append(log_path)
 
-        def put(self, _pixels):
+        def put(self, _pixels, *, copy=True):
             pass
 
     monkeypatch.setattr(runner, "Encoder", _SpyEncoder)
@@ -2189,7 +2189,8 @@ def test_clock_overlay_stamps_copy_without_mutating_caller_and_honors_usd_and_en
         def __init__(self, argv, log_path):
             pass
 
-        def put(self, pixels):
+        def put(self, pixels, *, copy=True):
+            assert copy is False
             captured.append(pixels)
 
     monkeypatch.setattr(runner, "Encoder", _SpyEncoder)
@@ -2360,13 +2361,15 @@ def test_capture_limits_idempotency_legacy_failures_and_fault_tolerant_teardown(
         assert [m.result for m in bad_acks] == [mavlink2.MAV_RESULT_UNSUPPORTED] * 4
         assert not rel_dir.exists()
 
-        # Sequence param4=7 is idempotent across retries; hitting max_captures=2 denies new captures but allows retry.
+        # Sequence param4=7 is idempotent across retries and replays its original capture timestamps.
         seq_first = _send_and_collect(adv, [cap(p4=7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
         heard_after_first = len(adv._heard)
+        time.sleep(0.02)
         seq_retry = _send_and_collect(adv, [cap(p4=7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
         second = _send_and_collect(adv, [cap(p4=8.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
         assert len(adv._heard) == heard_after_first
         assert seq_first[0].file_url.startswith("file:///") and seq_first[0].file_url == seq_retry[0].file_url
+        assert (seq_first[0].time_boot_ms, seq_first[0].time_utc) == (seq_retry[0].time_boot_ms, seq_retry[0].time_utc)
         assert (seq_first[0].image_index, seq_retry[0].image_index, second[0].image_index) == (0, 0, 1)
         assert cam.image_count == 2 and len(list(rel_dir.glob("*.png"))) == 2
 
@@ -2374,8 +2377,75 @@ def test_capture_limits_idempotency_legacy_failures_and_fault_tolerant_teardown(
         assert denied[0].result == mavlink2.MAV_RESULT_DENIED and cam.image_count == 2
         retry_at_cap = _send_and_collect(adv, [cap(p4=8.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
         assert retry_at_cap[0].image_index == 1 and retry_at_cap[0].file_url == second[0].file_url
+        assert (retry_at_cap[0].time_boot_ms, retry_at_cap[0].time_utc) == (second[0].time_boot_ms, second[0].time_utc)
+
+        # Invalid storage and stream ids share one constant _heard key regardless of requested id value.
+        req_msg = lambda mid, p2: gcs.command_long_encode(  # noqa: E731
+            1, CAM0_COMP, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mid, p2, 0, 0, 0, 0, 0
+        ).pack(gcs)
+        _send_and_collect(
+            adv,
+            [req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 2), req_msg(mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS, 2)],
+            want_types={"COMMAND_ACK"}, expected=2,
+        )  # fmt: skip
+        heard_after_invalid = len(adv._heard)
+        more_denied = _send_and_collect(
+            adv,
+            [
+                req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 3),
+                req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 99),
+                req_msg(mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS, 4),
+            ],
+            want_types={"COMMAND_ACK"}, expected=3,
+        )  # fmt: skip
+        assert [m.result for m in more_denied] == [mavlink2.MAV_RESULT_DENIED] * 3
+        assert len(adv._heard) == heard_after_invalid
+
+        # Storage probe OSError replies MAV_RESULT_FAILED without MAV_RESULT_ACCEPTED and keeps Advertiser alive.
+        with monkeypatch.context() as mp:
+            mp.setattr(shutil, "disk_usage", lambda _p: (_ for _ in ()).throw(OSError("stale mount")))
+            probe_replies = _send_and_collect(
+                adv,
+                [
+                    req_msg(mavlink2.MAVLINK_MSG_ID_STORAGE_INFORMATION, 0),
+                    req_msg(mavlink2.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS, 0),
+                ],
+                want_types={"COMMAND_ACK", "STORAGE_INFORMATION", "CAMERA_CAPTURE_STATUS"},
+                expected=2,
+            )
+        assert [m.get_type() for m in probe_replies] == ["COMMAND_ACK", "COMMAND_ACK"]
+        assert [m.result for m in probe_replies] == [mavlink2.MAV_RESULT_FAILED, mavlink2.MAV_RESULT_FAILED]
+        assert adv.alive() is True
     finally:
         adv.stop()
+
+    # Default copy=True copies even read-only views backed by a mutable buffer in both set_frame and Encoder.put.
+    backing = np.full((256, 256, 3), 42, dtype=np.uint8)
+    ro_view = backing.view()
+    ro_view.setflags(write=False)
+    iso_adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
+    iso_cam = iso_adv.add("cam0", 256, 256)
+    iso_enc = Encoder([sys.executable, "-c", "import time; time.sleep(5)"], tmp_path / "ro_enc.log")
+    try:
+        iso_adv.set_frame(iso_cam, ro_view)
+        # First 192 KiB frame blocks _feed in pipe write so ro_view stays queued in _slot during backing mutation.
+        iso_enc.put(np.ones((256, 256, 3), dtype=np.uint8))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with iso_enc._ready:
+                if iso_enc._slot is None:
+                    break
+            time.sleep(0.005)
+        iso_enc.put(ro_view)
+        backing.fill(99)
+        assert iso_cam.last_frame is not None and iso_cam.last_frame is not ro_view
+        assert int(iso_cam.last_frame.min()) == 42
+        with iso_enc._ready:
+            assert iso_enc._slot is not None and iso_enc._slot is not ro_view
+            assert int(iso_enc._slot.min()) == 42
+    finally:
+        iso_enc.close()
+        iso_adv.stop()
 
     # Missing captures_dir replies DENIED; non-3-channel frame replies FAILED + capture_result=0 without crashing.
     no_dir = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)

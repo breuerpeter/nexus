@@ -62,7 +62,6 @@ MAX_CAPTURE_URL_BYTES = 205
 """Maximum length of ``CAMERA_IMAGE_CAPTURED.file_url`` in MAVLink v2."""
 MAX_CAPTURES = 100
 """Default cap on still images written per camera during one run."""
-_MAX_SEQUENCE_CACHE = 1024
 
 _ENCODER_CACHE: dict[tuple[str, str], bool] = {}
 _SAFE_RTSP_PATH = re.compile(r"^[A-Za-z0-9_.~:-]+$")
@@ -264,9 +263,9 @@ def encoder_command(width: int, height: int, destination: str, *, codec: str = "
     ]  # fmt: skip
 
 
-def _immutable_snapshot(pixels: np.ndarray) -> np.ndarray:
-    """Return a contiguous read-only ``uint8`` snapshot, reusing ``pixels`` when it's already immutable."""
-    if pixels.dtype == np.uint8 and pixels.flags.c_contiguous and not pixels.flags.writeable:
+def _snapshot(pixels: np.ndarray, *, copy: bool = True) -> np.ndarray:
+    """Return a contiguous read-only ``uint8`` frame; copies by default to isolate backing-buffer mutations."""
+    if not copy and pixels.dtype == np.uint8 and pixels.flags.c_contiguous:
         return pixels
     snapshot = np.array(pixels, dtype=np.uint8, copy=True, order="C")
     snapshot.setflags(write=False)
@@ -297,15 +296,17 @@ class Encoder:
         self._thread = threading.Thread(target=self._feed, name="companion-encoder", daemon=True)
         self._thread.start()
 
-    def put(self, pixels: np.ndarray) -> None:
+    def put(self, pixels: np.ndarray, *, copy: bool = True) -> None:
         """Snapshot and queue ``pixels`` for encoding, replacing any frame not yet written to ``ffmpeg``.
+
+        Set ``copy=False`` only when the caller already owns an isolated contiguous ``uint8`` buffer.
 
         Raises:
             RuntimeError: ``ffmpeg`` exited; the message names its log path.
         """
         if self._process.poll() is not None:
             raise RuntimeError(f"ffmpeg exited with code {self._process.returncode}; see {self.log_path}")
-        snapshot = _immutable_snapshot(pixels)
+        snapshot = _snapshot(pixels, copy=copy)
         with self._ready:
             self._slot = snapshot
             self._ready.notify()
@@ -356,7 +357,7 @@ class Camera:
     running: bool = False
     image_count: int = 0
     last_frame: np.ndarray | None = field(default=None, repr=False)
-    capture_sequences: dict[tuple[int, int, int], tuple[int, bytes]] = field(default_factory=dict, repr=False)
+    capture_sequences: dict[tuple[int, int, int], tuple[int, int, int, bytes]] = field(default_factory=dict, repr=False)
 
 
 def _validate_advertise_host(host: str | None, rtsp_port: int) -> None:
@@ -468,9 +469,9 @@ class Advertiser:
         self.cameras.append(camera)
         return camera
 
-    def set_frame(self, camera: Camera, pixels: np.ndarray) -> None:
+    def set_frame(self, camera: Camera, pixels: np.ndarray, *, copy: bool = True) -> None:
         """Store an immutable snapshot of ``camera``'s current Red Green Blue (RGB) frame for still captures."""
-        snapshot = _immutable_snapshot(pixels)
+        snapshot = _snapshot(pixels, copy=copy)
         with self._frame_lock:
             camera.last_frame = snapshot
 
@@ -604,7 +605,15 @@ class Advertiser:
             slot_id = int(raw_id) if float(raw_id).is_integer() else None
             if slot_id not in (0, 1):
                 kind = "stream" if wanted in _STREAM_MESSAGES else "storage"
-                self._reject(camera, msg, mavlink.MAV_RESULT_DENIED, f"{asked} for {kind} {raw_id}, denied")
+                self._reject(camera, msg, mavlink.MAV_RESULT_DENIED, f"{asked}, denied (invalid {kind} id)")
+                return
+        disk_usage: tuple[float, float, float] | None = None
+        if wanted in (mavlink.MAVLINK_MSG_ID_STORAGE_INFORMATION, mavlink.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS):
+            try:
+                disk_usage = self._disk_usage_mib()
+            except OSError as exc:
+                logger.warning(f"companion: camera {camera.mount} storage probe failed: {exc}")
+                self._reject(camera, msg, mavlink.MAV_RESULT_FAILED, f"{asked}, failed (storage probe)")
                 return
         stream_uri: str | None = None
         if wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION:
@@ -625,13 +634,15 @@ class Advertiser:
         elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_SETTINGS:
             link.camera_settings_send(self._boot_ms(), mavlink.CAMERA_MODE_IMAGE, 0.0, 0.0)
         elif wanted == mavlink.MAVLINK_MSG_ID_STORAGE_INFORMATION:
-            total_mib, used_mib, avail_mib = self._disk_usage_mib()
+            assert disk_usage is not None
+            total_mib, used_mib, avail_mib = disk_usage
             link.storage_information_send(
                 self._boot_ms(), 1, 1, mavlink.STORAGE_STATUS_READY,
                 total_mib, used_mib, avail_mib, 0.0, 0.0, mavlink.STORAGE_TYPE_UNKNOWN, b"companion",
             )  # fmt: skip
         elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS:
-            _, _, avail_mib = self._disk_usage_mib()
+            assert disk_usage is not None
+            _, _, avail_mib = disk_usage
             link.camera_capture_status_send(self._boot_ms(), 0, 0, 0.0, 0, avail_mib, camera.image_count)
         else:
             camera.running = bool(self._stream_ready(self.rtsp_port, camera.mount))
@@ -662,20 +673,10 @@ class Advertiser:
         seq = int(raw_seq) if raw_seq.is_integer() and raw_seq > 0 else 0
         seq_key = (msg.get_srcSystem(), msg.get_srcComponent(), seq)
         if seq > 0 and seq_key in camera.capture_sequences:
-            cached_index, cached_url = camera.capture_sequences[seq_key]
+            cached_boot_ms, cached_utc_us, cached_index, cached_url = camera.capture_sequences[seq_key]
             self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
             self._link(camera).camera_image_captured_send(
-                self._boot_ms(),
-                int(time.time() * 1e6),
-                1,
-                0,
-                0,
-                0,
-                0,
-                (1.0, 0.0, 0.0, 0.0),
-                cached_index,
-                1,
-                cached_url,
+                cached_boot_ms, cached_utc_us, 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), cached_index, 1, cached_url
             )
             return
         if camera.image_count >= self._max_captures:
@@ -705,15 +706,14 @@ class Advertiser:
             )
             return
         camera.image_count += 1
+        boot_ms, utc_us = self._boot_ms(), int(time.time() * 1e6)
         url = raw_url if len(raw_url) <= MAX_CAPTURE_URL_BYTES else filename.encode("utf-8")[:MAX_CAPTURE_URL_BYTES]
         if seq > 0:
-            if len(camera.capture_sequences) >= _MAX_SEQUENCE_CACHE:
-                camera.capture_sequences.pop(next(iter(camera.capture_sequences)))
-            camera.capture_sequences[seq_key] = (index, url)
+            camera.capture_sequences[seq_key] = (boot_ms, utc_us, index, url)
         self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
         self._log(camera, msg, "MAV_CMD_IMAGE_START_CAPTURE, captured")
         self._link(camera).camera_image_captured_send(
-            self._boot_ms(), int(time.time() * 1e6), 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), index, 1, url
+            boot_ms, utc_us, 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), index, 1, url
         )
 
     def _log(self, camera: Camera, msg: Any, what: str) -> None:
