@@ -1152,6 +1152,42 @@ def test_fly_policy_offboard_streams_until_exit_mode_confirmed_and_raises_on_exi
     assert client_timeout.events[-1] == ("stop", None)
 
 
+@pytest.mark.parametrize("max_steps", [None, 2])
+def test_fly_policy_offboard_fails_promptly_on_unexpected_mode_during_entry_or_exit_wait(
+    max_steps: int | None,
+) -> None:
+    """An unexpected recovery mode during ordinary entry or exit waits raises promptly without timing out."""
+    pytest.importorskip("torch")
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    # Case 1: Return To Launch (RTL) takes over during ordinary Offboard entry wait (long 0.5 s timeout).
+    client_entry = _FakeClient(initial_mode="Hold", confirm_after=999, drop_to_mode_on_rate=(2, "RTL"))
+    sim_entry = _FakeSim(_level_pose(), tick_dt=0.02, max_steps=max_steps)
+    with pytest.raises(RuntimeError, match="RTL"):
+        fly_policy_offboard(
+            sim_entry, client_entry, driver, (0.0, 0.0, 2.0), duration_s=0.1, prestream_s=0.02, offboard_timeout_s=0.5
+        )
+    assert (
+        client_entry.mode() == "RTL" and client_entry._want_mode is None and ("mode", "Hold") not in client_entry.events
+    )
+    assert sim_entry.steps == 2 and client_entry.events[-1] == ("stop", None)
+
+    # Case 2: RTL takes over during ordinary exit wait (long 0.5 s timeout).
+    client_exit = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=999)
+    sim_exit = _FakeSim(
+        _level_pose(),
+        tick_dt=0.02,
+        max_steps=max_steps,
+        on_step=lambda step: setattr(client_exit, "_mode", "RTL") if step == 2 else None,
+    )
+    with pytest.raises(RuntimeError, match="RTL"):
+        fly_policy_offboard(
+            sim_exit, client_exit, driver, (0.0, 0.0, 2.0), duration_s=0.02, prestream_s=0.0, offboard_timeout_s=0.5
+        )
+    assert client_exit.mode() == "RTL" and client_exit._want_mode is None
+    assert sim_exit.steps == 2 and client_exit.events[-1] == ("stop", None)
+
+
 def test_from_torchscript_validates_params_before_loading(tmp_path) -> None:
     """Invalid scaling or clip parameters raise ``ValueError`` before touching ``policy_path``."""
     missing = tmp_path / "does_not_exist.pt"

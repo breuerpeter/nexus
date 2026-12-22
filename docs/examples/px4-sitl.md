@@ -87,6 +87,19 @@ uv run --group ci python scripts/ci/evaluate_examples.py --only px4_sitl
 Prerequisites, per [Running a SITL flight](../guide/running.md): docker and a CUDA host. The first
 run fetches and builds the PX4 tree the peer pins, and `NEXUS_PX4_SITL_REF` names a checkout of your own instead.
 
+## Streaming a policy to PX4 offboard
+
+The `px4_policy` example flies a Collective Thrust and Body Rates (CTBR) policy through stock PX4 SITL on the openly licensed `quad` vehicle on its `none_iris` airframe. PX4 handles arming and initial takeoff, `fly_policy_offboard` switches to Offboard body-rate setpoints to track a short waypoint tour, and PX4 takes over again for Hold and Land:
+
+```bash
+# Built-in deterministic analytic CTBR fallback, zero required arguments
+uv run --extra px4 --extra policy -m nexus_uav.examples px4_policy
+
+# Deploy a TorchScript policy exported from Nexus-Quad-GoTo-Direct-v0
+uv run --extra px4 --extra policy -m nexus_uav.examples px4_policy \
+  --policy .rl-artifacts/rl/exported/policy.pt --vehicle quad
+```
+
 ## Regression gate
 
 `scripts/ci/evaluate_examples.py` gates this example in `.github/workflows/ci.yml` via the shared `gpu-runner.yml`. On pull requests, `gpu-examples-pr` runs all examples with `--shared` on one GPU box and gates closed-loop correctness, `takeoff_confirmed`, `climb_m`, `px4_warnings`, `east_leg_reached`, and `east_err_m`, against `scripts/ci/examples_baselines.json`. On `main` pushes, `gpu-examples-main` runs each example on its own box and gates the same correctness rows plus speed, `rtf`. Each box fetches and builds the PX4 tree from `nexus_uav/_src/peers/px4_sitl/pin.ref` and caches the tree and `px4-sitl` image under that pin. The same harness evaluates every example. See [Benchmarking](../reference/benchmarking.md).

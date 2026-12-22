@@ -1,0 +1,209 @@
+"""Tests for the ``px4_policy`` example streaming Collective Thrust and Body Rates (CTBR) policies
+through stock PX4 Software In The Loop (SITL) in Forward Right Down (FRD) and Forward Left Up (FLU) frames.
+"""
+
+from __future__ import annotations
+
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from nexus_uav import examples
+from nexus_uav.examples._lib.policy_rates import build_ctbr_observation, ctbr_to_px4_rates
+from nexus_uav.examples.controllers.px4 import policy_flight as pf
+from tests.examples.test_px4_policy_rates import ESTIMATE_PATH, _FakeClient, _FakeSim, _PoseSnapshot
+
+
+def _q_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return np.array(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ],
+        dtype=np.float64,
+    )
+
+
+def _q_rot(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    return _q_mul(_q_mul(q, np.array([v[0], v[1], v[2], 0.0])), np.array([-q[0], -q[1], -q[2], q[3]]))[:3]
+
+
+def test_analytic_ctbr_policy_bounds_signs_and_reduces_position_error() -> None:
+    """Analytic policy produces bounded 4-D CTBR actions and drives 3D error down under yawed hover."""
+    pytest.importorskip("torch")
+    policy, level_q = pf.AnalyticCtbrPolicy(), (1.0, 0.0, 0.0, 0.0)
+    obs12 = build_ctbr_observation((0.0, 0.0, 2.0), level_q, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 2.0))
+    obs16 = build_ctbr_observation(
+        (0.0, 0.0, 2.0), level_q, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 2.0), prev_action=(0.1, 0.0, 0.0, 0.0)
+    )
+    a12, a16 = policy(obs12), policy(obs16)
+    hover_a0 = 2.0 / policy.thrust_to_weight - 1.0
+    assert a12.shape == (4,) and a12.dtype == np.float32 and np.all(np.isfinite(a12)) and np.all(np.abs(a12) <= 1.0)
+    np.testing.assert_allclose(a12, a16, atol=1e-6)
+    assert a12[0] == pytest.approx(hover_a0, abs=1e-5) and tuple(a12[1:4]) == pytest.approx((0.0, 0.0, 0.0), abs=1e-5)
+
+    # Goal higher, forward (+X), and right (-Y in FLU world) -> thrust > hover, roll > 0, pitch < 0 (nose down).
+    a_step = policy(build_ctbr_observation((0.0, 0.0, 2.0), level_q, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, -1.0, 3.0)))
+    assert np.all(np.abs(a_step) <= 1.0) and a_step[0] > hover_a0 and a_step[1] > 0.0 and a_step[2] < 0.0
+
+    # Closed-loop 6-DoF rigid-body hover check starting with 0.7 rad yaw offset.
+    q = _q_mul(np.array([1.0, 0.0, 0.0, 0.0]), np.array([0.0, 0.0, math.sin(0.35), math.cos(0.35)]))
+    pos, vel, ang_w, goal, dt = np.array([0.0, 0.0, 2.5]), np.zeros(3), np.zeros(3), np.array([1.5, -1.2, 3.2]), 0.02
+    for _ in range(250):
+        rr, pr, yr, thr = ctbr_to_px4_rates(policy(build_ctbr_observation(pos, q, vel, ang_w, goal)), hover_thrust=0.5)
+        ang_w = _q_rot(q, np.array([rr, pr, yr]))
+        q = _q_mul(q, np.array([0.5 * rr * dt, 0.5 * pr * dt, 0.5 * yr * dt, 1.0]))
+        q = q / np.linalg.norm(q)
+        vel = vel + (_q_rot(q, np.array([0.0, 0.0, -(thr / 0.5) * 9.81])) + np.array([0.0, 0.0, -9.81])) * dt
+        pos = pos + vel * dt
+    assert float(np.linalg.norm(goal - pos)) < 0.05
+
+
+def test_load_policy_driver_wraps_16d_and_12d_torchscript_and_drives_tour(tmp_path: Path) -> None:
+    """TorchScript loader checks 16-D and 12-D exports, rejects bad shapes, and drives a mocked tour."""
+    torch = pytest.importorskip("torch")
+
+    driver_analytic = pf.load_policy_driver(None, hover_thrust=pf.default_hover_thrust("quad"))
+    assert driver_analytic.include_prev_action is True and driver_analytic.hover_thrust == pytest.approx(0.586)
+
+    # 16-D Multi-Layer Perceptron (MLP) matching Nexus-Quad-GoTo-Direct-v0 (obs[16] -> action[4]).
+    torch.manual_seed(0)
+    pt16 = tmp_path / "policy_16d.pt"
+    torch.jit.script(
+        torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Tanh(), torch.nn.Linear(16, 4), torch.nn.Tanh())
+    ).save(str(pt16))
+    driver16 = pf.load_policy_driver(pt16, device="cpu", hover_thrust=0.586)
+    assert driver16.include_prev_action is True
+
+    # 12-D kinematic-only MLP (obs[12] -> action[4]) auto-selects include_prev_action=False.
+    pt12 = tmp_path / "policy_12d.pt"
+    torch.jit.script(
+        torch.nn.Sequential(torch.nn.Linear(12, 16), torch.nn.Tanh(), torch.nn.Linear(16, 4), torch.nn.Tanh())
+    ).save(str(pt12))
+    assert pf.load_policy_driver(pt12, device="cpu", hover_thrust=0.586).include_prev_action is False
+
+    bad_out = tmp_path / "bad_out.pt"
+    torch.jit.script(torch.nn.Linear(16, 3)).save(str(bad_out))
+    with pytest.raises(ValueError, match="expected"):
+        pf.load_policy_driver(bad_out)
+    with pytest.raises(FileNotFoundError):
+        pf.load_policy_driver(tmp_path / "missing.pt")
+
+    pose = _PoseSnapshot((1.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    sim, client = _FakeSim(pose, tick_dt=0.02), _FakeClient(initial_mode="Hold", confirm_after=0)
+    tour = pf.fly_waypoint_tour(
+        sim, client, driver16, ((1.0, 0.0, 2.5), (1.2, 0.0, 2.5)), leg_duration_s=0.04, prestream_s=0.02, arrival_tol_m=0.5
+    )
+    assert tour["reached"] == 2 and tour["commands_sent"] == 5
+    assert client.mode() == "Hold" and client.events[-1] == ("stop", None) and set(sim.read_paths) == {ESTIMATE_PATH}
+
+
+def test_px4_policy_registered_and_help_exits_zero() -> None:
+    """``px4_policy`` sits in ``_EXAMPLES`` and ``--help`` exits cleanly."""
+    assert examples.get_examples()["px4_policy"] == "nexus_uav.examples.controllers.px4.policy_flight"
+    res = subprocess.run(
+        [sys.executable, "-m", "nexus_uav.examples", "px4_policy", "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0 and "--policy" in res.stdout and "--vehicle" in res.stdout, res.stderr
+
+
+def _export_analytic_torchscript(path: Path) -> Path:
+    """Export a 16-D -> 4-D TorchScript CTBR policy matching ``Nexus-Quad-GoTo-Direct-v0``."""
+    import torch
+
+    class _AnalyticScriptPolicy(torch.nn.Module):
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            if obs.shape[1] != 16:
+                raise RuntimeError(f"expected 16-D observation, got {obs.shape[1]}")
+            lin, grav, goal = obs[:, 0:3], obs[:, 6:9], obs[:, 9:12]
+            roll = torch.atan2(grav[:, 1], grav[:, 2])
+            pitch = torch.atan2(-grav[:, 0], torch.sqrt(grav[:, 1] ** 2 + grav[:, 2] ** 2))
+            cr, sr, cp, sp = torch.cos(roll), torch.sin(roll), torch.cos(pitch), torch.sin(pitch)
+            # Rotate FRD body vectors into level heading frame: R_y(pitch) @ R_x(roll) @ v.
+            g_hx = cp * goal[:, 0] + sp * (sr * goal[:, 1] + cr * goal[:, 2])
+            g_hy = cr * goal[:, 1] - sr * goal[:, 2]
+            g_hz = -sp * goal[:, 0] + cp * (sr * goal[:, 1] + cr * goal[:, 2])
+            v_hx = cp * lin[:, 0] + sp * (sr * lin[:, 1] + cr * lin[:, 2])
+            v_hy = cr * lin[:, 1] - sr * lin[:, 2]
+            v_hz = -sp * lin[:, 0] + cp * (sr * lin[:, 1] + cr * lin[:, 2])
+            scale = torch.clamp(1.5 / torch.sqrt(g_hx * g_hx + g_hy * g_hy).clamp(min=1e-6), max=1.0)
+            ax, ay = 2.0 * (g_hx * scale - v_hx), 2.0 * (g_hy * scale - v_hy)
+            roll_des = torch.clamp(torch.atan2(ay, torch.full_like(ay, 9.81)), -0.35, 0.35)
+            pitch_des = torch.clamp(-torch.atan2(ax, torch.full_like(ax, 9.81)), -0.35, 0.35)
+            az = 2.5 * (torch.clamp(1.2 * g_hz, -1.0, 1.0) - v_hz)
+            thrust_ratio = (1.0 - az / 9.81) / torch.clamp(grav[:, 2], min=0.5)
+            a0 = torch.clamp(2.0 * thrust_ratio / 1.9 - 1.0, -1.0, 1.0)
+            a1 = torch.clamp(4.0 * (roll_des - roll) / 6.0, -1.0, 1.0)
+            a2 = torch.clamp(4.0 * (pitch_des - pitch) / 6.0, -1.0, 1.0)
+            return torch.stack((a0, a1, a2, torch.zeros_like(a0)), dim=1)
+
+    torch.jit.script(_AnalyticScriptPolicy()).save(str(path))
+    return path
+
+
+@pytest.mark.px4_sitl
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_torchscript_ctbr_policy_flies_quad_through_real_px4_sitl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real exported TorchScript CTBR policy flies ``quad`` through stock PX4 SITL: takeoff, Offboard tour, Hold, Land."""
+    for mod in ("newton", "pxr", "pymavlink", "torch"):
+        pytest.importorskip(mod)
+
+    import nexus_uav as nx
+    from nexus_uav._src.peers.px4_sitl import checkout
+    from nexus_uav.examples.controllers.px4.log_warnings import px4_warnings
+    from nexus_uav.px4 import OffboardClient
+
+    tree = checkout.tree(fetch_missing=False)
+    airframes = None if tree is None else tree / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes"
+    if airframes is None or not list(airframes.glob("*_none_iris")):
+        pytest.skip("needs docker and a local PX4 tree carrying the none_iris airframe")
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    pt = _export_analytic_torchscript(tmp_path / "policy.pt")
+    driver = pf.load_policy_driver(pt, device="cpu", hover_thrust=pf.default_hover_thrust("quad"))
+    assert driver.include_prev_action is True
+
+    with nx.Sim("quad", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+        pf.attach_default_estimator(sim)
+        sim.start(timeout=180.0)
+        est_path = pf._find_estimate_path(sim, None)
+        with OffboardClient.connect(sim, 120.0) as op:
+            op.takeoff(pf.TAKEOFF_ALT)
+            sim.wait_until(op.at_target, sim_timeout=120.0)
+            sim.wait_until(lambda: op.mode() == "Hold", sim_timeout=pf.HOLD_TIMEOUT_S)
+            sim.sleep(0.5)
+
+            anchor = np.asarray(sim.read(est_path).position, dtype=float)
+            waypoints = (
+                (anchor[0] + 1.5, anchor[1], pf.TAKEOFF_ALT),
+                (anchor[0] + 1.5, anchor[1] + 1.5, pf.TAKEOFF_ALT + 0.5),
+            )
+            tour = pf.fly_waypoint_tour(sim, op, driver, waypoints, leg_duration_s=5.0, state_path=est_path)
+            post_tour_pos = np.asarray(sim.read(est_path).position, dtype=float)
+            assert op.mode() == "Hold"
+
+            op.land()
+            sim.wait_until(lambda: op.landed_state() == "ON_GROUND", sim_timeout=pf.LAND_TIMEOUT_S)
+            landed = op.landed_state()
+        px4_log = Path(sim.artifacts()["px4_log"])
+
+    assert tour["reached"] == len(waypoints) and tour["max_waypoint_error_m"] <= pf.WAYPOINT_TOL_M, tour
+    assert tour["commands_sent"] >= 400 and float(np.linalg.norm(post_tour_pos - anchor)) > 1.5
+    assert landed == "ON_GROUND" and px4_log.is_file() and px4_log.read_text().strip()
+    assert px4_warnings(px4_log) == []

@@ -408,7 +408,8 @@ def fly_policy_offboard(
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
         ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
             name, two or more estimators match, or ``state_path`` isn't a registered estimator signal.
-        RuntimeError: If PX4 leaves Offboard mode during active flight.
+        RuntimeError: If PX4 leaves Offboard mode during active flight or enters an unexpected
+            mode while waiting for Offboard entry or ``exit_mode``.
         TimeoutError: If PX4 doesn't confirm Offboard entry or ``exit_mode`` within
             ``offboard_timeout_s`` sim seconds.
     """
@@ -455,14 +456,24 @@ def fly_policy_offboard(
             wait_start = float(sim.time)
             deadline = wait_start + dt
             while not _mode_settled(client, "Offboard"):
+                live_mode = client.mode()
+                if live_mode not in (initial_mode, "Offboard"):
+                    mode_lost = True
+                    _cancel_mode(client)
+                    raise RuntimeError(f"PX4 entered unexpected mode {live_mode!r} while waiting for Offboard mode")
                 if float(sim.time) - wait_start >= timeout - 1e-9:
                     raise TimeoutError(
-                        f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={client.mode()!r})"
+                        f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={live_mode!r})"
                     )
                 commands.append(driver.step(sim.read(path), goal_w, client))
                 target_t = min(deadline, wait_start + timeout)
                 if not _advance_step(sim, target_t):
                     sim_ended = True
+                    live_mode = client.mode()
+                    if live_mode not in (initial_mode, "Offboard"):
+                        mode_lost = True
+                        _cancel_mode(client)
+                        raise RuntimeError(f"PX4 entered unexpected mode {live_mode!r} while waiting for Offboard mode")
                     return commands
                 deadline = _next_deadline(wait_start, float(sim.time), dt)
         offboard_entered = True
@@ -490,17 +501,31 @@ def fly_policy_offboard(
                 exit_start = float(sim.time)
                 deadline = exit_start + dt
                 while not _mode_settled(client, exit_mode):
+                    live_mode = client.mode()
+                    if live_mode not in ("Offboard", exit_mode):
+                        mode_lost = True
+                        _cancel_mode(client)
+                        raise RuntimeError(
+                            f"PX4 entered unexpected mode {live_mode!r} while waiting for exit mode {exit_mode!r}"
+                        )
                     if float(sim.time) - exit_start >= timeout - 1e-9:
                         _cancel_mode(client)
                         exit_confirmed = True  # timed out already; finally only stops rates
                         raise TimeoutError(
                             f"PX4 didn't confirm exit mode {exit_mode!r} within {timeout}s of sim time "
-                            f"(mode={client.mode()!r})"
+                            f"(mode={live_mode!r})"
                         )
                     commands.append(driver.step(sim.read(path), goal_w, client))
                     target_t = min(deadline, exit_start + timeout)
                     if not _advance_step(sim, target_t):
                         sim_ended = True
+                        live_mode = client.mode()
+                        if live_mode not in ("Offboard", exit_mode):
+                            mode_lost = True
+                            _cancel_mode(client)
+                            raise RuntimeError(
+                                f"PX4 entered unexpected mode {live_mode!r} while waiting for exit mode {exit_mode!r}"
+                            )
                         break
                     deadline = _next_deadline(exit_start, float(sim.time), dt)
             if not sim_ended:

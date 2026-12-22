@@ -17,6 +17,7 @@ def test_get_examples_names():
         "px4_sitl",
         "px4_sitl_manual",
         "px4_mission",
+        "px4_policy",
         "goto_policy",
         "gain_tuning",
         "mass_recovery",
