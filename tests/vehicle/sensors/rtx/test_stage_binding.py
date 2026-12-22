@@ -321,3 +321,93 @@ def test_render_stage_aligns_lidar_local_xform_to_z_up_and_leaves_cameras_alone(
         assert np.allclose(np.array([-1.0, 0.0, 0.0, 0.0]) @ written, [-1.0, 0.0, 0.0, 0.0])
     finally:
         stage.stop()
+
+
+def test_render_stage_counter_rotates_inheriting_lidar_descendants_only(tmp_path, monkeypatch):
+    """`RenderStage.add` counter-rotates direct and scope-nested ``Xformable`` descendants of an ``OmniLidar`` so
+    their composed world pose stays the same, while leaving ``resetXformStack`` children and grandchildren alone.
+    """
+    import numpy as np
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    events = _fake_rtx_stack(monkeypatch, tmp_path)
+    scene = _write_usda(tmp_path / "scene.usda", "World")
+    vehicle = tmp_path / "vehicle_children.usda"
+    vehicle.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "astro_max"\n)\ndef Xform "astro_max"\n{\n'
+        '    def Xform "body"\n    {\n'
+        '        def OmniLidar "Scan"\n        {\n'
+        "            double3 xformOp:translate = (0.1, -0.2, -1.5)\n"
+        '            uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        '            def Cube "Housing"\n            {\n'
+        "                double3 xformOp:translate = (0, 0, 0.1)\n"
+        '                uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        '                def Cube "Cap"\n                {\n'
+        "                    double3 xformOp:translate = (0, 0, 0.05)\n"
+        '                    uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        "                }\n"
+        "            }\n"
+        '            def Scope "Visuals"\n            {\n'
+        '                def Cube "Lens"\n                {\n'
+        "                    double3 xformOp:translate = (0.2, 0, 0)\n"
+        '                    uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        "                }\n"
+        "            }\n"
+        '            def Cube "Detached"\n            {\n'
+        "                double3 xformOp:translate = (1, 2, 3)\n"
+        '                uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]\n'
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
+    stage = RenderStage(vehicle_file=str(vehicle), scene_file=scene)
+    stage.start()
+    try:
+        mount = np.eye(4, dtype=np.float64)
+        mount[3, :3] = [0.1, -0.2, -1.5]
+
+        class _Lidar:
+            path = "/astro_max/body/Scan"
+            name = "scan"
+            output = "points"
+            width = 128
+            height = 128
+            rate = 10.0
+
+            def __init__(self):
+                self.model = object()
+                self.mount = mount
+
+            def due(self, now_ns):
+                return False
+
+            def emit(self, arrays, t):
+                return None
+
+        stage.add(_Lidar())
+
+        writes = {
+            e[1][0]: np.asarray(e[4], dtype=np.float64).reshape(4, 4)
+            for e in events
+            if e[0] == "write_attribute" and e[2] == "omni:xform"
+        }
+        assert set(writes) == {
+            "/astro_max/body/Scan",
+            "/astro_max/body/Scan/Housing",
+            "/astro_max/body/Scan/Visuals/Lens",
+        }
+        lidar_m = writes["/astro_max/body/Scan"]
+        # Housing local (0, 0, 0.1) composed with aligned lidar equals original (0.1, -0.2, -1.4) with identity rotation.
+        housing_composed = writes["/astro_max/body/Scan/Housing"] @ lidar_m
+        expected_housing = np.eye(4, dtype=np.float64)
+        expected_housing[3, :3] = [0.1, -0.2, -1.4]
+        assert np.allclose(housing_composed, expected_housing)
+        # Scope-nested Lens local (0.2, 0, 0) composed with aligned lidar equals original (0.3, -0.2, -1.5).
+        lens_composed = writes["/astro_max/body/Scan/Visuals/Lens"] @ lidar_m
+        expected_lens = np.eye(4, dtype=np.float64)
+        expected_lens[3, :3] = [0.3, -0.2, -1.5]
+        assert np.allclose(lens_composed, expected_lens)
+    finally:
+        stage.stop()
