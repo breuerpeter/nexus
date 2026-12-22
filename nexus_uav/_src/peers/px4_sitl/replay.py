@@ -212,8 +212,9 @@ def check_backend_for_pin(pin: PeerPin, *, backend: str | None = None) -> None:
     if native.backend_mode(backend) == "auto" and native.resolve_backend(backend) == "native":
         raise ValueError(
             f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
-            f"commits from {pin.source} stay container-isolated unless {native.BACKEND_ENV}=native "
-            "is set explicitly or a trusted PX4 is passed via px4"
+            f"commits from {pin.source} stay container-isolated; set {native.BACKEND_ENV}=docker to run in a "
+            f"container, set {native.BACKEND_ENV}=native explicitly for trusted local logs, or pass a trusted PX4 "
+            "via px4="
         )
 
 

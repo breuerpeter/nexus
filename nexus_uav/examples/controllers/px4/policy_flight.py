@@ -257,7 +257,7 @@ def fly_waypoint_tour(
         raise ValueError(f"arrival_tol_m must be finite and non-negative, got {arrival_tol_m!r}")
     leg_dur = float(leg_duration_s)
     tol = float(arrival_tol_m)
-    est_path = _find_estimate_path(sim, state_path)
+    _find_estimate_path(sim, state_path)
 
     first_arrival: list[float | None] = [None] * len(goals)
     leg_end_errors: list[float | None] = [None] * len(goals)
@@ -266,8 +266,18 @@ def fly_waypoint_tour(
     last_active_t: float | None = None
     counter = _CountingDriver(driver)
 
+    def _finite_pos(estimate: Any) -> np.ndarray | None:
+        pos = np.asarray(estimate.position, dtype=float)
+        if pos.shape != (3,) or not np.all(np.isfinite(pos)):
+            return None
+        return pos
+
     def _record_leg_end(idx: int, pos: np.ndarray, timestamp: float) -> None:
+        if pos.shape != (3,) or not np.all(np.isfinite(pos)) or not math.isfinite(timestamp):
+            return
         end_err = float(np.linalg.norm(pos - np.asarray(goals[idx], dtype=float)))
+        if not math.isfinite(end_err):
+            return
         leg_end_errors[idx] = round(end_err, 4)
         if first_arrival[idx] is None and end_err <= tol:
             first_arrival[idx] = round(timestamp, 3)
@@ -280,8 +290,10 @@ def fly_waypoint_tour(
         if elapsed_s is None:
             return goals[0]
         idx = min(math.floor((elapsed_s + 1e-9) / leg_dur), len(goals) - 1)
-        pos = np.asarray(estimate.position, dtype=float)
+        pos = _finite_pos(estimate)
         now = float(sim.time)
+        if pos is None or not math.isfinite(now):
+            return goals[idx]
         if active_leg is not None and idx > active_leg:
             for finished in range(active_leg, idx):
                 _record_leg_end(finished, pos, now)
@@ -292,6 +304,21 @@ def fly_waypoint_tour(
         last_active_pos = pos.copy()
         last_active_t = now
         return goals[idx]
+
+    def _on_active_end(_elapsed_s: float, estimate: Any) -> None:
+        nonlocal last_active_pos, last_active_t
+        pos = _finite_pos(estimate)
+        now = float(sim.time)
+        if pos is not None and math.isfinite(now):
+            last_active_pos = pos.copy()
+            last_active_t = now
+        if (
+            active_leg is not None
+            and leg_end_errors[active_leg] is None
+            and last_active_pos is not None
+            and last_active_t is not None
+        ):
+            _record_leg_end(active_leg, last_active_pos, last_active_t)
 
     summary: dict[str, Any] = {}
     try:
@@ -307,15 +334,17 @@ def fly_waypoint_tour(
             exit_mode=exit_mode,
             expected_initial_mode=expected_initial_mode,
             state_path=state_path,
+            on_active_end=_on_active_end,
         )
     finally:
-        # Score the final active leg at the active-flight boundary, never crediting post-flight Hold motion.
-        if active_leg is not None and leg_end_errors[active_leg] is None:
-            boundary_pos = (
-                last_active_pos if last_active_pos is not None else np.asarray(sim.read(est_path).position, dtype=float)
-            )
-            boundary_t = last_active_t if last_active_t is not None else float(sim.time)
-            _record_leg_end(active_leg, boundary_pos, boundary_t)
+        # Score any unclosed active leg from the last finite active pose, never crediting post-flight Hold motion.
+        if (
+            active_leg is not None
+            and leg_end_errors[active_leg] is None
+            and last_active_pos is not None
+            and last_active_t is not None
+        ):
+            _record_leg_end(active_leg, last_active_pos, last_active_t)
         recorded_errors = [err for err in leg_end_errors if err is not None]
         # Keep arrival_times as the contiguous prefix of first arrivals independent of end-of-leg drift.
         arrival_times: list[float] = []

@@ -8,8 +8,8 @@ The first end-to-end nexus workflow: fly the simulated vehicle from a ground
 station, QGroundControl with virtual joysticks, over PX4 Software In The Loop (SITL).
 
 Everything runs on `127.0.0.1`. The **nexus** sim runs the physics, hosts the Rerun
-recording, and starts **PX4 SITL** as a container that connects back over **TCP
-4560** for lockstep Hardware In The Loop (HIL). PX4 talks MAVLink over the User Datagram
+recording, and starts **PX4 SITL** in a container on Linux, or natively on the host on macOS,
+connecting back over **TCP 4560** for lockstep Hardware In The Loop (HIL). PX4 talks MAVLink over the User Datagram
 Protocol (UDP) to **QGroundControl** on **UDP 14550**. An optional **Rerun viewer** watches
 the live recording over **gRPC 9876**. PX4 is a peer of the run: the run starts it, stops it,
 and hands it its ports, see [PX4 as a peer](#px4-as-a-peer).
@@ -38,7 +38,7 @@ PX4 sends a heartbeat.
 uv run nexus run --vehicle astro_max_base --scene empty
 ```
 
-Builds PX4 SITL, starts the PX4 container, then the physics sim, and stops the container again
+Builds PX4 SITL, starts PX4 in a container on Linux or natively on macOS, then starts the physics sim, and stops PX4 again
 on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observability in Rerun](#observability-in-rerun). The `astro_max_base` vehicle's
 Universal Scene Description (USD) file declares PX4 and its airframe. Every file a run writes lands in one folder for the run,
 `logs/<stamp>-<pid>/` in the [cache root](#the-cache-root), or the folder a script names with `Sim(run_dir=)`. It holds the recording, `nexus.rrd`, and each peer's files under a folder named for it. PX4's console is `px4_sitl/console.log`, and its `.ulg` flight log lands beside it, `px4_sitl/<date>/<time>.ulg`.
@@ -158,8 +158,8 @@ run.
 The PX4 autopilot is a **peer** of the run: a process the run starts, speaks to over MAVLink, and
 stops. The vehicle's USD declares it: `NexusPx4SitlAPI` on a scope of its own, `/astro_max/Px4Sitl`,
 with the airframe PX4 boots in `nexus:airframe`. PX4's controller, `NexusPx4API_1`, sits on the
-controller's scope, `/astro_max/Controller`. A run of a vehicle that declares the peer starts the PX4
-SITL container and stops it on exit.
+controller's scope, `/astro_max/Controller`. A run of a vehicle that declares the peer starts PX4
+SITL, in a container on Linux or natively on macOS, and stops it on exit.
 
 **An autopilot started elsewhere.** To fly a PX4 SITL of your own, or a real autopilot on a bench,
 skip launching the declared peer with `--no-peer`, or `Sim(peers={"px4_sitl": None})`, without writing

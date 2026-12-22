@@ -351,6 +351,50 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
         prepare_work_dir(guarded, log_dir=tmp_path / "log_refused", storage_root="./fs", clean=False)
     assert precious.read_bytes() == b"precious"
 
+    # Symlinked store ancestors (store, store/<airframe>, store/<airframe>/<instance>) and direct symlinked work
+    # must fail before clean=True touches disk, preserving an outside sentinel on both native and Docker backends.
+    for idx, rel_link in enumerate((Path("store"), Path("store/astro_max"), Path("store/astro_max/5"))):
+        sentinel_dir = tmp_path / f"outside_sentinel_{idx}"
+        sentinel_leaf = sentinel_dir / ("astro_max/5" if idx == 0 else ("5" if idx == 1 else "."))
+        sentinel_leaf.mkdir(parents=True, exist_ok=True)
+        sentinel = sentinel_leaf / "sentinel.txt"
+        sentinel.write_text("must-survive")
+        cache_dir = tmp_path / f"cache_link_{idx}"
+        store_root = cache_dir / "px4_sitl"
+        link_path = store_root / rel_link
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(sentinel_dir)
+        monkeypatch.setenv("NEXUS_CACHE_DIR", str(cache_dir))
+
+        native_linked = _peer(tree, tmp_path / f"run_native_link_{idx}", instance=5, clean=True)
+        with pytest.raises(ValueError, match="symlink"):
+            native_linked._stage_native(build_dir)
+        assert sentinel.read_text() == "must-survive"
+
+        docker_linked = Px4Sitl(
+            airframe="astro_max",
+            pin=PeerPin(ref=str(tree), source="t"),
+            instance=5,
+            log_dir=tmp_path / f"run_docker_link_{idx}",
+            backend="docker",
+            clean=True,
+        )
+        docker_linked.tree = tree
+        with pytest.raises(ValueError, match="symlink"):
+            docker_linked.run_options()
+        assert sentinel.read_text() == "must-survive"
+
+    # Direct prepare_work_dir(clean=True) on a symlinked work directory never swallows rmtree errors.
+    direct_outside = tmp_path / "direct_outside"
+    direct_outside.mkdir()
+    direct_sentinel = direct_outside / "keep.txt"
+    direct_sentinel.write_text("keep")
+    direct_link = tmp_path / "direct_work_link"
+    direct_link.symlink_to(direct_outside)
+    with pytest.raises(ValueError, match="symlink"):
+        prepare_work_dir(direct_link, log_dir=tmp_path / "direct_log", storage_root="./fs", clean=True)
+    assert direct_sentinel.read_text() == "keep" and not (direct_outside / "fs").exists()
+
 
 def test_out_of_tree_native_build_isolates_docker_tree_and_serializes_locks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -529,9 +573,9 @@ def test_auto_native_refuses_untrusted_replay_log_pin_while_explicit_native_allo
 
     # Direct Px4Sitl and prepare refuse a log-selected pin under backend="auto" on macOS before fetching or building.
     peer = Px4Sitl(airframe="astro_max", pin=log_pin, instance=0, log_dir=tmp_path / "run_auto", backend="auto")
-    with pytest.raises(ValueError, match=f"backend='auto'.*{BACKEND_ENV}=native"):
+    with pytest.raises(ValueError, match=f"backend='auto'.*{BACKEND_ENV}=docker.*{BACKEND_ENV}=native.*px4="):
         peer.start()
-    with pytest.raises(ValueError, match=f"backend='auto'.*{BACKEND_ENV}=native"):
+    with pytest.raises(ValueError, match=f"backend='auto'.*{BACKEND_ENV}=docker.*{BACKEND_ENV}=native.*px4="):
         prepare(log_pin, backend="auto")
     assert make_ran == []
 
@@ -541,7 +585,7 @@ def test_auto_native_refuses_untrusted_replay_log_pin_while_explicit_native_allo
 
     ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": commit})
     monkeypatch.setattr(replay, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
-    with pytest.raises(ValueError, match=f"{commit}.*{BACKEND_ENV}=native"):
+    with pytest.raises(ValueError, match=f"{commit}.*{BACKEND_ENV}=docker.*{BACKEND_ENV}=native.*px4="):
         run_replay(ulog, "astro_max_base", scene="empty")
     assert make_ran == []
 
@@ -651,4 +695,14 @@ def test_native_instance_free_lock_permission_and_backend_dispatch(
     docker_peer = Px4Sitl(
         airframe="astro_max", pin=PeerPin(ref=str(tmp_path), source="t"), instance=0, log_dir=tmp_path, backend="docker"
     )
+    assert docker_peer.instance_free(7) is True and docker_calls == ["list"]
+
+    # Docker backend also honors the host native PX4 lock so an orphaned native PX4 never collides with a container.
+    docker_calls.clear()
+    holder_docker = _hold_lock(locks / "px4_lock-7")
+    try:
+        assert docker_peer.instance_free(7) is False and docker_calls == []
+    finally:
+        holder_docker.terminate()
+        holder_docker.wait(timeout=5.0)
     assert docker_peer.instance_free(7) is True and docker_calls == ["list"]

@@ -56,6 +56,8 @@ replay("flight.ulg", "astro_max_base", scene="empty", px4="PX4/PX4-Autopilot@2de
 
 A commit the pin's repository lacks fails before any peer starts, and the error names the commit. `NEXUS_PX4_SITL_REF` in the environment names the PX4 for every run, the replay too.
 
+On macOS, where `NEXUS_PX4_BACKEND=auto` defaults to the native host backend, a replay refuses to build a log-selected commit directly on the host. Set `NEXUS_PX4_BACKEND=docker` to run that commit in a container, set `NEXUS_PX4_BACKEND=native` explicitly for trusted local logs, or pass a trusted PX4 with `px4`.
+
 ## The parameters PX4 boots on
 
 PX4 starts from nothing an earlier run stored, then boots on the log's parameters, then on yours, `params`. Pass `clean=False` to keep what the last run stored. The replay skips a parameter only when it denies a SITL flight, such as `COM_POWER_COUNT`, which asks for a second power source. It sets `UXRCE_DDS_SYNCT` to 0, so PX4 takes each sample's time as sent when the run is faster than real time.
