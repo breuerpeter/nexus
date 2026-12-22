@@ -990,6 +990,89 @@ def test_fly_policy_offboard_sub_tick_policy_dt_skips_missed_deadlines() -> None
     assert sim.time == pytest.approx(0.012)
 
 
+def test_fly_policy_offboard_bounds_phase_end_without_overshooting_by_full_policy_dt() -> None:
+    """Fractional ``duration_s`` and ``prestream_s`` end at the exact phase end instead of overshooting."""
+    pytest.importorskip("torch")
+    sim = _FakeSim(_level_pose(), tick_dt=0.004)
+    client = _FakeClient(confirm_after=0)
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+
+    commands = fly_policy_offboard(
+        sim,
+        client,
+        driver,
+        goal_w=(0.0, 0.0, 2.0),
+        duration_s=0.044,
+        policy_dt=0.02,
+        prestream_s=0.024,
+    )
+    # Prestream: 0.000 -> 0.020 -> 0.024 (6 ticks); flight: 0.024 -> 0.044 -> 0.064 -> 0.068 (11 ticks).
+    assert len(commands) == 5
+    assert sim.steps == 17
+    assert sim.time == pytest.approx(0.068)
+
+
+def test_fly_policy_offboard_recovery_during_entry_or_exit_wait_cancels_pending_mode() -> None:
+    """If Return To Launch (RTL) takes over during entry or exit waits, cancel pending mode and leave RTL alone."""
+    pytest.importorskip("torch")
+
+    # Case 1: RTL arrives while an entry-wait inference raises.
+    client_entry = _FakeClient(initial_mode="Hold", confirm_after=999, exit_confirm_after=2)
+    calls = 0
+
+    def _entry_rtl_fail(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            client_entry._mode = "RTL"
+            raise RuntimeError("entry failure under recovery")
+        return np.zeros(4, dtype=np.float32)
+
+    sim_entry = _FakeSim(_level_pose(), tick_dt=0.02)
+    with pytest.raises(RuntimeError, match="entry failure under recovery"):
+        fly_policy_offboard(
+            sim_entry,
+            client_entry,
+            CtbrPolicyOffboard(_entry_rtl_fail),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.04,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            exit_mode="Hold",
+        )
+    assert client_entry.mode() == "RTL"
+    assert client_entry._want_mode is None
+    assert ("mode", "Hold") not in client_entry.events
+
+    # Case 2: RTL arrives while an exit-wait inference raises.
+    client_exit = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=999)
+    calls2 = 0
+
+    def _exit_rtl_fail(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls2
+        calls2 += 1
+        if calls2 == 2:  # 1 flight step + fail on first exit-wait step
+            client_exit._mode = "RTL"
+            raise RuntimeError("exit failure under recovery")
+        return np.zeros(4, dtype=np.float32)
+
+    sim_exit = _FakeSim(_level_pose(), tick_dt=0.02)
+    with pytest.raises(RuntimeError, match="exit failure under recovery"):
+        fly_policy_offboard(
+            sim_exit,
+            client_exit,
+            CtbrPolicyOffboard(_exit_rtl_fail),
+            goal_w=(0.0, 0.0, 2.0),
+            duration_s=0.02,
+            policy_dt=0.02,
+            prestream_s=0.0,
+            exit_mode="Hold",
+        )
+    assert client_exit.mode() == "RTL"
+    assert client_exit._want_mode is None
+    assert client_exit.events[-1] == ("stop", None)
+
+
 def test_fly_policy_offboard_streams_until_exit_mode_confirmed_and_raises_on_exit_timeout() -> None:
     """Normal exit keeps streaming until ``exit_mode`` confirms, and raises ``TimeoutError`` if it never does."""
     pytest.importorskip("torch")

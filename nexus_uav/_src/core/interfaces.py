@@ -169,7 +169,9 @@ class Component:
         Entries carry ``protocol`` (``"tcp"`` or ``"udp"``) and ``port``. Optional keys control fault proxying:
         ``faultable`` (defaults to ``True`` for TCP/UDP entries), ``direction`` (set ``"push"`` when the peer
         pushes User Datagram Protocol (UDP) datagrams to ``port`` and the client binds the published port),
-        ``host`` (bind address), and ``peer_host`` (expected peer IP address).
+        ``host`` (the upstream server address for regular TCP/UDP entries, where the proxy binds ``127.0.0.1``,
+        or the proxy bind address for ``direction="push"`` UDP entries), and ``peer_host`` (expected peer IP
+        address).
         """
         return {}
 

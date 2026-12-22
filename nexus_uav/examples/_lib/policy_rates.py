@@ -440,10 +440,11 @@ def fly_policy_offboard(
     driver.reset()
     try:
         pre_start = float(sim.time)
+        pre_end = pre_start + pre
         deadline = pre_start + dt
-        while float(sim.time) < pre_start + pre - 1e-9:
+        while float(sim.time) < pre_end - 1e-9:
             commands.append(driver.step(sim.read(path), goal_w, client))
-            if not _advance_step(sim, deadline):
+            if not _advance_step(sim, min(deadline, pre_end)):
                 sim_ended = True
                 return commands
             deadline = _next_deadline(pre_start, float(sim.time), dt)
@@ -468,13 +469,14 @@ def fly_policy_offboard(
         # Clear pre-stream actions so flight step 0 starts from a clean zero prev_action.
         driver.reset()
         flight_start = float(sim.time)
+        flight_end = flight_start + dur
         deadline = flight_start + dt
-        while float(sim.time) < flight_start + dur - 1e-9:
+        while float(sim.time) < flight_end - 1e-9:
             if client.mode() != "Offboard":
                 mode_lost = True
                 raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
             commands.append(driver.step(sim.read(path), goal_w, client))
-            if not _advance_step(sim, deadline):
+            if not _advance_step(sim, min(deadline, flight_end)):
                 sim_ended = True
                 break
             deadline = _next_deadline(flight_start, float(sim.time), dt)
@@ -505,9 +507,15 @@ def fly_policy_offboard(
                 exit_confirmed = True
     finally:
         try:
-            # Recheck live mode after confirmed entry so an inference exception never overrides recovery.
+            # Recheck live mode across entry, active flight, and exit waits so recovery never gets overwritten.
             if offboard_entered and not exit_requested and client.mode() != "Offboard":
                 mode_lost = True
+            elif offboard_requested and not offboard_entered and client.mode() not in (initial_mode, "Offboard"):
+                mode_lost = True
+                _cancel_mode(client)
+            elif exit_requested and exit_mode is not None and client.mode() not in ("Offboard", exit_mode):
+                mode_lost = True
+                _cancel_mode(client)
             if offboard_requested and not mode_lost and not exit_confirmed:
                 if exit_mode is not None:
                     handoff_mode: str | None = exit_mode

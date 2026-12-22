@@ -119,6 +119,26 @@ def test_port_free_probes_both_tcp_and_udp_and_validates_inputs():
             port_free("0.0.0.0", bad_port)  # type: ignore[arg-type]
 
 
+def test_port_free_honors_claimed_udp_push_port(monkeypatch, tmp_path):
+    """``port_free(..., proto='udp')`` returns ``False`` while a push-port lock holds the port."""
+    from nexus_uav._src.core.locks import try_claim_push_port
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    assert port_free("0.0.0.0", port, proto="udp") is True
+    claim = try_claim_push_port(port)
+    assert claim is not None
+    try:
+        assert port_free("0.0.0.0", port, proto="udp") is False
+        assert port_free("0.0.0.0", port, proto="tcp") is True
+    finally:
+        claim.release()
+    assert port_free("0.0.0.0", port, proto="udp") is True
+
+
 @pytest.mark.xdist_group("px4_ports")
 def test_holding_udp_14540_marks_px4_instance_0_busy_and_claims_instance_1(monkeypatch, tmp_path):
     """Holding UDP 14540 makes ``Px4Sitl.instance_free(0)`` return ``False`` and ``claim_instance([Px4Sitl])`` pick 1."""

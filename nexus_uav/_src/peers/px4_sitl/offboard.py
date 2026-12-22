@@ -90,8 +90,7 @@ class _RequestState:
     last_mode: float = 0.0
     last_mode_name: str | None = None  # mode name last put on the wire; a new mode goes out without waiting
     mode_cmd_times: list[float] = field(default_factory=list)  # recent DO_SET_MODE send times while unconfirmed
-    mode_cmds_sent: int = 0  # total DO_SET_MODE commands sent in the active unconfirmed streak
-    streak_ack_base: int = 0  # _mode_ack_seq when the active unconfirmed streak began
+    total_mode_cmds_sent: int = 0  # cumulative DO_SET_MODE commands sent in this session
     conflict_ack_target: int = 0  # target _mode_ack_seq required after overriding an unconfirmed mode
     last_arm: float = 0.0
     last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
@@ -306,6 +305,8 @@ class OffboardClient:
             self._target = None
             self._reached = -1
             self._mission_current = 0
+            self._mission_items = ()
+            self._mission_ack = None
             self._mav = mavutil.mavlink_connection(self._conn_str, source_system=255, source_component=240)
         self._thread = threading.Thread(target=self._pump, name="px4-offboard", daemon=True)
         self._thread.start()
@@ -360,7 +361,6 @@ class OffboardClient:
             self._want_upload = False
             self._want_restart = False
             self._mission_items = ()
-            self._mission_ack = None
 
     # ---- background pump: heartbeat + RC streaming + request service + telemetry cache ----
     def _send_body_rates_locked(self, rates: tuple[float, float, float, float], ts: float) -> bool:
@@ -442,8 +442,6 @@ class OffboardClient:
         if want_mode is None:
             state.last_mode_name = None
             state.mode_cmd_times.clear()
-            state.mode_cmds_sent = 0
-            state.streak_ack_base = 0
             state.conflict_ack_target = 0
         else:
             mode_matches_cmd = state.last_mode_name is None or state.last_mode_name == want_mode
@@ -458,32 +456,45 @@ class OffboardClient:
                         self._want_mode = None  # confirmed: stop commanding it
                 state.last_mode_name = None
                 state.mode_cmd_times.clear()
-                state.mode_cmds_sent = 0
-                state.streak_ack_base = 0
                 state.conflict_ack_target = 0
             elif want_mode != state.last_mode_name or now - state.last_mode > 1.0:
-                if state.last_mode_name is None:
-                    state.mode_cmd_times.clear()
-                    state.mode_cmds_sent = 0
-                    state.streak_ack_base = self._mode_ack_seq
-                    state.conflict_ack_target = 0
-                elif state.last_mode_name != want_mode:
-                    unacked = max(0, state.mode_cmds_sent - (self._mode_ack_seq - state.streak_ack_base))
-                    recent = sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S)
-                    in_flight = min(unacked, max(1, recent))
-                    state.conflict_ack_target = max(state.conflict_ack_target, self._mode_ack_seq + in_flight + 1)
                 main_name, sub = _MODES[want_mode]
-                self._cmd(
-                    mavutil.mavlink.MAV_CMD_DO_SET_MODE,
-                    mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                    _PX4_MAIN[main_name],
-                    sub,
-                )
-                state.last_mode = now
-                state.last_mode_name = want_mode
-                state.mode_cmds_sent += 1
-                state.mode_cmd_times = [ts for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S]
-                state.mode_cmd_times.append(now)
+                sent = False
+                with self._lock:
+                    if (
+                        self._want_mode == want_mode
+                        and self._mav is not None
+                        and self._sysid is not None
+                        and self._compid is not None
+                    ):
+                        self._mav.mav.command_long_send(
+                            self._sysid,
+                            self._compid,
+                            mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+                            0,
+                            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                            _PX4_MAIN[main_name],
+                            sub,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        )
+                        sent = True
+                if sent:
+                    if state.last_mode_name is None:
+                        state.mode_cmd_times.clear()
+                        state.conflict_ack_target = 0
+                    elif state.last_mode_name != want_mode:
+                        unacked = max(0, state.total_mode_cmds_sent - self._mode_ack_seq)
+                        recent = sum(1 for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S)
+                        in_flight = min(unacked, max(1, recent))
+                        state.conflict_ack_target = max(state.conflict_ack_target, self._mode_ack_seq + in_flight + 1)
+                    state.last_mode = now
+                    state.last_mode_name = want_mode
+                    state.total_mode_cmds_sent += 1
+                    state.mode_cmd_times = [ts for ts in state.mode_cmd_times if now - ts <= _MODE_IN_FLIGHT_WINDOW_S]
+                    state.mode_cmd_times.append(now)
         if not self._want_arm:
             return
         if self._armed:
@@ -531,11 +542,14 @@ class OffboardClient:
     def _on_msg(self, msg) -> None:
         t = msg.get_type()
         if t == "HEARTBEAT" and msg.get_srcSystem() == self._system_id:
+            src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
+            # Ignore same-system peripheral heartbeats (for example a gimbal on component 154).
+            if src_comp not in (0, mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1):
+                return
             if self._sysid is None:
                 with self._lock:
-                    src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
-                    target_comp = self._mav.target_component or src_comp or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
-                    self._sysid, self._compid = self._mav.target_system, target_comp
+                    target_comp = src_comp or self._mav.target_component or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+                    self._sysid, self._compid = self._system_id, target_comp
             self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
             self._mode = self._decode_mode(msg.custom_mode)
             self._hb_seq += 1
@@ -726,9 +740,11 @@ class OffboardClient:
             self._want_mode = mode
 
     def cancel_mode(self) -> None:
-        """Drop any unconfirmed mode request so the pump stops retrying it."""
+        """Drop any unconfirmed mode request and dependent arming request so the pump stops retrying."""
         with self._lock:
             self._want_mode = None
+            self._want_arm = False
+            self._arm_gesture = False
 
     def arm(self, *, gesture: bool = False) -> None:
         """Request arming. Returns at once; the pump arms once the vehicle is armable.

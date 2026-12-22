@@ -56,6 +56,13 @@ class _FakeMav:
         finally:
             self._leave()
 
+    def param_set_send(self, *args) -> None:
+        self._enter()
+        try:
+            pass
+        finally:
+            self._leave()
+
     def mission_item_int_send(self, *args) -> None:
         self._enter()
         try:
@@ -567,8 +574,8 @@ def test_mode_override_after_prior_replies_does_not_overcount_in_flight() -> Non
     assert client._want_mode is None
 
 
-def test_close_clears_mission_items_and_guards_stale_mission_requests() -> None:
-    """Closing clears uploaded mission items so stale ``MISSION_REQUEST_INT`` packets never crash or replay."""
+def test_close_clears_mission_items_preserves_ack_and_guards_stale_mission_requests() -> None:
+    """Closing clears uploaded mission items while keeping ``_mission_ack`` readable until ``open()``."""
     from nexus_uav._src.peers.px4_sitl.qgc_plan import MissionItem
 
     client, _ = _connected_client()
@@ -576,9 +583,11 @@ def test_close_clears_mission_items_and_guards_stale_mission_requests() -> None:
         MissionItem(seq=0, frame=3, command=22, autocontinue=True, params=(0, 0, 0, 0), x=0, y=0, z=5.0),
     )
     client._want_upload = True
+    client._mission_ack = 0
     client.close()
     assert client._mission_items == ()
-    assert client._mission_ack is None
+    assert client.mission_uploaded() is True
+    assert client.mission_ack() == 0
 
     # Before the first heartbeat after reopen (_sysid/_compid are None), a stale request is a safe no-op.
     conn2 = _FakeConn()
@@ -608,10 +617,13 @@ def test_open_resets_navigation_cache_while_close_preserves_telemetry(monkeypatc
     client._amsl = 488.0
     client._rel_alt = 5.0
     client._anchor = (47.397742, 8.545594, 483.0)
+    client._mission_ack = 0
 
     client.close()
     assert client.mode() == "Hold"
     assert client.is_armed() is True
+    assert client.mission_uploaded() is True
+    assert client.mission_ack() == 0
 
     conn2 = _FakeConn()
     monkeypatch.setattr(mavutil, "mavlink_connection", lambda *a, **kw: conn2)
@@ -624,6 +636,8 @@ def test_open_resets_navigation_cache_while_close_preserves_telemetry(monkeypatc
         assert client._rel_alt is None
         assert client.mode() == ""
         assert client.is_armed() is False
+        assert client.mission_uploaded() is False
+        assert client.mission_ack() is None
     finally:
         client.close()
 
@@ -661,14 +675,111 @@ def test_quad_catalog_vehicle_builds_rotor_propulsion_and_allocation() -> None:
 
 
 def test_cancel_mode_stops_retrying_pending_mode() -> None:
-    """``cancel_mode()`` clears ``_want_mode`` so the pump stops resending ``DO_SET_MODE``."""
+    """``cancel_mode()`` clears pending mode and dependent arming requests and blocks racing sends."""
     client, conn = _connected_client()
+    client._rel_alt = 0.0
     state = px4mod._RequestState()
-    client.set_mode("Hold")
+    client.takeoff(5.0)
     client._service_requests(10.0, state)
     assert len(conn.mav.commands) == 1
 
     client.cancel_mode()
     assert client._want_mode is None
-    client._service_requests(12.0, state)
+    assert client._want_arm is False
+    assert client._arm_gesture is False
+    client._service_requests(25.0, state)
     assert len(conn.mav.commands) == 1
+
+    # Racing cancel_mode() between snapshot and lock reacquisition sends zero DO_SET_MODE commands.
+    client.set_mode("Hold")
+    real_lock = client._lock
+    cancelled = False
+
+    class _CancelOnFirstExit:
+        def __enter__(self):
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            nonlocal cancelled
+            real_lock.release()
+            if not cancelled:
+                cancelled = True
+                client.cancel_mode()
+
+    client._lock = _CancelOnFirstExit()  # type: ignore[assignment]
+    try:
+        client._service_requests(30.0, state)
+    finally:
+        client._lock = real_lock
+    assert len(conn.mav.commands) == 1
+
+
+def test_peripheral_heartbeat_does_not_hijack_autopilot_component() -> None:
+    """A forwarded peripheral heartbeat (component 154) doesn't hijack connection or reject autopilot replies."""
+    from pymavlink import mavutil
+
+    client = OffboardClient("udp:127.0.0.1:0", system_id=1)
+    conn = _FakeConn()
+    conn.target_component = 0
+    client._mav = conn
+
+    # Gimbal heartbeat on component 154 arrives first -> ignored.
+    gimbal_hb = _FakeMsg("HEARTBEAT", src_sys=1, src_comp=154, base_mode=0, custom_mode=0)
+    client._on_msg(gimbal_hb)
+    assert not client.connected
+    assert client._compid is None
+
+    # Autopilot heartbeat on component 1 connects to component 1 and accepts component-1 mode replies.
+    ap_hb = _heartbeat("Hold")
+    client._on_msg(ap_hb)
+    assert client.connected
+    assert client._compid == mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+
+    state = px4mod._RequestState()
+    client.set_mode("Offboard")
+    client._service_requests(10.0, state)
+    client.set_mode("Hold")
+    client._service_requests(10.1, state)
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED, src_comp=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1))
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED, src_comp=mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(10.2, state)
+    assert client._want_mode is None
+
+
+def test_late_reply_from_prior_streak_does_not_clear_lost_override() -> None:
+    """A late reply from an earlier heartbeat-settled mode can't clear a later lost override."""
+    from pymavlink import mavutil
+
+    client, conn = _connected_client()
+    state = px4mod._RequestState()
+    client._on_msg(_heartbeat("Position"))
+
+    # Earlier Hold request settles by heartbeat before its reply arrives.
+    client.set_mode("Hold")
+    client._service_requests(10.0, state)
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(10.1, state)
+    assert client._want_mode is None
+
+    # Next streak sends Offboard; the late Hold reply arrives; caller cancels back to Hold (packet drops).
+    client.set_mode("Offboard")
+    client._service_requests(10.2, state)
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))  # late Hold reply (#1)
+    client.set_mode("Hold")
+    client._service_requests(10.3, state)
+
+    # Offboard reply (#2) plus a delayed Hold heartbeat must not clear Hold; retry still fires.
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(10.4, state)
+    assert client._want_mode == "Hold"
+
+    # Retried Hold gets reply (#3) plus fresh heartbeat -> clears.
+    client._service_requests(11.4, state)
+    assert len(conn.mav.commands) == 4
+    client._on_msg(_mode_ack(mavutil.mavlink.MAV_RESULT_ACCEPTED))
+    client._on_msg(_heartbeat("Hold"))
+    client._service_requests(11.5, state)
+    assert client._want_mode is None
