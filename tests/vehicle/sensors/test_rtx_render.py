@@ -42,14 +42,14 @@ LIDAR = (
 )
 
 
-def _fly(vehicle, signal, ticks, *, fall_from=None):
+def _fly(vehicle, signal, ticks, *, fall_from=None, scene=SCENE):
     """Fly the fixture vehicle at `vehicle` for `ticks` ticks of 4 ms. Return each new value of `signal`, in order,
     with the sim time of the tick it arrived on, then the value it holds after the run closes, if new, with the time
     of the last tick; a value is new when its stamp is. Return beside them the error that ended a run its build
     refused, which renders nothing, or "".
     """
     try:
-        loop = sv.build(vehicle, scene=SCENE, device="cuda", fall_from=fall_from)
+        loop = sv.build(vehicle, scene=scene, device="cuda", fall_from=fall_from)
     except RunError as exc:
         return [], str(exc)
     got, seen, now = [], set(), 0.0
@@ -167,3 +167,151 @@ def test_a_world_rooted_vehicle_renders_in_a_world_rooted_scene(tmp_path):
 
     assert plain and world, f"plain={plain_err!r} world={world_err!r}"
     assert _difference(plain[0][1], world[0][1]) <= 3.0
+
+
+def _room_scene(tmp_path: Path) -> str:
+    """Write a Z-up room with walls at +-5 m on X and Y (z in [-1.5, 4.0]) and far floor and ceiling."""
+    path = tmp_path / "room_scene.usda"
+    path.write_text(
+        """#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def PhysicsScene "PhysicsScene" (
+        prepend apiSchemas = ["NexusSceneAPI"]
+    )
+    {
+        double3 nexus:geodeticOrigin = (47.747944, -122.163917, 5.02)
+    }
+
+    def Cube "WallPosX"
+    {
+        double size = 1
+        double3 xformOp:translate = (5.05, 0, 1.25)
+        float3 xformOp:scale = (0.1, 10, 5.5)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "WallNegX"
+    {
+        double size = 1
+        double3 xformOp:translate = (-5.05, 0, 1.25)
+        float3 xformOp:scale = (0.1, 10, 5.5)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "WallPosY"
+    {
+        double size = 1
+        double3 xformOp:translate = (0, 5.05, 1.25)
+        float3 xformOp:scale = (10, 0.1, 5.5)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "WallNegY"
+    {
+        double size = 1
+        double3 xformOp:translate = (0, -5.05, 1.25)
+        float3 xformOp:scale = (10, 0.1, 5.5)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "Floor"
+    {
+        double size = 1
+        double3 xformOp:translate = (0, 0, -5.05)
+        float3 xformOp:scale = (20, 20, 0.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "Ceiling"
+    {
+        double size = 1
+        double3 xformOp:translate = (0, 0, 7.05)
+        float3 xformOp:scale = (20, 20, 0.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+}
+"""
+    )
+    return str(path)
+
+
+def test_a_level_rotary_lidar_spins_about_its_prim_z_axis_and_rings_all_four_walls(tmp_path):
+    """A level rotary lidar spins about its prim's Z axis, ringing all four walls instead of a vertical fan.
+
+    Given a rotary lidar 1 m over the resting fixture vehicle's base body with no rotation of its own, inside a
+    room with walls at +-5 m on X and Y and far floor and ceiling at z = -5 m and z = +7 m, when one scan
+    completes, then all four walls receive hits in a horizontal band around the sensor's height and no ray hits
+    the far floor or the far ceiling.
+    """
+    lidar = (
+        'def OmniLidar "Scan" (\n    prepend apiSchemas = ["NexusLidarAPI", "OmniSensorGenericLidarCoreAPI"]\n)\n{\n'
+        "    float nexus:rate = 10\n"
+        "    double3 xformOp:translate = (0, 0, -1)\n"
+        '    uniform token[] xformOpOrder = ["xformOp:translate"]\n}\n'
+    )
+    scans, error = _fly(sv.vehicle(tmp_path, lidar), "vehicle/sensors/scan/lidar", 80, scene=_room_scene(tmp_path))
+
+    assert scans, error
+    pts = scans[0][1].points
+    assert len(pts) > 0
+    pos_x = int((pts[:, 0] > 4.9).sum())
+    neg_x = int((pts[:, 0] < -4.9).sum())
+    pos_y = int((pts[:, 1] > 4.9).sum())
+    neg_y = int((pts[:, 1] < -4.9).sum())
+    floor_hits = int((pts[:, 2] < -4.5).sum())
+    ceiling_hits = int((pts[:, 2] > 6.5).sum())
+    # Default elevation spans [-15, +10] deg; on the FRD base body (+Z down) at z ~= 1.075 m,
+    # hits on the 5 m walls (corners at 7.07 m) stay within z in [-0.3, +3.2] m.
+    z_band = bool(np.all((pts[:, 2] > -0.5) & (pts[:, 2] < 3.5)))
+
+    assert (pos_x > 1000, neg_x > 1000, pos_y > 1000, neg_y > 1000) == (True, True, True, True), (
+        f"wall hits (+X={pos_x}, -X={neg_x}, +Y={pos_y}, -Y={neg_y})"
+    )
+    assert (floor_hits, ceiling_hits, z_band) == (0, 0, True), (
+        f"floor={floor_hits}, ceiling={ceiling_hits}, z=[{pts[:, 2].min():.2f}, {pts[:, 2].max():.2f}]"
+    )
+
+
+def test_a_rotated_lidar_preserves_its_authored_mount_and_leaves_a_co_mounted_camera_unchanged(tmp_path):
+    """A yawed lidar aims its azimuth zero along its authored +X axis and leaves a co-mounted camera unchanged.
+
+    Given a narrow-sector lidar (azimuth 0..20 deg) translated to (0, 0, -1) and rotated +90 deg about its prim's
+    Z axis on the FRD base body (so its +X points along body +Y = world -Y), mounted beside the downward camera,
+    then its scan hits only the -Y wall at y = -5 m, and the camera frame in `render_scene.usda` matches a
+    camera-only run within 3 levels.
+    """
+    yawed_lidar = (
+        'def OmniLidar "Scan" (\n    prepend apiSchemas = ["NexusLidarAPI", "OmniSensorGenericLidarCoreAPI"]\n)\n{\n'
+        "    float nexus:rate = 10\n"
+        "    float omni:sensor:Core:validStartAzimuthDeg = 0\n"
+        "    float omni:sensor:Core:validEndAzimuthDeg = 20\n"
+        "    double3 xformOp:translate = (0, 0, -1)\n"
+        "    float xformOp:rotateZ = 90\n"
+        '    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]\n}\n'
+    )
+    veh = sv.vehicle(tmp_path, yawed_lidar + CAMERA)
+    scans, scan_err = _fly(veh, "vehicle/sensors/scan/lidar", 80, scene=_room_scene(tmp_path))
+
+    assert scans, scan_err
+    pts = scans[0][1].points
+    assert len(pts) > 100
+    assert np.all(np.abs(pts[:, 1] + 5.0) < 0.05), (
+        f"expected -Y wall at y=-5, got y in [{pts[:, 1].min():.2f}, {pts[:, 1].max():.2f}]"
+    )
+    assert np.all((pts[:, 2] > -0.5) & (pts[:, 2] < 3.5)), (
+        f"unexpected z range [{pts[:, 2].min():.2f}, {pts[:, 2].max():.2f}]"
+    )
+
+    only_dir = tmp_path / "only"
+    only_dir.mkdir()
+    cam_only, cam_err = _fly(sv.vehicle(only_dir, CAMERA), "vehicle/sensors/cam/camera", 1, fall_from=(0.0, 0.0, 2.0))
+    cam_with_lidar, both_err = _fly(veh, "vehicle/sensors/cam/camera", 1, fall_from=(0.0, 0.0, 2.0))
+    assert cam_only and cam_with_lidar, f"cam_only={cam_err!r} both={both_err!r}"
+    assert _difference(cam_only[0][1], cam_with_lidar[0][1]) <= 3.0

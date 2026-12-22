@@ -54,7 +54,7 @@ def _fake_rtx_stack(monkeypatch, tmp_path):
             return _Query(listed)
 
         def write_attribute(self, query, attr, **kwargs):
-            events.append(("write_attribute", tuple(query.paths), attr, kwargs.get("ordinal")))
+            events.append(("write_attribute", tuple(query.paths), attr, kwargs.get("ordinal"), kwargs.get("tensors")))
             return _Op()
 
         def destroy(self):
@@ -224,8 +224,8 @@ def test_render_stage_isolates_colliding_scene_under_sibling_root(tmp_path, monk
     try:
         assert ("open_usd_with_desc", str(vehicle), 1) in events
         assert ("add_usd_reference", scene, "/NexusScene_1") in events
-        assert ("write_attribute", ("/NexusScene_1",), "omni:resetXformStack", 2) in events
-        assert ("write_attribute", ("/NexusScene_1",), "omni:xform", 2) in events
+        assert ("write_attribute", ("/NexusScene_1",), "omni:resetXformStack", 2) in [e[:4] for e in events]
+        assert ("write_attribute", ("/NexusScene_1",), "omni:xform", 2) in [e[:4] for e in events]
     finally:
         stage.stop()
 
@@ -240,3 +240,84 @@ def test_render_stage_rejects_colliding_scene_without_default_prim(tmp_path, mon
     stage = RenderStage(vehicle_file=vehicle, scene_file=str(scene))
     with pytest.raises(ValueError, match="no defaultPrim to reference"):
         stage.start()
+
+
+def test_render_stage_aligns_lidar_local_xform_to_z_up_and_leaves_cameras_alone(tmp_path, monkeypatch):
+    """`RenderStage.add` writes the Z-up camera-inverse alignment onto a lidar prim's `omni:xform`, preserving
+    its authored translation, and writes no `omni:xform` for a camera prim.
+    """
+    import numpy as np
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    events = _fake_rtx_stack(monkeypatch, tmp_path)
+    scene = _write_usda(tmp_path / "scene.usda", "World")
+    vehicle = _write_usda(tmp_path / "vehicle.usda", "astro_max")
+
+    stage = RenderStage(vehicle_file=vehicle, scene_file=scene)
+    stage.start()
+    try:
+        model = object()
+        # Authored mount: translated to (0.1, -0.2, -1.5) and rotated +90 deg about Z (row-vector).
+        mount = np.array(
+            [
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.1, -0.2, -1.5, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+        class _Lidar:
+            path = "/astro_max/body/Scan"
+            name = "scan"
+            output = "points"
+            width = 128
+            height = 128
+            rate = 10.0
+
+            def __init__(self):
+                self.model = model
+                self.mount = mount
+
+            def due(self, now_ns):
+                return False
+
+            def emit(self, arrays, t):
+                return None
+
+        class _Camera:
+            path = "/astro_max/body/Cam"
+            name = "cam"
+            output = "color"
+            width = 64
+            height = 48
+            rate = 25.0
+
+            def __init__(self):
+                self.model = model
+                self.mount = np.eye(4, dtype=np.float64)
+
+            def due(self, now_ns):
+                return False
+
+            def emit(self, arrays, t):
+                return None
+
+        stage.add(_Lidar())
+        stage.add(_Camera())
+
+        xform_writes = [e for e in events if e[0] == "write_attribute" and e[2] == "omni:xform"]
+        assert len(xform_writes) == 1
+        assert xform_writes[0][1] == ("/astro_max/body/Scan",)
+        written = np.asarray(xform_writes[0][4], dtype=np.float64).reshape(4, 4)
+        # The aligned matrix keeps the translation row verbatim.
+        assert np.allclose(written[3], [0.1, -0.2, -1.5, 1.0])
+        # A sensor ray along +Z (which ovrtx maps to prim +Y = [0, 1, 0, 0]) lands on authored +Z = [0, 0, 1, 0].
+        assert np.allclose(np.array([0.0, 1.0, 0.0, 0.0]) @ written, [0.0, 0.0, 1.0, 0.0])
+        # A sensor ray along +X (which ovrtx maps to prim -Z = [0, 0, -1, 0]) lands on authored +X = [0, 1, 0, 0].
+        assert np.allclose(np.array([0.0, 0.0, -1.0, 0.0]) @ written, [0.0, 1.0, 0.0, 0.0])
+        # A sensor ray along +Y (which ovrtx maps to prim -X = [-1, 0, 0, 0]) lands on authored +Y = [-1, 0, 0, 0].
+        assert np.allclose(np.array([-1.0, 0.0, 0.0, 0.0]) @ written, [-1.0, 0.0, 0.0, 0.0])
+    finally:
+        stage.stop()

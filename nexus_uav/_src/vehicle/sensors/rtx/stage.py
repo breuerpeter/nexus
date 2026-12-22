@@ -36,6 +36,19 @@ _VARS = {
     "radiance_depth": (("PtSelfIllumination", "PtSelfIllumination"), ("Depth", "DistanceToImagePlaneSD")),
     "points": (("PointCloud", "PointCloud"),),
 }
+# Without an external coordinate-frame override, ovrtx maps a lidar's sensor axes (+X forward, +Y left, +Z up)
+# onto a camera prim's (-Z, -X, +Y) axes, spinning rotary scans about the prim's Y axis. Left-multiplying the
+# authored row-vector mount matrix by this inverse restores the prim's own (+X, +Y, +Z) axes while keeping its
+# translation unchanged.
+_LIDAR_LOCAL_ALIGN = np.array(
+    [
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ],
+    dtype=np.float64,
+)
 
 
 def _unique_root(taken: set[str], base: str = "/NexusScene") -> str:
@@ -337,7 +350,7 @@ class RenderStage:
         """Author `sensor`'s render product and its frame rate, and bind the model via ovnewton on the first sensor.
 
         `sensor` gives ``path``, its prim's path on both the vehicle and render stages, ``name``, ``output``,
-        ``width``, ``height``, ``rate``, ``model``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
+        ``width``, ``height``, ``rate``, ``mount``, ``model``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
         """
         ovstage, population = self._ovstage, self._population()
         if self._binding is None:
@@ -364,6 +377,14 @@ class RenderStage:
                 self._write(
                     [sensor.path], f"omni:sensor:Core:{attr}", token, semantic=ovstage.AttributeSemantic.TOKEN_ID
                 )
+            # Align ovrtx's camera-convention sensor frame with the prim's own Z-up axes while keeping the authored mount.
+            mount = np.asarray(sensor.mount, dtype=np.float64)
+            self._write(
+                [sensor.path],
+                "omni:xform",
+                self._matrices((_LIDAR_LOCAL_ALIGN @ mount)[None]),
+                semantic=ovstage.AttributeSemantic.MATRIX,
+            )
             self._scans[sensor] = []
         self._products[sensor] = product
         self._sensors.append(sensor)
