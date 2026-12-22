@@ -64,6 +64,7 @@ from tests.usd import sensor_vehicle as sv
 GCS_SYSID = 255  # MAVLink system id used by ground stations
 CAM0_COMP = mavlink2.MAV_COMP_ID_CAMERA  # 100
 CAM1_COMP = mavlink2.MAV_COMP_ID_CAMERA2  # 101
+LOCAL_EXEC = sys.executable  # portable executable binary present on both Linux and macOS
 
 _RTSP_SDP = (
     b"v=0\r\n"
@@ -195,9 +196,20 @@ def _companion_scope(*camera_prims: str) -> str:
 
 
 def _clear_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Clear companion environment overrides so live tests use shipped pins and default host/codec behavior."""
+    """Clear companion environment overrides so unit tests start from a clean environment."""
     for var in ("NEXUS_COMPANION_REF", "NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST"):
         monkeypatch.delenv(var, raising=False)
+
+
+def _prepare_live_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prepare env for live ``mavp2p`` and ``mediamtx`` tests; on macOS keep a local ``NEXUS_COMPANION_REF``."""
+    for var in ("NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST"):
+        monkeypatch.delenv(var, raising=False)
+    if sys.platform == "darwin":
+        if not os.environ.get("NEXUS_COMPANION_REF"):
+            pytest.skip("set NEXUS_COMPANION_REF to a local mavp2p binary to run live companion tests on macOS")
+    else:
+        monkeypatch.delenv("NEXUS_COMPANION_REF", raising=False)
 
 
 def _vehicle_with_companion(tmp_path: Path, cameras: tuple[str, ...] = (), *, rate: float = 24.0) -> str:
@@ -418,7 +430,7 @@ def test_shipped_pin_resolves_mavp2p_and_mediamtx_and_passes_check(monkeypatch):
     [
         (f"https://example.invalid/mavp2p.tar.gz@{'a' * 64}", {}),
         (f"file:///tmp/mavp2p.tar.gz@{'b' * 64}", {"mediamtx": f"file:///tmp/mediamtx.tar.gz@{'c' * 64}"}),
-        ("/bin/true", {"mediamtx": "/bin/true"}),
+        (LOCAL_EXEC, {"mediamtx": LOCAL_EXEC}),
     ],
     ids=["https-url", "file-url-with-mediamtx", "local-binaries"],
 )
@@ -446,7 +458,7 @@ def test_check_pin_and_receipt_record_shipped_mediamtx_when_env_overrides_mavp2p
     )
     expected_mediamtx = shipped.artifacts[active_key]
 
-    override = PeerPin(ref="/bin/true", source="NEXUS_COMPANION_REF")
+    override = PeerPin(ref=LOCAL_EXEC, source="NEXUS_COMPANION_REF")
     checked = runner.check_pin(override)
     assert checked.artifacts["mediamtx"] == expected_mediamtx
 
@@ -460,7 +472,7 @@ def test_check_pin_and_receipt_record_shipped_mediamtx_when_env_overrides_mavp2p
         def alive(self) -> bool:
             return True
 
-    monkeypatch.setenv("NEXUS_COMPANION_REF", "/bin/true")
+    monkeypatch.setenv("NEXUS_COMPANION_REF", LOCAL_EXEC)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     vehicle = _vehicle_with_companion(tmp_path)
     launch = LaunchConfig.from_dict({"vehicle": vehicle, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": 1.0}})
@@ -476,7 +488,7 @@ def test_check_pin_and_receipt_record_shipped_mediamtx_when_env_overrides_mavp2p
         recorded = loop.settings["peers"]["companion"]
     finally:
         loop.close()
-    assert recorded["ref"] == "/bin/true"
+    assert recorded["ref"] == LOCAL_EXEC
     assert recorded["source"] == "NEXUS_COMPANION_REF"
     assert recorded["artifacts"]["mediamtx"] == expected_mediamtx
 
@@ -502,10 +514,10 @@ def test_relative_local_binary_override_resolves_to_absolute_path(tmp_path, monk
         ("https://example.invalid/mavp2p.tar.gz@notasha", {}),
         ("", {}),
         ("/no/such/binary/mavp2p", {}),
-        ("/bin/true", {"mediamtx": f"http://example.invalid/mediamtx.tar.gz@{'a' * 64}"}),
-        ("/bin/true", {"mediamtx": "https://example.invalid/mediamtx.tar.gz@short"}),
-        ("/bin/true", {"mediamtx": "/no/such/binary/mediamtx"}),
-        ("/bin/true", {"mediamtx_darwin_arm64": "https://example.invalid/mediamtx.tar.gz@short"}),
+        (LOCAL_EXEC, {"mediamtx": f"http://example.invalid/mediamtx.tar.gz@{'a' * 64}"}),
+        (LOCAL_EXEC, {"mediamtx": "https://example.invalid/mediamtx.tar.gz@short"}),
+        (LOCAL_EXEC, {"mediamtx": "/no/such/binary/mediamtx"}),
+        (LOCAL_EXEC, {"mediamtx_darwin_arm64": "https://example.invalid/mediamtx.tar.gz@short"}),
     ],
     ids=[
         "http-scheme",
@@ -552,10 +564,10 @@ def test_mediamtx_binary_falls_back_to_shipped_pin_when_env_overrides_mavp2p(tmp
     cached_bin.write_text("#!/bin/sh\n")
     cached_bin.chmod(0o755)
 
-    monkeypatch.setenv("NEXUS_COMPANION_REF", "/bin/true")
+    monkeypatch.setenv("NEXUS_COMPANION_REF", LOCAL_EXEC)
     override_pin = pins.resolve("companion")
-    assert override_pin == PeerPin(ref="/bin/true", source="NEXUS_COMPANION_REF", artifacts={})
-    assert runner.binary(override_pin) == Path("/bin/true")
+    assert override_pin == PeerPin(ref=LOCAL_EXEC, source="NEXUS_COMPANION_REF", artifacts={})
+    assert runner.binary(override_pin) == Path(os.path.abspath(LOCAL_EXEC))
     assert runner.mediamtx_binary(override_pin) == cached_bin
 
 
@@ -603,7 +615,7 @@ def test_stalled_fetch_times_out_and_releases_cache_lock(tmp_path, monkeypatch):
 
 def test_companion_ports_artifacts_command_and_validation(tmp_path):
     """``Companion`` numbers ports from its instance, keeps RTSP unproxied, and validates required args."""
-    pin = PeerPin(ref="/bin/true", source="test")
+    pin = PeerPin(ref=LOCAL_EXEC, source="test")
     peer = Companion(pin=pin, instance=2, log_dir=tmp_path, serial={"autopilot": "/dev/null"})
     assert peer.ports() == {
         "gcs": {"protocol": "tcp", "host": "0.0.0.0", "port": GCS_PORT + 2},
@@ -641,8 +653,9 @@ def test_companion_ports_artifacts_command_and_validation(tmp_path):
 
 @pytest.mark.usefixtures("warp_cpu")
 @pytest.mark.parametrize("rtf", [0.0, 2.0])
-def test_free_clock_rejects_non_unit_rtf_before_starting_peers(tmp_path, rtf):
+def test_free_clock_rejects_non_unit_rtf_before_starting_peers(tmp_path, monkeypatch, rtf):
     """Because ``Companion.clock == "free"``, builds at any real-time factor other than 1 fail before starting."""
+    monkeypatch.setenv("NEXUS_COMPANION_REF", LOCAL_EXEC)
     vehicle = _vehicle_with_companion(tmp_path)
     registry = nx.Registry({"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController})
     with pytest.raises(RunError, match="--rtf 1"):
@@ -996,12 +1009,15 @@ def test_companion_alive_and_artifacts_track_encoder_exit_between_frames(tmp_pat
     if _listening(GCS_PORT) or _listening(RTSP_PORT):
         pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
 
-    _clear_companion_env(monkeypatch)
+    _prepare_live_companion_env(monkeypatch)
     gate = tmp_path / "die_gate"
     bin_dir = tmp_path / "exit_bin"
     bin_dir.mkdir()
     script = bin_dir / "ffmpeg"
-    script.write_text(f"#!/bin/sh\nwhile [ ! -f {str(gate)!r} ]; do sleep 0.05; done\nexit 9\n")
+    script.write_text(
+        f'#!/bin/sh\ncase " $* " in *" -f null "*) exit 0 ;; esac\n'
+        f"while [ ! -f {str(gate)!r} ]; do sleep 0.05; done\nexit 9\n"
+    )
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
@@ -1188,7 +1204,7 @@ def test_odd_camera_dimensions_pad_for_yuv420p_and_advertise_encoded_size(tmp_pa
             pass
 
     monkeypatch.setattr(runner, "Encoder", _FakeEncoder)
-    pin = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
     peer = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, device="cpu")
     peer._advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
     try:
@@ -1251,7 +1267,7 @@ def test_companion_framerate_window_stabilizes_decimated_30hz_and_24hz_cadences(
             pass
 
     monkeypatch.setattr(runner, "Encoder", _FakeEncoder)
-    pin = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
     pixels = np.zeros((16, 16, 3), dtype=np.uint8)
 
     for target_hz, pattern in ((30.0, (0.032, 0.032, 0.036)), (24.0, (0.040, 0.044, 0.040, 0.044, 0.040))):
@@ -1273,7 +1289,7 @@ def test_companion_framerate_window_stabilizes_decimated_30hz_and_24hz_cadences(
 
 def test_encoder_put_snapshots_pixels_against_caller_mutation(tmp_path):
     """Mutating the caller's array right after ``Encoder.put`` never corrupts bytes written to ``ffmpeg``."""
-    gate, out_file, side = tmp_path / "gate", tmp_path / "bounds.bin", 256
+    gate, out_file, side = tmp_path / "gate", tmp_path / "bounds.bin", 512
     script = tmp_path / "check_snapshot.py"
     script.write_text(
         f"import os, sys, time\ngate, n = {str(gate)!r}, {side * side * 3}\n"
@@ -1296,10 +1312,18 @@ def test_encoder_put_snapshots_pixels_against_caller_mutation(tmp_path):
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and (not out_file.exists() or out_file.stat().st_size < 2):
             time.sleep(0.02)
-        encoder.put(np.full((side, side, 3), 2, dtype=np.uint8))  # blocks feeder in pipe write
-        time.sleep(0.05)
+        # Frame 2 (768 KiB) blocks the feeder inside the pipe write; wait until `_feed` pops it from `_slot`.
+        encoder.put(np.full((side, side, 3), 2, dtype=np.uint8))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with encoder._ready:
+                if encoder._slot is None:
+                    break
+            time.sleep(0.005)
         reused = np.full((side, side, 3), 42, dtype=np.uint8)
         encoder.put(reused)
+        with encoder._ready:
+            assert encoder._slot is not None
         reused.fill(99)
         gate.touch()
         deadline = time.monotonic() + 5.0
@@ -1312,21 +1336,36 @@ def test_encoder_put_snapshots_pixels_against_caller_mutation(tmp_path):
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp_path, monkeypatch):
-    """Wired cameras check codec and ``ffmpeg`` at init before peers start; router-only skips ``ffmpeg``."""
+    """Wired cameras check codec, ``ffmpeg``, and encoder support at init; router-only skips ``ffmpeg``."""
     _clear_companion_env(monkeypatch)
-    pin = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
+    wired = {"pin": pin, "instance": 0, "log_dir": tmp_path, "serial": {"autopilot": "/dev/null"}, "device": "cpu"}
 
+    # Router-only vehicle constructs cleanly without ffmpeg; wired cameras fail eagerly on missing ffmpeg or bad codec.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
     router_only = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, device="cpu")
     assert router_only._components == {}
 
-    wired = {"pin": pin, "instance": 0, "log_dir": tmp_path, "serial": {"autopilot": "/dev/null"}, "device": "cpu"}
     with pytest.raises(RuntimeError, match="ffmpeg"):
         Companion(**wired, inputs={"camera": ("cam0",)})
     monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "bogus")
     with pytest.raises(ValueError, match="unsupported encoder codec"):
         Companion(**wired, inputs={"camera": ("cam0",)})
     monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
+
+    # Even with ffmpeg present, an unavailable explicit encoder fails eagerly before any peer starts.
+    fail_dir = tmp_path / "no_vt_bin"
+    fail_dir.mkdir()
+    fail_ff = fail_dir / "ffmpeg"
+    fail_ff.write_text("#!/bin/sh\nexit 1\n")
+    fail_ff.chmod(0o755)
+    monkeypatch.undo()
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setenv("PATH", f"{fail_dir}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(RuntimeError, match="h264_videotoolbox"):
+        Companion(**wired, inputs={"camera": ("cam0",)}, codec="h264_videotoolbox")
 
     started: list[bool] = []
 
@@ -1335,7 +1374,8 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
             started.append(True)
             super().start()
 
-    monkeypatch.setenv("NEXUS_COMPANION_REF", "/bin/true")
+    monkeypatch.setenv("NEXUS_COMPANION_REF", LOCAL_EXEC)
+    monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "h264_videotoolbox")
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     launch = LaunchConfig.from_dict(
         {
@@ -1347,16 +1387,31 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     reg = nx.Registry(
         {"NexusPx4SitlAPI": _GuardedAutopilot, "NexusPx4API_1": _StandInController, "NexusCameraAPI": _StandInCamera}
     )
-    with pytest.raises(RuntimeError, match="ffmpeg"):
+    with pytest.raises(RuntimeError, match="h264_videotoolbox"):
         launch_builder.build_from_launch(launch, components=reg, run_dir=tmp_path / "run")
     assert started == []
 
 
-def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_path, monkeypatch):
-    """Unicode camera mounts percent-encode across ``Advertiser.uri``, ``DESCRIBE``, and ``Encoder`` URLs."""
+@pytest.mark.parametrize(
+    "mount",
+    ["caméra", "机身前方高清可见光防抖云台摄像头"],
+    ids=["accented", "long-multibyte"],
+)
+def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_path, monkeypatch, mount):
+    """Unicode and long mounts map to one bounded path across ``Advertiser``, ``DESCRIBE``, and ``Encoder``."""
     monkeypatch.delenv("NEXUS_COMPANION_HOST", raising=False)
     monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+    uri_host_calls: list[int] = []
+    real_uri_host = camera_mod.uri_host
+
+    def _spy_uri_host(ports):
+        uri_host_calls.append(1)
+        return real_uri_host(ports)
+
+    monkeypatch.setattr(camera_mod, "uri_host", _spy_uri_host)
     requests: list[bytes] = []
+    expected_path = camera_mod.rtsp_path(mount)
+    assert expected_path.isascii() and len(expected_path) <= camera_mod.MAX_RTSP_PATH_BYTES
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
@@ -1372,12 +1427,13 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
 
         thread = threading.Thread(target=_serve, daemon=True)
         thread.start()
-        assert camera_mod._rtsp_stream_ready(rtsp_port, "caméra") is True
+        assert camera_mod._rtsp_stream_ready(rtsp_port, mount) is True
 
         advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=rtsp_port)
-        cam = advertiser.add("caméra", 320, 240)
-        expected_uri = f"rtsp://127.0.0.1:{rtsp_port}/cam%C3%A9ra"
-        assert advertiser.uri(cam) == expected_uri
+        cam = advertiser.add(mount, 320, 240)
+        expected_uri = f"rtsp://127.0.0.1:{rtsp_port}/{expected_path}"
+        assert advertiser.uri(cam) == expected_uri and len(expected_uri.encode("ascii")) <= 160
+        uri_host_calls.clear()
         advertiser.start()
         try:
             ap = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
@@ -1392,8 +1448,9 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
             advertiser.stop()
         thread.join(timeout=5.0)
 
-    assert len(replies) == 1 and replies[0].uri == expected_uri
+    assert len(replies) == 1 and replies[0].uri == expected_uri and len(replies[0].uri.encode("ascii")) <= 160
     assert replies[0].flags == mavlink2.VIDEO_STREAM_STATUS_FLAGS_RUNNING
+    assert len(uri_host_calls) == 1
     assert all(req.startswith(f"DESCRIBE {expected_uri} RTSP/1.0\r\n".encode("ascii")) for req in requests)
 
     seen_argv: list[list[str]] = []
@@ -1406,21 +1463,75 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
             pass
 
     monkeypatch.setattr(runner, "Encoder", _SpyEncoder)
-    pin = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
+    pin = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
     peer = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, device="cpu")
     peer._advertiser = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT)
     try:
-        peer.take("camera", "caméra", nx.Image(0.0, np.zeros((16, 16, 3), dtype=np.uint8)))
+        peer.take("camera", mount, nx.Image(0.0, np.zeros((16, 16, 3), dtype=np.uint8)))
     finally:
         peer._advertiser.stop()
-    assert seen_argv and seen_argv[0][-1] == f"rtsp://127.0.0.1:{RTSP_PORT}/cam%C3%A9ra"
+    assert seen_argv and seen_argv[0][-1] == f"rtsp://127.0.0.1:{RTSP_PORT}/{expected_path}"
+
+    # An overly long advertise_host raises ValueError rather than truncating silently on MAVLink.
+    long_adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host="a" * 160)
+    try:
+        long_cam = long_adv.add("cam0", 320, 240)
+        with pytest.raises(ValueError, match="160-byte"):
+            long_adv.uri(long_cam)
+    finally:
+        long_adv.stop()
 
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_companion_fake_wires_into_sim_without_external_binaries(tmp_path, monkeypatch):
-    """``CompanionFake`` runs in ``nx.Sim`` at ``rtf=0``, records frames, and exchanges optional serial heartbeats."""
+    """``CompanionFake`` runs in ``nx.Sim`` at ``rtf=0``, snapshots frames, and filters serial heartbeats."""
     assert CompanionFake is CompanionFakeFromModule and isinstance(CompanionFake(), nx.Peer)
     assert (CompanionFake.name, CompanionFake.clock) == ("companion", "on_request")
+
+    # Frame snapshotting protects recorded frames against caller buffer mutation.
+    unit_fake = CompanionFake()
+    buf = np.full((4, 4, 3), 77, dtype=np.uint8)
+    unit_fake.take("camera", "cam0", nx.Image(1.0, buf))
+    unit_fake.take("raw", "cam0", buf)
+    buf.fill(11)
+    assert int(unit_fake.last[("camera", "cam0")].pixels.min()) == 77
+    assert int(unit_fake.last[("raw", "cam0")].min()) == 77
+
+    # Serial heartbeat responder is idempotent on start and ignores non-autopilot heartbeats (component 191).
+    serial_link = SerialLink("test-fake-hb-filter", link_name="autopilot")
+    hb_fake = CompanionFake(serial={"autopilot": serial_link.ends[0]}, heartbeat=True)
+    try:
+        hb_fake.start()
+        first_thread = hb_fake._thread
+        hb_fake.start()
+        assert hb_fake._thread is first_thread
+        fd = os.open(serial_link.ends[1], os.O_RDWR | os.O_NOCTTY)
+        try:
+            tty.setraw(fd)
+            stray = mavlink2.MAVLink(None, srcSystem=1, srcComponent=191)
+            ap = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
+            os.write(
+                fd,
+                stray.heartbeat_encode(
+                    mavlink2.MAV_TYPE_ONBOARD_CONTROLLER, mavlink2.MAV_AUTOPILOT_GENERIC, 0, 0, 0
+                ).pack(stray),
+            )
+            time.sleep(0.15)
+            assert hb_fake.heartbeats == 0
+            os.write(
+                fd,
+                ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap),
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and hb_fake.heartbeats == 0:
+                time.sleep(0.02)
+            assert hb_fake.heartbeats == 1
+        finally:
+            os.close(fd)
+    finally:
+        hb_fake.stop()
+        serial_link.stop()
+
     _clear_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     monkeypatch.setattr(shutil, "which", lambda _name: None)
@@ -1459,14 +1570,29 @@ def test_companion_fake_wires_into_sim_without_external_binaries(tmp_path, monke
 
 
 def test_darwin_arm64_pin_resolution_selects_mediamtx_and_guides_local_mavp2p(tmp_path, monkeypatch):
-    """On macOS arm64, Linux ``mavp2p`` archives fail with guidance and the peer picks ``mediamtx_darwin_arm64``."""
+    """Platform-aware pin validation handles inactive local paths and rejects Linux archives on macOS."""
     _clear_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path))
+
+    # On Linux, an inactive macOS local path in mediamtx_darwin_arm64 needs no file on disk.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    shipped = pins.resolve("companion")
+    assert shipped is not None
+    shared_catalog_pin = PeerPin(
+        ref=LOCAL_EXEC,
+        source="shared-catalog",
+        artifacts={
+            "mediamtx": shipped.artifacts["mediamtx"],
+            "mediamtx_darwin_arm64": "/opt/homebrew/bin/mediamtx",
+        },
+    )
+    assert runner.check_pin(shared_catalog_pin) is shared_catalog_pin
+
+    # Switch to macOS arm64.
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "machine", lambda: "arm64")
 
-    shipped = pins.resolve("companion")
-    assert shipped is not None
     darwin_mediamtx = shipped.artifacts["mediamtx_darwin_arm64"]
     cached_darwin = tmp_path / "companion" / darwin_mediamtx.rpartition("@")[2] / "mediamtx"
     cached_darwin.parent.mkdir(parents=True)
@@ -1478,21 +1604,30 @@ def test_darwin_arm64_pin_resolution_selects_mediamtx_and_guides_local_mavp2p(tm
     with pytest.raises(ValueError, match="NEXUS_COMPANION_REF"):
         runner.binary(shipped)
 
-    local_override = PeerPin(ref="/bin/true", source="NEXUS_COMPANION_REF")
+    # Linux-only mediamtx archive without mediamtx_darwin_arm64 fails with guidance on macOS.
+    linux_only_mtx = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": shipped.artifacts["mediamtx"]})
+    with pytest.raises(ValueError, match="mediamtx_darwin_arm64"):
+        runner.check_pin(linux_only_mtx)
+    with pytest.raises(ValueError, match="mediamtx_darwin_arm64"):
+        runner.mediamtx_binary(linux_only_mtx)
+
+    local_override = PeerPin(ref=LOCAL_EXEC, source="NEXUS_COMPANION_REF")
     checked = runner.check_pin(local_override)
     assert checked.artifacts["mediamtx"] == darwin_mediamtx
     assert runner.mediamtx_binary(local_override) == cached_darwin
     assert runner.mediamtx_binary(checked) == cached_darwin
 
-    both = PeerPin(ref="/bin/true", source="test", artifacts=shipped.artifacts)
+    both = PeerPin(ref=LOCAL_EXEC, source="test", artifacts=shipped.artifacts)
     assert runner.check_pin(both) is both and runner.mediamtx_binary(both) == cached_darwin
 
-    explicit = PeerPin(ref="/bin/true", source="test", artifacts={"mediamtx": "/bin/true"})
-    assert runner.check_pin(explicit) is explicit and runner.mediamtx_binary(explicit) == Path("/bin/true")
+    explicit = PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC})
+    assert runner.check_pin(explicit) is explicit and runner.mediamtx_binary(explicit) == Path(
+        os.path.abspath(LOCAL_EXEC)
+    )
 
 
 def test_darwin_select_codec_and_videotoolbox_encoder_command(tmp_path, monkeypatch):
-    """On macOS, ``select_codec`` probes ``h264_videotoolbox`` with ``libx264`` fallback and builds valid flags."""
+    """On macOS, ``select_codec("cpu")`` and ``Companion.from_usd`` auto-select ``h264_videotoolbox``."""
     _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -1501,19 +1636,34 @@ def test_darwin_select_codec_and_videotoolbox_encoder_command(tmp_path, monkeypa
     idx = vt_cmd.index("-c:v")
     assert vt_cmd[idx : idx + 6] == ["-c:v", "h264_videotoolbox", "-realtime", "1", "-profile:v", "baseline"]
 
-    assert select_codec("cpu") == "libx264"
-    monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "h264_videotoolbox")
-    assert select_codec("cpu") == "h264_videotoolbox"
-    monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
-
     for name, exit_code, expected in (("vt_ok", 0, "h264_videotoolbox"), ("vt_fail", 1, "libx264")):
         bin_dir = tmp_path / name
         bin_dir.mkdir()
         ff = bin_dir / "ffmpeg"
-        ff.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+        ff.write_text(f'#!/bin/sh\ncase " $* " in *" h264_videotoolbox "*) exit {exit_code} ;; esac\nexit 0\n')
         ff.chmod(0o755)
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        assert select_codec("cpu") == expected
         assert select_codec(None) == expected
+
+        ctx = nx.BuildContext(
+            pin=PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC}),
+            run_instance=0,
+            run_dir=tmp_path / f"run_{name}",
+            serial={"autopilot": "/dev/null"},
+            inputs={"camera": ("/vehicle/body/Cam0",)},
+            device="cpu",
+        )
+        peer = Companion.from_usd(ctx, {})
+        assert peer._resolve_codec() == expected
+
+    # Explicit codec and env overrides still force libx264 on macOS even when VideoToolbox succeeds.
+    ok_dir = tmp_path / "vt_ok"
+    monkeypatch.setenv("PATH", f"{ok_dir}{os.pathsep}{os.environ['PATH']}")
+    assert select_codec("cpu", preferred="libx264") == "libx264"
+    monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "libx264")
+    assert select_codec("cpu") == "libx264"
+    monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
 
 
 def test_darwin_local_addresses_parses_lsof_and_falls_back_when_missing(monkeypatch):
@@ -1554,7 +1704,7 @@ def test_live_companion_bridges_gcs_faults_udp_push_cameras_and_unproxied_rtsp(t
     if _listening(GCS_PORT) or _listening(RTSP_PORT):
         pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
 
-    _clear_companion_env(monkeypatch)
+    _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0", "Cam1"))
     registry = nx.Registry(
@@ -1652,7 +1802,7 @@ def test_live_companion_bumps_instance_when_base_port_is_busy(tmp_path, monkeypa
     if _listening(GCS_PORT) or _listening(GCS_PORT + 1) or _listening(RTSP_PORT + 1):
         pytest.skip("companion instance 0 or 1 ports are busy on this machine")
 
-    _clear_companion_env(monkeypatch)
+    _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     vehicle = _vehicle_with_companion(tmp_path)
     registry = nx.Registry({"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController})
@@ -1696,7 +1846,7 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
     if _listening(GCS_PORT) or _listening(RTSP_PORT):
         pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
 
-    _clear_companion_env(monkeypatch)
+    _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
 
     # Verify 1920x1080 encoding succeeds without a hardcoded H.264 level cap.

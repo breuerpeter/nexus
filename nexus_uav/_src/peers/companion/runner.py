@@ -46,9 +46,11 @@ from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
 from . import GCS_PORT, RTSP_PORT
 from .camera import (
     COMPONENT,
+    ENCODER_ENV,
     Advertiser,
     Camera,
     Encoder,
+    _encoder_available,
     encoded_dimensions,
     encoder_command,
     end_process,
@@ -99,7 +101,7 @@ def _is_archive_ref(ref: str) -> bool:
     return "@" in ref and not ref.startswith(("/", "./", "../", "~"))
 
 
-def _check_ref(ref: str, source: str, program: str) -> None:
+def _check_ref(ref: str, source: str, program: str, *, require_local: bool = True) -> None:
     """Check one binary pin: ``<URL>@<sha256>`` on ``https://`` or ``file://``, or an executable path."""
     if _is_archive_ref(ref):
         url, _, sha = ref.rpartition("@")
@@ -109,8 +111,14 @@ def _check_ref(ref: str, source: str, program: str) -> None:
                 f"{', '.join(f'{s}://' for s in _SCHEMES)}"
             )
         return
+    if not ref:
+        raise ValueError(
+            f"{source}: the {program} pin {ref!r} is neither <URL>@<sha256> nor an executable {program} binary"
+        )
+    if not require_local:
+        return
     path = Path(ref).expanduser()
-    if not ref or not path.is_file() or not os.access(path, os.X_OK):
+    if not path.is_file() or not os.access(path, os.X_OK):
         raise ValueError(
             f"{source}: the {program} pin {ref!r} is neither <URL>@<sha256> nor an executable {program} binary"
         )
@@ -134,30 +142,54 @@ def _check_platform_mavp2p(ref: str, source: str) -> None:
         )
 
 
+def _check_platform_mediamtx(ref: str, source: str) -> None:
+    """Reject Linux ``mediamtx`` release archives on macOS with instructions for a macOS pin or local binary."""
+    if sys.platform != "darwin" or not _is_archive_ref(ref):
+        return
+    url, _, _ = ref.rpartition("@")
+    if "_linux_" in urlparse(url).path:
+        raise ValueError(
+            f"{source}: mediamtx archive {ref!r} targets Linux and cannot run on macOS; set "
+            f"{MEDIAMTX_DARWIN_ARM64_ARTIFACT} or a local macOS mediamtx binary in the pin file"
+        )
+
+
+def _selected_mediamtx_key(artifacts: Mapping[str, str]) -> str | None:
+    """Return the key in ``artifacts`` that provides ``mediamtx`` on the active platform, or ``None``."""
+    if _is_darwin_arm64():
+        if MEDIAMTX_DARWIN_ARM64_ARTIFACT in artifacts:
+            return MEDIAMTX_DARWIN_ARM64_ARTIFACT
+        if MEDIAMTX_ARTIFACT in artifacts:
+            return MEDIAMTX_ARTIFACT
+        return None
+    return MEDIAMTX_ARTIFACT if MEDIAMTX_ARTIFACT in artifacts else None
+
+
 def check_pin(pin: PeerPin) -> PeerPin:
     """Check the companion pin's ``mavp2p`` reference and resolve the effective ``mediamtx`` artifact pin.
 
-    Validates any ``mediamtx`` and ``mediamtx_darwin_arm64`` artifact entries present in ``pin.artifacts``.
+    Validates the active platform's ``mediamtx`` artifact (syntax, local executability, and OS compatibility) and
+    checks archive syntax on inactive platform entries without requiring inactive local paths to exist on disk.
     When the active platform's ``mediamtx`` entry is missing (for example, when ``NEXUS_COMPANION_REF`` overrides
     only ``mavp2p``), fills ``mediamtx`` from the shipped ``pin.ref`` so the run receipt records both effective
     binaries.
 
     Raises:
-        ValueError: A reference has an invalid format, points to no executable file, or targets a Linux
-            ``mavp2p`` archive on macOS.
+        ValueError: A reference has an invalid format, points to no executable file on the active platform, or
+            targets a Linux ``mavp2p`` or ``mediamtx`` archive on macOS.
     """
     _check_ref(pin.ref, pin.source, "mavp2p")
     _check_platform_mavp2p(pin.ref, pin.source)
+    active_key = _selected_mediamtx_key(pin.artifacts)
     for key in (MEDIAMTX_ARTIFACT, MEDIAMTX_DARWIN_ARM64_ARTIFACT):
         if (artifact := pin.artifacts.get(key)) is not None:
-            _check_ref(artifact, pin.source, key)
-    has_active = MEDIAMTX_ARTIFACT in pin.artifacts or (
-        _is_darwin_arm64() and MEDIAMTX_DARWIN_ARM64_ARTIFACT in pin.artifacts
-    )
-    if not has_active:
+            _check_ref(artifact, pin.source, key, require_local=key == active_key)
+    if active_key is None:
         shipped = _shipped_mediamtx()
         _check_ref(shipped, str(_PIN_FILE), MEDIAMTX_ARTIFACT)
+        _check_platform_mediamtx(shipped, str(_PIN_FILE))
         return pin.model_copy(update={"artifacts": {**pin.artifacts, MEDIAMTX_ARTIFACT: shipped}})
+    _check_platform_mediamtx(pin.artifacts[active_key], pin.source)
     return pin
 
 
@@ -261,6 +293,11 @@ class Companion:
             self._resolved_codec = select_codec(device, preferred=codec)
             if shutil.which("ffmpeg") is None:
                 raise RuntimeError("ffmpeg not found on PATH; install ffmpeg to stream companion cameras")
+            if not _encoder_available(self._resolved_codec):
+                raise RuntimeError(
+                    f"ffmpeg on PATH cannot encode with {self._resolved_codec!r}; install an ffmpeg build "
+                    f"supporting {self._resolved_codec!r} or set {ENCODER_ENV} to another supported codec"
+                )
         elif codec is not None:
             select_codec(device, preferred=codec)
         self.pin = pin
@@ -460,7 +497,9 @@ def _mediamtx_ref(pin: PeerPin) -> str:
 
 def mediamtx_binary(pin: PeerPin, *, cache: Path | None = None) -> Path:
     """Resolve the ``mediamtx`` binary from ``pin.artifacts``, falling back to the shipped ``pin.ref`` entry."""
-    return _binary(_mediamtx_ref(pin), MEDIAMTX_ARTIFACT, cache=cache)
+    ref = _mediamtx_ref(pin)
+    _check_platform_mediamtx(ref, pin.source)
+    return _binary(ref, MEDIAMTX_ARTIFACT, cache=cache)
 
 
 def prepare(pin: PeerPin | None = None, *, cache: Path | None = None) -> tuple[Path, Path]:

@@ -44,9 +44,11 @@ the full flight stack.
 
 ## Installation
 
-The framework requires **Python 3.12** and **Linux**. It runs on a **CUDA-capable GPU** and, without
-one, on the CPU. GPU runs need a Turing-architecture or newer GPU with an NVIDIA R580-series or
-newer driver, as required by Warp 1.18 and later. It ships on PyPI. Install it with `uv`, which
+The framework requires **Python 3.12** on **Linux `x86_64`**, or headless CPU on **macOS `arm64`**.
+Linux runs use a **CUDA-capable GPU** when available and fall back to CPU. GPU runs and the `rtx`
+extra require Linux `x86_64` with a Turing-architecture or newer GPU and an NVIDIA R580-series or
+newer driver, as required by Warp 1.18 and later. On macOS, the `companion` peer needs a local
+`mavp2p` binary through `NEXUS_COMPANION_REF`. It ships on PyPI. Install it with `uv`, which
 fetches Python 3.12 if the machine lacks it.
 If you don't have `uv`, [install it](https://docs.astral.sh/uv/getting-started/installation/) first:
 

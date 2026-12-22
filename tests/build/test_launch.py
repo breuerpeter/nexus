@@ -799,14 +799,16 @@ def test_build_context_device_resolves_auto_cfg_override_and_required(tmp_path, 
     loop = L.build_from_launch(lc, components=sv.components(StandInPeerAPI=_SpyPeer), run_dir=tmp_path / "run_auto")
     loop.close()
 
-    # Case 2: explicit cfg force_cpu=True overrides CUDA detection to "cpu".
+    # Case 2: explicit cfg force_cpu=True overrides CUDA detection to "cpu" in context and receipt.
     monkeypatch.setattr(wp, "is_cuda_available", lambda: True)
     cfg_cpu = build_scenario()
     cfg_cpu["physics"]["force_cpu"] = True
     loop = L.build_from_launch(
         lc, cfg=cfg_cpu, components=sv.components(StandInPeerAPI=_SpyPeer), run_dir=tmp_path / "run_cfg"
     )
+    receipt_device = loop.settings["runtime"]["device"]
     loop.close()
+    assert receipt_device == "cpu"
 
     # Case 3: required() resolves "cuda" when CUDA is available and force_cpu is False, else "cpu".
     cam_dir = tmp_path / "cam"

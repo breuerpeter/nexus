@@ -257,6 +257,11 @@ def build_from_launch(
         claim = instance.claim_instance(spec.cls for spec in declared) if declared else None
         run_instance = claim.instance if claim is not None else 0
         resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
+        effective_device = _effective_device(cfg)
+        if resolved.tested_config.runtime.device != effective_device:
+            resolved.tested_config.runtime = resolved.tested_config.runtime.model_copy(
+                update={"device": effective_device}
+            )
         base_ctx = BuildContext(
             stage=stage,
             run_instance=run_instance,
@@ -268,7 +273,7 @@ def build_from_launch(
             vehicle_file=usd,
             scene_file=resolved.scene_usd_path,
             scene_start=resolved.tested_config.scene_start,
-            device=_effective_device(cfg),
+            device=effective_device,
         )
         resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
         resolved.tested_config.disabled_peers = disabled_names

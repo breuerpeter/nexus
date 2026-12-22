@@ -8,6 +8,7 @@ vehicle wiring, serial links, and camera frame delivery at any real-time factor 
 from __future__ import annotations
 
 import collections
+import dataclasses
 import os
 import select
 import threading
@@ -16,11 +17,23 @@ import tty
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
+
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.ports import PortMap
 
 if TYPE_CHECKING:
     from nexus_uav._src.peers.pins import PeerPin
+
+
+def _snapshot(value: Any) -> Any:
+    """Copy mutable pixel buffers so producer reuse never mutates recorded frames."""
+    if isinstance(value, np.ndarray):
+        return np.array(value, copy=True)
+    pixels = getattr(value, "pixels", None)
+    if isinstance(pixels, np.ndarray) and dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.replace(value, pixels=np.array(pixels, copy=True))
+    return value
 
 
 class CompanionFake:
@@ -105,7 +118,9 @@ class CompanionFake:
         return PortMap(missing={"gcs": reason, "rtsp": reason})
 
     def start(self) -> None:
-        """Mark the fake running and optionally start the serial MAVLink heartbeat responder."""
+        """Mark the fake running and optionally start the serial MAVLink heartbeat responder. Idempotent."""
+        if self._up:
+            return
         self._stop.clear()
         if self._heartbeat and self.serial_end:
             try:
@@ -143,10 +158,10 @@ class CompanionFake:
         return self._up and (self._thread is None or self._thread.is_alive())
 
     def take(self, signal: str, writer: str, value: Any) -> None:
-        """Record one delivered input sample without starting an encoder."""
+        """Record a snapshot of one delivered input sample without starting an encoder."""
         key = (signal, writer)
         self.received[key] += 1
-        self.last[key] = value
+        self.last[key] = _snapshot(value)
 
     def _serve_serial(self, fd: int, mavlink: Any) -> None:
         try:
@@ -162,7 +177,12 @@ class CompanionFake:
                 if not select.select([fd], [], [], 0.05)[0]:
                     continue
                 for msg in mav.parse_buffer(os.read(fd, 65536)) or []:
-                    if msg.get_type() == "HEARTBEAT" and msg.autopilot != mavlink.MAV_AUTOPILOT_INVALID:
+                    if (
+                        msg.get_type() == "HEARTBEAT"
+                        and msg.get_srcComponent() == mavlink.MAV_COMP_ID_AUTOPILOT1
+                        and msg.autopilot != mavlink.MAV_AUTOPILOT_INVALID
+                        and msg.type != mavlink.MAV_TYPE_GCS
+                    ):
                         self.heartbeats += 1
         except OSError:
             pass
