@@ -53,7 +53,7 @@ code.
 
 A row's entity path names who wrote it. It has three parts, in this order:
 
-1. The process: `sim`, or the name of a peer's folder under `nexus_uav/_src/peers/`.
+1. The process: `sim`, the name of a peer's folder under `nexus_uav/_src/peers/`, or `real` for the source flight ULog appended by `nexus_uav.px4.replay`.
 2. The component's role folder, as the source tree names it: `vehicle/sensors`,
    `vehicle/controllers` or `guidance`.
 3. The instance: the name of the prim that declares it, in lower case. A component a script builds

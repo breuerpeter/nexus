@@ -601,19 +601,29 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     from tests.usd import sensor_vehicle as sv
 
     recorded = []
+    events = []
 
     class FakeSink:
+        def __init__(self):
+            self.closed = False
+
         def record_peers(self, peers):
+            assert self.closed, "record_peers must run only after Sim.__exit__ closes the recording"
+            events.append("record")
             recorded.extend(peers)
 
     class FakeRun:
         def __init__(self, vehicle, **keywords):
-            self._orch = types.SimpleNamespace(sink=FakeSink())
+            self._sink = FakeSink()
+            self._orch = types.SimpleNamespace(sink=self._sink)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
+            if hasattr(self, "_sink"):
+                self._sink.closed = True
+            events.append("exit")
             return False
 
         def start(self):
@@ -632,16 +642,21 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
 
     out = replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
     assert out == {"rrd": str(tmp_path / "replay.rrd")}
+    assert events == ["exit", "record"]
     assert len(recorded) == 1
     assert isinstance(recorded[0], module.SourceLogRecord)
     assert recorded[0]._ulog == str(ulog)
 
     # log=False and omitted log are no-ops even when the run carries a recording-capable sink.
     recorded.clear()
+    events.clear()
     assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=False) == {"rrd": str(tmp_path / "replay.rrd")}
     assert recorded == []
+    assert events == ["exit"]
+    events.clear()
     assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4)) == {"rrd": str(tmp_path / "replay.rrd")}
     assert recorded == []
+    assert events == ["exit"]
 
     # Failed Sim.__enter__ before Sim sets _orch propagates cleanly without error masking or record_peers calls.
     class EnterFailsRun:
@@ -660,6 +675,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     assert recorded == []
 
     monkeypatch.setattr(api, "Sim", FakeRun)
+    events.clear()
 
     def _boom(*args, **kwargs):
         raise RunError("stopped early")
@@ -667,6 +683,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     monkeypatch.setattr(module, "fly", _boom)
     with pytest.raises(RunError, match="stopped early"):
         replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+    assert events == ["exit", "record"]
     assert len(recorded) == 1
     assert recorded[0]._ulog == str(ulog)
 
