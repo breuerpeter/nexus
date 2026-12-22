@@ -1347,7 +1347,7 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     router_only = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, device="cpu")
     assert router_only._components == {}
 
-    with pytest.raises(RuntimeError, match="ffmpeg"):
+    with pytest.raises(RunError, match="ffmpeg"):
         Companion(**wired, inputs={"camera": ("cam0",)})
     monkeypatch.setenv("NEXUS_COMPANION_ENCODER", "bogus")
     with pytest.raises(ValueError, match="unsupported encoder codec"):
@@ -1364,7 +1364,7 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
     monkeypatch.setenv("PATH", f"{fail_dir}{os.pathsep}{os.environ['PATH']}")
-    with pytest.raises(RuntimeError, match="h264_videotoolbox"):
+    with pytest.raises(RunError, match="h264_videotoolbox"):
         Companion(**wired, inputs={"camera": ("cam0",)}, codec="h264_videotoolbox")
 
     started: list[bool] = []
@@ -1387,17 +1387,23 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     reg = nx.Registry(
         {"NexusPx4SitlAPI": _GuardedAutopilot, "NexusPx4API_1": _StandInController, "NexusCameraAPI": _StandInCamera}
     )
-    with pytest.raises(RuntimeError, match="h264_videotoolbox"):
+    with pytest.raises(RunError, match="h264_videotoolbox"):
         launch_builder.build_from_launch(launch, components=reg, run_dir=tmp_path / "run")
     assert started == []
 
 
 @pytest.mark.parametrize(
-    "mount",
-    ["caméra", "机身前方高清可见光防抖云台摄像头"],
+    ("mount", "expected_path"),
+    [
+        ("caméra", "cam%C3%A9ra"),
+        (
+            "机身前方高清可见光防抖云台摄像头",
+            f"cam-{hashlib.sha256('机身前方高清可见光防抖云台摄像头'.encode()).hexdigest()[:16]}",
+        ),
+    ],
     ids=["accented", "long-multibyte"],
 )
-def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_path, monkeypatch, mount):
+def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_path, monkeypatch, mount, expected_path):
     """Unicode and long mounts map to one bounded path across ``Advertiser``, ``DESCRIBE``, and ``Encoder``."""
     monkeypatch.delenv("NEXUS_COMPANION_HOST", raising=False)
     monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
@@ -1410,8 +1416,10 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
 
     monkeypatch.setattr(camera_mod, "uri_host", _spy_uri_host)
     requests: list[bytes] = []
-    expected_path = camera_mod.rtsp_path(mount)
+    assert camera_mod.rtsp_path(mount) == expected_path
     assert expected_path.isascii() and len(expected_path) <= camera_mod.MAX_RTSP_PATH_BYTES
+    other_long = camera_mod.rtsp_path("机身下方高清可见光防抖云台摄像头")
+    assert other_long.isascii() and len(other_long) <= camera_mod.MAX_RTSP_PATH_BYTES and other_long != expected_path
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
@@ -1472,14 +1480,60 @@ def test_unicode_camera_mount_is_percent_encoded_across_rtsp_and_mavlink(tmp_pat
         peer._advertiser.stop()
     assert seen_argv and seen_argv[0][-1] == f"rtsp://127.0.0.1:{RTSP_PORT}/{expected_path}"
 
-    # An overly long advertise_host raises ValueError rather than truncating silently on MAVLink.
-    long_adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host="a" * 160)
+
+def test_advertiser_denies_oversize_uri_without_crashing_and_validates_host(tmp_path):
+    """An oversize stream URI replies ``MAV_RESULT_DENIED`` without killing ``Advertiser``, and bad hosts fail early."""
+    with pytest.raises(ValueError, match="160-byte"):
+        Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host="a" * 160)
+    with pytest.raises(ValueError, match="160-byte"):
+        Companion(
+            pin=PeerPin(ref=LOCAL_EXEC, source="test", artifacts={"mediamtx": LOCAL_EXEC}),
+            instance=0,
+            log_dir=tmp_path,
+            serial={"autopilot": "/dev/null"},
+            advertise_host="a" * 160,
+        )
+
+    # 80-byte host + 8-char Chinese mount (72-byte encoded path) exceeds 160 bytes, while "cam0" fits.
+    host_80 = "a" * 80
+    advertiser = Advertiser(
+        gcs_port=GCS_PORT,
+        rtsp_port=RTSP_PORT,
+        advertise_host=host_80,
+        stream_ready=lambda _port, _mount: True,
+    )
+    advertiser.add("机身前方高清可见", 320, 240)
+    advertiser.add("cam0", 320, 240)
+    advertiser.start()
     try:
-        long_cam = long_adv.add("cam0", 320, 240)
-        with pytest.raises(ValueError, match="160-byte"):
-            long_adv.uri(long_cam)
+        ap = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
+        gcs = mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+        beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+        req_long = gcs.command_long_encode(
+            1, CAM0_COMP, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION,
+            0, 0, 0, 0, 0, 0,
+        ).pack(gcs)  # fmt: skip
+        req_short = gcs.command_long_encode(
+            1, CAM1_COMP, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mavlink2.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION,
+            0, 0, 0, 0, 0, 0,
+        ).pack(gcs)  # fmt: skip
+        denied_replies = _send_and_collect(
+            advertiser, [beat, req_long], want_types={"COMMAND_ACK", "VIDEO_STREAM_INFORMATION"}, expected=1
+        )
+        still_alive = advertiser.alive()
+        ok_replies = _send_and_collect(
+            advertiser, [req_short], want_types={"COMMAND_ACK", "VIDEO_STREAM_INFORMATION"}, expected=2
+        )
     finally:
-        long_adv.stop()
+        advertiser.stop()
+
+    assert still_alive is True
+    assert [m.get_type() for m in denied_replies] == ["COMMAND_ACK"]
+    assert denied_replies[0].result == mavlink2.MAV_RESULT_DENIED
+    acks = [m for m in ok_replies if m.get_type() == "COMMAND_ACK"]
+    streams = [m for m in ok_replies if m.get_type() == "VIDEO_STREAM_INFORMATION"]
+    assert len(acks) == 1 and acks[0].result == mavlink2.MAV_RESULT_ACCEPTED
+    assert len(streams) == 1 and streams[0].uri == f"rtsp://{host_80}:{RTSP_PORT}/cam0"
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -1611,6 +1665,18 @@ def test_darwin_arm64_pin_resolution_selects_mediamtx_and_guides_local_mavp2p(tm
     with pytest.raises(ValueError, match="mediamtx_darwin_arm64"):
         runner.mediamtx_binary(linux_only_mtx)
 
+    # Renamed or mirrored URLs carrying the shipped Linux sha256 digests fail on macOS too.
+    linux_mavp2p_sha = shipped.ref.rpartition("@")[2]
+    linux_mediamtx_sha = shipped.artifacts["mediamtx"].rpartition("@")[2]
+    with pytest.raises(ValueError, match="NEXUS_COMPANION_REF"):
+        runner.check_pin(PeerPin(ref=f"file:///tmp/mavp2p.tar.gz@{linux_mavp2p_sha}", source="mirror"))
+    with pytest.raises(ValueError, match="mediamtx_darwin_arm64"):
+        runner.check_pin(
+            PeerPin(
+                ref=LOCAL_EXEC, source="mirror", artifacts={"mediamtx": f"file:///tmp/mtx.tar.gz@{linux_mediamtx_sha}"}
+            )
+        )
+
     local_override = PeerPin(ref=LOCAL_EXEC, source="NEXUS_COMPANION_REF")
     checked = runner.check_pin(local_override)
     assert checked.artifacts["mediamtx"] == darwin_mediamtx
@@ -1687,6 +1753,15 @@ def test_darwin_local_addresses_parses_lsof_and_falls_back_when_missing(monkeypa
     assert list(camera_mod._local_addresses(5790)) == ["127.0.0.1", "10.0.0.42", "fd00::7", "192.168.1.9"]
     assert calls == [["lsof", "-nP", "-iTCP:5790", "-sTCP:ESTABLISHED", "-F", "n"]]
     assert camera_mod.uri_host(5790) == "10.0.0.42"
+
+    # A timeout or failure on one port still inspects remaining ports.
+    def _timeout_first(argv, **_kwargs):
+        if "-iTCP:5790" in argv:
+            raise subprocess.TimeoutExpired(argv, 2.0)
+        return subprocess.CompletedProcess(argv, 0, stdout="n10.0.0.42:5791->10.0.0.99:54321\n", stderr="")
+
+    monkeypatch.setattr(camera_mod.subprocess, "run", _timeout_first)
+    assert camera_mod.uri_host((5790, 5791)) == "10.0.0.42"
 
     monkeypatch.setattr(
         camera_mod.subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(FileNotFoundError("lsof"))

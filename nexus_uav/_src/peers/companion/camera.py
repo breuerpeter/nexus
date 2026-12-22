@@ -320,6 +320,17 @@ class Camera:
     running: bool = False
 
 
+def _validate_advertise_host(host: str | None, rtsp_port: int) -> None:
+    """Check that an explicit ``advertise_host`` leaves room within MAVLink's URI byte limit."""
+    if host is None:
+        return
+    bracketed = f"[{host}]" if ":" in host else host
+    if len(f"rtsp://{bracketed}:{rtsp_port}/".encode()) >= MAX_MAVLINK_URI_BYTES:
+        raise ValueError(
+            f"advertise_host {host!r} leaves no room within MAVLink's {MAX_MAVLINK_URI_BYTES}-byte URI limit"
+        )
+
+
 class Advertiser:
     """MAVLink camera protocol responder bound on a loopback UDP socket dialed by the router.
 
@@ -352,6 +363,7 @@ class Advertiser:
         raw_host = advertise_host if advertise_host is not None else (os.environ.get(HOST_ENV) or "")
         stripped = raw_host.strip().strip("[]")
         self._advertise_host: str | None = stripped or None
+        _validate_advertise_host(self._advertise_host, self.rtsp_port)
         self._stream_ready = stream_ready if stream_ready is not None else _rtsp_stream_ready
         self.cameras: list[Camera] = []
         self._sock = bind_unclaimed_udp("127.0.0.1")
@@ -487,9 +499,17 @@ class Advertiser:
                     self._ack(camera, msg, mavlink.MAV_RESULT_DENIED)
                     self._log(camera, msg, f"{asked} for stream {raw_stream_id}, denied")
                 return
-        self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
         stream = wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION
-        stream_uri = self.uri(camera) if stream else None
+        stream_uri: str | None = None
+        if stream:
+            try:
+                stream_uri = self.uri(camera)
+            except ValueError as exc:
+                if msg.target_component == camera.component:
+                    self._ack(camera, msg, mavlink.MAV_RESULT_DENIED)
+                    self._log(camera, msg, f"{asked}, denied ({exc})")
+                return
+        self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
         self._log(camera, msg, f"{asked}, answered" + (f" with {stream_uri}" if stream_uri is not None else ""))
         link = self._link(camera)
         if wanted == mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION:
@@ -550,7 +570,7 @@ def _darwin_local_addresses(wanted: set[int]) -> Iterator[str]:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
-            return
+            continue
         for line in result.stdout.splitlines():
             if not line.startswith("n") or "->" not in line:
                 continue

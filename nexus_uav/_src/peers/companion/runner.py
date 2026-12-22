@@ -20,6 +20,7 @@ shared lock. Setting ``NEXUS_COMPANION_REF`` overrides the ``mavp2p`` binary whi
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import os
 import platform
@@ -39,6 +40,7 @@ from urllib.parse import urlparse
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
@@ -51,6 +53,7 @@ from .camera import (
     Camera,
     Encoder,
     _encoder_available,
+    _validate_advertise_host,
     encoded_dimensions,
     encoder_command,
     end_process,
@@ -129,12 +132,23 @@ def _is_darwin_arm64() -> bool:
     return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
 
+@functools.lru_cache(maxsize=1)
+def _shipped_linux_digests() -> tuple[str | None, str | None]:
+    """Return the shipped Linux ``(mavp2p, mediamtx)`` archive sha256 digests from ``pin.ref``."""
+    mavp2p_ref, artifacts = _parse_pin_file(_PIN_FILE.read_text(), _PIN_FILE)
+    mavp2p_sha = mavp2p_ref.rpartition("@")[2] if _is_archive_ref(mavp2p_ref) else None
+    mediamtx_ref = artifacts.get(MEDIAMTX_ARTIFACT, "")
+    mediamtx_sha = mediamtx_ref.rpartition("@")[2] if _is_archive_ref(mediamtx_ref) else None
+    return mavp2p_sha, mediamtx_sha
+
+
 def _check_platform_mavp2p(ref: str, source: str) -> None:
     """Reject Linux ``mavp2p`` release archives on macOS with instructions for a local binary."""
     if sys.platform != "darwin" or not _is_archive_ref(ref):
         return
-    url, _, _ = ref.rpartition("@")
-    if "_linux_" in urlparse(url).path:
+    url, _, sha = ref.rpartition("@")
+    shipped_linux_sha, _ = _shipped_linux_digests()
+    if "_linux_" in urlparse(url).path or (shipped_linux_sha is not None and sha == shipped_linux_sha):
         raise ValueError(
             f"{source}: mavp2p archive {ref!r} targets Linux and cannot run on macOS; install a local binary "
             f"(for example `go install github.com/bluenviron/mavp2p@v1.3.4`) and pass its path through "
@@ -146,8 +160,9 @@ def _check_platform_mediamtx(ref: str, source: str) -> None:
     """Reject Linux ``mediamtx`` release archives on macOS with instructions for a macOS pin or local binary."""
     if sys.platform != "darwin" or not _is_archive_ref(ref):
         return
-    url, _, _ = ref.rpartition("@")
-    if "_linux_" in urlparse(url).path:
+    url, _, sha = ref.rpartition("@")
+    _, shipped_linux_sha = _shipped_linux_digests()
+    if "_linux_" in urlparse(url).path or (shipped_linux_sha is not None and sha == shipped_linux_sha):
         raise ValueError(
             f"{source}: mediamtx archive {ref!r} targets Linux and cannot run on macOS; set "
             f"{MEDIAMTX_DARWIN_ARM64_ARTIFACT} or a local macOS mediamtx binary in the pin file"
@@ -243,8 +258,10 @@ class Companion:
         **run: Extra run context values ignored by this peer.
 
     Raises:
-        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or the selected ``codec`` isn't supported.
-        RuntimeError: The vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from ``PATH``.
+        ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, ``advertise_host`` leaves no room in the
+            MAVLink URI field, or the selected ``codec`` isn't supported.
+        RunError: The vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from ``PATH``
+            or can't encode with the selected codec.
     """
 
     name = NAME
@@ -287,14 +304,16 @@ class Companion:
             raise ValueError(
                 f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
             )
+        if advertise_host is not None:
+            _validate_advertise_host(advertise_host.strip().strip("[]") or None, RTSP_PORT + instance)
         self._components = {name: COMPONENT + i for i, name in enumerate(dict(inputs or ()).get(SIGNAL, ()))}
         self._resolved_codec: str | None = None
         if self._components:
             self._resolved_codec = select_codec(device, preferred=codec)
             if shutil.which("ffmpeg") is None:
-                raise RuntimeError("ffmpeg not found on PATH; install ffmpeg to stream companion cameras")
+                raise RunError("ffmpeg not found on PATH; install ffmpeg to stream companion cameras")
             if not _encoder_available(self._resolved_codec):
-                raise RuntimeError(
+                raise RunError(
                     f"ffmpeg on PATH cannot encode with {self._resolved_codec!r}; install an ffmpeg build "
                     f"supporting {self._resolved_codec!r} or set {ENCODER_ENV} to another supported codec"
                 )
