@@ -16,6 +16,7 @@ from docker.types import Mount
 import nexus_uav._src.peers.containers as containers
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav._src.peers.px4_sitl.native import BUILD_STAMP_NAME, DOCKER_BUILD_STAMP
 from nexus_uav._src.peers.px4_sitl.runner import IMAGE, Px4Sitl, build
 
 
@@ -185,8 +186,16 @@ fi
 """
 
 
+def _stamp_docker(tree: pathlib.Path) -> None:
+    """Mark a stand-in prebuilt tree with the Docker build stamp so mocked container builds keep its files."""
+    built = tree / "build" / "px4_sitl_default"
+    built.mkdir(parents=True, exist_ok=True)
+    (built / BUILD_STAMP_NAME).write_text(f"{DOCKER_BUILD_STAMP}\n")
+
+
 def _mavlink_rc(tree, text: str = _PX4_RC_MAVLINK) -> pathlib.Path:
     """Write PX4's built `px4-rc.mavlink` in `tree` and return its path."""
+    _stamp_docker(tree)
     rc = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "px4-rc.mavlink"
     rc.parent.mkdir(parents=True, exist_ok=True)
     rc.write_text(text)
@@ -269,6 +278,7 @@ def test_start_mounts_the_runs_folder_at_the_log_folder_of_the_storage_root_the_
     """
     built = tree / "build" / "px4_sitl_default"
     built.mkdir(parents=True)
+    _stamp_docker(tree)
     (built / "boardconfig").write_text('CONFIG_BOARD_ROOT_PATH="./fs"\nCONFIG_BOARD_FS_ROOT_PATH="."\n')
     store = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / "0"
 
@@ -658,6 +668,7 @@ def test_a_boot_parameter_outside_px4s_identifier_syntax_or_a_non_number_never_r
     """
     startup = tree / "build/px4_sitl_default/etc/init.d-posix"
     startup.mkdir(parents=True)
+    _stamp_docker(tree)
     (startup / "px4-rc.params").write_text("#!/bin/sh\n")
 
     errors = []
@@ -700,6 +711,7 @@ def test_start_hands_the_boot_parameters_the_peers_prim_authors_to_px4s_boot_hoo
     for startup in ("ROMFS/px4fmu_common/init.d-posix", "build/px4_sitl_default/etc/init.d-posix"):
         (tree / startup).mkdir(parents=True)
         (tree / startup / "px4-rc.params").write_text("#!/bin/sh\n")
+    _stamp_docker(tree)
 
     _peer(tree, tmp_path, params=authored).start()
 
@@ -1039,6 +1051,7 @@ system_power_simulator start
 
 def _rcs_file(tree: pathlib.Path, text: str = _RCS_SAMPLE) -> pathlib.Path:
     """Create a stand-in built ``rcS`` inside ``tree`` for battery-simulator suppression tests."""
+    _stamp_docker(tree)
     rc_s = tree / "build" / "px4_sitl_default" / "etc" / "init.d-posix" / "rcS"
     rc_s.parent.mkdir(parents=True, exist_ok=True)
     rc_s.write_text(text)

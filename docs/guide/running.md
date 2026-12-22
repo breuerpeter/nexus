@@ -215,10 +215,11 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
   package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
 - On the `native` backend, the peer runs `make px4_sitl_default` directly on the host, stages a
   per-run startup overlay under `px4_sitl/etc`, and launches `build/px4_sitl_default/bin/px4` with no
-  container runtime. Native builds need `make`, `cmake`, `ninja`, a C++ compiler toolchain, and PX4's
-  Python build packages (`empy`, `jinja2`, `future`, `jsonschema`, `kconfiglib`, `lark`,
-  `pyros-genmsg`, and `pyyaml`) on the host `PATH`. Switching between container and native builds on
-  one checkout clears stale foreign build output before rebuilding.
+  container runtime. Native builds need `make`, `cmake`, `ninja`, `ccache`, and a C++ compiler
+  toolchain on `PATH`, plus PX4's Python build packages, `empy>=3.3,<4`, `jinja2`, `future`,
+  `jsonschema`, `kconfiglib`, `lark`, `pyros-genmsg`, and `pyyaml`, available to the active `python3`
+  on `PATH`. Switching between container and native builds on one checkout clears stale foreign build
+  output while keeping `build/px4_sitl_default/rootfs`.
 
 **A script in a container.** The daemon that starts PX4 reads each folder the PX4 container mounts
 on its own host. Take a script that runs in a container of its own and starts PX4 on the host's
@@ -334,11 +335,14 @@ The PX4 container mounts the PX4 tree, the store, and the run's folder at the sa
 ## Gotchas
 
 !!! note "One PX4 per instance"
-    Each run's container carries the run's own name, `nexus-px4_sitl-<pid>-<instance>`, and the run removes it on
-    exit, so a second run stops nothing of the first. A second run takes the next free instance. A
-    run killed without its teardown, a closed terminal or a harness's timeout, leaves its PX4
-    running, and the next run on that instance removes it. Two runs that fly autopilots started
-    elsewhere both need port 4560, so the second fails and names the process that holds it.
+    On the Docker backend, each run's container carries the run's own name,
+    `nexus-px4_sitl-<pid>-<instance>`, and the run removes it on exit, so a second run stops nothing
+    of the first. A second run takes the next free instance. A run killed without its teardown, a
+    closed terminal or a harness's timeout, leaves its PX4 container running, and the next run on
+    that instance removes it. On the native backend, an orphaned `px4` process holds its lock file
+    `/tmp/px4_lock-<instance>` until it exits, so a new run skips that instance. Stop the orphaned
+    `px4` process directly to free the instance. Two runs that fly autopilots started elsewhere both
+    need port 4560, so the second fails and names the process that holds it.
 
 !!! note "Use `uv run rerun --connect …`, never a bare `rerun`"
     Two reasons. **First,** nexus hosts the Rerun gRPC server on 9876, and the viewer is

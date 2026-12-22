@@ -8,6 +8,7 @@ import platform as platform_mod
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -16,17 +17,20 @@ import pytest
 import nexus_uav._src.peers.containers as containers
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers.pins import PeerPin
-from nexus_uav._src.peers.px4_sitl import native, runner
+from nexus_uav._src.peers.px4_sitl import native, replay, runner
 from nexus_uav._src.peers.px4_sitl.native import (
     BACKEND_ENV,
-    HOST_STAMP_NAME,
+    BUILD_STAMP_NAME,
+    DOCKER_BUILD_STAMP,
     NativePx4Process,
+    build_lock_path,
     build_native,
     native_lock_free,
     prepare_work_dir,
     resolve_backend,
+    resolve_log_path,
 )
-from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl, build
+from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl, build, prepare
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
 _SAMPLE_RCS = "#!/bin/sh\nif param greater SIM_BAT_DRAIN 0\nthen\n\tbattery_simulator start\nfi\necho booted\n"
@@ -73,6 +77,17 @@ def _forbid_docker(monkeypatch: pytest.MonkeyPatch) -> None:
 def _peer(tree: Path, log_dir: Path, **kw: object) -> Px4Sitl:
     pin = PeerPin(ref=str(tree), source="NEXUS_PX4_SITL_REF")
     return Px4Sitl(airframe="astro_max", pin=pin, log_dir=log_dir, backend="native", **kw)  # type: ignore[arg-type]
+
+
+def _hold_flock(lock_file: Path) -> subprocess.Popen[str]:
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    script = (
+        f"import fcntl, time; f = open({str(lock_file)!r}, 'a+'); "
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX); print('locked', flush=True); time.sleep(30)"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout is not None and proc.stdout.readline().strip() == "locked"
+    return proc
 
 
 def _hold_lock(lock_file: Path) -> subprocess.Popen[str]:
@@ -284,17 +299,47 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     work3, _, _ = third._stage_native(tree)
     assert work3 == work1 and not stored.exists() and (work3 / "fs/log").resolve() == third.dir.resolve()
 
-    # Reject absolute or escaping storage roots before touching the filesystem.
+    # Reject absolute, escaping, or symlink-traversing storage roots before creating dirs or unlinking files.
     guarded = tmp_path / "guarded_work"
     guarded.mkdir()
     keep_file = guarded / "keep.txt"
     keep_file.write_text("keep")
-    for bad_root in ("/var", "../../escape", "fs/../../escape"):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (guarded / "fs").mkdir()
+    (guarded / "fs/archive").symlink_to(outside)
+    for bad_root in ("/var", "../0/fs", "../../escape", "fs/../../escape", "./fs/archive/new"):
+        with pytest.raises(ValueError, match="storage root"):
+            resolve_log_path(guarded, bad_root)
         with pytest.raises(ValueError, match="storage root"):
             prepare_work_dir(guarded, log_dir=tmp_path / "bad_log", storage_root=bad_root, clean=True)
-    assert keep_file.read_text() == "keep"
+    assert keep_file.read_text() == "keep" and not (outside / "new").exists()
 
-    # Replace an empty log dir (such as a Docker bind mount point), and refuse a non-empty dir or file.
+    # Docker run_options shares resolve_log_path and blocks traversal or symlink ancestors before touching disk.
+    monkeypatch.setattr(runner, "ensure_image", lambda *a, **kw: "px4-img")
+    for bad_root in ("../0/fs", "/var", "./fs/archive/new"):
+        bad_tree = _make_fake_tree(tmp_path / f"bad_docker_{abs(hash(bad_root))}", script="#!/bin/sh\nexit 0\n")
+        (bad_tree / "build/px4_sitl_default/boardconfig").write_text(f'CONFIG_BOARD_ROOT_PATH="{bad_root}"\n')
+        docker_peer = Px4Sitl(
+            airframe="astro_max",
+            pin=PeerPin(ref=str(bad_tree), source="t"),
+            instance=3,
+            log_dir=tmp_path / "run_bad_docker",
+            backend="docker",
+            clean=False,
+        )
+        docker_peer.tree = bad_tree
+        docker_store = tmp_path / "cache/px4_sitl/store/astro_max/3"
+        (docker_store / "fs").mkdir(parents=True, exist_ok=True)
+        archive_link = docker_store / "fs/archive"
+        if not archive_link.is_symlink():
+            archive_link.symlink_to(outside)
+        with pytest.raises(ValueError, match="storage root"):
+            docker_peer.run_options()
+    assert not (outside / "new").exists()
+
+    # Replace an empty log dir, such as a Docker bind mount point, and refuse a non-empty dir or file.
+    (guarded / "fs/archive").unlink()
     empty_log = guarded / "fs/log"
     empty_log.mkdir(parents=True)
     prepare_work_dir(guarded, log_dir=tmp_path / "log_ok", storage_root="./fs", clean=False)
@@ -308,51 +353,149 @@ def test_native_clean_flag_stale_symlinks_and_log_path_guards(monkeypatch: pytes
     assert precious.read_bytes() == b"precious"
 
 
-def test_native_build_prebuilt_incremental_and_foreign_clean(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Prebuilt-only skips ``make``; source checkouts rebuild incrementally and wipe foreign/unstamped build dirs."""
+def test_native_and_docker_builds_share_stamp_lock_and_preserve_rootfs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Native and Docker builds share a cache-side lock and stamp, wipe foreign output, and preserve ``rootfs``."""
     _forbid_docker(monkeypatch)
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("PX4_NET_INTERFACE", "eth9")
 
-    # 1. Prebuilt-only tree (no Makefile) reuses executable bin/px4 without invoking make.
+    # 1. Prebuilt-only tree without a Makefile reuses executable bin/px4 without running make.
     prebuilt = _make_fake_tree(tmp_path / "prebuilt", script="#!/bin/sh\nexit 0\n")
     calls: list[list[str]] = []
     monkeypatch.setattr(native.subprocess, "run", lambda cmd, **kw: calls.append(list(cmd)))
     build(prebuilt, backend="native")
     assert calls == []
 
-    # 2. Missing tree (no Makefile and no bin/px4) raises RuntimeError.
+    # 2. Missing tree with no Makefile and no bin/px4 raises RuntimeError.
     missing = tmp_path / "missing"
     missing.mkdir()
     with pytest.raises(RuntimeError, match="no PX4 tree"):
         build_native(missing)
 
-    # 3. Source checkout with unstamped foreign build dir clears it before invoking make and writes the host stamp.
+    # 3. Unstamped checkout keeps rootfs/0/parameters.bson while clearing foreign artifacts before native make.
     checkout_tree = _make_fake_tree(tmp_path / "checkout", script="#!/bin/sh\nexit 0\n")
     (checkout_tree / "Makefile").write_text("px4_sitl_default:\n")
+    rootfs_state = checkout_tree / "build/px4_sitl_default/rootfs/0/parameters.bson"
+    rootfs_state.parent.mkdir(parents=True)
+    rootfs_state.write_bytes(b"keep-rootfs")
     foreign_marker = checkout_tree / "build/px4_sitl_default/foreign_docker.txt"
     foreign_marker.write_text("from-docker")
-    make_calls: list[tuple[bool, dict[str, str]]] = []
+    make_calls: list[tuple[bool, bool, dict[str, str]]] = []
 
     def fake_make(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
         assert cmd == ["make", "px4_sitl_default"] and cwd == checkout_tree and check is False
-        make_calls.append((foreign_marker.exists(), dict(env)))
+        make_calls.append((foreign_marker.exists(), rootfs_state.exists(), dict(env)))
         _make_executable(checkout_tree / "build/px4_sitl_default/bin/px4", "#!/bin/sh\nexit 0\n")
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(native.subprocess, "run", fake_make)
     produced = build_native(checkout_tree)
-    stamp = checkout_tree / "build/px4_sitl_default" / HOST_STAMP_NAME
-    expected_stamp = f"{sys.platform}:{platform_mod.machine()}:{checkout_tree.resolve()}"
+    stamp = checkout_tree / "build/px4_sitl_default" / BUILD_STAMP_NAME
+    expected_native_stamp = f"native:{sys.platform}:{platform_mod.machine()}:{checkout_tree.resolve()}"
     assert produced == checkout_tree / "build/px4_sitl_default/bin/px4"
-    assert stamp.read_text().strip() == expected_stamp
-    assert len(make_calls) == 1 and make_calls[0][0] is False  # build_native wiped the foreign dir before make
-    assert make_calls[0][1]["NO_PX4_CONTAINERS"] == "1" and "PX4_NET_INTERFACE" not in make_calls[0][1]
+    assert stamp.read_text().strip() == expected_native_stamp
+    assert len(make_calls) == 1 and make_calls[0][:2] == (False, True)
+    assert rootfs_state.read_bytes() == b"keep-rootfs"
+    assert make_calls[0][2]["NO_PX4_CONTAINERS"] == "1" and "PX4_NET_INTERFACE" not in make_calls[0][2]
 
-    # 4. A later run on the stamped source checkout still invokes incremental make without wiping build dir.
-    incremental_marker = checkout_tree / "build/px4_sitl_default/incremental.o"
-    incremental_marker.write_text("obj")
+    # 4. A later native build on the stamped checkout runs incremental make without wiping build output.
+    native_obj = checkout_tree / "build/px4_sitl_default/incremental.o"
+    native_obj.write_text("native-obj")
     build_native(checkout_tree)
-    assert len(make_calls) == 2 and incremental_marker.exists()
+    assert len(make_calls) == 2 and native_obj.exists()
+
+    # 5. Switching native -> Docker clears stale native artifacts, keeps rootfs, and stamps "docker".
+    docker_seen: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(runner, "ensure_image", lambda *a, **kw: "px4-img")
+
+    def fake_docker_build(**kw: object) -> bytes:
+        docker_seen.append((native_obj.exists(), rootfs_state.exists()))
+        (checkout_tree / "build/px4_sitl_default/docker.o").write_text("docker-obj")
+        return b""
+
+    monkeypatch.setattr(runner, "run_container", fake_docker_build)
+    build(checkout_tree, backend="docker")
+    assert docker_seen == [(False, True)] and stamp.read_text().strip() == DOCKER_BUILD_STAMP
+    assert rootfs_state.read_bytes() == b"keep-rootfs"
+
+    # 6. Switching Docker -> native clears stale Docker artifacts, keeps rootfs, and rewrites native stamp.
+    docker_obj = checkout_tree / "build/px4_sitl_default/docker.o"
+    assert docker_obj.exists()
+    build_native(checkout_tree)
+    assert not docker_obj.exists() and stamp.read_text().strip() == expected_native_stamp
+    assert rootfs_state.read_bytes() == b"keep-rootfs"
+
+    # 7. Cache-side build lock stays outside the checkout and serializes concurrent builds across processes.
+    lock_file = build_lock_path(checkout_tree)
+    assert not lock_file.is_relative_to(checkout_tree.resolve())
+    started = threading.Event()
+    finished = threading.Event()
+
+    def gated_make(
+        cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess[bytes]:
+        started.set()
+        _make_executable(checkout_tree / "build/px4_sitl_default/bin/px4", "#!/bin/sh\nexit 0\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(native.subprocess, "run", gated_make)
+    holder = _hold_flock(lock_file)
+    try:
+        worker = threading.Thread(target=lambda: (build_native(checkout_tree), finished.set()))
+        worker.start()
+        assert not started.wait(timeout=0.3)
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5.0)
+    assert started.wait(timeout=5.0) and finished.wait(timeout=5.0)
+    worker.join(timeout=5.0)
+
+
+def test_auto_native_refuses_untrusted_replay_log_pin_while_explicit_native_allows_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Implicit macOS ``auto`` backend refuses ULog-selected commits; explicit ``native`` or ``px4`` allows them."""
+    _forbid_docker(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv(BACKEND_ENV, raising=False)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    make_ran: list[object] = []
+    monkeypatch.setattr(native.subprocess, "run", lambda *a, **kw: make_ran.append(a))
+
+    commit = "b" * 40
+    log_pin = PeerPin(ref=f"PX4/PX4-Autopilot@{commit}", source=f"{tmp_path / 'flight.ulg'}: ver_sw")
+    assert replay.is_log_pin(log_pin)
+
+    # Direct Px4Sitl and prepare refuse a log-selected pin under backend="auto" on macOS before fetching or building.
+    peer = Px4Sitl(airframe="astro_max", pin=log_pin, instance=0, log_dir=tmp_path / "run_auto", backend="auto")
+    with pytest.raises(ValueError, match=f"backend='auto'.*{BACKEND_ENV}=native"):
+        peer.start()
+    with pytest.raises(ValueError, match=f"backend='auto'.*{BACKEND_ENV}=native"):
+        prepare(log_pin, backend="auto")
+    assert make_ran == []
+
+    # High-level nexus_uav.px4.replay refuses a log-selected commit on macOS under auto before fetch or Sim start.
+    ulog_file = pytest.importorskip("tests.peers.px4_sitl.ulog_file")
+    from nexus_uav.px4 import replay as run_replay
+
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": commit})
+    monkeypatch.setattr(replay, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
+    with pytest.raises(ValueError, match=f"{commit}.*{BACKEND_ENV}=native"):
+        run_replay(ulog, "astro_max_base", scene="empty")
+    assert make_ran == []
+
+    # Explicit NEXUS_PX4_BACKEND=native or backend="native" opts in for trusted local logs.
+    replay.check_backend_for_pin(log_pin, backend="native")
+    monkeypatch.setenv(BACKEND_ENV, "native")
+    replay.check_backend_for_pin(log_pin)
+    # Explicit caller px4 pin is never treated as a log-selected pin under auto.
+    monkeypatch.delenv(BACKEND_ENV, raising=False)
+    caller_pin = PeerPin(ref=f"PX4/PX4-Autopilot@{commit}", source="the replay's px4")
+    assert not replay.is_log_pin(caller_pin)
+    replay.check_backend_for_pin(caller_pin, backend="auto")
 
 
 def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
@@ -373,7 +516,7 @@ def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
     holder = _hold_lock(locks / "px4_lock-4")
     try:
         peer = _peer(tree, tmp_path / "run_pre", instance=4, clean=True)
-        with pytest.raises(RuntimeError, match="instance 4 is in use"):
+        with pytest.raises(RuntimeError, match=r"instance 4 is in use.*px4_lock-4.*orphaned"):
             peer.start()
         assert stored.read_bytes() == b"live-instance-state"
     finally:
