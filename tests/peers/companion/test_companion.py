@@ -666,7 +666,7 @@ def test_companion_ports_artifacts_command_and_validation(tmp_path):
     assert "-level" not in nvenc_cmd and "3.1" not in nvenc_cmd
     assert nvenc_cmd[nvenc_cmd.index("-framerate") + 1] == "1000"
     assert nvenc_cmd.index("-framerate") < nvenc_cmd.index("-i")
-    assert "-fps_mode" in nvenc_cmd and "h264_nvenc" in nvenc_cmd
+    assert ("-fps_mode" in nvenc_cmd or "-vsync" in nvenc_cmd) and "h264_nvenc" in nvenc_cmd
     sw_cmd = encoder_command(1920, 1080, "rtsp://127.0.0.1:8554/cam0", codec="libx264")
     assert "libx264" in sw_cmd and "-level" not in sw_cmd
     with pytest.raises(ValueError, match="unsupported encoder codec"):
@@ -1081,6 +1081,7 @@ def test_select_codec_handles_cpu_env_override_and_nvenc_fallback(tmp_path, monk
     """``select_codec`` picks ``libx264`` on CPU, honors env overrides, and falls back when ``h264_nvenc`` fails."""
     _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setattr(camera_mod, "_PASSTHROUGH_CACHE", {})
     monkeypatch.setattr(sys, "platform", "linux")
 
     assert select_codec("cpu") == "libx264"
@@ -1386,7 +1387,7 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     with pytest.raises(RunError, match="unsupported encoder codec"):
         Companion(**wired, codec="bogus")
 
-    # Probe feeds one raw rgb24 frame with -fps_mode and no lavfi, rejecting builds without -fps_mode.
+    # Probe feeds one raw rgb24 frame with -fps_mode and no lavfi, falling back to -vsync on older ffmpeg such as 4.4.
     probe_dir = tmp_path / "probe_bin"
     probe_dir.mkdir()
     probe_log = tmp_path / "probe.json"
@@ -1394,22 +1395,41 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     probe_ff.write_text(
         f"#!{sys.executable}\nimport json, os, sys\n"
         f"open({str(probe_log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'nbytes': len(sys.stdin.buffer.read())}}))\n"
-        "sys.exit(1 if (os.environ.get('REJECT_FPS_MODE') and '-fps_mode' in sys.argv) else 0)\n"
+        "if os.environ.get('REJECT_FPS_MODE') and '-fps_mode' in sys.argv:\n"
+        "    sys.exit(1)\n"
+        "if os.environ.get('REJECT_VSYNC') and '-vsync' in sys.argv:\n"
+        "    sys.exit(1)\n"
+        "sys.exit(0)\n"
     )
     probe_ff.chmod(0o755)
     monkeypatch.undo()
     _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setattr(camera_mod, "_PASSTHROUGH_CACHE", {})
     monkeypatch.setenv("PATH", f"{probe_dir}{os.pathsep}{os.environ['PATH']}")
     assert camera_mod._encoder_available("libx264") is True
     probed = json.loads(probe_log.read_text())
     assert probed["nbytes"] == 64 * 64 * 3 and "lavfi" not in probed["argv"]
     assert {"-f", "rawvideo", "-fps_mode", "-enc_time_base"}.issubset(probed["argv"])
+    assert "-fps_mode" in encoder_command(64, 64, "rtsp://127.0.0.1:8554/cam0", codec="libx264")
 
     monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setattr(camera_mod, "_PASSTHROUGH_CACHE", {})
     monkeypatch.setenv("REJECT_FPS_MODE", "1")
+    assert camera_mod._encoder_available("libx264") is True
+    probed_legacy = json.loads(probe_log.read_text())
+    assert probed_legacy["nbytes"] == 64 * 64 * 3 and "lavfi" not in probed_legacy["argv"]
+    assert {"-f", "rawvideo", "-vsync", "-enc_time_base"}.issubset(probed_legacy["argv"])
+    assert "-fps_mode" not in probed_legacy["argv"]
+    legacy_cmd = encoder_command(64, 64, "rtsp://127.0.0.1:8554/cam0", codec="libx264")
+    assert "-vsync" in legacy_cmd and "-fps_mode" not in legacy_cmd
+
+    monkeypatch.setattr(camera_mod, "_ENCODER_CACHE", {})
+    monkeypatch.setattr(camera_mod, "_PASSTHROUGH_CACHE", {})
+    monkeypatch.setenv("REJECT_VSYNC", "1")
     assert camera_mod._encoder_available("libx264") is False
     monkeypatch.delenv("REJECT_FPS_MODE")
+    monkeypatch.delenv("REJECT_VSYNC")
 
     # Even with ffmpeg present, an unavailable explicit encoder fails eagerly before any peer starts.
     fail_dir = tmp_path / "no_vt_bin"
