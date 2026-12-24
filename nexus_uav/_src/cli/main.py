@@ -10,23 +10,62 @@ from __future__ import annotations
 from nexus_uav._src.api.args import parse_peer_args, sim_argparser  # import-light: parses before the run builds
 
 
+def _run_with_control(sim, control) -> None:
+    """Step ``sim`` while draining queued control requests between ticks until done or stopped."""
+    try:
+        if not control.stop_requested and sim.step():
+            steps = 1
+            control.mark_running(ports=sim.ports, sim_time=sim.time, steps=steps)
+            while not control.stop_requested:
+                control.drain(sim)
+                if control.stop_requested or not sim.step():
+                    break
+                steps += 1
+                control.update_progress(sim_time=sim.time, steps=steps)
+    finally:
+        control.mark_stopping()
+
+
 def _run(args) -> None:
     """Build a ``Sim`` from the shared args and drive it to completion. A PX4 run feeds the peer
     until the run hits ``max_steps`` or Ctrl-C; a peer that stops answering ends it with a ``RunError``.
     """
     from nexus_uav._src.api.sim import Sim
 
-    with Sim.from_args(args) as sim:
-        sim.run()  # drives setup, which binds the lockstep port PX4 dials, and then every tick, on this thread
+    if (control_port := getattr(args, "control_port", None)) is None:
+        with Sim.from_args(args) as sim:
+            sim.run()  # drives setup, which binds the lockstep port PX4 dials, and then every tick, on this thread
+        return
+
+    from nexus_uav._src.cli.control import LOOPBACK_HOST, ControlServer
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.interrupts import stop_signals
+
+    try:
+        control = ControlServer(port=control_port)
+    except OSError as exc:
+        raise RunError(f"cannot bind control server on {LOOPBACK_HOST}:{control_port}: {exc}") from exc
+    with stop_signals(), control, Sim.from_args(args) as sim:
+        _run_with_control(sim, control)
 
 
 def main() -> None:
     parser = sim_argparser(description="Fly a vehicle against PX4 SITL over the HIL link.")
+    parser.allow_abbrev = False
     parser.add_argument("command", nargs="?", default="run", choices=["run"], help="subcommand")
+    parser.add_argument(
+        "--control-port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="bind a loopback HTTP control server on 127.0.0.1:PORT (0 picks a free port)",
+    )
     args = parser.parse_args()
 
     if args.log and args.view:  # serve or file, never both: a live server and a complete .rrd can't coexist in-process
         parser.error("--log (write .rrd) and --view (serve viewer) are mutually exclusive, pick one")
+    if args.control_port is not None and not (0 <= args.control_port <= 65535):
+        parser.error(f"--control-port must be between 0 and 65535, got {args.control_port}")
     try:
         parse_peer_args(getattr(args, "peer", ()), getattr(args, "no_peer", ()))
     except ValueError as exc:

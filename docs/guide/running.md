@@ -108,6 +108,20 @@ examples launcher, `uv run -m nexus_uav.examples <name> --profile`, spell them i
 - `--trace <path>`: buffers spans and writes a Chrome or Perfetto trace on exit. Drag it onto
   [ui.perfetto.dev](https://ui.perfetto.dev).
 
+## Control endpoint
+
+Pass `--control-port <port>` to `nexus run` to expose an opt-in Hypertext Transfer Protocol (HTTP)
+control server on `127.0.0.1`. Pass `0` to pick a free loopback port. The server binds loopback
+only and logs its bound address on startup. Omit the flag to keep the default run loop with no
+listener.
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /status` | Returns the current state, `starting`, `running`, or `stopping`, along with `running`, `sim_time`, `steps`, and `control_port` |
+| `GET /ports` | Returns `503` until ready, then returns the live `sim.ports` map as JavaScript Object Notation (JSON) |
+| `POST /inject` | Applies `Sim.inject` between ticks for JSON `path`, `mode`, and optional fault arguments: `bias`, `rate`, `value`, `delay_ms`, `loss`, or `rate_kbps` |
+| `POST /stop` | Requests a clean stop on the next tick boundary, flushing recordings and exiting with status `0` |
+
 ## Fly
 
 Once PX4 logs `Ready for takeoff!` in `px4_sitl/console.log` in the run's folder,
