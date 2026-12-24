@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -122,39 +123,58 @@ def parse_params(authored: Sequence[str] = ()) -> dict[str, str]:
     return params
 
 
+@dataclass(frozen=True)
+class SerialSlot:
+    """One wired PX4 serial MAVLink slot binding: prim name, device path, and forwarding flag."""
+
+    name: str
+    path: str
+    forward: bool = True
+
+
 def bind_serial_slots(
     serial: Mapping[str, str] = (),
     serial_slots: Sequence[str] = (),
-) -> dict[int, tuple[str, str]]:
+) -> dict[int, SerialSlot]:
     """Bind each wired serial line in ``serial`` to its PX4 MAVLink parameter slot, 1 (``MAV_1``) or 2 (``MAV_2``).
 
-    Returns ``{slot: (prim_name, device_path)}`` ordered by slot. Validation runs on ``serial_slots`` even when
-    ``serial`` is empty. The helper skips ``serial_slots`` entries whose prim is inactive or not wired so remaining
-    wired peers keep their assigned slot. When ``serial_slots`` is empty, one wired peer binds to slot 1 and two wired
-    peers fail and ask for explicit ``nexus:serialSlots``.
+    Each entry in ``serial_slots`` takes the form ``name=slot`` (forwarding on, emitting ``-f``) or
+    ``name=slot:noforward`` (forwarding off, omitting ``-f``). Returns ``{slot: SerialSlot(name, path, forward)}``
+    ordered by slot. Validation runs on ``serial_slots`` even when ``serial`` is empty. The helper skips
+    ``serial_slots`` entries whose prim is inactive or not wired so remaining wired peers keep their assigned slot.
+    When ``serial_slots`` is empty, one wired peer binds to slot 1 with forwarding on and two wired peers fail and
+    ask for explicit ``nexus:serialSlots``.
 
     Raises:
-        ValueError: More than two serial lines reach PX4, a ``serial_slots`` entry isn't ``name=slot`` with slot 1 or
-            2, two entries share a prim name or slot, a wired prim isn't listed in ``serial_slots``, or two lines have
-            no ``nexus:serialSlots``.
+        ValueError: More than two serial lines reach PX4, a ``serial_slots`` entry isn't ``name=slot`` or
+            ``name=slot:noforward`` with slot 1 or 2, two entries share a prim name or slot, a wired prim isn't listed
+            in ``serial_slots``, or two lines have no ``nexus:serialSlots``.
     """
-    slots_by_name: dict[str, int] = {}
+    slots_by_name: dict[str, tuple[int, bool]] = {}
     names_by_slot: dict[int, str] = {}
     for entry in serial_slots or ():
-        name, sep, raw_slot = entry.partition("=")
-        name, raw_slot = name.strip(), raw_slot.strip()
-        if not (sep and name and raw_slot):
-            raise ValueError(f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, which isn't NAME=SLOT")
+        name, sep, raw_spec = entry.partition("=")
+        name, raw_spec = name.strip(), raw_spec.strip()
+        if not (sep and name and raw_spec):
+            raise ValueError(
+                f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, which isn't NAME=SLOT[:noforward]"
+            )
+        raw_slot, has_option, option = raw_spec.partition(":")
         if raw_slot not in ("1", "2"):
             raise ValueError(f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, whose slot isn't 1 or 2")
-        slot = int(raw_slot)
+        if has_option and option != "noforward":
+            raise ValueError(
+                f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, whose option {option!r} isn't "
+                "'noforward'"
+            )
+        slot, forward = int(raw_slot), not has_option
         if name in slots_by_name:
             raise ValueError(f"NexusPx4SitlAPI authors duplicate nexus:serialSlots entries for {name!r}")
         if slot in names_by_slot:
             raise ValueError(
                 f"NexusPx4SitlAPI assigns slot {slot} in nexus:serialSlots to both {names_by_slot[slot]!r} and {name!r}"
             )
-        slots_by_name[name] = slot
+        slots_by_name[name] = (slot, forward)
         names_by_slot[slot] = name
 
     wired = dict(serial)
@@ -173,10 +193,14 @@ def bind_serial_slots(
                 f"serial line(s) {', '.join(missing)} have no entry in nexus:serialSlots; "
                 "map each wired peer prim to slot 1 or 2"
             )
-        return dict(sorted((slots_by_name[name], (name, path)) for name, path in wired.items()))
+        return dict(
+            sorted(
+                (slots_by_name[name][0], SerialSlot(name, path, slots_by_name[name][1])) for name, path in wired.items()
+            )
+        )
     if len(wired) == 1:
         ((name, path),) = wired.items()
-        return {1: (name, path)}
+        return {1: SerialSlot(name, path, True)}
     names = sorted(wired)
     example = ", ".join(f'"{name}={slot}"' for slot, name in enumerate(names, start=1))
     raise ValueError(
@@ -200,6 +224,7 @@ __all__ = [
     "OFFBOARD_PORT",
     "PAYLOAD_PORT",
     "SERIAL_SLOTS",
+    "SerialSlot",
     "bind_serial_slots",
     "check_param",
     "has_declared_battery",

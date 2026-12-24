@@ -1,4 +1,4 @@
-"""The companion peer runner: host ``mavp2p`` router and :mod:`.camera` service on the ``Peer`` contract.
+"""The companion peer runner: host ``mavp2p`` router, :mod:`.camera` service, and Hypertext Transfer Protocol (HTTP) server on the ``Peer`` contract.
 
 ``mavp2p`` routes MAVLink between four endpoints: the peer's end of the run's ``autopilot`` serial link, a
 Transmission Control Protocol (TCP) server on all interfaces numbered from the run's instance, a loopback User
@@ -9,7 +9,8 @@ timeout is :data:`IDLE_TIMEOUT`, so listen-only clients stay connected.
 Wired cameras declared through ``nexus:inputs:camera`` reach the peer via :meth:`Companion.take`. Component ids
 follow the authored relationship order starting at 100. The first frame of each camera starts its encoder and
 MAVLink advertisement at the frame's resolution, while ``mediamtx`` serves Real Time Streaming Protocol (RTSP)
-streams from peer start.
+streams and :class:`.http_server.CameraHttpServer` serves camera definitions, companion metadata, and captured
+images on ``HTTP_PORT + instance`` from peer start.
 
 Both ``mavp2p`` and ``mediamtx`` pins live in ``pin.ref`` beside this module (``mediamtx`` as a secondary
 artifact entry). Each release archive downloads on first use into ``<cache_root>/companion/<sha256>/`` under a
@@ -80,7 +81,7 @@ BAUD = 921600
 SIGNAL = "camera"
 """Input signal name declared by ``nexus:inputs:camera`` for streamed cameras."""
 HOST = "0.0.0.0"
-"""Bind address for the Ground Control Station (GCS) and RTSP servers on all interfaces."""
+"""Bind address for the Ground Control Station (GCS), RTSP, and HTTP servers on all interfaces."""
 PUSH_HOST = "127.0.0.1"
 """Host address for the local UDP ground station push endpoint."""
 PUSH_PORT = 14550
@@ -293,12 +294,13 @@ def _camera_info_entry(advertiser: Advertiser, camera: Camera, *, local_host: st
 
 
 class Companion:
-    """Host MAVLink router and RTSP camera service on the :class:`~nexus_uav._src.peers.Peer` contract.
+    """Host MAVLink router, RTSP camera service, and HTTP server on the :class:`~nexus_uav._src.peers.Peer` contract.
 
     Args:
         pin: Checked companion :class:`~nexus_uav._src.peers.pins.PeerPin` naming ``mavp2p`` and optionally
             ``mediamtx`` in ``pin.artifacts``.
-        instance: Run instance index numbering the Ground Control Station (GCS) and RTSP ports.
+        instance: Run instance index numbering the Ground Control Station (GCS), RTSP, and HTTP
+            (``HTTP_PORT + instance``) ports.
         log_dir: Run output directory; peer logs land under ``companion/``.
         serial: Mapping from serial line name to pseudo-terminal path; must include ``autopilot``.
         inputs: Mapping from input signal name to ordered writer names; ``camera`` sets component id order.
@@ -463,7 +465,8 @@ class Companion:
         return out
 
     def start(self) -> None:
-        """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, and ``mavp2p``, and wait until ready.
+        """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, the HTTP server on
+        ``HTTP_PORT + instance``, and ``mavp2p``, and wait until ready.
 
         Raises:
             RuntimeError: Fetching or verifying a binary failed, a process exited early, or a server timed out.
@@ -569,7 +572,7 @@ class Companion:
         encoder.put(frame, copy=False)
 
     def stop(self) -> None:
-        """Stop ``mavp2p``, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
+        """Stop ``mavp2p``, the HTTP server, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
         with contextlib.ExitStack() as stack:
             if (log := self._mediamtx_log) is not None:
                 self._mediamtx_log = None

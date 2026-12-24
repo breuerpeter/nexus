@@ -183,15 +183,16 @@ class Px4Sitl(ContainerPeer):
             ``MAV_2_MODE`` and ``MAV_2_RATE`` for slot 2. A single wired line binds to slot 1 by default; two wired
             lines require ``serial_slots``. On a clean store, PX4's defaults give slot 1 onboard mode at 150000 B/s
             and slot 2 normal mode at 150000 B/s; a persisted store keeps prior parameter writes unless ``clean`` is
-            true. Each instance forwards, as PX4's network links do, so a ground station on the line gets the messages
-            of each device behind PX4, such as a gimbal, once it has sent PX4 a message of its own. With a line, the
-            run overlays a filtered ``px4-rc.mavlink`` that omits PX4's stock User Datagram Protocol (UDP)
-            ground-station link to port 14550, so PX4 never opens it. The offboard link stays active, and
-            ``OffboardClient`` on it still sends ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
-        serial_slots: Explicit slot bindings for wired serial peers, each ``name=slot`` with slot ``1`` or ``2``: the
-            ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required when two serial lines wire to PX4 so
-            stacking or deactivating Universal Scene Description (USD) layers never moves a peer between ``MAV_1`` and
-            ``MAV_2``. The peer skips entries for inactive or not-wired peers.
+            true. Each instance forwards (``-f``) by default, as PX4's network links do, so a ground station on the
+            line gets the messages of each device behind PX4, such as a gimbal, once it has sent PX4 a message of its
+            own; suffixing a ``serial_slots`` entry with ``:noforward`` omits ``-f`` on that slot so traffic on it
+            isn't forwarded onto other links. With a line, the run overlays a filtered ``px4-rc.mavlink`` that omits
+            PX4's stock User Datagram Protocol (UDP) ground-station link to port 14550, so PX4 never opens it. The
+            offboard link stays active, and ``OffboardClient`` on it still sends ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
+        serial_slots: Explicit slot bindings for wired serial peers, each ``name=slot`` or ``name=slot:noforward``
+            with slot ``1`` or ``2``: the ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required when
+            two serial lines wire to PX4 so stacking or deactivating Universal Scene Description (USD) layers never
+            moves a peer between ``MAV_1`` and ``MAV_2``. The peer skips entries for inactive or not-wired peers.
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
         has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true and ``params``
@@ -254,7 +255,7 @@ class Px4Sitl(ContainerPeer):
         self.tree: Path | None = None  # resolved at start, which can fetch it
         self.airframe = airframe
         self.serial_slots = bind_serial_slots(serial, serial_slots)
-        self.serial = dict(self.serial_slots.values())
+        self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.clean = clean
         self.params = parse_params(params)
         self.has_battery = bool(has_battery)
@@ -310,8 +311,8 @@ class Px4Sitl(ContainerPeer):
             )
             post_name = f"{_airframe_file_in(build_dir, self.airframe).name}.post"
             overlays[Path("init.d-posix/airframes") / post_name] = "".join(
-                f"mavlink start -d {shlex.quote(path)} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE -x -f\n"
-                for slot, (_, path) in self.serial_slots.items()
+                _serial_mavlink_command(shlex.quote(binding.path), slot, forward=binding.forward)
+                for slot, binding in self.serial_slots.items()
             )
         staged_etc = native.stage_etc(source_etc, self.dir / "etc", overlays)
         env = native.build_native_env(
@@ -479,8 +480,8 @@ class Px4Sitl(ContainerPeer):
             post = work / "serial.post"
             post.write_text(
                 "".join(
-                    f"mavlink start -d /dev/serial/{name} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE -x -f\n"
-                    for slot, (name, _) in self.serial_slots.items()
+                    _serial_mavlink_command(f"/dev/serial/{binding.name}", slot, forward=binding.forward)
+                    for slot, binding in self.serial_slots.items()
                 )
             )
             # The tree has no `.post` of its own, so this process makes the mount point, and docker makes none as
@@ -677,6 +678,12 @@ def append_ulog_to_rrd(
         scalars=True,
     )
     logger.info(f"Rerun: flight log {Path(ulog).name} added under {entity_path_prefix}")
+
+
+def _serial_mavlink_command(device: str, slot: int, *, forward: bool) -> str:
+    """Return one PX4 ``mavlink start`` command line for serial ``slot`` on ``device``."""
+    flags = "-x -f" if forward else "-x"
+    return f"mavlink start -d {device} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE {flags}\n"
 
 
 def _logical_shell_commands(text: str) -> list[str]:
