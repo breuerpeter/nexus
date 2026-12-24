@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.18.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.17.0...nexus-uav-v0.18.0) (2026-12-24)
+
+
+### Features
+
+* **companion:** add clock overlay, tlog recording, and camera capture protocol ([#532](https://github.com/breuerpeter/nexus/issues/532)) ([0cfee70](https://github.com/breuerpeter/nexus/commit/0cfee700f2b3624139bf45c1176accddddc6f7ea))
+* **companion:** add PARAM_EXT settings, HTTP camera server, and public fake exports ([#537](https://github.com/breuerpeter/nexus/issues/537)) ([846da81](https://github.com/breuerpeter/nexus/commit/846da818eece0f0716fd5ffbcdfb7046f272d3a0))
+* **forces:** add AirframeDrag force element and NexusDragAPI ([#535](https://github.com/breuerpeter/nexus/issues/535)) ([3841b59](https://github.com/breuerpeter/nexus/commit/3841b591976af463f057053df9ef6b933bd69d05))
+* **px4:** add per-slot :noforward option and harden companion edge cases ([#539](https://github.com/breuerpeter/nexus/issues/539)) ([542a0c4](https://github.com/breuerpeter/nexus/commit/542a0c4baeb4ffcfaf8ef0edbde51cf9872c4619))
+* **rl:** align Nexus-Quad-GoTo-Direct-v0 with stock PX4 rate dynamics ([#533](https://github.com/breuerpeter/nexus/issues/533)) ([4becdb5](https://github.com/breuerpeter/nexus/commit/4becdb521a6af4e78fc84be358be08d96aa6a8bd))
+
+
+### Bug Fixes
+
+* **px4:** tighten native store guards, replay docs, and policy tour scoring ([#531](https://github.com/breuerpeter/nexus/issues/531)) ([3ca9d83](https://github.com/breuerpeter/nexus/commit/3ca9d8310e16da477e1e68e01f7c797b0d1d2c23))
+* **rtx:** align ovrtx lidar local xform to prim Z-up frame ([#536](https://github.com/breuerpeter/nexus/issues/536)) ([d1a3278](https://github.com/breuerpeter/nexus/commit/d1a327822fba977d15169167fb63343443b0bef0))
+* **rtx:** warm up render stage before waiting components connect ([#538](https://github.com/breuerpeter/nexus/issues/538)) ([3b3051a](https://github.com/breuerpeter/nexus/commit/3b3051a381660ba65aeae1bd64489a3b27aa8666))
+
 ## [0.17.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.16.0...nexus-uav-v0.17.0) (2026-12-22)
 
 
