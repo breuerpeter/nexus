@@ -43,17 +43,40 @@ def _join(threads: list[threading.Thread], budget: float) -> None:
             thread.join(timeout=left)
 
 
-def _has_non_finite(root: Any) -> bool:
+def _is_finite_number(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int | float) and math.isfinite(val)
+
+
+def _valid_nested_numbers(root: Any, *, allow_dicts: bool) -> bool:
     stack = [root]
     while stack:
         item = stack.pop()
-        if isinstance(item, float) and not math.isfinite(item):
-            return True
-        if isinstance(item, dict):
-            stack.extend(item.values())
-        elif isinstance(item, list):
+        if _is_finite_number(item):
+            continue
+        if isinstance(item, list):
             stack.extend(item)
-    return False
+        elif allow_dicts and isinstance(item, dict):
+            if not all(isinstance(k, str) for k in item):
+                return False
+            stack.extend(item.values())
+        else:
+            return False
+    return True
+
+
+def _validate_inject_kwargs(kwargs: Mapping[str, Any]) -> str | None:
+    for key, val in kwargs.items():
+        if val is None:
+            continue
+        if key in ("bias", "rate"):
+            if not _valid_nested_numbers(val, allow_dicts=True):
+                return f"'{key}' must contain only finite numeric values"
+        elif key == "value":
+            if not _valid_nested_numbers(val, allow_dicts=False):
+                return "'value' must contain only finite numeric values"
+        elif not _is_finite_number(val):
+            return f"'{key}' must be a finite number"
+    return None
 
 
 def _check_origin_headers(headers: Message, port: int) -> str | None:
@@ -270,8 +293,6 @@ class ControlServer:
                 sim.inject(req.path, req.mode, **req.kwargs)
             except (ValueError, KeyError, TypeError) as exc:
                 status, body = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
-            except RuntimeError as exc:
-                status, body = HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}
             except Exception as exc:
                 logger.warning(f"control POST /inject failed: {exc}")
                 status, body = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
@@ -342,14 +363,17 @@ class ControlServer:
             payload = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             return _reply(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON body: {exc}"})
-        if not isinstance(payload, dict) or _has_non_finite(payload):
-            return _reply(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object with finite values"})
+        if not isinstance(payload, dict):
+            return _reply(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"})
         if unknown := sorted(set(payload) - _INJECT_KEYS):
             return _reply(HTTPStatus.BAD_REQUEST, {"error": f"unknown field(s): {', '.join(unknown)}"})
         fpath, mode = payload.get("path"), payload.get("mode")
         if not isinstance(fpath, str) or not fpath or not isinstance(mode, str) or not mode:
             return _reply(HTTPStatus.BAD_REQUEST, {"error": "'path' and 'mode' must be non-empty strings"})
-        req = _PendingInject(path=fpath, mode=mode, kwargs={k: payload[k] for k in _INJECT_KWARGS if k in payload})
+        kwargs = {k: payload[k] for k in _INJECT_KWARGS if k in payload}
+        if kw_err := _validate_inject_kwargs(kwargs):
+            return _reply(HTTPStatus.BAD_REQUEST, {"error": kw_err})
+        req = _PendingInject(path=fpath, mode=mode, kwargs=kwargs)
         with self._lock:
             if self._state != "running":
                 msg = "simulation is not ready yet" if self._state == "starting" else "simulation is stopping"

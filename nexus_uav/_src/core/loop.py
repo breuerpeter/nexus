@@ -292,6 +292,7 @@ class SessionRunner:
         self.on_tick = on_tick
         self.on_teardown_start: Callable[[], None] | None = None
         self._stop = False
+        self._terminal = False
         self._ticks_iter = None
         self._ended = False  # set once the run completes, fails, or closes so step() never restarts it
         self.preroll_timeout = preroll_timeout
@@ -1119,6 +1120,7 @@ class SessionRunner:
                 or stopped answering after it.
         """
         count = 0
+        self._terminal = False
         t0 = time.monotonic()  # for the end-to-end RTF, sim-time advanced / wall-time, of the live run
         # Steady-state window: the RTF measurement starts here so it excludes lazy kernel compilation and
         # the initial settle.
@@ -1171,6 +1173,7 @@ class SessionRunner:
                 prof.mark("log")
                 prof.tick_end()
                 terminal = tick.done or (self.max_steps is not None and count >= self.max_steps)
+                self._terminal = terminal
                 if prerolling:
                     names = " and ".join(_label(c) for c in waiting)
                     if not outcome.answered:

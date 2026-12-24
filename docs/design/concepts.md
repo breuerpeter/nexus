@@ -238,7 +238,10 @@ sensor its output.
 
 `sim.ports`: each link that leaves the run, by name, with the address a script opens its client on,
 such as `sim.ports["offboard"]`. The run owns every address,
-[Conventions](conventions.md#who-owns-an-address).
+[Conventions](conventions.md#who-owns-an-address). The optional `--control-port` loopback Hypertext
+Transfer Protocol (HTTP) control endpoint of `nexus run` sits outside `sim.ports`. External tools
+use it to inspect run state, read the port map snapshot, inject faults, or stop the run rather than
+connecting to a vehicle link.
 
 ## Declaration
 

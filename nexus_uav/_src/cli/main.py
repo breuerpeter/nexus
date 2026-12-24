@@ -21,23 +21,42 @@ def _step_count(sim, fallback: int) -> int:
 def _run_with_control(sim, control) -> None:
     """Step ``sim`` while draining queued control requests between ticks until done or stopped."""
     orch = getattr(sim, "_orch", None)
+    prev_on_tick = getattr(orch, "on_tick", None) if orch is not None else None
+    track_tick = None
     if orch is not None:
         orch.on_teardown_start = control.mark_stopping
         control.set_stop_callback(orch.stop)
+
+        def _track_tick(state, t, count) -> None:
+            control.update_progress(sim_time=float(t.sim_time), steps=int(t.step_index))
+            if prev_on_tick is not None:
+                prev_on_tick(state, t, count)
+
+        track_tick = _track_tick
+        orch.on_tick = track_tick
     try:
         if not control.stop_requested and sim.step():
             steps = 1
-            control.mark_running(ports=sim.ports, sim_time=sim.time, steps=_step_count(sim, steps))
-            while not control.stop_requested:
-                control.drain(sim)
-                if control.stop_requested or not sim.step():
-                    break
-                steps += 1
-                control.update_progress(sim_time=sim.time, steps=_step_count(sim, steps))
+            step_count = _step_count(sim, steps)
+            control.update_progress(sim_time=sim.time, steps=step_count)
+            if not getattr(orch, "_terminal", False):
+                control.mark_running(ports=sim.ports, sim_time=sim.time, steps=step_count)
+                while not control.stop_requested:
+                    control.drain(sim)
+                    if control.stop_requested or not sim.step():
+                        break
+                    steps += 1
+                    control.update_progress(sim_time=sim.time, steps=_step_count(sim, steps))
+                    if getattr(orch, "_terminal", False):
+                        control.mark_stopping()
+                        break
     finally:
         control.set_stop_callback(None)
-        if orch is not None and getattr(orch, "on_teardown_start", None) == control.mark_stopping:
-            orch.on_teardown_start = None
+        if orch is not None:
+            if getattr(orch, "on_teardown_start", None) == control.mark_stopping:
+                orch.on_teardown_start = None
+            if getattr(orch, "on_tick", None) is track_tick:
+                orch.on_tick = prev_on_tick
         control.mark_stopping()
 
 

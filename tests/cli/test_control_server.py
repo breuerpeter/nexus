@@ -181,7 +181,28 @@ def test_status_ports_and_http_validation(caplog):
         for hdrs, code in ((j, 400), ({**j, "Content-Length": "-1"}, 400), ({**j, "Content-Length": "+10"}, 400), ({**j, "Content-Length": "x"}, 400), ({**j, "Transfer-Encoding": "chunked"}, 400), ({**j, "Content-Length": str(MAX_BODY_BYTES + 1)}, 413), ({**j, "Content-Length": "9" * 5000}, 413)):  # fmt: skip
             got, body, _ = _req(server.port, "POST", "/inject", headers=hdrs)
             assert got == code and "error" in body
-        for bad in (b"{bad", b"[]", b"{}", b'{"path":"","mode":"off"}', b'{"path":"g","mode":1}', b'{"path":"g","mode":"off","x":1}', b'{"path":"g","mode":"offset","bias":NaN}', b'{"path":"g","mode":"offset","bias":{"alt":1e999}}', b"[" * 2000 + b"]" * 2000):  # fmt: skip
+        for bad in (
+            b"{bad",
+            b"[]",
+            b"{}",
+            b'{"path":"","mode":"off"}',
+            b'{"path":"g","mode":1}',
+            b'{"path":"g","mode":"off","x":1}',
+            b'{"path":"g","mode":"offset","bias":NaN}',
+            b'{"path":"g","mode":"offset","bias":{"alt":1e999}}',
+            b'{"path":"g","mode":"offset","bias":{"alt":"NaN"}}',
+            b'{"path":"g","mode":"offset","bias":{"alt":"inf"}}',
+            b'{"path":"g","mode":"offset","bias":{"alt":"1.0"}}',
+            b'{"path":"g","mode":"offset","bias":{"alt":true}}',
+            b'{"path":"g","mode":"offset","bias":{"alt":null}}',
+            b'{"path":"g","mode":"set","value":"1.0"}',
+            b'{"path":"g","mode":"set","value":true}',
+            b'{"path":"g","mode":"set","value":{"a":1.0}}',
+            b'{"path":"telem","mode":"degrade","delay_ms":true}',
+            b'{"path":"telem","mode":"degrade","loss":"0.1"}',
+            b'{"path":"telem","mode":"degrade","rate_kbps":[10]}',
+            b"[" * 2000 + b"]" * 2000,
+        ):
             assert _inject(server.port, bad) == 400
         assert _inject(server.port, valid, headers={"Content-Type": "application/json; charset=utf-8"}) == 504
 
@@ -248,6 +269,23 @@ def test_in_flight_inject_timeout_and_stop_wakeup():
         assert not client.is_alive() and got2 == [503]
         release2.set()
         drainer.join(timeout=2.0)
+
+    # Case 3: unexpected RuntimeError inside sim.inject maps to 500 without crashing drain().
+    class _RuntimeErrorSim:
+        def inject(self, *_args, **_kw) -> None:
+            raise RuntimeError("graph recapture failed")
+
+    with ControlServer(port=0, inject_timeout=5.0) as server:
+        server.mark_running(ports={}, sim_time=0.01, steps=1)
+        got3: list[int] = []
+        client = threading.Thread(target=lambda: got3.append(_inject(server.port, {"path": "g", "mode": "off"})), daemon=True)  # fmt: skip
+        client.start()
+        deadline = time.monotonic() + 2.0
+        while not server._pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+        server.drain(_RuntimeErrorSim())
+        client.join(timeout=2.0)
+        assert got3 == [500]
 
 
 def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch):
@@ -345,6 +383,8 @@ def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch
             assert _inject(cport, {"path": "no/such/sig", "mode": "off"}) == 400
             assert _inject(cport, {"path": "vehicle/sensors/gps/gps", "mode": "bogus"}) == 400
             assert _inject(cport, b'{"path":"vehicle/sensors/gps/gps","mode":"offset","bias":{"alt":1e999}}') == 400
+            assert _inject(cport, {"path": "vehicle/sensors/gps/gps", "mode": "offset", "bias": {"alt": "NaN"}}) == 400
+            assert _inject(cport, {"path": "vehicle/sensors/gps/gps", "mode": "offset", "bias": {"alt": "inf"}}) == 400
             _wait(2)
             assert _req(cport, "POST", "/stop")[:2] == (200, {"ok": True})
         except BaseException as exc:
@@ -589,3 +629,160 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
         t3.join(timeout=5.0)
         assert stop_code == [200] and elapsed < 5.0
         _assert_clean(servers[-1].port)
+
+    # 4. Terminal tick (max_steps=2): injection queued during tick 2 receives 503 and isn't applied; max_steps=1 exits cleanly.
+    t2_entered, t2_release = threading.Event(), threading.Event()
+    td2_entered, td2_release = threading.Event(), threading.Event()
+    term_seen: list[tuple[int, dict[str, Any]]] = []
+
+    class _TermPeer:
+        name, clock = "term_peer", "stepped"
+
+        def start(self):
+            pass
+
+        def stop(self):
+            td2_entered.set()
+            td2_release.wait(timeout=5.0)
+
+        def alive(self):
+            return True
+
+    def _hold_tick2(_s, _t, steps: int) -> None:
+        if steps == 2:
+            t2_entered.set()
+            t2_release.wait(timeout=5.0)
+
+    ready.clear()
+    sim_term = nx.Sim._from_loop(
+        Loop(
+            clock=Clock(0.01),
+            physics=_StubPhysics(),
+            sensors=[_FakeGps()],
+            controllers=[_NoopController()],
+            peers=[_TermPeer()],
+            recorder=Recorder(),
+            on_tick=_hold_tick2,
+            max_steps=2,
+        )
+    )
+    inject_calls: list[tuple[Any, ...]] = []
+    orig_inject = sim_term.inject
+
+    def _spy_inject(*a, **kw):
+        inject_calls.append(a)
+        return orig_inject(*a, **kw)
+
+    monkeypatch.setattr(sim_term, "inject", _spy_inject)
+    monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: sim_term))
+
+    def _queue_on_terminal_tick() -> None:
+        assert ready.wait(timeout=5.0) and t2_entered.wait(timeout=5.0)
+        ctrl = servers[-1]
+        got_code: list[int] = []
+        poster = threading.Thread(
+            target=lambda: got_code.append(_inject(ctrl.port, {"path": "vehicle/sensors/gps/gps", "mode": "off"})),
+            daemon=True,
+        )
+        poster.start()
+        deadline = time.monotonic() + 5.0
+        while not ctrl._pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+        t2_release.set()
+        try:
+            assert td2_entered.wait(timeout=5.0)
+            _, st, _ = _req(ctrl.port, "GET", "/status")
+            poster.join(timeout=5.0)
+            term_seen.append((got_code[0], st))
+        finally:
+            td2_release.set()
+
+    t4 = threading.Thread(target=_queue_on_terminal_tick, daemon=True)
+    t4.start()
+    cli._run(argparse.Namespace(control_port=0))
+    t4.join(timeout=5.0)
+    assert term_seen and term_seen[0][0] == 503
+    assert term_seen[0][1]["state"] == "stopping" and term_seen[0][1]["steps"] == 2
+    assert inject_calls == []
+    _assert_clean(servers[-1].port)
+
+    # Single-step run (max_steps=1) finishes without entering running or draining.
+    ready.clear()
+    sim_one = nx.Sim._from_loop(
+        Loop(
+            clock=Clock(0.01),
+            physics=_StubPhysics(),
+            sensors=[_FakeGps()],
+            controllers=[_NoopController()],
+            recorder=Recorder(),
+            max_steps=1,
+        )
+    )
+    monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: sim_one))
+    cli._run(argparse.Namespace(control_port=0))
+    _assert_clean(servers[-1].port)
+
+    # 5. Unanswered preroll ticks update /status while state stays starting and preserve progress on POST /stop.
+    p3_entered, p3_release = threading.Event(), threading.Event()
+    pre_stop_entered, pre_stop_release = threading.Event(), threading.Event()
+    preroll_mid: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    class _PrerollHoldCtrl(_WaitingController):
+        def _exchange(self, tick) -> bool:
+            if self._attached and self._ticks == 2:
+                p3_entered.set()
+                p3_release.wait(timeout=5.0)
+            return super()._exchange(tick)
+
+    class _PrerollPeer:
+        name, clock = "preroll_peer", "stepped"
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pre_stop_entered.set()
+            pre_stop_release.wait(timeout=5.0)
+
+        def alive(self):
+            return True
+
+    ready.clear()
+    sim_pre = nx.Sim._from_loop(
+        Loop(
+            clock=Clock(0.01),
+            physics=_StubPhysics(),
+            sensors=[_FakeGps()],
+            controllers=[_PrerollHoldCtrl(attach_after=1, answer_after=10**9)],
+            peers=[_PrerollPeer()],
+            recorder=Recorder(),
+            preroll_timeout=30.0,
+        )
+    )
+    monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: sim_pre))
+
+    def _probe_preroll_progress() -> None:
+        try:
+            assert ready.wait(timeout=5.0) and p3_entered.wait(timeout=5.0)
+            cport = servers[-1].port
+            _, st_during, _ = _req(cport, "GET", "/status")
+            assert _req(cport, "POST", "/stop")[0] == 200
+            p3_release.set()
+            assert pre_stop_entered.wait(timeout=5.0)
+            _, st_stopping, _ = _req(cport, "GET", "/status")
+            preroll_mid.append((st_during, st_stopping))
+        finally:
+            p3_release.set()
+            pre_stop_release.set()
+
+    t5 = threading.Thread(target=_probe_preroll_progress, daemon=True)
+    t5.start()
+    cli._run(argparse.Namespace(control_port=0))
+    t5.join(timeout=5.0)
+    assert preroll_mid
+    st_during, st_stopping = preroll_mid[0]
+    assert (st_during["state"], st_during["running"], st_during["steps"]) == ("starting", False, 2)
+    assert st_during["sim_time"] == pytest.approx(0.02)
+    assert (st_stopping["state"], st_stopping["running"]) == ("stopping", False)
+    assert st_stopping["steps"] >= 2 and st_stopping["sim_time"] >= 0.02
+    _assert_clean(servers[-1].port)
