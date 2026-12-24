@@ -376,8 +376,9 @@ class CameraHttpServer:
     def start(self) -> None:
         """Start serving HTTP requests on a background daemon thread. Idempotent."""
         if self._thread is None and not self._closed:
-            self._thread = threading.Thread(target=self._server.serve_forever, name="companion-http", daemon=True)
-            self._thread.start()
+            thread = threading.Thread(target=self._server.serve_forever, name="companion-http", daemon=True)
+            thread.start()
+            self._thread = thread
 
     def alive(self) -> bool:
         """Return whether the background HTTP server thread is running."""

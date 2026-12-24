@@ -96,7 +96,7 @@ class Px4Fake:
     ) -> None:
         self.instance = instance
         self.serial_slots = bind_serial_slots(serial, serial_slots)
-        self.serial = dict(self.serial_slots.values())
+        self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.params = parse_params(params)
         self.has_battery = bool(has_battery)
         self.received: collections.Counter[str] = collections.Counter()

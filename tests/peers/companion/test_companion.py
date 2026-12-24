@@ -3025,9 +3025,9 @@ def test_capture_worker_resilience_multicam_broadcast_os_replace_and_retry_race(
         time.sleep(0.05)  # retry thread has read in_flight_dup=True and now waits on _io_lock
         with adv_race._capture_lock:
             cam_race.pending_sequences.discard(seq_key)
-            cam_race.capture_sequences[seq_key] = (123, 456, 0, b"file:///x.png")
+            cam_race.capture_sequences[seq_key] = (123, 456, 0, "cam0-0000.png")
         adv_race._ack(cam_race, retry_msg, mavlink2.MAV_RESULT_ACCEPTED)
-        adv_race._emit_captured(cam_race, 123, 456, 0, 1, b"file:///x.png")
+        adv_race._emit_captured(cam_race, 123, 456, 0, 1, adv_race._capture_url("cam0-0000.png"))
     t.join(timeout=3.0)
     adv_race.stop()
     ack_seq = [m.result for m in sent_wire if m.get_type() == "COMMAND_ACK"]
@@ -3192,3 +3192,205 @@ def test_http_server_per_camera_defs_oversize_info_shutdown_and_ipv6_instance_fr
     if not (_listening(GCS_PORT) or _listening(RTSP_PORT) or _listening(HTTP_PORT)):
         with _held(HTTP_PORT):
             assert Companion.instance_free(0) is False
+
+
+def test_http_server_failed_thread_start_and_camera_edge_cases(tmp_path, monkeypatch):
+    """Cover thread-start failure, unlink outside ``_io_lock``, broadcast saturation, host fanout, and retry URL."""
+    _clear_companion_env(monkeypatch)
+    ap = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1)
+    gcs = mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)
+    beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+    cap = lambda tgt, p1=0.0, p4=0.0: gcs.command_long_encode(  # noqa: E731
+        1, tgt, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, p1, 0, 1, p4, 0, 0, 0
+    ).pack(gcs)
+    frame = np.full((16, 16, 3), (10, 20, 30), dtype=np.uint8)
+
+    # 1. CameraHttpServer.start() failing inside Thread.start() leaves stop() non-blocking.
+    srv = CameraHttpServer("127.0.0.1", 0, cameras=lambda: [])
+    with monkeypatch.context() as mp:
+        mp.setattr(threading.Thread, "start", lambda _self: (_ for _ in ()).throw(RuntimeError("no threads")))
+        with pytest.raises(RuntimeError, match="no threads"):
+            srv.start()
+    assert not srv.alive() and srv._thread is None
+    t0 = time.monotonic()
+    srv.stop()
+    assert time.monotonic() - t0 < 0.5 and srv._server.socket.fileno() == -1
+
+    # 2. Cancelled capture unlinks dest outside _io_lock so a stalled unlink never blocks Advertiser.stop().
+    unlink_started, unlink_release = threading.Event(), threading.Event()
+    replace_entered, stop_triggered = threading.Event(), threading.Event()
+    real_replace, real_unlink = camera_mod.os.replace, Path.unlink
+
+    def _raced_replace(src: Any, dst: Any) -> None:
+        if str(dst).endswith(".png"):
+            replace_entered.set()
+            stop_triggered.wait(timeout=5.0)
+        real_replace(src, dst)
+
+    def _stalled_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "cam0-0000.png":
+            unlink_started.set()
+            unlink_release.wait(timeout=5.0)
+        real_unlink(self, missing_ok=missing_ok)
+
+    caps_unlink = tmp_path / "unlink_caps"
+    adv_unlink = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=caps_unlink)
+    adv_unlink.set_frame(adv_unlink.add("cam0", 16, 16), frame)
+    with monkeypatch.context() as mp:
+        mp.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+        mp.setattr(camera_mod.os, "replace", _raced_replace)
+        mp.setattr(Path, "unlink", _stalled_unlink)
+        adv_unlink.start()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as router:
+                router.bind(("127.0.0.1", 0))
+                router.sendto(beat, ("127.0.0.1", adv_unlink.port))
+                time.sleep(0.05)
+                router.sendto(cap(CAM0_COMP, 0.0, 1.0), ("127.0.0.1", adv_unlink.port))
+                assert replace_entered.wait(timeout=3.0)
+            stopper = threading.Thread(target=lambda: adv_unlink.stop(timeout=0.2))
+            t0 = time.monotonic()
+            stopper.start()
+            deadline = time.monotonic() + 2.0
+            while not adv_unlink._stop.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            stop_triggered.set()
+            assert unlink_started.wait(timeout=3.0)
+            stopper.join(timeout=1.5)
+            assert not stopper.is_alive() and time.monotonic() - t0 < 1.5 and adv_unlink._sock.fileno() == -1
+            unlink_release.set()
+            adv_unlink._capture_thread.join(timeout=3.0)
+            assert not adv_unlink._capture_thread.is_alive()
+        finally:
+            stop_triggered.set()
+            unlink_release.set()
+            adv_unlink.stop()
+    assert not (caps_unlink / "cam0-0000.png").exists()
+
+    # 3. max_captures=5 with 1 blocked + 4 queued + 1 matching broadcast returns TEMPORARILY_REJECTED,
+    #    and max_captures=2 with 1 blocked + 1 queued also returns TEMPORARILY_REJECTED until completed.
+    for limit, extra_queued in ((5, camera_mod.MAX_PENDING_CAPTURES), (2, 1)):
+        blk_start, blk_rel, real_write = threading.Event(), threading.Event(), camera_mod.write_png
+
+        def _blk(
+            p: Path,
+            px: np.ndarray,
+            *,
+            _s: threading.Event = blk_start,
+            _r: threading.Event = blk_rel,
+            _w: Any = real_write,
+        ) -> None:
+            _s.set()
+            _r.wait(timeout=5.0)
+            _w(p, px)
+
+        adv_q = Advertiser(
+            gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=tmp_path / f"sat_{limit}", max_captures=limit
+        )
+        cam_q = adv_q.add("cam0", 16, 16)
+        adv_q.set_frame(cam_q, frame)
+        with monkeypatch.context() as mp:
+            mp.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+            mp.setattr(camera_mod, "write_png", _blk)
+            adv_q.start()
+            try:
+                parser = mavlink2.MAVLink(None)
+                parser.robust_parsing = True
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as router:
+                    router.bind(("127.0.0.1", 0))
+                    dest = ("127.0.0.1", adv_q.port)
+                    router.sendto(beat, dest)
+                    time.sleep(0.05)
+                    router.sendto(cap(0, 1.0, 0.0), dest)
+                    assert blk_start.wait(timeout=3.0)
+                    for _ in range(extra_queued + 1):
+                        router.sendto(cap(0, 1.0, 0.0), dest)
+                    acks, deadline = [], time.monotonic() + 1.5
+                    while time.monotonic() < deadline and mavlink2.MAV_RESULT_TEMPORARILY_REJECTED not in acks:
+                        if select.select([router], [], [], 0.1)[0]:
+                            acks.extend(
+                                m.result
+                                for m in parser.parse_buffer(router.recv(65536)) or []
+                                if m.get_type() == "COMMAND_ACK"
+                            )
+                    assert mavlink2.MAV_RESULT_TEMPORARILY_REJECTED in acks
+                    assert mavlink2.MAV_RESULT_DENIED not in acks
+                    blk_rel.set()
+                    done, deadline = 0, time.monotonic() + 3.0
+                    while time.monotonic() < deadline and done < limit:
+                        if select.select([router], [], [], 0.1)[0]:
+                            done += sum(
+                                m.get_type() == "CAMERA_IMAGE_CAPTURED"
+                                for m in parser.parse_buffer(router.recv(65536)) or []
+                            )
+                    assert done == limit and cam_q.image_count == limit
+                denied = _send_and_collect(adv_q, [cap(CAM0_COMP, 1.0, 0.0)], want_types={"COMMAND_ACK"}, expected=1)
+                assert denied[0].result == mavlink2.MAV_RESULT_DENIED
+            finally:
+                blk_rel.set()
+                adv_q.stop()
+
+    # 4. 6-camera CAMERA_INFORMATION broadcast resolves host once and never under _io_lock.
+    adv6 = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, http_port=8080)
+    for i in range(6):
+        adv6.add(f"cam{i}", 32, 24)
+    host_calls: list[bool] = []
+
+    def _probe_local_addresses(_ports: Any) -> Any:
+        # Check from a sibling thread because _io_lock is an RLock (re-entrant on the responder thread).
+        held: list[bool] = []
+
+        def _check() -> None:
+            got = adv6._io_lock.acquire(blocking=False)
+            if got:
+                adv6._io_lock.release()
+            held.append(not got)
+
+        checker = threading.Thread(target=_check)
+        checker.start()
+        checker.join(timeout=2.0)
+        host_calls.append(held[0])
+        return iter(("10.0.0.5",))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(camera_mod, "_local_addresses", _probe_local_addresses)
+        adv6.start()
+        try:
+            req_bcast = gcs.command_long_encode(
+                1, 0, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mavlink2.MAVLINK_MSG_ID_CAMERA_INFORMATION, 0, 0, 0, 0, 0, 0
+            ).pack(gcs)
+            infos = _send_and_collect(adv6, [beat, req_bcast], want_types={"CAMERA_INFORMATION"}, expected=6)
+            assert host_calls == [False]
+            assert {m.cam_definition_uri for m in infos} == {
+                f"http://10.0.0.5:8080/cameras/{COMPONENT + i}/definition.xml" for i in range(6)
+            }
+        finally:
+            adv6.stop()
+
+    # 5. Capture retry preserves index and timestamps while re-resolving file_url against the current advertised host.
+    active_hosts: list[str] = []
+    adv_retry = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=tmp_path / "retry_host", http_port=8080)
+    cam_retry = adv_retry.add("cam0", 16, 16)
+    adv_retry.set_frame(cam_retry, frame)
+    with monkeypatch.context() as mp:
+        mp.setattr(camera_mod, "_local_addresses", lambda _ports: iter(active_hosts))
+        adv_retry.start()
+        try:
+            first = _send_and_collect(
+                adv_retry, [beat, cap(CAM0_COMP, 0.0, 7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1
+            )[0]
+            assert first.image_index == 0 and first.file_url == "http://127.0.0.1:8080/captures/cam0-0000.png"
+            active_hosts[:] = ["10.0.0.5"]
+            time.sleep(0.02)
+            retry = _send_and_collect(
+                adv_retry, [cap(CAM0_COMP, 0.0, 7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1
+            )[0]
+            assert (retry.image_index, retry.time_boot_ms, retry.time_utc) == (
+                first.image_index,
+                first.time_boot_ms,
+                first.time_utc,
+            )
+            assert retry.file_url == "http://10.0.0.5:8080/captures/cam0-0000.png"
+            assert cam_retry.image_count == 1
+        finally:
+            adv_retry.stop()
