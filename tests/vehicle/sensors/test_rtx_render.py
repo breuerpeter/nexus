@@ -189,6 +189,11 @@ def Xform "World"
         double3 nexus:geodeticOrigin = (47.747944, -122.163917, 5.02)
     }
 
+    def DomeLight "Light"
+    {
+        float inputs:intensity = 1000
+    }
+
     def Cube "WallPosX"
     {
         double size = 1
@@ -318,13 +323,13 @@ def test_a_rotated_lidar_preserves_its_authored_mount_and_leaves_a_co_mounted_ca
 
 
 def test_a_lidar_child_mesh_keeps_its_authored_pose_on_the_render_stage(tmp_path):
-    """A child housing mesh under an ``OmniLidar`` stays at its authored offset and never rotates into the sweep.
+    """Direct and instanced child housing meshes under an ``OmniLidar`` keep their authored poses on the render stage.
 
-    Given an unrotated rotary lidar at ``(0, 0, -1)`` with a child ``Cube`` offset along ``+Z`` by ``0.5 m``
-    (straight down from the lidar on the FRD body, well outside the horizontal sweep, while rotating it to
-    ``(-0.5, 0, 0)`` would place it directly in front of the horizontal beams), when one scan completes in the
-    5 m room, then no return hits the offset housing (all hits remain on the 5 m walls) and a downward camera
-    captures the same image whether the housing sits under the ``OmniLidar`` or under a plain ``Xform``.
+    Given an unrotated rotary lidar at ``(0, 0, -1)`` with a red child ``Cube`` offset along ``+Z`` by ``0.5 m``
+    (directly below the lidar on the FRD body, outside the horizontal sweep, while rotating it to ``(-0.5, 0, 0)``
+    places it straight into the horizontal beams), tested both as a direct child and through an ``instanceable``
+    ``Scope`` reference, then no scan return hits the housing (all hits remain on the 5 m walls) and a downward
+    camera in the lit room captures the visible red housing in the center region matching a plain ``Xform``.
     """
     housing = (
         '    def Cube "Housing"\n    {\n'
@@ -334,20 +339,17 @@ def test_a_lidar_child_mesh_keeps_its_authored_pose_on_the_render_stage(tmp_path
         "        color3f[] primvars:displayColor = [(0.9, 0.1, 0.1)]\n"
         "    }\n"
     )
-    lidar_with_housing = (
-        'def OmniLidar "Scan" (\n    prepend apiSchemas = ["NexusLidarAPI", "OmniSensorGenericLidarCoreAPI"]\n)\n{\n'
-        "    float nexus:rate = 10\n"
-        "    double3 xformOp:translate = (0, 0, -1)\n"
-        '    uniform token[] xformOpOrder = ["xformOp:translate"]\n'
-        f"{housing}}}\n"
+    inst_asset = tmp_path / "inst_housing.usda"
+    inst_asset.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "HousingScope"\n    metersPerUnit = 1\n    upAxis = "Z"\n)\n'
+        f'def Scope "HousingScope"\n{{\n{housing}}}\n'
     )
-    xform_with_housing = (
-        'def Xform "Scan"\n{\n'
-        "    double3 xformOp:translate = (0, 0, -1)\n"
-        '    uniform token[] xformOpOrder = ["xformOp:translate"]\n'
-        f"{housing}}}\n"
+    inst_child = (
+        '    def Scope "Inst" (\n'
+        "        instanceable = true\n"
+        f"        prepend references = @{inst_asset}@\n"
+        "    )\n    {\n    }\n"
     )
-    # Camera placed over the lidar looking straight down (+Z in body FRD) so the housing at (0, 0, -0.5) is in view.
     top_cam = (
         'def Camera "TopCam" (\n    prepend apiSchemas = ["NexusCameraAPI"]\n)\n{\n'
         "    float nexus:rate = 25\n    int nexus:width = 64\n    int nexus:height = 48\n"
@@ -357,23 +359,42 @@ def test_a_lidar_child_mesh_keeps_its_authored_pose_on_the_render_stage(tmp_path
         '    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]\n}\n'
     )
     room = _room_scene(tmp_path)
-    lidar_dir = tmp_path / "with_lidar"
-    lidar_dir.mkdir()
-    veh_lidar = sv.vehicle(lidar_dir, lidar_with_housing + top_cam)
-    scans, scan_err = _fly(veh_lidar, "vehicle/sensors/scan/lidar", 80, scene=room)
-    assert scans, scan_err
-    pts = scans[0][1].points
-    assert len(pts) > 1000
-    # Uncompensated alignment rotates (0, 0, 0.5) to (-0.5, 0, 0) in body space, creating returns ~0.5 m from origin.
-    horiz_range = np.hypot(pts[:, 0], pts[:, 1])
-    assert float(horiz_range.min()) > 4.5, (
-        f"housing rotated into lidar sweep: min horiz range={horiz_range.min():.2f} m"
-    )
 
-    ref_dir = tmp_path / "ref_xform"
-    ref_dir.mkdir()
-    veh_ref = sv.vehicle(ref_dir, xform_with_housing + top_cam)
-    cam_lidar, err_l = _fly(veh_lidar, "vehicle/sensors/topcam/camera", 1, scene=room)
-    cam_ref, err_r = _fly(veh_ref, "vehicle/sensors/topcam/camera", 1, scene=room)
-    assert cam_lidar and cam_ref, f"cam_lidar={err_l!r} cam_ref={err_r!r}"
-    assert _difference(cam_lidar[0][1], cam_ref[0][1]) <= 3.0
+    for tag, child_usda in (("direct", housing), ("instanced", inst_child)):
+        lidar_with_housing = (
+            'def OmniLidar "Scan" (\n    prepend apiSchemas = ["NexusLidarAPI", "OmniSensorGenericLidarCoreAPI"]\n)\n'
+            "{\n    float nexus:rate = 10\n    double3 xformOp:translate = (0, 0, -1)\n"
+            f'    uniform token[] xformOpOrder = ["xformOp:translate"]\n{child_usda}}}\n'
+        )
+        xform_with_housing = (
+            'def Xform "Scan"\n{\n    double3 xformOp:translate = (0, 0, -1)\n'
+            f'    uniform token[] xformOpOrder = ["xformOp:translate"]\n{child_usda}}}\n'
+        )
+        lidar_dir = tmp_path / f"with_lidar_{tag}"
+        lidar_dir.mkdir()
+        veh_lidar = sv.vehicle(lidar_dir, lidar_with_housing + top_cam)
+        scans, scan_err = _fly(veh_lidar, "vehicle/sensors/scan/lidar", 80, scene=room)
+        assert scans, scan_err
+        pts = scans[0][1].points
+        assert len(pts) > 1000
+        # Uncompensated alignment rotates (0, 0, 0.5) to (-0.5, 0, 0) in body space, creating returns ~0.4 m away.
+        horiz_range = np.hypot(pts[:, 0], pts[:, 1])
+        assert float(horiz_range.min()) > 4.5, (
+            f"{tag}: housing rotated into lidar sweep: min horiz range={horiz_range.min():.2f} m"
+        )
+
+        ref_dir = tmp_path / f"ref_xform_{tag}"
+        ref_dir.mkdir()
+        veh_ref = sv.vehicle(ref_dir, xform_with_housing + top_cam)
+        cam_lidar, err_l = _fly(veh_lidar, "vehicle/sensors/topcam/camera", 1, scene=room, fall_from=(0.0, 0.0, 2.0))
+        cam_ref, err_r = _fly(veh_ref, "vehicle/sensors/topcam/camera", 1, scene=room, fall_from=(0.0, 0.0, 2.0))
+        assert cam_lidar and cam_ref, f"{tag}: cam_lidar={err_l!r} cam_ref={err_r!r}"
+        # Confirm the lit camera actually captures the red housing at frame center, then compare that center crop.
+        ref_center = cam_ref[0][1].pixels[18:30, 26:38, :3].astype(np.float32)
+        lidar_center = cam_lidar[0][1].pixels[18:30, 26:38, :3].astype(np.float32)
+        ref_red = (ref_center[:, :, 0] - ref_center[:, :, 2]) > 40.0
+        lidar_red = (lidar_center[:, :, 0] - lidar_center[:, :, 2]) > 40.0
+        assert int(ref_red.sum()) >= 16, f"{tag}: reference frame center does not show the red housing"
+        assert int(lidar_red.sum()) >= 16, f"{tag}: lidar frame center lost the red housing"
+        assert float(np.abs(lidar_center - ref_center).mean()) <= 3.0
+        assert _difference(cam_lidar[0][1], cam_ref[0][1]) <= 3.0

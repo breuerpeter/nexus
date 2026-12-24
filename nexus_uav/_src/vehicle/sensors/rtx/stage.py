@@ -54,10 +54,11 @@ _LIDAR_LOCAL_ALIGN_INV = _LIDAR_LOCAL_ALIGN.T
 
 def _inheriting_xform_descendants(prim) -> list[tuple[str, np.ndarray]]:
     """Return ``(path, local_matrix)`` for each first ``Xformable`` descendant inheriting ``prim``'s transform."""
-    from pxr import UsdGeom
+    from pxr import Usd, UsdGeom
 
+    predicate = Usd.TraverseInstanceProxies()
     descendants: list[tuple[str, np.ndarray]] = []
-    stack = list(reversed(prim.GetChildren()))
+    stack = list(reversed(prim.GetFilteredChildren(predicate)))
     while stack:
         child = stack.pop()
         if not child.IsActive():
@@ -69,7 +70,7 @@ def _inheriting_xform_descendants(prim) -> list[tuple[str, np.ndarray]]:
                     (str(child.GetPath()), np.array(xformable.GetLocalTransformation(), dtype=np.float64))
                 )
         else:
-            stack.extend(reversed(child.GetChildren()))
+            stack.extend(reversed(child.GetFilteredChildren(predicate)))
     return descendants
 
 
@@ -369,7 +370,8 @@ class RenderStage:
 
     # -- the sensors' side ----------------------------------------------------------------------
     def add(self, sensor) -> None:
-        """Author `sensor`'s render product and its frame rate, and bind the model via ovnewton on the first sensor.
+        """Author `sensor`'s render product, frame rate, and lidar frame alignment, and bind the model via ovnewton on
+        the first sensor.
 
         `sensor` gives ``path``, its prim's path on both the vehicle and render stages, ``name``, ``output``,
         ``width``, ``height``, ``rate``, ``mount``, ``model``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
@@ -407,7 +409,8 @@ class RenderStage:
                 self._matrices((_LIDAR_LOCAL_ALIGN @ mount)[None]),
                 semantic=ovstage.AttributeSemantic.MATRIX,
             )
-            # Counter-rotate direct inheriting Xformable descendants so child geometry keeps its authored world pose.
+            # Counter-rotate the first inheriting Xformable descendants (including through scopes/instances)
+            # so child geometry keeps its authored world pose.
             prim = self.vehicle_stage.GetPrimAtPath(sensor.path) if self.vehicle_stage is not None else None
             if prim and prim.IsValid():
                 for child_path, child_local in _inheriting_xform_descendants(prim):

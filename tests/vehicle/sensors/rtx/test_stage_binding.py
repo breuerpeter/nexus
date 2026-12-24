@@ -332,6 +332,15 @@ def test_render_stage_counter_rotates_inheriting_lidar_descendants_only(tmp_path
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     events = _fake_rtx_stack(monkeypatch, tmp_path)
     scene = _write_usda(tmp_path / "scene.usda", "World")
+    inst_asset = tmp_path / "inst_scope.usda"
+    inst_asset.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "InstScope"\n)\n'
+        'def Scope "InstScope"\n{\n'
+        '    def Cube "Mount"\n    {\n'
+        "        double3 xformOp:translate = (0, 0.3, 0)\n"
+        '        uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        "    }\n}\n"
+    )
     vehicle = tmp_path / "vehicle_children.usda"
     vehicle.write_text(
         '#usda 1.0\n(\n    defaultPrim = "astro_max"\n)\ndef Xform "astro_max"\n{\n'
@@ -353,6 +362,10 @@ def test_render_stage_counter_rotates_inheriting_lidar_descendants_only(tmp_path
         '                    uniform token[] xformOpOrder = ["xformOp:translate"]\n'
         "                }\n"
         "            }\n"
+        '            def Scope "InstVisuals" (\n'
+        "                instanceable = true\n"
+        f"                prepend references = @{inst_asset}@\n"
+        "            )\n            {\n            }\n"
         '            def Cube "Detached"\n            {\n'
         "                double3 xformOp:translate = (1, 2, 3)\n"
         '                uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]\n'
@@ -397,6 +410,7 @@ def test_render_stage_counter_rotates_inheriting_lidar_descendants_only(tmp_path
             "/astro_max/body/Scan",
             "/astro_max/body/Scan/Housing",
             "/astro_max/body/Scan/Visuals/Lens",
+            "/astro_max/body/Scan/InstVisuals/Mount",
         }
         lidar_m = writes["/astro_max/body/Scan"]
         # Housing local (0, 0, 0.1) composed with aligned lidar equals original (0.1, -0.2, -1.4) with identity rotation.
@@ -409,5 +423,10 @@ def test_render_stage_counter_rotates_inheriting_lidar_descendants_only(tmp_path
         expected_lens = np.eye(4, dtype=np.float64)
         expected_lens[3, :3] = [0.3, -0.2, -1.5]
         assert np.allclose(lens_composed, expected_lens)
+        # Instanced Scope child Mount local (0, 0.3, 0) composed with aligned lidar equals original (0.1, 0.1, -1.5).
+        inst_composed = writes["/astro_max/body/Scan/InstVisuals/Mount"] @ lidar_m
+        expected_inst = np.eye(4, dtype=np.float64)
+        expected_inst[3, :3] = [0.1, 0.1, -1.5]
+        assert np.allclose(inst_composed, expected_inst)
     finally:
         stage.stop()
