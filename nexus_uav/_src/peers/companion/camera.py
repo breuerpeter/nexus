@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import math
 import os
 import re
 import select
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +35,16 @@ from nexus_uav._src.core import logger
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.locks import bind_unclaimed_udp
 
+from .http_server import (
+    CAMERA_PARAMS,
+    PARAM_BY_NAME,
+    PARAM_INDEX,
+    PARAM_VALUE_BYTES,
+    camera_model_name,
+    default_camera_params,
+    pack_param_value,
+    validate_param_value,
+)
 from .media import TlogWriter, write_png
 
 try:
@@ -58,10 +70,14 @@ MAX_RTSP_PATH_BYTES = 80
 """Maximum safe RTSP path length before falling back to a bounded deterministic slug."""
 MAX_MAVLINK_URI_BYTES = 160
 """Maximum length of ``VIDEO_STREAM_INFORMATION.uri`` in MAVLink v2."""
+MAX_CAM_DEFINITION_URI_BYTES = 140
+"""Maximum length of ``CAMERA_INFORMATION.cam_definition_uri`` in MAVLink v2."""
 MAX_CAPTURE_URL_BYTES = 205
 """Maximum length of ``CAMERA_IMAGE_CAPTURED.file_url`` in MAVLink v2."""
 MAX_CAPTURES = 100
 """Default cap on still images written per camera during one run."""
+MAX_PENDING_CAPTURES = 4
+"""Maximum queued still captures buffered for the background encoder thread."""
 
 _ENCODER_CACHE: dict[tuple[str, str], bool] = {}
 _SAFE_RTSP_PATH = re.compile(r"^[A-Za-z0-9_.~:-]+$")
@@ -357,7 +373,36 @@ class Camera:
     running: bool = False
     image_count: int = 0
     last_frame: np.ndarray | None = field(default=None, repr=False)
-    capture_sequences: dict[tuple[int, int, int], tuple[int, int, int, bytes]] = field(default_factory=dict, repr=False)
+    params: dict[str, int | float] = field(default_factory=default_camera_params, repr=False)
+    capture_sequences: dict[tuple[int, int, int], tuple[int, int, int, str]] = field(default_factory=dict, repr=False)
+    pending_sequences: set[tuple[int, int, int]] = field(default_factory=set, repr=False)
+    in_flight: int = field(default=0, repr=False)
+    queued: int = field(default=0, repr=False)
+
+
+def _best_effort_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+@dataclass(frozen=True)
+class _CaptureJob:
+    camera: Camera
+    msg: Any
+    frame: np.ndarray
+    boot_ms: int
+    utc_us: int
+    seq_key: tuple[int, int, int] | None
+
+
+def _matches_capture_target(camera: Camera, raw_selector: float) -> bool:
+    """Return whether ``MAV_CMD_IMAGE_START_CAPTURE`` ``param1`` selects ``camera`` (0=all, 1..6, or comp id)."""
+    if not math.isfinite(raw_selector) or not raw_selector.is_integer():
+        return False
+    sel = int(raw_selector)
+    return sel == 0 or (1 <= sel <= 6 and camera.component == COMPONENT + sel - 1) or (sel >= COMPONENT and camera.component == sel)  # fmt: skip
 
 
 def _validate_advertise_host(host: str | None, rtsp_port: int) -> None:
@@ -381,14 +426,15 @@ def resolve_advertise_host(advertise_host: str | None, rtsp_port: int) -> str | 
 
 def resolve_overlay_clock(overlay_clock: bool) -> bool:
     """Resolve whether to draw the Coordinated Universal Time (UTC) overlay from :data:`CLOCK_ENV` or ``overlay_clock``."""
-    raw = (os.environ.get(CLOCK_ENV) or "").strip().lower()
-    if not raw:
+    raw = os.environ.get(CLOCK_ENV)
+    if raw is None or not raw.strip():
         return bool(overlay_clock)
-    if raw in ("1", "true", "yes", "on"):
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
         return True
-    if raw in ("0", "false", "no", "off"):
+    if normalized in ("0", "false", "no", "off"):
         return False
-    raise ValueError(f"invalid {CLOCK_ENV}={raw!r}; expected 1, 0, true, or false")
+    raise ValueError(f"invalid {CLOCK_ENV}={raw!r}; expected one of 1, 0, true, false, yes, no, on, off")
 
 
 class Advertiser:
@@ -410,6 +456,8 @@ class Advertiser:
         captures_dir: Optional directory where ``MAV_CMD_IMAGE_START_CAPTURE`` writes still images in
             Portable Network Graphics (PNG) format.
         max_captures: Cap on still images written per camera (default :data:`MAX_CAPTURES`).
+        http_port: Optional Hypertext Transfer Protocol (HTTP) server port advertised in
+            ``CAMERA_INFORMATION.cam_definition_uri`` and ``CAMERA_IMAGE_CAPTURED.file_url``.
     """
 
     def __init__(
@@ -422,6 +470,7 @@ class Advertiser:
         tlog_path: Path | None = None,
         captures_dir: Path | None = None,
         max_captures: int = MAX_CAPTURES,
+        http_port: int | None = None,
     ) -> None:
         if max_captures < 0:
             raise ValueError(f"max_captures must be non-negative, got {max_captures}")
@@ -430,7 +479,11 @@ class Advertiser:
         self._gcs_ports: list[int] = list(dict.fromkeys(ports))
         self._ports_lock = threading.Lock()
         self._frame_lock = threading.Lock()
+        self._capture_lock = threading.Lock()
+        self._capture_cond = threading.Condition(self._capture_lock)
+        self._io_lock = threading.RLock()
         self.rtsp_port = rtsp_port
+        self.http_port = http_port
         self._advertise_host = resolve_advertise_host(advertise_host, self.rtsp_port)
         self._stream_ready = stream_ready if stream_ready is not None else _rtsp_stream_ready
         self._tlog_path = tlog_path
@@ -450,12 +503,16 @@ class Advertiser:
         self._began = time.monotonic()
         self._heard: set[tuple[int, int, int, str]] = set()
         self._stop = threading.Event()
+        self._closed = False
+        self._capture_queue: deque[_CaptureJob] = deque()
         self._thread = threading.Thread(target=self._serve, name="companion-advertiser", daemon=True)
+        self._capture_thread = threading.Thread(target=self._capture_worker, name="companion-capture", daemon=True)
 
     def start(self) -> None:
-        """Open any configured telemetry log and start the background thread that answers MAVLink camera requests."""
+        """Open any configured telemetry log and start the MAVLink responder and capture worker threads."""
         if self._tlog_path is not None and self._tlog is None:
             self._tlog = TlogWriter(self._tlog_path)
+        self._capture_thread.start()
         self._thread.start()
 
     def add(self, mount: str, width: int, height: int, component: int | None = None) -> Camera:
@@ -481,44 +538,86 @@ class Advertiser:
             if port not in self._gcs_ports:
                 self._gcs_ports.append(port)
 
-    def uri(self, camera: Camera) -> str:
+    def _resolve_host(self, preferred_host: str | None = None) -> str:
+        if self._advertise_host is not None:
+            return self._advertise_host
+        if preferred_host:
+            return preferred_host
+        with self._ports_lock:
+            ports = tuple(self._gcs_ports)
+        return uri_host(ports)
+
+    def _bracketed_host(self, preferred_host: str | None = None) -> str:
+        host = self._resolve_host(preferred_host)
+        return f"[{host}]" if ":" in host else host
+
+    def uri(self, camera: Camera, *, host: str | None = None) -> str:
         """Return the RTSP stream URI for ``camera``.
 
         Raises:
             ValueError: The final URI exceeds MAVLink's :data:`MAX_MAVLINK_URI_BYTES` field limit.
         """
-        if self._advertise_host is not None:
-            host = self._advertise_host
-        else:
-            with self._ports_lock:
-                ports = tuple(self._gcs_ports)
-            host = uri_host(ports)
-        result = f"rtsp://{f'[{host}]' if ':' in host else host}:{self.rtsp_port}/{rtsp_path(camera.mount)}"
+        result = f"rtsp://{self._bracketed_host(host)}:{self.rtsp_port}/{rtsp_path(camera.mount)}"
         if len(result.encode("utf-8")) > MAX_MAVLINK_URI_BYTES:
             raise ValueError(f"advertised RTSP URI {result!r} exceeds MAVLink's {MAX_MAVLINK_URI_BYTES}-byte limit")
         return result
 
-    def alive(self) -> bool:
-        """Return whether the background responder thread is running."""
-        return self._thread.is_alive()
+    def definition_uri(self, camera: Camera | None = None, *, host: str | None = None) -> str:
+        """Return the advertised HTTP camera definition URI, or ``""`` when no HTTP port runs."""
+        if self.http_port is None:
+            return ""
+        path = f"/cameras/{camera.component}/definition.xml" if camera is not None else "/camera_definition.xml"
+        return f"http://{self._bracketed_host(host)}:{self.http_port}{path}"
 
-    def stop(self) -> None:
-        """Stop the responder thread, flush any telemetry log, and close the UDP socket. Idempotent."""
+    def _capture_url(self, filename: str, *, host: str | None = None) -> bytes:
+        if self.http_port is not None:
+            raw = f"http://{self._bracketed_host(host)}:{self.http_port}/captures/{filename}".encode()
+        else:
+            assert self._captures_dir is not None
+            raw = (self._captures_dir / filename).resolve().as_uri().encode("utf-8")
+        return raw if len(raw) <= MAX_CAPTURE_URL_BYTES else filename.encode("utf-8")[:MAX_CAPTURE_URL_BYTES]
+
+    def alive(self) -> bool:
+        """Return whether the responder and capture worker threads are running."""
+        return self._thread.is_alive() and self._capture_thread.is_alive()
+
+    def _release_job(self, job: _CaptureJob) -> None:
+        with self._capture_lock:
+            job.camera.in_flight = max(0, job.camera.in_flight - 1)
+            if job.seq_key is not None:
+                job.camera.pending_sequences.discard(job.seq_key)
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        """Stop responder and capture threads, drain pending captures, flush telemetry, and close UDP. Idempotent."""
         self._stop.set()
         try:
             if self._thread.is_alive():
-                self._thread.join(timeout=5.0)
+                self._thread.join(timeout=timeout)
+            with self._capture_cond:
+                while self._capture_queue:
+                    job = self._capture_queue.popleft()
+                    job.camera.queued = max(0, job.camera.queued - 1)
+                    job.camera.in_flight = max(0, job.camera.in_flight - 1)
+                    if job.seq_key is not None:
+                        job.camera.pending_sequences.discard(job.seq_key)
+                self._capture_cond.notify_all()
+            if self._capture_thread.is_alive():
+                self._capture_thread.join(timeout=timeout)
         finally:
-            tlog, self._tlog = self._tlog, None
-            try:
-                if tlog is not None:
-                    tlog.close()
-            finally:
-                self._sock.close()
+            with self._io_lock:
+                self._closed = True
+                tlog, self._tlog = self._tlog, None
+                try:
+                    if tlog is not None:
+                        tlog.close()
+                finally:
+                    self._sock.close()
 
     def write(self, data: bytes) -> None:
         """Send one encoded MAVLink packet back to the router and record it when telemetry logging runs."""
-        if self._router is not None:
+        with self._io_lock:
+            if self._closed or self._router is None:
+                return
             self._sock.sendto(data, self._router)
             if self._tlog is not None:
                 self._tlog.write(data)
@@ -543,19 +642,28 @@ class Advertiser:
     def _serve(self) -> None:
         beat = 0.0
         while not self._stop.is_set():
-            if select.select([self._sock], [], [], 0.1)[0]:
-                data, self._router = self._sock.recvfrom(65536)
-                for msg in self._parser.parse_buffer(data) or []:
-                    if self._tlog is not None and msg.get_type() != "BAD_DATA":
-                        if raw := msg.get_msgbuf():
-                            self._tlog.write(bytes(raw))
-                    self._handle(msg)
+            try:
+                if select.select([self._sock], [], [], 0.1)[0]:
+                    data, router = self._sock.recvfrom(65536)
+                    with self._io_lock:
+                        self._router = router
+                    for msg in self._parser.parse_buffer(data) or []:
+                        if msg.get_type() != "BAD_DATA" and (raw := msg.get_msgbuf()):
+                            with self._io_lock:
+                                if not self._closed and self._tlog is not None:
+                                    self._tlog.write(bytes(raw))
+                        self._handle(msg)
+            except (OSError, ValueError):
+                if self._stop.is_set():
+                    return
+                raise
             if self._system is not None and time.monotonic() >= beat:
                 beat = time.monotonic() + HEARTBEAT_PERIOD
                 for camera in list(self.cameras):
-                    self._link(camera).heartbeat_send(
-                        mavlink.MAV_TYPE_CAMERA, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, mavlink.MAV_STATE_ACTIVE
-                    )
+                    with self._io_lock:
+                        self._link(camera).heartbeat_send(
+                            mavlink.MAV_TYPE_CAMERA, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, mavlink.MAV_STATE_ACTIVE
+                        )
 
     def _handle(self, msg: Any) -> None:
         kind = msg.get_type()
@@ -571,22 +679,73 @@ class Advertiser:
             logger.info(f"companion: cameras speak as components of system {self._system}, the autopilot's")
         if self._system is None or getattr(msg, "target_system", None) not in (0, self._system):
             return
+        resolved_host: list[str] = []
+
+        def resolve_host() -> str:
+            if not resolved_host:
+                resolved_host.append(self._resolve_host())
+            return resolved_host[0]
+
         for camera in list(self.cameras):
             if getattr(msg, "target_component", None) not in (0, camera.component):
                 continue
             if kind == "COMMAND_LONG":
-                self._answer(camera, msg)
+                self._answer(camera, msg, resolve_host=resolve_host)
+            elif kind in ("PARAM_EXT_REQUEST_LIST", "PARAM_EXT_REQUEST_READ", "PARAM_EXT_SET"):
+                self._handle_param_ext(camera, kind, msg)
             elif getattr(msg, "target_component", None) == camera.component:
                 self._log(camera, msg, f"{kind}, which it doesn't answer")
+
+    def _send_param_value(self, link: mavlink.MAVLink, camera: Camera, idx: int) -> None:
+        spec = CAMERA_PARAMS[idx]
+        link.param_ext_value_send(
+            spec.name.encode("ascii"), pack_param_value(spec.param_type, camera.params[spec.name]),
+            spec.param_type, len(CAMERA_PARAMS), idx,
+        )  # fmt: skip
+
+    def _handle_param_ext(self, camera: Camera, kind: str, msg: Any) -> None:
+        with self._io_lock:
+            link = self._link(camera)
+            if kind == "PARAM_EXT_REQUEST_LIST":
+                for idx in range(len(CAMERA_PARAMS)):
+                    self._send_param_value(link, camera, idx)
+                return
+            if kind == "PARAM_EXT_REQUEST_READ":
+                idx = PARAM_INDEX.get(str(msg.param_id).rstrip("\x00"), -1) if int(msg.param_index) == -1 else int(msg.param_index)  # fmt: skip
+                if 0 <= idx < len(CAMERA_PARAMS):
+                    self._send_param_value(link, camera, idx)
+                return
+            name = str(msg.param_id).rstrip("\x00")
+            raw_val = bytes(getattr(msg, "_param_value_raw", b"")).ljust(PARAM_VALUE_BYTES, b"\x00")
+            if (spec := PARAM_BY_NAME.get(name)) is None:
+                if msg.target_component == camera.component:
+                    link.param_ext_ack_send(name.encode("ascii", errors="ignore")[:16], raw_val, int(msg.param_type), mavlink.PARAM_ACK_FAILED)  # fmt: skip
+                return
+            if (validated := validate_param_value(spec, int(msg.param_type), raw_val)) is None:
+                val, result = camera.params[spec.name], mavlink.PARAM_ACK_VALUE_UNSUPPORTED
+            else:
+                camera.params[spec.name], val, result = validated, validated, mavlink.PARAM_ACK_ACCEPTED
+            link.param_ext_ack_send(spec.name.encode("ascii"), pack_param_value(spec.param_type, val), spec.param_type, result)  # fmt: skip
 
     def _reject(self, camera: Camera, msg: Any, result: int, reason: str) -> None:
         if msg.target_component == camera.component:  # another component owns broadcasts
             self._ack(camera, msg, result)
             self._log(camera, msg, reason)
 
-    def _answer(self, camera: Camera, msg: Any) -> None:
+    def _send_camera_information(self, link: mavlink.MAVLink, camera: Camera, *, host: str | None = None) -> None:
+        caps = mavlink.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM | mavlink.CAMERA_CAP_FLAGS_CAPTURE_IMAGE
+        def_uri = self.definition_uri(camera, host=host).encode("utf-8")
+        if len(def_uri) > MAX_CAM_DEFINITION_URI_BYTES:
+            def_uri = b""
+        link.camera_information_send(
+            self._boot_ms(), list(b"nexus".ljust(32, b"\0")),
+            list(camera_model_name(camera.mount).encode("utf-8").ljust(32, b"\0")),
+            0, 0.0, 0.0, 0.0, camera.width, camera.height, 0, caps, 1 if def_uri else 0, def_uri,
+        )  # fmt: skip
+
+    def _answer(self, camera: Camera, msg: Any, *, resolve_host: Callable[[], str] | None = None) -> None:
         if msg.command == mavlink.MAV_CMD_IMAGE_START_CAPTURE:
-            self._capture_image(camera, msg)
+            self._capture_image(camera, msg, resolve_host=resolve_host)
             return
         if msg.command == mavlink.MAV_CMD_REQUEST_MESSAGE:
             # Message ids are whole numbers; ignore NaN, infinity, and fractional values.
@@ -615,120 +774,204 @@ class Advertiser:
                 logger.warning(f"companion: camera {camera.mount} storage probe failed: {exc}")
                 self._reject(camera, msg, mavlink.MAV_RESULT_FAILED, f"{asked}, failed (storage probe)")
                 return
+        host_fn = resolve_host if resolve_host is not None else self._resolve_host
         stream_uri: str | None = None
         if wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_INFORMATION:
             try:
-                stream_uri = self.uri(camera)
+                stream_uri = self.uri(camera, host=host_fn())
             except ValueError as exc:
                 self._reject(camera, msg, mavlink.MAV_RESULT_DENIED, f"{asked}, denied ({exc})")
                 return
-        self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
-        self._log(camera, msg, f"{asked}, answered" + (f" with {stream_uri}" if stream_uri is not None else ""))
-        link = self._link(camera)
-        if wanted == mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION:
-            caps = mavlink.CAMERA_CAP_FLAGS_HAS_VIDEO_STREAM | mavlink.CAMERA_CAP_FLAGS_CAPTURE_IMAGE
-            link.camera_information_send(
-                self._boot_ms(), list(b"nexus".ljust(32, b"\0")), list(_utf8_trunc(camera.mount, 32).ljust(32, b"\0")),
-                0, 0.0, 0.0, 0.0, camera.width, camera.height, 0, caps, 0, b"",
-            )  # fmt: skip
-        elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_SETTINGS:
-            link.camera_settings_send(self._boot_ms(), mavlink.CAMERA_MODE_IMAGE, 0.0, 0.0)
-        elif wanted == mavlink.MAVLINK_MSG_ID_STORAGE_INFORMATION:
-            assert disk_usage is not None
-            total_mib, used_mib, avail_mib = disk_usage
-            link.storage_information_send(
-                self._boot_ms(), 1, 1, mavlink.STORAGE_STATUS_READY,
-                total_mib, used_mib, avail_mib, 0.0, 0.0, mavlink.STORAGE_TYPE_UNKNOWN, b"companion",
-            )  # fmt: skip
-        elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS:
-            assert disk_usage is not None
-            _, _, avail_mib = disk_usage
-            link.camera_capture_status_send(self._boot_ms(), 0, 0, 0.0, 0, avail_mib, camera.image_count)
-        else:
-            camera.running = bool(self._stream_ready(self.rtsp_port, camera.mount))
-            flags = mavlink.VIDEO_STREAM_STATUS_FLAGS_RUNNING if camera.running else 0
-            if wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS:
-                link.video_stream_status_send(1, flags, camera.framerate, camera.width, camera.height, 0, 0, 0)
-            else:
-                assert stream_uri is not None
-                link.video_stream_information_send(
-                    1, 1, mavlink.VIDEO_STREAM_TYPE_RTSP, flags, camera.framerate, camera.width, camera.height,
-                    0, 0, 0, _utf8_trunc(camera.mount, 32), stream_uri.encode(), mavlink.VIDEO_STREAM_ENCODING_H264,
+        info_host: str | None = None
+        if wanted == mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION and self.http_port is not None:
+            info_host = host_fn()
+        with self._io_lock:
+            self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
+            self._log(camera, msg, f"{asked}, answered" + (f" with {stream_uri}" if stream_uri is not None else ""))
+            link = self._link(camera)
+            if wanted == mavlink.MAVLINK_MSG_ID_CAMERA_INFORMATION:
+                self._send_camera_information(link, camera, host=info_host)
+            elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_SETTINGS:
+                mode_id = int(camera.params.get("CAM_MODE", mavlink.CAMERA_MODE_IMAGE))
+                link.camera_settings_send(self._boot_ms(), mode_id, 0.0, 0.0)
+            elif wanted == mavlink.MAVLINK_MSG_ID_STORAGE_INFORMATION:
+                assert disk_usage is not None
+                total_mib, used_mib, avail_mib = disk_usage
+                link.storage_information_send(
+                    self._boot_ms(), 1, 1, mavlink.STORAGE_STATUS_READY,
+                    total_mib, used_mib, avail_mib, 0.0, 0.0, mavlink.STORAGE_TYPE_UNKNOWN, b"companion",
                 )  # fmt: skip
+            elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_CAPTURE_STATUS:
+                assert disk_usage is not None
+                _, _, avail_mib = disk_usage
+                with self._capture_lock:
+                    image_count = camera.image_count
+                    image_status = 1 if camera.in_flight > 0 else 0
+                link.camera_capture_status_send(self._boot_ms(), image_status, 0, 0.0, 0, avail_mib, image_count)
+            else:
+                camera.running = bool(self._stream_ready(self.rtsp_port, camera.mount))
+                flags = mavlink.VIDEO_STREAM_STATUS_FLAGS_RUNNING if camera.running else 0
+                if wanted == mavlink.MAVLINK_MSG_ID_VIDEO_STREAM_STATUS:
+                    link.video_stream_status_send(1, flags, camera.framerate, camera.width, camera.height, 0, 0, 0)
+                else:
+                    assert stream_uri is not None
+                    link.video_stream_information_send(
+                        1, 1, mavlink.VIDEO_STREAM_TYPE_RTSP, flags, camera.framerate, camera.width, camera.height,
+                        0, 0, 0, _utf8_trunc(camera.mount, 32), stream_uri.encode(), mavlink.VIDEO_STREAM_ENCODING_H264,
+                    )  # fmt: skip
 
-    def _capture_image(self, camera: Camera, msg: Any) -> None:
-        """Save ``camera``'s current frame as a PNG file and emit ``CAMERA_IMAGE_CAPTURED``."""
+    def _capture_image(self, camera: Camera, msg: Any, *, resolve_host: Callable[[], str] | None = None) -> None:
+        """Check and queue a still capture onto the bounded background PNG encoder worker."""
+        if self._stop.is_set():
+            return
+        if not _matches_capture_target(camera, float(msg.param1)):
+            self._reject(camera, msg, mavlink.MAV_RESULT_DENIED, "MAV_CMD_IMAGE_START_CAPTURE, denied (camera id)")
+            return
         if self._captures_dir is None:
             self._reject(camera, msg, mavlink.MAV_RESULT_DENIED, "MAV_CMD_IMAGE_START_CAPTURE, denied (no directory)")
             return
         if float(msg.param2) != 0.0 or float(msg.param3) != 1.0:
-            self._reject(
-                camera,
-                msg,
-                mavlink.MAV_RESULT_UNSUPPORTED,
-                "MAV_CMD_IMAGE_START_CAPTURE, refused (only single-shot capture supported)",
-            )
+            self._reject(camera, msg, mavlink.MAV_RESULT_UNSUPPORTED, "MAV_CMD_IMAGE_START_CAPTURE, refused (only single-shot capture supported)")  # fmt: skip
             return
         raw_seq = float(msg.param4)
-        seq = int(raw_seq) if raw_seq.is_integer() and raw_seq > 0 else 0
-        seq_key = (msg.get_srcSystem(), msg.get_srcComponent(), seq)
-        if seq > 0 and seq_key in camera.capture_sequences:
-            cached_boot_ms, cached_utc_us, cached_index, cached_url = camera.capture_sequences[seq_key]
-            self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
-            self._link(camera).camera_image_captured_send(
-                cached_boot_ms, cached_utc_us, 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), cached_index, 1, cached_url
-            )
-            return
-        if camera.image_count >= self._max_captures:
-            self._reject(
-                camera, msg, mavlink.MAV_RESULT_DENIED, "MAV_CMD_IMAGE_START_CAPTURE, denied (capture limit reached)"
-            )
-            return
-        with self._frame_lock:
-            frame = camera.last_frame
-        if frame is None:
-            self._reject(
-                camera, msg, mavlink.MAV_RESULT_TEMPORARILY_REJECTED, "MAV_CMD_IMAGE_START_CAPTURE, rejected (no frame)"
-            )
-            return
-        index = camera.image_count
-        filename = f"{rtsp_path(camera.mount)}-{index:04d}.png"
-        dest = self._captures_dir / filename
-        try:
-            write_png(dest, frame)
-            raw_url = dest.resolve().as_uri().encode("utf-8")
-        except (OSError, ValueError) as exc:
-            logger.warning(f"companion: camera {camera.mount} capture failed: {exc}")
-            self._ack(camera, msg, mavlink.MAV_RESULT_FAILED)
-            self._log(camera, msg, "MAV_CMD_IMAGE_START_CAPTURE, failed")
-            self._link(camera).camera_image_captured_send(
-                self._boot_ms(), int(time.time() * 1e6), 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), index, 0, b""
-            )
-            return
-        camera.image_count += 1
-        boot_ms, utc_us = self._boot_ms(), int(time.time() * 1e6)
-        url = raw_url if len(raw_url) <= MAX_CAPTURE_URL_BYTES else filename.encode("utf-8")[:MAX_CAPTURE_URL_BYTES]
-        if seq > 0:
-            camera.capture_sequences[seq_key] = (boot_ms, utc_us, index, url)
-        self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
-        self._log(camera, msg, "MAV_CMD_IMAGE_START_CAPTURE, captured")
-        self._link(camera).camera_image_captured_send(
-            boot_ms, utc_us, 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), index, 1, url
-        )
+        seq = int(raw_seq) if math.isfinite(raw_seq) and raw_seq.is_integer() and raw_seq > 0 else 0
+        seq_key = (msg.get_srcSystem(), msg.get_srcComponent(), seq) if seq > 0 else None
+        cached: tuple[int, int, int, str] | None = None
+        in_flight_dup = False
+        temp_reason: str | None = None
+        rejection: tuple[int, str] | None = None
+        with self._capture_cond:
+            if seq_key is not None and seq_key in camera.capture_sequences:
+                cached = camera.capture_sequences[seq_key]
+            elif seq_key is not None and seq_key in camera.pending_sequences:
+                in_flight_dup = True
+            elif camera.image_count >= self._max_captures:
+                rejection = (mavlink.MAV_RESULT_DENIED, "MAV_CMD_IMAGE_START_CAPTURE, denied (capture limit reached)")
+            else:
+                with self._frame_lock:
+                    frame = camera.last_frame
+                if frame is None:
+                    rejection = (mavlink.MAV_RESULT_TEMPORARILY_REJECTED, "MAV_CMD_IMAGE_START_CAPTURE, rejected (no frame)")  # fmt: skip
+                elif camera.queued >= MAX_PENDING_CAPTURES:
+                    temp_reason = "capture queue full"
+                elif camera.image_count + camera.in_flight >= self._max_captures:
+                    temp_reason = "capture capacity reserved by in-flight captures"
+                else:
+                    job = _CaptureJob(camera, msg, frame, self._boot_ms(), int(time.time() * 1e6), seq_key)
+                    self._capture_queue.append(job)
+                    camera.queued += 1
+                    camera.in_flight += 1
+                    if seq_key is not None:
+                        camera.pending_sequences.add(seq_key)
+                    self._capture_cond.notify()
+        if in_flight_dup:
+            # Recheck under _io_lock so IN_PROGRESS never races after a worker's terminal ACCEPTED.
+            with self._io_lock:
+                with self._capture_lock:
+                    cached = camera.capture_sequences.get(seq_key) if seq_key is not None else None
+                    still_pending = seq_key is not None and seq_key in camera.pending_sequences
+                if cached is None and still_pending:
+                    self._ack(camera, msg, mavlink.MAV_RESULT_IN_PROGRESS)
+        if cached is not None:
+            host_fn = resolve_host if resolve_host is not None else self._resolve_host
+            url = self._capture_url(cached[3], host=host_fn() if self.http_port is not None else None)
+            with self._io_lock:
+                self._ack(camera, msg, mavlink.MAV_RESULT_ACCEPTED)
+                self._emit_captured(camera, cached[0], cached[1], cached[2], 1, url)
+        elif temp_reason is not None:
+            logger.warning(f"companion: camera {camera.mount} {temp_reason}; temporarily rejecting request")
+            self._ack(camera, msg, mavlink.MAV_RESULT_TEMPORARILY_REJECTED)
+            self._log(camera, msg, f"MAV_CMD_IMAGE_START_CAPTURE, rejected ({temp_reason})")
+        elif rejection is not None:
+            self._reject(camera, msg, *rejection)
+
+    def _emit_captured(self, camera: Camera, boot_ms: int, utc_us: int, index: int, ok: int, url: bytes) -> None:
+        self._link(camera).camera_image_captured_send(boot_ms, utc_us, 1, 0, 0, 0, 0, (1.0, 0.0, 0.0, 0.0), index, ok, url)  # fmt: skip
+
+    def _capture_worker(self) -> None:
+        while True:
+            with self._capture_cond:
+                while not self._capture_queue and not self._stop.is_set():
+                    self._capture_cond.wait()
+                if self._stop.is_set():
+                    return
+                job = self._capture_queue.popleft()
+                job.camera.queued = max(0, job.camera.queued - 1)
+            camera = job.camera
+            if self._stop.is_set() or self._captures_dir is None:
+                self._release_job(job)
+                continue
+            with self._capture_lock:
+                index = camera.image_count
+            filename = f"{rtsp_path(camera.mount)}-{index:04d}.png"
+            dest, staged = self._captures_dir / filename, self._captures_dir / f".{filename}.pending"
+            released = False
+            try:
+                write_png(staged, job.frame)
+                if self._stop.is_set():
+                    _best_effort_unlink(staged)
+                    continue
+                url = self._capture_url(filename)
+                if self._stop.is_set():
+                    _best_effort_unlink(staged)
+                    continue
+                os.replace(staged, dest)
+                cancelled = False
+                with self._io_lock:
+                    if self._closed or self._stop.is_set():
+                        cancelled = True
+                    else:
+                        with self._capture_lock:
+                            camera.in_flight = max(0, camera.in_flight - 1)
+                            camera.image_count += 1
+                            if job.seq_key is not None:
+                                camera.pending_sequences.discard(job.seq_key)
+                                camera.capture_sequences[job.seq_key] = (job.boot_ms, job.utc_us, index, filename)
+                        released = True
+                        try:
+                            self._ack(camera, job.msg, mavlink.MAV_RESULT_ACCEPTED)
+                            self._log(camera, job.msg, "MAV_CMD_IMAGE_START_CAPTURE, captured")
+                            self._emit_captured(camera, job.boot_ms, job.utc_us, index, 1, url)
+                        except (OSError, ValueError) as exc:
+                            logger.warning(f"companion: camera {camera.mount} capture confirmation failed: {exc}")
+                if cancelled:
+                    _best_effort_unlink(dest)
+                    continue
+            except (OSError, ValueError) as exc:
+                _best_effort_unlink(staged)
+                self._finish_capture_failure(job, index, exc)
+                released = True
+            finally:
+                if not released:
+                    self._release_job(job)
+
+    def _finish_capture_failure(self, job: _CaptureJob, index: int, exc: Exception) -> None:
+        logger.warning(f"companion: camera {job.camera.mount} capture failed: {exc}")
+        self._release_job(job)
+        with self._io_lock:
+            if not (self._closed or self._stop.is_set()):
+                try:
+                    self._ack(job.camera, job.msg, mavlink.MAV_RESULT_FAILED)
+                    self._log(job.camera, job.msg, "MAV_CMD_IMAGE_START_CAPTURE, failed")
+                    self._emit_captured(job.camera, job.boot_ms, job.utc_us, index, 0, b"")
+                except (OSError, ValueError) as send_exc:
+                    logger.warning(f"companion: camera {job.camera.mount} failure report failed: {send_exc}")
 
     def _log(self, camera: Camera, msg: Any, what: str) -> None:
         """Log each unique camera protocol request once for easier stream troubleshooting."""
         key = (msg.get_srcSystem(), msg.get_srcComponent(), camera.component, what)
-        if key not in self._heard:
-            self._heard.add(key)
-            logger.info(
-                f"companion: camera {camera.mount} heard {msg.get_srcSystem()}/{msg.get_srcComponent()}: {what}"
-            )
+        with self._io_lock:
+            if key not in self._heard:
+                self._heard.add(key)
+                logger.info(
+                    f"companion: camera {camera.mount} heard {msg.get_srcSystem()}/{msg.get_srcComponent()}: {what}"
+                )
 
     def _ack(self, camera: Camera, msg: Any, result: int) -> None:
-        self._link(camera).command_ack_send(
-            msg.command, result, target_system=msg.get_srcSystem(), target_component=msg.get_srcComponent()
-        )
+        with self._io_lock:
+            self._link(camera).command_ack_send(
+                msg.command, result, target_system=msg.get_srcSystem(), target_component=msg.get_srcComponent()
+            )
 
 
 def uri_host(port: int | Iterable[int]) -> str:
@@ -805,9 +1048,11 @@ __all__ = [
     "HEARTBEAT_PERIOD",
     "HOST_ENV",
     "KEYFRAME_INTERVAL",
+    "MAX_CAM_DEFINITION_URI_BYTES",
     "MAX_CAPTURES",
     "MAX_CAPTURE_URL_BYTES",
     "MAX_MAVLINK_URI_BYTES",
+    "MAX_PENDING_CAPTURES",
     "MAX_RTSP_PATH_BYTES",
     "Advertiser",
     "Camera",

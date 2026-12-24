@@ -21,6 +21,7 @@ import socket
 import threading
 import tty
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 from nexus_uav._src.core.errors import MissingExtraError
 
@@ -91,11 +92,11 @@ class Px4Fake:
         serial_slots: Sequence[str] = (),
         params: Sequence[str] = (),
         has_battery: bool = False,
-        **run,
+        **run: Any,
     ) -> None:
         self.instance = instance
         self.serial_slots = bind_serial_slots(serial, serial_slots)
-        self.serial = dict(self.serial_slots.values())
+        self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.params = parse_params(params)
         self.has_battery = bool(has_battery)
         self.received: collections.Counter[str] = collections.Counter()

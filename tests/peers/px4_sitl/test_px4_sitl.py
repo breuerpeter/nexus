@@ -456,12 +456,19 @@ def test_two_serial_lines_without_serial_slots_fail_on_both_px4_sitl_and_px4_fak
     ("serial_names", "slots", "pattern"),
     [
         (("Companion",), ["Companion"], r"NAME=SLOT"),
+        (("Companion",), ["=1"], r"NAME=SLOT"),
         (("Companion",), ["Companion=0"], r"1 or 2"),
         (("Companion",), ["Companion=3"], r"1 or 2"),
+        (("Radio",), ["Radio=3:noforward"], r"1 or 2"),
+        (("Radio",), ["Radio=2:bad"], r"noforward"),
+        (("Radio",), ["Radio=2:"], r"noforward"),
+        (("Radio",), ["Radio=2:noforward:extra"], r"noforward"),
         (("Companion",), ["Companion=1", "Companion=2"], r"duplicate"),
         (("Companion", "Radio"), ["Companion=1", "Radio=1"], r"slot 1"),
+        (("Companion", "Radio"), ["Companion=1", "Radio=1:noforward"], r"slot 1"),
         (("Companion", "Radio"), ["Companion=1"], r"Radio"),
         ((), ["Companion=3"], r"1 or 2"),
+        ((), ["Radio=2:bogus"], r"noforward"),
     ],
 )
 def test_invalid_serial_slots_fail_on_both_px4_sitl_and_px4_fake(
@@ -473,6 +480,64 @@ def test_invalid_serial_slots_fail_on_both_px4_sitl_and_px4_fake(
         _peer(tree, tmp_path, serial=serial, serial_slots=slots)
     with pytest.raises(ValueError, match=pattern):
         Px4Fake(instance=0, serial=serial, serial_slots=slots)
+
+
+def test_serial_slots_noforward_omits_forwarding_flag_on_docker_and_native(daemon, tree, tmp_path, open_pty):
+    """The optional ``:noforward`` suffix omits ``-f`` on that slot for both Docker and native startup scripts."""
+    post = _post(tree, tmp_path)
+    build_dir = tree / "build" / "px4_sitl_default"
+    companion_pty, radio_pty = open_pty(), open_pty()
+
+    # Single slot with default forwarding emits -x -f on both backends.
+    _peer(tree, tmp_path, serial={"Companion": companion_pty}, serial_slots=["Companion=1"]).start()
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+    ]
+    _, native_default, _ = _peer(
+        tree,
+        tmp_path / "nat_default",
+        serial={"Companion": companion_pty},
+        serial_slots=["Companion=1"],
+        backend="native",
+    )._stage_native(build_dir)
+    assert (native_default / "init.d-posix/airframes/80000_none_astro_max.post").read_text().splitlines() == [
+        f"mavlink start -d {companion_pty} -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+    ]
+
+    # Single slot with :noforward omits -f on both backends.
+    _peer(tree, tmp_path, serial={"Radio": radio_pty}, serial_slots=["Radio=2:noforward"]).start()
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x",
+    ]
+    _, native_single, _ = _peer(
+        tree, tmp_path / "nat_single", serial={"Radio": radio_pty}, serial_slots=["Radio=2:noforward"], backend="native"
+    )._stage_native(build_dir)
+    assert (native_single / "init.d-posix/airframes/80000_none_astro_max.post").read_text().splitlines() == [
+        f"mavlink start -d {radio_pty} -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x",
+    ]
+
+    # Mixed slots keep -f on slot 1 and omit -f on slot 2 on both Docker and native backends.
+    _peer(
+        tree,
+        tmp_path,
+        serial={"Companion": companion_pty, "Radio": radio_pty},
+        serial_slots=["Companion=1", "Radio=2:noforward"],
+    ).start()
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x",
+    ]
+    _, native_mixed, _ = _peer(
+        tree,
+        tmp_path / "nat_mixed",
+        serial={"Companion": companion_pty, "Radio": radio_pty},
+        serial_slots=["Companion=1", "Radio=2:noforward"],
+        backend="native",
+    )._stage_native(build_dir)
+    assert (native_mixed / "init.d-posix/airframes/80000_none_astro_max.post").read_text().splitlines() == [
+        f"mavlink start -d {companion_pty} -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        f"mavlink start -d {radio_pty} -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x",
+    ]
 
 
 def test_a_third_serial_line_fails_the_peer_naming_the_lines(tree, tmp_path, pty):

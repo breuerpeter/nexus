@@ -1,4 +1,4 @@
-"""The companion peer runner: host ``mavp2p`` router and :mod:`.camera` service on the ``Peer`` contract.
+"""The companion peer runner: host ``mavp2p`` router, :mod:`.camera` service, and Hypertext Transfer Protocol (HTTP) server on the ``Peer`` contract.
 
 ``mavp2p`` routes MAVLink between four endpoints: the peer's end of the run's ``autopilot`` serial link, a
 Transmission Control Protocol (TCP) server on all interfaces numbered from the run's instance, a loopback User
@@ -9,7 +9,8 @@ timeout is :data:`IDLE_TIMEOUT`, so listen-only clients stay connected.
 Wired cameras declared through ``nexus:inputs:camera`` reach the peer via :meth:`Companion.take`. Component ids
 follow the authored relationship order starting at 100. The first frame of each camera starts its encoder and
 MAVLink advertisement at the frame's resolution, while ``mediamtx`` serves Real Time Streaming Protocol (RTSP)
-streams from peer start.
+streams and :class:`.http_server.CameraHttpServer` serves camera definitions, companion metadata, and captured
+images on ``HTTP_PORT + instance`` from peer start.
 
 Both ``mavp2p`` and ``mediamtx`` pins live in ``pin.ref`` beside this module (``mediamtx`` as a secondary
 artifact entry). Each release archive downloads on first use into ``<cache_root>/companion/<sha256>/`` under a
@@ -20,9 +21,11 @@ shared lock. Setting ``NEXUS_COMPANION_REF`` overrides the ``mavp2p`` binary whi
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
+import ipaddress
 import os
 import platform
 import re
@@ -48,7 +51,7 @@ from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
 
-from . import GCS_PORT, RTSP_PORT
+from . import GCS_PORT, HTTP_PORT, RTSP_PORT
 from .camera import (
     COMPONENT,
     ENCODER_ENV,
@@ -66,6 +69,7 @@ from .camera import (
     rtsp_path,
     select_codec,
 )
+from .http_server import CameraHttpServer
 from .media import burn_clock
 
 NAME = "companion"
@@ -77,7 +81,7 @@ BAUD = 921600
 SIGNAL = "camera"
 """Input signal name declared by ``nexus:inputs:camera`` for streamed cameras."""
 HOST = "0.0.0.0"
-"""Bind address for the Ground Control Station (GCS) and RTSP servers on all interfaces."""
+"""Bind address for the Ground Control Station (GCS), RTSP, and HTTP servers on all interfaces."""
 PUSH_HOST = "127.0.0.1"
 """Host address for the local UDP ground station push endpoint."""
 PUSH_PORT = 14550
@@ -248,13 +252,55 @@ def _answers(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
+def _http_port_free(port: int) -> bool:
+    """Return whether ``port`` can bind for the Hypertext Transfer Protocol (HTTP) server on IPv4 and IPv6."""
+    if not port_free(HOST, port):
+        return False
+    if socket.has_ipv6:
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                sock.bind(("::", port))
+        except OSError as exc:
+            if exc.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENOPROTOOPT):
+                return False
+    return True
+
+
+def _camera_info_entry(advertiser: Advertiser, camera: Camera, *, local_host: str | None = None) -> dict[str, Any]:
+    """Build one camera's ``GET /info`` metadata entry, tolerating oversize RTSP URIs."""
+    preferred: str | None = None
+    if local_host:
+        try:
+            if not ipaddress.ip_address(local_host).is_loopback:
+                preferred = local_host
+        except ValueError:
+            preferred = local_host
+    try:
+        rtsp_uri: str | None = advertiser.uri(camera, host=preferred)
+    except ValueError:
+        rtsp_uri = None
+    return {
+        "component": camera.component,
+        "mount": camera.mount,
+        "width": camera.width,
+        "height": camera.height,
+        "framerate": camera.framerate,
+        "image_count": camera.image_count,
+        "rtsp_uri": rtsp_uri,
+        "definition_uri": advertiser.definition_uri(camera, host=preferred),
+    }
+
+
 class Companion:
-    """Host MAVLink router and RTSP camera service on the :class:`~nexus_uav._src.peers.Peer` contract.
+    """Host MAVLink router, RTSP camera service, and HTTP server on the :class:`~nexus_uav._src.peers.Peer` contract.
 
     Args:
         pin: Checked companion :class:`~nexus_uav._src.peers.pins.PeerPin` naming ``mavp2p`` and optionally
             ``mediamtx`` in ``pin.artifacts``.
-        instance: Run instance index numbering the Ground Control Station (GCS) and RTSP ports.
+        instance: Run instance index numbering the Ground Control Station (GCS), RTSP, and HTTP
+            (``HTTP_PORT + instance``) ports.
         log_dir: Run output directory; peer logs land under ``companion/``.
         serial: Mapping from serial line name to pseudo-terminal path; must include ``autopilot``.
         inputs: Mapping from input signal name to ordered writer names; ``camera`` sets component id order.
@@ -358,27 +404,41 @@ class Companion:
         self._mediamtx: subprocess.Popen[Any] | None = None
         self._mediamtx_log: Any = None
         self._advertiser: Advertiser | None = None
+        self._http: CameraHttpServer | None = None
         self._cameras: dict[str, tuple[Camera, Encoder, deque[float]]] = {}
         self._encoder_logs: dict[str, Path] = {}
         self._proxied_gcs_ports: list[int] = []
 
     @staticmethod
     def instance_free(instance: int) -> bool:
-        """Return whether both the Ground Control Station (GCS) and RTSP ports for ``instance`` are free to bind."""
-        return port_free(HOST, GCS_PORT + instance) and port_free(HOST, RTSP_PORT + instance)
+        """Return whether the GCS, RTSP, and HTTP ports for ``instance`` are free."""
+        return (
+            port_free(HOST, GCS_PORT + instance)
+            and port_free(HOST, RTSP_PORT + instance)
+            and _http_port_free(HTTP_PORT + instance)
+        )
+
+    def _http_bind_host(self) -> str:
+        return "::" if ":" in self._advertise_host else HOST
 
     def ports(self) -> dict[str, dict[str, Any]]:
-        """Return the peer's served TCP ports for Ground Control Station (GCS) and RTSP.
+        """Return the peer's served TCP ports for Ground Control Station (GCS), RTSP, and HTTP.
 
         Active runs wrap ``gcs`` in a fault proxy so local fault injection (``sim.inject("gcs", ...)``) works,
         and :meth:`on_port_proxied` registers the proxy port with the camera advertiser so remote ground stations
         connecting through either ``sim.ports["gcs"]`` or ``5790 + instance`` receive the host's
-        Local Area Network (LAN) address. ``rtsp`` sets ``faultable=False`` so no proxy forwards remote traffic
-        over loopback, preserving ``mediamtx``'s loopback-only publish restriction.
+        Local Area Network (LAN) address. ``rtsp`` and ``http`` set ``faultable=False`` so no proxy forwards remote
+        traffic over loopback, keeping advertised stream and camera definition addresses direct.
         """
         return {
             "gcs": {"protocol": "tcp", "host": HOST, "port": GCS_PORT + self.instance},
             "rtsp": {"protocol": "tcp", "host": HOST, "port": RTSP_PORT + self.instance, "faultable": False},
+            "http": {
+                "protocol": "tcp",
+                "host": self._http_bind_host(),
+                "port": HTTP_PORT + self.instance,
+                "faultable": False,
+            },
         }
 
     def on_port_proxied(self, name: str, host: str, port: int) -> None:
@@ -405,7 +465,8 @@ class Companion:
         return out
 
     def start(self) -> None:
-        """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, and ``mavp2p``, and wait until ready.
+        """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, the HTTP server on
+        ``HTTP_PORT + instance``, and ``mavp2p``, and wait until ready.
 
         Raises:
             RuntimeError: Fetching or verifying a binary failed, a process exited early, or a server timed out.
@@ -434,8 +495,19 @@ class Companion:
                 tlog_path=self.dir / "telemetry.tlog",
                 captures_dir=self.dir / "captures",
                 max_captures=self._max_captures,
+                http_port=HTTP_PORT + self.instance,
             )
             self._advertiser.start()
+            advertiser = self._advertiser
+            self._http = CameraHttpServer(
+                self._http_bind_host(),
+                HTTP_PORT + self.instance,
+                cameras=lambda: list(advertiser.cameras),
+                captures_dir=self.dir / "captures",
+                camera_info=lambda c, local_host=None: _camera_info_entry(advertiser, c, local_host=local_host),
+                dual_stack=True,
+            )
+            self._http.start()
             logger.info(
                 f"starting mavp2p on {HOST}:{GCS_PORT + self.instance} (instance {self.instance}) -> {self.log_path}"
             )
@@ -500,7 +572,7 @@ class Companion:
         encoder.put(frame, copy=False)
 
     def stop(self) -> None:
-        """Stop ``mavp2p``, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
+        """Stop ``mavp2p``, the HTTP server, the advertiser, every encoder, and ``mediamtx``. Idempotent."""
         with contextlib.ExitStack() as stack:
             if (log := self._mediamtx_log) is not None:
                 self._mediamtx_log = None
@@ -515,6 +587,9 @@ class Companion:
             if (advertiser := self._advertiser) is not None:
                 self._advertiser = None
                 stack.callback(advertiser.stop)
+            if (http_server := self._http) is not None:
+                self._http = None
+                stack.callback(http_server.stop)
             if (console := self._console) is not None:
                 self._console = None
                 stack.callback(console.close)
@@ -523,10 +598,17 @@ class Companion:
                 stack.callback(end_process, router)
 
     def alive(self) -> bool:
-        """Return whether ``mavp2p``, ``mediamtx``, the camera advertiser, and every encoder are running."""
+        """Return whether ``mavp2p``, ``mediamtx``, the HTTP server, the advertiser, and every encoder are running."""
         running = all(p is not None and p.poll() is None for p in (self._router, self._mediamtx))
         encoders = all(encoder.alive() for _, encoder, _ in self._cameras.values())
-        return running and encoders and self._advertiser is not None and self._advertiser.alive()
+        return (
+            running
+            and encoders
+            and self._advertiser is not None
+            and self._advertiser.alive()
+            and self._http is not None
+            and self._http.alive()
+        )
 
 
 def _await_server(process: subprocess.Popen[Any], name: str, port: int, log: Path) -> None:
