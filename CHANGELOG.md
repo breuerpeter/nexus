@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.19.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.18.0...nexus-uav-v0.19.0) (2026-12-24)
+
+
+### Features
+
+* **cli:** add loopback HTTP control endpoint (--control-port) ([#541](https://github.com/breuerpeter/nexus/issues/541)) ([a0a0a6c](https://github.com/breuerpeter/nexus/commit/a0a0a6c5a9183ca1d208cf8646e097164002f029))
+* **peers:** add pure-Python SerialBridge peer and fold [#538](https://github.com/breuerpeter/nexus/issues/538)/[#539](https://github.com/breuerpeter/nexus/issues/539) follow-ups ([#540](https://github.com/breuerpeter/nexus/issues/540)) ([8eb7fea](https://github.com/breuerpeter/nexus/commit/8eb7feaba70ada825218a0de487e2036b8cfb42d))
+
+
+### Bug Fixes
+
+* **peers:** export SerialBridge, reap idle half-closed clients, and unify port checks ([#543](https://github.com/breuerpeter/nexus/issues/543)) ([0c34094](https://github.com/breuerpeter/nexus/commit/0c34094de6407002a34c9474356ff1032a2e98c3))
+
 ## [0.18.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.17.0...nexus-uav-v0.18.0) (2026-12-24)
 
 
