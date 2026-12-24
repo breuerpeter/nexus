@@ -80,6 +80,7 @@ MAX_PENDING_CAPTURES = 4
 """Maximum queued still captures buffered for the background encoder thread."""
 
 _ENCODER_CACHE: dict[tuple[str, str], bool] = {}
+_PASSTHROUGH_CACHE: dict[str, tuple[str, str]] = {}
 _SAFE_RTSP_PATH = re.compile(r"^[A-Za-z0-9_.~:-]+$")
 
 # Supported camera protocol requests mapped to the MAVLink message id they ask for.
@@ -186,6 +187,39 @@ def _codec_args(codec: str) -> list[str]:
     raise ValueError(f"unsupported encoder codec {codec!r}; expected one of {CODECS}")
 
 
+def _passthrough_args(ffmpeg: str | None = None) -> tuple[str, str]:
+    """Return the passthrough sync flag pair supported by ``ffmpeg`` (cached per binary).
+
+    FFmpeg 5.1 introduced ``-fps_mode passthrough`` to replace ``-vsync passthrough``. Older builds such as
+    Ubuntu 22.04's FFmpeg 4.4 reject ``-fps_mode``, so probe ``-fps_mode`` once per binary and fall back to
+    ``-vsync passthrough`` when ``-fps_mode`` fails.
+    """
+    binary = ffmpeg if ffmpeg is not None else shutil.which("ffmpeg")
+    if binary is None:
+        return ("-fps_mode", "passthrough")
+    if binary in _PASSTHROUGH_CACHE:
+        return _PASSTHROUGH_CACHE[binary]
+    probe_cmd = [
+        binary, "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "16x16",
+        "-i", "pipe:0", "-fps_mode", "passthrough", "-f", "null", "-",
+    ]  # fmt: skip
+    try:
+        probe = subprocess.run(
+            probe_cmd,
+            input=bytes(16 * 16 * 3),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ("-fps_mode", "passthrough")
+    args = ("-fps_mode", "passthrough") if probe.returncode == 0 else ("-vsync", "passthrough")
+    _PASSTHROUGH_CACHE[binary] = args
+    return args
+
+
 def _encoder_available(codec: str) -> bool:
     """Return whether ``ffmpeg`` on ``PATH`` can encode a raw ``rgb24`` frame with ``codec`` (cached per binary)."""
     if codec not in CODECS:
@@ -200,7 +234,7 @@ def _encoder_available(codec: str) -> bool:
         ffmpeg, "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x64",
         "-framerate", "1000", "-use_wallclock_as_timestamps", "1",
-        "-i", "pipe:0", "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+        "-i", "pipe:0", *_passthrough_args(ffmpeg), "-enc_time_base", "1:1000",
         *_codec_args(codec),
         "-pix_fmt", "yuv420p", "-f", "null", "-",
     ]  # fmt: skip
@@ -271,7 +305,7 @@ def encoder_command(width: int, height: int, destination: str, *, codec: str = "
         "ffmpeg", "-hide_banner", "-loglevel", "warning",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
         "-framerate", "1000", "-use_wallclock_as_timestamps", "1",
-        "-i", "pipe:0", "-fps_mode", "passthrough", "-enc_time_base", "1:1000",
+        "-i", "pipe:0", *_passthrough_args(), "-enc_time_base", "1:1000",
         *pad_args,
         *codec_args,
         "-pix_fmt", "yuv420p", "-b:v", "6M", "-bf", "0", "-g", str(KEYFRAME_INTERVAL),
