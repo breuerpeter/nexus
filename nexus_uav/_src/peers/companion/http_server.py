@@ -7,11 +7,17 @@ Network Graphics (PNG) still images.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import math
+import os
 import re
+import socket
+import stat
 import struct
 import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
@@ -26,6 +32,7 @@ _PARAM_FMTS = {PARAM_TYPE_UINT8: "<B", PARAM_TYPE_REAL32: "<f"}
 _SAFE_CAPTURE_NAME = re.compile(r"^[A-Za-z0-9_~:-][A-Za-z0-9_.~:-]*\.png$")
 _CAMERA_DEF_PATH = re.compile(r"^/cameras/([0-9]+)/definition\.xml$")
 _PLAIN, _XML, _JSON = "text/plain; charset=utf-8", "application/xml; charset=utf-8", "application/json"
+_IPV6_UNSUPPORTED = {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENOPROTOOPT}
 
 
 @dataclass(frozen=True)
@@ -124,35 +131,116 @@ def _has_unsafe_path_tokens(raw_path: str) -> bool:
     return False
 
 
-class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+def _open_captures_dir(captures_dir: Path | None) -> int | None:
+    if captures_dir is None or captures_dir.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(captures_dir, flags)
+    except OSError:
+        return None
+
+
+class _CompanionHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_timeout = 1.0
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        family: int = socket.AF_INET,
+        require_dual_stack: bool = False,
+    ) -> None:
+        self.address_family = family
+        self._require_dual_stack = require_dual_stack
+        self._conn_lock = threading.Lock()
+        self._closing = False
+        self._active_sockets: set[socket.socket] = set()
+        self._active_threads: set[threading.Thread] = set()
+        super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        if self.address_family == socket.AF_INET6 and self.server_address[0] in ("", "::"):
+            if self._require_dual_stack:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            else:
+                with contextlib.suppress(OSError):
+                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._conn_lock:
+            if self._closing:
+                self.shutdown_request(request)
+                return
+            request.settimeout(self.request_timeout)
+            self._active_sockets.add(request)
+            thread = threading.Thread(
+                target=self._run_request, args=(request, client_address), name="companion-http-req", daemon=True
+            )
+            self._active_threads.add(thread)
+        thread.start()
+
+    def _run_request(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            with self._conn_lock:
+                self._active_sockets.discard(request)
+                self._active_threads.discard(threading.current_thread())
+
+    def close_active_connections(self, timeout: float = 2.0) -> None:
+        with self._conn_lock:
+            self._closing = True
+            sockets, threads = list(self._active_sockets), list(self._active_threads)
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            if (left := deadline - time.monotonic()) > 0:
+                thread.join(timeout=left)
 
 
 class CameraHttpServer:
     """Lightweight read-only HTTP server for camera XML definitions, companion info, and PNG captures.
 
     Args:
-        host: Interface address to bind, such as ``"0.0.0.0"`` or ``"127.0.0.1"``.
+        host: Interface address to bind, such as ``"0.0.0.0"``, ``"::"``, ``"127.0.0.1"``, or ``"::1"``.
         port: Transmission Control Protocol (TCP) port to bind (``0`` picks an ephemeral free port).
         cameras: Zero-argument callable returning the active camera metadata entries.
         captures_dir: Optional directory holding captured PNG files served under ``/captures``.
         camera_info: Optional callable turning a camera entry into a JavaScript Object Notation (JSON)
             dictionary for ``GET /info``.
+        dual_stack: When true and ``host == "0.0.0.0"``, bind dual-stack ``"::"`` (IPv4 and IPv6) when supported.
     """
 
     def __init__(
-        self, host: str, port: int, *, cameras: Callable[[], Sequence[Any]],
-        captures_dir: Path | None = None, camera_info: Callable[[Any], dict[str, Any]] | None = None,
-    ) -> None:  # fmt: skip
+        self,
+        host: str,
+        port: int,
+        *,
+        cameras: Callable[[], Sequence[Any]],
+        captures_dir: Path | None = None,
+        camera_info: Callable[[Any], dict[str, Any]] | None = None,
+        dual_stack: bool = False,
+    ) -> None:
         self._cameras, self._captures_dir, self._camera_info = cameras, captures_dir, camera_info
         owner = self
 
         class _Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
+                if owner._closed:
+                    self.close_connection = True
+                    return
                 status, ctype, body = owner._dispatch(self.path)
                 self.send_response(int(status))
                 self.send_header("Content-Type", ctype)
@@ -160,8 +248,24 @@ class CameraHttpServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-        self._server = _ReuseThreadingHTTPServer((host, port), _Handler)
-        self.port, self._thread, self._closed = int(self._server.server_address[1]), None, False
+        self._server = self._bind_server(host, port, _Handler, dual_stack=dual_stack)
+        self.port: int = int(self._server.server_address[1])
+        self._thread: threading.Thread | None = None
+        self._closed = False
+
+    @staticmethod
+    def _bind_server(
+        host: str, port: int, handler_cls: type[BaseHTTPRequestHandler], *, dual_stack: bool
+    ) -> _CompanionHTTPServer:
+        if ":" in host:
+            return _CompanionHTTPServer((host, port), handler_cls, family=socket.AF_INET6)
+        if dual_stack and host == "0.0.0.0" and socket.has_ipv6:
+            try:
+                return _CompanionHTTPServer(("::", port), handler_cls, family=socket.AF_INET6, require_dual_stack=True)
+            except OSError as exc:
+                if exc.errno not in _IPV6_UNSUPPORTED:
+                    raise
+        return _CompanionHTTPServer((host, port), handler_cls, family=socket.AF_INET)
 
     def _dispatch(self, target: str) -> tuple[HTTPStatus, str, bytes]:
         raw_path = urllib.parse.urlsplit(target).path
@@ -174,11 +278,7 @@ class CameraHttpServer:
             cam = next((c for c in self._cameras() if c.component == int(match.group(1))), None)
             return (HTTPStatus.OK, _XML, camera_definition_xml(model=cam.mount)) if cam else (HTTPStatus.NOT_FOUND, _PLAIN, b"not found")  # fmt: skip
         if raw_path == "/captures":
-            files = (
-                sorted(e.name for e in self._captures_dir.iterdir() if _SAFE_CAPTURE_NAME.fullmatch(e.name) and not e.is_symlink() and e.is_file())
-                if self._captures_dir and self._captures_dir.is_dir() else []
-            )  # fmt: skip
-            return HTTPStatus.OK, _JSON, json.dumps({"captures": files}).encode("utf-8")
+            return HTTPStatus.OK, _JSON, json.dumps({"captures": self._list_captures()}).encode("utf-8")
         if raw_path.startswith("/captures/"):
             return self._read_capture(raw_path[len("/captures/") :])
         if raw_path == "/info":
@@ -190,19 +290,46 @@ class CameraHttpServer:
             return HTTPStatus.OK, _JSON, json.dumps(body).encode("utf-8")
         return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
 
+    def _list_captures(self) -> list[str]:
+        if (dir_fd := _open_captures_dir(self._captures_dir)) is None:
+            return []
+        try:
+            files: list[str] = []
+            for name in sorted(os.listdir(dir_fd)):
+                if not _SAFE_CAPTURE_NAME.fullmatch(name):
+                    continue
+                try:
+                    if stat.S_ISREG(os.lstat(name, dir_fd=dir_fd).st_mode):
+                        files.append(name)
+                except OSError:
+                    continue
+            return files
+        except OSError:
+            return []
+        finally:
+            os.close(dir_fd)
+
     def _read_capture(self, raw_name: str) -> tuple[HTTPStatus, str, bytes]:
         decoded = urllib.parse.unquote(raw_name)
         if "/" in raw_name or "/" in decoded or not _SAFE_CAPTURE_NAME.fullmatch(decoded):
             return HTTPStatus.BAD_REQUEST, _PLAIN, b"invalid capture filename"
-        if self._captures_dir and self._captures_dir.is_dir():
-            candidate = self._captures_dir / decoded
+        if (dir_fd := _open_captures_dir(self._captures_dir)) is None:
+            return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             try:
-                resolved = candidate.resolve(strict=True)
-                if not candidate.is_symlink() and resolved.parent == self._captures_dir.resolve() and resolved.is_file():
-                    return HTTPStatus.OK, "image/png", resolved.read_bytes()
+                fd = os.open(decoded, flags, dir_fd=dir_fd)
             except OSError:
-                pass
-        return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
+                return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    return HTTPStatus.OK, "image/png", fh.read()
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
 
     def start(self) -> None:
         """Start serving HTTP requests on a background daemon thread. Idempotent."""
@@ -215,14 +342,16 @@ class CameraHttpServer:
         return self._thread is not None and self._thread.is_alive()
 
     def stop(self) -> None:
-        """Shut down the HTTP server, close its socket, and join its thread. Idempotent."""
+        """Shut down the HTTP server, close active clients and listening socket, and join threads. Idempotent."""
         if self._closed:
             return
         self._closed, thread, self._thread = True, self._thread, None
         try:
+            self._server.close_active_connections()
             if thread is not None:
                 self._server.shutdown()
                 thread.join(timeout=5.0)
+            self._server.close_active_connections()
         finally:
             self._server.server_close()
 

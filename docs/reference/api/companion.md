@@ -10,9 +10,12 @@ Protocol (RTSP). It also answers MAVLink camera protocol and `PARAM_EXT` request
 Language (XML) definitions and captures over Hypertext Transfer Protocol (HTTP). `CompanionFake` implements the
 same peer contract in-process without external binaries.
 
+`CompanionFake` works on a base install without `pymavlink`, while `Companion` requires the
+`nexus-uav[companion]` extra.
+
 ```python
 import nexus_uav as nx
-from nexus_uav.companion import Companion, CompanionFake
+from nexus_uav.companion import CompanionFake
 
 registry = nx.Registry({"NexusCompanionAPI": CompanionFake})
 ```

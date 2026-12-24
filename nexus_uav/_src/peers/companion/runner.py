@@ -20,6 +20,7 @@ shared lock. Setting ``NEXUS_COMPANION_REF`` overrides the ``mavp2p`` binary whi
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
@@ -249,6 +250,40 @@ def _answers(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
+def _http_port_free(port: int) -> bool:
+    """Return whether ``port`` can bind for the Hypertext Transfer Protocol (HTTP) server on IPv4 and IPv6."""
+    if not port_free(HOST, port):
+        return False
+    if socket.has_ipv6:
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                sock.bind(("::", port))
+        except OSError as exc:
+            if exc.errno not in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENOPROTOOPT):
+                return False
+    return True
+
+
+def _camera_info_entry(advertiser: Advertiser, camera: Camera) -> dict[str, Any]:
+    """Build one camera's ``GET /info`` metadata entry, tolerating oversize RTSP URIs."""
+    try:
+        rtsp_uri: str | None = advertiser.uri(camera)
+    except ValueError:
+        rtsp_uri = None
+    return {
+        "component": camera.component,
+        "mount": camera.mount,
+        "width": camera.width,
+        "height": camera.height,
+        "framerate": camera.framerate,
+        "image_count": camera.image_count,
+        "rtsp_uri": rtsp_uri,
+        "definition_uri": advertiser.definition_uri(camera),
+    }
+
+
 class Companion:
     """Host MAVLink router and RTSP camera service on the :class:`~nexus_uav._src.peers.Peer` contract.
 
@@ -366,12 +401,15 @@ class Companion:
 
     @staticmethod
     def instance_free(instance: int) -> bool:
-        """Return whether the GCS, RTSP, and Hypertext Transfer Protocol (HTTP) ports for ``instance`` are free."""
+        """Return whether the GCS, RTSP, and HTTP ports for ``instance`` are free."""
         return (
             port_free(HOST, GCS_PORT + instance)
             and port_free(HOST, RTSP_PORT + instance)
-            and port_free(HOST, HTTP_PORT + instance)
+            and _http_port_free(HTTP_PORT + instance)
         )
+
+    def _http_bind_host(self) -> str:
+        return "::" if ":" in self._advertise_host else HOST
 
     def ports(self) -> dict[str, dict[str, Any]]:
         """Return the peer's served TCP ports for Ground Control Station (GCS), RTSP, and HTTP.
@@ -385,7 +423,12 @@ class Companion:
         return {
             "gcs": {"protocol": "tcp", "host": HOST, "port": GCS_PORT + self.instance},
             "rtsp": {"protocol": "tcp", "host": HOST, "port": RTSP_PORT + self.instance, "faultable": False},
-            "http": {"protocol": "tcp", "host": HOST, "port": HTTP_PORT + self.instance, "faultable": False},
+            "http": {
+                "protocol": "tcp",
+                "host": self._http_bind_host(),
+                "port": HTTP_PORT + self.instance,
+                "faultable": False,
+            },
         }
 
     def on_port_proxied(self, name: str, host: str, port: int) -> None:
@@ -446,14 +489,13 @@ class Companion:
             self._advertiser.start()
             advertiser = self._advertiser
             self._http = CameraHttpServer(
-                HOST, HTTP_PORT + self.instance, cameras=lambda: list(advertiser.cameras),
+                self._http_bind_host(),
+                HTTP_PORT + self.instance,
+                cameras=lambda: list(advertiser.cameras),
                 captures_dir=self.dir / "captures",
-                camera_info=lambda c: {
-                    "component": c.component, "mount": c.mount, "width": c.width, "height": c.height,
-                    "framerate": c.framerate, "image_count": c.image_count,
-                    "rtsp_uri": advertiser.uri(c), "definition_uri": advertiser.definition_uri(),
-                },
-            )  # fmt: skip
+                camera_info=lambda c: _camera_info_entry(advertiser, c),
+                dual_stack=True,
+            )
             self._http.start()
             logger.info(
                 f"starting mavp2p on {HOST}:{GCS_PORT + self.instance} (instance {self.instance}) -> {self.log_path}"
