@@ -36,6 +36,42 @@ _VARS = {
     "radiance_depth": (("PtSelfIllumination", "PtSelfIllumination"), ("Depth", "DistanceToImagePlaneSD")),
     "points": (("PointCloud", "PointCloud"),),
 }
+# Without an external coordinate-frame override, ovrtx maps a lidar's sensor axes (+X forward, +Y left, +Z up)
+# onto a camera prim's (-Z, -X, +Y) axes, spinning rotary scans about the prim's Y axis. Left-multiplying the
+# authored row-vector mount matrix by this inverse restores the prim's own (+X, +Y, +Z) axes while keeping its
+# translation unchanged.
+_LIDAR_LOCAL_ALIGN = np.array(
+    [
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ],
+    dtype=np.float64,
+)
+_LIDAR_LOCAL_ALIGN_INV = _LIDAR_LOCAL_ALIGN.T
+
+
+def _inheriting_xform_descendants(prim) -> list[tuple[str, np.ndarray]]:
+    """Return ``(path, local_matrix)`` for each first ``Xformable`` descendant inheriting ``prim``'s transform."""
+    from pxr import Usd, UsdGeom
+
+    predicate = Usd.TraverseInstanceProxies()
+    descendants: list[tuple[str, np.ndarray]] = []
+    stack = list(reversed(prim.GetFilteredChildren(predicate)))
+    while stack:
+        child = stack.pop()
+        if not child.IsActive():
+            continue
+        xformable = UsdGeom.Xformable(child)
+        if xformable:
+            if not xformable.GetResetXformStack():
+                descendants.append(
+                    (str(child.GetPath()), np.array(xformable.GetLocalTransformation(), dtype=np.float64))
+                )
+        else:
+            stack.extend(reversed(child.GetFilteredChildren(predicate)))
+    return descendants
 
 
 def _unique_root(taken: set[str], base: str = "/NexusScene") -> str:
@@ -334,10 +370,11 @@ class RenderStage:
 
     # -- the sensors' side ----------------------------------------------------------------------
     def add(self, sensor) -> None:
-        """Author `sensor`'s render product and its frame rate, and bind the model via ovnewton on the first sensor.
+        """Author `sensor`'s render product, frame rate, and lidar frame alignment, and bind the model via ovnewton on
+        the first sensor.
 
         `sensor` gives ``path``, its prim's path on both the vehicle and render stages, ``name``, ``output``,
-        ``width``, ``height``, ``rate``, ``model``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
+        ``width``, ``height``, ``rate``, ``mount``, ``model``, ``due(now_ns)`` and ``emit(arrays, t_shown)``.
         """
         ovstage, population = self._ovstage, self._population()
         if self._binding is None:
@@ -364,6 +401,25 @@ class RenderStage:
                 self._write(
                     [sensor.path], f"omni:sensor:Core:{attr}", token, semantic=ovstage.AttributeSemantic.TOKEN_ID
                 )
+            # Align ovrtx's camera-convention sensor frame with the prim's own Z-up axes while keeping the authored mount.
+            mount = np.asarray(sensor.mount, dtype=np.float64)
+            self._write(
+                [sensor.path],
+                "omni:xform",
+                self._matrices((_LIDAR_LOCAL_ALIGN @ mount)[None]),
+                semantic=ovstage.AttributeSemantic.MATRIX,
+            )
+            # Counter-rotate the first inheriting Xformable descendants (including through scopes/instances)
+            # so child geometry keeps its authored world pose.
+            prim = self.vehicle_stage.GetPrimAtPath(sensor.path) if self.vehicle_stage is not None else None
+            if prim and prim.IsValid():
+                for child_path, child_local in _inheriting_xform_descendants(prim):
+                    self._write(
+                        [child_path],
+                        "omni:xform",
+                        self._matrices((child_local @ _LIDAR_LOCAL_ALIGN_INV)[None]),
+                        semantic=ovstage.AttributeSemantic.MATRIX,
+                    )
             self._scans[sensor] = []
         self._products[sensor] = product
         self._sensors.append(sensor)
