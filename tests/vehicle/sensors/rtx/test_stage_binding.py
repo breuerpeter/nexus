@@ -430,3 +430,67 @@ def test_render_stage_counter_rotates_inheriting_lidar_descendants_only(tmp_path
         assert np.allclose(inst_composed, expected_inst)
     finally:
         stage.stop()
+
+
+def test_render_stage_warm_up_syncs_state_and_runs_once_before_first_tick(tmp_path, monkeypatch):
+    """``RenderStage.warm_up`` is a no-op before sensors register, syncs initial state and runs 3 warm-up steps
+    once products exist, is idempotent, and prevents extra warm-up steps on the first ``tick`` (#420).
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    events = _fake_rtx_stack(monkeypatch, tmp_path)
+    scene = _write_usda(tmp_path / "scene.usda", "World")
+    vehicle = _write_usda(tmp_path / "vehicle.usda", "astro_max")
+
+    stage = RenderStage(vehicle_file=vehicle, scene_file=scene)
+    stage.start()
+    try:
+        # No sensor products yet: warm_up must be a no-op and leave the stage unwarmed.
+        events.clear()
+        stage.warm_up(object())
+        assert events == []
+
+        class _Sensor:
+            path = "/astro_max/Cam"
+            name = "cam"
+            output = "color"
+            width = 64
+            height = 48
+            rate = 25.0
+
+            def __init__(self, m):
+                self.model = m
+
+            def due(self, now_ns):
+                return True
+
+            def emit(self, arrays, t):
+                return None
+
+        stage.add(_Sensor(object()))
+        events.clear()
+
+        init_state = object()
+        stage.warm_up(init_state)
+        assert events == [
+            ("update_to_ovstage", init_state, 2),
+            ("advance_write_floor", 2),
+            ("renderer_step", 2, 0.0),
+            ("renderer_step", 2, 0.0),
+            ("renderer_step", 2, 0.0),
+        ]
+
+        # Idempotent once warmed.
+        events.clear()
+        stage.warm_up(init_state)
+        assert events == []
+
+        # First tick executes only the single real render step at ordinal 3 (no lazy warm-up).
+        tick_state = object()
+        stage.tick(SimpleNamespace(sim_time=0.004, time_ns=4_000_000), tick_state)
+        assert events == [
+            ("update_to_ovstage", tick_state, 3),
+            ("advance_write_floor", 3),
+            ("renderer_step", 3, 0.004),
+        ]
+    finally:
+        stage.stop()

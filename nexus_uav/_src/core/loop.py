@@ -549,6 +549,7 @@ class SessionRunner:
             finally:
                 self._forward_frames(suppress_errors=failed)
             self.engine.capture()
+            self._warm_up(tick.state)
             for c in waiting:
                 c.connect(self._links_for(c))
                 self._connected.append(c)
@@ -673,6 +674,22 @@ class SessionRunner:
         if lost:
             parts.append(f"monitoring lost for {' and '.join(lost)} {when}")
         raise RunError(f"{'; '.join(parts)}{self._peer_report()}")
+
+    def _warm_up(self, state) -> None:
+        """Warm up links and peers that expose a ``warm_up`` hook before waiting components connect.
+
+        Runs after non-waiting components connect (so every render product exists) and after graph capture,
+        while waiting peers haven't yet entered lockstep.
+        """
+        seen: set[int] = set()
+        for target in (*self.links.values(), *self.peers):
+            tid = id(target)
+            if tid in seen:
+                continue
+            seen.add(tid)
+            warm_up = getattr(target, "warm_up", None)
+            if callable(warm_up):
+                warm_up(state)
 
     def _links_for(self, component) -> dict:
         """The link of each peer `component` requires, by the peer's name, which its ``connect`` takes.

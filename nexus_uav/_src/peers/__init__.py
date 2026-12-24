@@ -70,7 +70,9 @@ class Peer(Protocol):
     keeps rows of its own for the run's recording, an autopilot's flight log, appends them to the
     ``.rrd`` in ``record(rrd, *, application_id, recording_id, timeline, origin)``, under the name of
     its folder and from ``origin``, where the vehicle started, which the loop calls after the peer's
-    stop, once its files are whole; also optional.
+    stop, once its files are whole; also optional. Optional ``warm_up(state)`` lets a peer such as a
+    render stage compile shaders and load textures against the settled initial physics state after
+    non-waiting components connect and before waiting components enter lockstep.
 
     ``clock`` states how the peer keeps time, one of three ways. ``stepped``: a component steps it each
     tick, as PX4 SITL runs on the sim time the lockstep link carries. ``on_request``: it answers a request

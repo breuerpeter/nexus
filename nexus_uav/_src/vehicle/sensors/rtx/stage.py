@@ -436,7 +436,7 @@ class RenderStage:
         if not due:
             return
         if not self._warm:
-            self._warm_up()
+            self.warm_up()
         self._ordinal += 1
         self._binding.update_to_ovstage(state, ordinal=self._ordinal)
         self._stage.advance_write_floor(self._ordinal).wait()
@@ -482,14 +482,19 @@ class RenderStage:
         query.release().wait()
         self._paths.destroy_path_list(listed)
 
-    def _warm_up(self) -> None:
-        """Commit the stage and step it three times with no sim time passing: the first steps compile shaders, and
-        a frame waits for every texture to load.
+    def warm_up(self, state=None) -> None:
+        """Commit the stage, optionally sync ``state``, and step the renderer three times with no sim time
+        passing so shaders, textures, and ovnewton kernels compile before lockstep starts. Idempotent once
+        warmed and a no-op when no sensor has added a render product yet.
         """
-        self._warm = True
+        if self._warm or not self._products:
+            return
+        if state is not None and self._binding is not None:
+            self._binding.update_to_ovstage(state, ordinal=self._ordinal)
         self._stage.advance_write_floor(self._ordinal).wait()
         for _ in range(3):
             self._renderer.step(render_products=set(self._products.values()), delta_time=0.0, ordinal=self._ordinal)
+        self._warm = True
 
     def _images(self, product, output: str, scope: str) -> dict:
         """A camera's or a thermal camera's arrays from its product's newest frame, on the host; `scope` is the

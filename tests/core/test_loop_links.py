@@ -91,3 +91,131 @@ def test_a_component_that_requires_a_peer_the_run_holds_no_link_to_fails_naming_
 
     with pytest.raises(ValueError, match=r"_Sensor.*ovrtx"):
         loop.step()
+
+
+def test_loop_warms_up_links_and_peers_before_waiting_components_connect():
+    """The loop warms up links and peers once after non-waiting components connect and before waiting
+    components open their peer links, passing the settled initial physics state (#420).
+    """
+    events: list[tuple] = []
+    initial_state = {"q": 0}
+
+    class _TrackedPhysics(_Physics):
+        def reset(self):
+            return initial_state
+
+    class _Stage:
+        def __init__(self):
+            self.stopped = 0
+
+        def add(self, sensor):
+            events.append(("stage:add", sensor.name))
+
+        def warm_up(self, state):
+            events.append(("stage:warm_up", state is initial_state))
+
+        def alive(self):
+            return self.stopped == 0
+
+        def stop(self):
+            self.stopped += 1
+
+    class _MountedSensor(Component):
+        name = "cam"
+        requires = ("ovrtx",)
+
+        def connect(self, links):
+            events.append(("sensor:connect",))
+            links["ovrtx"].add(self)
+
+        def stages(self):
+            return [Stage("cam", "host", lambda tick: events.append(("sensor:sample", tick.t.step_index)))]
+
+    class _WaitingController(Component):
+        name = "ctrl"
+
+        def __init__(self):
+            self._connected = False
+            self._polls = 0
+
+        @property
+        def attached(self):
+            return self._connected and self._polls >= 1
+
+        def connect(self, links):
+            self._connected = True
+            events.append(("waiting:connect",))
+
+        def stages(self):
+            def exchange(tick):
+                self._polls += 1
+                events.append(("waiting:exchange", tick.t.step_index))
+                return True
+
+            return [Stage("exchange", "host", exchange)]
+
+    stage = _Stage()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_TrackedPhysics(),
+        sensors=[_MountedSensor()],
+        controllers=[_WaitingController()],
+        links={"ovrtx": stage},
+        peers=[stage],
+        max_steps=1,
+    )
+    loop.run()
+
+    assert events == [
+        ("sensor:connect",),
+        ("stage:add", "cam"),
+        ("stage:warm_up", True),
+        ("waiting:connect",),
+        ("waiting:exchange", 0),
+        ("sensor:sample", 1),
+        ("waiting:exchange", 1),
+    ]
+    assert stage.stopped == 1
+
+
+def test_warm_up_failure_still_tears_down_connected_components_and_peers():
+    """If a link or peer raises during warm-up, teardown still closes connected components and stops peers."""
+    closed: list[str] = []
+
+    class _FailingStage:
+        def __init__(self):
+            self.stopped = 0
+
+        def warm_up(self, state):
+            raise RuntimeError("shader compile failed")
+
+        def alive(self):
+            return self.stopped == 0
+
+        def stop(self):
+            self.stopped += 1
+
+    class _ConnectedSensor(Component):
+        name = "cam"
+        requires = ("ovrtx",)
+
+        def close(self):
+            closed.append(self.name)
+
+        def stages(self):
+            return [Stage("cam", "host", lambda tick: None)]
+
+    stage = _FailingStage()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[_ConnectedSensor()],
+        controllers=[_Controller()],
+        links={"ovrtx": stage},
+        peers=[stage],
+    )
+    with pytest.raises(RuntimeError, match="shader compile failed"):
+        loop.step()
+
+    assert closed == ["cam"]
+    assert stage.stopped == 1
