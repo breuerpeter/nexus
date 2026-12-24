@@ -7,5 +7,7 @@ Each peer lives in one folder, `<name>/`, with its runner, its pin, and its imag
   its image.
 - The host companion peer, [`companion/`](companion/), runs `mavp2p`, `mediamtx`, and camera advertising with the
   `nexus-uav[companion]` extra.
+- The serial bridge peer, [`serial_bridge/`](serial_bridge/), is a pure-Python standard-library TCP-to-serial byte
+  bridge with no external binary and no `pin.ref`.
 - [`px4_sitl/runner.py`](px4_sitl/runner.py) selects between the container backend and the native host `ProcessPeer`
   backend through `NEXUS_PX4_BACKEND=auto|docker|native`, defaulting to `native` on macOS and `docker` on Linux.

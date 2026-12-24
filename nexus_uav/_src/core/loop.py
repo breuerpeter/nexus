@@ -505,7 +505,8 @@ class SessionRunner:
 
         Resets physics, which builds and settles the vehicle at the NED origin, builds the ring of
         stages and partitions it, runs the start over the settled state at sim time zero, which records the
-        first row, captures each device segment on CUDA, waits for a peer to dial in, then loops. Every
+        first row, captures each device segment on CUDA, warms up links and peers that expose ``warm_up``,
+        connects waiting components and waits for each peer to dial in, then loops. Every
         controller advances one tick per ``next()``, but the first, which runs a peer's preroll ticks too.
         Teardown, logs, controller
         and peers, runs in the ``finally``, whether the generator runs out, on run to
@@ -652,7 +653,9 @@ class SessionRunner:
         """Fail the run at once when a peer the run started has exited or lost monitoring, during setup or mid-run.
 
         With ``confirm=True``, calls ``confirm_alive()`` on peers that define it so container watchers perform one
-        bounded fresh check before the run declares clean completion.
+        bounded fresh check during setup before warm-up, on terminal ticks, or when a host stage reports loss.
+        Pass ``when`` to set the phase wording in the error message (for example ``"before warm-up"``) instead of
+        ``"mid-run"`` or ``"while <names> waited on it"``.
 
         Raises:
             RunError: A peer exited or lost monitoring; the message names it and ends with the report of every peer.
@@ -680,7 +683,8 @@ class SessionRunner:
 
         Runs after non-waiting components connect (so every render product exists) and after graph capture,
         while waiting peers haven't yet entered lockstep. Checks peer liveness before invoking any hook so an
-        already-exited peer fails promptly, and wraps ordinary hook errors in :class:`RunError`.
+        already-exited peer fails promptly, and attaches the peer report to any raised :class:`RunError` or
+        wrapped hook error.
         """
         seen: set[int] = set()
         hooks: list[tuple[str, Any]] = []
@@ -701,7 +705,10 @@ class SessionRunner:
         for name, warm_up in hooks:
             try:
                 warm_up(state)
-            except RunError:
+            except RunError as exc:
+                report = self._peer_report()
+                if report and report not in str(exc):
+                    raise RunError(f"{exc}{report}") from exc
                 raise
             except Exception as exc:
                 raise RunError(f"{name} failed during warm-up: {exc}{self._peer_report()}") from exc

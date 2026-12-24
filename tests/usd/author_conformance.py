@@ -26,6 +26,7 @@ def author(out: Path) -> None:
     peer.GetAttribute("nexus:airframe").Set("astro_max")
     UsdGeom.Scope.Define(stage, "/Vehicle/XrceAgent").GetPrim().ApplyAPI("NexusXrceAgentAPI")
     UsdGeom.Scope.Define(stage, "/Vehicle/Companion").GetPrim().ApplyAPI("NexusCompanionAPI")
+    UsdGeom.Scope.Define(stage, "/Vehicle/Radio").GetPrim().ApplyAPI("NexusSerialBridgeAPI")
     body = UsdGeom.Xform.Define(stage, "/Vehicle/body").GetPrim()
     body.ApplyAPI("NexusDragAPI")
     body.GetAttribute("nexus:linearDrag").Set(Gf.Vec3f(0.1, 0.1, 0.2))

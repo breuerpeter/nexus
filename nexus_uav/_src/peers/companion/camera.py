@@ -488,7 +488,7 @@ class Advertiser:
         self._stream_ready = stream_ready if stream_ready is not None else _rtsp_stream_ready
         self._tlog_path = tlog_path
         self._tlog: TlogWriter | None = None
-        self._captures_dir = captures_dir
+        self._captures_dir = Path(captures_dir).resolve() if captures_dir is not None else None
         self._max_captures = int(max_captures)
         self.cameras: list[Camera] = []
         self._sock = bind_unclaimed_udp("127.0.0.1")

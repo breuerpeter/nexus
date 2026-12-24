@@ -30,7 +30,7 @@ peer's pin the same way, :mod:`.instance`, which claims the instance a run numbe
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) peer, container or native host, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
-and the host companion, :mod:`.companion`.
+the host companion, :mod:`.companion`, and the pure-Python serial bridge, :mod:`.serial_bridge`.
 """
 
 from __future__ import annotations
@@ -61,8 +61,8 @@ class Peer(Protocol):
     whether the process still runs; the loop calls it on every steady tick, so it must be
     non-blocking. A peer that exited on its own reads dead, and the run fails at
     once, both during setup and mid-run. Optional ``confirm_alive()`` lets a peer run one bounded
-    fresh liveness check on terminal ticks or when a host stage reports loss, and optional
-    ``lost_reason`` reports lost monitoring separately from a clean process exit. A peer that writes
+    fresh liveness check during setup before warm-up, on terminal ticks, or when a host stage reports loss,
+    and optional ``lost_reason`` reports lost monitoring separately from a clean process exit. A peer that writes
     files a reader wants after the run, a console log, names
     them in ``artifacts``, which is optional. A peer that can tell its own error lines from the rest
     of its console, such as the line PX4 prints for an airframe its tree lacks, returns them from

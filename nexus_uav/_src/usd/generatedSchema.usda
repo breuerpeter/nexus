@@ -438,9 +438,9 @@ class "NexusPx4SitlAPI" (
         Units: none"""
     )
     string[] nexus:serialSlots = [] (
-        doc = """Which PX4 serial MAVLink parameter slot, 1 or 2, each wired serial peer binds to, each as `NAME=SLOT`, such as `Companion=1` and `Radio=2`. Required when two serial peers wire to PX4 so stacking or deactivating layers keeps each peer's slot. The peer skips entries for inactive or not-wired peers. When empty, one wired serial peer binds to slot 1 (`MAV_1`).
+        doc = """Which PX4 serial MAVLink parameter slot, 1 or 2, each wired serial peer binds to, each as `NAME=SLOT` or `NAME=SLOT:noforward`, such as `Companion=1` and `Radio=2:noforward`. Appending `:noforward` omits MAVLink forwarding (`-f`) on that slot so traffic on it stays isolated from other links. Required when two serial peers wire to PX4 so stacking or deactivating layers keeps each peer's slot. The peer skips entries for inactive or not-wired peers. When empty, one wired serial peer binds to slot 1 (`MAV_1`) with forwarding on.
 
-        Range: wired peer prim names, each mapped to slot 1 or 2
+        Range: wired peer prim names, each mapped to slot 1 or 2, with optional `:noforward`
         Units: none"""
     )
 }
@@ -473,6 +473,27 @@ class "NexusCompanionAPI" (
     )
     rel nexus:inputs:camera (
         doc = "The cameras wired into the companion: the prims whose components write the signal `camera`. The companion serves each camera's frames as a Real Time Streaming Protocol (RTSP) stream and advertises it on the MAVLink camera protocol. None wired, it serves no stream."
+    )
+}
+
+class "NexusSerialBridgeAPI" (
+    doc = """A pure-Python serial bridge peer, on a `Scope` of its own under the vehicle's root prim, such as `Radio`: forwards bytes bidirectionally between one wired serial line and connected Transmission Control Protocol (TCP) clients without an external binary or wall-clock pacing."""
+)
+{
+    int nexus:port = 5890 (
+        doc = """Base TCP port for instance 0, bound on all interfaces; the run listens on `port + instance`.
+
+        Range: [1, 65535]
+        Units: none"""
+    )
+    string nexus:portName = "controller" (
+        doc = """Key exported in `sim.ports` and fault-injection link name for the bridge's TCP proxy.
+
+        Range: non-empty string
+        Units: none"""
+    )
+    rel nexus:serial:link (
+        doc = "The bridge's wired serial line to the peer at the line's other end. A prim applying `NexusSerialBridgeAPI` may author `nexus:serial:link` or any other single `nexus:serial:<name>` relationship, such as `nexus:serial:radio`, so its short fault-link name stays distinct from other serial peers."
     )
 }
 

@@ -1,0 +1,56 @@
+"""In-process fake for the serial bridge peer: speaks the peer contract with no sockets or pseudo-terminals."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from nexus_uav._src.core.ports import PortMap
+
+from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, NAME, _check_port, _check_port_name
+
+
+class SerialBridgeFake:
+    """In-process stand-in for :class:`~nexus_uav._src.peers.serial_bridge.runner.SerialBridge`."""
+
+    name, clock = NAME, "on_request"
+
+    @classmethod
+    def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridgeFake:
+        """Construct the fake serial bridge from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
+
+    def __init__(
+        self,
+        *,
+        port: int = DEFAULT_PORT,
+        port_name: str = DEFAULT_PORT_NAME,
+        instance: int = 0,
+        serial: Mapping[str, str] | None = None,
+        **run: Any,
+    ) -> None:
+        del run
+        self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
+        self.port_name = _check_port_name(port_name)
+        self.serial: dict[str, str] = dict(serial or ())
+        self.serial_end: str | None = next(iter(self.serial.values()), None)
+        self._up = False
+
+    def ports(self) -> PortMap:
+        """Return no live Transmission Control Protocol (TCP) listener."""
+        return PortMap(missing={self.port_name: "this run flies SerialBridgeFake, which starts no TCP serial bridge"})
+
+    def artifacts(self) -> dict[str, str]:
+        return {}
+
+    def start(self) -> None:
+        self._up = True
+
+    def stop(self) -> None:
+        self._up = False
+
+    def alive(self) -> bool:
+        return self._up
+
+
+__all__ = ["SerialBridgeFake"]

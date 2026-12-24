@@ -380,6 +380,23 @@
     }
   },
   "NexusSensorRoleAPI": {},
+  "NexusSerialBridgeAPI": {
+    "nexus:port": {
+      "fallback": "5890",
+      "type": "int",
+      "units": "none"
+    },
+    "nexus:portName": {
+      "fallback": "controller",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:serial:link": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    }
+  },
   "NexusThermalCameraAPI": {
     "nexus:height": {
       "fallback": "1024",

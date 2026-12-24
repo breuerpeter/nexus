@@ -235,3 +235,30 @@ def test_a_serial_line_the_schema_declares_reads_as_its_name_and_the_prim_it_tar
         {},
         ["greeting"],
     )
+
+
+def test_open_serial_schema_accepts_custom_serial_relationship_and_still_rejects_bad_properties(tmp_path):
+    """``NexusSerialBridgeAPI`` accepts custom ``nexus:serial:<name>`` relationships while rejecting unknown attributes."""
+    from nexus_uav._src.usd.reader import read_declarations, read_serial_lines
+
+    vehicle = tmp_path / "radio.usda"
+    stage = Usd.Stage.CreateNew(str(vehicle))
+    prim = UsdGeom.Scope.Define(stage, "/Vehicle/Radio").GetPrim()
+    prim.ApplyAPI("NexusSerialBridgeAPI")
+    prim.CreateRelationship("nexus:serial:radio").SetTargets([Sdf.Path("/Vehicle/Px4Sitl")])
+    stage.GetRootLayer().Save()
+    assert read_serial_lines(vehicle) == {"/Vehicle/Radio": {"radio": "/Vehicle/Px4Sitl"}}
+
+    prim.CreateAttribute("nexus:serial:badAttr", Sdf.ValueTypeNames.String, custom=True).Set("x")
+    stage.GetRootLayer().Save()
+    with pytest.raises(ValueError, match="nexus:serial:badAttr"):
+        read_declarations(vehicle)
+
+    comp_path = tmp_path / "comp.usda"
+    comp_stage = Usd.Stage.CreateNew(str(comp_path))
+    comp = UsdGeom.Scope.Define(comp_stage, "/Vehicle/Companion").GetPrim()
+    comp.ApplyAPI("NexusCompanionAPI")
+    comp.CreateRelationship("nexus:serial:radio").SetTargets([Sdf.Path("/Vehicle/Px4Sitl")])
+    comp_stage.GetRootLayer().Save()
+    with pytest.raises(ValueError, match="nexus:serial:radio"):
+        read_declarations(comp_path)
