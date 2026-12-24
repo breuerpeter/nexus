@@ -17,6 +17,9 @@ hands PX4, with the ``NAV_*`` and ``FRAME_*`` MAVLink constants an item names. E
 peer's folder; this module re-exports them, so the generic top level, ``nexus_uav``, names nothing
 of PX4.
 
+:class:`Px4Fake` stands in for the PX4 SITL container in tests, answering Hardware In The Loop (HIL)
+and serial heartbeats in-process without starting PX4.
+
 :func:`replay` flies PX4 on the inputs a real flight's ULog holds. It builds its own run, so it sits here,
 over ``Sim``, and its parts live in the peer's folder.
 """
@@ -32,6 +35,7 @@ from typing import Any
 from nexus_uav._src.peers import pins as _pins
 from nexus_uav._src.peers.px4_sitl import checkout as _checkout
 from nexus_uav._src.peers.px4_sitl import replay as _replay
+from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.peers.px4_sitl.offboard import OffboardClient
 from nexus_uav._src.peers.px4_sitl.qgc_plan import (
     FRAME_GLOBAL_RELATIVE_ALT,
@@ -51,6 +55,7 @@ __all__ = [
     "MissionItem",
     "OffboardClient",
     "Plan",
+    "Px4Fake",
     "read_plan",
     "replay",
 ]

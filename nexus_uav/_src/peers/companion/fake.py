@@ -113,9 +113,9 @@ class CompanionFake:
         self._thread: threading.Thread | None = None
 
     def ports(self) -> PortMap:
-        """Return no live GCS or Real Time Streaming Protocol (RTSP) servers, explaining why lookups fail."""
-        reason = "this run flies CompanionFake, which starts no MAVLink router or RTSP server"
-        return PortMap(missing={"gcs": reason, "rtsp": reason})
+        """Return no live GCS, Real Time Streaming Protocol (RTSP), or Hypertext Transfer Protocol (HTTP) servers."""
+        reason = "this run flies CompanionFake, which starts no MAVLink router, RTSP server, or HTTP server"
+        return PortMap(missing={"gcs": reason, "rtsp": reason, "http": reason})
 
     def start(self) -> None:
         """Mark the fake running and optionally start the serial MAVLink heartbeat responder. Idempotent."""
