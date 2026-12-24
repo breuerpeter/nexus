@@ -11,6 +11,29 @@ link nothing answers.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from typing import Any
+
+_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+
+
+def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
+    """Return ``(protocol, port, host)`` for a live network port entry, or ``None`` for non-network entries."""
+    if not isinstance(entry, Mapping):
+        return None
+    proto = entry.get("protocol")
+    port = entry.get("port")
+    if not isinstance(proto, str) or not proto.strip():
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return None
+    raw_host = entry.get("host")
+    host = raw_host.strip() if isinstance(raw_host, str) else ""
+    return proto.strip().lower(), port, host
+
+
+def hosts_overlap(host_a: str, host_b: str) -> bool:
+    """Return whether two bind addresses overlap on the same protocol and port."""
+    return host_a in _WILDCARD_HOSTS or host_b in _WILDCARD_HOSTS or host_a == host_b
 
 
 class PortMap(dict):

@@ -128,15 +128,15 @@ rows of that registry answer first, and the install answers the rest.
 
 ## The peer and its fake
 
-A [peer](../design/concepts.md#peer) is a process outside the process of the loop, which the run
-starts and stops: a container, a virtual machine, or a bare process. It fills the
-[`Peer`](../reference/api/components.md) contract. `start` blocks until the process runs, or raises
-naming why. `stop` is idempotent. `alive` says whether the process still runs, and `artifacts` names
-the files it leaves. The loop calls `alive` during setup and on every steady tick, so `alive` must be
-non-blocking. Optional `confirm_alive` runs one bounded fresh check on terminal ticks or when a host
-stage reports loss, optional `lost_reason` separates lost monitoring from a clean exit, and optional
-`warm_up(state)` runs once against the settled initial state after graph capture and before waiting
-components connect. The run
+A [peer](../design/concepts.md#peer) is a service or process the run starts and stops: a container,
+a virtual machine, a bare process, or a pure-Python in-process bridge such as `SerialBridge`. It
+fills the [`Peer`](../reference/api/components.md) contract. `start` blocks until the peer runs, or
+raises naming why. `stop` is idempotent. `alive` says whether the peer still runs, and `artifacts`
+names the files it leaves. The loop calls `alive` during setup and on every steady tick, so `alive` must be
+non-blocking. Optional `confirm_alive` runs one bounded fresh check during setup before warm-up, on
+terminal ticks, or when a host stage reports loss. Optional `lost_reason` separates lost monitoring
+from a clean exit, and optional `warm_up(state)` runs once against the settled initial state after
+graph capture and before waiting components connect. The run
 owns every address a peer uses and hands the peer its ports, so two runs
 on one machine never collide. A link that leaves the run shows in `sim.ports`, and the death of a
 peer reaches the loop through `alive` or its link.
@@ -156,11 +156,18 @@ companion computer keeps its disk, keeps it under `<name>/` in the [cache root](
 name. The class states its `name`, the folder name its pin file takes, and `check_pin`, which fails
 a pin not in its form and returns the pin it checked. It states `clock`, how it keeps time: `stepped`,
 `on_request` or `free`, per [Peer](../design/concepts.md#peer). A run that declares a free-running
-peer needs `--rtf 1`, and fails before any peer starts without it. It can state `instance_free`, which says
-whether an instance is free for it, and `ports`, the links it knows of that leave the run. A peer that
-talks to another peer over a serial line, as a companion computer talks to PX4, declares the line in
-its schema as a relationship `nexus:serial:<line>`. The vehicle targets the prim of the peer at the
-other end. The run then hands it the path of its end in `ctx.serial`, or `serial` on `ContainerPeer`,
+peer needs `--rtf 1`, and fails before any peer starts without it. It can state `instance_free`, which says whether an instance is free for it, or the optional
+class method `instance_free_for(attrs)`, which returns an instance check honoring authored schema
+attributes such as a custom port. It can also state `ports`, the links it knows of that leave the
+run. Setting `static_ports = True` marks `ports()` safe to call before `start()`, so the builder
+rejects duplicate live port names or overlapping listener ports on the same protocol before any peer
+starts. Dynamic peers that bind ephemeral ports in `start()` omit `static_ports`, and the loop
+checks their ports after `start()`. Two peers can't publish the same live port name or overlapping
+listener addresses. A peer that talks to another peer over a serial line, as a companion computer
+talks to PX4, declares the line in its schema as a relationship `nexus:serial:<line>`. Setting
+`"nexusOpenSerial": true` on the schema type in `plugInfo.json` lets a peer accept any
+`nexus:serial:<name>` relationship instead of one fixed line name. The vehicle targets the prim of
+the peer at the other end. The run then hands it the path of its end in `ctx.serial`, or `serial` on `ContainerPeer`,
 by the line's name, per [Link](../design/concepts.md#link). A peer that takes a component's output,
 as a companion computer takes a camera's frames over a USB cable, declares each input in its schema as
 a relationship `nexus:inputs:<signal>`. The vehicle targets one or more prims whose components write
@@ -180,9 +187,10 @@ which answers the HIL link with a fixed command. A fake of a peer with an input 
 and drops what it takes. A test hands the row of the fake to the run through the registry, as it hands
 a stand-in component.
 
-Every peer pins what it runs, a commit or an image, in `pin.ref` in its own folder, with the pin on
-line one. A project overrides it with `nexus.<peer>.ref` beside its catalog, in the same form, and
-the variable `NEXUS_<PEER>_REF` overrides both, where `<peer>` is the folder name of the peer. The run's
+Peers with external binaries, checkouts, or images pin what they run in `pin.ref` in their own
+folder, with the pin on line one, while pure-Python in-process peers need none. A project overrides
+a pin with `nexus.<peer>.ref` beside its catalog, in the same form, and the variable
+`NEXUS_<PEER>_REF` overrides both, where `<peer>` is the folder name of the peer. The run's
 receipt records each pin and where it came from. A peer of your own follows the same rule: its
 package ships `nexus.<peer>.ref` beside its catalog. A peer that no source pins runs with none.
 Every run fails on a pin file that names no peer the install knows, so a typo can't go unseen. The

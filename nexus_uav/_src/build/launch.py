@@ -48,6 +48,7 @@ from nexus_uav._src.config import Catalog, LaunchConfig, ResolvedLaunch, Runtime
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, resolve_declarations
 from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
 from nexus_uav._src.peers import CLOCKS, Peer, instance, pins
@@ -250,11 +251,13 @@ def build_from_launch(
             for cls in classes:
                 if callable(check := getattr(cls, "check_recording", None)):
                     check(log=launch.output.log, view=launch.output.view)
+        # Build instance-availability probes before creating run folders so invalid authored ports fail first.
+        probes = [_instance_probe(spec) for spec in declared]
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
         # The run numbers every address its declared peers use from one instance; with none, an autopilot started
         # elsewhere dials instance 0's.
-        claim = instance.claim_instance(spec.cls for spec in declared) if declared else None
+        claim = instance.claim_instance(probes) if probes else None
         run_instance = claim.instance if claim is not None else 0
         resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
         effective_device = _effective_device(cfg)
@@ -301,6 +304,7 @@ def build_from_launch(
                 )
                 for spec in declared
             ]
+            _check_peer_ports([(spec.prim, peer) for spec, peer in zip(declared, made, strict=True)])
             needed = {
                 name: _make_peer(
                     cls,
@@ -639,6 +643,46 @@ def _check_connection_targets(connections: dict, specs: list, declared: list, ph
                     f"{reader} connects {signal!r} to {writer}, which declares no component and is no "
                     "body or joint of the model"
                 )
+
+
+def _instance_probe(spec: PeerSpec) -> type:
+    """Return a probe class for ``claim_instance`` honoring optional ``instance_free_for(attrs)``."""
+    factory = getattr(spec.cls, "instance_free_for", None)
+    if callable(factory):
+        try:
+            check = factory(spec.kwargs)
+        except ValueError as exc:
+            raise ValueError(f"{spec.prim}: {exc}") from exc
+        return type("_InstanceProbe", (), {"instance_free": staticmethod(check)})
+    return spec.cls
+
+
+def _check_peer_ports(peers: list[tuple[str, object]]) -> None:
+    """Reject declared static-port peers publishing duplicate names or overlapping listener ports before start."""
+    owners: dict[str, str] = {}
+    endpoints: dict[str, tuple[str, int, str, str]] = {}
+    for prim, peer in peers:
+        if not getattr(peer, "static_ports", False):
+            continue
+        ports_fn = getattr(peer, "ports", None)
+        if not callable(ports_fn):
+            continue
+        mapping = ports_fn()
+        for key in getattr(mapping, "_missing", ()):
+            owners.pop(key, None)
+            endpoints.pop(key, None)
+        for key, entry in mapping.items():
+            if key in owners:
+                raise ValueError(f"{prim}: duplicate port name {key!r}, already published by {owners[key]}")
+            if (ep := port_endpoint(entry)) is not None:
+                proto, port, host = ep
+                for other_key, (o_prim, o_proto, o_port, o_host) in endpoints.items():
+                    if o_prim != prim and o_proto == proto and o_port == port and hosts_overlap(o_host, host):
+                        raise ValueError(
+                            f"{prim}: port {key!r} ({proto} {port}) conflicts with {o_prim} port {other_key!r}"
+                        )
+                endpoints[key] = (prim, proto, port, host)
+            owners[key] = prim
 
 
 def _make_peer(cls: type, ctx: BuildContext, attrs: dict):

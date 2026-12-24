@@ -324,6 +324,7 @@ class Companion:
     name = NAME
     check_pin = staticmethod(check_pin)
     clock = "free"
+    static_ports = True
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> Companion:

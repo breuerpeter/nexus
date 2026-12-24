@@ -69,6 +69,14 @@ def _retired() -> set[str]:
     return {name for plugin in plugins for name in plugin.metadata.get("NexusRetiredSchemas", ())}
 
 
+def _open_serial_schemas() -> set[str]:
+    """Schema identifiers whose plugin metadata allows any single ``nexus:serial:<name>`` relationship."""
+    from pxr import Plug
+
+    types = [info for plugin in Plug.Registry().GetAllPlugins() for info in plugin.metadata.get("Types", {}).values()]
+    return {info["schemaIdentifier"] for info in types if info.get("nexusOpenSerial")}
+
+
 def _fail_unread_version(prim, applied: list[str], retired: set[str]) -> None:
     """Fail on a schema the prim lists that no plugin defines, when its family is one a plugin defines or has retired.
 
@@ -146,6 +154,7 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
     stage = open_stage(source)
     registry = Usd.SchemaRegistry()
     retired = _retired()
+    open_serial = _open_serial_schemas()
     declarations: list[tuple[str, str, dict[str, Any]]] = []
     connections: dict[str, dict[str, list[str]]] = {}
     serial_targets: dict[str, dict[str, list[str]]] = {}
@@ -155,6 +164,7 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
         applied = prim.GetAppliedSchemas()
         _fail_unread_version(prim, applied, retired)
         defined = set()
+        allow_any_serial = False
         for schema in applied:
             definition = registry.FindAppliedAPIPrimDefinition(schema)
             if definition is None:  # one instance of a schema applied more than once, `CollectionAPI:colliders`
@@ -163,12 +173,25 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
             if names:
                 _check_type(prim, schema)
                 defined.update(names)
+                if schema in open_serial:
+                    allow_any_serial = True
                 kwargs = {
                     _keyword(name): _value(prim, name) for name in names if definition.GetAttributeDefinition(name)
                 }
                 declarations.append((prim_path, schema, kwargs))
-        authored = [prop.GetName() for prop in prim.GetAuthoredPropertiesInNamespace(_NAMESPACE.rstrip(":"))]
-        if undefined := [name for name in authored if name not in defined]:
+        authored = prim.GetAuthoredPropertiesInNamespace(_NAMESPACE.rstrip(":"))
+        undefined = [
+            prop.GetName()
+            for prop in authored
+            if prop.GetName() not in defined
+            and not (
+                allow_any_serial
+                and isinstance(prop, Usd.Relationship)
+                and prop.GetName().startswith(_SERIAL)
+                and len(prop.GetName()) > len(_SERIAL)
+            )
+        ]
+        if undefined:
             raise ValueError(f"{prim_path}: no applied schema defines {', '.join(undefined)}")
         for rel in prim.GetRelationships():
             rel_name = rel.GetName()

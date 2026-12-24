@@ -280,13 +280,14 @@ tests that expect no ground-station heartbeat must not hold an `OffboardClient` 
 PX4 starts up to two serial lines at 3000000 baud, each in the mode and at the data rate of its
 parameter slot: `MAV_1_MODE` and `MAV_1_RATE` for slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for
 slot 2. A single wired peer binds to slot 1 by default. Two wired peers require explicit
-`nexus:serialSlots` on `NexusPx4SitlAPI`, such as `["Companion=1", "Radio=2"]`, so stacking or
-deactivating layers keeps each peer's slot. The peer skips any `nexus:serialSlots` entry whose peer
-is inactive or not wired. On a clean store, PX4 defaults give slot 1 onboard mode and slot 2 normal
-mode, both at 150000 bytes per second. A persisted store keeps earlier writes unless you pass
-`--clean` or `clean=True`. Set `MAV_1_MODE`, `MAV_1_RATE`, `MAV_2_MODE` or `MAV_2_RATE` in
-`nexus:params` to match the flight controller, such as `MAV_1_MODE=11` for low-bandwidth onboard
-mode.
+`nexus:serialSlots` on `NexusPx4SitlAPI`, such as `["Companion=1", "Radio=2:noforward"]`, so
+stacking or deactivating layers keeps each peer's slot. Each slot turns on MAVLink forwarding with
+`-f` by default. Append `:noforward` to omit `-f` on that slot so its traffic stays isolated from
+other links. The peer skips any `nexus:serialSlots` entry whose peer is inactive or not wired. On a
+clean store, PX4 defaults give slot 1 onboard mode and slot 2 normal mode, both at 150000 bytes per
+second. A persisted store keeps earlier writes unless you pass `--clean` or `clean=True`. Set
+`MAV_1_MODE`, `MAV_1_RATE`, `MAV_2_MODE` or `MAV_2_RATE` in `nexus:params` to match the flight
+controller, such as `MAV_1_MODE=11` for low-bandwidth onboard mode.
 
 ## Observability in Rerun
 

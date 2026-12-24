@@ -63,6 +63,7 @@ class Px4Fake:
     name = checkout.NAME
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
+    static_ports = True
 
     @staticmethod
     def instance_free(instance: int) -> bool:

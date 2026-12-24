@@ -32,6 +32,12 @@ def Xform "Vehicle"
     {
     }
 
+    def Scope "Radio" (
+        prepend apiSchemas = ["NexusSerialBridgeAPI"]
+    )
+    {
+    }
+
     def Xform "body" (
         prepend apiSchemas = ["NexusDragAPI"]
     )

@@ -2380,9 +2380,12 @@ def test_capture_limits_idempotency_legacy_failures_and_fault_tolerant_teardown(
         assert [m.result for m in bad_acks] == [mavlink2.MAV_RESULT_UNSUPPORTED] * 4
         assert not rel_dir.exists()
 
-        # Sequence param4=7 is idempotent across retries and replays its original capture timestamps.
+        # Sequence param4=7 is idempotent across retries and replays its original capture timestamps, even if cwd moves.
         seq_first = _send_and_collect(adv, [cap(p4=7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
         heard_after_first = len(adv._heard)
+        moved_cwd = tmp_path / "moved_cwd"
+        moved_cwd.mkdir()
+        monkeypatch.chdir(moved_cwd)
         time.sleep(0.02)
         seq_retry = _send_and_collect(adv, [cap(p4=7.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
         second = _send_and_collect(adv, [cap(p4=8.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
@@ -2390,7 +2393,10 @@ def test_capture_limits_idempotency_legacy_failures_and_fault_tolerant_teardown(
         assert seq_first[0].file_url.startswith("file:///") and seq_first[0].file_url == seq_retry[0].file_url
         assert (seq_first[0].time_boot_ms, seq_first[0].time_utc) == (seq_retry[0].time_boot_ms, seq_retry[0].time_utc)
         assert (seq_first[0].image_index, seq_retry[0].image_index, second[0].image_index) == (0, 0, 1)
-        assert cam.image_count == 2 and len(list(rel_dir.glob("*.png"))) == 2
+        anchored_dir = tmp_path / rel_dir
+        assert (
+            cam.image_count == 2 and len(list(anchored_dir.glob("*.png"))) == 2 and not (moved_cwd / rel_dir).exists()
+        )
 
         denied = _send_and_collect(adv, [cap(p4=9.0)], want_types={"COMMAND_ACK"}, expected=1)
         assert denied[0].result == mavlink2.MAV_RESULT_DENIED and cam.image_count == 2

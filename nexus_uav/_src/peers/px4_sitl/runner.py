@@ -213,6 +213,7 @@ class Px4Sitl(ContainerPeer):
     name = NAME
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
+    static_ports = True
     stop_grace = STOP_GRACE_S
 
     @classmethod

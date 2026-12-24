@@ -194,13 +194,15 @@ controls carry one command per actuator.
 
 ### Peer
 
-A process outside the loop's process that a run starts and stops. It can be a container, a virtual
-machine, or a bare process, such as PX4 Software In The Loop (SITL). Each peer lives
+A service or process a run starts and stops on the `Peer` contract. It speaks to the sim or external
+clients over a real protocol. Most peers run outside the loop's process as a container, a virtual
+machine, or a bare process, such as PX4 Software In The Loop (SITL). Pure-Python in-process peers,
+such as `SerialBridge`, fill the same contract with no external binary or `pin.ref`. Each peer lives
 in one folder under `nexus_uav/_src/peers/` and ships a fake that speaks its links.
 [Conventions](conventions.md#how-a-peer-enters-a-run) says how a peer enters a run. Each peer states
 how it keeps time in its `clock`, one of three ways. `stepped`: a component steps it each tick, as PX4
-SITL runs on the sim time the lockstep link carries. `on_request`: it answers a request for a given sim
-time, such as an external service called on demand. `free`: it runs on its own wall clock,
+SITL runs on the sim time the lockstep link carries. `on_request`: it answers a request or forwards
+traffic on demand with no wall-clock timer of its own. `free`: it runs on its own wall clock,
 as a companion computer under an emulator does. Sim time and a free-running peer's clock agree only
 while the run paces at a real-time factor of 1. So a run that declares one fails at any other factor
 before any peer starts, and warns once when its live factor falls below 0.95.

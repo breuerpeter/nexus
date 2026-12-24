@@ -179,8 +179,16 @@ def test_loop_warms_up_links_and_peers_before_waiting_components_connect():
     assert stage.stopped == 1
 
 
-def test_warm_up_failure_wraps_in_run_error_with_peer_report_and_tears_down():
-    """An ordinary exception during warm-up becomes ``RunError`` with the peer report and still tears down."""
+@pytest.mark.parametrize(
+    ("error", "match"),
+    [
+        (RuntimeError("shader compile failed"), "ovrtx failed during warm-up: shader compile failed"),
+        (RunError("shader cache corrupt"), "shader cache corrupt"),
+    ],
+    ids=["generic", "run_error"],
+)
+def test_warm_up_failure_attaches_peer_report_preserves_cause_and_tears_down(error, match):
+    """Both ordinary exceptions and ``RunError`` during warm-up include the peer report, keep ``__cause__``, and tear down."""
     closed: list[str] = []
 
     class _FailingStage:
@@ -190,7 +198,7 @@ def test_warm_up_failure_wraps_in_run_error_with_peer_report_and_tears_down():
             self.stopped = 0
 
         def warm_up(self, state):
-            raise RuntimeError("shader compile failed")
+            raise error
 
         def alive(self):
             return self.stopped == 0
@@ -223,10 +231,10 @@ def test_warm_up_failure_wraps_in_run_error_with_peer_report_and_tears_down():
         links={"ovrtx": stage},
         peers=[stage],
     )
-    with pytest.raises(RunError, match="ovrtx failed during warm-up: shader compile failed") as exc_info:
+    with pytest.raises(RunError, match=match) as exc_info:
         loop.step()
 
-    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert exc_info.value.__cause__ is error
     assert "/tmp/ovrtx.log" in str(exc_info.value)
     assert "OptiX compile aborted" in str(exc_info.value)
     assert closed == ["cam"]

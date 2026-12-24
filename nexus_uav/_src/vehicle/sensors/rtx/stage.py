@@ -160,7 +160,8 @@ class RenderStage:
     """One run's render stage: the stage the RTX sensors render on and the renderer that draws it.
 
     The build makes it with the run's values and starts it before the physics build. Each RTX sensor hands
-    itself to :meth:`add` at ``connect``, and calls :meth:`tick` from its host stage.
+    itself to :meth:`add` at ``connect``, the loop calls :meth:`warm_up` against the settled initial state
+    before waiting components connect, and each sensor calls :meth:`tick` from its host stage.
 
     Args:
         files: The scene description files the run reads; the stage reads its two roots by name instead.
@@ -342,6 +343,20 @@ class RenderStage:
         self._ordinal += 1
         logger.info(f"render stage up: {self.scene_file} + {self.vehicle_file}")
 
+    def warm_up(self, state=None) -> None:
+        """Commit the stage, optionally sync ``state``, and step the renderer three times with no sim time
+        passing so shaders, textures, and ovnewton kernels compile before lockstep starts. Idempotent once
+        warmed and a no-op when no sensor has added a render product yet.
+        """
+        if self._warm or not self._products:
+            return
+        if state is not None and self._binding is not None:
+            self._binding.update_to_ovstage(state, ordinal=self._ordinal)
+        self._stage.advance_write_floor(self._ordinal).wait()
+        for _ in range(3):
+            self._renderer.step(render_products=set(self._products.values()), delta_time=0.0, ordinal=self._ordinal)
+        self._warm = True
+
     def alive(self) -> bool:
         """Whether the renderer is up: from the start until the stop."""
         return self._renderer is not None
@@ -481,20 +496,6 @@ class RenderStage:
         ).wait()
         query.release().wait()
         self._paths.destroy_path_list(listed)
-
-    def warm_up(self, state=None) -> None:
-        """Commit the stage, optionally sync ``state``, and step the renderer three times with no sim time
-        passing so shaders, textures, and ovnewton kernels compile before lockstep starts. Idempotent once
-        warmed and a no-op when no sensor has added a render product yet.
-        """
-        if self._warm or not self._products:
-            return
-        if state is not None and self._binding is not None:
-            self._binding.update_to_ovstage(state, ordinal=self._ordinal)
-        self._stage.advance_write_floor(self._ordinal).wait()
-        for _ in range(3):
-            self._renderer.step(render_products=set(self._products.values()), delta_time=0.0, ordinal=self._ordinal)
-        self._warm = True
 
     def _images(self, product, output: str, scope: str) -> dict:
         """A camera's or a thermal camera's arrays from its product's newest frame, on the host; `scope` is the

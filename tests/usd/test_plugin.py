@@ -109,7 +109,7 @@ def test_the_conformance_fixture_applies_every_component_and_peer_schema_the_plu
     components = set(schema_names()) - roles - {"NexusSceneAPI"}
     rotor = {"NexusPropellerAPI", "NexusEscAPI", "NexusMotorAPI", "NexusBatteryAPI"}
     controllers = {"NexusPx4API_1", "NexusGimbalControllerAPI"}
-    peers = {"NexusPx4SitlAPI", "NexusXrceAgentAPI", "NexusCompanionAPI"}
+    peers = {"NexusPx4SitlAPI", "NexusXrceAgentAPI", "NexusCompanionAPI", "NexusSerialBridgeAPI"}
     assert applied == components == sensors | rotor | controllers | peers | {"NexusTorqueMotorAPI", "NexusDragAPI"}
 
 

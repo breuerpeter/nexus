@@ -1,7 +1,8 @@
-"""The peer contract: a process the run starts and then speaks to over a real protocol.
+"""The peer contract: a service or process the run starts and speaks to over a real protocol.
 
-A peer is a process outside the loop's process: a container, a virtual machine or a bare process.
-A component, a class in the loop's process, speaks to it over a link, so a run can hold the
+Most peers run outside the loop's process as a container, a virtual machine, or a bare process. Pure-Python
+in-process peers, such as :mod:`.serial_bridge`, fill the same contract with no external binary or ``pin.ref``.
+A component, a class in the loop's process, speaks to a peer over a link, so a run can hold the
 component with no peer: an autopilot started elsewhere, or a real one on a bench. The vehicle's
 Universal Scene Description (USD) file declares its peers, and the build starts each one it
 declares through this contract, and the run stops it. A run's override layer drops a declaration to
@@ -16,10 +17,10 @@ script opens on PX4's offboard link, reads its address from the run's port map, 
 
 Each peer lives in one folder, ``peers/<name>/``, with everything that belongs to its process.
 Its host-side modules sit at the top of the folder, and its container build context, when it builds
-an image, sits in ``image/``, which the image tag hashes. Each peer pins what it runs, a commit
-or an image, in ``pin.ref`` at the top of its folder, and its runner offers ``prepare()``, the cold work the
-peer's first start does, a fetch and a build, or an image pull, for a caller that wants it outside a run's
-budget: CI before a flight or a test, or a machine's first setup. Every peer's files live under a folder named for
+an image, sits in ``image/``, which the image tag hashes. Peers with external binaries, checkouts, or
+images pin what they run in ``pin.ref`` at the top of their folder and offer ``prepare()`` for cold
+setup outside a run's budget (CI before a flight or a test, or a machine's first setup), while
+pure-Python in-process peers such as :mod:`.serial_bridge` need neither. Every peer's files live under a folder named for
 the peer in the run's folder, its console as ``console.log`` there, and what a peer keeps across runs, a tree
 it built, a shader cache or the store a real device keeps across a reboot, lives under ``<name>/`` in the cache root,
 so CI caches a peer's box by that one rule. A peer with such a store starts from it, unless the run starts clean,
@@ -30,7 +31,7 @@ peer's pin the same way, :mod:`.instance`, which claims the instance a run numbe
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) peer, container or native host, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
-and the host companion, :mod:`.companion`.
+the host companion, :mod:`.companion`, and the pure-Python serial bridge, :mod:`.serial_bridge`.
 """
 
 from __future__ import annotations
@@ -61,8 +62,8 @@ class Peer(Protocol):
     whether the process still runs; the loop calls it on every steady tick, so it must be
     non-blocking. A peer that exited on its own reads dead, and the run fails at
     once, both during setup and mid-run. Optional ``confirm_alive()`` lets a peer run one bounded
-    fresh liveness check on terminal ticks or when a host stage reports loss, and optional
-    ``lost_reason`` reports lost monitoring separately from a clean process exit. A peer that writes
+    fresh liveness check during setup before warm-up, on terminal ticks, or when a host stage reports loss,
+    and optional ``lost_reason`` reports lost monitoring separately from a clean process exit. A peer that writes
     files a reader wants after the run, a console log, names
     them in ``artifacts``, which is optional. A peer that can tell its own error lines from the rest
     of its console, such as the line PX4 prints for an airframe its tree lacks, returns them from

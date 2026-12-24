@@ -33,7 +33,7 @@ from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
 from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
-from .ports import PortMap
+from .ports import PortMap, hosts_overlap, port_endpoint
 from .profiling import LoopProfiler
 from .relay import LinkFaultRelay, _SerialLinkBase
 
@@ -505,7 +505,8 @@ class SessionRunner:
 
         Resets physics, which builds and settles the vehicle at the NED origin, builds the ring of
         stages and partitions it, runs the start over the settled state at sim time zero, which records the
-        first row, captures each device segment on CUDA, waits for a peer to dial in, then loops. Every
+        first row, captures each device segment on CUDA, warms up links and peers that expose ``warm_up``,
+        connects waiting components and waits for each peer to dial in, then loops. Every
         controller advances one tick per ``next()``, but the first, which runs a peer's preroll ticks too.
         Teardown, logs, controller
         and peers, runs in the ``finally``, whether the generator runs out, on run to
@@ -652,7 +653,9 @@ class SessionRunner:
         """Fail the run at once when a peer the run started has exited or lost monitoring, during setup or mid-run.
 
         With ``confirm=True``, calls ``confirm_alive()`` on peers that define it so container watchers perform one
-        bounded fresh check before the run declares clean completion.
+        bounded fresh check during setup before warm-up, on terminal ticks, or when a host stage reports loss.
+        Pass ``when`` to set the phase wording in the error message (for example ``"before warm-up"``) instead of
+        ``"mid-run"`` or ``"while <names> waited on it"``.
 
         Raises:
             RunError: A peer exited or lost monitoring; the message names it and ends with the report of every peer.
@@ -680,7 +683,8 @@ class SessionRunner:
 
         Runs after non-waiting components connect (so every render product exists) and after graph capture,
         while waiting peers haven't yet entered lockstep. Checks peer liveness before invoking any hook so an
-        already-exited peer fails promptly, and wraps ordinary hook errors in :class:`RunError`.
+        already-exited peer fails promptly, and attaches the peer report to any raised :class:`RunError` or
+        wrapped hook error.
         """
         seen: set[int] = set()
         hooks: list[tuple[str, Any]] = []
@@ -701,7 +705,10 @@ class SessionRunner:
         for name, warm_up in hooks:
             try:
                 warm_up(state)
-            except RunError:
+            except RunError as exc:
+                report = self._peer_report()
+                if report and report not in str(exc):
+                    raise RunError(f"{exc}{report}") from exc
                 raise
             except Exception as exc:
                 raise RunError(f"{name} failed during warm-up: {exc}{self._peer_report()}") from exc
@@ -721,23 +728,55 @@ class SessionRunner:
         return {name: self.links[name] for name in component.requires}
 
     def _raw_ports_with_owners(self) -> tuple[PortMap, dict[str, Any]]:
-        """Collect the merged raw port map and the component or peer owning each exported key."""
-        stated = [*self.components(), *self.peers]
+        """Collect the merged raw port map and the component or peer owning each exported key.
+
+        Peers run after components and can override or suppress a component's entry, while duplicate live port
+        names within components or within peers, or overlapping listener endpoints across distinct owners,
+        raise ``ValueError``.
+        """
         merged = PortMap()
         owners: dict[str, Any] = {}
-        for source in stated:
-            ports_fn = getattr(source, "ports", None)
-            if not callable(ports_fn):
-                continue
-            mapping = ports_fn()
-            for key, reason in getattr(mapping, "_missing", {}).items():
-                merged.pop(key, None)
-                owners.pop(key, None)
-                merged._missing[key] = reason
-            for key, entry in mapping.items():
-                merged[key] = entry
-                owners[key] = source
-                merged._missing.pop(key, None)
+        endpoints: dict[str, tuple[Any, str, int, str]] = {}
+        for group in (self.components(), self.peers):
+            group_owners: dict[str, Any] = {}
+            for source in group:
+                ports_fn = getattr(source, "ports", None)
+                if not callable(ports_fn):
+                    continue
+                mapping = ports_fn()
+                for key, reason in getattr(mapping, "_missing", {}).items():
+                    merged.pop(key, None)
+                    owners.pop(key, None)
+                    group_owners.pop(key, None)
+                    endpoints.pop(key, None)
+                    merged._missing[key] = reason
+                for key, entry in mapping.items():
+                    if key in group_owners and group_owners[key] is not source:
+                        raise ValueError(
+                            f"duplicate port name {key!r} published by both "
+                            f"{_peer_name(group_owners[key])} and {_peer_name(source)}"
+                        )
+                    if (ep := port_endpoint(entry)) is not None:
+                        proto, port, host = ep
+                        for other_key, (o_owner, o_proto, o_port, o_host) in endpoints.items():
+                            if (
+                                other_key != key
+                                and o_owner is not source
+                                and o_proto == proto
+                                and o_port == port
+                                and hosts_overlap(o_host, host)
+                            ):
+                                raise ValueError(
+                                    f"port {key!r} ({proto} {port}) on {_peer_name(source)} conflicts with "
+                                    f"{other_key!r} on {_peer_name(o_owner)}"
+                                )
+                        endpoints[key] = (source, proto, port, host)
+                    else:
+                        endpoints.pop(key, None)
+                    merged[key] = entry
+                    owners[key] = source
+                    group_owners[key] = source
+                    merged._missing.pop(key, None)
         return merged, owners
 
     def _raw_ports(self) -> PortMap:

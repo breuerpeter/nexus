@@ -331,6 +331,7 @@ def radio() -> type:
 
         def __init__(self, **run):
             self.run = run
+            self._port_index = len(type(self).built)
             type(self).built.append(run)
 
         @staticmethod
@@ -349,7 +350,8 @@ def radio() -> type:
             return True
 
         def ports(self) -> dict:
-            return {"radio": {"protocol": "udp", "port": self.first_port + self.run["instance"]}}
+            key = "radio" if self._port_index == 0 else f"radio_{self._port_index}"
+            return {key: {"protocol": "udp", "port": self.first_port + self.run["instance"] + self._port_index}}
 
     return Radio
 

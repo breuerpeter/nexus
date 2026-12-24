@@ -56,6 +56,7 @@ class CompanionFake:
 
     name = "companion"
     clock = "on_request"
+    static_ports = True
 
     @staticmethod
     def check_pin(pin: PeerPin) -> PeerPin:
