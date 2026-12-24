@@ -921,6 +921,8 @@ def test_every_shipped_schema_whose_class_reads_the_controls_declares_the_connec
         applied={quad.GIMBAL_JOINT: ("NexusTorqueMotorAPI", TORQUE_MOTOR)},
     )
     stage = Usd.Stage.Open(path)
+    body = stage.GetPrimAtPath(f"{quad.ROOT}/body")
+    body.ApplyAPI("NexusDragAPI")
     battery = UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Battery").GetPrim()
     battery.ApplyAPI("NexusBatteryAPI")
     battery.GetAttribute("nexus:capacity").Set(10.0)

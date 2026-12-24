@@ -110,7 +110,7 @@ def test_the_conformance_fixture_applies_every_component_and_peer_schema_the_plu
     rotor = {"NexusPropellerAPI", "NexusEscAPI", "NexusMotorAPI", "NexusBatteryAPI"}
     controllers = {"NexusPx4API_1", "NexusGimbalControllerAPI"}
     peers = {"NexusPx4SitlAPI", "NexusXrceAgentAPI", "NexusCompanionAPI"}
-    assert applied == components == sensors | rotor | controllers | peers | {"NexusTorqueMotorAPI"}
+    assert applied == components == sensors | rotor | controllers | peers | {"NexusTorqueMotorAPI", "NexusDragAPI"}
 
 
 def test_the_script_beside_the_fixture_reproduces_it(tmp_path):

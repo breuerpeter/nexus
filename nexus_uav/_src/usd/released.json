@@ -80,6 +80,18 @@
     }
   },
   "NexusControllerRoleAPI": {},
+  "NexusDragAPI": {
+    "nexus:dragArea": {
+      "fallback": "(0, 0, 0)",
+      "type": "float3",
+      "units": "m\u00b2"
+    },
+    "nexus:linearDrag": {
+      "fallback": "(0, 0, 0)",
+      "type": "float3",
+      "units": "N\u00b7s/m"
+    }
+  },
   "NexusEscAPI": {
     "nexus:busVoltage": {
       "fallback": "0",

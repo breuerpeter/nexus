@@ -92,6 +92,12 @@ class RotorPropulsion(Component):
                     f"{batteries[0]}: RotorPropulsion does not support NexusBatteryAPI ({batteries}); "
                     "use per-rotor Esc and Battery components"
                 )
+            drags = [prim for prim, schema, _ in data.declarations if schema == "NexusDragAPI"]
+            if drags:
+                raise ValueError(
+                    f"{drags[0]}: RotorPropulsion does not support NexusDragAPI ({drags}); "
+                    "use Sim or compose AirframeDrag separately"
+                )
             declared = tuple(rotors(data))
             for r in declared:
                 voltage_targets = data.connections.get(r.body, {}).get("voltage", ())

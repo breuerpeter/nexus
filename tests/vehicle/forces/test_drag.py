@@ -1,0 +1,489 @@
+"""Airframe aerodynamic drag: kernel math, batched parity, closed-loop physics, and Universal Scene Description (USD) checks.
+
+PYTEST_DONT_REWRITE: this module defines a ``@wp.kernel``; pytest's assertion rewriting feeds Warp's
+codegen an exec()-compiled module, which Warp refuses.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+
+import newton
+import numpy as np
+import pytest
+import warp as wp
+from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+from nexus_uav._src.api.sim import Sim
+from nexus_uav._src.build.assembly import build_loop
+from nexus_uav._src.build.components import resolve_components
+from nexus_uav._src.core.context import BuildContext
+from nexus_uav._src.core.registry import Registry
+from nexus_uav._src.physics.physics import NewtonPhysics
+from nexus_uav._src.physics.vehicle import VehicleUsd
+from nexus_uav._src.usd.reader import read_declarations
+from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY, AirframeDrag, airframe_drag_force
+from nexus_uav._src.vehicle.propulsion import RotorPropulsion
+from nexus_uav._src.vehicle.rotors import hover_joint_velocities, quat_to_R
+from tests.usd import sensor_vehicle as sv
+from tests.vehicle import quad
+
+pytestmark = pytest.mark.usefixtures("warp_cpu")
+
+CONFORMANCE = Path(__file__).resolve().parents[2] / "usd" / "conformance.usda"
+_FREE_CFG = {
+    "physics": {
+        "dt": 0.004,
+        "force_cpu": True,
+        "contacts": False,
+        "solver": "mujoco",
+        "spawn": {"pos": [0.0, 0.0, 50.0]},
+    }
+}
+
+
+@wp.kernel
+def _eval_drag(
+    v_body: wp.vec3, linear_drag: wp.vec3, drag_area: wp.vec3, air_density: float, out: wp.array(dtype=wp.vec3)
+):
+    out[0] = airframe_drag_force(v_body, linear_drag, drag_area, air_density)
+
+
+def _run_drag_func(v_body, linear_drag, drag_area, air_density: float = STANDARD_AIR_DENSITY) -> np.ndarray:
+    out = wp.zeros(1, dtype=wp.vec3)
+    wp.launch(
+        _eval_drag,
+        dim=1,
+        inputs=(wp.vec3(*v_body), wp.vec3(*linear_drag), wp.vec3(*drag_area), float(air_density)),
+        outputs=(out,),
+    )
+    return out.numpy()[0]
+
+
+def _author_free_body(path: Path, *, mass: float = 2.0) -> Path:
+    """Author a minimal single-body Universal Scene Description (USD) vehicle with one free rigid body."""
+    stage = Usd.Stage.CreateNew(str(path))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    root = UsdGeom.Xform.Define(stage, "/Vehicle").GetPrim()
+    stage.SetDefaultPrim(root)
+    UsdPhysics.ArticulationRootAPI.Apply(root)
+    body = UsdGeom.Cube.Define(stage, "/Vehicle/body")
+    body.GetSizeAttr().Set(0.2)
+    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+    mass_api = UsdPhysics.MassAPI.Apply(body.GetPrim())
+    mass_api.GetMassAttr().Set(float(mass))
+    mass_api.GetDiagonalInertiaAttr().Set(Gf.Vec3f(0.05, 0.05, 0.08))
+    stage.GetRootLayer().Save()
+    return path
+
+
+def _author_drag_overlay(
+    path: Path, base: Path | None, *, linear_drag=(0.0, 0.0, 0.0), drag_area=(0.0, 0.0, 0.0)
+) -> Path:
+    """Author a USD layer applying ``NexusDragAPI`` to ``/Vehicle/body``."""
+    sublayers = f"    subLayers = [@{base}@]\n" if base is not None else ""
+    lx, ly, lz = linear_drag
+    ax, ay, az = drag_area
+    path.write_text(
+        f'#usda 1.0\n(\n    defaultPrim = "Vehicle"\n    metersPerUnit = 1\n    upAxis = "Z"\n{sublayers})\n\n'
+        'over "Vehicle"\n{\n    over "body" (\n        prepend apiSchemas = ["NexusDragAPI"]\n    )\n    {\n'
+        f"        float3 nexus:linearDrag = ({lx}, {ly}, {lz})\n"
+        f"        float3 nexus:dragArea = ({ax}, {ay}, {az})\n    }}\n}}\n"
+    )
+    return path
+
+
+def _free_body_model(mass: float = 2.0, label: str = "/Vehicle/body"):
+    builder = newton.ModelBuilder()
+    builder.gravity = (0.0, 0.0, 0.0)
+    body = builder.add_link(mass=mass, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+    builder.add_articulation([builder.add_joint_free(body)])
+    return builder.finalize(device="cpu")
+
+
+def test_zero_drag_and_zero_velocity_return_zero():
+    """Zero coefficients or zero velocity produce an exact zero drag force."""
+    np.testing.assert_array_equal(_run_drag_func((8.0, -5.0, 3.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)), np.zeros(3))
+    np.testing.assert_array_equal(_run_drag_func((0.0, 0.0, 0.0), (0.5, 0.8, 1.2), (0.2, 0.3, 0.4)), np.zeros(3))
+
+
+def test_analytical_linear_quadratic_and_combined_drag_on_all_three_axes():
+    """Body-frame linear, quadratic, and combined drag match hand-computed values on all three axes."""
+    np.testing.assert_allclose(
+        _run_drag_func((8.0, -3.5, 2.25), (0.4, 0.6, 1.2), (0.0, 0.0, 0.0)), [-3.2, 2.1, -2.7], rtol=1e-6
+    )
+    # -0.5 * 1.225 * (0.2, 0.3, 0.5) * |v| * v at v = (8, -4, 2) => (-7.84, +2.94, -1.225)
+    np.testing.assert_allclose(
+        _run_drag_func((8.0, -4.0, 2.0), (0.0, 0.0, 0.0), (0.2, 0.3, 0.5)), [-7.84, 2.94, -1.225], rtol=1e-6
+    )
+    # Combined at v = (8, -4, 2): linear (-3.2, 2.4, -2.4) + quadratic (-7.84, 2.94, -1.225)
+    np.testing.assert_allclose(
+        _run_drag_func((8.0, -4.0, 2.0), (0.4, 0.6, 1.2), (0.2, 0.3, 0.5)), [-11.04, 5.34, -3.625], rtol=1e-6
+    )
+
+
+def test_arbitrary_body_rotation_and_wrench_accumulation():
+    """Drag rotates through an arbitrary 3D attitude, dissipates power, and adds into existing ``body_f``."""
+    model = _free_body_model()
+    state = model.state()
+    q = wp.normalize(
+        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.radians(37.0))
+        * wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.radians(-23.0))
+        * wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.radians(14.0))
+    )
+    v_world = np.array([6.5, -4.2, 1.8], dtype=np.float64)
+    linear = np.array([0.3, 0.7, 1.1], dtype=np.float64)
+    area = np.array([0.15, 0.25, 0.45], dtype=np.float64)
+
+    state.body_q.assign(np.array([[0.0, 0.0, 5.0, q[0], q[1], q[2], q[3]]], dtype=np.float32))
+    state.body_qd.assign(np.array([[*v_world, 0.5, -0.3, 0.2]], dtype=np.float32))
+    existing = np.array([1.0, -2.0, 3.0, 0.1, 0.2, 0.3], dtype=np.float32)
+    state.body_f.assign(existing[None, :])
+
+    AirframeDrag(model, "/Vehicle/body", linear_drag=tuple(linear), drag_area=tuple(area)).add(state)
+
+    rot = quat_to_R([q[0], q[1], q[2], q[3]])
+    v_body = rot.T @ v_world
+    expected_world = rot @ (-linear * v_body - 0.5 * STANDARD_AIR_DENSITY * area * np.abs(v_body) * v_body)
+    result = state.body_f.numpy()[0]
+
+    np.testing.assert_allclose(result[:3], existing[:3] + expected_world, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(result[3:], existing[3:])
+    assert float(np.dot(expected_world, v_world)) < 0.0
+
+
+def test_batched_multi_env_matches_independent_single_env_runs_bit_for_bit(tmp_path):
+    """A batched ``num_envs=4`` drag run matches four independent ``num_envs=1`` runs bit-for-bit."""
+    usd_path = _author_free_body(tmp_path / "body.usda", mass=2.0)
+    linear, area = (0.25, 0.4, 0.9), (0.18, 0.22, 0.35)
+    quats = [
+        wp.quat_identity(),
+        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.7),
+        wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -0.4),
+        wp.normalize(wp.quat(0.2, -0.3, 0.4, 0.85)),
+    ]
+    vels = [(8.0, 0.0, 0.0), (-5.5, 3.2, 1.1), (2.0, -7.5, -2.5), (4.0, 4.0, -3.0)]
+
+    def _run_batch(env_indices: list[int]):
+        n = len(env_indices)
+        phys = NewtonPhysics(
+            vehicle_usd=VehicleUsd({"usd_path": str(usd_path)}),
+            cfg=_FREE_CFG,
+            use_mujoco_cpu=False,
+            deterministic=True,
+            num_envs=n,
+            env_spacing=(0.0, 0.0, 0.0),
+        )
+        drag = AirframeDrag(phys.model, "/Vehicle/body", linear_drag=linear, drag_area=area, num_envs=n)
+        free_roots = phys._base_free_joints()
+        qs, qds = phys.model.joint_q_start.numpy(), phys.model.joint_qd_start.numpy()
+        jq, jqd = phys.state0.joint_q.numpy().copy(), phys.state0.joint_qd.numpy().copy()
+        for slot, env in enumerate(env_indices):
+            q0, qd0 = int(qs[free_roots[slot]]), int(qds[free_roots[slot]])
+            qi = quats[env]
+            jq[q0 : q0 + 7] = [0.0, 0.0, 10.0, qi[0], qi[1], qi[2], qi[3]]
+            jqd[qd0 : qd0 + 6] = [*vels[env], 0.0, 0.0, 0.0]
+        phys.state0.joint_q.assign(jq)
+        phys.state0.joint_qd.assign(jqd)
+        newton.eval_fk(phys.model, phys.state0.joint_q, phys.state0.joint_qd, phys.state0)
+        phys.clear_forces(phys.state0)
+        drag.add(phys.state0)
+        first_wrench = phys.state0.body_f.numpy().copy()
+        for _ in range(10):
+            phys.clear_forces(phys.state0)
+            drag.add(phys.state0)
+            phys.step(phys.state0, 0.004)
+        return first_wrench, phys.state0.body_qd.numpy().copy()
+
+    batched_f, batched_qd = _run_batch([0, 1, 2, 3])
+    for env in range(4):
+        single_f, single_qd = _run_batch([env])
+        np.testing.assert_array_equal(batched_f[env], single_f[0])
+        np.testing.assert_array_equal(batched_qd[env], single_qd[0])
+
+
+def _fly_free_body_horizontal(usd_path: Path, *, v0: float = 8.0, steps: int = 500):
+    """Launch a free-flying single-body USD at horizontal speed ``v0`` and return ``(times, vx)``."""
+    loop = build_loop("body", _FREE_CFG, VehicleUsd({"usd_path": str(usd_path)}), controllers=[quad.Commands((0.0,))])
+    with Sim._from_loop(loop) as sim:
+        sim.start()
+        hist0 = sim["vehicle/body/body"].history_arrays()["t"]
+        n0, t_launch = len(hist0), float(hist0[-1])
+        phys = loop.physics
+        qd0 = int(phys.model.joint_qd_start.numpy()[phys._base_free_joints()[0]])
+        jqd = phys.state0.joint_qd.numpy().copy()
+        jqd[qd0 : qd0 + 6] = [v0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        phys.state0.joint_qd.assign(jqd)
+        newton.eval_fk(phys.model, phys.state0.joint_q, phys.state0.joint_qd, phys.state0)
+        for _ in range(steps):
+            sim.step()
+        arr = sim["vehicle/body/body"].history_arrays()
+        return arr["t"][n0:].astype(np.float64) - t_launch, arr["linear_velocity"][n0:, 0].astype(np.float64)
+
+
+def test_closed_loop_free_body_matches_analytical_ode_and_coasts_without_drag(tmp_path):
+    """A level body launched at 8 m/s coasts without drag and matches the analytical drag curve."""
+    mass, v0 = 2.0, 8.0
+    base = _author_free_body(tmp_path / "base.usda", mass=mass)
+
+    _, vx_coast = _fly_free_body_horizontal(base, v0=v0)
+    np.testing.assert_allclose(vx_coast, v0, atol=1e-5)
+
+    # Quadratic drag: v(t) = v0 / (1 + k * v0 * t), k = rho * A_x / (2 * m).
+    area_x = 0.4
+    t_quad, vx_quad = _fly_free_body_horizontal(
+        _author_drag_overlay(tmp_path / "quad_drag.usda", base, drag_area=(area_x, area_x, 0.6)), v0=v0
+    )
+    k = STANDARD_AIR_DENSITY * area_x / (2.0 * mass)
+    np.testing.assert_allclose(vx_quad, v0 / (1.0 + k * v0 * t_quad), rtol=3e-3, atol=1e-2)
+    assert vx_quad[-1] < 3.0
+
+    # Linear drag: v(t) = v0 * exp(-c * t / m).
+    c_x = 1.5
+    t_lin, vx_lin = _fly_free_body_horizontal(
+        _author_drag_overlay(tmp_path / "lin_drag.usda", base, linear_drag=(c_x, c_x, 2.0)), v0=v0
+    )
+    np.testing.assert_allclose(vx_lin, v0 * np.exp(-c_x * t_lin / mass), rtol=3e-3, atol=1e-2)
+    assert vx_lin[-1] < 2.0
+
+
+def test_quad_with_drag_layer_slows_horizontal_flight_and_adds_no_segment(tmp_path, caplog):
+    """Applying ``NexusDragAPI`` to a quad via a USD layer slows 8 m/s flight and adds no host stage or segment."""
+    base = quad.author(tmp_path / "quad.usda")
+    stage = Usd.Stage.Open(str(base))
+    UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
+    stage.GetRootLayer().Save()
+    drag_layer = _author_drag_overlay(
+        tmp_path / "drag_layer.usda", None, linear_drag=(0.2, 0.2, 0.3), drag_area=(0.3, 0.3, 0.5)
+    )
+
+    class _ZeroCommands(quad.Commands):
+        def __init__(self, **kwargs):
+            super().__init__((0.0,) * 4)
+
+    def _plan(layer: str | None) -> str:
+        caplog.clear()
+        with (
+            caplog.at_level(logging.INFO, logger="nexus"),
+            Sim(
+                str(base),
+                scene=sv.SCENE,
+                device="cpu",
+                max_steps=2,
+                layer=layer,
+                registry=Registry({"NexusPx4API_1": _ZeroCommands}),
+            ) as sim,
+        ):
+            sim.run()
+        return next(m for m in (r.getMessage() for r in caplog.records) if m.startswith("stage plan:"))
+
+    def _segments(plan: str) -> list[str]:
+        parts = [part.rstrip(")") for part in plan.removeprefix("stage plan: ").split(") ")]
+        return [part if part.startswith("host(") else part.split("(")[0] for part in parts]
+
+    plain_plan, drag_plan = _plan(None), _plan(str(drag_layer))
+    assert "airframe_drag" in drag_plan and _segments(drag_plan) == _segments(plain_plan)
+
+    composed = _author_drag_overlay(tmp_path / "quad_with_drag.usda", base, drag_area=(0.35, 0.35, 0.5))
+
+    def _fly_quad_horizontal(usd_path: Path) -> float:
+        vusd = VehicleUsd({"usd_path": str(usd_path)})
+        loop = build_loop("quad", _FREE_CFG, vusd, controllers=[quad.Commands((0.0,) * 4)], max_steps=250)
+        phys = loop.physics
+        qd0 = int(phys.model.joint_qd_start.numpy()[phys._base_free_joints()[0]])
+        phys.set_initial_joint_qd({**hover_joint_velocities(phys.model, vusd), qd0: 8.0})
+        with Sim._from_loop(loop) as sim:
+            sim.run()
+            return float(sim["vehicle/body/body"].history_arrays()["linear_velocity"][-1, 0])
+
+    assert _fly_quad_horizontal(base) == pytest.approx(8.0, abs=1e-4)
+    assert _fly_quad_horizontal(composed) < 4.0
+
+
+def test_usd_schema_resolution_and_parameter_validation(tmp_path):
+    """``NexusDragAPI`` resolves through the default registry, falls back to zero, and rejects invalid inputs."""
+    (spec,) = [s for s in resolve_components(CONFORMANCE) if s.schema == "NexusDragAPI"]
+    assert spec.cls is AirframeDrag
+    np.testing.assert_allclose(list(spec.kwargs["linear_drag"]), [0.1, 0.1, 0.2], rtol=1e-6)
+    np.testing.assert_allclose(list(spec.kwargs["drag_area"]), [0.05, 0.05, 0.1], rtol=1e-6)
+
+    defaults_usd = _author_free_body(tmp_path / "defaults.usda")
+    stage = Usd.Stage.Open(str(defaults_usd))
+    stage.GetPrimAtPath("/Vehicle/body").ApplyAPI("NexusDragAPI")
+    stage.GetRootLayer().Save()
+    (default_spec,) = [s for s in resolve_components(defaults_usd) if s.schema == "NexusDragAPI"]
+    assert tuple(default_spec.kwargs["linear_drag"]) == (0.0, 0.0, 0.0)
+    assert tuple(default_spec.kwargs["drag_area"]) == (0.0, 0.0, 0.0)
+
+    model = _free_body_model()
+    AirframeDrag(model, "/Vehicle/body")
+
+    for bad in ((-0.1, 0.0, 0.0), (0.0, float("nan"), 0.0), (0.0, 0.0, float("inf")), (0.0, 0.0), (True, 0.0, 0.0)):
+        with pytest.raises(ValueError, match="nexus:linearDrag"):
+            AirframeDrag(model, "/Vehicle/body", linear_drag=bad)
+        with pytest.raises(ValueError, match="nexus:dragArea"):
+            AirframeDrag(model, "/Vehicle/body", drag_area=bad)
+
+    for bad_rho in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="air_density"):
+            AirframeDrag(model, "/Vehicle/body", air_density=bad_rho)
+
+    with pytest.raises(ValueError, match="NexusDragAPI"):
+        AirframeDrag(model, "/Vehicle")
+
+    bad_scope = tmp_path / "scope_drag.usda"
+    sc_stage = Usd.Stage.CreateNew(str(bad_scope))
+    UsdGeom.Scope.Define(sc_stage, "/Vehicle/DragScope").GetPrim().ApplyAPI("NexusDragAPI")
+    sc_stage.GetRootLayer().Save()
+    with pytest.raises(ValueError, match="Xformable"):
+        read_declarations(bad_scope)
+
+
+def test_non_rigid_prim_and_scene_body_sharing_suffix_are_rejected(tmp_path):
+    """Non-rigid declaring prims fail in ``from_usd``, and scene bodies sharing a path suffix are never bound."""
+    # Vehicle has a non-rigid /Vehicle/body Xform holding a rigid /Vehicle/body/body_frd; scene has /World/Crate/body.
+    vehicle_usd = tmp_path / "nested_body.usda"
+    stage = Usd.Stage.CreateNew(str(vehicle_usd))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    root = UsdGeom.Xform.Define(stage, "/Vehicle").GetPrim()
+    stage.SetDefaultPrim(root)
+    UsdPhysics.ArticulationRootAPI.Apply(root)
+    parent = UsdGeom.Xform.Define(stage, "/Vehicle/body").GetPrim()
+    parent.ApplyAPI("NexusDragAPI")
+    parent.GetAttribute("nexus:dragArea").Set(Gf.Vec3f(0.2, 0.2, 0.2))
+    child = UsdGeom.Cube.Define(stage, "/Vehicle/body/body_frd").GetPrim()
+    UsdPhysics.RigidBodyAPI.Apply(child)
+    UsdPhysics.MassAPI.Apply(child).GetMassAttr().Set(2.0)
+    stage.GetRootLayer().Save()
+
+    builder = newton.ModelBuilder()
+    builder.gravity = (0.0, 0.0, 0.0)
+    crate = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.05), label="/World/Crate/body")
+    builder.add_articulation([builder.add_joint_free(crate)])
+    airframe = builder.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label="/Vehicle/body/body_frd")
+    builder.add_articulation([builder.add_joint_free(airframe)])
+    model = builder.finalize(device="cpu")
+
+    # Direct construction refuses to bind /World/Crate/body via path-suffix fallback.
+    with pytest.raises(ValueError, match="no rigid body of that path"):
+        AirframeDrag(model, "/Vehicle/body", drag_area=(0.2, 0.2, 0.2))
+
+    # from_usd also rejects the non-rigid declaring prim before matching.
+    ctx = BuildContext(stage=Usd.Stage.Open(str(vehicle_usd)), model=model, num_envs=1).for_prim("/Vehicle/body")
+    with pytest.raises(ValueError, match="RigidBodyAPI"):
+        AirframeDrag.from_usd(ctx, {"linear_drag": (0.0, 0.0, 0.0), "drag_area": (0.2, 0.2, 0.2)})
+
+    # A rigid body with rigidBodyEnabled set to false also fails in from_usd.
+    disabled_usd = _author_free_body(tmp_path / "disabled_body.usda")
+    dstage = Usd.Stage.Open(str(disabled_usd))
+    dbody = dstage.GetPrimAtPath("/Vehicle/body")
+    dbody.ApplyAPI("NexusDragAPI")
+    UsdPhysics.RigidBodyAPI(dbody).CreateRigidBodyEnabledAttr(False)
+    dstage.GetRootLayer().Save()
+    dctx = BuildContext(stage=Usd.Stage.Open(str(disabled_usd)), model=model, num_envs=1).for_prim("/Vehicle/body")
+    with pytest.raises(ValueError, match="rigidBodyEnabled"):
+        AirframeDrag.from_usd(dctx, {"linear_drag": (0.0, 0.0, 0.0), "drag_area": (0.2, 0.2, 0.2)})
+
+    # When /Vehicle/body is a real rigid body alongside scene bodies /World/Crate/body and /World/Vehicle/body,
+    # only /Vehicle/body receives the drag wrench.
+    mixed = newton.ModelBuilder()
+    mixed.gravity = (0.0, 0.0, 0.0)
+    for label in ("/World/Crate/body", "/World/Vehicle/body", "/Vehicle/body"):
+        link = mixed.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        mixed.add_articulation([mixed.add_joint_free(link)])
+    mixed_model = mixed.finalize(device="cpu")
+    state = mixed_model.state()
+    state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1)))
+    state.body_qd.assign(np.tile(np.array([5.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)))
+    state.body_f.zero_()
+    AirframeDrag(mixed_model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0)).add(state)
+    forces = state.body_f.numpy()
+    np.testing.assert_array_equal(forces[0], np.zeros(6))
+    np.testing.assert_array_equal(forces[1], np.zeros(6))
+    np.testing.assert_allclose(forces[2, :3], [-5.0, 0.0, 0.0], rtol=1e-6)
+
+    # Without an exact match: /env_0/Vehicle/body matches while scene /World/Vehicle/body and /World/Vehicle_crate/body
+    # stay untouched (both when inferring num_envs and with explicit num_envs=1).
+    env_only = newton.ModelBuilder()
+    env_only.gravity = (0.0, 0.0, 0.0)
+    for label in ("/World/Vehicle/body", "/World/Vehicle_crate/body", "/env_0/Vehicle/body"):
+        link = env_only.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        env_only.add_articulation([env_only.add_joint_free(link)])
+    env_only_model = env_only.finalize(device="cpu")
+    env_state = env_only_model.state()
+    env_state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1)))
+    env_state.body_qd.assign(np.tile(np.array([4.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)))
+    env_state.body_f.zero_()
+    drag_env = AirframeDrag(env_only_model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0))
+    assert drag_env.num_envs == 1
+    drag_env.add(env_state)
+    env_forces = env_state.body_f.numpy()
+    np.testing.assert_array_equal(env_forces[0], np.zeros(6))
+    np.testing.assert_array_equal(env_forces[1], np.zeros(6))
+    np.testing.assert_allclose(env_forces[2, :3], [-4.0, 0.0, 0.0], rtol=1e-6)
+    assert AirframeDrag(env_only_model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0), num_envs=1).num_envs == 1
+
+
+def test_mixed_exact_and_clone_layouts_and_renamed_env_mounts_all_receive_drag():
+    """Exact + prefixed + numeric clones and Isaac-style ``/World/envs/env_N/Robot`` mounts all bind cleanly."""
+    # Mixed layout matching test_propulsion.py: exact + env_1 prefixed + numeric suffix clone, plus a scene bystander.
+    mixed = newton.ModelBuilder()
+    mixed.gravity = (0.0, 0.0, 0.0)
+    labels = ("/quad/Physics/base", "/env_1/quad/Physics/base", "/quad_1/Physics/base", "/World/quad/Physics/base")
+    for label in labels:
+        link = mixed.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        mixed.add_articulation([mixed.add_joint_free(link)])
+    model = mixed.finalize(device="cpu")
+    drag = AirframeDrag(model, "/quad/Physics/base", linear_drag=(2.0, 0.0, 0.0), num_envs=3)
+    assert drag.num_envs == 3
+    state = model.state()
+    state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (4, 1)))
+    state.body_qd.assign(
+        np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [9.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+    )
+    state.body_f.zero_()
+    drag.add(state)
+    forces = state.body_f.numpy()
+    np.testing.assert_allclose(forces[0, :3], [-2.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(forces[1, :3], [-4.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(forces[2, :3], [-6.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_array_equal(forces[3], np.zeros(6))
+
+    # Root-renamed env mounts (/World/envs/env_N/Robot/body_frd) bind while scene /World/Crate/body_frd stays untouched.
+    rl = newton.ModelBuilder()
+    rl.gravity = (0.0, 0.0, 0.0)
+    for label in ("/World/Crate/body_frd", "/World/envs/env_0/Robot/body_frd", "/World/envs/env_1/Robot/body_frd"):
+        link = rl.add_link(mass=2.0, inertia=wp.mat33(np.eye(3) * 0.05), label=label)
+        rl.add_articulation([rl.add_joint_free(link)])
+    rl_model = rl.finalize(device="cpu")
+    rl_drag = AirframeDrag(rl_model, "/astro_max/body_frd", linear_drag=(1.5, 0.0, 0.0), num_envs=2)
+    rl_state = rl_model.state()
+    rl_state.body_q.assign(np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (3, 1)))
+    rl_state.body_qd.assign(np.tile(np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1)))
+    rl_state.body_f.zero_()
+    rl_drag.add(rl_state)
+    rl_forces = rl_state.body_f.numpy()
+    np.testing.assert_array_equal(rl_forces[0], np.zeros(6))
+    np.testing.assert_allclose(rl_forces[1, :3], [-3.0, 0.0, 0.0], rtol=1e-6)
+    np.testing.assert_allclose(rl_forces[2, :3], [-3.0, 0.0, 0.0], rtol=1e-6)
+
+
+def test_rotor_propulsion_rejects_nexus_drag_api(tmp_path):
+    """``RotorPropulsion`` refuses a vehicle declaring ``NexusDragAPI`` instead of silently omitting drag."""
+    base = quad.author(tmp_path / "quad.usda")
+    composed = _author_drag_overlay(tmp_path / "quad_drag.usda", base, drag_area=(0.3, 0.3, 0.5))
+    phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(composed)}), cfg=_FREE_CFG, use_mujoco_cpu=False)
+    with pytest.raises(ValueError, match="NexusDragAPI"):
+        RotorPropulsion(phys.model, composed)
