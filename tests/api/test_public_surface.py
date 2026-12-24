@@ -225,3 +225,30 @@ def test_bodystate_and_jointstate_leave_the_public_surface():
     out = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
 
     assert out.stdout.strip() == "> [] raises", out.stdout + out.stderr
+
+
+def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
+    """``nexus_uav.companion`` and ``nexus_uav.px4`` export test fakes while ``nexus_uav.sdk`` stays isolated."""
+    import nexus_uav as nx
+    from nexus_uav.companion import Companion, CompanionFake
+    from nexus_uav.px4 import Px4Fake
+
+    assert Companion.__module__ == "nexus_uav._src.peers.companion.runner"
+    assert CompanionFake.__module__ == "nexus_uav._src.peers.companion.fake"
+    assert Px4Fake.__module__ == "nexus_uav._src.peers.px4_sitl.fake"
+    assert not ({"Companion", "CompanionFake", "Px4Fake"} & set(nx.__all__))
+    assert sorted(re.findall(r"^::: nexus_uav\.companion\.(\w+)$", (_API_REFERENCE / "companion.md").read_text(), re.M)) == [
+        "Companion", "CompanionFake",
+    ]  # fmt: skip
+    assert "::: nexus_uav.px4.Px4Fake" in (_API_REFERENCE / "px4.md").read_text()
+
+    code = (
+        "import json, sys, nexus_uav.sdk as sdk\n"
+        "for n in sdk.__all__: getattr(sdk, n)\n"
+        "print('>', json.dumps([m for m in sys.modules if 'companion' in m or 'px4' in m]))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    assert json.loads(next(ln[2:] for ln in out.stdout.splitlines() if ln.startswith("> "))) == []
+
+    no_mav = "import sys; sys.modules['pymavlink'] = None; from nexus_uav.companion import CompanionFake; print(CompanionFake.name)"
+    assert subprocess.run([sys.executable, "-c", no_mav], check=True, capture_output=True, text=True).stdout.strip() == "companion"  # fmt: skip

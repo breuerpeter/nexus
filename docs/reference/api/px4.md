@@ -37,6 +37,10 @@ from nexus_uav.px4 import MissionItem, Plan, read_plan
 ::: nexus_uav.px4.MissionItem
 ::: nexus_uav.px4.read_plan
 
+`Px4Fake` stands in for the PX4 SITL peer in tests without Docker or a PX4 checkout.
+
+::: nexus_uav.px4.Px4Fake
+
 `replay` flies PX4 on the inputs a real flight's ULog holds, see [Replaying a flight](../../guide/replaying-a-flight.md).
 
 ::: nexus_uav.px4.replay

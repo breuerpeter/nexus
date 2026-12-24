@@ -182,6 +182,7 @@ nav:
       - Estimator: reference/api/estimator.md
       - Guidance: reference/api/guidance.md
       - PX4: reference/api/px4.md
+      - Companion: reference/api/companion.md
       - Logging: reference/api/logging.md
     - Assets:
       - reference/assets/index.md

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -28,6 +29,8 @@ import tarfile
 import threading
 import time
 import tty
+import urllib.request
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 from typing import Any
@@ -46,7 +49,7 @@ from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.locks import is_push_port_claimed, try_claim_push_port
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.peers import pins
-from nexus_uav._src.peers.companion import GCS_PORT, RTSP_PORT, CompanionFake, runner
+from nexus_uav._src.peers.companion import GCS_PORT, HTTP_PORT, RTSP_PORT, CompanionFake, runner
 from nexus_uav._src.peers.companion import camera as camera_mod
 from nexus_uav._src.peers.companion.camera import (
     COMPONENT,
@@ -55,9 +58,16 @@ from nexus_uav._src.peers.companion.camera import (
     encoded_dimensions,
     encoder_command,
     mediamtx_config,
+    resolve_overlay_clock,
     select_codec,
 )
 from nexus_uav._src.peers.companion.fake import CompanionFake as CompanionFakeFromModule
+from nexus_uav._src.peers.companion.http_server import (
+    CAMERA_PARAMS,
+    CameraHttpServer,
+    pack_param_value,
+    unpack_param_value,
+)
 from nexus_uav._src.peers.companion.media import TlogWriter, burn_clock, format_utc_timestamp, write_png
 from nexus_uav._src.peers.companion.runner import Companion
 from nexus_uav._src.peers.pins import PeerPin
@@ -635,6 +645,7 @@ def test_companion_ports_artifacts_command_and_validation(tmp_path):
     assert peer.ports() == {
         "gcs": {"protocol": "tcp", "host": "0.0.0.0", "port": GCS_PORT + 2},
         "rtsp": {"protocol": "tcp", "host": "0.0.0.0", "port": RTSP_PORT + 2, "faultable": False},
+        "http": {"protocol": "tcp", "host": "0.0.0.0", "port": HTTP_PORT + 2, "faultable": False},
     }
     assert peer.artifacts() == {
         "companion_console": str(tmp_path / "companion" / "console.log"),
@@ -1023,8 +1034,8 @@ def test_encoder_raises_naming_log_when_ffmpeg_exits(tmp_path):
 @pytest.mark.xdist_group("companion_ports")
 def test_companion_alive_and_artifacts_track_encoder_exit_between_frames(tmp_path, monkeypatch):
     """An encoder exiting between frames makes ``Companion.alive`` false and exposes its log in ``artifacts``."""
-    if _listening(GCS_PORT) or _listening(RTSP_PORT):
-        pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
+    if _listening(GCS_PORT) or _listening(RTSP_PORT) or _listening(HTTP_PORT):
+        pytest.skip(f"another process holds {GCS_PORT}, {RTSP_PORT}, or {HTTP_PORT} on this machine")
 
     _prepare_live_companion_env(monkeypatch)
     gate = tmp_path / "die_gate"
@@ -1840,8 +1851,8 @@ def test_darwin_local_addresses_parses_lsof_and_falls_back_when_missing(monkeypa
 @pytest.mark.usefixtures("warp_cpu")
 def test_live_companion_bridges_gcs_faults_udp_push_cameras_and_unproxied_rtsp(tmp_path, monkeypatch, fake_ffmpeg):
     """A CPU run with ``NexusCompanionAPI`` routes GCS TCP, link faults, UDP push, two cameras, and RTSP cleanly."""
-    if _listening(GCS_PORT) or _listening(RTSP_PORT):
-        pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
+    if _listening(GCS_PORT) or _listening(RTSP_PORT) or _listening(HTTP_PORT):
+        pytest.skip(f"another process holds {GCS_PORT}, {RTSP_PORT}, or {HTTP_PORT} on this machine")
 
     _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
@@ -1929,16 +1940,17 @@ def test_live_companion_bridges_gcs_faults_udp_push_cameras_and_unproxied_rtsp(t
                 assert _rtsp_status(lan, RTSP_PORT, "ANNOUNCE").startswith("RTSP/1.0 401")
                 assert _rtsp_status(lan, RTSP_PORT, "DESCRIBE").startswith("RTSP/1.0 404")
 
-    # Teardown releases both served ports cleanly.
+    # Teardown releases served ports cleanly.
     assert not _listening(GCS_PORT)
     assert not _listening(RTSP_PORT)
+    assert not _listening(HTTP_PORT)
 
 
 @pytest.mark.xdist_group("companion_ports")
 @pytest.mark.usefixtures("warp_cpu")
 def test_live_companion_bumps_instance_when_base_port_is_busy(tmp_path, monkeypatch):
-    """When port 5790 is busy, the companion run claims instance 1 and serves 5791 and 8555."""
-    if _listening(GCS_PORT) or _listening(GCS_PORT + 1) or _listening(RTSP_PORT + 1):
+    """When port 5790 is busy, the companion run claims instance 1 and serves 5791, 8555, and 8081."""
+    if _listening(GCS_PORT) or _listening(GCS_PORT + 1) or _listening(RTSP_PORT + 1) or _listening(HTTP_PORT + 1):
         pytest.skip("companion instance 0 or 1 ports are busy on this machine")
 
     _prepare_live_companion_env(monkeypatch)
@@ -1982,8 +1994,8 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
     """``nx.Sim(device='cpu')`` naturally selects ``libx264``, gates readiness on MAVLink, and streams 30 Hz video."""
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("ffmpeg and ffprobe are required for real RTSP streaming verification")
-    if _listening(GCS_PORT) or _listening(RTSP_PORT):
-        pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
+    if _listening(GCS_PORT) or _listening(RTSP_PORT) or _listening(HTTP_PORT):
+        pytest.skip(f"another process holds {GCS_PORT}, {RTSP_PORT}, or {HTTP_PORT} on this machine")
 
     _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
@@ -2566,8 +2578,8 @@ def test_live_unicode_mount_publishes_to_real_mediamtx_and_answers_describe(tmp_
 @pytest.mark.usefixtures("warp_cpu")
 def test_live_companion_tlog_and_camera_protocol_v2_capture(tmp_path, monkeypatch, fake_ffmpeg):
     """A live companion run records a parseable ``.tlog`` and answers Camera Protocol v2 queries and image capture."""
-    if _listening(GCS_PORT) or _listening(RTSP_PORT):
-        pytest.skip(f"another process holds {GCS_PORT} or {RTSP_PORT} on this machine")
+    if _listening(GCS_PORT) or _listening(RTSP_PORT) or _listening(HTTP_PORT):
+        pytest.skip(f"another process holds {GCS_PORT}, {RTSP_PORT}, or {HTTP_PORT} on this machine")
     _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0",), rate=25.0)
@@ -2607,6 +2619,8 @@ def test_live_companion_tlog_and_camera_protocol_v2_capture(tmp_path, monkeypatc
                             cam_src = (msg.get_srcSystem(), msg.get_srcComponent())
                         elif kind in want:
                             got[kind] = msg
+            with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}/captures", timeout=3.0) as r:
+                assert json.loads(r.read()) == {"captures": ["cam0-0000.png"]}
             artifacts = sim.artifacts()
 
     assert set(got) == want
@@ -2634,3 +2648,204 @@ def test_live_companion_tlog_and_camera_protocol_v2_capture(tmp_path, monkeypatc
         and msg.autopilot == mavlink2.MAV_AUTOPILOT_PX4
     )
     assert ap_hbs >= 1
+
+
+def test_capture_param1_filtering_and_overlay_clock_error_message(tmp_path, monkeypatch):
+    """Broadcast capture honors ``param1`` camera selectors, and ``resolve_overlay_clock`` echoes raw values."""
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+    monkeypatch.setenv("NEXUS_COMPANION_CLOCK", "  Maybe  ")
+    with pytest.raises(ValueError) as exc_info:
+        resolve_overlay_clock(False)
+    err = str(exc_info.value)
+    assert "'  Maybe  '" in err and all(t in err for t in ("1", "0", "true", "false", "yes", "no", "on", "off"))
+    monkeypatch.delenv("NEXUS_COMPANION_CLOCK")
+
+    ap, gcs = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1), mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)  # fmt: skip
+    beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+    cap = lambda tgt, p1, p4=0.0: gcs.command_long_encode(1, tgt, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, p1, 0, 1, p4, 0, 0, 0).pack(gcs)  # noqa: E731  # fmt: skip
+    adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=tmp_path / "caps", max_captures=2)
+    cam0, cam1 = adv.add("cam0", 16, 16), adv.add("cam1", 16, 16)
+    adv.set_frame(cam0, np.full((16, 16, 3), (10, 20, 30), dtype=np.uint8))
+    adv.set_frame(cam1, np.full((16, 16, 3), (40, 50, 60), dtype=np.uint8))
+    adv.start()
+    try:
+        r1 = _send_and_collect(adv, [beat, cap(0, 2.0, 11.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1)
+        assert [m.get_srcComponent() for m in r1] == [CAM1_COMP] and (cam0.image_count, cam1.image_count) == (0, 1)
+        assert cam0.capture_sequences == {}
+        r2 = _send_and_collect(
+            adv, [cap(0, 99.0, 12.0), cap(0, float("nan"), 13.0), cap(0, 100.0, 14.0)],
+            want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1,
+        )  # fmt: skip
+        assert [m.get_srcComponent() for m in r2] == [CAM0_COMP] and (cam0.image_count, cam1.image_count) == (1, 1)
+        assert _send_and_collect(adv, [cap(CAM0_COMP, 101.0, 15.0)], want_types={"COMMAND_ACK"}, expected=1)[0].result == mavlink2.MAV_RESULT_DENIED  # fmt: skip
+        both = _send_and_collect(adv, [cap(0, 0.0, 16.0)], want_types={"CAMERA_IMAGE_CAPTURED"}, expected=2)
+        assert {m.get_srcComponent() for m in both} == {CAM0_COMP, CAM1_COMP} and (cam0.image_count, cam1.image_count) == (2, 2)  # fmt: skip
+    finally:
+        adv.stop()
+
+
+def test_async_capture_worker_prewrite_timestamp_dedupe_backpressure_and_shutdown(tmp_path, monkeypatch):
+    """Slow PNG writes stay off the responder thread, preserve pre-write timestamps, dedupe, and stop safely."""
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+    monkeypatch.setattr(camera_mod, "HEARTBEAT_PERIOD", 0.05)
+
+    real_write_png, started, release, write_calls = camera_mod.write_png, threading.Event(), threading.Event(), []
+
+    def _slow_write(path: Path, pixels: np.ndarray) -> None:
+        write_calls.append(path)
+        started.set()
+        release.wait(timeout=5.0)
+        real_write_png(path, pixels)
+
+    def _collect(sock: socket.socket, parser: mavlink2.MAVLink, stop_when: Any, timeout: float = 3.0) -> list[Any]:
+        msgs, deadline = [], time.monotonic() + timeout
+        while time.monotonic() < deadline and not stop_when(msgs):
+            if select.select([sock], [], [], 0.1)[0]:
+                msgs.extend(parser.parse_buffer(sock.recv(65536)) or [])
+        return msgs
+
+    monkeypatch.setattr(camera_mod, "write_png", _slow_write)
+    ap, gcs = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1), mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)  # fmt: skip
+    beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+    cap = lambda p4=0.0: gcs.command_long_encode(1, CAM0_COMP, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, 0, 0, 1, p4, 0, 0, 0).pack(gcs)  # noqa: E731  # fmt: skip
+    tlog_path = tmp_path / "async.tlog"
+    adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, tlog_path=tlog_path, captures_dir=tmp_path / "ac", max_captures=10)  # fmt: skip
+    adv.set_frame(adv.add("cam0", 16, 16), np.full((16, 16, 3), (7, 88, 199), dtype=np.uint8))
+    adv.start()
+    try:
+        parser = mavlink2.MAVLink(None)
+        parser.robust_parsing = True
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as router:
+            router.bind(("127.0.0.1", 0))
+            dest = ("127.0.0.1", adv.port)
+            router.sendto(beat, dest)
+            time.sleep(0.05)
+            router.sendto(cap(42.0), dest)
+            assert started.wait(timeout=3.0)
+            shutter_ms, shutter_us = adv._boot_ms(), int(time.time() * 1e6)
+            for pkt in (cap(42.0), *(cap(0.0) for _ in range(camera_mod.MAX_PENDING_CAPTURES + 1))):
+                router.sendto(pkt, dest)
+            blocked = _collect(
+                router, parser,
+                lambda ms: sum(m.get_type() == "HEARTBEAT" for m in ms) >= 2 and sum(m.get_type() == "COMMAND_ACK" for m in ms) >= 2,
+                timeout=1.5,
+            )  # fmt: skip
+            assert sum(m.get_type() == "HEARTBEAT" for m in blocked) >= 2
+            assert {mavlink2.MAV_RESULT_IN_PROGRESS, mavlink2.MAV_RESULT_TEMPORARILY_REJECTED}.issubset(m.result for m in blocked if m.get_type() == "COMMAND_ACK")  # fmt: skip
+            time.sleep(0.06)
+            release.set()
+            expected_writes = 1 + camera_mod.MAX_PENDING_CAPTURES
+            done = _collect(router, parser, lambda ms: sum(m.get_type() == "CAMERA_IMAGE_CAPTURED" for m in ms) >= expected_writes)  # fmt: skip
+            first = next(m for m in done if m.get_type() == "CAMERA_IMAGE_CAPTURED")
+            assert (first.image_index, first.capture_result) == (0, 1) and len(write_calls) == expected_writes
+            assert first.time_boot_ms <= shutter_ms + 5 and first.time_utc <= shutter_us + 5000
+            router.sendto(cap(42.0), dest)
+            replayed = next(m for m in _collect(router, parser, lambda ms: any(m.get_type() == "CAMERA_IMAGE_CAPTURED" for m in ms)) if m.get_type() == "CAMERA_IMAGE_CAPTURED")  # fmt: skip
+            assert (replayed.time_boot_ms, replayed.time_utc) == (first.time_boot_ms, first.time_utc) and len(write_calls) == expected_writes  # fmt: skip
+    finally:
+        release.set()
+        adv.stop()
+    assert len(_read_tlog(tlog_path)) >= 4
+
+    started.clear()
+    release.clear()
+    stop_dir, thread_errors = tmp_path / "stop_caps", []
+    adv2 = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=stop_dir)
+    adv2.set_frame(adv2.add("cam0", 16, 16), np.full((16, 16, 3), 55, dtype=np.uint8))
+    old_hook, threading.excepthook = threading.excepthook, lambda args: thread_errors.append(args.exc_value)
+    adv2.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as router:
+            router.bind(("127.0.0.1", 0))
+            router.sendto(beat, ("127.0.0.1", adv2.port))
+            time.sleep(0.05)
+            router.sendto(cap(99.0), ("127.0.0.1", adv2.port))
+            assert started.wait(timeout=3.0)
+        adv2.stop(timeout=0.1)
+        assert adv2._sock.fileno() == -1
+        release.set()
+        adv2._capture_thread.join(timeout=3.0)
+        assert not adv2._capture_thread.is_alive()
+    finally:
+        release.set()
+        adv2.stop()
+        threading.excepthook = old_hook
+    assert thread_errors == [] and (not stop_dir.exists() or not list(stop_dir.glob("*.png")))
+
+
+def test_param_ext_protocol_and_live_http_definition_and_captures_server(tmp_path, monkeypatch):
+    """``PARAM_EXT`` matches the served XML definition, updates settings, serves PNGs, and blocks traversal."""
+    _clear_companion_env(monkeypatch)
+    monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
+    captures_dir, cams_ref = tmp_path / "http_caps", []
+    server = CameraHttpServer("127.0.0.1", 0, cameras=lambda: list(cams_ref), captures_dir=captures_dir)
+    server.start()
+    adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=captures_dir, http_port=server.port)
+    cam = adv.add("cam0", 32, 24)
+    cams_ref[:] = adv.cameras
+    adv.set_frame(cam, np.full((24, 32, 3), (33, 144, 211), dtype=np.uint8))
+    adv.start()
+    try:
+        ap, gcs = mavlink2.MAVLink(None, srcSystem=1, srcComponent=1), mavlink2.MAVLink(None, srcSystem=GCS_SYSID, srcComponent=mavlink2.MAV_COMP_ID_MISSIONPLANNER)  # fmt: skip
+        beat = ap.heartbeat_encode(mavlink2.MAV_TYPE_QUADROTOR, mavlink2.MAV_AUTOPILOT_PX4, 0, 0, 0).pack(ap)
+        req_msg = lambda mid: gcs.command_long_encode(1, CAM0_COMP, mavlink2.MAV_CMD_REQUEST_MESSAGE, 0, mid, 0, 0, 0, 0, 0, 0).pack(gcs)  # noqa: E731  # fmt: skip
+        replies = _send_and_collect(
+            adv, [beat, req_msg(mavlink2.MAVLINK_MSG_ID_CAMERA_INFORMATION), gcs.param_ext_request_list_encode(1, CAM0_COMP).pack(gcs)],
+            want_types={"CAMERA_INFORMATION", "PARAM_EXT_VALUE"}, expected=1 + len(CAMERA_PARAMS),
+        )  # fmt: skip
+        info, base = next(m for m in replies if m.get_type() == "CAMERA_INFORMATION"), f"http://127.0.0.1:{server.port}"
+        assert (info.cam_definition_version, info.cam_definition_uri) == (1, f"{base}/camera_definition.xml")
+        listed = {m.param_id: (m.param_type, unpack_param_value(m.param_type, m._param_value_raw)) for m in replies if m.get_type() == "PARAM_EXT_VALUE"}  # fmt: skip
+        with urllib.request.urlopen(info.cam_definition_uri, timeout=3.0) as resp:
+            assert resp.status == 200 and "xml" in resp.headers["Content-Type"]
+            xml_params = {el.attrib["name"]: (el.attrib["type"], el.attrib["default"]) for el in ET.fromstring(resp.read()).findall("./parameters/parameter")}  # fmt: skip
+        assert set(xml_params) == set(listed)
+        for name, (ptype, val) in listed.items():
+            assert (xml_params[name][0] == "uint8") == (ptype == mavlink2.MAV_PARAM_EXT_TYPE_UINT8) and float(val) == pytest.approx(float(xml_params[name][1]), rel=1e-5)  # fmt: skip
+
+        reads = _send_and_collect(
+            adv, [gcs.param_ext_request_read_encode(1, CAM0_COMP, b"CAM_SHUTTERSPD", -1).pack(gcs), gcs.param_ext_request_read_encode(1, CAM0_COMP, b"", 3).pack(gcs)],
+            want_types={"PARAM_EXT_VALUE"}, expected=2,
+        )  # fmt: skip
+        assert {m.param_id for m in reads} == {"CAM_SHUTTERSPD", "CAM_EV"}
+
+        set_cases = [
+            (b"CAM_MODE", 1, 1), (b"CAM_EV", 9, -1.5), (b"CAM_SHUTTERSPD", 9, 0.0001),
+            (b"CAM_EV", 9, 9.0), (b"CAM_MODE", 9, 1.0), (b"CAM_NOPE", 1, 0),
+        ]  # fmt: skip
+        set_pkts = [gcs.param_ext_set_encode(1, CAM0_COMP, k, pack_param_value(t, v), t).pack(gcs) for k, t, v in set_cases]  # fmt: skip
+        acks = _send_and_collect(adv, set_pkts, want_types={"PARAM_EXT_ACK"}, expected=6)
+        assert [a.param_result for a in acks] == [
+            mavlink2.PARAM_ACK_ACCEPTED, mavlink2.PARAM_ACK_ACCEPTED, mavlink2.PARAM_ACK_ACCEPTED,
+            mavlink2.PARAM_ACK_VALUE_UNSUPPORTED, mavlink2.PARAM_ACK_VALUE_UNSUPPORTED, mavlink2.PARAM_ACK_FAILED,
+        ]  # fmt: skip
+        assert unpack_param_value(9, acks[3]._param_value_raw) == pytest.approx(-1.5)
+        assert _send_and_collect(adv, [req_msg(mavlink2.MAVLINK_MSG_ID_CAMERA_SETTINGS)], want_types={"CAMERA_SETTINGS"}, expected=1)[0].mode_id == mavlink2.CAMERA_MODE_VIDEO  # fmt: skip
+
+        cap_ev = _send_and_collect(
+            adv, [gcs.command_long_encode(1, CAM0_COMP, mavlink2.MAV_CMD_IMAGE_START_CAPTURE, 0, 0, 0, 1, 0, 0, 0, 0).pack(gcs)],
+            want_types={"CAMERA_IMAGE_CAPTURED"}, expected=1,
+        )[0]  # fmt: skip
+        assert cap_ev.file_url == f"{base}/captures/cam0-0000.png"
+        assert json.loads(urllib.request.urlopen(f"{base}/captures", timeout=3.0).read()) == {"captures": ["cam0-0000.png"]}  # fmt: skip
+        with urllib.request.urlopen(cap_ev.file_url, timeout=3.0) as r:
+            assert r.status == 200 and r.headers["Content-Type"] == "image/png"
+            (fetched := tmp_path / "fetched.png").write_bytes(r.read())
+        assert tuple(int(c) for c in _decode_png_rgb(fetched)[0, 0]) == (33, 144, 211)
+        assert ET.fromstring(urllib.request.urlopen(f"{base}/cameras/{CAM0_COMP}/definition.xml", timeout=3.0).read()).findtext("./definition/model") == "cam0"  # fmt: skip
+        info_json = json.loads(urllib.request.urlopen(f"{base}/info", timeout=3.0).read())
+        assert info_json["cameras"][0]["component"] == CAM0_COMP and "captures" in info_json["endpoints"]
+
+        for bad_path in (
+            "/captures/../etc/passwd", "/captures/%2e%2e/etc/passwd", "/captures/%2e%2e%2fetc%2fpasswd",
+            "/captures/..%5csecret.png", "/captures/.cam0-0000.png.pending", "/captures/missing.png", "/cameras/105/definition.xml",
+        ):  # fmt: skip
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.port, timeout=3.0)) as conn:
+                conn.request("GET", bad_path)
+                assert conn.getresponse().status in (400, 404), bad_path
+    finally:
+        adv.stop()
+        server.stop()
+    assert not server.alive()
