@@ -10,19 +10,34 @@ from __future__ import annotations
 from nexus_uav._src.api.args import parse_peer_args, sim_argparser  # import-light: parses before the run builds
 
 
+def _step_count(sim, fallback: int) -> int:
+    orch = getattr(sim, "_orch", None)
+    clock = getattr(orch, "clock", None)
+    if clock is not None and callable(getattr(clock, "now", None)):
+        return int(clock.now().step_index)
+    return fallback
+
+
 def _run_with_control(sim, control) -> None:
     """Step ``sim`` while draining queued control requests between ticks until done or stopped."""
+    orch = getattr(sim, "_orch", None)
+    if orch is not None:
+        orch.on_teardown_start = control.mark_stopping
+        control.set_stop_callback(orch.stop)
     try:
         if not control.stop_requested and sim.step():
             steps = 1
-            control.mark_running(ports=sim.ports, sim_time=sim.time, steps=steps)
+            control.mark_running(ports=sim.ports, sim_time=sim.time, steps=_step_count(sim, steps))
             while not control.stop_requested:
                 control.drain(sim)
                 if control.stop_requested or not sim.step():
                     break
                 steps += 1
-                control.update_progress(sim_time=sim.time, steps=steps)
+                control.update_progress(sim_time=sim.time, steps=_step_count(sim, steps))
     finally:
+        control.set_stop_callback(None)
+        if orch is not None and getattr(orch, "on_teardown_start", None) == control.mark_stopping:
+            orch.on_teardown_start = None
         control.mark_stopping()
 
 

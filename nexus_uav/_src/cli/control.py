@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import socket
 import threading
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from email.message import Message
 from http import HTTPStatus
@@ -42,6 +43,32 @@ def _join(threads: list[threading.Thread], budget: float) -> None:
             thread.join(timeout=left)
 
 
+def _has_non_finite(root: Any) -> bool:
+    stack = [root]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return True
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def _check_origin_headers(headers: Message, port: int) -> str | None:
+    if headers.get_all("Origin"):
+        return "Origin header is not allowed"
+    for sfs in headers.get_all("Sec-Fetch-Site") or ():
+        if sfs.strip().lower() not in ("none", "same-origin"):
+            return "cross-site requests are not allowed"
+    allowed_hosts = {LOOPBACK_HOST, f"{LOOPBACK_HOST}:{port}", "localhost", f"localhost:{port}"}
+    hosts = headers.get_all("Host") or []
+    if len(hosts) > 1 or (hosts and hosts[0].strip().lower() not in allowed_hosts):
+        return "Host header must target loopback"
+    return None
+
+
 def _read_body(headers: Message, rfile: Any, *, required: bool) -> tuple[bytes | None, HTTPStatus | None, str]:
     if headers.get("Transfer-Encoding") is not None:
         return None, HTTPStatus.BAD_REQUEST, "Transfer-Encoding is not supported"
@@ -53,9 +80,10 @@ def _read_body(headers: Message, rfile: Any, *, required: bool) -> tuple[bytes |
     raw_len = values[0].strip()
     if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
         return None, HTTPStatus.BAD_REQUEST, "invalid Content-Length header"
-    length = int(raw_len)
-    if length > MAX_BODY_BYTES:
+    significant = raw_len.lstrip("0") or "0"
+    if len(significant) > 10 or int(significant) > MAX_BODY_BYTES:
         return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body exceeds {MAX_BODY_BYTES} bytes"
+    length = int(significant)
     try:
         raw = b"" if length == 0 else rfile.read(length)
     except OSError:
@@ -157,6 +185,8 @@ class ControlServer:
         self._stop_requested, self._sim_time, self._steps = False, 0.0, 0
         self._ports_body: bytes | None = None
         self._pending: deque[_PendingInject] = deque()
+        self._in_flight: _PendingInject | None = None
+        self._stop_callback: Callable[[], None] | None = None
         self._inject_timeout, self._closed = float(inject_timeout), False
         self._thread: threading.Thread | None = None
         self._server = _ControlHTTPServer((LOOPBACK_HOST, port), self)
@@ -170,6 +200,17 @@ class ControlServer:
     def stop_requested(self) -> bool:
         with self._lock:
             return self._stop_requested
+
+    def set_stop_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register a callback invoked on ``POST /stop`` (runs immediately if stop was already requested)."""
+        with self._lock:
+            self._stop_callback = callback
+            fire = callback is not None and self._stop_requested
+        if fire and callback is not None:
+            try:
+                callback()
+            except Exception as exc:
+                logger.warning(f"control stop callback failed: {exc}")
 
     def start(self) -> None:
         """Start serving requests on a background daemon thread. Idempotent."""
@@ -194,14 +235,26 @@ class ControlServer:
             self._sim_time, self._steps = float(sim_time), int(steps)
 
     def mark_stopping(self, *, requested: bool = False) -> None:
-        """Enter ``stopping`` and unblock queued ``POST /inject`` requests with 503."""
+        """Enter ``stopping`` and unblock queued or in-flight ``POST /inject`` requests with 503."""
+        stop_cb: Callable[[], None] | None = None
         with self._lock:
             self._stop_requested = self._stop_requested or requested
             self._state, self._ports_body = "stopping", None
+            if self._in_flight is not None and not self._in_flight.done.is_set():
+                self._in_flight.status = HTTPStatus.SERVICE_UNAVAILABLE
+                self._in_flight.body = {"error": "simulation is stopping"}
+                self._in_flight.done.set()
             while self._pending:
                 req = self._pending.popleft()
                 req.status, req.body = HTTPStatus.SERVICE_UNAVAILABLE, {"error": "simulation is stopping"}
                 req.done.set()
+            if requested:
+                stop_cb = self._stop_callback
+        if stop_cb is not None:
+            try:
+                stop_cb()
+            except Exception as exc:
+                logger.warning(f"control stop callback failed: {exc}")
 
     def drain(self, sim: Any) -> None:
         """Run all queued fault injections on the simulation loop thread."""
@@ -210,19 +263,27 @@ class ControlServer:
                 if self._stop_requested or not self._pending:
                     return
                 req = self._pending.popleft()
+                self._in_flight = req
+            status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
+            body: dict[str, Any] = {"error": "simulation interrupted"}
             try:
                 sim.inject(req.path, req.mode, **req.kwargs)
             except (ValueError, KeyError, TypeError) as exc:
-                req.status, req.body = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                status, body = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
             except RuntimeError as exc:
-                req.status, req.body = HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}
+                status, body = HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)}
             except Exception as exc:
                 logger.warning(f"control POST /inject failed: {exc}")
-                req.status, req.body = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
+                status, body = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
             else:
-                req.status, req.body = HTTPStatus.OK, {"ok": True}
+                status, body = HTTPStatus.OK, {"ok": True}
             finally:
-                req.done.set()
+                with self._lock:
+                    if not req.done.is_set():
+                        req.status, req.body = status, body
+                        req.done.set()
+                    if self._in_flight is req:
+                        self._in_flight = None
 
     def stop(self) -> None:
         """Stop the server, unblock waiters, close active sockets, and join threads. Idempotent."""
@@ -250,6 +311,8 @@ class ControlServer:
             path = urllib.parse.urlsplit(target).path
         except ValueError:
             return _reply(HTTPStatus.BAD_REQUEST, {"error": "invalid request path"})
+        if origin_err := _check_origin_headers(headers, self.port):
+            return _reply(HTTPStatus.FORBIDDEN, {"error": origin_err})
         if (allowed := _ROUTES.get(path)) is None:
             return _reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
         if method != allowed:
@@ -263,6 +326,12 @@ class ControlServer:
                     return HTTPStatus.OK, self._ports_body, None
                 msg = "simulation is not ready yet" if self._state == "starting" else "simulation is stopping"
             return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": msg})
+        ctypes = headers.get_all("Content-Type") or []
+        if len(ctypes) > 1 or (
+            (path == "/inject" and (not ctypes or headers.get_content_type().lower() != "application/json"))
+            or (path == "/stop" and ctypes and headers.get_content_type().lower() != "application/json")
+        ):
+            return _reply(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"})
         raw, err_status, err_msg = _read_body(headers, rfile, required=(path == "/inject"))
         if err_status is not None or raw is None:
             return _reply(err_status or HTTPStatus.BAD_REQUEST, {"error": err_msg or "invalid request"})
@@ -271,10 +340,10 @@ class ControlServer:
             return _reply(HTTPStatus.OK, {"ok": True})
         try:
             payload = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             return _reply(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON body: {exc}"})
-        if not isinstance(payload, dict):
-            return _reply(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"})
+        if not isinstance(payload, dict) or _has_non_finite(payload):
+            return _reply(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object with finite values"})
         if unknown := sorted(set(payload) - _INJECT_KEYS):
             return _reply(HTTPStatus.BAD_REQUEST, {"error": f"unknown field(s): {', '.join(unknown)}"})
         fpath, mode = payload.get("path"), payload.get("mode")
@@ -289,11 +358,18 @@ class ControlServer:
                 return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "too many pending control requests"})
             self._pending.append(req)
         if not req.done.wait(timeout=self._inject_timeout):
+            in_flight = False
             with self._lock:
-                if not req.done.is_set():
+                if req.done.is_set():
+                    return _reply(req.status, req.body)
+                if self._in_flight is req:
+                    in_flight = True
+                else:
                     with contextlib.suppress(ValueError):
                         self._pending.remove(req)
                     return _reply(HTTPStatus.GATEWAY_TIMEOUT, {"error": "timed out waiting for simulation tick"})
+            if in_flight:
+                req.done.wait()
         return _reply(req.status, req.body)
 
 

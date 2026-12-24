@@ -119,7 +119,7 @@ listener.
 |---|---|
 | `GET /status` | Returns the current state, `starting`, `running`, or `stopping`, along with `running`, `sim_time`, `steps`, and `control_port` |
 | `GET /ports` | Returns `503` until ready, then returns the live `sim.ports` map as JavaScript Object Notation (JSON) |
-| `POST /inject` | Applies `Sim.inject` between ticks for JSON `path`, `mode`, and optional fault arguments: `bias`, `rate`, `value`, `delay_ms`, `loss`, or `rate_kbps` |
+| `POST /inject` | Requires `Content-Type: application/json` and applies `Sim.inject` between ticks for JSON `path`, `mode`, and optional fault arguments: `bias`, `rate`, `value`, `delay_ms`, `loss`, or `rate_kbps` |
 | `POST /stop` | Requests a clean stop on the next tick boundary, flushing recordings and exiting with status `0` |
 
 ## Fly

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import importlib
 import json
@@ -18,9 +19,11 @@ import pytest
 
 import nexus_uav as nx
 from nexus_uav._src.cli.control import LOOPBACK_HOST, MAX_BODY_BYTES, ControlServer
-from nexus_uav._src.core import Loop
+from nexus_uav._src.core import Component, Loop
 from nexus_uav._src.core.clock import Clock
 from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.interfaces import Stage
+from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.recording import Recorder
 from tests.core.test_fault_injection import _FakeEsc, _FakeGps, _NoopController, _StubPhysics
 from tests.core.test_link_fault_injection import _UdpEchoPeer
@@ -28,13 +31,24 @@ from tests.core.test_link_fault_injection import _UdpEchoPeer
 cli = importlib.import_module("nexus_uav._src.cli.main")
 
 
-def _req(port: int, method: str, path: str, *, body: bytes | None = None, headers: dict[str, str] | None = None):
+def _req(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    default_json_ctype: bool = False,
+):
     conn = http.client.HTTPConnection(LOOPBACK_HOST, port, timeout=5.0)
     try:
         hdrs = dict(headers or {})
-        if body is not None and "Content-Length" not in hdrs and "Transfer-Encoding" not in hdrs:
+        lower = {k.lower() for k in hdrs}
+        if default_json_ctype and "content-type" not in lower:
+            hdrs["Content-Type"] = "application/json"
+        if body is not None and "content-length" not in lower and "transfer-encoding" not in lower:
             hdrs["Content-Length"] = str(len(body))
-        conn.putrequest(method, path)
+        conn.putrequest(method, path, skip_host=("host" in lower))
         for k, v in hdrs.items():
             conn.putheader(k, v)
         conn.endheaders()
@@ -47,9 +61,9 @@ def _req(port: int, method: str, path: str, *, body: bytes | None = None, header
         conn.close()
 
 
-def _inject(port: int, payload: dict[str, Any] | bytes) -> int:
+def _inject(port: int, payload: dict[str, Any] | bytes, *, headers: dict[str, str] | None = None) -> int:
     body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
-    return _req(port, "POST", "/inject", body=body)[0]
+    return _req(port, "POST", "/inject", body=body, headers=headers, default_json_ctype=True)[0]
 
 
 def _assert_clean(port: int) -> None:
@@ -58,19 +72,20 @@ def _assert_clean(port: int) -> None:
     assert not [t for t in threading.enumerate() if t.name.startswith("nexus-control-") and t.is_alive()]
 
 
-def _patch_control(monkeypatch) -> tuple[list[int], threading.Event]:
+def _patch_control(monkeypatch) -> tuple[list[ControlServer], threading.Event]:
     import nexus_uav._src.cli.control as control_mod
 
-    ports, ready, base = [], threading.Event(), ControlServer
+    servers: list[ControlServer] = []
+    ready, base = threading.Event(), ControlServer
 
     class _Tracking(base):
         def start(self) -> None:
             super().start()
-            ports.append(self.port)
+            servers.append(self)
             ready.set()
 
     monkeypatch.setattr(control_mod, "ControlServer", _Tracking)
-    return ports, ready
+    return servers, ready
 
 
 def _sim_stub(*, on_enter=None, on_step=None, on_run=None, on_exit=None):
@@ -129,7 +144,7 @@ def test_cli_control_port_validation_and_default(monkeypatch, capsys, tmp_path):
 
 
 def test_status_ports_and_http_validation(caplog):
-    """Verify loopback binding, startup log line, status and ports transitions, and HTTP error responses."""
+    """Verify loopback binding, startup log line, status and ports transitions, origin and type checks, and errors."""
     for bad_port in (-1, 65536, True):
         with pytest.raises(ValueError):
             ControlServer(port=bad_port)
@@ -142,23 +157,97 @@ def test_status_ports_and_http_validation(caplog):
 
         server.mark_running(ports={"telem": {"protocol": "udp", "port": 14550}}, sim_time=0.04, steps=10)
         assert _req(server.port, "GET", "/status")[:2] == (200, {"state": "running", "running": True, "sim_time": 0.04, "steps": 10, "control_port": server.port})  # fmt: skip
-        assert _req(server.port, "GET", "/ports")[:2] == (200, {"telem": {"protocol": "udp", "port": 14550}})
+        assert _req(server.port, "GET", "/ports", headers={"Host": f"LOCALHOST:{server.port}"})[:2] == (200, {"telem": {"protocol": "udp", "port": 14550}})  # fmt: skip
+        assert _req(server.port, "GET", "/status", headers={"Sec-Fetch-Site": "none"})[0] == 200
+        assert _req(server.port, "GET", "/status", headers={"Sec-Fetch-Site": "same-origin"})[0] == 200
+
+        # Origin, Sec-Fetch-Site, Host, and Content-Type hardening leave the running state untouched.
+        for hdrs in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}, {"Host": "evil.example"}, {"Host": f"{LOOPBACK_HOST}:1"}):  # fmt: skip
+            assert _req(server.port, "GET", "/ports", headers=hdrs)[0] == 403
+            assert _inject(server.port, valid, headers=hdrs) == 403
+            assert _req(server.port, "POST", "/stop", headers=hdrs)[0] == 403
+        assert _req(server.port, "POST", "/inject", body=b'{"path":"g","mode":"off"}')[0] == 415
+        assert _req(server.port, "POST", "/inject", body=b'{"path":"g","mode":"off"}', headers={"Content-Type": "text/plain"})[0] == 415  # fmt: skip
+        for bad_ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+            assert _req(server.port, "POST", "/stop", headers={"Content-Type": bad_ctype})[0] == 415
+        assert not server.stop_requested
+
         assert (_req(server.port, "GET", "/nope")[0], _req(server.port, "POST", "/nope", body=b"{}")[0]) == (404, 404)
         for m, p, allow in (("POST", "/status", "GET"), ("GET", "/inject", "POST"), ("GET", "/stop", "POST"), ("DELETE", "/status", "GET")):  # fmt: skip
             code, _, hdrs = _req(server.port, m, p)
             assert (code, hdrs.get("Allow")) == (405, allow)
-        for hdrs, code in (({}, 400), ({"Content-Length": "-1"}, 400), ({"Content-Length": "+10"}, 400), ({"Content-Length": "x"}, 400), ({"Transfer-Encoding": "chunked"}, 400), ({"Content-Length": str(MAX_BODY_BYTES + 1)}, 413)):  # fmt: skip
-            assert _req(server.port, "POST", "/inject", headers=hdrs)[0] == code
-        for bad in (b"{bad", b"[]", b"{}", b'{"path":"","mode":"off"}', b'{"path":"g","mode":1}', b'{"path":"g","mode":"off","x":1}', b'{"path":"g","mode":"offset","bias":NaN}'):  # fmt: skip
+
+        j = {"Content-Type": "application/json"}
+        for hdrs, code in ((j, 400), ({**j, "Content-Length": "-1"}, 400), ({**j, "Content-Length": "+10"}, 400), ({**j, "Content-Length": "x"}, 400), ({**j, "Transfer-Encoding": "chunked"}, 400), ({**j, "Content-Length": str(MAX_BODY_BYTES + 1)}, 413), ({**j, "Content-Length": "9" * 5000}, 413)):  # fmt: skip
+            got, body, _ = _req(server.port, "POST", "/inject", headers=hdrs)
+            assert got == code and "error" in body
+        for bad in (b"{bad", b"[]", b"{}", b'{"path":"","mode":"off"}', b'{"path":"g","mode":1}', b'{"path":"g","mode":"off","x":1}', b'{"path":"g","mode":"offset","bias":NaN}', b'{"path":"g","mode":"offset","bias":{"alt":1e999}}', b"[" * 2000 + b"]" * 2000):  # fmt: skip
             assert _inject(server.port, bad) == 400
-        assert _inject(server.port, valid) == 504
+        assert _inject(server.port, valid, headers={"Content-Type": "application/json; charset=utf-8"}) == 504
 
         server.mark_stopping()
         code, body, _ = _req(server.port, "GET", "/status")
         assert (code, body["state"], body["running"]) == (200, "stopping", False)
         assert (_req(server.port, "GET", "/ports")[0], _inject(server.port, valid)) == (503, 503)
+        assert _req(server.port, "POST", "/stop", headers={"Content-Type": "application/json"})[:2] == (
+            200,
+            {"ok": True},
+        )
         bound = server.port
     _assert_clean(bound)
+
+
+def test_in_flight_inject_timeout_and_stop_wakeup():
+    """Verify in-flight inject waits for real completion past timeout and wakes immediately with 503 on stop."""
+    # Case 1: inject starts before timeout and completes after timeout -> returns 200, not 504.
+    entered, release = threading.Event(), threading.Event()
+
+    class _SlowSim:
+        def inject(self, *_args, **_kw) -> None:
+            entered.set()
+            assert release.wait(timeout=5.0)
+
+    with ControlServer(port=0, inject_timeout=0.05) as server:
+        server.mark_running(ports={}, sim_time=0.01, steps=1)
+        got: list[int] = []
+        client = threading.Thread(target=lambda: got.append(_inject(server.port, {"path": "g", "mode": "off"})), daemon=True)  # fmt: skip
+        client.start()
+        deadline = time.monotonic() + 2.0
+        while not server._pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+        drainer = threading.Thread(target=server.drain, args=(_SlowSim(),), daemon=True)
+        drainer.start()
+        assert entered.wait(timeout=2.0)
+        time.sleep(0.08)  # past inject_timeout=0.05 while request is in flight
+        release.set()
+        client.join(timeout=5.0)
+        drainer.join(timeout=5.0)
+        assert got == [200]
+
+    # Case 2: POST /stop while sim.inject is in flight immediately wakes the waiter with 503.
+    entered2, release2 = threading.Event(), threading.Event()
+
+    class _BlockedSim:
+        def inject(self, *_args, **_kw) -> None:
+            entered2.set()
+            release2.wait(timeout=5.0)
+
+    with ControlServer(port=0, inject_timeout=10.0) as server:
+        server.mark_running(ports={}, sim_time=0.01, steps=1)
+        got2: list[int] = []
+        client = threading.Thread(target=lambda: got2.append(_inject(server.port, {"path": "g", "mode": "off"})), daemon=True)  # fmt: skip
+        client.start()
+        deadline = time.monotonic() + 2.0
+        while not server._pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+        drainer = threading.Thread(target=server.drain, args=(_BlockedSim(),), daemon=True)
+        drainer.start()
+        assert entered2.wait(timeout=2.0)
+        assert _req(server.port, "POST", "/stop")[:2] == (200, {"ok": True})
+        client.join(timeout=2.0)
+        assert not client.is_alive() and got2 == [503]
+        release2.set()
+        drainer.join(timeout=2.0)
 
 
 def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch):
@@ -205,10 +294,11 @@ def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch
             sink=sink,
             recorder=Recorder(),
             on_tick=_on_tick,
+            max_steps=2000,
         )
     )
     sim_ref.append(sim)
-    cports, ready = _patch_control(monkeypatch)
+    servers, ready = _patch_control(monkeypatch)
     monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: sim))
 
     def _wait(delta: int = 3) -> dict[str, Any]:
@@ -223,9 +313,10 @@ def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch
         raise AssertionError("sim did not advance")
 
     def _client() -> None:
+        cport: int | None = None
         try:
             assert ready.wait(timeout=5.0)
-            cport, st, deadline = cports[0], {}, time.monotonic() + 5.0
+            cport, st, deadline = servers[0].port, {}, time.monotonic() + 5.0
             while time.monotonic() < deadline and not st.get("running"):
                 _, st, _ = _req(cport, "GET", "/status")
                 time.sleep(0.01)
@@ -253,10 +344,15 @@ def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch
 
             assert _inject(cport, {"path": "no/such/sig", "mode": "off"}) == 400
             assert _inject(cport, {"path": "vehicle/sensors/gps/gps", "mode": "bogus"}) == 400
+            assert _inject(cport, b'{"path":"vehicle/sensors/gps/gps","mode":"offset","bias":{"alt":1e999}}') == 400
             _wait(2)
             assert _req(cport, "POST", "/stop")[:2] == (200, {"ok": True})
         except BaseException as exc:
             errors.append(exc)
+        finally:
+            if cport is not None:
+                with contextlib.suppress(Exception):
+                    _req(cport, "POST", "/stop")
 
     worker = threading.Thread(target=_client, daemon=True)
     worker.start()
@@ -264,19 +360,19 @@ def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch
     worker.join(timeout=5.0)
     assert not worker.is_alive() and not errors, errors
     assert sink.started and sink.stopped and sink.rows > 0
-    _assert_clean(cports[0])
+    _assert_clean(servers[0].port)
 
 
 def test_startup_failure_mid_wait_unblock_and_sigterm(monkeypatch):
-    """Verify server cleanup on startup failure, immediate 503 wakeup on mid-step failure, and ``SIGTERM`` handling."""
+    """Verify server cleanup on startup failure, deterministic 503 wakeup on mid-step failure, and ``SIGTERM`` handling."""
     import nexus_uav._src.api.sim as sim_mod
 
-    ports, ready = _patch_control(monkeypatch)
+    servers, ready = _patch_control(monkeypatch)
     fail_enter = _sim_stub(on_enter=lambda: (_ for _ in ()).throw(RunError("peer failed to boot")))
     monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: fail_enter))
     with pytest.raises(RunError, match="peer failed to boot"):
         cli._run(argparse.Namespace(control_port=0))
-    _assert_clean(ports[-1])
+    _assert_clean(servers[-1].port)
 
     step_entered, release_step, result = threading.Event(), threading.Event(), []
     ready.clear()
@@ -288,20 +384,31 @@ def test_startup_failure_mid_wait_unblock_and_sigterm(monkeypatch):
         release_step.wait(timeout=5.0)
         raise RunError("peer exited mid-run")
 
+    def _release_when_queued() -> None:
+        assert ready.wait(timeout=5.0) and step_entered.wait(timeout=5.0)
+        ctrl = servers[-1]
+        deadline = time.monotonic() + 5.0
+        while not ctrl._pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert len(ctrl._pending) == 1
+        release_step.set()
+
     def _blocked_inject() -> None:
         assert ready.wait(timeout=5.0) and step_entered.wait(timeout=5.0)
         t0 = time.monotonic()
-        threading.Timer(0.05, release_step.set).start()
-        result.append((_inject(ports[-1], {"path": "gps", "mode": "off"}), time.monotonic() - t0))
+        result.append((_inject(servers[-1].port, {"path": "gps", "mode": "off"}), time.monotonic() - t0))
 
     monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: _sim_stub(on_step=_fail_step)))
+    releaser = threading.Thread(target=_release_when_queued, daemon=True)
     worker = threading.Thread(target=_blocked_inject, daemon=True)
+    releaser.start()
     worker.start()
     with pytest.raises(RunError, match="peer exited mid-run"):
         cli._run(argparse.Namespace(control_port=0))
+    releaser.join(timeout=5.0)
     worker.join(timeout=5.0)
     assert result and result[0][0] == 503 and result[0][1] < 2.0
-    _assert_clean(ports[-1])
+    _assert_clean(servers[-1].port)
 
     exited: list[bool] = []
     sig_sim = _sim_stub(
@@ -312,4 +419,173 @@ def test_startup_failure_mid_wait_unblock_and_sigterm(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         cli._run(argparse.Namespace(control_port=0))
     assert exited == [True]
-    _assert_clean(ports[-1])
+    _assert_clean(servers[-1].port)
+
+
+def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_cpu, monkeypatch):
+    """Verify immediate stopping during peer teardown, preroll step accuracy, and ``POST /stop`` during attach or preroll."""
+    import nexus_uav._src.api.sim as sim_mod
+
+    servers, ready = _patch_control(monkeypatch)
+
+    # 1. Delayed peer teardown: /status is stopping and /ports + /inject return 503 while peer.stop() blocks.
+    td_entered, td_release, td_seen = threading.Event(), threading.Event(), []
+
+    class _SlowStopPeer:
+        name, clock = "slow_peer", "stepped"
+
+        def start(self):
+            pass
+
+        def stop(self):
+            td_entered.set()
+            td_release.wait(timeout=5.0)
+
+        def alive(self):
+            return True
+
+    sim1 = nx.Sim._from_loop(
+        Loop(
+            clock=Clock(0.01),
+            physics=_StubPhysics(),
+            sensors=[_FakeGps()],
+            controllers=[_NoopController()],
+            peers=[_SlowStopPeer()],
+            recorder=Recorder(),
+            max_steps=3,
+        )
+    )
+    monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: sim1))
+
+    def _probe_teardown() -> None:
+        try:
+            assert ready.wait(timeout=5.0) and td_entered.wait(timeout=5.0)
+            cport = servers[-1].port
+            td_seen.append(
+                (
+                    _req(cport, "GET", "/status")[:2],
+                    _req(cport, "GET", "/ports")[0],
+                    _inject(cport, {"path": "vehicle/sensors/gps/gps", "mode": "off"}),
+                )
+            )
+        finally:
+            td_release.set()
+
+    t1 = threading.Thread(target=_probe_teardown, daemon=True)
+    t1.start()
+    cli._run(argparse.Namespace(control_port=0))
+    t1.join(timeout=5.0)
+    assert td_seen and td_seen[0][0][0] == 200 and td_seen[0][0][1]["state"] == "stopping"
+    assert (td_seen[0][0][1]["running"], td_seen[0][1], td_seen[0][2]) == (False, 503, 503)
+    _assert_clean(servers[-1].port)
+
+    # 2. Preroll ticks: 2 unanswered ticks then answered on tick 3 -> /status reports steps == 3.
+    class _WaitingController(Component):
+        name = "wait_ctrl"
+
+        def __init__(
+            self,
+            *,
+            attach_after: int = 1,
+            answer_after: int = 3,
+            hold_tick: int | None = None,
+            release: threading.Event | None = None,
+        ) -> None:
+            self.controls = Signal("controls", None)
+            self._attached = False
+            self._polls, self._ticks = 0, 0
+            self._attach_after, self._answer_after = attach_after, answer_after
+            self._hold_tick, self._release = hold_tick, release
+            self.polled = threading.Event()
+            self.prerolled = threading.Event()
+
+        @property
+        def attached(self) -> bool:
+            return self._attached
+
+        def _exchange(self, _tick) -> bool:
+            if not self._attached:
+                self._polls += 1
+                self.polled.set()
+                if self._polls >= self._attach_after:
+                    self._attached = True
+                return False
+            self._ticks += 1
+            if self._hold_tick is not None and self._ticks == self._hold_tick and self._release is not None:
+                self._release.wait(timeout=5.0)
+            self.prerolled.set()
+            return self._ticks >= self._answer_after
+
+        def stages(self) -> list[Stage]:
+            return [Stage("exchange", "host", self._exchange, writes=(self.controls,))]
+
+    ready.clear()
+    release_tick4 = threading.Event()
+    sim2 = nx.Sim._from_loop(
+        Loop(
+            clock=Clock(0.01),
+            physics=_StubPhysics(),
+            sensors=[_FakeGps()],
+            controllers=[_WaitingController(attach_after=1, answer_after=3, hold_tick=4, release=release_tick4)],
+            recorder=Recorder(),
+            max_steps=50,
+            preroll_timeout=5.0,
+        )
+    )
+    monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args: sim2))
+    preroll_status: list[dict[str, Any]] = []
+
+    def _read_preroll() -> None:
+        cport: int | None = None
+        try:
+            assert ready.wait(timeout=5.0)
+            cport, deadline = servers[-1].port, time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                _, st, _ = _req(cport, "GET", "/status")
+                if st.get("running"):
+                    preroll_status.append(st)
+                    break
+                time.sleep(0.002)
+        finally:
+            if cport is not None:
+                with contextlib.suppress(Exception):
+                    _req(cport, "POST", "/stop")
+            release_tick4.set()
+
+    t2 = threading.Thread(target=_read_preroll, daemon=True)
+    t2.start()
+    cli._run(argparse.Namespace(control_port=0))
+    t2.join(timeout=5.0)
+    assert preroll_status and preroll_status[0]["steps"] == 3
+    assert preroll_status[0]["sim_time"] == pytest.approx(0.03)
+    _assert_clean(servers[-1].port)
+
+    # 3. POST /stop interrupts _attach() (never attaches) and preroll (never answers) promptly without RunError.
+    for attach_after, wait_attr in ((10**9, "polled"), (1, "prerolled")):
+        ready.clear()
+        ctrl = _WaitingController(attach_after=attach_after, answer_after=10**9)
+        sim_wait = nx.Sim._from_loop(
+            Loop(
+                clock=Clock(0.01),
+                physics=_StubPhysics(),
+                sensors=[_FakeGps()],
+                controllers=[ctrl],
+                recorder=Recorder(),
+                preroll_timeout=30.0,
+            )
+        )
+        monkeypatch.setattr(sim_mod.Sim, "from_args", classmethod(lambda cls, args, s=sim_wait: s))
+        stop_code: list[int] = []
+
+        def _send_stop(ev: threading.Event, out: list[int]) -> None:
+            assert ready.wait(timeout=5.0) and ev.wait(timeout=5.0)
+            out.append(_req(servers[-1].port, "POST", "/stop")[0])
+
+        t3 = threading.Thread(target=_send_stop, args=(getattr(ctrl, wait_attr), stop_code), daemon=True)
+        t3.start()
+        t0 = time.monotonic()
+        cli._run(argparse.Namespace(control_port=0))
+        elapsed = time.monotonic() - t0
+        t3.join(timeout=5.0)
+        assert stop_code == [200] and elapsed < 5.0
+        _assert_clean(servers[-1].port)
