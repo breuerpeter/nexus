@@ -21,6 +21,7 @@ NAME, DEFAULT_PORT, DEFAULT_PORT_NAME, HOST = "serial_bridge", 5890, "controller
 RESERVED_PORT_NAMES = frozenset({"hil", "offboard", "gcs", "rtsp", "http", "xrce"})
 _CHUNK, _MAX_CLIENT_BUF, _MAX_PTY_BUF = 65536, 262144, 1024 * 1024
 _PTY_BACKOFF_S, _SELECT_TIMEOUT_S, _JOIN_TIMEOUT_S = 0.05, 0.25, 5.0
+_HALF_CLOSE_IDLE_S, _HALF_CLOSE_POLL_S, _MAX_CLIENTS = 1.0, 0.05, 64
 _TRANSIENT_PTY = frozenset({errno.EIO, errno.ENXIO})
 _RETRY = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR})
 
@@ -121,6 +122,8 @@ class SerialBridge:
         self._wake_r: int | None = None
         self._wake_w: int | None = None
         self._clients: set[socket.socket] = set()
+        self._half_close_idle_s = _HALF_CLOSE_IDLE_S
+        self._max_clients = _MAX_CLIENTS
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._error: str | None = None
@@ -222,15 +225,23 @@ class SerialBridge:
 
     def _serve(self, server: socket.socket, pty_fd: int, wake_r: int) -> None:
         clients: dict[socket.socket, bytearray] = {}
-        read_closed: set[socket.socket] = set()
+        read_closed: dict[socket.socket, float] = {}
         pty_out, pty_retry_at = bytearray(), 0.0
         client_cursor = 0
 
         def drop(conn: socket.socket) -> None:
             clients.pop(conn, None)
-            read_closed.discard(conn)
+            read_closed.pop(conn, None)
             self._clients.discard(conn)
             self._close_socket(conn)
+
+        def reap_idle(now: float) -> None:
+            for conn in [
+                c
+                for c, closed_at in read_closed.items()
+                if not clients.get(c) and (now - closed_at) >= self._half_close_idle_s
+            ]:
+                drop(conn)
 
         def flush_client(conn: socket.socket) -> None:
             if not (buf := clients.get(conn)):
@@ -243,6 +254,8 @@ class SerialBridge:
                 return
             if sent > 0:
                 del buf[:sent]
+                if conn in read_closed:
+                    read_closed[conn] = time.monotonic()
             else:
                 drop(conn)
 
@@ -264,12 +277,16 @@ class SerialBridge:
         try:
             while not self._stop_event.is_set():
                 now = time.monotonic()
+                if read_closed:
+                    reap_idle(now)
                 pty_ready = now >= pty_retry_at
                 rlist: list[Any] = [wake_r, server] + ([pty_fd] if pty_ready else [])
                 if len(pty_out) < _MAX_PTY_BUF:
                     rlist.extend(c for c in clients if c not in read_closed)
                 wlist: list[Any] = [c for c, b in clients.items() if b] + ([pty_fd] if pty_out and pty_ready else [])
                 timeout = _SELECT_TIMEOUT_S if pty_ready else min(_SELECT_TIMEOUT_S, max(0.005, pty_retry_at - now))
+                if read_closed:
+                    timeout = min(timeout, _HALF_CLOSE_POLL_S)
                 try:
                     readable, writable, _ = select.select(rlist, wlist, [], timeout)
                 except InterruptedError:
@@ -296,6 +313,15 @@ class SerialBridge:
                             if exc.errno in _RETRY or exc.errno == errno.ECONNABORTED:
                                 break
                             raise
+                        if len(clients) >= self._max_clients:
+                            reap_idle(time.monotonic())
+                            if len(clients) >= self._max_clients:
+                                idle_closed = [(ts, c) for c, ts in read_closed.items() if not clients.get(c)]
+                                if idle_closed:
+                                    drop(min(idle_closed, key=lambda item: item[0])[1])
+                            if len(clients) >= self._max_clients:
+                                self._close_socket(conn)
+                                continue
                         try:
                             conn.setblocking(False)
                             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -343,7 +369,7 @@ class SerialBridge:
                                     drop(conn)
                                 continue
                             if not data:
-                                read_closed.add(conn)
+                                read_closed[conn] = time.monotonic()
                             else:
                                 pty_out.extend(data)
                 if pty_out and (pty_fd in writable or time.monotonic() >= pty_retry_at):

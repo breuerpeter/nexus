@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import logging
 import pathlib
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import warp as wp
 
@@ -304,7 +306,6 @@ def build_from_launch(
                 )
                 for spec in declared
             ]
-            _check_peer_ports([(spec.prim, peer) for spec, peer in zip(declared, made, strict=True)])
             needed = {
                 name: _make_peer(
                     cls,
@@ -313,11 +314,14 @@ def build_from_launch(
                 )
                 for name, cls in required_peers.items()
             }
-            # What a class requires starts first: the render stage populates while physics and scope components build.
-            for peer in needed.values():
-                _start(peer, started)
-            # Build physics and construct all scope components before starting declared peers so invalid
-            # vehicles, scope attributes, or authored target paths fail before PX4 starts or clean=True wipes its store.
+            peer_entries: list[tuple[str, object]] = [
+                *((spec.prim, peer) for spec, peer in zip(declared, made, strict=True)),
+                *((f"required:{name}", peer) for name, peer in needed.items()),
+            ]
+            _check_peer_ports(peer_entries)
+            # Build physics and construct all scope components before starting any peer so invalid vehicles,
+            # scope attributes, authored target paths, or component-to-peer port conflicts fail before any peer
+            # starts or clean=True wipes a peer's store.
             physics = build_physics(label, cfg, vehicle_usd)
             seedtree = SeedTree(cfg.get("seed", 42))
             role_ctx = base_ctx.with_model(physics.model) if physics is not None else base_ctx
@@ -336,6 +340,15 @@ def build_from_launch(
                 for role, role_specs in roles.items()
             }
             _check_connection_targets(connections, specs, declared, physics, stage)
+            component_entries: list[tuple[str, object]] = [
+                (spec.prim, component)
+                for role, role_specs in roles.items()
+                for spec, component in zip(role_specs, built[role], strict=True)
+            ]
+            _check_peer_ports(peer_entries, components=component_entries)
+            # Required peers start before declared peers so render stages populate before declared peers launch.
+            for peer in needed.values():
+                _start(peer, started)
             # A declared peer starts here, before the assembly: PX4's start builds PX4 incrementally, which must
             # stay outside the sim's preroll window, GH #39.
             for peer in made:
@@ -657,32 +670,65 @@ def _instance_probe(spec: PeerSpec) -> type:
     return spec.cls
 
 
-def _check_peer_ports(peers: list[tuple[str, object]]) -> None:
-    """Reject declared static-port peers publishing duplicate names or overlapping listener ports before start."""
-    owners: dict[str, str] = {}
-    endpoints: dict[str, tuple[str, int, str, str]] = {}
-    for prim, peer in peers:
-        if not getattr(peer, "static_ports", False):
-            continue
-        ports_fn = getattr(peer, "ports", None)
-        if not callable(ports_fn):
-            continue
-        mapping = ports_fn()
-        for key in getattr(mapping, "_missing", ()):
-            owners.pop(key, None)
-            endpoints.pop(key, None)
-        for key, entry in mapping.items():
-            if key in owners:
-                raise ValueError(f"{prim}: duplicate port name {key!r}, already published by {owners[key]}")
-            if (ep := port_endpoint(entry)) is not None:
+def _static_port_entries(obj: object, *, include_ports: bool) -> list[tuple[str, Any]]:
+    """Return ``(key, entry)`` pairs from ``ports()`` (when ``include_ports``) and optional ``reserved_ports()``."""
+    entries: list[tuple[str, Any]] = []
+    seen_keys: set[str] = set()
+    if include_ports and getattr(obj, "static_ports", False):
+        ports_fn = getattr(obj, "ports", None)
+        if callable(ports_fn):
+            mapping = ports_fn()
+            if isinstance(mapping, Mapping):
+                for key, entry in mapping.items():
+                    entries.append((key, entry))
+                    seen_keys.add(key)
+    reserved_fn = getattr(obj, "reserved_ports", None)
+    if callable(reserved_fn):
+        reserved = reserved_fn()
+        if isinstance(reserved, Mapping):
+            for key, entry in reserved.items():
+                if key not in seen_keys:
+                    entries.append((key, entry))
+    return entries
+
+
+def _check_peer_ports(
+    peers: Sequence[tuple[str, object]],
+    *,
+    components: Sequence[tuple[str, object]] = (),
+) -> None:
+    """Reject duplicate port names or overlapping listener endpoints across components and peers before start.
+
+    Components contribute optional ``reserved_ports()`` and peers (declared and required) contribute live
+    ``ports()`` when ``static_ports`` is true plus optional ``reserved_ports()``. Keys must be unique within each
+    group, while a peer sharing one key name with a component represents the paired end of the same link. Any
+    overlapping ``(protocol, port, host)`` endpoints across distinct same-group owners or distinct keys fail
+    before any peer starts.
+    """
+    endpoints_by_key: dict[str, list[tuple[int, str, object, str, int, str]]] = {}
+    for group_idx, (group, include_ports) in enumerate(((components, False), (peers, True))):
+        group_owners: dict[str, tuple[str, object]] = {}
+        for label, obj in group:
+            for key, entry in _static_port_entries(obj, include_ports=include_ports):
+                if key in group_owners and group_owners[key][1] is not obj:
+                    raise ValueError(
+                        f"{label}: duplicate port name {key!r}, already published by {group_owners[key][0]}"
+                    )
+                group_owners[key] = (label, obj)
+                if (ep := port_endpoint(entry)) is None:
+                    continue
                 proto, port, host = ep
-                for other_key, (o_prim, o_proto, o_port, o_host) in endpoints.items():
-                    if o_prim != prim and o_proto == proto and o_port == port and hosts_overlap(o_host, host):
-                        raise ValueError(
-                            f"{prim}: port {key!r} ({proto} {port}) conflicts with {o_prim} port {other_key!r}"
-                        )
-                endpoints[key] = (prim, proto, port, host)
-            owners[key] = prim
+                for other_key, existing in endpoints_by_key.items():
+                    for o_group, o_label, o_obj, o_proto, o_port, o_host in existing:
+                        if o_obj is obj:
+                            continue
+                        if other_key == key and o_group != group_idx:
+                            continue
+                        if o_proto == proto and o_port == port and hosts_overlap(o_host, host):
+                            raise ValueError(
+                                f"{label}: port {key!r} ({proto} {port}) conflicts with {o_label} port {other_key!r}"
+                            )
+                endpoints_by_key.setdefault(key, []).append((group_idx, label, obj, proto, port, host))
 
 
 def _make_peer(cls: type, ctx: BuildContext, attrs: dict):

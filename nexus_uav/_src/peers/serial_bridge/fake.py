@@ -7,7 +7,7 @@ from typing import Any
 
 from nexus_uav._src.core.ports import PortMap
 
-from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, NAME, _check_port, _check_port_name, _check_serial
+from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, HOST, NAME, _check_port, _check_port_name, _check_serial
 
 
 class SerialBridgeFake:
@@ -39,6 +39,10 @@ class SerialBridgeFake:
     def ports(self) -> PortMap:
         """Return no live Transmission Control Protocol (TCP) listener."""
         return PortMap(missing={self.port_name: "this run flies SerialBridgeFake, which starts no TCP serial bridge"})
+
+    def reserved_ports(self) -> dict[str, dict[str, Any]]:
+        """Return the static TCP listener port reserved for pre-start conflict validation."""
+        return {self.port_name: {"protocol": "tcp", "host": HOST, "port": self.port}}
 
     def artifacts(self) -> dict[str, str]:
         return {}

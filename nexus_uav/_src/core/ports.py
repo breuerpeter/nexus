@@ -10,10 +10,9 @@ link nothing answers.
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Iterable, Mapping
 from typing import Any
-
-_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
 
 
 def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
@@ -31,9 +30,37 @@ def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
     return proto.strip().lower(), port, host
 
 
-def hosts_overlap(host_a: str, host_b: str) -> bool:
-    """Return whether two bind addresses overlap on the same protocol and port."""
-    return host_a in _WILDCARD_HOSTS or host_b in _WILDCARD_HOSTS or host_a == host_b
+def _normalize_host(host: str | None) -> tuple[int | None, str, bool]:
+    """Return ``(ip_version, canonical_host, is_wildcard)`` matching proxy socket bind semantics.
+
+    An omitted or empty host resolves to IPv4 loopback (``127.0.0.1``), ``0.0.0.0`` and ``*`` are IPv4
+    wildcards, and ``::`` is the IPv6 wildcard.
+    """
+    cleaned = host.strip().lower() if isinstance(host, str) else ""
+    if not cleaned or cleaned == "localhost":
+        return 4, "127.0.0.1", False
+    if cleaned == "*":
+        return 4, "0.0.0.0", True
+    bare, sep, zone = cleaned.partition("%")
+    try:
+        addr = ipaddress.ip_address(bare)
+    except ValueError:
+        return None, cleaned, False
+    canonical = f"{addr}%{zone}" if sep and zone else str(addr)
+    return addr.version, canonical, addr.is_unspecified
+
+
+def hosts_overlap(host_a: str | None, host_b: str | None) -> bool:
+    """Return whether two bind addresses overlap on the same protocol and port.
+
+    An omitted or empty host resolves to IPv4 loopback (``127.0.0.1``), ``0.0.0.0`` and ``*`` match IPv4
+    addresses only, ``::`` matches IPv6 addresses only, and IPv4 and IPv6 families stay disjoint.
+    """
+    ver_a, norm_a, wild_a = _normalize_host(host_a)
+    ver_b, norm_b, wild_b = _normalize_host(host_b)
+    if ver_a is not None and ver_b is not None:
+        return ver_a == ver_b and (wild_a or wild_b or norm_a == norm_b)
+    return wild_a or wild_b or norm_a == norm_b
 
 
 class PortMap(dict):

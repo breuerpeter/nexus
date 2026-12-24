@@ -7,7 +7,37 @@ holds, so a script learns why before it opens a client on nothing.
 
 import pytest
 
-from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.core.ports import PortMap, hosts_overlap
+
+
+@pytest.mark.parametrize(
+    ("host_a", "host_b", "expected"),
+    [
+        ("", "127.0.0.2", False),
+        (None, "127.0.0.2", False),
+        ("127.0.0.1", "127.0.0.2", False),
+        ("localhost", "127.0.0.2", False),
+        ("0.0.0.0", "::1", False),
+        ("0.0.0.0", "::", False),
+        ("*", "::1", False),
+        ("::", "", False),
+        ("::", "127.0.0.1", False),
+        ("0.0.0.0", "", True),
+        ("0.0.0.0", None, True),
+        ("0.0.0.0", "127.0.0.1", True),
+        ("0.0.0.0", "127.0.0.2", True),
+        ("*", "127.0.0.1", True),
+        ("*", "", True),
+        ("::", "::1", True),
+        ("::1", "0:0:0:0:0:0:0:1", True),
+        ("", "127.0.0.1", True),
+        ("localhost", "", True),
+    ],
+)
+def test_hosts_overlap_matches_socket_bind_families(host_a, host_b, expected):
+    """``hosts_overlap`` resolves omitted hosts to IPv4 loopback and keeps IPv4 and IPv6 families disjoint."""
+    assert hosts_overlap(host_a, host_b) is expected
+    assert hosts_overlap(host_b, host_a) is expected
 
 
 def test_a_link_the_builder_left_out_fails_with_its_reason():
@@ -135,3 +165,46 @@ def test_session_runner_rejects_duplicate_live_ports_while_allowing_missing_supp
         ],
     )
     assert set(different_proto.ports) == {"offboard", "link_tcp", "link_udp"}
+
+    # Disjoint bind hosts on the same protocol and port don't conflict.
+    disjoint_hosts = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _Peer("peer_a", {"link_a": {"protocol": "tcp", "port": 5900}}),
+            _Peer("peer_b", {"link_b": {"protocol": "tcp", "host": "127.0.0.2", "port": 5900}}),
+            _Peer("peer_c", {"link_c": {"protocol": "tcp", "host": "::1", "port": 5900}}),
+        ],
+    )
+    assert set(disjoint_hosts.ports) == {"offboard", "link_a", "link_b", "link_c"}
+
+    # Post-merge validation allows another peer to reuse User Datagram Protocol (UDP) 14540 when a peer suppresses offboard in either order.
+    custom_udp = _Peer("custom_udp", {"telemetry": {"protocol": "udp", "host": "0.0.0.0", "port": 14540}})
+    suppressor = _Peer("fake_px4", PortMap(missing={"offboard": "fake answers no offboard"}))
+    for ordered_peers in ([suppressor, custom_udp], [custom_udp, suppressor]):
+        runner = SessionRunner(
+            clock=_Clock(),
+            physics=_Physics(),
+            sensors=[],
+            controllers=[_Ctrl()],
+            peers=ordered_peers,
+        )
+        assert "offboard" not in runner.ports
+        assert runner.ports["telemetry"]["port"] == 14540
+
+    # Internal reserved_ports() on a component still blocks a peer reusing that listener endpoint.
+    class _ReservedCtrl(_Ctrl):
+        def reserved_ports(self):
+            return {"hil": {"protocol": "tcp", "host": "0.0.0.0", "port": 4560}}
+
+    reserved_conflict = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_ReservedCtrl()],
+        peers=[_Peer("bridge", {"controller": {"protocol": "tcp", "host": "0.0.0.0", "port": 4560}})],
+    )
+    with pytest.raises(ValueError, match=r"port 'controller' \(tcp 4560\) on bridge conflicts with 'hil'"):
+        _ = reserved_conflict.ports

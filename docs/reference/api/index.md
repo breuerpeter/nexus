@@ -6,10 +6,11 @@ description: "The public API of nexus, from Sim and the component contract to th
 
 The complete public API of `nexus_uav`. Everything documented here is importable directly from the
 top-level package, for example `from nexus_uav import Sim`, except PX4's own names in `nexus_uav.px4`,
-the companion peer in `nexus_uav.companion`, and the peer and artifact Software Development Kit (SDK)
-in `nexus_uav.sdk`. The `_src` layout is an implementation detail and **isn't** part of the public
-surface. Import from `nexus_uav`, `nexus_uav.sdk`, `nexus_uav.px4`, or `nexus_uav.companion`, never
-from `nexus_uav._src`.
+the companion peer in `nexus_uav.companion`, the serial bridge peer in `nexus_uav.serial_bridge`, and
+the peer and artifact Software Development Kit (SDK) in `nexus_uav.sdk`. The `_src` layout is an
+implementation detail and **isn't** part of the public surface. Import from `nexus_uav`,
+`nexus_uav.sdk`, `nexus_uav.px4`, `nexus_uav.companion`, or `nexus_uav.serial_bridge`, never from
+`nexus_uav._src`.
 
 <div class="grid cards" markdown>
 
@@ -22,6 +23,7 @@ from `nexus_uav._src`.
 -   **[Peer and artifact SDK](sdk.md)**: `ProcessPeer`, `ContainerPeer`, `fetch_artifact`, `resolve_pin`, `claim_instance`, `LinkFaultRelay`, `RecordingSink`, `resolve_sink`, and `TestedConfig`, imported from `nexus_uav.sdk`.
 -   **[PX4](px4.md)**: `OffboardClient`, `Px4Fake`, the mission plan types, and `replay`, imported from `nexus_uav.px4`.
 -   **[Companion](companion.md)**: `Companion` and `CompanionFake`, imported from `nexus_uav.companion`.
+-   **[Serial bridge](serial_bridge.md)**: `SerialBridge` and `SerialBridgeFake`, imported from `nexus_uav.serial_bridge`.
 -   **[Logging](logging.md)**: `logger`, the framework logger, which writes to the console and tees into the Rerun recording.
 
 </div>

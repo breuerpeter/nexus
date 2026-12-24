@@ -53,7 +53,7 @@ from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_con
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
-from . import bind_serial_slots, checkout, has_declared_battery, native, parse_params, replay
+from . import HIL_PORT, bind_serial_slots, checkout, has_declared_battery, native, parse_params, replay
 from .instance import hil_free, offboard_free, payload_free
 from .native import BACKEND_ENV, BACKENDS, resolve_backend
 
@@ -261,6 +261,10 @@ class Px4Sitl(ContainerPeer):
         self.params = parse_params(params)
         self.has_battery = bool(has_battery)
         self._process: native.NativePx4Process | None = None
+
+    def reserved_ports(self) -> dict[str, dict[str, object]]:
+        """Return the internal HIL Transmission Control Protocol (TCP) port reserved for this instance."""
+        return {"hil": {"protocol": "tcp", "host": "127.0.0.1", "port": HIL_PORT + self.instance}}
 
     def start(self) -> None:
         """Fetch the PX4 tree, build if needed for the active backend, and launch PX4 in the background.
