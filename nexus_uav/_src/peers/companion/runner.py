@@ -459,9 +459,8 @@ class Companion:
         if not _ipv6_dual_stack_supported():
             return {}
         port = HTTP_PORT + self.instance
-        if self._http_bind_host() == "::":
-            return {"http_ipv4": {"protocol": "tcp", "host": HOST, "port": port}}
-        return {"http_ipv6": {"protocol": "tcp", "host": "::", "port": port}}
+        host = HOST if self._http_bind_host() == "::" else "::"
+        return {"http": {"protocol": "tcp", "host": host, "port": port}}
 
     def on_port_proxied(self, name: str, host: str, port: int) -> None:
         """Record a fault-proxied GCS port so camera stream URIs detect remote clients connected through it."""

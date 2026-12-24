@@ -39,16 +39,16 @@ GCS_PORT = 18570
 """The UDP port instance 0 sends its ground-station link from, on a vehicle that wires no serial line to PX4."""
 PAYLOAD_PORT = 14280
 """The local UDP port instance 0 binds for its onboard payload link, where simulated battery telemetry arrives."""
-SERIAL_SLOTS = (1, 2)
-"""The PX4 serial MAVLink parameter slots, ``MAV_1`` and ``MAV_2``, since ``MAV_0`` belongs to the radio."""
+SERIAL_SLOTS = (0, 1, 2)
+"""The PX4 serial MAVLink parameter slots: ``MAV_0``, ``MAV_1``, and ``MAV_2``."""
 
 _PARAM_NAME = re.compile(r"[A-Za-z0-9_]{1,16}")
 # PX4 `MAVLINK_MODE` enum in `src/modules/mavlink/mavlink_main.h`: 0 (Normal) through 14 (Distance Sensor).
 _MAV_MODES = range(15)
 # `MAX_DATA_RATE` in PX4 `src/modules/mavlink/mavlink_main.cpp`, in bytes per second.
 _MAV_RATE_MAX = 10_000_000
-_SERIAL_MODE_PARAMS = frozenset({"MAV_1_MODE", "MAV_2_MODE"})
-_SERIAL_RATE_PARAMS = frozenset({"MAV_1_RATE", "MAV_2_RATE"})
+_SERIAL_MODE_PARAMS = frozenset({"MAV_0_MODE", "MAV_1_MODE", "MAV_2_MODE"})
+_SERIAL_RATE_PARAMS = frozenset({"MAV_0_RATE", "MAV_1_RATE", "MAV_2_RATE"})
 
 
 def _parse_int(name: str, value: object, *, low: int, high: int, label: str) -> int:
@@ -72,9 +72,9 @@ def _parse_int(name: str, value: object, *, low: int, high: int, label: str) -> 
 def normalize_param(name: str, value: object) -> str:
     """Check one PX4 boot parameter and return its canonical string form.
 
-    Integer serial MAVLink parameters (``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_1_RATE`` and ``MAV_2_RATE``) normalize
-    integral floats such as ``2.0`` to ``"2"`` so Universal Scene Description (USD) layers and PX4's
-    ``param set`` receive integers.
+    Integer serial MAVLink parameters (``MAV_0_MODE``, ``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_0_RATE``,
+    ``MAV_1_RATE``, and ``MAV_2_RATE``) normalize integral floats such as ``2.0`` to ``"2"`` so Universal Scene
+    Description (USD) layers and PX4's ``param set`` receive integers.
     """
     key = str(name)
     if not _PARAM_NAME.fullmatch(key):
@@ -98,8 +98,9 @@ def check_param(name: str, value: object) -> None:
     """Check one PX4 boot parameter: a name in PX4's identifier syntax and a valid number for its value.
 
     Both go into a shell line and a Universal Scene Description (USD) string, so a name or value outside that form
-    never reaches either. For ``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_1_RATE`` and ``MAV_2_RATE``, the value must also
-    fall within PX4's accepted integer range so broken serial-link parameters fail at build time.
+    never reaches either. For ``MAV_0_MODE``, ``MAV_1_MODE``, ``MAV_2_MODE``, ``MAV_0_RATE``, ``MAV_1_RATE``, and
+    ``MAV_2_RATE``, the value must also fall within PX4's accepted integer range so broken serial-link parameters fail
+    at build time.
 
     Raises:
         ValueError: The name isn't 1 to 16 letters, digits and underscores, the value isn't a number, or a serial
@@ -136,19 +137,20 @@ def bind_serial_slots(
     serial: Mapping[str, str] = (),
     serial_slots: Sequence[str] = (),
 ) -> dict[int, SerialSlot]:
-    """Bind each wired serial line in ``serial`` to its PX4 MAVLink parameter slot, 1 (``MAV_1``) or 2 (``MAV_2``).
+    """Bind each wired serial line in ``serial`` to its PX4 MAVLink parameter slot: 0 (``MAV_0``), 1 (``MAV_1``), or
+    2 (``MAV_2``).
 
     Each entry in ``serial_slots`` takes the form ``name=slot`` (forwarding on, emitting ``-f``) or
     ``name=slot:noforward`` (forwarding off, omitting ``-f``). Returns ``{slot: SerialSlot(name, path, forward)}``
     ordered by slot. Validation runs on ``serial_slots`` even when ``serial`` is empty. The helper skips
     ``serial_slots`` entries whose prim is inactive or not wired so remaining wired peers keep their assigned slot.
-    When ``serial_slots`` is empty, one wired peer binds to slot 1 with forwarding on and two wired peers fail and
-    ask for explicit ``nexus:serialSlots``.
+    When ``serial_slots`` is empty, one wired peer binds to slot 1 with forwarding on, while two or three wired peers
+    fail and ask for explicit ``nexus:serialSlots``.
 
     Raises:
-        ValueError: More than two serial lines reach PX4, a ``serial_slots`` entry isn't ``name=slot`` or
-            ``name=slot:noforward`` with slot 1 or 2, two entries share a prim name or slot, a wired prim isn't listed
-            in ``serial_slots``, or two lines have no ``nexus:serialSlots``.
+        ValueError: More than three serial lines reach PX4, a ``serial_slots`` entry isn't ``name=slot`` or
+            ``name=slot:noforward`` with slot 0, 1, or 2, two entries share a prim name or slot, a wired prim isn't
+            listed in ``serial_slots``, or two or more lines have no ``nexus:serialSlots``.
     """
     slots_by_name: dict[str, tuple[int, bool]] = {}
     names_by_slot: dict[int, str] = {}
@@ -160,8 +162,10 @@ def bind_serial_slots(
                 f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, which isn't NAME=SLOT[:noforward]"
             )
         raw_slot, has_option, option = raw_spec.partition(":")
-        if raw_slot not in ("1", "2"):
-            raise ValueError(f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, whose slot isn't 1 or 2")
+        if raw_slot not in ("0", "1", "2"):
+            raise ValueError(
+                f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, whose slot isn't 0, 1, or 2"
+            )
         if has_option and option != "noforward":
             raise ValueError(
                 f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, whose option {option!r} isn't "
@@ -182,7 +186,7 @@ def bind_serial_slots(
         names = ", ".join(sorted(wired))
         raise ValueError(
             f"{len(wired)} serial lines reach PX4, {names}, and PX4 has the parameters of "
-            f"{len(SERIAL_SLOTS)} serial MAVLink instances, MAV_1 and MAV_2; wire {len(SERIAL_SLOTS)} lines at most"
+            f"{len(SERIAL_SLOTS)} serial MAVLink instances, MAV_0, MAV_1, and MAV_2; wire {len(SERIAL_SLOTS)} lines at most"
         )
     if not wired:
         return {}
@@ -191,7 +195,7 @@ def bind_serial_slots(
         if missing:
             raise ValueError(
                 f"serial line(s) {', '.join(missing)} have no entry in nexus:serialSlots; "
-                "map each wired peer prim to slot 1 or 2"
+                "map each wired peer prim to slot 0, 1, or 2"
             )
         return dict(
             sorted(
@@ -202,10 +206,12 @@ def bind_serial_slots(
         ((name, path),) = wired.items()
         return {1: SerialSlot(name, path, True)}
     names = sorted(wired)
-    example = ", ".join(f'"{name}={slot}"' for slot, name in enumerate(names, start=1))
+    suggested = (1, 2) if len(names) == 2 else SERIAL_SLOTS
+    example = ", ".join(f'"{name}={slot}"' for slot, name in zip(suggested, names, strict=True))
+    slot_labels = "MAV_1 and MAV_2" if len(names) == 2 else "MAV_0, MAV_1, and MAV_2"
     raise ValueError(
-        f"2 serial lines reach PX4, {', '.join(names)}, with no nexus:serialSlots; "
-        f"author nexus:serialSlots = [{example}] on NexusPx4SitlAPI to bind MAV_1 and MAV_2 explicitly"
+        f"{len(names)} serial lines reach PX4, {', '.join(names)}, with no nexus:serialSlots; "
+        f"author nexus:serialSlots = [{example}] on NexusPx4SitlAPI to bind {slot_labels} explicitly"
     )
 
 

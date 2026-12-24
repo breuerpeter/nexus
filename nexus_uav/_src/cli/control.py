@@ -1,7 +1,7 @@
 """Loopback Hypertext Transfer Protocol (HTTP) control server for ``nexus run``.
 
 Exposes opt-in JavaScript Object Notation (JSON) endpoints on ``127.0.0.1`` so external harnesses
-can poll run readiness, read live ``sim.ports``, queue fault injections between control ticks, and
+can poll run readiness, read the ``sim.ports`` snapshot, queue fault injections between control ticks, and
 request a clean stop without touching ``Sim`` from worker threads.
 """
 
@@ -44,7 +44,12 @@ def _join(threads: list[threading.Thread], budget: float) -> None:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, int | float) and math.isfinite(val)
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def _valid_nested_numbers(root: Any, *, allow_dicts: bool) -> bool:
@@ -119,6 +124,7 @@ class _PendingInject:
     path: str
     mode: str
     kwargs: dict[str, Any]
+    seq: int = 0
     done: threading.Event = field(default_factory=threading.Event)
     status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
     body: dict[str, Any] = field(default_factory=lambda: {"error": "simulation interrupted"})
@@ -208,6 +214,7 @@ class ControlServer:
         self._stop_requested, self._sim_time, self._steps = False, 0.0, 0
         self._ports_body: bytes | None = None
         self._pending: deque[_PendingInject] = deque()
+        self._next_seq = 0
         self._in_flight: _PendingInject | None = None
         self._stop_callback: Callable[[], None] | None = None
         self._inject_timeout, self._closed = float(inject_timeout), False
@@ -280,10 +287,14 @@ class ControlServer:
                 logger.warning(f"control stop callback failed: {exc}")
 
     def drain(self, sim: Any) -> None:
-        """Run all queued fault injections on the simulation loop thread."""
+        """Run fault injections queued before entry on the simulation loop thread."""
+        with self._lock:
+            if self._stop_requested or not self._pending:
+                return
+            cutoff = self._next_seq
         while True:
             with self._lock:
-                if self._stop_requested or not self._pending:
+                if self._stop_requested or not self._pending or self._pending[0].seq >= cutoff:
                     return
                 req = self._pending.popleft()
                 self._in_flight = req
@@ -380,6 +391,8 @@ class ControlServer:
                 return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": msg})
             if len(self._pending) >= _MAX_PENDING:
                 return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "too many pending control requests"})
+            req.seq = self._next_seq
+            self._next_seq += 1
             self._pending.append(req)
         if not req.done.wait(timeout=self._inject_timeout):
             in_flight = False

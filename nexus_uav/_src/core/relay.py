@@ -249,6 +249,7 @@ class LinkFaultRelay:
 
         Raises:
             RuntimeError: This relay wasn't created with :meth:`udp_push`.
+            ValueError: ``peer_host`` uses an IP address family incompatible with this relay's bound socket.
         """
         updater = self._peer_host_updater
         if updater is None:
@@ -379,6 +380,10 @@ class LinkFaultRelay:
 
         Returns:
             A running :class:`LinkFaultRelay` owning both UDP sockets.
+
+        Raises:
+            ValueError: ``peer_port`` is out of range, or ``peer_host`` uses an IP address family incompatible with
+                ``bind``.
         """
         if peer_port is not None and (
             isinstance(peer_port, bool) or not isinstance(peer_port, int) or not 1 <= peer_port <= 65535
@@ -402,14 +407,19 @@ class LinkFaultRelay:
         def _resolve_peer_filter(host: str | None) -> tuple[str | None, int | None, Any]:
             if host is None or host in ("", "0.0.0.0", "::"):
                 return None, None, None
-            lookup_host = host
-            if left_family == socket.AF_INET6 and ":" not in host:
-                try:
-                    if ipaddress.ip_address(host).version == 4:
-                        lookup_host = f"::ffff:{host}"
-                except ValueError:
-                    pass
-            resolved_peer = socket.getaddrinfo(lookup_host, peer_port or 0, left_family, socket.SOCK_DGRAM)[0][4]
+            try:
+                parsed = ipaddress.ip_address(host.split("%", 1)[0])
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if left_family == socket.AF_INET6:
+                    if isinstance(parsed, ipaddress.IPv4Address) or parsed.ipv4_mapped is not None:
+                        raise ValueError(
+                            f"peer_host {host!r} is an IPv4 address and cannot match IPv6-only bind {bind[0]!r}"
+                        )
+                elif isinstance(parsed, ipaddress.IPv6Address):
+                    raise ValueError(f"peer_host {host!r} is an IPv6 address and cannot match IPv4 bind {bind[0]!r}")
+            resolved_peer = socket.getaddrinfo(host, peer_port or 0, left_family, socket.SOCK_DGRAM)[0][4]
             ip_str = str(resolved_peer[0])
             scope = int(resolved_peer[3]) if len(resolved_peer) >= 4 else None
             initial = resolved_peer if peer_port is not None else None

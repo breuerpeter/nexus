@@ -832,3 +832,55 @@ def test_udp_push_ipv6_wildcard_coexists_with_ipv4_on_same_port() -> None:
     finally:
         for sock in (v6_client, v4_client, v6_peer, v4_peer):
             sock.close()
+
+
+def test_udp_push_rejects_mixed_family_peer_host_on_setup_and_update() -> None:
+    """``LinkFaultRelay.udp_push`` and :meth:`LinkFaultRelay.set_peer_host` reject IPv4/IPv6 family mismatches."""
+    # Setup rejects IPv6 peer_host on IPv4 bind and IPv4 (or IPv4-mapped) peer_host on IPv6-only bind.
+    for bad_v6 in ("::1", "2001:db8::1", "fe80::1%lo", "::ffff:127.0.0.1"):
+        with pytest.raises(ValueError, match="IPv6"):
+            LinkFaultRelay.udp_push(("0.0.0.0", 0), ("127.0.0.1", 55551), peer_host=bad_v6)
+    for bad_v4 in ("127.0.0.1", "192.0.2.1", "::ffff:127.0.0.1"):
+        with pytest.raises(ValueError, match="IPv4"):
+            LinkFaultRelay.udp_push(("::", 0), ("127.0.0.1", 55551), peer_host=bad_v4)
+
+    # Live set_peer_host() rejects mixed-family updates without disturbing existing forwarding.
+    v4_client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    v4_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        v4_client.bind(("127.0.0.1", 0))
+        v4_peer.bind(("127.0.0.1", 0))
+        v4_client.settimeout(2.0)
+        with LinkFaultRelay.udp_push(("127.0.0.1", 0), v4_client.getsockname()[:2], peer_host="127.0.0.1") as relay:
+            assert relay.local_addr is not None
+            with pytest.raises(ValueError, match="IPv6"):
+                relay.set_peer_host("::1")
+            v4_peer.sendto(b"still-v4", relay.local_addr)
+            assert v4_client.recvfrom(4096)[0] == b"still-v4"
+    finally:
+        v4_client.close()
+        v4_peer.close()
+
+
+def test_udp_push_ipv6_rejects_mixed_family_set_peer_host() -> None:
+    """Live :meth:`LinkFaultRelay.set_peer_host` on an IPv6-only UDP push relay rejects IPv4 and IPv4-mapped hosts."""
+    try:
+        v6_client = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        v6_client.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable on this host")
+
+    v6_peer = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    try:
+        v6_peer.bind(("::1", 0))
+        v6_client.settimeout(2.0)
+        with LinkFaultRelay.udp_push(("::1", 0), v6_client.getsockname()[:2], peer_host="::1") as relay6:
+            assert relay6.local_addr is not None
+            for bad_v4 in ("127.0.0.1", "::ffff:127.0.0.1"):
+                with pytest.raises(ValueError, match="IPv4"):
+                    relay6.set_peer_host(bad_v4)
+            v6_peer.sendto(b"still-v6", relay6.local_addr)
+            assert v6_client.recvfrom(4096)[0] == b"still-v6"
+    finally:
+        v6_client.close()
+        v6_peer.close()

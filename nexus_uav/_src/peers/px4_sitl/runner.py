@@ -179,10 +179,10 @@ class Px4Sitl(ContainerPeer):
             container backend, PX4 bind-mounts each line at ``/dev/serial/<name>``; on the native host backend,
             ``<airframe>.post`` opens each host pseudo-terminal path directly. Each line starts a MAVLink instance at
             3 Mbaud with MAVLink's file transfer, the link stock SITL doesn't start. Each instance reads its mode and
-            data rate from PX4's own parameters for its slot: ``MAV_1_MODE`` and ``MAV_1_RATE`` for slot 1,
-            ``MAV_2_MODE`` and ``MAV_2_RATE`` for slot 2. A single wired line binds to slot 1 by default; two wired
-            lines require ``serial_slots``. On a clean store, PX4's defaults give slot 1 onboard mode at 150000 B/s
-            and slot 2 normal mode at 150000 B/s; a persisted store keeps prior parameter writes unless ``clean`` is
+            data rate from PX4's own parameters for its slot: ``MAV_0_MODE`` and ``MAV_0_RATE`` for slot 0,
+            ``MAV_1_MODE`` and ``MAV_1_RATE`` for slot 1, and ``MAV_2_MODE`` and ``MAV_2_RATE`` for slot 2. A single
+            wired line binds to slot 1 by default; two or three wired lines require ``serial_slots``. On a clean store,
+            PX4's airframe defaults apply per slot; a persisted store keeps prior parameter writes unless ``clean`` is
             true. Each instance forwards (``-f``) by default, as PX4's network links do, so a ground station on the
             line gets the messages of each device behind PX4, such as a gimbal, once it has sent PX4 a message of its
             own; suffixing a ``serial_slots`` entry with ``:noforward`` omits ``-f`` on that slot so traffic on it
@@ -190,9 +190,10 @@ class Px4Sitl(ContainerPeer):
             PX4's stock User Datagram Protocol (UDP) ground-station link to port 14550, so PX4 never opens it. The
             offboard link stays active, and ``OffboardClient`` on it still sends ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
         serial_slots: Explicit slot bindings for wired serial peers, each ``name=slot`` or ``name=slot:noforward``
-            with slot ``1`` or ``2``: the ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required when
-            two serial lines wire to PX4 so stacking or deactivating Universal Scene Description (USD) layers never
-            moves a peer between ``MAV_1`` and ``MAV_2``. The peer skips entries for inactive or not-wired peers.
+            with slot ``0``, ``1``, or ``2``: the ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required
+            when two or three serial lines wire to PX4 so stacking or deactivating Universal Scene Description (USD)
+            layers never moves a peer between ``MAV_0``, ``MAV_1``, and ``MAV_2``. The peer skips entries for inactive
+            or not-wired peers.
         params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
             vehicle's ``NexusPx4SitlAPI``.
         has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true and ``params``
@@ -206,8 +207,8 @@ class Px4Sitl(ContainerPeer):
 
     Raises:
         ValueError: The vehicle authors no airframe, one that holds a path, invalid ``params``, ``serial_slots``, or
-            ``backend``, two serial lines without ``serial_slots``, or more than two serial lines; raised as the build
-            makes the peer, before any peer starts.
+            ``backend``, two or more serial lines without ``serial_slots``, or more than three serial lines; raised as
+            the build makes the peer, before any peer starts.
     """
 
     name = NAME

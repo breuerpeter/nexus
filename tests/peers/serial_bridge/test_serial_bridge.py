@@ -563,24 +563,23 @@ def test_half_close_idle_reaping_and_client_cap() -> None:
     """Half-closed clients receive delayed replies before reaping, quiet dead peers reap, and excess clients drop."""
     link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
     bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
-    bridge._half_close_idle_s = 0.4
+    bridge._half_close_idle_s = 0.3
     bridge._max_clients = 3
     far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
     tty.setraw(far_fd)
     try:
         bridge.start()
 
-        # (a) Half-closed client receives delayed replies (each resetting the idle timer), then reaps once quiet.
+        # (a) Half-closed client receives delayed replies whose cumulative delay exceeds _half_close_idle_s
+        # while each gap stays below it (exercising the idle timer refresh), then reaps once quiet.
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as half:
             half.sendall(b"req")
             half.shutdown(socket.SHUT_WR)
             assert _read_exact(far_fd, 3) == b"req"
-            time.sleep(0.04)
-            os.write(far_fd, b"part1")
-            assert _read_exact(half, 5) == b"part1"
-            time.sleep(0.04)
-            os.write(far_fd, b"part2")
-            assert _read_exact(half, 5) == b"part2"
+            for part in (b"part1", b"part2", b"part3"):
+                time.sleep(0.14)
+                os.write(far_fd, part)
+                assert _read_exact(half, 5) == part
             assert _wait_until(lambda: len(bridge._clients) == 0, timeout=2.0)
             half.settimeout(0.5)
             assert half.recv(64) == b""
@@ -941,7 +940,7 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         _SpyBridge.starts = 0
         with (
             monkeypatch.context() as mp,
-            pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'http_ipv4'"),
+            pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'http'"),
         ):
             mp.setenv("NEXUS_COMPANION_REF", str(fake_bin))
             mp.setenv("NEXUS_COMPANION_HOST", "::1")
@@ -955,6 +954,45 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             ) as sim:
                 sim.start()
         assert (_SpyPx4Fake.starts, _SpyBridge.starts) == (0, 0)
+
+        # Dual-stack Companion reserves under key "http", so SerialBridge named "http_ipv6" or "http_ipv4" on another port succeeds.
+        from nexus_uav._src.build.launch import _check_peer_ports
+        from nexus_uav._src.peers.pins import PeerPin
+
+        comp_v4 = companion_runner.Companion(
+            pin=PeerPin(ref="/bin/true", source="test"),
+            instance=0,
+            log_dir=tmp_path / "comp_ds_v4",
+            serial={"autopilot": "/dev/null"},
+            advertise_host="",
+        )
+        comp_v6 = companion_runner.Companion(
+            pin=PeerPin(ref="/bin/true", source="test"),
+            instance=0,
+            log_dir=tmp_path / "comp_ds_v6",
+            serial={"autopilot": "/dev/null"},
+            advertise_host="::1",
+        )
+        assert comp_v4.reserved_ports() == {"http": {"protocol": "tcp", "host": "::", "port": HTTP_PORT}}
+        assert comp_v6.reserved_ports() == {"http": {"protocol": "tcp", "host": "0.0.0.0", "port": HTTP_PORT}}
+        _check_peer_ports(
+            [
+                ("/vehicle/Companion", comp_v4),
+                (
+                    "/vehicle/Radio",
+                    SerialBridge(port=DEFAULT_PORT, port_name="http_ipv6", serial={"radio": "/dev/null"}),
+                ),
+            ]
+        )
+        _check_peer_ports(
+            [
+                ("/vehicle/Companion", comp_v6),
+                (
+                    "/vehicle/Radio",
+                    SerialBridge(port=DEFAULT_PORT, port_name="http_ipv4", serial={"radio": "/dev/null"}),
+                ),
+            ]
+        )
 
     # On IPv4-only hosts without dual-stack IPv6 sockets, Companion emits no bogus dual-stack reservation.
     with monkeypatch.context() as mp:

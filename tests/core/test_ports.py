@@ -291,6 +291,34 @@ def test_session_runner_rejects_duplicate_live_ports_while_allowing_missing_supp
         with pytest.raises(ValueError, match=r"tcp 5890.*conflicts"):
             _ = runner.ports
 
+    # A later peer's missing entry never erases a sibling peer's live entry before endpoint overlap checks.
+    conflict_masked = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _Peer("peer_a", {"link_a": {"protocol": "tcp", "host": "0.0.0.0", "port": 5900}}),
+            _Peer("peer_b", {"link_b": {"protocol": "tcp", "host": "0.0.0.0", "port": 5900}}),
+            _Peer("fake_suppressor", PortMap(missing={"link_a": "suppressed by fake"})),
+        ],
+    )
+    with pytest.raises(ValueError, match=r"port 'link_b' \(tcp 5900\) on peer_b conflicts with 'link_a' on peer_a"):
+        _ = conflict_masked.ports
+
+    # A sibling peer's missing entry also leaves a non-conflicting peer's live entry intact in either order.
+    live_peer = _Peer("peer_a", {"link_a": {"protocol": "tcp", "host": "0.0.0.0", "port": 5905}})
+    sibling_missing = _Peer("fake_suppressor", PortMap(missing={"link_a": "suppressed by fake"}))
+    for ordered_peers in ([live_peer, sibling_missing], [sibling_missing, live_peer]):
+        runner = SessionRunner(
+            clock=_Clock(),
+            physics=_Physics(),
+            sensors=[],
+            controllers=[_Ctrl()],
+            peers=ordered_peers,
+        )
+        assert runner.ports["link_a"]["port"] == 5905
+
 
 def test_setup_port_proxies_canonicalizes_localhost_and_star_hosts(monkeypatch):
     """``_setup_port_proxies`` canonicalizes ``localhost`` to ``127.0.0.1`` and ``*`` to ``0.0.0.0``."""
@@ -370,6 +398,101 @@ def test_setup_port_proxies_canonicalizes_localhost_and_star_hosts(monkeypatch):
         ("port-proxy-local_link", ("127.0.0.1", 5910), ("127.0.0.1", 0)),
         ("port-proxy-wild_link", ("127.0.0.1", 5911), ("0.0.0.0", 0)),
     ]
+
+
+def test_setup_port_proxies_wraps_mixed_family_udp_push_peer_host_as_run_error():
+    """Mixed IPv4/IPv6 ``peer_host`` on a UDP push link raises ``RunError`` naming the link on setup and update."""
+    import socket
+
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.loop import SessionRunner
+    from nexus_uav._src.core.schema import SimTime
+
+    class _Clock:
+        dt = 0.004
+
+        def now(self):
+            return SimTime()
+
+        def advance(self):
+            return SimTime()
+
+        def throttle(self):
+            pass
+
+    class _Physics:
+        def reset(self):
+            return {}
+
+        def stages(self):
+            return [Stage("clear", "device", lambda t: None), Stage("step", "device", lambda t: None)]
+
+    class _Ctrl(Component):
+        def stages(self):
+            return [Stage("exchange", "host", lambda t: True)]
+
+    class _MutablePeer:
+        def __init__(self, name: str, entry: dict):
+            self.name, self.entry = name, entry
+
+        def ports(self):
+            return {self.name: self.entry}
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def alive(self):
+            return True
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("0.0.0.0", 0))
+        udp_port = int(probe.getsockname()[1])
+
+    # Setup fails with RunError naming the link on mixed IPv4 host + IPv6 peer_host.
+    setup_runner = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _MutablePeer(
+                "mixed_push",
+                {"protocol": "udp", "host": "0.0.0.0", "port": udp_port, "direction": "push", "peer_host": "::1"},
+            )
+        ],
+    )
+    try:
+        with pytest.raises(RunError, match=r"cannot proxy link 'mixed_push'"):
+            setup_runner._setup_port_proxies()
+    finally:
+        setup_runner._teardown()
+
+    # Live peer_host reconciliation also wraps a mixed-family update into RunError naming the link.
+    dyn_peer = _MutablePeer("dyn_push", {"protocol": "udp", "host": "0.0.0.0", "port": udp_port, "direction": "push"})
+    update_runner = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[dyn_peer],
+    )
+    try:
+        update_runner._setup_port_proxies()
+        dyn_peer.entry = {
+            "protocol": "udp",
+            "host": "0.0.0.0",
+            "port": udp_port,
+            "direction": "push",
+            "peer_host": "::1",
+        }
+        with pytest.raises(RunError, match=r"cannot restrict link 'dyn_push'"):
+            update_runner._setup_port_proxies()
+    finally:
+        update_runner._teardown()
 
 
 def test_gimbal_and_xrce_agent_reserved_ports_block_conflicting_peers(tmp_path):

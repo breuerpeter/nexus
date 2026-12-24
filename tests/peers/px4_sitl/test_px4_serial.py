@@ -165,16 +165,17 @@ class _Companion:
     component messages never skew the autopilot heartbeat count.
     """
 
-    def __init__(self, path: str, *, system_id: int | None = None):
+    def __init__(self, path: str, *, system_id: int | None = None, src_system: int = 1, src_component: int = 191):
         self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
         tty.setraw(self.fd)
         self._system_id = system_id
         self.heartbeat = None
         self.heartbeats = 0
+        self.seen_systems: set[int] = set()
         self.params: dict[str, int] = {}
         self._lock = threading.Lock()
         self._mav = mavutil.mavlink.MAVLink(
-            os.fdopen(self.fd, "wb", buffering=0, closefd=False), srcSystem=1, srcComponent=191
+            os.fdopen(self.fd, "wb", buffering=0, closefd=False), srcSystem=src_system, srcComponent=src_component
         )
         self._parser = mavutil.mavlink.MAVLink(None)
         self._parser.robust_parsing = True
@@ -231,6 +232,8 @@ class _Companion:
                 return
             for msg in messages:
                 kind = msg.get_type()
+                with self._lock:
+                    self.seen_systems.add(msg.get_srcSystem())
                 if kind == "HEARTBEAT" and self._from_autopilot(msg):
                     if self.heartbeat is None:
                         self.heartbeat = msg
@@ -417,3 +420,87 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
     assert "remote port 14550" not in console
     assert f"mode: OnboardLowBandwidth, data rate: 50000 B/s on {devices[1]} @ 3000000B" in console
     assert f"mode: Minimal, data rate: 20000 B/s on {devices[2]} @ 3000000B" in console
+
+
+@pytest.mark.px4_sitl
+@_NEEDS_TREE
+def test_serial_slot_zero_with_noforward_isolates_traffic_from_companion_slot_one(tmp_path, isolated_px4_store):
+    """Slot 0 (`Radio=0:noforward`) runs on `MAV_0_MODE`/`MAV_0_RATE`, exchanges MAVLink directly with PX4, and
+    keeps traffic isolated from `Companion=1` on real PX4 SITL.
+    """
+    peers = sv.radio()
+    px4_spy = _spy_px4_peer()
+    px4_prim = sv.prim(
+        "Px4Sitl",
+        "NexusPx4SitlAPI",
+        'string nexus:airframe = "astro_max"\n'
+        'string[] nexus:serialSlots = ["Radio=0:noforward", "Companion=1"]\n'
+        'string[] nexus:params = ["MAV_0_MODE=0", "MAV_0_RATE=57600", "MAV_1_MODE=11", "MAV_1_RATE=50000"]',
+        kind="Scope",
+    )
+    root = (
+        px4_prim
+        + sv.companion("Radio", name="Radio", autopilot=sv.PX4_PRIM)
+        + sv.companion("Companion", name="Companion", autopilot=sv.PX4_PRIM)
+    )
+    path = sv.vehicle(tmp_path, _sensors(), root=root, px4=False)
+
+    offboard_connected = False
+    mav_0_rate = None
+    radio_seen: set[int] = set()
+    companion_seen: set[int] = set()
+    console = ""
+    registry = nx.Registry({"NexusPx4SitlAPI": px4_spy, "StandInPeerAPI": peers})
+    with nx.Sim(path, scene=sv.SCENE, registry=registry, clean=True) as sim:
+        sim.start(timeout=120.0)
+        system_id = sim.ports["offboard"]["system_id"]
+        by_name = {built["greeting"]: built["serial"]["autopilot"] for built in peers.built}
+        radio = _Companion(by_name["Radio"], system_id=system_id, src_system=42, src_component=191)
+        companion = _Companion(by_name["Companion"], system_id=system_id, src_system=43, src_component=191)
+        try:
+            with OffboardClient.connect(sim, 10.0) as client:
+                offboard_connected = client.connected
+                sim.wait_until(
+                    lambda: radio.heartbeat is not None and companion.heartbeat is not None,
+                    sim_timeout=10.0,
+                )
+            # Send distinct non-autopilot heartbeats on both links; :noforward blocks cross-link forwarding.
+            radio.params.pop("MAV_0_RATE", None)
+            radio.request_param("MAV_0_RATE", target_system=system_id)
+            radio.send_heartbeat()
+            companion.send_heartbeat()
+            last_req = sim.time
+
+            def param_replied() -> bool:
+                nonlocal last_req
+                if "MAV_0_RATE" in radio.params:
+                    return True
+                if sim.time - last_req >= 0.5:
+                    last_req = sim.time
+                    radio.request_param("MAV_0_RATE", target_system=system_id)
+                    radio.send_heartbeat()
+                    companion.send_heartbeat()
+                return False
+
+            sim.wait_until(param_replied, sim_timeout=10.0)
+            # Run a brief sim window so any forwarded packet would arrive before sampling seen_systems.
+            stop_t = sim.time + 1.0
+            sim.wait_until(lambda: sim.time >= stop_t, sim_timeout=5.0)
+            mav_0_rate = radio.params.get("MAV_0_RATE")
+            with radio._lock:
+                radio_seen = set(radio.seen_systems)
+            with companion._lock:
+                companion_seen = set(companion.seen_systems)
+        finally:
+            radio.close()
+            companion.close()
+        console = Path(sim.artifacts()["px4_log"]).read_text(errors="replace")
+        devices = _expected_serial_devices(*px4_spy.seen[0], {0: "Radio", 1: "Companion"})
+
+    assert (radio.error, companion.error) == (None, None)
+    assert offboard_connected
+    assert mav_0_rate == 57600
+    assert 42 not in companion_seen and 43 not in radio_seen
+    assert "remote port 14550" not in console
+    assert f"mode: Normal, data rate: 57600 B/s on {devices[0]} @ 3000000B" in console
+    assert f"mode: OnboardLowBandwidth, data rate: 50000 B/s on {devices[1]} @ 3000000B" in console
