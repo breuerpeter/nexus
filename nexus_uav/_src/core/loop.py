@@ -549,6 +549,7 @@ class SessionRunner:
             finally:
                 self._forward_frames(suppress_errors=failed)
             self.engine.capture()
+            self._warm_up(tick.state)
             for c in waiting:
                 c.connect(self._links_for(c))
                 self._connected.append(c)
@@ -647,7 +648,7 @@ class SessionRunner:
         said = [f"\n{_peer_name(peer)}: {line}" for peer in self.peers for line in getattr(peer, "errors", list)()]
         return ("; see " + ", ".join(files) if files else "") + "".join(said)
 
-    def _check_peers_alive(self, names: str | None = None, *, confirm: bool = False) -> None:
+    def _check_peers_alive(self, names: str | None = None, *, confirm: bool = False, when: str | None = None) -> None:
         """Fail the run at once when a peer the run started has exited or lost monitoring, during setup or mid-run.
 
         With ``confirm=True``, calls ``confirm_alive()`` on peers that define it so container watchers perform one
@@ -664,15 +665,46 @@ class SessionRunner:
                 failed.append(peer)
         if not failed:
             return
-        when = f"while {names} waited on it" if names else "mid-run"
+        phase = when if when is not None else (f"while {names} waited on it" if names else "mid-run")
         lost = [_peer_name(peer) for peer in failed if getattr(peer, "lost_reason", None)]
         exited = [_peer_name(peer) for peer in failed if not getattr(peer, "lost_reason", None)]
         parts = []
         if exited:
-            parts.append(f"{' and '.join(exited)} exited {when}")
+            parts.append(f"{' and '.join(exited)} exited {phase}")
         if lost:
-            parts.append(f"monitoring lost for {' and '.join(lost)} {when}")
+            parts.append(f"monitoring lost for {' and '.join(lost)} {phase}")
         raise RunError(f"{'; '.join(parts)}{self._peer_report()}")
+
+    def _warm_up(self, state) -> None:
+        """Warm up links and peers that expose a ``warm_up`` hook before waiting components connect.
+
+        Runs after non-waiting components connect (so every render product exists) and after graph capture,
+        while waiting peers haven't yet entered lockstep. Checks peer liveness before invoking any hook so an
+        already-exited peer fails promptly, and wraps ordinary hook errors in :class:`RunError`.
+        """
+        seen: set[int] = set()
+        hooks: list[tuple[str, Any]] = []
+        for name, target in (
+            *((k, v) for k, v in self.links.items()),
+            *((_peer_name(peer), peer) for peer in self.peers),
+        ):
+            tid = id(target)
+            if tid in seen:
+                continue
+            seen.add(tid)
+            warm_up = getattr(target, "warm_up", None)
+            if callable(warm_up):
+                hooks.append((name, warm_up))
+        if not hooks:
+            return
+        self._check_peers_alive(confirm=True, when="before warm-up")
+        for name, warm_up in hooks:
+            try:
+                warm_up(state)
+            except RunError:
+                raise
+            except Exception as exc:
+                raise RunError(f"{name} failed during warm-up: {exc}{self._peer_report()}") from exc
 
     def _links_for(self, component) -> dict:
         """The link of each peer `component` requires, by the peer's name, which its ``connect`` takes.
