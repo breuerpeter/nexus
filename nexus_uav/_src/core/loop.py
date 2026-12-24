@@ -290,7 +290,9 @@ class SessionRunner:
         self._free_peers = [_peer_name(peer) for peer in self.peers if getattr(peer, "clock", None) == "free"]
         self._pace_warned = False
         self.on_tick = on_tick
+        self.on_teardown_start: Callable[[], None] | None = None
         self._stop = False
+        self._terminal = False
         self._ticks_iter = None
         self._ended = False  # set once the run completes, fails, or closes so step() never restarts it
         self.preroll_timeout = preroll_timeout
@@ -565,6 +567,8 @@ class SessionRunner:
                 self._forward_frames()
             self._setup_port_proxies()
             self._attach(tick, waiting)
+            if self._stop:
+                return
             if waiting:
                 self._setup_port_proxies()
             yield from self._loop(tick, waiting)
@@ -581,6 +585,11 @@ class SessionRunner:
         that lands meanwhile held until the file closes, then close each connected component in reverse
         connect order and stop each peer separately through one ``ExitStack``.
         """
+        if self.on_teardown_start is not None:
+            try:
+                self.on_teardown_start()
+            except Exception as exc:
+                logger.warning(f"on_teardown_start callback failed ({exc})")
         connected = list(self._connected)
         self._connected = []
         proxies = list(self._port_proxies.values())
@@ -1079,6 +1088,8 @@ class SessionRunner:
         polls = self.engine.poll_stages(waiting)
         deadline = time.monotonic() + self.preroll_timeout
         while not all(c.attached for c in waiting):
+            if self._stop:
+                return
             if time.monotonic() > deadline:
                 if self.peers:
                     self._check_peers_alive(names, confirm=True)
@@ -1109,6 +1120,7 @@ class SessionRunner:
                 or stopped answering after it.
         """
         count = 0
+        self._terminal = False
         t0 = time.monotonic()  # for the end-to-end RTF, sim-time advanced / wall-time, of the live run
         # Steady-state window: the RTF measurement starts here so it excludes lazy kernel compilation and
         # the initial settle.
@@ -1161,9 +1173,12 @@ class SessionRunner:
                 prof.mark("log")
                 prof.tick_end()
                 terminal = tick.done or (self.max_steps is not None and count >= self.max_steps)
+                self._terminal = terminal
                 if prerolling:
                     names = " and ".join(_label(c) for c in waiting)
                     if not outcome.answered:
+                        if self._stop:
+                            break
                         if time.monotonic() > deadline:
                             if self.peers:
                                 self._check_peers_alive(names, confirm=True)
