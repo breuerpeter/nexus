@@ -390,11 +390,13 @@ def test_a_lidar_child_mesh_keeps_its_authored_pose_on_the_render_stage(tmp_path
         cam_ref, err_r = _fly(veh_ref, "vehicle/sensors/topcam/camera", 1, scene=room, fall_from=(0.0, 0.0, 2.0))
         assert cam_lidar and cam_ref, f"{tag}: cam_lidar={err_l!r} cam_ref={err_r!r}"
         # Confirm the lit camera actually captures the red housing at frame center, then compare that center crop.
+        # Pre-connect warm-up settles three initial-pose frames in the closed room, leaving R-B > 20 across ~33
+        # cube pixels compared to 0 across every gray background pixel.
         ref_center = cam_ref[0][1].pixels[18:30, 26:38, :3].astype(np.float32)
         lidar_center = cam_lidar[0][1].pixels[18:30, 26:38, :3].astype(np.float32)
-        ref_red = (ref_center[:, :, 0] - ref_center[:, :, 2]) > 40.0
-        lidar_red = (lidar_center[:, :, 0] - lidar_center[:, :, 2]) > 40.0
-        assert int(ref_red.sum()) >= 16, f"{tag}: reference frame center does not show the red housing"
-        assert int(lidar_red.sum()) >= 16, f"{tag}: lidar frame center lost the red housing"
+        ref_red = (ref_center[:, :, 0] - ref_center[:, :, 2]) > 20.0
+        lidar_red = (lidar_center[:, :, 0] - lidar_center[:, :, 2]) > 20.0
+        assert int(ref_red.sum()) >= 24, f"{tag}: reference frame center does not show the red housing"
+        assert int(lidar_red.sum()) >= 24, f"{tag}: lidar frame center lost the red housing"
         assert float(np.abs(lidar_center - ref_center).mean()) <= 3.0
         assert _difference(cam_lidar[0][1], cam_ref[0][1]) <= 3.0
