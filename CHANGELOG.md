@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.1](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.20.0...nexus-uav-v0.20.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **companion:** fall back to -vsync passthrough on FFmpeg &lt; 5.1 ([#546](https://github.com/breuerpeter/nexus/issues/546)) ([9f15843](https://github.com/breuerpeter/nexus/commit/9f15843552c1696d53126bec3359867aa76a4b0a))
+
 ## [0.20.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.19.0...nexus-uav-v0.20.0) (2026-12-24)
 
 
