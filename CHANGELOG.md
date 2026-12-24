@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.19.0...nexus-uav-v0.20.0) (2026-12-24)
+
+
+### Features
+
+* **px4:** support slot 0 (MAV_0) in nexus:serialSlots and fold [#541](https://github.com/breuerpeter/nexus/issues/541)/[#543](https://github.com/breuerpeter/nexus/issues/543) polish ([#544](https://github.com/breuerpeter/nexus/issues/544)) ([6aec6d7](https://github.com/breuerpeter/nexus/commit/6aec6d7ef33111f8cb0b6ac78c425f838e163845))
+
 ## [0.19.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.18.0...nexus-uav-v0.19.0) (2026-12-24)
 
 
