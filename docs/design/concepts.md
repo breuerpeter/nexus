@@ -87,8 +87,9 @@ and the first tick is step one. Every row a tick records describes the state at 
 The ring without the clock's stage and the physics substeps. The loop runs it once over the settled
 state at sim time zero, ahead of any capture. It records the first row, and the first tick's step applies
 the controls it computes. A sensor's host stage stays out, and so does each host stage of a component
-that waits on a [peer](#peer). While that peer boots, the loop holds the clock until the peer dials in,
-then runs ordinary ticks until its first answer.
+that waits on a [peer](#peer). After graph capture, the loop calls any optional `warm_up(state)` hook on
+its links and peers against that settled state, before waiting components connect. While a waiting peer
+boots, the loop holds the clock until the peer dials in, then runs ordinary ticks until its first answer.
 
 ### Stage
 
@@ -225,9 +226,11 @@ its `take`.
 The stage and the renderer a run draws its RTX sensors with, in the loop's process. An ovstage stage
 holds the run's scene and vehicle files, and an ovrtx renderer draws it. It runs in no process of its
 own, so it's no peer. The RTX sensors' class requires it by the name `ovrtx`. The build makes it once
-per run, as it makes a required peer, and the loop hands it to each sensor at `connect`. At a tick where
-a sensor is due, it poses the model's bodies, steps the renderer once, and hands each due sensor its
-output.
+per run, as it makes a required peer, and the loop hands it to each sensor at `connect`. After graph
+capture and before waiting components connect, the loop calls its `warm_up(state)` hook against the
+settled initial state so shaders, textures, and `ovnewton` kernels compile before lockstep starts. At a
+tick where a sensor is due, it poses the model's bodies, steps the renderer once, and hands each due
+sensor its output.
 
 ### Port map
 

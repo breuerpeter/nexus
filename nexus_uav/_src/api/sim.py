@@ -290,7 +290,8 @@ class Sim:
         """Drive the run's setup, returning once the first control tick has completed.
 
         One step: the loop's first ``step()`` runs physics reset, the start, which records the
-        row at sim time zero, and the graph capture, ``controller.connect()``, which binds the HIL port
+        row at sim time zero, graph capture, peer and link warm-up (such as compiling render-stage
+        shaders and textures against the settled state), ``controller.connect()``, which binds the HIL port
         PX4 dials, the wait for the peer to dial in, and the preroll ticks while it boots, then flies one tick.
         So for a PX4 sim this is the "lockstep is up" verb, and it returns with a row recorded for every
         tick so far and the captured graph replayed.
@@ -301,7 +302,8 @@ class Sim:
         Args:
             timeout: Override the assembly's ``preroll_timeout``: seconds to wait for the peer
                 to establish lockstep, 30 s by default. ``None`` keeps it. This is where the
-                unbounded time is: physics reset and the render stage's start have bounds of their own.
+                unbounded time is: physics reset, the render stage's start, and peer or link warm-up
+                (which can take minutes on a cold shader cache) run before this wait.
 
         Raises:
             RuntimeError: Called outside the ``Sim`` context manager, or the run ended during
