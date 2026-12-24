@@ -21,6 +21,7 @@ import socket
 import threading
 import tty
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 from nexus_uav._src.core.errors import MissingExtraError
 
@@ -91,7 +92,7 @@ class Px4Fake:
         serial_slots: Sequence[str] = (),
         params: Sequence[str] = (),
         has_battery: bool = False,
-        **run,
+        **run: Any,
     ) -> None:
         self.instance = instance
         self.serial_slots = bind_serial_slots(serial, serial_slots)
