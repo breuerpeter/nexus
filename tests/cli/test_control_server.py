@@ -199,11 +199,14 @@ def test_status_ports_and_http_validation(caplog):
             b'{"path":"g","mode":"set","value":true}',
             b'{"path":"g","mode":"set","value":{"a":1.0}}',
             b'{"path":"telem","mode":"degrade","delay_ms":true}',
+            b'{"path":"telem","mode":"degrade","delay_ms":' + str(10**400).encode() + b"}",
+            b'{"path":"g","mode":"offset","bias":{"alt":' + str(10**400).encode() + b"}}",
             b'{"path":"telem","mode":"degrade","loss":"0.1"}',
             b'{"path":"telem","mode":"degrade","rate_kbps":[10]}',
             b"[" * 2000 + b"]" * 2000,
         ):
-            assert _inject(server.port, bad) == 400
+            code, body, _ = _req(server.port, "POST", "/inject", body=bad, default_json_ctype=True)
+            assert code == 400 and "error" in body
         assert _inject(server.port, valid, headers={"Content-Type": "application/json; charset=utf-8"}) == 504
 
         server.mark_stopping()
@@ -286,6 +289,52 @@ def test_in_flight_inject_timeout_and_stop_wakeup():
         server.drain(_RuntimeErrorSim())
         client.join(timeout=2.0)
         assert got3 == [500]
+
+    # Case 4: drain() defers a request appended during sim.inject() to the next call so writers can't starve the loop.
+    calls: list[tuple[str, str]] = []
+    got_second: list[int] = []
+    second_thread: list[threading.Thread] = []
+
+    with ControlServer(port=0, inject_timeout=5.0) as server:
+        server.mark_running(ports={}, sim_time=0.01, steps=1)
+
+        class _EnqueueDuringInjectSim:
+            def inject(self, path: str, mode: str, **_kw) -> None:
+                calls.append((path, mode))
+                if path == "first":
+                    t = threading.Thread(
+                        target=lambda: got_second.append(_inject(server.port, {"path": "second", "mode": "off"})),
+                        daemon=True,
+                    )
+                    second_thread.append(t)
+                    t.start()
+                    deadline = time.monotonic() + 2.0
+                    while not server._pending and time.monotonic() < deadline:
+                        time.sleep(0.002)
+                    assert len(server._pending) == 1
+
+        got_first: list[int] = []
+        first_thread = threading.Thread(
+            target=lambda: got_first.append(_inject(server.port, {"path": "first", "mode": "off"})),
+            daemon=True,
+        )
+        first_thread.start()
+        deadline = time.monotonic() + 2.0
+        while not server._pending and time.monotonic() < deadline:
+            time.sleep(0.002)
+
+        sim_stub = _EnqueueDuringInjectSim()
+        server.drain(sim_stub)
+        first_thread.join(timeout=2.0)
+        assert got_first == [200]
+        assert calls == [("first", "off")]
+        assert len(server._pending) == 1 and got_second == []
+
+        server.drain(sim_stub)
+        second_thread[0].join(timeout=2.0)
+        assert got_second == [200]
+        assert calls == [("first", "off"), ("second", "off")]
+        assert not server._pending
 
 
 def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch):

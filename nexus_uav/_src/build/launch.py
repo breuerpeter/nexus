@@ -395,7 +395,7 @@ def build_from_launch(
             # Required peers start before declared peers so render stages populate before declared peers launch.
             for peer in needed.values():
                 _start(peer, started)
-            # A declared peer starts here, before the assembly: PX4's start builds PX4 incrementally, which must
+            # A declared peer starts here, before Loop construction: PX4's start builds PX4 incrementally, which must
             # stay outside the sim's preroll window, GH #39.
             for peer in made:
                 _start(peer, started)

@@ -441,15 +441,14 @@ def test_serial_slots_stay_stable_across_layer_stacking_and_peer_deactivation(da
     assert len({m["Source"] for m in stacked_mounts}) == 2
 
 
-def test_two_serial_lines_without_serial_slots_fail_on_both_px4_sitl_and_px4_fake(tree, tmp_path, open_pty):
-    """Two serial lines require explicit `nexus:serialSlots` so build-time validation matches across `Px4Sitl` and
-    `Px4Fake`.
-    """
-    p1, p2 = open_pty(), open_pty()
-    with pytest.raises(ValueError, match=r"nexus:serialSlots"):
-        _peer(tree, tmp_path, serial={"Companion": p1, "Radio": p2})
-    with pytest.raises(ValueError, match=r"nexus:serialSlots"):
-        Px4Fake(instance=0, serial={"Companion": p1, "Radio": p2})
+def test_two_or_three_serial_lines_without_serial_slots_fail_on_both_px4_sitl_and_px4_fake(tree, tmp_path, open_pty):
+    """Two or three serial lines require explicit `nexus:serialSlots` on both `Px4Sitl` and `Px4Fake`."""
+    p1, p2, p3 = open_pty(), open_pty(), open_pty()
+    for serial in ({"Companion": p1, "Radio": p2}, {"Aux": p3, "Companion": p1, "Radio": p2}):
+        with pytest.raises(ValueError, match=r"nexus:serialSlots"):
+            _peer(tree, tmp_path, serial=serial)
+        with pytest.raises(ValueError, match=r"nexus:serialSlots"):
+            Px4Fake(instance=0, serial=serial)
 
 
 @pytest.mark.parametrize(
@@ -457,17 +456,21 @@ def test_two_serial_lines_without_serial_slots_fail_on_both_px4_sitl_and_px4_fak
     [
         (("Companion",), ["Companion"], r"NAME=SLOT"),
         (("Companion",), ["=1"], r"NAME=SLOT"),
-        (("Companion",), ["Companion=0"], r"1 or 2"),
-        (("Companion",), ["Companion=3"], r"1 or 2"),
-        (("Radio",), ["Radio=3:noforward"], r"1 or 2"),
+        (("Companion",), ["Companion=-1"], r"0, 1, or 2"),
+        (("Companion",), ["Companion=3"], r"0, 1, or 2"),
+        (("Radio",), ["Radio=-1:noforward"], r"0, 1, or 2"),
+        (("Radio",), ["Radio=3:noforward"], r"0, 1, or 2"),
         (("Radio",), ["Radio=2:bad"], r"noforward"),
         (("Radio",), ["Radio=2:"], r"noforward"),
         (("Radio",), ["Radio=2:noforward:extra"], r"noforward"),
         (("Companion",), ["Companion=1", "Companion=2"], r"duplicate"),
+        (("Companion", "Radio"), ["Companion=0", "Radio=0"], r"slot 0"),
+        (("Companion", "Radio"), ["Companion=0", "Radio=0:noforward"], r"slot 0"),
         (("Companion", "Radio"), ["Companion=1", "Radio=1"], r"slot 1"),
         (("Companion", "Radio"), ["Companion=1", "Radio=1:noforward"], r"slot 1"),
         (("Companion", "Radio"), ["Companion=1"], r"Radio"),
-        ((), ["Companion=3"], r"1 or 2"),
+        ((), ["Companion=3"], r"0, 1, or 2"),
+        ((), ["Companion=-1"], r"0, 1, or 2"),
         ((), ["Radio=2:bogus"], r"noforward"),
     ],
 )
@@ -480,6 +483,104 @@ def test_invalid_serial_slots_fail_on_both_px4_sitl_and_px4_fake(
         _peer(tree, tmp_path, serial=serial, serial_slots=slots)
     with pytest.raises(ValueError, match=pattern):
         Px4Fake(instance=0, serial=serial, serial_slots=slots)
+
+
+def test_serial_slot_zero_and_three_wired_peers_on_docker_and_native(daemon, tree, tmp_path, open_pty):
+    """Slot 0 (`MAV_0`) binds cleanly with or without `:noforward`, supports up to three wired peers, and preserves
+    the single-peer default of slot 1.
+    """
+    from nexus_uav._src.peers.px4_sitl import SERIAL_SLOTS, SerialSlot, bind_serial_slots
+
+    assert SERIAL_SLOTS == (0, 1, 2)
+    post = _post(tree, tmp_path)
+    filtered = post.with_name("px4-rc.mavlink")
+    build_dir = tree / "build" / "px4_sitl_default"
+    radio_pty, companion_pty, aux_pty = open_pty(), open_pty(), open_pty()
+
+    # Single wired peer with empty serial_slots still defaults to slot 1 with forwarding on.
+    assert bind_serial_slots({"Companion": companion_pty}) == {1: SerialSlot("Companion", companion_pty, True)}
+    assert bind_serial_slots({"Radio": radio_pty}, ["Radio=0"]) == {0: SerialSlot("Radio", radio_pty, True)}
+    assert bind_serial_slots({"Radio": radio_pty}, ["Radio=0:noforward"]) == {0: SerialSlot("Radio", radio_pty, False)}
+    assert bind_serial_slots(
+        {"Companion": companion_pty, "Radio": radio_pty}, ["Radio=0:noforward", "Companion=1"]
+    ) == {
+        0: SerialSlot("Radio", radio_pty, False),
+        1: SerialSlot("Companion", companion_pty, True),
+    }
+    assert bind_serial_slots(
+        {"Aux": aux_pty, "Companion": companion_pty, "Radio": radio_pty},
+        ["Aux=2", "Companion=1", "Radio=0:noforward"],
+    ) == {
+        0: SerialSlot("Radio", radio_pty, False),
+        1: SerialSlot("Companion", companion_pty, True),
+        2: SerialSlot("Aux", aux_pty, True),
+    }
+    # The helper skips inactive or unwired entries (including slot 0) while wired peers keep their slots.
+    assert bind_serial_slots({"Companion": companion_pty}, ["Radio=0:noforward", "Companion=1"]) == {
+        1: SerialSlot("Companion", companion_pty, True)
+    }
+
+    # Slot 0 with :noforward renders MAV_0_MODE/MAV_0_RATE without -f and strips UDP 14550 on both backends.
+    _peer(tree, tmp_path, serial={"Radio": radio_pty}, serial_slots=["Radio=0:noforward"]).start()
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_0_MODE -r p:MAV_0_RATE -x",
+    ]
+    assert "mavlink start -x -u $udp_gcs_port_local" not in filtered.read_text()
+    _, native_slot0, _ = _peer(
+        tree, tmp_path / "nat_slot0", serial={"Radio": radio_pty}, serial_slots=["Radio=0:noforward"], backend="native"
+    )._stage_native(build_dir)
+    assert (native_slot0 / "init.d-posix/airframes/80000_none_astro_max.post").read_text().splitlines() == [
+        f"mavlink start -d {radio_pty} -b 3000000 -m p:MAV_0_MODE -r p:MAV_0_RATE -x",
+    ]
+
+    # Radio on slot 0 (:noforward) plus Companion on slot 1 on both Docker and native backends.
+    _peer(
+        tree,
+        tmp_path,
+        serial={"Companion": companion_pty, "Radio": radio_pty},
+        serial_slots=["Radio=0:noforward", "Companion=1"],
+    ).start()
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_0_MODE -r p:MAV_0_RATE -x",
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+    ]
+    _, native_pair, _ = _peer(
+        tree,
+        tmp_path / "nat_slot01",
+        serial={"Companion": companion_pty, "Radio": radio_pty},
+        serial_slots=["Radio=0:noforward", "Companion=1"],
+        backend="native",
+    )._stage_native(build_dir)
+    assert (native_pair / "init.d-posix/airframes/80000_none_astro_max.post").read_text().splitlines() == [
+        f"mavlink start -d {radio_pty} -b 3000000 -m p:MAV_0_MODE -r p:MAV_0_RATE -x",
+        f"mavlink start -d {companion_pty} -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+    ]
+
+    # Three wired peers across slots 0, 1, and 2 on Docker, native, and Px4Fake.
+    three_serial = {"Aux": aux_pty, "Companion": companion_pty, "Radio": radio_pty}
+    three_slots = ["Radio=0:noforward", "Companion=1", "Aux=2"]
+    _peer(tree, tmp_path, serial=three_serial, serial_slots=three_slots).start()
+    assert post.read_text().splitlines() == [
+        "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_0_MODE -r p:MAV_0_RATE -x",
+        "mavlink start -d /dev/serial/Companion -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        "mavlink start -d /dev/serial/Aux -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
+    ]
+    _, native_three, _ = _peer(
+        tree, tmp_path / "nat_three", serial=three_serial, serial_slots=three_slots, backend="native"
+    )._stage_native(build_dir)
+    assert (native_three / "init.d-posix/airframes/80000_none_astro_max.post").read_text().splitlines() == [
+        f"mavlink start -d {radio_pty} -b 3000000 -m p:MAV_0_MODE -r p:MAV_0_RATE -x",
+        f"mavlink start -d {companion_pty} -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
+        f"mavlink start -d {aux_pty} -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
+    ]
+    fake = Px4Fake(
+        instance=0,
+        serial=three_serial,
+        serial_slots=three_slots,
+        params=["MAV_0_MODE=0", "MAV_0_RATE=57600"],
+    )
+    assert list(fake.serial_slots) == [0, 1, 2]
+    assert fake.params == {"MAV_0_MODE": "0", "MAV_0_RATE": "57600"}
 
 
 def test_serial_slots_noforward_omits_forwarding_flag_on_docker_and_native(daemon, tree, tmp_path, open_pty):
@@ -540,21 +641,28 @@ def test_serial_slots_noforward_omits_forwarding_flag_on_docker_and_native(daemo
     ]
 
 
-def test_a_third_serial_line_fails_the_peer_naming_the_lines(tree, tmp_path, pty):
-    """PX4 has a mode and a rate parameter for two serial lines, so a third fails as the build makes the peer.
+def test_a_fourth_serial_line_fails_the_peer_naming_the_lines(tree, tmp_path, pty):
+    """PX4 has a mode and a rate parameter for three serial lines, so a fourth fails as the build makes the peer.
 
-    Given the serial lines `A`, `B` and `C`, when the build makes `Px4Sitl` or `Px4Fake`, then each raises a
-    `ValueError` that names the three lines and `MAV_1 and MAV_2`.
+    Given the serial lines `A`, `B`, `C`, and `D`, when the build makes `Px4Sitl` or `Px4Fake`, then each raises a
+    `ValueError` that names the four lines and `MAV_0, MAV_1, and MAV_2`.
     """
-    with pytest.raises(ValueError, match=r"A, B, C.*MAV_1 and MAV_2"):
-        _peer(tree, tmp_path, serial={"A": pty, "B": pty, "C": pty})
-    with pytest.raises(ValueError, match=r"A, B, C.*MAV_1 and MAV_2"):
-        Px4Fake(instance=0, serial={"A": pty, "B": pty, "C": pty})
+    four = {"A": pty, "B": pty, "C": pty, "D": pty}
+    with pytest.raises(ValueError, match=r"A, B, C, D.*MAV_0, MAV_1, and MAV_2"):
+        _peer(tree, tmp_path, serial=four)
+    with pytest.raises(ValueError, match=r"A, B, C, D.*MAV_0, MAV_1, and MAV_2"):
+        Px4Fake(instance=0, serial=four)
 
 
 @pytest.mark.parametrize(
     "entry",
     [
+        "MAV_0_MODE=99",
+        "MAV_0_MODE=-1",
+        "MAV_0_MODE=2.5",
+        "MAV_0_RATE=-5",
+        "MAV_0_RATE=10000001",
+        "MAV_0_RATE=100.5",
         "MAV_1_MODE=99",
         "MAV_2_MODE=-1",
         "MAV_1_MODE=2.5",
@@ -564,8 +672,8 @@ def test_a_third_serial_line_fails_the_peer_naming_the_lines(tree, tmp_path, pty
     ],
 )
 def test_invalid_mav_mode_or_rate_params_fail_on_both_px4_sitl_and_px4_fake(tree, tmp_path, entry):
-    """Out-of-range or non-integer `MAV_1` and `MAV_2` mode and rate parameters fail at build time on both `Px4Sitl`
-    and `Px4Fake`.
+    """Out-of-range or non-integer `MAV_0`, `MAV_1`, and `MAV_2` mode and rate parameters fail at build time on both
+    `Px4Sitl` and `Px4Fake`.
     """
     with pytest.raises(ValueError, match=entry.split("=")[0]):
         _peer(tree, tmp_path, params=[entry])
@@ -1075,16 +1183,30 @@ def test_replay_and_parse_params_normalize_integral_floats_and_reject_fractions(
     from nexus_uav._src.peers.px4_sitl import parse_params
     from nexus_uav._src.peers.px4_sitl.replay import log_params
 
-    assert parse_params(["MAV_1_MODE=2.0", "MAV_1_RATE=150000.0"]) == {
+    assert parse_params(["MAV_0_MODE=0.0", "MAV_0_RATE=57600.0", "MAV_1_MODE=2.0", "MAV_1_RATE=150000.0"]) == {
+        "MAV_0_MODE": "0",
+        "MAV_0_RATE": "57600",
         "MAV_1_MODE": "2",
         "MAV_1_RATE": "150000",
     }
+    assert parse_params(["MAV_0_MODE=14", "MAV_0_RATE=0"]) == {"MAV_0_MODE": "14", "MAV_0_RATE": "0"}
+    assert parse_params(["MAV_0_RATE=10000000"]) == {"MAV_0_RATE": "10000000"}
     fake_log = types.SimpleNamespace(initial_parameters={"MPC_XY_VEL_MAX": 5.0})
-    resolved = log_params(fake_log, {"MAV_1_MODE": 2.0, "MAV_1_RATE": 150000.0})
+    resolved = log_params(
+        fake_log, {"MAV_0_MODE": 0.0, "MAV_0_RATE": 57600.0, "MAV_1_MODE": 2.0, "MAV_1_RATE": 150000.0}
+    )
+    assert resolved["MAV_0_MODE"] == 0 and type(resolved["MAV_0_MODE"]) is int
+    assert resolved["MAV_0_RATE"] == 57600 and type(resolved["MAV_0_RATE"]) is int
     assert resolved["MAV_1_MODE"] == 2 and type(resolved["MAV_1_MODE"]) is int
     assert resolved["MAV_1_RATE"] == 150000 and type(resolved["MAV_1_RATE"]) is int
     assert resolved["MPC_XY_VEL_MAX"] == 5.0
 
+    with pytest.raises(ValueError, match="MAV_0_MODE"):
+        log_params(fake_log, {"MAV_0_MODE": 0.5})
+    with pytest.raises(ValueError, match="MAV_0_MODE"):
+        parse_params(["MAV_0_MODE=0.5"])
+    with pytest.raises(ValueError, match="MAV_0_RATE"):
+        parse_params(["MAV_0_RATE=1e10000000000"])
     with pytest.raises(ValueError, match="MAV_1_MODE"):
         log_params(fake_log, {"MAV_1_MODE": 2.5})
     with pytest.raises(ValueError, match="MAV_1_MODE"):

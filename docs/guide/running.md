@@ -291,17 +291,20 @@ link stays active through the run's fault proxy on `14540 + N`, and `OffboardCli
 port published in `sim.ports["offboard"]` still sends `MAV_TYPE_GCS` heartbeats at 1 Hz. Link-loss
 tests that expect no ground-station heartbeat must not hold an `OffboardClient` open.
 
-PX4 starts up to two serial lines at 3000000 baud, each in the mode and at the data rate of its
-parameter slot: `MAV_1_MODE` and `MAV_1_RATE` for slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for
-slot 2. A single wired peer binds to slot 1 by default. Two wired peers require explicit
-`nexus:serialSlots` on `NexusPx4SitlAPI`, such as `["Companion=1", "Radio=2:noforward"]`, so
-stacking or deactivating layers keeps each peer's slot. Each slot turns on MAVLink forwarding with
-`-f` by default. Append `:noforward` to omit `-f` on that slot so its traffic stays isolated from
-other links. The peer skips any `nexus:serialSlots` entry whose peer is inactive or not wired. On a
-clean store, PX4 defaults give slot 1 onboard mode and slot 2 normal mode, both at 150000 bytes per
-second. A persisted store keeps earlier writes unless you pass `--clean` or `clean=True`. Set
-`MAV_1_MODE`, `MAV_1_RATE`, `MAV_2_MODE` or `MAV_2_RATE` in `nexus:params` to match the flight
-controller, such as `MAV_1_MODE=11` for low-bandwidth onboard mode.
+PX4 starts up to three serial lines at 3000000 baud. Each line takes its mode and data rate from
+its parameter slot: `MAV_0_MODE` and `MAV_0_RATE` for slot 0, `MAV_1_MODE` and `MAV_1_RATE` for
+slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for slot 2. Because the filtered `px4-rc.mavlink` omits
+PX4's stock UDP ground-station link whenever a vehicle wires serial peers, slot 0 is free
+alongside slots 1 and 2. A single wired peer binds to slot 1 by default. Two or three wired peers
+require explicit `nexus:serialSlots` on `NexusPx4SitlAPI`, such as
+`["Radio=0:noforward", "Companion=1"]`, so stacking or deactivating layers keeps each peer's slot.
+Each slot turns on MAVLink forwarding with `-f` by default. Append `:noforward` to omit `-f` on
+that slot so its traffic stays isolated from other links. The peer skips any `nexus:serialSlots`
+entry whose peer is inactive or not wired. On a clean store, PX4's airframe defaults apply per
+slot. A persisted store keeps earlier writes unless you pass `--clean` or `clean=True`. Set
+`MAV_0_MODE`, `MAV_0_RATE`, `MAV_1_MODE`, `MAV_1_RATE`, `MAV_2_MODE`, or `MAV_2_RATE` in
+`nexus:params` to match the flight controller, such as `MAV_0_MODE=0` for a normal radio link or
+`MAV_1_MODE=11` for low-bandwidth onboard mode.
 
 ## Observability in Rerun
 

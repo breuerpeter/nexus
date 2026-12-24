@@ -438,9 +438,9 @@ class "NexusPx4SitlAPI" (
         Units: none"""
     )
     string[] nexus:serialSlots = [] (
-        doc = """Which PX4 serial MAVLink parameter slot, 1 or 2, each wired serial peer binds to, each as `NAME=SLOT` or `NAME=SLOT:noforward`, such as `Companion=1` and `Radio=2:noforward`. Appending `:noforward` omits MAVLink forwarding (`-f`) on that slot so traffic on it stays isolated from other links. Required when two serial peers wire to PX4 so stacking or deactivating layers keeps each peer's slot. The peer skips entries for inactive or not-wired peers. When empty, one wired serial peer binds to slot 1 (`MAV_1`) with forwarding on.
+        doc = """Which PX4 serial MAVLink parameter slot, 0, 1, or 2, each wired serial peer binds to, each as `NAME=SLOT` or `NAME=SLOT:noforward`, such as `Radio=0:noforward` and `Companion=1`. Appending `:noforward` omits MAVLink forwarding (`-f`) on that slot so traffic on it stays isolated from other links. Required when two or three serial peers wire to PX4 so stacking or deactivating layers keeps each peer's slot. The peer skips entries for inactive or not-wired peers. When empty, one wired serial peer binds to slot 1 (`MAV_1`) with forwarding on.
 
-        Range: wired peer prim names, each mapped to slot 1 or 2, with optional `:noforward`
+        Range: wired peer prim names, each mapped to slot 0, 1, or 2, with optional `:noforward`
         Units: none"""
     )
 }

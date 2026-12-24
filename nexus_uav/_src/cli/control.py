@@ -1,7 +1,7 @@
 """Loopback Hypertext Transfer Protocol (HTTP) control server for ``nexus run``.
 
 Exposes opt-in JavaScript Object Notation (JSON) endpoints on ``127.0.0.1`` so external harnesses
-can poll run readiness, read live ``sim.ports``, queue fault injections between control ticks, and
+can poll run readiness, read the ``sim.ports`` snapshot, queue fault injections between control ticks, and
 request a clean stop without touching ``Sim`` from worker threads.
 """
 
@@ -44,7 +44,12 @@ def _join(threads: list[threading.Thread], budget: float) -> None:
 
 
 def _is_finite_number(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, int | float) and math.isfinite(val)
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def _valid_nested_numbers(root: Any, *, allow_dicts: bool) -> bool:
@@ -280,8 +285,11 @@ class ControlServer:
                 logger.warning(f"control stop callback failed: {exc}")
 
     def drain(self, sim: Any) -> None:
-        """Run all queued fault injections on the simulation loop thread."""
-        while True:
+        """Run fault injections queued at entry on the simulation loop thread."""
+        with self._lock:
+            remaining = 0 if self._stop_requested else min(len(self._pending), _MAX_PENDING)
+        while remaining > 0:
+            remaining -= 1
             with self._lock:
                 if self._stop_requested or not self._pending:
                     return

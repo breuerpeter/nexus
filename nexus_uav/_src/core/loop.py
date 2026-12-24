@@ -780,11 +780,13 @@ class SessionRunner:
                                 f"duplicate port name {key!r} published by both "
                                 f"{_peer_name(group_live_owners[key])} and {_peer_name(source)}"
                             )
-                    merged.pop(key, None)
-                    owners.pop(key, None)
-                    owner_groups.pop(key, None)
-                    group_live_owners.pop(key, None)
-                    merged._missing[key] = reason
+                        continue
+                    if group_idx == 1 and owner_groups.get(key) == 0:
+                        merged.pop(key, None)
+                        owners.pop(key, None)
+                        owner_groups.pop(key, None)
+                    if key not in merged:
+                        merged._missing[key] = reason
                 for key, entry in mapping.items():
                     if key in group_live_owners and group_live_owners[key] is not source:
                         raise ValueError(

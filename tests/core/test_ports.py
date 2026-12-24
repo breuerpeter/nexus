@@ -291,6 +291,34 @@ def test_session_runner_rejects_duplicate_live_ports_while_allowing_missing_supp
         with pytest.raises(ValueError, match=r"tcp 5890.*conflicts"):
             _ = runner.ports
 
+    # A later peer's missing entry never erases a sibling peer's live entry before endpoint overlap checks.
+    conflict_masked = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _Peer("peer_a", {"link_a": {"protocol": "tcp", "host": "0.0.0.0", "port": 5900}}),
+            _Peer("peer_b", {"link_b": {"protocol": "tcp", "host": "0.0.0.0", "port": 5900}}),
+            _Peer("fake_suppressor", PortMap(missing={"link_a": "suppressed by fake"})),
+        ],
+    )
+    with pytest.raises(ValueError, match=r"port 'link_b' \(tcp 5900\) on peer_b conflicts with 'link_a' on peer_a"):
+        _ = conflict_masked.ports
+
+    # A sibling peer's missing entry also leaves a non-conflicting peer's live entry intact in either order.
+    live_peer = _Peer("peer_a", {"link_a": {"protocol": "tcp", "host": "0.0.0.0", "port": 5905}})
+    sibling_missing = _Peer("fake_suppressor", PortMap(missing={"link_a": "suppressed by fake"}))
+    for ordered_peers in ([live_peer, sibling_missing], [sibling_missing, live_peer]):
+        runner = SessionRunner(
+            clock=_Clock(),
+            physics=_Physics(),
+            sensors=[],
+            controllers=[_Ctrl()],
+            peers=ordered_peers,
+        )
+        assert runner.ports["link_a"]["port"] == 5905
+
 
 def test_setup_port_proxies_canonicalizes_localhost_and_star_hosts(monkeypatch):
     """``_setup_port_proxies`` canonicalizes ``localhost`` to ``127.0.0.1`` and ``*`` to ``0.0.0.0``."""
