@@ -2908,8 +2908,9 @@ def test_capture_worker_resilience_multicam_broadcast_os_replace_and_retry_race(
     real_replace = camera_mod.os.replace
 
     def _slow_replace(src: Any, dst: Any) -> None:
-        rep_started.set()
-        rep_release.wait(timeout=5.0)
+        if str(dst).endswith(".png"):
+            rep_started.set()
+            rep_release.wait(timeout=5.0)
         real_replace(src, dst)
 
     tlog_rep, caps_rep = tmp_path / "rep.tlog", tmp_path / "rep_caps"
@@ -3033,19 +3034,64 @@ def test_capture_worker_resilience_multicam_broadcast_os_replace_and_retry_race(
     assert ack_seq == [mavlink2.MAV_RESULT_ACCEPTED, mavlink2.MAV_RESULT_ACCEPTED]
     assert sum(m.get_type() == "CAMERA_IMAGE_CAPTURED" for m in sent_wire) == 2
 
+    # 5. Post-publication sendto OSError logs only; never double-decrements in_flight or emits FAILED.
+    adv_send = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, captures_dir=tmp_path / "send_err_caps")
+    cam_send = adv_send.add("cam0", 16, 16)
+    adv_send.set_frame(cam_send, frame)
+    adv_send.start()
+    try:
+        sent_after_commit: list[Any] = []
+        send_parser = mavlink2.MAVLink(None)
+        real_write = adv_send.write
 
+        def _fail_on_captured(data: bytes) -> None:
+            for m in send_parser.parse_buffer(data) or []:
+                sent_after_commit.append(m)
+                if m.get_type() == "CAMERA_IMAGE_CAPTURED":
+                    raise OSError("network unreachable")
+            real_write(data)
+
+        monkeypatch.setattr(adv_send, "write", _fail_on_captured)
+        _send_and_collect(adv_send, [beat, cap(CAM0_COMP, 0.0, 88.0)], want_types={"COMMAND_ACK"}, expected=1)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(
+            m.get_type() == "CAMERA_IMAGE_CAPTURED" for m in sent_after_commit
+        ):
+            time.sleep(0.02)
+        time.sleep(0.05)
+        assert cam_send.in_flight == 0 and cam_send.image_count == 1
+        assert (tmp_path / "send_err_caps" / "cam0-0000.png").is_file()
+        assert [m.result for m in sent_after_commit if m.get_type() == "COMMAND_ACK"] == [mavlink2.MAV_RESULT_ACCEPTED]
+        assert adv_send.alive() is True
+    finally:
+        adv_send.stop()
+
+
+def _ipv6_loopback_available() -> bool:
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.xdist_group("companion_ports")
 def test_http_server_per_camera_defs_oversize_info_shutdown_and_ipv6_instance_free(tmp_path, monkeypatch):
     """HTTP server handles per-camera defs, oversize ``/info`` URIs, active client shutdown, IPv6, and ``HTTP_PORT``."""
     _clear_companion_env(monkeypatch)
     monkeypatch.setattr(camera_mod, "_local_addresses", lambda _ports: iter(()))
 
-    # Per-camera definition URIs match each camera model even when Cam1 registers before Cam0.
+    # Per-camera definition URIs match each truncated UTF-8 model even when Cam1 registers before Cam0.
+    long_unicode_mount = "caméra-" + "é" * 20
     adv = Advertiser(gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, http_port=0)
-    cam1 = adv.add("cam1", 32, 24, component=CAM1_COMP)
+    cam1 = adv.add(long_unicode_mount, 32, 24, component=CAM1_COMP)
     cam0 = adv.add("cam0", 32, 24, component=CAM0_COMP)
     srv = CameraHttpServer(
         "127.0.0.1", 0, cameras=lambda: list(adv.cameras),
-        camera_info=lambda c: runner._camera_info_entry(adv, c),
+        camera_info=lambda c, local_host=None: runner._camera_info_entry(adv, c, local_host=local_host),
     )  # fmt: skip
     adv.http_port = srv.port
     srv.start()
@@ -3060,10 +3106,31 @@ def test_http_server_per_camera_defs_oversize_info_shutdown_and_ipv6_instance_fr
             m.get_srcComponent(): m
             for m in _send_and_collect(adv, [beat, req_bcast], want_types={"CAMERA_INFORMATION"}, expected=2)
         }
-        for comp, expected_model in ((CAM0_COMP, cam0.mount), (CAM1_COMP, cam1.mount)):
+        for comp in (CAM0_COMP, CAM1_COMP):
             assert infos[comp].cam_definition_uri == f"http://127.0.0.1:{srv.port}/cameras/{comp}/definition.xml"
+            mav_model = bytes(infos[comp].model_name).rstrip(b"\0").decode("utf-8")
+            assert len(mav_model.encode("utf-8")) <= 32
             xml = urllib.request.urlopen(infos[comp].cam_definition_uri, timeout=3.0).read()
-            assert ET.fromstring(xml).findtext("./definition/model") == expected_model
+            assert ET.fromstring(xml).findtext("./definition/model") == mav_model
+        assert bytes(infos[CAM0_COMP].model_name).rstrip(b"\0").decode("utf-8") == cam0.mount
+        assert bytes(infos[CAM1_COMP].model_name).rstrip(b"\0").decode("utf-8") != cam1.mount
+        alias_xml = urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/camera_definition.xml", timeout=3.0).read()
+        assert ET.fromstring(alias_xml).findtext("./definition/model") == bytes(infos[CAM1_COMP].model_name).rstrip(b"\0").decode("utf-8")  # fmt: skip
+
+        # Malformed request target returns 400 cleanly instead of raising in urlsplit.
+        status, _, _ = srv._dispatch("//[")
+        assert status == 400
+
+        # GET /info uses HTTP local interface host when NEXUS_COMPANION_HOST is unset, yet honors explicit override.
+        _, _, info_lan_raw = srv._dispatch("/info", local_host="10.0.0.5")
+        info_lan = json.loads(info_lan_raw)
+        cam0_lan = next(c for c in info_lan["cameras"] if c["component"] == CAM0_COMP)
+        assert cam0_lan["rtsp_uri"] == f"rtsp://10.0.0.5:{RTSP_PORT}/cam0"
+        assert cam0_lan["definition_uri"] == f"http://10.0.0.5:{srv.port}/cameras/{CAM0_COMP}/definition.xml"
+        adv._advertise_host = "192.168.50.9"
+        _, _, info_pin_raw = srv._dispatch("/info", local_host="10.0.0.5")
+        cam0_pin = next(c for c in json.loads(info_pin_raw)["cameras"] if c["component"] == CAM0_COMP)
+        assert cam0_pin["rtsp_uri"] == f"rtsp://192.168.50.9:{RTSP_PORT}/cam0"
 
         # Oversize RTSP URI returns 200 JSON on GET /info with rtsp_uri=None instead of 500.
         adv._advertise_host = "h" * 120
@@ -3101,7 +3168,7 @@ def test_http_server_per_camera_defs_oversize_info_shutdown_and_ipv6_instance_fr
     monkeypatch.setenv("NEXUS_COMPANION_HOST", "::1")
     v6_peer = Companion(pin=pin, instance=0, log_dir=tmp_path / "v6", serial={"autopilot": "/dev/null"})
     assert v6_peer.ports()["http"]["host"] == "::"
-    if socket.has_ipv6:
+    if _ipv6_loopback_available():
         v6_srv = CameraHttpServer(v6_peer._http_bind_host(), 0, cameras=lambda: [], dual_stack=True)
         v6_adv = Advertiser(
             gcs_port=GCS_PORT, rtsp_port=RTSP_PORT, advertise_host=v6_peer._advertise_host, http_port=v6_srv.port

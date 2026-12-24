@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -28,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 PARAM_TYPE_UINT8, PARAM_TYPE_REAL32, PARAM_VALUE_BYTES = 1, 9, 128
+MAX_MODEL_NAME_BYTES = 32
+"""Maximum UTF-8 byte length of camera model names in MAVLink ``CAMERA_INFORMATION`` and XML."""
 _PARAM_FMTS = {PARAM_TYPE_UINT8: "<B", PARAM_TYPE_REAL32: "<f"}
 _SAFE_CAPTURE_NAME = re.compile(r"^[A-Za-z0-9_~:-][A-Za-z0-9_.~:-]*\.png$")
 _CAMERA_DEF_PATH = re.compile(r"^/cameras/([0-9]+)/definition\.xml$")
@@ -97,11 +100,16 @@ def validate_param_value(spec: CameraParamSpec, param_type: int, raw: bytes) -> 
     return ival if int(spec.minimum) <= ival <= int(spec.maximum) and (not allowed or ival in allowed) else None
 
 
+def camera_model_name(mount: str) -> str:
+    """Return ``mount`` truncated to at most 32 UTF-8 bytes on a valid character boundary."""
+    return mount.encode("utf-8")[:MAX_MODEL_NAME_BYTES].decode("utf-8", errors="ignore")
+
+
 def camera_definition_xml(model: str = "companion", vendor: str = "nexus") -> bytes:
     """Return a MAVLink Camera Definition XML document describing :data:`CAMERA_PARAMS`."""
     root = ET.Element("mavlinkcamera")
     defn = ET.SubElement(root, "definition", version="1")
-    ET.SubElement(defn, "model").text = model
+    ET.SubElement(defn, "model").text = camera_model_name(model)
     ET.SubElement(defn, "vendor").text = vendor
     params_el = ET.SubElement(root, "parameters")
     for spec in CAMERA_PARAMS:
@@ -141,10 +149,25 @@ def _open_captures_dir(captures_dir: Path | None) -> int | None:
         return None
 
 
+def _normalize_local_host(raw: str) -> str | None:
+    host = raw.strip().strip("[]").split("%", 1)[0]
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if ip.is_unspecified:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped or ip)
+
+
 class _CompanionHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_timeout = 1.0
+    write_timeout = 10.0
 
     def __init__(
         self,
@@ -181,8 +204,13 @@ class _CompanionHTTPServer(ThreadingHTTPServer):
             thread = threading.Thread(
                 target=self._run_request, args=(request, client_address), name="companion-http-req", daemon=True
             )
+            try:
+                thread.start()
+            except BaseException:
+                self._active_sockets.discard(request)
+                self.shutdown_request(request)
+                raise
             self._active_threads.add(thread)
-        thread.start()
 
     def _run_request(self, request: Any, client_address: Any) -> None:
         try:
@@ -227,7 +255,7 @@ class CameraHttpServer:
         *,
         cameras: Callable[[], Sequence[Any]],
         captures_dir: Path | None = None,
-        camera_info: Callable[[Any], dict[str, Any]] | None = None,
+        camera_info: Callable[[Any, str | None], dict[str, Any]] | None = None,
         dual_stack: bool = False,
     ) -> None:
         self._cameras, self._captures_dir, self._camera_info = cameras, captures_dir, camera_info
@@ -241,12 +269,21 @@ class CameraHttpServer:
                 if owner._closed:
                     self.close_connection = True
                     return
-                status, ctype, body = owner._dispatch(self.path)
-                self.send_response(int(status))
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                local_host: str | None = None
+                with contextlib.suppress(OSError, IndexError):
+                    local_host = _normalize_local_host(str(self.request.getsockname()[0]))
+                status, ctype, body = owner._dispatch(self.path, local_host=local_host)
+                with contextlib.suppress(OSError):
+                    self.request.settimeout(owner._server.write_timeout)
+                try:
+                    self.send_response(int(status))
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    with contextlib.suppress(OSError):
+                        self.request.settimeout(owner._server.request_timeout)
 
         self._server = self._bind_server(host, port, _Handler, dual_stack=dual_stack)
         self.port: int = int(self._server.server_address[1])
@@ -267,8 +304,11 @@ class CameraHttpServer:
                     raise
         return _CompanionHTTPServer((host, port), handler_cls, family=socket.AF_INET)
 
-    def _dispatch(self, target: str) -> tuple[HTTPStatus, str, bytes]:
-        raw_path = urllib.parse.urlsplit(target).path
+    def _dispatch(self, target: str, *, local_host: str | None = None) -> tuple[HTTPStatus, str, bytes]:
+        try:
+            raw_path = urllib.parse.urlsplit(target).path
+        except ValueError:
+            return HTTPStatus.BAD_REQUEST, _PLAIN, b"invalid path"
         if _has_unsafe_path_tokens(raw_path):
             return HTTPStatus.BAD_REQUEST, _PLAIN, b"invalid path"
         if raw_path == "/camera_definition.xml":
@@ -283,9 +323,11 @@ class CameraHttpServer:
             return self._read_capture(raw_path[len("/captures/") :])
         if raw_path == "/info":
             entries = [
-                self._camera_info(c) if self._camera_info else {"component": c.component, "mount": c.mount, "width": c.width, "height": c.height}
+                self._camera_info(c, local_host)
+                if self._camera_info
+                else {"component": c.component, "mount": c.mount, "width": c.width, "height": c.height}
                 for c in self._cameras()
-            ]  # fmt: skip
+            ]
             body = {"cameras": entries, "endpoints": {"definition": "/camera_definition.xml", "captures": "/captures", "info": "/info"}}  # fmt: skip
             return HTTPStatus.OK, _JSON, json.dumps(body).encode("utf-8")
         return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
@@ -357,7 +399,7 @@ class CameraHttpServer:
 
 
 __all__ = [
-    "CAMERA_PARAMS", "PARAM_BY_NAME", "PARAM_INDEX", "PARAM_TYPE_REAL32", "PARAM_TYPE_UINT8", "PARAM_VALUE_BYTES",
-    "CameraHttpServer", "CameraParamSpec", "camera_definition_xml", "default_camera_params",
-    "pack_param_value", "unpack_param_value", "validate_param_value",
+    "CAMERA_PARAMS", "MAX_MODEL_NAME_BYTES", "PARAM_BY_NAME", "PARAM_INDEX", "PARAM_TYPE_REAL32", "PARAM_TYPE_UINT8",
+    "PARAM_VALUE_BYTES", "CameraHttpServer", "CameraParamSpec", "camera_definition_xml", "camera_model_name",
+    "default_camera_params", "pack_param_value", "unpack_param_value", "validate_param_value",
 ]  # fmt: skip

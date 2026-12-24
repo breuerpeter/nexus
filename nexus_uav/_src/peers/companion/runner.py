@@ -24,6 +24,7 @@ import errno
 import fcntl
 import functools
 import hashlib
+import ipaddress
 import os
 import platform
 import re
@@ -266,10 +267,17 @@ def _http_port_free(port: int) -> bool:
     return True
 
 
-def _camera_info_entry(advertiser: Advertiser, camera: Camera) -> dict[str, Any]:
+def _camera_info_entry(advertiser: Advertiser, camera: Camera, *, local_host: str | None = None) -> dict[str, Any]:
     """Build one camera's ``GET /info`` metadata entry, tolerating oversize RTSP URIs."""
+    preferred: str | None = None
+    if local_host:
+        try:
+            if not ipaddress.ip_address(local_host).is_loopback:
+                preferred = local_host
+        except ValueError:
+            preferred = local_host
     try:
-        rtsp_uri: str | None = advertiser.uri(camera)
+        rtsp_uri: str | None = advertiser.uri(camera, host=preferred)
     except ValueError:
         rtsp_uri = None
     return {
@@ -280,7 +288,7 @@ def _camera_info_entry(advertiser: Advertiser, camera: Camera) -> dict[str, Any]
         "framerate": camera.framerate,
         "image_count": camera.image_count,
         "rtsp_uri": rtsp_uri,
-        "definition_uri": advertiser.definition_uri(camera),
+        "definition_uri": advertiser.definition_uri(camera, host=preferred),
     }
 
 
@@ -493,7 +501,7 @@ class Companion:
                 HTTP_PORT + self.instance,
                 cameras=lambda: list(advertiser.cameras),
                 captures_dir=self.dir / "captures",
-                camera_info=lambda c: _camera_info_entry(advertiser, c),
+                camera_info=lambda c, local_host=None: _camera_info_entry(advertiser, c, local_host=local_host),
                 dual_stack=True,
             )
             self._http.start()

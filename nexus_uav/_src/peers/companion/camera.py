@@ -40,6 +40,7 @@ from .http_server import (
     PARAM_BY_NAME,
     PARAM_INDEX,
     PARAM_VALUE_BYTES,
+    camera_model_name,
     default_camera_params,
     pack_param_value,
     validate_param_value,
@@ -537,32 +538,34 @@ class Advertiser:
             if port not in self._gcs_ports:
                 self._gcs_ports.append(port)
 
-    def _bracketed_host(self) -> str:
+    def _bracketed_host(self, preferred_host: str | None = None) -> str:
         if self._advertise_host is not None:
             host = self._advertise_host
+        elif preferred_host:
+            host = preferred_host
         else:
             with self._ports_lock:
                 ports = tuple(self._gcs_ports)
             host = uri_host(ports)
         return f"[{host}]" if ":" in host else host
 
-    def uri(self, camera: Camera) -> str:
+    def uri(self, camera: Camera, *, host: str | None = None) -> str:
         """Return the RTSP stream URI for ``camera``.
 
         Raises:
             ValueError: The final URI exceeds MAVLink's :data:`MAX_MAVLINK_URI_BYTES` field limit.
         """
-        result = f"rtsp://{self._bracketed_host()}:{self.rtsp_port}/{rtsp_path(camera.mount)}"
+        result = f"rtsp://{self._bracketed_host(host)}:{self.rtsp_port}/{rtsp_path(camera.mount)}"
         if len(result.encode("utf-8")) > MAX_MAVLINK_URI_BYTES:
             raise ValueError(f"advertised RTSP URI {result!r} exceeds MAVLink's {MAX_MAVLINK_URI_BYTES}-byte limit")
         return result
 
-    def definition_uri(self, camera: Camera | None = None) -> str:
+    def definition_uri(self, camera: Camera | None = None, *, host: str | None = None) -> str:
         """Return the advertised HTTP camera definition URI, or ``""`` when no HTTP port runs."""
         if self.http_port is None:
             return ""
         path = f"/cameras/{camera.component}/definition.xml" if camera is not None else "/camera_definition.xml"
-        return f"http://{self._bracketed_host()}:{self.http_port}{path}"
+        return f"http://{self._bracketed_host(host)}:{self.http_port}{path}"
 
     def _capture_url(self, dest: Path, filename: str) -> bytes:
         raw = (
@@ -768,7 +771,8 @@ class Advertiser:
                 if len(def_uri) > MAX_CAM_DEFINITION_URI_BYTES:
                     def_uri = b""
                 link.camera_information_send(
-                    self._boot_ms(), list(b"nexus".ljust(32, b"\0")), list(_utf8_trunc(camera.mount, 32).ljust(32, b"\0")),
+                    self._boot_ms(), list(b"nexus".ljust(32, b"\0")),
+                    list(camera_model_name(camera.mount).encode("utf-8").ljust(32, b"\0")),
                     0, 0.0, 0.0, 0.0, camera.width, camera.height, 0, caps, 1 if def_uri else 0, def_uri,
                 )  # fmt: skip
             elif wanted == mavlink.MAVLINK_MSG_ID_CAMERA_SETTINGS:
@@ -903,9 +907,12 @@ class Advertiser:
                             camera.pending_sequences.discard(job.seq_key)
                             camera.capture_sequences[job.seq_key] = (job.boot_ms, job.utc_us, index, url)
                     released = True
-                    self._ack(camera, job.msg, mavlink.MAV_RESULT_ACCEPTED)
-                    self._log(camera, job.msg, "MAV_CMD_IMAGE_START_CAPTURE, captured")
-                    self._emit_captured(camera, job.boot_ms, job.utc_us, index, 1, url)
+                    try:
+                        self._ack(camera, job.msg, mavlink.MAV_RESULT_ACCEPTED)
+                        self._log(camera, job.msg, "MAV_CMD_IMAGE_START_CAPTURE, captured")
+                        self._emit_captured(camera, job.boot_ms, job.utc_us, index, 1, url)
+                    except (OSError, ValueError) as exc:
+                        logger.warning(f"companion: camera {camera.mount} capture confirmation failed: {exc}")
             except (OSError, ValueError) as exc:
                 _best_effort_unlink(staged)
                 self._finish_capture_failure(job, index, exc)
@@ -919,9 +926,12 @@ class Advertiser:
         self._release_job(job)
         with self._io_lock:
             if not (self._closed or self._stop.is_set()):
-                self._ack(job.camera, job.msg, mavlink.MAV_RESULT_FAILED)
-                self._log(job.camera, job.msg, "MAV_CMD_IMAGE_START_CAPTURE, failed")
-                self._emit_captured(job.camera, job.boot_ms, job.utc_us, index, 0, b"")
+                try:
+                    self._ack(job.camera, job.msg, mavlink.MAV_RESULT_FAILED)
+                    self._log(job.camera, job.msg, "MAV_CMD_IMAGE_START_CAPTURE, failed")
+                    self._emit_captured(job.camera, job.boot_ms, job.utc_us, index, 0, b"")
+                except (OSError, ValueError) as send_exc:
+                    logger.warning(f"companion: camera {job.camera.mount} failure report failed: {send_exc}")
 
     def _log(self, camera: Camera, msg: Any, what: str) -> None:
         """Log each unique camera protocol request once for easier stream troubleshooting."""
