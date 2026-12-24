@@ -250,11 +250,13 @@ def build_from_launch(
             for cls in classes:
                 if callable(check := getattr(cls, "check_recording", None)):
                     check(log=launch.output.log, view=launch.output.view)
+        # Build instance-availability probes before creating run folders so invalid authored ports fail first.
+        probes = [_instance_probe(spec) for spec in declared]
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
         # The run numbers every address its declared peers use from one instance; with none, an autopilot started
         # elsewhere dials instance 0's.
-        claim = instance.claim_instance(spec.cls for spec in declared) if declared else None
+        claim = instance.claim_instance(probes) if probes else None
         run_instance = claim.instance if claim is not None else 0
         resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
         effective_device = _effective_device(cfg)
@@ -301,6 +303,7 @@ def build_from_launch(
                 )
                 for spec in declared
             ]
+            _check_peer_ports([(spec.prim, peer) for spec, peer in zip(declared, made, strict=True)])
             needed = {
                 name: _make_peer(
                     cls,
@@ -639,6 +642,34 @@ def _check_connection_targets(connections: dict, specs: list, declared: list, ph
                     f"{reader} connects {signal!r} to {writer}, which declares no component and is no "
                     "body or joint of the model"
                 )
+
+
+def _instance_probe(spec: PeerSpec) -> type:
+    """Return a probe class for ``claim_instance`` honoring optional ``instance_free_for(attrs)``."""
+    factory = getattr(spec.cls, "instance_free_for", None)
+    if callable(factory):
+        try:
+            check = factory(spec.kwargs)
+        except ValueError as exc:
+            raise ValueError(f"{spec.prim}: {exc}") from exc
+        return type("_InstanceProbe", (), {"instance_free": staticmethod(check)})
+    return spec.cls
+
+
+def _check_peer_ports(peers: list[tuple[str, object]]) -> None:
+    """Reject two declared peers publishing the same live port name before any peer starts."""
+    owners: dict[str, str] = {}
+    for prim, peer in peers:
+        ports_fn = getattr(peer, "ports", None)
+        if not callable(ports_fn):
+            continue
+        mapping = ports_fn()
+        for key in getattr(mapping, "_missing", ()):
+            owners.pop(key, None)
+        for key in mapping:
+            if key in owners:
+                raise ValueError(f"{prim}: duplicate port name {key!r}, already published by {owners[key]}")
+            owners[key] = prim
 
 
 def _make_peer(cls: type, ctx: BuildContext, attrs: dict):

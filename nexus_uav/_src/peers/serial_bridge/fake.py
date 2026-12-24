@@ -7,7 +7,7 @@ from typing import Any
 
 from nexus_uav._src.core.ports import PortMap
 
-from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, NAME, _check_port, _check_port_name
+from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, NAME, _check_port, _check_port_name, _check_serial
 
 
 class SerialBridgeFake:
@@ -32,8 +32,8 @@ class SerialBridgeFake:
         del run
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
         self.port_name = _check_port_name(port_name)
-        self.serial: dict[str, str] = dict(serial or ())
-        self.serial_end: str | None = next(iter(self.serial.values()), None)
+        self.line_name, self.serial_end = _check_serial(serial)
+        self.serial: dict[str, str] = {self.line_name: self.serial_end}
         self._up = False
 
     def ports(self) -> PortMap:

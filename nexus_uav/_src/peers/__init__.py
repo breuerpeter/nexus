@@ -16,10 +16,10 @@ script opens on PX4's offboard link, reads its address from the run's port map, 
 
 Each peer lives in one folder, ``peers/<name>/``, with everything that belongs to its process.
 Its host-side modules sit at the top of the folder, and its container build context, when it builds
-an image, sits in ``image/``, which the image tag hashes. Each peer pins what it runs, a commit
-or an image, in ``pin.ref`` at the top of its folder, and its runner offers ``prepare()``, the cold work the
-peer's first start does, a fetch and a build, or an image pull, for a caller that wants it outside a run's
-budget: CI before a flight or a test, or a machine's first setup. Every peer's files live under a folder named for
+an image, sits in ``image/``, which the image tag hashes. Peers with external binaries, checkouts, or
+images pin what they run in ``pin.ref`` at the top of their folder and offer ``prepare()`` for cold
+setup outside a run's budget (CI before a flight or a test, or a machine's first setup), while
+pure-Python in-process peers such as :mod:`.serial_bridge` need neither. Every peer's files live under a folder named for
 the peer in the run's folder, its console as ``console.log`` there, and what a peer keeps across runs, a tree
 it built, a shader cache or the store a real device keeps across a reboot, lives under ``<name>/`` in the cache root,
 so CI caches a peer's box by that one rule. A peer with such a store starts from it, unless the run starts clean,

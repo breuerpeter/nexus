@@ -13,9 +13,16 @@ import tty
 import pytest
 
 from nexus_uav import Registry, Sim
+from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.peers.serial import SerialLink
-from nexus_uav._src.peers.serial_bridge import DEFAULT_PORT, DEFAULT_PORT_NAME, SerialBridge, SerialBridgeFake
+from nexus_uav._src.peers.serial_bridge import (
+    DEFAULT_PORT,
+    DEFAULT_PORT_NAME,
+    RESERVED_PORT_NAMES,
+    SerialBridge,
+    SerialBridgeFake,
+)
 from tests.usd import sensor_vehicle as sv
 
 
@@ -23,6 +30,15 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _free_port_pair() -> int:
+    """Return a base port ``p`` (not ``DEFAULT_PORT``) where both ``p`` and ``p + 1`` are free on all interfaces."""
+    for _ in range(64):
+        p = _free_port()
+        if p != DEFAULT_PORT and p < 65534 and port_free("0.0.0.0", p) and port_free("0.0.0.0", p + 1):
+            return p
+    pytest.fail("could not find two consecutive free TCP ports")
 
 
 def _read_exact(src: int | socket.socket, count: int, timeout: float = 2.0) -> bytes:
@@ -44,38 +60,60 @@ def _read_exact(src: int | socket.socket, count: int, timeout: float = 2.0) -> b
     return bytes(buf)
 
 
-def test_validation_and_fake_contract() -> None:
-    """Reject bad serial wiring, ports, instances, and port names; check ``SerialBridgeFake``."""
+def _probe_heartbeat(sock: socket.socket, mavlink, timeout: float = 1.5) -> bool:
+    rc_mav = mavlink.MAVLink(None, srcSystem=255, srcComponent=mavlink.MAV_COMP_ID_MISSIONPLANNER)
+    beat = rc_mav.heartbeat_encode(mavlink.MAV_TYPE_GCS, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0).pack(rc_mav)
+    parser, deadline = mavlink.MAVLink(None), time.monotonic() + timeout
+    sock.sendall(beat)
+    while (rem := deadline - time.monotonic()) > 0:
+        sock.settimeout(min(0.1, rem))
+        try:
+            data = sock.recv(4096)
+        except TimeoutError:
+            continue
+        if not data:
+            return False
+        if any(m.get_type() == "HEARTBEAT" for m in (parser.parse_buffer(data) or [])):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("cls", [SerialBridge, SerialBridgeFake])
+def test_validation_shared_between_real_and_fake(cls) -> None:
+    """Both ``SerialBridge`` and ``SerialBridgeFake`` reject bad serial wiring, ports, instances, and reserved names."""
     with pytest.raises(ValueError, match="wires no serial line"):
-        SerialBridge(serial={})
+        cls(serial={})
     with pytest.raises(ValueError, match="one wired serial line"):
-        SerialBridge(serial={"a": "/dev/null", "b": "/dev/null"})
+        cls(serial={"a": "/dev/null", "b": "/dev/null"})
     for bad_port in (0, -1, 65536, True):
         with pytest.raises(ValueError, match="port"):
-            SerialBridge(port=bad_port, serial={"link": "/dev/null"})
+            cls(port=bad_port, serial={"link": "/dev/null"})
     with pytest.raises(ValueError, match="65535"):
-        SerialBridge(port=65530, instance=10, serial={"link": "/dev/null"})
+        cls(port=65530, instance=10, serial={"link": "/dev/null"})
     for bad_name in ("", "   ", 123):
         with pytest.raises(ValueError, match="port_name"):
-            SerialBridge(port_name=bad_name, serial={"link": "/dev/null"})  # type: ignore[arg-type]
+            cls(port_name=bad_name, serial={"link": "/dev/null"})
+    for reserved in sorted(RESERVED_PORT_NAMES):
+        with pytest.raises(ValueError, match="reserved"):
+            cls(port_name=reserved, serial={"link": "/dev/null"})
 
-    bridge = SerialBridge(port=6000, port_name="  radio  ", instance=2, serial={"radio": "/dev/null"}, pin=None)
-    assert (bridge.port, bridge.port_name, bridge.line_name, bridge.clock) == (6002, "radio", "radio", "on_request")
-    assert bridge.ports() == {"radio": {"protocol": "tcp", "host": "0.0.0.0", "port": 6002}}
-    assert (bridge.artifacts(), bridge.alive()) == ({}, False)
+    peer = cls(port=6000, port_name="  radio  ", instance=2, serial={"radio": "/dev/null"}, pin=None)
+    assert (peer.port, peer.port_name, peer.line_name, peer.clock) == (6002, "radio", "radio", "on_request")
+    assert (peer.artifacts(), peer.alive()) == ({}, False)
+    if cls is SerialBridge:
+        assert peer.ports() == {"radio": {"protocol": "tcp", "host": "0.0.0.0", "port": 6002}}
+        assert peer.errors() == []
+    else:
+        assert "radio" not in peer.ports()
+        peer.start()
+        assert peer.alive() is True
+        peer.stop()
+        peer.stop()
+        assert peer.alive() is False
 
-    fake = SerialBridgeFake(port=DEFAULT_PORT, port_name="rc", serial={"radio": "/dev/pts/9"})
-    assert (fake.port_name, fake.serial_end, fake.alive(), fake.artifacts()) == ("rc", "/dev/pts/9", False, {})
-    assert "rc" not in fake.ports()
-    fake.start()
-    assert fake.alive() is True
-    fake.stop()
-    fake.stop()
-    assert fake.alive() is False
 
-
-def test_tcp_serial_roundtrip_fanout_reconnect_transient_reset_and_stop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bridge forwards bidirectionally, fans out to two clients, and survives reconnects and transient resets."""
+def test_tcp_serial_roundtrip_fanout_reconnect_and_transient_resets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bridge forwards bidirectionally, fans out, preserves write buffers across transient resets, and stops cleanly."""
     link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
     bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
     far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
@@ -107,17 +145,36 @@ def test_tcp_serial_roundtrip_fanout_reconnect_transient_reset_and_stop(monkeypa
                 os.write(far_fd, b"pong")
                 assert (_read_exact(c2, 4), _read_exact(c3, 4)) == (b"pong", b"pong")
 
-                real_read, injected = os.read, [False]
+                # Read-side transient reset backs off without killing the bridge thread.
+                real_read, read_injected = os.read, [False]
 
                 def flaky_read(fd: int, n: int) -> bytes:
-                    if fd == bridge._pty_fd and not injected[0]:
-                        injected[0] = True
-                        raise OSError(errno.EIO, "transient reset")
+                    if fd == bridge._pty_fd and not read_injected[0]:
+                        read_injected[0] = True
+                        raise OSError(errno.EIO, "transient read reset")
                     return real_read(fd, n)
 
                 monkeypatch.setattr(os, "read", flaky_read)
                 os.write(far_fd, b"after-reset")
-                assert _read_exact(c3, 11) == b"after-reset" and injected[0] and bridge.alive()
+                assert _read_exact(c3, 11) == b"after-reset" and read_injected[0] and bridge.alive()
+
+                # Write-side partial write + transient reset preserves all unwritten bytes until recovery.
+                real_write, write_step = os.write, [0]
+
+                def flaky_write(fd: int, data: bytes) -> int:
+                    if fd == bridge._pty_fd:
+                        write_step[0] += 1
+                        if write_step[0] == 1:
+                            return real_write(fd, data[:4])
+                        if write_step[0] == 2:
+                            raise OSError(errno.EIO, "transient write reset")
+                    return real_write(fd, data)
+
+                monkeypatch.setattr(os, "write", flaky_write)
+                payload = b"0123456789abcdef"
+                c3.sendall(payload)
+                assert _read_exact(far_fd, len(payload)) == payload
+                assert write_step[0] >= 3 and bridge.alive()
 
         bridge.stop()
         bridge.stop()
@@ -133,58 +190,174 @@ def test_tcp_serial_roundtrip_fanout_reconnect_transient_reset_and_stop(monkeypa
         link.stop()
 
 
+def test_start_cleanup_on_bind_and_thread_failures_and_fatal_worker_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failed bind or thread launch releases all resources cleanly, and fatal worker errors surface in ``errors()``."""
+    link = SerialLink("/Vehicle/Radio.nexus:serial:radio")
+    far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
+    tty.setraw(far_fd)
+    try:
+        # 1. Failed bind (EADDRINUSE) closes server socket, pseudo-terminal, and wakeup pipe cleanly.
+        busy_port = _free_port()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.bind(("0.0.0.0", busy_port))
+            holder.listen(1)
+            bridge = SerialBridge(port=busy_port, serial={"radio": link.ends[0]})
+            with pytest.raises(OSError):
+                bridge.start()
+            assert (bridge.alive(), bridge._server, bridge._pty_fd, bridge._wake_r, bridge._wake_w) == (
+                False,
+                None,
+                None,
+                None,
+                None,
+            )
+
+        # 2. Failed Thread.start() propagates the original error without calling join() on an unstarted thread.
+        free_port = _free_port()
+        bridge2 = SerialBridge(port=free_port, serial={"radio": link.ends[0]})
+        with monkeypatch.context() as mp:
+            mp.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("thread limit")))
+            with pytest.raises(RuntimeError, match="thread limit"):
+                bridge2.start()
+        assert (bridge2.alive(), bridge2._server, bridge2._pty_fd, bridge2._wake_r, bridge2._wake_w) == (
+            False,
+            None,
+            None,
+            None,
+            None,
+        )
+        assert port_free("0.0.0.0", free_port) is True
+
+        # 3. Fatal unexpected worker error records diagnostics in errors() and drops alive().
+        bridge3 = SerialBridge(port=free_port, serial={"radio": link.ends[0]})
+        bridge3.start()
+        try:
+            real_read = os.read
+
+            def fatal_read(fd: int, n: int) -> bytes:
+                if fd == bridge3._pty_fd:
+                    raise OSError(errno.EBADF, "fatal device error")
+                return real_read(fd, n)
+
+            monkeypatch.setattr(os, "read", fatal_read)
+            os.write(far_fd, b"trigger")
+            deadline = time.monotonic() + 2.0
+            while bridge3.alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert bridge3.alive() is False
+            assert bridge3.errors() and "fatal device error" in bridge3.errors()[0]
+            assert str(free_port) in bridge3.errors()[0]
+        finally:
+            bridge3.stop()
+    finally:
+        os.close(far_fd)
+        link.stop()
+
+
 @pytest.mark.xdist_group("px4_ports")
 @pytest.mark.usefixtures("warp_cpu")
-def test_sim_integration_with_px4_fake_and_independent_fault_injection(tmp_path, monkeypatch) -> None:
-    """``Sim`` wires ``NexusSerialBridgeAPI`` at ``rtf=0``, proxies ``controller``, and faults ``controller`` and ``radio``."""
+def test_sim_integration_dual_fault_custom_port_claim_and_duplicate_rejection(tmp_path, monkeypatch) -> None:
+    """``Sim`` probes authored ``nexus:port``, rejects duplicate or reserved port names, and faults links independently."""
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
     from pymavlink.dialects.v20 import common as mavlink
 
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    port = _free_port()
+    base_port = _free_port_pair()
+
+    # 1. Holding base_port while 5890 is free makes Sim claim instance 1 (base_port + 1) and run cleanly.
     radio_prim = (
         'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
-        f'    int nexus:port = {port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        f'    int nexus:port = {base_port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
         f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
     )
-    vehicle = sv.vehicle(tmp_path, root=radio_prim, px4=True)
+    (tmp_path / "single").mkdir(exist_ok=True)
+    vehicle = sv.vehicle(tmp_path / "single", root=radio_prim, px4=True)
     before = {t.name for t in threading.enumerate()}
-    rc_mav = mavlink.MAVLink(None, srcSystem=255, srcComponent=mavlink.MAV_COMP_ID_MISSIONPLANNER)
-    beat = rc_mav.heartbeat_encode(mavlink.MAV_TYPE_GCS, mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0).pack(rc_mav)
 
-    def probe_heartbeat(sock: socket.socket, timeout: float = 1.5) -> bool:
-        parser, deadline = mavlink.MAVLink(None), time.monotonic() + timeout
-        sock.sendall(beat)
-        while (rem := deadline - time.monotonic()) > 0:
-            sock.settimeout(min(0.1, rem))
-            try:
-                data = sock.recv(4096)
-            except TimeoutError:
-                continue
-            if not data:
-                return False
-            if any(m.get_type() == "HEARTBEAT" for m in (parser.parse_buffer(data) or [])):
-                return True
-        return False
-
-    with Sim(
-        vehicle,
-        scene=sv.SCENE,
-        device="cpu",
-        rtf=0.0,
-        registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
-        run_dir=tmp_path / "run",
-    ) as sim:
-        sim.start()
-        proxy_port = sim.ports[DEFAULT_PORT_NAME]["port"]
-        assert proxy_port != port
-        with socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0) as client:
-            assert probe_heartbeat(client) is True
-            for link_name in ("controller", "radio"):
-                sim.inject(link_name, "off")
-                assert probe_heartbeat(client, timeout=0.25) is False
-                sim.inject(link_name, "ok")
-                assert probe_heartbeat(client) is True
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("0.0.0.0", base_port))
+        occupied.listen(1)
+        with Sim(
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+            run_dir=tmp_path / "run_custom",
+        ) as sim:
+            sim.start()
+            assert port_free("0.0.0.0", base_port + 1) is False
+            proxy_port = sim.ports[DEFAULT_PORT_NAME]["port"]
+            assert proxy_port != base_port + 1
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0) as client:
+                assert _probe_heartbeat(client, mavlink) is True
+                for link_name in ("controller", "radio"):
+                    sim.inject(link_name, "off")
+                    assert _probe_heartbeat(client, mavlink, timeout=0.25) is False
+                    sim.inject(link_name, "ok")
+                    assert _probe_heartbeat(client, mavlink) is True
+                # Dual cut: restoring only controller keeps traffic blocked until radio also restores.
+                sim.inject("controller", "off")
+                sim.inject("radio", "off")
+                sim.inject("controller", "ok")
+                assert _probe_heartbeat(client, mavlink, timeout=0.25) is False
+                sim.inject("radio", "ok")
+                assert _probe_heartbeat(client, mavlink) is True
 
     assert [t.name for t in threading.enumerate() if t.name.startswith("serial-bridge-") and t.name not in before] == []
+
+    # 2. Two bridges publishing the same portName fail before any peer starts.
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    p1, p2 = _free_port(), _free_port()
+    dup_px4 = sv.prim(
+        "Px4Sitl",
+        "NexusPx4SitlAPI",
+        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["RadioA=1", "RadioB=2"]',
+        kind="Scope",
+    )
+    dup_root = (
+        dup_px4
+        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {p1}\n        string nexus:portName = "rc"\n'
+        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
+        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {p2}\n        string nexus:portName = "rc"\n'
+        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
+    )
+    dup_vehicle = sv.vehicle(dup_dir, root=dup_root, px4=False)
+    with (
+        pytest.raises(ValueError, match="duplicate port name 'rc'"),
+        Sim(
+            dup_vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+            run_dir=tmp_path / "run_dup",
+        ) as sim,
+    ):
+        sim.start()
+
+    # 3. Reserved portName on a vehicle prim fails cleanly at build time.
+    res_dir = tmp_path / "reserved"
+    res_dir.mkdir()
+    res_root = (
+        '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        '        string nexus:portName = "offboard"\n'
+        f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
+    )
+    res_vehicle = sv.vehicle(res_dir, root=res_root, px4=True)
+    with (
+        pytest.raises(ValueError, match="reserved"),
+        Sim(
+            res_vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+            run_dir=tmp_path / "run_res",
+        ) as sim,
+    ):
+        sim.start()

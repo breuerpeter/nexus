@@ -1,4 +1,4 @@
-Each peer lives in one folder, `<name>/`, with its runner, its pin, and its image or program.
+Each peer lives in one folder, `<name>/`, with its runner. Peers with external binaries, checkouts, or images keep a `pin.ref` and `prepare()`, while pure-Python in-process peers such as [`serial_bridge/`](serial_bridge/) need neither.
 
 - The docstring of [`__init__.py`](__init__.py) states the layout. Read it before adding a peer or a file to one.
 - The replay, `nexus_uav.px4.replay`, keeps its parts in [`px4_sitl/replay.py`](px4_sitl/replay.py) and needs the extra
@@ -8,6 +8,6 @@ Each peer lives in one folder, `<name>/`, with its runner, its pin, and its imag
 - The host companion peer, [`companion/`](companion/), runs `mavp2p`, `mediamtx`, and camera advertising with the
   `nexus-uav[companion]` extra.
 - The serial bridge peer, [`serial_bridge/`](serial_bridge/), is a pure-Python standard-library TCP-to-serial byte
-  bridge with no external binary and no `pin.ref`.
+  bridge with no external binary, no `pin.ref`, and no `prepare()`.
 - [`px4_sitl/runner.py`](px4_sitl/runner.py) selects between the container backend and the native host `ProcessPeer`
   backend through `NEXUS_PX4_BACKEND=auto|docker|native`, defaulting to `native` on macOS and `docker` on Linux.

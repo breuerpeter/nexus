@@ -38,3 +38,74 @@ def test_a_link_the_map_holds_reads_as_its_entry():
         True,
         False,
     )
+
+
+def test_session_runner_rejects_duplicate_live_ports_while_allowing_missing_suppression():
+    """Two active port publishers sharing one key fail, while a peer's ``missing`` entry still suppresses a component port."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.loop import SessionRunner
+    from nexus_uav._src.core.schema import SimTime
+
+    class _Clock:
+        dt = 0.004
+
+        def now(self):
+            return SimTime()
+
+        def advance(self):
+            return SimTime()
+
+        def throttle(self):
+            pass
+
+    class _Physics:
+        def reset(self):
+            return {}
+
+        def stages(self):
+            return [Stage("clear", "device", lambda t: None), Stage("step", "device", lambda t: None)]
+
+    class _Ctrl(Component):
+        def ports(self):
+            return {"offboard": {"protocol": "udp", "port": 14540}}
+
+        def stages(self):
+            return [Stage("exchange", "host", lambda t: True)]
+
+    class _Peer:
+        def __init__(self, name: str, result):
+            self.name, self._result = name, result
+
+        def ports(self):
+            return self._result
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def alive(self):
+            return True
+
+    suppressed = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[_Peer("fake_px4", PortMap(missing={"offboard": "fake answers no offboard"}))],
+    )
+    assert "offboard" not in suppressed.ports
+
+    conflicting = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _Peer("peer_a", {"link": {"protocol": "tcp", "port": 5900}}),
+            _Peer("peer_b", {"link": {"protocol": "tcp", "port": 5901}}),
+        ],
+    )
+    with pytest.raises(ValueError, match=r"duplicate port name 'link'.*peer_a.*peer_b"):
+        _ = conflicting.ports

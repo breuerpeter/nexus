@@ -728,23 +728,35 @@ class SessionRunner:
         return {name: self.links[name] for name in component.requires}
 
     def _raw_ports_with_owners(self) -> tuple[PortMap, dict[str, Any]]:
-        """Collect the merged raw port map and the component or peer owning each exported key."""
-        stated = [*self.components(), *self.peers]
+        """Collect the merged raw port map and the component or peer owning each exported key.
+
+        Peers run after components and can override or suppress a component's entry, while two components or
+        two peers publishing the same live port name raise ``ValueError``.
+        """
         merged = PortMap()
         owners: dict[str, Any] = {}
-        for source in stated:
-            ports_fn = getattr(source, "ports", None)
-            if not callable(ports_fn):
-                continue
-            mapping = ports_fn()
-            for key, reason in getattr(mapping, "_missing", {}).items():
-                merged.pop(key, None)
-                owners.pop(key, None)
-                merged._missing[key] = reason
-            for key, entry in mapping.items():
-                merged[key] = entry
-                owners[key] = source
-                merged._missing.pop(key, None)
+        for group in (self.components(), self.peers):
+            group_owners: dict[str, Any] = {}
+            for source in group:
+                ports_fn = getattr(source, "ports", None)
+                if not callable(ports_fn):
+                    continue
+                mapping = ports_fn()
+                for key, reason in getattr(mapping, "_missing", {}).items():
+                    merged.pop(key, None)
+                    owners.pop(key, None)
+                    group_owners.pop(key, None)
+                    merged._missing[key] = reason
+                for key, entry in mapping.items():
+                    if key in group_owners and group_owners[key] is not source:
+                        raise ValueError(
+                            f"duplicate port name {key!r} published by both "
+                            f"{_peer_name(group_owners[key])} and {_peer_name(source)}"
+                        )
+                    merged[key] = entry
+                    owners[key] = source
+                    group_owners[key] = source
+                    merged._missing.pop(key, None)
         return merged, owners
 
     def _raw_ports(self) -> PortMap:
