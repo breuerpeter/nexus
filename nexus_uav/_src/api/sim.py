@@ -301,9 +301,10 @@ class Sim:
 
         Args:
             timeout: Override the assembly's ``preroll_timeout``: seconds to wait for the peer
-                to establish lockstep, 30 s by default. ``None`` keeps it. This is where the
-                unbounded time is: physics reset, the render stage's start, and peer or link warm-up
-                (which can take minutes on a cold shader cache) run before this wait.
+                to establish lockstep, 30 s by default. ``None`` keeps it. This bounds only the wait
+                for the peer: physics reset and the render stage's start have bounds of their own,
+                and peer or link warm-up runs before this wait with no bound (which can take minutes
+                on a cold shader cache).
 
         Raises:
             RuntimeError: Called outside the ``Sim`` context manager, or the run ended during

@@ -4,6 +4,7 @@ and fails a component that requires a peer the run holds no link to. Python stan
 
 import pytest
 
+from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.loop import Loop
 from nexus_uav._src.core.schema import SimTime
@@ -178,11 +179,13 @@ def test_loop_warms_up_links_and_peers_before_waiting_components_connect():
     assert stage.stopped == 1
 
 
-def test_warm_up_failure_still_tears_down_connected_components_and_peers():
-    """If a link or peer raises during warm-up, teardown still closes connected components and stops peers."""
+def test_warm_up_failure_wraps_in_run_error_with_peer_report_and_tears_down():
+    """An ordinary exception during warm-up becomes ``RunError`` with the peer report and still tears down."""
     closed: list[str] = []
 
     class _FailingStage:
+        name = "ovrtx"
+
         def __init__(self):
             self.stopped = 0
 
@@ -191,6 +194,12 @@ def test_warm_up_failure_still_tears_down_connected_components_and_peers():
 
         def alive(self):
             return self.stopped == 0
+
+        def artifacts(self):
+            return {"ovrtx_log": "/tmp/ovrtx.log"}
+
+        def errors(self):
+            return ["OptiX compile aborted"]
 
         def stop(self):
             self.stopped += 1
@@ -214,8 +223,63 @@ def test_warm_up_failure_still_tears_down_connected_components_and_peers():
         links={"ovrtx": stage},
         peers=[stage],
     )
-    with pytest.raises(RuntimeError, match="shader compile failed"):
+    with pytest.raises(RunError, match="ovrtx failed during warm-up: shader compile failed") as exc_info:
         loop.step()
 
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert "/tmp/ovrtx.log" in str(exc_info.value)
+    assert "OptiX compile aborted" in str(exc_info.value)
     assert closed == ["cam"]
+    assert stage.stopped == 1
+
+
+def test_exited_peer_fails_before_expensive_warm_up_runs():
+    """A peer that already exited fails setup before any link or peer warm-up hook runs."""
+    warmed = 0
+
+    class _DeadPeer:
+        name = "px4_sitl"
+
+        def __init__(self):
+            self.stopped = 0
+
+        def alive(self):
+            return False
+
+        def errors(self):
+            return ["unknown airframe"]
+
+        def stop(self):
+            self.stopped += 1
+
+    class _Stage:
+        name = "ovrtx"
+
+        def __init__(self):
+            self.stopped = 0
+
+        def warm_up(self, state):
+            nonlocal warmed
+            warmed += 1
+
+        def alive(self):
+            return self.stopped == 0
+
+        def stop(self):
+            self.stopped += 1
+
+    dead, stage = _DeadPeer(), _Stage()
+    loop = Loop(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Controller()],
+        links={"ovrtx": stage},
+        peers=[dead, stage],
+    )
+    with pytest.raises(RunError, match=r"(?s)px4_sitl exited before warm-up.*unknown airframe"):
+        loop.step()
+
+    assert warmed == 0
+    assert dead.stopped == 1
     assert stage.stopped == 1
