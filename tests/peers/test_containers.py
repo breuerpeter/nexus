@@ -1,6 +1,9 @@
-"""The container runner: that a peer's console reaches the log file the caller named."""
+"""The container runner: console log pumping and foreground container output, errors, and cleanup."""
 
 import time
+
+import pytest
+from docker.errors import APIError, ContainerError, ImageNotFound, NotFound
 
 import nexus_uav._src.peers.containers as containers
 
@@ -11,6 +14,107 @@ class _FakeContainer:
 
     def logs(self, **kwargs):
         yield from self._chunks
+
+
+class _FakeForegroundContainer:
+    def __init__(
+        self,
+        *,
+        exit_status: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        start_error: BaseException | None = None,
+        wait_error: BaseException | None = None,
+        logs_error: BaseException | None = None,
+        remove_error: BaseException | None = None,
+    ) -> None:
+        self.exit_status = exit_status
+        self._stdout = stdout
+        self._stderr = stderr
+        self._start_error = start_error
+        self._wait_error = wait_error
+        self._logs_error = logs_error
+        self._remove_error = remove_error
+        self.started = False
+        self.waited = False
+        self.log_calls: list[tuple[bool, bool]] = []
+        self.remove_calls: list[bool] = []
+
+    def start(self) -> None:
+        self.started = True
+        if self._start_error is not None:
+            raise self._start_error
+
+    def wait(self, **kwargs) -> dict[str, int]:
+        self.waited = True
+        if self._wait_error is not None:
+            raise self._wait_error
+        return {"StatusCode": self.exit_status}
+
+    def logs(self, *, stdout: bool = True, stderr: bool = True, stream: bool = False, follow: bool = False):
+        if not stdout and not stderr:
+            raise APIError("must specify at least one of 'stdout' or 'stderr'")
+        self.log_calls.append((stdout, stderr))
+        if self._logs_error is not None:
+            raise self._logs_error
+        chunks = []
+        if stdout and self._stdout:
+            chunks.append(self._stdout)
+        if stderr and self._stderr:
+            chunks.append(self._stderr)
+        data = b"".join(chunks)
+        return iter([data]) if stream else data
+
+    def remove(self, force: bool = False) -> None:
+        self.remove_calls.append(force)
+        if self._remove_error is not None:
+            raise self._remove_error
+
+
+class _FakeForegroundClient:
+    """Stand-in Docker client implementing both ``create`` and docker-py's ``run(..., detach=False)``."""
+
+    def __init__(self, container: _FakeForegroundContainer, *, pull_first: bool = False) -> None:
+        self.container = container
+        self.pull_first = pull_first
+        self.pulls: list[tuple[str, str | None]] = []
+        self.created: list[dict] = []
+        client = self
+
+        class Images:
+            def pull(self, image: str, platform: str | None = None) -> None:
+                client.pulls.append((image, platform))
+
+        class Containers:
+            def create(self, image: str, command=None, **kwargs):
+                if client.pull_first and not client.pulls:
+                    raise ImageNotFound(f"no image {image}")
+                client.created.append({"image": image, "command": command, **kwargs})
+                return client.container
+
+            def run(
+                self,
+                image: str,
+                command=None,
+                stdout: bool = True,
+                stderr: bool = False,
+                remove: bool = False,
+                **kwargs,
+            ):
+                # Mirrors docker-py's ContainerCollection.run(..., detach=False), which hardcodes
+                # container.logs(stdout=False, stderr=True) on non-zero exit and skips remove on wait/logs errors.
+                ctr = self.create(image, command=command, **kwargs)
+                ctr.start()
+                status = ctr.wait()["StatusCode"]
+                out = ctr.logs(stdout=False, stderr=True) if status != 0 else ctr.logs(stdout=stdout, stderr=stderr)
+                if remove:
+                    ctr.remove()
+                if status != 0:
+                    raise ContainerError(ctr, status, command, image, out)
+                return out
+
+        self.images = Images()
+        self.containers = Containers()
 
 
 def test_run_container_pumps_logs_to_the_file(monkeypatch, tmp_path):
@@ -36,3 +140,112 @@ def test_run_container_pumps_logs_to_the_file(monkeypatch, tmp_path):
     while time.monotonic() < end and not (log.exists() and log.read_bytes().count(b"\n") == 2):
         time.sleep(0.01)
     assert log.read_text() == "INFO  [px4] booting\nWARN  [mag] interference\n"
+
+
+def test_run_container_foreground_failure_preserves_stdout_and_stderr_and_removes(monkeypatch):
+    """A failed foreground container run keeps both stdout-only build causes and stderr in ``ContainerError``."""
+    stdout_err = b"FAILED: msg/topics_sources/uORBTopics.cpp\nModuleNotFoundError: No module named 'lark'\n"
+    stderr_err = b"make: *** [Makefile:250: px4_sitl] Error 1\n"
+    ctr = _FakeForegroundContainer(exit_status=2, stdout=stdout_err, stderr=stderr_err)
+    fake_client = _FakeForegroundClient(ctr)
+    monkeypatch.setattr(containers, "client", lambda: fake_client)
+
+    with pytest.raises(ContainerError) as failed:
+        containers.run_container(image="nexus-px4-sitl:test", command=["make", "px4_sitl"], detach=False, remove=True)
+
+    exc = failed.value
+    assert (
+        exc.exit_status,
+        exc.command,
+        exc.image,
+        ctr.log_calls,
+        len(ctr.remove_calls),
+        b"FAILED: msg/topics_sources/uORBTopics.cpp" in exc.stderr,
+        b"ModuleNotFoundError: No module named 'lark'" in exc.stderr,
+        b"make: *** [Makefile:250: px4_sitl] Error 1" in exc.stderr,
+        "FAILED: msg/topics_sources/uORBTopics.cpp" in str(exc),
+        "ModuleNotFoundError: No module named 'lark'" in str(exc),
+        "make: *** [Makefile:250: px4_sitl] Error 1" in str(exc),
+    ) == (2, ["make", "px4_sitl"], "nexus-px4-sitl:test", [(True, True)], 1, True, True, True, True, True, True)
+
+
+def test_run_container_foreground_success_returns_stdout_and_honors_remove(monkeypatch):
+    """A successful foreground container run returns stdout bytes and only removes when ``remove=True``."""
+    ctr_removed = _FakeForegroundContainer(exit_status=0, stdout=b"[1/1] Linking bin/px4\n", stderr=b"note: ok\n")
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_removed))
+    out = containers.run_container(image="nexus-px4-sitl:test", command=["make", "px4_sitl"], detach=False, remove=True)
+    assert (out, ctr_removed.log_calls, ctr_removed.remove_calls) == (
+        b"[1/1] Linking bin/px4\n",
+        [(True, False)],
+        [True],
+    )
+
+    ctr_kept = _FakeForegroundContainer(exit_status=0, stdout=b"kept\n", stderr=b"err\n")
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_kept))
+    out_kept = containers.run_container(image="nexus-px4-sitl:test", command=["true"], detach=False, remove=False)
+    assert (out_kept, ctr_kept.remove_calls) == (b"kept\n", [])
+
+    ctr_failed_kept = _FakeForegroundContainer(exit_status=1, stdout=b"stdout cause\n", stderr=b"stderr line\n")
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_failed_kept))
+    with pytest.raises(ContainerError) as failed_kept:
+        containers.run_container(image="nexus-px4-sitl:test", command=["false"], detach=False, remove=False)
+    assert (b"stdout cause" in failed_kept.value.stderr, ctr_failed_kept.remove_calls) == (True, [])
+
+
+def test_run_container_foreground_removes_container_when_start_wait_or_logs_raises(monkeypatch):
+    """With ``remove=True``, cleanup still runs if ``start``, ``wait``, or ``logs`` raises; cleanup errors don't mask failures."""
+    for field, exc in (
+        ("start_error", APIError("start failed")),
+        ("wait_error", APIError("wait failed")),
+        ("logs_error", APIError("logs failed")),
+    ):
+        ctr = _FakeForegroundContainer(exit_status=2, **{field: exc})
+        monkeypatch.setattr(containers, "client", lambda c=ctr: _FakeForegroundClient(c))
+        with pytest.raises(APIError, match=str(exc)):
+            containers.run_container(image="nexus-px4-sitl:test", command=["make"], detach=False, remove=True)
+        assert ctr.remove_calls == [True], field
+
+    # Cleanup failure on a non-zero exit must not mask the build's ContainerError.
+    ctr_mask = _FakeForegroundContainer(
+        exit_status=2, stdout=b"FAILED: target\n", remove_error=APIError("daemon cleanup error")
+    )
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_mask))
+    with pytest.raises(ContainerError) as failed:
+        containers.run_container(image="nexus-px4-sitl:test", command=["make"], detach=False, remove=True)
+    assert (b"FAILED: target" in failed.value.stderr, ctr_mask.remove_calls) == (True, [True])
+
+    # With remove=False, wait errors don't remove the container.
+    ctr_no_rm = _FakeForegroundContainer(wait_error=APIError("wait failed"))
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_no_rm))
+    with pytest.raises(APIError, match="wait failed"):
+        containers.run_container(image="nexus-px4-sitl:test", command=["make"], detach=False, remove=False)
+    assert ctr_no_rm.remove_calls == []
+
+
+def test_run_container_foreground_pulls_missing_image_and_handles_stream_flags(monkeypatch):
+    """Foreground runs pull a missing image on ``ImageNotFound``, skip empty stream reads, and tolerate ``auto_remove``."""
+    ctr = _FakeForegroundContainer(exit_status=0, stdout=b"pulled\n")
+    fake_client = _FakeForegroundClient(ctr, pull_first=True)
+    monkeypatch.setattr(containers, "client", lambda: fake_client)
+    out = containers.run_container(
+        image="example.invalid/px4:1", command=["true"], detach=False, remove=True, platform="linux/amd64"
+    )
+    assert (out, fake_client.pulls) == (b"pulled\n", [("example.invalid/px4:1", "linux/amd64")])
+
+    ctr_silent = _FakeForegroundContainer(exit_status=0, stdout=b"ignored\n", stderr=b"ignored\n")
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_silent))
+    assert (
+        containers.run_container(
+            image="example.invalid/px4:1", command=["true"], detach=False, stdout=False, stderr=False, remove=True
+        )
+        == b""
+    )
+    assert (ctr_silent.log_calls, ctr_silent.remove_calls) == ([], [True])
+
+    ctr_auto = _FakeForegroundContainer(exit_status=1, stdout=b"gone\n", remove_error=NotFound("already gone"))
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_auto))
+    with pytest.raises(ContainerError) as auto_err:
+        containers.run_container(
+            image="example.invalid/px4:1", command=["false"], detach=False, remove=True, auto_remove=True
+        )
+    assert (auto_err.value.stderr, ctr_auto.log_calls, ctr_auto.remove_calls) == (None, [], [True])

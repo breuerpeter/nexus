@@ -77,7 +77,24 @@ def daemon(monkeypatch, tmp_path):
                 return object()
             raise ImageNotFound(tag)
 
+    class _Foreground:
+        def start(self):
+            pass
+
+        def wait(self, **kwargs):
+            return {"StatusCode": 0}
+
+        def logs(self, **kwargs):
+            return b""
+
+        def remove(self, force=False):
+            pass
+
     class Containers:
+        def create(self, image, **kwargs):
+            calls.append(("create", {"image": image, **kwargs}))
+            return _Foreground()
+
         def run(self, image, **kwargs):
             calls.append(("run", {"image": image, **kwargs}))
             return b"" if not kwargs.get("detach", True) else _Started(calls)
@@ -803,7 +820,7 @@ def test_start_fails_naming_the_serial_end_and_the_user_when_it_cannot_give_it(
     with pytest.raises(RuntimeError) as e:
         _peer(tree, tmp_path, serial={"Companion": pty}).start()
 
-    commands = [kw["command"] for kind, kw in daemon if kind == "run"]
+    commands = [kw["command"] for kind, kw in daemon if kind in ("create", "run")]
     assert (pty in str(e.value), "4242" in str(e.value), commands) == (True, True, [["make", "px4_sitl"]]), str(e.value)
 
 
@@ -910,7 +927,7 @@ def test_start_builds_the_tree_before_it_launches(daemon, tree, tmp_path):
     """
     _peer(tree, tmp_path).start()
 
-    commands = [kw["command"] for kind, kw in daemon if kind == "run"]
+    commands = [kw["command"] for kind, kw in daemon if kind in ("create", "run")]
     assert commands == [["make", "px4_sitl"], ["build/px4_sitl_default/bin/px4", "-i", "0", "-d"]]
 
 
@@ -953,7 +970,7 @@ def test_start_leaves_a_container_of_another_instance_alone(daemon, tree, tmp_pa
 
     _peer(tree, tmp_path).start()
 
-    assert [kind for kind, _ in daemon if kind in ("remove", "run")] == ["run", "run"]
+    assert [kind for kind, _ in daemon if kind in ("remove", "create", "run")] == ["create", "run"]
 
 
 def test_build_names_the_fix_when_the_tree_is_missing(monkeypatch, tmp_path):
@@ -1358,3 +1375,55 @@ def test_build_from_launch_suppresses_battery_simulator_only_when_battery_schema
         )
         is False
     )
+
+
+def test_build_surfaces_stdout_cause_and_stderr_when_docker_make_fails(monkeypatch, tree):
+    """A failed Docker PX4 build raises ``ContainerError`` with Ninja's stdout cause alongside make's stderr."""
+    from docker.errors import ContainerError
+
+    removed: list[bool] = []
+
+    class _FailingMake:
+        def start(self):
+            pass
+
+        def wait(self, **kwargs):
+            return {"StatusCode": 2}
+
+        def logs(self, *, stdout: bool = True, stderr: bool = True, **kwargs):
+            chunks = []
+            if stdout:
+                chunks.append(
+                    b"FAILED: msg/topics_sources/uORBTopics.cpp\nModuleNotFoundError: No module named 'lark'\n"
+                )
+            if stderr:
+                chunks.append(b"make: *** [Makefile:250: px4_sitl] Error 1\n")
+            return b"".join(chunks)
+
+        def remove(self, force: bool = False):
+            removed.append(force)
+
+    class _Images:
+        def get(self, tag):
+            return object()
+
+    class _Containers:
+        def create(self, image, **kwargs):
+            return _FailingMake()
+
+    class _Client:
+        images = _Images()
+        containers = _Containers()
+
+    monkeypatch.setattr(containers, "client", lambda: _Client())
+
+    with pytest.raises(ContainerError) as failed:
+        build(tree, backend="docker")
+
+    message = str(failed.value)
+    assert (
+        "FAILED: msg/topics_sources/uORBTopics.cpp" in message,
+        "ModuleNotFoundError: No module named 'lark'" in message,
+        "make: *** [Makefile:250: px4_sitl] Error 1" in message,
+        removed,
+    ) == (True, True, True, [True]), message

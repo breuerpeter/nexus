@@ -36,7 +36,24 @@ def daemon(monkeypatch, tmp_path):
         def get(self, tag):
             return object()
 
+    class _Foreground:
+        def start(self):
+            pass
+
+        def wait(self, **kwargs):
+            return {"StatusCode": 0}
+
+        def logs(self, **kwargs):
+            return b""
+
+        def remove(self, force=False):
+            pass
+
     class Containers:
+        def create(self, image, **kwargs):
+            runs.append({"image": image, **kwargs})
+            return _Foreground()
+
         def run(self, image, **kwargs):
             runs.append({"image": image, **kwargs})
             return Container(kwargs.get("name")) if kwargs.get("detach", True) else b""
