@@ -378,11 +378,17 @@ def is_push_port_claimed(port: int) -> bool:
 def bind_unclaimed_udp(host: str, *, max_attempts: int = _DEFAULT_EPHEMERAL_ATTEMPTS) -> socket.socket:
     """Bind an ephemeral UDP socket on ``host`` avoiding any port reserved by a live push-port claim."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    ipv6_v6only = getattr(socket, "IPV6_V6ONLY", None) if family == socket.AF_INET6 else None
     rejected: list[socket.socket] = []
     try:
         for _ in range(max_attempts):
             sock = socket.socket(family, socket.SOCK_DGRAM)
             try:
+                if ipv6_v6only is not None:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, ipv6_v6only, 1)
+                    except OSError:
+                        pass
                 sock.bind((host, 0))
                 port = int(sock.getsockname()[1])
             except BaseException:

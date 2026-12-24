@@ -17,7 +17,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.m
 
 | Path | Owns |
 |---|---|
-| [`__init__.py`](nexus_uav/__init__.py), [`sdk.py`](nexus_uav/sdk.py), [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py) | Lazy public API re-exports, import-light peer and artifact SDK, and the public namespaces for PX4 and the host companion peer |
+| [`__init__.py`](nexus_uav/__init__.py), [`sdk.py`](nexus_uav/sdk.py), [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py), [`serial_bridge.py`](nexus_uav/serial_bridge.py) | Lazy public API re-exports, import-light peer and artifact SDK, and public namespaces for PX4, companion, and serial bridge peers |
 | [`api/`](nexus_uav/_src/api/), [`cli/`](nexus_uav/_src/cli/) | Public `Sim` entry, argument parser, and the `nexus` command |
 | [`core/`](nexus_uav/_src/core/), [`transform.py`](nexus_uav/_src/transform.py), [`diagnostics.py`](nexus_uav/_src/diagnostics.py) | `Component`, `RecordingSink`, stages, signals, clock, loop, registry, errors, canonical world-to-body transforms, and process diagnostics |
 | [`usd/`](nexus_uav/_src/usd/) | No-code OpenUSD schema plugin and reader, see [`usd/AGENTS.md`](nexus_uav/_src/usd/AGENTS.md) |

@@ -15,9 +15,12 @@ import pytest
 
 import nexus_uav._src.peers.serial_bridge.runner as runner_mod
 from nexus_uav import Registry, Sim
-from nexus_uav._src.peers.companion import GCS_PORT
+from nexus_uav._src.peers.companion import GCS_PORT, HTTP_PORT
+from nexus_uav._src.peers.companion import runner as companion_runner
 from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.px4_sitl import HIL_PORT
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.peers.serial_bridge import (
     DEFAULT_PORT,
@@ -545,3 +548,579 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
     ) as sim:
         sim.start()
         assert "dynamic" in sim.ports
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_half_close_idle_reaping_and_client_cap() -> None:
+    """Half-closed clients receive delayed replies before reaping, quiet dead peers reap, and excess clients drop."""
+    link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
+    bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
+    bridge._half_close_idle_s = 0.4
+    bridge._max_clients = 3
+    far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
+    tty.setraw(far_fd)
+    try:
+        bridge.start()
+
+        # (a) Half-closed client receives delayed replies (each resetting the idle timer), then reaps once quiet.
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as half:
+            half.sendall(b"req")
+            half.shutdown(socket.SHUT_WR)
+            assert _read_exact(far_fd, 3) == b"req"
+            time.sleep(0.04)
+            os.write(far_fd, b"part1")
+            assert _read_exact(half, 5) == b"part1"
+            time.sleep(0.04)
+            os.write(far_fd, b"part2")
+            assert _read_exact(half, 5) == b"part2"
+            assert _wait_until(lambda: len(bridge._clients) == 0, timeout=2.0)
+            half.settimeout(0.5)
+            assert half.recv(64) == b""
+
+        # (b) Client cap drops excess connections cleanly without harming active clients or killing the bridge.
+        with (
+            socket.create_connection(("127.0.0.1", port), timeout=2.0) as c1,
+            socket.create_connection(("127.0.0.1", port), timeout=2.0) as c2,
+            socket.create_connection(("127.0.0.1", port), timeout=2.0) as c3,
+        ):
+            assert _wait_until(lambda: len(bridge._clients) == 3, timeout=1.0)
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as extra:
+                extra.settimeout(0.5)
+                try:
+                    assert extra.recv(64) == b""
+                except ConnectionResetError:
+                    pass
+            assert bridge.alive() is True and len(bridge._clients) == 3
+            os.write(far_fd, b"alive")
+            assert (_read_exact(c1, 5), _read_exact(c2, 5), _read_exact(c3, 5)) == (b"alive", b"alive", b"alive")
+
+            # When a slot holds an idle read-closed client, a fresh connection reaps it immediately even before timeout.
+            bridge._half_close_idle_s = 10.0
+            c1.shutdown(socket.SHUT_WR)
+            time.sleep(0.03)
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as c4:
+                c4.sendall(b"admit")
+                assert _read_exact(far_fd, 5) == b"admit"
+                assert bridge.alive() is True and len(bridge._clients) == 3
+    finally:
+        bridge.stop()
+        os.close(far_fd)
+        link.stop()
+
+
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_repeated_disconnects_under_cut_serial_link_reap_without_leaks(tmp_path, monkeypatch) -> None:
+    """Repeated connect/disconnect after cutting ``radio`` reaps half-closed clients with no leaked sockets or threads."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from pymavlink.dialects.v20 import common as mavlink
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    port = _free_port()
+    radio_prim = (
+        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
+        f'    int nexus:port = {port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
+    )
+    vehicle = sv.vehicle(tmp_path, root=radio_prim, px4=True)
+    before = {t.name for t in threading.enumerate()}
+    with Sim(
+        vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=0.0,
+        registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+        run_dir=tmp_path / "run_cut_reap",
+    ) as sim:
+        sim.start()
+        bridges = [p for p in sim._orch.peers if isinstance(p, SerialBridge)]
+        assert len(bridges) == 1
+        bridge = bridges[0]
+        bridge._half_close_idle_s = 0.05
+        proxy_port = sim.ports[DEFAULT_PORT_NAME]["port"]
+        proxy = sim._orch._port_proxies[DEFAULT_PORT_NAME]
+
+        sim.inject("radio", "off")
+        for i in range(6):
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0) as client:
+                client.sendall(f"ping-{i}".encode())
+                assert _wait_until(
+                    lambda: (
+                        len(bridge._clients) >= 1
+                        and len(proxy._children) >= 1
+                        and any(
+                            t.name.startswith("port-proxy-controller-")
+                            and not t.name.startswith("port-proxy-controller-connect-")
+                            for t in threading.enumerate()
+                        )
+                    ),
+                    timeout=2.0,
+                )
+        assert _wait_until(lambda: len(bridge._clients) == 0, timeout=2.0)
+        assert _wait_until(lambda: len(proxy._children) == 0, timeout=2.0)
+        assert _wait_until(
+            lambda: not [
+                t.name
+                for t in threading.enumerate()
+                if t.name.startswith("port-proxy-controller-") and t.name not in before
+            ],
+            timeout=2.0,
+        )
+        assert bridge.alive() is True
+
+        sim.inject("radio", "ok")
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=2.0) as client:
+            assert _probe_heartbeat(client, mavlink) is True
+
+    assert [t.name for t in threading.enumerate() if t.name.startswith("serial-bridge-") and t.name not in before] == []
+
+
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers(tmp_path, monkeypatch) -> None:
+    """Pre-start port checks block Hardware In The Loop (HIL) collisions without wiping stores, mirror fake bridges, and include required peers."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _SpyPx4Fake(Px4Fake):
+        starts: ClassVar[int] = 0
+
+        def start(self) -> None:
+            type(self).starts += 1
+            super().start()
+
+    # 1a. SerialBridge authored on HIL_PORT (4560) alongside Px4Fake fails before any peer starts.
+    hil_dir = tmp_path / "hil_fake"
+    hil_dir.mkdir()
+    hil_prim = (
+        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
+        f'    int nexus:port = {HIL_PORT}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
+    )
+    hil_vehicle = sv.vehicle(hil_dir, root=hil_prim, px4=True)
+    _SpyPx4Fake.starts = 0
+    with (
+        pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'hil'"),
+        Sim(
+            hil_vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake}),
+            run_dir=tmp_path / "run_hil_fake",
+        ) as sim,
+    ):
+        sim.start()
+    assert _SpyPx4Fake.starts == 0
+
+    # 1b. Real Px4Sitl with clean=True fails before start and never erases its persisted store.
+    px4_tree = tmp_path / "px4_tree"
+    px4_tree.mkdir()
+    cache_dir = tmp_path / "cache"
+    hil_sentinels = []
+    for inst in range(4):
+        store_dir = cache_dir / "px4_sitl" / "store" / "astro_max" / str(inst)
+        store_dir.mkdir(parents=True)
+        sentinel = store_dir / "sentinel.txt"
+        sentinel.write_text("keep")
+        hil_sentinels.append(sentinel)
+    px4_starts = [0]
+
+    def _fail_start(self) -> None:
+        px4_starts[0] += 1
+        raise AssertionError("Px4Sitl.start() must not run on a pre-start port conflict")
+
+    with (
+        monkeypatch.context() as mp,
+        pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'hil'"),
+    ):
+        mp.setenv("NEXUS_CACHE_DIR", str(cache_dir))
+        mp.setenv("NEXUS_PX4_BACKEND", "native")
+        mp.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
+        mp.setattr(Px4Sitl, "start", _fail_start)
+        with Sim(
+            hil_vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            clean=True,
+            run_dir=tmp_path / "run_hil_real",
+        ) as sim:
+            sim.start()
+    assert px4_starts == [0] and all(s.read_text() == "keep" for s in hil_sentinels)
+
+    # 1c. With no Px4Sitl peer (controller-only run), Px4MavlinkController.reserved_ports() still blocks a port 4560 conflict.
+    no_px4_dir = tmp_path / "hil_component"
+    no_px4_dir.mkdir()
+    target_peer = sv.radio()
+
+    class _SpyBridge(SerialBridge):
+        starts: ClassVar[int] = 0
+
+        def start(self) -> None:
+            type(self).starts += 1
+            super().start()
+
+    no_px4_root = (
+        sv.companion(name="PeerEnd")
+        + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {HIL_PORT}\n        string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        + "        rel nexus:serial:radio = </vehicle/PeerEnd>\n    }\n"
+    )
+    _SpyBridge.starts = 0
+    with (
+        pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'hil'"),
+        Sim(
+            sv.vehicle(no_px4_dir, root=no_px4_root, px4=False),
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"StandInPeerAPI": target_peer, "NexusSerialBridgeAPI": _SpyBridge}),
+            run_dir=tmp_path / "run_hil_comp",
+        ) as sim,
+    ):
+        sim.start()
+    assert target_peer.events == [] and _SpyBridge.starts == 0
+
+    # 2. Two NexusSerialBridgeAPI prims fail identically under SerialBridgeFake as under real SerialBridge.
+    two_slots = sv.prim(
+        "Px4Sitl",
+        "NexusPx4SitlAPI",
+        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["RadioA=1", "RadioB=2"]',
+        kind="Scope",
+    )
+    p1, p2 = _free_port(), _free_port()
+    dup_fake_dir = tmp_path / "dup_fake_name"
+    dup_fake_dir.mkdir()
+    dup_fake_root = (
+        two_slots
+        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {p1}\n        string nexus:portName = "rc"\n'
+        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
+        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {p2}\n        string nexus:portName = "rc"\n'
+        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
+    )
+    _SpyPx4Fake.starts = 0
+    with (
+        pytest.raises(ValueError, match="duplicate port name 'rc'"),
+        Sim(
+            sv.vehicle(dup_fake_dir, root=dup_fake_root, px4=False),
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake, "NexusSerialBridgeAPI": SerialBridgeFake}),
+            run_dir=tmp_path / "run_dup_fake_name",
+        ) as sim,
+    ):
+        sim.start()
+    assert _SpyPx4Fake.starts == 0
+
+    same_fake_dir = tmp_path / "same_fake_port"
+    same_fake_dir.mkdir()
+    same_fake_root = (
+        two_slots
+        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {DEFAULT_PORT}\n        string nexus:portName = "controller"\n'
+        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
+        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {DEFAULT_PORT}\n        string nexus:portName = "backup"\n'
+        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
+    )
+    _SpyPx4Fake.starts = 0
+    with (
+        pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'controller'"),
+        Sim(
+            sv.vehicle(same_fake_dir, root=same_fake_root, px4=False),
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake, "NexusSerialBridgeAPI": SerialBridgeFake}),
+            run_dir=tmp_path / "run_same_fake_port",
+        ) as sim,
+    ):
+        sim.start()
+    assert _SpyPx4Fake.starts == 0
+
+    # 3. A static_ports=True required peer conflicting with a declared SerialBridge fails before either starts.
+    req_dir = tmp_path / "req_conflict"
+    req_dir.mkdir()
+    req_port = _free_port()
+
+    class _SensorNeedingService(sv.StandInSensor):
+        requires = ("telemetry_svc",)
+
+    class _StaticRequiredPeer:
+        name = "telemetry_svc"
+        clock = "on_request"
+        static_ports = True
+        starts: ClassVar[int] = 0
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(instance=ctx.run_instance)
+
+        def __init__(self, *, instance: int = 0) -> None:
+            self.instance = instance
+
+        def ports(self) -> dict[str, dict[str, object]]:
+            return {"svc": {"protocol": "tcp", "host": "0.0.0.0", "port": req_port + self.instance}}
+
+        def start(self) -> None:
+            type(self).starts += 1
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    req_radio = (
+        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
+        f'    int nexus:port = {req_port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
+    )
+    req_vehicle = sv.vehicle(req_dir, sv.prim("SvcSensor", "StandInSensorAPI"), root=req_radio, px4=True)
+    _SpyPx4Fake.starts = 0
+    _SpyBridge.starts = 0
+    _StaticRequiredPeer.starts = 0
+    with (
+        pytest.raises(ValueError, match=r"port 'svc' \(tcp \d+\) conflicts with /vehicle/Radio port 'controller'"),
+        Sim(
+            req_vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry(
+                {
+                    "NexusPx4SitlAPI": _SpyPx4Fake,
+                    "NexusSerialBridgeAPI": _SpyBridge,
+                    "StandInSensorAPI": _SensorNeedingService,
+                    "telemetry_svc": _StaticRequiredPeer,
+                }
+            ),
+            run_dir=tmp_path / "run_req_conflict",
+        ) as sim,
+    ):
+        sim.start()
+    assert (_SpyPx4Fake.starts, _SpyBridge.starts, _StaticRequiredPeer.starts) == (0, 0, 0)
+
+    # 4. Dual-stack Companion Hypertext Transfer Protocol (HTTP) listener under ::1 conflicts with SerialBridge on 8080.
+    if companion_runner._ipv6_dual_stack_supported():
+        ds_dir = tmp_path / "dual_stack_http"
+        ds_dir.mkdir()
+        fake_bin = tmp_path / "mavp2p_ds"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n")
+        fake_bin.chmod(0o755)
+        ds_slots = sv.prim(
+            "Px4Sitl",
+            "NexusPx4SitlAPI",
+            'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Companion=1", "Radio=2:noforward"]',
+            kind="Scope",
+        )
+        ds_root = (
+            ds_slots
+            + '    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n    {\n'
+            + f"        rel nexus:serial:autopilot = <{sv.PX4_PRIM}>\n    }}\n"
+            + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+            + f'        int nexus:port = {HTTP_PORT}\n        string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+            + f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
+        )
+        _SpyPx4Fake.starts = 0
+        _SpyBridge.starts = 0
+        with (
+            monkeypatch.context() as mp,
+            pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'http_ipv4'"),
+        ):
+            mp.setenv("NEXUS_COMPANION_REF", str(fake_bin))
+            mp.setenv("NEXUS_COMPANION_HOST", "::1")
+            with Sim(
+                sv.vehicle(ds_dir, root=ds_root, px4=False),
+                scene=sv.SCENE,
+                device="cpu",
+                rtf=1.0,
+                registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake, "NexusSerialBridgeAPI": _SpyBridge}),
+                run_dir=tmp_path / "run_dual_stack_http",
+            ) as sim:
+                sim.start()
+        assert (_SpyPx4Fake.starts, _SpyBridge.starts) == (0, 0)
+
+    # On IPv4-only hosts without dual-stack IPv6 sockets, Companion emits no bogus dual-stack reservation.
+    with monkeypatch.context() as mp:
+        mp.setattr(companion_runner, "_ipv6_dual_stack_supported", lambda: False)
+        from nexus_uav._src.peers.pins import PeerPin
+
+        comp = companion_runner.Companion(
+            pin=PeerPin(ref="/bin/true", source="test"),
+            instance=0,
+            log_dir=tmp_path / "comp_ipv4_only",
+            serial={"autopilot": "/dev/null"},
+        )
+        assert comp.reserved_ports() == {}
+
+    # 5. Sensor reserved_ports() and static_ports=True ports() both block SerialBridge before peers start or wipe stores.
+    sensor_dir = tmp_path / "sensor_reserved"
+    sensor_dir.mkdir()
+    sensor_cache = tmp_path / "sensor_cache"
+    sensor_sentinels = []
+    for inst in range(4):
+        s_store = sensor_cache / "px4_sitl" / "store" / "astro_max" / str(inst)
+        s_store.mkdir(parents=True)
+        s_sentinel = s_store / "sentinel.txt"
+        s_sentinel.write_text("keep-sensor")
+        sensor_sentinels.append(s_sentinel)
+
+    class _PortReservingSensor(sv.StandInSensor):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            inst = super().from_usd(ctx, attrs)
+            inst._instance = ctx.run_instance
+            return inst
+
+        def reserved_ports(self) -> dict[str, dict[str, object]]:
+            return {"radar": {"protocol": "tcp", "host": "0.0.0.0", "port": DEFAULT_PORT + self._instance}}
+
+    class _StaticPortSensor(sv.StandInSensor):
+        static_ports = True
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            inst = super().from_usd(ctx, attrs)
+            inst._instance = ctx.run_instance
+            return inst
+
+        def ports(self) -> dict[str, dict[str, object]]:
+            return {"radar_live": {"protocol": "tcp", "host": "0.0.0.0", "port": DEFAULT_PORT + self._instance}}
+
+    sensor_radio = (
+        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
+        f'    int nexus:port = {DEFAULT_PORT}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
+    )
+    sensor_vehicle = sv.vehicle(sensor_dir, sv.prim("Radar", "StandInSensorAPI"), root=sensor_radio, px4=True)
+    for idx, (sensor_cls, key_name) in enumerate(((_PortReservingSensor, "radar"), (_StaticPortSensor, "radar_live"))):
+        px4_starts[0] = 0
+        _SpyBridge.starts = 0
+        with (
+            monkeypatch.context() as mp,
+            pytest.raises(ValueError, match=rf"tcp \d+.*conflicts.*'{key_name}'"),
+        ):
+            mp.setenv("NEXUS_CACHE_DIR", str(sensor_cache))
+            mp.setenv("NEXUS_PX4_BACKEND", "native")
+            mp.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
+            mp.setattr(Px4Sitl, "start", _fail_start)
+            with Sim(
+                sensor_vehicle,
+                scene=sv.SCENE,
+                device="cpu",
+                rtf=0.0,
+                clean=True,
+                registry=Registry({"StandInSensorAPI": sensor_cls, "NexusSerialBridgeAPI": _SpyBridge}),
+                run_dir=tmp_path / f"run_sensor_{idx}",
+            ) as sim:
+                sim.start()
+        assert (
+            px4_starts == [0]
+            and _SpyBridge.starts == 0
+            and all(s.read_text() == "keep-sensor" for s in sensor_sentinels)
+        )
+
+    # 6. Dual-stack peer publishing one key on IPv6 :: and reserving the same key on IPv4 0.0.0.0 collides pre-start.
+    dual_dir = tmp_path / "dual_same_key"
+    dual_dir.mkdir()
+    dual_port = _free_port()
+
+    class _DualStackSameKeyPeer:
+        name = "dual_svc"
+        clock = "on_request"
+        static_ports = True
+        starts: ClassVar[int] = 0
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(instance=ctx.run_instance)
+
+        def __init__(self, *, instance: int = 0) -> None:
+            self.instance = instance
+
+        def ports(self) -> dict[str, dict[str, object]]:
+            return {"service": {"protocol": "tcp", "host": "::", "port": dual_port + self.instance}}
+
+        def reserved_ports(self) -> dict[str, dict[str, object]]:
+            return {"service": {"protocol": "tcp", "host": "0.0.0.0", "port": dual_port + self.instance}}
+
+        def start(self) -> None:
+            type(self).starts += 1
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    dual_root = (
+        sv.companion(name="DualSvc")
+        + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
+        + f'        int nexus:port = {dual_port}\n        string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
+        + f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
+    )
+    _SpyPx4Fake.starts = 0
+    _SpyBridge.starts = 0
+    _DualStackSameKeyPeer.starts = 0
+    with (
+        pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'service'"),
+        Sim(
+            sv.vehicle(dual_dir, root=dual_root, px4=True),
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=0.0,
+            registry=Registry(
+                {
+                    "NexusPx4SitlAPI": _SpyPx4Fake,
+                    "NexusSerialBridgeAPI": _SpyBridge,
+                    "StandInPeerAPI": _DualStackSameKeyPeer,
+                }
+            ),
+            run_dir=tmp_path / "run_dual_same_key",
+        ) as sim,
+    ):
+        sim.start()
+    assert (_SpyPx4Fake.starts, _SpyBridge.starts, _DualStackSameKeyPeer.starts) == (0, 0, 0)
+
+    # 7. Peer PortMap._missing suppresses a static_ports=True component's live port pre-start without false conflict.
+    from nexus_uav._src.build.launch import _check_peer_ports
+    from nexus_uav._src.core.ports import PortMap
+
+    class _StaticOffboardComp:
+        static_ports = True
+
+        def ports(self) -> dict[str, dict[str, object]]:
+            return {"offboard": {"protocol": "udp", "host": "0.0.0.0", "port": 14540}}
+
+    class _SuppressingPeer:
+        static_ports = True
+
+        def ports(self) -> PortMap:
+            return PortMap(missing={"offboard": "suppressed by fake"})
+
+    class _ReusingUdpPeer:
+        static_ports = True
+
+        def ports(self) -> dict[str, dict[str, object]]:
+            return {"custom_udp": {"protocol": "udp", "host": "0.0.0.0", "port": 14540}}
+
+    _check_peer_ports(
+        [("/vehicle/Custom", _ReusingUdpPeer()), ("/vehicle/Fake", _SuppressingPeer())],
+        components=[("/vehicle/Controller", _StaticOffboardComp())],
+    )

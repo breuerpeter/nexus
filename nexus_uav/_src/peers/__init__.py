@@ -78,10 +78,17 @@ class Peer(Protocol):
 
     ``clock`` states how the peer keeps time, one of three ways. ``stepped``: a component steps it each
     tick, as PX4 SITL runs on the sim time the lockstep link carries. ``on_request``: it answers a request
-    for a given sim time, such as an external service called on demand. ``free``: it runs on its own
+    or forwards traffic on demand with no wall-clock timer of its own. ``free``: it runs on its own
     wall clock, as a companion computer under an emulator does. Sim time and a free-running peer's clock
     agree only while the run paces at a real-time factor of 1, so the build fails a run that declares one
     at any other factor, before any peer starts, and the loop warns when the live factor falls below 0.95.
+
+    Optional ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
+    schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Setting
+    ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
+    ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
+    names or overlapping endpoints across declared peers, required peers, and components before any peer
+    starts.
 
     A peer class constructs itself from USD via :meth:`from_usd`, which receives a frozen
     :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,

@@ -58,6 +58,16 @@ def _validate_rate_kbps(kbps: float | None) -> float | None:
     return float(kbps)
 
 
+def _set_ipv6_only(sock: socket.socket) -> None:
+    """Bind ``AF_INET6`` sockets strictly to IPv6 so ``::`` never collides with IPv4 listeners on the same port."""
+    ipv6_v6only = getattr(socket, "IPV6_V6ONLY", None)
+    if ipv6_v6only is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_IPV6, ipv6_v6only, 1)
+        except OSError:
+            pass
+
+
 def _normalize_dial_addr(addr: tuple[str, int]) -> tuple[str, int]:
     """Map wildcard listener hosts (``""``, ``"0.0.0.0"``, ``"::"``) to their loopback dial targets."""
     host, port = addr[0], int(addr[1])
@@ -280,6 +290,8 @@ class LinkFaultRelay:
                 left = bind_unclaimed_udp(bind[0])
             else:
                 left = socket.socket(left_family, socket.SOCK_DGRAM)
+                if left_family == socket.AF_INET6:
+                    _set_ipv6_only(left)
                 left.bind(bind)
             right = bind_unclaimed_udp(_ephemeral_bind_host(remote_addr, right_family))
             right.connect(remote_addr)
@@ -412,6 +424,8 @@ class LinkFaultRelay:
                 left = bind_unclaimed_udp(bind[0])
             else:
                 left = socket.socket(left_family, socket.SOCK_DGRAM)
+                if left_family == socket.AF_INET6:
+                    _set_ipv6_only(left)
                 left.bind(bind)
             right = bind_unclaimed_udp(right_bind_host)
             left.setblocking(False)
@@ -1128,6 +1142,8 @@ class UdpServerFaultProxy:
                 left = bind_unclaimed_udp(bind[0])
             else:
                 left = socket.socket(self._left_family, socket.SOCK_DGRAM)
+                if self._left_family == socket.AF_INET6:
+                    _set_ipv6_only(left)
                 left.bind(bind)
             left.setblocking(False)
             self._left = left
@@ -1491,6 +1507,8 @@ class TcpFaultProxy:
         server = socket.socket(family, socket.SOCK_STREAM)
         try:
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                _set_ipv6_only(server)
             server.bind(bind)
             server.listen(64)
             server.setblocking(False)

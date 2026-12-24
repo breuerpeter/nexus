@@ -112,6 +112,10 @@ class Px4Fake:
         """No offboard link: the fake answers the HIL link alone, so a lookup of the offboard link says why."""
         return PortMap(missing={"offboard": "this run flies the fake PX4, which answers only the HIL link"})
 
+    def reserved_ports(self) -> dict[str, dict[str, object]]:
+        """Return the internal HIL Transmission Control Protocol (TCP) port reserved for this instance."""
+        return {"hil": {"protocol": "tcp", "host": "127.0.0.1", "port": HIL_PORT + self.instance}}
+
     def start(self) -> None:
         """Start dialing the HIL port in the background, and open each serial link; the fake answers once the run
         listens.

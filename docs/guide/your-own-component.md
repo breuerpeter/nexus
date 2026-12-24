@@ -161,8 +161,9 @@ class method `instance_free_for(attrs)`, which returns an instance check honorin
 attributes such as a custom port. It can also state `ports`, the links it knows of that leave the
 run. Setting `static_ports = True` marks `ports()` safe to call before `start()`, so the builder
 rejects duplicate live port names or overlapping listener ports on the same protocol before any peer
-starts. Dynamic peers that bind ephemeral ports in `start()` omit `static_ports`, and the loop
-checks their ports after `start()`. Two peers can't publish the same live port name or overlapping
+starts. Optional `reserved_ports()` on a peer or component declares internal or fake-mirrored listener
+ports checked alongside `static_ports` before any peer starts. Dynamic peers that bind ephemeral ports
+in `start()` omit `static_ports`, and the loop checks their ports after `start()`. Two peers can't publish the same live port name or overlapping
 listener addresses. A peer that talks to another peer over a serial line, as a companion computer
 talks to PX4, declares the line in its schema as a relationship `nexus:serial:<line>`. Setting
 `"nexusOpenSerial": true` on the schema type in `plugInfo.json` lets a peer accept any

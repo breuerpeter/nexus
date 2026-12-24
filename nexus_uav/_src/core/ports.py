@@ -10,10 +10,45 @@ link nothing answers.
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+
+def normalize_bind_host(host: str | None) -> str:
+    """Canonicalize a bind host: ``"localhost"`` -> ``"127.0.0.1"`` and ``"*"`` -> ``"0.0.0.0"``."""
+    cleaned = host.strip() if isinstance(host, str) else ""
+    lowered = cleaned.lower()
+    if lowered == "localhost":
+        return "127.0.0.1"
+    if lowered == "*":
+        return "0.0.0.0"
+    return cleaned
+
+
+def effective_bind_host(entry: Mapping[str, Any]) -> str:
+    """Return the effective listener bind host for a network port entry.
+
+    Matches :meth:`~nexus_uav._src.core.loop.SessionRunner._setup_port_proxies`: an explicit non-empty ``host``
+    wins (canonicalized via :func:`normalize_bind_host`); a User Datagram Protocol (UDP) push entry omitting
+    ``host`` derives its bind address from ``peer_host``; otherwise an omitted host defaults to ``"127.0.0.1"``.
+    """
+    host_str = normalize_bind_host(entry.get("host"))
+    if host_str:
+        return host_str
+    proto = entry.get("protocol")
+    if isinstance(proto, str) and proto.strip().lower() == "udp" and entry.get("direction") == "push":
+        peer_host_str = normalize_bind_host(entry.get("peer_host"))
+        if not peer_host_str:
+            return "127.0.0.1"
+        if peer_host_str in ("0.0.0.0", "::"):
+            return peer_host_str
+        try:
+            parsed_ip = ipaddress.ip_address(peer_host_str.split("%", 1)[0])
+        except ValueError:
+            return "0.0.0.0"
+        return peer_host_str if parsed_ip.is_loopback else ("::" if parsed_ip.version == 6 else "0.0.0.0")
+    return "127.0.0.1"
 
 
 def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
@@ -26,14 +61,38 @@ def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
         return None
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         return None
-    raw_host = entry.get("host")
-    host = raw_host.strip() if isinstance(raw_host, str) else ""
-    return proto.strip().lower(), port, host
+    return proto.strip().lower(), port, effective_bind_host(entry)
 
 
-def hosts_overlap(host_a: str, host_b: str) -> bool:
-    """Return whether two bind addresses overlap on the same protocol and port."""
-    return host_a in _WILDCARD_HOSTS or host_b in _WILDCARD_HOSTS or host_a == host_b
+def _normalize_host(host: str | None) -> tuple[int | None, str, bool]:
+    """Return ``(ip_version, canonical_host, is_wildcard)`` matching proxy socket bind semantics.
+
+    An omitted or empty host resolves to IPv4 loopback (``127.0.0.1``), ``0.0.0.0`` and ``*`` are IPv4
+    wildcards, and ``::`` is the IPv6 wildcard.
+    """
+    cleaned = normalize_bind_host(host).lower()
+    if not cleaned:
+        return 4, "127.0.0.1", False
+    bare, sep, zone = cleaned.partition("%")
+    try:
+        addr = ipaddress.ip_address(bare)
+    except ValueError:
+        return None, cleaned, False
+    canonical = f"{addr}%{zone}" if sep and zone else str(addr)
+    return addr.version, canonical, addr.is_unspecified
+
+
+def hosts_overlap(host_a: str | None, host_b: str | None) -> bool:
+    """Return whether two bind addresses overlap on the same protocol and port.
+
+    An omitted or empty host resolves to IPv4 loopback (``127.0.0.1``), ``0.0.0.0`` and ``*`` match IPv4
+    addresses only, ``::`` matches IPv6 addresses only, and IPv4 and IPv6 families stay disjoint.
+    """
+    ver_a, norm_a, wild_a = _normalize_host(host_a)
+    ver_b, norm_b, wild_b = _normalize_host(host_b)
+    if ver_a is not None and ver_b is not None:
+        return ver_a == ver_b and (wild_a or wild_b or norm_a == norm_b)
+    return wild_a or wild_b or norm_a == norm_b
 
 
 class PortMap(dict):

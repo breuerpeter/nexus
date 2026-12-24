@@ -364,6 +364,10 @@ class Px4MavlinkController(Component):
             entry["peer_host"] = self.ip
         return {"offboard": entry}
 
+    def reserved_ports(self) -> dict[str, dict[str, object]]:
+        """Return the internal HIL TCP listener port bound at :meth:`connect`."""
+        return {"hil": {"protocol": "tcp", "host": self.ip, "port": self.port}}
+
     def connect(self, links) -> None:
         conn_string = f"tcpin:{self.ip}:{self.port}"
         logger.info(f"Waiting for PX4 connection on {conn_string}...")

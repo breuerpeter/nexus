@@ -183,6 +183,7 @@ nav:
       - Guidance: reference/api/guidance.md
       - PX4: reference/api/px4.md
       - Companion: reference/api/companion.md
+      - Serial bridge: reference/api/serial_bridge.md
       - Logging: reference/api/logging.md
     - Assets:
       - reference/assets/index.md

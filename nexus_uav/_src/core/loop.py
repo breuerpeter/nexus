@@ -18,7 +18,6 @@ so capture is an RTF optimization layered over the same component semantics.
 
 from __future__ import annotations
 
-import ipaddress
 import math
 import socket
 import time
@@ -33,7 +32,7 @@ from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
 from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
-from .ports import PortMap, hosts_overlap, port_endpoint
+from .ports import PortMap, effective_bind_host, hosts_overlap, normalize_bind_host, port_endpoint
 from .profiling import LoopProfiler
 from .relay import LinkFaultRelay, _SerialLinkBase
 
@@ -739,53 +738,87 @@ class SessionRunner:
     def _raw_ports_with_owners(self) -> tuple[PortMap, dict[str, Any]]:
         """Collect the merged raw port map and the component or peer owning each exported key.
 
-        Peers run after components and can override or suppress a component's entry, while duplicate live port
-        names within components or within peers, or overlapping listener endpoints across distinct owners,
-        raise ``ValueError``.
+        Peers run after components and can override or suppress a component's entry. Duplicate port names
+        within components or within peers (across live ``ports()`` and optional ``reserved_ports()``) raise
+        ``ValueError``. Endpoint overlap validation runs after all live entries and ``missing`` suppressions have
+        merged, so a peer suppressing an earlier component's port never triggers a false conflict with another
+        peer reusing that address regardless of peer order.
         """
         merged = PortMap()
         owners: dict[str, Any] = {}
-        endpoints: dict[str, tuple[Any, str, int, str]] = {}
-        for group in (self.components(), self.peers):
-            group_owners: dict[str, Any] = {}
+        owner_groups: dict[str, int] = {}
+        reserved_by_group: list[list[tuple[str, Any, str, int, str]]] = [[], []]
+        components = list(self.components())
+        for group_idx, group in enumerate((components, self.peers)):
+            group_reserved_owners: dict[str, Any] = {}
+            for source in group:
+                reserved_fn = getattr(source, "reserved_ports", None)
+                if not callable(reserved_fn):
+                    continue
+                reserved = reserved_fn()
+                if not isinstance(reserved, MappingABC):
+                    continue
+                for r_key, r_entry in reserved.items():
+                    if r_key in group_reserved_owners and group_reserved_owners[r_key] is not source:
+                        raise ValueError(
+                            f"duplicate port name {r_key!r} published by both "
+                            f"{_peer_name(group_reserved_owners[r_key])} and {_peer_name(source)}"
+                        )
+                    group_reserved_owners[r_key] = source
+                    if (r_ep := port_endpoint(r_entry)) is not None:
+                        reserved_by_group[group_idx].append((r_key, source, *r_ep))
+            group_live_owners: dict[str, Any] = {}
             for source in group:
                 ports_fn = getattr(source, "ports", None)
                 if not callable(ports_fn):
                     continue
                 mapping = ports_fn()
                 for key, reason in getattr(mapping, "_missing", {}).items():
+                    if key in group_live_owners and group_live_owners[key] is not source:
+                        if group_reserved_owners.get(key) is source:
+                            raise ValueError(
+                                f"duplicate port name {key!r} published by both "
+                                f"{_peer_name(group_live_owners[key])} and {_peer_name(source)}"
+                            )
                     merged.pop(key, None)
                     owners.pop(key, None)
-                    group_owners.pop(key, None)
-                    endpoints.pop(key, None)
+                    owner_groups.pop(key, None)
+                    group_live_owners.pop(key, None)
                     merged._missing[key] = reason
                 for key, entry in mapping.items():
-                    if key in group_owners and group_owners[key] is not source:
+                    if key in group_live_owners and group_live_owners[key] is not source:
                         raise ValueError(
                             f"duplicate port name {key!r} published by both "
-                            f"{_peer_name(group_owners[key])} and {_peer_name(source)}"
+                            f"{_peer_name(group_live_owners[key])} and {_peer_name(source)}"
                         )
-                    if (ep := port_endpoint(entry)) is not None:
-                        proto, port, host = ep
-                        for other_key, (o_owner, o_proto, o_port, o_host) in endpoints.items():
-                            if (
-                                other_key != key
-                                and o_owner is not source
-                                and o_proto == proto
-                                and o_port == port
-                                and hosts_overlap(o_host, host)
-                            ):
-                                raise ValueError(
-                                    f"port {key!r} ({proto} {port}) on {_peer_name(source)} conflicts with "
-                                    f"{other_key!r} on {_peer_name(o_owner)}"
-                                )
-                        endpoints[key] = (source, proto, port, host)
-                    else:
-                        endpoints.pop(key, None)
+                    if key in group_reserved_owners and group_reserved_owners[key] is not source:
+                        raise ValueError(
+                            f"duplicate port name {key!r} published by both "
+                            f"{_peer_name(group_reserved_owners[key])} and {_peer_name(source)}"
+                        )
                     merged[key] = entry
                     owners[key] = source
-                    group_owners[key] = source
+                    owner_groups[key] = group_idx
+                    group_live_owners[key] = source
                     merged._missing.pop(key, None)
+        live_by_group: list[list[tuple[str, Any, str, int, str]]] = [[], []]
+        for key, entry in merged.items():
+            if (ep := port_endpoint(entry)) is not None:
+                live_by_group[owner_groups[key]].append((key, owners[key], *ep))
+        seen: list[tuple[int, str, Any, str, int, str]] = []
+        for group_idx in (0, 1):
+            for key, owner, proto, port, host in (*live_by_group[group_idx], *reserved_by_group[group_idx]):
+                for o_group, other_key, o_owner, o_proto, o_port, o_host in seen:
+                    if o_owner is owner:
+                        continue
+                    if other_key == key and o_group != group_idx:
+                        continue
+                    if o_proto == proto and o_port == port and hosts_overlap(o_host, host):
+                        raise ValueError(
+                            f"port {key!r} ({proto} {port}) on {_peer_name(owner)} conflicts with "
+                            f"{other_key!r} on {_peer_name(o_owner)}"
+                        )
+                seen.append((group_idx, key, owner, proto, port, host))
         return merged, owners
 
     def _raw_ports(self) -> PortMap:
@@ -847,12 +880,7 @@ class SessionRunner:
                             and entry.get("direction") == "push"
                             and callable(getattr(existing, "set_peer_host", None))
                         ):
-                            raw_peer_host = entry.get("peer_host")
-                            peer_host_str = (
-                                str(raw_peer_host).strip()
-                                if isinstance(raw_peer_host, str) and raw_peer_host.strip()
-                                else ""
-                            )
+                            peer_host_str = normalize_bind_host(entry.get("peer_host"))
                             if peer_host_str and peer_host_str not in ("0.0.0.0", "::"):
                                 try:
                                     existing.set_peer_host(peer_host_str)
@@ -861,8 +889,7 @@ class SessionRunner:
                                         f"cannot restrict link {name!r} to peer host {peer_host_str!r}: {exc}"
                                     ) from exc
                         continue
-                    raw_host = entry.get("host")
-                    host_str = str(raw_host) if isinstance(raw_host, str) and raw_host else ""
+                    host_str = normalize_bind_host(entry.get("host"))
                     if proto_l == "tcp":
                         upstream_host = (
                             "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
@@ -889,12 +916,7 @@ class SessionRunner:
                         published_host = bind_host
                         reserved_ports.add(published_port)
                     elif entry.get("direction") == "push":
-                        raw_peer_host = entry.get("peer_host")
-                        peer_host_str = (
-                            str(raw_peer_host).strip()
-                            if isinstance(raw_peer_host, str) and raw_peer_host.strip()
-                            else ""
-                        )
+                        peer_host_str = normalize_bind_host(entry.get("peer_host"))
                         raw_peer_port = entry.get("peer_port")
                         peer_port_val: int | None = None
                         if raw_peer_port is not None:
@@ -905,22 +927,7 @@ class SessionRunner:
                             ):
                                 raise ValueError(f"invalid peer_port for link {name!r}: {raw_peer_port!r}")
                             peer_port_val = raw_peer_port
-                        if host_str:
-                            bind_host = host_str
-                        elif not peer_host_str:
-                            bind_host = "127.0.0.1"
-                        elif peer_host_str in ("0.0.0.0", "::"):
-                            bind_host = peer_host_str
-                        else:
-                            try:
-                                parsed_ip = ipaddress.ip_address(peer_host_str.split("%", 1)[0])
-                                bind_host = (
-                                    peer_host_str
-                                    if parsed_ip.is_loopback
-                                    else ("::" if parsed_ip.version == 6 else "0.0.0.0")
-                                )
-                            except ValueError:
-                                bind_host = "127.0.0.1" if peer_host_str == "localhost" else "0.0.0.0"
+                        bind_host = effective_bind_host(entry)
                         effective_peer_host = peer_host_str or bind_host
                         client_host = "::1" if ":" in bind_host else "127.0.0.1"
                         family = socket.AF_INET6 if ":" in client_host else socket.AF_INET
