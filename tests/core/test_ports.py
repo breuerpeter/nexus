@@ -7,7 +7,33 @@ holds, so a script learns why before it opens a client on nothing.
 
 import pytest
 
-from nexus_uav._src.core.ports import PortMap, hosts_overlap
+from nexus_uav._src.core.ports import PortMap, effective_bind_host, hosts_overlap, port_endpoint
+from nexus_uav._src.peers.serial_bridge.fake import SerialBridgeFake
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({"protocol": "tcp", "port": 5900}, "127.0.0.1"),
+        ({"protocol": "tcp", "host": "0.0.0.0", "port": 5900}, "0.0.0.0"),
+        ({"protocol": "udp", "port": 14540, "direction": "push"}, "127.0.0.1"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "127.0.0.2"}, "127.0.0.2"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "192.168.1.50"}, "0.0.0.0"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "::1"}, "::1"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "2001:db8::1"}, "::"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "localhost"}, "127.0.0.1"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "drone.local"}, "0.0.0.0"),
+        ({"protocol": "udp", "port": 14540, "direction": "push", "peer_host": "::"}, "::"),
+        (
+            {"protocol": "udp", "host": "127.0.0.3", "port": 14540, "direction": "push", "peer_host": "127.0.0.2"},
+            "127.0.0.3",
+        ),
+    ],
+)
+def test_effective_bind_host_matches_proxy_derivation(entry, expected):
+    """``effective_bind_host`` and ``port_endpoint`` derive the exact bind address used by port proxies."""
+    assert effective_bind_host(entry) == expected
+    assert port_endpoint(entry) == (entry["protocol"], entry["port"], expected)
 
 
 @pytest.mark.parametrize(
@@ -208,3 +234,53 @@ def test_session_runner_rejects_duplicate_live_ports_while_allowing_missing_supp
     )
     with pytest.raises(ValueError, match=r"port 'controller' \(tcp 4560\) on bridge conflicts with 'hil'"):
         _ = reserved_conflict.ports
+
+    # UDP push entries deriving bind host from peer_host conflict with listeners bound to that same address.
+    push_peer = _Peer(
+        "push_peer", {"stream": {"protocol": "udp", "port": 14555, "direction": "push", "peer_host": "127.0.0.2"}}
+    )
+    same_loopback = _Peer("udp_b", {"other": {"protocol": "udp", "host": "127.0.0.2", "port": 14555}})
+    diff_loopback = _Peer("udp_c", {"other": {"protocol": "udp", "host": "127.0.0.1", "port": 14555}})
+    push_conflict = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[push_peer, same_loopback],
+    )
+    with pytest.raises(ValueError, match=r"port 'other' \(udp 14555\) on udp_b conflicts with 'stream' on push_peer"):
+        _ = push_conflict.ports
+    push_ok = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[push_peer, diff_loopback],
+    )
+    assert set(push_ok.ports) == {"offboard", "stream", "other"}
+
+    # Same-group peer reservations reject duplicate keys and overlapping ports in both peer registration orders.
+    fake_bridge = SerialBridgeFake(port=5890, port_name="controller", serial={"radio": "/dev/null"})
+    dup_key_dynamic = _Peer("dynamic_peer", {"controller": {"protocol": "tcp", "host": "0.0.0.0", "port": 5999}})
+    for ordered_peers in ([dup_key_dynamic, fake_bridge], [fake_bridge, dup_key_dynamic]):
+        runner = SessionRunner(
+            clock=_Clock(),
+            physics=_Physics(),
+            sensors=[],
+            controllers=[_Ctrl()],
+            peers=ordered_peers,
+        )
+        with pytest.raises(ValueError, match=r"duplicate port name 'controller'"):
+            _ = runner.ports
+
+    overlap_dynamic = _Peer("dynamic_peer", {"alt_bridge": {"protocol": "tcp", "host": "0.0.0.0", "port": 5890}})
+    for ordered_peers in ([overlap_dynamic, fake_bridge], [fake_bridge, overlap_dynamic]):
+        runner = SessionRunner(
+            clock=_Clock(),
+            physics=_Physics(),
+            sensors=[],
+            controllers=[_Ctrl()],
+            peers=ordered_peers,
+        )
+        with pytest.raises(ValueError, match=r"tcp 5890.*conflicts"):
+            _ = runner.ports

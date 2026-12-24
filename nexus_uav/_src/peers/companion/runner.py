@@ -252,6 +252,18 @@ def _answers(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
+def _ipv6_dual_stack_supported() -> bool:
+    """Return whether this host supports IPv6 dual-stack sockets (``IPV6_V6ONLY = 0``)."""
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    except OSError:
+        return False
+    return True
+
+
 def _http_port_free(port: int) -> bool:
     """Return whether ``port`` can bind for the Hypertext Transfer Protocol (HTTP) server on IPv4 and IPv6."""
     if not port_free(HOST, port):
@@ -441,6 +453,15 @@ class Companion:
                 "faultable": False,
             },
         }
+
+    def reserved_ports(self) -> dict[str, dict[str, Any]]:
+        """Return the complementary address-family reservation when the HTTP server binds dual-stack."""
+        if not _ipv6_dual_stack_supported():
+            return {}
+        port = HTTP_PORT + self.instance
+        if self._http_bind_host() == "::":
+            return {"http_ipv4": {"protocol": "tcp", "host": HOST, "port": port}}
+        return {"http_ipv6": {"protocol": "tcp", "host": "::", "port": port}}
 
     def on_port_proxied(self, name: str, host: str, port: int) -> None:
         """Record a fault-proxied GCS port so camera stream URIs detect remote clients connected through it."""

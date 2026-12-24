@@ -31,9 +31,10 @@ the relationship targets them. ``take`` later hands the peer the same names, so 
 before it starts and before any of them writes.
 
 Before any peer starts, the build resolves and checks the pin of each peer it starts, through
-:mod:`nexus_uav._src.peers.pins` and the peer's own ``check_pin``, and the receipt records each started
-peer's pin and each declaration with the class it resolved to. What a class requires starts first, so the render
-stage populates while the declared peers, PX4 among them, build and the physics compiles.
+:mod:`nexus_uav._src.peers.pins` and the peer's own ``check_pin``, builds physics and every declared component,
+and validates static and reserved ports across components and peers; the receipt records each started peer's pin
+and each declaration with the class it resolved to. Required peers then start before declared peers so render
+stages populate before declared peers launch.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ from nexus_uav._src.usd.reader import (
 )
 from nexus_uav._src.usd.reader import roles as schema_roles
 
-from .assembly import build_component, build_loop, build_physics, build_scenario
+from .assembly import assemble, build_component, build_loop, build_physics, build_scenario
 from .components import SCOPE_ROLES, scope_specs
 
 logger = logging.getLogger("nexus")
@@ -319,9 +320,9 @@ def build_from_launch(
                 *((f"required:{name}", peer) for name, peer in needed.items()),
             ]
             _check_peer_ports(peer_entries)
-            # Build physics and construct all scope components before starting any peer so invalid vehicles,
-            # scope attributes, authored target paths, or component-to-peer port conflicts fail before any peer
-            # starts or clean=True wipes a peer's store.
+            # Build physics and construct all components (scope roles plus sensors and elements) before starting
+            # any peer so invalid vehicles, attributes, authored targets, or component-to-peer port conflicts
+            # fail before any peer starts or clean=True wipes a peer's store.
             physics = build_physics(label, cfg, vehicle_usd)
             seedtree = SeedTree(cfg.get("seed", 42))
             role_ctx = base_ctx.with_model(physics.model) if physics is not None else base_ctx
@@ -340,11 +341,39 @@ def build_from_launch(
                 for role, role_specs in roles.items()
             }
             _check_connection_targets(connections, specs, declared, physics, stage)
+            settings = resolved.tested_config.model_dump(mode="json")
+            assembled = (
+                assemble(
+                    physics,
+                    vehicle_usd,
+                    cfg,
+                    controllers=built["controller"],
+                    rerun=False,
+                    viewer=launch.output.view,
+                    debug=launch.output.debug,
+                    components=registry,
+                    settings=settings,
+                    record_to_rrd=str(logs / "nexus.rrd"),
+                    sink=sink,
+                    instance=run_instance,
+                    specs=specs,
+                    stage_data=stage_data,
+                    build_ctx=base_ctx,
+                    connections=connections,
+                    seedtree=seedtree,
+                )
+                if physics is not None
+                else None
+            )
             component_entries: list[tuple[str, object]] = [
                 (spec.prim, component)
                 for role, role_specs in roles.items()
                 for spec, component in zip(role_specs, built[role], strict=True)
             ]
+            if assembled is not None:
+                component_entries.extend(
+                    (prim, component) for prim, comps in assembled.prims.items() for component in comps
+                )
             _check_peer_ports(peer_entries, components=component_entries)
             # Required peers start before declared peers so render stages populate before declared peers launch.
             for peer in needed.values():
@@ -384,10 +413,11 @@ def build_from_launch(
                 max_steps=launch.runtime.max_steps,
                 # The viewer's Settings tab shows the tested-config receipt, "every input that affects the
                 # simulation" per config.receipt, so a recording says what produced it.
-                settings=resolved.tested_config.model_dump(mode="json"),
+                settings=settings,
                 components=registry,
                 record_to_rrd=str(logs / "nexus.rrd"),
                 physics=physics,
+                **({"assembly": assembled} if assembled is not None else {}),
             )
         except BaseException:
             # The loop never took the peers over, so they stop here, and the instance is free again.

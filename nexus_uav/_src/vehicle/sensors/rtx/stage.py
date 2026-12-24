@@ -159,7 +159,7 @@ def Scope "{scope}"
 class RenderStage:
     """One run's render stage: the stage the RTX sensors render on and the renderer that draws it.
 
-    The build makes it with the run's values and starts it before the physics build. Each RTX sensor hands
+    The build makes it with the run's values and starts it before declared peers launch. Each RTX sensor hands
     itself to :meth:`add` at ``connect``, the loop calls :meth:`warm_up` against the settled initial state
     before waiting components connect, and each sensor calls :meth:`tick` from its host stage.
 

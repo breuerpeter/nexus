@@ -465,6 +465,7 @@ def build_loop(
     sink=None,
     instance: int = 0,
     physics=None,
+    assembly: Assembly | None = None,
 ) -> Loop:
     """The core loop: the one ``NewtonPhysics`` + the one shared assembly around the
     caller-supplied ``controllers``, ``estimators`` and ``guidances``.
@@ -496,6 +497,7 @@ def build_loop(
         sink: Optional caller-owned :class:`~nexus_uav.RecordingSink`.
         instance: Run instance index threaded into :class:`~nexus_uav.BuildContext`.
         physics: Optional pre-built :class:`~nexus_uav._src.physics.NewtonPhysics`; built here when ``None``.
+        assembly: Optional pre-built :class:`Assembly` reused instead of constructing sensors and elements twice.
 
     Returns:
         The assembled :class:`~nexus_uav._src.core.loop.Loop`.
@@ -510,11 +512,15 @@ def build_loop(
     seedtree = SeedTree(cfg.get("seed", 42))
     prims_map = dict(prims or {})
 
-    a = assemble(
-        physics, vehicle_usd, cfg,
-        controllers=controllers, rerun=False, viewer=viewer, debug=debug, components=components, settings=settings,
-        record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=stage_data,
-        build_ctx=build_ctx, connections=connections, seedtree=seedtree,
+    a = (
+        assembly
+        if assembly is not None
+        else assemble(
+            physics, vehicle_usd, cfg,
+            controllers=controllers, rerun=False, viewer=viewer, debug=debug, components=components, settings=settings,
+            record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=stage_data,
+            build_ctx=build_ctx, connections=connections, seedtree=seedtree,
+        )
     )  # fmt: skip
     by_prim = {**a.prims, **{prim: [component] for prim, component in prims_map.items()}}
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)

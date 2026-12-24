@@ -15,6 +15,33 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
+def effective_bind_host(entry: Mapping[str, Any]) -> str:
+    """Return the effective listener bind host for a network port entry.
+
+    Matches :meth:`~nexus_uav._src.core.loop.SessionRunner._setup_port_proxies`: an explicit non-empty ``host``
+    wins; a User Datagram Protocol (UDP) push entry omitting ``host`` derives its bind address from
+    ``peer_host``; otherwise an omitted host defaults to ``"127.0.0.1"``.
+    """
+    raw_host = entry.get("host")
+    host_str = raw_host.strip() if isinstance(raw_host, str) else ""
+    if host_str:
+        return host_str
+    proto = entry.get("protocol")
+    if isinstance(proto, str) and proto.strip().lower() == "udp" and entry.get("direction") == "push":
+        raw_peer_host = entry.get("peer_host")
+        peer_host_str = raw_peer_host.strip() if isinstance(raw_peer_host, str) else ""
+        if not peer_host_str:
+            return "127.0.0.1"
+        if peer_host_str in ("0.0.0.0", "::"):
+            return peer_host_str
+        try:
+            parsed_ip = ipaddress.ip_address(peer_host_str.split("%", 1)[0])
+        except ValueError:
+            return "127.0.0.1" if peer_host_str.lower() == "localhost" else "0.0.0.0"
+        return peer_host_str if parsed_ip.is_loopback else ("::" if parsed_ip.version == 6 else "0.0.0.0")
+    return "127.0.0.1"
+
+
 def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
     """Return ``(protocol, port, host)`` for a live network port entry, or ``None`` for non-network entries."""
     if not isinstance(entry, Mapping):
@@ -25,9 +52,7 @@ def port_endpoint(entry: Any) -> tuple[str, int, str] | None:
         return None
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         return None
-    raw_host = entry.get("host")
-    host = raw_host.strip() if isinstance(raw_host, str) else ""
-    return proto.strip().lower(), port, host
+    return proto.strip().lower(), port, effective_bind_host(entry)
 
 
 def _normalize_host(host: str | None) -> tuple[int | None, str, bool]:
