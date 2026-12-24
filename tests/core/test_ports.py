@@ -109,3 +109,29 @@ def test_session_runner_rejects_duplicate_live_ports_while_allowing_missing_supp
     )
     with pytest.raises(ValueError, match=r"duplicate port name 'link'.*peer_a.*peer_b"):
         _ = conflicting.ports
+
+    overlapping_addr = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _Peer("peer_a", {"link_a": {"protocol": "tcp", "host": "0.0.0.0", "port": 5900}}),
+            _Peer("peer_b", {"link_b": {"protocol": "tcp", "host": "127.0.0.1", "port": 5900}}),
+        ],
+    )
+    with pytest.raises(ValueError, match=r"port 'link_b' \(tcp 5900\) on peer_b conflicts with 'link_a' on peer_a"):
+        _ = overlapping_addr.ports
+
+    # Different protocols on the same port number don't conflict.
+    different_proto = SessionRunner(
+        clock=_Clock(),
+        physics=_Physics(),
+        sensors=[],
+        controllers=[_Ctrl()],
+        peers=[
+            _Peer("peer_a", {"link_tcp": {"protocol": "tcp", "host": "0.0.0.0", "port": 5900}}),
+            _Peer("peer_b", {"link_udp": {"protocol": "udp", "host": "0.0.0.0", "port": 5900}}),
+        ],
+    )
+    assert set(different_proto.ports) == {"offboard", "link_tcp", "link_udp"}

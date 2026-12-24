@@ -487,9 +487,9 @@ class "NexusSerialBridgeAPI" (
         Units: none"""
     )
     string nexus:portName = "controller" (
-        doc = """Key exported in `sim.ports` and fault-injection link name for the bridge's TCP proxy.
+        doc = """Key exported in `sim.ports` and fault-injection link name for the bridge's TCP proxy. Must differ from reserved core link names (`hil`, `offboard`, `gcs`, `rtsp`, `http`, `xrce`) and from the wired `nexus:serial:<name>` suffix.
 
-        Range: non-empty string
+        Range: non-empty string outside reserved names and distinct from the wired serial line name
         Units: none"""
     )
     rel nexus:serial:link (

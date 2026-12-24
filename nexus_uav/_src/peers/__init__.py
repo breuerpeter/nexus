@@ -1,7 +1,8 @@
-"""The peer contract: a process the run starts and then speaks to over a real protocol.
+"""The peer contract: a service or process the run starts and speaks to over a real protocol.
 
-A peer is a process outside the loop's process: a container, a virtual machine or a bare process.
-A component, a class in the loop's process, speaks to it over a link, so a run can hold the
+Most peers run outside the loop's process as a container, a virtual machine, or a bare process. Pure-Python
+in-process peers, such as :mod:`.serial_bridge`, fill the same contract with no external binary or ``pin.ref``.
+A component, a class in the loop's process, speaks to a peer over a link, so a run can hold the
 component with no peer: an autopilot started elsewhere, or a real one on a bench. The vehicle's
 Universal Scene Description (USD) file declares its peers, and the build starts each one it
 declares through this contract, and the run stops it. A run's override layer drops a declaration to

@@ -33,7 +33,7 @@ from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
 from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
-from .ports import PortMap
+from .ports import PortMap, hosts_overlap, port_endpoint
 from .profiling import LoopProfiler
 from .relay import LinkFaultRelay, _SerialLinkBase
 
@@ -730,11 +730,13 @@ class SessionRunner:
     def _raw_ports_with_owners(self) -> tuple[PortMap, dict[str, Any]]:
         """Collect the merged raw port map and the component or peer owning each exported key.
 
-        Peers run after components and can override or suppress a component's entry, while two components or
-        two peers publishing the same live port name raise ``ValueError``.
+        Peers run after components and can override or suppress a component's entry, while duplicate live port
+        names within components or within peers, or overlapping listener endpoints across distinct owners,
+        raise ``ValueError``.
         """
         merged = PortMap()
         owners: dict[str, Any] = {}
+        endpoints: dict[str, tuple[Any, str, int, str]] = {}
         for group in (self.components(), self.peers):
             group_owners: dict[str, Any] = {}
             for source in group:
@@ -746,6 +748,7 @@ class SessionRunner:
                     merged.pop(key, None)
                     owners.pop(key, None)
                     group_owners.pop(key, None)
+                    endpoints.pop(key, None)
                     merged._missing[key] = reason
                 for key, entry in mapping.items():
                     if key in group_owners and group_owners[key] is not source:
@@ -753,6 +756,23 @@ class SessionRunner:
                             f"duplicate port name {key!r} published by both "
                             f"{_peer_name(group_owners[key])} and {_peer_name(source)}"
                         )
+                    if (ep := port_endpoint(entry)) is not None:
+                        proto, port, host = ep
+                        for other_key, (o_owner, o_proto, o_port, o_host) in endpoints.items():
+                            if (
+                                other_key != key
+                                and o_owner is not source
+                                and o_proto == proto
+                                and o_port == port
+                                and hosts_overlap(o_host, host)
+                            ):
+                                raise ValueError(
+                                    f"port {key!r} ({proto} {port}) on {_peer_name(source)} conflicts with "
+                                    f"{other_key!r} on {_peer_name(o_owner)}"
+                                )
+                        endpoints[key] = (source, proto, port, host)
+                    else:
+                        endpoints.pop(key, None)
                     merged[key] = entry
                     owners[key] = source
                     group_owners[key] = source

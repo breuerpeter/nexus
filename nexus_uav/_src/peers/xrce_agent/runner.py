@@ -87,6 +87,7 @@ class XrceAgent(ContainerPeer):
     name = NAME
     check_pin = staticmethod(check)
     clock = "on_request"  # the agent keeps no time of its own: it forwards a message when one end sends it
+    static_ports = True
 
     def __init__(self, *, transport: str = "udp4", pin: PeerPin, instance: int, log_dir: Path, **run) -> None:
         if transport not in TRANSPORTS:

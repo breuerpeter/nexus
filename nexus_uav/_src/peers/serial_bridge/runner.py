@@ -36,14 +36,19 @@ def _check_port(port: int, instance: int) -> int:
     return effective
 
 
-def _check_port_name(port_name: str) -> str:
-    """Check and strip ``port_name``, rejecting empty, non-string, or reserved core link names."""
+def _check_port_name(port_name: str, *, line_name: str | None = None) -> str:
+    """Check and strip ``port_name``, rejecting empty, reserved, or serial-line-colliding names."""
     if not isinstance(port_name, str) or not port_name.strip():
         raise ValueError(f"port_name must be a non-empty string, got {port_name!r}")
     cleaned = port_name.strip()
     if cleaned in RESERVED_PORT_NAMES:
         reserved = ", ".join(sorted(RESERVED_PORT_NAMES))
         raise ValueError(f"port_name {cleaned!r} is reserved; choose a name outside ({reserved})")
+    if line_name is not None and cleaned == line_name:
+        raise ValueError(
+            f"port_name {cleaned!r} collides with wired serial line name {line_name!r}; "
+            "use distinct names so fault injection targets each link unambiguously"
+        )
     return cleaned
 
 
@@ -81,7 +86,8 @@ class _InstanceFreeDescriptor:
 class SerialBridge:
     """Pure-Python Transmission Control Protocol (TCP) to serial byte bridge on the ``Peer`` contract."""
 
-    name, clock, instance_free = NAME, "on_request", _InstanceFreeDescriptor()
+    name, clock, static_ports = NAME, "on_request", True
+    instance_free = _InstanceFreeDescriptor()
 
     @classmethod
     def instance_free_for(cls, attrs: Mapping[str, Any]) -> Callable[[int], bool]:
@@ -107,8 +113,8 @@ class SerialBridge:
     ) -> None:
         del pin, run
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
-        self.port_name = _check_port_name(port_name)
         self.line_name, self.serial_end = _check_serial(serial)
+        self.port_name = _check_port_name(port_name, line_name=self.line_name)
         self.log_dir = Path(log_dir) if log_dir is not None else None
         self._server: socket.socket | None = None
         self._pty_fd: int | None = None
@@ -138,12 +144,14 @@ class SerialBridge:
         self._error = None
         self._stop_event.clear()
         try:
-            self._wake_r, self._wake_w = os.pipe()
-            os.set_blocking(self._wake_r, False)
-            os.set_blocking(self._wake_w, False)
-            self._pty_fd = os.open(self.serial_end, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-            if os.isatty(self._pty_fd):
-                tty.setraw(self._pty_fd)
+            wake_r, wake_w = os.pipe()
+            self._wake_r, self._wake_w = wake_r, wake_w
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+            pty_fd = os.open(self.serial_end, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            self._pty_fd = pty_fd
+            if os.isatty(pty_fd):
+                tty.setraw(pty_fd)
             server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._server = server
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -151,7 +159,10 @@ class SerialBridge:
             server.listen(16)
             server.setblocking(False)
             thread = threading.Thread(
-                target=self._serve, name=f"serial-bridge-{self.port_name}-{self.instance}", daemon=True
+                target=self._serve,
+                args=(server, pty_fd, wake_r),
+                name=f"serial-bridge-{self.port_name}-{self.instance}",
+                daemon=True,
             )
             self._thread = thread
             thread.start()
@@ -174,10 +185,8 @@ class SerialBridge:
             self._clients.discard(conn)
             self._close_socket(conn)
 
-    def stop(self) -> None:
-        """Signal the bridge thread to exit, join it, and close all sockets and descriptors. Idempotent."""
-        self._stop_event.set()
-        thread, self._thread = self._thread, None
+    def _release_resources(self) -> None:
+        self._thread = None
         server, self._server = self._server, None
         pty_fd, wake_r, wake_w = self._pty_fd, self._wake_r, self._wake_w
         self._pty_fd = self._wake_r = self._wake_w = None
@@ -188,6 +197,14 @@ class SerialBridge:
             if server is not None:
                 stack.callback(self._close_socket, server)
             stack.callback(self._close_remaining_clients)
+
+    def stop(self) -> None:
+        """Signal the bridge thread to exit, join it, and then close all sockets and descriptors. Idempotent."""
+        self._stop_event.set()
+        thread = self._thread
+        wake_w = self._wake_w
+        with contextlib.ExitStack() as stack:
+            stack.callback(self._release_resources)
             if wake_w is not None:
                 with contextlib.suppress(OSError):
                     os.write(wake_w, b"\x01")
@@ -203,14 +220,15 @@ class SerialBridge:
         self._error = message
         logger.error(f"serial_bridge: {message}")
 
-    def _serve(self) -> None:
-        server, pty_fd, wake_r = self._server, self._pty_fd, self._wake_r
-        assert server is not None and pty_fd is not None and wake_r is not None
+    def _serve(self, server: socket.socket, pty_fd: int, wake_r: int) -> None:
         clients: dict[socket.socket, bytearray] = {}
+        read_closed: set[socket.socket] = set()
         pty_out, pty_retry_at = bytearray(), 0.0
+        client_cursor = 0
 
         def drop(conn: socket.socket) -> None:
             clients.pop(conn, None)
+            read_closed.discard(conn)
             self._clients.discard(conn)
             self._close_socket(conn)
 
@@ -249,7 +267,7 @@ class SerialBridge:
                 pty_ready = now >= pty_retry_at
                 rlist: list[Any] = [wake_r, server] + ([pty_fd] if pty_ready else [])
                 if len(pty_out) < _MAX_PTY_BUF:
-                    rlist.extend(clients)
+                    rlist.extend(c for c in clients if c not in read_closed)
                 wlist: list[Any] = [c for c, b in clients.items() if b] + ([pty_fd] if pty_out and pty_ready else [])
                 timeout = _SELECT_TIMEOUT_S if pty_ready else min(_SELECT_TIMEOUT_S, max(0.005, pty_retry_at - now))
                 try:
@@ -304,19 +322,30 @@ class SerialBridge:
                                 else:
                                     buf.extend(data)
                                     flush_client(conn)
-                for conn in readable:
-                    if conn not in clients:
-                        continue
-                    budget = _MAX_PTY_BUF - len(pty_out)
-                    if budget <= 0:
-                        break
-                    try:
-                        data = conn.recv(min(_CHUNK, budget))
-                    except OSError as exc:
-                        if exc.errno not in _RETRY:
-                            drop(conn)
-                        continue
-                    pty_out.extend(data) if data else drop(conn)
+                if clients:
+                    readable_set = set(readable)
+                    ordered = list(clients)
+                    start = client_cursor % len(ordered)
+                    rotated = ordered[start:] + ordered[:start]
+                    ready_clients = [c for c in rotated if c in readable_set and c not in read_closed]
+                    if ready_clients:
+                        client_cursor = (start + 1) % len(ordered)
+                        for idx, conn in enumerate(ready_clients):
+                            budget = _MAX_PTY_BUF - len(pty_out)
+                            if budget <= 0:
+                                break
+                            remaining = len(ready_clients) - idx
+                            share = min(_CHUNK, (budget + remaining - 1) // remaining)
+                            try:
+                                data = conn.recv(share)
+                            except OSError as exc:
+                                if exc.errno not in _RETRY:
+                                    drop(conn)
+                                continue
+                            if not data:
+                                read_closed.add(conn)
+                            else:
+                                pty_out.extend(data)
                 if pty_out and (pty_fd in writable or time.monotonic() >= pty_retry_at):
                     flush_pty()
                 for conn in writable:

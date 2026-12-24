@@ -13,7 +13,7 @@ from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, NAME, _check_port, _check_p
 class SerialBridgeFake:
     """In-process stand-in for :class:`~nexus_uav._src.peers.serial_bridge.runner.SerialBridge`."""
 
-    name, clock = NAME, "on_request"
+    name, clock, static_ports = NAME, "on_request", True
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridgeFake:
@@ -31,8 +31,8 @@ class SerialBridgeFake:
     ) -> None:
         del run
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
-        self.port_name = _check_port_name(port_name)
         self.line_name, self.serial_end = _check_serial(serial)
+        self.port_name = _check_port_name(port_name, line_name=self.line_name)
         self.serial: dict[str, str] = {self.line_name: self.serial_end}
         self._up = False
 

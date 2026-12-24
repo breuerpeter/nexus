@@ -48,6 +48,7 @@ from nexus_uav._src.config import Catalog, LaunchConfig, ResolvedLaunch, Runtime
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, resolve_declarations
 from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
 from nexus_uav._src.peers import CLOCKS, Peer, instance, pins
@@ -657,18 +658,30 @@ def _instance_probe(spec: PeerSpec) -> type:
 
 
 def _check_peer_ports(peers: list[tuple[str, object]]) -> None:
-    """Reject two declared peers publishing the same live port name before any peer starts."""
+    """Reject declared static-port peers publishing duplicate names or overlapping listener ports before start."""
     owners: dict[str, str] = {}
+    endpoints: dict[str, tuple[str, int, str, str]] = {}
     for prim, peer in peers:
+        if not getattr(peer, "static_ports", False):
+            continue
         ports_fn = getattr(peer, "ports", None)
         if not callable(ports_fn):
             continue
         mapping = ports_fn()
         for key in getattr(mapping, "_missing", ()):
             owners.pop(key, None)
-        for key in mapping:
+            endpoints.pop(key, None)
+        for key, entry in mapping.items():
             if key in owners:
                 raise ValueError(f"{prim}: duplicate port name {key!r}, already published by {owners[key]}")
+            if (ep := port_endpoint(entry)) is not None:
+                proto, port, host = ep
+                for other_key, (o_prim, o_proto, o_port, o_host) in endpoints.items():
+                    if o_prim != prim and o_proto == proto and o_port == port and hosts_overlap(o_host, host):
+                        raise ValueError(
+                            f"{prim}: port {key!r} ({proto} {port}) conflicts with {o_prim} port {other_key!r}"
+                        )
+                endpoints[key] = (prim, proto, port, host)
             owners[key] = prim
 
 
