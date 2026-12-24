@@ -781,3 +781,54 @@ def test_tcp_fault_proxy_cut_epoch_invalidates_inflight_and_queued_connects(monk
     assert b"STALE-INFLIGHT" not in combined
     assert b"STALE-CUT" not in combined
     assert combined == b"FRESH-OK"
+
+
+def test_udp_push_ipv6_wildcard_coexists_with_ipv4_on_same_port() -> None:
+    """``LinkFaultRelay.udp_push`` sets ``IPV6_V6ONLY`` on IPv6 sockets so ``::`` and ``127.0.0.1`` coexist on one port."""
+    try:
+        v6_client = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        v6_client.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable on this host")
+
+    v4_client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    v6_peer = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    v4_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        v4_client.bind(("127.0.0.1", 0))
+        v6_peer.bind(("::1", 0))
+        v4_peer.bind(("127.0.0.1", 0))
+        for sock in (v6_client, v4_client, v6_peer, v4_peer):
+            sock.settimeout(2.0)
+
+        # Find a port free on both IPv6 :: and IPv4 127.0.0.1.
+        shared_port = 0
+        for _ in range(32):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                cand = int(probe.getsockname()[1])
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe6:
+                try:
+                    probe6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    probe6.bind(("::", cand))
+                except OSError:
+                    continue
+                shared_port = cand
+                break
+        assert shared_port > 0
+
+        with (
+            LinkFaultRelay.udp_push(("::", shared_port), v6_client.getsockname()[:2], peer_host="::1") as relay_v6,
+            LinkFaultRelay.udp_push(
+                ("127.0.0.1", shared_port), v4_client.getsockname()[:2], peer_host="127.0.0.1"
+            ) as relay_v4,
+        ):
+            assert relay_v6.local_addr == ("::", shared_port)
+            assert relay_v4.local_addr == ("127.0.0.1", shared_port)
+            v6_peer.sendto(b"only-v6", ("::1", shared_port))
+            v4_peer.sendto(b"only-v4", ("127.0.0.1", shared_port))
+            assert v6_client.recvfrom(4096)[0] == b"only-v6"
+            assert v4_client.recvfrom(4096)[0] == b"only-v4"
+    finally:
+        for sock in (v6_client, v4_client, v6_peer, v4_peer):
+            sock.close()

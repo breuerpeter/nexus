@@ -487,6 +487,10 @@ class GimbalController(Component):
         # setpoint many times a second, and a write costs a copy to the device and a kernel.
         self._written: bytes | None = None
 
+    def reserved_ports(self) -> dict[str, dict[str, object]]:
+        """Return the internal User Datagram Protocol (UDP) listener port bound at :meth:`connect`."""
+        return {"gimbal": {"protocol": "udp", "host": "0.0.0.0", "port": self._port}}
+
     def connect(self, links) -> None:
         """Bind the device's port, for the run.
 

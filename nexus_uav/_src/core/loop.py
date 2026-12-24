@@ -32,7 +32,7 @@ from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
 from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
-from .ports import PortMap, effective_bind_host, hosts_overlap, port_endpoint
+from .ports import PortMap, effective_bind_host, hosts_overlap, normalize_bind_host, port_endpoint
 from .profiling import LoopProfiler
 from .relay import LinkFaultRelay, _SerialLinkBase
 
@@ -880,12 +880,7 @@ class SessionRunner:
                             and entry.get("direction") == "push"
                             and callable(getattr(existing, "set_peer_host", None))
                         ):
-                            raw_peer_host = entry.get("peer_host")
-                            peer_host_str = (
-                                str(raw_peer_host).strip()
-                                if isinstance(raw_peer_host, str) and raw_peer_host.strip()
-                                else ""
-                            )
+                            peer_host_str = normalize_bind_host(entry.get("peer_host"))
                             if peer_host_str and peer_host_str not in ("0.0.0.0", "::"):
                                 try:
                                     existing.set_peer_host(peer_host_str)
@@ -894,8 +889,7 @@ class SessionRunner:
                                         f"cannot restrict link {name!r} to peer host {peer_host_str!r}: {exc}"
                                     ) from exc
                         continue
-                    raw_host = entry.get("host")
-                    host_str = str(raw_host) if isinstance(raw_host, str) and raw_host else ""
+                    host_str = normalize_bind_host(entry.get("host"))
                     if proto_l == "tcp":
                         upstream_host = (
                             "127.0.0.1" if host_str in ("", "0.0.0.0") else "::1" if host_str == "::" else host_str
@@ -922,12 +916,7 @@ class SessionRunner:
                         published_host = bind_host
                         reserved_ports.add(published_port)
                     elif entry.get("direction") == "push":
-                        raw_peer_host = entry.get("peer_host")
-                        peer_host_str = (
-                            str(raw_peer_host).strip()
-                            if isinstance(raw_peer_host, str) and raw_peer_host.strip()
-                            else ""
-                        )
+                        peer_host_str = normalize_bind_host(entry.get("peer_host"))
                         raw_peer_port = entry.get("peer_port")
                         peer_port_val: int | None = None
                         if raw_peer_port is not None:

@@ -96,6 +96,11 @@ class XrceAgent(ContainerPeer):
         self.pin = pin
         self.transport = transport
 
+    def reserved_ports(self) -> dict[str, dict[str, object]]:
+        """Return the internal User Datagram Protocol (UDP) port reserved for the agent before startup."""
+        host = "::" if self.transport == "udp6" else "0.0.0.0"
+        return {"xrce": {"protocol": "udp", "host": host, "port": AGENT_PORT + self.instance}}
+
     def run_options(self) -> dict:
         """The agent on its instance's port, on host networking."""
         return {

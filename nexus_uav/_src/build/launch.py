@@ -69,7 +69,7 @@ from nexus_uav._src.usd.reader import (
 )
 from nexus_uav._src.usd.reader import roles as schema_roles
 
-from .assembly import assemble, build_component, build_loop, build_physics, build_scenario
+from .assembly import assemble, build_component, build_loop, build_physics, build_scenario, resolve_wiring
 from .components import SCOPE_ROLES, scope_specs
 
 logger = logging.getLogger("nexus")
@@ -342,6 +342,12 @@ def build_from_launch(
             }
             _check_connection_targets(connections, specs, declared, physics, stage)
             settings = resolved.tested_config.model_dump(mode="json")
+            prims_map = {
+                spec.prim: component
+                for role, role_specs in roles.items()
+                for spec, component in zip(role_specs, built[role], strict=True)
+            }
+            peer_inputs_map = {spec.prim: peer for spec, peer in zip(declared, made, strict=True)}
             assembled = (
                 assemble(
                     physics,
@@ -363,6 +369,17 @@ def build_from_launch(
                     seedtree=seedtree,
                 )
                 if physics is not None
+                else None
+            )
+            wiring = (
+                resolve_wiring(
+                    assembled,
+                    prims=prims_map,
+                    peer_inputs=peer_inputs_map,
+                    connections=connections,
+                    physics=physics,
+                )
+                if assembled is not None
                 else None
             )
             component_entries: list[tuple[str, object]] = [
@@ -398,13 +415,9 @@ def build_from_launch(
                 # every peer.
                 peers=[*started, *links, *([claim] if claim is not None else [])],
                 peer_links=needed,
-                peer_inputs={spec.prim: peer for spec, peer in zip(declared, made, strict=True)},
+                peer_inputs=peer_inputs_map,
                 connections=connections,
-                prims={
-                    spec.prim: component
-                    for role, role_specs in roles.items()
-                    for spec, component in zip(role_specs, built[role], strict=True)
-                },
+                prims=prims_map,
                 rerun=sink is None and (launch.output.log or launch.output.view),
                 viewer=launch.output.view,
                 debug=launch.output.debug,
@@ -417,7 +430,7 @@ def build_from_launch(
                 components=registry,
                 record_to_rrd=str(logs / "nexus.rrd"),
                 physics=physics,
-                **({"assembly": assembled} if assembled is not None else {}),
+                **({"assembly": assembled, "wiring": wiring} if assembled is not None else {}),
             )
         except BaseException:
             # The loop never took the peers over, so they stop here, and the instance is free again.
@@ -700,26 +713,34 @@ def _instance_probe(spec: PeerSpec) -> type:
     return spec.cls
 
 
-def _static_port_entries(obj: object, *, include_ports: bool) -> list[tuple[str, Any]]:
-    """Return ``(key, entry)`` pairs from ``ports()`` (when ``include_ports``) and optional ``reserved_ports()``."""
-    entries: list[tuple[str, Any]] = []
-    seen_keys: set[str] = set()
-    if include_ports and getattr(obj, "static_ports", False):
+def _static_port_entries(
+    obj: object,
+) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], set[str]]:
+    """Return ``(live_entries, reserved_entries, missing_keys)`` from ``ports()`` and optional ``reserved_ports()``.
+
+    ``ports()`` runs only when ``static_ports`` is truthy on ``obj``. ``reserved_ports()`` deduplicates against
+    ``ports()`` by ``(key, port_endpoint(entry))`` so a dual-stack peer publishing one key on IPv6 and reserving
+    the same key on IPv4 keeps both endpoints.
+    """
+    live: list[tuple[str, Any]] = []
+    reserved: list[tuple[str, Any]] = []
+    missing: set[str] = set()
+    if getattr(obj, "static_ports", False):
         ports_fn = getattr(obj, "ports", None)
         if callable(ports_fn):
             mapping = ports_fn()
             if isinstance(mapping, Mapping):
-                for key, entry in mapping.items():
-                    entries.append((key, entry))
-                    seen_keys.add(key)
+                missing.update(getattr(mapping, "_missing", ()))
+                live.extend(mapping.items())
     reserved_fn = getattr(obj, "reserved_ports", None)
     if callable(reserved_fn):
-        reserved = reserved_fn()
-        if isinstance(reserved, Mapping):
-            for key, entry in reserved.items():
-                if key not in seen_keys:
-                    entries.append((key, entry))
-    return entries
+        res_map = reserved_fn()
+        if isinstance(res_map, Mapping):
+            seen_live = {(k, port_endpoint(e)) for k, e in live}
+            for key, entry in res_map.items():
+                if (key, port_endpoint(entry)) not in seen_live:
+                    reserved.append((key, entry))
+    return live, reserved, missing
 
 
 def _check_peer_ports(
@@ -729,22 +750,35 @@ def _check_peer_ports(
 ) -> None:
     """Reject duplicate port names or overlapping listener endpoints across components and peers before start.
 
-    Components contribute optional ``reserved_ports()`` and peers (declared and required) contribute live
-    ``ports()`` when ``static_ports`` is true plus optional ``reserved_ports()``. Keys must be unique within each
-    group, while a peer sharing one key name with a component represents the paired end of the same link. Any
-    overlapping ``(protocol, port, host)`` endpoints across distinct same-group owners or distinct keys fail
-    before any peer starts.
+    Both components and peers (declared and required) contribute live ``ports()`` when ``static_ports`` is true
+    plus optional ``reserved_ports()``. Peer ``PortMap._missing`` suppressions and live peer overrides remove
+    matching component live ``ports()`` keys before overlap checks while never erasing sibling peer entries or
+    ``reserved_ports()``. Keys must be unique within each group, while a peer sharing one key name with a
+    component represents the paired end of the same link. Any overlapping ``(protocol, port, host)`` endpoints
+    across distinct same-group owners or distinct keys fail before any peer starts.
     """
+    peer_data = [(label, obj, *_static_port_entries(obj)) for label, obj in peers]
+    suppressed_comp_live: set[str] = set()
+    for _, _, p_live, _, p_missing in peer_data:
+        suppressed_comp_live.update(p_missing)
+        suppressed_comp_live.update(key for key, _ in p_live)
+
+    comp_data = [(label, obj, *_static_port_entries(obj)) for label, obj in components]
     endpoints_by_key: dict[str, list[tuple[int, str, object, str, int, str]]] = {}
-    for group_idx, (group, include_ports) in enumerate(((components, False), (peers, True))):
+
+    for group_idx, group_rows in enumerate((comp_data, peer_data)):
         group_owners: dict[str, tuple[str, object]] = {}
-        for label, obj in group:
-            for key, entry in _static_port_entries(obj, include_ports=include_ports):
+        for label, obj, live_entries, reserved_entries, _ in group_rows:
+            active_live = (
+                [(k, e) for k, e in live_entries if k not in suppressed_comp_live] if group_idx == 0 else live_entries
+            )
+            for key, _entry in (*live_entries, *reserved_entries):
                 if key in group_owners and group_owners[key][1] is not obj:
                     raise ValueError(
                         f"{label}: duplicate port name {key!r}, already published by {group_owners[key][0]}"
                     )
                 group_owners[key] = (label, obj)
+            for key, entry in (*active_live, *reserved_entries):
                 if (ep := port_endpoint(entry)) is None:
                     continue
                 proto, port, host = ep

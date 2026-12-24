@@ -15,21 +15,30 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
+def normalize_bind_host(host: str | None) -> str:
+    """Canonicalize a bind host: ``"localhost"`` -> ``"127.0.0.1"`` and ``"*"`` -> ``"0.0.0.0"``."""
+    cleaned = host.strip() if isinstance(host, str) else ""
+    lowered = cleaned.lower()
+    if lowered == "localhost":
+        return "127.0.0.1"
+    if lowered == "*":
+        return "0.0.0.0"
+    return cleaned
+
+
 def effective_bind_host(entry: Mapping[str, Any]) -> str:
     """Return the effective listener bind host for a network port entry.
 
     Matches :meth:`~nexus_uav._src.core.loop.SessionRunner._setup_port_proxies`: an explicit non-empty ``host``
-    wins; a User Datagram Protocol (UDP) push entry omitting ``host`` derives its bind address from
-    ``peer_host``; otherwise an omitted host defaults to ``"127.0.0.1"``.
+    wins (canonicalized via :func:`normalize_bind_host`); a User Datagram Protocol (UDP) push entry omitting
+    ``host`` derives its bind address from ``peer_host``; otherwise an omitted host defaults to ``"127.0.0.1"``.
     """
-    raw_host = entry.get("host")
-    host_str = raw_host.strip() if isinstance(raw_host, str) else ""
+    host_str = normalize_bind_host(entry.get("host"))
     if host_str:
         return host_str
     proto = entry.get("protocol")
     if isinstance(proto, str) and proto.strip().lower() == "udp" and entry.get("direction") == "push":
-        raw_peer_host = entry.get("peer_host")
-        peer_host_str = raw_peer_host.strip() if isinstance(raw_peer_host, str) else ""
+        peer_host_str = normalize_bind_host(entry.get("peer_host"))
         if not peer_host_str:
             return "127.0.0.1"
         if peer_host_str in ("0.0.0.0", "::"):
@@ -37,7 +46,7 @@ def effective_bind_host(entry: Mapping[str, Any]) -> str:
         try:
             parsed_ip = ipaddress.ip_address(peer_host_str.split("%", 1)[0])
         except ValueError:
-            return "127.0.0.1" if peer_host_str.lower() == "localhost" else "0.0.0.0"
+            return "0.0.0.0"
         return peer_host_str if parsed_ip.is_loopback else ("::" if parsed_ip.version == 6 else "0.0.0.0")
     return "127.0.0.1"
 
@@ -61,11 +70,9 @@ def _normalize_host(host: str | None) -> tuple[int | None, str, bool]:
     An omitted or empty host resolves to IPv4 loopback (``127.0.0.1``), ``0.0.0.0`` and ``*`` are IPv4
     wildcards, and ``::`` is the IPv6 wildcard.
     """
-    cleaned = host.strip().lower() if isinstance(host, str) else ""
-    if not cleaned or cleaned == "localhost":
+    cleaned = normalize_bind_host(host).lower()
+    if not cleaned:
         return 4, "127.0.0.1", False
-    if cleaned == "*":
-        return 4, "0.0.0.0", True
     bare, sep, zone = cleaned.partition("%")
     try:
         addr = ipaddress.ip_address(bare)

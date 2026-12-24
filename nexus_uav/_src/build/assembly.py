@@ -438,6 +438,23 @@ def _resolve_authored_links(by_prim: dict[str, list], connections: dict | None, 
     return links
 
 
+def resolve_wiring(
+    assembly: Assembly,
+    *,
+    prims: dict | None = None,
+    peer_inputs: dict | None = None,
+    connections: dict | None = None,
+    physics: Any = None,
+) -> tuple[dict, list[tuple]]:
+    """Resolve peer input ends, same-prim links, and authored ``nexus:inputs:*`` connections."""
+    by_prim = {**assembly.prims, **{prim: [component] for prim, component in (prims or {}).items()}}
+    ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
+    by_prim.update({prim: [end] for prim, end in ends.items()})
+    links = same_prim_links(by_prim, connections)
+    links.extend(_resolve_authored_links(by_prim, connections, physics))
+    return ends, links
+
+
 def build_loop(
     vehicle: str,
     cfg: dict,
@@ -466,6 +483,7 @@ def build_loop(
     instance: int = 0,
     physics=None,
     assembly: Assembly | None = None,
+    wiring: tuple[dict, list[tuple]] | None = None,
 ) -> Loop:
     """The core loop: the one ``NewtonPhysics`` + the one shared assembly around the
     caller-supplied ``controllers``, ``estimators`` and ``guidances``.
@@ -498,6 +516,7 @@ def build_loop(
         instance: Run instance index threaded into :class:`~nexus_uav.BuildContext`.
         physics: Optional pre-built :class:`~nexus_uav._src.physics.NewtonPhysics`; built here when ``None``.
         assembly: Optional pre-built :class:`Assembly` reused instead of constructing sensors and elements twice.
+        wiring: Optional pre-resolved ``(peer_input_ends, connection_links)`` tuple from :func:`resolve_wiring`.
 
     Returns:
         The assembled :class:`~nexus_uav._src.core.loop.Loop`.
@@ -522,11 +541,11 @@ def build_loop(
             build_ctx=build_ctx, connections=connections, seedtree=seedtree,
         )
     )  # fmt: skip
-    by_prim = {**a.prims, **{prim: [component] for prim, component in prims_map.items()}}
-    ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
-    by_prim.update({prim: [end] for prim, end in ends.items()})
-    links = same_prim_links(by_prim, connections)
-    links.extend(_resolve_authored_links(by_prim, connections, physics))
+    ends, links = (
+        wiring
+        if wiring is not None
+        else resolve_wiring(a, prims=prims_map, peer_inputs=peer_inputs, connections=connections, physics=physics)
+    )
     active_sink = a.sink
     owned_sink = False
     if active_sink is None and rerun:
