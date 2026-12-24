@@ -444,10 +444,14 @@ def test_serial_slots_stay_stable_across_layer_stacking_and_peer_deactivation(da
 def test_two_or_three_serial_lines_without_serial_slots_fail_on_both_px4_sitl_and_px4_fake(tree, tmp_path, open_pty):
     """Two or three serial lines require explicit `nexus:serialSlots` on both `Px4Sitl` and `Px4Fake`."""
     p1, p2, p3 = open_pty(), open_pty(), open_pty()
-    for serial in ({"Companion": p1, "Radio": p2}, {"Aux": p3, "Companion": p1, "Radio": p2}):
-        with pytest.raises(ValueError, match=r"nexus:serialSlots"):
+    cases = (
+        ({"Companion": p1, "Radio": p2}, r'\["Companion=1", "Radio=2"\].*MAV_1 and MAV_2'),
+        ({"Aux": p3, "Companion": p1, "Radio": p2}, r'\["Aux=0", "Companion=1", "Radio=2"\].*MAV_0, MAV_1, and MAV_2'),
+    )
+    for serial, pattern in cases:
+        with pytest.raises(ValueError, match=pattern):
             _peer(tree, tmp_path, serial=serial)
-        with pytest.raises(ValueError, match=r"nexus:serialSlots"):
+        with pytest.raises(ValueError, match=pattern):
             Px4Fake(instance=0, serial=serial)
 
 

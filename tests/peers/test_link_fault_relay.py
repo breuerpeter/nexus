@@ -861,11 +861,14 @@ def test_udp_push_rejects_mixed_family_peer_host_on_setup_and_update() -> None:
         v4_client.close()
         v4_peer.close()
 
+
+def test_udp_push_ipv6_rejects_mixed_family_set_peer_host() -> None:
+    """Live :meth:`LinkFaultRelay.set_peer_host` on an IPv6-only UDP push relay rejects IPv4 and IPv4-mapped hosts."""
     try:
         v6_client = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         v6_client.bind(("::1", 0))
     except OSError:
-        return
+        pytest.skip("IPv6 loopback unavailable on this host")
 
     v6_peer = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
     try:

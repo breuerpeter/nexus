@@ -206,10 +206,12 @@ def bind_serial_slots(
         ((name, path),) = wired.items()
         return {1: SerialSlot(name, path, True)}
     names = sorted(wired)
-    example = ", ".join(f'"{name}={slot}"' for slot, name in zip(SERIAL_SLOTS, names, strict=False))
+    suggested = (1, 2) if len(names) == 2 else SERIAL_SLOTS
+    example = ", ".join(f'"{name}={slot}"' for slot, name in zip(suggested, names, strict=True))
+    slot_labels = "MAV_1 and MAV_2" if len(names) == 2 else "MAV_0, MAV_1, and MAV_2"
     raise ValueError(
         f"{len(names)} serial lines reach PX4, {', '.join(names)}, with no nexus:serialSlots; "
-        f"author nexus:serialSlots = [{example}] on NexusPx4SitlAPI to bind MAV_0, MAV_1, and MAV_2 explicitly"
+        f"author nexus:serialSlots = [{example}] on NexusPx4SitlAPI to bind {slot_labels} explicitly"
     )
 
 

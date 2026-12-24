@@ -886,7 +886,7 @@ class SessionRunner:
                             if peer_host_str and peer_host_str not in ("0.0.0.0", "::"):
                                 try:
                                     existing.set_peer_host(peer_host_str)
-                                except OSError as exc:
+                                except (OSError, ValueError) as exc:
                                     raise RunError(
                                         f"cannot restrict link {name!r} to peer host {peer_host_str!r}: {exc}"
                                     ) from exc
@@ -977,7 +977,7 @@ class SessionRunner:
                                 peer_port=peer_port_val,
                                 name=f"port-proxy-{name}",
                             )
-                        except OSError as exc:
+                        except (OSError, ValueError) as exc:
                             raise RunError(f"cannot proxy link {name!r} on {bind_host}:{port}: {exc}") from exc
                         started_proxies.append(proxy)
                     else:

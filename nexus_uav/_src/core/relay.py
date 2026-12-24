@@ -279,10 +279,6 @@ class LinkFaultRelay:
 
         Returns:
             A running :class:`LinkFaultRelay` owning both UDP sockets.
-
-        Raises:
-            ValueError: ``peer_port`` is out of range, or ``peer_host`` uses an IP address family incompatible with
-                ``bind``.
         """
         relay = cls(seed=seed, name=name)
         remote_addr = _normalize_dial_addr(remote)
