@@ -39,12 +39,19 @@ def _check_dir(raw: str, path: Path, source: str) -> Path:
     return path.resolve()
 
 
+def _expand_path(raw: str, source: str) -> Path:
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{source}: cannot expand path {raw!r}: {exc}") from exc
+
+
 def _parse_image_ref(raw: str, *, source: str) -> str | Path:
     """Check an Open Container Initiative (OCI) image reference or local ``Dockerfile`` directory."""
     if not isinstance(raw, str) or not raw.strip() or any(c in raw for c in ("\x00", "\n", "\r")):
         raise ValueError(f"{source}: app container image reference must be a non-empty single-line string")
     if raw.startswith(("/", "./", "../", "~")) or raw in (".", ".."):
-        return _check_dir(raw, Path(raw).expanduser(), source)
+        return _check_dir(raw, _expand_path(raw, source), source)
     if _IMAGE_REF.fullmatch(raw):
         if raw.startswith("["):
             host = raw[1 : raw.index("]")]
@@ -53,7 +60,7 @@ def _parse_image_ref(raw: str, *, source: str) -> str | Path:
             except ValueError as exc:
                 raise ValueError(f"{source}: invalid IPv6 registry host {host!r} in {raw!r}") from exc
         return raw
-    if (candidate := Path(raw).expanduser()).is_dir():
+    if (candidate := _expand_path(raw, source)).is_dir():
         return _check_dir(raw, candidate, source)
     raise ValueError(
         f"{source}: invalid app container image reference {raw!r}; "

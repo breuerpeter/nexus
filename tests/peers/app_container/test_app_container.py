@@ -109,6 +109,7 @@ def test_check_pin_and_prepare_local_dockerfile_and_oci(monkeypatch, tmp_path: P
         "UPPER/app:v1",
         "ghcr.io/org/app@sha256:short",
         "/no/such/nexus-app-container-dir",
+        "~no_such_nexus_user_xyz/app",
     ],
 )
 def test_check_pin_rejects_invalid_references(bad_ref: str) -> None:
@@ -426,11 +427,18 @@ def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: P
                 app_tcp.recv(3)
     assert events[-2:] == ["pass2:stop", "pass1:stop"]
 
-    # Pass-2 failure during start() stops pass-1 peers cleanly via teardown.
+    # Pass-2 partial failure during start() stops the failing pass-2 peer, pass-1 peers, and proxies cleanly.
     events.clear()
+    failed_push_ports: list[int] = []
 
     class _FailingPass2(_SpyAppPeer):
         fail_start = True
+
+        def start(self) -> None:
+            self._up = (
+                True  # simulate partial resource acquisition (for example, container launched before watcher fails)
+            )
+            super().start()
 
     reg_fail = sv.components(
         StandInSensorAPI=_DynamicSensor, NexusXrceAgentAPI=_LivePass1Peer, NexusAppContainerAPI=_FailingPass2
@@ -439,8 +447,180 @@ def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: P
         with nx.Sim(
             vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg_fail, run_dir=tmp_path / "run_fail"
         ) as sim:
+            p1 = next(p for p in sim._orch.peers if isinstance(p, _LivePass1Peer))
+            failed_push_ports.append(p1.raw_push_port)
             sim.start()
-    assert events == ["pass1:start", "sensor:connect", "pass2:set_peer_ports", "pass2:start", "pass1:stop"]
+    assert events == [
+        "pass1:start",
+        "sensor:connect",
+        "pass2:set_peer_ports",
+        "pass2:start",
+        "pass2:stop",
+        "pass1:stop",
+    ]
+    # Teardown releases the raw_push_port proxy socket after failed pass-2 startup.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as check_udp:
+        check_udp.bind(("127.0.0.1", failed_push_ports[0]))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_pass2_waiting_controller_wired_inputs_own_proxy_and_ipv6_push(tmp_path: Path, monkeypatch) -> None:
+    """Pass-two peers start before waiting attach, skip pre-start wired takes, get own proxies, and preserve IPv6 push host."""
+    import nexus_uav as nx
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    order: list[str] = []
+    seen_env: list[dict[str, str]] = []
+
+    # Waiting controller (attached=False until a peer dials its Hardware In The Loop (HIL) TCP listener) plus an IPv6 UDP push entry with no host.
+    class _WaitingCtrl(sv.Controller):
+        attached = False
+
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self._srv: socket.socket | None = None
+            self._hil_port = 0
+            self._ipv6_port = 0
+            self._dialed = False
+
+        def connect(self, links) -> None:
+            del links
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            srv.settimeout(2.0)
+            self._srv = srv
+            self._hil_port = int(srv.getsockname()[1])
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+                probe.bind(("::1", 0))
+                self._ipv6_port = int(probe.getsockname()[1])
+
+        def close(self) -> None:
+            if self._srv is not None:
+                self._srv.close()
+                self._srv = None
+
+        def reserved_ports(self) -> dict[str, dict[str, Any]]:
+            return {"hil": {"protocol": "tcp", "host": "127.0.0.1", "port": self._hil_port}} if self._hil_port else {}
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            if not self._ipv6_port:
+                return {}
+            return {"ipv6_telem": {"protocol": "udp", "port": self._ipv6_port, "direction": "push", "peer_host": "::1"}}
+
+        def exchange(self, t, timeout=None):
+            if not self._dialed:
+                assert self._srv is not None
+                conn, _ = self._srv.accept()
+                conn.close()
+                self._dialed = True
+                self.attached = True
+            return super().exchange(t, timeout)
+
+    # Pass-two peer wired to Inertial Measurement Unit (IMU) inputs that dials HIL and serves its own faultable TCP port ("api").
+    class _WiredPass2Peer(AppContainerPeer):
+        name = "radio"
+        clock = "on_request"
+        unique_per_run = False
+
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(image="ubuntu:24.04", **kw)
+            self._api_srv: socket.socket | None = None
+            self._stop = threading.Event()
+            self._thread: threading.Thread | None = None
+            self.raw_api_port = 0
+            self._up = False
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            return (
+                {"api": {"protocol": "tcp", "host": "127.0.0.1", "port": self.raw_api_port}}
+                if self.raw_api_port
+                else {}
+            )
+
+        def take(self, signal: str, writer: str, value: Any) -> None:
+            del signal, writer, value
+            order.append("take")
+            if not self._up:
+                raise RuntimeError("take called before start")
+
+        def start(self) -> None:
+            env = self.run_options()["environment"]
+            seen_env.append(env)
+            # Dial the waiting controller's HIL listener so SessionRunner._attach() succeeds.
+            with socket.create_connection((env["NEXUS_HOST_HIL"], int(env["NEXUS_PORT_HIL"])), timeout=2.0):
+                pass
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            srv.settimeout(0.05)
+            self._api_srv = srv
+            self.raw_api_port = int(srv.getsockname()[1])
+
+            def _serve() -> None:
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+                    with conn:
+                        conn.settimeout(0.5)
+                        while not self._stop.is_set():
+                            try:
+                                data = conn.recv(16)
+                            except (TimeoutError, OSError):
+                                break
+                            if not data:
+                                break
+                            conn.sendall(data)
+
+            self._thread = threading.Thread(target=_serve, daemon=True)
+            self._thread.start()
+            self._up = True
+            order.append("start")
+
+        def stop(self) -> None:
+            self._stop.set()
+            if self._api_srv is not None:
+                self._api_srv.close()
+                self._api_srv = None
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)
+                self._thread = None
+            self._up = False
+
+        def alive(self) -> bool:
+            return self._up
+
+    imu_prim = sv.prim("Imu", "NexusImuAPI")
+    vehicle = sv.vehicle(tmp_path, body=imu_prim, root=sv.companion(inputs={"imu": f"{sv.BODY}/Imu"}))
+    reg = nx.Registry({"NexusPx4API_1": _WaitingCtrl, "StandInPeerAPI": _WiredPass2Peer})
+    with nx.Sim(vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg, run_dir=tmp_path / "run_wired") as sim:
+        sim.start()
+        sim.step()
+        # 1. Start strictly preceded every wired take().
+        assert order[0] == "start" and "take" in order
+        # 2. IPv6 UDP push proxy preserved its ::1 client host despite omitted host on the raw entry.
+        assert seen_env[0]["NEXUS_HOST_IPV6_TELEM"] == "::1"
+        assert int(seen_env[0]["NEXUS_PORT_IPV6_TELEM"]) == sim.ports["ipv6_telem"]["port"]
+        # 3. Pass-two peer's own faultable TCP port receives a proxy and obeys sim.inject("api", "off").
+        peer = next(p for p in sim._orch.peers if isinstance(p, _WiredPass2Peer))
+        proxied_api = sim.ports["api"]["port"]
+        assert proxied_api != peer.raw_api_port
+        with socket.create_connection(("127.0.0.1", proxied_api), timeout=2.0) as cli:
+            cli.settimeout(2.0)
+            cli.sendall(b"ok")
+            assert cli.recv(2) == b"ok"
+            sim.inject("api", "off")
+            sim.step()
+            cli.sendall(b"no")
+            cli.settimeout(0.1)
+            with pytest.raises(TimeoutError):
+                cli.recv(2)
 
 
 @pytest.mark.usefixtures("warp_cpu")
