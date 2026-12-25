@@ -551,7 +551,9 @@ class Sim:
                 raise TimeoutError(f"the run ended before {label or 'the condition'} was met")
             if self.time - t0 >= sim_timeout:
                 label = _wait_label(predicate, what)
-                raise TimeoutError(f"{label or 'condition'} not met within {sim_timeout}s sim-time")
+                if label is not None:
+                    raise TimeoutError(f"{label} not met within {sim_timeout} s of sim time")
+                raise TimeoutError(f"condition not met within {sim_timeout}s sim-time")
 
     def sleep(self, sim_seconds: float) -> None:
         """Step the sim until ``sim_seconds`` of sim time elapse, not wall-clock.

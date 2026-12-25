@@ -59,12 +59,15 @@ def test_explicit_what_names_condition_in_timeout_and_early_end_messages() -> No
     """Explicit ``what`` labels both timeout and early run end messages, overriding predicate names."""
     pilot = _Pilot()
     assert _run_wait(lambda: False, kwargs={"what": "vehicle reached hover"}) == (
-        '"vehicle reached hover" not met within 0.5s sim-time'
+        '"vehicle reached hover" not met within 0.5 s of sim time'
     )
     assert _run_wait(lambda: False, max_steps=2, kwargs={"what": "vehicle reached hover"}) == (
         'the run ended before "vehicle reached hover" was met'
     )
-    assert _run_wait(pilot.at_target, args=("  speed < 0.2 m/s  ",)) == '"speed < 0.2 m/s" not met within 0.5s sim-time'
+    assert (
+        _run_wait(pilot.at_target, args=("  speed < 0.2 m/s  ",))
+        == '"speed < 0.2 m/s" not met within 0.5 s of sim time'
+    )
 
 
 def test_named_methods_and_functions_label_themselves_when_what_is_omitted() -> None:
@@ -84,7 +87,7 @@ def test_named_methods_and_functions_label_themselves_when_what_is_omitted() -> 
         (inner_ready, "inner_ready"),
         (_LocalProbe().ready, "_LocalProbe.ready"),
     ):
-        assert _run_wait(predicate) == f"{expected} not met within 0.5s sim-time"
+        assert _run_wait(predicate) == f"{expected} not met within 0.5 s of sim time"
         assert _run_wait(predicate, max_steps=2) == f"the run ended before {expected} was met"
 
 
@@ -101,7 +104,7 @@ def test_empty_or_whitespace_what_falls_back_cleanly(blank: str) -> None:
     pilot = _Pilot()
     assert _run_wait(lambda: False, kwargs={"what": blank}) == "condition not met within 0.5s sim-time"
     assert _run_wait(lambda: False, max_steps=2, kwargs={"what": blank}) == "the run ended before the condition was met"
-    assert _run_wait(pilot.at_target, kwargs={"what": blank}) == "_Pilot.at_target not met within 0.5s sim-time"
+    assert _run_wait(pilot.at_target, kwargs={"what": blank}) == "_Pilot.at_target not met within 0.5 s of sim time"
 
 
 def test_wait_until_returns_when_predicate_becomes_true_with_what() -> None:
