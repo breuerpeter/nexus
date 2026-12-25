@@ -33,6 +33,22 @@ if TYPE_CHECKING:
     from nexus_uav._src.core.sink import RecordingSink
 
 
+def _wait_label(predicate: Callable[[], bool], what: str | None) -> str | None:
+    """Short label for a ``wait_until`` failure message, or ``None`` for the default wording."""
+    if what is not None:
+        text = what.strip()
+        if text:
+            return f'"{text}"'
+    qualname = getattr(predicate, "__qualname__", None)
+    if isinstance(qualname, str):
+        # Drop any enclosing function's ``<locals>.`` prefix so nested helpers read cleanly,
+        # while synthetic names such as ``<lambda>`` fall back to the default wording.
+        name = qualname.rsplit("<locals>.", 1)[-1].strip()
+        if name and "<" not in name and ">" not in name:
+            return name
+    return None
+
+
 class Sim:
     """The one public entry to a Newton sim run.
 
@@ -499,7 +515,12 @@ class Sim:
         return self._orch.physics.base_body
 
     # -- sim-time waits, robust to the sim's real-time factor --
-    def wait_until(self, predicate: Callable[[], bool], sim_timeout: float) -> None:
+    def wait_until(
+        self,
+        predicate: Callable[[], bool],
+        sim_timeout: float,
+        what: str | None = None,
+    ) -> None:
         """Step the sim until ``predicate()`` is true, or ``sim_timeout`` sim seconds elapse.
 
         Deterministic: this drives the sim itself, so it evaluates the predicate at exact tick
@@ -510,10 +531,14 @@ class Sim:
             predicate: Zero-arg callable evaluated after each control tick.
             sim_timeout: Budget in sim seconds, measured by advance of the sim clock, the lockstep,
                 before giving up.
+            what: Optional short description of the condition for the ``TimeoutError`` message.
+                When omitted or blank, the message names ``predicate`` by its qualified name when
+                it has one (ignoring lambdas), or falls back to the default wording.
 
         Raises:
             TimeoutError: ``sim_timeout`` sim seconds elapsed without the predicate becoming
-                true, or the run ended first: mission complete or ``max_steps``.
+                true, or the run ended first: mission complete or ``max_steps``. The message names
+                ``what``, the predicate's qualified name, or the default condition wording.
             RunError: The run lost a peer before the predicate became true; the message names it.
         """
         t0 = self.time
@@ -522,8 +547,12 @@ class Sim:
             if predicate():
                 return
             if not ran:
-                raise TimeoutError("the run ended before the condition was met")
+                label = _wait_label(predicate, what)
+                raise TimeoutError(f"the run ended before {label or 'the condition'} was met")
             if self.time - t0 >= sim_timeout:
+                label = _wait_label(predicate, what)
+                if label is not None:
+                    raise TimeoutError(f"{label} not met within {sim_timeout} s of sim time")
                 raise TimeoutError(f"condition not met within {sim_timeout}s sim-time")
 
     def sleep(self, sim_seconds: float) -> None:
