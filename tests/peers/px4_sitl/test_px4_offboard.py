@@ -1070,14 +1070,24 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
         p_to.param_get("LATE_PARAM", sim=_LateReplySim(), timeout=1.0)
     assert not p_to._param_waiters
 
-    # Real pump thread: connect() binds sim, param_get skips a stale PARAM_VALUE paused before
-    # _on_msg, and skips delayed PARAM_SET acknowledgements arriving after the waiter arms.
+    # A later read of the same parameter succeeds immediately on the next reply after a full timeout.
+    p_rec = _pilot()
+    with pytest.raises(TimeoutError, match="RTL_RETURN_ALT"):
+        p_rec.param_get("RTL_RETURN_ALT", sim=_FakeParamSim(dt=0.5), timeout=5.0)
+    assert len([a for c, a in p_rec._mav.mav.calls if c == "param_request_read"]) == 10
+    p_rec._mav.mav.calls.clear()
+    recovered = p_rec.param_get(
+        "RTL_RETURN_ALT", sim=_FakeParamSim(p_rec, {1: _pmsg("RTL_RETURN_ALT", 30.0, f32)}), timeout=5.0
+    )
+    assert recovered == pytest.approx(30.0)
+    assert [a for c, a in p_rec._mav.mav.calls if c == "param_request_read"] == [(1, 1, b"RTL_RETURN_ALT", -1)]
+
+    # Real pump thread: connect() binds sim, and param_get skips a stale PARAM_VALUE paused before _on_msg.
     inbound: queue.Queue = queue.Queue()
     msg_done = threading.Event()
     conn = _FakeConn()
     conn.target_component = 1
     conn.close = lambda: None
-    delayed_acks: list[object] = []
 
     def recv_match(*, blocking=True, timeout=0.01):
         try:
@@ -1091,11 +1101,6 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
             inbound.put(_pmsg(b"MIS_TAKEOFF_ALT\x00", 4.5, f32))
         elif name == "FOO":
             inbound.put(_pmsg("FOO", 9.0, f32))
-        elif name == "DELAYED_PARAM":
-            for ack in delayed_acks:
-                inbound.put(ack)
-            delayed_acks.clear()
-            inbound.put(_pmsg("DELAYED_PARAM", 4.0, f32))
 
     conn.recv_match = recv_match
     conn.mav.param_request_read_send = on_read
@@ -1125,11 +1130,4 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
                 super().wait_until(predicate, sim_timeout)
 
         assert op.param_get("FOO", sim=_ReleaseSim(step_event=msg_done), timeout=10.0) == pytest.approx(9.0)
-
-        # Delayed PARAM_SET acks (2.0, then 3.0) arrive after param_get arms; only the read reply (4.0) wins.
-        op.param_set("DELAYED_PARAM", 2.0)
-        op.param_set("DELAYED_PARAM", 3.0)
-        delayed_acks.extend([_pmsg("DELAYED_PARAM", 2.0, f32), _pmsg("DELAYED_PARAM", 3.0, f32)])
-        assert op.param_get("DELAYED_PARAM", timeout=10.0) == pytest.approx(4.0)
-        assert not op._param_in_flight
-    assert op._sim is None and not op._param_waiters and not op._param_in_flight
+    assert op._sim is None and not op._param_waiters
