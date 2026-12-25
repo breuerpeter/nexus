@@ -95,7 +95,7 @@ def _authored_attr(prim: Any, name: str) -> Any:
     return attr.Get()
 
 
-def _read_omni_lidar_pattern(prim: Any, path: str) -> dict[str, Any]:
+def _read_omni_lidar_pattern(prim: Any, path: str, *, sensor_name: str = "WarpLidarSensor") -> dict[str, Any]:
     """Read supported ``OmniSensorGenericLidarCoreAPI`` attributes and reject unsupported explicit patterns."""
     emitter_states: set[str] = set()
     for attr in prim.GetAttributes():
@@ -108,14 +108,12 @@ def _read_omni_lidar_pattern(prim: Any, path: str) -> dict[str, Any]:
     if extra_states:
         raise ValueError(
             f"{path}: OmniLidar authors multiple emitter states ({extra_states}); "
-            "WarpLidarSensor supports single-state rotary patterns (s001) only"
+            f"{sensor_name} supports single-state rotary patterns (s001) only"
         )
 
     scan_type = _authored_attr(prim, "omni:sensor:Core:scanType")
     if scan_type is not None and str(scan_type).upper() != "ROTARY":
-        raise ValueError(
-            f"{path}: unsupported OmniLidar scanType {scan_type!r}; WarpLidarSensor supports 'ROTARY' only"
-        )
+        raise ValueError(f"{path}: unsupported OmniLidar scanType {scan_type!r}; {sensor_name} supports 'ROTARY' only")
 
     valid_start = _authored_attr(prim, "omni:sensor:Core:validStartAzimuthDeg")
     valid_end = _authored_attr(prim, "omni:sensor:Core:validEndAzimuthDeg")
@@ -125,7 +123,7 @@ def _read_omni_lidar_pattern(prim: Any, path: str) -> dict[str, Any]:
         if not (math.isfinite(s_deg) and math.isfinite(e_deg) and math.isclose(e_deg - s_deg, 360.0, abs_tol=1e-3)):
             raise ValueError(
                 f"{path}: partial OmniLidar azimuth window [{s_deg}, {e_deg}] deg isn't supported; "
-                "WarpLidarSensor sweeps a full 360-degree revolution"
+                f"{sensor_name} sweeps a full 360-degree revolution"
             )
 
     rot_dir = _authored_attr(prim, "omni:sensor:Core:rotationDirection")
@@ -295,7 +293,7 @@ class WarpLidarSensor(Component):
                 wp.vec3(float(trans[0]), float(trans[1]), float(trans[2])),
                 wp.quat(float(imag[0]), float(imag[1]), float(imag[2]), float(quat.GetReal())),
             )
-            usd_pattern = _read_omni_lidar_pattern(prim, self.path)
+            usd_pattern = _read_omni_lidar_pattern(prim, self.path, sensor_name=type(self).__name__)
 
         use_usd_elev = channels is None and fov_v is None and usd_pattern.get("elevation_deg") is not None
         elevation_deg = usd_pattern["elevation_deg"] if use_usd_elev else None

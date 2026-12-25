@@ -170,13 +170,19 @@ class WarpCameraSensor(Component):
         self.name = self.path.rsplit("/", 1)[-1].lower()
         self.time: Signal | None = Signal("time", wp.float64, shape=(1,)) if self.device_output else None
         self.time_ns: Signal | None = Signal("time_ns", wp.int64, shape=(1,)) if self.device_output else None
-        self.out = (
-            Signal("camera_rgba", wp.uint32, shape=(self.num_envs, self.height, self.width), record=False)
-            if self.device_output
-            else Signal("camera", Image)
-        )
         self.out_time: Signal | None = (
             Signal("camera_time", wp.float64, shape=(self.num_envs,)) if self.device_output else None
+        )
+        self.out = (
+            Signal(
+                "camera_rgba",
+                wp.uint32,
+                shape=(self.num_envs, self.height, self.width),
+                record=False,
+                time_signal=self.out_time,
+            )
+            if self.device_output
+            else Signal("camera", Image)
         )
 
         self._local = None
@@ -319,7 +325,7 @@ class WarpCameraSensor(Component):
             wp.zeros(self.num_envs, dtype=int, device=dev),
             self._scratch_out_time,
         )
-        self._sync_bvh(st)
+        self._sync_bvh(st, time_ns_dev=self._scratch_time_ns)
         self._renderer.update(
             st, self._cam_xform, self._rays, color_image=warm_color, world_indices=self._active_world_indices
         )
@@ -347,9 +353,16 @@ class WarpCameraSensor(Component):
             self._start = None
             self._taken = 0
 
-    def _sync_bvh(self, state: Any, *, time_ns: int | None = None) -> None:
+    def _sync_bvh(self, state: Any, *, time_ns: int | None = None, time_ns_dev: wp.array | None = None) -> None:
         """Build or refit Newton's shape Bounding Volume Hierarchy (BVH) for ``state`` before tracing."""
-        sync_model_bvh(self.model, state, backend=self.backend, optix_extent=self.optix_extent, time_ns=time_ns)
+        sync_model_bvh(
+            self.model,
+            state,
+            backend=self.backend,
+            optix_extent=self.optix_extent,
+            time_ns=time_ns,
+            time_ns_dev=time_ns_dev,
+        )
 
     def due(self, now_ns: int) -> bool:
         """Return whether a host-output frame is due at ``now_ns`` nanoseconds and advance the sample count.
@@ -415,6 +428,7 @@ class WarpCameraSensor(Component):
             "h_aperture_offset_mm": self._h_offset_mm,
             "v_aperture_offset_mm": self._v_offset_mm,
             "defer_frustum": False,
+            "image_feed": not self.device_output,
         }
         if self._local is not None:
             loc, q = self._local, self._local.ExtractRotationQuat()
@@ -464,7 +478,7 @@ class WarpCameraSensor(Component):
             self._active_world_indices.numpy() >= 0
         ):
             return
-        self._sync_bvh(state, time_ns=now_ns)
+        self._sync_bvh(state, time_ns=now_ns, time_ns_dev=time_ns_buf if self.backend == "warp" else None)
         buf = self.out.buffer if self.out.buffer is not None else self._scratch_color_buffer()
         self._renderer.update(
             state, self._cam_xform, self._rays, color_image=buf, world_indices=self._active_world_indices

@@ -258,10 +258,12 @@ Observability is cross-cutting, split into a **write** side and a **read** side:
   `RerunRecordingSink` also gives components a `ScopedLogger` for live overlays such as guidance
   markers or a controller horizon.
 - **The [Recorder](concepts.md#recorder).** The Recorder keeps a [history](concepts.md#history) of
-  every device signal a component writes, the plant's bodies and joints among them, which the physics
-  writes as signals, as every component does. Every history's rows read as records of `t` then the
-  quantities its type declares. No component records itself: once the loop wires the ring, it hands the
-  Recorder every device signal, and the Recorder taps each buffer in the record stage. A device kernel writes each
+  every recorded device signal a component writes, the plant's bodies and joints among them, which the
+  physics writes as signals, as every component does. High-bandwidth device buffers such as batched
+  camera frames opt out with `Signal(..., record=False)` while compact paired timestamps still record.
+  Every history's rows read as records of `t` then the quantities its type declares. No component
+  records itself: once the loop wires the ring, it hands the Recorder each recorded device signal, and
+  the Recorder taps each buffer in the record stage. A device kernel writes each
   tick's row into a small staging buffer. The buffer drains onto host blocks that grow with the run,
   so device memory stays fixed and the Recorder drops no row. A caller reads a history on demand
   by indexing the run with its key, [`sim[path]`](../reference/api/simulation.md). A history's key is

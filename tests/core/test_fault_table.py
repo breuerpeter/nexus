@@ -138,6 +138,15 @@ def test_validate_fault_args_checks_modes_types_and_shapes() -> None:
     with pytest.raises(ValueError, match="unknown offset field"):
         validate_fault_args(gps, "offset", bias={"missing": 1.0})
 
+    # Signal(..., time_signal=...) rejects non-Signals, host signals, and non-float timestamps.
+    t_sig = Signal("t_out", wp.float64, shape=(1,))
+    with pytest.raises(TypeError, match="time_signal"):
+        Signal("img", wp.uint32, shape=(1, 2, 2), time_signal="t_out")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="device signals"):
+        Signal("camera", Image, time_signal=t_sig)
+    with pytest.raises(ValueError, match=r"wp\.float32 or wp\.float64"):
+        Signal("img", wp.uint32, shape=(1, 2, 2), time_signal=Signal("idx", wp.int32, shape=(1,)))
+
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_fault_table_float_signal_modes_and_restore() -> None:

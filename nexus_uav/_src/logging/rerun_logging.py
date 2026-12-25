@@ -681,6 +681,7 @@ class RerunRecordingSink:
                 v_aperture_offset_mm=float(metadata.get("v_aperture_offset_mm", 0.0)),
                 local_translation=metadata.get("local_translation"), local_quat_xyzw=metadata.get("local_quat_xyzw"),
                 source=metadata.get("source"),
+                register_feed=bool(metadata.get("image_feed", True)),
             )  # fmt: skip
         except Exception as exc:
             self._frustum_logged.add(entity)
@@ -879,6 +880,7 @@ class RerunRecordingSink:
         local_translation=None,
         local_quat_xyzw=None,
         source: str | None = None,
+        register_feed: bool = True,
     ) -> None:
         """Log the camera's ``Pinhole`` at *entity*, the frustum and Field Of View (FOV)
         visualization: once per camera, static.
@@ -887,7 +889,9 @@ class RerunRecordingSink:
         body, the camera also gets one static ``Transform3D`` whose parent is the body's frame: it
         then rides the body's per-tick pose with zero per-frame transform traffic, though its entity
         sits outside the body's. ``source`` names the registering sensor class: the camera's
-        instance tab under Sensors carries it, as every recorded sensor's does.
+        instance tab under Sensors carries it, as every recorded sensor's does. Set
+        ``register_feed=False`` when the camera emits device buffers without a host image feed so
+        the blueprint skips adding an empty 2D image tab.
 
         USD cameras look down -Z with +Y up = Rerun's Right Up Back (RUB) view coordinates. Pixel focal lengths:
         ``fx = width * focalLength / horizontalAperture`` and ``fy = height * focalLength /
@@ -904,7 +908,7 @@ class RerunRecordingSink:
                 ),
                 static=True,
             )
-        if self._auto_blueprint and entity not in self._cameras:
+        if register_feed and self._auto_blueprint and entity not in self._cameras:
             self._cameras[entity] = source
             self._send_blueprint()
         _log_frame_axes(entity, DEBUG_LIMB_AXIS_LENGTH)  # fixed-length camera frame axes

@@ -53,6 +53,9 @@ class Signal:
             default takes precedence over a reader's default. ``None`` gives no default.
         record: Whether :class:`~nexus_uav._src.recording.recorder.Recorder` taps this device
             signal automatically. Set ``False`` on high-bandwidth buffers such as batched images.
+        time_signal: Optional companion device timestamp signal (``wp.float32`` or ``wp.float64``)
+            written by the same stage. Injecting an ``"off"`` fault on this signal freezes the
+            companion timestamp alongside it, while ``"stuck"`` lets the timestamp keep advancing.
     """
 
     buffer: Any
@@ -71,12 +74,24 @@ class Signal:
         shape: tuple[int, ...] | None = None,
         default: Any = None,
         record: bool = True,
+        time_signal: Signal | None = None,
     ):
+        if time_signal is not None:
+            if not isinstance(time_signal, Signal):
+                raise TypeError(f"time_signal must be a Signal or None, got {time_signal.__class__.__name__}")
+            if not (wp.types.type_is_struct(type) or wp.types.type_is_value(type)):
+                raise ValueError(f"signal {name!r}: time_signal is only supported on device signals")
+            if time_signal.type not in (wp.float32, wp.float64):
+                raise ValueError(
+                    f"signal {name!r}: time_signal must be a wp.float32 or wp.float64 device signal, "
+                    f"got {time_signal.type!r}"
+                )
         self.name = name
         self.type = type
         self.shape = None if shape is None else tuple(int(n) for n in shape)
         self.default = default
         self.record = bool(record)
+        self.time_signal: Signal | None = time_signal
         self.buffer = None
         self.writers = ()
 

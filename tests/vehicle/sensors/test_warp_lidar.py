@@ -751,3 +751,23 @@ def test_optix_lidar_subclass_extent_and_bvh_dedup(monkeypatch, caplog) -> None:
     assert refits[0] == 1
     lidar.scan_snapshot(state)
     assert refits[0] == 2
+
+    # Unsupported OmniLidar patterns name OptixLidarSensor when raised through OptixLidarSensor.
+    from pxr import Sdf
+
+    bad_scan = _mounted_stage()
+    bad_scan.GetPrimAtPath(p).CreateAttribute("omni:sensor:Core:scanType", Sdf.ValueTypeNames.Token).Set("SOLID_STATE")
+    with pytest.raises(ValueError, match="OptixLidarSensor supports 'ROTARY' only"):
+        OptixLidarSensor(model, p, stage=bad_scan)
+    bad_multi = _mounted_stage()
+    bad_multi.GetPrimAtPath(p).CreateAttribute(
+        "omni:sensor:Core:emitterState:s002:elevationDeg", Sdf.ValueTypeNames.FloatArray
+    ).Set([0.0])
+    with pytest.raises(ValueError, match="OptixLidarSensor supports single-state rotary patterns"):
+        OptixLidarSensor(model, p, stage=bad_multi)
+    bad_win = _mounted_stage()
+    prim_w = bad_win.GetPrimAtPath(p)
+    prim_w.CreateAttribute("omni:sensor:Core:validStartAzimuthDeg", Sdf.ValueTypeNames.Float).Set(0.0)
+    prim_w.CreateAttribute("omni:sensor:Core:validEndAzimuthDeg", Sdf.ValueTypeNames.Float).Set(180.0)
+    with pytest.raises(ValueError, match="OptixLidarSensor sweeps a full 360-degree revolution"):
+        OptixLidarSensor(model, p, stage=bad_win)

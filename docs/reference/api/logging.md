@@ -25,9 +25,11 @@ The framework itself logs the same way, so example output sits alongside the fra
 ## What the recording holds
 
 Every value with a fixed width comes from the Recorder's histories, one row per tick. Those are
-each body's and joint's state, and each device signal a component writes: a sensor's sample, the
-estimate, a setpoint, or the controls. No component records itself: the Recorder taps the plant's
-state and each signal's buffer. A signal's row is a record of `t`, the tick's sim time, then the
+each body's and joint's state, and each device signal a component writes unless declared with
+`Signal(..., record=False)`: a sensor's sample, the estimate, a setpoint, or the controls.
+High-bandwidth device buffers such as batched `camera_rgba` frames opt out with `record=False` to
+skip staging allocation, while compact paired timestamps such as `camera_time` still record. No
+component records itself: the Recorder taps the plant's state and each recorded signal's buffer. A signal's row is a record of `t`, the tick's sim time, then the
 quantities the signal's type declares. Those are the fields of a struct, or one quantity named after
 a value-typed signal. The active `RecordingSink` receives them in blocks through `write_block`. Each time the Recorder's
 staging buffers drain, every 4096 ticks, `RerunRecordingSink` appends that block of every history to

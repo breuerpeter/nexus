@@ -14,7 +14,18 @@ from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
 
 DEFAULT_OPTIX_EXTENT = 500.0
 _SYNC_STAMPS: weakref.WeakKeyDictionary[Any, dict[str, tuple[int, Any, int, int]]] = weakref.WeakKeyDictionary()
+_DEV_STAMPS: weakref.WeakKeyDictionary[Any, dict[str, tuple[wp.array, tuple[int, Any] | None]]] = (
+    weakref.WeakKeyDictionary()
+)
 _OUT_OF_CELL_WARNED: weakref.WeakKeyDictionary[Any, tuple[int, Any]] = weakref.WeakKeyDictionary()
+
+
+@wp.kernel
+def _write_time_stamp(
+    src: wp.array(dtype=wp.int64),  # ty: ignore[invalid-type-form]
+    dst: wp.array(dtype=wp.int64),  # ty: ignore[invalid-type-form]
+):
+    dst[0] = src[0]
 
 
 def checked_optix_extent(optix_extent: float, where: str) -> float:
@@ -33,7 +44,7 @@ def match_parent_bodies(model: Any, path: str, *, num_envs: int | None = None) -
     world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     exact = [i for i, label in enumerate(bodies) if label == parent]
-    if world_count == 1 and exact and num_envs == len(exact):
+    if world_count == 1 and num_envs == 1 and len(exact) == 1:
         matched = exact
     else:
         matched = _match_labels(bodies, parent, world_count)
@@ -44,9 +55,6 @@ def match_parent_bodies(model: Any, path: str, *, num_envs: int | None = None) -
             )
         if world_count > 1:
             matched = _order_by_world(matched, body_worlds, world_count, parent, "body")
-        elif exact:
-            exact_set = set(exact)
-            matched = exact + [i for i in matched if i not in exact_set]
         if num_envs is not None and len(matched) != num_envs:
             raise ValueError(f"{path}: found {len(matched)} matching rigid bodies for num_envs={num_envs}")
     body_arr = np.asarray(matched, dtype=np.int32)
@@ -71,10 +79,13 @@ def invalidate_model_bvh(model: Any, backend: str) -> None:
     """Clear the per-tick BVH deduplication stamp for ``(model, backend)`` after a state reset."""
     try:
         stamps = _SYNC_STAMPS.get(model)
+        dev_stamps = _DEV_STAMPS.get(model)
     except TypeError:
-        stamps = None
+        stamps = dev_stamps = None
     if stamps is not None:
         stamps.pop(backend, None)
+    if dev_stamps is not None and (entry := dev_stamps.get(backend)) is not None:
+        entry[0].fill_(-1)
 
 
 def _capture_id(device: Any) -> int | None:
@@ -90,21 +101,30 @@ def _capture_id(device: Any) -> int | None:
 
 
 def sync_model_bvh(
-    model: Any, state: Any, *, backend: str, optix_extent: float = DEFAULT_OPTIX_EXTENT, time_ns: int | None = None
+    model: Any,
+    state: Any,
+    *,
+    backend: str,
+    optix_extent: float = DEFAULT_OPTIX_EXTENT,
+    time_ns: int | None = None,
+    time_ns_dev: wp.array | None = None,
 ) -> None:
-    """Build or refit Newton's shape BVH for ``state``, deduplicating per tick or active CUDA graph capture."""
+    """Build or refit Newton's shape BVH for ``state``, deduplicating across host and captured-device stages."""
     if getattr(model, "shape_count", 0) <= 0:
         return
     existing = getattr(model, "optix_shapes" if backend == "optix" else "bvh_shapes", None)
     ext = getattr(existing, "extent", None) if backend == "optix" and existing is not None else None
     needs_rebuild = existing is None or (isinstance(ext, (int, float)) and float(ext) < optix_extent)
-    cap_id = _capture_id(getattr(model, "device", None))
+    dev = getattr(model, "device", None)
+    cap_id = _capture_id(dev)
     capturing = cap_id is not None
     scope_id = 0 if cap_id is None else cap_id
+    is_cuda = dev is not None and wp.get_device(dev).is_cuda
     try:
         stamps: dict[str, tuple[int, Any, int, int]] | None = _SYNC_STAMPS.setdefault(model, {})
+        dev_stamps: dict[str, tuple[wp.array, tuple[int, Any] | None]] | None = _DEV_STAMPS.setdefault(model, {})
     except TypeError:
-        stamps = None
+        stamps = dev_stamps = None
     can_dedup = time_ns is not None and not needs_rebuild and stamps is not None and (not capturing or cap_id != 0)
     if can_dedup and stamps is not None:
         prev = stamps.get(backend)
@@ -115,6 +135,11 @@ def sync_model_bvh(
             and prev[3] == scope_id
         ):
             return
+        if not capturing and dev_stamps is not None and (dev_entry := dev_stamps.get(backend)) is not None:
+            stamp_arr, stamp_state = dev_entry
+            if stamp_state is not None and _same_ref(stamp_state, state) and int(stamp_arr.numpy()[0]) == int(time_ns):
+                stamps[backend] = (*_obj_ref(state), int(time_ns), 0)
+                return
     if needs_rebuild:
         model.bvh_build_shapes(state, backend=backend, **({"optix_extent": optix_extent} if backend == "optix" else {}))
     else:
@@ -124,6 +149,22 @@ def sync_model_bvh(
             stamps[backend] = (*_obj_ref(state), int(time_ns), scope_id)
         else:
             stamps.pop(backend, None)
+    if dev_stamps is not None and is_cuda:
+        entry = dev_stamps.get(backend)
+        if time_ns_dev is not None:
+            if entry is None and not capturing:
+                entry = (wp.full(1, wp.int64(-1), dtype=wp.int64, device=dev), None)
+                dev_stamps[backend] = entry
+            if entry is not None:
+                stamp_arr, prev_state = entry
+                wp.launch(_write_time_stamp, dim=1, inputs=[time_ns_dev], outputs=[stamp_arr], device=dev)
+                if capturing or time_ns is not None:
+                    dev_stamps[backend] = (stamp_arr, _obj_ref(state))
+                else:
+                    stamp_arr.fill_(-1)
+                    dev_stamps[backend] = (stamp_arr, prev_state)
+        elif entry is not None and not capturing:
+            entry[0].fill_(-1)
     if backend != "optix" or capturing:
         return
     shapes = getattr(model, "optix_shapes", None)

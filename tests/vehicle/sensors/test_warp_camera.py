@@ -86,6 +86,7 @@ def test_warp_camera_renders_scene_geometry_tracks_body_motion_and_reports_metad
 
     meta = cam.recording_metadata()
     assert (meta["kind"], meta["name"], meta["source"]) == ("cameras", "fpvcam", "WarpCameraSensor")
+    assert meta["image_feed"] is True
     assert (meta["width"], meta["height"], meta["focal_length_mm"]) == (64, 48, 18.0)
     assert meta["local_translation"] == pytest.approx([0.2, 0.0, 0.0])
 
@@ -148,13 +149,22 @@ def test_warp_camera_handles_clones_zero_shapes_square_pixels_and_optix_bvh_buil
 
     # Unauthored verticalAperture derives square pixels from horizontalAperture * height / width.
     model, state = _box_scene("cpu")
-    # Exact parent match wins even when a cloned sibling sits earlier in body_label.
+    # Exact parent match wins for single-view (num_envs=1), while multi-clone keeps model order matching site_indices.
+    from nexus_uav._src.vehicle.sensors.sensors import site_indices
+
     mb_order = newton.ModelBuilder()
-    mb_order.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body")
-    mb_order.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    b0 = mb_order.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body")
+    mb_order.add_site(b0, label="/quad_1/body/imu")
+    b1 = mb_order.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    mb_order.add_site(b1, label="/quad/body/imu")
     order_model = mb_order.finalize()
-    order_cam = WarpCameraSensor(order_model, "/quad/body/FpvCam", width=16, height=12)
-    assert order_cam.body == 1
+    order_cam = WarpCameraSensor(order_model, "/quad/body/FpvCam", num_envs=1, width=16, height=12)
+    assert order_cam.body == 1 and order_cam.num_envs == 1 and order_cam.device_output is False
+    batch_cam = WarpCameraSensor(order_model, "/quad/body/FpvCam", width=16, height=12)
+    _, imu_bodies = site_indices(order_model, "/quad/body/imu")
+    assert batch_cam.num_envs == 2 and batch_cam.device_output is True
+    assert batch_cam._bodies.numpy().tolist() == imu_bodies.tolist() == [0, 1]
+    assert batch_cam.recording_metadata()["image_feed"] is False
 
     # Unauthored UsdGeom.Camera resolves USD's default focalLength (50 mm) and horizontalAperture (20.955 mm),
     # while keeping square-pixel verticalAperture fallback.
@@ -698,3 +708,137 @@ def test_warp_camera_batched_tick_engine_cuda_graph_and_partial_reset(device: st
             matched = [str(mix_model.body_label[int(b)]) for b in mix_cam._bodies.numpy()]
             assert mix_cam.num_envs == 3 and mix_cam.device_output and matched[0] == "/quad/body"
             assert set(matched) == {"/quad/body", "/env_1/quad/body", "/quad_1/body"}
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+def test_warp_camera_device_output_fault_off_stuck_ok_and_time_offset(device: str) -> None:
+    """Device camera ``off`` freezes both pixels and ``camera_time``, while ``stuck`` keeps ``camera_time`` advancing."""
+    from nexus_uav._src.core import Clock, TickEngine
+    from nexus_uav._src.core.faults import FAULT_OFF, FAULT_OK, FAULT_STUCK
+    from nexus_uav._src.recording.recorder import Recorder
+
+    p, stage = "/vehicle/body/FpvCam", _forward_camera_stage()
+    model, state = _batched_box_scene(device, num_envs=2, single_world=False)
+    with wp.ScopedDevice(device):
+        cam = WarpCameraSensor(
+            model, p, stage=stage, num_envs=2, width=16, height=12, rate=25.0, clear_color=(10, 20, 40)
+        )
+        bodies, rec = cam._bodies.numpy().tolist(), Recorder()
+        eng = TickEngine(
+            clock=Clock(0.004),
+            physics=_StaticBatchedPhysics(model, state, 2, bodies),
+            sensors=[cam],
+            recorder=rec,
+            num_envs=2,
+        )
+        eng.build()
+        eng.run_start()
+        eng.capture()
+
+        rgba_path, time_path = "vehicle/sensors/fpvcam/camera_rgba", "vehicle/sensors/fpvcam/camera_time"
+
+        def _rgb0() -> tuple[int, int, int]:
+            return tuple(int(v) for v in cam.out.read().view(np.uint8).reshape(2, 12, 16, 4)[0, 5, 8, :3])
+
+        def _turn(away: bool) -> None:
+            bq = state.body_q.numpy().copy()
+            bq[bodies[0]] = (*bq[bodies[0], :3], *((0.0, 0.0, 1.0, 0.0) if away else (0.0, 0.0, 0.0, 1.0)))
+            state.body_q.assign(bq)
+
+        init_rgb0 = _rgb0()
+        assert init_rgb0[0] > 50 and cam.out_time.read() == pytest.approx([0.0, 0.0])
+
+        # Off freezes both pixels and camera_time across later due renders (t=0.04 s).
+        eng.inject(rgba_path, "off")
+        graphs = list(eng.graphs) if eng.graphs is not None else None
+        _turn(True)
+        assert all(eng.step_once().answered for _ in range(10))
+        assert _rgb0() == init_rgb0 and cam.out_time.read() == pytest.approx([0.0, 0.0])
+        assert rgba_path not in rec.histories
+        assert rec.histories[time_path].history_arrays()["camera_time"][-1] == pytest.approx([0.0, 0.0])
+        assert int(rec.histories["faults/active"].history()[rgba_path][-1]) == FAULT_OFF
+        assert int(rec.histories["faults/active"].history()[time_path][-1]) == FAULT_OK
+
+        # Switching off -> stuck latches the clean t=0.04 sky frame and lets camera_time advance at t=0.08 s.
+        eng.inject(rgba_path, "stuck")
+        assert graphs is None or eng.graphs == graphs
+        _turn(False)
+        assert all(eng.step_once().answered for _ in range(10))
+        assert _rgb0() == (10, 20, 40) and cam.out_time.read() == pytest.approx([0.08, 0.08])
+        assert int(rec.histories["faults/active"].history()[rgba_path][-1]) == FAULT_STUCK
+
+        # Restoring ok immediately exposes the live clean t=0.08 red box even on a non-due tick.
+        eng.inject(rgba_path, "ok")
+        assert eng.step_once().answered and _rgb0() == init_rgb0 and cam.out_time.read() == pytest.approx([0.08, 0.08])
+
+        # Direct camera_time offset composes cleanly with camera_rgba off -> ok without drift.
+        eng.inject(time_path, "offset", bias=1.0)
+        assert eng.step_once().answered and cam.out_time.read() == pytest.approx([1.08, 1.08])
+        eng.inject(rgba_path, "off")
+        assert all(eng.step_once().answered for _ in range(8)) and cam.out_time.read() == pytest.approx([0.08, 0.08])
+        eng.inject(rgba_path, "ok")
+        assert eng.step_once().answered and cam.out_time.read() == pytest.approx([1.12, 1.12])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+def test_mixed_captured_camera_and_host_lidar_refit_bvh_once_per_tick(device: str, monkeypatch) -> None:
+    """A captured device ``WarpCameraSensor`` and same-tick host ``WarpLidarSensor`` share one BVH refit per tick."""
+    from nexus_uav import WarpLidarSensor
+    from nexus_uav._src.core import Clock, TickEngine
+
+    p, stage = "/vehicle/body/FpvCam", _forward_camera_stage()
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar").AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.15))
+    model, state = _box_scene(device)
+    with wp.ScopedDevice(device):
+        cam = WarpCameraSensor(
+            model, p, stage=stage, num_envs=1, width=16, height=12, rate=0.0, device_output=True, backend="warp"
+        )
+        lidar = WarpLidarSensor(
+            model, "/vehicle/body/Lidar", stage=stage, channels=4, azimuth_steps=32,
+            fov_v=(-5.0, 5.0), rate=0.0, acquisition_time=False, backend="warp",
+        )  # fmt: skip
+        assert cam.stages()[0].kind == "device" and lidar.stages()[0].kind == "host"
+        refits, orig_refit = [0], model.bvh_refit_shapes
+        monkeypatch.setattr(
+            model,
+            "bvh_refit_shapes",
+            lambda st, *, backend="warp": (refits.__setitem__(0, refits[0] + 1), orig_refit(st, backend=backend))[1],
+        )
+        eng = TickEngine(
+            clock=Clock(0.004),
+            physics=_StaticBatchedPhysics(model, state, 1, [cam.body]),
+            sensors=[cam, lidar],
+            num_envs=1,
+        )
+        eng.build()
+        eng.run_start()
+        assert refits[0] == 1
+        eng.capture()
+        after_capture = refits[0]
+        is_cuda = device.startswith("cuda")
+        if is_cuda:
+            assert eng.captured and eng.graphs and eng.graphs[0] is not None and after_capture == 2
+
+        # Tick 1: on CUDA the captured camera graph refits on device (0 extra host refits); on CPU 1 shared refit.
+        assert eng.step_once().answered and refits[0] == (after_capture if is_cuda else after_capture + 1)
+        pts1 = lidar.out.read().points
+        box1 = pts1[(pts1[:, 0] > 2.0) & (pts1[:, 0] < 3.0) & (pts1[:, 2] > 0.6)]
+        assert len(box1) >= 2 and np.allclose(box1[:, 0], 2.5, atol=5e-2)
+
+        # Move target box to x=6.0 (front face x=5.5); Tick 2 refits once and lidar hits the moved face.
+        bq = state.body_q.numpy().copy()
+        bq[1] = (6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        state.body_q.assign(bq)
+        before_tick2 = refits[0]
+        assert eng.step_once().answered and refits[0] == (before_tick2 if is_cuda else before_tick2 + 1)
+        pts2 = lidar.out.read().points
+        box2 = pts2[(pts2[:, 0] > 5.0) & (pts2[:, 0] < 6.0) & (pts2[:, 2] > 0.6)]
+        assert len(box2) >= 2 and np.allclose(box2[:, 0], 5.5, atol=5e-2)
+
+        # Direct snapshot still refits immediately, and reset invalidation preserves dedup on later ticks.
+        before_snap = refits[0]
+        lidar.scan_snapshot(state)
+        assert refits[0] == before_snap + 1
+        eng.reset_envs()
+        before_reset_tick = refits[0]
+        assert eng.step_once().answered and refits[0] == (before_reset_tick if is_cuda else before_reset_tick + 1)
