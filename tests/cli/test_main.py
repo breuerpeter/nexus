@@ -172,6 +172,15 @@ class _Daemon:
         daemon = self
 
         class _Container:
+            def start(self):
+                pass
+
+            def wait(self, **kwargs):
+                return {"StatusCode": 0}
+
+            def logs(self, **kwargs):
+                return b""
+
             def remove(self, force=False):
                 pass
 
@@ -180,6 +189,10 @@ class _Daemon:
                 return object()
 
         class Containers:
+            def create(self, image, **kwargs):
+                daemon.runs.append({"image": image, **kwargs})
+                return _Container()
+
             def run(self, image, **kwargs):
                 daemon.runs.append({"image": image, **kwargs})
                 return b"" if not kwargs.get("detach", True) else _Container()

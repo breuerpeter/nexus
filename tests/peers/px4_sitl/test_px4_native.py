@@ -482,7 +482,9 @@ def test_out_of_tree_native_build_isolates_docker_tree_and_serializes_locks(
     monkeypatch.setattr(native.shutil, "which", lambda tool: "/usr/bin/ninja" if tool == "ninja" else None)
     cmake_calls: list[tuple[list[str], dict[str, str]]] = []
 
-    def fake_cmake(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
+    def fake_cmake(
+        cmd: list[str], *, env: dict[str, str], check: bool, **kw: object
+    ) -> subprocess.CompletedProcess[bytes]:
         assert check is False and env["NO_PX4_CONTAINERS"] == "1" and "PX4_NET_INTERFACE" not in env
         cmake_calls.append((list(cmd), dict(env)))
         if "-S" in cmd:
@@ -536,7 +538,9 @@ def test_out_of_tree_native_build_isolates_docker_tree_and_serializes_locks(
     (bad_tree / "CMakeLists.txt").write_text("broken\n")
     bad_out = native_build_dir(bad_tree)
 
-    def failing_configure(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
+    def failing_configure(
+        cmd: list[str], *, env: dict[str, str], check: bool, **kw: object
+    ) -> subprocess.CompletedProcess[bytes]:
         Path(cmd[cmd.index("-B") + 1]).mkdir(parents=True, exist_ok=True)
         (Path(cmd[cmd.index("-B") + 1]) / "CMakeCache.txt").write_text("partial\n")
         return subprocess.CompletedProcess(cmd, 1)
@@ -552,7 +556,9 @@ def test_out_of_tree_native_build_isolates_docker_tree_and_serializes_locks(
     started = threading.Event()
     finished = threading.Event()
 
-    def gated_build(cmd: list[str], *, env: dict[str, str], check: bool) -> subprocess.CompletedProcess[bytes]:
+    def gated_build(
+        cmd: list[str], *, env: dict[str, str], check: bool, **kw: object
+    ) -> subprocess.CompletedProcess[bytes]:
         started.set()
         _make_executable(expected_out / "bin/px4", "#!/bin/sh\nexit 0\n")
         return subprocess.CompletedProcess(cmd, 0)
@@ -784,3 +790,67 @@ def test_native_instance_free_lock_permission_and_backend_dispatch(
         holder_docker.terminate()
         holder_docker.wait(timeout=5.0)
     assert docker_peer.instance_free(7) is True and docker_calls == ["list"]
+
+
+def test_build_native_includes_stdout_and_stderr_on_configure_and_build_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Failed native CMake configure and build errors preserve both stdout and stderr lines."""
+    _forbid_docker(monkeypatch)
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(native.shutil, "which", lambda tool: None)
+    real_run = subprocess.run
+
+    # 1. Failed CMake configure writes cause to stdout and error summary to stderr; both appear in RuntimeError.
+    cfg_tree = tmp_path / "bad_configure"
+    cfg_tree.mkdir()
+    (cfg_tree / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n")
+    cfg_out = native_build_dir(cfg_tree)
+
+    def run_failing_configure(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[bytes]:
+        script = (
+            "import sys; "
+            "print('CMake stdout detail: missing generator dep'); "
+            "print('CMake Error at CMakeLists.txt:1', file=sys.stderr); "
+            "sys.exit(1)"
+        )
+        return real_run([sys.executable, "-c", script], **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native.subprocess, "run", run_failing_configure)
+    with pytest.raises(RuntimeError) as cfg_err:
+        build_native(cfg_tree)
+    assert (
+        "CMake configure failed" in str(cfg_err.value),
+        "CMake stdout detail: missing generator dep" in str(cfg_err.value),
+        "CMake Error at CMakeLists.txt:1" in str(cfg_err.value),
+        not cfg_out.exists(),
+    ) == (True, True, True, True), str(cfg_err.value)
+
+    # 2. Failed CMake build writes Ninja FAILED + Python traceback to stdout and summary to stderr; both appear.
+    build_tree = tmp_path / "bad_build"
+    build_tree.mkdir()
+    (build_tree / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n")
+    build_out = native_build_dir(build_tree)
+    build_out.mkdir(parents=True)
+    (build_out / "CMakeCache.txt").write_text("CONFIG:STRING=px4_sitl_default\n")
+    (build_out / "build.ninja").write_text("rule phony\n")
+
+    def run_failing_build(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[bytes]:
+        script = (
+            "import sys; "
+            "print('FAILED: msg/topics_sources/uORBTopics.cpp'); "
+            "print(\"ModuleNotFoundError: No module named 'lark'\"); "
+            "print('ninja: build stopped: subcommand failed.', file=sys.stderr); "
+            "sys.exit(2)"
+        )
+        return real_run([sys.executable, "-c", script], **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native.subprocess, "run", run_failing_build)
+    with pytest.raises(RuntimeError) as build_err:
+        build_native(build_tree)
+    assert (
+        "native PX4 SITL build failed" in str(build_err.value),
+        "FAILED: msg/topics_sources/uORBTopics.cpp" in str(build_err.value),
+        "ModuleNotFoundError: No module named 'lark'" in str(build_err.value),
+        "ninja: build stopped: subcommand failed." in str(build_err.value),
+    ) == (True, True, True, True), str(build_err.value)

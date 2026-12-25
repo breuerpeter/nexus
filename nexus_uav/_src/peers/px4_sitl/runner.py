@@ -118,7 +118,7 @@ def build(tree: Path, *, backend: str | None = None) -> None:
     # `remove` is. The daemon-side `auto_remove` races the client here: the container disappears
     # before the client can read its logs, and every build, passing or failing, dies on a 404 instead.
     out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **_container_kwargs(tree))
-    if out:  # the build log, as `subprocess.run` used to stream it; a failure raises with its stderr
+    if out:  # the build log, as `subprocess.run` used to stream it; a failure raises with both stdout and stderr
         print(out.decode(errors="replace"), flush=True)
 
 
