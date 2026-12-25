@@ -8,11 +8,12 @@ No per-key override/transform machinery: that "clever" path is on hold.
 from __future__ import annotations
 
 import importlib
+import importlib.resources
 import pathlib
 import sys
 from collections.abc import Callable
 from importlib.machinery import ModuleSpec
-from importlib.metadata import EntryPoint, entry_points
+from importlib.metadata import entry_points
 from typing import Literal
 
 import yaml
@@ -158,6 +159,8 @@ class Catalog(_Base):
                 "with `--vehicle` and `--scene` or `Sim(vehicle, scene=...)`"
             )
         base = (data.get("assets") or {}).get("base") if isinstance(data.get("assets"), dict) else None
+        if base is not None and not isinstance(base, str):
+            raise ValueError(f"assets.base must be a string, got {type(base).__name__}")
         out = dict(data)
         for kind in ("vehicles", "scenes"):
             if isinstance(out.get(kind), dict):
@@ -314,19 +317,30 @@ class CatalogSource(_Base):
         return {"bundled": "the bundled catalog", "project": "the project"}.get(self.kind, f"package {self.name}")
 
 
-def _find_spec_no_import(fullname: str, search_path: list[str] | None) -> ModuleSpec | None:
-    """Find a module spec across ``sys.meta_path`` without executing any package initializer."""
+def _find_spec_no_import(fullname: str, search_path: list[str] | None) -> tuple[ModuleSpec | None, bool]:
+    """Find a module spec across ``sys.meta_path`` without executing any package initializer.
+
+    Returns ``(spec, namespace_key_error)``, where ``namespace_key_error`` is ``True`` when a nested
+    namespace package lookup raised ``KeyError`` solely because its unimported parent isn't in
+    ``sys.modules``.
+    """
+    parent = fullname.rpartition(".")[0]
+    namespace_key_error = False
     for finder in sys.meta_path:
         find_spec = getattr(finder, "find_spec", None)
         if find_spec is None:
             continue
         try:
             spec = find_spec(fullname, search_path)
+        except KeyError as exc:
+            if parent and exc.args == (parent,):
+                namespace_key_error = True
+            continue
         except Exception:
             continue
         if spec is not None:
-            return spec
-    return None
+            return spec, False
+    return None, namespace_key_error
 
 
 def _package_locations(module: str) -> list[pathlib.Path]:
@@ -335,7 +349,7 @@ def _package_locations(module: str) -> list[pathlib.Path]:
     if not module or not all(part.isidentifier() for part in parts):
         return []
     search_path: list[str] | None = None
-    for i in range(1, len(parts) + 1):
+    for i, part in enumerate(parts, start=1):
         fullname = ".".join(parts[:i])
         loaded = sys.modules.get(fullname)
         if loaded is not None:
@@ -344,27 +358,19 @@ def _package_locations(module: str) -> list[pathlib.Path]:
                 return []
             search_path = list(mod_path)
             continue
-        spec = _find_spec_no_import(fullname, search_path)
-        if spec is None or spec.submodule_search_locations is None:
-            return []
-        search_path = list(spec.submodule_search_locations)
+        spec, namespace_key_error = _find_spec_no_import(fullname, search_path)
+        if spec is not None:
+            if spec.submodule_search_locations is None:
+                return []
+            search_path = list(spec.submodule_search_locations)
+            continue
+        if namespace_key_error and search_path is not None:
+            dirs = [str(pathlib.Path(loc) / part) for loc in search_path if (pathlib.Path(loc) / part).is_dir()]
+            if dirs:
+                search_path = dirs
+                continue
+        return []
     return [pathlib.Path(loc) for loc in (search_path or ())]
-
-
-def _catalog_path_for(entry: EntryPoint) -> pathlib.Path | None:
-    """Locate ``nexus.catalog.yaml`` for entry point *entry* without importing its package."""
-    for location in _package_locations(entry.module):
-        candidate = location / CATALOG_FILENAME
-        if candidate.is_file():
-            return candidate
-    if entry.dist is not None and entry.module:
-        parts = entry.module.split(".")
-        if all(part.isidentifier() for part in parts):
-            rel = pathlib.PurePosixPath(*parts) / CATALOG_FILENAME
-            candidate = pathlib.Path(str(entry.dist.locate_file(str(rel))))
-            if candidate.is_file():
-                return candidate
-    return None
 
 
 def _installed_sources(*, load_credentials: bool = True) -> list[CatalogSource]:
@@ -374,22 +380,37 @@ def _installed_sources(*, load_credentials: bool = True) -> list[CatalogSource]:
     without importing the package or reading its ``s3_credentials`` attribute.
 
     Raises:
-        CatalogError: An entry point names a package whose folder holds no ``nexus.catalog.yaml``.
+        CatalogError: An entry point names a package whose folder holds no ``nexus.catalog.yaml``,
+            or, when *load_credentials* is ``False``, a module that resolves to no package directory
+            without importing it.
     """
     sources = []
     for entry in sorted(entry_points(group=CATALOG_GROUP), key=lambda e: e.name):
         package = entry.dist.name if entry.dist is not None else entry.module
-        path = _catalog_path_for(entry)
-        if path is None:
-            raise CatalogError(
-                f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
-                f"whose folder holds no {CATALOG_FILENAME}"
-            )
-        # Only a run that fetches ``s3://`` assets reads the package's credential attribute; listing
-        # inspects the YAML files without executing package initializers.
-        credentials = (
-            getattr(importlib.import_module(entry.module), CREDENTIALS_ATTRIBUTE, None) if load_credentials else None
-        )
+        if load_credentials:
+            path = pathlib.Path(str(importlib.resources.files(entry.module))) / CATALOG_FILENAME
+            if not path.is_file():
+                raise CatalogError(
+                    f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
+                    f"whose folder holds no {CATALOG_FILENAME}"
+                )
+            # Finding the catalog file already imported the module. The load reads its attribute, and only an
+            # ``s3://`` fetch of one of this catalog's assets calls it.
+            credentials = getattr(importlib.import_module(entry.module), CREDENTIALS_ATTRIBUTE, None)
+        else:
+            locations = _package_locations(entry.module)
+            if not locations:
+                raise CatalogError(
+                    f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
+                    "which could not be located as a package without importing it"
+                )
+            path = next((loc / CATALOG_FILENAME for loc in locations if (loc / CATALOG_FILENAME).is_file()), None)
+            if path is None:
+                raise CatalogError(
+                    f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
+                    f"whose folder holds no {CATALOG_FILENAME}"
+                )
+            credentials = None
         sources.append(CatalogSource(kind="package", name=package, path=path, credentials=credentials))
     return sources
 

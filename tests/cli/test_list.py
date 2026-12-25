@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import os
 import shutil
@@ -173,8 +174,9 @@ def test_list_performs_zero_network_or_s3_fetches(tmp_path, monkeypatch, capsys,
 
 
 def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
-    """``nexus list`` imports no heavy stacks and skips ``__init__.py`` for installed catalog packages."""
+    """``nexus list`` imports no heavy stacks and skips ``__init__.py`` for top-level, nested, and namespace packages."""
     site = tmp_path / "site-packages"
+    src = tmp_path / "editable-src"
     pkg = site / "heavy_drones"
     sub = pkg / "nested"
     sub.mkdir(parents=True)
@@ -197,37 +199,113 @@ def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
         "[nexus.catalog]\nheavy = heavy_drones\nheavy_nested = heavy_drones.nested\n"
     )
 
-    script = (
-        "import json, sys\n"
-        "blocked = ('newton', 'warp', 'numpy', 'scipy', 'pymavlink', 'docker', 'rerun', 'ulog_rrd', "
-        "'boto3', 'botocore', 'ovnewton', 'ovrtx', 'ovstage', 'torch')\n"
-        "for name in blocked:\n"
-        "    sys.modules[name] = None\n"
-        "from nexus_uav._src.cli.main import main\n"
-        "main(['list'])\n"
-        "loaded = [name for name in blocked if sys.modules.get(name) is not None]\n"
-        "pkg_loaded = [name for name in ('heavy_drones', 'heavy_drones.nested') if name in sys.modules]\n"
-        "print('LOADED:' + json.dumps(loaded))\n"
-        "print('PKG_LOADED:' + json.dumps(pkg_loaded))\n"
+    # Editable-style nested namespace package: source lives outside site-packages, and intermediate
+    # `plugins` has no `__init__.py` while both parent `ns_root` and leaf `drones` reject imports.
+    ns_drones = src / "ns_root" / "plugins" / "drones"
+    ns_drones.mkdir(parents=True)
+    (src / "ns_root" / "__init__.py").write_text('raise AssertionError("ns_root __init__.py must not run")\n')
+    (ns_drones / "__init__.py").write_text('raise AssertionError("drones __init__.py must not run")\n')
+    (ns_drones / "nexus.catalog.yaml").write_text(
+        'vehicles:\n  ns_editable_quad:\n    usd: { url: "file:///editable/ns_quad.usda", sha256: "3333" }\n'
     )
+    ns_info = site / "ns_editable-0.1.dist-info"
+    ns_info.mkdir()
+    (ns_info / "METADATA").write_text("Metadata-Version: 2.1\nName: ns-editable\nVersion: 0.1\n")
+    (ns_info / "entry_points.txt").write_text("[nexus.catalog]\nns_editable = ns_root.plugins.drones\n")
+
+    forbidden = (
+        "newton",
+        "warp",
+        "numpy",
+        "scipy",
+        "pymavlink",
+        "docker",
+        "rerun",
+        "ulog_rrd",
+        "boto3",
+        "botocore",
+        "ovnewton",
+        "ovrtx",
+        "ovstage",
+        "torch",
+    )
+    pkg_names = ("heavy_drones", "heavy_drones.nested", "ns_root", "ns_root.plugins", "ns_root.plugins.drones")
     work = tmp_path / "fresh"
     work.mkdir()
     env = dict(os.environ)
-    env["PYTHONPATH"] = f"{site}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(site)
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=work,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    extra_path = f"{src}{os.pathsep}{site}"
+    env["PYTHONPATH"] = f"{extra_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else extra_path
+
+    for block_forbidden in (False, True):
+        block_lines = "for name in forbidden:\n    sys.modules[name] = None\n" if block_forbidden else ""
+        script = (
+            "import json, sys\n"
+            f"forbidden = {forbidden!r}\n"
+            f"pkg_names = {pkg_names!r}\n"
+            f"{block_lines}"
+            "from nexus_uav._src.cli.main import main\n"
+            "main(['list'])\n"
+            "loaded = [name for name in forbidden if sys.modules.get(name) is not None]\n"
+            "pkg_loaded = [name for name in pkg_names if name in sys.modules]\n"
+            "print('>', json.dumps({'loaded': loaded, 'pkg_loaded': pkg_loaded}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "heavy_quad" in proc.stdout
+        assert "nested_cam" in proc.stdout
+        assert "base: heavy_quad  layers: cam.usda" in proc.stdout
+        assert "ns_editable_quad" in proc.stdout
+        report_line = next(line[2:] for line in proc.stdout.splitlines() if line.startswith("> "))
+        report = json.loads(report_line)
+        assert report == {"loaded": [], "pkg_loaded": []}
+
+
+def test_list_does_not_fall_back_to_shadowed_wheel_and_distinguishes_missing_packages(tmp_path, monkeypatch):
+    """A shadowing checkout without a catalog fails, and an unlocatable entry point names that distinct failure."""
+    _empty_dir(tmp_path, monkeypatch)
+
+    wheel_site = tmp_path / "wheel-site"
+    wheel_pkg = wheel_site / "shadow_pkg"
+    wheel_pkg.mkdir(parents=True)
+    (wheel_pkg / "__init__.py").write_text("")
+    (wheel_pkg / "nexus.catalog.yaml").write_text(
+        'vehicles:\n  wheel_quad:\n    usd: { url: "file:///wheel/quad.usda", sha256: "aaaa" }\n'
     )
-    assert proc.returncode == 0, proc.stderr
-    assert "heavy_quad" in proc.stdout
-    assert "nested_cam" in proc.stdout
-    assert "base: heavy_quad  layers: cam.usda" in proc.stdout
-    assert "LOADED:[]" in proc.stdout
-    assert "PKG_LOADED:[]" in proc.stdout
+    info = wheel_site / "shadow_pkg-0.1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: shadow-pkg\nVersion: 0.1\n")
+    (info / "entry_points.txt").write_text("[nexus.catalog]\nshadow = shadow_pkg\n")
+
+    checkout = tmp_path / "checkout"
+    checkout_pkg = checkout / "shadow_pkg"
+    checkout_pkg.mkdir(parents=True)
+    (checkout_pkg / "__init__.py").write_text("")
+
+    monkeypatch.syspath_prepend(str(wheel_site))
+    monkeypatch.syspath_prepend(str(checkout))
+    monkeypatch.delitem(sys.modules, "shadow_pkg", raising=False)
+    importlib.invalidate_caches()
+
+    monkeypatch.setattr("sys.argv", ["nexus", "list"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert "shadow_pkg" in str(exc.value)
+    assert "holds no nexus.catalog.yaml" in str(exc.value)
+
+    # Stale distribution metadata pointing to a missing module reports that no package directory resolved.
+    (info / "entry_points.txt").write_text("[nexus.catalog]\nstale = nonexistent_catalog_pkg\n")
+    importlib.invalidate_caches()
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert "nonexistent_catalog_pkg" in str(exc.value)
+    assert "could not be located as a package" in str(exc.value)
 
 
 def test_list_handles_malformed_asset_url_without_traceback(tmp_path, monkeypatch, capsys):
@@ -333,6 +411,15 @@ def test_list_reports_catalog_errors_without_traceback(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert str(exc.value).startswith("nexus: ")
+
+    non_string_base = tmp_path / "bad_base.yaml"
+    non_string_base.write_text(
+        'assets:\n  base: ["https://example.com"]\nvehicles:\n  bad_quad:\n    usd: { name: bad_quad, sha256: "a" }\n'
+    )
+    monkeypatch.setattr("sys.argv", ["nexus", "list", "--catalog", str(non_string_base)])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert "assets.base" in str(exc.value)
 
 
 def test_run_and_implicit_default_run_parsing_are_unaffected(tmp_path, monkeypatch, capsys):
