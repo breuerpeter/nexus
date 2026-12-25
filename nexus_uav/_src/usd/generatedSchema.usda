@@ -497,6 +497,48 @@ class "NexusSerialBridgeAPI" (
     )
 }
 
+class "NexusAppContainerAPI" (
+    doc = """A generic application container peer, on a `Scope` of its own under the vehicle's root prim, named `AppContainer` by convention: starts after sibling peers so their ports reach the container as `NEXUS_*` environment variables, runs on host networking, and stops with the run."""
+)
+{
+    string nexus:image = "" (
+        doc = """Container image reference (`repo:tag` or `repo@sha256:...`) or local `Dockerfile` directory. Overridden by a run peer pin (`peers={"app_container": ...}`, `NEXUS_APP_CONTAINER_REF`, or `nexus.app_container.ref`).
+
+        Range: non-empty image reference or Dockerfile directory
+        Units: none"""
+    )
+    string[] nexus:command = [] (
+        doc = """Command arguments overriding the image default command. Empty runs the image default command.
+
+        Range: any command argument list
+        Units: none"""
+    )
+    string nexus:platform = "" (
+        doc = """Optional container platform such as `linux/amd64` or `linux/arm64`. Empty uses the host native platform.
+
+        Range: empty or os/arch
+        Units: none"""
+    )
+    string[] nexus:env = [] (
+        doc = """Environment variable overrides as `KEY=VALUE` entries, applied after injected `NEXUS_*` variables.
+
+        Range: KEY=VALUE strings with POSIX names
+        Units: none"""
+    )
+    string nexus:network = "host" (
+        doc = """Container networking mode. Only `host` is supported so the container shares host ports with sibling peers.
+
+        Range: host
+        Units: none"""
+    )
+    bool nexus:mountRunDir = true (
+        doc = """Mount `<run_dir>/app_container/out` at `/nexus/out` and export `NEXUS_OUT_DIR=/nexus/out`.
+
+        Range: true, false
+        Units: none"""
+    )
+}
+
 class "NexusSceneAPI" (
     doc = """Where a scene sits on Earth and the world's values that follow from it, on the scene's `PhysicsScene` prim. A run's build fails on a scene whose `PhysicsScene` authors no origin, and an override layer moves it. Each value is an attribute of Newton's model at world frequency, in its `nexus` namespace, which the sensors read."""
 )

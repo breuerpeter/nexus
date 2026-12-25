@@ -42,6 +42,7 @@ from __future__ import annotations
 import logging
 import pathlib
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
 import warp as wp
@@ -395,10 +396,21 @@ def build_from_launch(
             # Required peers start before declared peers so render stages populate before declared peers launch.
             for peer in needed.values():
                 _start(peer, started)
-            # A declared peer starts here, before Loop construction: PX4's start builds PX4 incrementally, which must
-            # stay outside the sim's preroll window, GH #39.
-            for peer in made:
+            # Declared peers start before Loop construction in two passes: peers without sibling-port discovery
+            # start first so peers defining set_peer_ports receive a frozen snapshot of sibling endpoints
+            # regardless of Universal Scene Description (USD) prim ordering.
+            pass1 = [peer for peer in made if not callable(getattr(peer, "set_peer_ports", None))]
+            pass2 = [peer for peer in made if callable(getattr(peer, "set_peer_ports", None))]
+            for peer in pass1:
                 _start(peer, started)
+            if pass2:
+                sibling_ports = _collect_sibling_ports(
+                    components=[comp for _, comp in component_entries],
+                    peers=started,
+                )
+                for peer in pass2:
+                    peer.set_peer_ports(sibling_ports)
+                    _start(peer, started)
             # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
             return build_loop(
                 label,
@@ -793,6 +805,44 @@ def _check_peer_ports(
                                 f"{label}: port {key!r} ({proto} {port}) conflicts with {o_label} port {other_key!r}"
                             )
                 endpoints_by_key.setdefault(key, []).append((group_idx, label, obj, proto, port, host))
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    return tuple(_freeze_value(v) for v in value) if isinstance(value, (list, tuple)) else value
+
+
+def _collect_sibling_ports(*, components: Sequence[object], peers: Sequence[object]) -> Mapping[str, Mapping[str, Any]]:
+    """Collect a frozen snapshot of sibling ports from components and started peers."""
+    merged: dict[str, dict[str, Any]] = {}
+    owner_group: dict[str, int] = {}
+    suppressed: set[str] = set()
+    reserved: dict[str, dict[str, Any]] = {}
+    for group_idx, group in enumerate((components, peers)):
+        for source in group:
+            if callable(res_fn := getattr(source, "reserved_ports", None)) and isinstance(res := res_fn(), Mapping):
+                for key, entry in res.items():
+                    if isinstance(entry, Mapping):
+                        reserved[key] = dict(entry)
+            if not (
+                callable(ports_fn := getattr(source, "ports", None)) and isinstance(mapping := ports_fn(), Mapping)
+            ):
+                continue
+            for key in getattr(mapping, "_missing", ()):
+                if group_idx == 1 and owner_group.get(key) == 0:
+                    merged.pop(key, None)
+                    owner_group.pop(key, None)
+                if key not in merged:
+                    suppressed.add(key)
+            for key, entry in mapping.items():
+                if isinstance(entry, Mapping):
+                    merged[key], owner_group[key] = dict(entry), group_idx
+                    suppressed.discard(key)
+    for key, entry in reserved.items():
+        if key not in merged and key not in suppressed:
+            merged[key] = entry
+    return _freeze_value(merged)
 
 
 def _make_peer(cls: type, ctx: BuildContext, attrs: dict):

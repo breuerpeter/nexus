@@ -184,6 +184,7 @@ nav:
       - PX4: reference/api/px4.md
       - Companion: reference/api/companion.md
       - Serial bridge: reference/api/serial_bridge.md
+      - App container: reference/api/app_container.md
       - Logging: reference/api/logging.md
     - Assets:
       - reference/assets/index.md

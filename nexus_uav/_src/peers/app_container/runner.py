@@ -1,0 +1,228 @@
+"""Generic app container peer: runs an image or local ``Dockerfile`` directory beside sibling peers."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
+from nexus_uav._src.peers.pins import PeerPin
+
+NAME, IMAGE, OUT_MOUNT, SUPPORTED_NETWORKS = "app_container", "nexus-app-container", "/nexus/out", ("host",)
+
+_DOMAIN = (
+    r"(?:localhost(?::[0-9]+)?|"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::[0-9]+)?|"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?:[0-9]+)"
+)
+_SEG = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_TAG = r":[A-Za-z0-9_][A-Za-z0-9._-]{0,127}"
+_DIGEST = r"@sha(?:256:[0-9a-f]{64}|512:[0-9a-f]{128})"
+_IMAGE_REF = re.compile(rf"(?:{_DOMAIN}/)?{_SEG}(?:/{_SEG})*(?:{_TAG}(?:{_DIGEST})?|{_DIGEST})")
+_PLATFORM = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ENV_PORT_NORM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _check_dir(raw: str, path: Path, source: str) -> Path:
+    if not path.is_dir():
+        raise ValueError(f"{source}: app container directory {raw!r} does not exist")
+    if not (path / "Dockerfile").is_file():
+        raise ValueError(f"{source}: app container directory {raw!r} contains no Dockerfile")
+    return path.resolve()
+
+
+def _parse_image_ref(raw: str, *, source: str) -> str | Path:
+    """Check an Open Container Initiative (OCI) image reference or local ``Dockerfile`` directory."""
+    if not isinstance(raw, str) or not raw.strip() or any(c in raw for c in ("\x00", "\n", "\r")):
+        raise ValueError(f"{source}: app container image reference must be a non-empty single-line string")
+    if raw.startswith(("/", "./", "../", "~")) or raw in (".", ".."):
+        return _check_dir(raw, Path(raw).expanduser(), source)
+    if _IMAGE_REF.fullmatch(raw):
+        return raw
+    if (candidate := Path(raw).expanduser()).is_dir():
+        return _check_dir(raw, candidate, source)
+    raise ValueError(
+        f"{source}: invalid app container image reference {raw!r}; "
+        "expected repo:tag, repo@sha256:<digest>, or an existing Dockerfile directory"
+    )
+
+
+def check_pin(pin: PeerPin) -> PeerPin:
+    """Check ``pin`` as an OCI image reference or local ``Dockerfile`` directory."""
+    _parse_image_ref(pin.ref, source=pin.source)
+    return pin
+
+
+def _check_network(network: str) -> str:
+    if not isinstance(network, str) or network not in SUPPORTED_NETWORKS:
+        raise ValueError(
+            f"NexusAppContainerAPI nexus:network {network!r} is unsupported; expected {SUPPORTED_NETWORKS}"
+        )
+    return network
+
+
+def _check_platform(platform: str) -> str:
+    if not isinstance(platform, str) or (platform and not _PLATFORM.fullmatch(platform)):
+        raise ValueError(f"NexusAppContainerAPI nexus:platform {platform!r} is invalid; expected os/arch")
+    return platform
+
+
+def _check_command(command: Sequence[str] | None) -> tuple[str, ...]:
+    if not command:
+        return ()
+    if isinstance(command, str):
+        raise ValueError("NexusAppContainerAPI nexus:command must be a sequence of strings")
+    args = tuple(command)
+    if any(not isinstance(arg, str) or "\x00" in arg for arg in args):
+        raise ValueError("NexusAppContainerAPI nexus:command entries must be strings without NUL bytes")
+    return args
+
+
+def _parse_env(entries: Sequence[str] | None) -> dict[str, str]:
+    if not entries:
+        return {}
+    if isinstance(entries, str):
+        raise ValueError("NexusAppContainerAPI nexus:env must be a sequence of KEY=VALUE strings")
+    parsed: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError(f"NexusAppContainerAPI nexus:env entry {entry!r} must be KEY=VALUE")
+        key, sep, value = entry.partition("=")
+        if not sep or not _ENV_KEY.fullmatch(key):
+            raise ValueError(f"NexusAppContainerAPI nexus:env entry {entry!r} must be KEY=VALUE with a POSIX key")
+        if "\x00" in value:
+            raise ValueError(f"NexusAppContainerAPI nexus:env entry {key!r} must not contain NUL bytes")
+        parsed[key] = value
+    return parsed
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    return [_thaw(v) for v in value] if isinstance(value, tuple) else value
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    return tuple(_freeze(v) for v in value) if isinstance(value, (list, tuple)) else value
+
+
+class AppContainerPeer(ContainerPeer):
+    """Generic container peer running a user app beside sibling simulation peers.
+
+    Receives sibling ports via :meth:`set_peer_ports` before :meth:`start`, injects ``NEXUS_INSTANCE``,
+    ``NEXUS_PORTS_JSON``, ``NEXUS_PORT_<name>``, ``NEXUS_HOST_<name>``, and optional ``NEXUS_OUT_DIR``, and
+    applies Universal Scene Description (USD) ``nexus:env`` overrides last.
+
+    Args:
+        image: OCI image reference or local ``Dockerfile`` directory from ``NexusAppContainerAPI``.
+        command: Optional command arguments overriding the image default command.
+        platform: Optional container platform such as ``linux/arm64`` or ``linux/amd64``.
+        env: Optional ``name=value`` environment overrides applied after injected ``NEXUS_*`` variables.
+        network: Container networking mode; only ``"host"`` works today.
+        mount_run_dir: Mount ``<run_dir>/app_container/out`` at ``/nexus/out`` and export ``NEXUS_OUT_DIR``.
+        pin: Optional resolved peer pin overriding ``image``.
+        instance: Run instance index claimed for this run.
+        log_dir: Run output directory holding ``app_container/console.log`` and optional ``out/``.
+        **run: Extra run context values ignored by this peer.
+    """
+
+    name, clock, static_ports, stop_grace = NAME, "free", True, 5.0
+    check_pin = staticmethod(check_pin)
+
+    def __init__(
+        self,
+        *,
+        image: str = "",
+        command: Sequence[str] = (),
+        platform: str = "",
+        env: Sequence[str] = (),
+        network: str = "host",
+        mount_run_dir: bool = True,
+        pin: PeerPin | None = None,
+        instance: int = 0,
+        log_dir: str | os.PathLike[str],
+        **run: Any,
+    ) -> None:
+        del run
+        resolved = (
+            _parse_image_ref(pin.ref, source=pin.source)
+            if pin is not None
+            else _parse_image_ref(image, source="NexusAppContainerAPI nexus:image")
+        )
+        self.network, self.platform = _check_network(network), _check_platform(platform)
+        self.command, self.env = _check_command(command), _parse_env(env)
+        self.mount_run_dir, self.pin = bool(mount_run_dir), pin
+        self._image_dir = resolved if isinstance(resolved, Path) else None
+        self._image_ref = str(resolved)
+        super().__init__(instance=instance, log_dir=log_dir)
+        self.out_dir = self.dir / "out"
+        self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+
+    @property
+    def peer_ports(self) -> Mapping[str, Mapping[str, Any]]:
+        """Frozen snapshot of sibling ports delivered by :meth:`set_peer_ports`."""
+        return self._peer_ports
+
+    def set_peer_ports(self, ports: Mapping[str, Mapping[str, Any]]) -> None:
+        """Record sibling ports collected from components and pass-one peers before :meth:`start`."""
+        self._peer_ports = _freeze(ports)
+
+    def ports(self) -> dict[str, dict[str, Any]]:
+        """Return no static framework ports of its own."""
+        return {}
+
+    def artifacts(self) -> dict[str, str]:
+        """Return the console log path and, when mounted, the container output directory."""
+        out = {"app_container_log": str(self.log_path)}
+        if self.mount_run_dir:
+            out["app_container_out"] = str(self.out_dir)
+        return out
+
+    def start(self) -> None:
+        """Create the output mount directory when enabled and start the container."""
+        if self.mount_run_dir:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+        super().start()
+
+    def run_options(self) -> dict[str, Any]:
+        """Build host-networked Docker container options, mounts, and sibling-port environment."""
+        image = ensure_image(self._image_dir, IMAGE) if self._image_dir is not None else self._image_ref
+        ports_plain = {k: _thaw(v) for k, v in sorted(self._peer_ports.items())}
+        environment: dict[str, str] = {"NEXUS_INSTANCE": str(self.instance)}
+        if self.mount_run_dir:
+            environment["NEXUS_OUT_DIR"] = OUT_MOUNT
+        environment["NEXUS_PORTS_JSON"] = json.dumps(ports_plain, sort_keys=True)
+        for key, entry in ports_plain.items():
+            if not isinstance(entry, Mapping):
+                continue
+            port = entry.get("port")
+            if (
+                isinstance(port, int)
+                and not isinstance(port, bool)
+                and (env_key := _ENV_PORT_NORM.sub("_", key).upper())
+            ):
+                raw_host = entry.get("host")
+                host = raw_host.strip() if isinstance(raw_host, str) else ""
+                environment[f"NEXUS_PORT_{env_key}"] = str(port)
+                environment[f"NEXUS_HOST_{env_key}"] = host or "127.0.0.1"
+        environment.update(self.env)
+
+        options: dict[str, Any] = {"image": image, "network_mode": self.network, "environment": environment}
+        if self.command:
+            options["command"] = list(self.command)
+        if self.platform:
+            options["platform"] = self.platform
+        if self.mount_run_dir:
+            options["volumes"] = {str(self.out_dir): {"bind": OUT_MOUNT, "mode": "rw"}}
+        return options
+
+
+__all__ = ["IMAGE", "NAME", "OUT_MOUNT", "SUPPORTED_NETWORKS", "AppContainerPeer", "check_pin"]

@@ -9,5 +9,7 @@ Each peer lives in one folder, `<name>/`, with its runner. Peers with external b
   `nexus-uav[companion]` extra.
 - The serial bridge peer, [`serial_bridge/`](serial_bridge/), is a pure-Python standard-library TCP-to-serial byte
   bridge with no external binary, no `pin.ref`, and no `prepare()`.
+- The generic app container peer, [`app_container/`](app_container/), runs a user image or local `Dockerfile`
+  directory in pass two after sibling peers so discovered endpoints reach it as `NEXUS_*` environment variables.
 - [`px4_sitl/runner.py`](px4_sitl/runner.py) selects between the container backend and the native host `ProcessPeer`
   backend through `NEXUS_PX4_BACKEND=auto|docker|native`, defaulting to `native` on macOS and `docker` on Linux.

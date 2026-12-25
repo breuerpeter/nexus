@@ -31,7 +31,7 @@ peer's pin the same way, :mod:`.instance`, which claims the instance a run numbe
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) peer, container or native host, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
-the host companion, :mod:`.companion`, and the pure-Python serial bridge, :mod:`.serial_bridge`.
+the host companion, :mod:`.companion`, the pure-Python serial bridge, :mod:`.serial_bridge`, and the generic app container peer, :mod:`.app_container`.
 """
 
 from __future__ import annotations
@@ -88,7 +88,9 @@ class Peer(Protocol):
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
     names or overlapping endpoints across declared peers, required peers, and components before any peer
-    starts.
+    starts. Optional ``set_peer_ports(ports)`` opts a declared peer into second-pass startup: the builder
+    starts peers without it first, collects a frozen snapshot of sibling ports from components and started
+    peers, passes that snapshot to ``set_peer_ports(ports)``, and then calls ``start()``.
 
     A peer class constructs itself from USD via :meth:`from_usd`, which receives a frozen
     :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,
