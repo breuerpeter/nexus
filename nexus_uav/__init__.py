@@ -49,6 +49,8 @@ _LAZY_EXPORTS = {
     "RerunRecordingSink": "nexus_uav._src.logging",
     # CPU synthetic camera stand-in and Newton SensorCamera ray-traced adapters in the sensor role.
     "TestCameraSensor": "nexus_uav._src.vehicle.sensors.test_camera",
+    "OptixCameraSensor": "nexus_uav._src.vehicle.sensors.warp_camera",
+    "OptixLidarSensor": "nexus_uav._src.vehicle.sensors.warp_lidar",
     "WarpCameraSensor": "nexus_uav._src.vehicle.sensors.warp_camera",
     "WarpLidarSensor": "nexus_uav._src.vehicle.sensors.warp_lidar",
     # Unified batched multirotor propulsion (ESC + motor + propeller).
@@ -84,6 +86,8 @@ __all__ = [
     "ImuSample",
     "LaunchConfig",
     "MagSample",
+    "OptixCameraSensor",
+    "OptixLidarSensor",
     "Peer",
     "PointCloud",
     "PoseTwist",
@@ -151,8 +155,8 @@ if TYPE_CHECKING:
     from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
     from nexus_uav._src.vehicle.propulsion import RotorPropulsion
     from nexus_uav._src.vehicle.sensors.test_camera import TestCameraSensor
-    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
-    from nexus_uav._src.vehicle.sensors.warp_lidar import WarpLidarSensor
+    from nexus_uav._src.vehicle.sensors.warp_camera import OptixCameraSensor, WarpCameraSensor
+    from nexus_uav._src.vehicle.sensors.warp_lidar import OptixLidarSensor, WarpLidarSensor
 
 
 def __getattr__(name: str):

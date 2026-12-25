@@ -11,7 +11,7 @@ import pytest
 
 PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
 _OPTIONAL_DISTS = frozenset(
-    {"pymavlink", "docker", "rerun-sdk", "ulog-rrd", "boto3", "ovnewton", "ovrtx", "ovstage", "torch"}
+    {"pymavlink", "docker", "rerun-sdk", "ulog-rrd", "boto3", "ovnewton", "ovrtx", "ovstage", "torch", "warp-optix"}
 )
 
 
@@ -33,6 +33,7 @@ def test_base_dependencies_omit_px4_rerun_s3_rtx_and_policy_extras():
     assert {"pymavlink", "docker"}.issubset(extras["px4"])
     assert {"pymavlink"}.issubset(extras["companion"])
     assert {"rerun-sdk", "ulog-rrd"}.issubset(extras["rerun"])
+    assert any(dep.lower() == "newton[optix]" for dep in project["optional-dependencies"]["optix"])
     assert any("companion" in dep.lower() for dep in project["optional-dependencies"]["all"])
     assert any(dep.lower() == "nexus-uav[px4]" for dep in project["optional-dependencies"]["replay"])
     for extra_name in ("examples", "policy", "acados"):
@@ -265,3 +266,6 @@ def test_public_sdk_and_rollout_import_without_optional_extras():
     for name in sdk.__all__:
         assert getattr(sdk, name) is not None
     assert "rerun" in sdk.list_sinks()
+    for name in ("WarpCameraSensor", "OptixCameraSensor", "WarpLidarSensor", "OptixLidarSensor"):
+        assert getattr(nexus_uav, name) is not None
+    assert "warp_optix" not in sys.modules

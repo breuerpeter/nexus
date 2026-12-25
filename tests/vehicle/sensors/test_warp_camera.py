@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import newton
 import numpy as np
@@ -270,9 +271,12 @@ def test_sim_flies_camera_vehicle_on_cpu_with_warp_camera_and_zero_rtx_or_rerun(
 
 @pytest.mark.gpu
 @pytest.mark.xdist_group("px4_ports")
-def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
+def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path, caplog):
     """``WarpCameraSensor`` renders, refits moved bodies, and runs inside ``Sim`` on CUDA with the ``warp`` backend."""
-    from nexus_uav import Registry, Sim
+    import logging
+
+    from nexus_uav import OptixCameraSensor, Registry, Sim
+    from nexus_uav._src.core import Clock, TickEngine
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
     model, state = _box_scene("cuda:0")
@@ -319,30 +323,45 @@ def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
         cam.on_reset(torch.tensor([0], dtype=torch.int32, device="cuda"))
         assert cam._taken == 0 and cam._start is None
 
-    # Verify backend="optix" forwards to Newton's OptiX renderer: runs live with newton[optix],
-    # or raises Newton's missing-extra RuntimeError without it (proving it never silently falls back).
+    # OptixCameraSensor runs live with matching OptiX driver/extra (testing optix_extent + batched host stage),
+    # or raises Newton's missing-extra RuntimeError without silently falling back.
     optix_model, optix_state = _box_scene("cuda:0")
     try:
-        optix_cam = WarpCameraSensor(
-            optix_model,
-            "/vehicle/body/FpvCam",
-            stage=stage,
-            width=64,
-            height=48,
-            rate=25.0,
-            backend="optix",
-            clear_color=(10, 20, 240),
+        optix_cam = OptixCameraSensor(
+            optix_model, "/vehicle/body/FpvCam", stage=stage, width=32, height=24, clear_color=(10, 20, 240)
         )
     except RuntimeError as exc:
         assert "optix" in str(exc).lower()
     else:
-        optix_frame = optix_cam.render_frame(optix_state)
-        assert int(optix_frame[24, 32, 0]) > 50
-        bq = optix_state.body_q.numpy()
-        bq[1] = (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        bq = optix_state.body_q.numpy().copy()
+        bq[0], bq[1] = (100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), (103.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
         optix_state.body_q.assign(bq)
-        optix_moved = optix_cam.render_frame(optix_state)
-        assert int(optix_moved[24, 32, 0]) < 50
+        assert int(optix_cam.render_frame(optix_state)[11, 16, 0]) > 50
+        assert int(optix_model.optix_shapes.out_of_cell.numpy()[0]) == 0
+        small_model, small_state = _box_scene("cuda:0")
+        small_cam = OptixCameraSensor(
+            small_model, "/vehicle/body/FpvCam", stage=stage, width=32, height=24, optix_extent=1.0
+        )
+        with caplog.at_level(logging.WARNING, logger="nexus"):
+            small_cam.render_frame(small_state)
+        assert int(small_model.optix_shapes.out_of_cell.numpy()[0]) == 1 and any(
+            "optix_extent" in r.message for r in caplog.records
+        )
+        bm, bs = _batched_box_scene("cuda:0", num_envs=4, single_world=False)
+        bc = OptixCameraSensor(bm, "/vehicle/body/FpvCam", stage=stage, num_envs=4, width=32, height=24, rate=0.0)
+        assert bc.device_output is True and bc.stages()[0].kind == "host"
+        eng = TickEngine(
+            clock=Clock(0.004),
+            physics=_StaticBatchedPhysics(bm, bs, 4, bc._bodies.numpy().tolist()),
+            sensors=[bc],
+            num_envs=4,
+        )
+        eng.build()
+        eng.run_start()
+        eng.capture()
+        assert eng.step_once().answered is True
+        rgba = bc.out.read().view(np.uint8).reshape(4, 24, 32, 4)
+        assert int(rgba[0, 11, 16, 0]) > 50 and int(rgba[1, 11, 16, 1]) > 50 and int(rgba[2, 11, 16, 2]) > 50
 
     # End-to-end CUDA Sim with WarpCameraSensor renders frames without CUDA-graph capture conflicts.
     reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})
@@ -363,3 +382,204 @@ def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
         and live.pixels.ndim == 3
         and live.pixels.shape[2] == 3
     )
+
+
+def _batched_box_scene(device: str, *, num_envs: int = 4, single_world: bool = False):
+    """Build an ``N``-env box scene with distinct target colors per env (multi-world or single-world clones)."""
+    palette = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 0.0))
+    with wp.ScopedDevice(device):
+        builder, target_shapes = newton.ModelBuilder(), []
+        builder.add_ground_plane()
+        for env in range(num_envs):
+            tb = builder if single_world else newton.ModelBuilder()
+            y0, pfx = (float(env) * 8.0, f"/env_{env}") if single_world else (0.0, "")
+            b0 = tb.add_body(xform=wp.transform((0.0, y0, 1.0), wp.quat_identity()), label=f"{pfx}/vehicle/body")
+            tb.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05)
+            b1 = tb.add_body(xform=wp.transform((3.0, y0, 1.0), wp.quat_identity()), label=f"{pfx}/target")
+            si = tb.add_shape_box(b1, hx=0.5, hy=0.5, hz=0.5)
+            if not single_world:
+                builder.add_world(tb)
+                si = builder.shape_count - 1
+            target_shapes.append(si)
+        model = builder.finalize()
+        colors = model.shape_color.numpy()
+        for env, si in enumerate(target_shapes):
+            colors[si] = palette[env % len(palette)]
+        model.shape_color.assign(colors)
+        return model, model.state()
+
+
+class _StaticBatchedPhysics:
+    """Minimal multi-env physics stand-in for ``TickEngine`` camera batching tests."""
+
+    name, base_body, base_body_index = "physics", "body", 0
+
+    def __init__(self, model: Any, state: Any, num_envs: int, cam_bodies: list[int]) -> None:
+        self.model, self.state, self.num_envs, self.control = model, state, num_envs, None
+        self._cam_bodies = list(cam_bodies)
+
+    def reset(self):
+        return self.state
+
+    def on_reset(self, env_ids=None) -> None:
+        bq = self.state.body_q.numpy().copy()
+        for env in range(self.num_envs) if env_ids is None else env_ids.numpy().tolist():
+            b = self._cam_bodies[env]
+            bq[b] = (bq[b][0], bq[b][1], 1.0, 0.0, 0.0, 1.0, 0.0)
+        self.state.body_q.assign(bq)
+
+    def stages(self):
+        from nexus_uav._src.core.interfaces import Stage
+
+        return [Stage(n, "device", lambda tick: None) for n in ("clear", "step", "state")]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_camera_offsets_projection_textures_optix_subclass_and_bvh_dedup(monkeypatch, caplog):
+    """Covers aperture offsets, projection check, enable_textures, OptixCameraSensor, optix_extent, and BVH dedup."""
+    import logging
+    from types import SimpleNamespace
+
+    import nexus_uav as nx
+    from nexus_uav import BuildContext, OptixCameraSensor, Registry
+
+    p = "/vehicle/body/FpvCam"
+    assert nx.OptixCameraSensor is OptixCameraSensor and issubclass(OptixCameraSensor, WarpCameraSensor)
+    assert Registry({"NexusCameraAPI": OptixCameraSensor}).resolve("NexusCameraAPI") is OptixCameraSensor
+
+    model, state = _box_scene("cpu")
+    stage_off = _forward_camera_stage()
+    usd_cam = UsdGeom.Camera(stage_off.GetPrimAtPath(p))
+    usd_cam.GetHorizontalApertureOffsetAttr().Set(4.5)
+    usd_cam.GetVerticalApertureOffsetAttr().Set(-2.25)
+    cam_off = WarpCameraSensor(model, p, stage=stage_off, width=3, height=3)
+    exp = np.array([4.5 / 18.0, -2.25 / 18.0, -1.0], dtype=np.float32)
+    assert not cam_off.enable_textures and cam_off._rays.numpy()[1, 1, 0, 1] == pytest.approx(
+        exp / np.linalg.norm(exp), abs=1e-5
+    )
+
+    usd_cam.GetProjectionAttr().Set("orthographic")
+    with pytest.raises(ValueError, match="projection"):
+        WarpCameraSensor(model, p, stage=stage_off, width=16, height=12)
+    for bad in (0.0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="optix_extent"):
+            WarpCameraSensor(model, p, width=16, height=12, optix_extent=bad)  # type: ignore[arg-type]
+
+    init_calls: list[dict[str, Any]] = []
+    real_sc = __import__("newton.sensors", fromlist=["SensorCamera"]).SensorCamera
+
+    class _MockSC(real_sc):
+        def __init__(self, m, **kw):
+            init_calls.append(dict(kw))
+            super().__init__(m, **{**kw, "backend": "warp"})
+
+    monkeypatch.setattr("newton.sensors.SensorCamera", _MockSC)
+    stage_ok = _forward_camera_stage()
+    assert WarpCameraSensor(model, p, stage=stage_ok, width=16, height=12, enable_textures=True).enable_textures
+    assert init_calls[-1]["load_textures"] is True
+
+    ctx = BuildContext(stage=stage_ok, model=model, num_envs=1, prim_path=p, seed=0)
+    optix_cam = OptixCameraSensor.from_usd(ctx, {"width": 16, "height": 12, "rate": 25.0})
+    assert optix_cam.backend == "optix" and optix_cam.optix_extent == 500.0 and init_calls[-1]["backend"] == "optix"
+    assert optix_cam.recording_metadata()["source"] == "OptixCameraSensor"
+
+    bvh_calls: list[tuple[str, str, float | None]] = []
+    fake_optix = SimpleNamespace(extent=500.0, out_of_cell=wp.array([0], dtype=wp.int32, device="cpu"))
+    monkeypatch.setattr(model, "optix_shapes", None, raising=False)
+    monkeypatch.setattr(
+        model,
+        "bvh_build_shapes",
+        lambda st, *, backend="warp", optix_extent=None, **kw: (
+            bvh_calls.append(("build", backend, optix_extent)),
+            setattr(model, "optix_shapes", fake_optix),
+        ),
+    )
+    monkeypatch.setattr(
+        model, "bvh_refit_shapes", lambda st, *, backend="warp": bvh_calls.append(("refit", backend, None))
+    )
+    optix_cam._sync_bvh(state)
+    assert bvh_calls == [("build", "optix", 500.0)]
+    fake_optix.out_of_cell.assign(np.array([1], dtype=np.int32))
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        optix_cam._sync_bvh(state)
+        optix_cam._sync_bvh(state)
+    assert len([r for r in caplog.records if "optix_extent" in r.message]) == 1
+
+    refits, orig_refit = 0, model.bvh_refit_shapes
+
+    def _count(st, *, backend="warp"):
+        nonlocal refits
+        refits += 1
+        orig_refit(st, backend=backend)
+
+    monkeypatch.setattr(model, "bvh_refit_shapes", _count)
+    c1 = WarpCameraSensor(model, p, stage=stage_ok, width=16, height=12, rate=0.0)
+    c2 = WarpCameraSensor(model, p, stage=stage_ok, width=16, height=12, rate=0.0)
+    c1.out.buffer, c2.out.buffer = HostBuffer(), HostBuffer()
+    for t_ns, expected_refits in ((4_000_000, 1), (8_000_000, 2)):
+        c1.sample(state, SimTime(time_ns=t_ns, step_index=1))
+        c2.sample(state, SimTime(time_ns=t_ns, step_index=1))
+        assert refits == expected_refits
+    c1.on_reset()
+    c1.sample(state, SimTime(time_ns=8_000_000, step_index=2))
+    assert refits == 3
+    c1.render_frame(state)
+    c2.render_frame(state)
+    assert refits == 5
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+def test_warp_camera_batched_tick_engine_cuda_graph_and_partial_reset(device: str):
+    """N=4 batched WarpCameraSensor runs on CPU and captured CUDA graphs with divergent worlds and partial reset."""
+    from nexus_uav._src.core import Clock, TickEngine
+
+    p, stage = "/vehicle/body/FpvCam", _forward_camera_stage()
+    model, state = _batched_box_scene(device, num_envs=4, single_world=False)
+    with wp.ScopedDevice(device):
+        with pytest.raises(ValueError, match="device_output=False"):
+            WarpCameraSensor(model, p, stage=stage, num_envs=4, width=16, height=12, device_output=False)
+
+        cam = WarpCameraSensor(
+            model, p, stage=stage, num_envs=4, width=32, height=24, rate=25.0, clear_color=(10, 20, 40)
+        )
+        assert cam.num_envs == 4 and cam.device_output and cam.stages()[0].kind == "device"
+        assert (cam.out.name, cam.out.type, cam.out.shape) == ("camera_rgba", wp.uint32, (4, 24, 32))
+        bodies = cam._bodies.numpy().tolist()
+        engine = TickEngine(
+            clock=Clock(0.004), physics=_StaticBatchedPhysics(model, state, 4, bodies), sensors=[cam], num_envs=4
+        )
+        engine.build()
+        engine.run_start()
+        engine.capture()
+        if device.startswith("cuda"):
+            assert engine.captured and engine.graphs and engine.graphs[0] is not None
+
+        def _row11() -> list[tuple[int, int, int]]:
+            rgba = cam.out.read().view(np.uint8).reshape(4, 24, 32, 4)
+            return [tuple(int(v) for v in rgba[e, 11, 16, :3]) for e in range(4)]
+
+        c0 = _row11()
+        assert c0[0][0] > 50 and c0[0][1] == 0 and c0[1][1] > 50 and c0[1][0] == 0
+        assert c0[2][2] > 50 and c0[2][0] == 0 and c0[3][0] > 50 and c0[3][1] > 50 and c0[3][2] == 0
+
+        # Non-due tick preserves env 0's tick-0 red frame via DISABLE_PRESERVE.
+        bq = state.body_q.numpy().copy()
+        bq[bodies[0]] = (0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+        state.body_q.assign(bq)
+        assert engine.step_once().answered and _row11() == c0
+
+        # Partial reset of env 1 re-renders env 1 to sky immediately; env 0 updates at t=40 ms.
+        engine.reset_envs([1])
+        assert engine.step_once().answered and _row11() == [c0[0], (10, 20, 40), c0[2], c0[3]]
+        for _ in range(8):
+            assert engine.step_once().answered
+        assert _row11()[0] == (10, 20, 40)
+
+        # Single-world model with N=4 clones maps all views to world 0 and renders distinct targets.
+        sw_model, sw_state = _batched_box_scene(device, num_envs=4, single_world=True)
+        sw_cam = WarpCameraSensor(sw_model, p, stage=stage, num_envs=4, width=16, height=12, rate=0.0)
+        assert sw_model.world_count == 1 and sw_cam._base_world_indices.numpy().tolist() == [0, 0, 0, 0]
+        sw_cam.out.buffer = sw_cam.out._allocate()
+        sw_cam.sample(sw_state, SimTime(time_ns=0, step_index=0))
+        sw_rgba = sw_cam.out.read().view(np.uint8).reshape(4, 12, 16, 4)
+        assert int(sw_rgba[0, 5, 8, 0]) > 50 and int(sw_rgba[1, 5, 8, 1]) > 50 and int(sw_rgba[2, 5, 8, 2]) > 50

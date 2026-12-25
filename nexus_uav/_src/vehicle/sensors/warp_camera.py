@@ -9,7 +9,7 @@ to render real scene geometry on CPU or GPU.
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import warp as wp
@@ -18,18 +18,19 @@ from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import Image
 from nexus_uav._src.core.signals import Signal, as_env_ids
-from nexus_uav._src.vehicle.rotors import _match_labels
 
 from . import rate as due_rule
+from ._warp_bvh import (
+    DEFAULT_OPTIX_EXTENT,
+    checked_optix_extent,
+    invalidate_model_bvh,
+    match_parent_bodies,
+    sync_model_bvh,
+)
+from .sensors import _reset_rate_state
 
 _BACKENDS = ("warp", "optix")
 _DEFAULT_SKY_RGB = (135, 206, 235)
-
-
-def _parent_path(path: str) -> str:
-    """Return the parent prim path for ``path`` without requiring OpenUSD."""
-    parent = path.rsplit("/", 1)[0] if "/" in path else ""
-    return parent or ("/" if path.startswith("/") else "")
 
 
 def _pack_rgba_u32(rgb: tuple[int, int, int]) -> int:
@@ -42,32 +43,67 @@ def _pack_rgba_u32(rgb: tuple[int, int, int]) -> int:
 
 @wp.kernel
 def _camera_world_xform(
-    body_q: wp.array(dtype=wp.transform),
-    body_index: int,
+    body_q: wp.array(dtype=wp.transform),  # ty: ignore[invalid-type-form]
+    bodies: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     mount_xform: wp.transform,
-    out_xform: wp.array(dtype=wp.transform),
+    out_xform: wp.array(dtype=wp.transform),  # ty: ignore[invalid-type-form]
 ):
-    out_xform[0] = wp.transform_multiply(body_q[body_index], mount_xform)
+    env = wp.tid()
+    out_xform[env] = wp.transform_multiply(body_q[bodies[env]], mount_xform)
+
+
+@wp.kernel
+def _camera_step_prep(
+    body_q: wp.array(dtype=wp.transform),  # ty: ignore[invalid-type-form]
+    bodies: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
+    base_world_indices: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
+    mount_xform: wp.transform,
+    time_ns: wp.array(dtype=wp.int64),  # ty: ignore[invalid-type-form]
+    rate: wp.float64,
+    disable_preserve: int,
+    start: wp.array(dtype=wp.int64),  # ty: ignore[invalid-type-form]
+    taken: wp.array(dtype=int),  # ty: ignore[invalid-type-form]
+    out_xform: wp.array(dtype=wp.transform),  # ty: ignore[invalid-type-form]
+    out_world_indices: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
+):
+    env = wp.tid()
+    out_xform[env] = wp.transform_multiply(body_q[bodies[env]], mount_xform)
+    k = taken[env]
+    now = time_ns[0]
+    if due_rule.due(now - start[env], k, rate):
+        if k == 0:
+            start[env] = now
+        taken[env] = k + 1
+        out_world_indices[env] = base_world_indices[env]
+    else:
+        out_world_indices[env] = wp.int32(disable_preserve)
 
 
 class WarpCameraSensor(Component):
     """Ray-traced camera sensor backed by Newton's ``SensorCamera`` (``warp`` or ``optix``).
 
-    Renders live scene geometry from ``model`` into ``uint8`` ``(height, width, 3)`` Red Green
-    Blue (RGB) frames on a host stage at ``rate`` hertz, writing each frame to the ``camera``
-    :class:`~nexus_uav.Image` signal. Runs on both CPU and CUDA without ``ovrtx`` or ``ovstage``.
+    Emits ``uint8`` ``(height, width, 3)`` Red Green Blue (RGB) host frames on ``camera`` for single-view
+    runs (``device_output=False``), or packed ``wp.uint32`` ``(num_envs, height, width)`` device buffers on
+    ``camera_rgba`` (``device_output=True``, CUDA-graph-safe on ``backend="warp"``). Runs on CPU and CUDA
+    without ``ovrtx`` or ``ovstage``.
 
     Args:
         model: Finalized Newton model whose ``body_label`` lists vehicle rigid bodies.
         path: Universal Scene Description (USD) path of the camera prim.
         stage: Optional open ``Usd.Stage`` used to read authored camera intrinsics and mount pose.
         seed: Unused sensor seed kept for ``from_usd`` parity with other sensors.
+        num_envs: Expected number of parallel environments, or ``None`` to infer from ``model``.
         width: Image width in pixels; must be positive.
         height: Image height in pixels; must be positive.
         rate: Frame rate in hertz on simulation time; ``0`` emits every tick.
         backend: Newton ``SensorCamera`` backend, ``"warp"`` (CPU or CUDA) or ``"optix"``
-            (requires ``newton[optix]``).
+            (requires ``nexus-uav[optix]``). Defaults to ``_DEFAULT_BACKEND``.
         clear_color: Background sky Red Green Blue (RGB) color as three integers in ``0..255``.
+        device_output: Emit batched packed ``uint32`` Red Green Blue Alpha (RGBA) device buffers on
+            ``camera_rgba`` when ``True`` or host ``Image`` frames on ``camera`` when ``False``.
+            Defaults to ``num_envs > 1``.
+        enable_textures: Load mesh textures in Newton's ``SensorCamera`` when ``True``.
+        optix_extent: Half-width in meters of each OptiX world cell passed to ``bvh_build_shapes``.
 
     Raises:
         ValueError: ``model`` is ``None``, ``width`` or ``height`` isn't positive, ``rate`` is
@@ -77,11 +113,12 @@ class WarpCameraSensor(Component):
 
     KIND = "cameras"
     requires: tuple[str, ...] = ()
+    _DEFAULT_BACKEND: ClassVar[Literal["warp", "optix"]] = "warp"
 
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the Warp camera sensor from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(ctx.model, ctx.prim_path, stage=ctx.stage, seed=ctx.seed, **attrs)
+        return cls(ctx.model, ctx.prim_path, stage=ctx.stage, seed=ctx.seed, num_envs=ctx.num_envs, **attrs)
 
     def __init__(
         self,
@@ -90,16 +127,20 @@ class WarpCameraSensor(Component):
         *,
         stage: Any = None,
         seed: int = 0,
+        num_envs: int | None = None,
         width: int = 1280,
         height: int = 720,
         rate: float = 24.0,
-        backend: Literal["warp", "optix"] = "warp",
+        backend: Literal["warp", "optix"] | None = None,
         clear_color: tuple[int, int, int] = _DEFAULT_SKY_RGB,
+        device_output: bool | None = None,
+        enable_textures: bool = False,
+        optix_extent: float = DEFAULT_OPTIX_EXTENT,
     ):
         from newton.sensors import SensorCamera
 
         if model is None:
-            raise ValueError(f"{path}: WarpCameraSensor requires a finalized Newton model")
+            raise ValueError(f"{path}: {type(self).__name__} requires a finalized Newton model")
         self.path = str(path)
         self.width, self.height = int(width), int(height)
         if self.width < 1 or self.height < 1:
@@ -107,32 +148,36 @@ class WarpCameraSensor(Component):
         self.rate = due_rule.checked_rate(rate, self.path)
         if not math.isfinite(self.rate):
             raise ValueError(f"{self.path}: rate must be finite, got {rate!r}")
+        backend = self._DEFAULT_BACKEND if backend is None else backend
         if backend not in _BACKENDS:
             raise ValueError(f"{self.path}: backend must be one of {_BACKENDS}, got {backend!r}")
+        self.optix_extent = checked_optix_extent(optix_extent, self.path)
+        self.enable_textures = bool(enable_textures)
         packed_clear = _pack_rgba_u32(clear_color)
 
-        bodies = [str(label) for label in model.body_label]
-        parent = _parent_path(self.path)
-        if parent in bodies:
-            self.body = bodies.index(parent)
-        else:
-            matched = _match_labels(bodies, parent)
-            if not matched:
-                raise ValueError(
-                    f"{self.path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
-                    "put the sensor prim under the body it rides"
-                )
-            self.body = matched[0]
+        body_indices, world_indices = match_parent_bodies(model, self.path, num_envs=num_envs)
+        self.num_envs = len(body_indices)
+        self.body = int(body_indices[0])
+        self.device_output = (self.num_envs > 1) if device_output is None else bool(device_output)
+        if not self.device_output and self.num_envs > 1:
+            raise ValueError(f"{self.path}: device_output=False requires num_envs == 1, got num_envs={self.num_envs}")
         self.model = model
         self.seed = int(seed)
-        self.backend = backend
+        self.backend: Literal["warp", "optix"] = backend
         self.name = self.path.rsplit("/", 1)[-1].lower()
-        self.out = Signal("camera", Image)
+        self.time_ns: Signal | None = Signal("time_ns", wp.int64, shape=(1,)) if self.device_output else None
+        self.out = (
+            Signal("camera_rgba", wp.uint32, shape=(self.num_envs, self.height, self.width))
+            if self.device_output
+            else Signal("camera", Image)
+        )
 
         self._local = None
         self._focal_mm = 12.0
         self._h_aperture_mm = 36.0
         self._v_aperture_mm: float | None = None
+        self._h_offset_mm = 0.0
+        self._v_offset_mm = 0.0
         self._mount_xform = wp.transform_identity()
         if stage is not None:
             prim = stage.GetPrimAtPath(self.path)
@@ -148,6 +193,13 @@ class WarpCameraSensor(Component):
                     wp.quat(float(imag[0]), float(imag[1]), float(imag[2]), float(quat.GetReal())),
                 )
                 if prim.IsA(UsdGeom.Camera):
+                    proj_attr = prim.GetAttribute("projection")
+                    proj = proj_attr.Get() if proj_attr else None
+                    if proj is not None and str(proj) != "perspective":
+                        raise ValueError(
+                            f"{self.path}: unsupported camera projection {proj!r}; "
+                            f"{type(self).__name__} supports 'perspective' only"
+                        )
                     focal_attr = prim.GetAttribute("focalLength")
                     h_ap_attr = prim.GetAttribute("horizontalAperture")
                     v_ap_attr = prim.GetAttribute("verticalAperture")
@@ -173,13 +225,26 @@ class WarpCameraSensor(Component):
                         raise ValueError(
                             f"{self.path}: verticalAperture must be finite and positive, got {self._v_aperture_mm}"
                         )
+                    for off_name, target in (
+                        ("horizontalApertureOffset", "_h_offset_mm"),
+                        ("verticalApertureOffset", "_v_offset_mm"),
+                    ):
+                        off_attr = prim.GetAttribute(off_name)
+                        off_val = off_attr.Get() if off_attr else None
+                        if off_val is not None:
+                            fval = float(off_val)
+                            if not math.isfinite(fval):
+                                raise ValueError(f"{self.path}: {off_name} must be finite, got {fval}")
+                            setattr(self, target, fval)
 
         self._renderer = SensorCamera(
             model,
+            load_textures=self.enable_textures,
             backend=backend,
             default_clear_data=SensorCamera.ClearData(clear_color=packed_clear),
         )
         self._renderer.create_default_light()
+        self._disable_preserve = int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)
         v_ap = (
             self._v_aperture_mm if self._v_aperture_mm is not None else (self._h_aperture_mm * self.height / self.width)
         )
@@ -189,32 +254,88 @@ class WarpCameraSensor(Component):
             focal_length=self._focal_mm,
             horizontal_aperture=self._h_aperture_mm,
             vertical_aperture=v_ap,
+            horizontal_aperture_offset=self._h_offset_mm,
+            vertical_aperture_offset=self._v_offset_mm,
             device=model.device,
         )
-        self._color = self._renderer.allocate_image_color(1, self.width, self.height)
-        self._cam_xform = wp.zeros(1, dtype=wp.transformf, device=model.device)
+        self._bodies = wp.array(body_indices, dtype=wp.int32, device=model.device)
+        self._base_world_indices = wp.array(world_indices, dtype=wp.int32, device=model.device)
+        self._active_world_indices = wp.array(world_indices, dtype=wp.int32, device=model.device)
+        self._cam_xform = wp.zeros(self.num_envs, dtype=wp.transformf, device=model.device)
+        self._color: wp.array | None = (
+            None if self.device_output else self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
+        )
         self._start: int | None = None
         self._taken = 0
+        if self.device_output:
+            self._start_dev = wp.zeros(self.num_envs, dtype=wp.int64, device=model.device)
+            self._taken_dev = wp.zeros(self.num_envs, dtype=int, device=model.device)
+            self._scratch_time_ns = wp.zeros(1, dtype=wp.int64, device=model.device)
+            if (
+                self.backend == "warp"
+                and wp.get_device(model.device).is_cuda
+                and callable(getattr(model, "state", None))
+            ):
+                self._warm_up_device()
         logger.info(
-            f"WarpCameraSensor({backend}): {self.path} @{self.rate:.0f}Hz -> sensors/{self.name} (body[{self.body}])"
+            f"{type(self).__name__}({backend}): {self.path} @{self.rate:.0f}Hz -> "
+            f"sensors/{self.name} (envs={self.num_envs}, body[0]={self.body})"
         )
 
+    def _launch_step_prep(self, body_q: Any, time_ns_buf: Any, start: Any, taken: Any) -> None:
+        inputs = [
+            body_q, self._bodies, self._base_world_indices, self._mount_xform,
+            time_ns_buf, wp.float64(self.rate), self._disable_preserve, start, taken,
+        ]  # fmt: skip
+        wp.launch(
+            _camera_step_prep,
+            dim=self.num_envs,
+            inputs=inputs,
+            outputs=[self._cam_xform, self._active_world_indices],
+            device=self.model.device,
+        )
+
+    def _warm_up_device(self) -> None:
+        """Compile Bounding Volume Hierarchy (BVH) refit and render kernels on CUDA before capture."""
+        st, dev = self.model.state(), self.model.device
+        warm_color = self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
+        self._launch_step_prep(
+            st.body_q,
+            self._scratch_time_ns,
+            wp.zeros(self.num_envs, dtype=wp.int64, device=dev),
+            wp.zeros(self.num_envs, dtype=int, device=dev),
+        )
+        self._sync_bvh(st)
+        self._renderer.update(
+            st, self._cam_xform, self._rays, color_image=warm_color, world_indices=self._active_world_indices
+        )
+        wp.synchronize_device(dev)
+
     def on_reset(self, env_ids: Any = None) -> None:
-        """Reset rate-decimation counters when environment 0 resets."""
+        """Reset rate-decimation counters for reset environments."""
+        invalidate_model_bvh(self.model, self.backend)
+        if self.device_output:
+            ids = as_env_ids(env_ids, device=self._taken_dev.device, num_envs=self.num_envs)
+            if ids is None:
+                self._start_dev.zero_()
+                self._taken_dev.zero_()
+            elif len(ids) > 0:
+                wp.launch(
+                    _reset_rate_state,
+                    dim=len(ids),
+                    inputs=(ids,),
+                    outputs=(self._start_dev, self._taken_dev),
+                    device=self._taken_dev.device,
+                )
+            return
         ids = as_env_ids(env_ids, device="cpu")
         if ids is None or 0 in ids.numpy().tolist():
             self._start = None
             self._taken = 0
 
-    def _sync_bvh(self, state: Any) -> None:
-        """Build or refit Newton's shape bounding volume hierarchy for ``state`` before tracing."""
-        if getattr(self.model, "shape_count", 0) <= 0:
-            return
-        bvh_attr = "optix_shapes" if self.backend == "optix" else "bvh_shapes"
-        if getattr(self.model, bvh_attr, None) is None:
-            self.model.bvh_build_shapes(state, backend=self.backend)
-        else:
-            self.model.bvh_refit_shapes(state, backend=self.backend)
+    def _sync_bvh(self, state: Any, *, time_ns: int | None = None) -> None:
+        """Build or refit Newton's shape Bounding Volume Hierarchy (BVH) for ``state`` before tracing."""
+        sync_model_bvh(self.model, state, backend=self.backend, optix_extent=self.optix_extent, time_ns=time_ns)
 
     def due(self, now_ns: int) -> bool:
         """Return whether a frame is due at ``now_ns`` nanoseconds and advance the sample count."""
@@ -226,19 +347,36 @@ class WarpCameraSensor(Component):
         self._taken += 1
         return True
 
-    def render_frame(self, state: Any) -> np.ndarray:
-        """Render the current ``state`` and return a ``(height, width, 3)`` ``uint8`` RGB frame."""
-        self._sync_bvh(state)
+    def _color_buffer(self) -> wp.array:
+        if self.device_output and self.out.buffer is not None:
+            return self.out.buffer
+        if self._color is None:
+            self._color = self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
+        return self._color
+
+    def _render_rgb(self, state: Any, *, time_ns: int | None = None, env: int | None = None) -> np.ndarray:
+        self._sync_bvh(state, time_ns=time_ns)
         wp.launch(
             _camera_world_xform,
-            dim=1,
-            inputs=[state.body_q, self.body, self._mount_xform],
+            dim=self.num_envs,
+            inputs=[state.body_q, self._bodies, self._mount_xform],
             outputs=[self._cam_xform],
             device=self.model.device,
         )
-        self._renderer.update(state, self._cam_xform, self._rays, color_image=self._color)
-        rgba = self._color.numpy().view(np.uint8).reshape(1, self.height, self.width, 4)
-        return rgba[0, :, :, :3].copy()
+        color = self._color_buffer()
+        self._renderer.update(
+            state, self._cam_xform, self._rays, color_image=color, world_indices=self._base_world_indices
+        )
+        rgba = color.numpy().view(np.uint8).reshape(self.num_envs, self.height, self.width, 4)
+        if env is not None:
+            if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < self.num_envs):
+                raise IndexError(f"env index {env!r} out of range for num_envs={self.num_envs}")
+            return rgba[env, :, :, :3].copy()
+        return rgba[0, :, :, :3].copy() if self.num_envs == 1 else rgba[:, :, :, :3].copy()
+
+    def render_frame(self, state: Any, *, env: int | None = None) -> np.ndarray:
+        """Render the current ``state`` and return ``uint8`` RGB output of shape ``(H, W, 3)`` or ``(N, H, W, 3)``."""
+        return self._render_rgb(state, time_ns=None, env=env)
 
     def recording_metadata(self) -> dict[str, Any]:
         """Return static mount and pinhole optics metadata for recording sinks."""
@@ -261,13 +399,47 @@ class WarpCameraSensor(Component):
         return meta
 
     def stages(self) -> list[Stage]:
-        """Return one host stage rendering frames to the ``camera`` signal."""
-        return [Stage(self.name, "host", lambda tick: self.sample(tick.state, tick.t), writes=(self.out,))]
+        """Return the camera stage: device stage for batched Warp output, host stage otherwise."""
+        if not self.device_output:
+            return [Stage(self.name, "host", lambda tick: self.sample(tick.state, tick.t), writes=(self.out,))]
+        assert self.time_ns is not None
+        kind: Literal["device", "host"] = "device" if self.backend == "warp" else "host"
+        return [
+            Stage(
+                self.name, kind, lambda tick: self.sample(tick.state, tick.t), reads=(self.time_ns,), writes=(self.out,)
+            )
+        ]
 
     def sample(self, state: Any, t: Any) -> None:
-        """Render and write an :class:`~nexus_uav.Image` when ``t`` is a due tick."""
-        if self.due(int(t.time_ns)):
-            self.out.write(Image(float(t.sim_time), self.render_frame(state)))
+        """Render due environments to ``camera_rgba`` (device) or ``camera`` (host :class:`~nexus_uav.Image`)."""
+        now_ns = int(t.time_ns)
+        if not self.device_output:
+            if self.due(now_ns):
+                self.out.write(Image(float(t.sim_time), self._render_rgb(state, time_ns=now_ns)))
+            return
+        time_ns_buf = self.time_ns.buffer if (self.time_ns is not None and self.time_ns.buffer is not None) else None
+        if time_ns_buf is None:
+            self._scratch_time_ns.assign(np.array([now_ns], dtype=np.int64))
+            time_ns_buf = self._scratch_time_ns
+        self._launch_step_prep(state.body_q, time_ns_buf, self._start_dev, self._taken_dev)
+        if self.backend == "optix" and not np.any(self._active_world_indices.numpy() >= 0):
+            return
+        self._sync_bvh(state, time_ns=now_ns)
+        buf = self._color_buffer()
+        self._renderer.update(
+            state, self._cam_xform, self._rays, color_image=buf, world_indices=self._active_world_indices
+        )
 
 
-__all__ = ["WarpCameraSensor"]
+class OptixCameraSensor(WarpCameraSensor):
+    """OptiX-backed :class:`WarpCameraSensor` subclass defaulting to ``backend="optix"``.
+
+    Map ``NexusCameraAPI`` to :class:`OptixCameraSensor` in a :class:`~nexus_uav.Registry` to
+    select Newton's OptiX backend with standard class registration and receipt serialization.
+    Requires the ``nexus-uav[optix]`` extra and a CUDA device.
+    """
+
+    _DEFAULT_BACKEND: ClassVar[Literal["warp", "optix"]] = "optix"
+
+
+__all__ = ["OptixCameraSensor", "WarpCameraSensor"]

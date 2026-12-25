@@ -70,6 +70,9 @@ rtx = [
     "ovstage==0.4.0.1794520352; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "ovrtx==0.7.0.1794596436; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+# Hardware-accelerated OptiX ray tracing for WarpCameraSensor/OptixCameraSensor and lidar via Newton.
+# Requires CUDA on Python 3.12 (Linux x86_64/aarch64 or Windows); stays out of the base install.
+optix    = ["newton[optix]"]
 # Isaac Lab RL training is NOT an extra of the core — it lives in the separate `nexus-rl` uv
 # project (own venv), so the heavy Isaac Lab stack stays out of this environment.
 all      = ["nexus-uav[px4,companion,rerun,policy,examples]"]

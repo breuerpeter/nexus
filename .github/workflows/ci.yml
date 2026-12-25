@@ -130,7 +130,7 @@ jobs:
         run: |
           uv run --isolated --locked --no-dev python -c "
           import importlib.metadata, nexus_uav, nexus_uav.sdk
-          forbidden_dists = {'pymavlink', 'docker', 'rerun-sdk', 'ulog-rrd', 'boto3', 'ovnewton', 'ovrtx', 'ovstage', 'torch'}
+          forbidden_dists = {'pymavlink', 'docker', 'rerun-sdk', 'ulog-rrd', 'boto3', 'ovnewton', 'ovrtx', 'ovstage', 'torch', 'warp-optix'}
           installed = {d.metadata['Name'].lower() for d in importlib.metadata.distributions()}
           leaked = sorted(forbidden_dists & installed)
           assert not leaked, f'optional extras leaked into base install: {leaked}'

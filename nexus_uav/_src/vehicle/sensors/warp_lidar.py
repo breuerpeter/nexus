@@ -13,7 +13,7 @@ import math
 import re
 from collections import OrderedDict
 from fractions import Fraction
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import warp as wp
@@ -25,6 +25,7 @@ from nexus_uav._src.core.signals import Signal, as_env_ids
 from nexus_uav._src.vehicle.rotors import _match_labels
 
 from . import rate as due_rule
+from ._warp_bvh import DEFAULT_OPTIX_EXTENT, checked_optix_extent, invalidate_model_bvh, sync_model_bvh
 
 _BACKENDS = ("warp", "optix")
 _DEFAULT_CHANNELS = 64
@@ -235,7 +236,8 @@ class WarpLidarSensor(Component):
             or shoot an instantaneous 360-degree snapshot on each due tick when ``False``.
         range_noise_sigma: Standard deviation of additive Gaussian range noise in meters (``0.0`` disables noise).
         backend: Newton ``SensorCamera`` backend, ``"warp"`` (CPU or CUDA) or ``"optix"``
-            (requires ``newton[optix]``).
+            (requires ``nexus-uav[optix]``). Defaults to ``_DEFAULT_BACKEND``.
+        optix_extent: Half-width in meters of each OptiX world cell passed to ``bvh_build_shapes``.
 
     Raises:
         ValueError: ``model`` is ``None``, geometry or range bounds are invalid, ``rate`` is
@@ -246,6 +248,7 @@ class WarpLidarSensor(Component):
 
     KIND = "lidar"
     requires: tuple[str, ...] = ()
+    _DEFAULT_BACKEND: ClassVar[Literal["warp", "optix"]] = "warp"
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -267,7 +270,8 @@ class WarpLidarSensor(Component):
         max_range: float | None = None,
         acquisition_time: bool = True,
         range_noise_sigma: float = 0.0,
-        backend: Literal["warp", "optix"] = "warp",
+        backend: Literal["warp", "optix"] | None = None,
+        optix_extent: float = DEFAULT_OPTIX_EXTENT,
     ):
         from newton.sensors import SensorCamera
 
@@ -356,8 +360,10 @@ class WarpLidarSensor(Component):
         self.rate = due_rule.checked_rate(rate, self.path)
         if not math.isfinite(self.rate):
             raise ValueError(f"{self.path}: rate must be finite, got {rate!r}")
+        backend = self._DEFAULT_BACKEND if backend is None else backend
         if backend not in _BACKENDS:
             raise ValueError(f"{self.path}: backend must be one of {_BACKENDS}, got {backend!r}")
+        self.optix_extent = checked_optix_extent(optix_extent, self.path)
 
         bodies = [str(label) for label in model.body_label]
         parent = _parent_path(self.path)
@@ -418,6 +424,7 @@ class WarpLidarSensor(Component):
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Reset sweep accumulation, held scan value, rate counters, and noise generator when env 0 resets."""
+        invalidate_model_bvh(self.model, self.backend)
         ids = as_env_ids(env_ids, device="cpu")
         if ids is None or 0 in ids.numpy().tolist():
             self._sweep_origin_ns = None
@@ -429,15 +436,9 @@ class WarpLidarSensor(Component):
             if self.out.buffer is not None:
                 self.out.buffer.value = None
 
-    def _sync_bvh(self, state: Any) -> None:
-        """Build or refit Newton's shape bounding volume hierarchy for ``state`` before tracing."""
-        if getattr(self.model, "shape_count", 0) <= 0:
-            return
-        bvh_attr = "optix_shapes" if self.backend == "optix" else "bvh_shapes"
-        if getattr(self.model, bvh_attr, None) is None:
-            self.model.bvh_build_shapes(state, backend=self.backend)
-        else:
-            self.model.bvh_refit_shapes(state, backend=self.backend)
+    def _sync_bvh(self, state: Any, *, time_ns: int | None = None) -> None:
+        """Build or refit Newton's shape Bounding Volume Hierarchy (BVH) for ``state`` before tracing."""
+        sync_model_bvh(self.model, state, backend=self.backend, optix_extent=self.optix_extent, time_ns=time_ns)
 
     def _slice_buffers(self, width: int) -> tuple[wp.array, wp.array]:
         cached = self._slice_cache.get(width)
@@ -452,12 +453,12 @@ class WarpLidarSensor(Component):
         self._slice_cache[width] = cached
         return cached
 
-    def _trace_columns(self, state: Any, col0: int, col1: int) -> np.ndarray:
+    def _trace_columns(self, state: Any, col0: int, col1: int, *, time_ns: int | None = None) -> np.ndarray:
         """Trace azimuth columns ``[col0, col1)`` at ``state`` and return ``(N, 3)`` world-frame hits."""
         width = col1 - col0
         if width <= 0:
             return np.empty((0, 3), dtype=np.float32)
-        self._sync_bvh(state)
+        self._sync_bvh(state, time_ns=time_ns)
         wp.launch(
             _lidar_world_xform,
             dim=1,
@@ -520,7 +521,9 @@ class WarpLidarSensor(Component):
             if self._snap_start_ns is None:
                 self._snap_start_ns = now_ns
             self._snap_taken += 1
-            self.out.write(PointCloud(float(t.sim_time), self.scan_snapshot(state)))
+            self.out.write(
+                PointCloud(float(t.sim_time), self._trace_columns(state, 0, self.azimuth_steps, time_ns=now_ns))
+            )
             return
 
         if self._sweep_origin_ns is None:
@@ -538,24 +541,35 @@ class WarpLidarSensor(Component):
         prev_rev, prev_col = divmod(self._total_col, n_cols)
         new_rev, new_col = divmod(target_total, n_cols)
         if new_rev == prev_rev:
-            pts = self._trace_columns(state, prev_col, new_col)
+            pts = self._trace_columns(state, prev_col, new_col, time_ns=now_ns)
             if pts.size > 0:
                 self._chunks.append(pts)
         else:
             if new_rev > prev_rev + 1:
-                cloud = self._trace_columns(state, 0, n_cols)
+                cloud = self._trace_columns(state, 0, n_cols, time_ns=now_ns)
             else:
-                tail = self._trace_columns(state, prev_col, n_cols)
+                tail = self._trace_columns(state, prev_col, n_cols, time_ns=now_ns)
                 if tail.size > 0:
                     self._chunks.append(tail)
                 cloud = np.concatenate(self._chunks, axis=0) if self._chunks else np.empty((0, 3), dtype=np.float32)
             self.out.write(PointCloud(float(t.sim_time), cloud))
             self._chunks.clear()
             if new_col > 0:
-                head = self._trace_columns(state, 0, new_col)
+                head = self._trace_columns(state, 0, new_col, time_ns=now_ns)
                 if head.size > 0:
                     self._chunks.append(head)
         self._total_col = target_total
 
 
-__all__ = ["WarpLidarSensor"]
+class OptixLidarSensor(WarpLidarSensor):
+    """OptiX-backed :class:`WarpLidarSensor` subclass defaulting to ``backend="optix"``.
+
+    Map ``NexusLidarAPI`` to :class:`OptixLidarSensor` in a :class:`~nexus_uav.Registry` to select
+    Newton's OptiX backend with standard class registration and receipt serialization. Requires the
+    ``nexus-uav[optix]`` extra and a CUDA device.
+    """
+
+    _DEFAULT_BACKEND: ClassVar[Literal["warp", "optix"]] = "optix"
+
+
+__all__ = ["OptixLidarSensor", "WarpLidarSensor"]

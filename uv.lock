@@ -934,6 +934,9 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+optix = [
+    { name = "warp-optix", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
 sim = [
     { name = "mujoco-core", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "mujoco-warp", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
@@ -987,6 +990,9 @@ examples = [
     { name = "rerun-sdk", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "ruckig", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "ulog-rrd", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+]
+optix = [
+    { name = "newton", extra = ["optix"], marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 policy = [
     { name = "rerun-sdk", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
@@ -1044,6 +1050,7 @@ requires-dist = [
     { name = "deprecated", marker = "extra == 'acados'" },
     { name = "docker", marker = "extra == 'px4'", specifier = ">=7.1.0" },
     { name = "matplotlib", marker = "extra == 'acados'" },
+    { name = "newton", extras = ["optix"], marker = "extra == 'optix'" },
     { name = "newton", extras = ["sim"], specifier = "==1.9.0" },
     { name = "newton-usd-schemas", specifier = ">=0.5.0" },
     { name = "nexus-uav", extras = ["px4"], marker = "extra == 'replay'" },
@@ -1069,7 +1076,7 @@ requires-dist = [
     { name = "usd-core", specifier = ">=25.8,<26.12" },
     { name = "warp-lang", specifier = ">=1.20.1,<1.21", index = "https://pypi.nvidia.com/" },
 ]
-provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "all"]
+provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "optix", "all"]
 
 [package.metadata.requires-dev]
 ci = [{ name = "evo", specifier = ">=1.36" }]
@@ -1470,6 +1477,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pyoptix"
+version = "9.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/8a/d3/9b5d1b045f5050a4e26541cc503b5a7dc56c38eba5a3ba7b553f6af4e89c/pyoptix-9.1.2.tar.gz", hash = "sha256:3984d4bd612287330264e9ea195e637c41d4df65fc79a69b92d63b305871763c", size = 8939502, upload-time = "2026-11-30T17:36:43.109Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/41/74/7ce4f620f6b27d760f0d4ce75604c1063115d8fd1d88ae20d93cda6a87d9/pyoptix-9.1.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ce7c4e1309446afdfa25f001ca6a12b5f006a8fb79a25a9d71d2c80962f4815c", size = 818048, upload-time = "2026-11-30T17:36:36.583Z" },
+]
+
+[[package]]
 name = "pyparsing"
 version = "3.3.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1853,6 +1869,20 @@ dependencies = [
 wheels = [
     { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:92aa47ad5a797b7484747a058e613a2fb019a2a3748ea907f7c0b155d509833a" },
     { url = "https://pypi.nvidia.com/warp-lang/warp_lang-1.20.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:6b04a0f2bdba5a6ec3dac2339a5ed3b54ee5339daf14713d9a56ca667c2b0d72" },
+]
+
+[[package]]
+name = "warp-optix"
+version = "0.3.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "pyoptix", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "warp-lang", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/59/9b/1271f871ab1e8080f11e950dca173f48aea6fcb773f44ff0ece3f35f4fd3/warp_optix-0.3.3.tar.gz", hash = "sha256:a9c5c3981b6079eb056c3598d47f90b63bafd348e939e6fe49394ba00df31aeb", size = 1091107, upload-time = "2026-12-08T08:40:17.342Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/64/29/ce85f5dc2ceccf17171de1719be0f41ba466c7d453dcd3c16748e65b0971/warp_optix-0.3.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f36c1151b66234db445e1622dcb01257fb43db1796d905a3f92d7c1a7ad08e8b", size = 861540, upload-time = "2026-12-08T08:40:14.623Z" },
 ]
 
 [[package]]

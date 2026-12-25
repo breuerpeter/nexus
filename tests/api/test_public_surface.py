@@ -82,6 +82,8 @@ PINNED = [
     "ImuSample",
     "LaunchConfig",
     "MagSample",
+    "OptixCameraSensor",
+    "OptixLidarSensor",
     "Peer",
     "PointCloud",
     "PoseTwist",
