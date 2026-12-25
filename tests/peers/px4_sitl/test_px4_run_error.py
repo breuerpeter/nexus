@@ -100,6 +100,26 @@ def test_offboard_connect_returns_a_client_that_has_px4s_heartbeat(px4_vehicle):
     assert (error, connected, reached) == (None, True, True), error
 
 
+@pytest.mark.px4_sitl
+@_NEEDS_TREE
+def test_offboard_param_get_reads_float_int_and_rejects_unknown_on_px4(px4_vehicle):
+    """`OffboardClient.param_get` reads float and INT32 parameters from live PX4 and times out on unknown names."""
+    with nx.Sim(px4_vehicle, scene=sv.SCENE, clean=True) as sim:
+        sim.start(timeout=120.0)
+        with OffboardClient.connect(sim, 10.0) as op:
+            prflt = op.param_get("COM_DISARM_PRFLT")
+            rotors = op.param_get("CA_ROTOR_COUNT")
+            missing_err = _raised(lambda: op.param_get("NO_SUCH_PARAM", timeout=1.0))
+
+    assert (type(prflt), prflt, type(rotors), rotors, isinstance(missing_err, TimeoutError)) == (
+        float,
+        10.0,
+        int,
+        4,
+        True,
+    ), (prflt, rotors, missing_err)
+
+
 def _free_udp_port() -> int:
     """A User Datagram Protocol (UDP) port nothing on this machine listens on."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:

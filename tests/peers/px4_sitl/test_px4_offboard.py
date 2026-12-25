@@ -10,6 +10,7 @@ explicit ``now``, instead of waiting on a thread.
 
 import json
 import math
+import struct
 import time
 
 import pytest
@@ -33,6 +34,9 @@ class _FakeMav:
 
     def param_set_send(self, *a):
         self.calls.append(("param_set", a))
+
+    def param_request_read_send(self, *a):
+        self.calls.append(("param_request_read", a))
 
     def heartbeat_send(self, *a):
         self.calls.append(("heartbeat", a))
@@ -542,6 +546,12 @@ class _FakeMsg:
     def get_type(self):
         return self._type
 
+    def get_srcSystem(self):
+        return getattr(self, "_sysid", 1)
+
+    def get_srcComponent(self):
+        return getattr(self, "_compid", 1)
+
 
 def _item(seq, command, lat=0.0, lon=0.0, alt=40.0):
     return MissionItem(
@@ -931,3 +941,236 @@ def test_battery_telemetry_caches_autopilot_messages_only_and_guards_high_voltag
         pytest.approx(46.0),
         pytest.approx(0.61),
     )
+
+
+# ---- parameter reads: PARAM_REQUEST_READ and PARAM_VALUE, issue #464 ---------------------------
+
+
+def _pmsg(pid, value, ptype, *, sysid=1, compid=1):
+    return _FakeMsg("PARAM_VALUE", _sysid=sysid, _compid=compid, param_id=pid, param_value=value, param_type=ptype)
+
+
+class _FakeParamSim:
+    def __init__(
+        self, target=None, msgs=None, *, dt: float = 0.1, max_steps: int | None = None, ports=None, step_event=None
+    ):
+        self.time, self._dt, self._steps, self._max_steps = 0.0, dt, 0, max_steps
+        self._target, self._msgs, self.ports, self._step_event = target, msgs or {}, ports or {}, step_event
+
+    def wait_until(self, predicate, sim_timeout: float) -> None:
+        t0 = self.time
+        while True:
+            ran = self._max_steps is None or self._steps < self._max_steps
+            if ran:
+                self._steps, self.time = self._steps + 1, self.time + self._dt
+                if self._step_event is not None:
+                    self._step_event.wait(0.05)
+                    self._step_event.clear()
+                if self._target is not None and self._steps in self._msgs:
+                    self._target._on_msg(self._msgs[self._steps])
+            if predicate():
+                return
+            if not ran or self.time - t0 >= sim_timeout:
+                raise TimeoutError("wait stopped" if not ran else f"condition not met within {sim_timeout}s sim-time")
+
+
+def _bits(fmt: str, v: int) -> float:
+    return struct.unpack("<f", struct.pack(fmt, v).ljust(4, b"\x00"))[0]
+
+
+_PARAM_CASES = [
+    *[("MAV_PARAM_TYPE_REAL32", v, v, float) for v in (0.0, 5.5, -12.25)],
+    ("MAV_PARAM_TYPE_REAL64", 123.5, 123.5, float),
+    *[("MAV_PARAM_TYPE_INT32", _bits("<i", v), v, int) for v in (0, 1, -1, -42, 16777217, 2147483647, -2147483648)],
+    *[("MAV_PARAM_TYPE_UINT32", _bits("<I", v), v, int) for v in (0, 16777217, 0x80000000, 0xFFFFFFFF)],
+    *[("MAV_PARAM_TYPE_INT8", _bits("<b", v), v, int) for v in (-128, -1, 127)],
+    *[("MAV_PARAM_TYPE_UINT8", _bits("<B", v), v, int) for v in (0, 255)],
+    *[("MAV_PARAM_TYPE_INT16", _bits("<h", v), v, int) for v in (-32768, -1, 32767)],
+    *[("MAV_PARAM_TYPE_UINT16", _bits("<H", v), v, int) for v in (0, 65535)],
+]
+
+
+@pytest.mark.parametrize(("type_name", "wire", "expected", "kind"), _PARAM_CASES)
+def test_param_get_decodes_all_mavlink_scalar_types(type_name, wire, expected, kind):
+    from pymavlink import mavutil
+
+    p, ptype = _pilot(), getattr(mavutil.mavlink, type_name)
+    got = p.param_get("TEST_PARAM", sim=_FakeParamSim(p, {2: _pmsg("TEST_PARAM", wire, ptype)}), timeout=2.0)
+    assert (type(got), got) == (kind, expected)
+    assert [a for c, a in p._mav.mav.calls if c == "param_request_read"] == [(1, 1, b"TEST_PARAM", -1)]
+
+
+def test_param_get_nan_signaling_nan_and_filtering():
+    from pymavlink import mavutil
+
+    ml, p = mavutil.mavlink, _pilot()
+    f32 = ml.MAV_PARAM_TYPE_REAL32
+    nan_sim = _FakeParamSim(p, {1: _pmsg("RTL_DESC_ALT", math.nan, f32)})
+    assert math.isnan(p.param_get("RTL_DESC_ALT", sim=nan_sim, timeout=1.0))
+
+    # Real MAVLink v2 wire packet carrying 0x7F800001 (a float32 signaling NaN).
+    m = ml.MAVLink(None, srcSystem=1, srcComponent=1)
+    pkt = bytearray(m.param_value_encode(b"SNAN_INT", 0.0, ml.MAV_PARAM_TYPE_INT32, 1, 0).pack(m))
+    pkt[10:14] = struct.pack("<I", 0x7F800001)
+    crc = ml.x25crc(pkt[1:-2])
+    crc.accumulate(bytes([ml.MAVLink_param_value_message.crc_extra]))
+    pkt[-2:] = struct.pack("<H", crc.crc)
+    assert p.param_get("SNAN_INT", sim=_FakeParamSim(p, {1: m.parse_buffer(bytes(pkt))[0]}), timeout=1.0) == 0x7F800001
+
+    full = "SIXTEEN_CHAR_KEY"
+    p._on_msg(_pmsg(full, 1.0, f32))  # stale reply before param_get must not match
+    msgs = {1: _pmsg("OTHER", 2.0, f32), 2: _pmsg(full, 3.0, f32, sysid=2), 3: _pmsg(full, 4.0, f32, compid=100)}
+    msgs[4] = _pmsg(b"SIXTEEN_CHAR_KEY", 9.25, f32)
+    assert p.param_get(full, sim=_FakeParamSim(p, msgs), timeout=2.0) == pytest.approx(9.25)
+
+
+def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
+    import queue
+    import threading
+
+    from pymavlink import mavutil
+
+    p, ml, f32 = _pilot(), mavutil.mavlink, mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+    for name, timeout in [
+        *((bad, 1.0) for bad in ("", "A" * 17, "BAD_Ä", "FOO\x00BAR", 123)),
+        *(("MIS_TAKEOFF_ALT", bad_t) for bad_t in (0.0, -1.0, math.nan, math.inf, True, None, "bad", 10**400)),
+    ]:
+        with pytest.raises(ValueError):
+            p.param_get(name, sim=_FakeParamSim(), timeout=timeout)
+    assert not p._mav.mav.calls
+    with pytest.raises(RuntimeError, match="Sim"):
+        p.param_get("MIS_TAKEOFF_ALT", timeout=1.0)
+    with pytest.raises(RuntimeError, match="connected"):
+        px4mod.OffboardClient().param_get("MIS_TAKEOFF_ALT", sim=_FakeParamSim(), timeout=1.0)
+    dead_pump = _pilot()
+    dead_pump._thread = threading.Thread(target=lambda: None)
+    dead_pump._thread.start()
+    dead_pump._thread.join()
+    dead_sim = _FakeParamSim()
+    with pytest.raises(RuntimeError, match="pump"):
+        dead_pump.param_get("MIS_TAKEOFF_ALT", sim=dead_sim, timeout=1.0)
+    assert dead_sim.time == 0.0 and not dead_pump._mav.mav.calls
+    with pytest.raises(ValueError, match="WIDE_INT"):
+        p.param_get("WIDE_INT", sim=_FakeParamSim(p, {1: _pmsg("WIDE_INT", 0.0, ml.MAV_PARAM_TYPE_INT64)}), timeout=1.0)
+
+    # Timeout retries strictly before the deadline and never turns an expired wait into success.
+    p_to = _pilot()
+    sim_to = _FakeParamSim(dt=0.25)
+    send_times: list[float] = []
+    p_to._mav.mav.param_request_read_send = lambda *a: send_times.append(sim_to.time)
+    with pytest.raises(TimeoutError, match="NO_SUCH_PARAM"):
+        p_to.param_get("NO_SUCH_PARAM", sim=sim_to, timeout=1.5)
+    assert send_times == pytest.approx([0.0, 0.5, 1.0]) and not p_to._param_waiters
+
+    with pytest.raises(TimeoutError, match=r"run ended.*ENDED_PARAM"):
+        p_to.param_get("ENDED_PARAM", sim=_FakeParamSim(dt=0.1, max_steps=1), timeout=5.0)
+    assert not p_to._param_waiters
+
+    class _LateReplySim:
+        time = 0.0
+
+        def wait_until(self, _predicate, sim_timeout: float) -> None:
+            self.time += sim_timeout
+            p_to._on_msg(_pmsg("LATE_PARAM", 7.0, f32))  # reply lands after deadline expires
+            raise TimeoutError("timed out")
+
+    with pytest.raises(TimeoutError, match="LATE_PARAM"):
+        p_to.param_get("LATE_PARAM", sim=_LateReplySim(), timeout=1.0)
+    assert not p_to._param_waiters
+
+    # A later read of the same parameter succeeds immediately on the next reply after a full timeout.
+    p_rec = _pilot()
+    with pytest.raises(TimeoutError, match="RTL_RETURN_ALT"):
+        p_rec.param_get("RTL_RETURN_ALT", sim=_FakeParamSim(dt=0.5), timeout=5.0)
+    assert len([a for c, a in p_rec._mav.mav.calls if c == "param_request_read"]) == 10
+    p_rec._mav.mav.calls.clear()
+    recovered = p_rec.param_get(
+        "RTL_RETURN_ALT", sim=_FakeParamSim(p_rec, {1: _pmsg("RTL_RETURN_ALT", 30.0, f32)}), timeout=5.0
+    )
+    assert recovered == pytest.approx(30.0)
+    assert [a for c, a in p_rec._mav.mav.calls if c == "param_request_read"] == [(1, 1, b"RTL_RETURN_ALT", -1)]
+
+    # Real pump thread: connect() binds sim, skips a stale PARAM_VALUE paused before _on_msg,
+    # and uses waiter identity when an immediate same-name retry replaces a waiter during drain.
+    inbound: queue.Queue = queue.Queue()
+    msg_done = threading.Event()
+    drain_paused, release_drain = threading.Event(), threading.Event()
+    pause_next_drain = [False]
+    conn = _FakeConn()
+    conn.target_component = 1
+    conn.close = lambda: None
+    retry_reads = [0]
+
+    def recv_match(*, blocking=True, timeout=0.01):
+        if not blocking and pause_next_drain[0]:
+            pause_next_drain[0] = False
+            drain_paused.set()
+            release_drain.wait(2.0)
+        try:
+            return inbound.get(block=blocking, timeout=timeout) if blocking else inbound.get_nowait()
+        except queue.Empty:
+            return None
+
+    def on_read(*args):
+        name = args[2].decode("ascii")
+        if name == "MIS_TAKEOFF_ALT":
+            inbound.put(_pmsg(b"MIS_TAKEOFF_ALT\x00", 4.5, f32))
+        elif name == "FOO":
+            inbound.put(_pmsg("FOO", 9.0, f32))
+        elif name == "RETRY_KEY":
+            retry_reads[0] += 1
+            if retry_reads[0] == 1:
+                inbound.put(_pmsg("RETRY_KEY", 6.5, f32))
+
+    conn.recv_match = recv_match
+    conn.mav.param_request_read_send = on_read
+    monkeypatch.setattr(px4mod.mavutil, "mavlink_connection", lambda *_a, **_kw: conn)
+    inbound.put(_FakeMsg("HEARTBEAT", base_mode=0, custom_mode=0))
+    sim = _FakeParamSim(ports={"offboard": {"port": 14540, "system_id": 1}}, step_event=msg_done)
+    with px4mod.OffboardClient.connect(sim, 10.0) as op:
+        orig_on_msg = op._on_msg
+        stale_paused, release_stale = threading.Event(), threading.Event()
+
+        def tracked_on_msg(msg):
+            if msg.get_type() == "PARAM_VALUE" and msg.param_id == "FOO" and msg.param_value == 1.0:
+                stale_paused.set()
+                release_stale.wait(2.0)
+            orig_on_msg(msg)
+            msg_done.set()
+
+        op._on_msg = tracked_on_msg
+        assert op.param_get("MIS_TAKEOFF_ALT", timeout=10.0) == pytest.approx(4.5)
+
+        inbound.put(_pmsg("FOO", 1.0, f32))  # stale ack dequeued before param_get registers
+        assert stale_paused.wait(2.0)
+
+        class _ReleaseSim(_FakeParamSim):
+            def wait_until(self, predicate, sim_timeout: float) -> None:
+                release_stale.set()
+                super().wait_until(predicate, sim_timeout)
+
+        assert op.param_get("FOO", sim=_ReleaseSim(step_event=msg_done), timeout=10.0) == pytest.approx(9.0)
+
+        # Timeout while the pump pauses in drain, then immediately retry the same name: identity
+        # membership prevents the expired waiter from stealing the replacement's single reply.
+        pause_next_drain[0] = True
+
+        class _DrainTimeoutSim:
+            time = 0.0
+
+            def wait_until(self, _predicate, sim_timeout: float) -> None:
+                assert drain_paused.wait(2.0)
+                self.time += sim_timeout
+                raise TimeoutError("timed out")
+
+        with pytest.raises(TimeoutError, match="RETRY_KEY"):
+            op.param_get("RETRY_KEY", sim=_DrainTimeoutSim(), timeout=0.1)
+
+        class _ReleaseDrainSim(_FakeParamSim):
+            def wait_until(self, predicate, sim_timeout: float) -> None:
+                release_drain.set()
+                super().wait_until(predicate, sim_timeout)
+
+        assert op.param_get("RETRY_KEY", sim=_ReleaseDrainSim(step_event=msg_done), timeout=10.0) == pytest.approx(6.5)
+        assert retry_reads[0] == 1
+    assert op._sim is None and not op._param_waiters
