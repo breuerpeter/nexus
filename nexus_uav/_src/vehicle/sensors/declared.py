@@ -107,13 +107,12 @@ def build_sensors(
             if len(site_counts) == 1:
                 inferred_envs = next(iter(site_counts))
             elif not site_counts:
-                parent_counts: set[int] = set()
-                for spec in specs:
-                    if prim := opened.GetPrimAtPath(spec.prim):
-                        parent = str(prim.GetParent().GetPath())
-                        bm = [i for i, b in enumerate(bodies) if b == parent] or _match_labels(bodies, parent)
-                        if bm:
-                            parent_counts.add(len(bm))
+                parent_counts = {
+                    len(bm)
+                    for spec in specs
+                    if (prim := opened.GetPrimAtPath(spec.prim))
+                    and (bm := _match_labels(bodies, str(prim.GetParent().GetPath())))
+                }
                 if len(parent_counts) == 1:
                     inferred_envs = next(iter(parent_counts))
         base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance, num_envs=inferred_envs)

@@ -754,6 +754,7 @@ class TickEngine:
             if (
                 writer_stage is None
                 and signal.device
+                and signal.record
                 and self.recorder is not None
                 and path not in self.recorder.histories
             ):

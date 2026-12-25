@@ -352,7 +352,14 @@ class WarpCameraSensor(Component):
         sync_model_bvh(self.model, state, backend=self.backend, optix_extent=self.optix_extent, time_ns=time_ns)
 
     def due(self, now_ns: int) -> bool:
-        """Return whether a frame is due at ``now_ns`` nanoseconds and advance the sample count."""
+        """Return whether a host-output frame is due at ``now_ns`` nanoseconds and advance the sample count.
+
+        Raises:
+            RuntimeError: Called on a ``device_output=True`` camera, whose per-environment rate
+                decimation runs on device inside :meth:`sample`.
+        """
+        if self.device_output:
+            raise RuntimeError(f"{self.path}: due() is only supported when device_output=False")
         elapsed = 0 if self._start is None else now_ns - self._start
         if not due_rule.is_due(elapsed, self._taken, self.rate):
             return False
@@ -453,7 +460,9 @@ class WarpCameraSensor(Component):
             else self._scratch_out_time
         )
         self._launch_step_prep(state.body_q, time_buf, time_ns_buf, self._start_dev, self._taken_dev, out_time_buf)
-        if self.backend == "optix" and not np.any(self._active_world_indices.numpy() >= 0):
+        if (self.backend == "optix" or not wp.get_device(self.model.device).is_cuda) and not np.any(
+            self._active_world_indices.numpy() >= 0
+        ):
             return
         self._sync_bvh(state, time_ns=now_ns)
         buf = self.out.buffer if self.out.buffer is not None else self._scratch_color_buffer()

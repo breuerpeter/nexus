@@ -35,18 +35,19 @@ frames on CPU without an `ovrtx` render stage, a GPU, or Rerun.
 
 ## Warp camera sensor
 
-Map `NexusCameraAPI` to `WarpCameraSensor` or `OptixCameraSensor` in a `Registry` to ray-trace live
-Newton scene geometry on CPU or CUDA without `ovrtx` or Rerun. Multi-environment runs emit batched
-CUDA-graph-safe device buffers.
+Map `NexusCameraAPI` to `WarpCameraSensor` for CPU or CUDA ray tracing without `ovrtx` or Rerun.
+Batched runs emit CUDA-graph-safe device buffers on `backend="warp"`. Map it to
+`OptixCameraSensor` for CUDA-only OptiX tracing with `nexus-uav[optix]`, which runs on a host
+stage outside CUDA graph capture.
 
 ::: nexus_uav.WarpCameraSensor
 ::: nexus_uav.OptixCameraSensor
 
 ## Warp lidar sensor
 
-Map `NexusLidarAPI` to `WarpLidarSensor` or `OptixLidarSensor` in a `Registry` to ray-trace
-spinning multi-beam lidar point clouds on CPU or CUDA via Newton's `SensorCamera` without an
-`ovrtx` render stage.
+Map `NexusLidarAPI` to `WarpLidarSensor` for CPU or CUDA spinning multi-beam lidar point clouds via
+Newton's `SensorCamera` without `ovrtx`. Map it to `OptixLidarSensor` for CUDA-only OptiX tracing
+with `nexus-uav[optix]`.
 
 ::: nexus_uav.WarpLidarSensor
 ::: nexus_uav.OptixLidarSensor
