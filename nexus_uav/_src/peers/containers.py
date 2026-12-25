@@ -80,6 +80,111 @@ def _pump_logs(container: Container, log_path: str) -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
+def _logging_driver(container: Any) -> str | None:
+    """Return the container's configured Docker logging driver type when available."""
+    attrs = getattr(container, "attrs", None)
+    if not isinstance(attrs, Mapping):
+        return None
+    host_config = attrs.get("HostConfig")
+    if not isinstance(host_config, Mapping):
+        return None
+    log_config = host_config.get("LogConfig")
+    if not isinstance(log_config, Mapping):
+        return None
+    driver = log_config.get("Type")
+    return driver if isinstance(driver, str) else None
+
+
+def _read_foreground_logs(container: Any, *, stdout: bool, stderr: bool) -> bytes | None:
+    """Read logs from a foreground container, returning ``None`` when the logging driver can't read logs."""
+    from docker.errors import APIError
+
+    if _logging_driver(container) == "none":
+        return None
+    try:
+        return container.logs(stdout=stdout, stderr=stderr)
+    except APIError as exc:
+        if exc.status_code == 501:
+            return None
+        raise
+
+
+def _remove_foreground_container(container: Any, *, suppress_errors: bool) -> None:
+    """Remove a foreground container created by :func:`run_container`, ignoring already-removed states."""
+    from docker.errors import APIError, NotFound
+
+    try:
+        container.remove(force=True)
+    except NotFound:
+        pass
+    except APIError as exc:
+        if exc.status_code == 409:
+            return
+        if suppress_errors:
+            logger.warning(f"failed to remove foreground container after error: {exc}")
+            return
+        raise
+    except Exception as exc:
+        if suppress_errors:
+            logger.warning(f"failed to remove foreground container after error: {exc}")
+            return
+        raise
+
+
+def _run_foreground(
+    c: Any,
+    *,
+    image: str,
+    command: list[str] | None,
+    name: str | None,
+    kwargs: dict[str, Any],
+) -> bytes:
+    """Run one container to completion, returning requested output and raising with combined stdout and stderr.
+
+    ``docker-py``'s ``containers.run(..., detach=False)`` hardcodes ``container.logs(stdout=False, stderr=True)`` on
+    non-zero exits, dropping compiler and build errors printed to stdout. Managing the container lifecycle directly
+    captures both streams into :class:`docker.errors.ContainerError` and removes the container in ``finally`` when
+    ``remove=True`` even if ``start``, ``wait``, or ``logs`` raises.
+    """
+    from docker.errors import ContainerError, ImageNotFound
+
+    remove = bool(kwargs.pop("remove", False))
+    stdout = bool(kwargs.pop("stdout", True))
+    stderr = bool(kwargs.pop("stderr", False))
+    stream = bool(kwargs.pop("stream", False))
+    if stream:
+        raise ValueError("run_container(..., detach=False) does not support stream=True")
+    auto_remove = bool(kwargs.get("auto_remove", False))
+    platform = kwargs.get("platform")
+    try:
+        container = c.containers.create(image, command=command, name=name, detach=False, **kwargs)
+    except ImageNotFound:
+        c.images.pull(image, platform=platform)
+        container = c.containers.create(image, command=command, name=name, detach=False, **kwargs)
+
+    failed = False
+    exit_status = 0
+    output: bytes | None = None
+    try:
+        container.start()
+        exit_status = container.wait()["StatusCode"]
+        if exit_status != 0:
+            if not auto_remove:
+                output = _read_foreground_logs(container, stdout=True, stderr=True)
+        elif not auto_remove and (stdout or stderr):
+            output = _read_foreground_logs(container, stdout=stdout, stderr=stderr)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if remove:
+            _remove_foreground_container(container, suppress_errors=failed or exit_status != 0)
+
+    if exit_status != 0:
+        raise ContainerError(container, exit_status, command, image, output)
+    return output or b""
+
+
 def run_container(
     *,
     image: str,
@@ -88,7 +193,7 @@ def run_container(
     log_path: str | None = None,
     detach: bool = True,
     **kwargs: Any,
-) -> Container:
+) -> Container | bytes:
     """Run one container this repo owns, clearing any leftover of the same name first.
 
     A container killed with its creating process survives as a name squatter that also holds its
@@ -101,18 +206,21 @@ def run_container(
         name: The container name; when given, a same-name leftover is force-removed first.
         log_path: When given, and only when detached, stream the container's console into this file.
         detach: ``True`` returns once the container starts; ``False`` runs it to completion
-            and raises on a non-zero exit.
-        **kwargs: Passed through to ``containers.run``: ``user``, ``volumes``, ``environment``, and so on.
+            and raises on a non-zero exit with combined stdout and stderr.
+        **kwargs: Passed through to ``containers.run`` (when detached) or ``containers.create`` (when
+            foreground): ``user``, ``volumes``, ``environment``, ``remove``, and so on.
             Each of ``volumes`` reaches the daemon as a bind mount, which fails the run when its source is
             missing on the daemon's host, where docker's ``-v`` would create an empty folder there. So a
             caller in a container that hands the host's daemon a path the host doesn't have fails naming it.
 
     Returns:
-        docker.models.containers.Container: The started, or completed, container.
+        docker.models.containers.Container | bytes: The started container when ``detach=True``, or its
+        captured output bytes when ``detach=False``.
 
     Raises:
         RuntimeError: The daemon is unreachable; see :func:`client`.
-        docker.errors.ContainerError: ``detach=False`` and the container exited non-zero.
+        docker.errors.ContainerError: ``detach=False`` and the container exited non-zero, carrying combined
+            stdout and stderr.
     """
     c = client()
     from docker.types import Mount
@@ -124,8 +232,10 @@ def run_container(
             Mount(spec["bind"], source, type="bind", read_only=spec.get("mode") == "ro")
             for source, spec in volumes.items()
         ]
-    container = c.containers.run(image, command=command, name=name, detach=detach, **kwargs)
-    if detach and log_path is not None:
+    if not detach:
+        return _run_foreground(c, image=image, command=command, name=name, kwargs=kwargs)
+    container = c.containers.run(image, command=command, name=name, detach=True, **kwargs)
+    if log_path is not None:
         os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
         _pump_logs(container, log_path)
     return container

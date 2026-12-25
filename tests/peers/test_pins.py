@@ -55,7 +55,24 @@ class Daemon:
             def get(self, tag):
                 return object()
 
+        class _Foreground:
+            def start(self):
+                pass
+
+            def wait(self, **kwargs):
+                return {"StatusCode": 0}
+
+            def logs(self, **kwargs):
+                return b""
+
+            def remove(self, force=False):
+                pass
+
         class Containers:
+            def create(self, image, **kwargs):
+                daemon.runs.append({"image": image, **kwargs})
+                return _Foreground()
+
             def run(self, image, **kwargs):
                 daemon.runs.append({"image": image, **kwargs})
                 return b"" if not kwargs.get("detach", True) else Container(kwargs.get("name"))

@@ -105,6 +105,19 @@ def _clean_host_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]
     return {k: v for k, v in source.items() if not k.startswith("PX4_")}
 
 
+def _decode_output(stream: bytes | str | None) -> str:
+    """Decode a captured subprocess stream to text."""
+    if not stream:
+        return ""
+    return stream.decode(errors="replace") if isinstance(stream, bytes) else stream
+
+
+def _format_command_output(proc: subprocess.CompletedProcess[Any]) -> str:
+    """Combine captured stdout and stderr from a completed command into plain text."""
+    parts = [text for stream in (proc.stdout, proc.stderr) if (text := _decode_output(stream).strip())]
+    return "\n".join(parts)
+
+
 def build_native(tree: Path, *, rebuild: bool = False) -> Path:
     """Build or verify the native ``px4`` output folder for ``tree`` and return that folder.
 
@@ -143,19 +156,41 @@ def build_native(tree: Path, *, rebuild: bool = False) -> Path:
             configure_cmd.append("-DCONFIG=px4_sitl_default")
             logger.info(f"configuring native PX4 SITL in {build_dir} from {tree} ...")
             try:
-                cfg = subprocess.run(configure_cmd, env=env, check=False)
+                cfg = subprocess.run(
+                    configure_cmd,
+                    env=env,
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
             except FileNotFoundError as exc:
                 raise RuntimeError(f"cannot build PX4 SITL natively in {tree}: 'cmake' was not found on PATH") from exc
             if cfg.returncode != 0:
                 shutil.rmtree(build_dir, ignore_errors=True)
-                raise RuntimeError(f"native PX4 SITL CMake configure failed for {tree} (exit code {cfg.returncode})")
+                detail = _format_command_output(cfg)
+                suffix = f":\n{detail}" if detail else ""
+                raise RuntimeError(
+                    f"native PX4 SITL CMake configure failed for {tree} (exit code {cfg.returncode}){suffix}"
+                )
+            if out := _decode_output(cfg.stdout):
+                print(out, end="", flush=True)
         logger.info(f"building native PX4 SITL in {build_dir} (incremental; a cold build takes minutes) ...")
         try:
-            result = subprocess.run(["cmake", "--build", str(build_dir), "--parallel"], env=env, check=False)
+            result = subprocess.run(
+                ["cmake", "--build", str(build_dir), "--parallel"],
+                env=env,
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
         except FileNotFoundError as exc:
             raise RuntimeError(f"cannot build PX4 SITL natively in {tree}: 'cmake' was not found on PATH") from exc
         if result.returncode != 0:
-            raise RuntimeError(f"native PX4 SITL build failed in {build_dir} (exit code {result.returncode})")
+            detail = _format_command_output(result)
+            suffix = f":\n{detail}" if detail else ""
+            raise RuntimeError(f"native PX4 SITL build failed in {build_dir} (exit code {result.returncode}){suffix}")
+        if out := _decode_output(result.stdout):
+            print(out, end="", flush=True)
         if not (binary.is_file() and os.access(binary, os.X_OK)):
             raise RuntimeError(f"native PX4 SITL build in {build_dir} produced no executable {binary}")
     return build_dir
