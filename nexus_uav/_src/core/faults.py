@@ -441,12 +441,12 @@ class _DeviceFaultSlot:
         self._run_apply()
         wp.synchronize()
 
-    def latch_off(self) -> None:
-        """Freeze the current clean value for a paired signal entering ``off`` mode."""
+    def latch_off(self, *, preserve_latched: bool = False) -> None:
+        """Freeze the paired ``off`` latch from the active freeze or current clean value."""
         assert self._off_latched is not None
-        wp.copy(self._off_latched, self.clean)
+        wp.copy(self._off_latched, self.latched if preserve_latched else self.clean)
 
-    def apply_parsed(self, parsed: ParsedFault, now: float) -> None:
+    def apply_parsed(self, parsed: ParsedFault, now: float, *, preserve_off_latched: bool = False) -> None:
         """Write checked fault parameters into device arrays, deferring writerless ``ok`` restore to the next tick."""
         if not self.has_writer:
             if self._mode_code == FAULT_OK and parsed.mode_code != FAULT_OK:
@@ -467,7 +467,8 @@ class _DeviceFaultSlot:
             assert self._set_val is not None and parsed.value is not None
             self._set_val.assign(parsed.value)
         elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self._mode_code:
-            wp.copy(self.latched, self.clean)
+            src = self._off_latched if (preserve_off_latched and self._off_latched is not None) else self.clean
+            wp.copy(self.latched, src)
         self._mode_code = parsed.mode_code
 
 
@@ -678,11 +679,18 @@ class FaultTable:
     def apply(self, path: str, parsed: ParsedFault, now: float) -> None:
         """Apply a checked fault update on an already-attached slot."""
         prev_mode = int(self._host_modes[self._index[path]])
-        self.slots[path].apply_parsed(parsed, now)
+        slot = self.slots[path]
+        off_src = self._off_source_of.get(path)
+        preserve_off = off_src is not None and int(self._host_modes[self._index[off_src]]) == FAULT_OFF
+        if isinstance(slot, _DeviceFaultSlot):
+            slot.apply_parsed(parsed, now, preserve_off_latched=preserve_off)
+        else:
+            slot.apply_parsed(parsed, now)
         if parsed.mode_code == FAULT_OFF and prev_mode != FAULT_OFF:
             time_path = self._time_of.get(path)
             if time_path is not None and isinstance(time_slot := self.slots.get(time_path), _DeviceFaultSlot):
-                time_slot.latch_off()
+                time_frozen = int(self._host_modes[self._index[time_path]]) in (FAULT_OFF, FAULT_STUCK)
+                time_slot.latch_off(preserve_latched=time_frozen)
         self._host_modes[self._index[path]] = parsed.mode_code
         self.modes.assign(self._host_modes.reshape((1, -1)))
 

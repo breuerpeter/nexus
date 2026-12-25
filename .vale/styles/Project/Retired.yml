@@ -17,6 +17,7 @@
 # Optional `warm_up(state)` on peers and required links was added to the start lifecycle without retiring any existing term.
 # Optional `--control-port` loopback HTTP control endpoint for `nexus run` was added beside `sim.ports` without retiring any existing term.
 # In-process peers (`clock = "on_request"`) were added beside out-of-process peers without retiring any existing term.
+# `Signal(..., record=False)` and companion `Signal(..., time_signal=...)` pairing were added without retiring any existing term.
 extends: existence
 message: "'%s' is a retired word: docs/design/concepts.md names the one to use."
 link: https://breuerpeter.github.io/nexus/design/concepts/

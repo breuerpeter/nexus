@@ -120,7 +120,8 @@ to an output of its name and hands the writer and each reader one buffer. Where 
 component writes a signal, a reader takes the one a [connection](#connection) names, and a list input
 takes every writer's. A device stage reads a list input too, one device buffer per writer.
 Device signals record automatically unless declared with `record=False`, such as high-bandwidth
-batched image buffers.
+batched image buffers. A device signal can pair with a companion float timestamp via `time_signal`
+on the same stage so an `off` fault freezes both while `stuck` lets the timestamp keep advancing.
 [Execution](execution.md#signals) says where a signal's buffer lives and what the loop checks.
 
 ### Connection

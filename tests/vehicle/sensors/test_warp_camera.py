@@ -778,6 +778,26 @@ def test_warp_camera_device_output_fault_off_stuck_ok_and_time_offset(device: st
         assert all(eng.step_once().answered for _ in range(8)) and cam.out_time.read() == pytest.approx([0.08, 0.08])
         eng.inject(rgba_path, "ok")
         assert eng.step_once().answered and cam.out_time.read() == pytest.approx([1.12, 1.12])
+        eng.inject(time_path, "ok")
+        assert eng.step_once().answered and cam.out_time.read() == pytest.approx([0.12, 0.12])
+
+        # Overlapping off faults on camera_rgba and camera_time keep the first freeze across all clear orders.
+        for first, second, clear_first, clear_second in (
+            (rgba_path, time_path, time_path, rgba_path),
+            (rgba_path, time_path, rgba_path, time_path),
+            (time_path, rgba_path, rgba_path, time_path),
+            (time_path, rgba_path, time_path, rgba_path),
+        ):
+            frozen_t = cam.out_time.read().copy()
+            eng.inject(first, "off")
+            assert all(eng.step_once().answered for _ in range(10))
+            assert cam.out_time.read() == pytest.approx(frozen_t)
+            eng.inject(second, "off")
+            assert eng.step_once().answered and cam.out_time.read() == pytest.approx(frozen_t)
+            eng.inject(clear_first, "ok")
+            assert eng.step_once().answered and cam.out_time.read() == pytest.approx(frozen_t)
+            eng.inject(clear_second, "ok")
+            assert eng.step_once().answered and float(cam.out_time.read()[0]) > float(frozen_t[0])
 
 
 @wp.kernel
