@@ -32,6 +32,10 @@ holds no defaults: every run names its vehicle and its scene, `nexus run --vehic
 Every run names the catalogs it loaded in its first log line. Its tested-config receipt lists them, in load order, under
 `catalogs`: each one's kind, `bundled`, `package` or `project`, its owner, such as the package's distribution name, and its file. A recording then says whose entries produced it.
 
+Run `uv run nexus list` to print the vehicles, with each composed entry's base and layers, and the
+scenes from the merged catalog without starting a simulation or fetching assets. Pass
+`--catalog <path>` to inspect a specific project catalog file.
+
 ## A package that adds a catalog
 
 A package installed beside the framework adds its catalog on install, the way it adds its

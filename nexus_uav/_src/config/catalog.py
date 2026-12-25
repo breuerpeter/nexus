@@ -10,7 +10,9 @@ from __future__ import annotations
 import importlib
 import importlib.resources
 import pathlib
+import sys
 from collections.abc import Callable
+from importlib.machinery import ModuleSpec
 from importlib.metadata import entry_points
 from typing import Literal
 
@@ -157,6 +159,8 @@ class Catalog(_Base):
                 "with `--vehicle` and `--scene` or `Sim(vehicle, scene=...)`"
             )
         base = (data.get("assets") or {}).get("base") if isinstance(data.get("assets"), dict) else None
+        if base is not None and not isinstance(base, str):
+            raise ValueError(f"assets.base must be a string, got {type(base).__name__}")
         out = dict(data)
         for kind in ("vehicles", "scenes"):
             if isinstance(out.get(kind), dict):
@@ -313,40 +317,120 @@ class CatalogSource(_Base):
         return {"bundled": "the bundled catalog", "project": "the project"}.get(self.kind, f"package {self.name}")
 
 
-def _installed_sources() -> list[CatalogSource]:
+def _find_spec_no_import(fullname: str, search_path: list[str] | None) -> tuple[ModuleSpec | None, bool]:
+    """Find a module spec across ``sys.meta_path`` without executing any package initializer.
+
+    Returns ``(spec, namespace_key_error)``, where ``namespace_key_error`` is ``True`` when a nested
+    namespace package lookup raised ``KeyError`` solely because its unimported parent isn't in
+    ``sys.modules``.
+    """
+    parent = fullname.rpartition(".")[0]
+    namespace_key_error = False
+    for finder in sys.meta_path:
+        find_spec = getattr(finder, "find_spec", None)
+        if find_spec is None:
+            continue
+        try:
+            spec = find_spec(fullname, search_path)
+        except KeyError as exc:
+            if parent and exc.args == (parent,):
+                namespace_key_error = True
+            continue
+        except Exception:
+            continue
+        if spec is not None:
+            return spec, False
+    return None, namespace_key_error
+
+
+def _package_locations(module: str) -> list[pathlib.Path]:
+    """Locate package directories for dotted *module* without importing it or any parent package."""
+    parts = module.split(".")
+    if not module or not all(part.isidentifier() for part in parts):
+        return []
+    search_path: list[str] | None = None
+    for i, part in enumerate(parts, start=1):
+        fullname = ".".join(parts[:i])
+        loaded = sys.modules.get(fullname)
+        if loaded is not None:
+            mod_path = getattr(loaded, "__path__", None)
+            if mod_path is None:
+                return []
+            search_path = list(mod_path)
+            continue
+        spec, namespace_key_error = _find_spec_no_import(fullname, search_path)
+        if spec is not None:
+            if spec.submodule_search_locations is None:
+                return []
+            search_path = list(spec.submodule_search_locations)
+            continue
+        if namespace_key_error and search_path is not None:
+            dirs = [str(pathlib.Path(loc) / part) for loc in search_path if (pathlib.Path(loc) / part).is_dir()]
+            if dirs:
+                search_path = dirs
+                continue
+        return []
+    return [pathlib.Path(loc) for loc in (search_path or ())]
+
+
+def _installed_sources(*, load_credentials: bool = True) -> list[CatalogSource]:
     """The catalog of each package a ``nexus.catalog`` entry point names, by entry point name.
 
+    When *load_credentials* is ``False``, locates each package's ``nexus.catalog.yaml`` on disk
+    without importing the package or reading its ``s3_credentials`` attribute.
+
     Raises:
-        CatalogError: An entry point names a package whose folder holds no ``nexus.catalog.yaml``.
+        CatalogError: An entry point names a package whose folder holds no ``nexus.catalog.yaml``,
+            or, when *load_credentials* is ``False``, a module that resolves to no package directory
+            without importing it.
     """
     sources = []
     for entry in sorted(entry_points(group=CATALOG_GROUP), key=lambda e: e.name):
         package = entry.dist.name if entry.dist is not None else entry.module
-        path = pathlib.Path(str(importlib.resources.files(entry.module))) / CATALOG_FILENAME
-        if not path.is_file():
-            raise CatalogError(
-                f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
-                f"whose folder holds no {CATALOG_FILENAME}"
-            )
-        # Finding the catalog file already imported the module. The load reads its attribute, and only an
-        # ``s3://`` fetch of one of this catalog's assets calls it.
-        credentials = getattr(importlib.import_module(entry.module), CREDENTIALS_ATTRIBUTE, None)
+        if load_credentials:
+            path = pathlib.Path(str(importlib.resources.files(entry.module))) / CATALOG_FILENAME
+            if not path.is_file():
+                raise CatalogError(
+                    f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
+                    f"whose folder holds no {CATALOG_FILENAME}"
+                )
+            # Finding the catalog file already imported the module. The load reads its attribute, and only an
+            # ``s3://`` fetch of one of this catalog's assets calls it.
+            credentials = getattr(importlib.import_module(entry.module), CREDENTIALS_ATTRIBUTE, None)
+        else:
+            locations = _package_locations(entry.module)
+            if not locations:
+                raise CatalogError(
+                    f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
+                    "which could not be located as a package without importing it"
+                )
+            path = next((loc / CATALOG_FILENAME for loc in locations if (loc / CATALOG_FILENAME).is_file()), None)
+            if path is None:
+                raise CatalogError(
+                    f"the {CATALOG_GROUP} entry point {entry.name!r} of package {package} names {entry.module!r}, "
+                    f"whose folder holds no {CATALOG_FILENAME}"
+                )
+            credentials = None
         sources.append(CatalogSource(kind="package", name=package, path=path, credentials=credentials))
     return sources
 
 
-def catalog_sources(path: str | pathlib.Path | None = None) -> list[CatalogSource]:
+def catalog_sources(path: str | pathlib.Path | None = None, *, load_credentials: bool = True) -> list[CatalogSource]:
     """The catalogs a run loads, in load order: the bundled one, then each installed package's, then the
     project's, which is *path* when it names one, else the nearest discovered one. Naming the file
     explicitly always wins over the walk up.
 
     A project file already loaded as a source, such as the catalog of a package installed from the checkout
-    the run starts in, loads once.
+    the run starts in, loads once. Pass ``load_credentials=False`` to discover catalog files without
+    importing installed catalog packages.
 
     Raises:
         CatalogError: An installed package holds no catalog file; see :func:`_installed_sources`.
     """
-    sources = [CatalogSource(kind="bundled", name="bundled", path=_DEFAULT_CATALOG), *_installed_sources()]
+    sources = [
+        CatalogSource(kind="bundled", name="bundled", path=_DEFAULT_CATALOG),
+        *_installed_sources(load_credentials=load_credentials),
+    ]
     project = pathlib.Path(path) if path is not None else discover_catalog()
     if project is not None and project.resolve() not in {source.path.resolve() for source in sources}:
         sources.append(CatalogSource(kind="project", name="project", path=project))
@@ -409,10 +493,10 @@ def load_sources(sources: list[CatalogSource]) -> Catalog:
     return catalog
 
 
-def load_catalog(path: str | pathlib.Path | None = None) -> Catalog:
+def load_catalog(path: str | pathlib.Path | None = None, *, load_credentials: bool = True) -> Catalog:
     """Load + validate the catalogs :func:`catalog_sources` lists for *path*, each over the ones before it.
 
     A package or project catalog lists only what it adds; see :func:`load_sources` for how a name in two
-    resolves.
+    resolves. Pass ``load_credentials=False`` to inspect catalogs without importing installed packages.
     """
-    return load_sources(catalog_sources(path))
+    return load_sources(catalog_sources(path, load_credentials=load_credentials))

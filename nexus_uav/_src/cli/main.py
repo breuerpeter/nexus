@@ -1,13 +1,29 @@
-"""`nexus run <vehicle>`: the thin command-line entry into a run.
+"""Command-line entry point for the ``nexus`` tool: ``run`` and ``list``.
 
 ``run`` builds a :class:`~nexus_uav._src.api.sim.Sim` from the shared ``sim_argparser`` flags and
 drives it to completion. A vehicle whose Universal Scene Description (USD) file declares RTX sensors
-renders them in the run's own process, through its render stage.
+renders them in the run's own process, through its render stage. ``list`` prints the vehicles and
+scenes from the merged catalog without starting a simulation or fetching assets.
 """
 
 from __future__ import annotations
 
-from nexus_uav._src.api.args import parse_peer_args, sim_argparser  # import-light: parses before the run builds
+import argparse
+import pathlib
+import sys
+import urllib.parse
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+from nexus_uav._src.api.args import (
+    add_catalog_arg,
+    add_sim_args,
+    parse_peer_args,
+)  # import-light: parses before the run builds
+
+if TYPE_CHECKING:
+    from nexus_uav._src.config.catalog import Catalog, VehicleVariant
+    from nexus_uav._src.config.models import AssetRef
 
 
 def _step_count(sim, fallback: int) -> int:
@@ -83,27 +99,127 @@ def _run(args) -> None:
         _run_with_control(sim, control)
 
 
-def main() -> None:
-    parser = sim_argparser(description="Fly a vehicle against PX4 SITL over the HIL link.")
+def _asset_label(ref: AssetRef) -> str:
+    """Short human-readable name for a catalog asset ref: its filename, else its URL basename."""
+    if ref.filename:
+        return ref.filename
+    try:
+        path = urllib.parse.urlparse(ref.url).path
+    except ValueError:
+        return ref.url
+    name = pathlib.PurePosixPath(urllib.parse.unquote(path)).name
+    return name or ref.url
+
+
+def _format_vehicle(entry: VehicleVariant) -> str:
+    """Format one catalog vehicle entry: its flat USD file, or its base and layers."""
+    if entry.usd is not None:
+        return f"usd: {_asset_label(entry.usd)}"
+    parts = [f"base: {entry.base}"]
+    if entry.layers:
+        parts.append(f"layers: {', '.join(_asset_label(layer) for layer in entry.layers)}")
+    return "  ".join(parts)
+
+
+def format_catalog(catalog: Catalog) -> str:
+    """Format a catalog's vehicles and scenes as aligned text for ``nexus list``."""
+    lines = ["Vehicles:"]
+    if catalog.vehicles:
+        vehicle_names = sorted(catalog.vehicles)
+        width = max(len(name) for name in vehicle_names)
+        for name in vehicle_names:
+            lines.append(f"  {name:<{width}}  {_format_vehicle(catalog.vehicles[name])}")
+    else:
+        lines.append("  (none)")
+
+    lines.append("")
+    lines.append("Scenes:")
+    if catalog.scenes:
+        scene_names = sorted(catalog.scenes)
+        width = max(len(name) for name in scene_names)
+        for name in scene_names:
+            lines.append(f"  {name:<{width}}  usd: {_asset_label(catalog.scenes[name].usd)}")
+    else:
+        lines.append("  (none)")
+    return "\n".join(lines)
+
+
+def _list(args: argparse.Namespace) -> None:
+    """Load the merged catalog without fetching assets and print its vehicles and scenes."""
+    import yaml
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import CatalogError, load_catalog
+
+    try:
+        catalog = load_catalog(args.catalog, load_credentials=False)
+    except (CatalogError, OSError, UnicodeDecodeError, ValidationError, yaml.YAMLError) as exc:
+        raise SystemExit(f"nexus: {exc}") from None
+    print(format_catalog(catalog))
+
+
+def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+    """Build the top-level ``nexus`` parser with its ``run`` and ``list`` subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="nexus",
+        description="Fly vehicles and inspect the catalog.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
     parser.allow_abbrev = False
-    parser.add_argument("command", nargs="?", default="run", choices=["run"], help="subcommand")
-    parser.add_argument(
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{run,list}")
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="fly a vehicle in a scene",
+        description="Fly a vehicle in a scene.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    run_parser.allow_abbrev = False
+    add_sim_args(run_parser)
+    run_parser.add_argument(
         "--control-port",
         type=int,
         default=None,
         metavar="PORT",
         help="bind a loopback HTTP control server on 127.0.0.1:PORT (0 picks a free port)",
     )
-    args = parser.parse_args()
+
+    list_parser = subparsers.add_parser(
+        "list",
+        help="print the catalog's vehicles and scenes",
+        description="Print the vehicles and scenes in the catalog.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    list_parser.allow_abbrev = False
+    add_catalog_arg(list_parser)
+    return parser, run_parser
+
+
+def _normalize_argv(argv: Sequence[str]) -> list[str]:
+    """Treat leading flags other than top-level help as an implicit ``run`` subcommand."""
+    args = list(argv)
+    if args and args[0].startswith("-") and args[0] not in ("-", "--", "-h", "--help"):
+        return ["run", *args]
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser, run_parser = _build_parser()
+    raw_argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(_normalize_argv(raw_argv))
+
+    if args.command == "list":
+        _list(args)
+        return
 
     if args.log and args.view:  # serve or file, never both: a live server and a complete .rrd can't coexist in-process
-        parser.error("--log (write .rrd) and --view (serve viewer) are mutually exclusive, pick one")
+        run_parser.error("--log (write .rrd) and --view (serve viewer) are mutually exclusive, pick one")
     if args.control_port is not None and not (0 <= args.control_port <= 65535):
-        parser.error(f"--control-port must be between 0 and 65535, got {args.control_port}")
+        run_parser.error(f"--control-port must be between 0 and 65535, got {args.control_port}")
     try:
         parse_peer_args(getattr(args, "peer", ()), getattr(args, "no_peer", ()))
     except ValueError as exc:
-        parser.error(str(exc))
+        run_parser.error(str(exc))
 
     from nexus_uav._src.core.errors import MissingExtraError, RunError
 

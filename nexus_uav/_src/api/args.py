@@ -17,6 +17,72 @@ if TYPE_CHECKING:
     from .sim import Sim
 
 
+def add_catalog_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Register the shared ``--catalog`` flag on an ``argparse`` parser."""
+    parser.add_argument(
+        "--catalog", default=None,
+        help="path to a catalog that extends the bundled and installed ones; omit to take the nearest\n"
+        "nexus.catalog.yaml at or above the working directory, else only the bundled and installed ones",
+    )  # fmt: skip
+    return parser
+
+
+def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Register the shared ``Sim.from_args`` flags on an ``argparse`` parser."""
+    parser.add_argument(
+        "--vehicle", required=True,
+        help="catalog vehicle NAME (e.g. astro_max_fpv) or a local .usd path",
+    )  # fmt: skip
+    add_catalog_arg(parser)
+    parser.add_argument(
+        "--device", default="auto", choices=["cpu", "cuda", "auto"], help="compute device (cpu=deterministic)"
+    )
+    parser.add_argument(
+        "--scene", required=True,
+        help="catalog scene NAME (e.g. 'empty', 'slalom', or 'powerline') or a local scene .usdz path\n"
+        "(flown as the visual world)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--solver", default=None, choices=["mujoco", "semi_implicit", "featherstone"],
+        help="physics integrator (default: catalog default, mujoco)",
+    )  # fmt: skip
+    parser.add_argument("--max-steps", type=int, default=None, help="cap the run at N control steps")
+    parser.add_argument(
+        "--rtf", type=float, default=0.0,
+        help="real-time-factor throttle: 0 = unthrottled (default); 1.0 = pace to wall-clock for interactive flying, "
+        "which a vehicle with a free-running peer needs",
+    )  # fmt: skip
+    parser.add_argument(
+        "--layer", default=None, metavar="PATH",
+        help="an override layer, a local USD file composed over the vehicle and the scene: it changes a\n"
+        "declared value, such as the scene's nexus:geodeticOrigin, selects a variant, or drops a declaration",
+    )  # fmt: skip
+    parser.add_argument(
+        "--peer", action="append", default=[], metavar="NAME=REF",
+        help="override peer NAME's pin for this run (repeatable), such as a local checkout path or commit;\n"
+        "wins over environment variables and pin files",
+    )  # fmt: skip
+    parser.add_argument(
+        "--no-peer", action="append", default=[], metavar="NAME",
+        help="skip launching declared peer NAME for this run (repeatable) so an external process stands behind it",
+    )  # fmt: skip
+    parser.add_argument(
+        "--clean", action="store_true",
+        help="start every peer from nothing an earlier run stored, such as PX4's parameters and mission; without it\n"
+        "PX4 boots with what the last run on its airframe and instance stored, unless $NEXUS_CLEAN is 1",
+    )  # fmt: skip
+    parser.add_argument("--log", action="store_true", help="write the Rerun .rrd to disk")
+    parser.add_argument("--view", action="store_true", help="serve the live Rerun viewer on :9876")
+    parser.add_argument(
+        "--debug", action="store_true",
+        help="axes-only scene: log each body's coordinate-frame triad instead of its mesh (much smaller .rrd)",
+    )  # fmt: skip
+    parser.add_argument("--stats-json", default=None, help="write the run's stats dict to this JSON path")
+    parser.add_argument("--rrd-out", default=None, help="copy the run's .rrd here (e.g. for a docs page)")
+    add_diagnostics_args(parser)  # the shared --profile and --trace flags; Sim.from_args reads them
+    return parser
+
+
 def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     """The shared argument parser for ``Sim``-driven scripts and the ``nexus`` command-line tool.
 
@@ -26,62 +92,7 @@ def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     lives in the script; this parser serves the ``nexus`` command-line tool.
     """
     p = argparse.ArgumentParser(description=description, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument(
-        "--vehicle", required=True,
-        help="catalog vehicle NAME (e.g. astro_max_fpv) or a local .usd path",
-    )  # fmt: skip
-    p.add_argument(
-        "--catalog", default=None,
-        help="path to a catalog that extends the bundled and installed ones; omit to take the nearest\n"
-        "nexus.catalog.yaml at or above the working directory, else only the bundled and installed ones",
-    )  # fmt: skip
-    p.add_argument(
-        "--device", default="auto", choices=["cpu", "cuda", "auto"], help="compute device (cpu=deterministic)"
-    )
-    p.add_argument(
-        "--scene", required=True,
-        help="catalog scene NAME (e.g. 'empty', 'slalom', or 'powerline') or a local scene .usdz path\n"
-        "(flown as the visual world)",
-    )  # fmt: skip
-    p.add_argument(
-        "--solver", default=None, choices=["mujoco", "semi_implicit", "featherstone"],
-        help="physics integrator (default: catalog default, mujoco)",
-    )  # fmt: skip
-    p.add_argument("--max-steps", type=int, default=None, help="cap the run at N control steps")
-    p.add_argument(
-        "--rtf", type=float, default=0.0,
-        help="real-time-factor throttle: 0 = unthrottled (default); 1.0 = pace to wall-clock for interactive flying, "
-        "which a vehicle with a free-running peer needs",
-    )  # fmt: skip
-    p.add_argument(
-        "--layer", default=None, metavar="PATH",
-        help="an override layer, a local USD file composed over the vehicle and the scene: it changes a\n"
-        "declared value, such as the scene's nexus:geodeticOrigin, selects a variant, or drops a declaration",
-    )  # fmt: skip
-    p.add_argument(
-        "--peer", action="append", default=[], metavar="NAME=REF",
-        help="override peer NAME's pin for this run (repeatable), such as a local checkout path or commit;\n"
-        "wins over environment variables and pin files",
-    )  # fmt: skip
-    p.add_argument(
-        "--no-peer", action="append", default=[], metavar="NAME",
-        help="skip launching declared peer NAME for this run (repeatable) so an external process stands behind it",
-    )  # fmt: skip
-    p.add_argument(
-        "--clean", action="store_true",
-        help="start every peer from nothing an earlier run stored, such as PX4's parameters and mission; without it\n"
-        "PX4 boots with what the last run on its airframe and instance stored, unless $NEXUS_CLEAN is 1",
-    )  # fmt: skip
-    p.add_argument("--log", action="store_true", help="write the Rerun .rrd to disk")
-    p.add_argument("--view", action="store_true", help="serve the live Rerun viewer on :9876")
-    p.add_argument(
-        "--debug", action="store_true",
-        help="axes-only scene: log each body's coordinate-frame triad instead of its mesh (much smaller .rrd)",
-    )  # fmt: skip
-    p.add_argument("--stats-json", default=None, help="write the run's stats dict to this JSON path")
-    p.add_argument("--rrd-out", default=None, help="copy the run's .rrd here (e.g. for a docs page)")
-    add_diagnostics_args(p)  # the shared --profile and --trace flags; Sim.from_args reads them
-    return p
+    return add_sim_args(p)
 
 
 def parse_peer_args(peers: Sequence[str] = (), no_peers: Sequence[str] = ()) -> dict[str, str | None]:

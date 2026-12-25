@@ -61,7 +61,7 @@ macOS, PX4 builds and runs natively on the host by default with no container run
 [PX4 as a peer](running.md#px4-as-a-peer). Set `NEXUS_PX4_BACKEND` to `docker` or `native` to
 override the platform default. Set `NEXUS_PX4_SITL_REF` to the path of a PX4 checkout of your own to
 fly it instead.
-Pick a different vehicle with `--vehicle`. PX4 is the first-class flight controller, and the other
+List the available vehicles and scenes with `uv run nexus list`, and pick a different vehicle with `--vehicle`. PX4 is the first-class flight controller, and the other
 flight controllers are self-contained examples.
 
 ## Run an example

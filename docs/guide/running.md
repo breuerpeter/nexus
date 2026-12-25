@@ -81,7 +81,7 @@ frame, so a frame shows the tick that asked for it. A vehicle with no such prim 
 
 - `--vehicle` accepts a catalog vehicle name, such as `astro_max_fpv`, **or a local `.usd`/`.usdz`
   path**. `--scene` accepts a catalog scene name, such as `empty`, or a local scene USD path.
-  A run names both.
+  A run names both. Run `uv run nexus list` to print the vehicles and scenes in the merged catalog.
   Every Astro Max vehicle carries the analytic PX4 suite, an Inertial Measurement Unit (IMU),
   mag, barometer, and Global Positioning System (GPS). Each is a prim under the body it rides that
   applies its sensor schema, such as `NexusImuAPI`. The vehicle USD is the single authority for all
