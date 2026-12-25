@@ -1,7 +1,7 @@
 # Render adapters and Kit retirement
 
 Status: accepted.
-Rollout: Kit retirement, in-process `ovrtx` rendering, the CPU `TestCameraSensor` stand-in, and the single-view Newton `WarpCameraSensor` and `WarpLidarSensor` adapters landed. Multi-environment batched rendering remains open.
+Rollout: Kit retirement, in-process `ovrtx` rendering, the CPU `TestCameraSensor` stand-in, the optional `optix` extra, `OptixCameraSensor`, `OptixLidarSensor`, `WarpLidarSensor`, and `N`-environment batched CUDA-graph-safe `WarpCameraSensor` landed.
 
 ## Context
 

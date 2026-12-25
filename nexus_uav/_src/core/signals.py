@@ -51,6 +51,8 @@ class Signal:
         default: Initial value for an output buffer at wiring, or the value a reader takes until a
             component writes the signal (and for good when no component writes it). A writer's
             default takes precedence over a reader's default. ``None`` gives no default.
+        record: Whether :class:`~nexus_uav._src.recording.recorder.Recorder` taps this device
+            signal automatically. Set ``False`` on high-bandwidth buffers such as batched images.
     """
 
     buffer: Any
@@ -61,11 +63,20 @@ class Signal:
     """For a list input, the instance name of each writer whose buffer it holds, in the same order, which the
     builder sets when it wires the ring, so a reader of two or more writers has each one's name; empty otherwise."""
 
-    def __init__(self, name: str, type: Any, *, shape: tuple[int, ...] | None = None, default: Any = None):
+    def __init__(
+        self,
+        name: str,
+        type: Any,
+        *,
+        shape: tuple[int, ...] | None = None,
+        default: Any = None,
+        record: bool = True,
+    ):
         self.name = name
         self.type = type
         self.shape = None if shape is None else tuple(int(n) for n in shape)
         self.default = default
+        self.record = bool(record)
         self.buffer = None
         self.writers = ()
 

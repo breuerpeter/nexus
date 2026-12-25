@@ -185,6 +185,7 @@ forbidden_modules =
     rerun
     ovrtx
     torch
+    warp_optix
 ignore_imports =
     ; On-demand lazy imports inside functions only (verified import-free at module load by tests/api/test_sdk.py).
     nexus_uav._src.peers.containers -> docker
@@ -218,6 +219,7 @@ forbidden_modules =
     boto3
     botocore
     torch
+    warp_optix
 ignore_imports =
     nexus_uav._src.assets.resolver -> boto3
     nexus_uav._src.assets.resolver -> botocore
@@ -242,3 +244,4 @@ forbidden_modules =
     ovstage
     rerun
     torch
+    warp_optix

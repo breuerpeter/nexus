@@ -5,7 +5,6 @@ Covers live Bounding Volume Hierarchy (BVH) refitting on CPU and CUDA.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 import sys
@@ -430,23 +429,31 @@ def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
         assert lidar._sweep_origin_ns is not None
         lidar.on_reset(wp.array([0], dtype=wp.int32, device="cuda:0"))
         assert lidar._sweep_origin_ns is None and lidar._total_col == 0 and lidar.out.read() is None
-        # backend="optix" forwards to Newton's OptiX renderer (runs live if warp_optix installed, else raises).
-        optix_model, optix_state = _wall_model_and_state()
-        if importlib.util.find_spec("warp_optix") is None:
-            with pytest.raises(RuntimeError, match=r"newton\[optix\]"):
-                WarpLidarSensor(
-                    optix_model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16, backend="optix"
-                )
-        else:
-            optix_lidar = WarpLidarSensor(
-                optix_model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16, backend="optix"
-            )
-            optix_pts = optix_lidar.scan_snapshot(optix_state)
-            assert len(optix_pts) > 0
     if not had_ovrtx:
         assert "ovrtx" not in sys.modules
     if not had_ovstage:
         assert "ovstage" not in sys.modules
+
+
+@pytest.mark.gpu
+def test_optix_lidar_live_hits() -> None:
+    """Live ``OptixLidarSensor`` traces real hits against the wall model on CUDA."""
+    try:
+        import warp_optix  # noqa: F401
+    except ImportError as exc:
+        pytest.skip(f"warp_optix unavailable: {exc}")
+    with wp.ScopedDevice("cuda:0"):
+        model, state = _wall_model_and_state()
+        lidar = nx.OptixLidarSensor(
+            model,
+            "/vehicle/body/Lidar",
+            stage=_mounted_stage(offset=(0.0, 0.0, 0.1)),
+            rate=10.0,
+            channels=4,
+            azimuth_steps=16,
+        )
+        pts = lidar.scan_snapshot(state)
+    assert len(pts) > 0 and np.any(np.isclose(pts[:, 0], 4.9, atol=5e-2))
 
 
 _SIM_CPU_WARP_LIDAR = """
@@ -677,3 +684,70 @@ def test_warp_lidar_honors_usd_azimuth_without_elevation_and_cw_nonuniform_world
     pos20_col = cw_wall[np.isclose(cw_wall[:, 1], 4.9 * np.tan(np.deg2rad(20.0)), atol=0.05)]
     assert len(neg_y_col) == 3 and np.any(np.isclose(neg_y_col[:, 2], 1.6, atol=5e-3))
     assert len(pos20_col) == 3 and np.any(np.isclose(pos20_col[:, 2], 2.6, atol=5e-3))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_optix_lidar_subclass_extent_and_bvh_dedup(monkeypatch, caplog) -> None:
+    """``OptixLidarSensor`` defaults to ``optix`` with ``optix_extent`` and shares per-tick BVH refit dedup."""
+    import logging
+    from types import SimpleNamespace
+
+    from nexus_uav import BuildContext, OptixLidarSensor, Registry, WarpCameraSensor
+    from nexus_uav._src.core.signals import HostBuffer
+
+    p = "/vehicle/body/Lidar"
+    assert nx.OptixLidarSensor is OptixLidarSensor and issubclass(OptixLidarSensor, WarpLidarSensor)
+    assert Registry({"NexusLidarAPI": OptixLidarSensor}).resolve("NexusLidarAPI") is OptixLidarSensor
+    with pytest.raises(ValueError, match="OptixLidarSensor"):
+        OptixLidarSensor(None, p)
+    model, state = _wall_model_and_state()
+    monkeypatch.setitem(sys.modules, "warp_optix", None)
+    with pytest.raises(RuntimeError, match=r"(?i)optix"):
+        OptixLidarSensor(model, p, channels=2, azimuth_steps=8)
+    for bad in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="optix_extent"):
+            WarpLidarSensor(model, p, channels=2, azimuth_steps=8, optix_extent=bad)  # type: ignore[arg-type]
+
+    backends, real_sc = [], __import__("newton.sensors", fromlist=["SensorCamera"]).SensorCamera
+
+    class _MockSC(real_sc):
+        def __init__(self, m, **kw):
+            backends.append(str(kw.get("backend")))
+            super().__init__(m, **{**kw, "backend": "warp"})
+
+    monkeypatch.setattr("newton.sensors.SensorCamera", _MockSC)
+    ctx = BuildContext(stage=_mounted_stage(), model=model, num_envs=1, prim_path=p, seed=0)
+    optix_lidar = OptixLidarSensor.from_usd(ctx, {"rate": 10.0})
+    assert (optix_lidar.backend, optix_lidar.optix_extent, backends[-1]) == ("optix", 500.0, "optix")
+    assert optix_lidar.recording_metadata()["source"] == "OptixLidarSensor"
+
+    extents: list[float | None] = []
+    fake_optix = SimpleNamespace(extent=500.0, out_of_cell=wp.array([1], dtype=wp.int32, device="cpu"))
+    monkeypatch.setattr(model, "optix_shapes", None, raising=False)
+    monkeypatch.setattr(
+        model,
+        "bvh_build_shapes",
+        lambda st, *, backend="warp", optix_extent=None, **kw: (
+            extents.append(optix_extent),
+            setattr(model, "optix_shapes", fake_optix),
+        ),
+    )
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        optix_lidar._sync_bvh(state)
+    assert extents == [500.0] and any("optix_extent" in r.message for r in caplog.records)
+
+    refits, orig_refit = [0], model.bvh_refit_shapes
+    monkeypatch.setattr(
+        model,
+        "bvh_refit_shapes",
+        lambda st, *, backend="warp": (refits.__setitem__(0, refits[0] + 1), orig_refit(st, backend=backend))[1],
+    )
+    cam = WarpCameraSensor(model, "/vehicle/body/Cam", width=8, height=6, rate=0.0)
+    lidar = WarpLidarSensor(model, p, channels=2, azimuth_steps=8, rate=0.0, acquisition_time=False)
+    cam.out.buffer, lidar.out.buffer = HostBuffer(), lidar.out._allocate()
+    t1 = SimTime(time_ns=4_000_000, step_index=1)
+    cam.sample(state, t1)
+    lidar.sample(state, t1)
+    assert refits[0] == 1
+    lidar.scan_snapshot(state)
+    assert refits[0] == 2

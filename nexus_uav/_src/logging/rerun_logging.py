@@ -677,6 +677,8 @@ class RerunRecordingSink:
             self.log_camera(
                 entity, width=w, height=h, focal_length_mm=float(metadata.get("focal_length_mm", 12.0)),
                 h_aperture_mm=float(metadata.get("h_aperture_mm", 36.0)), v_aperture_mm=metadata.get("v_aperture_mm"),
+                h_aperture_offset_mm=float(metadata.get("h_aperture_offset_mm", 0.0)),
+                v_aperture_offset_mm=float(metadata.get("v_aperture_offset_mm", 0.0)),
                 local_translation=metadata.get("local_translation"), local_quat_xyzw=metadata.get("local_quat_xyzw"),
                 source=metadata.get("source"),
             )  # fmt: skip
@@ -872,6 +874,8 @@ class RerunRecordingSink:
         focal_length_mm: float,
         h_aperture_mm: float,
         v_aperture_mm: float | None = None,
+        h_aperture_offset_mm: float = 0.0,
+        v_aperture_offset_mm: float = 0.0,
         local_translation=None,
         local_quat_xyzw=None,
         source: str | None = None,
@@ -907,10 +911,13 @@ class RerunRecordingSink:
         fx = float(width) * float(focal_length_mm) / float(h_aperture_mm)
         v_ap = float(v_aperture_mm) if v_aperture_mm else float(h_aperture_mm) * height / width
         fy = float(height) * float(focal_length_mm) / v_ap
+        cx = float(width) * (0.5 - float(h_aperture_offset_mm) / float(h_aperture_mm))
+        cy = float(height) * (0.5 + float(v_aperture_offset_mm) / v_ap)
         rr.log(
             entity,
             rr.Pinhole(
                 focal_length=[fx, fy],
+                principal_point=[cx, cy],
                 resolution=[int(width), int(height)],
                 camera_xyz=rr.ViewCoordinates.RUB,
                 image_plane_distance=0.3,

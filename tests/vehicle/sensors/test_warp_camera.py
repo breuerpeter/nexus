@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import newton
 import numpy as np
@@ -319,31 +320,6 @@ def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
         cam.on_reset(torch.tensor([0], dtype=torch.int32, device="cuda"))
         assert cam._taken == 0 and cam._start is None
 
-    # Verify backend="optix" forwards to Newton's OptiX renderer: runs live with newton[optix],
-    # or raises Newton's missing-extra RuntimeError without it (proving it never silently falls back).
-    optix_model, optix_state = _box_scene("cuda:0")
-    try:
-        optix_cam = WarpCameraSensor(
-            optix_model,
-            "/vehicle/body/FpvCam",
-            stage=stage,
-            width=64,
-            height=48,
-            rate=25.0,
-            backend="optix",
-            clear_color=(10, 20, 240),
-        )
-    except RuntimeError as exc:
-        assert "optix" in str(exc).lower()
-    else:
-        optix_frame = optix_cam.render_frame(optix_state)
-        assert int(optix_frame[24, 32, 0]) > 50
-        bq = optix_state.body_q.numpy()
-        bq[1] = (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-        optix_state.body_q.assign(bq)
-        optix_moved = optix_cam.render_frame(optix_state)
-        assert int(optix_moved[24, 32, 0]) < 50
-
     # End-to-end CUDA Sim with WarpCameraSensor renders frames without CUDA-graph capture conflicts.
     reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})
     with Sim(
@@ -363,3 +339,362 @@ def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
         and live.pixels.ndim == 3
         and live.pixels.shape[2] == 3
     )
+
+
+@pytest.mark.gpu
+def test_optix_camera_live_extent_warning_and_batched_host_stage(caplog):
+    """Live ``OptixCameraSensor`` renders at 100 m, warns on small ``optix_extent``, and batches with ``Recorder``."""
+    import logging
+
+    try:
+        import warp_optix  # noqa: F401
+    except ImportError as exc:
+        pytest.skip(f"warp_optix unavailable: {exc}")
+
+    from nexus_uav import OptixCameraSensor
+    from nexus_uav._src.core import Clock, TickEngine
+    from nexus_uav._src.recording.recorder import Recorder
+
+    p, stage = "/vehicle/body/FpvCam", _forward_camera_stage()
+    om, ost = _box_scene("cuda:0")
+    ocam = OptixCameraSensor(om, p, stage=stage, width=32, height=24, clear_color=(10, 20, 240))
+    bq = ost.body_q.numpy().copy()
+    bq[0], bq[1] = (100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), (103.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    ost.body_q.assign(bq)
+    assert int(ocam.render_frame(ost)[11, 16, 0]) > 50 and int(om.optix_shapes.out_of_cell.numpy()[0]) == 0
+
+    sm, sst = _box_scene("cuda:0")
+    scam = OptixCameraSensor(sm, p, stage=stage, width=32, height=24, optix_extent=1.0)
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        scam.render_frame(sst)
+    assert int(sm.optix_shapes.out_of_cell.numpy()[0]) == 1 and any("optix_extent" in r.message for r in caplog.records)
+
+    bm, bs = _batched_box_scene("cuda:0", num_envs=4, single_world=False)
+    bc = OptixCameraSensor(bm, p, stage=stage, num_envs=4, width=32, height=24, rate=25.0, clear_color=(10, 20, 40))
+    assert bc.device_output is True and bc.stages()[0].kind == "host" and bc.out_time is not None
+    rec = Recorder()
+    phys = _StaticBatchedPhysics(bm, bs, 4, bc._bodies.numpy().tolist())
+    eng = TickEngine(clock=Clock(0.004), physics=phys, sensors=[bc], recorder=rec, num_envs=4)
+    eng.build()
+    assert "vehicle/sensors/fpvcam/camera_rgba" not in rec.histories
+    assert "vehicle/sensors/fpvcam/camera_time" in rec.histories
+    eng.run_start()
+    eng.capture()
+    assert eng.step_once().answered
+    rgba0 = bc.out.read().view(np.uint8).reshape(4, 24, 32, 4)
+    assert int(rgba0[0, 11, 16, 0]) > 50 and int(rgba0[1, 11, 16, 1]) > 50 and int(rgba0[2, 11, 16, 2]) > 50
+    assert bc.out_time.read() == pytest.approx([0.004, 0.004, 0.004, 0.004])
+    assert eng.step_once().answered and bc.out_time.read() == pytest.approx([0.004, 0.004, 0.004, 0.004])
+    eng.reset_envs([1])
+    assert eng.step_once().answered and bc.out_time.read() == pytest.approx([0.004, 0.012, 0.004, 0.004])
+    rgba1 = bc.out.read().view(np.uint8).reshape(4, 24, 32, 4)
+    assert tuple(int(v) for v in rgba1[1, 11, 16, :3]) == (10, 20, 40) and int(rgba1[0, 11, 16, 0]) > 50
+
+
+def _batched_box_scene(device: str, *, num_envs: int = 4, single_world: bool = False):
+    """Build an ``N``-env box scene with distinct target colors per env (multi-world or single-world clones)."""
+    palette = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0, 0.0))
+    with wp.ScopedDevice(device):
+        builder, target_shapes = newton.ModelBuilder(), []
+        builder.add_ground_plane()
+        for env in range(num_envs):
+            tb = builder if single_world else newton.ModelBuilder()
+            y0, pfx = (float(env) * 8.0, f"/env_{env}") if single_world else (0.0, "")
+            b0 = tb.add_body(xform=wp.transform((0.0, y0, 1.0), wp.quat_identity()), label=f"{pfx}/vehicle/body")
+            tb.add_shape_box(b0, hx=0.05, hy=0.05, hz=0.05)
+            b1 = tb.add_body(xform=wp.transform((3.0, y0, 1.0), wp.quat_identity()), label=f"{pfx}/target")
+            si = tb.add_shape_box(b1, hx=0.5, hy=0.5, hz=0.5)
+            if not single_world:
+                builder.add_world(tb)
+                si = builder.shape_count - 1
+            target_shapes.append(si)
+        model = builder.finalize()
+        colors = model.shape_color.numpy()
+        for env, si in enumerate(target_shapes):
+            colors[si] = palette[env % len(palette)]
+        model.shape_color.assign(colors)
+        return model, model.state()
+
+
+class _StaticBatchedPhysics:
+    """Minimal multi-env physics stand-in for ``TickEngine`` camera batching tests."""
+
+    name, base_body, base_body_index = "physics", "body", 0
+
+    def __init__(self, model: Any, state: Any, num_envs: int, cam_bodies: list[int]) -> None:
+        self.model, self.state, self.num_envs, self.control = model, state, num_envs, None
+        self._cam_bodies = list(cam_bodies)
+
+    def reset(self):
+        return self.state
+
+    def on_reset(self, env_ids=None) -> None:
+        bq = self.state.body_q.numpy().copy()
+        for env in range(self.num_envs) if env_ids is None else env_ids.numpy().tolist():
+            b = self._cam_bodies[env]
+            bq[b] = (bq[b][0], bq[b][1], 1.0, 0.0, 0.0, 1.0, 0.0)
+        self.state.body_q.assign(bq)
+
+    def stages(self):
+        from nexus_uav._src.core.interfaces import Stage
+
+        return [Stage(n, "device", lambda tick: None) for n in ("clear", "step", "state")]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_camera_offsets_projection_textures_optix_subclass_and_bvh_dedup(monkeypatch, caplog):
+    """Covers aperture offsets, projection check, enable_textures, OptixCameraSensor, optix_extent, and BVH dedup."""
+    import logging
+    from types import SimpleNamespace
+
+    import nexus_uav as nx
+    from nexus_uav import BuildContext, OptixCameraSensor, Registry
+
+    p = "/vehicle/body/FpvCam"
+    assert nx.OptixCameraSensor is OptixCameraSensor and issubclass(OptixCameraSensor, WarpCameraSensor)
+    assert Registry({"NexusCameraAPI": OptixCameraSensor}).resolve("NexusCameraAPI") is OptixCameraSensor
+
+    model, state = _box_scene("cpu")
+    stage_off = _forward_camera_stage()
+    usd_cam = UsdGeom.Camera(stage_off.GetPrimAtPath(p))
+    usd_cam.GetHorizontalApertureOffsetAttr().Set(4.5)
+    usd_cam.GetVerticalApertureOffsetAttr().Set(-2.25)
+    cam_off = WarpCameraSensor(model, p, stage=stage_off, width=3, height=3)
+    exp = np.array([4.5 / 18.0, -2.25 / 18.0, -1.0], dtype=np.float32)
+    assert not cam_off.enable_textures and cam_off._rays.numpy()[1, 1, 0, 1] == pytest.approx(
+        exp / np.linalg.norm(exp), abs=1e-5
+    )
+    meta_off = cam_off.recording_metadata()
+    assert (meta_off["h_aperture_offset_mm"], meta_off["v_aperture_offset_mm"]) == pytest.approx((4.5, -2.25))
+    import rerun as rr
+
+    from nexus_uav._src.logging import rerun_logging as rl
+
+    logged: list[Any] = []
+    monkeypatch.setattr(rl.rr, "log", lambda _e, *objs, **kw: logged.extend(objs))
+    sink = object.__new__(rl.RerunRecordingSink)
+    sink._auto_blueprint, sink._frustum_logged = False, set()
+    sink._ensure_camera_frustum("sim/vehicle/sensors/fpvcam", meta_off, size=(64, 48))
+    pinhole = next(o for o in logged if isinstance(o, rr.Pinhole))
+    mat = pinhole.image_from_camera.as_arrow_array().to_pylist()[0]
+    assert (mat[6], mat[7]) == pytest.approx((64.0 * (0.5 - 4.5 / 36.0), 48.0 * (0.5 - 2.25 / 27.0)))
+
+    usd_cam.GetProjectionAttr().Set("orthographic")
+    with pytest.raises(ValueError, match="projection"):
+        WarpCameraSensor(model, p, stage=stage_off, width=16, height=12)
+    for bad in (0.0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="optix_extent"):
+            WarpCameraSensor(model, p, width=16, height=12, optix_extent=bad)  # type: ignore[arg-type]
+
+    # Unavailable OptiX backend fails explicitly rather than falling back to Warp.
+    monkeypatch.setitem(sys.modules, "warp_optix", None)
+    with pytest.raises(RuntimeError, match=r"(?i)optix"):
+        OptixCameraSensor(model, p, width=16, height=12)
+
+    init_calls: list[dict[str, Any]] = []
+    real_sc = __import__("newton.sensors", fromlist=["SensorCamera"]).SensorCamera
+
+    class _MockSC(real_sc):
+        def __init__(self, m, **kw):
+            init_calls.append(dict(kw))
+            super().__init__(m, **{**kw, "backend": "warp"})
+
+    monkeypatch.setattr("newton.sensors.SensorCamera", _MockSC)
+    stage_ok = _forward_camera_stage()
+    assert WarpCameraSensor(model, p, stage=stage_ok, width=16, height=12, enable_textures=True).enable_textures
+    assert init_calls[-1]["load_textures"] is True
+
+    ctx = BuildContext(stage=stage_ok, model=model, num_envs=1, prim_path=p, seed=0)
+    optix_cam = OptixCameraSensor.from_usd(ctx, {"width": 16, "height": 12, "rate": 25.0})
+    assert optix_cam.backend == "optix" and optix_cam.optix_extent == 500.0 and init_calls[-1]["backend"] == "optix"
+    assert optix_cam.recording_metadata()["source"] == "OptixCameraSensor"
+
+    bvh_calls: list[tuple[str, str, float | None]] = []
+    fake_optix = SimpleNamespace(extent=500.0, out_of_cell=wp.array([0], dtype=wp.int32, device="cpu"))
+    monkeypatch.setattr(model, "optix_shapes", None, raising=False)
+    monkeypatch.setattr(
+        model,
+        "bvh_build_shapes",
+        lambda st, *, backend="warp", optix_extent=None, **kw: (
+            bvh_calls.append(("build", backend, optix_extent)),
+            setattr(model, "optix_shapes", fake_optix),
+        ),
+    )
+    monkeypatch.setattr(
+        model, "bvh_refit_shapes", lambda st, *, backend="warp": bvh_calls.append(("refit", backend, None))
+    )
+    optix_cam._sync_bvh(state)
+    assert bvh_calls == [("build", "optix", 500.0)]
+    fake_optix.out_of_cell.assign(np.array([1], dtype=np.int32))
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        optix_cam._sync_bvh(state)
+        optix_cam._sync_bvh(state)
+    assert len([r for r in caplog.records if "optix_extent" in r.message]) == 1
+
+    refits, orig_refit = 0, model.bvh_refit_shapes
+
+    def _count(st, *, backend="warp"):
+        nonlocal refits
+        refits += 1
+        orig_refit(st, backend=backend)
+
+    monkeypatch.setattr(model, "bvh_refit_shapes", _count)
+    c1 = WarpCameraSensor(model, p, stage=stage_ok, width=16, height=12, rate=0.0)
+    c2 = WarpCameraSensor(model, p, stage=stage_ok, width=16, height=12, rate=0.0)
+    c1.out.buffer, c2.out.buffer = HostBuffer(), HostBuffer()
+    for t_ns, expected_refits in ((4_000_000, 1), (8_000_000, 2)):
+        c1.sample(state, SimTime(time_ns=t_ns, step_index=1))
+        c2.sample(state, SimTime(time_ns=t_ns, step_index=1))
+        assert refits == expected_refits
+    c1.on_reset()
+    c1.sample(state, SimTime(time_ns=8_000_000, step_index=2))
+    assert refits == 3
+    c1.render_frame(state)
+    c2.render_frame(state)
+    assert refits == 5
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
+def test_warp_camera_batched_tick_engine_cuda_graph_and_partial_reset(device: str, monkeypatch):
+    """N=4 batched WarpCameraSensor runs on CPU and captured CUDA graphs with Recorder, timestamps, and partial reset."""
+    from nexus_uav import Component, Registry, Signal, Stage
+    from nexus_uav._src.core import Clock, TickEngine
+    from nexus_uav._src.recording.recorder import Recorder
+    from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
+
+    p, stage = "/vehicle/body/FpvCam", _forward_camera_stage()
+    model, state = _batched_box_scene(device, num_envs=4, single_world=False)
+    with wp.ScopedDevice(device):
+        with pytest.raises(ValueError, match="device_output=False"):
+            WarpCameraSensor(model, p, stage=stage, num_envs=4, width=16, height=12, device_output=False)
+
+        cam = WarpCameraSensor(
+            model, p, stage=stage, num_envs=4, width=32, height=24, rate=25.0, clear_color=(10, 20, 40)
+        )
+        cam2 = WarpCameraSensor(model, "/vehicle/body/AuxCam", stage=stage, num_envs=4, width=16, height=12, rate=25.0)
+        assert cam.num_envs == 4 and cam.device_output and cam.stages()[0].kind == "device"
+        with pytest.raises(RuntimeError, match="device_output=False"):
+            cam.due(0)
+        assert cam.out.record is False and (cam.out.name, cam.out.type, cam.out.shape) == (
+            "camera_rgba",
+            wp.uint32,
+            (4, 24, 32),
+        )
+        assert cam.out_time is not None and (cam.out_time.name, cam.out_time.shape) == ("camera_time", (4,))
+        refits, orig_refit = [0], model.bvh_refit_shapes
+        monkeypatch.setattr(
+            model,
+            "bvh_refit_shapes",
+            lambda st, *, backend="warp": (refits.__setitem__(0, refits[0] + 1), orig_refit(st, backend=backend))[1],
+        )
+        bodies, rec = cam._bodies.numpy().tolist(), Recorder()
+        phys = _StaticBatchedPhysics(model, state, 4, bodies)
+        engine = TickEngine(clock=Clock(0.004), physics=phys, sensors=[cam, cam2], recorder=rec, num_envs=4)
+        engine.build()
+        assert "vehicle/sensors/fpvcam/camera_rgba" not in rec.histories
+        assert "vehicle/sensors/fpvcam/camera_time" in rec.histories
+        engine.run_start()
+        assert refits[0] == 1
+        engine.capture()
+        if device.startswith("cuda"):
+            assert engine.captured and engine.graphs and engine.graphs[0] is not None
+            assert refits[0] == 2  # one captured refit shared by both cameras
+            engine.capture()
+            assert refits[0] == 3  # fresh capture still records its own single refit
+
+        def _row11() -> list[tuple[int, int, int]]:
+            rgba = cam.out.read().view(np.uint8).reshape(4, 24, 32, 4)
+            return [tuple(int(v) for v in rgba[e, 11, 16, :3]) for e in range(4)]
+
+        c0 = _row11()
+        assert c0[0][0] > 50 and c0[0][1] == 0 and c0[1][1] > 50 and c0[1][0] == 0
+        assert c0[2][2] > 50 and c0[2][0] == 0 and c0[3][0] > 50 and c0[3][1] > 50 and c0[3][2] == 0
+        assert cam.out_time.read() == pytest.approx([0.0, 0.0, 0.0, 0.0])
+
+        # Direct render_frame uses a scratch buffer and leaves camera_rgba / camera_time untouched.
+        bq = state.body_q.numpy().copy()
+        bq[bodies[0]] = (0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
+        state.body_q.assign(bq)
+        assert tuple(int(v) for v in cam.render_frame(state, env=0)[11, 16]) == (10, 20, 40)
+        assert _row11() == c0 and cam.out_time.read() == pytest.approx([0.0, 0.0, 0.0, 0.0])
+        before_nondue = refits[0]
+        assert engine.step_once().answered and _row11() == c0
+        assert cam.out_time.read() == pytest.approx([0.0, 0.0, 0.0, 0.0])
+        if device == "cpu":
+            assert refits[0] == before_nondue  # eager CPU skips refit on non-due ticks
+
+        # Partial reset of env 1 re-renders env 1 and stamps camera_time[1] = 8 ms; env 0 updates at t=40 ms.
+        engine.reset_envs([1])
+        assert engine.step_once().answered and _row11() == [c0[0], (10, 20, 40), c0[2], c0[3]]
+        assert cam.out_time.read() == pytest.approx([0.0, 0.008, 0.0, 0.0])
+        for _ in range(8):
+            assert engine.step_once().answered
+        assert _row11()[0] == (10, 20, 40) and cam.out_time.read() == pytest.approx([0.04, 0.008, 0.04, 0.04])
+        hist = rec.histories["vehicle/sensors/fpvcam/camera_time"].history_arrays()["camera_time"]
+        assert hist[-1] == pytest.approx([0.04, 0.008, 0.04, 0.04])
+
+        # Full-HD N=4 camera builds under Recorder, and inject() respects record=False on defaulted device inputs.
+        if device == "cpu":
+
+            class _DefaultImgCtl(Component):
+                name = "ctl"
+
+                def __init__(self) -> None:
+                    self.img = Signal(
+                        "img", wp.uint32, shape=(4, 4, 4), default=np.zeros((4, 4, 4), np.uint32), record=False
+                    )
+                    self.controls = Signal("controls", wp.float32, shape=(4, 1))
+
+                def stages(self) -> list[Stage]:
+                    return [Stage("ctl", "device", lambda _t: None, reads=(self.img,), writes=(self.controls,))]
+
+            hd, hd_rec = WarpCameraSensor(model, p, stage=stage, num_envs=4, width=1280, height=720), Recorder()
+            hd_eng = TickEngine(
+                clock=Clock(0.004),
+                physics=phys,
+                sensors=[hd],
+                controllers=[_DefaultImgCtl()],
+                recorder=hd_rec,
+                num_envs=4,
+            )
+            hd_eng.build()
+            hd_eng.run_start()
+            hd_eng.inject("vehicle/controllers/ctl/img", "off")
+            assert "vehicle/sensors/fpvcam/camera_rgba" not in hd_rec.histories
+            assert "vehicle/controllers/ctl/img" not in hd_rec.histories and "faults/active" in hd_rec.histories
+
+        # Single-world N=4 clones build through build_sensors (no explicit num_envs) and map all views to world 0.
+        sw_model, sw_state = _batched_box_scene(device, num_envs=4, single_world=True)
+        sw_stage = _forward_camera_stage()
+        sw_prim = sw_stage.GetPrimAtPath(p)
+        sw_prim.ApplyAPI("NexusCameraAPI")
+        for attr, val in (("nexus:width", 16), ("nexus:height", 12), ("nexus:rate", 0.0)):
+            sw_prim.GetAttribute(attr).Set(val)
+        (sw_cam,) = build_sensors(
+            sensor_specs(sw_stage, Registry({"NexusCameraAPI": WarpCameraSensor})), stage=sw_stage, model=sw_model
+        )
+        assert sw_model.world_count == 1 and sw_cam.num_envs == 4 and sw_cam.device_output
+        assert sw_cam._base_world_indices.numpy().tolist() == [0, 0, 0, 0]
+        sw_cam.out.buffer = sw_cam.out._allocate()
+        sw_cam.sample(sw_state, SimTime(time_ns=0, step_index=0))
+        sw_rgba = sw_cam.out.read().view(np.uint8).reshape(4, 12, 16, 4)
+        assert int(sw_rgba[0, 5, 8, 0]) > 50 and int(sw_rgba[1, 5, 8, 1]) > 50 and int(sw_rgba[2, 5, 8, 2]) > 50
+
+        # Mixed exact + prefixed + renamed-root single-world layout discovers all 3 clones via build_sensors.
+        if device == "cpu":
+            mb = newton.ModelBuilder()
+            for root in ("/quad", "/env_1/quad", "/quad_1", "/scene", "/quad/payload"):
+                mb.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label=f"{root}/body")
+            mix_model = mb.finalize()
+            mix_stage = Usd.Stage.CreateInMemory()
+            UsdGeom.Xform.Define(mix_stage, "/quad/body")
+            mix_cam_prim = UsdGeom.Camera.Define(mix_stage, "/quad/body/FpvCam").GetPrim()
+            mix_cam_prim.ApplyAPI("NexusCameraAPI")
+            (mix_cam,) = build_sensors(
+                sensor_specs(mix_stage, Registry({"NexusCameraAPI": WarpCameraSensor})),
+                stage=mix_stage,
+                model=mix_model,
+            )
+            matched = [str(mix_model.body_label[int(b)]) for b in mix_cam._bodies.numpy()]
+            assert mix_cam.num_envs == 3 and mix_cam.device_output and matched[0] == "/quad/body"
+            assert set(matched) == {"/quad/body", "/env_1/quad/body", "/quad_1/body"}

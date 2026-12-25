@@ -1054,6 +1054,7 @@ requires-dist = [
     { name = "deprecated", marker = "extra == 'acados'" },
     { name = "docker", marker = "extra == 'px4'", specifier = ">=7.1.0" },
     { name = "matplotlib", marker = "extra == 'acados'" },
+    { name = "newton", extras = ["optix"], marker = "extra == 'optix'" },
     { name = "newton", extras = ["sim"], specifier = "==1.9.0" },
     { name = "newton-usd-schemas", specifier = ">=0.5.0" },
     { name = "nexus-uav", extras = ["px4"], marker = "extra == 'replay'" },
@@ -1079,7 +1080,7 @@ requires-dist = [
     { name = "usd-core", specifier = ">=25.8,<26.12" },
     { name = "warp-lang", specifier = ">=1.20.1,<1.21", index = "https://pypi.nvidia.com/" },
 ]
-provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "all"]
+provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "optix", "all"]
 
 [package.metadata.requires-dev]
 ci = [{ name = "evo", specifier = ">=1.36" }]
