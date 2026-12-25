@@ -952,10 +952,10 @@ def _pmsg(pid, value, ptype, *, sysid=1, compid=1):
 
 class _FakeParamSim:
     def __init__(
-        self, target=None, msgs=None, *, dt: float = 0.1, max_steps: int | None = None, ports=None, sleep_s=0.0
+        self, target=None, msgs=None, *, dt: float = 0.1, max_steps: int | None = None, ports=None, step_event=None
     ):
         self.time, self._dt, self._steps, self._max_steps = 0.0, dt, 0, max_steps
-        self._target, self._msgs, self.ports, self._sleep_s = target, msgs or {}, ports or {}, sleep_s
+        self._target, self._msgs, self.ports, self._step_event = target, msgs or {}, ports or {}, step_event
 
     def wait_until(self, predicate, sim_timeout: float) -> None:
         t0 = self.time
@@ -963,8 +963,9 @@ class _FakeParamSim:
             ran = self._max_steps is None or self._steps < self._max_steps
             if ran:
                 self._steps, self.time = self._steps + 1, self.time + self._dt
-                if self._sleep_s:
-                    time.sleep(self._sleep_s)
+                if self._step_event is not None:
+                    self._step_event.wait(0.05)
+                    self._step_event.clear()
                 if self._target is not None and self._steps in self._msgs:
                     self._target._on_msg(self._msgs[self._steps])
             if predicate():
@@ -1032,7 +1033,7 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
     p, ml, f32 = _pilot(), mavutil.mavlink, mavutil.mavlink.MAV_PARAM_TYPE_REAL32
     for name, timeout in [
         *((bad, 1.0) for bad in ("", "A" * 17, "BAD_Ä", "FOO\x00BAR", 123)),
-        *(("MIS_TAKEOFF_ALT", bad_t) for bad_t in (0.0, -1.0, math.nan, math.inf, True, None, "bad")),
+        *(("MIS_TAKEOFF_ALT", bad_t) for bad_t in (0.0, -1.0, math.nan, math.inf, True, None, "bad", 10**400)),
     ]:
         with pytest.raises(ValueError):
             p.param_get(name, sim=_FakeParamSim(), timeout=timeout)
@@ -1069,12 +1070,14 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
         p_to.param_get("LATE_PARAM", sim=_LateReplySim(), timeout=1.0)
     assert not p_to._param_waiters
 
-    # Real pump thread: connect() binds sim, and param_get skips a stale PARAM_VALUE already dequeued
-    # by recv_match (paused before _on_msg) when the read registers, waiting for the fresh reply.
+    # Real pump thread: connect() binds sim, param_get skips a stale PARAM_VALUE paused before
+    # _on_msg, and skips delayed PARAM_SET acknowledgements arriving after the waiter arms.
     inbound: queue.Queue = queue.Queue()
+    msg_done = threading.Event()
     conn = _FakeConn()
     conn.target_component = 1
     conn.close = lambda: None
+    delayed_acks: list[object] = []
 
     def recv_match(*, blocking=True, timeout=0.01):
         try:
@@ -1088,26 +1091,32 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
             inbound.put(_pmsg(b"MIS_TAKEOFF_ALT\x00", 4.5, f32))
         elif name == "FOO":
             inbound.put(_pmsg("FOO", 9.0, f32))
+        elif name == "DELAYED_PARAM":
+            for ack in delayed_acks:
+                inbound.put(ack)
+            delayed_acks.clear()
+            inbound.put(_pmsg("DELAYED_PARAM", 4.0, f32))
 
     conn.recv_match = recv_match
     conn.mav.param_request_read_send = on_read
     monkeypatch.setattr(px4mod.mavutil, "mavlink_connection", lambda *_a, **_kw: conn)
     inbound.put(_FakeMsg("HEARTBEAT", base_mode=0, custom_mode=0))
-    sim = _FakeParamSim(ports={"offboard": {"port": 14540, "system_id": 1}}, sleep_s=0.005)
-    with px4mod.OffboardClient.connect(sim, 5.0) as op:
-        assert op.param_get("MIS_TAKEOFF_ALT", timeout=2.0) == pytest.approx(4.5)
-
-        stale_paused, release_stale = threading.Event(), threading.Event()
+    sim = _FakeParamSim(ports={"offboard": {"port": 14540, "system_id": 1}}, step_event=msg_done)
+    with px4mod.OffboardClient.connect(sim, 10.0) as op:
         orig_on_msg = op._on_msg
+        stale_paused, release_stale = threading.Event(), threading.Event()
 
-        def gated_on_msg(msg):
-            if msg.get_type() == "PARAM_VALUE" and msg.param_value == 1.0:
+        def tracked_on_msg(msg):
+            if msg.get_type() == "PARAM_VALUE" and msg.param_id == "FOO" and msg.param_value == 1.0:
                 stale_paused.set()
                 release_stale.wait(2.0)
             orig_on_msg(msg)
+            msg_done.set()
 
-        op._on_msg = gated_on_msg
-        inbound.put(_pmsg("FOO", 1.0, f32))  # stale ack from an earlier param_set
+        op._on_msg = tracked_on_msg
+        assert op.param_get("MIS_TAKEOFF_ALT", timeout=10.0) == pytest.approx(4.5)
+
+        inbound.put(_pmsg("FOO", 1.0, f32))  # stale ack dequeued before param_get registers
         assert stale_paused.wait(2.0)
 
         class _ReleaseSim(_FakeParamSim):
@@ -1115,5 +1124,12 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
                 release_stale.set()
                 super().wait_until(predicate, sim_timeout)
 
-        assert op.param_get("FOO", sim=_ReleaseSim(sleep_s=0.005), timeout=2.0) == pytest.approx(9.0)
-    assert op._sim is None and not op._param_waiters
+        assert op.param_get("FOO", sim=_ReleaseSim(step_event=msg_done), timeout=10.0) == pytest.approx(9.0)
+
+        # Delayed PARAM_SET acks (2.0, then 3.0) arrive after param_get arms; only the read reply (4.0) wins.
+        op.param_set("DELAYED_PARAM", 2.0)
+        op.param_set("DELAYED_PARAM", 3.0)
+        delayed_acks.extend([_pmsg("DELAYED_PARAM", 2.0, f32), _pmsg("DELAYED_PARAM", 3.0, f32)])
+        assert op.param_get("DELAYED_PARAM", timeout=10.0) == pytest.approx(4.0)
+        assert not op._param_in_flight
+    assert op._sim is None and not op._param_waiters and not op._param_in_flight

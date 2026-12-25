@@ -122,6 +122,7 @@ class _PendingParam:
     name: str
     raw_name: bytes
     armed: bool = False
+    skip: int = 0
     reply: tuple[bytes | None, float, int] | None = None
 
 
@@ -215,6 +216,7 @@ class OffboardClient:
         self._compid = None
         self._sim: Sim | None = None
         self._param_waiters: list[_PendingParam] = []
+        self._param_in_flight: dict[str, int] = {}
         # cached telemetry: the pump thread writes it, callers read it
         self._armed = False
         self._mode = ""
@@ -338,6 +340,7 @@ class OffboardClient:
             self._reached = -1
             self._mission_current = 0
             self._param_waiters = []
+            self._param_in_flight = {}
             if not self._want_upload:
                 self._mission_items = ()
                 self._mission_ack = None
@@ -384,6 +387,7 @@ class OffboardClient:
             self._compid = None
             self._sim = None
             self._param_waiters.clear()
+            self._param_in_flight.clear()
             self._body_rates = None
             self._last_rates_sent = -math.inf
             self._rc = None
@@ -467,8 +471,11 @@ class OffboardClient:
                 return
             for waiter in unarmed:
                 if waiter in self._param_waiters and not waiter.armed:
-                    waiter.armed = True
+                    prior = self._param_in_flight.get(waiter.name, 0)
+                    waiter.skip = prior
                     self._mav.mav.param_request_read_send(self._sysid, self._compid, waiter.raw_name, -1)
+                    self._param_in_flight[waiter.name] = prior + 1
+                    waiter.armed = True
 
     def _service_requests(self, now: float, state: _RequestState) -> None:
         """Send the outstanding mode/arm commands, retrying until telemetry confirms them.
@@ -698,12 +705,21 @@ class OffboardClient:
             and msg.get_srcComponent() == (self._compid or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1)
         ):
             with self._lock:
-                if self._param_waiters:
+                if self._param_waiters or self._param_in_flight:
                     rid = msg.param_id
                     pid = (rid.decode("ascii", "ignore") if isinstance(rid, bytes) else str(rid)).split("\x00", 1)[0]
+                    in_flight = self._param_in_flight.get(pid, 0)
+                    if in_flight > 0:
+                        if in_flight == 1:
+                            del self._param_in_flight[pid]
+                        else:
+                            self._param_in_flight[pid] = in_flight - 1
                     ptype, reply = int(msg.param_type), None
                     for waiter in self._param_waiters:
                         if waiter.armed and waiter.name == pid and waiter.reply is None:
+                            if waiter.skip > 0:
+                                waiter.skip -= 1
+                                continue
                             if reply is None:
                                 raw4 = _param_value_bytes(msg) if ptype in _PARAM_INT_FORMATS else None
                                 reply = (raw4, float(msg.param_value), ptype)
@@ -979,10 +995,12 @@ class OffboardClient:
             name: Parameter name, for example ``"MIS_TAKEOFF_ALT"``.
             value: New value, sent as a float.
         """
+        key = name.split("\x00", 1)[0][:16]
         with self._lock:
             self._mav.mav.param_set_send(
                 self._sysid, self._compid, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
             )
+            self._param_in_flight[key] = self._param_in_flight.get(key, 0) + 1
 
     def param_set_int(self, name: str, value: int) -> None:
         """Set an INT32 PX4 parameter: a fire-and-forget ``PARAM_SET`` that awaits no acknowledgement.
@@ -996,10 +1014,12 @@ class OffboardClient:
             value: New value, sent as the INT32 bit pattern of the float field.
         """
         bits = struct.unpack("<f", struct.pack("<i", int(value)))[0]
+        key = name.split("\x00", 1)[0][:16]
         with self._lock:
             self._mav.mav.param_set_send(
                 self._sysid, self._compid, name.encode(), bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
             )
+            self._param_in_flight[key] = self._param_in_flight.get(key, 0) + 1
 
     def param_get(self, name: str, *, sim: Sim | None = None, timeout: float = 5.0) -> float | int:
         """Read a PX4 parameter by name, stepping ``sim`` until a fresh ``PARAM_VALUE`` arrives.
@@ -1028,7 +1048,7 @@ class OffboardClient:
             raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
         try:
             timeout_s = float(timeout)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"timeout must be a finite positive number, got {timeout!r}") from exc
         if not math.isfinite(timeout_s) or timeout_s <= 0.0:
             raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
@@ -1041,7 +1061,8 @@ class OffboardClient:
             if self._mav is None or self._sysid is None or self._compid is None:
                 raise RuntimeError("OffboardClient is not connected to PX4")
             pump_alive = self._thread is not None and self._thread.is_alive()
-            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive)
+            prior = self._param_in_flight.get(name, 0) if not pump_alive else 0
+            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive, skip=prior)
             last_sent: float | None = None if pump_alive else start_sim
             self._param_waiters.append(pending)
             if not pump_alive:
@@ -1050,6 +1071,7 @@ class OffboardClient:
                 except BaseException:
                     self._param_waiters.remove(pending)
                     raise
+                self._param_in_flight[name] = prior + 1
 
         def answered() -> bool:
             nonlocal last_sent
@@ -1070,6 +1092,7 @@ class OffboardClient:
                     last_sent = now_sim
                 elif now_sim - start_sim < timeout_s and now_sim - last_sent >= _PARAM_RETRY_SIM_S:
                     self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, -1)
+                    self._param_in_flight[name] = self._param_in_flight.get(name, 0) + 1
                     last_sent = now_sim
             return False
 
