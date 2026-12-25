@@ -58,6 +58,7 @@ def _camera_step_prep(
     bodies: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     base_world_indices: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
     mount_xform: wp.transform,
+    sim_time: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     time_ns: wp.array(dtype=wp.int64),  # ty: ignore[invalid-type-form]
     rate: wp.float64,
     disable_preserve: int,
@@ -65,6 +66,7 @@ def _camera_step_prep(
     taken: wp.array(dtype=int),  # ty: ignore[invalid-type-form]
     out_xform: wp.array(dtype=wp.transform),  # ty: ignore[invalid-type-form]
     out_world_indices: wp.array(dtype=wp.int32),  # ty: ignore[invalid-type-form]
+    out_time: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
 ):
     env = wp.tid()
     out_xform[env] = wp.transform_multiply(body_q[bodies[env]], mount_xform)
@@ -75,6 +77,7 @@ def _camera_step_prep(
             start[env] = now
         taken[env] = k + 1
         out_world_indices[env] = base_world_indices[env]
+        out_time[env] = sim_time[0]
     else:
         out_world_indices[env] = wp.int32(disable_preserve)
 
@@ -83,9 +86,9 @@ class WarpCameraSensor(Component):
     """Ray-traced camera sensor backed by Newton's ``SensorCamera`` (``warp`` or ``optix``).
 
     Emits ``uint8`` ``(height, width, 3)`` Red Green Blue (RGB) host frames on ``camera`` for single-view
-    runs (``device_output=False``), or packed ``wp.uint32`` ``(num_envs, height, width)`` device buffers on
-    ``camera_rgba`` (``device_output=True``, CUDA-graph-safe on ``backend="warp"``). Runs on CPU and CUDA
-    without ``ovrtx`` or ``ovstage``.
+    runs (``device_output=False``), or unrecorded packed ``wp.uint32`` ``(num_envs, height, width)`` device
+    buffers on ``camera_rgba`` paired with per-environment timestamps on ``camera_time`` (``device_output=True``,
+    CUDA-graph-safe on ``backend="warp"``). Runs on CPU and CUDA without ``ovrtx`` or ``ovstage``.
 
     Args:
         model: Finalized Newton model whose ``body_label`` lists vehicle rigid bodies.
@@ -165,11 +168,15 @@ class WarpCameraSensor(Component):
         self.seed = int(seed)
         self.backend: Literal["warp", "optix"] = backend
         self.name = self.path.rsplit("/", 1)[-1].lower()
+        self.time: Signal | None = Signal("time", wp.float64, shape=(1,)) if self.device_output else None
         self.time_ns: Signal | None = Signal("time_ns", wp.int64, shape=(1,)) if self.device_output else None
         self.out = (
-            Signal("camera_rgba", wp.uint32, shape=(self.num_envs, self.height, self.width))
+            Signal("camera_rgba", wp.uint32, shape=(self.num_envs, self.height, self.width), record=False)
             if self.device_output
             else Signal("camera", Image)
+        )
+        self.out_time: Signal | None = (
+            Signal("camera_time", wp.float64, shape=(self.num_envs,)) if self.device_output else None
         )
 
         self._local = None
@@ -262,6 +269,7 @@ class WarpCameraSensor(Component):
         self._base_world_indices = wp.array(world_indices, dtype=wp.int32, device=model.device)
         self._active_world_indices = wp.array(world_indices, dtype=wp.int32, device=model.device)
         self._cam_xform = wp.zeros(self.num_envs, dtype=wp.transformf, device=model.device)
+        self._snap_xform: wp.array | None = None
         self._color: wp.array | None = (
             None if self.device_output else self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
         )
@@ -270,7 +278,9 @@ class WarpCameraSensor(Component):
         if self.device_output:
             self._start_dev = wp.zeros(self.num_envs, dtype=wp.int64, device=model.device)
             self._taken_dev = wp.zeros(self.num_envs, dtype=int, device=model.device)
+            self._scratch_time = wp.zeros(1, dtype=wp.float64, device=model.device)
             self._scratch_time_ns = wp.zeros(1, dtype=wp.int64, device=model.device)
+            self._scratch_out_time = wp.zeros(self.num_envs, dtype=wp.float64, device=model.device)
             if (
                 self.backend == "warp"
                 and wp.get_device(model.device).is_cuda
@@ -282,16 +292,18 @@ class WarpCameraSensor(Component):
             f"sensors/{self.name} (envs={self.num_envs}, body[0]={self.body})"
         )
 
-    def _launch_step_prep(self, body_q: Any, time_ns_buf: Any, start: Any, taken: Any) -> None:
+    def _launch_step_prep(
+        self, body_q: Any, time_buf: Any, time_ns_buf: Any, start: Any, taken: Any, out_time: Any
+    ) -> None:
         inputs = [
             body_q, self._bodies, self._base_world_indices, self._mount_xform,
-            time_ns_buf, wp.float64(self.rate), self._disable_preserve, start, taken,
+            time_buf, time_ns_buf, wp.float64(self.rate), self._disable_preserve, start, taken,
         ]  # fmt: skip
         wp.launch(
             _camera_step_prep,
             dim=self.num_envs,
             inputs=inputs,
-            outputs=[self._cam_xform, self._active_world_indices],
+            outputs=[self._cam_xform, self._active_world_indices, out_time],
             device=self.model.device,
         )
 
@@ -301,9 +313,11 @@ class WarpCameraSensor(Component):
         warm_color = self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
         self._launch_step_prep(
             st.body_q,
+            self._scratch_time,
             self._scratch_time_ns,
             wp.zeros(self.num_envs, dtype=wp.int64, device=dev),
             wp.zeros(self.num_envs, dtype=int, device=dev),
+            self._scratch_out_time,
         )
         self._sync_bvh(st)
         self._renderer.update(
@@ -347,26 +361,28 @@ class WarpCameraSensor(Component):
         self._taken += 1
         return True
 
-    def _color_buffer(self) -> wp.array:
-        if self.device_output and self.out.buffer is not None:
-            return self.out.buffer
+    def _scratch_color_buffer(self) -> wp.array:
         if self._color is None:
             self._color = self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
         return self._color
 
     def _render_rgb(self, state: Any, *, time_ns: int | None = None, env: int | None = None) -> np.ndarray:
         self._sync_bvh(state, time_ns=time_ns)
+        if self.device_output:
+            if self._snap_xform is None:
+                self._snap_xform = wp.zeros(self.num_envs, dtype=wp.transformf, device=self.model.device)
+            xform_buf = self._snap_xform
+        else:
+            xform_buf = self._cam_xform
         wp.launch(
             _camera_world_xform,
             dim=self.num_envs,
             inputs=[state.body_q, self._bodies, self._mount_xform],
-            outputs=[self._cam_xform],
+            outputs=[xform_buf],
             device=self.model.device,
         )
-        color = self._color_buffer()
-        self._renderer.update(
-            state, self._cam_xform, self._rays, color_image=color, world_indices=self._base_world_indices
-        )
+        color = self._scratch_color_buffer()
+        self._renderer.update(state, xform_buf, self._rays, color_image=color, world_indices=self._base_world_indices)
         rgba = color.numpy().view(np.uint8).reshape(self.num_envs, self.height, self.width, 4)
         if env is not None:
             if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < self.num_envs):
@@ -389,6 +405,8 @@ class WarpCameraSensor(Component):
             "focal_length_mm": self._focal_mm,
             "h_aperture_mm": self._h_aperture_mm,
             "v_aperture_mm": self._v_aperture_mm,
+            "h_aperture_offset_mm": self._h_offset_mm,
+            "v_aperture_offset_mm": self._v_offset_mm,
             "defer_frustum": False,
         }
         if self._local is not None:
@@ -402,11 +420,15 @@ class WarpCameraSensor(Component):
         """Return the camera stage: device stage for batched Warp output, host stage otherwise."""
         if not self.device_output:
             return [Stage(self.name, "host", lambda tick: self.sample(tick.state, tick.t), writes=(self.out,))]
-        assert self.time_ns is not None
+        assert self.time is not None and self.time_ns is not None and self.out_time is not None
         kind: Literal["device", "host"] = "device" if self.backend == "warp" else "host"
         return [
             Stage(
-                self.name, kind, lambda tick: self.sample(tick.state, tick.t), reads=(self.time_ns,), writes=(self.out,)
+                self.name,
+                kind,
+                lambda tick: self.sample(tick.state, tick.t),
+                reads=(self.time, self.time_ns),
+                writes=(self.out, self.out_time),
             )
         ]
 
@@ -417,15 +439,24 @@ class WarpCameraSensor(Component):
             if self.due(now_ns):
                 self.out.write(Image(float(t.sim_time), self._render_rgb(state, time_ns=now_ns)))
             return
+        time_buf = self.time.buffer if (self.time is not None and self.time.buffer is not None) else None
+        if time_buf is None:
+            self._scratch_time.assign(np.array([float(t.sim_time)], dtype=np.float64))
+            time_buf = self._scratch_time
         time_ns_buf = self.time_ns.buffer if (self.time_ns is not None and self.time_ns.buffer is not None) else None
         if time_ns_buf is None:
             self._scratch_time_ns.assign(np.array([now_ns], dtype=np.int64))
             time_ns_buf = self._scratch_time_ns
-        self._launch_step_prep(state.body_q, time_ns_buf, self._start_dev, self._taken_dev)
+        out_time_buf = (
+            self.out_time.buffer
+            if (self.out_time is not None and self.out_time.buffer is not None)
+            else self._scratch_out_time
+        )
+        self._launch_step_prep(state.body_q, time_buf, time_ns_buf, self._start_dev, self._taken_dev, out_time_buf)
         if self.backend == "optix" and not np.any(self._active_world_indices.numpy() >= 0):
             return
         self._sync_bvh(state, time_ns=now_ns)
-        buf = self._color_buffer()
+        buf = self.out.buffer if self.out.buffer is not None else self._scratch_color_buffer()
         self._renderer.update(
             state, self._cam_xform, self._rays, color_image=buf, world_indices=self._active_world_indices
         )

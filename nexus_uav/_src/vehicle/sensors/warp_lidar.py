@@ -276,7 +276,7 @@ class WarpLidarSensor(Component):
         from newton.sensors import SensorCamera
 
         if model is None:
-            raise ValueError(f"{path}: WarpLidarSensor requires a finalized Newton model")
+            raise ValueError(f"{path}: {type(self).__name__} requires a finalized Newton model")
         self.path = str(path)
         self._local = None
         self._mount_xform = wp.transform_identity()
@@ -418,7 +418,7 @@ class WarpLidarSensor(Component):
         self._snap_start_ns: int | None = None
         self._snap_taken = 0
         logger.info(
-            f"WarpLidarSensor({backend}): {self.path} {self.channels}x{self.azimuth_steps} "
+            f"{type(self).__name__}({backend}): {self.path} {self.channels}x{self.azimuth_steps} "
             f"@{self.rate:.0f}Hz -> sensors/{self.name} (body[{self.body}])"
         )
 

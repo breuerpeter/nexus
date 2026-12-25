@@ -429,20 +429,24 @@ def test_warp_lidar_cuda_rolling_sweep_bvh_refit_and_no_ovrtx() -> None:
         assert lidar._sweep_origin_ns is not None
         lidar.on_reset(wp.array([0], dtype=wp.int32, device="cuda:0"))
         assert lidar._sweep_origin_ns is None and lidar._total_col == 0 and lidar.out.read() is None
-        # OptixLidarSensor forwards to Newton's OptiX renderer (runs live when OptiX loads, else raises).
-        optix_model, optix_state = _wall_model_and_state()
-        try:
-            optix_lidar = nx.OptixLidarSensor(
-                optix_model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16
-            )
-        except RuntimeError as exc:
-            assert "optix" in str(exc).lower()
-        else:
-            assert len(optix_lidar.scan_snapshot(optix_state)) > 0
     if not had_ovrtx:
         assert "ovrtx" not in sys.modules
     if not had_ovstage:
         assert "ovstage" not in sys.modules
+
+
+@pytest.mark.gpu
+def test_optix_lidar_live_hits() -> None:
+    """Live ``OptixLidarSensor`` traces real hits against the wall model on CUDA."""
+    try:
+        import warp_optix  # noqa: F401
+    except ImportError as exc:
+        pytest.skip(f"warp_optix unavailable: {exc}")
+    with wp.ScopedDevice("cuda:0"):
+        model, state = _wall_model_and_state()
+        lidar = nx.OptixLidarSensor(model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16)
+        pts = lidar.scan_snapshot(state)
+    assert len(pts) > 0 and np.any(np.isclose(pts[:, 0], 4.9, atol=5e-2))
 
 
 _SIM_CPU_WARP_LIDAR = """
@@ -687,7 +691,12 @@ def test_optix_lidar_subclass_extent_and_bvh_dedup(monkeypatch, caplog) -> None:
     p = "/vehicle/body/Lidar"
     assert nx.OptixLidarSensor is OptixLidarSensor and issubclass(OptixLidarSensor, WarpLidarSensor)
     assert Registry({"NexusLidarAPI": OptixLidarSensor}).resolve("NexusLidarAPI") is OptixLidarSensor
+    with pytest.raises(ValueError, match="OptixLidarSensor"):
+        OptixLidarSensor(None, p)
     model, state = _wall_model_and_state()
+    monkeypatch.setitem(sys.modules, "warp_optix", None)
+    with pytest.raises(RuntimeError, match=r"(?i)optix"):
+        OptixLidarSensor(model, p, channels=2, azimuth_steps=8)
     for bad in (0.0, -1.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="optix_extent"):
             WarpLidarSensor(model, p, channels=2, azimuth_steps=8, optix_extent=bad)  # type: ignore[arg-type]

@@ -230,7 +230,7 @@ class TickEngine:
                 self.signals[full] = signal
                 if bound.component is not self.physics and bound.role != "clock":
                     self._signal_writers[full] = bound.stage
-                if signal.device and self.recorder is not None:
+                if signal.device and signal.record and self.recorder is not None:
                     self.recorder.tap(path, signal, source=type(bound.component).__name__)
                 elif not signal.device and signal.type in (Image, PointCloud):
                     self._frame_signals.append((bound.component, full, signal))
