@@ -103,7 +103,10 @@ def _asset_label(ref: AssetRef) -> str:
     """Short human-readable name for a catalog asset ref: its filename, else its URL basename."""
     if ref.filename:
         return ref.filename
-    path = urllib.parse.urlparse(ref.url).path
+    try:
+        path = urllib.parse.urlparse(ref.url).path
+    except ValueError:
+        return ref.url
     name = pathlib.PurePosixPath(urllib.parse.unquote(path)).name
     return name or ref.url
 
@@ -149,7 +152,7 @@ def _list(args: argparse.Namespace) -> None:
     from nexus_uav._src.config.catalog import CatalogError, load_catalog
 
     try:
-        catalog = load_catalog(args.catalog)
+        catalog = load_catalog(args.catalog, load_credentials=False)
     except (CatalogError, OSError, UnicodeDecodeError, ValidationError, yaml.YAMLError) as exc:
         raise SystemExit(f"nexus: {exc}") from None
     print(format_catalog(catalog))

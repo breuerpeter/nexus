@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -165,13 +166,37 @@ def test_list_performs_zero_network_or_s3_fetches(tmp_path, monkeypatch, capsys,
 
     cli.main()
     out = capsys.readouterr().out
+    assert "private_drones" not in sys.modules
     assert "s3_quad" in out
     assert "s3_cam" in out
     assert "base: s3_quad  layers: s3_camera.usdz" in out
 
 
-def test_list_imports_no_heavy_or_optional_packages(tmp_path):
-    """Running ``nexus list`` in a fresh interpreter imports none of the physics or optional extra stacks."""
+def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
+    """``nexus list`` imports no heavy stacks and skips ``__init__.py`` for installed catalog packages."""
+    site = tmp_path / "site-packages"
+    pkg = site / "heavy_drones"
+    sub = pkg / "nested"
+    sub.mkdir(parents=True)
+    (pkg / "__init__.py").write_text('raise AssertionError("parent __init__.py must not run during nexus list")\n')
+    (pkg / "nexus.catalog.yaml").write_text(
+        'vehicles:\n  heavy_quad:\n    usd: { url: "file:///heavy/quad.usda", sha256: "1111" }\n'
+    )
+    (sub / "__init__.py").write_text('raise AssertionError("subpackage __init__.py must not run during nexus list")\n')
+    (sub / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  nested_cam:\n"
+        "    base: heavy_quad\n"
+        "    layers:\n"
+        '      - { url: "file:///heavy/cam.usda", sha256: "2222" }\n'
+    )
+    info = site / "heavy_drones-0.1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: heavy-drones\nVersion: 0.1\n")
+    (info / "entry_points.txt").write_text(
+        "[nexus.catalog]\nheavy = heavy_drones\nheavy_nested = heavy_drones.nested\n"
+    )
+
     script = (
         "import json, sys\n"
         "blocked = ('newton', 'warp', 'numpy', 'scipy', 'pymavlink', 'docker', 'rerun', 'ulog_rrd', "
@@ -181,21 +206,49 @@ def test_list_imports_no_heavy_or_optional_packages(tmp_path):
         "from nexus_uav._src.cli.main import main\n"
         "main(['list'])\n"
         "loaded = [name for name in blocked if sys.modules.get(name) is not None]\n"
+        "pkg_loaded = [name for name in ('heavy_drones', 'heavy_drones.nested') if name in sys.modules]\n"
         "print('LOADED:' + json.dumps(loaded))\n"
+        "print('PKG_LOADED:' + json.dumps(pkg_loaded))\n"
     )
     work = tmp_path / "fresh"
     work.mkdir()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{site}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(site)
     proc = subprocess.run(
         [sys.executable, "-c", script],
         cwd=work,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "Vehicles:" in proc.stdout
-    assert "Scenes:" in proc.stdout
+    assert "heavy_quad" in proc.stdout
+    assert "nested_cam" in proc.stdout
+    assert "base: heavy_quad  layers: cam.usda" in proc.stdout
     assert "LOADED:[]" in proc.stdout
+    assert "PKG_LOADED:[]" in proc.stdout
+
+
+def test_list_handles_malformed_asset_url_without_traceback(tmp_path, monkeypatch, capsys):
+    """A malformed URL falls back to the raw URL string so listing completes cleanly."""
+    _empty_dir(tmp_path, monkeypatch)
+    catalog = tmp_path / "malformed_url.yaml"
+    catalog.write_text(
+        "vehicles:\n"
+        "  bad_url_quad:\n"
+        '    usd: { url: "https://[::1/quad.usdz", sha256: "aaaa" }\n'
+        "  good_quad:\n"
+        '    usd: { url: "file:///tmp/good_quad.usda", sha256: "bbbb" }\n'
+    )
+    monkeypatch.setattr("sys.argv", ["nexus", "list", "--catalog", str(catalog)])
+
+    cli.main()
+    out = capsys.readouterr().out
+    assert "bad_url_quad" in out
+    assert "usd: https://[::1/quad.usdz" in out
+    assert "good_quad" in out
+    assert "usd: good_quad.usda" in out
 
 
 def test_list_help_and_invalid_flags(tmp_path, monkeypatch, capsys):
