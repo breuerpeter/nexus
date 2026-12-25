@@ -117,7 +117,7 @@ _PARAM_INT_FORMATS = {
 _PARAM_FLOAT_TYPES = frozenset({mavutil.mavlink.MAV_PARAM_TYPE_REAL32, mavutil.mavlink.MAV_PARAM_TYPE_REAL64})
 
 
-@dataclass
+@dataclass(eq=False)
 class _PendingParam:
     name: str
     raw_name: bytes
@@ -1043,7 +1043,9 @@ class OffboardClient:
         with self._lock:
             if self._mav is None or self._sysid is None or self._compid is None:
                 raise RuntimeError("OffboardClient is not connected to PX4")
-            pump_alive = self._thread is not None and self._thread.is_alive()
+            if self._thread is not None and not self._thread.is_alive():
+                raise RuntimeError(f"OffboardClient pump stopped before reading parameter {name!r}")
+            pump_alive = self._thread is not None
             pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive)
             last_sent: float | None = None if pump_alive else start_sim
             self._param_waiters.append(pending)

@@ -108,14 +108,16 @@ def test_offboard_param_get_reads_float_int_and_rejects_unknown_on_px4(px4_vehic
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 10.0) as op:
             prflt = op.param_get("COM_DISARM_PRFLT")
-            rc_mode = op.param_get("COM_RC_IN_MODE")
+            rotors = op.param_get("CA_ROTOR_COUNT")
             missing_err = _raised(lambda: op.param_get("NO_SUCH_PARAM", timeout=1.0))
 
-    assert (type(prflt), prflt, type(rc_mode), isinstance(missing_err, TimeoutError)) == (float, 10.0, int, True), (
-        prflt,
-        rc_mode,
-        missing_err,
-    )
+    assert (type(prflt), prflt, type(rotors), rotors, isinstance(missing_err, TimeoutError)) == (
+        float,
+        10.0,
+        int,
+        4,
+        True,
+    ), (prflt, rotors, missing_err)
 
 
 def _free_udp_port() -> int:

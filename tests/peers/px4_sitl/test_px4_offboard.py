@@ -1042,6 +1042,14 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
         p.param_get("MIS_TAKEOFF_ALT", timeout=1.0)
     with pytest.raises(RuntimeError, match="connected"):
         px4mod.OffboardClient().param_get("MIS_TAKEOFF_ALT", sim=_FakeParamSim(), timeout=1.0)
+    dead_pump = _pilot()
+    dead_pump._thread = threading.Thread(target=lambda: None)
+    dead_pump._thread.start()
+    dead_pump._thread.join()
+    dead_sim = _FakeParamSim()
+    with pytest.raises(RuntimeError, match="pump"):
+        dead_pump.param_get("MIS_TAKEOFF_ALT", sim=dead_sim, timeout=1.0)
+    assert dead_sim.time == 0.0 and not dead_pump._mav.mav.calls
     with pytest.raises(ValueError, match="WIDE_INT"):
         p.param_get("WIDE_INT", sim=_FakeParamSim(p, {1: _pmsg("WIDE_INT", 0.0, ml.MAV_PARAM_TYPE_INT64)}), timeout=1.0)
 
@@ -1082,14 +1090,22 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
     assert recovered == pytest.approx(30.0)
     assert [a for c, a in p_rec._mav.mav.calls if c == "param_request_read"] == [(1, 1, b"RTL_RETURN_ALT", -1)]
 
-    # Real pump thread: connect() binds sim, and param_get skips a stale PARAM_VALUE paused before _on_msg.
+    # Real pump thread: connect() binds sim, skips a stale PARAM_VALUE paused before _on_msg,
+    # and uses waiter identity when an immediate same-name retry replaces a waiter during drain.
     inbound: queue.Queue = queue.Queue()
     msg_done = threading.Event()
+    drain_paused, release_drain = threading.Event(), threading.Event()
+    pause_next_drain = [False]
     conn = _FakeConn()
     conn.target_component = 1
     conn.close = lambda: None
+    retry_reads = [0]
 
     def recv_match(*, blocking=True, timeout=0.01):
+        if not blocking and pause_next_drain[0]:
+            pause_next_drain[0] = False
+            drain_paused.set()
+            release_drain.wait(2.0)
         try:
             return inbound.get(block=blocking, timeout=timeout) if blocking else inbound.get_nowait()
         except queue.Empty:
@@ -1101,6 +1117,10 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
             inbound.put(_pmsg(b"MIS_TAKEOFF_ALT\x00", 4.5, f32))
         elif name == "FOO":
             inbound.put(_pmsg("FOO", 9.0, f32))
+        elif name == "RETRY_KEY":
+            retry_reads[0] += 1
+            if retry_reads[0] == 1:
+                inbound.put(_pmsg("RETRY_KEY", 6.5, f32))
 
     conn.recv_match = recv_match
     conn.mav.param_request_read_send = on_read
@@ -1130,4 +1150,27 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
                 super().wait_until(predicate, sim_timeout)
 
         assert op.param_get("FOO", sim=_ReleaseSim(step_event=msg_done), timeout=10.0) == pytest.approx(9.0)
+
+        # Timeout while the pump pauses in drain, then immediately retry the same name: identity
+        # membership prevents the expired waiter from stealing the replacement's single reply.
+        pause_next_drain[0] = True
+
+        class _DrainTimeoutSim:
+            time = 0.0
+
+            def wait_until(self, _predicate, sim_timeout: float) -> None:
+                assert drain_paused.wait(2.0)
+                self.time += sim_timeout
+                raise TimeoutError("timed out")
+
+        with pytest.raises(TimeoutError, match="RETRY_KEY"):
+            op.param_get("RETRY_KEY", sim=_DrainTimeoutSim(), timeout=0.1)
+
+        class _ReleaseDrainSim(_FakeParamSim):
+            def wait_until(self, predicate, sim_timeout: float) -> None:
+                release_drain.set()
+                super().wait_until(predicate, sim_timeout)
+
+        assert op.param_get("RETRY_KEY", sim=_ReleaseDrainSim(step_event=msg_done), timeout=10.0) == pytest.approx(6.5)
+        assert retry_reads[0] == 1
     assert op._sim is None and not op._param_waiters
