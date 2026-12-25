@@ -13,6 +13,7 @@ import math
 import struct
 import time
 
+import numpy as np
 import pytest
 
 from nexus_uav._src.peers.px4_sitl import offboard as px4mod
@@ -1174,3 +1175,108 @@ def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
         assert op.param_get("RETRY_KEY", sim=_ReleaseDrainSim(step_event=msg_done), timeout=10.0) == pytest.approx(6.5)
         assert retry_reads[0] == 1
     assert op._sim is None and not op._param_waiters
+
+
+def test_offboard_connect_uses_sim_wait_timeout_by_default_and_honors_override(monkeypatch):
+    """``OffboardClient.connect(sim)`` defaults to ``sim.wait_timeout``, honors overrides, and validates early."""
+    import queue
+
+    from nexus_uav._src.core.errors import RunError
+
+    opened = [0]
+
+    def make_conn(heartbeat: bool):
+        inbound: queue.Queue = queue.Queue()
+        if heartbeat:
+            inbound.put(_FakeMsg("HEARTBEAT", base_mode=0, custom_mode=0))
+        conn = _FakeConn()
+        conn.target_component = 1
+        conn.close = lambda: None
+
+        def recv_match(*, blocking=True, timeout=0.01):
+            try:
+                return inbound.get(block=blocking, timeout=timeout) if blocking else inbound.get_nowait()
+            except queue.Empty:
+                return None
+
+        conn.recv_match = recv_match
+        return conn
+
+    class _ConnectSim(_FakeParamSim):
+        def __init__(self, *, wait_timeout: float = 0.4, dt: float = 0.1):
+            super().__init__(dt=dt, ports={"offboard": {"port": 14540, "system_id": 1}})
+            self.wait_timeout = wait_timeout
+            self.seen_timeouts: list[float] = []
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            self.seen_timeouts.append(sim_timeout)
+            super().wait_until(predicate, sim_timeout)
+
+    def open_fake(heartbeat: bool):
+        def _factory(*_a, **_kw):
+            opened[0] += 1
+            return make_conn(heartbeat)
+
+        return _factory
+
+    # Omitting timeout uses sim.wait_timeout on success and on timeout RunError.
+    monkeypatch.setattr(px4mod.mavutil, "mavlink_connection", open_fake(heartbeat=True))
+    sim_ok = _ConnectSim(wait_timeout=0.6)
+    with px4mod.OffboardClient.connect(sim_ok) as op:
+        assert op.connected
+    assert sim_ok.seen_timeouts == [0.6]
+
+    monkeypatch.setattr(px4mod.mavutil, "mavlink_connection", open_fake(heartbeat=False))
+    sim_default_to = _ConnectSim(wait_timeout=0.3)
+    with pytest.raises(RunError, match=r"UDP port 14540, within 0\.3s of sim time"):
+        px4mod.OffboardClient.connect(sim_default_to)
+    assert sim_default_to.seen_timeouts == [0.3]
+
+    # Explicit timeout overrides sim.wait_timeout.
+    sim_override = _ConnectSim(wait_timeout=10.0)
+    with pytest.raises(RunError, match=r"UDP port 14540, within 0\.2s of sim time"):
+        px4mod.OffboardClient.connect(sim_override, 0.2)
+    assert sim_override.seen_timeouts == [0.2]
+
+    # Explicit timeout also works with a duck-typed sim lacking wait_timeout.
+    sim_plain = _FakeParamSim(dt=0.1, ports={"offboard": {"port": 14540, "system_id": 1}})
+    with pytest.raises(RunError, match=r"UDP port 14540, within 0\.2s of sim time"):
+        px4mod.OffboardClient.connect(sim_plain, timeout=0.2)
+
+    # Invalid explicit timeout or sim.wait_timeout fails fast before opening a socket or starting the pump thread.
+    before_open = opened[0]
+    for bad in (0, 0.0, -1.0, math.nan, math.inf, -math.inf, True, False, np.bool_(True), "1.0", 10**400):
+        with pytest.raises(ValueError, match="timeout"):
+            px4mod.OffboardClient.connect(sim_ok, timeout=bad)
+    with pytest.raises(ValueError, match="wait_timeout"):
+        px4mod.OffboardClient.connect(_ConnectSim(wait_timeout=-1.0))
+    assert opened[0] == before_open
+
+    # End-to-end with a real Sim handle: OffboardClient.connect(sim) inherits Sim.wait_timeout.
+    from types import SimpleNamespace
+
+    from nexus_uav._src.api.sim import Sim
+
+    class _LoopWithOffboard:
+        def __init__(self) -> None:
+            self.steps = 0
+            self.recorder = None
+            self.guidances: list[object] = []
+            self.ports = {"offboard": {"port": 14540, "system_id": 1}}
+            self.clock = SimpleNamespace(now=lambda: SimpleNamespace(sim_time=self.steps * 0.25))
+
+        def step(self) -> bool:
+            self.steps += 1
+            return True
+
+        def stop(self) -> None:
+            pass
+
+        def close(self, *, suppress_sink_errors: bool = False) -> None:
+            del suppress_sink_errors
+
+    loop = _LoopWithOffboard()
+    with Sim._from_loop(loop, wait_timeout=0.75) as real_sim:
+        with pytest.raises(RunError, match=r"UDP port 14540, within 0\.75s of sim time"):
+            px4mod.OffboardClient.connect(real_sim)
+    assert loop.steps == 3

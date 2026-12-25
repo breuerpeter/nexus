@@ -11,6 +11,8 @@ component's or the plant's, by indexing the run with the history's path: ``sim["
 from __future__ import annotations
 
 import argparse
+import math
+import numbers
 import os
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -31,6 +33,22 @@ if TYPE_CHECKING:
     from nexus_uav._src.core import Loop
     from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.core.sink import RecordingSink
+
+
+_DEFAULT_WAIT_TIMEOUT: float = 30.0
+
+
+def _check_timeout(value: float, name: str) -> float:
+    """Return ``value`` as a finite positive ``float``, raising ``ValueError`` otherwise."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}") from exc
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return seconds
 
 
 def _wait_label(predicate: Callable[[], bool], what: str | None) -> str | None:
@@ -104,8 +122,13 @@ class Sim:
             as a real vehicle does across a reboot: PX4 boots with the parameters and the mission an earlier
             run on the same airframe and instance stored. ``True`` empties each store first; ``None`` takes
             ``$NEXUS_CLEAN``, where ``1`` means clean, and else keeps the store.
+        wait_timeout: Default sim-time budget in seconds for :meth:`wait_until` and for clients
+            that wait on this run when a call omits its timeout. Must be a finite positive number;
+            defaults to ``30.0``.
 
     Raises:
+        ValueError: ``wait_timeout`` isn't a finite positive number, or ``sink``, ``log``, and
+            ``view`` conflict.
         FileExistsError: On entry, ``run_dir`` holds files already; raised before any peer starts.
 
     Example:
@@ -137,7 +160,9 @@ class Sim:
         registry: Registry | None = None,
         run_dir: str | os.PathLike | None = None,
         clean: bool | None = None,
+        wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
     ):
+        self._wait_timeout = _check_timeout(wait_timeout, "wait_timeout")
         self._registry = registry  # the registry the build resolves each schema with, or None for the default
         self._sink = sink
         self._launch = LaunchConfig()
@@ -188,6 +213,7 @@ class Sim:
         orch: Loop,
         *,
         guidance: object | None = None,
+        wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
     ) -> Sim:
         """Host a self-assembled :class:`~nexus_uav._src.core.Loop`: the examples' entry.
 
@@ -204,11 +230,15 @@ class Sim:
                 ``MissionGuidance(reached_m=0.3)``. Its stage runs each tick before the controller's
                 and writes the setpoint the controller reads. ``None`` flies the controller to the
                 setpoint's default. The flight keeps the object it built and sets the mission on it.
+            wait_timeout: Default sim-time budget in seconds for :meth:`wait_until` and clients
+                taking this run; defaults to ``30.0``.
 
         Returns:
             The ``Sim`` handle: use as a context manager, then ``sim.run()``.
         """
+        timeout = _check_timeout(wait_timeout, "wait_timeout")
         sim = cls.__new__(cls)
+        sim._wait_timeout = timeout
         sim._launch = None
         sim._sink = None
         sim._cache_dir = None
@@ -514,11 +544,16 @@ class Sim:
         """
         return self._orch.physics.base_body
 
+    @property
+    def wait_timeout(self) -> float:
+        """Default sim-time timeout in seconds for :meth:`wait_until` and clients taking this run."""
+        return self._wait_timeout
+
     # -- sim-time waits, robust to the sim's real-time factor --
     def wait_until(
         self,
         predicate: Callable[[], bool],
-        sim_timeout: float,
+        sim_timeout: float | None = None,
         what: str | None = None,
     ) -> None:
         """Step the sim until ``predicate()`` is true, or ``sim_timeout`` sim seconds elapse.
@@ -530,17 +565,19 @@ class Sim:
         Args:
             predicate: Zero-arg callable evaluated after each control tick.
             sim_timeout: Budget in sim seconds, measured by advance of the sim clock, the lockstep,
-                before giving up.
+                before giving up. ``None`` uses :attr:`wait_timeout`.
             what: Optional short description of the condition for the ``TimeoutError`` message.
                 When omitted or blank, the message names ``predicate`` by its qualified name when
                 it has one (ignoring lambdas), or falls back to the default wording.
 
         Raises:
+            ValueError: Explicit ``sim_timeout`` isn't a finite positive number.
             TimeoutError: ``sim_timeout`` sim seconds elapsed without the predicate becoming
                 true, or the run ended first: mission complete or ``max_steps``. The message names
                 ``what``, the predicate's qualified name, or the default condition wording.
             RunError: The run lost a peer before the predicate became true; the message names it.
         """
+        budget = self._wait_timeout if sim_timeout is None else _check_timeout(sim_timeout, "sim_timeout")
         t0 = self.time
         while True:
             ran = self.step()
@@ -549,11 +586,11 @@ class Sim:
             if not ran:
                 label = _wait_label(predicate, what)
                 raise TimeoutError(f"the run ended before {label or 'the condition'} was met")
-            if self.time - t0 >= sim_timeout:
+            if self.time - t0 >= budget:
                 label = _wait_label(predicate, what)
                 if label is not None:
-                    raise TimeoutError(f"{label} not met within {sim_timeout} s of sim time")
-                raise TimeoutError(f"condition not met within {sim_timeout}s sim-time")
+                    raise TimeoutError(f"{label} not met within {budget} s of sim time")
+                raise TimeoutError(f"condition not met within {budget}s sim-time")
 
     def sleep(self, sim_seconds: float) -> None:
         """Step the sim until ``sim_seconds`` of sim time elapse, not wall-clock.

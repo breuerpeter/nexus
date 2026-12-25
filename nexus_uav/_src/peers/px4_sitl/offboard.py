@@ -23,6 +23,7 @@ sim's clock. The public import is ``nexus_uav.px4``.
 from __future__ import annotations
 
 import math
+import numbers
 import os
 import struct
 import threading
@@ -148,6 +149,19 @@ _NEUTRAL_RC = {"roll": 0.0, "pitch": 0.0, "throttle": 0.5, "yaw": 0.0}
 _GESTURE_RC = {"roll": 0.0, "pitch": 0.0, "throttle": 0.0, "yaw": 1.0}  # throttle down + yaw full right
 
 
+def _check_timeout(value: float, name: str = "timeout") -> float:
+    """Return ``value`` as a finite positive ``float``, raising ``ValueError`` otherwise."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}") from exc
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return seconds
+
+
 def _wrap_pi(angle: float) -> float:
     """Wrap an angle to [-pi, pi), so a heading error never reads as most of a turn."""
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
@@ -264,7 +278,7 @@ class OffboardClient:
 
     # ---- lifecycle ----
     @classmethod
-    def connect(cls, sim: Sim, timeout: float) -> OffboardClient:
+    def connect(cls, sim: Sim, timeout: float | None = None) -> OffboardClient:
         """Open a client on the run's offboard link and wait for PX4's heartbeat, stepping the sim.
 
         The client listens on the address the run's port map names, ``sim.ports["offboard"]``, and
@@ -273,31 +287,36 @@ class OffboardClient:
         and entering it as a context manager closes it on the way out::
 
             sim.start()
-            with OffboardClient.connect(sim, 10.0) as op:
+            with OffboardClient.connect(sim) as op:
                 op.takeoff(2.0)
                 sim.wait_until(op.at_target, sim_timeout=60.0)
 
         Args:
             sim: The started run.
-            timeout: Sim seconds to wait for PX4's first heartbeat.
+            timeout: Sim seconds to wait for PX4's first heartbeat. ``None`` uses
+                ``sim.wait_timeout``.
 
         Returns:
             The open client, with PX4's heartbeat: :attr:`connected` is ``True``.
 
         Raises:
+            ValueError: Resolved ``timeout`` isn't a finite positive number.
             KeyError: The run has no offboard link; the message says why, such as a run on the fake PX4.
             RunError: No heartbeat came within ``timeout``, naming the port, or the run lost a peer meanwhile;
                 the client closes first.
         """
+        budget = (
+            _check_timeout(sim.wait_timeout, "wait_timeout") if timeout is None else _check_timeout(timeout, "timeout")
+        )
         link = sim.ports["offboard"]
         client = cls(f"udpin:0.0.0.0:{link['port']}", system_id=link["system_id"]).open()
         client._sim = sim
         try:
-            sim.wait_until(lambda: client.connected, sim_timeout=timeout)
+            sim.wait_until(lambda: client.connected, sim_timeout=budget)
         except TimeoutError:
             client.close()
             raise RunError(
-                f"no PX4 heartbeat on the offboard link, UDP port {link['port']}, within {timeout}s of sim time"
+                f"no PX4 heartbeat on the offboard link, UDP port {link['port']}, within {budget}s of sim time"
             ) from None
         except BaseException:
             client.close()
@@ -1021,20 +1040,15 @@ class OffboardClient:
         Raises:
             ValueError: ``name``, ``timeout``, or PX4's replied parameter type is invalid.
             RuntimeError: No ``Sim`` is available, or the client isn't connected or closes.
-            TimeoutError: No matching ``PARAM_VALUE`` arrived within ``timeout`` sim seconds.
+            TimeoutError: No matching ``PARAM_VALUE`` arrived within ``timeout`` sim seconds,
+                including unknown parameter names because MAVLink ``common`` defines no
+                parameter-error reply.
             RunError: The run lost a peer while stepping.
         """
         if not isinstance(name, str) or not (0 < len(name) <= 16) or "\x00" in name or not name.isascii():
             raise ValueError(f"parameter name must be 1..16 plain 7-bit characters, got {name!r}")
         raw_name = name.encode("ascii")
-        if isinstance(timeout, (bool, np.bool_)):
-            raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
-        try:
-            timeout_s = float(timeout)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"timeout must be a finite positive number, got {timeout!r}") from exc
-        if not math.isfinite(timeout_s) or timeout_s <= 0.0:
-            raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+        timeout_s = _check_timeout(timeout, "timeout")
         with self._lock:
             target_sim = sim if sim is not None else self._sim
         if target_sim is None:

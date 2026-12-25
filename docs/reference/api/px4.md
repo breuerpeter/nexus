@@ -9,10 +9,10 @@ host end of the offboard link of PX4 Software In The Loop (SITL). The run owns t
 and names it in its port map, [`sim.ports`](simulation.md), so the script connects the client
 itself once the sim has started. PX4 pushes offboard traffic to User Datagram Protocol (UDP) port
 `14540 + instance`, which the run's fault proxy binds, and `sim.ports["offboard"]` publishes the
-proxied client port after `sim.start()`. `OffboardClient.connect(sim, timeout)` listens on that
+proxied client port after `sim.start()`. `OffboardClient.connect(sim, timeout=None)` listens on that
 proxied port and waits for PX4's heartbeat. PX4 runs on the sim's clock, so the wait steps the sim,
-and `timeout` counts sim seconds. When no heartbeat comes, it raises [`RunError`](simulation.md),
-which names the port, and so does any wait once the run has lost PX4.
+and `timeout` counts sim seconds, defaulting to `sim.wait_timeout`. When no heartbeat comes, it raises
+[`RunError`](simulation.md), which names the port, and so does any wait once the run has lost PX4.
 
 ```python
 import nexus_uav as nx
