@@ -470,6 +470,7 @@ def build_loop(
     viewer: bool = True,
     debug: bool = False,
     peers=(),
+    deferred_peers=(),
     peer_links=None,
     peer_inputs=None,
     connections=None,
@@ -503,6 +504,7 @@ def build_loop(
         viewer: Open the live Rerun viewer when ``rerun`` is true.
         debug: Enable verbose Rerun logging when ``rerun`` is true.
         peers: Peers already started by the caller, owned and stopped by the returned loop.
+        deferred_peers: Pass-two peers defining ``set_peer_ports`` started after components connect and proxies bind.
         peer_links: Required peers by name, such as ``ovrtx``, handed to components at ``connect``.
         peer_inputs: Declared peers by prim path whose ``nexus:inputs:*`` relationships wire into the loop.
         connections: Authored ``nexus:inputs:*`` map of reader prim to signal name to target prim paths.
@@ -576,6 +578,7 @@ def build_loop(
             recorder=Recorder(),
             links=dict(peer_links or {}),
             peers=peers,
+            deferred_peers=deferred_peers,
             peer_inputs=list(ends.values()),
             connections=links,
             preroll_timeout=preroll_timeout,

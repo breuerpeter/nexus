@@ -1,4 +1,4 @@
-Each peer lives in one folder, `<name>/`, with its runner. Peers with external binaries, checkouts, or images keep a `pin.ref` and `prepare()`, while pure-Python in-process peers such as [`serial_bridge/`](serial_bridge/) need neither.
+Each peer lives in one folder, `<name>/`, with its runner. Peers with fixed external binaries, checkouts, or images keep a `pin.ref` and `prepare()`. User-image peers such as [`app_container/`](app_container/) ship no default `pin.ref` and offer `prepare(ref)` for an explicit image or `Dockerfile` directory, while pure-Python in-process peers such as [`serial_bridge/`](serial_bridge/) need neither.
 
 - The docstring of [`__init__.py`](__init__.py) states the layout. Read it before adding a peer or a file to one.
 - The replay, `nexus_uav.px4.replay`, keeps its parts in [`px4_sitl/replay.py`](px4_sitl/replay.py) and needs the extra

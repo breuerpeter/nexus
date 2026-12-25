@@ -14,7 +14,7 @@ from .runner import NAME, _check_command, _check_network, _check_platform, _free
 class AppContainerFake:
     """In-process stand-in for :class:`AppContainerPeer` without Docker or wall-clock pacing."""
 
-    name, clock, static_ports = NAME, "on_request", True
+    name, clock, static_ports, unique_per_run = NAME, "on_request", True, True
 
     @staticmethod
     def check_pin(pin: PeerPin) -> PeerPin:

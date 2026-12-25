@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -10,13 +11,14 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
+from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
 from nexus_uav._src.peers.pins import PeerPin
 
 NAME, IMAGE, OUT_MOUNT, SUPPORTED_NETWORKS = "app_container", "nexus-app-container", "/nexus/out", ("host",)
 
 _DOMAIN = (
     r"(?:localhost(?::[0-9]+)?|"
+    r"\[[0-9a-fA-F:]+\](?::[0-9]+)?|"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?::[0-9]+)?|"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?:[0-9]+)"
 )
@@ -44,6 +46,12 @@ def _parse_image_ref(raw: str, *, source: str) -> str | Path:
     if raw.startswith(("/", "./", "../", "~")) or raw in (".", ".."):
         return _check_dir(raw, Path(raw).expanduser(), source)
     if _IMAGE_REF.fullmatch(raw):
+        if raw.startswith("["):
+            host = raw[1 : raw.index("]")]
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError as exc:
+                raise ValueError(f"{source}: invalid IPv6 registry host {host!r} in {raw!r}") from exc
         return raw
     if (candidate := Path(raw).expanduser()).is_dir():
         return _check_dir(raw, candidate, source)
@@ -57,6 +65,19 @@ def check_pin(pin: PeerPin) -> PeerPin:
     """Check ``pin`` as an OCI image reference or local ``Dockerfile`` directory."""
     _parse_image_ref(pin.ref, source=pin.source)
     return pin
+
+
+def prepare(ref: PeerPin | str, *, platform: str | None = None) -> str:
+    """Build or pull an explicitly supplied app image outside a run's budget and return its tag or reference."""
+    checked_platform = _check_platform(platform or "")
+    resolved = (
+        _parse_image_ref(ref.ref, source=ref.source)
+        if isinstance(ref, PeerPin)
+        else _parse_image_ref(ref, source="prepare")
+    )
+    if isinstance(resolved, Path):
+        return ensure_image(resolved, IMAGE, platform=checked_platform or None)
+    return pull_image(resolved, platform=checked_platform or None)
 
 
 def _check_network(network: str) -> str:
@@ -114,12 +135,37 @@ def _freeze(value: Any) -> Any:
     return tuple(_freeze(v) for v in value) if isinstance(value, (list, tuple)) else value
 
 
+def _port_env_vars(ports: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+    """Derive ``NEXUS_PORT_<name>`` and ``NEXUS_HOST_<name>`` entries, rejecting ambiguous normalized keys."""
+    env: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for key, entry in sorted(ports.items()):
+        if not isinstance(entry, Mapping):
+            continue
+        port = entry.get("port")
+        if not (isinstance(port, int) and not isinstance(port, bool)):
+            continue
+        env_key = _ENV_PORT_NORM.sub("_", key).upper()
+        if not env_key:
+            continue
+        if env_key in owners:
+            raise ValueError(
+                f"ambiguous sibling port keys {owners[env_key]!r} and {key!r} both normalize to NEXUS_PORT_{env_key}"
+            )
+        owners[env_key] = key
+        raw_host = entry.get("host")
+        host = raw_host.strip() if isinstance(raw_host, str) else ""
+        env[f"NEXUS_PORT_{env_key}"] = str(port)
+        env[f"NEXUS_HOST_{env_key}"] = host or "127.0.0.1"
+    return env
+
+
 class AppContainerPeer(ContainerPeer):
     """Generic container peer running a user app beside sibling simulation peers.
 
-    Receives sibling ports via :meth:`set_peer_ports` before :meth:`start`, injects ``NEXUS_INSTANCE``,
-    ``NEXUS_PORTS_JSON``, ``NEXUS_PORT_<name>``, ``NEXUS_HOST_<name>``, and optional ``NEXUS_OUT_DIR``, and
-    applies Universal Scene Description (USD) ``nexus:env`` overrides last.
+    Receives live post-proxy sibling ports via :meth:`set_peer_ports` before :meth:`start`, injects
+    ``NEXUS_INSTANCE``, ``NEXUS_PORTS_JSON``, ``NEXUS_PORT_<name>``, ``NEXUS_HOST_<name>``, and optional
+    ``NEXUS_OUT_DIR``, and applies Universal Scene Description (USD) ``nexus:env`` overrides last.
 
     Args:
         image: OCI image reference or local ``Dockerfile`` directory from ``NexusAppContainerAPI``.
@@ -134,7 +180,7 @@ class AppContainerPeer(ContainerPeer):
         **run: Extra run context values ignored by this peer.
     """
 
-    name, clock, static_ports, stop_grace = NAME, "free", True, 5.0
+    name, clock, static_ports, stop_grace, unique_per_run = NAME, "free", True, 5.0, True
     check_pin = staticmethod(check_pin)
 
     def __init__(
@@ -162,8 +208,8 @@ class AppContainerPeer(ContainerPeer):
         self.mount_run_dir, self.pin = bool(mount_run_dir), pin
         self._image_dir = resolved if isinstance(resolved, Path) else None
         self._image_ref = str(resolved)
-        super().__init__(instance=instance, log_dir=log_dir)
-        self.out_dir = self.dir / "out"
+        super().__init__(instance=instance, log_dir=Path(log_dir).resolve())
+        self.out_dir = (self.dir / "out").resolve()
         self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
 
     @property
@@ -172,8 +218,10 @@ class AppContainerPeer(ContainerPeer):
         return self._peer_ports
 
     def set_peer_ports(self, ports: Mapping[str, Mapping[str, Any]]) -> None:
-        """Record sibling ports collected from components and pass-one peers before :meth:`start`."""
-        self._peer_ports = _freeze(ports)
+        """Record sibling ports collected before :meth:`start`, rejecting ambiguous normalized keys."""
+        frozen = _freeze(ports)
+        _port_env_vars(frozen)
+        self._peer_ports = frozen
 
     def ports(self) -> dict[str, dict[str, Any]]:
         """Return no static framework ports of its own."""
@@ -194,25 +242,17 @@ class AppContainerPeer(ContainerPeer):
 
     def run_options(self) -> dict[str, Any]:
         """Build host-networked Docker container options, mounts, and sibling-port environment."""
-        image = ensure_image(self._image_dir, IMAGE) if self._image_dir is not None else self._image_ref
+        image = (
+            ensure_image(self._image_dir, IMAGE, platform=self.platform or None)
+            if self._image_dir is not None
+            else self._image_ref
+        )
         ports_plain = {k: _thaw(v) for k, v in sorted(self._peer_ports.items())}
         environment: dict[str, str] = {"NEXUS_INSTANCE": str(self.instance)}
         if self.mount_run_dir:
             environment["NEXUS_OUT_DIR"] = OUT_MOUNT
         environment["NEXUS_PORTS_JSON"] = json.dumps(ports_plain, sort_keys=True)
-        for key, entry in ports_plain.items():
-            if not isinstance(entry, Mapping):
-                continue
-            port = entry.get("port")
-            if (
-                isinstance(port, int)
-                and not isinstance(port, bool)
-                and (env_key := _ENV_PORT_NORM.sub("_", key).upper())
-            ):
-                raw_host = entry.get("host")
-                host = raw_host.strip() if isinstance(raw_host, str) else ""
-                environment[f"NEXUS_PORT_{env_key}"] = str(port)
-                environment[f"NEXUS_HOST_{env_key}"] = host or "127.0.0.1"
+        environment.update(_port_env_vars(ports_plain))
         environment.update(self.env)
 
         options: dict[str, Any] = {"image": image, "network_mode": self.network, "environment": environment}
@@ -225,4 +265,4 @@ class AppContainerPeer(ContainerPeer):
         return options
 
 
-__all__ = ["IMAGE", "NAME", "OUT_MOUNT", "SUPPORTED_NETWORKS", "AppContainerPeer", "check_pin"]
+__all__ = ["IMAGE", "NAME", "OUT_MOUNT", "SUPPORTED_NETWORKS", "AppContainerPeer", "check_pin", "prepare"]
