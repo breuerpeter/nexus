@@ -444,7 +444,14 @@ def test_optix_lidar_live_hits() -> None:
         pytest.skip(f"warp_optix unavailable: {exc}")
     with wp.ScopedDevice("cuda:0"):
         model, state = _wall_model_and_state()
-        lidar = nx.OptixLidarSensor(model, "/vehicle/body/Lidar", rate=10.0, channels=4, azimuth_steps=16)
+        lidar = nx.OptixLidarSensor(
+            model,
+            "/vehicle/body/Lidar",
+            stage=_mounted_stage(offset=(0.0, 0.0, 0.1)),
+            rate=10.0,
+            channels=4,
+            azimuth_steps=16,
+        )
         pts = lidar.scan_snapshot(state)
     assert len(pts) > 0 and np.any(np.isclose(pts[:, 0], 4.9, atol=5e-2))
 

@@ -380,12 +380,13 @@ def test_optix_camera_live_extent_warning_and_batched_host_stage(caplog):
     assert "vehicle/sensors/fpvcam/camera_time" in rec.histories
     eng.run_start()
     eng.capture()
+    assert eng.step_once().answered
     rgba0 = bc.out.read().view(np.uint8).reshape(4, 24, 32, 4)
     assert int(rgba0[0, 11, 16, 0]) > 50 and int(rgba0[1, 11, 16, 1]) > 50 and int(rgba0[2, 11, 16, 2]) > 50
-    assert bc.out_time.read() == pytest.approx([0.0, 0.0, 0.0, 0.0])
-    assert eng.step_once().answered and bc.out_time.read() == pytest.approx([0.0, 0.0, 0.0, 0.0])
+    assert bc.out_time.read() == pytest.approx([0.004, 0.004, 0.004, 0.004])
+    assert eng.step_once().answered and bc.out_time.read() == pytest.approx([0.004, 0.004, 0.004, 0.004])
     eng.reset_envs([1])
-    assert eng.step_once().answered and bc.out_time.read() == pytest.approx([0.0, 0.008, 0.0, 0.0])
+    assert eng.step_once().answered and bc.out_time.read() == pytest.approx([0.004, 0.012, 0.004, 0.004])
     rgba1 = bc.out.read().view(np.uint8).reshape(4, 24, 32, 4)
     assert tuple(int(v) for v in rgba1[1, 11, 16, :3]) == (10, 20, 40) and int(rgba1[0, 11, 16, 0]) > 50
 
