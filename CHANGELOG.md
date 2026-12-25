@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.21.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.20.1...nexus-uav-v0.21.0) (2026-12-25)
+
+
+### Features
+
+* **api:** name waited condition in Sim.wait_until errors ([#552](https://github.com/breuerpeter/nexus/issues/552)) ([8a92517](https://github.com/breuerpeter/nexus/commit/8a92517eaa79263315b0dccb434a21e551ed31ba))
+* **cli:** add nexus list subcommand for catalog inspection ([#548](https://github.com/breuerpeter/nexus/issues/548)) ([624c522](https://github.com/breuerpeter/nexus/commit/624c5226362ce487a6c0e2dd05fca33c753b3766))
+* **px4:** add OffboardClient.param_get to read PX4 parameters ([#553](https://github.com/breuerpeter/nexus/issues/553)) ([6a4383e](https://github.com/breuerpeter/nexus/commit/6a4383e2eb01a3960f625af4723601300466d3be))
+* **sensors:** add optix extra, Optix sensor classes, and batched WarpCameraSensor ([#550](https://github.com/breuerpeter/nexus/issues/550)) ([dd4b150](https://github.com/breuerpeter/nexus/commit/dd4b1508a9de3e170e2f2f9dd4a633df4abb71de))
+
+
+### Bug Fixes
+
+* **peers:** preserve stdout and stderr on failed foreground container and native PX4 builds ([#549](https://github.com/breuerpeter/nexus/issues/549)) ([d603c05](https://github.com/breuerpeter/nexus/commit/d603c05108ad6d5d8fd4415b4f632c9335f592e2))
+
 ## [0.20.1](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.20.0...nexus-uav-v0.20.1) (2026-12-24)
 
 
