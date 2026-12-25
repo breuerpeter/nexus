@@ -951,9 +951,11 @@ def _pmsg(pid, value, ptype, *, sysid=1, compid=1):
 
 
 class _FakeParamSim:
-    def __init__(self, target=None, msgs=None, *, dt: float = 0.1, max_steps: int | None = None, ports=None):
+    def __init__(
+        self, target=None, msgs=None, *, dt: float = 0.1, max_steps: int | None = None, ports=None, sleep_s=0.0
+    ):
         self.time, self._dt, self._steps, self._max_steps = 0.0, dt, 0, max_steps
-        self._target, self._msgs, self.ports = target, msgs or {}, ports or {}
+        self._target, self._msgs, self.ports, self._sleep_s = target, msgs or {}, ports or {}, sleep_s
 
     def wait_until(self, predicate, sim_timeout: float) -> None:
         t0 = self.time
@@ -961,13 +963,14 @@ class _FakeParamSim:
             ran = self._max_steps is None or self._steps < self._max_steps
             if ran:
                 self._steps, self.time = self._steps + 1, self.time + self._dt
-                c = self._target[0] if isinstance(self._target, list) and self._target else self._target
-                if c is not None and self._steps in self._msgs:
-                    c._on_msg(self._msgs[self._steps])
+                if self._sleep_s:
+                    time.sleep(self._sleep_s)
+                if self._target is not None and self._steps in self._msgs:
+                    self._target._on_msg(self._msgs[self._steps])
             if predicate():
                 return
             if not ran or self.time - t0 >= sim_timeout:
-                raise TimeoutError("the run ended" if not ran else f"condition not met within {sim_timeout}s sim-time")
+                raise TimeoutError("wait stopped" if not ran else f"condition not met within {sim_timeout}s sim-time")
 
 
 def _bits(fmt: str, v: int) -> float:
@@ -1020,13 +1023,16 @@ def test_param_get_nan_signaling_nan_and_filtering():
     assert p.param_get(full, sim=_FakeParamSim(p, msgs), timeout=2.0) == pytest.approx(9.25)
 
 
-def test_param_get_validation_timeouts_and_connect_binding(monkeypatch):
+def test_param_get_validation_timeouts_and_pump_interleaving(monkeypatch):
+    import queue
+    import threading
+
     from pymavlink import mavutil
 
     p, ml, f32 = _pilot(), mavutil.mavlink, mavutil.mavlink.MAV_PARAM_TYPE_REAL32
     for name, timeout in [
         *((bad, 1.0) for bad in ("", "A" * 17, "BAD_Ä", "FOO\x00BAR", 123)),
-        *(("MIS_TAKEOFF_ALT", bad_t) for bad_t in (0.0, -1.0, math.nan, math.inf, True)),
+        *(("MIS_TAKEOFF_ALT", bad_t) for bad_t in (0.0, -1.0, math.nan, math.inf, True, None, "bad")),
     ]:
         with pytest.raises(ValueError):
             p.param_get(name, sim=_FakeParamSim(), timeout=timeout)
@@ -1037,19 +1043,77 @@ def test_param_get_validation_timeouts_and_connect_binding(monkeypatch):
         px4mod.OffboardClient().param_get("MIS_TAKEOFF_ALT", sim=_FakeParamSim(), timeout=1.0)
     with pytest.raises(ValueError, match="WIDE_INT"):
         p.param_get("WIDE_INT", sim=_FakeParamSim(p, {1: _pmsg("WIDE_INT", 0.0, ml.MAV_PARAM_TYPE_INT64)}), timeout=1.0)
-    with pytest.raises(TimeoutError, match="NO_SUCH_PARAM"):
-        p.param_get("NO_SUCH_PARAM", sim=_FakeParamSim(dt=0.25), timeout=1.5)
-    assert len([a for c, a in p._mav.mav.calls if c == "param_request_read"]) >= 3 and not p._param_waiters
-    with pytest.raises(TimeoutError, match="ENDED_PARAM"):
-        p.param_get("ENDED_PARAM", sim=_FakeParamSim(dt=0.1, max_steps=1), timeout=5.0)
-    assert not p._param_waiters
 
-    conn, box, orig_open = _FakeConn(), [], px4mod.OffboardClient.open
-    conn.target_component, conn.recv_match, conn.close = 1, (lambda **_kw: (time.sleep(0.005), None)[1]), (lambda: None)
+    # Timeout retries strictly before the deadline and never turns an expired wait into success.
+    p_to = _pilot()
+    sim_to = _FakeParamSim(dt=0.25)
+    send_times: list[float] = []
+    p_to._mav.mav.param_request_read_send = lambda *a: send_times.append(sim_to.time)
+    with pytest.raises(TimeoutError, match="NO_SUCH_PARAM"):
+        p_to.param_get("NO_SUCH_PARAM", sim=sim_to, timeout=1.5)
+    assert send_times == pytest.approx([0.0, 0.5, 1.0]) and not p_to._param_waiters
+
+    with pytest.raises(TimeoutError, match=r"run ended.*ENDED_PARAM"):
+        p_to.param_get("ENDED_PARAM", sim=_FakeParamSim(dt=0.1, max_steps=1), timeout=5.0)
+    assert not p_to._param_waiters
+
+    class _LateReplySim:
+        time = 0.0
+
+        def wait_until(self, _predicate, sim_timeout: float) -> None:
+            self.time += sim_timeout
+            p_to._on_msg(_pmsg("LATE_PARAM", 7.0, f32))  # reply lands after deadline expires
+            raise TimeoutError("timed out")
+
+    with pytest.raises(TimeoutError, match="LATE_PARAM"):
+        p_to.param_get("LATE_PARAM", sim=_LateReplySim(), timeout=1.0)
+    assert not p_to._param_waiters
+
+    # Real pump thread: connect() binds sim, and param_get skips a stale PARAM_VALUE already dequeued
+    # by recv_match (paused before _on_msg) when the read registers, waiting for the fresh reply.
+    inbound: queue.Queue = queue.Queue()
+    conn = _FakeConn()
+    conn.target_component = 1
+    conn.close = lambda: None
+
+    def recv_match(*, blocking=True, timeout=0.01):
+        try:
+            return inbound.get(block=blocking, timeout=timeout) if blocking else inbound.get_nowait()
+        except queue.Empty:
+            return None
+
+    def on_read(*args):
+        name = args[2].decode("ascii")
+        if name == "MIS_TAKEOFF_ALT":
+            inbound.put(_pmsg(b"MIS_TAKEOFF_ALT\x00", 4.5, f32))
+        elif name == "FOO":
+            inbound.put(_pmsg("FOO", 9.0, f32))
+
+    conn.recv_match = recv_match
+    conn.mav.param_request_read_send = on_read
     monkeypatch.setattr(px4mod.mavutil, "mavlink_connection", lambda *_a, **_kw: conn)
-    monkeypatch.setattr(px4mod.OffboardClient, "open", lambda self: (box.append(self), orig_open(self))[1])
-    msgs = {1: _FakeMsg("HEARTBEAT", base_mode=0, custom_mode=0), 2: _pmsg(b"MIS_TAKEOFF_ALT\x00", 4.5, f32)}
-    sim = _FakeParamSim(box, msgs, ports={"offboard": {"port": 14540, "system_id": 1}})
+    inbound.put(_FakeMsg("HEARTBEAT", base_mode=0, custom_mode=0))
+    sim = _FakeParamSim(ports={"offboard": {"port": 14540, "system_id": 1}}, sleep_s=0.005)
     with px4mod.OffboardClient.connect(sim, 5.0) as op:
         assert op.param_get("MIS_TAKEOFF_ALT", timeout=2.0) == pytest.approx(4.5)
+
+        stale_paused, release_stale = threading.Event(), threading.Event()
+        orig_on_msg = op._on_msg
+
+        def gated_on_msg(msg):
+            if msg.get_type() == "PARAM_VALUE" and msg.param_value == 1.0:
+                stale_paused.set()
+                release_stale.wait(2.0)
+            orig_on_msg(msg)
+
+        op._on_msg = gated_on_msg
+        inbound.put(_pmsg("FOO", 1.0, f32))  # stale ack from an earlier param_set
+        assert stale_paused.wait(2.0)
+
+        class _ReleaseSim(_FakeParamSim):
+            def wait_until(self, predicate, sim_timeout: float) -> None:
+                release_stale.set()
+                super().wait_until(predicate, sim_timeout)
+
+        assert op.param_get("FOO", sim=_ReleaseSim(sleep_s=0.005), timeout=2.0) == pytest.approx(9.0)
     assert op._sim is None and not op._param_waiters

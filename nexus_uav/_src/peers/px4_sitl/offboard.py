@@ -1,11 +1,13 @@
 """OffboardClient: the host end of the PX4 Software In The Loop (SITL) peer's offboard link, a thin,
 non-blocking pymavlink client. A background daemon thread keeps the MAVLink link alive: it sends
 the Ground Control Station (GCS) heartbeat plus the current MANUAL_CONTROL setpoint, services the
-outstanding mode and arm requests, and caches telemetry. Every public verb is a **request**: it
-returns immediately and the pump commands PX4 until telemetry confirms it, so no verb ever blocks
-the thread that drives the sim. A script waits on the result instead,
-``sim.wait_until(op.at_target, …)``. The arm and mode recipe is the proven headless one: switch
-mode before arming, and wait until armable before hammering arm.
+outstanding mode, arm, mission, and parameter-read requests, and caches telemetry. Every flight
+verb is a **request**: it returns immediately and the pump commands PX4 until telemetry confirms
+it, so no flight verb ever blocks the thread that drives the sim. A script waits on the result
+instead, ``sim.wait_until(op.at_target, …)``. :meth:`OffboardClient.connect` and
+:meth:`OffboardClient.param_get` are the two synchronous helpers that step the sim until PX4
+answers. The arm and mode recipe is the proven headless one: switch mode before arming, and wait
+until armable before hammering arm.
 
 The name refers to the **link**: PX4's offboard and onboard API where PX4 pushes
 User Datagram Protocol (UDP) traffic to ``14540 + instance``, where MAVSDK connects with ``-m onboard``,
@@ -102,7 +104,7 @@ class _RequestState:
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
 # Window over which earlier unconfirmed DO_SET_MODE commands can still be in flight.
 _MODE_IN_FLIGHT_WINDOW_S = 5.0
-# MAVLink PARAM_REQUEST_READ and PARAM_VALUE wire limits and sim-time retry cadence.
+# Sim-time retry cadence and MAVLink wire formats for PARAM_REQUEST_READ and PARAM_VALUE.
 _PARAM_RETRY_SIM_S = 0.5
 _PARAM_INT_FORMATS = {
     mavutil.mavlink.MAV_PARAM_TYPE_UINT8: "<B",
@@ -118,6 +120,8 @@ _PARAM_FLOAT_TYPES = frozenset({mavutil.mavlink.MAV_PARAM_TYPE_REAL32, mavutil.m
 @dataclass
 class _PendingParam:
     name: str
+    raw_name: bytes
+    armed: bool = False
     reply: tuple[bytes | None, float, int] | None = None
 
 
@@ -437,9 +441,34 @@ class OffboardClient:
                     if ts - self._last_rates_sent >= 0.02:  # ~50 Hz keepalive while idle
                         self._send_body_rates_locked(rates, ts)
             self._service_requests(now, state)
+            self._service_param_waiters()
             msg = self._mav.recv_match(blocking=True, timeout=0.01)
             if msg is not None:
                 self._on_msg(msg)
+
+    def _service_param_waiters(self) -> None:
+        """Drain queued messages before arming and sending new parameter reads."""
+        with self._lock:
+            unarmed = [w for w in self._param_waiters if not w.armed]
+            if not unarmed or self._mav is None or self._sysid is None or self._compid is None:
+                return
+            mav = self._mav
+        for _ in range(256):
+            if self._stop.is_set():
+                return
+            stale = mav.recv_match(blocking=False)
+            if stale is None:
+                break
+            self._on_msg(stale)
+        else:
+            return
+        with self._lock:
+            if self._mav is None or self._sysid is None or self._compid is None:
+                return
+            for waiter in unarmed:
+                if waiter in self._param_waiters and not waiter.armed:
+                    waiter.armed = True
+                    self._mav.mav.param_request_read_send(self._sysid, self._compid, waiter.raw_name, -1)
 
     def _service_requests(self, now: float, state: _RequestState) -> None:
         """Send the outstanding mode/arm commands, retrying until telemetry confirms them.
@@ -674,7 +703,7 @@ class OffboardClient:
                     pid = (rid.decode("ascii", "ignore") if isinstance(rid, bytes) else str(rid)).split("\x00", 1)[0]
                     ptype, reply = int(msg.param_type), None
                     for waiter in self._param_waiters:
-                        if waiter.name == pid and waiter.reply is None:
+                        if waiter.armed and waiter.name == pid and waiter.reply is None:
                             if reply is None:
                                 raw4 = _param_value_bytes(msg) if ptype in _PARAM_INT_FORMATS else None
                                 reply = (raw4, float(msg.param_value), ptype)
@@ -995,25 +1024,32 @@ class OffboardClient:
         if not isinstance(name, str) or not (0 < len(name) <= 16) or "\x00" in name or not name.isascii():
             raise ValueError(f"parameter name must be 1..16 plain 7-bit characters, got {name!r}")
         raw_name = name.encode("ascii")
-        timeout_s = math.nan if isinstance(timeout, (bool, np.bool_)) else float(timeout)
+        if isinstance(timeout, (bool, np.bool_)):
+            raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+        try:
+            timeout_s = float(timeout)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"timeout must be a finite positive number, got {timeout!r}") from exc
         if not math.isfinite(timeout_s) or timeout_s <= 0.0:
             raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
         with self._lock:
             target_sim = sim if sim is not None else self._sim
         if target_sim is None:
             raise RuntimeError("param_get needs a Sim: open with OffboardClient.connect(sim, ...) or pass sim=...")
-        start_sim = last_sent = target_sim.time
-        pending = _PendingParam(name=name)
+        start_sim = target_sim.time
         with self._lock:
             if self._mav is None or self._sysid is None or self._compid is None:
                 raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None and self._thread.is_alive()
+            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive)
+            last_sent: float | None = None if pump_alive else start_sim
             self._param_waiters.append(pending)
-            try:
-                self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, -1)
-            except BaseException:
-                self._param_waiters.remove(pending)
-                raise
-            already_replied = pending.reply is not None
+            if not pump_alive:
+                try:
+                    self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, -1)
+                except BaseException:
+                    self._param_waiters.remove(pending)
+                    raise
 
         def answered() -> bool:
             nonlocal last_sent
@@ -1021,28 +1057,34 @@ class OffboardClient:
             with self._lock:
                 if pending.reply is not None:
                     return True
-                if self._mav is None or self._sysid is None or self._compid is None:
+                if (
+                    self._mav is None
+                    or self._sysid is None
+                    or self._compid is None
+                    or (pump_alive and (self._thread is None or not self._thread.is_alive()))
+                ):
                     raise RuntimeError(f"OffboardClient closed while waiting for parameter {name!r}")
-                if now_sim - last_sent >= _PARAM_RETRY_SIM_S:
+                if not pending.armed:
+                    return False
+                if last_sent is None:
+                    last_sent = now_sim
+                elif now_sim - start_sim < timeout_s and now_sim - last_sent >= _PARAM_RETRY_SIM_S:
                     self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, -1)
                     last_sent = now_sim
             return False
 
-        ended = False
         try:
-            if not already_replied:
-                target_sim.wait_until(answered, sim_timeout=timeout_s)
-        except TimeoutError as exc:
-            ended = target_sim.time - start_sim < timeout_s and "ended" in str(exc)
+            target_sim.wait_until(answered, sim_timeout=timeout_s)
+        except TimeoutError:
+            if target_sim.time - start_sim < timeout_s:
+                raise TimeoutError(f"the run ended before PX4 replied for parameter {name!r}") from None
+            raise TimeoutError(f"no PX4 reply for parameter {name!r} within {timeout_s}s of sim time") from None
         finally:
             with self._lock:
                 if pending in self._param_waiters:
                     self._param_waiters.remove(pending)
                 reply = pending.reply
-        if reply is None:
-            if ended:
-                raise TimeoutError(f"the run ended before PX4 replied for parameter {name!r}") from None
-            raise TimeoutError(f"no PX4 reply for parameter {name!r} within {timeout_s}s of sim time") from None
+        assert reply is not None
         raw4, param_value, param_type = reply
         fmt = _PARAM_INT_FORMATS.get(param_type)
         if fmt is not None and raw4 is not None:
