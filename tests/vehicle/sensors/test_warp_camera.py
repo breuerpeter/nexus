@@ -780,9 +780,15 @@ def test_warp_camera_device_output_fault_off_stuck_ok_and_time_offset(device: st
         assert eng.step_once().answered and cam.out_time.read() == pytest.approx([1.12, 1.12])
 
 
+@wp.kernel
+def _bump_bvh_counter(counter: wp.array(dtype=wp.int32)):  # ty: ignore[invalid-type-form]
+    counter[0] = counter[0] + 1
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
-def test_mixed_captured_camera_and_host_lidar_refit_bvh_once_per_tick(device: str, monkeypatch) -> None:
-    """A captured device ``WarpCameraSensor`` and same-tick host ``WarpLidarSensor`` share one BVH refit per tick."""
+@pytest.mark.parametrize("order", ["cam_first", "lidar_first"])
+def test_mixed_captured_camera_and_host_lidar_refit_bvh_once_per_tick(device: str, order: str, monkeypatch) -> None:
+    """A captured device ``WarpCameraSensor`` and host ``WarpLidarSensor`` refit BVH once per tick in either order."""
     from nexus_uav import WarpLidarSensor
     from nexus_uav._src.core import Clock, TickEngine
 
@@ -791,54 +797,116 @@ def test_mixed_captured_camera_and_host_lidar_refit_bvh_once_per_tick(device: st
     model, state = _box_scene(device)
     with wp.ScopedDevice(device):
         cam = WarpCameraSensor(
-            model, p, stage=stage, num_envs=1, width=16, height=12, rate=0.0, device_output=True, backend="warp"
+            model,
+            p,
+            stage=stage,
+            num_envs=1,
+            width=16,
+            height=12,
+            rate=0.0,
+            device_output=True,
+            backend="warp",
+            clear_color=(10, 20, 40),
         )
         lidar = WarpLidarSensor(
             model, "/vehicle/body/Lidar", stage=stage, channels=4, azimuth_steps=32,
-            fov_v=(-5.0, 5.0), rate=0.0, acquisition_time=False, backend="warp",
+            fov_v=(-5.0, 5.0), rate=125.0 if order == "lidar_first" else 0.0, acquisition_time=False, backend="warp",
         )  # fmt: skip
         assert cam.stages()[0].kind == "device" and lidar.stages()[0].kind == "host"
-        refits, orig_refit = [0], model.bvh_refit_shapes
-        monkeypatch.setattr(
-            model,
-            "bvh_refit_shapes",
-            lambda st, *, backend="warp": (refits.__setitem__(0, refits[0] + 1), orig_refit(st, backend=backend))[1],
-        )
+        refit_dev = wp.zeros(1, dtype=wp.int32, device=device)
+        wp.launch(_bump_bvh_counter, dim=1, inputs=[refit_dev], device=device)
+        refit_dev.zero_()
+        orig_refit = model.bvh_refit_shapes
+
+        def _counted_refit(st: Any, *, backend: str = "warp") -> None:
+            wp.launch(_bump_bvh_counter, dim=1, inputs=[refit_dev], device=device)
+            orig_refit(st, backend=backend)
+
+        monkeypatch.setattr(model, "bvh_refit_shapes", _counted_refit)
+        sensors = [cam, lidar] if order == "cam_first" else [lidar, cam]
         eng = TickEngine(
-            clock=Clock(0.004),
-            physics=_StaticBatchedPhysics(model, state, 1, [cam.body]),
-            sensors=[cam, lidar],
-            num_envs=1,
+            clock=Clock(0.004), physics=_StaticBatchedPhysics(model, state, 1, [cam.body]), sensors=sensors, num_envs=1
         )
         eng.build()
         eng.run_start()
-        assert refits[0] == 1
+        assert int(refit_dev.numpy()[0]) == 1
         eng.capture()
-        after_capture = refits[0]
-        is_cuda = device.startswith("cuda")
-        if is_cuda:
-            assert eng.captured and eng.graphs and eng.graphs[0] is not None and after_capture == 2
+        if device.startswith("cuda"):
+            assert eng.captured and eng.graphs and any(g is not None for g in eng.graphs)
+        refit_dev.zero_()
 
-        # Tick 1: on CUDA the captured camera graph refits on device (0 extra host refits); on CPU 1 shared refit.
-        assert eng.step_once().answered and refits[0] == (after_capture if is_cuda else after_capture + 1)
+        # Tick 1 (4 ms, both due): exactly 1 executed BVH refit regardless of sensor order.
+        assert eng.step_once().answered and int(refit_dev.numpy()[0]) == 1
         pts1 = lidar.out.read().points
         box1 = pts1[(pts1[:, 0] > 2.0) & (pts1[:, 0] < 3.0) & (pts1[:, 2] > 0.6)]
         assert len(box1) >= 2 and np.allclose(box1[:, 0], 2.5, atol=5e-2)
 
-        # Move target box to x=6.0 (front face x=5.5); Tick 2 refits once and lidar hits the moved face.
+        # Move target box out of view; Tick 2 (8 ms, lidar not due in lidar_first) refits once and updates camera.
         bq = state.body_q.numpy().copy()
-        bq[1] = (6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        bq[1] = (6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) if order == "cam_first" else (-10.0, 10.0, 1.0, 0.0, 0.0, 0.0, 1.0)
         state.body_q.assign(bq)
-        before_tick2 = refits[0]
-        assert eng.step_once().answered and refits[0] == (before_tick2 if is_cuda else before_tick2 + 1)
-        pts2 = lidar.out.read().points
-        box2 = pts2[(pts2[:, 0] > 5.0) & (pts2[:, 0] < 6.0) & (pts2[:, 2] > 0.6)]
-        assert len(box2) >= 2 and np.allclose(box2[:, 0], 5.5, atol=5e-2)
+        assert eng.step_once().answered and int(refit_dev.numpy()[0]) == 2
+        if order == "cam_first":
+            pts2 = lidar.out.read().points
+            box2 = pts2[(pts2[:, 0] > 5.0) & (pts2[:, 0] < 6.0) & (pts2[:, 2] > 0.6)]
+            assert len(box2) >= 2 and np.allclose(box2[:, 0], 5.5, atol=5e-2)
+        else:
+            px2 = cam.out.read().view(np.uint8).reshape(12, 16, 4)[5, 8, :3]
+            assert tuple(int(v) for v in px2) == (10, 20, 40)
+            # Tick 3 (12 ms, both due): lidar refits for returned red box and captured cam skips a second refit.
+            bq[1] = (4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            state.body_q.assign(bq)
+            assert eng.step_once().answered and int(refit_dev.numpy()[0]) == 3
+            pts3 = lidar.out.read().points
+            box3 = pts3[(pts3[:, 0] > 3.0) & (pts3[:, 0] < 4.0) & (pts3[:, 2] > 0.6)]
+            px3 = cam.out.read().view(np.uint8).reshape(12, 16, 4)[5, 8, :3]
+            assert len(box3) >= 2 and np.allclose(box3[:, 0], 3.5, atol=5e-2) and int(px3[0]) > 50
 
-        # Direct snapshot still refits immediately, and reset invalidation preserves dedup on later ticks.
-        before_snap = refits[0]
+        # Direct snapshot refits immediately, and reset invalidation keeps dedup intact on the next tick.
+        before_snap = int(refit_dev.numpy()[0])
         lidar.scan_snapshot(state)
-        assert refits[0] == before_snap + 1
+        assert int(refit_dev.numpy()[0]) == before_snap + 1
         eng.reset_envs()
-        before_reset_tick = refits[0]
-        assert eng.step_once().answered and refits[0] == (before_reset_tick if is_cuda else before_reset_tick + 1)
+        assert eng.step_once().answered and int(refit_dev.numpy()[0]) == before_snap + 2
+
+
+@pytest.mark.gpu
+def test_mixed_bvh_device_stamp_tracks_distinct_states_across_graph_replay() -> None:
+    """Replaying a captured graph for ``state_a`` stamps ``state_a`` so ``lidar.sample(state_b)`` refits ``state_b``."""
+    from nexus_uav import WarpLidarSensor
+    from nexus_uav._src.core import Clock, TickEngine
+
+    p, stage = "/vehicle/body/FpvCam", _forward_camera_stage()
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar").AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.15))
+    model, state_a = _box_scene("cuda:0")
+    state_b = model.state()
+    bq_b = state_b.body_q.numpy().copy()
+    bq_b[1] = (6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    state_b.body_q.assign(bq_b)
+    with wp.ScopedDevice("cuda:0"):
+        cam_a = WarpCameraSensor(model, p, stage=stage, num_envs=1, width=16, height=12, rate=0.0, device_output=True)
+        cam_b = WarpCameraSensor(model, p, stage=stage, num_envs=1, width=16, height=12, rate=0.0, device_output=True)
+        lidar = WarpLidarSensor(
+            model, "/vehicle/body/Lidar", stage=stage, channels=4, azimuth_steps=32,
+            fov_v=(-5.0, 5.0), rate=0.0, acquisition_time=False,
+        )  # fmt: skip
+        lidar.out.buffer = lidar.out._allocate()
+        eng = TickEngine(
+            clock=Clock(0.004),
+            physics=_StaticBatchedPhysics(model, state_a, 1, [cam_a.body]),
+            sensors=[cam_a],
+            num_envs=1,
+        )
+        eng.build()
+        eng.run_start()
+        eng.capture()
+
+        # Sample cam_b on state_b at t=4 ms, then replay cam_a's captured graph on state_a at t=4 ms.
+        t1 = SimTime(time_ns=4_000_000, step_index=1)
+        cam_b.sample(state_b, t1)
+        assert eng.step_once().answered
+        # Now sample lidar on state_b at the same t=4 ms: must refit state_b and hit x=5.5, not state_a's x=2.5.
+        lidar.sample(state_b, t1)
+        pts_b = lidar.out.read().points
+        box_b = pts_b[(pts_b[:, 0] > 5.0) & (pts_b[:, 0] < 6.0) & (pts_b[:, 2] > 0.6)]
+        assert len(box_b) >= 2 and np.allclose(box_b[:, 0], 5.5, atol=5e-2)
