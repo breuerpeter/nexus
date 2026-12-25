@@ -996,7 +996,10 @@ def test_container_user_is_the_trees_owner(daemon, tree, tmp_path, monkeypatch):
 
     _peer(tree, tmp_path).start()
 
-    assert {kw["user"] for kind, kw in daemon if kind == "run"} == {"4242:4343"}
+    assert [(kind, kw["user"]) for kind, kw in daemon if kind in ("create", "run")] == [
+        ("create", "4242:4343"),
+        ("run", "4242:4343"),
+    ]
 
 
 def test_stop_leaves_a_container_this_peer_never_started(daemon, tree, tmp_path):

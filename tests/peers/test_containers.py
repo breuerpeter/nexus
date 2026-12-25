@@ -3,6 +3,7 @@
 import time
 
 import pytest
+import requests
 from docker.errors import APIError, ContainerError, ImageNotFound, NotFound
 
 import nexus_uav._src.peers.containers as containers
@@ -23,12 +24,14 @@ class _FakeForegroundContainer:
         exit_status: int = 0,
         stdout: bytes = b"",
         stderr: bytes = b"",
+        attrs: dict | None = None,
         start_error: BaseException | None = None,
         wait_error: BaseException | None = None,
         logs_error: BaseException | None = None,
         remove_error: BaseException | None = None,
     ) -> None:
         self.exit_status = exit_status
+        self.attrs = attrs
         self._stdout = stdout
         self._stderr = stderr
         self._start_error = start_error
@@ -205,6 +208,15 @@ def test_run_container_foreground_removes_container_when_start_wait_or_logs_rais
             containers.run_container(image="nexus-px4-sitl:test", command=["make"], detach=False, remove=True)
         assert ctr.remove_calls == [True], field
 
+    # Cleanup failure must not mask a primary error from start, wait, or logs either.
+    ctr_wait_mask = _FakeForegroundContainer(
+        wait_error=APIError("wait failed"), remove_error=APIError("daemon cleanup error")
+    )
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_wait_mask))
+    with pytest.raises(APIError, match="wait failed"):
+        containers.run_container(image="nexus-px4-sitl:test", command=["make"], detach=False, remove=True)
+    assert ctr_wait_mask.remove_calls == [True]
+
     # Cleanup failure on a non-zero exit must not mask the build's ContainerError.
     ctr_mask = _FakeForegroundContainer(
         exit_status=2, stdout=b"FAILED: target\n", remove_error=APIError("daemon cleanup error")
@@ -220,6 +232,55 @@ def test_run_container_foreground_removes_container_when_start_wait_or_logs_rais
     with pytest.raises(APIError, match="wait failed"):
         containers.run_container(image="nexus-px4-sitl:test", command=["make"], detach=False, remove=False)
     assert ctr_no_rm.remove_calls == []
+
+
+def test_run_container_foreground_handles_unreadable_logging_drivers(monkeypatch):
+    """Unreadable logging drivers (``none`` or HTTP 501 from ``logs``) still succeed on exit 0 and raise ``ContainerError`` on failure."""
+    none_attrs = {"HostConfig": {"LogConfig": {"Type": "none"}}}
+    resp_501 = requests.Response()
+    resp_501.status_code = 501
+    unreadable_501 = APIError("configured logging driver does not support reading", response=resp_501)
+
+    # 1. LogConfig.Type == "none" skips container.logs() on both exit 0 and non-zero exits.
+    ctr_none_ok = _FakeForegroundContainer(exit_status=0, attrs=none_attrs, logs_error=unreadable_501)
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_none_ok))
+    assert (
+        containers.run_container(image="nexus-px4-sitl:test", command=["make", "px4_sitl"], detach=False, remove=True)
+        == b""
+    )
+    assert (ctr_none_ok.log_calls, ctr_none_ok.remove_calls) == ([], [True])
+
+    ctr_none_fail = _FakeForegroundContainer(exit_status=2, attrs=none_attrs, logs_error=unreadable_501)
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_none_fail))
+    with pytest.raises(ContainerError) as none_err:
+        containers.run_container(image="nexus-px4-sitl:test", command=["make", "px4_sitl"], detach=False, remove=True)
+    assert (none_err.value.exit_status, none_err.value.stderr, ctr_none_fail.log_calls, ctr_none_fail.remove_calls) == (
+        2,
+        None,
+        [],
+        [True],
+    )
+
+    # 2. Any other unreadable logging driver returning HTTP 501 from logs() also succeeds on exit 0 and raises ContainerError on failure.
+    syslog_attrs = {"HostConfig": {"LogConfig": {"Type": "syslog"}}}
+    ctr_501_ok = _FakeForegroundContainer(exit_status=0, attrs=syslog_attrs, logs_error=unreadable_501)
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_501_ok))
+    assert (
+        containers.run_container(image="nexus-px4-sitl:test", command=["make", "px4_sitl"], detach=False, remove=True)
+        == b""
+    )
+    assert (ctr_501_ok.log_calls, ctr_501_ok.remove_calls) == ([(True, False)], [True])
+
+    ctr_501_fail = _FakeForegroundContainer(exit_status=2, attrs=syslog_attrs, logs_error=unreadable_501)
+    monkeypatch.setattr(containers, "client", lambda: _FakeForegroundClient(ctr_501_fail))
+    with pytest.raises(ContainerError) as syslog_err:
+        containers.run_container(image="nexus-px4-sitl:test", command=["make", "px4_sitl"], detach=False, remove=True)
+    assert (
+        syslog_err.value.exit_status,
+        syslog_err.value.stderr,
+        ctr_501_fail.log_calls,
+        ctr_501_fail.remove_calls,
+    ) == (2, None, [(True, True)], [True])
 
 
 def test_run_container_foreground_pulls_missing_image_and_handles_stream_flags(monkeypatch):

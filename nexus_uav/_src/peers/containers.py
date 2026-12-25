@@ -80,6 +80,35 @@ def _pump_logs(container: Container, log_path: str) -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
+def _logging_driver(container: Any) -> str | None:
+    """Return the container's configured Docker logging driver type when available."""
+    attrs = getattr(container, "attrs", None)
+    if not isinstance(attrs, Mapping):
+        return None
+    host_config = attrs.get("HostConfig")
+    if not isinstance(host_config, Mapping):
+        return None
+    log_config = host_config.get("LogConfig")
+    if not isinstance(log_config, Mapping):
+        return None
+    driver = log_config.get("Type")
+    return driver if isinstance(driver, str) else None
+
+
+def _read_foreground_logs(container: Any, *, stdout: bool, stderr: bool) -> bytes | None:
+    """Read logs from a foreground container, returning ``None`` when the logging driver can't read logs."""
+    from docker.errors import APIError
+
+    if _logging_driver(container) == "none":
+        return None
+    try:
+        return container.logs(stdout=stdout, stderr=stderr)
+    except APIError as exc:
+        if exc.status_code == 501:
+            return None
+        raise
+
+
 def _remove_foreground_container(container: Any, *, suppress_errors: bool) -> None:
     """Remove a foreground container created by :func:`run_container`, ignoring already-removed states."""
     from docker.errors import APIError, NotFound
@@ -141,9 +170,9 @@ def _run_foreground(
         exit_status = container.wait()["StatusCode"]
         if exit_status != 0:
             if not auto_remove:
-                output = container.logs(stdout=True, stderr=True)
+                output = _read_foreground_logs(container, stdout=True, stderr=True)
         elif not auto_remove and (stdout or stderr):
-            output = container.logs(stdout=stdout, stderr=stderr)
+            output = _read_foreground_logs(container, stdout=stdout, stderr=stderr)
     except BaseException:
         failed = True
         raise
