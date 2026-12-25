@@ -102,6 +102,31 @@ class _RequestState:
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
 # Window over which earlier unconfirmed DO_SET_MODE commands can still be in flight.
 _MODE_IN_FLIGHT_WINDOW_S = 5.0
+# MAVLink PARAM_REQUEST_READ and PARAM_VALUE wire limits and sim-time retry cadence.
+_PARAM_RETRY_SIM_S = 0.5
+_PARAM_INT_FORMATS = {
+    mavutil.mavlink.MAV_PARAM_TYPE_UINT8: "<B",
+    mavutil.mavlink.MAV_PARAM_TYPE_INT8: "<b",
+    mavutil.mavlink.MAV_PARAM_TYPE_UINT16: "<H",
+    mavutil.mavlink.MAV_PARAM_TYPE_INT16: "<h",
+    mavutil.mavlink.MAV_PARAM_TYPE_UINT32: "<I",
+    mavutil.mavlink.MAV_PARAM_TYPE_INT32: "<i",
+}
+_PARAM_FLOAT_TYPES = frozenset({mavutil.mavlink.MAV_PARAM_TYPE_REAL32, mavutil.mavlink.MAV_PARAM_TYPE_REAL64})
+
+
+@dataclass
+class _PendingParam:
+    name: str
+    reply: tuple[bytes | None, float, int] | None = None
+
+
+def _param_value_bytes(msg) -> bytes:
+    buf = msg.get_msgbuf() if hasattr(msg, "get_msgbuf") else None
+    if buf and ((buf[0] == 0xFD and len(buf) >= 10) or (buf[0] == 0xFE and len(buf) >= 6)):
+        hdr = 10 if buf[0] == 0xFD else 6
+        return bytes(buf[hdr : hdr + min(buf[1], 4)]).ljust(4, b"\x00")
+    return struct.pack("<f", msg.param_value)
 
 
 # Spherical-earth radius for the local tangent-plane conversion [m].
@@ -184,6 +209,8 @@ class OffboardClient:
         self._thread: threading.Thread | None = None
         self._sysid = None
         self._compid = None
+        self._sim: Sim | None = None
+        self._param_waiters: list[_PendingParam] = []
         # cached telemetry: the pump thread writes it, callers read it
         self._armed = False
         self._mode = ""
@@ -260,6 +287,7 @@ class OffboardClient:
         """
         link = sim.ports["offboard"]
         client = cls(f"udpin:0.0.0.0:{link['port']}", system_id=link["system_id"]).open()
+        client._sim = sim
         try:
             sim.wait_until(lambda: client.connected, sim_timeout=timeout)
         except TimeoutError:
@@ -305,6 +333,7 @@ class OffboardClient:
             self._target = None
             self._reached = -1
             self._mission_current = 0
+            self._param_waiters = []
             if not self._want_upload:
                 self._mission_items = ()
                 self._mission_ack = None
@@ -349,6 +378,8 @@ class OffboardClient:
                 self._mav = None
             self._sysid = None
             self._compid = None
+            self._sim = None
+            self._param_waiters.clear()
             self._body_rates = None
             self._last_rates_sent = -math.inf
             self._rc = None
@@ -631,6 +662,23 @@ class OffboardClient:
             self._mode_ack_seq += 1
             self._last_mode_ack_hb = self._hb_seq
             self._last_mode_ack_ok = msg.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+        elif (
+            t == "PARAM_VALUE"
+            and self._sysid is not None
+            and msg.get_srcSystem() == self._system_id
+            and msg.get_srcComponent() == (self._compid or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1)
+        ):
+            with self._lock:
+                if self._param_waiters:
+                    rid = msg.param_id
+                    pid = (rid.decode("ascii", "ignore") if isinstance(rid, bytes) else str(rid)).split("\x00", 1)[0]
+                    ptype, reply = int(msg.param_type), None
+                    for waiter in self._param_waiters:
+                        if waiter.name == pid and waiter.reply is None:
+                            if reply is None:
+                                raw4 = _param_value_bytes(msg) if ptype in _PARAM_INT_FORMATS else None
+                                reply = (raw4, float(msg.param_value), ptype)
+                            waiter.reply = reply
         elif t == "STATUSTEXT":
             txt = msg.text if isinstance(msg.text, str) else msg.text.decode(errors="ignore")
             if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
@@ -923,6 +971,85 @@ class OffboardClient:
             self._mav.mav.param_set_send(
                 self._sysid, self._compid, name.encode(), bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
             )
+
+    def param_get(self, name: str, *, sim: Sim | None = None, timeout: float = 5.0) -> float | int:
+        """Read a PX4 parameter by name, stepping ``sim`` until a fresh ``PARAM_VALUE`` arrives.
+
+        Sends ``PARAM_REQUEST_READ`` every 0.5 s of sim time, decoding integer MAVLink types from
+        raw little-endian wire bits and float types as ``float``. Ignores stale and foreign replies.
+
+        Args:
+            name: Parameter name, up to 16 plain 7-bit characters, for example ``"RTL_RETURN_ALT"``.
+            sim: Started run to step while waiting; defaults to the run from :meth:`connect`.
+            timeout: Sim-time budget in seconds before raising :class:`TimeoutError`.
+
+        Returns:
+            The parameter's value as ``int`` or ``float``, matching PX4's parameter type.
+
+        Raises:
+            ValueError: ``name``, ``timeout``, or PX4's replied parameter type is invalid.
+            RuntimeError: No ``Sim`` is available, or the client isn't connected or closes.
+            TimeoutError: No matching ``PARAM_VALUE`` arrived within ``timeout`` sim seconds.
+            RunError: The run lost a peer while stepping.
+        """
+        if not isinstance(name, str) or not (0 < len(name) <= 16) or "\x00" in name or not name.isascii():
+            raise ValueError(f"parameter name must be 1..16 plain 7-bit characters, got {name!r}")
+        raw_name = name.encode("ascii")
+        timeout_s = math.nan if isinstance(timeout, (bool, np.bool_)) else float(timeout)
+        if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+            raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+        with self._lock:
+            target_sim = sim if sim is not None else self._sim
+        if target_sim is None:
+            raise RuntimeError("param_get needs a Sim: open with OffboardClient.connect(sim, ...) or pass sim=...")
+        start_sim = last_sent = target_sim.time
+        pending = _PendingParam(name=name)
+        with self._lock:
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            self._param_waiters.append(pending)
+            try:
+                self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, -1)
+            except BaseException:
+                self._param_waiters.remove(pending)
+                raise
+            already_replied = pending.reply is not None
+
+        def answered() -> bool:
+            nonlocal last_sent
+            now_sim = target_sim.time
+            with self._lock:
+                if pending.reply is not None:
+                    return True
+                if self._mav is None or self._sysid is None or self._compid is None:
+                    raise RuntimeError(f"OffboardClient closed while waiting for parameter {name!r}")
+                if now_sim - last_sent >= _PARAM_RETRY_SIM_S:
+                    self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, -1)
+                    last_sent = now_sim
+            return False
+
+        ended = False
+        try:
+            if not already_replied:
+                target_sim.wait_until(answered, sim_timeout=timeout_s)
+        except TimeoutError as exc:
+            ended = target_sim.time - start_sim < timeout_s and "ended" in str(exc)
+        finally:
+            with self._lock:
+                if pending in self._param_waiters:
+                    self._param_waiters.remove(pending)
+                reply = pending.reply
+        if reply is None:
+            if ended:
+                raise TimeoutError(f"the run ended before PX4 replied for parameter {name!r}") from None
+            raise TimeoutError(f"no PX4 reply for parameter {name!r} within {timeout_s}s of sim time") from None
+        raw4, param_value, param_type = reply
+        fmt = _PARAM_INT_FORMATS.get(param_type)
+        if fmt is not None and raw4 is not None:
+            return int(struct.unpack_from(fmt, raw4, 0)[0])
+        if param_type in _PARAM_FLOAT_TYPES:
+            return float(param_value)
+        raise ValueError(f"unsupported MAVLink parameter type {param_type!r} for {name!r}")
 
     def takeoff(self, alt_m: float) -> None:
         """Set the takeoff altitude, request Takeoff mode, then request arming. Returns at once.
