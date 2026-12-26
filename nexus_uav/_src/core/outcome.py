@@ -1,36 +1,115 @@
-"""Record the exception that ended a simulation run before its recording closes."""
+"""Record the exception that ended a simulation run into its recording."""
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import weakref
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
 
 from .errors import RunError
 from .logging import logger
 
-_LOGGED_ATTR = "_nexus_outcome_logged"
+OUTCOME_ENTITY = "sim/logs/outcome"
+
+
+@dataclass(frozen=True)
+class _ActiveRun:
+    sim_ref: weakref.ReferenceType[object]
+    orch_ref: weakref.ReferenceType[object]
+    owner_ref: weakref.ReferenceType[object] | None
+
+
 _lock = threading.Lock()
-_active_sims: weakref.WeakSet[object] = weakref.WeakSet()
-_logged_fallback: weakref.WeakSet[BaseException] = weakref.WeakSet()
+_active_runs: list[_ActiveRun] = []
+_logged_by_run: weakref.WeakKeyDictionary[object, list[BaseException]] = weakref.WeakKeyDictionary()
+_owner_stack: list[object] = []
+_suppress_stack: list[Callable[[BaseException], bool]] = []
 
 
-def register_active_sim(sim: object) -> None:
-    """Mark ``sim`` as open so the pytest plugin knows a test holds an active run."""
+def _prune_locked() -> None:
+    _active_runs[:] = [r for r in _active_runs if r.sim_ref() is not None and r.orch_ref() is not None]
+
+
+@contextlib.contextmanager
+def active_owner(owner: object) -> Generator[None]:
+    """Tag any ``Sim`` entered within this block as owned by ``owner``."""
     with _lock:
-        _active_sims.add(sim)
+        _owner_stack.append(owner)
+    try:
+        yield
+    finally:
+        with _lock:
+            for idx in range(len(_owner_stack) - 1, -1, -1):
+                if _owner_stack[idx] is owner:
+                    del _owner_stack[idx]
+                    break
 
 
-def unregister_active_sim(sim: object) -> None:
-    """Remove ``sim`` from the set of open runs when it stops or exits."""
+@contextlib.contextmanager
+def outcome_scope(
+    *,
+    owner: object,
+    suppress: Callable[[BaseException], bool] | None = None,
+) -> Generator[None]:
+    """Scope active-run ownership and optional outcome suppression for a pytest test phase."""
     with _lock:
-        _active_sims.discard(sim)
+        _owner_stack.append(owner)
+        if suppress is not None:
+            _suppress_stack.append(suppress)
+    try:
+        yield
+    finally:
+        with _lock:
+            for idx in range(len(_owner_stack) - 1, -1, -1):
+                if _owner_stack[idx] is owner:
+                    del _owner_stack[idx]
+                    break
+            if suppress is not None:
+                for idx in range(len(_suppress_stack) - 1, -1, -1):
+                    if _suppress_stack[idx] is suppress:
+                        del _suppress_stack[idx]
+                        break
+
+
+def register_active_sim(sim: object, orch: object) -> None:
+    """Register an open recorded ``Sim`` and its loop under the current owner, if any."""
+    with _lock:
+        _prune_locked()
+        owner = _owner_stack[-1] if _owner_stack else None
+        owner_ref = weakref.ref(owner) if owner is not None else None
+        _active_runs.append(_ActiveRun(weakref.ref(sim), weakref.ref(orch), owner_ref))
+
+
+def unregister_active_sim(sim: object, orch: object | None = None) -> None:
+    """Unregister ``sim`` and release its per-run deduplication entries."""
+    with _lock:
+        _active_runs[:] = [
+            r for r in _active_runs if (s := r.sim_ref()) is not None and s is not sim and r.orch_ref() is not None
+        ]
+        if orch is not None:
+            _logged_by_run.pop(orch, None)
 
 
 def has_active_sim() -> bool:
-    """Return whether at least one ``Sim`` context is open."""
+    """Return whether at least one recorded ``Sim`` context is open."""
     with _lock:
-        return bool(_active_sims)
+        _prune_locked()
+        return bool(_active_runs)
+
+
+def _is_suppressed(exc: BaseException) -> bool:
+    with _lock:
+        predicates = tuple(_suppress_stack)
+    for pred in reversed(predicates):
+        try:
+            if pred(exc):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _pytest_outcome_kind(exc: BaseException) -> str | None:
@@ -70,24 +149,72 @@ def format_run_exception(exc: BaseException) -> str | None:
     return f"Error: {name}: {msg}" if msg else f"Error: {name}"
 
 
-def _claim_exception(exc: BaseException) -> bool:
+def _claim_for_run(run: object | None, exc: BaseException) -> bool:
+    if run is None:
+        return True
     with _lock:
-        if getattr(exc, _LOGGED_ATTR, False) or exc in _logged_fallback:
-            return False
         try:
-            setattr(exc, _LOGGED_ATTR, True)
-        except (AttributeError, TypeError):
-            try:
-                _logged_fallback.add(exc)
-            except TypeError:
-                pass
+            seen = _logged_by_run.get(run)
+            if seen is None:
+                seen = []
+                _logged_by_run[run] = seen
+        except TypeError:
+            return True
+        if any(item is exc for item in seen):
+            return False
+        seen.append(exc)
         return True
 
 
-def log_run_exception(exc: BaseException) -> bool:
-    """Log ``exc`` through the framework logger at error level once, returning whether it logged."""
-    formatted = format_run_exception(exc)
-    if formatted is None or not _claim_exception(exc):
+def _sim_time_of(orch: object) -> float | None:
+    try:
+        clock = getattr(orch, "clock", None)
+        return float(clock.now().sim_time) if clock is not None else None
+    except Exception:
+        return None
+
+
+def log_run_exception(
+    exc: BaseException,
+    *,
+    run: object | None = None,
+    sink: object | None = None,
+    sim_time: float | None = None,
+) -> bool:
+    """Log ``exc`` once into ``sink`` at ``sim_time``, returning whether it emitted a row."""
+    if sink is None or _is_suppressed(exc):
         return False
-    logger.error("%s", formatted)
-    return True
+    formatted = format_run_exception(exc)
+    if formatted is None or not _claim_for_run(run, exc):
+        return False
+    try:
+        if getattr(sink, "closed", False) and callable(append := getattr(sink, "append_text_log", None)):
+            logger.error("%s", formatted, extra={"console_only": True})
+            append(OUTCOME_ENTITY, formatted, level="ERROR", sim_time=sim_time)
+            return True
+        if sim_time is not None and callable(set_time := getattr(sink, "set_time", None)):
+            set_time(float(sim_time))
+        logger.error("%s", formatted)
+        return True
+    except Exception:
+        return False
+
+
+def log_active_runs_for(owners: set[object], exc: BaseException) -> bool:
+    """Log ``exc`` to every active recorded run owned by a member of ``owners``."""
+    if not owners or _is_suppressed(exc) or format_run_exception(exc) is None:
+        return False
+    with _lock:
+        _prune_locked()
+        targets: list[object] = []
+        for entry in _active_runs:
+            owner = entry.owner_ref() if entry.owner_ref is not None else None
+            orch = entry.orch_ref()
+            if owner is not None and owner in owners and orch is not None:
+                targets.append(orch)
+    logged = False
+    for orch in targets:
+        sink = getattr(orch, "sink", None)
+        if sink is not None and log_run_exception(exc, run=orch, sink=sink, sim_time=_sim_time_of(orch)):
+            logged = True
+    return logged

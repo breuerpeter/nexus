@@ -306,7 +306,8 @@ class Sim:
         # A run whose controller takes no setpoint, as PX4's does, wires nothing here: a script opens
         # its own client on the offboard link, from sim.ports, after start(), and the run is
         # step-driven the same way as any other.
-        register_active_sim(self)
+        if self._orch.sink is not None:
+            register_active_sim(self, self._orch)
         return self
 
     # -- the run's port map --
@@ -411,9 +412,16 @@ class Sim:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         del exc_tb
-        if exc_val is not None and not self._stopped and self._orch is not None:
-            log_run_exception(exc_val)
-        self._stop_run(suppress_sink_errors=exc_type is not None)
+        try:
+            if exc_val is not None and not self._stopped and self._orch is not None and self._orch.sink is not None:
+                log_run_exception(
+                    exc_val,
+                    run=self._orch,
+                    sink=self._orch.sink,
+                    sim_time=float(self._orch.clock.now().sim_time),
+                )
+        finally:
+            self._stop_run(suppress_sink_errors=exc_type is not None)
 
     # -- the recorded histories, by path: the run is a mapping --
     def _loop(self) -> Loop:
@@ -660,7 +668,7 @@ class Sim:
         if self._stopped:
             return
         self._stopped = True
-        unregister_active_sim(self)
+        unregister_active_sim(self, self._orch)
         if self._orch is None:
             return
         self._orch.stop()

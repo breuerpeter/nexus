@@ -51,13 +51,13 @@ hands it the next one only once that block is in the file, so a stalled disk cos
 most. Such a stop is a SIGKILL, the kernel ending the process for lack of memory, or a crash in native
 code.
 
-When an exception ends a run, the framework logs it at error level under `sim/logs/outcome` at the
-last tick's sim time before closing the recording. That covers exceptions raised inside the loop,
-exceptions leaving a `with Sim(...)` block, and failing pytest tests whose fixture holds an open
-`Sim`, through an auto-loaded `pytest11` plugin. Messages log failed assertions as `Failed: ...`,
-`RunError` as `No verdict: ...`, and other exceptions as `Error: <type>: ...`, while ignoring
-interrupts and pytest skip or expected-failure outcomes. Each exception logs once even when it
-propagates from the loop through `Sim.__exit__` and pytest.
+When a recording is active and an exception ends a run, the framework logs it at error level under
+`sim/logs/outcome` at the last tick's sim time. It writes the row before teardown closes the file,
+or appends it to the `.rrd` when the loop already finished. That covers loop exceptions, exceptions
+leaving `with Sim(...)`, and failing pytest tests whose fixtures own an open `Sim` via the
+auto-loaded `pytest11` plugin. Assertions log as `Failed: ...`, `RunError` as `No verdict: ...`,
+and other exceptions as `Error: <type>: ...`. Interrupts and pytest skip or expected-failure
+outcomes emit no row. Each exception logs once per run even across loop, `Sim.__exit__`, and pytest.
 
 ## Entity paths
 

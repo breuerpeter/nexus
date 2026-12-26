@@ -604,7 +604,7 @@ class SessionRunner:
         except BaseException as exc:
             run_failed = True
             if self.sink is not None:
-                log_run_exception(exc)
+                log_run_exception(exc, run=self, sink=self.sink, sim_time=float(self.clock.now().sim_time))
             raise
         finally:
             self._teardown(suppress_errors=run_failed)
