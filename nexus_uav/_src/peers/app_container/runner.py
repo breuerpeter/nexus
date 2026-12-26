@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from nexus_uav._src.assets.resolver import default_cache
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
 from nexus_uav._src.peers.pins import PeerPin
 
@@ -32,11 +33,13 @@ _ENV_PORT_NORM = re.compile(r"[^A-Za-z0-9]+")
 
 
 def _check_dir(raw: str, path: Path, source: str) -> Path:
-    if not path.is_dir():
-        raise ValueError(f"{source}: app container directory {raw!r} does not exist")
-    if not (path / "Dockerfile").is_file():
-        raise ValueError(f"{source}: app container directory {raw!r} contains no Dockerfile")
-    return path.resolve()
+    resolved = path.resolve()
+    detail = f" (resolved to {resolved})" if str(resolved) != raw else ""
+    if not resolved.is_dir():
+        raise ValueError(f"{source}: app container directory {raw!r}{detail} does not exist")
+    if not (resolved / "Dockerfile").is_file():
+        raise ValueError(f"{source}: app container directory {raw!r}{detail} contains no Dockerfile")
+    return resolved
 
 
 def _expand_path(raw: str, source: str) -> Path:
@@ -46,18 +49,33 @@ def _expand_path(raw: str, source: str) -> Path:
         raise ValueError(f"{source}: cannot expand path {raw!r}: {exc}") from exc
 
 
-def _layer_dir(raw_path: str | os.PathLike[str] | None) -> Path | None:
+def _in_cache(path: Path, ctx: Any) -> bool:
+    roots = [default_cache()]
+    if (cache_dir := getattr(ctx, "cache_dir", None)) is not None:
+        roots.append(Path(cache_dir))
+    resolved = path.resolve()
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve())
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _layer_dir(raw_path: str | os.PathLike[str] | None, ctx: Any) -> Path | None:
     if not raw_path:
         return None
     text = os.fspath(raw_path)
-    path = (
-        Path(text.partition("[")[0]) if "[" in text and text.endswith("]") and not Path(text).exists() else Path(text)
-    )
-    return path.resolve().parent if path.is_file() else (path.resolve() if path.is_dir() else None)
+    p = Path(text)
+    if not p.exists() and "[" in text and text.endswith("]"):
+        p = Path(text.partition("[")[0])
+    target = p.resolve().parent if p.is_file() else (p.resolve() if p.is_dir() else None)
+    return None if target is None or _in_cache(target, ctx) else target
 
 
 def _authoring_dir(ctx: Any) -> Path | None:
-    """Return the parent directory of the Universal Scene Description (USD) file authoring ``nexus:image``, or ``None``."""
+    """Return the parent directory of the local Universal Scene Description (USD) file authoring ``nexus:image``, or ``None``."""
     stage, prim_path = getattr(ctx, "stage", None), getattr(ctx, "prim_path", None)
     if stage is not None and prim_path:
         prim = stage.GetPrimAtPath(prim_path)
@@ -65,10 +83,9 @@ def _authoring_dir(ctx: Any) -> Path | None:
         if attr and attr.IsValid():
             for spec in attr.GetPropertyStack():
                 if spec.HasDefaultValue():
-                    return _layer_dir(getattr(spec.layer, "realPath", ""))
-    if stage is not None and (root_dir := _layer_dir(getattr(stage.GetRootLayer(), "realPath", ""))) is not None:
-        return root_dir
-    return _layer_dir(getattr(ctx, "vehicle_file", None))
+                    return _layer_dir(getattr(spec.layer, "realPath", ""), ctx)
+    root = _layer_dir(getattr(stage.GetRootLayer(), "realPath", ""), ctx) if stage is not None else None
+    return root or _layer_dir(getattr(ctx, "vehicle_file", None), ctx)
 
 
 def _parse_image_ref(raw: str, *, source: str, base_dir: Path | None = None) -> str | Path:
@@ -222,8 +239,9 @@ class AppContainerPeer(ContainerPeer):
     ``NEXUS_OUT_DIR``, and applies Universal Scene Description (USD) ``nexus:env`` overrides last.
     Wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) normalize to loopback connect hosts (``127.0.0.1`` or
     ``::1``) in ``NEXUS_HOST_<name>`` while ``NEXUS_PORTS_JSON`` preserves the raw endpoint entries.
-    USD-authored relative ``Dockerfile`` paths anchor to the authoring USD file's directory when on disk,
-    falling back to the current working directory for anonymous stages or direct construction.
+    USD-authored relative ``Dockerfile`` paths anchor to the authoring USD file's directory when on disk
+    outside the asset cache, falling back to the current working directory for catalog-cached assets,
+    anonymous stages, launch pins, or direct construction.
 
     Args:
         image: OCI image reference (explicit registry ports in ``1..65535``) or local ``Dockerfile`` directory.

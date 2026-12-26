@@ -322,7 +322,7 @@ def _compile_dockerignore(pattern: str) -> re.Pattern[str]:
     out = [r"\A"]
     for i, part in enumerate(parts):
         if part == "**":
-            out.append(r"(?:.+/)?" if i == 0 else (r"(?:/.*)?" if i == len(parts) - 1 else r"(?:/.*)?/"))
+            out.append(r"(?:.+/)?" if i == 0 else (r"/.*" if i == len(parts) - 1 else r"(?:/.*)?/"))
         else:
             out.append(("/" if i > 0 and parts[i - 1] != "**" else "") + _GLOB_TOKEN.sub(_sub, part))
     return re.compile("".join([*out, r"\Z"]))
@@ -406,7 +406,8 @@ def image_tag(
     for path in _build_files(root):
         data = path.read_bytes()
         _put(path.relative_to(root).as_posix())
-        h.update(f"{path.stat().st_mode & 0o777:o}\0{len(data)}\0".encode() + data)
+        h.update(f"{path.stat().st_mode & 0o777:o}\0{len(data)}\0".encode())
+        h.update(data)
     return f"{name}:{h.hexdigest()[:12]}"
 
 

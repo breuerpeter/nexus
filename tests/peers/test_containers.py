@@ -356,3 +356,15 @@ def test_image_tag_separates_platform_hashes_modes_and_honors_dockerignore(tmp_p
     assert containers.image_tag(ctx, "app") == star
     dockerfile.write_text("FROM scratch\nLABEL v=2\n")
     assert containers.image_tag(ctx, "app") != star
+
+    # Trailing /** excludes descendants under a directory without excluding a regular file of the same name.
+    (ctx / "tools").mkdir()
+    (ctx / "other" / "build").mkdir(parents=True)
+    tool_file = ctx / "tools" / "build"
+    tool_file.write_text("v1\n")
+    (ctx / ".dockerignore").write_text("**/build/**\n")
+    t_dir = containers.image_tag(ctx, "app")
+    (ctx / "other" / "build" / "artifact.bin").write_bytes(b"drop")
+    assert containers.image_tag(ctx, "app") == t_dir
+    tool_file.write_text("v2\n")
+    assert containers.image_tag(ctx, "app") != t_dir

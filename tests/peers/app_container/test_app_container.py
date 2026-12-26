@@ -784,7 +784,7 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
         (o_cmd, "./b_app", bdir / "b_app"),
     ):
         assert _from(Usd.Stage.Open(str(path)), img, path) == exp.resolve()
-    with pytest.raises(ValueError, match="does not exist"):
+    with pytest.raises(ValueError, match=r"resolved to .*base/c_app.*does not exist"):
         _from(Usd.Stage.Open(str(b_usd)), "./c_app", b_usd)
     anon = Usd.Stage.CreateInMemory()
     anon.DefinePrim("/Q/A", "Scope").CreateAttribute("nexus:image", Sdf.ValueTypeNames.String).Set("./c_app")
@@ -793,6 +793,43 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
         _from(Usd.Stage.Open(str(b_usd)), "./b_app", b_usd, PeerPin(ref="./c_app", source="launch"))
         == (cdir / "c_app").resolve()
     )
+
+    # Catalog-cached file:// vehicles fall back to cwd because their cached copy holds no sibling Dockerfile directory.
+    import hashlib
+
+    import nexus_uav as nx
+    import nexus_uav._src.build.launch as launch_mod
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    cat_src = tmp_path / "cat_src"
+    cat_src.mkdir()
+    cat_veh = sv.vehicle(
+        cat_src, root=sv.prim("App", "NexusAppContainerAPI", 'string nexus:image = "./c_app"', kind="Scope")
+    )
+    sha = hashlib.sha256(Path(cat_veh).read_bytes()).hexdigest()
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(
+        f"vehicles:\n  cat_app:\n    usd: {{url: {Path(cat_veh).as_uri()}, sha256: {sha}}}\nscenes: {{}}\n"
+    )
+    loop_cat = launch_mod.build_from_launch(
+        nx.LaunchConfig.from_dict(
+            {
+                "vehicle": "cat_app",
+                "scene": sv.SCENE,
+                "catalog": str(cat_file),
+                "runtime": {"device": "cpu", "rtf": 1.0},
+            }
+        ),
+        cache_dir=tmp_path / "cache",
+        components=sv.components(),
+        run_dir=tmp_path / "r_cat",
+    )
+    try:
+        peer_cat = next(p for p in loop_cat._deferred_peers if isinstance(p, AppContainerPeer))
+        assert peer_cat._image_dir == (cdir / "c_app").resolve()
+    finally:
+        loop_cat.close()
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -874,25 +911,77 @@ def test_deferred_peer_cancellation_warmup_rejection_port_guards_and_multi_order
     with pytest.raises(ValueError, match=r"set_peer_ports.*warm_up"):
         _loop(deferred=[_BadWarm("bad")])
 
-    # Stop during warm_up, set_peer_ports, or first peer start skips later deferred starts.
+    # Stop during warm_up (preserving waiting-sensor initial recording), set_peer_ports, ports() check, or start.
+    import warp as wp
+
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.recording import Recorder
+
     ev, ref = [], []
     p_skip = _Peer("skip", ev=ev)
     wlink = SimpleNamespace(warm_up=lambda _s: (ev.append("w"), ref[0].stop()))
-    p_set, p_a, p_b = (
-        _Peer("s", ev=ev, on_set=lambda: ref[0].stop()),
-        _Peer("a", ev=ev, on_start=lambda: ref[0].stop()),
-        _Peer("b", ev=ev),
-    )
+    p_set = _Peer("s", ev=ev, on_set=lambda: ref[0].stop())
+    p_chk = _Peer("c", ev=ev, static=True, live=lambda _s: (ev.append("c:ports"), ref[0].stop(), {})[2])
+    p_a, p_b = _Peer("a", ev=ev, on_start=lambda: ref[0].stop()), _Peer("b", ev=ev)
     for exp, kw in (
         (["w"], {"deferred": [p_skip], "links": {"ovrtx": wlink}}),
         (["s:set"], {"deferred": [p_set, p_b]}),
+        (["c:set", "c:ports"], {"deferred": [p_chk, p_b]}),
         (["a:set", "a:start", "a:stop"], {"deferred": [p_a, p_b]}),
     ):
         ev.clear()
         ref[:] = [_loop(**kw)]
         ref[0].run()
         assert ev == exp
-    assert not p_skip.started and not p_b.started
+    assert not p_skip.started and not p_chk.started and not p_b.started
+
+    # Stop during warm_up with a waiting sensor still finalizes the committed tick-0 row without launching pass-two.
+    class _WaitCam(Component):
+        attached = False
+        _connected = False
+
+        def connect(self, links):
+            del links
+            self._connected = True
+
+        def recording_metadata(self):
+            assert self._connected
+            return {"kind": "cameras", "name": "cam"}
+
+        def stages(self):
+            return [Stage("cap", "host", lambda t: None)]
+
+    class _RecCtrl(_Ctrl):
+        def __init__(self):
+            super().__init__()
+            self.sig = Signal("val", wp.float32, shape=(1,))
+
+        def stages(self):
+            return [Stage("act", "device", lambda t: None, writes=(self.sig,))]
+
+    sink_rows, sink_stopped = [], []
+    sink = SimpleNamespace(
+        on_start=lambda **kw: None,
+        write_block=lambda h, s, e=None: sink_rows.append((s, e, len(h))),
+        on_stop=lambda **kw: sink_stopped.append(True),
+        log_frame=lambda *a, **kw: None,
+    )
+    p_wait = _Peer("w2", ev=ev)
+    st = [Stage(n, "device", lambda t: None) for n in ("clear", "step", "state")]
+    loop_w = Loop(
+        clock=Clock(0.004),
+        physics=SimpleNamespace(reset=lambda: {"q": 0}, stages=lambda: st),
+        sensors=[_WaitCam()],
+        controllers=[_RecCtrl()],
+        deferred_peers=[p_wait],
+        links={"ovrtx": SimpleNamespace(warm_up=lambda _s: ref[0].stop())},
+        recorder=Recorder(),
+        sink=sink,
+        max_steps=1,
+    )
+    ref[:] = [loop_w]
+    loop_w.run()
+    assert not p_wait.started and sink_rows == [(0, None, 1)] and sink_stopped == [True]
 
     # Pass-two peers can't override or suppress component or pass-one ports; two pass-two peers chain in order.
     with (
@@ -934,3 +1023,70 @@ def test_deferred_peer_cancellation_warmup_rejection_port_guards_and_multi_order
         assert p2b.snap["res_a"]["port"] == 62010 and loop_m.ports["api_b"]["port"] != pb
         loop_m.close()
         assert ev == ["a:set", "a:start", "b:set", "b:start", "b:stop", "a:stop"]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_build_preflight_rejects_deferred_warmup_and_port_collisions_before_pass1_starts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Builder preflight rejects pass-two ``warm_up`` and static/reserved port collisions before pass-one starts."""
+    import nexus_uav as nx
+    import nexus_uav._src.build.launch as launch_mod
+    from nexus_uav._src.peers.app_container import AppContainerFake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    pass1_starts: list[bool] = []
+
+    class _SpyPass1:
+        name, clock, static_ports, check_pin = "xrce_agent", "on_request", True, staticmethod(lambda p: p)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx, attrs
+            return cls()
+
+        def ports(self):
+            return {"xrce": {"protocol": "udp", "port": 62022}}
+
+        def start(self):
+            pass1_starts.append(True)
+
+        def stop(self):
+            pass
+
+        def alive(self):
+            return True
+
+    class _StaticCtrl(sv.Controller):
+        static_ports = True
+
+        def ports(self):
+            return {"gimbal": {"protocol": "udp", "port": 62020}}
+
+    class _WarmApp(AppContainerFake):
+        def warm_up(self, state):
+            del state
+
+    class _CollideApp(AppContainerFake):
+        def reserved_ports(self):
+            return {"gimbal": {"protocol": "udp", "port": 62021}}
+
+    class _SuppressPeerApp(AppContainerFake):
+        def ports(self):
+            return PortMap({}, missing={"xrce": "off"})
+
+    roots = sv.prim("Xrce", "NexusXrceAgentAPI", kind="Scope") + sv.prim(
+        "App", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope"
+    )
+    veh = sv.vehicle(tmp_path, root=roots)
+    launch = nx.LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
+    for app_cls, match in (
+        (_WarmApp, r"set_peer_ports.*warm_up"),
+        (_CollideApp, "override component port 'gimbal'"),
+        (_SuppressPeerApp, "suppress peer port 'xrce'"),
+    ):
+        reg = sv.components(NexusPx4API_1=_StaticCtrl, NexusXrceAgentAPI=_SpyPass1, NexusAppContainerAPI=app_cls)
+        with pytest.raises(ValueError, match=match):
+            launch_mod.build_from_launch(launch, components=reg, run_dir=tmp_path / app_cls.__name__)
+    assert pass1_starts == []

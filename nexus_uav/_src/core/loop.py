@@ -571,9 +571,8 @@ class SessionRunner:
                 self._forward_frames(suppress_errors=failed)
             self.engine.capture()
             self._warm_up(tick.state)
-            if self._stop:
-                return
-            for c in waiting:
+            to_connect = [c for c in waiting if any(s is c for s in self.sensors)] if self._stop else waiting
+            for c in to_connect:
                 c.connect(self._links_for(c))
                 self._connected.append(c)
             if waiting_sensors:
@@ -1199,6 +1198,8 @@ class SessionRunner:
             if self._stop:
                 return
             self._raw_ports_with_owners(pending_deferred=peer)
+            if self._stop:
+                return
             # Register before start() so teardown still calls idempotent stop() if start() fails partway through.
             self.peers.insert(0, peer)
             try:

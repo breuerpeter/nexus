@@ -165,9 +165,12 @@ starts. Optional `reserved_ports()` on a peer or component declares internal or 
 ports checked alongside `static_ports` before any peer starts. Dynamic peers that bind ephemeral ports
 in `start()` omit `static_ports`, and the loop checks their ports after `start()`. Two peers can't publish the same live port name or overlapping
 listener addresses. Optional `set_peer_ports(ports)` opts a peer into second-pass startup after components connect and
-fault proxies bind. The run delivers a frozen snapshot of live post-proxy and non-suppressed reserved
-ports before `start()`, then reconciles any ports the pass-two peer itself publishes. Setting
-`unique_per_run = True` rejects duplicate declarations of the same peer kind on one vehicle before
+fault proxies bind. Pass-two peers start in USD declaration order. Each receives a frozen snapshot
+of live post-proxy and non-suppressed reserved ports from components, pass-one peers, and earlier
+pass-two peers before `start()`. The run then binds fault proxies for any new ports it publishes.
+Pass-two peers can't define `warm_up(state)` and can't override or suppress any port key owned by
+a component or another peer. Setting `unique_per_run = True` rejects duplicate declarations of
+the same peer kind on one vehicle before
 any peer starts. A peer that talks to another peer over a serial line, as a companion computer
 talks to PX4, declares the line in its schema as a relationship `nexus:serial:<line>`. Setting
 `"nexusOpenSerial": true` on the schema type in `plugInfo.json` lets a peer accept any
