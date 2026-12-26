@@ -632,3 +632,46 @@ def test_scene_eye_tracks_base_body_color_sub_entity(tmp_path, warp_cpu, rrd_lay
 
     layout = rrd_layout(rrd)
     assert layout.view("Scene")["eye"] == "/sim/model/shapes/shape_0/color_1"
+
+
+def test_device_output_camera_logs_pinhole_without_registering_empty_2d_feed_tab(tmp_path):
+    """Cameras with ``image_feed=False`` log their 3D pinhole frustum without creating a ``Spatial2DView`` tab."""
+    import numpy as np
+    import rerun.blueprint as rrb
+
+    class _CamTimeHistory:
+        fields, source, path = (("camera_time", 1),), "WarpCameraSensor", "vehicle/sensors/fpvcam"
+
+        def arrays(self, start=0, stop=None):
+            t = np.array([0.0, 0.04], dtype=np.float64)
+            return {"t": t, "camera_time": t}
+
+    base = {
+        "kind": "cameras",
+        "source": "WarpCameraSensor",
+        "width": 64,
+        "height": 48,
+        "focal_length_mm": 12.0,
+        "h_aperture_mm": 36.0,
+        "v_aperture_mm": None,
+        "defer_frustum": False,
+    }
+    rrd = str(tmp_path / "device_cam.rrd")
+    rl = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd)
+    rl.on_start(
+        sensors=[
+            {**base, "path": "vehicle/sensors/fpvcam", "name": "fpvcam", "image_feed": False},
+            {**base, "path": "vehicle/sensors/hostcam", "name": "hostcam", "image_feed": True},
+        ]
+    )
+    assert "sim/vehicle/sensors/fpvcam" not in rl._cameras
+    assert rl._cameras == {"sim/vehicle/sensors/hostcam": "WarpCameraSensor"}
+    rl.write_block({"vehicle/sensors/fpvcam/camera_time": _CamTimeHistory()}, 0)
+    _top, bottom = rl._blueprint.root_container.contents
+    sensors_tab = next(g for g in bottom.contents if getattr(g, "name", None) == "Sensors")
+    views = {getattr(v, "name", None): v for v in sensors_tab.contents}
+    assert isinstance(views["fpvcam (WarpCameraSensor)"], rrb.Tabs)
+    assert [v.name for v in views["fpvcam (WarpCameraSensor)"].contents] == ["camera_time"]
+    assert isinstance(views["hostcam (WarpCameraSensor)"], rrb.Spatial2DView)
+    rl.close()
+    assert "/sim/vehicle/sensors/fpvcam" in _rrd_entities(rrd)

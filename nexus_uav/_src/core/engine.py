@@ -216,6 +216,7 @@ class TickEngine:
         self._frame_signals, self._frame_writes = [], {}
         self._signal_writers, self._signal_readers = {}, {}
         written_buffers: set[int] = set()
+        sig_paths: dict[int, str] = {}
         seen: set[int] = set()
         for bound in ring:
             for signal in bound.stage.writes:
@@ -228,6 +229,7 @@ class TickEngine:
             for signal in bound.stage.writes:
                 full = f"{path}/{signal.name}"
                 self.signals[full] = signal
+                sig_paths[id(signal)] = full
                 if bound.component is not self.physics and bound.role != "clock":
                     self._signal_writers[full] = bound.stage
                 if signal.device and signal.record and self.recorder is not None:
@@ -253,10 +255,29 @@ class TickEngine:
                     self.signals[full] = signal
                     self._signal_writers[full] = None
                     self._signal_readers[full] = bound.stage
+        time_pairs: dict[str, str] = {}
+        paired_targets: dict[str, str] = {}
+        for full, signal in self.signals.items():
+            tsig = signal.time_signal
+            if tsig is None or full not in self._signal_writers:
+                continue
+            writer = self._signal_writers[full]
+            tpath = sig_paths.get(id(tsig))
+            if writer is None or tpath is None or tpath == full or self._signal_writers.get(tpath) is not writer:
+                raise ValueError(
+                    f"{full}: time_signal {tsig.name!r} must be a distinct signal written by the same stage"
+                )
+            if tpath in paired_targets:
+                raise ValueError(f"{full} and {paired_targets[tpath]} cannot share time_signal {tpath!r}")
+            time_pairs[full] = tpath
+            paired_targets[tpath] = full
         injectable = sorted(self._signal_writers)
         if injectable:
             self._fault_table = FaultTable(
-                injectable, self._device_clock.time.buffer, device=self._device_clock.time.buffer.device
+                injectable,
+                self._device_clock.time.buffer,
+                device=self._device_clock.time.buffer.device,
+                time_pairs=time_pairs,
             )
             self._fault_table.preload(self.signals, self._signal_writers, recorder=self.recorder)
         else:
@@ -712,21 +733,33 @@ class TickEngine:
         device = self._device_clock.time.buffer.device
         was_fault_tapped = self._fault_table.tapped
         added = False
+        time_path = self._fault_table.companion_time(path)
+        added_time = False
         tapped_keys: list[str] = []
         tapped_hists: list[Any] = []
         try:
             slot, added = self._fault_table.attach(path, signal, has_writer=writer_stage is not None)
+            time_slot = None
+            if time_path is not None:
+                time_slot, added_time = self._fault_table.attach(
+                    time_path,
+                    self.signals[time_path],
+                    has_writer=self._signal_writers[time_path] is not None,
+                )
             new_ring = self.ring
             needs_recapture = False
-            if added:
+            to_wrap = [s for s, is_new in ((slot, added), (time_slot, added_time)) if s is not None and is_new]
+            if to_wrap:
                 built_ring: list[Bound] = []
                 if writer_stage is not None:
                     for bound in self.ring:
                         if bound.stage is writer_stage:
-                            if slot.pre_stage is not None:
-                                built_ring.append(Bound(slot.pre_stage, self._fault_table, "fault"))
+                            for s in to_wrap:
+                                if s.pre_stage is not None:
+                                    built_ring.append(Bound(s.pre_stage, self._fault_table, "fault"))
                             built_ring.append(bound)
-                            built_ring.append(Bound(slot.post_stage, self._fault_table, "fault"))
+                            for s in reversed(to_wrap):
+                                built_ring.append(Bound(s.post_stage, self._fault_table, "fault"))
                         else:
                             built_ring.append(bound)
                 elif slot.post_stage.kind == "device":
@@ -798,6 +831,8 @@ class TickEngine:
         except Exception:
             if added:
                 self._fault_table.slots.pop(path, None)
+            if added_time and time_path is not None:
+                self._fault_table.slots.pop(time_path, None)
             if tapped_keys and self.recorder is not None:
                 for key in tapped_keys:
                     self.recorder.histories.pop(key, None)

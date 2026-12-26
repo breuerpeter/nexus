@@ -119,6 +119,9 @@ stage declares the signals it reads and writes. Before any stage runs, the loop 
 to an output of its name and hands the writer and each reader one buffer. Where more than one
 component writes a signal, a reader takes the one a [connection](#connection) names, and a list input
 takes every writer's. A device stage reads a list input too, one device buffer per writer.
+Device signals record automatically unless declared with `record=False`, such as high-bandwidth
+batched image buffers. A device signal can pair with a companion float timestamp via `time_signal`
+on the same stage so an `off` fault freezes both while `stuck` lets the timestamp keep advancing.
 [Execution](execution.md#signals) says where a signal's buffer lives and what the loop checks.
 
 ### Connection
@@ -293,8 +296,8 @@ through `list_sinks` and `resolve_sink` in `nexus_uav.sdk`.
 ### Recorder
 
 The fixed part that keeps a history of what a run records each tick: each device [signal](#signal) a
-component writes, the plant's bodies and joints among them. The loop hands it the signals once it
-wires the ring.
+component writes unless declared with `record=False`, the plant's bodies and joints among them. The
+loop hands it the recorded signals once it wires the ring.
 No component records itself. A script reads it during and after a run, and the active
 [recording sink](#recording-sink) writes its blocks out.
 

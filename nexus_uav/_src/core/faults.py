@@ -24,7 +24,7 @@ from .schema import GpsSample
 from .signals import HostBuffer, Signal
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 FAULT_OK = 0
 FAULT_OFF = 1
@@ -224,6 +224,8 @@ def _apply_float_value(
     bias: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     rate: wp.array(dtype=wp.float64),  # ty: ignore[invalid-type-form]
     set_val: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
+    off_slot: int,
+    off_latched: wp.array(dtype=Any),  # ty: ignore[invalid-type-form]
 ):
     """Apply ``ok``, ``off``, ``stuck``, ``offset``, or ``set`` on a scalar float device signal."""
     k = wp.tid()
@@ -236,7 +238,11 @@ def _apply_float_value(
             restore[k] = 0
         else:
             clean[k] = buf[k]
-    if m == 1 or m == 2:
+    if m == 1:
+        buf[k] = latched[k]
+    elif off_slot >= 0 and modes[off_slot] == 1:
+        buf[k] = off_latched[k]
+    elif m == 2:
         buf[k] = latched[k]
     elif m == 3:
         dt = wp.max(wp.float64(0.0), sim_time[0] - t_start[0])
@@ -363,6 +369,7 @@ class _DeviceFaultSlot:
         sim_time: wp.array,
         *,
         has_writer: bool,
+        off_slot: int = -1,
     ) -> None:
         self.signal, self.has_writer = signal, has_writer
         buf = signal.buffer
@@ -379,6 +386,7 @@ class _DeviceFaultSlot:
         self._bias: wp.array | None = None
         self._rate: wp.array | None = None
         self._set_val: wp.array | None = None
+        self._off_latched: wp.array | None = None
         self._mode_code = FAULT_OK
 
         has_w = 1 if has_writer else 0
@@ -393,8 +401,20 @@ class _DeviceFaultSlot:
             self._bias = wp.zeros(self.size, dtype=wp.float64, device=self.device)
             self._rate = wp.zeros(self.size, dtype=wp.float64, device=self.device)
             self._set_val = wp.zeros(self.size, dtype=signal.type, device=self.device)
+            if off_slot >= 0:
+                self._off_latched = wp.empty(self.size, dtype=signal.type, device=self.device)
+                wp.copy(self._off_latched, self.flat_buf)
             self._kernel = _apply_float_value
-            self._inputs = (*base, sim_time, self._t_start, self._bias, self._rate, self._set_val)
+            self._inputs = (
+                *base,
+                sim_time,
+                self._t_start,
+                self._bias,
+                self._rate,
+                self._set_val,
+                off_slot,
+                self._off_latched or self.latched,
+            )
         elif wp.types.type_is_struct(signal.type) and "time" in getattr(signal.type, "vars", {}):
             self._kernel, self._inputs = _struct_kernel("timed", signal.type), base
         else:
@@ -421,7 +441,12 @@ class _DeviceFaultSlot:
         self._run_apply()
         wp.synchronize()
 
-    def apply_parsed(self, parsed: ParsedFault, now: float) -> None:
+    def latch_off(self, *, preserve_latched: bool = False) -> None:
+        """Freeze the paired ``off`` latch from the active freeze or current clean value."""
+        assert self._off_latched is not None
+        wp.copy(self._off_latched, self.latched if preserve_latched else self.clean)
+
+    def apply_parsed(self, parsed: ParsedFault, now: float, *, preserve_off_latched: bool = False) -> None:
         """Write checked fault parameters into device arrays, deferring writerless ``ok`` restore to the next tick."""
         if not self.has_writer:
             if self._mode_code == FAULT_OK and parsed.mode_code != FAULT_OK:
@@ -442,7 +467,8 @@ class _DeviceFaultSlot:
             assert self._set_val is not None and parsed.value is not None
             self._set_val.assign(parsed.value)
         elif parsed.mode_code in (FAULT_OFF, FAULT_STUCK) and parsed.mode_code != self._mode_code:
-            wp.copy(self.latched, self.clean)
+            src = self._off_latched if (preserve_off_latched and self._off_latched is not None) else self.clean
+            wp.copy(self.latched, src)
         self._mode_code = parsed.mode_code
 
 
@@ -571,7 +597,14 @@ class _HostFaultSlot:
 class FaultTable:
     """Run-wide fault table backing ``sim.inject(path, mode, ...)`` and recording active modes."""
 
-    def __init__(self, slot_paths: Sequence[str], sim_time: wp.array, *, device: Any = None) -> None:
+    def __init__(
+        self,
+        slot_paths: Sequence[str],
+        sim_time: wp.array,
+        *,
+        device: Any = None,
+        time_pairs: Mapping[str, str] | None = None,
+    ) -> None:
         self.paths: tuple[str, ...] = tuple(slot_paths)
         self._index: dict[str, int] = {p: i for i, p in enumerate(self.paths)}
         self._sim_time = sim_time
@@ -582,6 +615,12 @@ class FaultTable:
         self._host_modes = np.zeros(width, dtype=np.int32)
         self.slots: dict[str, _DeviceFaultSlot | _HostFaultSlot] = {}
         self.tapped = False
+        self._time_of: dict[str, str] = dict(time_pairs or ())
+        self._off_source_of: dict[str, str] = {time_path: src for src, time_path in self._time_of.items()}
+
+    def companion_time(self, path: str) -> str | None:
+        """Return the companion timestamp signal path coupled to ``path``, or ``None``."""
+        return self._time_of.get(path)
 
     def signal_for_recorder(self) -> Signal:
         """Build the ``faults/active`` signal referencing the shared device modes array."""
@@ -620,8 +659,16 @@ class FaultTable:
         if existing is not None:
             return existing, False
         if signal.device:
+            off_src = self._off_source_of.get(path)
+            off_slot = self._index[off_src] if off_src is not None else -1
             slot: _DeviceFaultSlot | _HostFaultSlot = _DeviceFaultSlot(
-                path, signal, self._index[path], self._modes_flat, self._sim_time, has_writer=has_writer
+                path,
+                signal,
+                self._index[path],
+                self._modes_flat,
+                self._sim_time,
+                has_writer=has_writer,
+                off_slot=off_slot,
             )
             slot.warm_compile()
         else:
@@ -631,7 +678,19 @@ class FaultTable:
 
     def apply(self, path: str, parsed: ParsedFault, now: float) -> None:
         """Apply a checked fault update on an already-attached slot."""
-        self.slots[path].apply_parsed(parsed, now)
+        prev_mode = int(self._host_modes[self._index[path]])
+        slot = self.slots[path]
+        off_src = self._off_source_of.get(path)
+        preserve_off = off_src is not None and int(self._host_modes[self._index[off_src]]) == FAULT_OFF
+        if isinstance(slot, _DeviceFaultSlot):
+            slot.apply_parsed(parsed, now, preserve_off_latched=preserve_off)
+        else:
+            slot.apply_parsed(parsed, now)
+        if parsed.mode_code == FAULT_OFF and prev_mode != FAULT_OFF:
+            time_path = self._time_of.get(path)
+            if time_path is not None and isinstance(time_slot := self.slots.get(time_path), _DeviceFaultSlot):
+                time_frozen = int(self._host_modes[self._index[time_path]]) in (FAULT_OFF, FAULT_STUCK)
+                time_slot.latch_off(preserve_latched=time_frozen)
         self._host_modes[self._index[path]] = parsed.mode_code
         self.modes.assign(self._host_modes.reshape((1, -1)))
 
