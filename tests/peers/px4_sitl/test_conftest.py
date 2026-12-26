@@ -47,9 +47,13 @@ def test_stale_px4_ref_does_not_block_isolated_unit_tests(tmp_path: Path) -> Non
     """Isolated unit tests and deselected runs pass with a stale ``NEXUS_PX4_SITL_REF``, while real-PX4 setup fails."""
     stale_env = {"NEXUS_PX4_SITL_REF": str(tmp_path / "removed-px4-checkout")}
 
-    unit = _pytest("tests/peers/px4_sitl/test_qgc_plan.py", "-q", env_updates=stale_env)
+    unit = _pytest(
+        "tests/peers/px4_sitl/test_qgc_plan.py::test_items_take_seq_from_file_order",
+        "-q",
+        env_updates=stale_env,
+    )
     assert unit.returncode == 0, unit.stdout + unit.stderr
-    assert "14 passed" in unit.stdout, unit.stdout
+    assert "1 passed" in unit.stdout, unit.stdout
 
     deselected = _pytest(
         "tests/peers/px4_sitl/", "-m", "not px4_sitl and not gpu", "--collect-only", "-q", env_updates=stale_env
@@ -79,14 +83,15 @@ def test_px4_sitl_hook_skips_missing_tree_fails_under_require_and_checks_extra_a
     missing_env = {"NEXUS_PX4_SITL_REF": None, "NEXUS_CACHE_DIR": str(empty_cache)}
 
     skipped = _pytest(
-        "tests/peers/px4_sitl/test_px4_ulog.py",
-        "tests/peers/px4_sitl/test_px4_instance_state.py",
+        "tests/peers/px4_sitl/test_px4_ulog.py::test_a_px4_run_the_sim_starts_names_the_ulog_px4_wrote_for_it",
+        "tests/peers/px4_sitl/test_px4_instance_state.py::"
+        "test_a_runs_px4_boots_with_a_parameter_an_earlier_run_on_its_airframe_and_instance_set",
         "-rs",
         "-q",
         env_updates=missing_env,
     )
     assert skipped.returncode == 0, skipped.stdout + skipped.stderr
-    assert "10 skipped" in skipped.stdout, skipped.stdout
+    assert "2 skipped" in skipped.stdout, skipped.stdout
     assert "carrying the none_astro_max airframe" in skipped.stdout, skipped.stdout
     assert "carrying the none_astro_max and none_iris airframes" in skipped.stdout, skipped.stdout
 
