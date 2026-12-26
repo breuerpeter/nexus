@@ -15,9 +15,13 @@ once the run has torn down. The ``staged`` mode gives the Recorder a staging buf
 
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 from nexus_uav._src.core.interfaces import Component
@@ -118,20 +122,129 @@ def build(
     return orch, rrd
 
 
-def _chunks(rrd: str, entity: str):
+_RRD_FOURCC = b"RRF2"
+_RRD_FOOTER_MAGIC = b"RRF2FOOT"
+_RRD_HEADER_SIZE = 12
+_RRD_FOOTER_SIZE = 32
+_RRD_FRAME_HEADER = struct.Struct("<QQ")  # (kind, payload length)
+_RRD_DATA_KINDS = frozenset((1, 2, 3))  # 1: store info, 2: arrow chunk, 3: blueprint command
+_RRD_MESSAGE_KINDS = _RRD_DATA_KINDS | {0}  # plus 0: end
+_RRD_MAX_PAYLOAD = 16 * 1024 * 1024 * 1024  # per-message byte cap in Rerun's framing
+_RRD_KIND_PADDING = b"\x00" * 7  # upper seven zero bytes of every valid little-endian kind
+
+
+def _is_valid_partial_header(tail: bytes) -> bool:
+    """Return True if ``tail`` is a valid prefix of a 16-byte message header."""
+    kind, min_len = _RRD_FRAME_HEADER.unpack(tail.ljust(_RRD_FRAME_HEADER.size, b"\x00"))
+    return kind in _RRD_MESSAGE_KINDS and min_len <= _RRD_MAX_PAYLOAD
+
+
+def _has_later_frames(data: bytes, start: int) -> bool:
+    """Return True if ``data[start:]`` holds intact later frames, proving the overlong frame is mid-file."""
+    size = len(data)
+    search = start + 1
+    while search <= size - (_RRD_FRAME_HEADER.size - 1):
+        idx = data.find(_RRD_KIND_PADDING, search)
+        if idx == -1 or idx + (_RRD_FRAME_HEADER.size - 1) > size:
+            break
+        cand = idx - 1
+        search = idx + 1
+        if data[cand] not in _RRD_DATA_KINDS:
+            continue
+        pos = cand
+        complete = 0
+        while pos + _RRD_FRAME_HEADER.size <= size:
+            kind, length = _RRD_FRAME_HEADER.unpack_from(data, pos)
+            if kind not in _RRD_MESSAGE_KINDS or length == 0 or length > _RRD_MAX_PAYLOAD:
+                break
+            nxt = pos + _RRD_FRAME_HEADER.size + length
+            if nxt > size:
+                if complete >= 1:
+                    return True
+                break
+            complete += 1
+            if kind == 0:
+                if complete >= 2:
+                    return True
+                break
+            pos = nxt
+            if pos == size:
+                return True
+        else:
+            if complete >= 1 and _is_valid_partial_header(data[pos:]):
+                return True
+    return False
+
+
+def _whole_frame_end(data: bytes) -> int | None:
+    """Return the offset of the last complete frame if ``data`` ends mid-frame, else ``None``.
+
+    Walks the 12-byte stream header and each 16-byte message header without decoding payloads.
+    Returns ``None`` when the file is already complete, ends with a stream footer, has an invalid
+    header before the cut, or still holds intact later frames after an overlong length, so Rerun's
+    reader reports detectable corruption unchanged.
+    """
+    if len(data) < _RRD_HEADER_SIZE or data[:4] != _RRD_FOURCC:
+        return None
+    compression, serializer, reserved0, reserved1 = data[8:12]
+    if compression not in (0, 1) or serializer != 2 or reserved0 != 0 or reserved1 != 0:
+        return None
+    if len(data) >= _RRD_HEADER_SIZE + _RRD_FOOTER_SIZE and data[-12:-4] == _RRD_FOOTER_MAGIC:
+        return None
+
+    pos = _RRD_HEADER_SIZE
+    size = len(data)
+    while pos + _RRD_FRAME_HEADER.size <= size:
+        kind, length = _RRD_FRAME_HEADER.unpack_from(data, pos)
+        if kind not in _RRD_MESSAGE_KINDS or length > _RRD_MAX_PAYLOAD:
+            return None
+        end = pos + _RRD_FRAME_HEADER.size + length
+        if end > size:
+            return None if _has_later_frames(data, pos + _RRD_FRAME_HEADER.size) else pos
+        if kind == 0:
+            return None
+        pos = end
+    if pos == size or not _is_valid_partial_header(data[pos:]):
+        return None
+    return pos
+
+
+@contextmanager
+def _readable_rrd(rrd: str, *, allow_partial_frame: bool) -> Generator[str]:
+    """Yield a path Rerun's reader can open, trimming a partial trailing frame to a temp copy when asked."""
+    if not allow_partial_frame:
+        yield rrd
+        return
+    data = Path(rrd).read_bytes()
+    end = _whole_frame_end(data)
+    if end is None:
+        yield rrd
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        trimmed = Path(tmp) / Path(rrd).name
+        trimmed.write_bytes(data[:end])
+        yield str(trimmed)
+
+
+def _chunks(rrd: str, entity: str, *, allow_partial_frame: bool = False):
     """The timed chunks of ``entity`` in the ``.rrd`` at ``rrd``, as record batches: a static row, such
     as a series' legend, isn't a row of the history.
     """
-    from rerun.experimental import RrdReader
+    from rerun.chunk import RrdReader
 
-    for chunk in RrdReader(rrd).stream():
-        if chunk.entity_path == entity and not chunk.is_static:
-            yield chunk.to_record_batch()
+    with _readable_rrd(rrd, allow_partial_frame=allow_partial_frame) as path:
+        for chunk in RrdReader(path).stream():
+            if chunk.entity_path == entity and not chunk.is_static:
+                yield chunk.to_record_batch()
 
 
-def rows(rrd: str, entity: str) -> int:
-    """The timed rows ``entity`` holds in the ``.rrd`` at ``rrd``, over every chunk."""
-    return sum(batch.num_rows for batch in _chunks(rrd, entity))
+def rows(rrd: str, entity: str, *, allow_partial_frame: bool = False) -> int:
+    """The timed rows ``entity`` holds in the ``.rrd`` at ``rrd``, over every chunk.
+
+    With ``allow_partial_frame=True``, trims a partial trailing frame to the last whole frame
+    boundary before reading, as after a ``SIGKILL`` during a write.
+    """
+    return sum(batch.num_rows for batch in _chunks(rrd, entity, allow_partial_frame=allow_partial_frame))
 
 
 def times(rrd: str, entity: str) -> list[float]:
