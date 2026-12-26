@@ -1,8 +1,9 @@
 """Hypertext Transfer Protocol (HTTP) and legacy Transmission Control Protocol (TCP) servers for Ouster OS1 emulation.
 
-Serves Firmware 3.x sensor metadata, firmware version, and live runtime User Datagram Protocol (UDP)
-reconfiguration over HTTP, alongside an optional line-oriented TCP command server matching legacy
-port 7501 clients.
+Serves Firmware 3.x sensor metadata, firmware version, and live or staged reconfiguration over
+HTTP with cross-origin and media-type protection for User Datagram Protocol (UDP) streaming,
+alongside an optional line-oriented legacy TCP command server with bounded per-client buffers and
+half-close draining.
 """
 
 from __future__ import annotations
@@ -16,7 +17,10 @@ import re
 import select
 import socket
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
+from email.message import Message
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
@@ -42,7 +46,9 @@ METADATA_SECTIONS = frozenset(
     }
 )
 _MAX_HTTP_BODY_BYTES = 65536
+_HTTP_REQUEST_TIMEOUT_S = 2.0
 _MAX_TCP_LINE_BYTES = 4096
+_MAX_TCP_WRITE_BUF = 262144
 _MAX_TCP_CLIENTS = 32
 _SELECT_TIMEOUT_S = 0.25
 _JOIN_TIMEOUT_S = 5.0
@@ -88,8 +94,48 @@ def validate_port(port: Any, *, name: str = "port", allow_zero: bool = False) ->
     return int(port)
 
 
+def is_loopback_host(host: str) -> bool:
+    """Return whether ``host`` targets a loopback interface."""
+    cleaned = host.strip().lower().strip("[]").split("%", 1)[0]
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_origin_headers(headers: Message, *, bind_host: str, port: int) -> str | None:
+    """Reject browser cross-origin requests and mismatched loopback ``Host`` headers."""
+    if headers.get_all("Origin"):
+        return "Origin header is not allowed"
+    for sfs in headers.get_all("Sec-Fetch-Site") or ():
+        if sfs.strip().lower() not in ("none", "same-origin"):
+            return "cross-site requests are not allowed"
+    hosts = headers.get_all("Host") or []
+    if len(hosts) > 1:
+        return "duplicate Host header is not allowed"
+    if hosts and is_loopback_host(bind_host):
+        allowed = {
+            "127.0.0.1",
+            f"127.0.0.1:{port}",
+            "localhost",
+            f"localhost:{port}",
+            "[::1]",
+            f"[::1]:{port}",
+            "::1",
+        }
+        if hosts[0].strip().lower() not in allowed:
+            return "Host header must target loopback"
+    return None
+
+
 class OusterConfigState:
-    """Thread-safe active configuration and metadata state shared by the peer and its servers."""
+    """Thread-safe active and staged configuration and metadata state shared by the peer and its servers.
+
+    Invokes ``apply_transport`` while holding its internal lock so metadata snapshots, ``ports()``,
+    push-port claims, and outbound UDP sender targets commit in one serialized order.
+    """
 
     def __init__(
         self,
@@ -104,16 +150,23 @@ class OusterConfigState:
         fps: int = 10,
         beam_altitude_angles: Sequence[float] | None = None,
         beam_azimuth_angles: Sequence[float] | None = None,
+        imu_to_sensor_transform: Sequence[float] | None = None,
         initialization_id: int = 1,
         firmware_rev: str = FIRMWARE_REV,
-        on_config_changed: Callable[[str, int, int], None] | None = None,
+        apply_transport: Callable[[str, int, int], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
-        self._udp_dest = validate_udp_dest(udp_dest)
-        self._udp_port_lidar = validate_port(udp_port_lidar, name="udp_port_lidar")
-        self._udp_port_imu = validate_port(udp_port_imu, name="udp_port_imu")
-        if self._udp_port_lidar == self._udp_port_imu:
-            raise ValueError(f"udp_port_lidar and udp_port_imu must differ, both got {self._udp_port_lidar}")
+        dest = validate_udp_dest(udp_dest)
+        lidar_p = validate_port(udp_port_lidar, name="udp_port_lidar")
+        imu_p = validate_port(udp_port_imu, name="udp_port_imu")
+        if lidar_p == imu_p:
+            raise ValueError(f"udp_port_lidar and udp_port_imu must differ, both got {lidar_p}")
+        self._active_dest = dest
+        self._active_port_lidar = lidar_p
+        self._active_port_imu = imu_p
+        self._staged_dest = dest
+        self._staged_port_lidar = lidar_p
+        self._staged_port_imu = imu_p
         if not isinstance(prod_line, str) or not prod_line.strip():
             raise ValueError(f"prod_line must be a non-empty string, got {prod_line!r}")
         self._prod_line = prod_line.strip()
@@ -128,9 +181,12 @@ class OusterConfigState:
         self._beam_azimuth_angles = (
             None if beam_azimuth_angles is None else tuple(float(v) for v in beam_azimuth_angles)
         )
+        self._imu_to_sensor_transform = (
+            None if imu_to_sensor_transform is None else tuple(float(v) for v in imu_to_sensor_transform)
+        )
         self._initialization_id = max(1, int(initialization_id) & 0xFFFFFF)
         self._firmware_rev = str(firmware_rev)
-        self._on_config_changed = on_config_changed
+        self._apply_transport = apply_transport
         # Check initial geometry eagerly through build_sensor_metadata.
         self.metadata()
 
@@ -150,33 +206,45 @@ class OusterConfigState:
             return self._initialization_id
 
     def transport(self) -> tuple[str, int, int]:
-        """Return the current ``(udp_dest, udp_port_lidar, udp_port_imu)`` triple."""
+        """Return the active ``(udp_dest, udp_port_lidar, udp_port_imu)`` triple."""
         with self._lock:
-            return self._udp_dest, self._udp_port_lidar, self._udp_port_imu
+            return self._active_dest, self._active_port_lidar, self._active_port_imu
+
+    def staged_transport(self) -> tuple[str, int, int]:
+        """Return the staged ``(udp_dest, udp_port_lidar, udp_port_imu)`` triple."""
+        with self._lock:
+            return self._staged_dest, self._staged_port_lidar, self._staged_port_imu
 
     def header_identity(self) -> tuple[int, int]:
         """Return ``(initialization_id, prod_sn_int)`` atomically for packet header packing."""
         with self._lock:
             return self._initialization_id, self._prod_sn_int
 
+    def _metadata_locked(self, *, staged: bool = False) -> dict[str, Any]:
+        dest = self._staged_dest if staged else self._active_dest
+        lidar_p = self._staged_port_lidar if staged else self._active_port_lidar
+        imu_p = self._staged_port_imu if staged else self._active_port_imu
+        return build_sensor_metadata(
+            pixels_per_column=self._pixels_per_column,
+            columns_per_frame=self._columns_per_frame,
+            fps=self._fps,
+            beam_altitude_angles=self._beam_altitude_angles,
+            beam_azimuth_angles=self._beam_azimuth_angles,
+            imu_to_sensor_transform=self._imu_to_sensor_transform,
+            udp_dest=dest,
+            udp_port_lidar=lidar_p,
+            udp_port_imu=imu_p,
+            prod_line=self._prod_line,
+            prod_sn=self._prod_sn,
+            initialization_id=self._initialization_id,
+            columns_per_packet=COLUMNS_PER_PACKET,
+            firmware_rev=self._firmware_rev,
+        )
+
     def metadata(self) -> dict[str, Any]:
-        """Build a fresh snapshot of the complete seven-section sensor metadata dictionary."""
+        """Build a fresh snapshot of the complete seven-section active sensor metadata dictionary."""
         with self._lock:
-            return build_sensor_metadata(
-                pixels_per_column=self._pixels_per_column,
-                columns_per_frame=self._columns_per_frame,
-                fps=self._fps,
-                beam_altitude_angles=self._beam_altitude_angles,
-                beam_azimuth_angles=self._beam_azimuth_angles,
-                udp_dest=self._udp_dest,
-                udp_port_lidar=self._udp_port_lidar,
-                udp_port_imu=self._udp_port_imu,
-                prod_line=self._prod_line,
-                prod_sn=self._prod_sn,
-                initialization_id=self._initialization_id,
-                columns_per_packet=COLUMNS_PER_PACKET,
-                firmware_rev=self._firmware_rev,
-            )
+            return self._metadata_locked(staged=False)
 
     def metadata_section(self, section: str) -> dict[str, Any] | None:
         """Return one top-level metadata sub-object, or ``None`` if ``section`` isn't recognized."""
@@ -186,7 +254,13 @@ class OusterConfigState:
 
     def active_config(self) -> dict[str, Any]:
         """Return the active ``config_params`` dictionary."""
-        return self.metadata()["config_params"]
+        with self._lock:
+            return self._metadata_locked(staged=False)["config_params"]
+
+    def staged_config(self) -> dict[str, Any]:
+        """Return the staged ``config_params`` dictionary."""
+        with self._lock:
+            return self._metadata_locked(staged=True)["config_params"]
 
     def update_geometry(
         self,
@@ -216,71 +290,81 @@ class OusterConfigState:
             self._beam_altitude_angles = alt
             self._beam_azimuth_angles = az
 
+    def _parse_transport_updates_locked(
+        self, updates: Mapping[str, Any], *, base: tuple[str, int, int], client_ip: str | None
+    ) -> tuple[str, int, int]:
+        dest, lidar_port, imu_port = base
+        if "udp_dest" in updates and updates["udp_dest"] is not None:
+            raw_dest = updates["udp_dest"]
+            if raw_dest == "@auto":
+                if not client_ip:
+                    raise ValueError("udp_dest='@auto' requires a client IP address")
+                dest = validate_udp_dest(client_ip)
+            else:
+                dest = validate_udp_dest(raw_dest)
+
+        if "udp_port_lidar" in updates and updates["udp_port_lidar"] is not None:
+            lidar_port = validate_port(updates["udp_port_lidar"], name="udp_port_lidar")
+
+        if "udp_port_imu" in updates and updates["udp_port_imu"] is not None:
+            imu_port = validate_port(updates["udp_port_imu"], name="udp_port_imu")
+
+        if lidar_port == imu_port:
+            raise ValueError(f"udp_port_lidar and udp_port_imu must differ, both got {lidar_port}")
+        return dest, lidar_port, imu_port
+
+    def _commit_active_locked(self, dest: str, lidar_port: int, imu_port: int) -> None:
+        if (dest, lidar_port, imu_port) != (self._active_dest, self._active_port_lidar, self._active_port_imu):
+            if self._apply_transport is not None:
+                self._apply_transport(dest, lidar_port, imu_port)
+            self._active_dest = dest
+            self._active_port_lidar = lidar_port
+            self._active_port_imu = imu_port
+
     def update_config(
         self,
         updates: Mapping[str, Any],
         *,
         client_ip: str | None = None,
+        staging: bool = False,
         reinit: bool = False,
     ) -> dict[str, Any]:
-        """Check and apply runtime UDP transport updates thread-safely.
+        """Check and apply staged or active UDP transport updates atomically under lock.
 
-        Supports ``udp_dest`` (including ``"@auto"`` resolved from ``client_ip``),
-        ``udp_port_lidar``, and ``udp_port_imu``. Increments ``initialization_id`` when ``reinit``
-        is true.
+        When ``staging=True`` and ``reinit=False``, updates remain staged without changing live
+        UDP streams until promoted by :meth:`reinitialize` or a ``reinit=True`` request. When
+        ``staging=False`` (direct active update) or ``reinit=True``, promotes and commits the
+        active transport atomically while holding the lock.
 
         Raises:
-            ValueError: Any transport parameter is invalid or collides with the companion port.
+            ValueError: Any transport parameter is invalid, collides, or fails endpoint resolution.
         """
         if not isinstance(updates, Mapping):
             raise ValueError("config payload must be a JSON object")
-        callback: Callable[[str, int, int], None] | None = None
-        new_transport: tuple[str, int, int] | None = None
         with self._lock:
-            dest = self._udp_dest
-            lidar_port = self._udp_port_lidar
-            imu_port = self._udp_port_imu
-
-            if "udp_dest" in updates and updates["udp_dest"] is not None:
-                raw_dest = updates["udp_dest"]
-                if raw_dest == "@auto":
-                    if not client_ip:
-                        raise ValueError("udp_dest='@auto' requires a client IP address")
-                    dest = validate_udp_dest(client_ip)
-                else:
-                    dest = validate_udp_dest(raw_dest)
-
-            if "udp_port_lidar" in updates and updates["udp_port_lidar"] is not None:
-                lidar_port = validate_port(updates["udp_port_lidar"], name="udp_port_lidar")
-
-            if "udp_port_imu" in updates and updates["udp_port_imu"] is not None:
-                imu_port = validate_port(updates["udp_port_imu"], name="udp_port_imu")
-
-            if lidar_port == imu_port:
-                raise ValueError(f"udp_port_lidar and udp_port_imu must differ, both got {lidar_port}")
-
-            changed = (dest, lidar_port, imu_port) != (
-                self._udp_dest,
-                self._udp_port_lidar,
-                self._udp_port_imu,
+            base = (
+                (self._staged_dest, self._staged_port_lidar, self._staged_port_imu)
+                if staging
+                else (self._active_dest, self._active_port_lidar, self._active_port_imu)
             )
-            self._udp_dest = dest
-            self._udp_port_lidar = lidar_port
-            self._udp_port_imu = imu_port
+            dest, lidar_port, imu_port = self._parse_transport_updates_locked(updates, base=base, client_ip=client_ip)
+            if staging and not reinit:
+                self._staged_dest = dest
+                self._staged_port_lidar = lidar_port
+                self._staged_port_imu = imu_port
+                return self._metadata_locked(staged=True)["config_params"]
+
+            self._commit_active_locked(dest, lidar_port, imu_port)
+            self._staged_dest = dest
+            self._staged_port_lidar = lidar_port
+            self._staged_port_imu = imu_port
             if reinit:
                 self._bump_init_id_locked()
-            if changed and self._on_config_changed is not None:
-                callback = self._on_config_changed
-                new_transport = (dest, lidar_port, imu_port)
-            result = self.active_config()
+            return self._metadata_locked(staged=False)["config_params"]
 
-        if callback is not None and new_transport is not None:
-            callback(*new_transport)
-        return result
-
-    def set_udp_dest_auto(self, client_ip: str) -> dict[str, Any]:
-        """Point ``udp_dest`` at ``client_ip`` and return the updated active configuration."""
-        return self.update_config({"udp_dest": validate_udp_dest(client_ip)})
+    def set_udp_dest_auto(self, client_ip: str, *, staging: bool = False) -> dict[str, Any]:
+        """Point ``udp_dest`` at ``client_ip`` (active by default, or staged when ``staging=True``)."""
+        return self.update_config({"udp_dest": validate_udp_dest(client_ip)}, staging=staging)
 
     def _bump_init_id_locked(self) -> int:
         next_id = (self._initialization_id + 1) & 0xFFFFFF
@@ -288,14 +372,16 @@ class OusterConfigState:
         return self._initialization_id
 
     def reinitialize(self) -> int:
-        """Increment the 24-bit ``initialization_id`` cleanly and return the new value."""
+        """Promote staged transport to active, increment ``initialization_id``, and return the new id."""
         with self._lock:
+            self._commit_active_locked(self._staged_dest, self._staged_port_lidar, self._staged_port_imu)
             return self._bump_init_id_locked()
 
 
 class _OusterThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_timeout = _HTTP_REQUEST_TIMEOUT_S
 
     def __init__(
         self,
@@ -305,15 +391,72 @@ class _OusterThreadingHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.address_family = socket.AF_INET6 if ":" in server_address[0] else socket.AF_INET
         self.ouster_state = state
+        self.bind_host = str(server_address[0])
+        self._conn_lock = threading.Lock()
+        self._closing = False
+        self._active_sockets: set[socket.socket] = set()
+        self._active_threads: set[threading.Thread] = set()
         super().__init__(server_address, handler_cls)
+
+    @property
+    def closing(self) -> bool:
+        with self._conn_lock:
+            return self._closing
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._conn_lock:
+            if self._closing:
+                self.shutdown_request(request)
+                return
+            request.settimeout(self.request_timeout)
+            self._active_sockets.add(request)
+            thread = threading.Thread(
+                target=self._run_request,
+                args=(request, client_address),
+                name="ouster-http-req",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except BaseException:
+                self._active_sockets.discard(request)
+                self.shutdown_request(request)
+                raise
+            self._active_threads.add(thread)
+
+    def _run_request(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            with self._conn_lock:
+                self._active_sockets.discard(request)
+                self._active_threads.discard(threading.current_thread())
+
+    def close_active_connections(self, timeout: float = 2.0) -> None:
+        with self._conn_lock:
+            self._closing = True
+            sockets, threads = list(self._active_sockets), list(self._active_threads)
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            if (left := deadline - time.monotonic()) > 0:
+                thread.join(timeout=left)
 
 
 class _OusterHttpHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     @property
+    def _httpd(self) -> _OusterThreadingHTTPServer:
+        return cast(_OusterThreadingHTTPServer, self.server)
+
+    @property
     def _ouster_state(self) -> OusterConfigState:
-        return cast(_OusterThreadingHTTPServer, self.server).ouster_state
+        return self._httpd.ouster_state
 
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress default stderr request logging."""
@@ -327,27 +470,68 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> Any:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
-            return {}
-        try:
-            length = int(raw_len)
-        except ValueError as exc:
-            raise ValueError(f"invalid Content-Length header: {raw_len!r}") from exc
-        if length < 0 or length > _MAX_HTTP_BODY_BYTES:
-            raise ValueError(f"request body length {length} exceeds limit {_MAX_HTTP_BODY_BYTES}")
+    def _check_origin(self) -> bool:
+        port = int(self._httpd.server_address[1])
+        if origin_err := _check_origin_headers(self.headers, bind_host=self._httpd.bind_host, port=port):
+            self._send_json(int(HTTPStatus.FORBIDDEN), {"error": origin_err})
+            return False
+        return True
+
+    def _read_json_body(self, *, require_json_ct: bool) -> tuple[Any, int | None, str]:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return None, int(HTTPStatus.BAD_REQUEST), "Transfer-Encoding is not supported"
+        len_values = self.headers.get_all("Content-Length") or []
+        if len(len_values) > 1:
+            return None, int(HTTPStatus.BAD_REQUEST), "duplicate Content-Length header"
+        if not len_values:
+            length = 0
+        else:
+            raw_len = len_values[0].strip()
+            if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+                return None, int(HTTPStatus.BAD_REQUEST), f"invalid Content-Length header: {raw_len!r}"
+            significant = raw_len.lstrip("0") or "0"
+            if len(significant) > 10 or int(significant) > _MAX_HTTP_BODY_BYTES:
+                return (
+                    None,
+                    int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+                    f"request body exceeds {_MAX_HTTP_BODY_BYTES} bytes",
+                )
+            length = int(significant)
+
+        ctypes = self.headers.get_all("Content-Type") or []
+        if len(ctypes) > 1:
+            return None, int(HTTPStatus.UNSUPPORTED_MEDIA_TYPE), "Content-Type must be application/json"
+        if (require_json_ct or length > 0 or ctypes) and (
+            not ctypes or self.headers.get_content_type().lower() != "application/json"
+        ):
+            return None, int(HTTPStatus.UNSUPPORTED_MEDIA_TYPE), "Content-Type must be application/json"
+
         if length == 0:
-            return {}
-        raw = self.rfile.read(length)
+            return {}, None, ""
         try:
-            return json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid JSON request body: {exc}") from exc
+            raw = self.rfile.read(length)
+        except OSError:
+            return None, int(HTTPStatus.BAD_REQUEST), "failed reading request body"
+        if len(raw) != length:
+            return None, int(HTTPStatus.BAD_REQUEST), "incomplete request body"
+        try:
+            parsed = json.loads(
+                raw.decode("utf-8"),
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"unsupported JSON constant {c!r}")),
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            return None, int(HTTPStatus.BAD_REQUEST), f"invalid JSON request body: {exc}"
+        return parsed, None, ""
 
     def do_GET(self) -> None:
+        if self._httpd.closing:
+            self.close_connection = True
+            return
+        if not self._check_origin():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
         state = self._ouster_state
 
         if path == "/api/v1/system/firmware":
@@ -365,11 +549,17 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
             self._send_json(200, data)
             return
         if path == "/api/v1/sensor/config":
-            self._send_json(200, state.active_config())
+            staging = any(v.lower() == "true" for v in query.get("staging", ()))
+            self._send_json(200, state.staged_config() if staging else state.active_config())
             return
         self._send_json(404, {"error": f"unknown endpoint {path!r}"})
 
     def do_POST(self) -> None:
+        if self._httpd.closing:
+            self.close_connection = True
+            return
+        if not self._check_origin():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
@@ -377,10 +567,17 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
         client_ip = str(self.client_address[0])
 
         if path == "/api/v1/sensor/config":
+            body, err_code, err_msg = self._read_json_body(require_json_ct=True)
+            if err_code is not None:
+                self._send_json(err_code, {"error": err_msg})
+                return
+            if self._httpd.closing:
+                self.close_connection = True
+                return
+            staging = any(v.lower() == "true" for v in query.get("staging", ()))
+            reinit = any(v.lower() == "true" for v in query.get("reinit", ()))
             try:
-                body = self._read_json_body()
-                reinit = any(v.lower() == "true" for v in query.get("reinit", ()))
-                updated = state.update_config(body, client_ip=client_ip, reinit=reinit)
+                updated = state.update_config(body, client_ip=client_ip, staging=staging, reinit=reinit)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -388,9 +585,15 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/sensor/cmd/set_udp_dest_auto":
+            _body, err_code, err_msg = self._read_json_body(require_json_ct=False)
+            if err_code is not None:
+                self._send_json(err_code, {"error": err_msg})
+                return
+            if self._httpd.closing:
+                self.close_connection = True
+                return
             try:
-                self._read_json_body()
-                updated = state.set_udp_dest_auto(client_ip)
+                updated = state.set_udp_dest_auto(client_ip, staging=False)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -398,12 +601,18 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/sensor/cmd/reinitialize":
+            _body, err_code, err_msg = self._read_json_body(require_json_ct=False)
+            if err_code is not None:
+                self._send_json(err_code, {"error": err_msg})
+                return
+            if self._httpd.closing:
+                self.close_connection = True
+                return
             try:
-                self._read_json_body()
+                init_id = state.reinitialize()
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            init_id = state.reinitialize()
             self._send_json(200, {"status": "ok", "initialization_id": init_id})
             return
 
@@ -443,15 +652,21 @@ class OusterHttpServer:
         thread.start()
 
     def stop(self) -> None:
-        """Shut down the HTTP server, close its socket, and join its daemon thread. Idempotent."""
+        """Close active HTTP clients, shut down the server, and join every request thread. Idempotent."""
         httpd, self._httpd = self._httpd, None
         thread, self._thread = self._thread, None
         if httpd is not None:
-            with contextlib.suppress(OSError):
-                httpd.shutdown()
-            with contextlib.suppress(OSError):
-                httpd.server_close()
-        if thread is not None and thread.ident is not None:
+            try:
+                httpd.close_active_connections()
+                with contextlib.suppress(OSError):
+                    httpd.shutdown()
+                if thread is not None and thread.ident is not None:
+                    thread.join(timeout=_JOIN_TIMEOUT_S)
+                httpd.close_active_connections()
+            finally:
+                with contextlib.suppress(OSError):
+                    httpd.server_close()
+        elif thread is not None and thread.ident is not None:
             thread.join(timeout=_JOIN_TIMEOUT_S)
 
     def alive(self) -> bool:
@@ -476,15 +691,23 @@ def handle_tcp_command(line: str, state: OusterConfigState, client_ip: str) -> s
         return json.dumps(state.metadata_section("imu_intrinsics"))
     if cmd == "get_calibration_status":
         return json.dumps(state.metadata_section("calibration_status"))
-    if cmd in ("get_config_param active", "get_config_param staged"):
+    if cmd == "get_config_param active":
         return json.dumps(state.active_config())
+    if cmd == "get_config_param staged":
+        return json.dumps(state.staged_config())
     if cmd == "get_metadata":
         return json.dumps(state.metadata())
     if cmd == "set_udp_dest_auto":
-        state.set_udp_dest_auto(client_ip)
+        try:
+            state.set_udp_dest_auto(client_ip, staging=True)
+        except ValueError as exc:
+            return f"error: {exc}"
         return "set_udp_dest_auto"
     if cmd == "reinitialize":
-        state.reinitialize()
+        try:
+            state.reinitialize()
+        except ValueError as exc:
+            return f"error: {exc}"
         return "reinitialize"
     if cmd.startswith("set_config_param "):
         parts = cmd.split(None, 2)
@@ -496,7 +719,7 @@ def handle_tcp_command(line: str, state: OusterConfigState, client_ip: str) -> s
         except json.JSONDecodeError:
             parsed = raw_val
         try:
-            state.update_config({key: parsed}, client_ip=client_ip)
+            state.update_config({key: parsed}, client_ip=client_ip, staging=True)
         except ValueError as exc:
             return f"error: {exc}"
         return "set_config_param"
@@ -580,15 +803,22 @@ class OusterTcpServer:
 
     def _serve(self, server: socket.socket, wake_r: int) -> None:
         clients: dict[socket.socket, tuple[str, bytearray, bytearray]] = {}
+        read_closed: set[socket.socket] = set()
 
         def drop(conn: socket.socket) -> None:
             clients.pop(conn, None)
+            read_closed.discard(conn)
             with contextlib.suppress(OSError):
                 conn.close()
 
         try:
             while not self._stop_event.is_set():
-                rlist: list[Any] = [wake_r, server, *clients]
+                rlist: list[Any] = [wake_r, server]
+                rlist.extend(
+                    c
+                    for c, (_ip, _rbuf, wbuf) in clients.items()
+                    if c not in read_closed and len(wbuf) < _MAX_TCP_WRITE_BUF
+                )
                 wlist: list[Any] = [c for c, (_ip, _rbuf, wbuf) in clients.items() if wbuf]
                 try:
                     readable, writable, _ = select.select(rlist, wlist, [], _SELECT_TIMEOUT_S)
@@ -633,24 +863,40 @@ class OusterTcpServer:
                             drop(conn)
                         continue
                     if not chunk:
-                        drop(conn)
+                        # Keep half-closed connections alive until pending replies finish draining.
+                        if wbuf:
+                            read_closed.add(conn)
+                        else:
+                            drop(conn)
                         continue
                     rbuf.extend(chunk)
                     if len(rbuf) > _MAX_TCP_LINE_BYTES and b"\n" not in rbuf:
-                        wbuf.extend(b"error: command too long\n")
+                        err_reply = b"error: command too long\n"
+                        if len(wbuf) + len(err_reply) > _MAX_TCP_WRITE_BUF:
+                            drop(conn)
+                            continue
+                        wbuf.extend(err_reply)
                         rbuf.clear()
                         continue
+                    overflow = False
                     while (nl := rbuf.find(b"\n")) != -1:
                         raw_line = bytes(rbuf[:nl])
                         del rbuf[: nl + 1]
                         text = raw_line.decode("utf-8", errors="replace")
-                        reply = handle_tcp_command(text, self._state, client_ip)
-                        wbuf.extend(reply.encode("utf-8") + b"\n")
+                        reply_bytes = handle_tcp_command(text, self._state, client_ip).encode("utf-8") + b"\n"
+                        if len(wbuf) + len(reply_bytes) > _MAX_TCP_WRITE_BUF:
+                            overflow = True
+                            break
+                        wbuf.extend(reply_bytes)
+                    if overflow:
+                        drop(conn)
                 for conn in list(writable):
                     if conn not in clients:
                         continue
                     _ip, _rbuf, wbuf = clients[conn]
                     if not wbuf:
+                        if conn in read_closed:
+                            drop(conn)
                         continue
                     try:
                         sent = conn.send(wbuf)
@@ -662,6 +908,8 @@ class OusterTcpServer:
                         drop(conn)
                     else:
                         del wbuf[:sent]
+                        if not wbuf and conn in read_closed:
+                            drop(conn)
         except OSError as exc:
             if not self._stop_event.is_set():
                 self._error = f"ouster TCP server failed: {exc}"
@@ -676,6 +924,7 @@ __all__ = [
     "OusterHttpServer",
     "OusterTcpServer",
     "handle_tcp_command",
+    "is_loopback_host",
     "validate_port",
     "validate_udp_dest",
 ]

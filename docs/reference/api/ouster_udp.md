@@ -8,11 +8,22 @@ description: "API reference for nexus_uav.ouster_udp: OusterUdpPeer, the pure-Py
 and its in-process test fake. `OusterUdpPeer` consumes wired `lidar` and optional Inertial
 Measurement Unit (IMU) `imu` signals. It packs Firmware 3.x `RNG19_RFL8_SIG16_NIR16` lidar packets
 and 48-byte `LEGACY` IMU packets using only the Python standard library and `NumPy`. It also serves
-sensor metadata and runtime transport reconfiguration over Hypertext Transfer Protocol (HTTP) and
-optional legacy Transmission Control Protocol (TCP). The peer runs with `clock = "on_request"`, so
-it needs no wall-clock pacing. It publishes `ouster_http`, `ouster_lidar`, `ouster_imu`, and
-optional `ouster_tcp` in `sim.ports`, and supports link fault injection on `ouster_lidar` and
-`ouster_imu`. `OusterUdpFake` implements the same peer contract in-process without binding sockets.
+sensor metadata and staged or active transport reconfiguration over Hypertext Transfer Protocol
+(HTTP) and optional legacy Transmission Control Protocol (TCP). The peer runs with
+`clock = "on_request"`, so it needs no wall-clock pacing. It publishes `ouster_http`,
+`ouster_lidar`, `ouster_imu`, and optional `ouster_tcp` in `sim.ports`, and supports link fault
+injection on `ouster_lidar` and `ouster_imu`. `OusterUdpFake` implements the same peer contract
+in-process without binding sockets.
+
+The default registry maps `NexusLidarAPI` to `RtxLidarSensor`, which leaves `PointCloud.scan` as
+`None`. Map `NexusLidarAPI` to `WarpLidarSensor` or `OptixLidarSensor` through a `Registry` when
+wiring a lidar into `OusterUdpPeer`:
+
+```python
+import nexus_uav as nx
+
+registry = nx.Registry({"NexusLidarAPI": nx.WarpLidarSensor})
+```
 
 Author `NexusOusterUdpAPI` on a `Scope` prim in a vehicle's Universal Scene Description (USD) file:
 
@@ -37,7 +48,7 @@ Swap in `OusterUdpFake` through a registry in tests:
 import nexus_uav as nx
 from nexus_uav.ouster_udp import OusterUdpFake
 
-registry = nx.Registry({"NexusOusterUdpAPI": OusterUdpFake})
+registry = nx.Registry({"NexusLidarAPI": nx.WarpLidarSensor, "NexusOusterUdpAPI": OusterUdpFake})
 ```
 
 ::: nexus_uav.ouster_udp.OusterUdpPeer

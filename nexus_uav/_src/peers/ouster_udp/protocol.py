@@ -46,8 +46,8 @@ DEFAULT_PROD_LINE = "OS-1-64"
 DEFAULT_PROD_SN = "992200000001"
 """Default decimal serial number reported in ``sensor_info`` and packed into packet headers."""
 
-_VALID_LIDAR_MODE_COLS = (512, 1024, 2048, 4096)
-_IDENTITY_4X4 = [
+_VALID_LIDAR_MODE_COLS = frozenset({512, 1024, 2048, 4096})
+_IDENTITY_4X4 = (
     1.0,
     0.0,
     0.0,
@@ -64,7 +64,7 @@ _IDENTITY_4X4 = [
     0.0,
     0.0,
     1.0,
-]
+)
 _ZERO_FOOTER = bytes(PACKET_FOOTER_BYTES)
 _CHANNEL_DTYPE = np.dtype(
     [
@@ -117,12 +117,11 @@ def lidar_packet_size(pixels_per_column: int, columns_per_packet: int = COLUMNS_
 
 
 def _lidar_mode_str(columns_per_frame: int, fps: int) -> str:
-    """Format a valid Ouster ``lidar_mode`` string such as ``1024x10`` for ``config_params``."""
+    """Format an Ouster ``lidar_mode`` string agreeing with ``columns_per_frame``, or ``UNKNOWN`` for custom widths."""
     safe_fps = max(1, int(fps))
     if columns_per_frame in _VALID_LIDAR_MODE_COLS:
         return f"{columns_per_frame}x{safe_fps}"
-    nearest = min(_VALID_LIDAR_MODE_COLS, key=lambda c: abs(c - columns_per_frame))
-    return f"{nearest}x{safe_fps}"
+    return "UNKNOWN"
 
 
 def build_sensor_metadata(
@@ -132,6 +131,7 @@ def build_sensor_metadata(
     fps: int = 10,
     beam_altitude_angles: Sequence[float] | None = None,
     beam_azimuth_angles: Sequence[float] | None = None,
+    imu_to_sensor_transform: Sequence[float] | None = None,
     udp_dest: str = "127.0.0.1",
     udp_port_lidar: int = 7502,
     udp_port_imu: int = 7503,
@@ -143,9 +143,11 @@ def build_sensor_metadata(
 ) -> dict[str, Any]:
     """Build a Firmware 3.x Ouster metadata dictionary with all seven top-level sections.
 
-    Uses identity ``beam_to_lidar_transform``, ``lidar_to_sensor_transform``, and
-    ``imu_to_sensor_transform`` with ``lidar_origin_to_beam_origin_mm = 0.0`` so sensor-frame
-    points reconstruct directly in sensor FLU axes without offset distortion.
+    Uses identity ``beam_to_lidar_transform`` and ``lidar_to_sensor_transform`` with
+    ``lidar_origin_to_beam_origin_mm = 0.0`` so sensor-frame points reconstruct directly in sensor
+    FLU axes without offset distortion. Standard Ouster widths (512, 1024, 2048, 4096) advertise
+    ``<W>x<fps>`` in ``config_params.lidar_mode``; custom widths advertise ``"UNKNOWN"`` so
+    ``lidar_mode`` never disagrees with ``lidar_data_format.columns_per_frame``.
 
     Args:
         pixels_per_column: Number of vertical elevation channels ``H``.
@@ -154,6 +156,8 @@ def build_sensor_metadata(
         beam_altitude_angles: Optional sequence of ``H`` beam elevation angles in degrees.
         beam_azimuth_angles: Optional sequence of ``H`` per-channel azimuth offsets in degrees
             using Ouster's clockwise sign convention (``-azimuth_flu``).
+        imu_to_sensor_transform: Optional 16-element row-major 4x4 transform (translation in
+            millimeters) from the packed Ouster IMU FLU frame into the lidar sensor FLU frame.
         udp_dest: Destination host or IP address for lidar and IMU UDP packets.
         udp_port_lidar: Destination UDP port for lidar packets.
         udp_port_imu: Destination UDP port for IMU packets.
@@ -167,7 +171,7 @@ def build_sensor_metadata(
         A JSON-serializable metadata dictionary with all seven top-level sections.
 
     Raises:
-        ValueError: Channel count, column count, packet grouping, or angle lengths are invalid.
+        ValueError: Channel count, column count, packet grouping, transform, or angle lengths are invalid.
     """
     h = int(pixels_per_column)
     w = int(columns_per_frame)
@@ -191,6 +195,13 @@ def build_sensor_metadata(
         az_angles = [float(v) for v in beam_azimuth_angles]
         if len(az_angles) != h:
             raise ValueError(f"beam_azimuth_angles length ({len(az_angles)}) must equal pixels_per_column ({h})")
+
+    if imu_to_sensor_transform is None:
+        imu_xform = list(_IDENTITY_4X4)
+    else:
+        imu_xform = [float(v) for v in imu_to_sensor_transform]
+        if len(imu_xform) != 16 or not all(math.isfinite(v) for v in imu_xform):
+            raise ValueError("imu_to_sensor_transform must contain 16 finite floats")
 
     init_id = int(initialization_id) & 0xFFFFFF
     lidar_mode = _lidar_mode_str(w, safe_fps)
@@ -246,7 +257,7 @@ def build_sensor_metadata(
             "lidar_to_sensor_transform": list(_IDENTITY_4X4),
         },
         "imu_intrinsics": {
-            "imu_to_sensor_transform": list(_IDENTITY_4X4),
+            "imu_to_sensor_transform": imu_xform,
         },
     }
 
@@ -345,7 +356,7 @@ def _pack_normalized_lidar_packets(
     prod_sn: int,
     columns_per_packet: int = COLUMNS_PER_PACKET,
 ) -> list[bytes]:
-    """Pack already-validated clockwise scan arrays into Firmware 3.x UDP packet payloads."""
+    """Pack already-checked clockwise scan arrays into Firmware 3.x UDP packet payloads."""
     h, w = ranges_cw.shape
     finite_pos = np.isfinite(ranges_cw) & (ranges_cw > 0.0)
     mm_float = np.where(finite_pos, ranges_cw.astype(np.float64) * 1000.0, 0.0)

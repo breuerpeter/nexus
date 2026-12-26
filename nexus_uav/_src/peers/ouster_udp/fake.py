@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.core.schema import LidarScan
 
 from .protocol import DEFAULT_PROD_LINE, DEFAULT_PROD_SN, parse_prod_sn
 from .runner import (
@@ -20,6 +21,7 @@ from .runner import (
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_DEST,
     NAME,
+    UDP_PORT_STRIDE,
     _check_inputs,
     _check_instance_port,
 )
@@ -63,9 +65,11 @@ class OusterUdpFake:
         self.udp_dest = validate_udp_dest(udp_dest)
         self.bind_host = validate_udp_dest(bind_host)
         self.lidar_port = _check_instance_port(
-            validate_port(lidar_port, name="lidar_port"), instance, name="lidar_port"
+            validate_port(lidar_port, name="lidar_port"), instance, name="lidar_port", stride=UDP_PORT_STRIDE
         )
-        self.imu_port = _check_instance_port(validate_port(imu_port, name="imu_port"), instance, name="imu_port")
+        self.imu_port = _check_instance_port(
+            validate_port(imu_port, name="imu_port"), instance, name="imu_port", stride=UDP_PORT_STRIDE
+        )
         self.http_port = _check_instance_port(validate_port(http_port, name="http_port"), instance, name="http_port")
         self.tcp_port = _check_instance_port(
             validate_port(tcp_port, name="tcp_port", allow_zero=True),
@@ -127,7 +131,11 @@ class OusterUdpFake:
         return self._up
 
     def take(self, signal: str, writer: str, value: Any) -> None:
-        """Record delivered lidar scans and deduplicated IMU samples in memory."""
+        """Record delivered lidar scans and deduplicated IMU samples in memory.
+
+        Raises:
+            ValueError: A ``lidar`` value carries no structured :class:`~nexus_uav.LidarScan`.
+        """
         if signal == "imu":
             ts = float(value.time)
             if self._last_imu_time is not None and ts == self._last_imu_time:
@@ -135,6 +143,12 @@ class OusterUdpFake:
             self._last_imu_time = ts
             self.imu_samples.append((writer, value))
         elif signal == "lidar":
+            scan = value if isinstance(value, LidarScan) else getattr(value, "scan", None)
+            if not isinstance(scan, LidarScan):
+                raise ValueError(
+                    f"ouster_udp received {writer!r}'s lidar output without a structured LidarScan "
+                    "(PointCloud.scan is None)"
+                )
             self.lidar_scans.append((writer, value))
         key = (signal, writer)
         self.received[key] += 1

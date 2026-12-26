@@ -550,13 +550,13 @@ class "NexusOusterUdpAPI" (
         Units: none"""
     )
     int nexus:lidarPort = 7502 (
-        doc = """Base destination UDP port for lidar packets at instance 0; the run targets `lidarPort + instance`.
+        doc = """Base destination UDP port for lidar packets at instance 0; the run targets `lidarPort + 2 * instance` so concurrent runs stay disjoint from IMU ports.
 
         Range: [1, 65535]
         Units: none"""
     )
     int nexus:imuPort = 7503 (
-        doc = """Base destination UDP port for IMU packets at instance 0; the run targets `imuPort + instance`.
+        doc = """Base destination UDP port for IMU packets at instance 0; the run targets `imuPort + 2 * instance` so concurrent runs stay disjoint from lidar ports.
 
         Range: [1, 65535]
         Units: none"""
