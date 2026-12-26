@@ -1,15 +1,19 @@
 """Batched open-loop rollout from arbitrary initial states under recorded actuator traces.
 
 :func:`rollout_open_loop` rolls ``N >= 1`` initial vehicle states forward in parallel through
-:class:`~nexus_uav._src.physics.NewtonPhysics`, :class:`~nexus_uav.RotorPropulsion`, and
-:class:`~nexus_uav._src.core.TickEngine` with no feedback controller in the loop. One shared
-batched execution serves short-horizon open-loop physics replay, model calibration, and batched
-trajectory evaluation with zero duplicate propulsion or solver code.
+:class:`~nexus_uav._src.physics.NewtonPhysics`, :class:`~nexus_uav.RotorPropulsion` (or the vehicle's
+declared rotor and battery elements), any declared :class:`~nexus_uav._src.vehicle.forces.AirframeDrag`
+elements, and :class:`~nexus_uav._src.core.TickEngine` with no feedback controller in the loop. One
+shared batched execution serves short-horizon open-loop physics replay, model calibration, and batched
+trajectory evaluation with zero duplicate propulsion, drag, battery, or solver code.
 """
 
 from __future__ import annotations
 
+import math
+import numbers
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,18 +21,20 @@ import newton
 import numpy as np
 import warp as wp
 
+from nexus_uav._src.build import assembly
 from nexus_uav._src.build.launch import resolve_scenario
 from nexus_uav._src.config import Catalog, LaunchConfig
 from nexus_uav._src.core import Clock, TickEngine
+from nexus_uav._src.core.components import ComponentSpec, resolve_components
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
-from nexus_uav._src.usd.reader import read_stage, roles
+from nexus_uav._src.usd.reader import StageData, read_stage, roles
 from nexus_uav._src.vehicle.propulsion import RotorPropulsion
-from nexus_uav._src.vehicle.rotors import base_body_index
+from nexus_uav._src.vehicle.rotors import Rotor, base_body_index, single_controller_rotors, vehicle_rotors
 
-_ROTOR_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI"})
+_SUPPORTED_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI", "NexusDragAPI", "NexusBatteryAPI"})
 
 
 @dataclass(frozen=True)
@@ -82,24 +88,33 @@ class RolloutResult:
 
 
 class _TraceController(Component):
-    """Host controller replaying a pre-recorded ``(N, T, C)`` actuator command trace tick by tick."""
+    """Host controller replaying ``(N, T, C)`` actuator commands and optional ``(N, T, K)`` bus voltages."""
 
     name = "trace"
 
-    def __init__(self, commands: np.ndarray) -> None:
+    def __init__(self, commands: np.ndarray, bus_voltage: np.ndarray | None = None) -> None:
         self._commands = np.ascontiguousarray(commands, dtype=np.float32)
+        self._bus_voltage = None if bus_voltage is None else np.ascontiguousarray(bus_voltage, dtype=np.float32)
         self.num_envs = int(self._commands.shape[0])
         self._steps = int(self._commands.shape[1])
         self._cursor = 0
         self.controls = Signal("controls", wp.float32, shape=(self.num_envs, int(self._commands.shape[2])))
+        self.bus_voltage = (
+            None
+            if self._bus_voltage is None
+            else Signal("bus_voltage", wp.float32, shape=(self.num_envs, int(self._bus_voltage.shape[2])))
+        )
 
     def _write_next(self, tick: Any) -> None:
         if self._cursor < self._steps:
             self.controls.write(self._commands[:, self._cursor, :])
+            if self.bus_voltage is not None and self._bus_voltage is not None:
+                self.bus_voltage.write(self._bus_voltage[:, self._cursor, :])
             self._cursor += 1
 
     def stages(self) -> list[Stage]:
-        return [Stage("trace", "host", self._write_next, writes=(self.controls,))]
+        writes = (self.controls,) if self.bus_voltage is None else (self.controls, self.bus_voltage)
+        return [Stage("trace", "host", self._write_next, writes=writes)]
 
 
 def _validate_state(initial: RolloutState) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
@@ -168,6 +183,111 @@ def _batch_first(arr: np.ndarray, num_envs: int) -> np.ndarray:
     return np.swapaxes(arr, 0, 1)
 
 
+def _has_bool(obj: Any) -> bool:
+    return (
+        isinstance(obj, (bool, np.bool_))
+        or (isinstance(obj, np.ndarray) and obj.dtype == np.bool_)
+        or (isinstance(obj, (list, tuple)) and any(_has_bool(x) for x in obj))
+    )
+
+
+def _normalize_bus_voltage(bus_voltage: Any, num_envs: int, steps: int, num_rotors: int) -> np.ndarray:
+    """Normalize a scalar, ``(T,)``, ``(N, T)``, or ``(N, T, K)`` bus-voltage trace to ``(N, T, K)`` float32."""
+    raw = None if isinstance(bus_voltage, (str, bytes)) or _has_bool(bus_voltage) else np.asarray(bus_voltage)
+    if raw is None or not np.issubdtype(raw.dtype, np.number) or np.issubdtype(raw.dtype, np.complexfloating):
+        raise ValueError(f"bus_voltage must contain finite non-negative numbers, got {bus_voltage!r}")
+    arr = np.asarray(raw, dtype=np.float32)
+    if raw.size == 0 or not bool(np.all(np.isfinite(raw) & (raw >= 0.0))) or not bool(np.all(np.isfinite(arr))):
+        raise ValueError("bus_voltage must contain finite non-negative values")
+    target = (num_envs, steps, num_rotors)
+    if arr.ndim == 0:
+        return np.full(target, float(arr), dtype=np.float32)
+    views = {1: ((steps,), (1, steps, 1)), 2: ((num_envs, steps), (num_envs, steps, 1)), 3: (target, target)}
+    if arr.ndim not in views or arr.shape != views[arr.ndim][0]:
+        raise ValueError(f"bus_voltage must be scalar, ({steps},), ({num_envs}, {steps}), or {target}, got {arr.shape}")
+    return np.ascontiguousarray(np.broadcast_to(arr.reshape(views[arr.ndim][1]), target))
+
+
+def _check_soc(name: str, value: Any) -> float:
+    """Check one state-of-charge value in ``[0, 1]``."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number in [0, 1], got {value!r}")
+    soc = float(value)
+    if not (math.isfinite(soc) and 0.0 <= soc <= 1.0):
+        raise ValueError(f"{name} must be finite and in [0, 1], got {soc:g}")
+    return soc
+
+
+def _resolve_initial_soc(
+    initial_soc: float | Mapping[str, float] | None, battery_prims: list[str], *, has_bus_voltage: bool
+) -> dict[str, float]:
+    """Resolve an optional ``initial_soc`` override into a ``{battery_prim: charge}`` mapping."""
+    if initial_soc is None:
+        return {}
+    if has_bus_voltage:
+        raise ValueError("initial_soc and bus_voltage are mutually exclusive: bus_voltage bypasses battery packs")
+    if not battery_prims:
+        raise ValueError("initial_soc requires a vehicle declaring NexusBatteryAPI")
+    if not isinstance(initial_soc, Mapping):
+        return dict.fromkeys(battery_prims, _check_soc("initial_soc", initial_soc))
+    by_leaf: dict[str, list[str]] = {}
+    for prim in battery_prims:
+        by_leaf.setdefault(prim.rsplit("/", 1)[-1].lower(), []).append(prim)
+    exact, overrides = set(battery_prims), {}
+    for key, raw_val in initial_soc.items():
+        if not isinstance(key, str):
+            raise ValueError(f"initial_soc keys must be strings, got {key!r}")
+        matches = [key] if key in exact else by_leaf.get(key.lower(), [])
+        if len(matches) != 1:
+            why = f"multiple packs ({matches}); pass full path" if matches else f"no pack (available: {battery_prims})"
+            raise ValueError(f"initial_soc key {key!r} matches {why}")
+        if matches[0] in overrides:
+            raise ValueError(f"initial_soc specifies battery pack {matches[0]!r} more than once")
+        overrides[matches[0]] = _check_soc(f"initial_soc[{key!r}]", raw_val)
+    return overrides
+
+
+def _build_rollout_elements(
+    physics: NewtonPhysics,
+    stage_data: StageData,
+    declared: list[Rotor],
+    *,
+    use_battery: bool,
+    has_bus_override: bool,
+    soc_overrides: dict[str, float],
+) -> tuple[list[Component], list[Component], list[Component], list[tuple], np.ndarray]:
+    """Build rollout command, actuator, and force elements plus links and rotor velocity indices."""
+    specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
+    if use_battery:
+        specs = [
+            ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
+            if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
+            else s
+            for s in specs
+        ]
+        built = assembly.declared_elements(physics, stage_data, None, 0, specs=specs)
+        cmd_els, act_els, force_els = ([c for s, c in built if s.role == role] for role in assembly.ELEMENT_ROLES)
+        by_prim = assembly._by_prim((s.prim, c) for s, c in built)
+        conns = {
+            p: kept
+            for p, ins in stage_data.connections.items()
+            if p in by_prim and (kept := {k: t for k, t in ins.items() if k != "controls"})
+        }
+        links = assembly.same_prim_links(by_prim, conns) + assembly._resolve_authored_links(by_prim, conns, physics)
+        return cmd_els, act_els, force_els, links, vehicle_rotors(physics.model, [r.joint for r in declared])[0]
+
+    for r in declared:
+        v_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
+        if any(t != r.body for t in v_targets):
+            raise ValueError(f"{r.body}: rollout_open_loop rejects cross-wired nexus:inputs:voltage ({v_targets})")
+        if not has_bus_override and (bv := stage_data.connections.get(r.body, {}).get("bus_voltage", ())):
+            raise ValueError(f"{r.body}: nexus:inputs:bus_voltage targets {bv}, which declares no battery")
+    prop = RotorPropulsion(physics.model, declared)
+    drag_specs = [s for s in specs if s.schema == "NexusDragAPI"]
+    drags = [c for _, c in assembly.declared_elements(physics, stage_data, None, 0, specs=drag_specs)] if drag_specs else []  # fmt: skip
+    return [], [prop], drags, [], prop.rotor_dofs
+
+
 def rollout_open_loop(
     vehicle: str | os.PathLike[str],
     initial: RolloutState,
@@ -183,8 +303,15 @@ def rollout_open_loop(
     solver: str = "mujoco",
     contacts: bool = False,
     use_mujoco_cpu: bool = False,
+    bus_voltage: float | np.ndarray | None = None,
+    initial_soc: float | Mapping[str, float] | None = None,
 ) -> RolloutResult:
     """Roll ``N >= 1`` initial vehicle states forward under recorded actuator commands with no controller.
+
+    Supports rotor propulsion (``NexusEscAPI``, ``NexusMotorAPI``, ``NexusPropellerAPI``), airframe
+    aerodynamic drag (``NexusDragAPI``), and simulated single-pack or multi-pack batteries
+    (``NexusBatteryAPI``). Passing ``bus_voltage`` overrides the ESC bus voltage directly (bypassing
+    any declared ``NexusBatteryAPI`` packs) for open-loop replay with measured voltage traces.
 
     Args:
         vehicle: Vehicle name from ``catalog`` or path to a local vehicle Universal Scene Description (USD) file.
@@ -204,15 +331,24 @@ def rollout_open_loop(
             in the global world.
         use_mujoco_cpu: Use MuJoCo's float64 CPU backend on single-world CPU runs; defaults to ``False``
             so ``N = 1`` and ``N > 1`` rollouts share the exact same float32 ``mujoco-warp`` backend.
+        bus_voltage: Optional measured bus voltage override in volts: a non-negative scalar, ``(T,)``,
+            ``(N, T)``, or ``(N, T, K)`` array (with ``K`` rotors in ascending channel order). When
+            supplied, bypasses any declared ``NexusBatteryAPI`` packs and drives every ESC from this
+            trace. Mutually exclusive with ``initial_soc``.
+        initial_soc: Optional initial battery state-of-charge override in ``[0, 1]`` for vehicles
+            declaring ``NexusBatteryAPI``: a single float applied to every pack, or a mapping keyed by
+            battery prim path or case-insensitive leaf name. Defaults to each pack's authored
+            ``nexus:initialCharge``. Mutually exclusive with ``bus_voltage``.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
         ``(N, T, 3)`` body-frame specific force.
 
     Raises:
-        ValueError: Invalid shapes, non-positive ``dt`` or ``substeps``, unsupported ``solver``,
-            non-finite initial state, channel count below declared rotor channels, rotor count mismatch,
-            or dynamic scene bodies in a batched contact-enabled rollout.
+        ValueError: Invalid shapes, non-positive ``dt`` or ``substeps``, unsupported ``solver`` or
+            element declarations, non-finite initial state, invalid ``bus_voltage`` or ``initial_soc``,
+            channel count below declared rotor channels, rotor count mismatch, or dynamic scene bodies
+            in a batched contact-enabled rollout.
     """
     if isinstance(dt, bool) or not np.isfinite(dt) or float(dt) <= 0.0:
         raise ValueError(f"dt must be finite and positive, got {dt!r}")
@@ -244,12 +380,28 @@ def rollout_open_loop(
     unsupported = [
         f"{prim} ({schema})"
         for prim, schema, _ in stage_data.declarations
-        if schema not in _ROTOR_SCHEMAS and any(r in ("command", "actuator", "force") for r in roles(schema))
+        if schema not in _SUPPORTED_SCHEMAS and any(r in ("command", "actuator", "force") for r in roles(schema))
     ]
     if unsupported:
         raise ValueError(
-            "rollout_open_loop supports rotor propulsion only; unsupported declarations: " + ", ".join(unsupported)
+            "rollout_open_loop supports rotor propulsion, airframe drag, and batteries only; "
+            "unsupported declarations: " + ", ".join(unsupported)
         )
+
+    declared = single_controller_rotors(
+        stage_data, consumer="rollout_open_loop", remedy="fly the vehicle through Sim with its declared controllers"
+    )
+    num_rotors = len(declared)
+    max_channel = max(r.channel for r in declared)
+    if cmd.shape[2] <= max_channel:
+        raise ValueError(f"commands need > {max_channel} channels for declared rotors, got {cmd.shape[2]}")
+    if omega is not None and omega.shape[1] != num_rotors:
+        raise ValueError(f"initial.rotor_speeds has {omega.shape[1]} columns, expected {num_rotors} declared rotors")
+
+    battery_prims = [prim for prim, schema, _ in stage_data.declarations if schema == "NexusBatteryAPI"]
+    bus_v = None if bus_voltage is None else _normalize_bus_voltage(bus_voltage, num_envs, steps, num_rotors)
+    soc_overrides = _resolve_initial_soc(initial_soc, battery_prims, has_bus_voltage=bus_v is not None)
+    use_battery = bool(battery_prims) and bus_v is None
 
     with wp.ScopedDevice(target_device):
         physics = NewtonPhysics(
@@ -261,22 +413,25 @@ def rollout_open_loop(
             env_spacing=(0.0, 0.0, 0.0),
         )
         physics.set_base_index(base_body_index(physics.model, stage_data))
-        propulsion = RotorPropulsion(physics.model, stage_data)
-        max_channel = max(r.channel for r in propulsion.rotors)
-        if cmd.shape[2] <= max_channel:
-            raise ValueError(f"commands need > {max_channel} channels for declared rotors, got {cmd.shape[2]}")
-        if omega is not None and omega.shape[1] != propulsion.num_rotors:
-            raise ValueError(
-                f"initial.rotor_speeds has {omega.shape[1]} columns, expected {propulsion.num_rotors} declared rotors"
-            )
+        cmd_els, act_els, force_els, links, rotor_dofs = _build_rollout_elements(
+            physics,
+            stage_data,
+            declared,
+            use_battery=use_battery,
+            has_bus_override=bus_v is not None,
+            soc_overrides=soc_overrides,
+        )
 
-        controller = _TraceController(cmd)
+        controller = _TraceController(cmd, bus_v)
         recorder = Recorder(staging=min(steps + 1, 1024))
         engine = TickEngine(
             clock=Clock(float(dt)),
             physics=physics,
-            actuators=[propulsion],
+            commands=cmd_els,
+            actuators=act_els,
+            forces=force_els,
             controllers=[controller],
+            connections=links,
             recorder=recorder,
             physics_substeps=substeps,
             num_envs=num_envs,
@@ -302,7 +457,7 @@ def rollout_open_loop(
                 jq[q0 + 3 : q0 + 7] = quat[e]
                 jqd[qd0 : qd0 + 3] = lin[e]
                 jqd[qd0 + 3 : qd0 + 6] = ang[e]
-                jqd[propulsion.rotor_dofs[e]] = 0.0 if omega is None else omega[e]
+                jqd[rotor_dofs[e]] = 0.0 if omega is None else omega[e]
             physics.state0.joint_q.assign(jq)
             physics.state0.joint_qd.assign(jqd)
             newton.eval_fk(physics.model, physics.state0.joint_q, physics.state0.joint_qd, physics.state0)
@@ -331,8 +486,8 @@ def rollout_open_loop(
 
             joint_by_qd = {int(qds.numpy()[0]): sig for sig, _, _, qds, _ in physics.outputs._joints}
             rotor_series = []
-            for k in range(propulsion.num_rotors):
-                sig = joint_by_qd[int(propulsion.rotor_dofs[0, k])]
+            for k in range(num_rotors):
+                sig = joint_by_qd[int(rotor_dofs[0, k])]
                 qd_hist = recorder.histories[f"vehicle/{sig.name}"].arrays()["qd"]
                 rotor_series.append(_batch_first(qd_hist, num_envs)[..., 0])
             rec_rotors = np.stack(rotor_series, axis=-1).astype(np.float32)

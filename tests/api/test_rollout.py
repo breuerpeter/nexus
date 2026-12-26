@@ -5,11 +5,17 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import warp as wp
+from pxr import Gf, Sdf, Usd, UsdGeom
 
 import nexus_uav as nx
+from nexus_uav._src.build.assembly import elements as build_elements
+from nexus_uav._src.core import Clock, Loop, Registry
 from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
-from nexus_uav._src.vehicle.rotors import rotors
+from nexus_uav._src.recording import Recorder
+from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY
+from nexus_uav._src.vehicle.rotors import rotors, vehicle_rotors
 from tests.usd import sensor_vehicle as sv
+from tests.vehicle import quad
 
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)]
 
@@ -387,3 +393,255 @@ def test_batched_contact_landing_matches_standalone_runs_exactly(device: str, tm
         np.testing.assert_array_equal(batched.linear_velocity[e], single.linear_velocity[0])
         np.testing.assert_array_equal(batched.angular_velocity[e], single.angular_velocity[0])
         np.testing.assert_array_equal(batched.rotor_speeds[e], single.rotor_speeds[0])
+
+
+_SIM_KEYS = ("position", "orientation", "linear_velocity", "angular_velocity", "rotor_speeds")
+_ALL_KEYS = (*_SIM_KEYS, "body_rate", "specific_force")
+
+
+def _roll(usd, init, cmds, *, device="cpu", **kw) -> nx.RolloutResult:
+    return nx.rollout_open_loop(usd, init, cmds, scene=sv.SCENE, device=device, **kw)
+
+
+def _state(pos, yaws=None, lin=None, ang=None, w=None) -> nx.RolloutState:
+    p = np.asarray(pos, dtype=np.float32)
+    z = np.zeros((p.shape[0], 3), dtype=np.float32)
+    q = np.stack([_frd_upright_quat(float(y)) for y in ([0.0] * p.shape[0] if yaws is None else yaws)])
+    return nx.RolloutState(p, q, z if lin is None else np.asarray(lin, dtype=np.float32), z if ang is None else np.asarray(ang, dtype=np.float32), None if w is None else np.asarray(w, dtype=np.float32))  # fmt: skip
+
+
+def _quad_usd(tmp_path, name: str, *, drag=None, batteries=None, esc=None, edit=None):
+    path = quad.author(tmp_path / name, esc=esc)
+    st = Usd.Stage.Open(str(path))
+    UsdGeom.Scope.Define(st, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
+    if drag is not None:
+        b = st.GetPrimAtPath(f"{quad.ROOT}/body")
+        b.ApplyAPI("NexusDragAPI")
+        b.GetAttribute("nexus:linearDrag").Set(Gf.Vec3f(*drag[0]))
+        b.GetAttribute("nexus:dragArea").Set(Gf.Vec3f(*drag[1]))
+    for bat in batteries or ():
+        bp = f"{quad.ROOT}/{bat['name']}"
+        prim = UsdGeom.Scope.Define(st, bp).GetPrim()
+        prim.ApplyAPI("NexusBatteryAPI")
+        ocv = [Gf.Vec2f(float(c), float(v)) for c, v in bat.get("ocv_curve", ((0.0, 19.8), (0.5, 22.8), (1.0, 25.2)))]
+        for k, v in (
+            ("nexus:capacity", float(bat.get("capacity", 0.5))), ("nexus:internalResistance", float(bat.get("resistance", 0.08))),
+            ("nexus:ocvCurve", ocv), ("nexus:initialCharge", float(bat.get("initial_charge", 0.5))),
+        ):  # fmt: skip
+            prim.GetAttribute(k).Set(v)
+        if "rotors" in bat:
+            rps = [Sdf.Path(f"{quad.ROOT}/rotor_{k}") for k in bat["rotors"]]
+            prim.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
+            for rp in rps:
+                st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bp)])
+    if edit is not None:
+        edit(st)
+    st.GetRootLayer().Save()
+    return path
+
+
+def _replay_cls(trace: np.ndarray):
+    arr = np.asarray(trace, dtype=np.float32)
+
+    class _Replay(sv.HostController):
+        width = int(arr.shape[1])
+
+        def __init__(self, **kw):
+            super().__init__()
+            self._i = 0
+
+        def exchange(self, t, timeout=None):
+            row = arr[min(self._i, len(arr) - 1)]
+            self._i += 1
+            return row.copy()
+
+    return _Replay
+
+
+def _sim_traj(sim: nx.Sim) -> dict[str, np.ndarray]:
+    b = sim[f"vehicle/body/{sim.base_body}"].history_arrays()
+    w = np.stack([sim[f"vehicle/joints/rotor_{k}_joint"].history_arrays()["qd"][:, 0] for k in range(4)], axis=-1)
+    return {k: b[k].astype(np.float32) for k in _SIM_KEYS[:4]} | {"rotor_speeds": w.astype(np.float32)}
+
+
+def _sim_ref(usd, trace: np.ndarray, init: nx.RolloutState | None = None, *, dt=0.004, substeps=1, use_cpu=True):
+    with wp.ScopedDevice("cpu"):
+        if init is None:
+            reg = Registry({"NexusPx4API_1": _replay_cls(trace)})
+            with nx.Sim(str(usd), scene=sv.SCENE, device="cpu", max_steps=len(trace), registry=reg) as sim:
+                sim.start()
+                tr0 = _sim_traj(sim)
+                sim.run()
+                return nx.RolloutState(*(tr0[k][0:1] for k in _SIM_KEYS)), _sim_traj(sim)
+        cfg = {"physics": {"dt": dt, "force_cpu": True, "contacts": False, "solver": "mujoco"}, "scene_usd_path": sv.SCENE}  # fmt: skip
+        vusd = VehicleUsd({"usd_path": str(usd)})
+        phys = NewtonPhysics(vehicle_usd=vusd, cfg=cfg, use_mujoco_cpu=use_cpu, deterministic=True)
+        r = phys._base_free_joints()[0]
+        q0, qd0 = int(phys.model.joint_q_start.numpy()[r]), int(phys.model.joint_qd_start.numpy()[r])
+        jq, jqd = phys.model.joint_q.numpy().copy(), phys.model.joint_qd.numpy().copy()
+        jq[q0 : q0 + 3], jq[q0 + 3 : q0 + 7] = init.position[0], init.orientation[0]
+        jqd[qd0 : qd0 + 3], jqd[qd0 + 3 : qd0 + 6] = init.linear_velocity[0], init.angular_velocity[0]
+        if init.rotor_speeds is not None:
+            jqd[vehicle_rotors(phys.model, [x.joint for x in rotors(usd)])[0][0]] = init.rotor_speeds[0]
+        for dst in (phys.model, phys.state0):
+            dst.joint_q.assign(jq)
+            dst.joint_qd.assign(jqd)
+        c, a, f, links = build_elements(phys, vusd)
+        loop = Loop(
+            clock=Clock(dt), physics=phys, commands=c, actuators=a, forces=f, sensors=[],
+            controllers=[_replay_cls(trace)()], connections=links, recorder=Recorder(), max_steps=len(trace), physics_substeps=substeps,
+        )  # fmt: skip
+        with nx.Sim._from_loop(loop) as sim:
+            sim.run()
+            return init, _sim_traj(sim)
+
+
+def _assert_sim(res: nx.RolloutResult, ref: dict[str, np.ndarray], *, tol: float = 1e-5) -> None:
+    for k in _SIM_KEYS:
+        np.testing.assert_allclose(getattr(res, k)[0], ref[k], rtol=tol, atol=tol)
+
+
+def _assert_batched(usd, init: nx.RolloutState, cmds: np.ndarray, *, device: str, **kw) -> nx.RolloutResult:
+    batched, bv = _roll(usd, init, cmds, device=device, **kw), kw.get("bus_voltage")
+    for e in range(init.position.shape[0]):
+        s_init = nx.RolloutState(*(None if v is None else v[e : e + 1] for v in (init.position, init.orientation, init.linear_velocity, init.angular_velocity, init.rotor_speeds)))  # fmt: skip
+        s_kw = {**kw, "bus_voltage": bv[e : e + 1]} if isinstance(bv, np.ndarray) and bv.ndim >= 2 else kw
+        single = _roll(usd, s_init, cmds[e : e + 1] if cmds.ndim == 3 else cmds, device=device, **s_kw)
+        for field in _ALL_KEYS:
+            np.testing.assert_array_equal(getattr(batched, field)[e], getattr(single, field)[0])
+    return batched
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_rollout_open_loop_drag_matches_sim_analytical_and_batched(device: str, tmp_path) -> None:
+    """``NexusDragAPI`` slows high-speed flight analytically, matches 1-env ``Sim``, and batches bit-for-bit."""
+    lin_d, area_d = (0.35, 0.35, 0.5), (0.4, 0.4, 0.6)
+    plain, with_drag = _quad_usd(tmp_path, "plain.usda"), _quad_usd(tmp_path, "drag.usda", drag=(lin_d, area_d))
+    if device == "cpu":
+        fast, disarmed = _state([[0, 0, 20]], lin=[[10, 0, 0]]), np.full((100, 4), np.nan, dtype=np.float32)
+        res_plain, res_drag = _roll(plain, fast, disarmed), _roll(with_drag, fast, disarmed)
+        np.testing.assert_allclose(res_plain.linear_velocity[0, :, 0], 10.0, atol=1e-4)
+        assert float(res_drag.linear_velocity[0, -1, 0]) < 7.0
+        # Combined linear + quadratic drag on 1.08 kg quad: m*dv/dt = -c*v - k*v^2.
+        mass, c, k, v0 = 1.08, lin_d[0], 0.5 * STANDARD_AIR_DENSITY * area_d[0], 10.0
+        exp_t = np.exp(-c * res_drag.time / mass)
+        np.testing.assert_allclose(res_drag.linear_velocity[0, :, 0], (c * v0 * exp_t) / (c + k * v0 * (1.0 - exp_t)), rtol=5e-3, atol=2e-2)  # fmt: skip
+
+        ramp = np.linspace(0.0, 1.0, 25, dtype=np.float32)[:, None]
+        trace = np.clip(0.4 + 0.35 * ramp + [[0.0, 0.04, -0.02, 0.02]], 0.0, 1.0).astype(np.float32)
+        init = _state([[0, 0, 10]], [0.3], [[10, -2.5, 0.5]], [[0.1, -0.1, 0.2]], [[220] * 4])
+        for use_cpu in (True, False):
+            _, ref = _sim_ref(with_drag, trace, init, use_cpu=use_cpu)
+            _assert_sim(_roll(with_drag, init, trace, use_mujoco_cpu=use_cpu), ref)
+
+    b_init = _state(
+        [[0, 0, 10], [1, -1, 12], [-2, 0.5, 8]], [0.0, 0.6, -0.9], [[10, 0, 0], [-6, 4, -1], [2, -8, 1.5]],
+        [[0, 0, 0], [0.2, -0.1, 0.3], [-0.2, 0.2, -0.1]], [[0] * 4, [250] * 4, [320, 300, 310, 290]],
+    )  # fmt: skip
+    b_cmds = np.full((3, 15, 4), 0.6, dtype=np.float32)
+    b_cmds[0] = np.nan
+    _assert_batched(with_drag, b_init, b_cmds, device=device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_rollout_open_loop_batteries_and_combined_drag_match_sim(device: str, tmp_path) -> None:
+    """Single-pack, dual-pack, and combined drag+battery rollouts match 1-env ``Sim`` and batch bit-for-bit."""
+    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.5}
+    bat_usd = _quad_usd(tmp_path, "single_bat.usda", batteries=[bat], esc={"nexus:efficiency": 0.85})
+    const_usd = _quad_usd(tmp_path, "const_22_8v.usda", esc={"nexus:busVoltage": 22.8, "nexus:efficiency": 0.85})
+    dual_usd = _quad_usd(
+        tmp_path, "dual_bat.usda",
+        batteries=[
+            {"name": "Battery1", "resistance": 0.04, "initial_charge": 1.0, "rotors": (0, 2)},
+            {"name": "Battery2", "resistance": 0.12, "initial_charge": 0.25, "rotors": (1, 3)},
+        ],
+    )  # fmt: skip
+    combined_usd = _quad_usd(
+        tmp_path, "combined.usda", drag=((0.3, 0.3, 0.4), (0.35, 0.35, 0.5)),
+        batteries=[{"name": "Battery", "resistance": 0.06, "initial_charge": 0.6}],
+    )  # fmt: skip
+    if device == "cpu":
+        airborne, full = _state([[0, 0, 5]]), np.ones((20, 4), dtype=np.float32)
+        res_bat, res_const = _roll(bat_usd, airborne, full), _roll(const_usd, airborne, full)
+        assert float(np.mean(res_bat.rotor_speeds[0, -1])) < float(np.mean(res_const.rotor_speeds[0, -1])) - 5.0
+
+        trace = np.full((20, 4), 0.2, dtype=np.float32)
+        trace[5:] = [1.0, 0.9, 1.0, 0.9]
+        t0, sim_ref = _sim_ref(bat_usd, trace)
+        _assert_sim(_roll(bat_usd, t0, trace, contacts=True, use_mujoco_cpu=True), sim_ref, tol=1e-5)
+        _assert_sim(_roll(bat_usd, t0, trace, contacts=True, use_mujoco_cpu=False), sim_ref, tol=2e-3)
+
+        full_usd = _quad_usd(tmp_path, "bat_full.usda", batteries=[{**bat, "initial_charge": 1.0}], esc={"nexus:efficiency": 0.85})  # fmt: skip
+        res_soc = _roll(bat_usd, airborne, full, initial_soc=1.0)
+        np.testing.assert_array_equal(res_soc.rotor_speeds, _roll(full_usd, airborne, full).rotor_speeds)
+        assert float(np.mean(res_soc.rotor_speeds[0, -1])) > float(np.mean(res_bat.rotor_speeds[0, -1])) + 15.0
+        np.testing.assert_allclose(_roll(bat_usd, airborne, full, initial_soc=0.0).rotor_speeds[0], 0.0, atol=1e-5)
+
+        t0_d, ref_d = _sim_ref(dual_usd, full)
+        out_d = _roll(dual_usd, t0_d, full, contacts=True, use_mujoco_cpu=True)
+        _assert_sim(out_d, ref_d, tol=1e-5)
+        w = out_d.rotor_speeds[0, -1]
+        assert min(float(w[0]), float(w[2])) > max(float(w[1]), float(w[3])) + 20.0
+        ws = _roll(dual_usd, airborne, full, initial_soc={f"{quad.ROOT}/Battery1": 0.25, "battery2": 1.0}).rotor_speeds[0, -1]  # fmt: skip
+        assert min(float(ws[1]), float(ws[3])) > max(float(ws[0]), float(ws[2])) + 20.0
+
+        c_init = _state([[0, 0, 10]], [0.2], [[8, -1.5, 0.3]], [[0.05, -0.05, 0.1]], [[200] * 4])
+        for substeps in (1, 2):
+            _, c_ref = _sim_ref(combined_usd, full * 0.85, c_init, substeps=substeps, use_cpu=False)
+            _assert_sim(_roll(combined_usd, c_init, full * 0.85, substeps=substeps), c_ref, tol=1e-6)
+
+    b_init = _state(
+        [[0, 0, 10], [1, -1, 12], [-1, 1, 8]], [0.0, 0.4, -0.8], [[9, 0, 0], [-4, 6, -1], [1, -3, 0.5]],
+        None, [[0] * 4, [150] * 4, [250] * 4],
+    )  # fmt: skip
+    b_cmds = np.stack([np.full((15, 4), np.nan), np.full((15, 4), 0.35), np.ones((15, 4))], axis=0).astype(np.float32)
+    _assert_batched(bat_usd, b_init, b_cmds, device=device)
+    _assert_batched(dual_usd, b_init, b_cmds, device=device)
+    _assert_batched(combined_usd, b_init, b_cmds, device=device, substeps=2)
+    bv_2d = np.stack([np.full(15, 18.0), np.full(15, 22.0), np.full(15, 26.0)], axis=0).astype(np.float32)
+    _assert_batched(dual_usd, b_init, b_cmds, device=device, bus_voltage=bv_2d)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_bus_voltage_override_and_validation(tmp_path) -> None:
+    """Explicit ``bus_voltage`` overrides battery packs across all shapes, and invalid inputs raise ``ValueError``."""
+    drag = ((0.2, 0.2, 0.2), (0.3, 0.3, 0.4))
+    plain, const_22 = _quad_usd(tmp_path, "plain_bv.usda"), _quad_usd(tmp_path, "c22.usda", esc={"nexus:busVoltage": 22.0})  # fmt: skip
+    combined = _quad_usd(tmp_path, "comb_bv.usda", drag=drag, batteries=[{"name": "Battery", "resistance": 0.1}])
+    const_22_drag = _quad_usd(tmp_path, "c22_d.usda", drag=drag, esc={"nexus:busVoltage": 22.0})
+    init, cmds = _state([[0, 0, 10]], lin=[[6, 0, 0]]), np.ones((20, 4), dtype=np.float32)
+
+    res_ov, res_ref = _roll(combined, init, cmds, bus_voltage=22.0), _roll(const_22_drag, init, cmds)
+    np.testing.assert_array_equal(res_ov.position, res_ref.position)
+    np.testing.assert_array_equal(res_ov.rotor_speeds, res_ref.rotor_speeds)
+    np.testing.assert_array_equal(_roll(plain, init, cmds, bus_voltage=22.0).rotor_speeds, _roll(const_22, init, cmds).rotor_speeds)  # fmt: skip
+
+    v_step = np.concatenate([np.full(10, 16.0), np.full(10, 26.0)]).astype(np.float32)
+    res_step, res_low = _roll(combined, init, cmds, bus_voltage=v_step), _roll(combined, init, cmds, bus_voltage=16.0)
+    np.testing.assert_array_equal(res_step.rotor_speeds[0, :11], res_low.rotor_speeds[0, :11])
+    assert float(np.mean(res_step.rotor_speeds[0, -1])) > float(np.mean(res_low.rotor_speeds[0, -1])) + 40.0
+
+    init2, cmds12 = _state([[0, 0, 10], [0, 0, 10]]), np.ones((12, 4), dtype=np.float32)
+    bv_3d = np.broadcast_to(np.array([[[25.0, 18.0, 25.0, 18.0]]], dtype=np.float32), (2, 12, 4)).copy()
+    res_3d = _assert_batched(combined, init2, cmds12, device="cpu", bus_voltage=bv_3d)
+    assert float(res_3d.rotor_speeds[0, -1, 0]) > float(res_3d.rotor_speeds[0, -1, 1]) + 30.0
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _roll(combined, init, cmds, bus_voltage=22.0, initial_soc=0.5)
+    with pytest.raises(ValueError, match="NexusBatteryAPI"):
+        _roll(plain, init, cmds, initial_soc=0.5)
+    for bad in (-0.1, 1.1, float("nan"), True, {"NoSuchPack": 0.5}, {"Battery": 0.5, f"{quad.ROOT}/Battery": 0.5}):
+        with pytest.raises(ValueError, match="initial_soc"):
+            _roll(combined, init, cmds, initial_soc=bad)
+    for bad in (-1.0, float("nan"), float("inf"), True, [True, 22.0], np.full(5, 22.0), np.full((2, 20), 22.0), np.full((1, 20, 2), 22.0)):  # fmt: skip
+        with pytest.raises(ValueError, match="bus_voltage"):
+            _roll(combined, init, cmds, bus_voltage=bad)
+
+    with pytest.raises(ValueError, match="RigidBodyAPI"):
+        _roll(_quad_usd(tmp_path, "nr.usda", edit=lambda s: UsdGeom.Xform.Define(s, f"{quad.ROOT}/NR").GetPrim().ApplyAPI("NexusDragAPI")), init, cmds)  # fmt: skip
+    with pytest.raises(ValueError, match="cross-wired"):
+        _roll(_quad_usd(tmp_path, "cv.usda", edit=lambda s: s.GetPrimAtPath(f"{quad.ROOT}/rotor_1").CreateRelationship("nexus:inputs:voltage").SetTargets([f"{quad.ROOT}/rotor_0"])), init, cmds)  # fmt: skip
+    with pytest.raises(ValueError, match="no battery"):
+        _roll(_quad_usd(tmp_path, "dbv.usda", edit=lambda s: s.GetPrimAtPath(f"{quad.ROOT}/rotor_0").GetRelationship("nexus:inputs:bus_voltage").SetTargets([f"{quad.ROOT}/Missing"])), init, cmds)  # fmt: skip
+    with pytest.raises(ValueError, match="bus_voltage"):
+        _roll(_quad_usd(tmp_path, "unwired_dual.usda", batteries=[{"name": "Bat1"}, {"name": "Bat2"}]), init, cmds)
