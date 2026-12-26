@@ -24,14 +24,22 @@ standalone Newton backend.
 nexus-rl/
 ├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab==3.1.0
 ├── config/extension.toml                  # Isaac Lab extension metadata
-├── src/nexus_rl/tasks/direct/goto/    # the GoTo task: fly to a sampled goal + hold (vehicle-agnostic)
-│   ├── quadcopter_newton.py               # reusable Newton-backend base (kitless; the adaptations below)
-│   ├── goto_env.py                        # GoToEnv/Cfg: the articulated vehicle the core flies (no vehicle)
-│   ├── agents/rsl_rl_ppo_cfg.py           # GoToPPORunnerCfg (entropy_coef reliability fix)
-│   └── config/astro_max.py                # the Astro Max vehicle config (robot USD + FRD frame) + gym.register
-│                                          #   ("Nexus-AstroMax-GoTo-Direct-v0"); a new vehicle = a new config
+├── src/nexus_rl/
+│   ├── dagger.py                          # pure-PyTorch teacher-student DAgger and export
+│   └── tasks/direct/
+│       ├── goto/                          # GoTo hover task + DomainRandomizationCfg
+│       │   ├── quadcopter_newton.py       # reusable Newton-backend base + DomainRandomizationCfg
+│       │   ├── goto_env.py                # GoToEnv/Cfg: articulated plant + randomization
+│       │   ├── agents/rsl_rl_ppo_cfg.py   # GoToPPORunnerCfg (entropy_coef reliability fix)
+│       │   └── config/                    # Astro Max and quad vehicle configs + gym.register
+│       └── forest/                        # Forest canopy avoidance task (Nexus-Quad-Forest-Direct-v0)
+│           ├── contact_oracle.py          # swept-volume ContactOracle and layout sampler
+│           ├── forest_env.py              # ForestAvoidanceEnv with batched Warp depth
+│           ├── agents/rsl_rl_ppo_cfg.py   # ForestPPORunnerCfg with asymmetric critic
+│           └── config/quad.py             # quad vehicle config registering Nexus-Quad-Forest-Direct-v0
 └── scripts/
-    ├── rsl_rl/train.py                     # kitless PPO trainer; exports policy.pt + policy.onnx
+    ├── rsl_rl/train.py                    # kitless PPO trainer; exports policy.pt + policy.onnx
+    ├── rsl_rl/dagger.py                   # kitless teacher-student DAgger distillation + export
     └── rsl_rl/record_demo.py              # records the swarm-improving Rerun .rrd (the demo below)
 ```
 
@@ -130,4 +138,24 @@ the core. Two shared "single source of truth" pieces make it transfer with no co
 uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.py \
   --policy .rl-artifacts/rl/exported/policy.pt   # the waypoint tour is WAYPOINTS in the script
 # -> ~/.cache/nexus/logs/<stamp>-<pid>/nexus.rrd  (open with `rerun <path>`)
+```
+
+## Forest avoidance, domain randomization, and `DAgger` distillation
+
+- **`Nexus-Quad-Forest-Direct-v0`**: `ForestAvoidanceEnv` adds procedural vertical tree trunks,
+  `ContactOracle` exact 3D signed clearance and swept-volume collision termination, and batched
+  `WarpCameraSensor` depth on `quad`. The `"policy"` view appends normalized depth to 16-D
+  kinematics, while `"critic"` supplies nearest trunk offsets and clearances.
+- **`DomainRandomizationCfg`**: randomizes per-episode propulsion scale factors for thrust, drag,
+  and motor torque, plus world-frame wind, observation noise, and command delay on `GoToEnv` and
+  `ForestAvoidanceEnv`, with `privileged_critic=True` exposing true episode parameters.
+- **Teacher-student `DAgger` distillation**: `nexus_rl.dagger` implements pure PyTorch Dataset
+  Aggregation and policy export without Isaac Lab. `scripts/rsl_rl/dagger.py` distills a trained
+  `rsl_rl` teacher checkpoint into `exported/policy.pt` and Open Neural Network Exchange (ONNX)
+  `exported/policy.onnx`, compatible with `CtbrPolicyOffboard.from_onnx`:
+
+```bash
+uv run --project nexus-rl python nexus-rl/scripts/rsl_rl/dagger.py \
+  --task Nexus-Quad-Forest-Direct-v0 \
+  --teacher_checkpoint .rl-artifacts/rl/model_500.pt --out_dir .rl-artifacts/dagger
 ```
