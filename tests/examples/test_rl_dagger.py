@@ -85,6 +85,9 @@ def test_dagger_imports_without_isaaclab_and_checks_config_and_student() -> None
     for bad_m, bad_s in ((torch.zeros(4), torch.tensor([1.0, -1.0, 1.0, 1.0])), (torch.zeros(3), torch.ones(3))):
         with pytest.raises(ValueError):
             student.set_obs_stats(bad_m, bad_s)
+    for bad_obs in (torch.zeros((8, 1)), torch.zeros((8, 3)), torch.tensor(0.0)):
+        with pytest.raises(ValueError, match="observation width 4"):
+            student(bad_obs)
 
 
 def test_beta_for_iteration_linear_and_exponential_schedules() -> None:
@@ -144,6 +147,9 @@ def test_dagger_distills_synthetic_multienv_teacher_deterministically() -> None:
     assert len(rep_a.history) == cfg.iterations and rep_a.total_samples == 2048
     assert betas[0] == pytest.approx(1.0) and betas[-1] == pytest.approx(0.0)
     assert all(a > b for a, b in itertools.pairwise(betas))
+    with torch.no_grad():
+        eval_mse = float(torch.nn.functional.mse_loss(s_a(eval_obs["policy"]), teacher(eval_obs["critic"])).item())
+    assert eval_mse < init_mse / 10.0 and eval_mse < 0.02
     assert rep_a.history[-1].mse_loss < init_mse / 10.0 and rep_a.history[-1].mse_loss < 0.02
     assert rep_a.history[-1].mae_loss < 0.1 and not torch.allclose(s_a.obs_mean, torch.zeros(16))
     assert rep_a == rep_b and rep_a.to_dict()["total_samples"] == 2048
@@ -179,6 +185,9 @@ def test_export_student_policy_torchscript_and_ctbr_offboard_parity(
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name in {"onnx", "onnxscript"} else object())
     with pytest.raises(ImportError, match="onnx"):
         export_student_policy(student, tmp_path / "no_onnx", export_onnx=True)
+    forest_jit, _ = export_student_policy(StudentMLP(400, 4, (32, 16)), tmp_path / "forest_ts", export_onnx=False)
+    with pytest.raises(ValueError, match="rejected"):
+        CtbrPolicyOffboard.from_torchscript(forest_jit, include_prev_action=None)
 
 
 def test_export_student_policy_onnx_and_ctbr_offboard_parity(tmp_path: Path) -> None:
@@ -200,3 +209,14 @@ def test_export_student_policy_onnx_and_ctbr_offboard_parity(tmp_path: Path) -> 
     np.testing.assert_allclose(driver._policy(obs.numpy().reshape(16)), ref, atol=1e-5)
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     np.testing.assert_allclose(sess.run(None, {"obs": batch_obs.numpy()})[0], batch_ref, atol=1e-5)
+    # 400-D Forest depth students run in ONNX Runtime, while 12-D or 16-D CtbrPolicyOffboard rejects them.
+    forest_student = StudentMLP(400, 4, (32, 16))
+    _, forest_onnx = export_student_policy(forest_student, tmp_path / "forest_onnx")
+    assert forest_onnx is not None and forest_onnx.is_file()
+    fx = torch.randn((3, 400))
+    with torch.no_grad():
+        f_ref = forest_student(fx).numpy()
+    fsess = ort.InferenceSession(str(forest_onnx), providers=["CPUExecutionProvider"])
+    np.testing.assert_allclose(fsess.run(None, {"obs": fx.numpy()})[0], f_ref, atol=1e-5)
+    with pytest.raises(ValueError, match="width 400 incompatible"):
+        CtbrPolicyOffboard.from_onnx(forest_onnx)

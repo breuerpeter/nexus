@@ -151,11 +151,20 @@ uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.p
   `ForestAvoidanceEnv`, with `privileged_critic=True` exposing true episode parameters.
 - **Teacher-student `DAgger` distillation**: `nexus_rl.dagger` implements pure PyTorch Dataset
   Aggregation and policy export without Isaac Lab. `scripts/rsl_rl/dagger.py` distills a trained
-  `rsl_rl` teacher checkpoint into `exported/policy.pt` and Open Neural Network Exchange (ONNX)
-  `exported/policy.onnx`, compatible with `CtbrPolicyOffboard.from_onnx`:
+  `rsl_rl` teacher checkpoint from the same task into `exported/policy.pt` and Open Neural Network
+  Exchange (ONNX) `exported/policy.onnx`. Policies from 16-D `GoTo` tasks or from
+  `Nexus-Quad-Forest-Direct-v0 --no_depth` load directly in `CtbrPolicyOffboard.from_onnx` and
+  `TrainedPolicyController`. Default `Nexus-Quad-Forest-Direct-v0` exports a 400-D depth student
+  that runs in `TorchScript` and ONNX Runtime, while the 12-D or 16-D `CtbrPolicyOffboard` driver
+  rejects it.
 
 ```bash
+# Train and distill a 16-D policy compatible with CtbrPolicyOffboard.from_onnx:
+uv run --project nexus-rl python nexus-rl/scripts/rsl_rl/train.py \
+  --task Nexus-Quad-GoTo-Direct-v0 --num_envs 2048 --max_iterations 500 \
+  --log_dir .rl-artifacts/quad_goto
 uv run --project nexus-rl python nexus-rl/scripts/rsl_rl/dagger.py \
-  --task Nexus-Quad-Forest-Direct-v0 \
-  --teacher_checkpoint .rl-artifacts/rl/model_500.pt --out_dir .rl-artifacts/dagger
+  --task Nexus-Quad-GoTo-Direct-v0 \
+  --teacher_checkpoint .rl-artifacts/quad_goto/model_<iter>.pt \
+  --out_dir .rl-artifacts/dagger
 ```

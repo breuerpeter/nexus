@@ -123,6 +123,8 @@ class StudentMLP(nn.Module):
             self.obs_std.copy_(s.clamp_min(floor))
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        if not torch.jit.is_tracing() and (obs.ndim < 1 or obs.shape[-1] != self.obs_dim):
+            raise ValueError(f"expected observation width {self.obs_dim}, got shape {tuple(obs.shape)}")
         return self.net((obs - self.obs_mean) / self.obs_std)
 
 
@@ -188,7 +190,7 @@ class DaggerRolloutEnv(Protocol):
     """Minimal environment interface decoupled from Isaac Lab."""
 
     def reset(self) -> Mapping[str, torch.Tensor]: ...
-    def step(self, actions: torch.Tensor) -> tuple[Mapping[str, torch.Tensor], ...]: ...
+    def step(self, actions: torch.Tensor) -> tuple[Mapping[str, torch.Tensor], *tuple[Any, ...]]: ...
 
 
 @dataclass(frozen=True)
