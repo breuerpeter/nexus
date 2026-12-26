@@ -11,6 +11,7 @@ the same Warp kernels over ``(N, K)`` arrays with no duplicate propulsion math.
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -34,12 +35,88 @@ from nexus_uav._src.vehicle.rotors import (
     vehicle_rotors,
 )
 
+_TORCH_NUM = frozenset(("float16", "bfloat16", "float32", "float64", "int8", "uint8", "int16", "int32", "int64"))
+
 
 @wp.kernel
 def _zero_rows_2d(env_ids: wp.array(dtype=wp.int32), buf: wp.array2d(dtype=float)):
     """Zero indexed environment rows in a 2-D ``(num_envs, num_rotors)`` device array."""
     idx, j = wp.tid()
     buf[env_ids[idx], j] = 0.0
+
+
+@wp.kernel
+def _check_pos_fin(vals: wp.array2d(dtype=float), bad: wp.array(dtype=wp.int32)):
+    i, j = wp.tid()
+    if not (wp.isfinite(vals[i, j]) and vals[i, j] > 0.0):
+        wp.atomic_add(bad, 0, 1)
+
+
+@wp.kernel
+def _set_scale_rows(env_ids: wp.array(dtype=wp.int32), vals: wp.array2d(dtype=float), buf: wp.array2d(dtype=float)):
+    idx, j = wp.tid()
+    buf[env_ids[idx], j] = vals[idx, j % vals.shape[1]]
+
+
+@wp.kernel
+def _reset_scales_2d(env_ids: wp.array(dtype=wp.int32), t_s: wp.array2d(dtype=float), d_s: wp.array2d(dtype=float), m_s: wp.array2d(dtype=float)):  # fmt: skip
+    idx, j = wp.tid()
+    e = env_ids[idx]
+    t_s[e, j] = 1.0
+    d_s[e, j] = 1.0
+    m_s[e, j] = 1.0
+
+
+def _check_scale_wp(name: str, arr2d: wp.array, bad: wp.array, device: Any) -> None:
+    bad.zero_()
+    wp.launch(_check_pos_fin, dim=arr2d.shape, inputs=(arr2d,), outputs=(bad,), device=device)
+    if int(bad.numpy()[0]) != 0:
+        raise ValueError(f"{name} values must be finite and positive")
+
+
+def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.array) -> tuple[wp.array, Any]:
+    """Check and normalize a 1-D ``(n,)`` or 2-D ``(n, nr)`` positive finite scale input onto ``device``."""
+    target = wp.get_device(device)
+    if isinstance(value, wp.array):
+        if not (wp.types.type_is_float(value.dtype) or wp.types.type_is_int(value.dtype)):
+            raise TypeError(f"{name} must contain numeric values, got Warp dtype {value.dtype}")
+        if value.shape in ((n,), (n, nr)) and n > 0 and value.dtype == wp.float32 and value.device == target:
+            cont = value if value.is_contiguous else wp.clone(value)
+            arr2d = cont.reshape((n, 1)) if cont.ndim == 1 else cont
+            _check_scale_wp(name, arr2d, bad, target)
+            return arr2d, cont
+        host = value.numpy()
+    elif hasattr(value, "detach") and hasattr(value, "dtype") and hasattr(value, "ndim"):
+        if str(value.dtype).removeprefix("torch.") not in _TORCH_NUM:
+            raise TypeError(f"{name} must contain numeric values, got {value.dtype}")
+        shape, t = tuple(int(d) for d in value.shape), value.detach()
+        same_gpu = target.is_cuda and getattr(t, "is_cuda", False) and (t.device.index or 0) == target.ordinal
+        if shape in ((n,), (n, nr)) and n > 0 and same_gpu:
+            f32 = t.float().contiguous().reshape((n, 1 if t.ndim == 1 else nr))
+            wp_arr, tm = wp.from_torch(f32, dtype=wp.float32), sys.modules.get("torch")
+            if tm is not None:
+                ws, ts = wp.get_stream(target), wp.stream_from_torch(tm.cuda.current_stream(f32.device))
+                if ws.cuda_stream != ts.cuda_stream:
+                    ws.wait_stream(ts)
+                    out = wp.empty(tuple(f32.shape), dtype=float, device=target)
+                    wp.copy(out, wp_arr, stream=ws)
+                    ts.wait_stream(ws)
+                    wp_arr, f32 = out, out
+            _check_scale_wp(name, wp_arr, bad, target)
+            return wp_arr, f32
+        host = t.cpu().numpy()
+    else:
+        if isinstance(value, (bool, str, bytes)):
+            raise TypeError(f"{name} must be a numeric 1-D or 2-D array, got {type(value).__name__}")
+        host = np.asarray(value)
+        if not np.issubdtype(host.dtype, np.number) or np.issubdtype(host.dtype, np.complexfloating):
+            raise TypeError(f"{name} must contain numeric values, got dtype {host.dtype}")
+    if host.shape not in ((n,), (n, nr)):
+        raise ValueError(f"{name} expects shape ({n},) or ({n}, {nr}); got {host.shape}")
+    f32_host = np.ascontiguousarray(host, dtype=np.float32)
+    if f32_host.size > 0 and not bool(np.all(np.isfinite(f32_host) & (f32_host > 0.0))):
+        raise ValueError(f"{name} values must be finite and positive")
+    return wp.array(f32_host[:, None] if f32_host.ndim == 1 else f32_host, dtype=float, device=target), None
 
 
 class RotorPropulsion(Component):
@@ -151,6 +228,13 @@ class RotorPropulsion(Component):
         self.rpm_max: np.ndarray = rotor_speeds(declared)
         self.command_lines: np.ndarray = command_lines(declared)
 
+        shape = (self.num_envs, self.num_rotors)
+        self.thrust_scale, self.drag_scale, self.torque_scale = (
+            wp.ones(shape, dtype=float, device=device) for _ in range(3)
+        )
+        self._scale_bad = wp.zeros(1, dtype=wp.int32, device=device)
+        self._all_env_ids = wp.array(np.arange(self.num_envs, dtype=np.int32), dtype=wp.int32, device=device)
+
         self.escs = Escs(
             channels=channels,
             idle_duty=[r.esc["idle_duty"] for r in declared],
@@ -163,6 +247,7 @@ class RotorPropulsion(Component):
             resistance=[r.motor["resistance"] for r in declared],
             current_limit=[r.motor["current_limit"] for r in declared],
             requires_grad=requires_grad,
+            torque_scale=self.torque_scale,
         )
         self.propellers = Propellers(
             rotor_vel_dofs=wp.array(dofs, dtype=wp.int32, device=device),
@@ -172,6 +257,8 @@ class RotorPropulsion(Component):
             cd=[r.propeller["cd"] for r in declared],
             aero_h=[r.propeller["aero_h"] for r in declared],
             aero_hforce=[r.propeller["aero_hforce"] for r in declared],
+            thrust_scale=self.thrust_scale,
+            drag_scale=self.drag_scale,
         )
 
         bus_host = np.tile(np.array([r.esc["bus_voltage"] for r in declared], dtype=np.float32), (self.num_envs, 1))
@@ -206,6 +293,34 @@ class RotorPropulsion(Component):
     def current(self) -> wp.array:
         """Per-rotor motor current device array of shape ``(num_envs, num_rotors)`` in amperes."""
         return self.current_signal.buffer if self.current_signal.buffer is not None else self._current
+
+    def set_env_scales(
+        self, env_ids: Any, *, thrust_scale: Any = None, drag_scale: Any = None, torque_scale: Any = None
+    ) -> None:
+        """Update per-environment propulsion scales in place (1-D ``(M,)`` or 2-D ``(M, num_rotors)``)."""
+        device = self.thrust_scale.device
+        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
+        target_ids = self._all_env_ids if ids is None else ids
+        n = len(target_ids)
+        scales = (("thrust_scale", thrust_scale, self.thrust_scale), ("drag_scale", drag_scale, self.drag_scale), ("torque_scale", torque_scale, self.torque_scale))  # fmt: skip
+        prep = [(b, *_as_scale_2d(k, v, n, self.num_rotors, device, self._scale_bad)) for k, v, b in scales if v is not None]  # fmt: skip
+        if n == 0 or not prep:
+            return
+        for buf, arr2d, _owner in prep:
+            wp.launch(_set_scale_rows, dim=(n, self.num_rotors), inputs=(target_ids, arr2d), outputs=(buf,), device=device)  # fmt: skip
+
+    def reset_env_scales(self, env_ids: Any = None) -> None:
+        """Reset thrust, drag, and motor torque scales to ``1.0`` in place for ``env_ids`` (or all)."""
+        device = self.thrust_scale.device
+        if env_ids is None:
+            for buf in (self.thrust_scale, self.drag_scale, self.torque_scale):
+                buf.fill_(1.0)
+            return
+        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
+        if ids is None or len(ids) == 0:
+            return
+        out = (self.thrust_scale, self.drag_scale, self.torque_scale)
+        wp.launch(_reset_scales_2d, dim=(len(ids), self.num_rotors), inputs=(ids,), outputs=out, device=device)
 
     def step(
         self,

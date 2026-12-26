@@ -35,7 +35,12 @@ from nexus_uav.examples._lib.observation import (  # shared single source for tr
     observation_from_state,  # shared obs-from-state, the single source
 )
 
-from .quadcopter_newton import QuadcopterNewtonEnv, QuadcopterNewtonEnvCfg
+from .quadcopter_newton import (
+    PRIVILEGED_OBS_EXTRA_DIM,
+    DomainRandomizationCfg,
+    QuadcopterNewtonEnv,
+    QuadcopterNewtonEnvCfg,
+)
 
 
 @wp.kernel
@@ -53,6 +58,17 @@ def _airframe_attitude(
     omega_w[n] = wp.spatial_bottom(body_qd[b])
 
 
+@wp.kernel
+def _add_wind_wrench(
+    bases: wp.array(dtype=wp.int32),  # (N,) each env's airframe body
+    wind_force: wp.array(dtype=wp.vec3),  # (N,) constant per-episode world-frame wind force [N]
+    body_f: wp.array(dtype=wp.spatial_vector),  # world per-body wrench: force top, torque bottom
+):
+    """Add each environment's constant world-frame wind force to its airframe body wrench."""
+    n = wp.tid()
+    wp.atomic_add(body_f, bases[n], wp.spatial_vector(w=wind_force[n], v=wp.vec3(0.0, 0.0, 0.0)))
+
+
 @configclass
 class GoToEnvCfg(QuadcopterNewtonEnvCfg):
     """Generic GoTo task cfg, vehicle-agnostic. A concrete vehicle config, ``config/<vehicle>.py``, fills in
@@ -68,6 +84,9 @@ class GoToEnvCfg(QuadcopterNewtonEnvCfg):
     def __post_init__(self):
         super().__post_init__()  # Newton MJWarp + kitless hygiene + CTBR params
         self.observation_space = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
+        self.state_space = (
+            self.observation_space + PRIVILEGED_OBS_EXTRA_DIM if self.domain_randomization.privileged_critic else 0
+        )
         self.sim.physics.solver_cfg.njmax = self.njmax
         self.sim.physics.solver_cfg.nconmax = self.nconmax
 
@@ -109,12 +128,22 @@ class GoToEnv(QuadcopterNewtonEnv):
         # The action the callback holds over a policy step, a persistent buffer the mixer reads through a view.
         self._held_action = torch.zeros((n, 4), device=self.device)
         self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4)
+        self._dr = cfg.domain_randomization
+        self._dr_enabled, self._privileged_critic = bool(self._dr.enabled), bool(self._dr.privileged_critic)
         self._delay_steps = int(cfg.action_delay_steps)
         if self._delay_steps < 0:
             raise ValueError(f"action_delay_steps must be non-negative, got {cfg.action_delay_steps!r}")
-        self._action_queue = (
-            torch.zeros((self._delay_steps, n, 4), device=self.device) if self._delay_steps > 0 else None
-        )
+        self._max_delay = int(self._dr.max_action_delay_steps) if self._dr_enabled else 0
+        self._ring_len = self._max_delay + 1 if self._max_delay > 0 else 0
+        self._action_ring = torch.zeros((n, self._ring_len, 4), device=self.device) if self._ring_len else None
+        self._ring_ptr = torch.zeros(n, dtype=torch.long, device=self.device) if self._ring_len else None
+        self._env_delay = torch.zeros(n, dtype=torch.long, device=self.device) if self._ring_len else None
+        self._env_indices = torch.arange(n, dtype=torch.long, device=self.device) if self._ring_len else None
+        use_q = self._ring_len == 0 and self._delay_steps > 0
+        self._action_queue = torch.zeros((self._delay_steps, n, 4), device=self.device) if use_q else None
+        self._wind_force = torch.zeros((n, 3), dtype=torch.float32, device=self.device)
+        self._wind_force_wp = wp.from_torch(self._wind_force, dtype=wp.vec3)
+        self._scale_views = tuple(wp.to_torch(b) for b in (self._chain.thrust_scale, self._chain.drag_scale, self._chain.torque_scale))  # fmt: skip
         self._quat = wp.zeros(n, dtype=wp.quat, device=self.device)
         self._omega_w = wp.zeros(n, dtype=wp.vec3, device=self.device)
         self._cmd = wp.zeros((n, self._nr), dtype=float, device=self.device)  # each rotor's command, mixer → chain
@@ -123,7 +152,12 @@ class GoToEnv(QuadcopterNewtonEnv):
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._prev_actions.copy_(self._actions)
         self._actions = actions.clone().clamp(-1.0, 1.0)
-        if self._action_queue is None:
+        if self._action_ring is not None:
+            self._action_ring[self._env_indices, self._ring_ptr] = self._actions
+            read_idx = torch.remainder(self._ring_ptr - self._env_delay, self._ring_len)
+            self._held_action.copy_(self._action_ring[self._env_indices, read_idx])
+            self._ring_ptr = torch.remainder(self._ring_ptr + 1, self._ring_len)
+        elif self._action_queue is None:
             self._held_action.copy_(self._actions)
         else:
             self._held_action.copy_(self._action_queue[0])
@@ -162,14 +196,12 @@ class GoToEnv(QuadcopterNewtonEnv):
             outputs=(self._cmd,),
         )
         self._chain.step(state, control, self._cmd, self._backend.solver_dt)
+        if self._dr_enabled:
+            wp.launch(_add_wind_wrench, dim=n, inputs=(self._chain.bases, self._wind_force_wp), outputs=(state.body_f,))
 
     def _get_observations(self) -> dict:
-        # The base obs, 12-D kinematic, body-frame, plus the policy's last applied action, so it can
-        # infer the motors' lag. The stock _reset_idx clears self._actions to 0 on reset, so the
-        # first obs of an episode carries a zero last action, matching the deploy controller, which
-        # appends its own last action the same way, via the shared observation_from_state.
         d = self._robot.data
-        obs = observation_from_state(
+        clean = observation_from_state(
             d.root_pos_w.torch,
             d.root_quat_w.torch,
             d.root_lin_vel_w.torch,
@@ -177,11 +209,48 @@ class GoToEnv(QuadcopterNewtonEnv):
             self._desired_pos_w,
             prev_action=self._actions if self.cfg.prev_action_obs else None,
         )
-        return {"policy": obs}
+        dr = self._dr
+        noise = ((0, 3, dr.obs_vel_noise_std), (3, 6, dr.obs_ang_vel_noise_std), (9, 12, dr.obs_pos_noise_std))
+        if self._dr_enabled and any(std > 0.0 for _, _, std in noise):
+            policy = clean.clone()
+            for lo, hi, std in noise:
+                if std > 0.0:
+                    policy[:, lo:hi].add_(torch.randn_like(policy[:, lo:hi]) * std)
+        else:
+            policy = clean
+        if not self._privileged_critic:
+            return {"policy": policy}
+        delay = (
+            (self._env_delay.float() / float(self._max_delay)).unsqueeze(-1)
+            if self._env_delay is not None
+            else torch.full((self.num_envs, 1), float(self._delay_steps > 0), device=self.device)
+        )
+        scales = [t.mean(dim=1, keepdim=True) for t in self._scale_views]
+        return {"policy": policy, "critic": torch.cat([clean, *scales, self._wind_force, delay], dim=-1)}
 
     def _reset_idx(self, env_ids) -> None:
         super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
-        if self._action_queue is not None:
+        idx: torch.Tensor | None = None
+        if self._action_ring is not None or self._action_queue is not None or self._dr_enabled:
             ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
-            self._action_queue[:, ids] = 0.0
+            idx = torch.as_tensor(ids, dtype=torch.long, device=self.device)
+            if self._action_ring is not None:
+                self._action_ring[idx] = 0.0
+                self._ring_ptr[idx] = 0
+            elif self._action_queue is not None:
+                self._action_queue[:, idx] = 0.0
         self._chain.on_reset(env_ids)
+        if self._dr_enabled and idx is not None and idx.numel() > 0:
+            m, dr = int(idx.numel()), self._dr
+            t_s, d_s, m_s = (
+                torch.empty(m, device=self.device).uniform_(*r)
+                for r in (dr.thrust_scale_range, dr.drag_scale_range, dr.motor_scale_range)
+            )
+            self._chain.set_env_scales(idx, thrust_scale=t_s, drag_scale=d_s, torque_scale=m_s)
+            self._wind_force[idx, :2] = torch.empty((m, 2), device=self.device).uniform_(*dr.wind_force_range)
+            self._wind_force[idx, 2] = 0.0
+            if self._env_delay is not None:
+                self._env_delay[idx] = torch.randint(0, self._max_delay + 1, (m,), device=self.device)
+
+
+__all__ = ["DomainRandomizationCfg", "GoToEnv", "GoToEnvCfg"]

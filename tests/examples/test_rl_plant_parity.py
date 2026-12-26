@@ -204,3 +204,60 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
     assert float(pos_end[2] - pos_init[2]) > 0.10
     assert float(np.linalg.norm(lin_vel)) > 0.2
     assert float(np.linalg.norm(ang_vel)) > 0.1
+
+
+def test_goto_domain_randomization_and_privileged_critic():
+    """Domain randomization samples per-env scales, wind, delay, and asymmetric critic observations."""
+    import gymnasium as gym
+    import nexus_rl  # noqa: F401
+    from isaaclab.app.sim_launcher import launch_simulation, validate_launch
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
+    from isaaclab_tasks.utils import load_cfg_from_registry
+    from nexus_rl.tasks.direct.goto.goto_env import DomainRandomizationCfg
+    from rsl_rl.runners import OnPolicyRunner
+
+    cfg = load_cfg_from_registry(TASK, "env_cfg_entry_point")
+    dr = cfg.domain_randomization
+    assert not dr.enabled and not dr.privileged_critic and cfg.state_space == 0
+    bad = (("thrust_scale_range", (0.0, 1.1)), ("drag_scale_range", (1.2, 0.8)), ("wind_force_range", (0.5, -0.5)), ("obs_pos_noise_std", -0.01), ("max_action_delay_steps", -1))  # fmt: skip
+    for k, v in bad:
+        with pytest.raises(ValueError):
+            DomainRandomizationCfg(**{k: v})
+    cfg.init_randomize, cfg.scene.num_envs, cfg.sim.device = False, 4, "cuda:0"
+    dr.enabled = dr.privileged_critic = True
+    dr.obs_pos_noise_std = dr.obs_vel_noise_std = dr.obs_ang_vel_noise_std = 0.05
+    dr.max_action_delay_steps = 2
+    launcher = {"headless": True, "device": "cuda:0", "enable_cameras": False}
+    validate_launch(cfg, launcher)
+    with launch_simulation(cfg, launcher):
+        env = gym.make(TASK, cfg=cfg, render_mode=None)
+        try:
+            u = env.unwrapped
+            assert u.single_observation_space["policy"].shape == (16,)
+            assert u.single_observation_space["critic"].shape == (23,)
+            obs, _ = env.reset()
+            pol, crit = obs["policy"], obs["critic"]
+            assert set(obs) == {"policy", "critic"} and pol.shape == (4, 16) and crit.shape == (4, 23)
+            assert torch.isfinite(pol).all() and torch.isfinite(crit).all()
+            assert not torch.allclose(pol[:, :6], crit[:, :6]) and not torch.allclose(pol[:, 9:12], crit[:, 9:12])
+            torch.testing.assert_close(pol[:, 6:9], crit[:, 6:9], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(pol[:, 12:16], crit[:, 12:16], atol=0.0, rtol=0.0)
+            means = [t.mean(1, keepdim=True) for t in u._scale_views]
+            torch.testing.assert_close(crit[:, 16:22], torch.cat([*means, u._wind_force], dim=-1), atol=1e-6, rtol=0.0)
+            assert torch.all(u._wind_force[:, 2] == 0.0) and torch.all((crit[:, 16] >= 0.85) & (crit[:, 16] <= 1.15))
+            u._env_delay[:] = torch.tensor([0, 1, 2, 1], dtype=torch.long, device=u.device)
+            u._action_ring.zero_()
+            u._ring_ptr.zero_()
+            a0, a1, a2 = (torch.full((4, 4), v, device=u.device) for v in (0.25, 0.50, 0.75))
+            z = torch.zeros(4, device=u.device)
+            for act, checks in ((a0, [(0, a0[0]), (1, z)]), (a1, [(1, a0[1]), (2, z)]), (a2, [(2, a0[2])])):
+                env.step(act)
+                for env_i, exp in checks:
+                    torch.testing.assert_close(u._held_action[env_i], exp)
+            agent_cfg = load_cfg_from_registry(TASK, "rsl_rl_cfg_entry_point")
+            agent_cfg.obs_groups = {"actor": ["policy"], "critic": ["critic"]}
+            vec = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+            acts = OnPolicyRunner(vec, agent_cfg.to_dict(), log_dir=None, device=u.device).alg.act(vec.get_observations())  # fmt: skip
+            assert acts.shape == (4, 4) and torch.isfinite(acts).all()
+        finally:
+            env.close()
