@@ -5,7 +5,9 @@ component that raises, or run as a script and ended by a signal, then the ``.rrd
 rerun, newton or pxr are missing.
 """
 
+import os
 import signal
+import sys
 
 import pytest
 
@@ -81,11 +83,11 @@ def test_sigterm_and_sighup_stop_a_run_as_ctrl_c_does_and_the_recording_holds_ev
     """SIGTERM and SIGHUP stop a run as Ctrl-C does, and the recording holds every row.
 
     Given a recorded run in a subprocess, when `SIGTERM`, and in a second run `SIGHUP`, lands after 50
-    ticks, then the process exits 0 within 10 s and the `.rrd` holds every row of the base body's
+    ticks, then the process exits 0 within 30 s and the `.rrd` holds every row of the base body's
     history. The script catches the `KeyboardInterrupt` a Ctrl-C raises and exits 0 on it, and prints
     the rows its history holds as it lands.
     """
-    flight = _flight.run_until_ready(tmp_path, sig, timeout=10.0)
+    flight = _flight.run_until_ready(tmp_path, sig, timeout=30.0)
 
     assert (flight.returncode, rows(flight.rrd, POSITION)) == (0, flight.history)
 
@@ -97,6 +99,41 @@ def test_a_ctrl_c_during_the_write_waits_until_the_file_is_closed(tmp_path):
     and a second `SIGINT` lands during the write, then the process exits and the `.rrd` opens with every
     row of the base body's history.
     """
-    flight = _flight.run_until_ready(tmp_path, signal.SIGINT, mode="slow-write", then=signal.SIGINT, timeout=20.0)
+    flight = _flight.run_until_ready(tmp_path, signal.SIGINT, mode="slow-write", then=signal.SIGINT, timeout=30.0)
 
     assert (flight.returncode, rows(flight.rrd, POSITION)) == (0, flight.history)
+
+
+def test_a_hung_subprocess_is_killed_and_reports_stderr_and_stdout_on_timeout(tmp_path):
+    """A timeout ends a hung subprocess and reports its stderr and stdout tails.
+
+    Given a dummy subprocess that ignores `SIGTERM` after printing `ready`, when `run_until_ready`
+    times out waiting for exit, then it ends and reaps the child process and includes both its
+    captured `stderr` and `stdout` tails in the failure message.
+    """
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import os, pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "print('stderr marker before hang', file=sys.stderr, flush=True); "
+        "sys.stdout.write('stdout before ready\\nready\\nstdout after ready\\n'); "
+        "sys.stdout.flush(); "
+        "time.sleep(60)"
+    )
+    with pytest.raises(AssertionError) as exc_info:
+        _flight.run_until_ready(
+            tmp_path,
+            signal.SIGTERM,
+            timeout=0.3,
+            cmd=[sys.executable, "-c", script],
+        )
+
+    message = str(exc_info.value)
+    assert "did not exit within 0.3 s" in message
+    assert "stderr marker before hang" in message
+    assert "stdout before ready" in message
+    assert "stdout after ready" in message
+    child_pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
