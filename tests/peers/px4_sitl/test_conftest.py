@@ -16,6 +16,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 def _pytest(*args: str, env_updates: Mapping[str, str | None]) -> subprocess.CompletedProcess[str]:
     """Run pytest in a fresh process with ``env_updates`` applied (``None`` unsets a variable)."""
     env = dict(os.environ, COLUMNS="1000")
+    env.pop("PYTEST_ADDOPTS", None)
     for key, value in env_updates.items():
         if value is None:
             env.pop(key, None)
