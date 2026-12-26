@@ -8,6 +8,13 @@ Freefly
 Freefly Systems
 nexus
 Newton
+Warp
+Python
+GitHub
+Apache
+Gazebo
+Pilot Pro
+Ubuntu
 Isaac Lab
 Micro XRCE-DDS
 ULog

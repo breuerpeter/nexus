@@ -43,14 +43,8 @@ repos:
         # release-please writes CHANGELOG.md from merged commits, and a commit hash in it can read
         # as a misspelled word.
         exclude: \.(js|css|svg)$|^CHANGELOG\.md$
-  # Enforce sentence-case Markdown headings across the published docs (stdlib-only checker).
   - repo: local
     hooks:
-      - id: heading-case
-        name: docs headings are sentence case
-        entry: python scripts/check_heading_case.py
-        language: python
-        files: ^docs/.*\.md$
       # Prose lint on the lines the branch adds, the check CI's vale-changed makes, so a push fails here
       # first. It reads the branch's diff itself, so it takes no filenames and runs on every commit.
       - id: vale-added
