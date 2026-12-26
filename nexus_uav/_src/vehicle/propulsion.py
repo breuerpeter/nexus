@@ -31,7 +31,7 @@ from nexus_uav._src.vehicle.rotors import (
     Rotor,
     command_lines,
     rotor_speeds,
-    rotors,
+    single_controller_rotors,
     vehicle_rotors,
 )
 
@@ -154,15 +154,16 @@ class RotorPropulsion(Component):
     Args:
         model: Finalized Newton model containing ``N >= 1`` copies of the vehicle.
         source: Vehicle USD path, open ``pxr.Usd.Stage``, parsed stage data, or sequence of
-            declared :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects in channel order.
+            declared :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects for one controller.
         requires_grad: Enable gradient buffers on the underlying Newton motor actuators and
             propulsion scratch arrays. Each instance owns single-step buffers, so multi-step
             ``wp.Tape`` differentiation allocates one ``RotorPropulsion`` per recorded step.
 
     Raises:
         ValueError: The model doesn't hold every declared rotor joint the same positive number of
-            times, rotors of one copy don't share an airframe parent, channels duplicate, constants
-            aren't positive, or ``source`` declares no rotors.
+            times, rotors of one copy don't share an airframe parent, rotors read controls from two
+            or more controllers, channels duplicate, constants aren't positive, or ``source``
+            declares no rotors.
     """
 
     name = "propulsion"
@@ -175,9 +176,13 @@ class RotorPropulsion(Component):
         requires_grad: bool = False,
     ) -> None:
         if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
-            declared = tuple(source)
-            if not declared or not all(isinstance(r, Rotor) for r in declared):
+            if not source or not all(isinstance(r, Rotor) for r in source):
                 raise ValueError("RotorPropulsion requires a non-empty sequence of Rotor objects")
+            declared = tuple(
+                single_controller_rotors(
+                    source, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
+                )
+            )
         else:
             stage_src = source.stage_source() if callable(getattr(source, "stage_source", None)) else source
             data = read_stage(stage_src)
@@ -193,7 +198,11 @@ class RotorPropulsion(Component):
                     f"{drags[0]}: RotorPropulsion does not support NexusDragAPI ({drags}); "
                     "use Sim or compose AirframeDrag separately"
                 )
-            declared = tuple(rotors(data))
+            declared = tuple(
+                single_controller_rotors(
+                    data, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
+                )
+            )
             for r in declared:
                 voltage_targets = data.connections.get(r.body, {}).get("voltage", ())
                 if any(target != r.body for target in voltage_targets):
@@ -203,8 +212,6 @@ class RotorPropulsion(Component):
                     )
 
         channels = [int(r.channel) for r in declared]
-        if len(set(channels)) != len(channels):
-            raise ValueError(f"RotorPropulsion rotor channels must be unique, got {channels}")
         for r in declared:
             if int(r.channel) < 0:
                 raise ValueError(f"{r.body}: ESC channel must be >= 0, got {r.channel}")

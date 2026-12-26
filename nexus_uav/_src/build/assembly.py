@@ -30,7 +30,7 @@ from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage
-from nexus_uav._src.vehicle.rotors import base_body_index
+from nexus_uav._src.vehicle.rotors import NoRotor, base_body_index, single_controller_rotors
 
 
 @dataclass(slots=True)
@@ -116,6 +116,10 @@ def elements(
         getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or vehicle_usd.cfg["usd_path"]
     )
     data = read_stage(source)
+    try:
+        single_controller_rotors(data, consumer="elements")
+    except NoRotor:
+        pass
     run_seed = seed if seed is not None else getattr(physics, "cfg", {}).get("seed", 42)
     built = declared_elements(physics, data, components, instance, seedtree=SeedTree(run_seed))
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
@@ -530,6 +534,19 @@ def build_loop(
     """
     if physics is None:
         physics = build_physics(vehicle, cfg, vehicle_usd)
+    data = stage_data
+    has_controls_wiring = any("controls" in inputs for inputs in (connections or {}).values())
+    if wiring is None and not has_controls_wiring and (data is not None or vehicle_usd is not None):
+        if data is None:
+            data = read_stage(
+                getattr(vehicle_usd, "stage_data", None)
+                or getattr(vehicle_usd, "stage", None)
+                or vehicle_usd.cfg["usd_path"]
+            )
+        try:
+            single_controller_rotors(data, consumer="build_loop")
+        except NoRotor:
+            pass
     seedtree = SeedTree(cfg.get("seed", 42))
     prims_map = dict(prims or {})
 
@@ -539,7 +556,7 @@ def build_loop(
         else assemble(
             physics, vehicle_usd, cfg,
             controllers=controllers, rerun=False, viewer=viewer, debug=debug, components=components, settings=settings,
-            record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=stage_data,
+            record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=data,
             build_ctx=build_ctx, connections=connections, seedtree=seedtree,
         )
     )  # fmt: skip

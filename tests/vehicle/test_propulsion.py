@@ -567,3 +567,45 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     np.testing.assert_allclose(ext_v.voltage.read(), 99.0)
     prop_ext.on_reset([0])
     np.testing.assert_allclose(ext_v.voltage.read(), 99.0)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rotor_propulsion_rejects_multi_controller_rotors(tmp_path) -> None:
+    """`RotorPropulsion` rejects vehicles whose rotors read controls from two or more controllers."""
+    pytest.importorskip("newton")
+    pxr = pytest.importorskip("pxr")
+    from tests.vehicle import quad
+
+    left, right = f"{quad.ROOT}/Left", f"{quad.ROOT}/Right"
+    for label, channels in (("overlapping", (0, 1, 0, 1)), ("disjoint", (2, 3, 0, 1))):
+        path = tmp_path / f"{label}.usda"
+        quad.author(path, channels=channels)
+        stage = pxr.Usd.Stage.Open(str(path))
+        pxr.UsdGeom.Scope.Define(stage, left).GetPrim().AddAppliedSchema("NexusPx4API_1")
+        pxr.UsdGeom.Scope.Define(stage, right).GetPrim().AddAppliedSchema("StandInControllerAPI")
+        for i, ctrl_path in enumerate((left, left, right, right)):
+            stage.GetPrimAtPath(f"{quad.ROOT}/rotor_{i}").CreateRelationship(
+                "nexus:inputs:controls", custom=False
+            ).SetTargets([ctrl_path])
+        stage.GetRootLayer().Save()
+
+        phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(path)}), cfg=_cfg())
+        with pytest.raises(ValueError, match="multiple controllers"):
+            nx.RotorPropulsion(phys.model, path)
+        with pytest.raises(ValueError, match="multiple controllers"):
+            nx.RotorPropulsion(phys.model, rotors(path))
+
+    partial = tmp_path / "partial.usda"
+    quad.author(partial, channels=(1, 0, 2, 3))
+    stage = pxr.Usd.Stage.Open(str(partial))
+    pxr.UsdGeom.Scope.Define(stage, left).GetPrim().AddAppliedSchema("NexusPx4API_1")
+    pxr.UsdGeom.Scope.Define(stage, right).GetPrim().AddAppliedSchema("StandInControllerAPI")
+    stage.GetPrimAtPath(f"{quad.ROOT}/rotor_0").CreateRelationship("nexus:inputs:controls", custom=False).SetTargets(
+        [left]
+    )
+    stage.GetRootLayer().Save()
+    phys_partial = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(partial)}), cfg=_cfg())
+    from_stage = nx.RotorPropulsion(phys_partial.model, partial)
+    from_seq = nx.RotorPropulsion(phys_partial.model, rotors(partial))
+    assert [r.channel for r in from_stage.rotors] == [0, 1, 2, 3]
+    assert [r.channel for r in from_seq.rotors] == [0, 1, 2, 3]

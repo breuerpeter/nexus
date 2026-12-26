@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.usd.reader import StageData, read_declarations, read_stage
+from nexus_uav._src.usd.reader import StageData, read_declarations, read_stage, roles
 
 RPM_PER_RADS = 60.0 / (2.0 * math.pi)  # rad/s → rpm; ct is N/min², so thrust = ct·rpm²
 PROPELLER_SCHEMA = "NexusPropellerAPI"  # the schema a rotor's rigid body applies to declare its propeller
@@ -56,6 +56,8 @@ class Rotor:
         esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, and ``efficiency``.
         motor: The motor's values: ``kv``, ``resistance`` and ``current_limit``.
         propeller: The propeller's values: ``ct``, ``cd``, ``aero_h`` and ``aero_hforce``.
+        controller: Prim path of the controller supplying this ESC's controls via ``nexus:inputs:controls``,
+            the vehicle's sole declared controller when unauthored, or ``None`` when no single controller resolves.
     """
 
     body: str
@@ -65,24 +67,28 @@ class Rotor:
     esc: dict
     motor: dict
     propeller: dict
+    controller: str | None = None
 
 
 def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
-    """Read the rotors the vehicle's Universal Scene Description (USD) stage declares, in channel order.
+    """Read the rotors the vehicle's Universal Scene Description (USD) stage declares, in controller and channel order.
 
     A rotor is a rigid body that applies ``NexusEscAPI``, ``NexusMotorAPI`` and ``NexusPropellerAPI``. Its joint
     is the revolute joint that has it as child body, which its motor drives. A nexus actuator is the one way to
-    drive a joint, so the file holds no ``NewtonActuator`` prim. Each rotor flies its own values.
+    drive a joint, so the file holds no ``NewtonActuator`` prim. Each rotor flies its own values. ESC channels
+    must be unique per controller: each ESC resolves its controller from ``nexus:inputs:controls``, or from the
+    vehicle's sole declared controller when unauthored.
 
     Returns:
-        One :class:`Rotor` per rotor, ordered by channel.
+        One :class:`Rotor` per rotor, ordered by controller prim path and then ascending channel.
 
     Raises:
         NoRotor: The vehicle declares no rotor; the message names the vehicle's root prim.
         ValueError: The file holds a ``NewtonActuator`` prim; a rotor's schema sits on a prim that isn't the child
-            body of a revolute joint; a body applies one or two of the three schemas without the rest; two ESCs
-            declare one channel; the rotors don't share one parent body; or a prim still authors a
-            ``propeller:*`` attribute, which the schema replaces. The message names the prim.
+            body of a revolute joint; a body applies one or two of the three schemas without the rest; an ESC
+            targets two or more controllers; two ESCs of one controller declare one channel; the rotors don't
+            share one parent body; or a prim still authors a ``propeller:*`` attribute, which the schema replaces.
+            The message names the prim.
     """
     from pxr import Usd
 
@@ -106,6 +112,10 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 f"as {MOTOR_SCHEMA} declares a rotor's motor"
             )
 
+    declared_controllers = list(
+        dict.fromkeys(prim for prim, schema, _ in data.declarations if "controller" in roles(schema))
+    )
+    sole_controller = declared_controllers[0] if len(declared_controllers) == 1 else None
     declared: dict[str, dict[str, dict]] = {}  # each body's declarations, by schema
     for body, schema, kwargs in read_declarations(data):
         if schema in ROTOR_SCHEMAS:
@@ -124,6 +134,13 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 f"{body}: {', '.join(ROTOR_SCHEMAS)} sit on a prim that isn't the child body of a revolute joint; "
                 "apply them to a rotor's rigid body"
             )
+        targets = data.connections.get(body, {}).get("controls") or []
+        if len(targets) > 1:
+            raise ValueError(
+                f"{body}: nexus:inputs:controls targets {' and '.join(targets)}; "
+                "an ESC reads controls from one controller"
+            )
+        controller = targets[0] if targets else sole_controller
         parent = next(iter(joint.GetRelationship("physics:body0").GetTargets()), None)
         found.append(
             Rotor(
@@ -134,6 +151,7 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 esc={k: float(v) for k, v in schemas[ESC_SCHEMA].items() if k != "channel"},
                 motor={k: float(v) for k, v in schemas[MOTOR_SCHEMA].items()},
                 propeller={k: float(v) for k, v in schemas[PROPELLER_SCHEMA].items()},
+                controller=controller,
             )
         )
 
@@ -145,15 +163,59 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
     if len({rotor.parent for rotor in found}) > 1:
         placed = ", ".join(f"{rotor.body} on {rotor.parent}" for rotor in found)
         raise ValueError(f"the rotors don't share one parent body: {placed}")
-    by_channel: dict[int, Rotor] = {}
+    by_channel: dict[tuple[str | None, int], Rotor] = {}
+    any_by_channel: dict[int, Rotor] = {}
     for rotor in found:
-        if rotor.channel in by_channel:
-            raise ValueError(
-                f"{by_channel[rotor.channel].body} and {rotor.body} both declare channel {rotor.channel}; "
-                "each ESC reads a channel of its own"
+        key = (rotor.controller, rotor.channel)
+        conflict = by_channel.get(key)
+        if conflict is None and rotor.controller is None:
+            conflict = any_by_channel.get(rotor.channel)
+        if conflict is None:
+            conflict = by_channel.get((None, rotor.channel))
+        if conflict is not None:
+            on_controller = (
+                f" on controller {rotor.controller}"
+                if rotor.controller is not None and conflict.controller == rotor.controller
+                else ""
             )
-        by_channel[rotor.channel] = rotor
-    return [by_channel[channel] for channel in sorted(by_channel)]
+            raise ValueError(
+                f"{conflict.body} and {rotor.body} both declare channel {rotor.channel}{on_controller}; "
+                "each ESC of a controller reads a channel of its own"
+            )
+        by_channel[key] = rotor
+        any_by_channel.setdefault(rotor.channel, rotor)
+    return [by_channel[key] for key in sorted(by_channel, key=lambda item: (item[0] is None, item[0] or "", item[1]))]
+
+
+def single_controller_rotors(
+    source: str | Path | StageData | Sequence[Rotor] | Any,
+    *,
+    consumer: str,
+    remedy: str = "fly the vehicle through Sim with its declared controllers",
+) -> list[Rotor]:
+    """Read rotors for a single-controller consumer, in ascending channel order.
+
+    Args:
+        source: Vehicle USD path, open stage, :class:`StageData`, or sequence of :class:`Rotor` objects.
+        consumer: Caller name reported in error messages.
+        remedy: Actionable guidance appended when rotors read controls from two or more controllers.
+
+    Returns:
+        Rotors ordered by ascending ``channel``.
+
+    Raises:
+        ValueError: The rotors read controls from two or more controllers or share a channel.
+    """
+    declared = (
+        list(source) if (isinstance(source, Sequence) and not isinstance(source, str | bytes)) else rotors(source)
+    )
+    controllers = sorted({r.controller for r in declared if r.controller is not None})
+    if len(controllers) > 1:
+        raise ValueError(f"{consumer} does not support rotors driven by multiple controllers ({controllers}); {remedy}")
+    channels = [int(r.channel) for r in declared]
+    if len(set(channels)) != len(channels):
+        raise ValueError(f"{consumer} rotor channels must be unique, got {channels}")
+    return sorted(declared, key=lambda r: r.channel)
 
 
 def _prim_tail(path: str) -> str:
