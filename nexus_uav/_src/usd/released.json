@@ -281,6 +281,53 @@
       "units": "\u03a9"
     }
   },
+  "NexusOusterUdpAPI": {
+    "nexus:httpPort": {
+      "fallback": "7580",
+      "type": "int",
+      "units": "none"
+    },
+    "nexus:imuPort": {
+      "fallback": "7503",
+      "type": "int",
+      "units": "none"
+    },
+    "nexus:inputs:imu": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:inputs:lidar": {
+      "fallback": null,
+      "type": "relationship",
+      "units": ""
+    },
+    "nexus:lidarPort": {
+      "fallback": "7502",
+      "type": "int",
+      "units": "none"
+    },
+    "nexus:prodLine": {
+      "fallback": "OS-1-64",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:prodSn": {
+      "fallback": "992200000001",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:tcpPort": {
+      "fallback": "7501",
+      "type": "int",
+      "units": "none"
+    },
+    "nexus:udpDest": {
+      "fallback": "127.0.0.1",
+      "type": "string",
+      "units": "none"
+    }
+  },
   "NexusPropellerAPI": {
     "nexus:aeroH": {
       "fallback": "0",

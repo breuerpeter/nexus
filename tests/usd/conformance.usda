@@ -44,6 +44,12 @@ def Xform "Vehicle"
     {
     }
 
+    def Scope "OusterUdp" (
+        prepend apiSchemas = ["NexusOusterUdpAPI"]
+    )
+    {
+    }
+
     def Xform "body" (
         prepend apiSchemas = ["NexusDragAPI"]
     )

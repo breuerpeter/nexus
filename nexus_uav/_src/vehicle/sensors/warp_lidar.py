@@ -20,7 +20,7 @@ import warp as wp
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.core.schema import PointCloud
+from nexus_uav._src.core.schema import LidarScan, PointCloud
 from nexus_uav._src.core.signals import Signal, as_env_ids
 from nexus_uav._src.vehicle.rotors import _match_labels
 
@@ -382,14 +382,37 @@ class WarpLidarSensor(Component):
         self.name = self.path.rsplit("/", 1)[-1].lower()
         self.out = Signal("lidar", PointCloud)
 
+        self._elevation_deg = (
+            np.asarray(elevation_deg, dtype=np.float32).copy()
+            if elevation_deg is not None
+            else (
+                np.array([(fov_lo + fov_hi) * 0.5], dtype=np.float32)
+                if self.channels == 1
+                else np.linspace(fov_lo, fov_hi, self.channels, dtype=np.float32)
+            )
+        )
+        self._elevation_deg.setflags(write=False)
+        clockwise = bool(usd_pattern.get("clockwise", False))
+        start_az = float(usd_pattern.get("start_azimuth_deg", 0.0))
+        sign = -1.0 if clockwise else 1.0
+        self._azimuth_deg = (
+            start_az + sign * np.linspace(0.0, 360.0, self.azimuth_steps, endpoint=False, dtype=np.float32)
+        ).astype(np.float32)
+        self._azimuth_deg.setflags(write=False)
+        self._azimuth_offset_deg: np.ndarray | None = (
+            None if azimuth_offset_deg is None else np.asarray(azimuth_offset_deg, dtype=np.float32).copy()
+        )
+        if self._azimuth_offset_deg is not None:
+            self._azimuth_offset_deg.setflags(write=False)
+
         self._dirs = _beam_directions(
             self.channels,
             self.azimuth_steps,
             self.fov_v,
             elevation_deg=elevation_deg,
             azimuth_offset_deg=azimuth_offset_deg,
-            start_azimuth_deg=float(usd_pattern.get("start_azimuth_deg", 0.0)),
-            clockwise=bool(usd_pattern.get("clockwise", False)),
+            start_azimuth_deg=start_az,
+            clockwise=clockwise,
         )
         self._rays_host = np.zeros((self.channels, self.azimuth_steps, 1, 2, 3), dtype=np.float32)
         self._rays_host[:, :, 0, 1, :] = self._dirs
@@ -413,6 +436,8 @@ class WarpLidarSensor(Component):
         self._sweep_origin_ns: int | None = None
         self._total_col = 0
         self._chunks: list[np.ndarray] = []
+        self._sweep_ranges = np.zeros((self.channels, self.azimuth_steps), dtype=np.float32)
+        self._sweep_col_ts = np.zeros(self.azimuth_steps, dtype=np.int64)
         self._snap_start_ns: int | None = None
         self._snap_taken = 0
         logger.info(
@@ -428,6 +453,8 @@ class WarpLidarSensor(Component):
             self._sweep_origin_ns = None
             self._total_col = 0
             self._chunks.clear()
+            self._sweep_ranges.fill(0.0)
+            self._sweep_col_ts.fill(0)
             self._snap_start_ns = None
             self._snap_taken = 0
             self._rng = np.random.default_rng(self.seed)
@@ -451,11 +478,13 @@ class WarpLidarSensor(Component):
         self._slice_cache[width] = cached
         return cached
 
-    def _trace_columns(self, state: Any, col0: int, col1: int, *, time_ns: int | None = None) -> np.ndarray:
-        """Trace azimuth columns ``[col0, col1)`` at ``state`` and return ``(N, 3)`` world-frame hits."""
+    def _trace_slice(
+        self, state: Any, col0: int, col1: int, *, time_ns: int | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Trace azimuth columns ``[col0, col1)`` and return ``(world_pts, ranges_m)``."""
         width = col1 - col0
         if width <= 0:
-            return np.empty((0, 3), dtype=np.float32)
+            return np.empty((0, 3), dtype=np.float32), np.zeros((self.channels, 0), dtype=np.float32)
         self._sync_bvh(state, time_ns=time_ns)
         wp.launch(
             _lidar_world_xform,
@@ -475,8 +504,9 @@ class WarpLidarSensor(Component):
         )
         depth = depth_wp.numpy()[0]  # (channels, width)
         valid = (depth >= self.min_range) & (depth <= self.max_range)
+        slice_ranges = np.zeros((self.channels, width), dtype=np.float32)
         if not np.any(valid):
-            return np.empty((0, 3), dtype=np.float32)
+            return np.empty((0, 3), dtype=np.float32), slice_ranges
         ranges = depth[valid].astype(np.float32, copy=True)
         if self.range_noise_sigma > 0.0:
             ranges = np.clip(
@@ -484,12 +514,27 @@ class WarpLidarSensor(Component):
                 self.min_range,
                 self.max_range,
             )
+        slice_ranges[valid] = ranges
         dirs = self._dirs[:, col0:col1][valid]
         pts_sensor = dirs * ranges[:, None]
         xform = self._cam_xform.numpy()[0]
         pos = np.asarray(xform[:3], dtype=np.float32)
         rot = _quat_to_rot(xform[3:7])
-        return (pts_sensor @ rot.T + pos).astype(np.float32, copy=False)
+        return (pts_sensor @ rot.T + pos).astype(np.float32, copy=False), slice_ranges
+
+    def _trace_columns(self, state: Any, col0: int, col1: int, *, time_ns: int | None = None) -> np.ndarray:
+        """Trace azimuth columns ``[col0, col1)`` at ``state`` and return ``(N, 3)`` world-frame hits."""
+        return self._trace_slice(state, col0, col1, time_ns=time_ns)[0]
+
+    def _make_scan(self, ranges_m: np.ndarray, col_timestamps_ns: np.ndarray) -> LidarScan:
+        """Wrap sensor-frame ranges and column timestamps into a :class:`~nexus_uav.LidarScan`."""
+        return LidarScan(
+            ranges_m=ranges_m,
+            elevation_deg=self._elevation_deg,
+            azimuth_deg=self._azimuth_deg,
+            col_timestamps_ns=col_timestamps_ns,
+            azimuth_offset_deg=self._azimuth_offset_deg,
+        )
 
     def scan_snapshot(self, state: Any) -> np.ndarray:
         """Trace an instantaneous full 360-degree scan at ``state`` and return ``(N, 3)`` world points."""
@@ -519,15 +564,17 @@ class WarpLidarSensor(Component):
             if self._snap_start_ns is None:
                 self._snap_start_ns = now_ns
             self._snap_taken += 1
-            self.out.write(
-                PointCloud(float(t.sim_time), self._trace_columns(state, 0, self.azimuth_steps, time_ns=now_ns))
-            )
+            pts, ranges_m = self._trace_slice(state, 0, self.azimuth_steps, time_ns=now_ns)
+            col_ts = np.full(self.azimuth_steps, now_ns, dtype=np.int64)
+            self.out.write(PointCloud(float(t.sim_time), pts, scan=self._make_scan(ranges_m, col_ts)))
             return
 
         if self._sweep_origin_ns is None:
             self._sweep_origin_ns = now_ns
             self._total_col = 0
             self._chunks.clear()
+            self._sweep_ranges.fill(0.0)
+            self._sweep_col_ts.fill(0)
             return
         elapsed = now_ns - self._sweep_origin_ns
         if elapsed <= 0:
@@ -539,21 +586,32 @@ class WarpLidarSensor(Component):
         prev_rev, prev_col = divmod(self._total_col, n_cols)
         new_rev, new_col = divmod(target_total, n_cols)
         if new_rev == prev_rev:
-            pts = self._trace_columns(state, prev_col, new_col, time_ns=now_ns)
+            pts, sr = self._trace_slice(state, prev_col, new_col, time_ns=now_ns)
+            self._sweep_ranges[:, prev_col:new_col] = sr
+            self._sweep_col_ts[prev_col:new_col] = now_ns
             if pts.size > 0:
                 self._chunks.append(pts)
         else:
             if new_rev > prev_rev + 1:
-                cloud = self._trace_columns(state, 0, n_cols, time_ns=now_ns)
+                cloud, ranges_m = self._trace_slice(state, 0, n_cols, time_ns=now_ns)
+                col_ts = np.full(n_cols, now_ns, dtype=np.int64)
             else:
-                tail = self._trace_columns(state, prev_col, n_cols, time_ns=now_ns)
+                tail, sr = self._trace_slice(state, prev_col, n_cols, time_ns=now_ns)
+                self._sweep_ranges[:, prev_col:n_cols] = sr
+                self._sweep_col_ts[prev_col:n_cols] = now_ns
                 if tail.size > 0:
                     self._chunks.append(tail)
                 cloud = np.concatenate(self._chunks, axis=0) if self._chunks else np.empty((0, 3), dtype=np.float32)
-            self.out.write(PointCloud(float(t.sim_time), cloud))
+                ranges_m = self._sweep_ranges.copy()
+                col_ts = self._sweep_col_ts.copy()
+            self.out.write(PointCloud(float(t.sim_time), cloud, scan=self._make_scan(ranges_m, col_ts)))
             self._chunks.clear()
+            self._sweep_ranges.fill(0.0)
+            self._sweep_col_ts.fill(0)
             if new_col > 0:
-                head = self._trace_columns(state, 0, new_col, time_ns=now_ns)
+                head, hr = self._trace_slice(state, 0, new_col, time_ns=now_ns)
+                self._sweep_ranges[:, 0:new_col] = hr
+                self._sweep_col_ts[0:new_col] = now_ns
                 if head.size > 0:
                     self._chunks.append(head)
         self._total_col = target_total

@@ -33,7 +33,8 @@ peer's pin the same way, :mod:`.instance`, which claims the instance a run numbe
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) peer, container or native host, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
-the host companion, :mod:`.companion`, the pure-Python serial bridge, :mod:`.serial_bridge`, and the generic app container peer, :mod:`.app_container`.
+the host companion, :mod:`.companion`, the pure-Python serial bridge, :mod:`.serial_bridge`, the generic app container
+peer, :mod:`.app_container`, and the pure-Python Ouster User Datagram Protocol (UDP) peer, :mod:`.ouster_udp`.
 """
 
 from __future__ import annotations
