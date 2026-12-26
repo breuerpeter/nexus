@@ -15,9 +15,13 @@ once the run has torn down. The ``staged`` mode gives the Recorder a staging buf
 
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 from nexus_uav._src.core.interfaces import Component
@@ -118,20 +122,82 @@ def build(
     return orch, rrd
 
 
-def _chunks(rrd: str, entity: str):
+_RRD_FOURCC = b"RRF2"
+_RRD_HEADER_SIZE = 12
+_RRD_FRAME_HEADER = struct.Struct("<QQ")  # (kind, payload length)
+_RRD_MESSAGE_KINDS = frozenset((0, 1, 2, 3))  # 0: end, 1: store info, 2: arrow chunk, 3: blueprint command
+_RRD_MAX_PAYLOAD = 16 * 1024 * 1024 * 1024  # per-message byte cap in Rerun's framing
+
+
+def _whole_frame_end(data: bytes) -> int | None:
+    """Return the offset of the last complete frame if ``data`` ends mid-frame, else ``None``.
+
+    Walks the 12-byte stream header and each 16-byte message header without decoding payloads.
+    Returns ``None`` when the file is already complete or malformed before its tail, so Rerun's
+    reader still reports header, footer, or mid-file corruption unchanged.
+    """
+    if len(data) < _RRD_HEADER_SIZE or data[:4] != _RRD_FOURCC:
+        return None
+    compression, serializer, reserved0, reserved1 = data[8:12]
+    if compression not in (0, 1) or serializer != 2 or reserved0 != 0 or reserved1 != 0:
+        return None
+
+    pos = _RRD_HEADER_SIZE
+    size = len(data)
+    while pos + _RRD_FRAME_HEADER.size <= size:
+        kind, length = _RRD_FRAME_HEADER.unpack_from(data, pos)
+        if kind not in _RRD_MESSAGE_KINDS or length > _RRD_MAX_PAYLOAD:
+            return None
+        end = pos + _RRD_FRAME_HEADER.size + length
+        if end > size:
+            return pos
+        if kind == 0:
+            return None
+        pos = end
+    if pos == size:
+        return None
+    kind, min_len = _RRD_FRAME_HEADER.unpack(data[pos:].ljust(_RRD_FRAME_HEADER.size, b"\x00"))
+    if kind not in _RRD_MESSAGE_KINDS or min_len > _RRD_MAX_PAYLOAD:
+        return None
+    return pos
+
+
+@contextmanager
+def _readable_rrd(rrd: str, *, allow_partial_frame: bool) -> Generator[str]:
+    """Yield a path Rerun's reader can open, trimming a partial trailing frame to a temp copy when asked."""
+    if not allow_partial_frame:
+        yield rrd
+        return
+    data = Path(rrd).read_bytes()
+    end = _whole_frame_end(data)
+    if end is None:
+        yield rrd
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        trimmed = Path(tmp) / Path(rrd).name
+        trimmed.write_bytes(data[:end])
+        yield str(trimmed)
+
+
+def _chunks(rrd: str, entity: str, *, allow_partial_frame: bool = False):
     """The timed chunks of ``entity`` in the ``.rrd`` at ``rrd``, as record batches: a static row, such
     as a series' legend, isn't a row of the history.
     """
-    from rerun.experimental import RrdReader
+    from rerun.chunk import RrdReader
 
-    for chunk in RrdReader(rrd).stream():
-        if chunk.entity_path == entity and not chunk.is_static:
-            yield chunk.to_record_batch()
+    with _readable_rrd(rrd, allow_partial_frame=allow_partial_frame) as path:
+        for chunk in RrdReader(path).stream():
+            if chunk.entity_path == entity and not chunk.is_static:
+                yield chunk.to_record_batch()
 
 
-def rows(rrd: str, entity: str) -> int:
-    """The timed rows ``entity`` holds in the ``.rrd`` at ``rrd``, over every chunk."""
-    return sum(batch.num_rows for batch in _chunks(rrd, entity))
+def rows(rrd: str, entity: str, *, allow_partial_frame: bool = False) -> int:
+    """The timed rows ``entity`` holds in the ``.rrd`` at ``rrd``, over every chunk.
+
+    With ``allow_partial_frame=True``, trims a partial trailing frame to the last whole frame
+    boundary before reading, as after a ``SIGKILL`` during a write.
+    """
+    return sum(batch.num_rows for batch in _chunks(rrd, entity, allow_partial_frame=allow_partial_frame))
 
 
 def times(rrd: str, entity: str) -> list[float]:

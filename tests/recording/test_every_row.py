@@ -5,7 +5,10 @@ Recorder whose staging buffer holds 8 rows, so 50 ticks cross six drains, then t
 Skipped if rerun, newton or pxr are missing.
 """
 
+import bisect
 import signal
+import struct
+from pathlib import Path
 
 import pytest
 
@@ -69,11 +72,126 @@ def test_a_hard_kill_loses_at_most_one_block(tmp_path):
     """The recording gains each block as the staging buffer drains, so a `SIGKILL` loses at most one block.
 
     Given a recorded run in a subprocess with a staging buffer of 8 rows, when `SIGKILL` lands after 50
-    ticks, then the `.rrd` opens and each history's series holds at least 40 rows.
+    ticks, then the `.rrd`'s complete frames hold at least 40 rows for each history's series.
     """
     flight = _flight.run_until_ready(tmp_path, signal.SIGKILL, mode="staged")
 
-    assert rows(flight.rrd, POSITION) >= 40
+    assert rows(flight.rrd, POSITION, allow_partial_frame=True) >= 40
+
+
+def _frame_bounds(raw: bytes) -> list[tuple[int, int, int, int]]:
+    """Return ``(start, kind, length, end)`` for every frame in a closed ``.rrd`` file."""
+    frames: list[tuple[int, int, int, int]] = []
+    pos = 12
+    while pos + 16 <= len(raw):
+        kind, length = struct.unpack_from("<QQ", raw, pos)
+        end = pos + 16 + length
+        frames.append((pos, kind, length, end))
+        pos = end
+        if kind == 0:
+            break
+    return frames
+
+
+def test_a_recording_cut_mid_frame_still_reads_every_whole_frame_before_the_cut(tmp_path):
+    """A recording cut inside its final frame still reads every complete frame before the cut.
+
+    Given one staged flight's `.rrd` cut across exact frame boundaries, partial headers, partial
+    payloads, and 4096-byte page boundaries past the 40-row block, strict reading fails on mid-payload
+    cuts with `exceeds file size`, while trimming a partial trailing frame reads at least 40 rows for
+    every cut without modifying the file on disk.
+    """
+    orch, rrd = _flight.build(tmp_path, staging=8)
+    _fly(orch, TICKS)
+    raw = Path(rrd).read_bytes()
+    frames = _frame_bounds(raw)
+    cut = tmp_path / "cut.rrd"
+
+    data_frames = [f for f in frames if f[1] != 0]
+
+    def _rows_at_end(frame: tuple[int, int, int, int]) -> int:
+        cut.write_bytes(raw[: frame[3]])
+        return rows(str(cut), POSITION)
+
+    at_40_idx = bisect.bisect_left(data_frames, 40, key=_rows_at_end)
+    at_40_end = data_frames[at_40_idx][3]
+    end_frame = frames[-1]
+    assert end_frame[1] == 0
+
+    sample_frames = [
+        data_frames[min(at_40_idx + 1, len(data_frames) - 1)],
+        data_frames[min(at_40_idx + 9, len(data_frames) - 1)],
+        data_frames[min(at_40_idx + 18, len(data_frames) - 1)],
+        data_frames[-1],
+        end_frame,
+    ]
+    cuts: set[int] = {at_40_end, len(raw) - 10, len(raw)}
+    for start, kind, length, end in sample_frames:
+        cuts.update({start, start + 1, start + 7, start + 8, start + 15, start + 16, end - 1})
+        if length > 1:
+            cuts.update({start + 17, start + 16 + length // 2})
+        if kind != 0:
+            cuts.add(end)
+        if length > 280:
+            cuts.add(end - 280)
+    first_page = ((at_40_end + 4095) // 4096) * 4096
+    cuts.update(range(first_page, min(end_frame[0] + 3 * 4096, len(raw)), 4096))
+
+    ordered_cuts = sorted(c for c in cuts if at_40_end <= c <= len(raw))
+    assert len(ordered_cuts) >= 50
+
+    mid_payload_checked = 0
+    prev_rows = 40
+    for offset in ordered_cuts:
+        blob = raw[:offset]
+        cut.write_bytes(blob)
+        if any(start + 16 <= offset < end for start, _, _, end in frames):
+            with pytest.raises(RuntimeError, match="exceeds file size"):
+                rows(str(cut), POSITION)
+            mid_payload_checked += 1
+        got = rows(str(cut), POSITION, allow_partial_frame=True)
+        assert prev_rows <= got <= TICKS + 1
+        assert cut.read_bytes() == blob
+        prev_rows = got
+
+    assert (mid_payload_checked >= 20, prev_rows) == (True, TICKS + 1)
+
+
+def test_a_corrupt_recording_still_fails_when_allowing_a_partial_trailing_frame(tmp_path):
+    """Trimming a partial trailing frame never hides header, footer, or mid-file corruption."""
+    orch, rrd = _flight.build(tmp_path, staging=8)
+    _fly(orch, TICKS)
+    raw = Path(rrd).read_bytes()
+    frames = _frame_bounds(raw)
+    no_footer = raw[: frames[-1][0]]
+    mid_start, _, mid_len, _ = next(f for f in frames if f[1] == 2 and f[2] >= 40)
+    tail_start, _, tail_len, _ = frames[-2]
+    tail_cut = tail_start + 16 + tail_len // 2
+    flipped_mid = (
+        no_footer[: mid_start + 20]
+        + bytes(b ^ 0xFF for b in no_footer[mid_start + 20 : mid_start + 40])
+        + no_footer[mid_start + 40 : tail_cut]
+    )
+
+    def _with_mid_header(kind: int, length: int) -> bytes:
+        return no_footer[:mid_start] + struct.pack("<QQ", kind, length) + no_footer[mid_start + 16 :]
+
+    corrupt_cases: list[tuple[str, bytes, type[Exception], str]] = [
+        ("bad_magic", b"NOPE" + raw[4:], RuntimeError, "Not an RRD"),
+        ("short_header", raw[:5], RuntimeError, "too small"),
+        ("bad_options", raw[:10] + b"\x01\x00" + raw[12:], RuntimeError, "Reserved"),
+        ("bad_mid_kind", _with_mid_header(99, mid_len), RuntimeError, "unknown MessageHeader kind"),
+        ("oversized_mid_len", _with_mid_header(2, (16 << 30) + 1), RuntimeError, "maximum"),
+        ("bad_mid_payload_with_partial_tail", flipped_mid, RuntimeError, "Codec error|Protobuf"),
+        ("bad_footer_checksum", raw[:-13] + bytes([raw[-13] ^ 0xFF]) + raw[-12:], RuntimeError, "CRC"),
+        ("cut_before_first_store", raw[: frames[0][0] + 20], ValueError, "No recording store"),
+    ]
+    bad = tmp_path / "corrupt.rrd"
+    for name, blob, exc_type, pattern in corrupt_cases:
+        bad.write_bytes(blob)
+        with pytest.raises(exc_type, match=pattern):
+            rows(str(bad), POSITION, allow_partial_frame=True)
+        assert bad.read_bytes() == blob, name
 
 
 def test_each_mesh_is_logged_once_and_each_bodys_pose_rides_the_histories_as_columns(tmp_path, rrd_rows):
