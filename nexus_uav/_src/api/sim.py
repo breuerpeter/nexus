@@ -25,6 +25,7 @@ from nexus_uav._src.api.args import (  # noqa: F401  # re-export; defs are impor
 from nexus_uav._src.build.launch import build_from_launch
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.core import logger
+from nexus_uav._src.core.outcome import log_run_exception, register_active_sim, unregister_active_sim
 from nexus_uav._src.recording import History, Recorder
 
 if TYPE_CHECKING:
@@ -305,6 +306,7 @@ class Sim:
         # A run whose controller takes no setpoint, as PX4's does, wires nothing here: a script opens
         # its own client on the offboard link, from sim.ports, after start(), and the run is
         # step-driven the same way as any other.
+        register_active_sim(self)
         return self
 
     # -- the run's port map --
@@ -408,7 +410,9 @@ class Sim:
         return self._orch.step()
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        del exc_val, exc_tb
+        del exc_tb
+        if exc_val is not None and not self._stopped and self._orch is not None:
+            log_run_exception(exc_val)
         self._stop_run(suppress_sink_errors=exc_type is not None)
 
     # -- the recorded histories, by path: the run is a mapping --
@@ -656,6 +660,7 @@ class Sim:
         if self._stopped:
             return
         self._stopped = True
+        unregister_active_sim(self)
         if self._orch is None:
             return
         self._orch.stop()

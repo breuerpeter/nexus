@@ -33,6 +33,7 @@ from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
 from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
+from .outcome import log_run_exception
 from .ports import PortMap, effective_bind_host, hosts_overlap, normalize_bind_host, port_endpoint
 from .profiling import LoopProfiler
 from .relay import LinkFaultRelay, _SerialLinkBase
@@ -600,8 +601,10 @@ class SessionRunner:
             yield from self._loop(tick, waiting)
         except GeneratorExit:
             raise
-        except BaseException:
+        except BaseException as exc:
             run_failed = True
+            if self.sink is not None:
+                log_run_exception(exc)
             raise
         finally:
             self._teardown(suppress_errors=run_failed)
