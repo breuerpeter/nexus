@@ -311,23 +311,18 @@ def _is_regular_file(path: Path) -> bool:
 
 
 def migrate_store_layout(work: Path, storage_root: str) -> None:
-    """Migrate persisted PX4 state files between root and nested storage layouts.
+    """Migrate regular non-symlink files in :data:`PERSISTED_STORE_FILES` between root and nested layouts.
 
-    Checks ``work`` and ``storage_root`` for symlink escapes before changing the filesystem, and acts
-    only on regular non-symlink files in :data:`PERSISTED_STORE_FILES`.
-
-    When ``storage_root`` resolves below ``work`` (such as ``"./fs"``), moves allowlisted legacy files
-    from the root of ``work`` into the target folder without overwriting existing targets. When
-    ``storage_root`` resolves to ``work`` itself (such as ``"."``), warns if ``work/fs`` holds
-    allowlisted files missing from the root without moving them back.
+    Validates ``work`` and ``storage_root`` against symlink escapes first. For nested roots (such as
+    ``"./fs"``), moves legacy root files into the target folder without overwriting existing targets.
+    For a root layout (``"."``), warns if ``work/fs`` holds persisted files missing from root.
 
     Args:
         work: PX4 working store directory for one airframe and instance.
         storage_root: Relative storage root inside ``work`` from PX4's ``CONFIG_BOARD_ROOT_PATH``.
 
     Raises:
-        ValueError: ``work`` is a symlink or non-directory, or ``storage_root`` escapes ``work`` or
-            traverses a symlink or non-directory.
+        ValueError: ``work`` or ``storage_root`` traverses a symlink, non-directory, or parent escape.
     """
     work_resolved = validate_work_dir(work)
     target = resolve_log_path(work, storage_root).parent
@@ -363,7 +358,6 @@ def migrate_store_layout(work: Path, storage_root: str) -> None:
             conflicts.append(name)
         else:
             to_move.append((name, src, dst))
-
     if to_move:
         target.mkdir(parents=True, exist_ok=True)
         for _, src, dst in to_move:
@@ -371,7 +365,6 @@ def migrate_store_layout(work: Path, storage_root: str) -> None:
         rel_target = target.relative_to(work_resolved).as_posix()
         migrated = ", ".join(name for name, _, _ in to_move)
         logger.info(f"migrated PX4 store files into {rel_target}/ in {work_resolved}: {migrated}")
-
     for name in conflicts:
         logger.warning(
             f"leaving legacy PX4 store file {work_resolved / name} in place because {target / name} already exists"

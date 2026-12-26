@@ -27,6 +27,7 @@ os.environ.setdefault("MAVLINK_DIALECT", "common")
 from pymavlink import mavutil
 
 import nexus_uav as nx
+from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.peers.px4_sitl import checkout
 from nexus_uav.examples._lib.origin import origin_layer
 from nexus_uav.examples.controllers.px4.mission import PLAN
@@ -254,3 +255,28 @@ def test_a_kept_store_boots_on_a_px4_tree_other_than_the_one_that_filled_it(px4_
     second, value, _, _ = _boot(px4_vehicle, clean=False)
 
     assert (second, value) == (first, 0.0)
+
+
+def test_a_legacy_root_layout_store_migrates_into_fs_and_boots_with_its_parameter_and_mission(px4_vehicle):
+    """A retained root-layout store migrates into ``fs/`` on boot and keeps its parameter and mission, #455."""
+    first = _upload_box(px4_vehicle, clean=True)
+    setup_instance, *_ = _boot(px4_vehicle, clean=False, then=lambda gcs: gcs.set_param(_PARAM, 0.0))
+    assert setup_instance == first
+    store = cache_root() / "px4_sitl" / "store" / "astro_max" / str(first)
+    fs_dir = store / "fs"
+    if not fs_dir.is_dir():
+        pytest.skip("PX4 tree does not use the fs/ storage layout")
+    moved = []
+    for name in ("parameters.bson", "parameters_backup.bson", "dataman", "dataman.backup"):
+        src = fs_dir / name
+        if src.is_file():
+            src.rename(store / name)
+            moved.append(name)
+    assert {"parameters.bson", "dataman"} <= set(moved)
+    shutil.rmtree(fs_dir)
+
+    migrated, value, items, _ = _boot(px4_vehicle, clean=False)
+
+    assert (migrated, value, items) == (first, 0.0, _BOX_ITEMS)
+    assert all(not (store / name).exists() for name in moved)
+    assert (fs_dir / "parameters.bson").is_file() and (fs_dir / "dataman").is_file()

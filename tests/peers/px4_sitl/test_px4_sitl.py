@@ -1381,9 +1381,11 @@ def test_build_from_launch_suppresses_battery_simulator_only_when_battery_schema
     )
 
 
-def test_build_surfaces_stdout_cause_and_stderr_when_docker_make_fails(monkeypatch, tree):
+def test_build_surfaces_stdout_cause_and_stderr_when_docker_make_fails(monkeypatch, tree, tmp_path):
     """A failed Docker PX4 build raises ``ContainerError`` with Ninja's stdout cause alongside make's stderr."""
     from docker.errors import ContainerError
+
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
 
     removed: list[bool] = []
 
@@ -1437,32 +1439,30 @@ def test_docker_run_options_migrates_legacy_store_into_fs_when_not_clean_and_war
     daemon, tree, tmp_path, caplog
 ):
     """Docker ``run_options`` migrates legacy store files into ``fs/`` when ``clean=False`` and warns on fallback."""
-    built = tree / "build" / "px4_sitl_default"
+    built = tree / "build/px4_sitl_default"
     built.mkdir(parents=True)
     boardconfig = built / "boardconfig"
     boardconfig.write_text('CONFIG_BOARD_ROOT_PATH="./fs"\n')
-    store = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "store" / "astro_max" / "0"
+    store = tmp_path / "home/.cache/nexus/px4_sitl/store/astro_max/0"
     store.mkdir(parents=True)
-    (store / "parameters.bson").write_bytes(b"legacy-params")
-    (store / "dataman").write_bytes(b"legacy-mission")
+    (store / "parameters.bson").write_bytes(b"legacy-p")
+    (store / "dataman").write_bytes(b"legacy-m")
     (store / "px4-rc.params").write_text("#!/bin/sh\n")
-
     with caplog.at_level(logging.INFO, logger="nexus"):
         _peer(tree, tmp_path, clean=False).start()
-    assert not (store / "parameters.bson").exists() and (store / "fs/parameters.bson").read_bytes() == b"legacy-params"
-    assert not (store / "dataman").exists() and (store / "fs/dataman").read_bytes() == b"legacy-mission"
+    assert not (store / "parameters.bson").exists() and (store / "fs/parameters.bson").read_bytes() == b"legacy-p"
+    assert not (store / "dataman").exists() and (store / "fs/dataman").read_bytes() == b"legacy-m"
     assert (store / "px4-rc.params").read_text() == "#!/bin/sh\n" and not (store / "fs/px4-rc.params").exists()
     assert any("parameters.bson" in r.getMessage() for r in caplog.records if r.levelno == logging.INFO)
 
-    # Falling back to "." warns about persisted files under fs/ without moving them back.
+    # Falling back to "." warns without moving files back; clean=True wipes the store and skips migration.
     boardconfig.write_text('CONFIG_BOARD_ROOT_PATH="."\n')
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="nexus"):
         _peer(tree, tmp_path, clean=False).start()
-    assert not (store / "parameters.bson").exists() and (store / "fs/parameters.bson").read_bytes() == b"legacy-params"
+    assert not (store / "parameters.bson").exists() and (store / "fs/parameters.bson").read_bytes() == b"legacy-p"
     assert any("parameters.bson" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
 
-    # clean=True wipes the store and skips migration.
     boardconfig.write_text('CONFIG_BOARD_ROOT_PATH="./fs"\n')
     (store / "parameters.bson").write_bytes(b"stale")
     _peer(tree, tmp_path, clean=True).start()
@@ -1472,53 +1472,116 @@ def test_docker_run_options_migrates_legacy_store_into_fs_when_not_clean_and_war
 def test_docker_build_mounts_persistent_ccache_honors_opt_out_and_uid_checks_without_changing_run_options(
     daemon, tree, tmp_path, monkeypatch, caplog
 ):
-    """Docker ``build`` mounts a writable host ``ccache`` folder at ``/ccache`` and leaves ``run_options`` untouched."""
-    from nexus_uav._src.peers.px4_sitl.runner import _container_kwargs
+    """Docker ``build`` mounts a writable host ``ccache`` folder at ``/ccache`` and isolates untrusted or bad paths."""
+    import stat as stat_mod
+
+    from docker.errors import APIError
+
+    from nexus_uav._src.peers.px4_sitl.runner import _container_kwargs, _dir_writable_by, prepare
+
+    def _has_ccache(kw: dict) -> bool:
+        return "CCACHE_DIR" in kw["environment"] or any(m["Target"] == "/ccache" for m in kw["mounts"])
 
     monkeypatch.delenv("NEXUS_PX4_CCACHE", raising=False)
-    cache_dir = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "ccache"
+    cache_dir = tmp_path / "home/.cache/nexus/px4_sitl/ccache"
     base_before = _container_kwargs(tree)
     _peer(tree, tmp_path).start()
     build_call = next(kw for kind, kw in daemon if kind == "create")
     launch_call = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
     assert cache_dir.is_dir() and build_call["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
     assert Mount("/ccache", str(cache_dir), type="bind", read_only=False) in build_call["mounts"]
-    assert "CCACHE_DIR" not in launch_call["environment"] and not any(
-        m["Target"] == "/ccache" for m in launch_call["mounts"]
-    )
-    assert _container_kwargs(tree) == base_before
+    assert not _has_ccache(launch_call) and _container_kwargs(tree) == base_before
 
-    # NEXUS_PX4_CCACHE=0 skips the ccache mount and folder creation.
-    daemon.clear()
+    # NEXUS_PX4_CCACHE=0 skips ccache; log-selected replay pins stay isolated from shared ccache.
     opt_out_root = tmp_path / "opt_out_cache"
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(opt_out_root))
     monkeypatch.setenv("NEXUS_PX4_CCACHE", "0")
-    build(tree, backend="docker")
-    opt_out_call = next(kw for kind, kw in daemon if kind == "create")
-    assert opt_out_call["environment"] == {"HOME": "/tmp"}
-    assert not any(m["Target"] == "/ccache" for m in opt_out_call["mounts"])
-    assert not (opt_out_root / "px4_sitl" / "ccache").exists()
-
-    # A user ID mismatch skips ccache with a warning unless the existing folder is writable by that user ID.
     daemon.clear()
+    build(tree, backend="docker")
+    assert not _has_ccache(next(kw for kind, kw in daemon if kind == "create"))
+    assert not (opt_out_root / "px4_sitl/ccache").exists()
+
     monkeypatch.delenv("NEXUS_PX4_CCACHE", raising=False)
+    log_pin = PeerPin(ref=str(tree), source="flight.ulg: ver_sw")
+    for trigger in (lambda: prepare(log_pin, backend="docker"), lambda: _peer(tree, tmp_path, pin=log_pin).start()):
+        daemon.clear()
+        trigger()
+        assert not _has_ccache(next(kw for kind, kw in daemon if kind == "create"))
+    assert not (opt_out_root / "px4_sitl/ccache").exists()
+
+    # Permission checks use container primary user and group IDs only (never host supplementary groups).
+    supp_dir = tmp_path / "supp_ccache"
+    supp_dir.mkdir()
+    real_stat = pathlib.Path.stat
+
+    class _SuppStat:
+        st_uid, st_gid, st_mode = os.getuid() + 1001, os.getgid() + 2000, stat_mod.S_IFDIR | 0o770
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pathlib.Path, "stat", lambda self, **kw: _SuppStat() if self == supp_dir else real_stat(self, **kw))
+        mp.setattr(os, "access", lambda *_a: True)
+        assert _dir_writable_by(supp_dir, os.getuid(), os.getgid()) is False
+
+    # Unsearchable cache parents and user ID mismatches degrade to warnings without aborting Docker builds.
+    unsearchable = tmp_path / "unsearchable_cache"
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(unsearchable))
+    real_is_symlink = pathlib.Path.is_symlink
+
+    def _deny_probe(self):
+        if self == unsearchable / "px4_sitl/ccache":
+            raise PermissionError("parent unsearchable")
+        return real_is_symlink(self)
+
+    with monkeypatch.context() as mp, caplog.at_level(logging.WARNING, logger="nexus"):
+        mp.setattr(pathlib.Path, "is_symlink", _deny_probe)
+        daemon.clear()
+        caplog.clear()
+        build(tree, backend="docker")
+    assert not _has_ccache(next(kw for kind, kw in daemon if kind == "create"))
+    assert any("ccache" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
     mismatch_root = tmp_path / "mismatch_cache"
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(mismatch_root))
-    _owned_by(monkeypatch, tree, 4242, 4343)
+    with monkeypatch.context() as mp:
+        _owned_by(mp, tree, 4242, 4343)
+        daemon.clear()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="nexus"):
+            build(tree, backend="docker")
+        assert not _has_ccache(next(kw for kind, kw in daemon if kind == "create"))
+        assert not (mismatch_root / "px4_sitl/ccache").exists()
+        assert any("ccache" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+        shared_ccache = mismatch_root / "px4_sitl/ccache"
+        shared_ccache.mkdir(parents=True)
+        shared_ccache.chmod(0o777)
+        daemon.clear()
+        build(tree, backend="docker")
+        writable_call = next(kw for kind, kw in daemon if kind == "create")
+        assert writable_call["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
+        assert Mount("/ccache", str(shared_ccache), type="bind", read_only=False) in writable_call["mounts"]
+
+    # Daemon bind rejections specific to ccache retry cleanly without ccache; unrelated tree errors propagate.
+    retry_root = tmp_path / "retry_cache"
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(retry_root))
+    retry_ccache, real_create = retry_root / "px4_sitl/ccache", containers.client().containers.create
+
+    def _reject_ccache(image, **kwargs):
+        if any(m["Target"] == "/ccache" for m in kwargs.get("mounts") or ()):
+            raise APIError(f"bind source path does not exist: {retry_ccache}")
+        return real_create(image, **kwargs)
+
+    monkeypatch.setattr(containers.client().containers, "create", _reject_ccache)
+    daemon.clear()
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="nexus"):
         build(tree, backend="docker")
-    mismatch_call = next(kw for kind, kw in daemon if kind == "create")
-    assert mismatch_call["environment"] == {"HOME": "/tmp"}
-    assert not any(m["Target"] == "/ccache" for m in mismatch_call["mounts"])
-    assert not (mismatch_root / "px4_sitl" / "ccache").exists()
-    assert any("ccache" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert len(daemon) == 1 and not _has_ccache(daemon[0][1])
+    assert any("without persistent Docker ccache" in r.getMessage() for r in caplog.records)
 
-    shared_ccache = mismatch_root / "px4_sitl" / "ccache"
-    shared_ccache.mkdir(parents=True)
-    shared_ccache.chmod(0o777)
-    daemon.clear()
-    build(tree, backend="docker")
-    writable_call = next(kw for kind, kw in daemon if kind == "create")
-    assert writable_call["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
-    assert Mount("/ccache", str(shared_ccache), type="bind", read_only=False) in writable_call["mounts"]
+    monkeypatch.setattr(
+        containers.client().containers,
+        "create",
+        lambda *_a, **_kw: (_ for _ in ()).throw(APIError(f"bind source path does not exist: {tree}")),
+    )
+    with pytest.raises(APIError, match=str(tree)):
+        build(tree, backend="docker")

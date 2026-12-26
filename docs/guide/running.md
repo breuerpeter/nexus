@@ -192,7 +192,11 @@ station and the last mission it accepted, across runs, as a real vehicle keeps t
 Set a parameter in QGroundControl, stop the sim, start it again, and PX4 boots with it. PX4 keeps one
 store per airframe and instance, in `px4_sitl/store/<airframe>/<instance>/` in the [cache root](#the-cache-root). A
 vehicle on another airframe keeps its own. A run takes the lowest free instance, so a restart finds
-the store only on the instance it flew on, which another run on the machine can hold.
+the store only on the instance it flew on, which another run on the machine can hold. When a store
+from an older root-layout PX4 commit runs on a commit using `fs/`, nexus moves persisted state
+files, `parameters.bson`, `parameters_backup.bson`, `dataman`, and `dataman.backup`, into `fs/`
+once without overwriting existing targets. Running a root-layout commit against a store with files
+under `fs/` logs a warning and leaves them untouched.
 
 To start from the values of the airframe alone, ask the run to start clean: `--clean`, or
 `Sim(clean=True)`. Every peer that keeps a store empties it first. `NEXUS_CLEAN=1` makes clean the
@@ -227,6 +231,9 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
 
 - On the `docker` backend, the first run builds the `px4-sitl` toolchain image from the Dockerfile the
   package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
+  Container builds mount `px4_sitl/ccache/` from the [cache root](#the-cache-root) at `/ccache` to
+  reuse compiled objects across builds unless `NEXUS_PX4_CCACHE=0` turns it off or the commit comes
+  from a flight log.
 - On the `native` backend, the peer configures and builds an out-of-tree `cmake` build under
   `px4_sitl/native_build/` in the [cache root](#the-cache-root), stages a per-run startup overlay
   under `px4_sitl/etc`, and launches `bin/px4` with no container runtime. Out-of-tree native builds
@@ -348,13 +355,14 @@ Every file nexus keeps across runs lives in one folder, the cache root. It's `$N
 |---|---|
 | `logs/<stamp>-<pid>/` | each run's folder, when a script names none |
 | `px4_sitl/<commit>/` | the PX4 tree the peer fetched and built |
+| `px4_sitl/ccache/` | persistent `ccache` objects for Docker PX4 builds, off when `NEXUS_PX4_CCACHE=0` |
 | `px4_sitl/native_build/` | out-of-tree native host `cmake` builds |
 | `px4_sitl/store/<airframe>/<instance>/` | what PX4 stores across runs |
 | `ovrtx/` | the ovrtx driver's shader cache |
 | `assets/` | the asset cache of an installed package, which `$NEXUS_ASSET_CACHE` moves on its own |
 | `recordings/` | the named recordings of the examples |
 
-The PX4 container mounts the PX4 tree, the store, and the run's folder at the same path they have on the host. A script can run inside a container and start peer containers through the host's Docker daemon. It then sets `NEXUS_CACHE_DIR` to a folder it binds at that folder's host path, so each mount's source exists on the host. Instance locks live in `<tempdir>/nexus/instances/`, `/tmp/nexus/instances/` on Linux, and `NEXUS_INSTANCE_LOCK_DIR` moves them, so runs under different home directories and users share one namespace.
+The PX4 runtime container mounts the PX4 tree, the store, and the run's folder at the same path they have on the host. The Docker build container also mounts `px4_sitl/ccache/` at `/ccache` when writable. A script can run inside a container and start peer containers through the host's Docker daemon. It then sets `NEXUS_CACHE_DIR` to a folder it binds at that folder's host path, so each mount's source exists on the host. Instance locks live in `<tempdir>/nexus/instances/`, `/tmp/nexus/instances/` on Linux, and `NEXUS_INSTANCE_LOCK_DIR` moves them, so runs under different home directories and users share one namespace.
 
 ## Gotchas
 
