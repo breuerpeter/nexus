@@ -59,7 +59,7 @@ from nexus_uav._src.peers.files import run_files
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.physics import VehicleUsd
-from nexus_uav._src.usd import peer_names
+from nexus_uav._src.usd import peer_schemas
 from nexus_uav._src.usd.reader import (
     open_stage,
     read_connections,
@@ -178,7 +178,8 @@ def build_from_launch(
     Raises:
         ValueError: The caller passes ``sink`` alongside ``launch.output.log`` or ``launch.output.view``, the vehicle
             declares no controller, a controller, an estimator or a guidance off its
-            ``Scope`` or two on one, a schema no class claims, a component schema that states no role or two, a peer that
+            ``Scope`` or two on one, a schema no class claims, a component schema that states no role or two, a
+            declared peer whose class ``name`` disagrees with its schema's ``nexusPeer``, a peer that
             fails its own check of the values its schema authors, or a class requires a peer no class
             claims, or a peer's serial line targets a prim that declares no other peer, or two lines reach one
             peer from prims of one name, or a pin file beside a catalog names no peer, or a peer's pin isn't in
@@ -203,17 +204,24 @@ def build_from_launch(
     vehicle_usd.stage_data = stage_data
     try:
         cleaned_overrides = LaunchConfig._check_peers(launch.peers) if launch.peers else {}
-        schema_peers = peer_names()
+        schema_peers = peer_schemas()
         requested_disabled = {name for name, ref in cleaned_overrides.items() if ref is None}
         skipped_prims: dict[str, str] = {}
         skip_schemas: set[str] = set()
         if requested_disabled:
             for prim, schema, _kwargs in read_declarations(stage_data):
-                peer_name = schema_peers.get(schema)
-                if peer_name in requested_disabled and schema in registry and not schema_roles(schema):
+                peer_entry = schema_peers.get(schema)
+                peer_name = peer_entry[0] if peer_entry is not None else None
+                if (
+                    isinstance(peer_name, str)
+                    and peer_name in requested_disabled
+                    and schema in registry
+                    and not schema_roles(schema)
+                ):
                     skipped_prims[prim] = peer_name
                     skip_schemas.add(schema)
         specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
+        _check_peer_names(all_declared, schema_peers)
         roles = {role: scope_specs(stage_data, role, registry, specs=specs) for role in SCOPE_ROLES}
         required_peers = _required(specs, registry)
         declared, disabled_prims, disabled_names, peer_overrides = _apply_peer_overrides(
@@ -224,7 +232,7 @@ def build_from_launch(
         # before any peer starts, so a stale or broken pin file fails each run, not only the runs of its peer.
         layers = resolved.tested_config.catalogs
         classes = [spec.cls for spec in declared] + list(required_peers.values())
-        registered = {peer for schema, peer in schema_peers.items() if schema in registry}
+        registered = {peer for schema, (peer, _) in schema_peers.items() if schema in registry}
         known_peers = sorted(
             {
                 *pins.shipped(),
@@ -639,6 +647,39 @@ def _serial_links(
         ends.setdefault(prim, {})[line] = link.ends[0]
         ends.setdefault(target, {})[prim.rsplit("/", 1)[-1]] = link.ends[1]
     return links, ends
+
+
+def _check_peer_names(declared: Sequence[PeerSpec], schema_peers: Mapping[str, tuple[str, str]]) -> None:
+    """Fail before any peer starts when a declared peer's class ``name`` disagrees with its schema's ``nexusPeer``.
+
+    Raises:
+        ValueError: A declared peer schema states an invalid ``nexusPeer`` in its plugin's ``plugInfo.json``, or
+            its resolved class's ``name`` differs from ``nexusPeer``; the message names the prim, the schema,
+            both names, and the defining plugin.
+    """
+    for spec in declared:
+        entry = schema_peers.get(spec.schema)
+        if entry is None:
+            continue
+        schema_peer, plugin = entry
+        class_name = getattr(spec.cls, "name", None)
+        if (
+            not isinstance(schema_peer, str)
+            or not schema_peer.strip()
+            or schema_peer != schema_peer.strip()
+            or "\n" in schema_peer
+            or "\r" in schema_peer
+        ):
+            raise ValueError(
+                f"{spec.prim}: {spec.schema} in plugin {plugin!r} declares invalid nexusPeer {schema_peer!r} "
+                f"({spec.cls.__name__}.name is {class_name!r}); expected a non-empty single-line string "
+                "with no leading or trailing whitespace"
+            )
+        if class_name != schema_peer:
+            raise ValueError(
+                f"{spec.prim}: {spec.schema} in plugin {plugin!r} declares nexusPeer {schema_peer!r}, "
+                f"but {spec.cls.__name__}.name is {class_name!r}"
+            )
 
 
 def _check_clocks(classes: list[type], rtf: float) -> None:
