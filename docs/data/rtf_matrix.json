@@ -1,7 +1,7 @@
 {
   "_meta": {
-    "sha": "f414a10ef37b",
-    "recorded": "2026-08-16",
+    "sha": "5154b8e9af5a",
+    "recorded": "2026-12-21",
     "gpu": "NVIDIA A10G",
     "mission": "20,0,5; 20,-20,8; 0,-20,5; 0,0,5",
     "alt_m": 5.0,
@@ -14,16 +14,18 @@
       "vehicle": "astro_max_base",
       "scene": "empty",
       "mission_ok": true,
-      "rtf": 0.435,
-      "full_rtf": 0.43,
-      "control_steps": 9902,
+      "rtf": 1.016,
+      "full_rtf": 1.006,
+      "control_steps": 10258,
       "rtf_win": {
-        "min": 0.433,
-        "max": 0.438,
-        "avg": 0.435,
-        "std": 0.002,
-        "n": 8
-      }
+        "min": 0.94,
+        "max": 1.042,
+        "avg": 1.018,
+        "std": 0.033,
+        "n": 9
+      },
+      "renderer": null,
+      "rendered_frames": 0
     },
     {
       "renders": false,
@@ -31,16 +33,56 @@
       "vehicle": "astro_max_base",
       "scene": "empty",
       "mission_ok": true,
-      "rtf": 1.967,
-      "full_rtf": 1.966,
-      "control_steps": 11091,
+      "rtf": 2.594,
+      "full_rtf": 2.54,
+      "control_steps": 12227,
       "rtf_win": {
-        "min": 1.938,
-        "max": 2.068,
-        "avg": 1.985,
-        "std": 0.052,
-        "n": 10
-      }
+        "min": 2.372,
+        "max": 2.693,
+        "avg": 2.613,
+        "std": 0.102,
+        "n": 11
+      },
+      "renderer": null,
+      "rendered_frames": 0
+    },
+    {
+      "renders": true,
+      "device": "cuda",
+      "vehicle": "astro_max_fpv",
+      "scene": "empty",
+      "mission_ok": true,
+      "rtf": 0.942,
+      "full_rtf": 0.901,
+      "control_steps": 10128,
+      "rtf_win": {
+        "min": 0.929,
+        "max": 0.956,
+        "avg": 0.947,
+        "std": 0.01,
+        "n": 9
+      },
+      "renderer": "ovrtx",
+      "rendered_frames": 973
+    },
+    {
+      "renders": true,
+      "device": "cuda",
+      "vehicle": "astro_max_fpv",
+      "scene": "powerline",
+      "mission_ok": true,
+      "rtf": 0.658,
+      "full_rtf": 0.297,
+      "control_steps": 10798,
+      "rtf_win": {
+        "min": 0.522,
+        "max": 0.866,
+        "avg": 0.675,
+        "std": 0.116,
+        "n": 9
+      },
+      "renderer": "ovrtx",
+      "rendered_frames": 1037
     }
   ]
 }
