@@ -990,34 +990,68 @@ def test_migrate_store_layout_blocks_symlinks_and_prepare_work_dir_honors_clean(
 def test_native_exec_command_invokes_built_applet_and_handles_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Native ``Px4Sitl.exec_command`` runs the built ``px4-<applet>`` binary in the store workdir and maps errors."""
+    """Native ``Px4Sitl.exec_command`` executes real ``px4-<applet>`` symlinks against the daemon and kills timed-out calls."""
     _forbid_docker(monkeypatch)
     monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
-    sleeper = f"#!{sys.executable}\nimport signal, time; signal.signal(signal.SIGTERM, lambda *_: exit(0)); time.sleep(30)\n"  # fmt: skip
-    tree = _make_fake_tree(tmp_path / "px4", script=sleeper)
+    sock_dir = tmp_path / "socks"
+    sock_dir.mkdir()
+    fake_px4 = (
+        f"#!{sys.executable}\n"
+        "import os, pathlib, signal, socket, sys, time\n"
+        f"sdir = pathlib.Path({str(sock_dir)!r})\n"
+        "base = os.path.basename(sys.argv[0])\n"
+        "if base.startswith('px4-'):\n"
+        "    assert sys.argv[1] == '--instance'\n"
+        "    inst, applet, rest = sys.argv[2], base[4:], sys.argv[3:]\n"
+        "    if applet == 'hang':\n"
+        "        (sdir / 'hang.pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
+        "    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "    c.connect(str(sdir / f'px4-{inst}.sock'))\n"
+        "    c.sendall(' '.join([applet, *rest]).encode())\n"
+        "    c.shutdown(socket.SHUT_WR)\n"
+        "    reply = c.recv(4096).decode()\n"
+        "    rc, body = reply.split(':', 1)\n"
+        "    (sys.stdout if rc == '0' else sys.stderr).write(body)\n"
+        "    sys.exit(int(rc))\n"
+        "inst = sys.argv[sys.argv.index('-i') + 1]\n"
+        "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "srv.bind(str(sdir / f'px4-{inst}.sock')); srv.listen(4); srv.settimeout(0.05)\n"
+        "running = True\n"
+        "signal.signal(signal.SIGTERM, lambda *_: globals().__setitem__('running', False))\n"
+        "while running:\n"
+        "    try: conn, _ = srv.accept()\n"
+        "    except TimeoutError: continue\n"
+        "    cmd = conn.recv(4096).decode()\n"
+        "    msg = f'0:inst={inst} cwd={os.getcwd()} cmd={cmd}\\n' if not cmd.startswith('fail') else '1:unknown cmd\\n'\n"
+        "    conn.sendall(msg.encode()); conn.close()\n"
+    )
+    tree = _make_fake_tree(tmp_path / "px4", script=fake_px4)
+    bin_dir = tree / "build/px4_sitl_default/bin"
+    for applet in ("px4-commander", "px4-listener", "px4-fail", "px4-hang"):
+        (bin_dir / applet).symlink_to("px4")
     peer = _peer(tree, tmp_path / "run", instance=2)
     with pytest.raises(RuntimeError, match="not running"):
         peer.exec_command("commander status")
     peer.start()
     try:
-        recorded: list[tuple[list[str], dict[str, object]]] = []
-        build_dir, work = (tree / "build/px4_sitl_default").resolve(), (tmp_path / "cache/px4_sitl/store/astro_max/2").resolve()  # fmt: skip
-        monkeypatch.setattr(runner.subprocess, "run", lambda c, **k: (recorded.append((list(c), dict(k))), subprocess.CompletedProcess(c, 0, "ok\n", ""))[1])  # fmt: skip
-        assert peer.exec_command("commander status", timeout=5.0) == "ok\n"
-        assert recorded[-1] == (
-            [str(build_dir / "bin/px4-commander"), "--instance", "2", "status"],
-            {"cwd": work, "timeout": 5.0, "capture_output": True, "text": True, "check": False},
-        )
-        monkeypatch.setattr(runner.subprocess, "run", lambda c, **k: subprocess.CompletedProcess(c, 1, "", "PX4 server not running\n"))  # fmt: skip
-        with pytest.raises(RuntimeError, match=r"exit code 1.*PX4 server not running"):
+        work = (tmp_path / "cache/px4_sitl/store/astro_max/2").resolve()
+        deadline = time.monotonic() + 5.0
+        while not (sock_dir / "px4-2.sock").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert peer.exec_command("commander status", timeout=5.0) == f"inst=2 cwd={work} cmd=commander status\n"
+        assert (
             peer.exec_command(["px4-listener", "vehicle_local_position", "-n", "1"])
-        monkeypatch.setattr(
-            runner.subprocess, "run", lambda c, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(c, 0.05))
+            == f"inst=2 cwd={work} cmd=listener vehicle_local_position -n 1\n"
         )
+        with pytest.raises(RuntimeError, match=r"exit code 1.*unknown cmd"):
+            peer.exec_command("fail bad")
         with pytest.raises(TimeoutError, match="timed out"):
-            peer.exec_command("listener vehicle_local_position", timeout=0.05)
-        monkeypatch.setattr(runner.subprocess, "run", lambda c, **k: (_ for _ in ()).throw(FileNotFoundError("no bin")))
+            peer.exec_command("hang", timeout=0.1)
+        if (pid_file := sock_dir / "hang.pid").exists():
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
         with pytest.raises(RuntimeError, match="px4-bogus"):
             peer.exec_command("bogus")
     finally:

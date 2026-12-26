@@ -1678,11 +1678,12 @@ def test_ptrace_opt_in_adds_debug_caps_only_to_runtime_container(daemon, tree, t
             assert "cap_add" not in launch and "security_opt" not in launch
 
 
-def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path):
-    """Docker ``Px4Sitl.exec_command`` and ``px4_command`` normalize applets, check inputs, and surface errors."""
+def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path, monkeypatch):
+    """Docker ``Px4Sitl.exec_command`` and ``px4_command`` enforce container deadlines, normalize applets, and surface errors."""
     import time
     import types
 
+    import nexus_uav._src.peers.px4_sitl.runner as runner_mod
     from nexus_uav.px4 import px4_command
 
     peer = _peer(tree, tmp_path, instance=2)
@@ -1700,12 +1701,26 @@ def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path):
     bin_dir, workdir = tree / "build/px4_sitl_default/bin", str(tree / "build/px4_sitl_default/rootfs/2")
     assert peer.exec_command("listener vehicle_local_position -n 1") == "x: 1.0\n"
     assert calls[-1] == (
-        [str(bin_dir / "px4-listener"), "--instance", "2", "vehicle_local_position", "-n", "1"],
+        [
+            "timeout",
+            "-k",
+            "1",
+            "10",
+            str(bin_dir / "px4-listener"),
+            "--instance",
+            "2",
+            "vehicle_local_position",
+            "-n",
+            "1",
+        ],
         workdir,
     )
     sim = types.SimpleNamespace(_orch=types.SimpleNamespace(peers=[peer]))
-    assert px4_command(sim, ["px4-param", "show", "MPC_XY_VEL_MAX"]) == "x: 1.0\n"
-    assert calls[-1] == ([str(bin_dir / "px4-param"), "--instance", "2", "show", "MPC_XY_VEL_MAX"], workdir)
+    assert px4_command(sim, ["px4-param", "show", "MPC_XY_VEL_MAX"], timeout=2.5) == "x: 1.0\n"
+    assert calls[-1] == (
+        ["timeout", "-k", "1", "2.5", str(bin_dir / "px4-param"), "--instance", "2", "show", "MPC_XY_VEL_MAX"],
+        workdir,
+    )
     for bad in ("", "   ", [], "px4-", "../sh", "/bin/sh", "a/b", "bad..name"):
         with pytest.raises(ValueError):
             peer.exec_command(bad)
@@ -1715,6 +1730,10 @@ def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path):
     outcome[0] = (1, b"ERROR [param] unknown parameter\n")
     with pytest.raises(RuntimeError, match=r"exit code 1.*unknown parameter"):
         peer.exec_command("param show NO_SUCH")
+    outcome[0] = (124, b"")
+    with pytest.raises(TimeoutError, match="timed out"):
+        peer.exec_command("uorb top", timeout=0.5)
+    monkeypatch.setattr(runner_mod, "_EXEC_DOCKER_GRACE_S", 0.05)
     outcome[0] = lambda: (time.sleep(0.5), (0, b"late"))[1]
     with pytest.raises(TimeoutError, match="timed out"):
         peer.exec_command("listener vehicle_local_position", timeout=0.05)
@@ -1722,3 +1741,24 @@ def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path):
         px4_command(types.SimpleNamespace(_orch=None), "ver all")
     with pytest.raises(RuntimeError, match="PX4 SITL"):
         px4_command(types.SimpleNamespace(_orch=types.SimpleNamespace(peers=[Px4Fake(instance=0)])), "ver all")
+
+
+@pytest.mark.px4_sitl
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_px4_command_runs_real_applets_and_stops_timed_out_exec(tmp_path):
+    """Live Docker SITL: ``px4_command`` queries real PX4 applets and kills timed-out commands inside the container."""
+    import nexus_uav as nx
+    from nexus_uav.px4 import px4_command
+
+    with nx.Sim("astro_max_base", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+        sim.start()
+        assert "HW arch" in px4_command(sim, "ver all")
+        assert "SYS_AUTOSTART" in px4_command(sim, ["param", "show", "SYS_AUTOSTART"])
+        with pytest.raises(TimeoutError, match="timed out"):
+            px4_command(sim, "uorb top", timeout=0.5)
+        peer = next(p for p in sim._orch.peers if isinstance(p, Px4Sitl))
+        code, leftover = peer._container.exec_run(
+            ["sh", "-c", "grep -al '[p]x4-uorb' /proc/[0-9]*/cmdline 2>/dev/null || true"]
+        )  # type: ignore[union-attr]
+        assert code == 0 and leftover.strip() == b""

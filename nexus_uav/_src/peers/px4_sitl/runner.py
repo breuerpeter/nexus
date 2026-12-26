@@ -46,6 +46,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -70,6 +71,7 @@ _CCACHE_MOUNT = "/ccache"
 _CCACHE_DISABLED = frozenset({"0", "false", "no", "off"})
 _PTRACE_ENABLED = frozenset({"1", "true", "yes"})
 _APPLET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_EXEC_DOCKER_GRACE_S = 2.0
 _CCACHE_BUILD_ERROR = re.compile(
     r"ccache:[^\n]*(?:/ccache[^\n]*(?:permission denied|read-only file system|operation not permitted)"
     r"|(?:permission denied|read-only file system|operation not permitted)[^\n]*/ccache)",
@@ -567,9 +569,19 @@ class Px4Sitl(ContainerPeer):
             if not self.alive() or self._container is None or self.tree is None:
                 raise RuntimeError("PX4 SITL peer is not running")
             build_dir = self.tree / "build/px4_sitl_default"
-            argv = [str(build_dir / "bin" / binary_name), "--instance", str(self.instance), *args]
+            dur = f"{max(seconds, 1e-6):.6f}".rstrip("0").rstrip(".")
+            argv = [
+                "timeout",
+                "-k",
+                "1",
+                dur,
+                str(build_dir / "bin" / binary_name),
+                "--instance",
+                str(self.instance),
+                *args,
+            ]
             workdir = str(build_dir / "rootfs" / str(self.instance))
-            container, done = self._container, threading.Event()
+            container, done, started = self._container, threading.Event(), time.monotonic()
             out: list[tuple[int | None, bytes | str | None] | BaseException] = []
 
             def _exec() -> None:
@@ -581,11 +593,13 @@ class Px4Sitl(ContainerPeer):
                     done.set()
 
             threading.Thread(target=_exec, daemon=True, name=f"nexus-exec-{self.container}").start()
-            if not done.wait(timeout=seconds):
+            if not done.wait(timeout=seconds + _EXEC_DOCKER_GRACE_S):
                 raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s")
             if isinstance(out[0], BaseException):
                 raise RuntimeError(f"PX4 command {display!r} failed: {out[0]}") from out[0]
             exit_code, raw_output = out[0]
+            if exit_code == 124 or (exit_code == 137 and time.monotonic() - started >= seconds * 0.9):
+                raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s")
             text = raw_output.decode(errors="replace") if isinstance(raw_output, bytes) else (raw_output or "")
             detail = text.strip()
         if exit_code != 0:

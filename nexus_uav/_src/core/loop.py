@@ -309,6 +309,7 @@ class SessionRunner:
         self.on_tick = on_tick
         self.on_teardown_start: Callable[[], None] | None = None
         self._stop = False
+        self._close_pending = False
         self._terminal = False
         self._ticks_iter = None
         self._ended = False  # set once the run completes, fails, or closes so step() never restarts it
@@ -635,6 +636,7 @@ class SessionRunner:
         cleanup_deferred = list(self._cleanup_deferred)
         self._cleanup_deferred = []
         self._deferred_peers = []
+        self._close_pending = False
         self._link_state = {}
         stopped_peers: list = []
 
@@ -1389,6 +1391,8 @@ class SessionRunner:
                     logger.info(f"{names}: lockstep established")
                 elif terminal and self.peers:
                     self._check_peers_alive(confirm=True)
+                if self._close_pending:
+                    break
                 yield  # one control tick complete: step() returns here
             if count == 0 and not self._stop and self.peers:
                 self._check_peers_alive(confirm=True)
@@ -1688,7 +1692,7 @@ class SessionRunner:
         """
         if (it := self._ticks_iter) is not None:
             if getattr(it, "gi_running", False):
-                self._stop = True
+                self._stop = self._close_pending = True
                 return
             self._suppress_sink_errors, busy = suppress_sink_errors, False
             try:
@@ -1696,7 +1700,7 @@ class SessionRunner:
             except ValueError as exc:
                 if "generator already executing" not in str(exc):
                     raise
-                busy, self._stop = True, True
+                busy = self._stop = self._close_pending = True
             finally:
                 self._suppress_sink_errors = False
                 if not busy:

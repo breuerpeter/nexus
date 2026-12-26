@@ -1158,6 +1158,7 @@ class TickEngine:
         assert self.tick is not None
         tick, graphs = self.tick, self.graphs
         replay = wp.capture_launch if graphs is not None else None
+        prev_t = tick.t
         opened, answered = False, True
 
         def open_tick() -> bool:
@@ -1174,6 +1175,13 @@ class TickEngine:
                 if st.run(tick) is False:
                     answered = False
                     if not allow_unanswered:
+                        if opened:
+                            tick.t = prev_t
+                            if callable(rewind := getattr(self.clock, "rewind", None)):
+                                rewind(prev_t)
+                            elif hasattr(self.clock, "_t"):
+                                self.clock._t = prev_t
+                            self._device_clock.set(prev_t)
                         return TickOutcome(
                             answered=False,
                             unanswered_stage=st,

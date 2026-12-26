@@ -99,7 +99,7 @@ _BATTERY_MAX_CELLS = 10
 _BATTERY_NOMINAL_CELL_MV = 4200
 _BATTERY_MAX_TOTAL_MV = _BATTERY_MAX_CELLS * _UINT16_KNOWN_MAX
 # Bounded poll slice [s] while waiting on HIL_ACTUATOR_CONTROLS so stop() and dead-peer checks wake promptly.
-_EXCHANGE_POLL_S = 0.25
+_EXCHANGE_POLL_S = 0.1
 
 
 def _clamp_float(

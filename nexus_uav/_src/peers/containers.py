@@ -513,7 +513,7 @@ class _ContainerWatch:
 
 _WATCH_WAIT_TIMEOUT = 0.5  # seconds per container.wait() call so stop() exits promptly without leaking sockets
 _WATCH_POLL_INITIAL = 0.05  # seconds before retrying reload() during background polling
-_WATCH_POLL_MAX = 0.5  # upper bound on background reload() backoff, seconds
+_WATCH_POLL_MAX = 0.15  # upper bound on background reload() backoff, seconds
 
 
 def _daemon_errors() -> tuple[type[BaseException], ...]:
