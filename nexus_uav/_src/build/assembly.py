@@ -553,8 +553,8 @@ def build_loop(
         else resolve_wiring(a, prims=prims_map, peer_inputs=peer_inputs, connections=connections, physics=physics)
     )
     wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
-    has_unwired_esc = any(_reads(c, "controls") and id(c) not in wired_controls for c in a.commands)
-    if has_unwired_esc and (stage_data is not None or vehicle_usd is not None):
+    cmd_ids = {id(c) for c in a.commands if _reads(c, "controls")}
+    if (cmd_ids - wired_controls) and (stage_data is not None or vehicle_usd is not None):
         data = (
             stage_data
             if stage_data is not None
@@ -564,10 +564,19 @@ def build_loop(
                 or vehicle_usd.cfg["usd_path"]
             )
         )
-        try:
-            single_controller_rotors(data, consumer="build_loop")
-        except NoRotor:
-            pass
+        authored_controllers = sorted(
+            {
+                target
+                for prim, comps in a.prims.items()
+                if any(id(c) in cmd_ids for c in comps)
+                for target in data.connections.get(prim, {}).get("controls", ())
+            }
+        )
+        if len(authored_controllers) > 1:
+            raise ValueError(
+                f"build_loop does not support rotors driven by multiple controllers ({authored_controllers}); "
+                "fly the vehicle through Sim with its declared controllers"
+            )
     active_sink = a.sink
     owned_sink = False
     if active_sink is None and rerun:
