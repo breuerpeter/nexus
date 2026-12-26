@@ -137,3 +137,71 @@ def test_a_hung_subprocess_is_killed_and_reports_stderr_and_stdout_on_timeout(tm
     child_pid = int(pid_file.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
+
+
+def test_a_subprocess_that_exits_before_ready_reports_stderr_and_stdout(tmp_path):
+    """A subprocess that exits before printing `ready` reports its stderr and stdout tails.
+
+    Given a dummy subprocess that prints diagnostics to `stderr` and `stdout` and exits without
+    printing `ready`, when `run_until_ready` waits for `ready`, then it fails with both captured
+    tails and reaps the child process.
+    """
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import os, pathlib, sys; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "print('stderr before exit', file=sys.stderr, flush=True); "
+        "print('stdout before exit', flush=True)"
+    )
+    with pytest.raises(AssertionError) as exc_info:
+        _flight.run_until_ready(
+            tmp_path,
+            signal.SIGTERM,
+            timeout=0.3,
+            cmd=[sys.executable, "-c", script],
+        )
+
+    message = str(exc_info.value)
+    assert "never printed 'ready'" in message
+    assert "stderr before exit" in message
+    assert "stdout before exit" in message
+    child_pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_a_writing_wait_timeout_ends_the_subprocess_and_reports_diagnostics(tmp_path):
+    """A timeout waiting for `writing` ends a hung subprocess and reports its stderr and stdout tails.
+
+    Given a dummy subprocess that prints `ready` and ignores `SIGTERM` without printing `writing`,
+    when `run_until_ready` runs with a second signal and times out waiting for `writing`, then it
+    ends and reaps the child process and includes both captured `stderr` and `stdout` tails in the
+    failure message.
+    """
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import os, pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        "print('stderr missing writing', file=sys.stderr, flush=True); "
+        "sys.stdout.write('stdout before ready\\nready\\nstdout without writing\\n'); "
+        "sys.stdout.flush(); "
+        "time.sleep(60)"
+    )
+    with pytest.raises(AssertionError) as exc_info:
+        _flight.run_until_ready(
+            tmp_path,
+            signal.SIGTERM,
+            then=signal.SIGINT,
+            timeout=0.3,
+            cmd=[sys.executable, "-c", script],
+        )
+
+    message = str(exc_info.value)
+    assert "never printed 'writing'" in message
+    assert "stderr missing writing" in message
+    assert "stdout before ready" in message
+    assert "stdout without writing" in message
+    child_pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
