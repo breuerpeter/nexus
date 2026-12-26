@@ -87,17 +87,35 @@ def test_forest_env_depth_obs_stepping_swept_collision_and_toggle():
                 step_obs, rew, _, _, _ = env.step(act)
                 assert torch.isfinite(step_obs["policy"]).all() and torch.isfinite(rew).all()
 
-            # Launch env 0 across its trunk at x=3.0 via real env.step (prev x=2.2 -> curr ~3.7, both ends clear).
+            # Tunnel env 0 across its trunk at x=3.0 via real env.step while env 1 times out clear (mixed reset batch).
             pose = u._robot.data.default_root_pose.torch.clone()
-            pose[:, :3] = u.scene.env_origins + torch.tensor([[2.2, 0.0, 1.2], [0.0, 0.0, 1.2]], device=dev)
+            pose[:, :3] = u.scene.env_origins + torch.tensor([[1.9, 0.0, 1.2], [0.0, 0.0, 1.2]], device=dev)
             vel = torch.zeros((2, 6), device=dev)
-            vel[0, 0] = 75.0
+            vel[0, 0] = 110.0
             ids = torch.tensor([0, 1], device=dev)
             u._robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
             u._robot.write_root_velocity_to_sim_index(root_velocity=vel, env_ids=ids)
             u.sim.forward()
-            step_obs, rew, term, _, extras = env.step(act)
-            assert bool(term[0]) and not bool(term[1]) and float(rew[0]) < cfg.collision_penalty * 0.5
+            u.episode_length_buf[1] = u.max_episode_length - 2
+            start_clear0 = float(u._oracle.signed_clearance(u._local_pos())[0])
+            seen_clearances: list[torch.Tensor] = []
+            orig_clearance = u._oracle.signed_clearance
+
+            def _record_clearance(pos):
+                val = orig_clearance(pos)
+                seen_clearances.append(val.detach().clone())
+                return val
+
+            u._oracle.signed_clearance = _record_clearance
+            try:
+                step_obs, rew, term, trunc, extras = env.step(act)
+            finally:
+                u._oracle.signed_clearance = orig_clearance
+            assert start_clear0 > 0.2 and float(seen_clearances[0][0]) > 0.2
+            assert (
+                bool(term[0]) and not bool(term[1]) and bool(trunc[1]) and float(rew[0]) < cfg.collision_penalty * 0.5
+            )
+            assert extras["log"]["Episode_Termination/collision"] == 1
             assert extras["log"]["Metrics/min_clearance"] <= 0.0
             # Post-reset observation renders start pose (x=0 -> trunk at 3.0), and next step stays clear.
             reset_grid = step_obs["policy"][0, 16:].reshape(cfg.depth_height, cfg.depth_width)

@@ -66,7 +66,7 @@ class ForestAvoidanceEnvCfg(GoToEnvCfg):
     forest_seed: int = 0
     goal_bounds: tuple[tuple[float, float], ...] = ((11.5, 13.0), (-2.0, 2.0), (1.0, 2.2))
     altitude_bounds: tuple[float, float] = (0.1, 4.0)
-    corridor_y_limit: float = 5.0
+    corridor_y_limit: float = 3.5
     airframe_radius: float = 0.40
     airframe_half_height: float = 0.15
     collision_penalty: float = -10.0
@@ -264,7 +264,7 @@ class ForestAvoidanceEnv(GoToEnv):
         super()._reset_idx(ids)
         self.extras["log"]["Episode_Termination/collision"] = coll_count
         if finite_clear.numel() > 0:
-            self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.mean().item())
+            self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.amin().item())
         goal = torch.empty((len(ids), 3), device=self.device)
         for ax, rng in enumerate(self.cfg.goal_bounds):
             goal[:, ax].uniform_(*rng)

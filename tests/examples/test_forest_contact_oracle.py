@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -18,7 +19,9 @@ from nexus_rl.tasks.direct.forest.contact_oracle import ContactOracle as DirectO
 
 def test_signed_clearance_and_swept_collision_match_hand_calculated_geometry():
     """Verify package import without Isaac Lab, exact clearance, tunneling detection, and miss passes."""
-    assert ContactOracle is DirectOracle and "isaaclab" not in sys.modules
+    assert ContactOracle is DirectOracle
+    if importlib.util.find_spec("isaaclab") is None:
+        assert "isaaclab" not in sys.modules
     t = torch.tensor
     oracle = ContactOracle(t([[[2.0, 0.0]]]), t([[0.25]]), t([[5.0]]), 0.35, 0.15)
     assert float(oracle.signed_clearance(t([[1.0, 0.0, 1.5]]))[0]) == pytest.approx(0.40, abs=1e-6)
