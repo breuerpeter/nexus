@@ -35,14 +35,19 @@ def build_acados_loop(
     import newton
     import numpy as np
 
-    from nexus_uav._src.vehicle.rotors import base_body_index, hover_joint_velocities, rotor_of, rotors
+    from nexus_uav._src.vehicle.rotors import (
+        base_body_index,
+        hover_joint_velocities,
+        rotor_of,
+        single_controller_rotors,
+    )
     from nexus_uav.examples.controllers.acados_nmpc.controller import AcadosNMPCController
 
     logger.info(f"device: {resolve_device(cfg)}")
     dt = cfg["physics"]["dt"]
     if vehicle_usd is None:
         raise ValueError("vehicle_usd is required (resolve it via build.launch.resolve_scenario)")
-    declared_rotors = rotors(vehicle_usd)  # each rotor's thrust map, from the vehicle USD, hash-pinned and not in cfg
+    declared_rotors = single_controller_rotors(vehicle_usd, consumer="AcadosNMPCController")
 
     # Flown sim: the real articulated astro-max USD. Free articulated regime: spawned in free
     # flight, with no ground-settle, at its native Forward Right Down (FRD) orientation with rotors

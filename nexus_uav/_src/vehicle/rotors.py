@@ -164,16 +164,59 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
         placed = ", ".join(f"{rotor.body} on {rotor.parent}" for rotor in found)
         raise ValueError(f"the rotors don't share one parent body: {placed}")
     by_channel: dict[tuple[str | None, int], Rotor] = {}
+    any_by_channel: dict[int, Rotor] = {}
     for rotor in found:
         key = (rotor.controller, rotor.channel)
-        if key in by_channel:
-            on_controller = "" if rotor.controller is None else f" on controller {rotor.controller}"
+        conflict = by_channel.get(key)
+        if conflict is None and rotor.controller is None:
+            conflict = any_by_channel.get(rotor.channel)
+        if conflict is None:
+            conflict = by_channel.get((None, rotor.channel))
+        if conflict is not None:
+            on_controller = (
+                f" on controller {rotor.controller}"
+                if rotor.controller is not None and conflict.controller == rotor.controller
+                else ""
+            )
             raise ValueError(
-                f"{by_channel[key].body} and {rotor.body} both declare channel {rotor.channel}{on_controller}; "
+                f"{conflict.body} and {rotor.body} both declare channel {rotor.channel}{on_controller}; "
                 "each ESC of a controller reads a channel of its own"
             )
         by_channel[key] = rotor
+        any_by_channel.setdefault(rotor.channel, rotor)
     return [by_channel[key] for key in sorted(by_channel, key=lambda item: (item[0] is None, item[0] or "", item[1]))]
+
+
+def single_controller_rotors(
+    source: str | Path | StageData | Sequence[Rotor] | Any,
+    *,
+    consumer: str,
+) -> list[Rotor]:
+    """Read rotors for a single-controller consumer, in ascending channel order.
+
+    Args:
+        source: Vehicle USD path, open stage, :class:`StageData`, or sequence of :class:`Rotor` objects.
+        consumer: Caller name reported in error messages.
+
+    Returns:
+        Rotors ordered by ascending ``channel``.
+
+    Raises:
+        ValueError: The rotors read controls from two or more controllers or share a channel.
+    """
+    declared = (
+        list(source) if (isinstance(source, Sequence) and not isinstance(source, str | bytes)) else rotors(source)
+    )
+    controllers = sorted({r.controller for r in declared if r.controller is not None})
+    if len(controllers) > 1:
+        raise ValueError(
+            f"{consumer} does not support rotors driven by multiple controllers ({controllers}); "
+            "use per-rotor Esc and Motor components"
+        )
+    channels = [int(r.channel) for r in declared]
+    if len(set(channels)) != len(channels):
+        raise ValueError(f"{consumer} rotor channels must be unique, got {channels}")
+    return sorted(declared, key=lambda r: r.channel)
 
 
 def _prim_tail(path: str) -> str:

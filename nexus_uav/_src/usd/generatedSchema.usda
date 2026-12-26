@@ -636,7 +636,7 @@ class "NexusEstimatorRoleAPI" (
 }
 
 class "NexusControllerRoleAPI" (
-    doc = "The controller role, which a controller's schema includes as a built-in. A controller sits on a `Scope` of its own whose parent is the vehicle's root prim, named `Controller` by convention. A vehicle declares one controller."
+    doc = "The controller role, which a controller's schema includes as a built-in. A controller sits on a `Scope` of its own whose parent is the vehicle's root prim, named `Controller` by convention. A vehicle declares one or more controllers."
 )
 {
 }
