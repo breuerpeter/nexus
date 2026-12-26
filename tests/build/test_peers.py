@@ -490,3 +490,53 @@ def test_failed_build_cleanup_stops_every_peer_and_preserves_original_error_on_s
         L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
 
     assert "ovrtx_stop" in events and "px4_stop" in events
+
+
+@pytest.mark.parametrize("bad_name", ["px4_other", None], ids=["wrong-name", "missing-name"])
+def test_a_peer_whose_class_name_differs_from_its_schemas_nexus_peer_fails_before_any_peer_starts(
+    daemon, tmp_path, bad_name
+):
+    """A declared peer whose class ``name`` disagrees with its schema's ``nexusPeer`` fails before any peer starts."""
+    starts: list[int] = []
+    attrs = {
+        "clock": "stepped",
+        "from_usd": classmethod(lambda cls, ctx, a: cls()),
+        "start": lambda self: starts.append(0),
+        "stop": lambda self: None,
+        "alive": lambda self: True,
+        **({} if bad_name is None else {"name": bad_name}),
+    }
+    sibling = sv.radio()
+    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+
+    outcome = _built(path, sv.components(NexusPx4SitlAPI=type("_BadPx4", (), attrs), StandInPeerAPI=sibling))
+
+    error = outcome["error"]
+    message = str(error or "")
+    expected_tokens = ("NexusPx4SitlAPI", "px4_sitl", repr(bad_name), "plugin 'nexus'")
+    assert (
+        isinstance(error, ValueError),
+        [token in message for token in expected_tokens],
+        starts,
+        sibling.events,
+        daemon.started(),
+    ) == (True, [True] * len(expected_tokens), [], [], []), message
+
+
+def test_every_shipped_peer_schema_agrees_with_its_registered_class_name():
+    """Every shipped peer schema in the nexus plugin agrees with its default registry class's ``name``."""
+    from nexus_uav._src.usd import peer_schemas
+
+    shipped = {schema: peer for schema, (peer, plugin) in peer_schemas().items() if plugin == "nexus"}
+    assert shipped == {
+        "NexusAppContainerAPI": "app_container",
+        "NexusCompanionAPI": "companion",
+        "NexusOusterUdpAPI": "ouster_udp",
+        "NexusPx4SitlAPI": "px4_sitl",
+        "NexusSerialBridgeAPI": "serial_bridge",
+        "NexusXrceAgentAPI": "xrce_agent",
+    }
+    registry = Registry()
+    for schema, expected in shipped.items():
+        cls = registry.resolve(schema)
+        assert cls is not None and getattr(cls, "name", None) == expected, f"{schema} -> {cls}"

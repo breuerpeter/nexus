@@ -1,15 +1,17 @@
 """A package's pin file for a peer it registers is a pin file the install knows, on a run that starts the peer or not.
 
 Each test installs a package that maps its own peer, `radio`, through a `nexus.registry` entry point, ships the
-schema plugin whose peer type names `radio`, and ships `nexus.radio.ref` beside its catalog, and builds a run of the fixture vehicle, which doesn't declare `radio`. An
-installed entry point changes the install's table, so the build runs in a child process and no test mutates module
-state.
+schema plugin whose peer type names `radio`, and ships a pin file beside its catalog, then builds a run with or
+without declaring the peer. An installed entry point changes the install's table, so the build runs in a child
+process and no test mutates module state.
 """
 
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -23,7 +25,16 @@ Path(__file__).with_name("imported").touch()
 class Radio:
     """A project's own peer, `radio`."""
 
-    name = "radio"
+    name, clock = "radio", "stepped"
+    check_pin = staticmethod(lambda pin: pin)
+    from_usd = classmethod(lambda cls, ctx, attrs: cls(ctx.pin))
+    stop, alive = (lambda self: None), (lambda self: True)
+
+    def __init__(self, pin=None):
+        self.pin = pin
+
+    def start(self) -> None:
+        Path(__file__).with_name("started").write_text(self.pin.ref if self.pin else "none")
 '''
 
 # The package's schema plugin: two peer schemas whose types name their peers, `AcmeRadioAPI` naming `radio`, which
@@ -79,21 +90,31 @@ class "AcmeOldRadioAPI" (
 }
 """
 
-# Builds the fixture vehicle with no peer declared, with the stand-in controller, and prints the build's message,
-# empty when it raised none.
+_RADIO_SCOPE = '    def Scope "Radio" (\n        prepend apiSchemas = ["AcmeRadioAPI"]\n    )\n    {\n    }\n'
+
+# Builds the fixture vehicle with the stand-in controller, and prints the build's error, empty when it raised none.
 _BUILD = """
 import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
+from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from tests.usd import sensor_vehicle as sv
 
+
+class _TrackedPx4(Px4Fake):
+    def start(self) -> None:
+        (TMP / "px4_started").touch()
+        super().start()
+
+
 launch = LaunchConfig.from_dict(
-    {"vehicle": sv.vehicle(TMP, root=ROOT_PRIM), "scene": sv.SCENE, "runtime": {"device": "cpu"}, "peers": PEERS}
+    {"vehicle": sv.vehicle(TMP, root=ROOT_PRIM, px4=PX4), "scene": sv.SCENE, "runtime": {"device": "cpu"}, "peers": PEERS}
 )
+registry = sv.components(NexusPx4SitlAPI=_TrackedPx4) if PX4 else sv.components()
 try:
-    L.build_from_launch(launch, components=sv.components(), run_dir=TMP / "run").close()
+    L.build_from_launch(launch, components=registry, run_dir=TMP / "run").close()
     error = ""
 except Exception as exc:
-    error = str(exc)
+    error = f"{type(exc).__name__}: {exc}"
 print(">", error)
 """
 
@@ -124,6 +145,7 @@ def _build(
     *,
     root_prim: str = "",
     peers: dict[str, str | None] | None = None,
+    px4: bool = False,
 ) -> str:
     """Install the package with `files` beside its catalog under `tmp_path`, build the run in a child process, and
     return the build's message, empty when it raised none.
@@ -131,10 +153,14 @@ def _build(
     site = tmp_path / "site-packages"
     _install(site, files)
     env = {k: v for k, v in os.environ.items() if not (k.startswith("NEXUS_") and k.endswith("_REF"))}
-    env |= {"PYTHONPATH": os.pathsep.join([str(site), str(ROOT)]), "HOME": str(tmp_path / "home")}
+    env |= {
+        "PYTHONPATH": os.pathsep.join([str(site), str(ROOT)]),
+        "HOME": str(tmp_path / "home"),
+        "NEXUS_INSTANCE_LOCK_DIR": str(tmp_path / "instances"),
+    }
     code = (
         f"from pathlib import Path\nTMP = Path({str(tmp_path)!r})\n"
-        f"ROOT_PRIM = {root_prim!r}\nPEERS = {dict(peers or {})!r}\n" + _BUILD
+        f"ROOT_PRIM = {root_prim!r}\nPEERS = {dict(peers or {})!r}\nPX4 = {px4!r}\n" + _BUILD
     )
     r = subprocess.run([sys.executable, "-c", code], check=False, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -164,11 +190,39 @@ def test_a_run_imports_nothing_of_a_registered_peer_it_doesnt_start(tmp_path):
 
 def test_a_run_imports_nothing_of_a_declared_peer_it_disables(tmp_path):
     """Disabling a declared peer with ``peers={"radio": None}`` skips importing its implementation module."""
-    root_prim = '    def Scope "Radio" (\n        prepend apiSchemas = ["AcmeRadioAPI"]\n    )\n    {\n    }\n'
-    error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"}, root_prim=root_prim, peers={"radio": None})
+    error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"}, root_prim=_RADIO_SCOPE, peers={"radio": None})
 
     assert error == ""
     assert not (tmp_path / "site-packages" / "acme_radio" / "imported").exists()
+
+
+@pytest.mark.parametrize("bad_peer", ["radio_alt", ""], ids=["typo", "empty"])
+def test_a_declared_peer_whose_nexus_peer_disagrees_with_its_class_name_fails_before_any_peer_starts(
+    tmp_path, bad_peer
+):
+    """A declared peer whose plugin ``nexusPeer`` differs from its class ``name`` fails before any peer starts."""
+    mismatched_plug = _PLUG_INFO.replace('"nexusPeer": "radio"', f'"nexusPeer": "{bad_peer}"')
+    pin_files = {f"nexus.{bad_peer}.ref": "radio@1.2\n"} if bad_peer else {}
+    error = _build(tmp_path, {"plugInfo.json": mismatched_plug, **pin_files}, root_prim=_RADIO_SCOPE, px4=True)
+
+    assert error.startswith("ValueError: "), error
+    assert all(s in error for s in ("AcmeRadioAPI", repr(bad_peer), "'radio'", "acme_radio")), error
+    assert not (tmp_path / "site-packages" / "acme_radio" / "started").exists()
+    assert not (tmp_path / "px4_started").exists()
+
+
+@pytest.mark.parametrize("peer_name", ["radio", "flight radio"], ids=["plain", "space"])
+def test_a_declared_peer_whose_nexus_peer_matches_its_class_name_builds_and_receives_its_pin(tmp_path, peer_name):
+    """A declared peer whose plugin ``nexusPeer`` agrees with its class ``name`` builds and receives its pin."""
+    overrides = {
+        "plugInfo.json": _PLUG_INFO.replace('"nexusPeer": "radio"', f'"nexusPeer": "{peer_name}"'),
+        "peer.py": _PEER.replace('name, clock = "radio"', f'name, clock = "{peer_name}"'),
+        f"nexus.{peer_name}.ref": "radio@1.2\n",
+    }
+    error = _build(tmp_path, overrides, root_prim=_RADIO_SCOPE)
+
+    assert error == ""
+    assert (tmp_path / "site-packages" / "acme_radio" / "started").read_text() == "radio@1.2"
 
 
 def test_a_pin_file_that_names_no_shipped_or_registered_peer_fails_listing_the_registered_peers_pin_files(tmp_path):
