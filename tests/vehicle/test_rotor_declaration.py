@@ -340,3 +340,180 @@ def test_an_esc_whose_channel_is_below_0_fails_the_build_and_names_the_attribute
     """
     message = _build_error(_author(tmp_path / "quad.usda", channels=(0, -1, 2, 3)))
     assert f"{ROOT}/rotor_1" in message and "nexus:channel" in message, message
+
+
+def _author_controllers(
+    path,
+    *,
+    controllers: tuple[tuple[str, str], ...],
+    targets: tuple[str | tuple[str, ...] | None, ...],
+    channels: tuple[int, ...] = (0, 1, 0, 1),
+    gimbal_channel: int | None = None,
+):
+    """Author a quad with controller scopes and per-rotor `nexus:inputs:controls` wiring."""
+    from pxr import Sdf, Usd, UsdGeom
+
+    _author(path, channels=channels, gimbal=gimbal_channel is not None)
+    stage = Usd.Stage.Open(str(path))
+    for name, schema in controllers:
+        UsdGeom.Scope.Define(stage, f"{ROOT}/{name}").GetPrim().AddAppliedSchema(schema)
+    for i, target in enumerate(targets):
+        if target is None:
+            continue
+        rotor = stage.GetPrimAtPath(f"{ROOT}/rotor_{i}")
+        rel = rotor.CreateRelationship("nexus:inputs:controls", custom=False)
+        rel_targets = [target] if isinstance(target, str) else list(target)
+        rel.SetTargets(rel_targets)
+    if gimbal_channel is not None:
+        joint = stage.GetPrimAtPath(quad.GIMBAL_JOINT)
+        joint.AddAppliedSchema("NexusTorqueMotorAPI")
+        joint.CreateAttribute("nexus:channel", Sdf.ValueTypeNames.Int).Set(gimbal_channel)
+        for name, value in quad.CAMERA_MOTOR.items():
+            joint.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+        joint.CreateRelationship("nexus:inputs:controls", custom=False).SetTargets([f"{ROOT}/{controllers[0][0]}"])
+    stage.GetRootLayer().Save()
+    return path
+
+
+def _const_controller(values: tuple[float, ...]):
+    """Build a stand-in controller class whose `controls` signal stays fixed at `values`."""
+
+    class _Controller(quad.Commands):
+        def __init__(self, **_kwargs):
+            super().__init__(values)
+
+    return _Controller
+
+
+def test_two_controllers_each_drive_rotors_from_channel_zero_with_independent_controls(tmp_path):
+    """Two controllers on one vehicle can each number their rotor channels from 0 and send independent controls.
+
+    Given a quad with `Left` driving rotors 0 and 1 on channels 0 and 1, `Right` driving rotors 2 and 3 on
+    channels 0 and 1, and a gimbal torque motor sharing channel 0 on `Left`, when each controller emits a
+    2-channel command vector, then the run builds, steps cleanly, and each ESC outputs the exact duty-map
+    voltage for its own controller and channel.
+    """
+    from nexus_uav._src.core.registry import Registry
+    from tests.usd import sensor_vehicle as sv
+
+    left, right = f"{ROOT}/Left", f"{ROOT}/Right"
+    path = _author_controllers(
+        tmp_path / "dual.usda",
+        controllers=(("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI")),
+        targets=(left, left, right, right),
+        channels=(0, 1, 0, 1),
+        gimbal_channel=0,
+    )
+    left_cmd = (0.2, 0.9)
+    right_cmd = (0.5, 1.0)
+    registry = Registry(
+        {
+            "NexusPx4API_1": _const_controller(left_cmd),
+            "StandInControllerAPI": _const_controller(right_cmd),
+        }
+    )
+
+    with (
+        wp.ScopedDevice("cpu"),
+        Sim(
+            str(path),
+            scene=sv.SCENE,
+            device="cpu",
+            max_steps=5,
+            registry=registry,
+            run_dir=tmp_path / "run",
+        ) as sim,
+    ):
+        sim.run()
+        voltages = [float(sim[f"vehicle/commands/rotor_{i}/voltage"].history()[-1]["voltage"]) for i in range(4)]
+
+    expected = [_voltage(u) for u in (*left_cmd, *right_cmd)]
+    assert voltages == pytest.approx(expected, rel=1e-5)
+
+
+def test_rotors_orders_multi_controller_rotors_by_controller_path_then_channel(tmp_path):
+    """`rotors()` orders multi-controller rotors deterministically by controller prim path and then channel.
+
+    Given a quad declaring `Right` before `Left` with rotors authored in reverse channel order, when read, then
+    `Left`'s rotors precede `Right`'s and each controller's rotors appear in ascending channel order.
+    """
+    left, right = f"{ROOT}/Left", f"{ROOT}/Right"
+    path = _author_controllers(
+        tmp_path / "ordered.usda",
+        controllers=(("Right", "NexusPx4API_1"), ("Left", "StandInControllerAPI")),
+        targets=(right, right, left, left),
+        channels=(1, 0, 1, 0),
+    )
+
+    read = rotors(path)
+
+    assert [(r.body, r.controller, r.channel) for r in read] == [
+        (f"{ROOT}/rotor_3", left, 0),
+        (f"{ROOT}/rotor_2", left, 1),
+        (f"{ROOT}/rotor_1", right, 0),
+        (f"{ROOT}/rotor_0", right, 1),
+    ]
+
+
+def test_two_escs_on_one_controller_sharing_a_channel_fail_naming_both_and_the_controller(tmp_path):
+    """Two ESCs wired to the same controller and channel fail with a `ValueError` naming both prims and controller.
+
+    Covers both explicit dual-controller wiring and mixed explicit plus implicit wiring on a single-controller
+    vehicle, plus an ESC targeting two controllers at once.
+    """
+    left, right = f"{ROOT}/Left", f"{ROOT}/Right"
+    dup_right = _author_controllers(
+        tmp_path / "dup_right.usda",
+        controllers=(("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI")),
+        targets=(left, left, right, right),
+        channels=(0, 1, 0, 0),
+    )
+    with pytest.raises(ValueError) as exc_dup:
+        rotors(dup_right)
+    msg_dup = str(exc_dup.value)
+    assert all(token in msg_dup for token in (f"{ROOT}/rotor_2", f"{ROOT}/rotor_3", "channel 0", right)), msg_dup
+
+    autopilot = f"{ROOT}/Autopilot"
+    mixed_single = _author_controllers(
+        tmp_path / "mixed_single.usda",
+        controllers=(("Autopilot", "NexusPx4API_1"),),
+        targets=(autopilot, None, None, None),
+        channels=(0, 0, 2, 3),
+    )
+    with pytest.raises(ValueError) as exc_mixed:
+        rotors(mixed_single)
+    msg_mixed = str(exc_mixed.value)
+    assert all(token in msg_mixed for token in (f"{ROOT}/rotor_0", f"{ROOT}/rotor_1", "channel 0", autopilot)), (
+        msg_mixed
+    )
+
+    multi_target = _author_controllers(
+        tmp_path / "multi_target.usda",
+        controllers=(("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI")),
+        targets=((left, right), left, right, right),
+        channels=(0, 1, 0, 1),
+    )
+    with pytest.raises(ValueError) as exc_multi:
+        rotors(multi_target)
+    msg_multi = str(exc_multi.value)
+    assert all(token in msg_multi for token in (f"{ROOT}/rotor_0", left, right)), msg_multi
+
+
+def test_single_controller_vehicle_preserves_channel_order_and_resolves_sole_controller(tmp_path):
+    """A single-controller vehicle with unauthored ESC connections preserves ascending channel order."""
+    autopilot = f"{ROOT}/Autopilot"
+    path = _author_controllers(
+        tmp_path / "single.usda",
+        controllers=(("Autopilot", "NexusPx4API_1"),),
+        targets=(None, None, None, None),
+        channels=(3, 2, 1, 0),
+    )
+
+    read = rotors(path)
+
+    assert [(r.body, r.controller, r.channel) for r in read] == [
+        (f"{ROOT}/rotor_3", autopilot, 0),
+        (f"{ROOT}/rotor_2", autopilot, 1),
+        (f"{ROOT}/rotor_1", autopilot, 2),
+        (f"{ROOT}/rotor_0", autopilot, 3),
+    ]
