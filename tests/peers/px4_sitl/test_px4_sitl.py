@@ -1560,7 +1560,9 @@ def test_docker_build_mounts_persistent_ccache_honors_opt_out_and_uid_checks_wit
         assert writable_call["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
         assert Mount("/ccache", str(shared_ccache), type="bind", read_only=False) in writable_call["mounts"]
 
-    # Daemon bind rejections specific to ccache retry cleanly without ccache; unrelated tree errors propagate.
+    # Daemon bind rejections and nested /ccache permission errors retry cleanly without ccache; other errors propagate.
+    from docker.errors import ContainerError
+
     retry_root = tmp_path / "retry_cache"
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(retry_root))
     retry_ccache, real_create = retry_root / "px4_sitl/ccache", containers.client().containers.create
@@ -1570,18 +1572,87 @@ def test_docker_build_mounts_persistent_ccache_honors_opt_out_and_uid_checks_wit
             raise APIError(f"bind source path does not exist: {retry_ccache}")
         return real_create(image, **kwargs)
 
-    monkeypatch.setattr(containers.client().containers, "create", _reject_ccache)
-    daemon.clear()
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="nexus"):
+    with monkeypatch.context() as mp, caplog.at_level(logging.WARNING, logger="nexus"):
+        mp.setattr(containers.client().containers, "create", _reject_ccache)
+        daemon.clear()
+        caplog.clear()
         build(tree, backend="docker")
     assert len(daemon) == 1 and not _has_ccache(daemon[0][1])
     assert any("without persistent Docker ccache" in r.getMessage() for r in caplog.records)
 
-    monkeypatch.setattr(
-        containers.client().containers,
-        "create",
-        lambda *_a, **_kw: (_ for _ in ()).throw(APIError(f"bind source path does not exist: {tree}")),
-    )
-    with pytest.raises(APIError, match=str(tree)):
+    def _ccache_perm_container(image, **kwargs):
+        if any(m["Target"] == "/ccache" for m in kwargs.get("mounts") or ()):
+            raise ContainerError(
+                object(),
+                2,
+                ["make", "px4_sitl"],
+                image,
+                b"ccache: error: Failed to create /ccache/tmp: Permission denied\n",
+            )
+        return real_create(image, **kwargs)
+
+    with monkeypatch.context() as mp, caplog.at_level(logging.WARNING, logger="nexus"):
+        mp.setattr(containers.client().containers, "create", _ccache_perm_container)
+        daemon.clear()
+        caplog.clear()
         build(tree, backend="docker")
+    assert len(daemon) == 1 and not _has_ccache(daemon[0][1])
+    assert any("without persistent Docker ccache" in r.getMessage() for r in caplog.records)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            containers.client().containers,
+            "create",
+            lambda *_a, **_kw: (_ for _ in ()).throw(APIError(f"bind source path does not exist: {tree}")),
+        )
+        with pytest.raises(APIError, match=str(tree)):
+            build(tree, backend="docker")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            containers.client().containers,
+            "create",
+            lambda image, **_kw: (_ for _ in ()).throw(
+                ContainerError(object(), 2, ["make", "px4_sitl"], image, b"g++: error: syntax error\n")
+            ),
+        )
+        with pytest.raises(ContainerError, match="syntax error"):
+            build(tree, backend="docker")
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_public_replay_isolates_log_selected_commit_from_shared_ccache(daemon, tree, tmp_path, monkeypatch):
+    """Public ``replay()`` isolates log-selected commits from shared ``ccache`` while keeping explicit ``px4=`` cached."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.px4_sitl import replay as replay_mod
+    from nexus_uav._src.peers.px4_sitl.runner import _ISOLATED_BUILD_TREES
+    from nexus_uav.px4 import replay as run_replay
+    from tests.peers.px4_sitl import ulog_file
+    from tests.usd import sensor_vehicle as sv
+
+    cache_dir = tmp_path / "replay_cache"
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("NEXUS_PX4_CCACHE", raising=False)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    sha = _fork(tmp_path, monkeypatch)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": sha})
+    vehicle = sv.vehicle(tmp_path, px4=True)
+    monkeypatch.setattr(pins, "resolve", lambda name, layers=(): PeerPin(ref=f"example/px4@{sha}", source="pin.ref"))
+    monkeypatch.setattr(api.Sim, "start", lambda self, *a, **kw: None)
+    monkeypatch.setattr(replay_mod, "fly", lambda *a, **kw: None)
+
+    daemon.clear()
+    run_replay(ulog, vehicle, scene=sv.SCENE, device="cpu", peers={"xrce_agent": None})
+    log_build = next(kw for kind, kw in daemon if kind == "create")
+    assert log_build["environment"] == {"HOME": "/tmp"}
+    assert not any(m["Target"] == "/ccache" for m in log_build["mounts"])
+    assert not (cache_dir / "px4_sitl/ccache").exists() and not _ISOLATED_BUILD_TREES
+
+    daemon.clear()
+    run_replay(ulog, vehicle, scene=sv.SCENE, px4=str(tree), device="cpu", peers={"xrce_agent": None})
+    trusted_build = next(kw for kind, kw in daemon if kind == "create")
+    assert trusted_build["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
+    assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_build["mounts"]

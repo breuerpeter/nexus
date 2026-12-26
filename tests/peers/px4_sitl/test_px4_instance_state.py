@@ -257,8 +257,13 @@ def test_a_kept_store_boots_on_a_px4_tree_other_than_the_one_that_filled_it(px4_
     assert (second, value) == (first, 0.0)
 
 
-def test_a_legacy_root_layout_store_migrates_into_fs_and_boots_with_its_parameter_and_mission(px4_vehicle):
+def test_a_legacy_root_layout_store_migrates_into_fs_and_boots_with_its_parameter_and_mission(
+    px4_vehicle, tmp_path, monkeypatch
+):
     """A retained root-layout store migrates into ``fs/`` on boot and keeps its parameter and mission, #455."""
+    assert _TREE is not None
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(_TREE))
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     first = _upload_box(px4_vehicle, clean=True)
     setup_instance, *_ = _boot(px4_vehicle, clean=False, then=lambda gcs: gcs.set_param(_PARAM, 0.0))
     assert setup_instance == first

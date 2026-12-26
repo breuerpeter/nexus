@@ -42,8 +42,9 @@ import re
 import shlex
 import shutil
 import stat
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+import threading
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from nexus_uav._src.core import logger
@@ -63,6 +64,13 @@ NAME = checkout.NAME  # the peer's kind: its label, its container's name and its
 CCACHE_ENV = "NEXUS_PX4_CCACHE"
 _CCACHE_MOUNT = "/ccache"
 _CCACHE_DISABLED = frozenset({"0", "false", "no", "off"})
+_CCACHE_BUILD_ERROR = re.compile(
+    r"ccache:[^\n]*(?:/ccache[^\n]*(?:permission denied|read-only file system|operation not permitted)"
+    r"|(?:permission denied|read-only file system|operation not permitted)[^\n]*/ccache)",
+    re.IGNORECASE,
+)
+_ISOLATED_BUILD_LOCK = threading.Lock()
+_ISOLATED_BUILD_TREES: dict[Path, int] = {}
 _INSTANCE = "nexus.px4.instance"  # the label that carries the container's PX4 instance
 _OWNER = "nexus.owner"  # the label that carries the process that started the container
 IMAGE_DIR = Path(__file__).with_name("image")
@@ -144,13 +152,43 @@ def _docker_ccache_dir(uid: int, gid: int) -> Path | None:
     return ccache_dir
 
 
-def _is_ccache_mount_error(exc: BaseException, ccache_dir: Path) -> bool:
-    """Return whether ``exc`` is a Docker API rejection specific to the ``ccache`` bind mount."""
+@contextmanager
+def isolate_build_cache(tree: Path) -> Generator[None]:
+    """Keep Docker builds for ``tree`` isolated from the shared host ``ccache`` inside this scope."""
+    key = tree.resolve()
+    with _ISOLATED_BUILD_LOCK:
+        _ISOLATED_BUILD_TREES[key] = _ISOLATED_BUILD_TREES.get(key, 0) + 1
     try:
-        from docker.errors import APIError
+        yield
+    finally:
+        with _ISOLATED_BUILD_LOCK:
+            remaining = _ISOLATED_BUILD_TREES.get(key, 0) - 1
+            if remaining > 0:
+                _ISOLATED_BUILD_TREES[key] = remaining
+            else:
+                _ISOLATED_BUILD_TREES.pop(key, None)
+
+
+def _build_cache_isolated(tree: Path) -> bool:
+    """Return whether ``tree`` stays out of the shared host ``ccache``."""
+    key = tree.resolve()
+    with _ISOLATED_BUILD_LOCK:
+        return key in _ISOLATED_BUILD_TREES
+
+
+def _is_ccache_error(exc: BaseException, ccache_dir: Path) -> bool:
+    """Return whether ``exc`` is a Docker bind rejection or ``ccache`` permission failure for ``/ccache``."""
+    try:
+        from docker.errors import APIError, ContainerError
     except ImportError:
         return False
-    return isinstance(exc, APIError) and (str(ccache_dir) in str(exc) or _CCACHE_MOUNT in str(exc))
+    if isinstance(exc, APIError):
+        return str(ccache_dir) in str(exc) or _CCACHE_MOUNT in str(exc)
+    if isinstance(exc, ContainerError):
+        raw = exc.stderr
+        text = raw.decode(errors="replace") if isinstance(raw, bytes) else (raw or str(exc))
+        return bool(_CCACHE_BUILD_ERROR.search(text))
+    return False
 
 
 def build(tree: Path, *, backend: str | None = None, ccache: bool = True) -> None:
@@ -178,7 +216,8 @@ def build(tree: Path, *, backend: str | None = None, ccache: bool = True) -> Non
     # before the client can read its logs, and every build, passing or failing, dies on a 404 instead.
     base_kwargs = _container_kwargs(tree)
     uid_str, gid_str = base_kwargs["user"].split(":", 1)
-    ccache_dir = _docker_ccache_dir(int(uid_str), int(gid_str)) if ccache else None
+    use_ccache = ccache and not _build_cache_isolated(tree)
+    ccache_dir = _docker_ccache_dir(int(uid_str), int(gid_str)) if use_ccache else None
     if ccache_dir is not None:
         build_kwargs = {
             **base_kwargs,
@@ -188,7 +227,7 @@ def build(tree: Path, *, backend: str | None = None, ccache: bool = True) -> Non
         try:
             out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **build_kwargs)
         except Exception as exc:
-            if not _is_ccache_mount_error(exc, ccache_dir):
+            if not _is_ccache_error(exc, ccache_dir):
                 raise
             logger.warning(f"retrying PX4 build without persistent Docker ccache at {ccache_dir}: {exc}")
             out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **base_kwargs)
@@ -935,6 +974,7 @@ __all__ = [
     "Px4Sitl",
     "append_ulog_to_rrd",
     "build",
+    "isolate_build_cache",
     "prepare",
     "resolve_backend",
 ]
