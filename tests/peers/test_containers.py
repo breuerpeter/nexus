@@ -310,3 +310,49 @@ def test_run_container_foreground_pulls_missing_image_and_handles_stream_flags(m
             image="example.invalid/px4:1", command=["false"], detach=False, remove=True, auto_remove=True
         )
     assert (auto_err.value.stderr, ctr_auto.log_calls, ctr_auto.remove_calls) == (None, [], [True])
+
+
+def test_image_tag_separates_platform_hashes_modes_and_honors_dockerignore(tmp_path):
+    """``image_tag`` separates ``platform`` from ``buildargs``, hashes file modes, and honors ``.dockerignore``."""
+    ctx = tmp_path / "ctx"
+    for d in ("src", "build", "sub", "src/cache"):
+        (ctx / d).mkdir(parents=True)
+    dockerfile, script = ctx / "Dockerfile", ctx / "src" / "run.sh"
+    dockerfile.write_text("FROM scratch\n")
+    script.write_text("#!/bin/sh\necho hi\n")
+    script.chmod(0o644)
+
+    # Platform lives in its own hash section and can't collide with a buildarg named "platform".
+    assert containers.image_tag(ctx, "app", {"platform": "linux/arm64"}) != containers.image_tag(
+        ctx, "app", platform="linux/arm64"
+    )
+    assert containers.image_tag(ctx, "app", {"a": "b\x00c"}) != containers.image_tag(ctx, "app", {"a\x00b": "c"})
+
+    # File permission bits enter the tag hash.
+    tag0 = containers.image_tag(ctx, "app")
+    script.chmod(0o755)
+    t_exec = containers.image_tag(ctx, "app")
+    script.chmod(0o644)
+    assert t_exec != tag0 and containers.image_tag(ctx, "app") == tag0
+
+    # .dockerignore filters excluded files and dirs, preserves negations, and always hashes root Dockerfile.
+    (ctx / ".dockerignore").write_text("# comments\n\n*.log\nbuild/\n!build/keep.txt\n**/cache/\n")
+    (ctx / "build" / "keep.txt").write_text("keep-v1\n")
+    (ctx / "sub" / "nested.log").write_text("nested-v1\n")
+    base = containers.image_tag(ctx, "app")
+    for p, data in ((ctx / "root.log", b"x"), (ctx / "build" / "drop.txt", b"x"), (ctx / "src" / "cache" / "b", b"1")):
+        p.write_bytes(data)
+    assert containers.image_tag(ctx, "app") == base
+
+    # Root *.log doesn't match sub/nested.log; editing it or negated !build/keep.txt invalidates the tag.
+    (ctx / "sub" / "nested.log").write_text("nested-v2\n")
+    t1 = containers.image_tag(ctx, "app")
+    (ctx / "build" / "keep.txt").write_text("keep-v2\n")
+    assert t1 != base and containers.image_tag(ctx, "app") != t1
+
+    (ctx / ".dockerignore").write_text("*\n!src/run.sh\n")
+    star = containers.image_tag(ctx, "app")
+    (ctx / "unlisted.txt").write_text("ignored\n")
+    assert containers.image_tag(ctx, "app") == star
+    dockerfile.write_text("FROM scratch\nLABEL v=2\n")
+    assert containers.image_tag(ctx, "app") != star

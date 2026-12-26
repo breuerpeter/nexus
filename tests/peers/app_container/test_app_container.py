@@ -30,7 +30,10 @@ _DIGEST = "a" * 64
         "ubuntu:24.04",
         "ghcr.io/example-org/app:v1.2.3-rc.1",
         "localhost:5000/my_app:dev",
+        "localhost:1/my_app:dev",
+        "localhost:65535/my_app:dev",
         "[::1]:5000/team/app:v1",
+        "[::1]:65535/team/app:v1",
         f"[2001:db8::1]/team/app@sha256:{_DIGEST}",
         f"[::1]:5000/team/app@sha256:{_DIGEST}",
         f"ghcr.io/example/app@sha256:{_DIGEST}",
@@ -102,6 +105,13 @@ def test_check_pin_and_prepare_local_dockerfile_and_oci(monkeypatch, tmp_path: P
         "localhost:5000/app",
         "[::1]:5000/team/app",
         "[:::bad]:5000/team/app:v1",
+        "localhost:0/app:v1",
+        "localhost:05000/app:v1",
+        "localhost:65536/app:v1",
+        "[::1]:0/team/app:v1",
+        "[::1]:65536/team/app:v1",
+        "registry.example.com:65536/ns/app:v1",
+        "myreg:65536/app:v1",
         "ubuntu:24.04; rm -rf /",
         "ubuntu:24.04 $(id)",
         "ubuntu:24.04\n",
@@ -139,6 +149,8 @@ def test_run_options_ports_env_platform_command_mounts_relative_dir_and_collisio
     peer.set_peer_ports(
         {
             "xrce": {"protocol": "udp", "host": "0.0.0.0", "port": 8891},
+            "v4_wild": {"protocol": "udp", "host": "0.0.0.0", "port": 8892},
+            "v6_wild": {"protocol": "tcp", "host": "::", "port": 8893},
             "offboard": {"protocol": "udp", "port": 14543, "system_id": 1},
             "depth-cam.0": {"protocol": "tcp", "host": "127.0.0.2", "port": 7003},
         }
@@ -160,11 +172,15 @@ def test_run_options_ports_env_platform_command_mounts_relative_dir_and_collisio
         "EMPTY_VAL": "",
     }
     assert (env["NEXUS_PORT_XRCE"], env["NEXUS_HOST_XRCE"]) == ("8891", "10.0.0.5")  # USD nexus:env overrides
+    assert (env["NEXUS_PORT_V4_WILD"], env["NEXUS_HOST_V4_WILD"]) == ("8892", "127.0.0.1")  # 0.0.0.0 -> 127.0.0.1
+    assert (env["NEXUS_PORT_V6_WILD"], env["NEXUS_HOST_V6_WILD"]) == ("8893", "::1")  # :: -> ::1
     assert (env["NEXUS_PORT_OFFBOARD"], env["NEXUS_HOST_OFFBOARD"]) == ("14543", "127.0.0.1")  # omitted host defaults
     assert (env["NEXUS_PORT_DEPTH_CAM_0"], env["NEXUS_HOST_DEPTH_CAM_0"]) == ("7003", "127.0.0.2")
     assert json.loads(env["NEXUS_PORTS_JSON"]) == {
         "depth-cam.0": {"host": "127.0.0.2", "port": 7003, "protocol": "tcp"},
         "offboard": {"port": 14543, "protocol": "udp", "system_id": 1},
+        "v4_wild": {"host": "0.0.0.0", "port": 8892, "protocol": "udp"},
+        "v6_wild": {"host": "::", "port": 8893, "protocol": "tcp"},
         "xrce": {"host": "0.0.0.0", "port": 8891, "protocol": "udp"},
     }
     assert peer.artifacts() == {
@@ -736,3 +752,185 @@ def test_app_container_imports_cleanly_without_docker() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
     assert out.stdout.strip() == "app_container app_container"
+
+
+def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path, monkeypatch) -> None:
+    """USD-authored relative ``Dockerfile`` paths anchor to the authoring file and fall back to cwd if anonymous."""
+    from pxr import Sdf, Usd
+
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+
+    bdir, odir, cdir = tmp_path / "base", tmp_path / "ov", tmp_path / "cwd"
+    for d in (bdir / "b_app", odir / "o_app", cdir / "c_app"):
+        d.mkdir(parents=True)
+        (d / "Dockerfile").write_text("FROM scratch\n")
+    b_usd, o_usd, o_cmd = bdir / "v.usda", odir / "o.usda", odir / "c.usda"
+    b_usd.write_text('#usda 1.0\ndef Xform "Q" {\n  def Scope "A" {\n    string nexus:image = "./b_app"\n  }\n}\n')
+    sub = f"#usda 1.0\n(\n  subLayers = [@{b_usd.as_posix()}@]\n)\n"
+    o_usd.write_text(sub + 'over "Q" {\n  over "A" {\n    string nexus:image = "./o_app"\n  }\n}\n')
+    o_cmd.write_text(sub + 'over "Q" {\n  over "A" {\n    string[] nexus:command = ["run"]\n  }\n}\n')
+    monkeypatch.chdir(cdir)
+
+    def _from(stage: Any, image: str, veh: Path | None = None, pin: PeerPin | None = None) -> Path | None:
+        ctx = BuildContext(
+            stage=stage, prim_path="/Q/A", run_dir=tmp_path / "r", vehicle_file=veh and str(veh), pin=pin
+        )
+        return AppContainerPeer.from_usd(ctx, {"image": image})._image_dir
+
+    for path, img, exp in (
+        (b_usd, "./b_app", bdir / "b_app"),
+        (o_usd, "./o_app", odir / "o_app"),
+        (o_cmd, "./b_app", bdir / "b_app"),
+    ):
+        assert _from(Usd.Stage.Open(str(path)), img, path) == exp.resolve()
+    with pytest.raises(ValueError, match="does not exist"):
+        _from(Usd.Stage.Open(str(b_usd)), "./c_app", b_usd)
+    anon = Usd.Stage.CreateInMemory()
+    anon.DefinePrim("/Q/A", "Scope").CreateAttribute("nexus:image", Sdf.ValueTypeNames.String).Set("./c_app")
+    assert _from(anon, "./c_app") == (cdir / "c_app").resolve()
+    assert (
+        _from(Usd.Stage.Open(str(b_usd)), "./b_app", b_usd, PeerPin(ref="./c_app", source="launch"))
+        == (cdir / "c_app").resolve()
+    )
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_deferred_peer_cancellation_warmup_rejection_port_guards_and_multi_order() -> None:
+    """Deferred peers honor stop cancellation, forbid ``warm_up`` and port collisions, and chain in order."""
+    from types import SimpleNamespace
+
+    from nexus_uav._src.core.clock import Clock
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.loop import Loop
+
+    def _tcp(port: int) -> dict[str, Any]:
+        return {"protocol": "tcp", "host": "127.0.0.1", "port": port}
+
+    class _Ctrl(Component):
+        def __init__(self, ports=None, res=None) -> None:
+            self._p, self._r = ports or {}, res or {}
+
+        def ports(self):
+            return dict(self._p)
+
+        def reserved_ports(self):
+            return dict(self._r)
+
+        def stages(self):
+            return [Stage("act", "host", lambda t: True)]
+
+    class _Peer:
+        clock = "on_request"
+
+        def __init__(self, name, *, static=False, live=None, res=None, on_set=None, on_start=None, ev=None):
+            self.name, self.static_ports, self._live, self._res = name, static, live, res or {}
+            self._on_set, self._on_start, self._ev = on_set, on_start, ([] if ev is None else ev)
+            self.snap, self.started, self.stopped = None, False, False
+
+        def set_peer_ports(self, ports):
+            self.snap = ports
+            self._ev.append(f"{self.name}:set")
+            if self._on_set:
+                self._on_set()
+
+        def start(self):
+            self._ev.append(f"{self.name}:start")
+            self.started = True
+            if self._on_start:
+                self._on_start()
+
+        def stop(self):
+            self._ev.append(f"{self.name}:stop")
+            self.stopped = True
+
+        def alive(self):
+            return self.started and not self.stopped
+
+        def ports(self):
+            return self._live(self) if callable(self._live) else ({} if self._live is None else self._live)
+
+        def reserved_ports(self):
+            return dict(self._res)
+
+    def _loop(*, ctrl=None, peers=(), deferred=(), links=None) -> Loop:
+        st = [Stage(n, "device", lambda t: None) for n in ("clear", "step", "state")]
+        phys = SimpleNamespace(reset=lambda: {"q": 0}, stages=lambda: st)
+        return Loop(
+            clock=Clock(0.004),
+            physics=phys,
+            sensors=[],
+            controllers=[ctrl or _Ctrl()],
+            peers=list(peers),
+            deferred_peers=list(deferred),
+            links=links,
+            max_steps=1,
+        )
+
+    class _BadWarm(_Peer):
+        def warm_up(self, state):
+            del state
+
+    with pytest.raises(ValueError, match=r"set_peer_ports.*warm_up"):
+        _loop(deferred=[_BadWarm("bad")])
+
+    # Stop during warm_up, set_peer_ports, or first peer start skips later deferred starts.
+    ev, ref = [], []
+    p_skip = _Peer("skip", ev=ev)
+    wlink = SimpleNamespace(warm_up=lambda _s: (ev.append("w"), ref[0].stop()))
+    p_set, p_a, p_b = (
+        _Peer("s", ev=ev, on_set=lambda: ref[0].stop()),
+        _Peer("a", ev=ev, on_start=lambda: ref[0].stop()),
+        _Peer("b", ev=ev),
+    )
+    for exp, kw in (
+        (["w"], {"deferred": [p_skip], "links": {"ovrtx": wlink}}),
+        (["s:set"], {"deferred": [p_set, p_b]}),
+        (["a:set", "a:start", "a:stop"], {"deferred": [p_a, p_b]}),
+    ):
+        ev.clear()
+        ref[:] = [_loop(**kw)]
+        ref[0].run()
+        assert ev == exp
+    assert not p_skip.started and not p_b.started
+
+    # Pass-two peers can't override or suppress component or pass-one ports; two pass-two peers chain in order.
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv_a,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv_b,
+    ):
+        for s in (srv, srv_a, srv_b):
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+        pa, pb = int(srv_a.getsockname()[1]), int(srv_b.getsockname()[1])
+        ctrl = _Ctrl(ports={"stream": _tcp(int(srv.getsockname()[1]))}, res={"ctrl_res": _tcp(62001)})
+        p1_map = {"p1_port": {"protocol": "udp", "port": 62004, "faultable": False}}
+        p1 = SimpleNamespace(name="p1", clock="on_request", ports=lambda: p1_map, stop=lambda: None, alive=lambda: True)
+        ckw, pkw = {"ctrl": ctrl}, {"peers": [p1]}
+        sup_s, sup_p = PortMap({}, missing={"stream": "off"}), PortMap({}, missing={"p1_port": "off"})
+        for peer, kw, match, started in (
+            (_Peer("st", static=True, live={"stream": _tcp(62002)}), ckw, "override component port 'stream'", False),
+            (_Peer("res", res={"ctrl_res": _tcp(62009)}), ckw, "override component port 'ctrl_res'", False),
+            (
+                _Peer("dyn", live=lambda s: {"stream": _tcp(62003)} if s.started else {}),
+                ckw,
+                "override component port 'stream'",
+                True,
+            ),
+            (_Peer("sup", live=lambda s: sup_s if s.started else {}), ckw, "suppress component port 'stream'", True),
+            (_Peer("sup1", static=True, live=sup_p), pkw, "suppress peer port 'p1_port'", False),
+        ):
+            with pytest.raises(ValueError, match=match):
+                _loop(deferred=[peer], **kw).run()
+            assert peer.started is started and (not started or peer.stopped)
+
+        ev.clear()
+        p2a = _Peer("a", ev=ev, live=lambda s: {"api_a": _tcp(pa)} if s.started else {}, res={"res_a": _tcp(62010)})
+        p2b = _Peer("b", ev=ev, live=lambda s: {"api_b": _tcp(pb)} if s.started else {})
+        loop_m = _loop(deferred=[p2a, p2b])
+        assert loop_m.step() is True and "api_a" not in p2a.snap and "res_a" not in p2a.snap
+        assert p2b.snap["api_a"]["port"] == loop_m.ports["api_a"]["port"] != pa
+        assert p2b.snap["res_a"]["port"] == 62010 and loop_m.ports["api_b"]["port"] != pb
+        loop_m.close()
+        assert ev == ["a:set", "a:start", "b:set", "b:start", "b:stop", "a:stop"]

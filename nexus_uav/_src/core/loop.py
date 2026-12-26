@@ -275,6 +275,15 @@ class SessionRunner:
         self._link_state: dict[int, tuple[str, float, float, float | None]] = {}
         self.peers = list(peers)
         self._deferred_peers: list[Any] = list(deferred_peers)
+        self._deferred_peer_ids: frozenset[int] = frozenset(id(peer) for peer in self._deferred_peers)
+        for peer in (*self._deferred_peers, *self.peers):
+            if callable(getattr(peer, "warm_up", None)) and (
+                id(peer) in self._deferred_peer_ids or callable(getattr(peer, "set_peer_ports", None))
+            ):
+                raise ValueError(
+                    f"deferred peer {_peer_name(peer)} cannot define both set_peer_ports and warm_up: "
+                    "warm_up runs before deferred peers start"
+                )
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
         # The single recording switch: a RecordingSink or None for top headless speed.
@@ -562,6 +571,8 @@ class SessionRunner:
                 self._forward_frames(suppress_errors=failed)
             self.engine.capture()
             self._warm_up(tick.state)
+            if self._stop:
+                return
             for c in waiting:
                 c.connect(self._links_for(c))
                 self._connected.append(c)
@@ -574,9 +585,13 @@ class SessionRunner:
                     if real is not None:
                         proxy.flush(real)
                 self._forward_frames()
+            if self._stop:
+                return
             self._setup_port_proxies()
             if self._deferred_peers:
                 self._start_deferred_peers()
+            if self._stop:
+                return
             self._attach(tick, waiting)
             if self._stop:
                 return
@@ -748,45 +763,71 @@ class SessionRunner:
             )
         return {name: self.links[name] for name in component.requires}
 
-    def _raw_ports_with_owners(self) -> tuple[PortMap, dict[str, Any]]:
+    def _ordered_peers(self) -> list[Any]:
+        """Return started peers in port-precedence order: pass-one peers, then started pass-two peers in start order."""
+        pass1 = [peer for peer in self.peers if id(peer) not in self._deferred_peer_ids]
+        pass2 = [peer for peer in reversed(self.peers) if id(peer) in self._deferred_peer_ids]
+        return [*pass1, *pass2]
+
+    def _raw_ports_with_owners(self, *, pending_deferred: Any = None) -> tuple[PortMap, dict[str, Any]]:
         """Collect the merged raw port map and the component or peer owning each exported key.
 
-        Peers run after components and can override or suppress a component's entry. Duplicate port names
-        within components or within peers (across live ``ports()`` and optional ``reserved_ports()``) raise
-        ``ValueError``. Endpoint overlap validation runs after all live entries and ``missing`` suppressions have
-        merged, so a peer suppressing an earlier component's port never triggers a false conflict with another
-        peer reusing that address regardless of peer order.
+        Pass-one peers run after components and can override or suppress a component's entry. Pass-two
+        (deferred) peers can publish new port keys of their own, but can't override or suppress any
+        component or peer port key. Duplicate port names within components or within peers (across live
+        ``ports()`` and optional ``reserved_ports()``) raise ``ValueError``. Endpoint overlap checks run
+        after all live entries and ``missing`` suppressions have merged.
         """
         merged = PortMap()
         owners: dict[str, Any] = {}
         owner_groups: dict[str, int] = {}
         reserved_by_group: list[list[tuple[str, Any, str, int, str]]] = [[], []]
         components = list(self.components())
-        for group_idx, group in enumerate((components, self.peers)):
+        ordered_peers = self._ordered_peers()
+        if pending_deferred is not None:
+            ordered_peers.append(pending_deferred)
+        component_keys: dict[str, Any] = {}
+
+        def _forbid(source: Any, key: str, action: str, owners_map: dict[str, Any], kind: str) -> None:
+            if (owner := owners_map.get(key)) is not None and owner is not source:
+                raise ValueError(
+                    f"deferred peer {_peer_name(source)} cannot {action} {kind} port {key!r} owned by {_peer_name(owner)}"
+                )
+
+        for group_idx, group in enumerate((components, ordered_peers)):
             group_reserved_owners: dict[str, Any] = {}
             for source in group:
                 reserved_fn = getattr(source, "reserved_ports", None)
-                if not callable(reserved_fn):
+                if not callable(reserved_fn) or not isinstance(reserved := reserved_fn(), MappingABC):
                     continue
-                reserved = reserved_fn()
-                if not isinstance(reserved, MappingABC):
-                    continue
+                is_def = group_idx == 1 and id(source) in self._deferred_peer_ids
                 for r_key, r_entry in reserved.items():
+                    if is_def:
+                        _forbid(source, r_key, "override", component_keys, "component")
                     if r_key in group_reserved_owners and group_reserved_owners[r_key] is not source:
                         raise ValueError(
                             f"duplicate port name {r_key!r} published by both "
                             f"{_peer_name(group_reserved_owners[r_key])} and {_peer_name(source)}"
                         )
                     group_reserved_owners[r_key] = source
+                    if group_idx == 0:
+                        component_keys.setdefault(r_key, source)
                     if (r_ep := port_endpoint(r_entry)) is not None:
                         reserved_by_group[group_idx].append((r_key, source, *r_ep))
             group_live_owners: dict[str, Any] = {}
             for source in group:
+                if source is pending_deferred and not getattr(source, "static_ports", False):
+                    continue
                 ports_fn = getattr(source, "ports", None)
                 if not callable(ports_fn):
                     continue
                 mapping = ports_fn()
+                is_def = group_idx == 1 and id(source) in self._deferred_peer_ids
                 for key, reason in getattr(mapping, "_missing", {}).items():
+                    if is_def:
+                        _forbid(source, key, "suppress", component_keys, "component")
+                        _forbid(source, key, "suppress", group_live_owners, "peer")
+                        _forbid(source, key, "suppress", group_reserved_owners, "peer")
                     if key in group_live_owners and group_live_owners[key] is not source:
                         if group_reserved_owners.get(key) is source:
                             raise ValueError(
@@ -801,6 +842,8 @@ class SessionRunner:
                     if key not in merged:
                         merged._missing[key] = reason
                 for key, entry in mapping.items():
+                    if is_def:
+                        _forbid(source, key, "override", component_keys, "component")
                     if key in group_live_owners and group_live_owners[key] is not source:
                         raise ValueError(
                             f"duplicate port name {key!r} published by both "
@@ -815,6 +858,8 @@ class SessionRunner:
                     owners[key] = source
                     owner_groups[key] = group_idx
                     group_live_owners[key] = source
+                    if group_idx == 0:
+                        component_keys.setdefault(key, source)
                     merged._missing.pop(key, None)
         live_by_group: list[list[tuple[str, Any, str, int, str]]] = [[], []]
         for key, entry in merged.items():
@@ -1130,7 +1175,7 @@ class SessionRunner:
             merged[key] = copied
         suppressed = set(live._missing)
         reserved: dict[str, dict[str, Any]] = {}
-        for source in (*self.components(), *self.peers):
+        for source in (*self.components(), *self._ordered_peers()):
             res_fn = getattr(source, "reserved_ports", None)
             if callable(res_fn) and isinstance(res := res_fn(), MappingABC):
                 for key, entry in res.items():
@@ -1142,21 +1187,28 @@ class SessionRunner:
         return _freeze_port_value(merged)
 
     def _start_deferred_peers(self) -> None:
-        """Deliver live sibling ports to each pass-two peer, start it, and reconcile its fault proxies."""
+        """Deliver live sibling ports to each pass-two peer in order, start each, and bind its fault proxies."""
         while self._deferred_peers:
+            if self._stop:
+                return
             snapshot = self._sibling_ports_snapshot()
             peer = self._deferred_peers.pop(0)
-            # Register before start() so teardown still calls idempotent stop() if start() fails partway through.
-            self.peers.insert(0, peer)
             set_ports = getattr(peer, "set_peer_ports", None)
             if callable(set_ports):
                 set_ports(snapshot)
+            if self._stop:
+                return
+            self._raw_ports_with_owners(pending_deferred=peer)
+            # Register before start() so teardown still calls idempotent stop() if start() fails partway through.
+            self.peers.insert(0, peer)
             try:
                 peer.start()
             except RunError:
                 raise
             except Exception as exc:
                 raise RunError(f"the {_peer_name(peer)} peer couldn't start: {exc}{self._peer_report()}") from exc
+            if self._stop:
+                return
             # Check and proxy any faultable ports published by the newly started pass-two peer.
             self._setup_port_proxies()
 

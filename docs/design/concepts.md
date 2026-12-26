@@ -56,7 +56,7 @@ bottom, each layer, and the override layer.
 The code that turns a launch into a run, `build_from_launch`. It resolves the launch against the
 catalog and fetches its assets. It opens the composed vehicle USD stage once and creates a
 [build context](#build-context). It then builds the physics and each declared component through the
-[registry](#registry) via `from_usd`, starts the run's peers, and hands the loop its parts.
+[registry](#registry) via `from_usd`, starts pass-one peers, and hands the loop its parts.
 
 ### Build context
 
@@ -86,10 +86,14 @@ and the first tick is step one. Every row a tick records describes the state at 
 
 The ring without the clock's stage and the physics substeps. The loop runs it once over the settled
 state at sim time zero, ahead of any capture. It records the first row, and the first tick's step applies
-the controls it computes. A sensor's host stage stays out, and so does each host stage of a component
-that waits on a [peer](#peer). After graph capture, the loop calls any optional `warm_up(state)` hook on
-its links and peers against that settled state, before waiting components connect. While a waiting peer
-boots, the loop holds the clock until the peer dials in, then runs ordinary ticks until its first answer.
+the controls it computes. A sensor's host stage stays out, along with each host stage of a component
+that waits on a [peer](#peer) and the wired-input stages of deferred pass-two peers. After graph capture,
+the loop runs any optional `warm_up(state)` hook on its links and pass-one peers against that settled
+state, connects waiting components, and binds port fault proxies. If the run has no pending stop request,
+the loop then starts deferred pass-two peers defining `set_peer_ports(ports)` in USD declaration order.
+Each pass-two peer receives a frozen snapshot of live post-proxy and non-suppressed reserved sibling
+ports, and the loop binds fault proxies for any new ports it publishes. While a waiting peer boots, the
+loop holds the clock until the peer dials in, then runs ordinary ticks until its first answer.
 
 ### Stage
 

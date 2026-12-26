@@ -25,7 +25,7 @@ _DOMAIN = (
 _SEG = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
 _TAG = r":[A-Za-z0-9_][A-Za-z0-9._-]{0,127}"
 _DIGEST = r"@sha(?:256:[0-9a-f]{64}|512:[0-9a-f]{128})"
-_IMAGE_REF = re.compile(rf"(?:{_DOMAIN}/)?{_SEG}(?:/{_SEG})*(?:{_TAG}(?:{_DIGEST})?|{_DIGEST})")
+_IMAGE_REF = re.compile(rf"(?:(?P<domain>{_DOMAIN})/)?{_SEG}(?:/{_SEG})*(?:{_TAG}(?:{_DIGEST})?|{_DIGEST})")
 _PLATFORM = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_PORT_NORM = re.compile(r"[^A-Za-z0-9]+")
@@ -46,22 +46,57 @@ def _expand_path(raw: str, source: str) -> Path:
         raise ValueError(f"{source}: cannot expand path {raw!r}: {exc}") from exc
 
 
-def _parse_image_ref(raw: str, *, source: str) -> str | Path:
+def _layer_dir(raw_path: str | os.PathLike[str] | None) -> Path | None:
+    if not raw_path:
+        return None
+    text = os.fspath(raw_path)
+    path = (
+        Path(text.partition("[")[0]) if "[" in text and text.endswith("]") and not Path(text).exists() else Path(text)
+    )
+    return path.resolve().parent if path.is_file() else (path.resolve() if path.is_dir() else None)
+
+
+def _authoring_dir(ctx: Any) -> Path | None:
+    """Return the parent directory of the Universal Scene Description (USD) file authoring ``nexus:image``, or ``None``."""
+    stage, prim_path = getattr(ctx, "stage", None), getattr(ctx, "prim_path", None)
+    if stage is not None and prim_path:
+        prim = stage.GetPrimAtPath(prim_path)
+        attr = prim.GetAttribute("nexus:image") if prim and prim.IsValid() else None
+        if attr and attr.IsValid():
+            for spec in attr.GetPropertyStack():
+                if spec.HasDefaultValue():
+                    return _layer_dir(getattr(spec.layer, "realPath", ""))
+    if stage is not None and (root_dir := _layer_dir(getattr(stage.GetRootLayer(), "realPath", ""))) is not None:
+        return root_dir
+    return _layer_dir(getattr(ctx, "vehicle_file", None))
+
+
+def _parse_image_ref(raw: str, *, source: str, base_dir: Path | None = None) -> str | Path:
     """Check an Open Container Initiative (OCI) image reference or local ``Dockerfile`` directory."""
     if not isinstance(raw, str) or not raw.strip() or any(c in raw for c in ("\x00", "\n", "\r")):
         raise ValueError(f"{source}: app container image reference must be a non-empty single-line string")
     if raw.startswith(("/", "./", "../", "~")) or raw in (".", ".."):
-        return _check_dir(raw, _expand_path(raw, source), source)
-    if _IMAGE_REF.fullmatch(raw):
-        if raw.startswith("["):
-            host = raw[1 : raw.index("]")]
-            try:
-                ipaddress.IPv6Address(host)
-            except ValueError as exc:
-                raise ValueError(f"{source}: invalid IPv6 registry host {host!r} in {raw!r}") from exc
+        path = _expand_path(raw, source)
+        return _check_dir(raw, base_dir / path if base_dir is not None and not path.is_absolute() else path, source)
+    if match := _IMAGE_REF.fullmatch(raw):
+        if domain := match.group("domain"):
+            if domain.startswith("["):
+                end = domain.index("]")
+                host = domain[1:end]
+                try:
+                    ipaddress.IPv6Address(host)
+                except ValueError as exc:
+                    raise ValueError(f"{source}: invalid IPv6 registry host {host!r} in {raw!r}") from exc
+                port_str = domain[end + 2 :] if end + 1 < len(domain) else ""
+            else:
+                _, _, port_str = domain.partition(":")
+            if port_str and (port_str.startswith("0") or len(port_str) > 5 or not (1 <= int(port_str) <= 65535)):
+                raise ValueError(f"{source}: invalid registry port {port_str!r} in {raw!r}; expected 1..65535")
         return raw
-    if (candidate := _expand_path(raw, source)).is_dir():
-        return _check_dir(raw, candidate, source)
+    cand = _expand_path(raw, source)
+    cand = base_dir / cand if base_dir is not None and not cand.is_absolute() else cand
+    if cand.is_dir():
+        return _check_dir(raw, cand, source)
     raise ValueError(
         f"{source}: invalid app container image reference {raw!r}; "
         "expected repo:tag, repo@sha256:<digest>, or an existing Dockerfile directory"
@@ -142,6 +177,20 @@ def _freeze(value: Any) -> Any:
     return tuple(_freeze(v) for v in value) if isinstance(value, (list, tuple)) else value
 
 
+def _connect_host(raw_host: Any) -> str:
+    """Normalize empty or wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) to loopback connect hosts."""
+    host = raw_host.strip() if isinstance(raw_host, str) else ""
+    if not host or host in ("0.0.0.0", "*"):
+        return "127.0.0.1"
+    if host == "::":
+        return "::1"
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return host
+    return ("::1" if addr.version == 6 else "127.0.0.1") if addr.is_unspecified else host
+
+
 def _port_env_vars(ports: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
     """Derive ``NEXUS_PORT_<name>`` and ``NEXUS_HOST_<name>`` entries, rejecting ambiguous normalized keys."""
     env: dict[str, str] = {}
@@ -160,10 +209,8 @@ def _port_env_vars(ports: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
                 f"ambiguous sibling port keys {owners[env_key]!r} and {key!r} both normalize to NEXUS_PORT_{env_key}"
             )
         owners[env_key] = key
-        raw_host = entry.get("host")
-        host = raw_host.strip() if isinstance(raw_host, str) else ""
         env[f"NEXUS_PORT_{env_key}"] = str(port)
-        env[f"NEXUS_HOST_{env_key}"] = host or "127.0.0.1"
+        env[f"NEXUS_HOST_{env_key}"] = _connect_host(entry.get("host"))
     return env
 
 
@@ -173,15 +220,20 @@ class AppContainerPeer(ContainerPeer):
     Receives live post-proxy sibling ports via :meth:`set_peer_ports` before :meth:`start`, injects
     ``NEXUS_INSTANCE``, ``NEXUS_PORTS_JSON``, ``NEXUS_PORT_<name>``, ``NEXUS_HOST_<name>``, and optional
     ``NEXUS_OUT_DIR``, and applies Universal Scene Description (USD) ``nexus:env`` overrides last.
+    Wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) normalize to loopback connect hosts (``127.0.0.1`` or
+    ``::1``) in ``NEXUS_HOST_<name>`` while ``NEXUS_PORTS_JSON`` preserves the raw endpoint entries.
+    USD-authored relative ``Dockerfile`` paths anchor to the authoring USD file's directory when on disk,
+    falling back to the current working directory for anonymous stages or direct construction.
 
     Args:
-        image: OCI image reference or local ``Dockerfile`` directory from ``NexusAppContainerAPI``.
+        image: OCI image reference (explicit registry ports in ``1..65535``) or local ``Dockerfile`` directory.
         command: Optional command arguments overriding the image default command.
         platform: Optional container platform such as ``linux/arm64`` or ``linux/amd64``.
         env: Optional ``name=value`` environment overrides applied after injected ``NEXUS_*`` variables.
         network: Container networking mode; only ``"host"`` works today.
         mount_run_dir: Mount ``<run_dir>/app_container/out`` at ``/nexus/out`` and export ``NEXUS_OUT_DIR``.
-        pin: Optional resolved peer pin overriding ``image``.
+        pin: Optional resolved peer pin overriding ``image`` (relative pin paths resolve from the current directory).
+        image_base_dir: Optional directory anchoring relative ``image`` paths authored in USD.
         instance: Run instance index claimed for this run.
         log_dir: Run output directory holding ``app_container/console.log`` and optional ``out/``.
         **run: Extra run context values ignored by this peer.
@@ -189,6 +241,11 @@ class AppContainerPeer(ContainerPeer):
 
     name, clock, static_ports, stop_grace, unique_per_run = NAME, "free", True, 5.0, True
     check_pin = staticmethod(check_pin)
+
+    @classmethod
+    def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> AppContainerPeer:
+        """Construct the peer from ``ctx`` and USD attributes, anchoring relative paths to the authoring file."""
+        return super().from_usd(ctx, {**attrs, "image_base_dir": _authoring_dir(ctx)})
 
     def __init__(
         self,
@@ -200,15 +257,17 @@ class AppContainerPeer(ContainerPeer):
         network: str = "host",
         mount_run_dir: bool = True,
         pin: PeerPin | None = None,
+        image_base_dir: str | os.PathLike[str] | None = None,
         instance: int = 0,
         log_dir: str | os.PathLike[str],
         **run: Any,
     ) -> None:
         del run
+        anchor = Path(image_base_dir) if image_base_dir is not None else None
         resolved = (
             _parse_image_ref(pin.ref, source=pin.source)
             if pin is not None
-            else _parse_image_ref(image, source="NexusAppContainerAPI nexus:image")
+            else _parse_image_ref(image, source="NexusAppContainerAPI nexus:image", base_dir=anchor)
         )
         self.network, self.platform = _check_network(network), _check_platform(platform)
         self.command, self.env = _check_command(command), _parse_env(env)
