@@ -13,7 +13,7 @@ import nexus_uav  # noqa: F401  # registers the nexus schema plugin
 
 
 def author(out: Path) -> None:
-    """Write the fixture to `out`: PX4, its Software In The Loop (SITL) peer, the Micro XRCE-DDS agent peer, and the companion peer each on a scope of its own under the default prim, one body under it with an Inertial Measurement Unit (IMU) on a lever arm and one prim for each other sensor schema, each analytic sensor a sphere of 1 cm, one rotor body with a propeller, an ESC and a motor, one revolute joint with a torque motor, and a gimbal's controller on a scope of its own."""
+    """Write the fixture to `out`: PX4, its Software In The Loop (SITL) peer, the Micro XRCE-DDS agent peer, the companion peer, the serial bridge peer, and the app container peer each on a scope of its own under the default prim, one body under it with an Inertial Measurement Unit (IMU) on a lever arm and one prim for each other sensor schema, each analytic sensor a sphere of 1 cm, one rotor body with a propeller, an ESC and a motor, one revolute joint with a torque motor, and a gimbal's controller on a scope of its own."""
     stage = Usd.Stage.CreateNew(str(out))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -27,6 +27,7 @@ def author(out: Path) -> None:
     UsdGeom.Scope.Define(stage, "/Vehicle/XrceAgent").GetPrim().ApplyAPI("NexusXrceAgentAPI")
     UsdGeom.Scope.Define(stage, "/Vehicle/Companion").GetPrim().ApplyAPI("NexusCompanionAPI")
     UsdGeom.Scope.Define(stage, "/Vehicle/Radio").GetPrim().ApplyAPI("NexusSerialBridgeAPI")
+    UsdGeom.Scope.Define(stage, "/Vehicle/AppContainer").GetPrim().ApplyAPI("NexusAppContainerAPI")
     body = UsdGeom.Xform.Define(stage, "/Vehicle/body").GetPrim()
     body.ApplyAPI("NexusDragAPI")
     body.GetAttribute("nexus:linearDrag").Set(Gf.Vec3f(0.1, 0.1, 0.2))

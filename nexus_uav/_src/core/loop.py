@@ -23,6 +23,7 @@ import socket
 import time
 from collections.abc import Mapping as MappingABC
 from contextlib import ExitStack
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.diagnostics import diagnostics
@@ -149,6 +150,7 @@ class SessionRunner:
         links: Mapping[str, object] | None = None,
         fault_links: Mapping[str, object] | None = None,
         peers: Iterable[Peer] = (),
+        deferred_peers: Iterable[Any] = (),
         peer_inputs: Iterable[Component] = (),
         connections: Iterable[tuple[Component, str, Component]] | None = None,
         sink: RecordingSink | None = None,
@@ -205,8 +207,10 @@ class SessionRunner:
                 :meth:`inject`. ``None`` registers no extra links beyond peer-exposed ones.
             peers: The peers the build started for this run, for example the PX4 Software In The
                 Loop (SITL) container. The loop stops each when the run ends, whether it ran out,
-                stopped early or never stepped; it starts none, since a peer boots while the build
-                goes on.
+                stopped early or never stepped; pass-one peers boot during the build, while
+                ``deferred_peers`` start here after components connect and fault proxies bind.
+            deferred_peers: Pass-two peers exposing ``set_peer_ports`` that start after components
+                connect and fault proxies bind so they receive live post-proxy sibling ports.
             peer_inputs: The loop end of each declared peer's wired inputs, a
                 :class:`~nexus_uav._src.core.peer_inputs.PeerInputs` per peer the vehicle plugs a writer into:
                 its one host stage runs after every writer of the tick, in the ``link`` role, and hands the peer
@@ -270,6 +274,7 @@ class SessionRunner:
         self._link_disambig: dict[int, str] = {}
         self._link_state: dict[int, tuple[str, float, float, float | None]] = {}
         self.peers = list(peers)
+        self._deferred_peers: list[Any] = list(deferred_peers)
         self.run_stats: dict = {}  # set when a run finishes; empty until then
         self._connected: list = []  # the components the run connected, which the teardown closes
         # The single recording switch: a RecordingSink or None for top headless speed.
@@ -286,7 +291,9 @@ class SessionRunner:
         self._rtf_sim_prev = 0.0
         # The peers that keep their own wall clock, which only a run paced at 1 keeps up with: the loop warns
         # once when its live real-time factor falls below 0.95, since pacing can't stop it falling behind.
-        self._free_peers = [_peer_name(peer) for peer in self.peers if getattr(peer, "clock", None) == "free"]
+        self._free_peers = [
+            _peer_name(peer) for peer in (*self.peers, *self._deferred_peers) if getattr(peer, "clock", None) == "free"
+        ]
         self._pace_warned = False
         self.on_tick = on_tick
         self.on_teardown_start: Callable[[], None] | None = None
@@ -526,6 +533,9 @@ class SessionRunner:
             logger.info(self.engine.plan_summary())
             components = self.components()
             waiting = [c for c in components if not c.attached]
+            deferred_links = [
+                c for c in self.engine.peer_inputs if any(getattr(c, "peer", None) is p for p in self._deferred_peers)
+            ]
             waiting_sensors = any(any(s is w for w in waiting) for s in self.sensors)
             deferred_scopes: list[tuple[Any, _DeferredScope]] = []
             if waiting_sensors and self.sink is not None and callable(getattr(self.sink, "scoped", None)):
@@ -544,7 +554,7 @@ class SessionRunner:
             self._begin_log(tick.t)
             failed = False
             try:
-                self._flush_block(self.engine.run_start(waiting))
+                self._flush_block(self.engine.run_start([*waiting, *deferred_links]))
             except BaseException:
                 failed = True
                 raise
@@ -565,6 +575,8 @@ class SessionRunner:
                         proxy.flush(real)
                 self._forward_frames()
             self._setup_port_proxies()
+            if self._deferred_peers:
+                self._start_deferred_peers()
             self._attach(tick, waiting)
             if self._stop:
                 return
@@ -597,6 +609,7 @@ class SessionRunner:
         self._port_proxy_owners = {}
         claims = list(self._push_port_claims)
         self._push_port_claims = []
+        self._deferred_peers = []
         self._link_state = {}
         stopped_peers: list = []
 
@@ -1049,6 +1062,51 @@ class SessionRunner:
                     copied["host"] = published_host
             rewritten[name] = copied
         return PortMap(rewritten, missing=raw._missing)
+
+    def _sibling_ports_snapshot(self) -> MappingABC[str, MappingABC[str, Any]]:
+        """Collect a frozen snapshot of live post-proxy ports and non-suppressed reserved ports."""
+        live = self.ports
+        merged: dict[str, Any] = {}
+        for key, entry in live.items():
+            if not isinstance(entry, MappingABC):
+                continue
+            copied = dict(entry)
+            if key in self._proxied_ports and not copied.get("host"):
+                _, published_host = self._proxied_ports[key]
+                if published_host:
+                    copied["host"] = published_host
+            merged[key] = copied
+        suppressed = set(live._missing)
+        reserved: dict[str, dict[str, Any]] = {}
+        for source in (*self.components(), *self.peers):
+            res_fn = getattr(source, "reserved_ports", None)
+            if callable(res_fn) and isinstance(res := res_fn(), MappingABC):
+                for key, entry in res.items():
+                    if isinstance(entry, MappingABC):
+                        reserved[key] = dict(entry)
+        for key, entry in reserved.items():
+            if key not in merged and key not in suppressed:
+                merged[key] = entry
+        return _freeze_port_value(merged)
+
+    def _start_deferred_peers(self) -> None:
+        """Deliver live sibling ports to each pass-two peer, start it, and reconcile its fault proxies."""
+        while self._deferred_peers:
+            snapshot = self._sibling_ports_snapshot()
+            peer = self._deferred_peers.pop(0)
+            # Register before start() so teardown still calls idempotent stop() if start() fails partway through.
+            self.peers.insert(0, peer)
+            set_ports = getattr(peer, "set_peer_ports", None)
+            if callable(set_ports):
+                set_ports(snapshot)
+            try:
+                peer.start()
+            except RunError:
+                raise
+            except Exception as exc:
+                raise RunError(f"the {_peer_name(peer)} peer couldn't start: {exc}{self._peer_report()}") from exc
+            # Check and proxy any faultable ports published by the newly started pass-two peer.
+            self._setup_port_proxies()
 
     def roles(self) -> dict[str, list]:
         """Each role's components, by role, each list in the order its components run."""
@@ -1511,6 +1569,12 @@ class SessionRunner:
         elif not self._ended:
             self._ended = True  # torn down: a later close() or step() is a no-op
             self._teardown(suppress_errors=suppress_sink_errors)
+
+
+def _freeze_port_value(value: Any) -> Any:
+    if isinstance(value, MappingABC):
+        return MappingProxyType({k: _freeze_port_value(v) for k, v in value.items()})
+    return tuple(_freeze_port_value(v) for v in value) if isinstance(value, (list, tuple)) else value
 
 
 Loop = SessionRunner

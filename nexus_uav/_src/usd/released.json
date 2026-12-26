@@ -1,5 +1,37 @@
 {
   "NexusActuatorRoleAPI": {},
+  "NexusAppContainerAPI": {
+    "nexus:command": {
+      "fallback": "[]",
+      "type": "string[]",
+      "units": "none"
+    },
+    "nexus:env": {
+      "fallback": "[]",
+      "type": "string[]",
+      "units": "none"
+    },
+    "nexus:image": {
+      "fallback": "",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:mountRunDir": {
+      "fallback": "True",
+      "type": "bool",
+      "units": "none"
+    },
+    "nexus:network": {
+      "fallback": "host",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:platform": {
+      "fallback": "",
+      "type": "string",
+      "units": "none"
+    }
+  },
   "NexusBaroAPI": {
     "nexus:noise": {
       "fallback": "0.02",

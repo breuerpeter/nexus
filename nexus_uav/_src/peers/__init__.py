@@ -17,10 +17,12 @@ script opens on PX4's offboard link, reads its address from the run's port map, 
 
 Each peer lives in one folder, ``peers/<name>/``, with everything that belongs to its process.
 Its host-side modules sit at the top of the folder, and its container build context, when it builds
-an image, sits in ``image/``, which the image tag hashes. Peers with external binaries, checkouts, or
+an image, sits in ``image/``, which the image tag hashes. Peers with fixed external binaries, checkouts, or
 images pin what they run in ``pin.ref`` at the top of their folder and offer ``prepare()`` for cold
-setup outside a run's budget (CI before a flight or a test, or a machine's first setup), while
-pure-Python in-process peers such as :mod:`.serial_bridge` need neither. Every peer's files live under a folder named for
+setup outside a run's budget (CI before a flight or a test, or a machine's first setup). User-image
+peers such as :mod:`.app_container` ship no default ``pin.ref`` and accept an explicit image or
+``Dockerfile`` directory in ``prepare(ref)``, while pure-Python in-process peers such as
+:mod:`.serial_bridge` need neither. Every peer's files live under a folder named for
 the peer in the run's folder, its console as ``console.log`` there, and what a peer keeps across runs, a tree
 it built, a shader cache or the store a real device keeps across a reboot, lives under ``<name>/`` in the cache root,
 so CI caches a peer's box by that one rule. A peer with such a store starts from it, unless the run starts clean,
@@ -31,7 +33,7 @@ peer's pin the same way, :mod:`.instance`, which claims the instance a run numbe
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) peer, container or native host, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
-the host companion, :mod:`.companion`, and the pure-Python serial bridge, :mod:`.serial_bridge`.
+the host companion, :mod:`.companion`, the pure-Python serial bridge, :mod:`.serial_bridge`, and the generic app container peer, :mod:`.app_container`.
 """
 
 from __future__ import annotations
@@ -88,7 +90,11 @@ class Peer(Protocol):
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
     names or overlapping endpoints across declared peers, required peers, and components before any peer
-    starts.
+    starts. Optional ``set_peer_ports(ports)`` opts a declared peer into second-pass startup: pass-one
+    peers start at build, components connect and fault proxies bind, and then the run delivers a frozen
+    snapshot of live post-proxy and non-suppressed reserved sibling ports to ``set_peer_ports(ports)``
+    before calling ``start()``. Setting ``unique_per_run = True`` rejects duplicate declarations of the
+    same peer kind on one vehicle before any peer starts.
 
     A peer class constructs itself from USD via :meth:`from_usd`, which receives a frozen
     :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,

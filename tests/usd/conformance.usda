@@ -38,6 +38,12 @@ def Xform "Vehicle"
     {
     }
 
+    def Scope "AppContainer" (
+        prepend apiSchemas = ["NexusAppContainerAPI"]
+    )
+    {
+    }
+
     def Xform "body" (
         prepend apiSchemas = ["NexusDragAPI"]
     )

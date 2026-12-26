@@ -103,6 +103,7 @@ NexusPx4SitlAPI = "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"
 NexusXrceAgentAPI = "nexus_uav._src.peers.xrce_agent.runner:XrceAgent"
 NexusCompanionAPI = "nexus_uav._src.peers.companion.runner:Companion"
 NexusSerialBridgeAPI = "nexus_uav._src.peers.serial_bridge.runner:SerialBridge"
+NexusAppContainerAPI = "nexus_uav._src.peers.app_container.runner:AppContainerPeer"
 ovrtx = "nexus_uav._src.vehicle.sensors.rtx.stage:RenderStage"
 
 # Recording sinks discovered lazily by name; a project beside nexus declares its own sinks in the same group.
