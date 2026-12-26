@@ -38,15 +38,27 @@ def register_plugins() -> None:
     Plug.Registry().RegisterPlugins(paths)
 
 
+def peer_schemas() -> dict[str, tuple[str, str]]:
+    """Each peer schema a registered plugin defines, by its identifier, to ``(nexusPeer, plugin_name)``.
+
+    OpenUSD reads both fields from each plugin's ``plugInfo.json``, so the call imports no peer's class.
+    """
+    from pxr import Plug
+
+    return {
+        info["schemaIdentifier"]: (info["nexusPeer"], plugin.name)
+        for plugin in Plug.Registry().GetAllPlugins()
+        for info in (plugin.metadata.get("Types") or {}).values()
+        if "nexusPeer" in info
+    }
+
+
 def peer_names() -> dict[str, str]:
     """Each peer schema a registered plugin defines, by its identifier, to the name of its peer: the `nexusPeer`
     its type states in `plugInfo.json`, as `px4_sitl` for `NexusPx4SitlAPI`. OpenUSD reads it from the plugin, so
     the call imports no peer's class.
     """
-    from pxr import Plug
-
-    types = [info for plugin in Plug.Registry().GetAllPlugins() for info in plugin.metadata.get("Types", {}).values()]
-    return {info["schemaIdentifier"]: info["nexusPeer"] for info in types if "nexusPeer" in info}
+    return {schema: peer for schema, (peer, _) in peer_schemas().items()}
 
 
 def schema_names() -> tuple[str, ...]:
