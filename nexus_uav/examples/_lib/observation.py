@@ -1,8 +1,6 @@
-"""The single source of truth for the goal-relative observation: *one* implementation of
-observation from state, reused by the `nexus-rl` training task, the trained-policy deploy
-controller, and the Proportional Integral Derivative (PID) and design-opt examples, so the observation
-the policy trains on is **the same, bit for bit,** as the one it gets at deploy, the prerequisite for a
-bit-for-bit equal Isaac-Lab↔Loop rollout.
+"""The observation from state: shared math reused by the `nexus-rl` training task, the trained-policy
+deploy controller, and the Proportional Integral Derivative (PID) and design-opt examples, keeping
+training and deploy aligned within float32 rounding.
 
 The Isaac-Lab `Isaac-Quadcopter-Direct-v0` observation, in order:
 
@@ -12,12 +10,12 @@ The Isaac-Lab `Isaac-Quadcopter-Direct-v0` observation, in order:
     obs[9:12] = desired_pos_b         goal position relative to the body, body frame  [m]
 
 All four are ``R(q)^T · <world quantity>``, over the **native-Newton xyzw** quaternion order that the
-state reads commit to. Two implementations of the same math live here on purpose, parity-tested
+state reads commit to. Three implementations of the same math live here on purpose, parity-tested
 against each other in tests/examples:
 
-* :func:`observation_from_state`, torch, batched: the training path, plus its numpy convenience
-  :func:`build_observation`, the deploy path. The torch import is lazy so warp-only consumers, such
-  as the PID example, never pull it.
+* :func:`observation_from_state`, torch, batched: the training path (lazy torch import).
+* :func:`build_observation`, pure NumPy float32, single-env: the torch-free deploy path, parity-tested
+  against :func:`observation_from_state` within float32 precision.
 * :func:`observation_kernel` / :class:`WarpObservationSensor`, the device-native Warp twin: what
   lets the obs join a ``wp.Tape`` / Compute Unified Device Architecture (CUDA) graph, the
   differentiable and captured strategies.
@@ -78,12 +76,11 @@ def observation_from_state(
     prev_action=None,
 ):
     """Canonical observation builder, batched, torch. Shapes ``(..., 3)`` / ``(..., 4)`` ->
-    ``(..., 12)``. This is the one function both training and deploy call, the single source.
+    ``(..., 12)`` for training; torch-free deployment uses the parity-tested NumPy twin
+    :func:`build_observation`, so observation math changes must update both and keep parity tests green.
 
-    ``prev_action``, shape ``(..., 4)``: when given, the builder appends the last CTBR action ->
-    ``(..., 16)``, the trained-policy observation, :data:`POLICY_OBS_DIM`. The append is the single
-    source for both training, where the env passes its last applied action, and deploy, where the
-    controller passes its last emitted action, so the augmented obs can't drift between training and deployment.
+    ``prev_action``, shape ``(..., 4)``: when given, appends the last CTBR action -> ``(..., 16)``,
+    matching :data:`POLICY_OBS_DIM` and :func:`build_observation`.
     """
     import torch
 
@@ -112,21 +109,28 @@ def observation_from_state(
 def build_observation(
     pos_w, quat_xyzw, lin_vel_w, ang_vel_w, goal_w, gravity_dir_w=(0.0, 0.0, -1.0), prev_action=None
 ) -> np.ndarray:
-    """NumPy convenience over :func:`observation_from_state` for a single env: same math, for the
-    deploy path / tests. Returns a length-12 float32 array, or length-16 with ``prev_action``.
-    """
-    import torch
-
-    obs = observation_from_state(
-        torch.as_tensor(np.asarray(pos_w), dtype=torch.float32),
-        torch.as_tensor(np.asarray(quat_xyzw), dtype=torch.float32),
-        torch.as_tensor(np.asarray(lin_vel_w), dtype=torch.float32),
-        torch.as_tensor(np.asarray(ang_vel_w), dtype=torch.float32),
-        torch.as_tensor(np.asarray(goal_w), dtype=torch.float32),
-        gravity_dir_w,
-        prev_action=None if prev_action is None else torch.as_tensor(np.asarray(prev_action), dtype=torch.float32),
+    """Pure NumPy float32 twin of :func:`observation_from_state` for a single env, with no torch import."""
+    q = np.asarray(quat_xyzw, dtype=np.float32).reshape(4)
+    x, y, z, w = q / np.maximum(np.linalg.norm(q), np.float32(1e-12))
+    one, two = np.float32(1.0), np.float32(2.0)
+    rt = np.array(
+        [
+            [one - two * (y * y + z * z), two * (x * y + z * w), two * (x * z - y * w)],
+            [two * (x * y - z * w), one - two * (x * x + z * z), two * (y * z + x * w)],
+            [two * (x * z + y * w), two * (y * z - x * w), one - two * (x * x + y * y)],
+        ],
+        dtype=np.float32,
     )
-    return obs.cpu().numpy().astype(np.float32)
+    pos, goal = np.asarray(pos_w, dtype=np.float32).reshape(3), np.asarray(goal_w, dtype=np.float32).reshape(3)
+    parts = [
+        rt @ np.asarray(lin_vel_w, dtype=np.float32).reshape(3),
+        rt @ np.asarray(ang_vel_w, dtype=np.float32).reshape(3),
+        rt @ np.asarray(gravity_dir_w, dtype=np.float32).reshape(3),
+        rt @ (goal - pos),
+    ]
+    if prev_action is not None:
+        parts.append(np.asarray(prev_action, dtype=np.float32).reshape(-1))
+    return np.concatenate(parts).astype(np.float32, copy=False)
 
 
 def quat_wxyz_to_xyzw(q) -> tuple[float, float, float, float]:
