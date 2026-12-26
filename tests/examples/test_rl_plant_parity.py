@@ -204,3 +204,113 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
     assert float(pos_end[2] - pos_init[2]) > 0.10
     assert float(np.linalg.norm(lin_vel)) > 0.2
     assert float(np.linalg.norm(ang_vel)) > 0.1
+
+
+def test_goto_domain_randomization_and_privileged_critic(monkeypatch):
+    """Domain randomization samples per-env scales, wind, delay, and asymmetric critic observations."""
+    import gymnasium as gym
+    import nexus_rl  # noqa: F401
+    from isaaclab.app.sim_launcher import launch_simulation, validate_launch
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
+    from isaaclab_tasks.utils import load_cfg_from_registry
+    from nexus_rl.tasks.direct.goto.goto_env import DomainRandomizationCfg
+    from rsl_rl.runners import OnPolicyRunner
+
+    cfg = load_cfg_from_registry(TASK, "env_cfg_entry_point")
+    dr = cfg.domain_randomization
+    assert not dr.enabled and not dr.privileged_critic and cfg.state_space == 0
+    bad = (("thrust_scale_range", (0.0, 1.1)), ("drag_scale_range", (1.2, 0.8)), ("wind_force_range", (0.5, -0.5)), ("obs_pos_noise_std", -0.01), ("max_action_delay_steps", -1))  # fmt: skip
+    for k, v in bad:
+        with pytest.raises(ValueError):
+            DomainRandomizationCfg(**{k: v})
+    cfg.init_randomize, cfg.scene.num_envs, cfg.sim.device = False, 4, "cuda:0"
+    dr.enabled = dr.privileged_critic = True
+    dr.obs_pos_noise_std = dr.obs_vel_noise_std = dr.obs_ang_vel_noise_std = 0.05
+    dr.max_action_delay_steps = 2
+    launcher = {"headless": True, "device": "cuda:0", "enable_cameras": False}
+    validate_launch(cfg, launcher)
+    with launch_simulation(cfg, launcher):
+        env = gym.make(TASK, cfg=cfg, render_mode=None)
+        try:
+            u = env.unwrapped
+            assert u.single_observation_space["policy"].shape == (16,)
+            assert u.single_observation_space["critic"].shape == (23,)
+            obs, _ = env.reset()
+            pol, crit = obs["policy"], obs["critic"]
+            assert set(obs) == {"policy", "critic"} and pol.shape == (4, 16) and crit.shape == (4, 23)
+            assert torch.isfinite(pol).all() and torch.isfinite(crit).all()
+            assert not torch.allclose(pol[:, :6], crit[:, :6]) and not torch.allclose(pol[:, 9:12], crit[:, 9:12])
+            torch.testing.assert_close(pol[:, 6:9], crit[:, 6:9], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(pol[:, 12:16], crit[:, 12:16], atol=0.0, rtol=0.0)
+            means = [t.mean(1, keepdim=True) for t in u._scale_views]
+            torch.testing.assert_close(crit[:, 16:22], torch.cat([*means, u._wind_force], dim=-1), atol=1e-6, rtol=0.0)
+            torch.testing.assert_close(crit[:, 22], u._env_delay.float() / 2.0, atol=1e-6, rtol=0.0)
+            assert not torch.allclose(crit[:, 16], torch.ones(4, device=u.device))
+            assert torch.all(u._wind_force[:, 2] == 0.0) and torch.any(u._wind_force[:, :2] != 0.0)
+            assert torch.all((crit[:, 16] >= 0.85) & (crit[:, 16] <= 1.15))
+            # Partial reset re-samples env 1 only and preserves untouched envs.
+            before_priv = crit[:, 16:22].clone()
+            u._reset_idx(torch.tensor([1], dtype=torch.int32, device=u.device))
+            after_priv = torch.cat([*[t.mean(1, keepdim=True) for t in u._scale_views], u._wind_force], dim=-1)
+            assert not torch.allclose(after_priv[1], before_priv[1])
+            torch.testing.assert_close(after_priv[[0, 2, 3]], before_priv[[0, 2, 3]], atol=0.0, rtol=0.0)
+            # Controlled wind acceleration (env 0 +6 N +x against env 1 zero wind, equal delay=0) and ring delay.
+            u._chain.reset_env_scales()
+            u._wind_force.zero_()
+            u._wind_force[0, 0] = 6.0
+            u._env_delay[:] = torch.tensor([0, 0, 1, 2], dtype=torch.long, device=u.device)
+            u._action_ring.zero_()
+            u._ring_ptr.zero_()
+            a0, a1, a2 = (torch.full((4, 4), v, device=u.device) for v in (0.25, 0.50, 0.75))
+            z = torch.zeros(4, device=u.device)
+            for act, checks in ((a0, [(0, a0[0]), (2, z)]), (a1, [(2, a0[2]), (3, z)]), (a2, [(3, a0[3])])):
+                env.step(act)
+                for env_i, exp in checks:
+                    torch.testing.assert_close(u._held_action[env_i], exp)
+            vx = u._robot.data.root_lin_vel_w.torch[:, 0]
+            assert float(vx[0] - vx[1]) > 0.02, (vx[0].item(), vx[1].item())
+            agent_cfg = load_cfg_from_registry(TASK, "rsl_rl_cfg_entry_point")
+            agent_cfg.obs_groups = {"actor": ["policy"], "critic": ["critic"]}
+            vec = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+            acts = OnPolicyRunner(vec, agent_cfg.to_dict(), log_dir=None, device=u.device).alg.act(vec.get_observations())  # fmt: skip
+            assert acts.shape == (4, 4) and torch.isfinite(acts).all()
+        finally:
+            env.close()
+
+    # Mutating prev_action_obs=False and composing Quad's fixed action_delay_steps=1 with randomized extra delay.
+    qcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
+    qcfg.init_randomize, qcfg.scene.num_envs, qcfg.sim.device, qcfg.prev_action_obs = False, 2, "cuda:0", False
+    qcfg.domain_randomization.enabled = qcfg.domain_randomization.privileged_critic = True
+    qcfg.domain_randomization.max_action_delay_steps = 2
+    validate_launch(qcfg, launcher)
+    with launch_simulation(qcfg, launcher):
+        qenv = gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=qcfg, render_mode=None)
+        try:
+            qu = qenv.unwrapped
+            assert qu.single_observation_space["policy"].shape == (12,)
+            assert qu.single_observation_space["critic"].shape == (19,)
+            # Control extra-delay draws: reset yields delays [1+2, 1+0] = [3, 1], then partial reset of env 1 yields 1+1 = 2.
+            draws = iter(([2, 0], [1]))
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "randint", lambda lo, hi, size, device=None, **kw: torch.tensor(next(draws), dtype=torch.long, device=device))  # fmt: skip
+                qobs, _ = qenv.reset()
+                assert qobs["policy"].shape == (2, 12) and qobs["critic"].shape == (2, 19)
+                assert qu._env_delay.tolist() == [3, 1]
+                torch.testing.assert_close(qobs["critic"][:, 18], torch.tensor([1.0, 1.0 / 3.0], device=qu.device))
+                acts = [torch.full((2, 4), 0.1 * (i + 1), device=qu.device) for i in range(8)]
+                z2 = torch.zeros(4, device=qu.device)
+                # Steps 0..4 exercise delay 3 and ring wraparound (ring_len = 4).
+                expected_0_4 = ((z2, z2), (z2, acts[0][1]), (z2, acts[1][1]), (acts[0][0], acts[2][1]), (acts[1][0], acts[3][1]))  # fmt: skip
+                for step_i, (exp0, exp1) in enumerate(expected_0_4):
+                    qenv.step(acts[step_i])
+                    torch.testing.assert_close(qu._held_action[0], exp0)
+                    torch.testing.assert_close(qu._held_action[1], exp1)
+                # Partial reset of env 1 clears its ring and draws delay 2 while env 0 retains queued actions and delay 3.
+                qu._reset_idx(torch.tensor([1], dtype=torch.int32, device=qu.device))
+                assert qu._env_delay.tolist() == [3, 2]
+                for step_i, (exp0, exp1) in zip((5, 6, 7), ((acts[2][0], z2), (acts[3][0], z2), (acts[4][0], acts[5][1])), strict=True):  # fmt: skip
+                    qenv.step(acts[step_i])
+                    torch.testing.assert_close(qu._held_action[0], exp0)
+                    torch.testing.assert_close(qu._held_action[1], exp1)
+        finally:
+            qenv.close()
