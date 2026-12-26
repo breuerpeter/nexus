@@ -190,6 +190,13 @@ def _stamp_estimate_time(src_time: wp.array(dtype=wp.float64), dst_time: wp.arra
     dst_time[wp.tid()] = src_time[0]
 
 
+@wp.kernel
+def _stamp_estimate_time_rows(
+    env_ids: wp.array(dtype=wp.int32), src_time: wp.array(dtype=wp.float64), dst_time: wp.array(dtype=wp.float64)
+):
+    dst_time[env_ids[wp.tid()]] = src_time[0]
+
+
 class TimedGroundTruthEstimator(GroundTruthEstimator):
     """Passthrough estimator publishing a paired ``estimate_time`` freshness signal for fault watchdogs."""
 
@@ -201,13 +208,34 @@ class TimedGroundTruthEstimator(GroundTruthEstimator):
 
     def on_reset(self, env_ids=None) -> None:
         super().on_reset(env_ids)
-        if self.time.buffer is not None and self.estimate_time.buffer is not None:
+        if self.time.buffer is None or self.estimate_time.buffer is None:
+            return
+        dev = self.estimate_time.buffer.device
+        if env_ids is None:
             wp.launch(
                 _stamp_estimate_time,
                 dim=self.num_envs,
                 inputs=(self.time.buffer,),
                 outputs=(self.estimate_time.buffer,),
-                device=self.estimate_time.buffer.device,
+                device=dev,
+            )
+            return
+        if isinstance(env_ids, wp.array):
+            ids = (
+                env_ids
+                if env_ids.dtype == wp.int32 and env_ids.device == dev
+                else wp.array(env_ids.numpy().astype(np.int32), dtype=wp.int32, device=dev)
+            )
+        else:
+            raw = env_ids.detach().cpu().numpy() if hasattr(env_ids, "detach") else env_ids
+            ids = wp.array(np.atleast_1d(np.asarray(raw, dtype=np.int32)), dtype=wp.int32, device=dev)
+        if len(ids) > 0:
+            wp.launch(
+                _stamp_estimate_time_rows,
+                dim=len(ids),
+                inputs=(ids, self.time.buffer),
+                outputs=(self.estimate_time.buffer,),
+                device=dev,
             )
 
     def stages(self) -> list[nx.Stage]:
@@ -435,10 +463,33 @@ def _build_argparser() -> argparse.ArgumentParser:
 
 
 def _land_after_tour(sim: Any, op: Any, tour_progress: dict[str, Any], *, timeout_s: float = LAND_TIMEOUT_S) -> bool:
-    """Land from Hold after a tour while preserving external PX4 recovery modes such as RTL or Land."""
+    """Land from Hold after a tour while preserving external PX4 recovery modes and bounding clock stalls."""
     if op.mode() not in ("RTL", "Land"):
         op.land()
-    sim.wait_until(lambda: op.landed_state() == "ON_GROUND", sim_timeout=timeout_s)
+    last_t: float | None = None
+    stalled_polls = 0
+    max_stalled_polls = max(1, int(timeout_s / POLICY_DT))
+    stalled = False
+
+    def _landed_or_stalled() -> bool:
+        nonlocal last_t, stalled_polls, stalled
+        if op.landed_state() == "ON_GROUND":
+            return True
+        cur_t = getattr(sim, "time", None)
+        if cur_t is not None:
+            t_val = float(cur_t)
+            if last_t is not None and t_val <= last_t:
+                stalled_polls += 1
+                if stalled_polls >= max_stalled_polls:
+                    stalled = True
+                    return True
+            else:
+                last_t, stalled_polls = t_val, 0
+        return False
+
+    sim.wait_until(_landed_or_stalled, sim_timeout=timeout_s)
+    if stalled:
+        raise RuntimeError(f"simulation clock stalled while waiting to land (mode={op.mode()!r})")
     return tour_progress.get("safety_breach") is None
 
 

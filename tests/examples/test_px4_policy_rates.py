@@ -1794,35 +1794,56 @@ def test_safety_guard_edge_cases_slew_prev_action_phase_boundary_stalled_clock_a
     # Step 0 prestream (0.0) -> active step 0 clamped to 0.4 rad/s (a1=0.1) -> active step 1 receives prev_action[1]==0.1.
     assert seen_prev[2][1] == pytest.approx(0.1, abs=1e-6)
 
-    # 2. Shortened phase-boundary step (24 ms prestream, 50 ms limit) uses elapsed sim time, not nominal policy_dt sum.
+    # 2. Shortened phase-boundary step (24 ms prestream, 50 ms limit) and float-rounding boundary (1.02 - 1.0 == 0.02).
     g_bound = PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.05))
     for t_s in (0.0, 0.02, 0.024, 0.044):
         assert g_bound.check(_pose(ts=0.0), (0.0, 0.0, 0.0, 0.5), sim_time_s=t_s, dt_s=0.02)[1] is None
     assert g_bound.check(_pose(ts=0.0), (0.0, 0.0, 0.0, 0.5), sim_time_s=0.052, dt_s=0.02)[1].reason == "stale_estimate"  # type: ignore[union-attr]
+    g_eps = PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.02))
+    assert g_eps.check(_pose(ts=1.0), (0.0, 0.0, 0.0, 0.5), sim_time_s=1.02, dt_s=0.02)[1] is None
+    assert g_eps.check(_pose(ts=1.0), (0.0, 0.0, 0.0, 0.5), sim_time_s=1.021, dt_s=0.02)[1].reason == "stale_estimate"  # type: ignore[union-attr]
 
-    # 3. Stalled sim clock inside fly_policy_offboard exits _advance_step and trips stale_estimate -> Hold.
+    # 3. Stalled sim clock trips stale_estimate even with advancing estimate.time, and raises without a guard.
     class _StallingSim(_FakeSim):
+        def __init__(self, pose: _PoseSnapshot, *, advance_ts: bool = False) -> None:
+            super().__init__(pose, tick_dt=0.02)
+            self._advance_ts = advance_ts
+
         def step(self) -> bool:
             self.steps += 1
             if self.steps == 1:
                 self.time = 0.02
+            if self._advance_ts:
+                self._pose = _pose(ts=float(self.steps) * 0.02)
             return True  # time freezes at 0.02 from step 2 onward
 
-    c_stall = _FakeClient(initial_mode="Hold", confirm_after=0)
-    r_stall = fly_policy_offboard(
-        _StallingSim(_level_pose(), tick_dt=0.02),
-        c_stall,
-        CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32)),
-        (0.0, 0.0, 2.0),
-        duration_s=0.2,
-        policy_dt=0.02,
-        prestream_s=0.02,
-        safety_guard=PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.05)),
-    )
-    assert r_stall.safety_breach is not None and r_stall.safety_breach.reason == "stale_estimate"
-    assert c_stall.mode() == "Hold" and c_stall.events[-2:] == [("stop", None), ("mode", "Hold")]
+    for advance_ts in (False, True):
+        c_stall = _FakeClient(initial_mode="Hold", confirm_after=0)
+        r_stall = fly_policy_offboard(
+            _StallingSim(_pose(ts=0.0) if advance_ts else _level_pose(), advance_ts=advance_ts),
+            c_stall,
+            CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32)),
+            (0.0, 0.0, 2.0),
+            duration_s=0.2,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            safety_guard=PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.05)),
+        )
+        assert r_stall.safety_breach is not None and r_stall.safety_breach.reason == "stale_estimate"
+        assert c_stall.mode() == "Hold" and c_stall.events[-2:] == [("stop", None), ("mode", "Hold")]
+    with pytest.raises(RuntimeError, match="clock stalled"):
+        fly_policy_offboard(
+            _StallingSim(_level_pose()),
+            _FakeClient(initial_mode="Hold", confirm_after=0),
+            CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32)),
+            (0.0, 0.0, 2.0),
+            duration_s=0.2,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            offboard_timeout_s=0.06,
+        )
 
-    # 4. Exception cleanup stops resending commands[-1] immediately when vehicle breaches geofence during Hold wait.
+    # 4. Exception cleanup routes breach through Hold (even with exit_mode="Position") and avoids false stall at same t.
     sim_clean = _FakeSim(_level_pose(), tick_dt=0.02)
     calls = 0
 
@@ -1845,9 +1866,56 @@ def test_safety_guard_edge_cases_slew_prev_action_phase_boundary_stalled_clock_a
             duration_s=0.06,
             policy_dt=0.02,
             prestream_s=0.02,
+            offboard_timeout_s=0.06,
+            exit_mode="Position",
             safety_guard=g_clean,
         )
     assert g_clean.breach is not None and g_clean.breach.reason == "geofence"
-    hold_idx = c_clean.events.index(("mode", "Hold"))
-    assert [ev for ev in c_clean.events[hold_idx + 1 :] if ev[0] == "rates"] == []
-    assert c_clean.events[-1] == ("stop", None)
+    pos_idx = c_clean.events.index(("mode", "Position"))
+    assert [ev for ev in c_clean.events[pos_idx + 1 :] if ev[0] == "rates"] == []
+    assert c_clean.events[-2:] == [("stop", None), ("mode", "Hold")]
+
+    # First cleanup check at same sim.time passes dt_s=0 so max_estimate_age_s < policy_dt doesn't false-trip.
+    calls_ok = 0
+
+    def _fail_clean_state(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls_ok
+        calls_ok += 1
+        if calls_ok == 2:
+            raise RuntimeError("transient inference error")
+        return np.array([0.0, 0.1, 0.0, 0.0], dtype=np.float32)
+
+    c_ok = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=1)
+    g_ok = PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.01))
+    with pytest.raises(RuntimeError, match="transient inference error"):
+        fly_policy_offboard(
+            _FakeSim(_level_pose(), tick_dt=0.02),
+            c_ok,
+            CtbrPolicyOffboard(_fail_clean_state),
+            (0.0, 0.0, 2.0),
+            duration_s=0.04,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            safety_guard=g_ok,
+        )
+    assert g_ok.breach is None and c_ok.mode() == "Hold"
+
+    # 5. Non-clamping guard preserves float64 commands without float32-rounding prev_action drift.
+    seen_unclamped: list[np.ndarray] = []
+
+    def _echo_017(obs: np.ndarray) -> np.ndarray:
+        seen_unclamped.append(obs[12:16].copy())
+        return np.array([0.0, 0.17, 0.0, 0.0], dtype=np.float32)
+
+    g_noop = PolicySafetyGuard(SafetyGuardConfig())
+    fly_policy_offboard(
+        _FakeSim(_level_pose(), tick_dt=0.02),
+        _FakeClient(initial_mode="Hold", confirm_after=0),
+        CtbrPolicyOffboard(_echo_017, omega_max=6.0),
+        (0.0, 0.0, 2.0),
+        duration_s=0.04,
+        policy_dt=0.02,
+        prestream_s=0.0,
+        safety_guard=g_noop,
+    )
+    assert g_noop.slew_clamps == 0 and seen_unclamped[1][1] == np.float32(0.17)

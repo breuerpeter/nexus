@@ -519,6 +519,34 @@ def test_fly_waypoint_tour_records_safety_breach_and_commands_hold() -> None:
     assert op_rtl.land_called is False
     assert pf._land_after_tour(_NoopSim(), op_hold, {"safety_breach": None}) is True and op_hold.land_called is True
 
+    # _land_after_tour exits with RuntimeError instead of hanging when sim.time stalls while airborne.
+    class _AirborneOp(_LandOp):
+        def landed_state(self) -> str:
+            return "IN_AIR"
+
+    class _StalledWaitSim:
+        time = 1.0
+
+        def wait_until(self, cond, sim_timeout: float) -> None:
+            for _ in range(100):
+                if cond():
+                    return
+            raise AssertionError("wait_until never exited on stalled clock")
+
+    with pytest.raises(RuntimeError, match="clock stalled"):
+        pf._land_after_tour(_StalledWaitSim(), _AirborneOp("Hold"), {"safety_breach": None}, timeout_s=0.1)
+
+    # TimedGroundTruthEstimator.on_reset([0]) updates only slot 0's estimate_time, leaving slot 1 intact.
+    import warp as wp
+
+    est2 = pf.TimedGroundTruthEstimator(num_envs=2)
+    est2.pose.buffer = wp.zeros(2, dtype=est2.pose.type, device="cpu")
+    est2.estimate.buffer = wp.zeros(2, dtype=est2.estimate.type, device="cpu")
+    est2.time.buffer = wp.array([5.0], dtype=wp.float64, device="cpu")
+    est2.estimate_time.buffer = wp.array([1.0, 2.0], dtype=wp.float64, device="cpu")
+    est2.on_reset([0])
+    np.testing.assert_allclose(est2.estimate_time.buffer.numpy(), [5.0, 2.0])
+
 
 @pytest.mark.usefixtures("warp_cpu")
 def test_timed_estimator_fault_off_trips_stale_estimate_in_real_sim(tmp_path: Path) -> None:

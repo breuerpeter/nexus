@@ -76,12 +76,11 @@ def observation_from_state(
     prev_action=None,
 ):
     """Canonical observation builder, batched, torch. Shapes ``(..., 3)`` / ``(..., 4)`` ->
-    ``(..., 12)``. This is the one function both training and deploy call, the single source.
+    ``(..., 12)`` for training; torch-free deployment uses the parity-tested NumPy twin
+    :func:`build_observation`, so observation math changes must update both and keep parity tests green.
 
-    ``prev_action``, shape ``(..., 4)``: when given, the builder appends the last CTBR action ->
-    ``(..., 16)``, the trained-policy observation, :data:`POLICY_OBS_DIM`. The append is the single
-    source for both training, where the env passes its last applied action, and deploy, where the
-    controller passes its last emitted action, so the augmented obs can't drift between training and deployment.
+    ``prev_action``, shape ``(..., 4)``: when given, appends the last CTBR action -> ``(..., 16)``,
+    matching :data:`POLICY_OBS_DIM` and :func:`build_observation`.
     """
     import torch
 

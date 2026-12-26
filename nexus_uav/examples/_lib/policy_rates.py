@@ -32,6 +32,7 @@ _LOGGER = logging.getLogger("nexus")
 DEFAULT_OMEGA_MAX = 6.0  # rad/s, matching QuadcopterNewtonEnvCfg.omega_max
 DEFAULT_THRUST_TO_WEIGHT = 1.9  # matching QuadcopterNewtonEnvCfg.thrust_to_weight
 DEFAULT_HOVER_THRUST = 0.5  # normalized PX4 hover collective (MPC_THR_HOVER)
+_TIME_EPS = 1e-9  # float64 rounding tolerance for sim-time age and stall comparisons
 # Friendly PX4 mode names matching OffboardClient's mode table.
 _KNOWN_MODES = frozenset(
     {"Manual", "Altitude", "Position", "Stabilized", "Offboard", "Hold", "Takeoff", "Mission", "RTL", "Land"}
@@ -264,7 +265,7 @@ class PolicySafetyGuard:
         self.slew_clamps: int = 0
         self._last_cmd: tuple[float, float, float, float] | None = None
         self._last_cmd_t = self._last_sim_t = self._last_est_t = self._last_adv_t = None
-        self._stalled_dt: float = 0.0
+        self._clock_stalled_dt: float = 0.0
 
     def record_breach(self, reason: str, detail: str, *, sim_time_s: float) -> SafetyBreach:
         """Latch and return the first breach on this guard."""
@@ -281,37 +282,35 @@ class PolicySafetyGuard:
         if limit is None:
             return None
         clock_stalled = self._last_sim_t is not None and now_s <= self._last_sim_t
+        if clock_stalled:
+            self._clock_stalled_dt += step_dt
+            if self._clock_stalled_dt > limit + _TIME_EPS:
+                return self.record_breach(
+                    "stale_estimate", f"clock stalled {self._clock_stalled_dt:.3f}s", sim_time_s=now_s
+                )
+        else:
+            self._clock_stalled_dt = 0.0
         raw_ts = (
             estimate_time_s
             if estimate_time_s is not None
             else getattr(estimate, "time", getattr(estimate, "timestamp", None))
         )
-        if raw_ts is not None:
-            try:
-                est_ts = _as_finite_float("estimate_time_s", raw_ts)
-            except ValueError as exc:
-                return self.record_breach("non_finite", str(exc), sim_time_s=now_s)
-            if now_s - est_ts > limit:
-                return self.record_breach("stale_estimate", f"estimate age {now_s - est_ts:.3f}s", sim_time_s=now_s)
-            if self._last_est_t is None or est_ts > self._last_est_t:
-                self._last_est_t, self._last_adv_t, self._stalled_dt = est_ts, now_s, 0.0
-                return None
-            if clock_stalled:
-                self._stalled_dt += step_dt
-            assert self._last_adv_t is not None
-            stalled = max(0.0, now_s - self._last_adv_t) + self._stalled_dt
-            return (
-                self.record_breach("stale_estimate", f"timestamp stalled {stalled:.3f}s", sim_time_s=now_s)
-                if stalled > limit
-                else None
-            )
-        if not clock_stalled:
-            self._stalled_dt = 0.0
+        if raw_ts is None:
             return None
-        self._stalled_dt += step_dt
+        try:
+            est_ts = _as_finite_float("estimate_time_s", raw_ts)
+        except ValueError as exc:
+            return self.record_breach("non_finite", str(exc), sim_time_s=now_s)
+        if now_s - est_ts > limit + _TIME_EPS:
+            return self.record_breach("stale_estimate", f"estimate age {now_s - est_ts:.3f}s", sim_time_s=now_s)
+        if self._last_est_t is None or est_ts > self._last_est_t:
+            self._last_est_t, self._last_adv_t = est_ts, now_s
+            return None
+        assert self._last_adv_t is not None
+        stalled = max(0.0, now_s - self._last_adv_t) + self._clock_stalled_dt
         return (
-            self.record_breach("stale_estimate", f"clock stalled {self._stalled_dt:.3f}s", sim_time_s=now_s)
-            if self._stalled_dt > limit
+            self.record_breach("stale_estimate", f"timestamp stalled {stalled:.3f}s", sim_time_s=now_s)
+            if stalled > limit + _TIME_EPS
             else None
         )
 
@@ -367,10 +366,13 @@ class PolicySafetyGuard:
             return (None, self.breach)
         try:
             now_s = _as_finite_float("sim_time_s", sim_time_s)
-            arr = _as_finite_vec("command", command, ACTION_DIM).astype(np.float64)
-        except ValueError as exc:
+            raw_vals = tuple(command)
+            if len(raw_vals) != ACTION_DIM:
+                raise ValueError(f"command must have {ACTION_DIM} elements, got {len(raw_vals)}")
+            vals = tuple(_as_finite_float("command", v) for v in raw_vals)
+        except (TypeError, ValueError) as exc:
             return (None, self.record_breach("non_finite", str(exc), sim_time_s=sim_time_s))
-        proposed = (float(arr[0]), float(arr[1]), float(arr[2]), max(0.0, min(1.0, float(arr[3]))))
+        proposed = (vals[0], vals[1], vals[2], max(0.0, min(1.0, vals[3])))
         safe = proposed
         if self._last_cmd is not None:
             dt = (
@@ -865,8 +867,22 @@ def fly_policy_offboard(
     sim_ended = False
     rates_stopped = False
     safety_breach: SafetyBreach | None = None
+    clock_stalled_s = 0.0
     goal_fn = goal_w if callable(goal_w) else None
     last_goal: Sequence[float] | np.ndarray | None = None if goal_fn is not None else goal_w
+
+    def _step_clock(target_t: float) -> bool:
+        nonlocal clock_stalled_s
+        before_t = float(sim.time)
+        if not _advance_step(sim, target_t):
+            return False
+        if float(sim.time) <= before_t:
+            clock_stalled_s += dt
+            if clock_stalled_s >= timeout - _TIME_EPS:
+                raise RuntimeError(f"simulation clock stalled at t={before_t:.3f}s for {clock_stalled_s:.3f}s")
+        else:
+            clock_stalled_s = 0.0
+        return True
 
     def _read_estimate_time() -> Any:
         if not has_est_time:
@@ -934,12 +950,13 @@ def fly_policy_offboard(
                 return False
             raise
         raw_cmd = capture.rates if capture.rates is not None else proposed
+        clamps_before = safety_guard.slew_clamps
         safe_cmd, breach = safety_guard.filter_command(raw_cmd, sim_time_s=now_t)
         if breach is not None or safe_cmd is None:
             assert breach is not None
             _trigger_breach(breach)
             return False
-        if safe_cmd != raw_cmd:
+        if safety_guard.slew_clamps > clamps_before:
             sync = getattr(driver, "sync_applied_rates", None)
             if callable(sync):
                 sync(safe_cmd, raw_cmd)
@@ -969,7 +986,7 @@ def fly_policy_offboard(
             est = sim.read(path)
             if not _step_guarded(est):
                 return OffboardFlightResult(commands, safety_breach=safety_breach)
-            if not _advance_step(sim, min(deadline, pre_end)):
+            if not _step_clock(min(deadline, pre_end)):
                 sim_ended = True
                 if expected_initial_mode is not None and client.mode() != expected_initial_mode:
                     mode_lost = True
@@ -1008,7 +1025,7 @@ def fly_policy_offboard(
                 if not _step_guarded(est):
                     return OffboardFlightResult(commands, safety_breach=safety_breach)
                 target_t = min(deadline, wait_start + timeout)
-                if not _advance_step(sim, target_t):
+                if not _step_clock(target_t):
                     sim_ended = True
                     live_mode = client.mode()
                     if live_mode not in (initial_mode, "Offboard"):
@@ -1031,7 +1048,7 @@ def fly_policy_offboard(
             elapsed = max(0.0, float(sim.time) - flight_start)
             if not _step_guarded(est, elapsed):
                 return OffboardFlightResult(commands, safety_breach=safety_breach)
-            if not _advance_step(sim, min(deadline, flight_end)):
+            if not _step_clock(min(deadline, flight_end)):
                 sim_ended = True
                 break
             deadline = _next_deadline(flight_start, float(sim.time), dt)
@@ -1068,7 +1085,7 @@ def fly_policy_offboard(
                     if not _step_guarded(est, hold_last=True):
                         return OffboardFlightResult(commands, safety_breach=safety_breach)
                     target_t = min(deadline, exit_start + timeout)
-                    if not _advance_step(sim, target_t):
+                    if not _step_clock(target_t):
                         sim_ended = True
                         live_mode = client.mode()
                         if live_mode not in ("Offboard", exit_mode):
@@ -1110,12 +1127,13 @@ def fly_policy_offboard(
                         cleanup_start = float(sim.time)
                         deadline = cleanup_start + dt
                         cleanup_stalled = 0.0
+                        cleanup_stepped = False
                         try:
                             while not _mode_settled(client, handoff_mode):
                                 if client.mode() not in ("Offboard", initial_mode, handoff_mode):
                                     _cancel_mode(client)
                                     break
-                                if max(0.0, float(sim.time) - cleanup_start) + cleanup_stalled >= timeout - 1e-9:
+                                if max(0.0, float(sim.time) - cleanup_start) + cleanup_stalled >= timeout - _TIME_EPS:
                                     _cancel_mode(client)
                                     break
                                 if safety_guard is not None:
@@ -1123,16 +1141,11 @@ def fly_policy_offboard(
                                     c_br = safety_guard.check_state(
                                         c_est,
                                         sim_time_s=float(sim.time),
-                                        dt_s=dt,
+                                        dt_s=dt if cleanup_stepped else 0.0,
                                         estimate_time_s=_read_estimate_time(),
                                     )
                                     if c_br is not None:
-                                        _LOGGER.warning(
-                                            f"[policy_safety_guard] cleanup breach={c_br.reason} at "
-                                            f"t={c_br.sim_time_s:.3f}s ({c_br.detail}); stopping Offboard stream"
-                                        )
-                                        client.stop_body_rates()
-                                        rates_stopped = True
+                                        _trigger_breach(c_br)
                                         break
                                 if commands:
                                     rr, pr, yr, thr = commands[-1]
@@ -1141,6 +1154,7 @@ def fly_policy_offboard(
                                 target_t = min(deadline, cleanup_start + timeout)
                                 if not _advance_step(sim, target_t):
                                     break
+                                cleanup_stepped = True
                                 if float(sim.time) <= before_t:
                                     cleanup_stalled += dt
                                 deadline = _next_deadline(cleanup_start, float(sim.time), dt)
