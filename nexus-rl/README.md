@@ -152,11 +152,11 @@ uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.p
 - **Teacher-student `DAgger` distillation**: `nexus_rl.dagger` implements pure PyTorch Dataset
   Aggregation and policy export without Isaac Lab. `scripts/rsl_rl/dagger.py` distills a trained
   `rsl_rl` teacher checkpoint from the same task into `exported/policy.pt` and Open Neural Network
-  Exchange (ONNX) `exported/policy.onnx`. Policies from 16-D `GoTo` tasks or from
-  `Nexus-Quad-Forest-Direct-v0 --no_depth` load directly in `CtbrPolicyOffboard.from_onnx` and
-  `TrainedPolicyController`. Default `Nexus-Quad-Forest-Direct-v0` exports a 400-D depth student
-  that runs in `TorchScript` and ONNX Runtime, while the 12-D or 16-D `CtbrPolicyOffboard` driver
-  rejects it.
+  Exchange (ONNX) `exported/policy.onnx`. Policies from 16-D `GoTo` tasks load directly in
+  `CtbrPolicyOffboard.from_onnx` and `TrainedPolicyController`. Passing `--student_obs_dim 16` on
+  `Nexus-Quad-Forest-Direct-v0` feeds the teacher its full 400-D depth view while training a 16-D
+  kinematic student for those loaders. Default `Nexus-Quad-Forest-Direct-v0` exports a 400-D depth
+  student for `TorchScript` and ONNX Runtime, which 12-D or 16-D `CtbrPolicyOffboard` rejects.
 
 ```bash
 # Train and distill a 16-D policy compatible with CtbrPolicyOffboard.from_onnx:

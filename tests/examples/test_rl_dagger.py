@@ -7,6 +7,7 @@ and TorchScript plus Open Neural Network Exchange (ONNX) export parity on Centra
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import itertools
 import sys
@@ -22,6 +23,7 @@ if RL_SRC not in sys.path:
 
 from nexus_rl.dagger import (  # noqa: E402
     DaggerConfig,
+    DaggerTrainer,
     ReplayBuffer,
     StudentMLP,
     beta_for_iteration,
@@ -37,6 +39,7 @@ class _SyntheticFlightEnv:
         self.num_envs, self._seed, self._include_critic = num_envs, seed, include_critic
         self._state = torch.zeros((num_envs, 16))
         self._gen = torch.Generator().manual_seed(seed)
+        self._step = 0
         self._offset, self._scale = torch.linspace(-1.5, 1.5, 16), torch.linspace(0.5, 2.5, 16)
 
     def _obs(self) -> dict[str, torch.Tensor]:
@@ -48,12 +51,17 @@ class _SyntheticFlightEnv:
 
     def reset(self) -> dict[str, torch.Tensor]:
         self._gen.manual_seed(self._seed)
+        self._step = 0
         self._state = torch.randn((self.num_envs, 16), generator=self._gen) * 0.5
         return self._obs()
 
     def step(self, actions: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        noise = torch.randn((self.num_envs, 16), generator=self._gen) * 0.05
-        self._state = (0.85 * self._state + actions.repeat(1, 4) * 0.15 + noise).clamp(-3.0, 3.0)
+        self._step += 1
+        if self._step % 16 == 0:
+            self._state = torch.randn((self.num_envs, 16), generator=self._gen) * 0.5
+        else:
+            noise = torch.randn((self.num_envs, 16), generator=self._gen) * 0.25
+            self._state = (0.85 * self._state + actions.repeat(1, 4) * 0.15 + noise).clamp(-3.0, 3.0)
         return (self._obs(), torch.zeros(self.num_envs))
 
 
@@ -138,10 +146,14 @@ def test_dagger_distills_synthetic_multienv_teacher_deterministically() -> None:
     torch.manual_seed(42)
     s_a, s_b = StudentMLP(16, 4, cfg.hidden_dims), StudentMLP(16, 4, cfg.hidden_dims)
     s_b.load_state_dict(s_a.state_dict())
-    eval_obs = _SyntheticFlightEnv(8, 7).reset()
+    s_init = copy.deepcopy(s_a).eval()
+    eval_obs = _SyntheticFlightEnv(64, seed=999).reset()
     with torch.no_grad():
-        init_mse = float(torch.nn.functional.mse_loss(s_a(eval_obs["policy"]), teacher(eval_obs["critic"])).item())
-    rep_a = run_dagger(_SyntheticFlightEnv(8, 7), teacher, s_a, cfg)
+        init_eval_mse = float(
+            torch.nn.functional.mse_loss(s_init(eval_obs["policy"]), teacher(eval_obs["critic"])).item()
+        )
+    trainer = DaggerTrainer(_SyntheticFlightEnv(8, 7), teacher, s_a, cfg)
+    rep_a = trainer.train()
     rep_b = run_dagger(_SyntheticFlightEnv(8, 7), teacher, s_b, cfg)
     betas = [s.beta for s in rep_a.history]
     assert len(rep_a.history) == cfg.iterations and rep_a.total_samples == 2048
@@ -149,14 +161,30 @@ def test_dagger_distills_synthetic_multienv_teacher_deterministically() -> None:
     assert all(a > b for a, b in itertools.pairwise(betas))
     with torch.no_grad():
         eval_mse = float(torch.nn.functional.mse_loss(s_a(eval_obs["policy"]), teacher(eval_obs["critic"])).item())
-    assert eval_mse < init_mse / 10.0 and eval_mse < 0.02
-    assert rep_a.history[-1].mse_loss < init_mse / 10.0 and rep_a.history[-1].mse_loss < 0.02
+        buf_obs, buf_act = trainer.buffer._obs[: trainer.buffer.size], trainer.buffer._actions[: trainer.buffer.size]
+        init_buf_mse = float(torch.nn.functional.mse_loss(s_init(buf_obs), buf_act).item())
+    assert eval_mse < init_eval_mse / 10.0 and eval_mse < 0.02
+    assert rep_a.history[-1].mse_loss < init_buf_mse / 10.0 and rep_a.history[-1].mse_loss < 0.02
     assert rep_a.history[-1].mae_loss < 0.1 and not torch.allclose(s_a.obs_mean, torch.zeros(16))
     assert rep_a == rep_b and rep_a.to_dict()["total_samples"] == 2048
     assert all(torch.equal(v, s_b.state_dict()[k]) for k, v in s_a.state_dict().items())
     fb_cfg = DaggerConfig(iterations=1, rollout_steps=4, epochs_per_iter=1, batch_size=8, hidden_dims=(16,))
     rep_pol = run_dagger(_SyntheticFlightEnv(4, include_critic=False), teacher, StudentMLP(16, 4, (16,)), fb_cfg)
     assert rep_pol.total_samples == 16 and rep_pol.history[0].mse_loss >= 0.0
+    # Slicing a 400-D teacher observation into a 16-D student keeps the full teacher width intact.
+    wide_env = _SyntheticFlightEnv(4, seed=13)
+    orig_obs = wide_env._obs
+    wide_env._obs = lambda: {"policy": torch.cat([orig_obs()["policy"], torch.zeros((4, 384))], dim=-1)}  # type: ignore[method-assign]
+    seen_teacher_widths: list[int] = []
+
+    def _wide_teacher(obs: torch.Tensor) -> torch.Tensor:
+        seen_teacher_widths.append(int(obs.shape[-1]))
+        return teacher(obs)
+
+    rep_slice = run_dagger(
+        wide_env, _wide_teacher, StudentMLP(16, 4, (16,)), fb_cfg, teacher_obs_key="policy", student_obs_dim=16
+    )
+    assert rep_slice.total_samples == 16 and seen_teacher_widths == [400, 400, 400, 400]
 
 
 def test_export_student_policy_torchscript_and_ctbr_offboard_parity(
@@ -174,6 +202,9 @@ def test_export_student_policy_torchscript_and_ctbr_offboard_parity(
         x = torch.randn((batch, 16))
         with torch.no_grad():
             assert torch.allclose(loaded(x), student(x), atol=1e-5)
+    for bad in (torch.zeros((8, 1)), torch.zeros((8, 15)), torch.tensor(0.0)):
+        with pytest.raises((torch.jit.Error, ValueError, RuntimeError)):
+            loaded(bad)
     driver = CtbrPolicyOffboard.from_torchscript(jit_path, include_prev_action=None)
     obs = torch.randn((1, 16))
     with torch.no_grad():
@@ -185,7 +216,13 @@ def test_export_student_policy_torchscript_and_ctbr_offboard_parity(
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name in {"onnx", "onnxscript"} else object())
     with pytest.raises(ImportError, match="onnx"):
         export_student_policy(student, tmp_path / "no_onnx", export_onnx=True)
-    forest_jit, _ = export_student_policy(StudentMLP(400, 4, (32, 16)), tmp_path / "forest_ts", export_onnx=False)
+    forest_student = StudentMLP(400, 4, (32, 16))
+    forest_student.set_obs_stats(torch.linspace(-1.0, 1.0, 400), torch.linspace(0.5, 2.0, 400))
+    forest_jit, _ = export_student_policy(forest_student, tmp_path / "forest_ts", export_onnx=False)
+    forest_loaded = torch.jit.load(str(forest_jit), map_location="cpu")
+    fx = torch.randn((3, 400))
+    with torch.no_grad():
+        assert torch.allclose(forest_loaded(fx), forest_student(fx), atol=1e-5)
     with pytest.raises(ValueError, match="rejected"):
         CtbrPolicyOffboard.from_torchscript(forest_jit, include_prev_action=None)
 
@@ -209,10 +246,13 @@ def test_export_student_policy_onnx_and_ctbr_offboard_parity(tmp_path: Path) -> 
     np.testing.assert_allclose(driver._policy(obs.numpy().reshape(16)), ref, atol=1e-5)
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     np.testing.assert_allclose(sess.run(None, {"obs": batch_obs.numpy()})[0], batch_ref, atol=1e-5)
+    with pytest.raises(Exception, match="Got invalid dimensions"):
+        sess.run(None, {"obs": np.zeros((8, 1), dtype=np.float32)})
     # 400-D Forest depth students run in ONNX Runtime, while 12-D or 16-D CtbrPolicyOffboard rejects them.
     forest_student = StudentMLP(400, 4, (32, 16))
-    _, forest_onnx = export_student_policy(forest_student, tmp_path / "forest_onnx")
-    assert forest_onnx is not None and forest_onnx.is_file()
+    forest_student.set_obs_stats(torch.linspace(-1.0, 1.0, 400), torch.linspace(0.5, 2.0, 400))
+    forest_jit, forest_onnx = export_student_policy(forest_student, tmp_path / "forest_onnx")
+    assert forest_jit.is_file() and forest_onnx is not None and forest_onnx.is_file()
     fx = torch.randn((3, 400))
     with torch.no_grad():
         f_ref = forest_student(fx).numpy()

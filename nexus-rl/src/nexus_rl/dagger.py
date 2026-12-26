@@ -5,8 +5,6 @@ without Isaac Lab. Exported TorchScript and Open Neural Network Exchange (ONNX) 
 observation normalization into the graph for direct deployment.
 """
 
-from __future__ import annotations
-
 import copy
 import importlib.util
 import math
@@ -91,6 +89,8 @@ def beta_for_iteration(iteration: int, cfg: DaggerConfig) -> float:
 class StudentMLP(nn.Module):
     """Multilayer Perceptron (MLP) student policy with baked observation normalization buffers."""
 
+    obs_dim: int
+    action_dim: int
     obs_mean: torch.Tensor
     obs_std: torch.Tensor
 
@@ -107,6 +107,7 @@ class StudentMLP(nn.Module):
             in_dim = w
         self.net = nn.Sequential(*layers, nn.Linear(in_dim, self.action_dim))
 
+    @torch.jit.unused
     def set_obs_stats(self, mean: torch.Tensor, std: torch.Tensor, *, eps: float = 1e-6) -> None:
         """Update non-trainable observation normalization buffers with an epsilon floor."""
         floor = _finite_float(eps, "eps")
@@ -123,8 +124,8 @@ class StudentMLP(nn.Module):
             self.obs_std.copy_(s.clamp_min(floor))
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        if not torch.jit.is_tracing() and (obs.ndim < 1 or obs.shape[-1] != self.obs_dim):
-            raise ValueError(f"expected observation width {self.obs_dim}, got shape {tuple(obs.shape)}")
+        if obs.ndim < 1 or obs.shape[-1] != self.obs_dim:
+            raise ValueError("expected observation width " + str(self.obs_dim))
         return self.net((obs - self.obs_mean) / self.obs_std)
 
 
@@ -232,9 +233,12 @@ class DaggerTrainer:
     def __init__(
         self, env: DaggerRolloutEnv, teacher_fn: Callable[[torch.Tensor], torch.Tensor], student: StudentMLP,
         cfg: DaggerConfig, *, student_obs_key: str = "policy", teacher_obs_key: str | None = None,
+        student_obs_dim: int | None = None,
     ) -> None:  # fmt: skip
+        if student_obs_dim is not None and _pos_int(student_obs_dim, "student_obs_dim") != student.obs_dim:
+            raise ValueError(f"student_obs_dim ({student_obs_dim}) must match student.obs_dim ({student.obs_dim})")
         self.env, self.teacher_fn, self.student, self.cfg = env, teacher_fn, student, cfg
-        self.student_obs_key, self.teacher_obs_key = student_obs_key, teacher_obs_key
+        self.student_obs_key, self.teacher_obs_key, self.student_obs_dim = student_obs_key, teacher_obs_key, student_obs_dim  # fmt: skip
         self.device = student.obs_mean.device
         self.buffer = ReplayBuffer(cfg.buffer_capacity, student.obs_dim, student.action_dim, device=self.device)
         self.optimizer = torch.optim.Adam(student.parameters(), lr=cfg.learning_rate)
@@ -266,7 +270,13 @@ class DaggerTrainer:
                 raise KeyError(f"student observation key {self.student_obs_key!r} missing from {sorted(self._obs)}")
             s_raw = self._obs[self.student_obs_key]
             t_raw = self._obs[_select_teacher_key(self._obs, self.teacher_obs_key)]
-            s_obs = s_raw.detach().to(device=self.device, dtype=torch.float32)
+            if self.student_obs_dim is not None:
+                if s_raw.ndim != 2 or s_raw.shape[1] < self.student_obs_dim:
+                    raise ValueError(f"student obs shape {tuple(s_raw.shape)} narrower than {self.student_obs_dim}")
+                s_src = s_raw[:, : self.student_obs_dim]
+            else:
+                s_src = s_raw
+            s_obs = s_src.detach().to(device=self.device, dtype=torch.float32)
             with torch.no_grad():
                 t_act = self.teacher_fn(t_raw).detach().to(device=self.device, dtype=torch.float32)
                 s_act = self.student(s_obs)
@@ -295,9 +305,13 @@ class DaggerTrainer:
 def run_dagger(
     env: DaggerRolloutEnv, teacher_fn: Callable[[torch.Tensor], torch.Tensor], student: StudentMLP,
     cfg: DaggerConfig, *, student_obs_key: str = "policy", teacher_obs_key: str | None = None,
+    student_obs_dim: int | None = None,
 ) -> DaggerReport:  # fmt: skip
     """Run teacher-student DAgger distillation to completion and return a :class:`DaggerReport`."""
-    return DaggerTrainer(env, teacher_fn, student, cfg, student_obs_key=student_obs_key, teacher_obs_key=teacher_obs_key).train()  # fmt: skip
+    return DaggerTrainer(
+        env, teacher_fn, student, cfg, student_obs_key=student_obs_key, teacher_obs_key=teacher_obs_key,
+        student_obs_dim=student_obs_dim,
+    ).train()  # fmt: skip
 
 
 def export_student_policy(
@@ -308,8 +322,7 @@ def export_student_policy(
     out_path.mkdir(parents=True, exist_ok=True)
     cpu_student = copy.deepcopy(student).to("cpu").eval()
     jit_path = out_path / "policy.pt"
-    with torch.no_grad():
-        torch.jit.trace(cpu_student, torch.zeros((1, cpu_student.obs_dim), dtype=torch.float32)).save(str(jit_path))
+    torch.jit.script(cpu_student).save(str(jit_path))
     if not export_onnx:
         return (jit_path, None)
     if _pos_int(opset_version, "opset_version") < 17:

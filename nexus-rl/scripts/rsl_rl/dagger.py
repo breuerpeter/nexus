@@ -62,9 +62,9 @@ def _parse_args() -> argparse.Namespace:
         ("--beta_schedule", {"choices": ("linear", "exponential"), "default": "linear"}),
         ("--buffer_capacity", {"type": int, "default": 100_000}),
         ("--hidden_dims", {"type": int, "nargs": "+", "default": [256, 128, 64]}),
-        ("--student_obs_key", {"default": "policy"}), ("--teacher_obs_key", {"default": None}),
-        ("--seed", {"type": int, "default": 0}), ("--device", {"default": "cuda:0"}),
-        ("--vehicle_usd", {"default": None}), ("--no_depth", {"action": "store_true"}),
+        ("--student_obs_key", {"default": "policy"}), ("--student_obs_dim", {"type": int, "default": None}),
+        ("--teacher_obs_key", {"default": None}), ("--seed", {"type": int, "default": 0}),
+        ("--device", {"default": "cuda:0"}), ("--vehicle_usd", {"default": None}),
     )  # fmt: skip
     for flag, kwargs in specs:
         ap.add_argument(flag, **kwargs)
@@ -82,18 +82,18 @@ def main() -> dict[str, Any]:
     env_cfg = load_cfg_from_registry(args.task, "env_cfg_entry_point")
     if args.vehicle_usd:
         env_cfg.scene.robot.spawn.usd_path = args.vehicle_usd
-    if args.no_depth:
-        if not hasattr(env_cfg, "use_depth_obs"):
-            raise ValueError(f"--no_depth is only supported on depth-enabled tasks, not {args.task!r}")
-        env_cfg.use_depth_obs = False
-        if hasattr(env_cfg, "sync_derived"):
-            env_cfg.sync_derived()
     env_cfg.scene.num_envs, env_cfg.sim.device, env_cfg.seed = args.num_envs, args.device, args.seed
     agent_cfg = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
     agent_cfg.obs_groups = dict(agent_cfg.obs_groups or {})
-    actor_groups = agent_cfg.obs_groups.get("actor", ["policy"])
-    teacher_key = args.teacher_obs_key or (actor_groups[0] if actor_groups else "policy")
-    agent_cfg.obs_groups["actor"], agent_cfg.device = [teacher_key], args.device
+    actor_groups = list(agent_cfg.obs_groups.get("actor", ["policy"]))
+    if args.teacher_obs_key is not None:
+        teacher_key = args.teacher_obs_key
+        agent_cfg.obs_groups["actor"] = [teacher_key]
+    else:
+        if len(actor_groups) != 1:
+            raise ValueError(f"expected single actor observation group, got {actor_groups!r}; pass --teacher_obs_key")
+        teacher_key = actor_groups[0]
+    agent_cfg.device = args.device
 
     launcher_args = {"headless": True, "device": args.device, "enable_cameras": False}
     validate_launch(env_cfg, launcher_args)
@@ -111,10 +111,16 @@ def main() -> dict[str, Any]:
                 return teacher_policy(td)
 
             adapter = _RslRlRolloutAdapter(wenv)
-            obs_dim, action_dim = int(adapter.reset()[args.student_obs_key].shape[-1]), int(wenv.num_actions)
+            full_obs_dim, action_dim = int(adapter.reset()[args.student_obs_key].shape[-1]), int(wenv.num_actions)
+            obs_dim = full_obs_dim if args.student_obs_dim is None else int(args.student_obs_dim)
+            if not (1 <= obs_dim <= full_obs_dim):
+                raise ValueError(f"--student_obs_dim must be in [1, {full_obs_dim}], got {obs_dim}")
             torch.manual_seed(cfg.seed)
             student = StudentMLP(obs_dim, action_dim, cfg.hidden_dims).to(args.device)
-            report = run_dagger(adapter, _teacher_fn, student, cfg, student_obs_key=args.student_obs_key, teacher_obs_key=teacher_key)  # fmt: skip
+            report = run_dagger(
+                adapter, _teacher_fn, student, cfg, student_obs_key=args.student_obs_key,
+                teacher_obs_key=teacher_key, student_obs_dim=args.student_obs_dim,
+            )  # fmt: skip
             jit_path, onnx_path = export_student_policy(student, out_dir / "exported")
         finally:
             env.close()
