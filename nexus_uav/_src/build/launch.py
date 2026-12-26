@@ -319,6 +319,7 @@ def build_from_launch(
                 *((spec.prim, peer) for spec, peer in zip(declared, made, strict=True)),
                 *((f"required:{name}", peer) for name, peer in needed.items()),
             ]
+            _check_unique_peers(declared, made)
             _check_peer_ports(peer_entries)
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
             # any peer so invalid vehicles, attributes, authored targets, or component-to-peer port conflicts
@@ -395,9 +396,11 @@ def build_from_launch(
             # Required peers start before declared peers so render stages populate before declared peers launch.
             for peer in needed.values():
                 _start(peer, started)
-            # A declared peer starts here, before Loop construction: PX4's start builds PX4 incrementally, which must
-            # stay outside the sim's preroll window, GH #39.
-            for peer in made:
+            # Pass-one peers start before Loop construction; pass-two peers (defining set_peer_ports) start inside
+            # SessionRunner after components connect and fault proxies bind so they receive live client ports.
+            pass1 = [peer for peer in made if not callable(getattr(peer, "set_peer_ports", None))]
+            pass2 = [peer for peer in made if callable(getattr(peer, "set_peer_ports", None))]
+            for peer in pass1:
                 _start(peer, started)
             # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
             return build_loop(
@@ -414,6 +417,7 @@ def build_from_launch(
                 # The serial links close with the peers, and the run's instance stays held until the loop has stopped
                 # every peer.
                 peers=[*started, *links, *([claim] if claim is not None else [])],
+                deferred_peers=pass2,
                 peer_links=needed,
                 peer_inputs=peer_inputs_map,
                 connections=connections,
@@ -793,6 +797,18 @@ def _check_peer_ports(
                                 f"{label}: port {key!r} ({proto} {port}) conflicts with {o_label} port {other_key!r}"
                             )
                 endpoints_by_key.setdefault(key, []).append((group_idx, label, obj, proto, port, host))
+
+
+def _check_unique_peers(declared: Sequence[PeerSpec], made: Sequence[object]) -> None:
+    """Reject duplicate declarations of peers marked ``unique_per_run`` before any peer starts."""
+    seen: dict[str, str] = {}
+    for spec, peer in zip(declared, made, strict=True):
+        if not getattr(peer, "unique_per_run", False):
+            continue
+        name = getattr(peer, "name", "") or type(peer).__name__
+        if name in seen:
+            raise ValueError(f"{spec.prim}: duplicate {name!r} peer declaration, already declared by {seen[name]}")
+        seen[name] = spec.prim
 
 
 def _make_peer(cls: type, ctx: BuildContext, attrs: dict):

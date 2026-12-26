@@ -1,0 +1,738 @@
+"""Unit and integration tests for :class:`AppContainerPeer` and :class:`AppContainerFake`.
+
+Covers Open Container Initiative (OCI) image and ``Dockerfile`` pin checks, container run options,
+two-pass post-proxy sibling port discovery across Universal Scene Description (USD) prim orders and
+User Datagram Protocol (UDP) push links, duplicate-peer rejection, wall-clock enforcement, and
+base-only imports without Docker.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers.pins import PeerPin
+
+_DIGEST = "a" * 64
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "ubuntu:24.04",
+        "ghcr.io/example-org/app:v1.2.3-rc.1",
+        "localhost:5000/my_app:dev",
+        "[::1]:5000/team/app:v1",
+        f"[2001:db8::1]/team/app@sha256:{_DIGEST}",
+        f"[::1]:5000/team/app@sha256:{_DIGEST}",
+        f"ghcr.io/example/app@sha256:{_DIGEST}",
+        f"registry.example.com:8443/ns/app:1.0@sha256:{_DIGEST}",
+    ],
+)
+def test_check_pin_accepts_valid_oci_references(ref: str) -> None:
+    from nexus_uav._src.peers.app_container.runner import check_pin
+
+    pin = PeerPin(ref=ref, source="test")
+    assert check_pin(pin) == pin
+
+
+def test_check_pin_and_prepare_local_dockerfile_and_oci(monkeypatch, tmp_path: Path) -> None:
+    import nexus_uav._src.peers.app_container.runner as runner_mod
+    import nexus_uav._src.peers.containers as containers_mod
+    from nexus_uav._src.peers.app_container import check_pin, prepare
+
+    app_dir, empty = tmp_path / "my_app", tmp_path / "empty_dir"
+    app_dir.mkdir()
+    empty.mkdir()
+    (app_dir / "Dockerfile").write_text("FROM scratch\n")
+    pin = PeerPin(ref=str(app_dir), source="test")
+    assert check_pin(pin) == pin
+    with pytest.raises(ValueError, match="Dockerfile"):
+        check_pin(PeerPin(ref=str(empty), source="test"))
+
+    # image_tag hashes platform into the tag and ensure_image forwards platform to Docker build.
+    tag_default = containers_mod.image_tag(app_dir, "nexus-app-container")
+    tag_arm = containers_mod.image_tag(app_dir, "nexus-app-container", platform="linux/arm64")
+    tag_amd = containers_mod.image_tag(app_dir, "nexus-app-container", platform="linux/amd64")
+    assert len({tag_default, tag_arm, tag_amd}) == 3
+
+    from docker.errors import ImageNotFound
+
+    build_calls: list[dict[str, Any]] = []
+    pull_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeClient:
+        class images:
+            @staticmethod
+            def get(tag: str) -> None:
+                raise ImageNotFound(tag)
+
+            @staticmethod
+            def pull(image: str, **kw: Any) -> None:
+                pull_calls.append((image, kw))
+
+        class api:
+            @staticmethod
+            def build(**kw: Any):
+                build_calls.append(kw)
+                yield {"stream": "ok\n"}
+
+    monkeypatch.setattr(containers_mod, "client", lambda: _FakeClient())
+    assert prepare(pin, platform="linux/arm64") == tag_arm
+    assert build_calls[-1]["platform"] == "linux/arm64" and build_calls[-1]["tag"] == tag_arm
+    assert prepare("ghcr.io/example/app:v1", platform="linux/arm64") == "ghcr.io/example/app:v1"
+    assert pull_calls == [("ghcr.io/example/app:v1", {"platform": "linux/arm64"})]
+    assert runner_mod.IMAGE == "nexus-app-container"
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    [
+        "",
+        "   ",
+        "ubuntu",
+        "localhost:5000/app",
+        "[::1]:5000/team/app",
+        "[:::bad]:5000/team/app:v1",
+        "ubuntu:24.04; rm -rf /",
+        "ubuntu:24.04 $(id)",
+        "ubuntu:24.04\n",
+        "ubuntu:24.04\x00",
+        "UPPER/app:v1",
+        "ghcr.io/org/app@sha256:short",
+        "/no/such/nexus-app-container-dir",
+        "~no_such_nexus_user_xyz/app",
+    ],
+)
+def test_check_pin_rejects_invalid_references(bad_ref: str) -> None:
+    from nexus_uav._src.peers.app_container.runner import check_pin
+
+    with pytest.raises(ValueError, match="test"):
+        check_pin(PeerPin(ref=bad_ref, source="test"))
+
+
+def test_run_options_ports_env_platform_command_mounts_relative_dir_and_collisions(monkeypatch, tmp_path: Path) -> None:
+    import nexus_uav._src.peers.app_container.runner as runner_mod
+    import nexus_uav._src.peers.containers as containers_mod
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+
+    monkeypatch.chdir(tmp_path)
+    peer = AppContainerPeer(
+        image="ghcr.io/example/app:v2",
+        command=["python", "-m", "app", "--verbose"],
+        platform="linux/arm64",
+        env=["CUSTOM_KEY=a=b", "EMPTY_VAL=", "NEXUS_HOST_XRCE=10.0.0.5"],
+        network="host",
+        mount_run_dir=True,
+        instance=3,
+        log_dir="runs/rel",  # relative path must resolve to an absolute bind mount source
+    )
+    assert (peer.name, peer.clock, peer.static_ports, peer.stop_grace) == ("app_container", "free", True, 5.0)
+    peer.set_peer_ports(
+        {
+            "xrce": {"protocol": "udp", "host": "0.0.0.0", "port": 8891},
+            "offboard": {"protocol": "udp", "port": 14543, "system_id": 1},
+            "depth-cam.0": {"protocol": "tcp", "host": "127.0.0.2", "port": 7003},
+        }
+    )
+    opts = peer.run_options()
+    out_dir = (tmp_path / "runs" / "rel" / "app_container" / "out").resolve()
+    assert out_dir.is_absolute() and opts["volumes"] == {str(out_dir): {"bind": "/nexus/out", "mode": "rw"}}
+    assert (opts["image"], opts["network_mode"], opts["platform"], opts["command"]) == (
+        "ghcr.io/example/app:v2",
+        "host",
+        "linux/arm64",
+        ["python", "-m", "app", "--verbose"],
+    )
+    env = opts["environment"]
+    assert {k: env[k] for k in ("NEXUS_INSTANCE", "NEXUS_OUT_DIR", "CUSTOM_KEY", "EMPTY_VAL")} == {
+        "NEXUS_INSTANCE": "3",
+        "NEXUS_OUT_DIR": "/nexus/out",
+        "CUSTOM_KEY": "a=b",
+        "EMPTY_VAL": "",
+    }
+    assert (env["NEXUS_PORT_XRCE"], env["NEXUS_HOST_XRCE"]) == ("8891", "10.0.0.5")  # USD nexus:env overrides
+    assert (env["NEXUS_PORT_OFFBOARD"], env["NEXUS_HOST_OFFBOARD"]) == ("14543", "127.0.0.1")  # omitted host defaults
+    assert (env["NEXUS_PORT_DEPTH_CAM_0"], env["NEXUS_HOST_DEPTH_CAM_0"]) == ("7003", "127.0.0.2")
+    assert json.loads(env["NEXUS_PORTS_JSON"]) == {
+        "depth-cam.0": {"host": "127.0.0.2", "port": 7003, "protocol": "tcp"},
+        "offboard": {"port": 14543, "protocol": "udp", "system_id": 1},
+        "xrce": {"host": "0.0.0.0", "port": 8891, "protocol": "udp"},
+    }
+    assert peer.artifacts() == {
+        "app_container_log": str((tmp_path / "runs" / "rel" / "app_container" / "console.log").resolve()),
+        "app_container_out": str(out_dir),
+    }
+
+    # Ambiguous normalized sibling port keys raise ValueError instead of silently overwriting.
+    with pytest.raises(ValueError, match=r"camera-1.*camera_1.*NEXUS_PORT_CAMERA_1"):
+        peer.set_peer_ports(
+            {
+                "camera-1": {"protocol": "tcp", "port": 5900},
+                "camera_1": {"protocol": "tcp", "port": 5901},
+            }
+        )
+
+    started_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(containers_mod, "run_container", lambda **kw: (started_calls.append(kw), object())[1])
+    peer.start()
+    assert out_dir.is_dir() and started_calls[0]["labels"] == {"nexus.peer": "app_container"}
+
+    # Local Dockerfile dir forwards platform to ensure_image; mount_run_dir=False omits volume and NEXUS_OUT_DIR.
+    app_dir = tmp_path / "dockerfile_dir"
+    app_dir.mkdir()
+    (app_dir / "Dockerfile").write_text("FROM scratch\n")
+    built: list[tuple[Path, str, str | None]] = []
+    monkeypatch.setattr(
+        runner_mod,
+        "ensure_image",
+        lambda root, name, *, platform=None: (built.append((root, name, platform)), f"{name}:built")[1],
+    )
+    local_peer = AppContainerPeer(
+        image="ignored:old",
+        pin=PeerPin(ref=str(app_dir), source="launch"),
+        platform="linux/arm64",
+        mount_run_dir=False,
+        instance=0,
+        log_dir=tmp_path / "run2",
+    )
+    local_opts = local_peer.run_options()
+    assert built == [(app_dir.resolve(), "nexus-app-container", "linux/arm64")]
+    assert local_opts["image"] == "nexus-app-container:built" and local_opts["platform"] == "linux/arm64"
+    assert not ({"command", "volumes"} & set(local_opts))
+    assert "NEXUS_OUT_DIR" not in local_opts["environment"]
+    assert local_peer.artifacts() == {
+        "app_container_log": str((tmp_path / "run2" / "app_container" / "console.log").resolve())
+    }
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"image": ""}, "image"),
+        ({"image": "ubuntu:24.04", "network": "bridge"}, "host"),
+        ({"image": "ubuntu:24.04", "platform": "bad platform"}, "platform"),
+        ({"image": "ubuntu:24.04", "env": ["NO_EQUALS"]}, "KEY=VALUE"),
+        ({"image": "ubuntu:24.04", "env": ["1BAD=val"]}, "KEY=VALUE"),
+        ({"image": "ubuntu:24.04", "env": ["GOOD=bad\x00val"]}, "NUL"),
+    ],
+)
+def test_app_container_rejects_invalid_config(tmp_path: Path, kwargs: dict[str, Any], match: str) -> None:
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+
+    with pytest.raises(ValueError, match=match):
+        AppContainerPeer(instance=0, log_dir=tmp_path / "run", **kwargs)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: Path, monkeypatch) -> None:
+    """Pass-two peers receive live post-proxy endpoints (including UDP push), connected dynamic ports, and roll back cleanly."""
+    import nexus_uav as nx
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    events: list[str] = []
+    seen_opts: list[dict[str, Any]] = []
+    seen_snaps: list[Any] = []
+
+    # Dynamic component (static_ports omitted / False) whose ports() requires connect() to have run first.
+    class _DynamicSensor(Component):
+        def __init__(self, **_kw: Any) -> None:
+            super().__init__()
+            self._connected_port: int | None = None
+
+        def connect(self, links) -> None:
+            del links
+            self._connected_port = 7100
+            events.append("sensor:connect")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("s", "host", lambda tick: None)]
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            if self._connected_port is None:
+                raise AttributeError("ports() called before connect()")
+            return {
+                "sensor_stream": {"protocol": "tcp", "port": self._connected_port, "faultable": False},
+                "suppressed": {"protocol": "udp", "port": 7101},
+            }
+
+    # Live pass-1 peer running a real TCP echo server ("video") and reserving a UDP push target ("offboard") + "xrce".
+    class _LivePass1Peer:
+        name, clock, static_ports, check_pin = "xrce_agent", "on_request", False, staticmethod(lambda p: p)
+        from_usd = classmethod(lambda cls, ctx, attrs: cls(instance=ctx.run_instance))
+
+        def __init__(self, *, instance: int) -> None:
+            self.instance, self._up = instance, False
+            self._tcp_sock: socket.socket | None = None
+            self._stop = threading.Event()
+            self._thread: threading.Thread | None = None
+            self.raw_tcp_port = 0
+            self.raw_push_port = 0
+
+        def reserved_ports(self) -> dict[str, dict[str, Any]]:
+            return {"xrce": {"protocol": "udp", "host": "0.0.0.0", "port": 8888 + self.instance}}
+
+        def ports(self) -> PortMap:
+            return PortMap(
+                {
+                    "video": {"protocol": "tcp", "host": "127.0.0.1", "port": self.raw_tcp_port},
+                    "offboard": {
+                        "protocol": "udp",
+                        "host": "127.0.0.1",
+                        "port": self.raw_push_port,
+                        "direction": "push",
+                    },
+                },
+                missing={"suppressed": "off"},
+            )
+
+        def start(self) -> None:
+            self._stop.clear()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv.settimeout(0.05)
+            self._tcp_sock = srv
+            self.raw_tcp_port = int(srv.getsockname()[1])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                self.raw_push_port = int(probe.getsockname()[1])
+
+            def _serve() -> None:
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+                    with conn:
+                        conn.settimeout(0.5)
+                        while not self._stop.is_set():
+                            try:
+                                data = conn.recv(64)
+                            except (TimeoutError, OSError):
+                                break
+                            if not data:
+                                break
+                            conn.sendall(data)
+
+            self._thread = threading.Thread(target=_serve, daemon=True)
+            self._thread.start()
+            self._up = True
+            events.append("pass1:start")
+
+        def stop(self) -> None:
+            self._stop.set()
+            if self._tcp_sock is not None:
+                self._tcp_sock.close()
+                self._tcp_sock = None
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)
+                self._thread = None
+            self._up = False
+            events.append("pass1:stop")
+
+        def alive(self) -> bool:
+            return self._up
+
+    class _SpyAppPeer(AppContainerPeer):
+        clock = "on_request"  # allow unthrottled live socket test
+        fail_start = False
+
+        def set_peer_ports(self, ports) -> None:
+            super().set_peer_ports(ports)
+            seen_snaps.append(ports)
+            events.append("pass2:set_peer_ports")
+
+        def start(self) -> None:
+            events.append("pass2:start")
+            if type(self).fail_start:
+                raise RuntimeError("boom on pass2")
+            seen_opts.append(self.run_options())
+            self._up = True
+
+        def stop(self) -> None:
+            self._up = False
+            events.append("pass2:stop")
+
+        def alive(self) -> bool:
+            return getattr(self, "_up", False)
+
+    # Author AppContainer before XrceAgent to verify discovery works in any USD prim order.
+    roots = sv.prim(
+        "AppContainer", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope"
+    ) + sv.prim("XrceAgent", "NexusXrceAgentAPI", kind="Scope")
+    vehicle = sv.vehicle(tmp_path, body=sv.prim("S", "StandInSensorAPI"), root=roots)
+    reg = sv.components(
+        StandInSensorAPI=_DynamicSensor, NexusXrceAgentAPI=_LivePass1Peer, NexusAppContainerAPI=_SpyAppPeer
+    )
+
+    with nx.Sim(vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg, run_dir=tmp_path / "run_ok") as sim:
+        pass1_peer = next(p for p in sim._orch.peers if isinstance(p, _LivePass1Peer))
+        sim.start()
+        assert events == ["pass1:start", "sensor:connect", "pass2:set_peer_ports", "pass2:start"]
+        snap = seen_snaps[0]
+        with pytest.raises(TypeError):
+            snap["xrce"] = {}
+        with pytest.raises(TypeError):
+            snap["xrce"]["port"] = 0
+
+        env = seen_opts[0]["environment"]
+        assert "suppressed" not in snap and int(env["NEXUS_PORT_SENSOR_STREAM"]) == 7100
+        assert int(env["NEXUS_PORT_XRCE"]) == 8888 + pass1_peer.instance
+        # Proxied client endpoints differ from raw ports and match live sim.ports exactly.
+        proxied_offboard = int(env["NEXUS_PORT_OFFBOARD"])
+        proxied_video = int(env["NEXUS_PORT_VIDEO"])
+        assert proxied_offboard == sim.ports["offboard"]["port"] != pass1_peer.raw_push_port
+        assert proxied_video == sim.ports["video"]["port"] != pass1_peer.raw_tcp_port
+
+        # Live socket verification: app binds NEXUS_PORT_OFFBOARD (no EADDRINUSE) and talks through proxies.
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as app_udp,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender_udp,
+            socket.create_connection((env["NEXUS_HOST_VIDEO"], proxied_video), timeout=2.0) as app_tcp,
+        ):
+            app_udp.bind((env["NEXUS_HOST_OFFBOARD"], proxied_offboard))
+            app_udp.settimeout(2.0)
+            sender_udp.sendto(b"telem0", ("127.0.0.1", pass1_peer.raw_push_port))
+            assert app_udp.recvfrom(64)[0] == b"telem0"
+
+            app_tcp.settimeout(2.0)
+            app_tcp.sendall(b"ping")
+            assert app_tcp.recv(4) == b"ping"
+
+            # Fault injection cuts both links cleanly because the app uses the proxied endpoints.
+            sim.inject("offboard", "off")
+            sim.inject("video", "off")
+            sim.step()
+            sender_udp.sendto(b"dropped", ("127.0.0.1", pass1_peer.raw_push_port))
+            app_udp.settimeout(0.1)
+            with pytest.raises(TimeoutError):
+                app_udp.recvfrom(64)
+            app_tcp.sendall(b"cut")
+            app_tcp.settimeout(0.1)
+            with pytest.raises(TimeoutError):
+                app_tcp.recv(3)
+    assert events[-2:] == ["pass2:stop", "pass1:stop"]
+
+    # Pass-2 partial failure during start() stops the failing pass-2 peer, pass-1 peers, and proxies cleanly.
+    events.clear()
+    failed_push_ports: list[int] = []
+
+    class _FailingPass2(_SpyAppPeer):
+        fail_start = True
+
+        def start(self) -> None:
+            self._up = (
+                True  # simulate partial resource acquisition (for example, container launched before watcher fails)
+            )
+            super().start()
+
+    reg_fail = sv.components(
+        StandInSensorAPI=_DynamicSensor, NexusXrceAgentAPI=_LivePass1Peer, NexusAppContainerAPI=_FailingPass2
+    )
+    with pytest.raises(nx.RunError, match="boom on pass2"):
+        with nx.Sim(
+            vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg_fail, run_dir=tmp_path / "run_fail"
+        ) as sim:
+            p1 = next(p for p in sim._orch.peers if isinstance(p, _LivePass1Peer))
+            failed_push_ports.append(p1.raw_push_port)
+            sim.start()
+    assert events == [
+        "pass1:start",
+        "sensor:connect",
+        "pass2:set_peer_ports",
+        "pass2:start",
+        "pass2:stop",
+        "pass1:stop",
+    ]
+    # Teardown releases the raw_push_port proxy socket after failed pass-2 startup.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as check_udp:
+        check_udp.bind(("127.0.0.1", failed_push_ports[0]))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_pass2_waiting_controller_wired_inputs_own_proxy_and_ipv6_push(tmp_path: Path, monkeypatch) -> None:
+    """Pass-two peers start before waiting attach, skip pre-start wired takes, get own proxies, and preserve IPv6 push host."""
+    import nexus_uav as nx
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    order: list[str] = []
+    seen_env: list[dict[str, str]] = []
+
+    # Waiting controller (attached=False until a peer dials its Hardware In The Loop (HIL) TCP listener) plus an IPv6 UDP push entry with no host.
+    class _WaitingCtrl(sv.Controller):
+        attached = False
+
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self._srv: socket.socket | None = None
+            self._hil_port = 0
+            self._ipv6_port = 0
+            self._dialed = False
+
+        def connect(self, links) -> None:
+            del links
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            srv.settimeout(2.0)
+            self._srv = srv
+            self._hil_port = int(srv.getsockname()[1])
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+                probe.bind(("::1", 0))
+                self._ipv6_port = int(probe.getsockname()[1])
+
+        def close(self) -> None:
+            if self._srv is not None:
+                self._srv.close()
+                self._srv = None
+
+        def reserved_ports(self) -> dict[str, dict[str, Any]]:
+            return {"hil": {"protocol": "tcp", "host": "127.0.0.1", "port": self._hil_port}} if self._hil_port else {}
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            if not self._ipv6_port:
+                return {}
+            return {"ipv6_telem": {"protocol": "udp", "port": self._ipv6_port, "direction": "push", "peer_host": "::1"}}
+
+        def exchange(self, t, timeout=None):
+            if not self._dialed:
+                assert self._srv is not None
+                conn, _ = self._srv.accept()
+                conn.close()
+                self._dialed = True
+                self.attached = True
+            return super().exchange(t, timeout)
+
+    # Pass-two peer wired to Inertial Measurement Unit (IMU) inputs that dials HIL and serves its own faultable TCP port ("api").
+    class _WiredPass2Peer(AppContainerPeer):
+        name = "radio"
+        clock = "on_request"
+        unique_per_run = False
+
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(image="ubuntu:24.04", **kw)
+            self._api_srv: socket.socket | None = None
+            self._stop = threading.Event()
+            self._thread: threading.Thread | None = None
+            self.raw_api_port = 0
+            self._up = False
+
+        def ports(self) -> dict[str, dict[str, Any]]:
+            return (
+                {"api": {"protocol": "tcp", "host": "127.0.0.1", "port": self.raw_api_port}}
+                if self.raw_api_port
+                else {}
+            )
+
+        def take(self, signal: str, writer: str, value: Any) -> None:
+            del signal, writer, value
+            order.append("take")
+            if not self._up:
+                raise RuntimeError("take called before start")
+
+        def start(self) -> None:
+            env = self.run_options()["environment"]
+            seen_env.append(env)
+            # Dial the waiting controller's HIL listener so SessionRunner._attach() succeeds.
+            with socket.create_connection((env["NEXUS_HOST_HIL"], int(env["NEXUS_PORT_HIL"])), timeout=2.0):
+                pass
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            srv.settimeout(0.05)
+            self._api_srv = srv
+            self.raw_api_port = int(srv.getsockname()[1])
+
+            def _serve() -> None:
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+                    with conn:
+                        conn.settimeout(0.5)
+                        while not self._stop.is_set():
+                            try:
+                                data = conn.recv(16)
+                            except (TimeoutError, OSError):
+                                break
+                            if not data:
+                                break
+                            conn.sendall(data)
+
+            self._thread = threading.Thread(target=_serve, daemon=True)
+            self._thread.start()
+            self._up = True
+            order.append("start")
+
+        def stop(self) -> None:
+            self._stop.set()
+            if self._api_srv is not None:
+                self._api_srv.close()
+                self._api_srv = None
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)
+                self._thread = None
+            self._up = False
+
+        def alive(self) -> bool:
+            return self._up
+
+    imu_prim = sv.prim("Imu", "NexusImuAPI")
+    vehicle = sv.vehicle(tmp_path, body=imu_prim, root=sv.companion(inputs={"imu": f"{sv.BODY}/Imu"}))
+    reg = nx.Registry({"NexusPx4API_1": _WaitingCtrl, "StandInPeerAPI": _WiredPass2Peer})
+    with nx.Sim(vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg, run_dir=tmp_path / "run_wired") as sim:
+        sim.start()
+        sim.step()
+        # 1. Start strictly preceded every wired take().
+        assert order[0] == "start" and "take" in order
+        # 2. IPv6 UDP push proxy preserved its ::1 client host despite omitted host on the raw entry.
+        assert seen_env[0]["NEXUS_HOST_IPV6_TELEM"] == "::1"
+        assert int(seen_env[0]["NEXUS_PORT_IPV6_TELEM"]) == sim.ports["ipv6_telem"]["port"]
+        # 3. Pass-two peer's own faultable TCP port receives a proxy and obeys sim.inject("api", "off").
+        peer = next(p for p in sim._orch.peers if isinstance(p, _WiredPass2Peer))
+        proxied_api = sim.ports["api"]["port"]
+        assert proxied_api != peer.raw_api_port
+        with socket.create_connection(("127.0.0.1", proxied_api), timeout=2.0) as cli:
+            cli.settimeout(2.0)
+            cli.sendall(b"ok")
+            assert cli.recv(2) == b"ok"
+            sim.inject("api", "off")
+            sim.step()
+            cli.sendall(b"no")
+            cli.settimeout(0.1)
+            with pytest.raises(TimeoutError):
+                cli.recv(2)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_app_container_clock_duplicates_pin_overrides_and_fake_in_sim(tmp_path: Path, monkeypatch) -> None:
+    import nexus_uav as nx
+    import nexus_uav._src.build.launch as launch_mod
+    from nexus_uav.app_container import AppContainerFake, AppContainerPeer
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.delenv("NEXUS_APP_CONTAINER_REF", raising=False)
+    veh = sv.vehicle(
+        tmp_path, root=sv.prim("App", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope")
+    )
+    empty_dir, dup_dir = tmp_path / "empty_veh", tmp_path / "dup_veh"
+    empty_dir.mkdir()
+    dup_dir.mkdir()
+    empty_veh = sv.vehicle(empty_dir, root=sv.prim("App", "NexusAppContainerAPI", kind="Scope"))
+    dup_veh = sv.vehicle(
+        dup_dir,
+        root=(
+            sv.prim("AppA", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope")
+            + sv.prim("AppB", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope")
+        ),
+    )
+
+    # clock = "free" rejects rtf != 1; missing image fails; duplicate app declarations fail before any peer starts.
+    with pytest.raises(nx.RunError, match="--rtf 1"):
+        launch_mod.build_from_launch(
+            nx.LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu"}}),
+            components=sv.components(),
+            run_dir=tmp_path / "run_rtf",
+        )
+    with pytest.raises(ValueError, match="image"):
+        launch_mod.build_from_launch(
+            nx.LaunchConfig.from_dict(
+                {"vehicle": empty_veh, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": 1.0}}
+            ),
+            components=sv.components(),
+            run_dir=tmp_path / "run_empty",
+        )
+    for cls, rtf in ((AppContainerPeer, 1.0), (AppContainerFake, 0.0)):
+        with pytest.raises(ValueError, match=r"duplicate 'app_container'.*AppA"):
+            launch_mod.build_from_launch(
+                nx.LaunchConfig.from_dict(
+                    {"vehicle": dup_veh, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": rtf}}
+                ),
+                components=sv.components(NexusAppContainerAPI=cls),
+                run_dir=tmp_path / f"run_dup_{cls.__name__}",
+            )
+
+    fakes: list[AppContainerFake] = []
+
+    class _SpyFake(AppContainerFake):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            fakes.append(self)
+
+    # Env var, pin file, and peers={} each override USD nexus:image.
+    monkeypatch.setenv("NEXUS_APP_CONTAINER_REF", "ghcr.io/example/env:v3")
+    with nx.Sim(
+        vehicle=empty_veh,
+        scene=sv.SCENE,
+        device="cpu",
+        registry=sv.components(NexusAppContainerAPI=_SpyFake),
+        run_dir=tmp_path / "r1",
+    ) as sim:
+        sim.start()
+        assert fakes[-1].image == "ghcr.io/example/env:v3"
+    monkeypatch.delenv("NEXUS_APP_CONTAINER_REF")
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text("vehicles: {}\nscenes: {}\n")
+    (proj / "nexus.app_container.ref").write_text("ghcr.io/example/file:v4\n")
+    monkeypatch.chdir(proj)
+    with nx.Sim(
+        vehicle=empty_veh,
+        scene=sv.SCENE,
+        device="cpu",
+        registry=sv.components(NexusAppContainerAPI=_SpyFake),
+        run_dir=tmp_path / "r2",
+    ) as sim:
+        sim.start()
+        assert fakes[-1].image == "ghcr.io/example/file:v4"
+
+    with nx.Sim(
+        vehicle=veh,
+        scene=sv.SCENE,
+        device="cpu",
+        peers={"app_container": "ghcr.io/example/override:v9"},
+        registry=sv.components(NexusAppContainerAPI=_SpyFake),
+        run_dir=tmp_path / "r3",
+    ) as sim:
+        sim.step()
+        assert fakes[-1].alive() and fakes[-1].image == "ghcr.io/example/override:v9" and fakes[-1].peer_ports == {}
+    assert not fakes[-1].alive() and AppContainerPeer.name == "app_container"
+
+
+def test_app_container_imports_cleanly_without_docker() -> None:
+    import nexus_uav as nx
+    import nexus_uav.app_container as mod
+    import nexus_uav.sdk as sdk
+
+    assert dir(mod) == ["AppContainerFake", "AppContainerPeer"]
+    assert not ({"AppContainerFake", "AppContainerPeer"} & (set(nx.__all__) | set(sdk.__all__)))
+    with pytest.raises(AttributeError, match="no attribute 'Missing'"):
+        _ = mod.Missing
+    code = (
+        "import sys; sys.modules['docker'] = None\n"
+        "from nexus_uav.app_container import AppContainerFake, AppContainerPeer\n"
+        "print(AppContainerPeer.name, AppContainerFake.name)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    assert out.stdout.strip() == "app_container app_container"

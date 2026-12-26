@@ -1,0 +1,73 @@
+"""In-process fake for :class:`~nexus_uav._src.peers.app_container.runner.AppContainerPeer`."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any
+
+from nexus_uav._src.peers.pins import PeerPin
+
+from .runner import NAME, _check_command, _check_network, _check_platform, _freeze, _parse_env
+
+
+class AppContainerFake:
+    """In-process stand-in for :class:`AppContainerPeer` without Docker or wall-clock pacing."""
+
+    name, clock, static_ports, unique_per_run = NAME, "on_request", True, True
+
+    @staticmethod
+    def check_pin(pin: PeerPin) -> PeerPin:
+        """Accept any resolved peer pin without checking local directories or Docker."""
+        return pin
+
+    @classmethod
+    def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> AppContainerFake:
+        """Construct the fake peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        return cls(**attrs, pin=ctx.pin, instance=ctx.run_instance, log_dir=ctx.run_dir)
+
+    def __init__(
+        self,
+        *,
+        image: str = "",
+        command: Sequence[str] = (),
+        platform: str = "",
+        env: Sequence[str] = (),
+        network: str = "host",
+        mount_run_dir: bool = True,
+        pin: PeerPin | None = None,
+        instance: int = 0,
+        **run: Any,
+    ) -> None:
+        del run
+        self.image, self.pin, self.instance = (pin.ref if pin is not None else image), pin, instance
+        self.network, self.platform = _check_network(network), _check_platform(platform)
+        self.command, self.env, self.mount_run_dir = _check_command(command), _parse_env(env), bool(mount_run_dir)
+        self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+        self._up = False
+
+    @property
+    def peer_ports(self) -> Mapping[str, Mapping[str, Any]]:
+        """Frozen snapshot of sibling ports delivered by :meth:`set_peer_ports`."""
+        return self._peer_ports
+
+    def set_peer_ports(self, ports: Mapping[str, Mapping[str, Any]]) -> None:
+        self._peer_ports = _freeze(ports)
+
+    def ports(self) -> dict[str, dict[str, Any]]:
+        return {}
+
+    def artifacts(self) -> dict[str, str]:
+        return {}
+
+    def start(self) -> None:
+        self._up = True
+
+    def stop(self) -> None:
+        self._up = False
+
+    def alive(self) -> bool:
+        return self._up
+
+
+__all__ = ["AppContainerFake"]

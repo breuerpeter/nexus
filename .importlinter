@@ -245,3 +245,33 @@ forbidden_modules =
     rerun
     torch
     warp_optix
+
+; Generic application container peer stays free of PX4, companion, vehicle, renderers, recording, ML, and direct docker imports.
+[importlinter:contract:app-container-stays-generic]
+name = app container peer stays generic and free of direct docker and optional stacks
+type = forbidden
+as_packages = False
+source_modules =
+    nexus_uav.app_container
+    nexus_uav._src.peers.app_container
+    nexus_uav._src.peers.app_container.**
+forbidden_modules =
+    nexus_uav._src.peers.px4_sitl
+    nexus_uav._src.peers.px4_sitl.**
+    nexus_uav._src.peers.companion
+    nexus_uav._src.peers.companion.**
+    nexus_uav._src.vehicle
+    nexus_uav._src.vehicle.**
+    nexus_uav.px4
+    nexus_uav.companion
+    docker
+    ovnewton
+    ovrtx
+    ovstage
+    pymavlink
+    rerun
+    torch
+    warp_optix
+ignore_imports =
+    ; Delegates container runtime operations through ContainerPeer and ensure_image (lazy docker import).
+    nexus_uav._src.peers.containers -> docker

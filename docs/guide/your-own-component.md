@@ -164,7 +164,11 @@ rejects duplicate live port names or overlapping listener ports on the same prot
 starts. Optional `reserved_ports()` on a peer or component declares internal or fake-mirrored listener
 ports checked alongside `static_ports` before any peer starts. Dynamic peers that bind ephemeral ports
 in `start()` omit `static_ports`, and the loop checks their ports after `start()`. Two peers can't publish the same live port name or overlapping
-listener addresses. A peer that talks to another peer over a serial line, as a companion computer
+listener addresses. Optional `set_peer_ports(ports)` opts a peer into second-pass startup after components connect and
+fault proxies bind. The run delivers a frozen snapshot of live post-proxy and non-suppressed reserved
+ports before `start()`, then reconciles any ports the pass-two peer itself publishes. Setting
+`unique_per_run = True` rejects duplicate declarations of the same peer kind on one vehicle before
+any peer starts. A peer that talks to another peer over a serial line, as a companion computer
 talks to PX4, declares the line in its schema as a relationship `nexus:serial:<line>`. Setting
 `"nexusOpenSerial": true` on the schema type in `plugInfo.json` lets a peer accept any
 `nexus:serial:<name>` relationship instead of one fixed line name. The vehicle targets the prim of

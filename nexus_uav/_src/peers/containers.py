@@ -308,14 +308,22 @@ def _build_files(root: Path) -> list[Path]:
     )
 
 
-def image_tag(root: Path, name: str, buildargs: Mapping[str, str] | None = None) -> str:
-    """The tag of the image built from ``root``: ``name:`` and a hash of the files the build reads and of the
-    build arguments, ``buildargs``.
+def image_tag(
+    root: Path,
+    name: str,
+    buildargs: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> str:
+    """The tag of the image built from ``root``: ``name:`` and a hash of the files the build reads, the
+    build arguments ``buildargs``, and any target ``platform``.
 
     An installed package and a checkout hold the same folder at different paths, so the hash covers
     each file's relative path and content, never its location.
     """
     h = hashlib.sha256()
+    if platform:
+        h.update(f"platform\0{platform}\0".encode())
     for key, value in sorted((buildargs or {}).items()):
         h.update(f"{key}\0{value}\0".encode())
     for path in _build_files(root):
@@ -325,16 +333,23 @@ def image_tag(root: Path, name: str, buildargs: Mapping[str, str] | None = None)
     return f"{name}:{h.hexdigest()[:12]}"
 
 
-def ensure_image(root: Path, name: str, buildargs: Mapping[str, str] | None = None) -> str:
+def ensure_image(
+    root: Path,
+    name: str,
+    buildargs: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> str:
     """Build the image from ``root`` when this machine lacks its tag, and return the tag.
 
     The build prints its own output as it goes. ``buildargs`` are the build arguments the folder's Dockerfile
-    takes, such as the commit a peer's pin names, and the tag changes with them.
+    takes, such as the commit a peer's pin names, and ``platform`` optionally targets a container platform;
+    both enter the tag hash.
 
     Raises:
         RuntimeError: The build failed, with the build's own error, or the daemon is unreachable.
     """
-    tag = image_tag(root, name, buildargs)
+    tag = image_tag(root, name, buildargs, platform=platform)
     c = client()
     from docker.errors import ImageNotFound
 
@@ -344,7 +359,16 @@ def ensure_image(root: Path, name: str, buildargs: Mapping[str, str] | None = No
     except ImageNotFound:
         pass
     logger.info(f"building the image {tag} from {root}: once per machine and per change to that folder")
-    for chunk in c.api.build(path=str(root), tag=tag, rm=True, decode=True, buildargs=dict(buildargs or {})):
+    build_kwargs: dict[str, Any] = {
+        "path": str(root),
+        "tag": tag,
+        "rm": True,
+        "decode": True,
+        "buildargs": dict(buildargs or {}),
+    }
+    if platform:
+        build_kwargs["platform"] = platform
+    for chunk in c.api.build(**build_kwargs):
         if "error" in chunk:
             raise RuntimeError(f"building the image {tag} failed: {chunk['error'].strip()}")
         line = chunk.get("stream")
@@ -353,6 +377,22 @@ def ensure_image(root: Path, name: str, buildargs: Mapping[str, str] | None = No
             sys.stderr.flush()
     logger.info(f"built the image {tag}")
     return tag
+
+
+def pull_image(image: str, *, platform: str | None = None) -> str:
+    """Pull ``image`` through the Docker daemon when missing locally (or for an explicit ``platform``)."""
+    c = client()
+    from docker.errors import ImageNotFound
+
+    if not platform:
+        try:
+            c.images.get(image)
+            return image
+        except ImageNotFound:
+            pass
+    pull_kwargs: dict[str, Any] = {"platform": platform} if platform else {}
+    c.images.pull(image, **pull_kwargs)
+    return image
 
 
 class _ContainerWatch:
