@@ -88,7 +88,11 @@ class WarpCameraSensor(Component):
     Emits ``uint8`` ``(height, width, 3)`` Red Green Blue (RGB) host frames on ``camera`` for single-view
     runs (``device_output=False``), or unrecorded packed ``wp.uint32`` ``(num_envs, height, width)`` device
     buffers on ``camera_rgba`` paired with per-environment timestamps on ``camera_time`` (``device_output=True``,
-    CUDA-graph-safe on ``backend="warp"``). Runs on CPU and CUDA without ``ovrtx`` or ``ovstage``.
+    CUDA-graph-safe on ``backend="warp"``). When ``output_depth=True``, also emits an unrecorded ``wp.float32``
+    ``(num_envs, height, width)`` device buffer on ``camera_depth`` holding Euclidean ray-hit distance in meters
+    from the camera origin (``0.0`` for sky or rays that miss within Newton's 1000 m clip distance). Setting
+    ``output_color=False`` with ``output_depth=True`` skips color allocation and shading. Runs on CPU and CUDA
+    without ``ovrtx`` or ``ovstage``.
 
     Args:
         model: Finalized Newton model whose ``body_label`` lists vehicle rigid bodies.
@@ -105,13 +109,18 @@ class WarpCameraSensor(Component):
         device_output: Emit batched packed ``uint32`` Red Green Blue Alpha (RGBA) device buffers on
             ``camera_rgba`` when ``True`` or host ``Image`` frames on ``camera`` when ``False``.
             Defaults to ``num_envs > 1``.
+        output_color: Render color output (``camera`` or ``camera_rgba``) when ``True``. Set ``False``
+            with ``output_depth=True`` for depth-only rendering with no color buffer allocation.
+        output_depth: Render ray-hit distance in meters (``0.0`` on misses) to the unrecorded
+            ``wp.float32`` ``(num_envs, height, width)`` device signal ``camera_depth`` when ``True``.
         enable_textures: Load mesh textures in Newton's ``SensorCamera`` when ``True``.
         optix_extent: Half-width in meters of each OptiX world cell passed to ``bvh_build_shapes``.
 
     Raises:
         ValueError: ``model`` is ``None``, ``width`` or ``height`` isn't positive, ``rate`` is
             invalid, ``backend`` isn't ``"warp"`` or ``"optix"``, ``clear_color`` isn't a valid
-            RGB triple, or ``model`` has no rigid body matching the parent of ``path``.
+            RGB triple, both ``output_color`` and ``output_depth`` are ``False``, or ``model`` has
+            no rigid body matching the parent of ``path``.
     """
 
     KIND = "cameras"
@@ -137,6 +146,8 @@ class WarpCameraSensor(Component):
         backend: Literal["warp", "optix"] | None = None,
         clear_color: tuple[int, int, int] = _DEFAULT_SKY_RGB,
         device_output: bool | None = None,
+        output_color: bool = True,
+        output_depth: bool = False,
         enable_textures: bool = False,
         optix_extent: float = DEFAULT_OPTIX_EXTENT,
     ):
@@ -155,6 +166,10 @@ class WarpCameraSensor(Component):
         if backend not in _BACKENDS:
             raise ValueError(f"{self.path}: backend must be one of {_BACKENDS}, got {backend!r}")
         self.optix_extent = checked_optix_extent(optix_extent, self.path)
+        self.output_color = bool(output_color)
+        self.output_depth = bool(output_depth)
+        if not self.output_color and not self.output_depth:
+            raise ValueError(f"{self.path}: at least one of output_color or output_depth must be True")
         self.enable_textures = bool(enable_textures)
         packed_clear = _pack_rgba_u32(clear_color)
 
@@ -173,16 +188,31 @@ class WarpCameraSensor(Component):
         self.out_time: Signal | None = (
             Signal("camera_time", wp.float64, shape=(self.num_envs,)) if self.device_output else None
         )
-        self.out = (
+        self.out: Signal | None = (
+            (
+                Signal(
+                    "camera_rgba",
+                    wp.uint32,
+                    shape=(self.num_envs, self.height, self.width),
+                    record=False,
+                    time_signal=self.out_time,
+                )
+                if self.device_output
+                else Signal("camera", Image)
+            )
+            if self.output_color
+            else None
+        )
+        self.out_depth: Signal | None = (
             Signal(
-                "camera_rgba",
-                wp.uint32,
+                "camera_depth",
+                wp.float32,
                 shape=(self.num_envs, self.height, self.width),
                 record=False,
-                time_signal=self.out_time,
+                time_signal=self.out_time if (self.device_output and not self.output_color) else None,
             )
-            if self.device_output
-            else Signal("camera", Image)
+            if self.output_depth
+            else None
         )
 
         self._local = None
@@ -254,7 +284,7 @@ class WarpCameraSensor(Component):
             model,
             load_textures=self.enable_textures,
             backend=backend,
-            default_clear_data=SensorCamera.ClearData(clear_color=packed_clear),
+            default_clear_data=SensorCamera.ClearData(clear_color=packed_clear, clear_depth=0.0),
         )
         self._renderer.create_default_light()
         self._disable_preserve = int(SensorCamera.WorldRenderFlag.DISABLE_PRESERVE)
@@ -277,8 +307,11 @@ class WarpCameraSensor(Component):
         self._cam_xform = wp.zeros(self.num_envs, dtype=wp.transformf, device=model.device)
         self._snap_xform: wp.array | None = None
         self._color: wp.array | None = (
-            None if self.device_output else self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
+            self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
+            if (self.output_color and not self.device_output)
+            else None
         )
+        self._depth: wp.array | None = None
         self._start: int | None = None
         self._taken = 0
         if self.device_output:
@@ -316,7 +349,12 @@ class WarpCameraSensor(Component):
     def _warm_up_device(self) -> None:
         """Compile Bounding Volume Hierarchy (BVH) refit and render kernels on CUDA before capture."""
         st, dev = self.model.state(), self.model.device
-        warm_color = self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
+        warm_color = (
+            self._renderer.allocate_image_color(self.num_envs, self.width, self.height) if self.output_color else None
+        )
+        warm_depth = (
+            self._renderer.allocate_image_depth(self.num_envs, self.width, self.height) if self.output_depth else None
+        )
         self._launch_step_prep(
             st.body_q,
             self._scratch_time,
@@ -327,7 +365,12 @@ class WarpCameraSensor(Component):
         )
         self._sync_bvh(st, time_ns_dev=self._scratch_time_ns)
         self._renderer.update(
-            st, self._cam_xform, self._rays, color_image=warm_color, world_indices=self._active_world_indices
+            st,
+            self._cam_xform,
+            self._rays,
+            color_image=warm_color,
+            depth_image=warm_depth,
+            world_indices=self._active_world_indices,
         )
         wp.synchronize_device(dev)
 
@@ -386,7 +429,26 @@ class WarpCameraSensor(Component):
             self._color = self._renderer.allocate_image_color(self.num_envs, self.width, self.height)
         return self._color
 
-    def _render_rgb(self, state: Any, *, time_ns: int | None = None, env: int | None = None) -> np.ndarray:
+    def _scratch_depth_buffer(self) -> wp.array:
+        if self._depth is None:
+            self._depth = self._renderer.allocate_image_depth(self.num_envs, self.width, self.height)
+        return self._depth
+
+    def _slice_env(self, arr: np.ndarray, env: int | None) -> np.ndarray:
+        if env is not None:
+            if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < self.num_envs):
+                raise IndexError(f"env index {env!r} out of range for num_envs={self.num_envs}")
+            return arr[env].copy()
+        return arr[0].copy() if self.num_envs == 1 else arr.copy()
+
+    def _target_depth_buffer(self) -> wp.array | None:
+        if self.out_depth is None:
+            return None
+        return self.out_depth.buffer if self.out_depth.buffer is not None else self._scratch_depth_buffer()
+
+    def _render_host(
+        self, state: Any, *, time_ns: int | None = None, want_color: bool = False, depth_buf: wp.array | None = None
+    ) -> wp.array | None:
         self._sync_bvh(state, time_ns=time_ns)
         if self.device_output:
             if self._snap_xform is None:
@@ -401,18 +463,29 @@ class WarpCameraSensor(Component):
             outputs=[xform_buf],
             device=self.model.device,
         )
-        color = self._scratch_color_buffer()
-        self._renderer.update(state, xform_buf, self._rays, color_image=color, world_indices=self._base_world_indices)
-        rgba = color.numpy().view(np.uint8).reshape(self.num_envs, self.height, self.width, 4)
-        if env is not None:
-            if isinstance(env, bool) or not isinstance(env, int) or not (0 <= env < self.num_envs):
-                raise IndexError(f"env index {env!r} out of range for num_envs={self.num_envs}")
-            return rgba[env, :, :, :3].copy()
-        return rgba[0, :, :, :3].copy() if self.num_envs == 1 else rgba[:, :, :, :3].copy()
+        color = self._scratch_color_buffer() if want_color else None
+        self._renderer.update(
+            state,
+            xform_buf,
+            self._rays,
+            color_image=color,
+            depth_image=depth_buf,
+            world_indices=self._base_world_indices,
+        )
+        return color
 
     def render_frame(self, state: Any, *, env: int | None = None) -> np.ndarray:
         """Render the current ``state`` and return ``uint8`` RGB output of shape ``(H, W, 3)`` or ``(N, H, W, 3)``."""
-        return self._render_rgb(state, time_ns=None, env=env)
+        color = self._render_host(state, want_color=True)
+        assert color is not None
+        rgba = color.numpy().view(np.uint8).reshape(self.num_envs, self.height, self.width, 4)
+        return self._slice_env(rgba[:, :, :, :3], env)
+
+    def render_depth(self, state: Any, *, env: int | None = None) -> np.ndarray:
+        """Render ray-hit distance in meters (``0.0`` on misses) as ``float32`` of shape ``(H, W)`` or ``(N, H, W)``."""
+        depth = self._scratch_depth_buffer()
+        self._render_host(state, depth_buf=depth)
+        return self._slice_env(depth.numpy(), env)
 
     def recording_metadata(self) -> dict[str, Any]:
         """Return static mount and pinhole optics metadata for recording sinks."""
@@ -428,7 +501,7 @@ class WarpCameraSensor(Component):
             "h_aperture_offset_mm": self._h_offset_mm,
             "v_aperture_offset_mm": self._v_offset_mm,
             "defer_frustum": False,
-            "image_feed": not self.device_output,
+            "image_feed": self.output_color and not self.device_output,
         }
         if self._local is not None:
             loc, q = self._local, self._local.ExtractRotationQuat()
@@ -440,25 +513,33 @@ class WarpCameraSensor(Component):
     def stages(self) -> list[Stage]:
         """Return the camera stage: device stage for batched Warp output, host stage otherwise."""
         if not self.device_output:
-            return [Stage(self.name, "host", lambda tick: self.sample(tick.state, tick.t), writes=(self.out,))]
+            writes = tuple(s for s in (self.out, self.out_depth) if s is not None)
+            return [Stage(self.name, "host", lambda tick: self.sample(tick.state, tick.t), writes=writes)]
         assert self.time is not None and self.time_ns is not None and self.out_time is not None
         kind: Literal["device", "host"] = "device" if self.backend == "warp" else "host"
+        writes = tuple(s for s in (self.out, self.out_depth, self.out_time) if s is not None)
         return [
             Stage(
                 self.name,
                 kind,
                 lambda tick: self.sample(tick.state, tick.t),
                 reads=(self.time, self.time_ns),
-                writes=(self.out, self.out_time),
+                writes=writes,
             )
         ]
 
     def sample(self, state: Any, t: Any) -> None:
-        """Render due environments to ``camera_rgba`` (device) or ``camera`` (host :class:`~nexus_uav.Image`)."""
+        """Render due environments to enabled color and depth signals."""
         now_ns = int(t.time_ns)
         if not self.device_output:
             if self.due(now_ns):
-                self.out.write(Image(float(t.sim_time), self._render_rgb(state, time_ns=now_ns)))
+                color = self._render_host(
+                    state, time_ns=now_ns, want_color=self.output_color, depth_buf=self._target_depth_buffer()
+                )
+                if self.out is not None:
+                    assert color is not None
+                    rgba = color.numpy().view(np.uint8).reshape(self.num_envs, self.height, self.width, 4)
+                    self.out.write(Image(float(t.sim_time), rgba[0, :, :, :3].copy()))
             return
         time_buf = self.time.buffer if (self.time is not None and self.time.buffer is not None) else None
         if time_buf is None:
@@ -479,9 +560,18 @@ class WarpCameraSensor(Component):
         ):
             return
         self._sync_bvh(state, time_ns=now_ns, time_ns_dev=time_ns_buf if self.backend == "warp" else None)
-        buf = self.out.buffer if self.out.buffer is not None else self._scratch_color_buffer()
+        color_buf = (
+            (self.out.buffer if self.out.buffer is not None else self._scratch_color_buffer())
+            if self.out is not None
+            else None
+        )
         self._renderer.update(
-            state, self._cam_xform, self._rays, color_image=buf, world_indices=self._active_world_indices
+            state,
+            self._cam_xform,
+            self._rays,
+            color_image=color_buf,
+            depth_image=self._target_depth_buffer(),
+            world_indices=self._active_world_indices,
         )
 
 
