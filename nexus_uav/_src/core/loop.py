@@ -1040,6 +1040,58 @@ class SessionRunner:
                 for proxy in started_proxies:
                     cleanup.callback(proxy.stop)
             raise
+        self._sync_port_validators()
+
+    def _validate_peer_port(self, owner: Any, proto: str, port: int, host: str) -> None:
+        """Reject a runtime port change on ``owner`` that overlaps a sibling's live, reserved, or proxied port."""
+        target_proto = proto.strip().lower()
+        suppressed: set[str] = set()
+        for peer in (*self.peers, *self._deferred_peers):
+            if peer is owner:
+                continue
+            ports_fn = getattr(peer, "ports", None)
+            if callable(ports_fn):
+                suppressed.update(getattr(ports_fn(), "_missing", ()))
+        for is_component, group in ((True, self.components()), (False, (*self.peers, *self._deferred_peers))):
+            for source in group:
+                if source is owner:
+                    continue
+                for fn_name in ("ports", "reserved_ports"):
+                    fn = getattr(source, fn_name, None)
+                    if not callable(fn):
+                        continue
+                    mapping = fn()
+                    if not isinstance(mapping, MappingABC):
+                        continue
+                    for other_key, entry in mapping.items():
+                        if is_component and fn_name == "ports" and other_key in suppressed:
+                            continue
+                        if (ep := port_endpoint(entry)) is None:
+                            continue
+                        o_proto, o_port, o_host = ep
+                        if o_proto == target_proto and o_port == port and hosts_overlap(o_host, host):
+                            raise ValueError(
+                                f"port ({target_proto} {port}) on {_peer_name(owner)} conflicts with "
+                                f"{other_key!r} on {_peer_name(source)}"
+                            )
+        for name, (p_port, p_host) in list(self._proxied_ports.items()):
+            proxy_owner = self._port_proxy_owners.get(name)
+            if proxy_owner is owner:
+                continue
+            proxy = self._port_proxies.get(name)
+            p_proto = "tcp" if bool(getattr(proxy, "is_stream", False)) else "udp"
+            if p_proto == target_proto and p_port == port and hosts_overlap(p_host, host):
+                raise ValueError(
+                    f"port ({target_proto} {port}) on {_peer_name(owner)} conflicts with "
+                    f"proxied link {name!r} on {_peer_name(proxy_owner)}"
+                )
+
+    def _sync_port_validators(self) -> None:
+        """Install sibling-port overlap validators on peers that support runtime port reconfiguration."""
+        for peer in self.peers:
+            setter = getattr(peer, "set_port_validator", None)
+            if callable(setter):
+                setter(lambda proto, port, host, _owner=peer: self._validate_peer_port(_owner, proto, port, host))
 
     @property
     def ports(self) -> PortMap:

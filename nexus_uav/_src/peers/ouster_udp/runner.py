@@ -26,6 +26,7 @@ import numpy as np
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.locks import PushPortClaim, is_push_port_claimed, try_claim_push_port
+from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
 from nexus_uav._src.peers.instance import port_free
 
@@ -133,6 +134,17 @@ def _resolve_udp_endpoints(host: str, lidar_port: int, imu_port: int) -> tuple[i
     return family, lidar_addr, imu_addr
 
 
+def _resolved_is_loopback(host: str) -> bool:
+    """Return whether ``host`` resolves to a loopback IP address using the same lookup order as sends."""
+    if is_loopback_host(host):
+        return True
+    try:
+        _, lidar_addr, _ = _resolve_udp_endpoints(host, DEFAULT_LIDAR_PORT, DEFAULT_IMU_PORT)
+    except ValueError:
+        return False
+    return is_loopback_host(str(lidar_addr[0]))
+
+
 def _authored_attr(prim: Any, name: str) -> Any:
     """Return the authored value of ``name`` on a Universal Scene Description (USD) prim, or ``None``."""
     attr = prim.GetAttribute(name)
@@ -199,20 +211,28 @@ def _read_lidar_intrinsics_from_stage(stage: Any, prim_path: str) -> dict[str, A
         out["columns_per_frame"] = cols
 
     # Match WarpLidarSensor's rate source: NexusLidarAPI nexus:rate (default 10 Hz), never scanRateBaseHz.
-    if rate_hz is not None and math.isfinite(float(rate_hz)) and float(rate_hz) > 0.0:
-        out["fps"] = max(1, round(float(rate_hz)))
-    else:
+    if rate_hz is None:
         out["fps"] = _DEFAULT_FPS
+    else:
+        rate_val = float(rate_hz)
+        if not (math.isfinite(rate_val) and rate_val > 0.0):
+            raise ValueError(
+                f"{prim_path}: NexusOusterUdpAPI requires a positive finite nexus:rate (got {rate_hz!r}); "
+                "author an explicit scan rate in hertz instead of 0"
+            )
+        out["fps"] = max(1, round(rate_val))
     return out
 
 
 def _read_imu_mount_from_stage(stage: Any, lidar_prim_path: str, imu_prim_path: str) -> tuple[np.ndarray, list[float]]:
-    """Check IMU and lidar mount compatibility and return ``(imu_rot_body, imu_to_sensor_transform_mm)``.
+    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from rigid lidar and IMU mounts on the same body.
 
-    Requires both sensor prims to share the same parent rigid body and requires the lidar mount to
-    stay aligned with the parent body frame (identity or 180-degree X flip). Returns the 3x3
-    rotation mapping raw ``ImuSample`` vectors from the IMU mount axes into the parent body FRD
-    axes plus the 4x4 row-major ``imu_to_sensor_transform`` (translation in millimeters).
+    Raw ``ImuSample`` vectors sit in the IMU prim's local axes. Multiplying by ``imu_rot_body``
+    rotates them into parent body FRD axes before :func:`pack_imu_packet` packs them in body FLU
+    axes. The returned 4x4 row-major ``imu_to_sensor_transform`` maps that packed body FLU frame
+    into the lidar prim's actual local frame ``L`` (``R = R_lidar^T @ diag(1, -1, -1)`` and
+    ``t = R_lidar^T @ (t_imu - t_lidar)`` in millimeters), staying self-consistent for identity,
+    180-degree X, and arbitrary rigid lidar mounts alike.
     """
     from pxr import UsdGeom
 
@@ -236,16 +256,16 @@ def _read_imu_mount_from_stage(stage: Any, lidar_prim_path: str, imu_prim_path: 
 
     r_lidar, t_lidar = _rot_trans(lidar_prim)
     r_imu, t_imu = _rot_trans(imu_prim)
-    if not (np.allclose(r_lidar, np.eye(3), atol=1e-4) or np.allclose(r_lidar, _FRD_TO_FLU, atol=1e-4)):
-        raise ValueError(
-            f"NexusOusterUdpAPI does not support tilted or yawed lidar mounts ({lidar_prim_path}) "
-            "when wired with an IMU; keep the lidar mount aligned with the body (identity or 180-deg X)"
-        )
+    for label, path, rot in (("lidar", lidar_prim_path, r_lidar), ("imu", imu_prim_path, r_imu)):
+        if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or float(np.linalg.det(rot)) < 0.0:
+            raise ValueError(
+                f"NexusOusterUdpAPI requires rigid {label} mount transforms ({path}); "
+                "scaling, shearing, and reflection are not supported"
+            )
 
-    # Express IMU-to-lidar lever arm in Ouster sensor FLU millimeters.
-    delta_flu_mm = (_FRD_TO_FLU @ (t_imu - t_lidar)) * 1000.0
     mat = np.eye(4, dtype=np.float64)
-    mat[:3, 3] = delta_flu_mm
+    mat[:3, :3] = r_lidar.T @ _FRD_TO_FLU
+    mat[:3, 3] = (r_lidar.T @ (t_imu - t_lidar)) * 1000.0
     return r_imu, [float(v) for v in mat.reshape(-1)]
 
 
@@ -271,6 +291,7 @@ class _UdpFaultSender:
         self._rate_bps: float | None = None
         self._last_due = 0.0
         self._next_send_t = 0.0
+        self._generation = 0
         self._rng = random.Random(seed)
         # FIFO queue of (delay_due_time, payload, numeric_dest, burst_pace_s).
         self._queue: deque[tuple[float, bytes, tuple[Any, ...], float]] = deque()
@@ -298,14 +319,23 @@ class _UdpFaultSender:
         with self._lock:
             return None if self._rate_bps is None else self._rate_bps * 8.0 / 1000.0
 
-    def set_endpoint(self, sock: socket.socket | None, dest: tuple[Any, ...]) -> None:
-        """Atomically update the active UDP socket and pre-resolved numeric destination address."""
+    def reconfigure(self, sock: socket.socket | None, dest: tuple[Any, ...], *, generation: int) -> None:
+        """Atomically clear stale queued datagrams and swap socket, numeric destination, and generation."""
         with self._cond:
+            self._queue.clear()
+            self._last_due = 0.0
+            self._next_send_t = 0.0
             self._sock = sock
             self._dest = dest
+            self._generation = int(generation)
             if sock is not None:
                 self._stop = False
             self._cond.notify_all()
+
+    def set_generation(self, generation: int) -> None:
+        """Advance the accepted transport generation so ``send_batch`` drops stale frames packed before reinit."""
+        with self._cond:
+            self._generation = int(generation)
 
     def cut(self) -> None:
         with self._cond:
@@ -369,72 +399,55 @@ class _UdpFaultSender:
 
     def send(self, payload: bytes) -> None:
         """Send one UDP datagram honoring active cut, drop, FIFO delay, and rate-limit faults."""
-        direct: tuple[socket.socket, tuple[Any, ...]] | None = None
+        self.send_batch([payload])
+
+    def send_batch(self, payloads: list[bytes], *, expected_generation: int | None = None) -> None:
+        """Send or enqueue a complete frame atomically, micro-pacing large bursts and tail-dropping overflow frames."""
+        if not payloads:
+            return
+        total_bytes = sum(len(p) for p in payloads)
+        pace_s = _BURST_PACKET_SPACING_S if (len(payloads) > 1 and total_bytes > _BURST_PACE_THRESHOLD_BYTES) else 0.0
         with self._cond:
             sock = self._sock
             if sock is None or self._cut:
                 return
-            if self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng.random() < self._drop_rate):
+            if expected_generation is not None and expected_generation != self._generation:
                 return
+            if self._drop_rate > 0.0:
+                if self._drop_rate >= 1.0:
+                    return
+                accepted = [payload for payload in payloads if self._rng.random() >= self._drop_rate]
+                if not accepted:
+                    return
+            else:
+                accepted = payloads
             now = time.monotonic()
             dest = self._dest
             must_queue = (
                 bool(self._queue)
                 or self._delay_s > 0.0
                 or self._rate_bps is not None
+                or pace_s > 0.0
                 or now < self._last_due
                 or now < self._next_send_t
             )
             if not must_queue:
-                direct = (sock, dest)
-            else:
-                if len(self._queue) >= _MAX_QUEUED_PACKETS:
-                    self._warn_overflow_locked()
-                    return
-                due = max(now + self._delay_s, self._last_due)
-                self._last_due = due
-                self._queue.append((due, payload, dest, 0.0))
-                self._ensure_worker_locked()
-                self._cond.notify_all()
-        if direct is not None:
-            sock_ref, target = direct
-            with contextlib.suppress(OSError):
-                sock_ref.sendto(payload, target)
-
-    def send_batch(self, payloads: list[bytes]) -> None:
-        """Send a frame's UDP datagrams, micro-pacing large bursts at dequeue and tail-dropping whole overflow frames."""
-        if not payloads:
-            return
-        total_bytes = sum(len(p) for p in payloads)
-        if len(payloads) == 1 or total_bytes <= _BURST_PACE_THRESHOLD_BYTES:
-            for payload in payloads:
-                self.send(payload)
-            return
-        with self._cond:
-            if self._sock is None or self._cut:
-                return
-            accepted = [
-                payload
-                for payload in payloads
-                if not (self._drop_rate > 0.0 and (self._drop_rate >= 1.0 or self._rng.random() < self._drop_rate))
-            ]
-            if not accepted:
+                for payload in accepted:
+                    with contextlib.suppress(OSError):
+                        sock.sendto(payload, dest)
                 return
             if len(self._queue) + len(accepted) > _MAX_QUEUED_PACKETS:
                 self._warn_overflow_locked()
                 return
-            now = time.monotonic()
-            dest = self._dest
             due = max(now + self._delay_s, self._last_due)
             self._last_due = due
             for payload in accepted:
-                self._queue.append((due, payload, dest, _BURST_PACKET_SPACING_S))
+                self._queue.append((due, payload, dest, pace_s))
             self._ensure_worker_locked()
             self._cond.notify_all()
 
     def _drain_loop(self) -> None:
         while True:
-            item: tuple[socket.socket, bytes, tuple[Any, ...]] | None = None
             with self._cond:
                 while not self._stop:
                     if not self._queue:
@@ -449,7 +462,8 @@ class _UdpFaultSender:
                         continue
                     self._queue.popleft()
                     if not self._cut and self._sock is not None:
-                        item = (self._sock, payload, dest)
+                        with contextlib.suppress(OSError):
+                            self._sock.sendto(payload, dest)
                         if self._rate_bps is not None:
                             self._next_send_t = max(now, self._next_send_t) + max(len(payload), 1) / self._rate_bps
                         elif pace_s > 0.0:
@@ -459,10 +473,6 @@ class _UdpFaultSender:
                     break
                 if self._stop:
                     return
-            if item is not None:
-                sock_ref, payload, dest = item
-                with contextlib.suppress(OSError):
-                    sock_ref.sendto(payload, dest)
 
     def stop(self) -> None:
         """Stop any deferred-send worker thread, clear queued packets, and detach the socket."""
@@ -487,8 +497,6 @@ def _make_instance_probe(
     bind_host: str = DEFAULT_BIND_HOST,
     udp_dest: str = DEFAULT_UDP_DEST,
 ) -> Callable[[int], bool]:
-    claim_udp = is_loopback_host(udp_dest)
-
     def instance_free(instance: int) -> bool:
         try:
             eff_http = _check_instance_port(http_port, instance, name="http_port")
@@ -501,7 +509,7 @@ def _make_instance_probe(
             return False
         if eff_tcp > 0 and not port_free(bind_host, eff_tcp, proto="tcp"):
             return False
-        if claim_udp and (is_push_port_claimed(eff_lidar) or is_push_port_claimed(eff_imu)):
+        if _resolved_is_loopback(udp_dest) and (is_push_port_claimed(eff_lidar) or is_push_port_claimed(eff_imu)):
             return False
         return True
 
@@ -637,6 +645,7 @@ class OusterUdpPeer:
         self.prod_sn = prod_sn.strip() if isinstance(prod_sn, str) else ""
         parse_prod_sn(self.prod_sn)
         self.inputs = _check_inputs(inputs, require_lidar=inputs is not None)
+        self._has_imu = inputs is None or bool(self.inputs.get(_SIGNAL_IMU))
         self.log_dir = Path(log_dir) if log_dir is not None else None
         self._imu_mount_rot = (
             np.eye(3, dtype=np.float64)
@@ -657,6 +666,7 @@ class OusterUdpPeer:
         )
 
         init_kw: dict[str, Any] = dict(initial_intrinsics or ())
+        self._port_validator: Callable[[str, int, str], None] | None = None
         self._state = OusterConfigState(
             udp_dest=checked_dest,
             udp_port_lidar=eff_lidar,
@@ -669,7 +679,9 @@ class OusterUdpPeer:
             beam_altitude_angles=init_kw.get("beam_altitude_angles"),
             beam_azimuth_angles=init_kw.get("beam_azimuth_angles"),
             imu_to_sensor_transform=imu_to_sensor_transform,
-            apply_transport=self._apply_transport_locked,
+            prepare_transport=_resolve_udp_endpoints,
+            commit_transport=self._commit_transport_locked,
+            on_generation_change=self._on_generation_change_locked,
         )
         self._udp_sock: socket.socket | None = None
         self._udp_family: int | None = None
@@ -680,6 +692,10 @@ class OusterUdpPeer:
         self._last_imu_time: float | None = None
         self._error: str | None = None
 
+    def set_port_validator(self, validator: Callable[[str, int, str], None] | None) -> None:
+        """Install a sibling-port overlap validator used to check runtime UDP reconfigurations."""
+        self._port_validator = validator
+
     @staticmethod
     def _open_udp_socket(family: int) -> socket.socket:
         sock = socket.socket(family, socket.SOCK_DGRAM)
@@ -688,9 +704,13 @@ class OusterUdpPeer:
         sock.setblocking(False)
         return sock
 
-    def _update_udp_claims(self, udp_dest: str, lidar_port: int, imu_port: int) -> None:
-        """Reserve loopback UDP destination ports across concurrent runs without binding sockets."""
-        wanted = {lidar_port, imu_port} if is_loopback_host(udp_dest) else set()
+    def _wanted_claim_ports(self, resolved_ip: str, lidar_port: int, imu_port: int) -> set[int]:
+        if not is_loopback_host(resolved_ip):
+            return set()
+        return {lidar_port, imu_port} if self._has_imu else {lidar_port}
+
+    def _acquire_new_udp_claims(self, wanted: set[int]) -> dict[int, PushPortClaim]:
+        """Claim newly targeted loopback UDP push ports without releasing old claims yet."""
         new_claims: dict[int, PushPortClaim] = {}
         try:
             for port in sorted(wanted - set(self._udp_claims)):
@@ -702,9 +722,12 @@ class OusterUdpPeer:
             for claim in new_claims.values():
                 claim.release()
             raise
+        return new_claims
+
+    def _release_stale_udp_claims(self, wanted: set[int]) -> None:
         for port in sorted(set(self._udp_claims) - wanted):
-            self._udp_claims.pop(port).release()
-        self._udp_claims.update(new_claims)
+            with contextlib.suppress(OSError):
+                self._udp_claims.pop(port).release()
 
     def _release_udp_claims(self) -> None:
         for claim in list(self._udp_claims.values()):
@@ -712,13 +735,31 @@ class OusterUdpPeer:
                 claim.release()
         self._udp_claims.clear()
 
-    def _apply_transport_locked(self, udp_dest: str, lidar_port: int, imu_port: int) -> None:
-        """Resolve destination, switch UDP socket family if needed, claim ports, and swap senders atomically."""
-        family, lidar_addr, imu_addr = _resolve_udp_endpoints(udp_dest, lidar_port, imu_port)
+    def _on_generation_change_locked(self, generation: int) -> None:
+        self._lidar_sender.set_generation(generation)
+        self._imu_sender.set_generation(generation)
+
+    def _commit_transport_locked(
+        self,
+        prepared: Any,
+        udp_dest: str,
+        lidar_port: int,
+        imu_port: int,
+        generation: int,
+    ) -> None:
+        """Check sibling reservations, claim new ports, swap socket/senders, then release old resources."""
+        family, lidar_addr, imu_addr = prepared
+        resolved_ip = str(lidar_addr[0])
+        if self._port_validator is not None:
+            checked_ports = (lidar_port, imu_port) if self._has_imu else (lidar_port,)
+            checked_hosts = (udp_dest, resolved_ip) if udp_dest != resolved_ip else (resolved_ip,)
+            for port in checked_ports:
+                for host in checked_hosts:
+                    self._port_validator("udp", port, host)
+
         if self._udp_sock is None:
-            # Peer isn't started yet; just record the resolved numeric addresses.
-            self._lidar_sender.set_endpoint(None, lidar_addr)
-            self._imu_sender.set_endpoint(None, imu_addr)
+            self._lidar_sender.reconfigure(None, lidar_addr, generation=generation)
+            self._imu_sender.reconfigure(None, imu_addr, generation=generation)
             return
 
         new_sock: socket.socket | None = None
@@ -730,20 +771,24 @@ class OusterUdpPeer:
                 raise ValueError(f"cannot open UDP socket for destination {udp_dest!r}: {exc}") from exc
             old_sock = self._udp_sock
 
+        wanted = self._wanted_claim_ports(resolved_ip, lidar_port, imu_port)
         try:
-            self._update_udp_claims(udp_dest, lidar_port, imu_port)
+            new_claims = self._acquire_new_udp_claims(wanted)
         except BaseException:
             if new_sock is not None:
                 self._close_socket(new_sock)
             raise
 
+        self._udp_claims.update(new_claims)
         active_sock = new_sock if new_sock is not None else self._udp_sock
         self._udp_sock = active_sock
         self._udp_family = family
-        self._lidar_sender.set_endpoint(active_sock, lidar_addr)
-        self._imu_sender.set_endpoint(active_sock, imu_addr)
+        # Reconfigure senders (dropping stale queued datagrams) BEFORE closing old_sock or releasing old claims.
+        self._lidar_sender.reconfigure(active_sock, lidar_addr, generation=generation)
+        self._imu_sender.reconfigure(active_sock, imu_addr, generation=generation)
         if old_sock is not None:
             self._close_socket(old_sock)
+        self._release_stale_udp_claims(wanted)
 
     @property
     def udp_dest(self) -> str:
@@ -765,8 +810,8 @@ class OusterUdpPeer:
         """Thread-safe configuration and metadata state backing the HTTP and TCP servers."""
         return self._state
 
-    def ports(self) -> dict[str, dict[str, Any]]:
-        """Return published endpoints for HTTP metadata, lidar/IMU UDP streams, and optional TCP."""
+    def ports(self) -> PortMap:
+        """Return published endpoints for HTTP metadata, lidar UDP, wired IMU UDP, and optional TCP."""
         dest, lidar_p, imu_p = self._state.transport()
         out: dict[str, dict[str, Any]] = {
             "ouster_http": {
@@ -781,13 +826,17 @@ class OusterUdpPeer:
                 "port": lidar_p,
                 "direction": "push",
             },
-            "ouster_imu": {
+        }
+        missing: dict[str, str] = {}
+        if self._has_imu:
+            out["ouster_imu"] = {
                 "protocol": "udp",
                 "host": dest,
                 "port": imu_p,
                 "direction": "push",
-            },
-        }
+            }
+        else:
+            missing["ouster_imu"] = "this NexusOusterUdpAPI prim wires no nexus:inputs:imu relationship"
         if self.tcp_port > 0:
             out["ouster_tcp"] = {
                 "protocol": "tcp",
@@ -795,14 +844,14 @@ class OusterUdpPeer:
                 "port": self.tcp_port,
                 "faultable": False,
             }
-        return out
+        return PortMap(out, missing=missing)
 
     def fault_links(self) -> dict[str, Any]:
-        """Expose faultable datagram relays for ``ouster_lidar`` and ``ouster_imu``."""
-        return {
-            "ouster_lidar": self._lidar_sender,
-            "ouster_imu": self._imu_sender,
-        }
+        """Expose faultable datagram relays for ``ouster_lidar`` and (when wired) ``ouster_imu``."""
+        links: dict[str, Any] = {"ouster_lidar": self._lidar_sender}
+        if self._has_imu:
+            links["ouster_imu"] = self._imu_sender
+        return links
 
     def artifacts(self) -> dict[str, str]:
         return {}
@@ -823,14 +872,18 @@ class OusterUdpPeer:
         self.stop()
         self._error = None
         try:
+            self._state.reopen()
             dest, lidar_p, imu_p = self._state.transport()
+            _, _, gen = self._state.header_identity()
             family, lidar_addr, imu_addr = _resolve_udp_endpoints(dest, lidar_p, imu_p)
-            self._update_udp_claims(dest, lidar_p, imu_p)
+            wanted = self._wanted_claim_ports(str(lidar_addr[0]), lidar_p, imu_p)
+            new_claims = self._acquire_new_udp_claims(wanted)
+            self._udp_claims.update(new_claims)
             sock = self._open_udp_socket(family)
             self._udp_sock = sock
             self._udp_family = family
-            self._lidar_sender.set_endpoint(sock, lidar_addr)
-            self._imu_sender.set_endpoint(sock, imu_addr)
+            self._lidar_sender.reconfigure(sock, lidar_addr, generation=gen)
+            self._imu_sender.reconfigure(sock, imu_addr, generation=gen)
 
             http_server = OusterHttpServer(self.bind_host, self.http_port, self._state)
             self._http_server = http_server
@@ -852,6 +905,7 @@ class OusterUdpPeer:
 
     def stop(self) -> None:
         """Shut down the HTTP server, optional TCP server, fault workers, claims, and UDP socket. Idempotent."""
+        self._state.close()
         with contextlib.ExitStack() as stack:
             stack.callback(self._release_udp_claims)
             if (sock := self._udp_sock) is not None:
@@ -907,7 +961,7 @@ class OusterUdpPeer:
                 beam_azimuth_angles=beam_az,
             )
             self._frame_id = (self._frame_id + 1) & 0xFFFF
-            init_id, prod_sn_int = self._state.header_identity()
+            init_id, prod_sn_int, gen = self._state.header_identity()
             packets = _pack_normalized_lidar_packets(
                 ranges_cw,
                 col_ts_cw,
@@ -917,7 +971,7 @@ class OusterUdpPeer:
                 init_id=init_id,
                 prod_sn=prod_sn_int,
             )
-            self._lidar_sender.send_batch(packets)
+            self._lidar_sender.send_batch(packets, expected_generation=gen)
             return
 
         if signal == _SIGNAL_IMU:

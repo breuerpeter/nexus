@@ -24,6 +24,8 @@ from .runner import (
     UDP_PORT_STRIDE,
     _check_inputs,
     _check_instance_port,
+    _read_imu_mount_from_stage,
+    _read_lidar_intrinsics_from_stage,
 )
 from .server import validate_port, validate_udp_dest
 
@@ -44,6 +46,10 @@ class OusterUdpFake:
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> OusterUdpFake:
         """Construct the fake Ouster User Datagram Protocol (UDP) peer from its build context and attributes."""
         _check_inputs(ctx.inputs, require_lidar=True)
+        lidar_prim = ctx.inputs["lidar"][0]
+        _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        if (imu_targets := ctx.inputs.get("imu", ())) and ctx.stage is not None:
+            _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0])
         return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
 
     def __init__(

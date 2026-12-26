@@ -46,7 +46,17 @@ DEFAULT_PROD_LINE = "OS-1-64"
 DEFAULT_PROD_SN = "992200000001"
 """Default decimal serial number reported in ``sensor_info`` and packed into packet headers."""
 
-_VALID_LIDAR_MODE_COLS = frozenset({512, 1024, 2048, 4096})
+_VALID_LIDAR_MODES: frozenset[tuple[int, int]] = frozenset(
+    {
+        (512, 10),
+        (512, 20),
+        (1024, 10),
+        (1024, 20),
+        (2048, 10),
+        (4096, 5),
+    }
+)
+_AZIMUTH_GRID_TOL_DEG = 0.05
 _IDENTITY_4X4 = (
     1.0,
     0.0,
@@ -117,9 +127,9 @@ def lidar_packet_size(pixels_per_column: int, columns_per_packet: int = COLUMNS_
 
 
 def _lidar_mode_str(columns_per_frame: int, fps: int) -> str:
-    """Format an Ouster ``lidar_mode`` string agreeing with ``columns_per_frame``, or ``UNKNOWN`` for custom widths."""
+    """Format a standard Ouster ``lidar_mode`` string for known ``(width, fps)`` modes, or ``UNKNOWN``."""
     safe_fps = max(1, int(fps))
-    if columns_per_frame in _VALID_LIDAR_MODE_COLS:
+    if (columns_per_frame, safe_fps) in _VALID_LIDAR_MODES:
         return f"{columns_per_frame}x{safe_fps}"
     return "UNKNOWN"
 
@@ -145,9 +155,9 @@ def build_sensor_metadata(
 
     Uses identity ``beam_to_lidar_transform`` and ``lidar_to_sensor_transform`` with
     ``lidar_origin_to_beam_origin_mm = 0.0`` so sensor-frame points reconstruct directly in sensor
-    FLU axes without offset distortion. Standard Ouster widths (512, 1024, 2048, 4096) advertise
-    ``<W>x<fps>`` in ``config_params.lidar_mode``; custom widths advertise ``"UNKNOWN"`` so
-    ``lidar_mode`` never disagrees with ``lidar_data_format.columns_per_frame``.
+    FLU axes without offset distortion. Standard Ouster ``(W, fps)`` modes (``512x10``, ``512x20``,
+    ``1024x10``, ``1024x20``, ``2048x10``, ``4096x5``) advertise ``<W>x<fps>`` in
+    ``config_params.lidar_mode``; all other widths or rates advertise ``"UNKNOWN"``.
 
     Args:
         pixels_per_column: Number of vertical elevation channels ``H``.
@@ -299,9 +309,13 @@ def normalize_scan_to_cw(
     elev = np.asarray(scan.elevation_deg, dtype=np.float64).reshape(-1)
     if elev.shape != (h,):
         raise ValueError(f"LidarScan.elevation_deg shape {elev.shape} disagrees with H={h}")
+    if not np.all(np.isfinite(elev)):
+        raise ValueError("LidarScan.elevation_deg must contain only finite angles")
     az = np.asarray(scan.azimuth_deg, dtype=np.float64).reshape(-1)
     if az.shape != (w,):
         raise ValueError(f"LidarScan.azimuth_deg shape {az.shape} disagrees with W={w}")
+    if not np.all(np.isfinite(az)):
+        raise ValueError("LidarScan.azimuth_deg must contain only finite angles")
     col_ts = np.asarray(scan.col_timestamps_ns, dtype=np.int64).reshape(-1)
     if col_ts.shape != (w,):
         raise ValueError(f"LidarScan.col_timestamps_ns shape {col_ts.shape} disagrees with W={w}")
@@ -311,6 +325,8 @@ def normalize_scan_to_cw(
         az_offset = np.asarray(scan.azimuth_offset_deg, dtype=np.float64).reshape(-1)
         if az_offset.shape != (h,):
             raise ValueError(f"LidarScan.azimuth_offset_deg shape {az_offset.shape} disagrees with H={h}")
+        if not np.all(np.isfinite(az_offset)):
+            raise ValueError("LidarScan.azimuth_offset_deg must contain only finite angles")
 
     intensity: np.ndarray | None = None
     if scan.intensity is not None:
@@ -324,8 +340,20 @@ def normalize_scan_to_cw(
         if near_ir.shape != (h, w):
             raise ValueError(f"LidarScan.near_ir shape {near_ir.shape} disagrees with {(h, w)}")
 
-    # Detect scan spin direction from the first azimuth increment wrapped to (-180, 180] deg.
-    step_deg = ((float(az[1]) - float(az[0]) + 180.0) % 360.0) - 180.0 if w >= 2 else -1.0
+    # Check that all column azimuths match a uniform 360-degree clockwise or counter-clockwise grid.
+    step_deg = ((float(az[1]) - float(az[0]) + 180.0) % 360.0) - 180.0 if w >= 2 else -360.0
+    if w >= 2:
+        if step_deg == 0.0:
+            raise ValueError("LidarScan.azimuth_deg must advance uniformly across a full 360-degree revolution")
+        sign = 1.0 if step_deg > 0.0 else -1.0
+        expected_az = float(az[0]) + sign * np.arange(w, dtype=np.float64) * (360.0 / w)
+        az_err = ((az - expected_az + 180.0) % 360.0) - 180.0
+        max_err = float(np.max(np.abs(az_err)))
+        if max_err > _AZIMUTH_GRID_TOL_DEG:
+            raise ValueError(
+                "LidarScan.azimuth_deg must form a uniform 360-degree encoder grid "
+                f"(max column deviation {max_err:.3f} deg > {_AZIMUTH_GRID_TOL_DEG} deg)"
+            )
     if step_deg > 0.0:
         idx = (-np.arange(w, dtype=np.int64)) % w
         ranges = ranges[:, idx]

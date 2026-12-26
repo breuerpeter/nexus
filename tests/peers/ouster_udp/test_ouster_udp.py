@@ -51,6 +51,25 @@ def _free_tcp_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _free_consecutive_tcp_ports() -> int:
+    """Find a TCP port ``p`` where both ``p`` and ``p + 1`` are bindable on loopback."""
+    for _ in range(64):
+        base = _free_tcp_port()
+        if base >= 65535:
+            continue
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2,
+        ):
+            try:
+                s1.bind(("127.0.0.1", base))
+                s2.bind(("127.0.0.1", base + 1))
+                return base
+            except OSError:
+                continue
+    raise RuntimeError("could not allocate two consecutive free loopback TCP ports")
+
+
 def _free_udp_socket(*, family: int = socket.AF_INET) -> tuple[socket.socket, int]:
     host = "::1" if family == socket.AF_INET6 else "127.0.0.1"
     sock = socket.socket(family, socket.SOCK_DGRAM)
@@ -191,6 +210,25 @@ def test_ccw_scan_reorders_to_ouster_cw_measurement_ids_and_validates_bad_scans(
     with pytest.raises(ValueError, match="multiple of columns_per_packet"):
         pack_lidar_packets(bad_w, frame_id=1, init_id=1, prod_sn=1)
 
+    # Partial-sector (90 deg) and non-uniform azimuth sweeps fail loudly rather than mapping onto 360 deg.
+    sector_90 = LidarScan(
+        ranges_m=np.zeros((4, 16), dtype=np.float32),
+        elevation_deg=np.linspace(-10.0, 10.0, 4, dtype=np.float32),
+        azimuth_deg=np.linspace(0.0, 90.0, 16, endpoint=False, dtype=np.float32),
+        col_timestamps_ns=np.arange(16, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="uniform 360-degree encoder grid"):
+        normalize_scan_to_cw(sector_90)
+
+    non_uniform = LidarScan(
+        ranges_m=np.zeros((4, 16), dtype=np.float32),
+        elevation_deg=np.linspace(-10.0, 10.0, 4, dtype=np.float32),
+        azimuth_deg=np.array([0.0, -22.5, -45.0, -70.0, *np.linspace(-90.0, -337.5, 12)], dtype=np.float32),
+        col_timestamps_ns=np.arange(16, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="uniform 360-degree encoder grid"):
+        normalize_scan_to_cw(non_uniform)
+
 
 def test_imu_packet_frd_to_flu_units_and_metadata_schema() -> None:
     """``pack_imu_packet`` encodes 48-byte ``LEGACY`` packets in FLU g and deg/s; metadata holds 7 sections."""
@@ -223,10 +261,21 @@ def test_imu_packet_frd_to_flu_units_and_metadata_schema() -> None:
     assert meta["lidar_data_format"]["column_window"] == [0, 1023]
     assert len(meta["beam_intrinsics"]["beam_altitude_angles"]) == 64
 
-    # Non-standard widths advertise "UNKNOWN" lidar_mode rather than inventing a mismatched resolution.
-    custom = build_sensor_metadata(pixels_per_column=16, columns_per_frame=64, fps=25)
-    assert custom["config_params"]["lidar_mode"] == "UNKNOWN"
-    assert custom["lidar_data_format"]["columns_per_frame"] == 64
+    # Non-standard widths or (width, fps) rates advertise "UNKNOWN" rather than inventing invalid Ouster modes.
+    for w, fps, expected_mode in (
+        (512, 10, "512x10"),
+        (512, 20, "512x20"),
+        (1024, 10, "1024x10"),
+        (1024, 20, "1024x20"),
+        (2048, 10, "2048x10"),
+        (4096, 5, "4096x5"),
+        (1024, 25, "UNKNOWN"),
+        (2048, 20, "UNKNOWN"),
+        (64, 25, "UNKNOWN"),
+    ):
+        cfg = build_sensor_metadata(pixels_per_column=16, columns_per_frame=w, fps=fps)
+        assert cfg["config_params"]["lidar_mode"] == expected_mode
+        assert cfg["lidar_data_format"]["columns_per_frame"] == w
 
 
 def test_live_http_tcp_staging_security_half_close_and_shutdown(tmp_path: Path, monkeypatch) -> None:
@@ -364,6 +413,25 @@ def test_live_http_tcp_staging_security_half_close_and_shutdown(tmp_path: Path, 
         assert json.loads(_tcp_cmd(tcp_port, "get_sensor_info"))["initialization_id"] == 4
         assert _tcp_cmd(tcp_port, "bogus_cmd").startswith("error:")
 
+        # Browser-originated HTTP framing and invalid-first-line pipelining over TCP must not mutate config.
+        with socket.create_connection(("127.0.0.1", tcp_port), timeout=2.0) as smuggle:
+            smuggle.sendall(
+                (
+                    f"POST / HTTP/1.1\r\nHost: 127.0.0.1:{tcp_port}\r\nContent-Type: text/plain\r\n\r\n"
+                    f"set_config_param udp_port_lidar {lidar_port3}\nreinitialize\n"
+                ).encode()
+            )
+            smuggle.settimeout(1.0)
+            assert smuggle.recv(1024) == b""
+        with socket.create_connection(("127.0.0.1", tcp_port), timeout=2.0) as bad_pipe:
+            bad_pipe.sendall(f"bogus_first\nset_config_param udp_port_lidar {lidar_port3}\nreinitialize\n".encode())
+            bad_pipe.settimeout(1.0)
+            reply = bad_pipe.recv(4096).decode("utf-8")
+            assert reply.startswith("error:")
+            assert bad_pipe.recv(1024) == b""
+        assert json.loads(_tcp_cmd(tcp_port, "get_config_param active"))["udp_port_lidar"] == lidar_port
+        assert json.loads(_tcp_cmd(tcp_port, "get_config_param staged"))["udp_port_lidar"] == lidar_port
+
         # Slow TCP client pipelining without reading can't grow server memory without bound.
         with socket.create_connection(("127.0.0.1", tcp_port), timeout=2.0) as slow_sock:
             slow_sock.settimeout(1.0)
@@ -401,6 +469,25 @@ def test_live_http_tcp_staging_security_half_close_and_shutdown(tmp_path: Path, 
                 break
             time.sleep(0.02)
         assert [t.name for t in threading.enumerate() if t.ident not in baseline_threads] == []
+
+        # Custom loopback bind_host (127.0.0.2) accepts requests to its canonical Host while rejecting foreign Hosts.
+        alt_http = _free_tcp_port()
+        with OusterUdpPeer(
+            bind_host="127.0.0.2",
+            lidar_port=lidar_port,
+            imu_port=imu_port,
+            http_port=alt_http,
+            tcp_port=0,
+        ):
+            req_ok = urllib.request.Request(f"http://127.0.0.2:{alt_http}/api/v1/system/firmware")
+            with urllib.request.urlopen(req_ok, timeout=2.0) as resp:
+                assert resp.status == 200 and json.loads(resp.read().decode("utf-8")) == {"fw": "v3.1.0"}
+            req_bad = urllib.request.Request(
+                f"http://127.0.0.2:{alt_http}/api/v1/system/firmware", headers={"Host": "evil.example"}
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req_bad, timeout=2.0)
+            assert exc_info.value.code == 403
     finally:
         lidar_sock.close()
         imu_sock.close()
@@ -454,7 +541,33 @@ def test_delay_recovery_fifo_rate_limit_no_starvation_ipv6_and_off_tick_dns(tmp_
             lidar_relay.set_rate_kbps(None)
             lidar_relay.restore()
 
-            # 3. Runtime IPv4 -> IPv6 retargeting switches socket family atomically and delivers on ::1.
+            # 2b. Small frames obey whole-frame capacity checks instead of enqueuing partial frames.
+            with lidar_relay._cond:
+                lidar_relay._queue.clear()
+                dummy_dest = lidar_relay._dest
+                lidar_relay._queue.extend((time.monotonic() + 10.0, b"x", dummy_dest, 0.0) for _ in range(4095))
+            lidar_relay.send_batch([b"a", b"b", b"c", b"d"])
+            with lidar_relay._cond:
+                assert len(lidar_relay._queue) == 4095
+                lidar_relay._queue.clear()
+                lidar_relay._last_due = 0.0
+                lidar_relay._next_send_t = 0.0
+
+            # 2c. Generation check drops stale frames packed before a concurrent reinitialize.
+            _old_id, _sn, old_gen = peer.config_state.header_identity()
+            peer.config_state.reinitialize()
+            lidar_sock.settimeout(0.05)
+            while True:
+                try:
+                    lidar_sock.recv(65536)
+                except TimeoutError:
+                    break
+            lidar_relay.send_batch([b"stale-frame-pkt"], expected_generation=old_gen)
+            with pytest.raises(TimeoutError):
+                lidar_sock.recv(65536)
+            lidar_sock.settimeout(2.0)
+
+            # 3. Runtime IPv4 -> IPv6 and delayed IPv6 -> IPv4 retargeting clears stale queued traffic safely.
             monkeypatch.setattr(socket, "getaddrinfo", real_getaddrinfo)
             if socket.has_ipv6:
                 try:
@@ -475,8 +588,74 @@ def test_delay_recovery_fifo_rate_limit_no_starvation_ipv6_and_off_tick_dns(tmp_
                             "imu", "imu", SimpleNamespace(time=3.0, accel=(0.0, 0.0, -9.80665), gyro=(0.0, 0.0, 0.0))
                         )
                         assert len(v6_sock.recv(1024)) == 48
+                        # Queue a delayed IPv6 IMU packet, then immediately switch back to IPv4.
+                        imu_relay.set_delay_ms(200.0)
+                        peer.take(
+                            "imu", "imu", SimpleNamespace(time=4.0, accel=(0.0, 0.0, -9.80665), gyro=(0.0, 0.0, 0.0))
+                        )
+                        st_back, updated_back = _http_json(
+                            http_port,
+                            "/api/v1/sensor/config",
+                            method="POST",
+                            payload={"udp_dest": "127.0.0.1", "udp_port_imu": imu_port},
+                        )
+                        assert st_back == 200 and updated_back["udp_dest"] == "127.0.0.1"
+                        imu_relay.set_delay_ms(0.0)
+                        # Stale IPv6 packet must not leak to v6_sock or crash the IPv4 socket worker.
+                        v6_sock.settimeout(0.08)
+                        with pytest.raises(TimeoutError):
+                            v6_sock.recv(1024)
+                        peer.take(
+                            "imu", "imu", SimpleNamespace(time=5.0, accel=(0.0, 0.0, -9.80665), gyro=(0.0, 0.0, 0.0))
+                        )
+                        assert struct.unpack_from("<Q", imu_sock.recv(1024), 0)[0] == 5_000_000_000
                     finally:
                         v6_sock.close()
+
+        # 4. Slow DNS resolution runs off-lock (never stalls take/ports) and can't commit after stop().
+        dns_started = threading.Event()
+        dns_release = threading.Event()
+
+        def _slow_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+            if host == "slow-dns.test":
+                dns_started.set()
+                dns_release.wait(timeout=5.0)
+                return [(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP, "", ("127.0.0.1", int(port or 0)))]
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        slow_http = _free_tcp_port()
+        monkeypatch.setattr(socket, "getaddrinfo", _slow_getaddrinfo)
+        peer_dns = OusterUdpPeer(
+            udp_dest="127.0.0.1", lidar_port=lidar_port, imu_port=imu_port, http_port=slow_http, tcp_port=0
+        )
+        peer_dns.start()
+        post_result: list[int] = []
+
+        def _post_slow() -> None:
+            try:
+                code, _ = _http_json(
+                    slow_http, "/api/v1/sensor/config", method="POST", payload={"udp_dest": "slow-dns.test"}
+                )
+                post_result.append(code)
+            except OSError:
+                post_result.append(0)
+
+        t_post = threading.Thread(target=_post_slow, daemon=True)
+        t_post.start()
+        assert dns_started.wait(timeout=2.0)
+        # While DNS blocks, both ports() and take() must complete immediately without waiting.
+        t0 = time.monotonic()
+        assert peer_dns.ports()["ouster_lidar"]["host"] == "127.0.0.1"
+        small_scan = _synthetic_scan(channels=16, width=16, clockwise=True)
+        peer_dns.take("lidar", "lidar", PointCloud(0.1, np.empty((0, 3), dtype=np.float32), scan=small_scan))
+        assert time.monotonic() - t0 < 0.1
+        # Stop the peer while DNS still blocks, then unblock DNS and verify no post-close commit occurs.
+        peer_dns.stop()
+        dns_release.set()
+        t_post.join(timeout=3.0)
+        assert peer_dns.udp_dest == "127.0.0.1"
+        assert peer_dns._udp_claims == {}
+        assert peer_dns._udp_sock is None
     finally:
         lidar_sock.close()
         imu_sock.close()
@@ -494,12 +673,20 @@ def test_concurrent_udp_port_isolation_usd_intrinsics_and_imu_mounts(tmp_path: P
     assert (p0.lidar_port, p0.imu_port) == (7502, 7503)
     assert (p1.lidar_port, p1.imu_port) == (7504, 7505)
 
-    # Active push-port claims prevent a second peer from colliding while allowing pre-bound receivers.
-    http_a, http_b = _free_tcp_port(), _free_tcp_port()
-    while http_b == http_a:
-        http_b = _free_tcp_port()
+    # Active push-port claims prevent a second peer from colliding (including via resolved loopback host aliases).
+    http_a = _free_tcp_port()
+    http_b = _free_consecutive_tcp_ports()
+    while http_b == http_a or http_b + 1 == http_a:
+        http_b = _free_consecutive_tcp_ports()
     prebound_rx, shared_lidar_port = _free_udp_socket()
-    _, imu_a = _free_udp_socket()
+    imu_rx_a, imu_a = _free_udp_socket()
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _alias_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "local-alias.test":
+            return [(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP, "", ("127.0.0.1", int(port or 0)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
     try:
         with OusterUdpPeer(lidar_port=shared_lidar_port, imu_port=imu_a, http_port=http_a, tcp_port=0) as peer_a:
             assert peer_a.alive()
@@ -508,10 +695,26 @@ def test_concurrent_udp_port_isolation_usd_intrinsics_and_imu_mounts(tmp_path: P
             )
             assert probe(0) is False  # claimed UDP destinations block instance 0
             assert probe(1) is True  # instance 1 strides +2 to unclaimed destinations
+
+            # A hostname alias resolving to 127.0.0.1 is still treated as loopback for push-port isolation.
+            monkeypatch.setattr(socket, "getaddrinfo", _alias_getaddrinfo)
+            alias_probe = OusterUdpPeer.instance_free_for(
+                {
+                    "udp_dest": "local-alias.test",
+                    "lidar_port": shared_lidar_port,
+                    "imu_port": imu_a,
+                    "http_port": http_b,
+                    "tcp_port": 0,
+                }
+            )
+            assert alias_probe(0) is False
+            assert alias_probe(1) is True
+            monkeypatch.setattr(socket, "getaddrinfo", real_getaddrinfo)
     finally:
         prebound_rx.close()
+        imu_rx_a.close()
 
-    # 2. USD intrinsics parity: startAzimuthOffsetDeg on default 64 channels, fps from nexus:rate only, non-16 rejection.
+    # 2. USD intrinsics parity: startAzimuthOffsetDeg on default 64 channels, fps from nexus:rate only, non-16 & rate=0 rejection.
     stage = Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(stage, "/vehicle/body")
     lidar_p = stage.DefinePrim("/vehicle/body/Lidar", "OmniLidar")
@@ -527,16 +730,30 @@ def test_concurrent_udp_port_isolation_usd_intrinsics_and_imu_mounts(tmp_path: P
     assert meta_usd["config_params"]["lidar_mode"] == "512x10"
     assert meta_usd["beam_intrinsics"]["beam_azimuth_angles"] == [-90.0] * 64
 
-    # Column counts not divisible by 16 fail at build time in from_usd.
+    # Column counts not divisible by 16 and explicit nexus:rate = 0 fail in both real and fake peers.
     bad_stage = Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(bad_stage, "/vehicle/body")
     bad_l = bad_stage.DefinePrim("/vehicle/body/Lidar", "OmniLidar")
     bad_l.CreateAttribute("omni:sensor:Core:scanRateBaseHz", Sdf.ValueTypeNames.UInt).Set(10)
     bad_l.CreateAttribute("omni:sensor:Core:reportRateBaseHz", Sdf.ValueTypeNames.UInt).Set(10_000)  # 1000 cols
+    bad_ctx = BuildContext(stage=bad_stage, inputs={"lidar": ("/vehicle/body/Lidar",)})
     with pytest.raises(ValueError, match="divisible by 16"):
-        OusterUdpPeer.from_usd(BuildContext(stage=bad_stage, inputs={"lidar": ("/vehicle/body/Lidar",)}), {})
+        OusterUdpPeer.from_usd(bad_ctx, {})
+    with pytest.raises(ValueError, match="divisible by 16"):
+        OusterUdpFake.from_usd(bad_ctx, {})
 
-    # 3. Rotated IMU mount (+90 deg yaw) rotates raw IMU samples into body FRD -> FLU and exports lever arm.
+    zero_rate_stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(zero_rate_stage, "/vehicle/body")
+    zero_l = zero_rate_stage.DefinePrim("/vehicle/body/Lidar", "OmniLidar")
+    zero_l.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(0.0)
+    zero_ctx = BuildContext(stage=zero_rate_stage, inputs={"lidar": ("/vehicle/body/Lidar",)})
+    with pytest.raises(ValueError, match="positive finite nexus:rate"):
+        OusterUdpPeer.from_usd(zero_ctx, {})
+    with pytest.raises(ValueError, match="positive finite nexus:rate"):
+        OusterUdpFake.from_usd(zero_ctx, {})
+
+    # 3. IMU-to-lidar extrinsics derive exactly from actual lidar and IMU mount rotations and lever arm.
+    # 3a. Identity lidar mount (body FRD) + rotated IMU (+90 deg yaw): rotation is diag(1, -1, -1) and t_y is +20 mm.
     rot_stage = Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(rot_stage, "/vehicle/body")
     l_prim = UsdGeom.Xform.Define(rot_stage, "/vehicle/body/Lidar")
@@ -545,18 +762,23 @@ def test_concurrent_udp_port_isolation_usd_intrinsics_and_imu_mounts(tmp_path: P
     i_prim.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.1))
     i_prim.AddRotateZOp().Set(90.0)
     imu_rx, imu_port_rot = _free_udp_socket()
+    lidar_rx_rot, lidar_port_rot = _free_udp_socket()
     try:
         ctx_rot = BuildContext(
             stage=rot_stage,
             inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)},
         )
         with OusterUdpPeer.from_usd(
-            ctx_rot, {"imu_port": imu_port_rot, "http_port": _free_tcp_port(), "tcp_port": 0}
+            ctx_rot,
+            {"lidar_port": lidar_port_rot, "imu_port": imu_port_rot, "http_port": _free_tcp_port(), "tcp_port": 0},
         ) as peer_rot:
-            xform = peer_rot.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"]
-            # (t_imu - t_lidar) FRD = (0.05, 0.02, 0.0) m -> FLU mm = (50, -20, 0).
-            assert (xform[3], xform[7], xform[11]) == pytest.approx((50.0, -20.0, 0.0), abs=1e-3)
-            # Body forward accel (+1 g) reads as (0, -1 g, 0) in a +90-deg-yawed IMU mount; peer rotates it back to +X.
+            xform = np.array(
+                peer_rot.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+            ).reshape(4, 4)
+            # Identity lidar mount sits in body FRD, so packed FLU -> lidar frame rotates by diag(1, -1, -1).
+            assert np.allclose(xform[:3, :3], np.diag([1.0, -1.0, -1.0]), atol=1e-6)
+            assert xform[:3, 3] == pytest.approx([50.0, 20.0, 0.0], abs=1e-3)
+            # Body forward (+1 g) + hover (0, 0, -1 g) reads (0, -g, -g) in +90-deg-yawed IMU; maps to (+1, 0, +1) FLU.
             peer_rot.take(
                 "imu",
                 "imu",
@@ -564,38 +786,86 @@ def test_concurrent_udp_port_isolation_usd_intrinsics_and_imu_mounts(tmp_path: P
             )
             _s, _a, _g, la_x, la_y, la_z, _vx, _vy, _vz = struct.unpack("<QQQffffff", imu_rx.recv(1024))
             assert (la_x, la_y, la_z) == pytest.approx((1.0, 0.0, 1.0), abs=1e-4)
+            # Transforming packed FLU by imu_to_sensor_transform yields exact lidar-frame (FRD) specific force (1, 0, -1).
+            assert (xform[:3, :3] @ np.array([la_x, la_y, la_z])) == pytest.approx([1.0, 0.0, -1.0], abs=1e-4)
     finally:
         imu_rx.close()
+        lidar_rx_rot.close()
 
-    # Different parent rigid bodies or tilted lidar mounts fail loudly when an IMU connects.
+    # 3b. 180-deg X lidar mount (Ouster FLU on FRD body): rotation is identity and lever arm is (+50, -20, 0) mm.
+    flu_stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(flu_stage, "/vehicle/body")
+    l_flu = UsdGeom.Xform.Define(flu_stage, "/vehicle/body/Lidar")
+    l_flu.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, -0.1))
+    l_flu.AddRotateXOp().Set(180.0)
+    i_flu = UsdGeom.Xform.Define(flu_stage, "/vehicle/body/Imu")
+    i_flu.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.1))
+    peer_flu = OusterUdpPeer.from_usd(
+        BuildContext(stage=flu_stage, inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)}),
+        {"tcp_port": 0},
+    )
+    xform_flu = np.array(
+        peer_flu.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+    ).reshape(4, 4)
+    assert np.allclose(xform_flu[:3, :3], np.eye(3), atol=1e-6)
+    assert xform_flu[:3, 3] == pytest.approx([50.0, -20.0, 0.0], abs=1e-3)
+
+    # 3c. Arbitrary pitched lidar mount (180-deg X then 30-deg Y): exact SO(3) rotation R_y(-30 deg).
+    pitch_stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(pitch_stage, "/vehicle/body")
+    l_pitch = UsdGeom.Xform.Define(pitch_stage, "/vehicle/body/Lidar")
+    l_pitch.AddRotateXOp().Set(180.0)
+    l_pitch.AddRotateYOp().Set(30.0)
+    UsdGeom.Xform.Define(pitch_stage, "/vehicle/body/Imu")
+    peer_pitch = OusterUdpPeer.from_usd(
+        BuildContext(stage=pitch_stage, inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)}),
+        {"tcp_port": 0},
+    )
+    xform_pitch = np.array(
+        peer_pitch.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+    ).reshape(4, 4)
+    c30, s30 = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+    expected_rot = np.array([[c30, 0.0, -s30], [0.0, 1.0, 0.0], [s30, 0.0, c30]], dtype=np.float64)
+    assert np.allclose(xform_pitch[:3, :3], expected_rot, atol=1e-5)
+
+    # Different parent rigid bodies or non-rigid scaled mounts fail loudly in both real and fake peers.
     diff_stage = Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(diff_stage, "/vehicle/body/Lidar")
     UsdGeom.Xform.Define(diff_stage, "/vehicle/mast/Imu")
+    diff_ctx = BuildContext(stage=diff_stage, inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/mast/Imu",)})
     with pytest.raises(ValueError, match="same parent rigid body"):
+        OusterUdpPeer.from_usd(diff_ctx, {})
+    with pytest.raises(ValueError, match="same parent rigid body"):
+        OusterUdpFake.from_usd(diff_ctx, {})
+
+    scaled_stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(scaled_stage, "/vehicle/body")
+    UsdGeom.Xform.Define(scaled_stage, "/vehicle/body/Lidar").AddScaleOp().Set(Gf.Vec3f(2.0, 1.0, 1.0))
+    UsdGeom.Xform.Define(scaled_stage, "/vehicle/body/Imu")
+    with pytest.raises(ValueError, match="rigid lidar mount"):
         OusterUdpPeer.from_usd(
-            BuildContext(stage=diff_stage, inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/mast/Imu",)}),
+            BuildContext(stage=scaled_stage, inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)}),
             {},
         )
 
-    tilt_stage = Usd.Stage.CreateInMemory()
-    UsdGeom.Xform.Define(tilt_stage, "/vehicle/body")
-    UsdGeom.Xform.Define(tilt_stage, "/vehicle/body/Lidar").AddRotateZOp().Set(45.0)
-    UsdGeom.Xform.Define(tilt_stage, "/vehicle/body/Imu")
-    with pytest.raises(ValueError, match="tilted or yawed lidar mounts"):
-        OusterUdpPeer.from_usd(
-            BuildContext(stage=tilt_stage, inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)}),
-            {},
-        )
 
-
-def test_validation_tcp_disabled_and_fake_scan_check() -> None:
+def test_validation_tcp_disabled_and_fake_scan_check(tmp_path: Path, monkeypatch) -> None:
     """Rejects malformed config, supports ``tcp_port=0``, and checks ``OusterUdpFake`` rejects missing scans."""
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
     http_port = _free_tcp_port()
-    with OusterUdpPeer(http_port=http_port, tcp_port=0) as peer:
-        assert "ouster_tcp" not in peer.ports()
-        assert peer.alive()
-        probe = OusterUdpPeer.instance_free_for({"http_port": http_port, "tcp_port": 0})
-        assert probe(0) is False
+    lidar_sock, lidar_port = _free_udp_socket()
+    imu_sock, imu_port = _free_udp_socket()
+    try:
+        with OusterUdpPeer(lidar_port=lidar_port, imu_port=imu_port, http_port=http_port, tcp_port=0) as peer:
+            assert "ouster_tcp" not in peer.ports()
+            assert peer.alive()
+            probe = OusterUdpPeer.instance_free_for(
+                {"lidar_port": lidar_port, "imu_port": imu_port, "http_port": http_port, "tcp_port": 0}
+            )
+            assert probe(0) is False
+    finally:
+        lidar_sock.close()
+        imu_sock.close()
 
     fake = OusterUdpFake(tcp_port=0)
     fake.start()
@@ -797,6 +1067,81 @@ def test_e2e_warp_lidar_ouster_udp_app_container_and_fault_injection(tmp_path: P
         imu_sock.close()
 
 
+@pytest.mark.usefixtures("warp_cpu")
+def test_lidar_only_port_suppression_and_sibling_reserved_port_guard(tmp_path: Path, monkeypatch) -> None:
+    """Lidar-only USD peers suppress ``ouster_imu``, and live HTTP retargeting rejects sibling reserved ports."""
+    from nexus_uav import Sim, WarpLidarSensor
+    from nexus_uav.app_container import AppContainerFake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    http_port = _free_tcp_port()
+    lidar_sock, lidar_port = _free_udp_socket()
+    reserved_udp_sock, reserved_udp_port = _free_udp_socket()
+
+    class _ReservedSiblingFake(AppContainerFake):
+        def reserved_ports(self) -> dict[str, dict[str, Any]]:
+            return {"sibling_udp": {"protocol": "udp", "host": "0.0.0.0", "port": reserved_udp_port}}
+
+    try:
+        elevs = ", ".join(f"{v:.2f}" for v in np.linspace(-15.0, 15.0, 16))
+        lidar_attrs = (
+            "float nexus:rate = 20.0\n"
+            'token omni:sensor:Core:scanType = "ROTARY"\n'
+            "uint omni:sensor:Core:numberOfChannels = 16\n"
+            f"float[] omni:sensor:Core:emitterState:s001:elevationDeg = [{elevs}]\n"
+            "uint omni:sensor:Core:reportRateBaseHz = 1280\n"
+            "uint omni:sensor:Core:scanRateBaseHz = 20"
+        )
+        lidar_prim = sv.prim("Lidar", "NexusLidarAPI", lidar_attrs, kind="OmniLidar", translate=(0.0, 0.0, 0.2))
+        ouster_scope = sv.prim(
+            "OusterUdp",
+            "NexusOusterUdpAPI",
+            (
+                'string nexus:udpDest = "127.0.0.1"\n'
+                f"int nexus:lidarPort = {lidar_port}\n"
+                f"int nexus:httpPort = {http_port}\n"
+                "int nexus:tcpPort = 0\n"
+                "rel nexus:inputs:lidar = </vehicle/body/Lidar>"
+            ),
+            kind="Scope",
+        )
+        app_scope = sv.prim(
+            "AppContainer",
+            "NexusAppContainerAPI",
+            'string nexus:image = "ghcr.io/example/slam:v1"',
+            kind="Scope",
+        )
+        vehicle = sv.vehicle(tmp_path, lidar_prim, root=ouster_scope + app_scope, px4=False)
+        reg = sv.components(NexusLidarAPI=WarpLidarSensor, NexusAppContainerAPI=_ReservedSiblingFake)
+        with Sim(
+            vehicle, scene=sv.SCENE, device="cpu", log=False, registry=reg, run_dir=tmp_path / "run", max_steps=10
+        ) as sim:
+            sim.start()
+            ouster_peer = next(p for p in sim._orch.peers if isinstance(p, OusterUdpPeer))
+            app_peer = next(p for p in sim._orch.peers if isinstance(p, _ReservedSiblingFake))
+
+            # Unwired IMU stays out of sim.ports, sibling peer_ports, and fault_links with an explicit reason.
+            assert "ouster_imu" not in sim.ports
+            assert "ouster_imu" not in app_peer.peer_ports
+            assert "ouster_imu" not in ouster_peer.fault_links()
+            with pytest.raises(KeyError, match="nexus:inputs:imu"):
+                _ = sim.ports["ouster_imu"]
+
+            # Runtime reconfiguration onto a sibling's reserved UDP port fails with 400 and leaves sim.ports intact.
+            st, err = _http_json(
+                http_port,
+                "/api/v1/sensor/config",
+                method="POST",
+                payload={"udp_port_lidar": reserved_udp_port},
+            )
+            assert st == 400 and "conflicts with 'sibling_udp'" in err["error"]
+            assert sim.ports["ouster_lidar"]["port"] == lidar_port
+    finally:
+        lidar_sock.close()
+        reserved_udp_sock.close()
+
+
 def test_large_os1_64_frame_micro_pacing_and_missing_scan_error(tmp_path: Path, monkeypatch) -> None:
     """Full 64x1024 frames micro-pace cleanly on loopback with zero dropped packets, and missing scans fail loudly."""
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
@@ -835,67 +1180,126 @@ def test_large_os1_64_frame_micro_pacing_and_missing_scan_error(tmp_path: Path, 
         lidar_sock.close()
 
 
+def _ouster_sdk_http_worker(http_port: int, new_lidar_port: int, out_q: Any) -> None:
+    """Drive ``ouster.sdk.sensor.SensorHttp`` in a child process (libcurl holds the Global Interpreter Lock (GIL))."""
+    from ouster.sdk.sensor import SensorHttp
+
+    sh = SensorHttp.create(f"127.0.0.1:{http_port}")
+    fw = str(sh.firmware_version())
+    sh.set_config_param("udp_port_lidar", str(new_lidar_port))
+    active_before = json.loads(sh.active_config_params())
+    staged_before = json.loads(sh.staged_config_params())
+    sh.reinitialize()
+    active_after = json.loads(sh.active_config_params())
+    meta = sh.metadata()
+    out_q.put((fw, active_before, staged_before, active_after, meta))
+
+
 def test_optional_ouster_sdk_wire_compatibility(tmp_path: Path, monkeypatch) -> None:
     """Optional end-to-end wire check against ``ouster-sdk`` (skips cleanly when ``ouster`` isn't installed)."""
+    import multiprocessing
+
     core = pytest.importorskip("ouster.sdk.core")
+    pytest.importorskip("ouster.sdk.sensor")
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
 
     http_port = _free_tcp_port()
-    lidar_sock, lidar_port = _free_udp_socket()
+    lidar_sock1, lidar_port1 = _free_udp_socket()
+    lidar_sock2, lidar_port2 = _free_udp_socket()
     imu_sock, imu_port = _free_udp_socket()
     pkts: list[bytes] = []
     stop_rx = threading.Event()
 
     def _rx() -> None:
-        lidar_sock.settimeout(0.2)
-        while not stop_rx.is_set() and len(pkts) < 128:
+        lidar_sock2.settimeout(0.2)
+        while not stop_rx.is_set() and len(pkts) < 256:
             try:
-                pkts.append(lidar_sock.recv(65536))
+                pkts.append(lidar_sock2.recv(65536))
             except TimeoutError:
                 continue
 
+    H, W = 64, 1024
+    elev = np.linspace(22.5, -22.5, H, dtype=np.float32)
+    elev[32] = 0.0
     rx_thread = threading.Thread(target=_rx, daemon=True)
     rx_thread.start()
     try:
-        with OusterUdpPeer(lidar_port=lidar_port, imu_port=imu_port, http_port=http_port, tcp_port=0) as peer:
-            elev = np.linspace(22.5, -22.5, 64, dtype=np.float32)
-            elev[32] = 0.0
-            az = -np.linspace(0.0, 360.0, 1024, endpoint=False, dtype=np.float32)
-            ranges = np.zeros((64, 1024), dtype=np.float32)
-            ranges[32, 0] = 5.0
-            ranges[32, 256] = 4.0
-            for idx in (1, 2):
-                col_ts = (idx * 1_000_000_000 + np.arange(1024, dtype=np.int64) * 10_000).astype(np.int64)
+        with OusterUdpPeer(
+            lidar_port=lidar_port1,
+            imu_port=imu_port,
+            http_port=http_port,
+            tcp_port=0,
+            initial_intrinsics={
+                "pixels_per_column": H,
+                "columns_per_frame": W,
+                "fps": 10,
+                "beam_altitude_angles": elev.tolist(),
+                "beam_azimuth_angles": [0.0] * H,
+            },
+        ) as peer:
+            # Verify SensorHttp staging, reinitialize promotion, and metadata fetch in a separate process.
+            ctx = multiprocessing.get_context("spawn")
+            q = ctx.Queue()
+            proc = ctx.Process(target=_ouster_sdk_http_worker, args=(http_port, lidar_port2, q))
+            proc.start()
+            fw, act0, stg0, act1, meta_str = q.get(timeout=15.0)
+            proc.join(timeout=5.0)
+            assert proc.exitcode == 0
+            assert fw == "3.1.0"
+            assert act0["udp_port_lidar"] == lidar_port1
+            assert stg0["udp_port_lidar"] == lidar_port2
+            assert act1["udp_port_lidar"] == lidar_port2
+
+            # Stream 2 clockwise and 2 counter-clockwise 64x1024 frames onto promoted lidar_port2.
+            for idx, cw in enumerate((True, True, False, False)):
+                sign = -1.0 if cw else 1.0
+                az = (sign * np.linspace(0.0, 360.0, W, endpoint=False, dtype=np.float32)).astype(np.float32)
+                ranges = np.zeros((H, W), dtype=np.float32)
+                ranges[32, 0] = 5.0
+                ranges[32, W // 4] = 4.0 if cw else 3.0
+                col_ts = (1_000_000_000 + idx * 100_000_000 + np.arange(W, dtype=np.int64) * 10_000).astype(np.int64)
                 scan = LidarScan(ranges_m=ranges, elevation_deg=elev, azimuth_deg=az, col_timestamps_ns=col_ts)
-                peer.take("lidar", "lidar", PointCloud(float(idx), np.empty((0, 3), dtype=np.float32), scan=scan))
-                time.sleep(0.03)
+                peer.take("lidar", "lidar", PointCloud(float(idx) * 0.1, np.empty((0, 3), dtype=np.float32), scan=scan))
+                time.sleep(0.025)
             peer.take(
                 "imu", "imu", SimpleNamespace(time=1.25, accel=(0.0, 0.0, -STANDARD_GRAVITY), gyro=(0.1, -0.2, 0.3))
             )
 
-            rx_thread.join(timeout=3.0)
+            rx_thread.join(timeout=5.0)
             stop_rx.set()
-            assert len(pkts) == 128
+            assert len(pkts) == 256
 
-            meta_str = json.dumps(peer.config_state.metadata())
             info, issues = core.parse_and_validate_metadata(meta_str)
             assert len(issues.critical) == 0
+            # Verify non-identity imu_to_sensor_transform and UNKNOWN lidar_mode parse cleanly too.
+            custom_meta = build_sensor_metadata(
+                pixels_per_column=64,
+                columns_per_frame=1024,
+                fps=25,
+                imu_to_sensor_transform=[1, 0, 0, 50, 0, -1, 0, 20, 0, 0, -1, 0, 0, 0, 0, 1],
+            )
+            _, custom_issues = core.parse_and_validate_metadata(json.dumps(custom_meta))
+            assert len(custom_issues.critical) == 0
+
             pf = core.PacketFormat(info)
             lut = core.XYZLut(info)
             batcher = core.FrameBatcher(info)
             frame = core.LidarFrame(info)
-            completed = False
+            scans: list[tuple[int, np.ndarray]] = []
             for raw in pkts:
                 lp = core.LidarPacket(pf)
                 lp.buf[:] = np.frombuffer(raw, dtype=np.uint8)
                 if batcher.batch(lp, frame):
-                    completed = True
-                    break
-            assert completed and batcher.dropped_packets() == 0
-            xyz = lut(frame)
-            assert np.allclose(xyz[32, 0], [5.0, 0.0, 0.0], atol=1e-3)
-            assert np.allclose(xyz[32, 256], [0.0, -4.0, 0.0], atol=1e-3)
-            assert np.allclose(xyz[0, 0], [0.0, 0.0, 0.0], atol=1e-6)
+                    scans.append((int(frame.frame_id), lut(frame).copy()))
+            assert batcher.dropped_packets() == 0
+            assert len(scans) >= 3
+            cw_xyz = scans[1][1]
+            ccw_xyz = scans[2][1]
+            assert np.allclose(cw_xyz[32, 0], [5.0, 0.0, 0.0], atol=1e-3)
+            assert np.allclose(cw_xyz[32, 256], [0.0, -4.0, 0.0], atol=1e-3)
+            assert np.allclose(cw_xyz[0, 0], [0.0, 0.0, 0.0], atol=1e-6)
+            assert np.allclose(ccw_xyz[32, 0], [5.0, 0.0, 0.0], atol=1e-3)
+            assert np.allclose(ccw_xyz[32, 768], [0.0, 3.0, 0.0], atol=1e-3)
 
             ip = core.ImuPacket(pf)
             ip.buf[:] = np.frombuffer(imu_sock.recv(1024), dtype=np.uint8)
@@ -906,5 +1310,6 @@ def test_optional_ouster_sdk_wire_compatibility(tmp_path: Path, monkeypatch) -> 
     finally:
         stop_rx.set()
         rx_thread.join(timeout=1.0)
-        lidar_sock.close()
+        lidar_sock1.close()
+        lidar_sock2.close()
         imu_sock.close()

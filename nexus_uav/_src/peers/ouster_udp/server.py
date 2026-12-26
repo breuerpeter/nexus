@@ -52,6 +52,18 @@ _MAX_TCP_WRITE_BUF = 262144
 _MAX_TCP_CLIENTS = 32
 _SELECT_TIMEOUT_S = 0.25
 _JOIN_TIMEOUT_S = 5.0
+_MAX_PREPARE_RETRIES = 8
+_HTTP_SMUGGLE_PREFIXES = (
+    "GET ",
+    "POST ",
+    "PUT ",
+    "DELETE ",
+    "HEAD ",
+    "OPTIONS ",
+    "PATCH ",
+    "CONNECT ",
+    "TRACE ",
+)
 _RETRY_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR})
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -125,6 +137,18 @@ def _check_origin_headers(headers: Message, *, bind_host: str, port: int) -> str
             f"[::1]:{port}",
             "::1",
         }
+        cleaned = bind_host.strip().lower().strip("[]").split("%", 1)[0]
+        if cleaned:
+            try:
+                ip = ipaddress.ip_address(cleaned)
+            except ValueError:
+                allowed.update({cleaned, f"{cleaned}:{port}"})
+            else:
+                ip_s = str(ip)
+                if ip.version == 6:
+                    allowed.update({ip_s, f"[{ip_s}]", f"[{ip_s}]:{port}"})
+                else:
+                    allowed.update({ip_s, f"{ip_s}:{port}"})
         if hosts[0].strip().lower() not in allowed:
             return "Host header must target loopback"
     return None
@@ -133,8 +157,9 @@ def _check_origin_headers(headers: Message, *, bind_host: str, port: int) -> str
 class OusterConfigState:
     """Thread-safe active and staged configuration and metadata state shared by the peer and its servers.
 
-    Invokes ``apply_transport`` while holding its internal lock so metadata snapshots, ``ports()``,
-    push-port claims, and outbound UDP sender targets commit in one serialized order.
+    Runs optional ``prepare_transport`` outside the internal lock so Domain Name System (DNS)
+    resolution never stalls tick-thread readers, then invokes ``commit_transport`` under the lock
+    only if the peer stays open and no concurrent update superseded the prepared revision.
     """
 
     def __init__(
@@ -153,7 +178,9 @@ class OusterConfigState:
         imu_to_sensor_transform: Sequence[float] | None = None,
         initialization_id: int = 1,
         firmware_rev: str = FIRMWARE_REV,
-        apply_transport: Callable[[str, int, int], None] | None = None,
+        prepare_transport: Callable[[str, int, int], Any] | None = None,
+        commit_transport: Callable[[Any, str, int, int, int], None] | None = None,
+        on_generation_change: Callable[[int], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         dest = validate_udp_dest(udp_dest)
@@ -186,7 +213,12 @@ class OusterConfigState:
         )
         self._initialization_id = max(1, int(initialization_id) & 0xFFFFFF)
         self._firmware_rev = str(firmware_rev)
-        self._apply_transport = apply_transport
+        self._prepare_transport = prepare_transport
+        self._commit_transport = commit_transport
+        self._on_generation_change = on_generation_change
+        self._config_rev = 0
+        self._transport_gen = 0
+        self._closed = False
         # Check initial geometry eagerly through build_sensor_metadata.
         self.metadata()
 
@@ -215,10 +247,22 @@ class OusterConfigState:
         with self._lock:
             return self._staged_dest, self._staged_port_lidar, self._staged_port_imu
 
-    def header_identity(self) -> tuple[int, int]:
-        """Return ``(initialization_id, prod_sn_int)`` atomically for packet header packing."""
+    def close(self) -> None:
+        """Mark the state closed so in-flight configuration requests can't commit after shutdown."""
         with self._lock:
-            return self._initialization_id, self._prod_sn_int
+            self._closed = True
+            self._config_rev += 1
+            self._transport_gen += 1
+
+    def reopen(self) -> None:
+        """Reopen state mutations when starting or restarting the peer."""
+        with self._lock:
+            self._closed = False
+
+    def header_identity(self) -> tuple[int, int, int]:
+        """Return ``(initialization_id, prod_sn_int, transport_gen)`` atomically for packet packing."""
+        with self._lock:
+            return self._initialization_id, self._prod_sn_int, self._transport_gen
 
     def _metadata_locked(self, *, staged: bool = False) -> dict[str, Any]:
         dest = self._staged_dest if staged else self._active_dest
@@ -313,13 +357,78 @@ class OusterConfigState:
             raise ValueError(f"udp_port_lidar and udp_port_imu must differ, both got {lidar_port}")
         return dest, lidar_port, imu_port
 
-    def _commit_active_locked(self, dest: str, lidar_port: int, imu_port: int) -> None:
-        if (dest, lidar_port, imu_port) != (self._active_dest, self._active_port_lidar, self._active_port_imu):
-            if self._apply_transport is not None:
-                self._apply_transport(dest, lidar_port, imu_port)
-            self._active_dest = dest
-            self._active_port_lidar = lidar_port
-            self._active_port_imu = imu_port
+    def _apply_config_update(
+        self,
+        updates: Mapping[str, Any],
+        *,
+        client_ip: str | None = None,
+        staging: bool = False,
+        reinit: bool = False,
+    ) -> tuple[dict[str, Any], int]:
+        if not isinstance(updates, Mapping):
+            raise ValueError("config payload must be a JSON object")
+        for _ in range(_MAX_PREPARE_RETRIES):
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("ouster_udp peer is stopped")
+                base = (
+                    (self._staged_dest, self._staged_port_lidar, self._staged_port_imu)
+                    if staging
+                    else (self._active_dest, self._active_port_lidar, self._active_port_imu)
+                )
+                dest, lidar_port, imu_port = self._parse_transport_updates_locked(
+                    updates, base=base, client_ip=client_ip
+                )
+                if staging and not reinit:
+                    self._staged_dest = dest
+                    self._staged_port_lidar = lidar_port
+                    self._staged_port_imu = imu_port
+                    self._config_rev += 1
+                    return self._metadata_locked(staged=True)["config_params"], self._initialization_id
+
+                unchanged = (dest, lidar_port, imu_port) == (
+                    self._active_dest,
+                    self._active_port_lidar,
+                    self._active_port_imu,
+                )
+                if unchanged:
+                    self._staged_dest = dest
+                    self._staged_port_lidar = lidar_port
+                    self._staged_port_imu = imu_port
+                    if reinit:
+                        self._bump_init_id_locked()
+                        self._transport_gen += 1
+                        if self._on_generation_change is not None:
+                            self._on_generation_change(self._transport_gen)
+                    self._config_rev += 1
+                    return self._metadata_locked(staged=False)["config_params"], self._initialization_id
+
+                rev = self._config_rev
+                prepare = self._prepare_transport
+
+            # Prepare (for example DNS resolution) outside the lock so ticks never block.
+            prepared = prepare(dest, lidar_port, imu_port) if prepare is not None else None
+
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("ouster_udp peer is stopped")
+                if self._config_rev != rev:
+                    continue
+                next_gen = self._transport_gen + 1
+                if self._commit_transport is not None:
+                    self._commit_transport(prepared, dest, lidar_port, imu_port, next_gen)
+                self._active_dest = dest
+                self._active_port_lidar = lidar_port
+                self._active_port_imu = imu_port
+                self._staged_dest = dest
+                self._staged_port_lidar = lidar_port
+                self._staged_port_imu = imu_port
+                if reinit:
+                    self._bump_init_id_locked()
+                self._transport_gen = next_gen
+                self._config_rev += 1
+                return self._metadata_locked(staged=False)["config_params"], self._initialization_id
+        raise RuntimeError("concurrent configuration updates did not settle")
 
     def update_config(
         self,
@@ -329,38 +438,19 @@ class OusterConfigState:
         staging: bool = False,
         reinit: bool = False,
     ) -> dict[str, Any]:
-        """Check and apply staged or active UDP transport updates atomically under lock.
+        """Check and apply staged or active UDP transport updates cleanly with off-lock preparation.
 
         When ``staging=True`` and ``reinit=False``, updates remain staged without changing live
         UDP streams until promoted by :meth:`reinitialize` or a ``reinit=True`` request. When
-        ``staging=False`` (direct active update) or ``reinit=True``, promotes and commits the
-        active transport atomically while holding the lock.
+        ``staging=False`` (direct active update) or ``reinit=True``, resolves transport targets
+        outside the lock and commits atomically under the lock.
 
         Raises:
             ValueError: Any transport parameter is invalid, collides, or fails endpoint resolution.
+            RuntimeError: The peer stopped before the update could commit.
         """
-        if not isinstance(updates, Mapping):
-            raise ValueError("config payload must be a JSON object")
-        with self._lock:
-            base = (
-                (self._staged_dest, self._staged_port_lidar, self._staged_port_imu)
-                if staging
-                else (self._active_dest, self._active_port_lidar, self._active_port_imu)
-            )
-            dest, lidar_port, imu_port = self._parse_transport_updates_locked(updates, base=base, client_ip=client_ip)
-            if staging and not reinit:
-                self._staged_dest = dest
-                self._staged_port_lidar = lidar_port
-                self._staged_port_imu = imu_port
-                return self._metadata_locked(staged=True)["config_params"]
-
-            self._commit_active_locked(dest, lidar_port, imu_port)
-            self._staged_dest = dest
-            self._staged_port_lidar = lidar_port
-            self._staged_port_imu = imu_port
-            if reinit:
-                self._bump_init_id_locked()
-            return self._metadata_locked(staged=False)["config_params"]
+        cfg, _ = self._apply_config_update(updates, client_ip=client_ip, staging=staging, reinit=reinit)
+        return cfg
 
     def set_udp_dest_auto(self, client_ip: str, *, staging: bool = False) -> dict[str, Any]:
         """Point ``udp_dest`` at ``client_ip`` (active by default, or staged when ``staging=True``)."""
@@ -373,9 +463,8 @@ class OusterConfigState:
 
     def reinitialize(self) -> int:
         """Promote staged transport to active, increment ``initialization_id``, and return the new id."""
-        with self._lock:
-            self._commit_active_locked(self._staged_dest, self._staged_port_lidar, self._staged_port_imu)
-            return self._bump_init_id_locked()
+        _, init_id = self._apply_config_update({}, staging=True, reinit=True)
+        return init_id
 
 
 class _OusterThreadingHTTPServer(ThreadingHTTPServer):
@@ -462,13 +551,21 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
         """Suppress default stderr request logging."""
 
     def _send_json(self, status: int, payload: Any) -> None:
+        if self._httpd.closing:
+            self.close_connection = True
+            return
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            if not self._httpd.closing:
+                raise
+            self.close_connection = True
 
     def _check_origin(self) -> bool:
         port = int(self._httpd.server_address[1])
@@ -581,6 +678,9 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
+            except RuntimeError as exc:
+                self._send_json(503, {"error": str(exc)})
+                return
             self._send_json(200, updated)
             return
 
@@ -597,6 +697,9 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
+            except RuntimeError as exc:
+                self._send_json(503, {"error": str(exc)})
+                return
             self._send_json(200, updated)
             return
 
@@ -612,6 +715,9 @@ class _OusterHttpHandler(BaseHTTPRequestHandler):
                 init_id = state.reinitialize()
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
+                return
+            except RuntimeError as exc:
+                self._send_json(503, {"error": str(exc)})
                 return
             self._send_json(200, {"status": "ok", "initialization_id": init_id})
             return
@@ -700,13 +806,13 @@ def handle_tcp_command(line: str, state: OusterConfigState, client_ip: str) -> s
     if cmd == "set_udp_dest_auto":
         try:
             state.set_udp_dest_auto(client_ip, staging=True)
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             return f"error: {exc}"
         return "set_udp_dest_auto"
     if cmd == "reinitialize":
         try:
             state.reinitialize()
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             return f"error: {exc}"
         return "reinitialize"
     if cmd.startswith("set_config_param "):
@@ -720,7 +826,7 @@ def handle_tcp_command(line: str, state: OusterConfigState, client_ip: str) -> s
             parsed = raw_val
         try:
             state.update_config({key: parsed}, client_ip=client_ip, staging=True)
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             return f"error: {exc}"
         return "set_config_param"
     return f"error: unknown command {cmd!r}"
@@ -871,25 +977,43 @@ class OusterTcpServer:
                         continue
                     rbuf.extend(chunk)
                     if len(rbuf) > _MAX_TCP_LINE_BYTES and b"\n" not in rbuf:
+                        prefix = bytes(rbuf[:16]).decode("utf-8", errors="replace").lstrip().upper()
+                        if prefix.startswith(_HTTP_SMUGGLE_PREFIXES):
+                            drop(conn)
+                            continue
                         err_reply = b"error: command too long\n"
                         if len(wbuf) + len(err_reply) > _MAX_TCP_WRITE_BUF:
                             drop(conn)
                             continue
                         wbuf.extend(err_reply)
                         rbuf.clear()
+                        read_closed.add(conn)
                         continue
-                    overflow = False
+                    dropped = False
                     while (nl := rbuf.find(b"\n")) != -1:
-                        raw_line = bytes(rbuf[:nl])
+                        raw_line = bytes(rbuf[:nl]).rstrip(b"\r")
                         del rbuf[: nl + 1]
                         text = raw_line.decode("utf-8", errors="replace")
-                        reply_bytes = handle_tcp_command(text, self._state, client_ip).encode("utf-8") + b"\n"
+                        upper = text.lstrip().upper()
+                        # Drop browser HTTP smuggling attempts immediately before parsing later lines.
+                        if upper.startswith(_HTTP_SMUGGLE_PREFIXES) or "HTTP/" in upper:
+                            drop(conn)
+                            dropped = True
+                            break
+                        reply_text = handle_tcp_command(text, self._state, client_ip)
+                        reply_bytes = reply_text.encode("utf-8") + b"\n"
                         if len(wbuf) + len(reply_bytes) > _MAX_TCP_WRITE_BUF:
-                            overflow = True
+                            drop(conn)
+                            dropped = True
                             break
                         wbuf.extend(reply_bytes)
-                    if overflow:
-                        drop(conn)
+                        if reply_text.startswith("error:"):
+                            # Close invalid protocol sessions after flushing the single error line.
+                            rbuf.clear()
+                            read_closed.add(conn)
+                            break
+                    if dropped:
+                        continue
                 for conn in list(writable):
                     if conn not in clients:
                         continue
