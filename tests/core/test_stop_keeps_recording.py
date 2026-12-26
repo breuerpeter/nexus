@@ -107,33 +107,39 @@ def test_a_ctrl_c_during_the_write_waits_until_the_file_is_closed(tmp_path):
 def test_a_hung_subprocess_is_killed_and_reports_stderr_and_stdout_on_timeout(tmp_path):
     """A timeout ends a hung subprocess and reports its stderr and stdout tails.
 
-    Given a dummy subprocess that ignores `SIGTERM` after printing `ready`, when `run_until_ready`
-    times out waiting for exit, then it ends and reaps the child process and includes both its
-    captured `stderr` and `stdout` tails in the failure message.
+    Given a dummy subprocess that catches `SIGTERM` without exiting after printing `ready`, when
+    `run_until_ready` times out waiting for exit, then it ends and reaps the child process and
+    includes captured `stderr` plus `stdout` written both before and after the signal in the
+    failure message.
     """
     pid_file = tmp_path / "child.pid"
     script = (
-        "import os, pathlib, signal, sys, time; "
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
-        "print('stderr marker before hang', file=sys.stderr, flush=True); "
-        "sys.stdout.write('stdout before ready\\nready\\nstdout after ready\\n'); "
-        "sys.stdout.flush(); "
-        "time.sleep(60)"
+        "import os, pathlib, signal, time\n"
+        "def ignore(_signum, _frame):\n"
+        "    os.write(1, b'stdout after signal\\n')\n"
+        "    os.write(2, b'stderr after signal\\n')\n"
+        "signal.signal(signal.SIGTERM, ignore)\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "os.write(2, b'stderr marker before hang\\n')\n"
+        "os.write(1, b'stdout before ready\\nready\\nstdout after ready\\n')\n"
+        "while True:\n"
+        "    time.sleep(60)\n"
     )
     with pytest.raises(AssertionError) as exc_info:
         _flight.run_until_ready(
             tmp_path,
             signal.SIGTERM,
-            timeout=0.3,
+            timeout=1.0,
             cmd=[sys.executable, "-c", script],
         )
 
     message = str(exc_info.value)
-    assert "did not exit within 0.3 s" in message
+    assert "did not exit within 1.0 s" in message
     assert "stderr marker before hang" in message
+    assert "stderr after signal" in message
     assert "stdout before ready" in message
     assert "stdout after ready" in message
+    assert "stdout after signal" in message
     child_pid = int(pid_file.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
