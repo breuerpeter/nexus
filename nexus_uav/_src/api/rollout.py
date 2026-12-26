@@ -266,6 +266,20 @@ def _build_rollout_elements(
             for s in specs
         ]
         built = assembly.declared_elements(physics, stage_data, None, 0, specs=specs)
+        for role in assembly.ELEMENT_ROLES:
+            items = [(s, c) for s, c in built if s.role == role]
+            counts: dict[str, int] = {}
+            for _, c in items:
+                counts[c.name] = counts.get(c.name, 0) + 1
+            used = {c.name for _, c in items if counts[c.name] == 1}
+            for s, c in items:
+                if counts[c.name] > 1:
+                    base = s.prim.strip("/").replace("/", "_").lower() or c.name
+                    cand, i = base, 1
+                    while cand in used:
+                        cand, i = f"{base}_{i}", i + 1
+                    c.name = cand
+                    used.add(cand)
         cmd_els, act_els, force_els = ([c for s, c in built if s.role == role] for role in assembly.ELEMENT_ROLES)
         by_prim = assembly._by_prim((s.prim, c) for s, c in built)
         conns = {
@@ -391,6 +405,13 @@ def rollout_open_loop(
     declared = single_controller_rotors(
         stage_data, consumer="rollout_open_loop", remedy="fly the vehicle through Sim with its declared controllers"
     )
+    for r in declared:
+        if not (math.isfinite(float(r.esc["bus_voltage"])) and float(r.esc["bus_voltage"]) > 0.0):
+            raise ValueError(f"{r.body}: bus_voltage must be finite and positive, got {r.esc['bus_voltage']}")
+        for coeff in ("ct", "cd", "aero_h", "aero_hforce"):
+            val = float(r.propeller[coeff])
+            if not (math.isfinite(val) and val >= 0.0):
+                raise ValueError(f"{r.body}: propeller {coeff} must be finite and non-negative, got {val}")
     num_rotors = len(declared)
     max_channel = max(r.channel for r in declared)
     if cmd.shape[2] <= max_channel:

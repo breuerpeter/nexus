@@ -496,9 +496,12 @@ def _sim_ref(usd, trace: np.ndarray, init: nx.RolloutState | None = None, *, dt=
             return init, _sim_traj(sim)
 
 
-def _assert_sim(res: nx.RolloutResult, ref: dict[str, np.ndarray], *, tol: float = 1e-5) -> None:
+def _assert_sim(res: nx.RolloutResult, ref: dict[str, np.ndarray], *, tol: float | None = None) -> None:
     for k in _SIM_KEYS:
-        np.testing.assert_allclose(getattr(res, k)[0], ref[k], rtol=tol, atol=tol)
+        if tol is None:
+            np.testing.assert_array_equal(getattr(res, k)[0], ref[k])
+        else:
+            np.testing.assert_allclose(getattr(res, k)[0], ref[k], rtol=tol, atol=tol)
 
 
 def _assert_batched(usd, init: nx.RolloutState, cmds: np.ndarray, *, device: str, **kw) -> nx.RolloutResult:
@@ -568,7 +571,7 @@ def test_rollout_open_loop_batteries_and_combined_drag_match_sim(device: str, tm
         trace = np.full((20, 4), 0.2, dtype=np.float32)
         trace[5:] = [1.0, 0.9, 1.0, 0.9]
         t0, sim_ref = _sim_ref(bat_usd, trace)
-        _assert_sim(_roll(bat_usd, t0, trace, contacts=True, use_mujoco_cpu=True), sim_ref, tol=1e-5)
+        _assert_sim(_roll(bat_usd, t0, trace, contacts=True, use_mujoco_cpu=True), sim_ref)
         _assert_sim(_roll(bat_usd, t0, trace, contacts=True, use_mujoco_cpu=False), sim_ref, tol=2e-3)
 
         full_usd = _quad_usd(tmp_path, "bat_full.usda", batteries=[{**bat, "initial_charge": 1.0}], esc={"nexus:efficiency": 0.85})  # fmt: skip
@@ -579,7 +582,7 @@ def test_rollout_open_loop_batteries_and_combined_drag_match_sim(device: str, tm
 
         t0_d, ref_d = _sim_ref(dual_usd, full)
         out_d = _roll(dual_usd, t0_d, full, contacts=True, use_mujoco_cpu=True)
-        _assert_sim(out_d, ref_d, tol=1e-5)
+        _assert_sim(out_d, ref_d)
         w = out_d.rotor_speeds[0, -1]
         assert min(float(w[0]), float(w[2])) > max(float(w[1]), float(w[3])) + 20.0
         ws = _roll(dual_usd, airborne, full, initial_soc={f"{quad.ROOT}/Battery1": 0.25, "battery2": 1.0}).rotor_speeds[0, -1]  # fmt: skip
@@ -588,7 +591,7 @@ def test_rollout_open_loop_batteries_and_combined_drag_match_sim(device: str, tm
         c_init = _state([[0, 0, 10]], [0.2], [[8, -1.5, 0.3]], [[0.05, -0.05, 0.1]], [[200] * 4])
         for substeps in (1, 2):
             _, c_ref = _sim_ref(combined_usd, full * 0.85, c_init, substeps=substeps, use_cpu=False)
-            _assert_sim(_roll(combined_usd, c_init, full * 0.85, substeps=substeps), c_ref, tol=1e-6)
+            _assert_sim(_roll(combined_usd, c_init, full * 0.85, substeps=substeps), c_ref)
 
     b_init = _state(
         [[0, 0, 10], [1, -1, 12], [-1, 1, 8]], [0.0, 0.4, -0.8], [[9, 0, 0], [-4, 6, -1], [1, -3, 0.5]],
@@ -645,3 +648,21 @@ def test_rollout_open_loop_bus_voltage_override_and_validation(tmp_path) -> None
         _roll(_quad_usd(tmp_path, "dbv.usda", edit=lambda s: s.GetPrimAtPath(f"{quad.ROOT}/rotor_0").GetRelationship("nexus:inputs:bus_voltage").SetTargets([f"{quad.ROOT}/Missing"])), init, cmds)  # fmt: skip
     with pytest.raises(ValueError, match="bus_voltage"):
         _roll(_quad_usd(tmp_path, "unwired_dual.usda", batteries=[{"name": "Bat1"}, {"name": "Bat2"}]), init, cmds)
+
+    # Packs with the same leaf name under distinct parents disambiguate via full prim paths without recorder collisions.
+    same_leaf = _quad_usd(
+        tmp_path, "same_leaf.usda",
+        batteries=[{"name": "Left/Battery", "rotors": (0, 2)}, {"name": "Right/Battery", "rotors": (1, 3)}],
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="multiple packs"):
+        _roll(same_leaf, init, cmds, initial_soc={"Battery": 0.5})
+    w_sl = _roll(same_leaf, init, cmds, initial_soc={f"{quad.ROOT}/Left/Battery": 1.0, f"{quad.ROOT}/Right/Battery": 0.25}).rotor_speeds[0, -1]  # fmt: skip
+    assert min(float(w_sl[0]), float(w_sl[2])) > max(float(w_sl[1]), float(w_sl[3])) + 20.0
+
+    # Negative propeller coefficients fail consistently on the simulated-battery path too.
+    bad_prop = _quad_usd(
+        tmp_path, "bad_prop_bat.usda", batteries=[{"name": "Battery"}],
+        edit=lambda s: s.GetPrimAtPath(f"{quad.ROOT}/rotor_0").GetAttribute("nexus:aeroHforce").Set(-0.1),
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="aero_hforce"):
+        _roll(bad_prop, init, cmds)
