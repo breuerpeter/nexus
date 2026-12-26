@@ -111,6 +111,10 @@ ovrtx = "nexus_uav._src.vehicle.sensors.rtx.stage:RenderStage"
 [project.entry-points."nexus.sinks"]
 rerun = "nexus_uav._src.logging.rerun_logging:RerunRecordingSink"
 
+# Pytest plugin loaded automatically to log run-ending exceptions into open Sim recordings.
+[project.entry-points."pytest11"]
+nexus = "nexus_uav._src.api.pytest_plugin"
+
 [project.urls]
 Homepage = "https://github.com/breuerpeter/nexus"
 Documentation = "https://breuerpeter.github.io/nexus/"
