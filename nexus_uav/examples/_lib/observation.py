@@ -1,8 +1,6 @@
-"""The single source of truth for the goal-relative observation: *one* implementation of
-observation from state, reused by the `nexus-rl` training task, the trained-policy deploy
-controller, and the Proportional Integral Derivative (PID) and design-opt examples, so the observation
-the policy trains on is **the same, bit for bit,** as the one it gets at deploy, the prerequisite for a
-bit-for-bit equal Isaac-Lab↔Loop rollout.
+"""The observation from state: shared math reused by the `nexus-rl` training task, the trained-policy
+deploy controller, and the Proportional Integral Derivative (PID) and design-opt examples, keeping
+training and deploy aligned within float32 rounding.
 
 The Isaac-Lab `Isaac-Quadcopter-Direct-v0` observation, in order:
 
@@ -12,12 +10,12 @@ The Isaac-Lab `Isaac-Quadcopter-Direct-v0` observation, in order:
     obs[9:12] = desired_pos_b         goal position relative to the body, body frame  [m]
 
 All four are ``R(q)^T · <world quantity>``, over the **native-Newton xyzw** quaternion order that the
-state reads commit to. Two implementations of the same math live here on purpose, parity-tested
+state reads commit to. Three implementations of the same math live here on purpose, parity-tested
 against each other in tests/examples:
 
-* :func:`observation_from_state`, torch, batched: the training path, plus its numpy convenience
-  :func:`build_observation`, the deploy path. The torch import is lazy so warp-only consumers, such
-  as the PID example, never pull it.
+* :func:`observation_from_state`, torch, batched: the training path (lazy torch import).
+* :func:`build_observation`, pure NumPy float32, single-env: the torch-free deploy path, parity-tested
+  against :func:`observation_from_state` within float32 precision.
 * :func:`observation_kernel` / :class:`WarpObservationSensor`, the device-native Warp twin: what
   lets the obs join a ``wp.Tape`` / Compute Unified Device Architecture (CUDA) graph, the
   differentiable and captured strategies.

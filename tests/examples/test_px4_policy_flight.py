@@ -495,6 +495,72 @@ def test_fly_waypoint_tour_records_safety_breach_and_commands_hold() -> None:
     )
     json.dumps(tour, allow_nan=False)
 
+    # _land_after_tour preserves external RTL recovery instead of overwriting it with op.land().
+    class _LandOp:
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+            self.land_called = False
+
+        def mode(self) -> str:
+            return self._mode
+
+        def land(self) -> None:
+            self.land_called = True
+
+        def landed_state(self) -> str:
+            return "ON_GROUND"
+
+    class _NoopSim:
+        def wait_until(self, cond, sim_timeout: float) -> None:
+            assert cond() and sim_timeout > 0.0
+
+    op_rtl, op_hold = _LandOp("RTL"), _LandOp("Hold")
+    assert pf._land_after_tour(_NoopSim(), op_rtl, {"safety_breach": {"reason": "geofence"}}) is False
+    assert op_rtl.land_called is False
+    assert pf._land_after_tour(_NoopSim(), op_hold, {"safety_breach": None}) is True and op_hold.land_called is True
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_timed_estimator_fault_off_trips_stale_estimate_in_real_sim(tmp_path: Path) -> None:
+    """Injecting ``"off"`` on ``TimedGroundTruthEstimator`` freezes ``estimate_time`` and trips ``stale_estimate``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import nexus_uav as nx
+    from nexus_uav.examples._lib.policy_rates import PolicySafetyGuard, SafetyGuardConfig, fly_policy_offboard
+    from tests.usd import sensor_vehicle as sv
+
+    veh_dir = tmp_path / "veh"
+    veh_dir.mkdir()
+    vehicle = sv.vehicle(veh_dir)
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, registry=sv.components()) as sim:
+        pf.attach_default_estimator(sim)
+        sim.start(timeout=30.0)
+        est_path = pf._find_estimate_path(sim, None)
+        client = _FakeClient(initial_mode="Hold", confirm_after=0)
+        guard = PolicySafetyGuard(SafetyGuardConfig(max_tilt_deg=None, max_speed_m_s=None, max_estimate_age_s=0.05))
+        injected = False
+
+        def _inject_off(elapsed_s: float | None, _est) -> tuple[float, float, float]:
+            nonlocal injected
+            if elapsed_s is not None and not injected:
+                sim.inject(est_path, "off")
+                injected = True
+            return (0.0, 0.0, 2.0)
+
+        res = fly_policy_offboard(
+            sim,
+            client,
+            CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32)),
+            _inject_off,
+            duration_s=0.3,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            state_path=est_path,
+            safety_guard=guard,
+        )
+    assert injected and res.safety_breach is not None and res.safety_breach.reason == "stale_estimate"
+    assert client.mode() == "Hold" and client.events[-2:] == [("stop", None), ("mode", "Hold")]
+
 
 def _export_analytic_torchscript(path: Path) -> Path:
     """Export a 16-D -> 4-D TorchScript CTBR policy matching ``Nexus-Quad-GoTo-Direct-v0``."""
@@ -571,9 +637,17 @@ def test_torchscript_ctbr_policy_flies_quad_through_real_px4_sitl(
                 (anchor[0] + 1.5, anchor[1], pf.TAKEOFF_ALT),
                 (anchor[0] + 1.5, anchor[1] + 1.5, pf.TAKEOFF_ALT + 0.5),
             )
-            tour = pf.fly_waypoint_tour(sim, op, driver, waypoints, leg_duration_s=5.0, state_path=est_path)
+            tour = pf.fly_waypoint_tour(
+                sim,
+                op,
+                driver,
+                waypoints,
+                leg_duration_s=5.0,
+                state_path=est_path,
+                safety_guard=pf.default_safety_guard(waypoints),
+            )
             post_tour_pos = np.asarray(sim.read(est_path).position, dtype=float)
-            assert op.mode() == "Hold"
+            assert tour["safety_breach"] is None and op.mode() == "Hold"
 
             op.land()
             sim.wait_until(lambda: op.landed_state() == "ON_GROUND", sim_timeout=pf.LAND_TIMEOUT_S)

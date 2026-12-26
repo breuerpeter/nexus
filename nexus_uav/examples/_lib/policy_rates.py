@@ -95,11 +95,19 @@ def _validate_action_clip(action_clip: float) -> float:
 
 def _advance_step(sim: Any, target_t: float) -> bool:
     """Step ``sim`` at least once and until ``sim.time`` reaches ``target_t``; return ``False`` on early stop."""
+    prev_t = float(sim.time)
     if not sim.step():
         return False
-    while float(sim.time) < target_t - 1e-9:
+    cur_t = float(sim.time)
+    if cur_t <= prev_t:
+        return True  # stalled clock: return control so callers and watchdogs can react instead of spinning
+    while cur_t < target_t - 1e-9:
+        prev_t = cur_t
         if not sim.step():
             return False
+        cur_t = float(sim.time)
+        if cur_t <= prev_t:
+            return True
     return True
 
 
@@ -272,6 +280,7 @@ class PolicySafetyGuard:
         limit = self.config.max_estimate_age_s
         if limit is None:
             return None
+        clock_stalled = self._last_sim_t is not None and now_s <= self._last_sim_t
         raw_ts = (
             estimate_time_s
             if estimate_time_s is not None
@@ -287,15 +296,16 @@ class PolicySafetyGuard:
             if self._last_est_t is None or est_ts > self._last_est_t:
                 self._last_est_t, self._last_adv_t, self._stalled_dt = est_ts, now_s, 0.0
                 return None
-            self._stalled_dt += step_dt
+            if clock_stalled:
+                self._stalled_dt += step_dt
             assert self._last_adv_t is not None
-            stalled = max(now_s - self._last_adv_t, self._stalled_dt)
+            stalled = max(0.0, now_s - self._last_adv_t) + self._stalled_dt
             return (
                 self.record_breach("stale_estimate", f"timestamp stalled {stalled:.3f}s", sim_time_s=now_s)
                 if stalled > limit
                 else None
             )
-        if self._last_sim_t is None or now_s > self._last_sim_t:
+        if not clock_stalled:
             self._stalled_dt = 0.0
             return None
         self._stalled_dt += step_dt
@@ -441,7 +451,7 @@ def build_ctbr_observation(
 ) -> np.ndarray:
     """Check inputs and delegate to :func:`nexus_uav.examples._lib.observation.build_observation`.
 
-    Produces the bit-exact 12-D or 16-D ``float32`` CTBR observation:
+    Produces the 12-D or 16-D ``float32`` CTBR observation:
     ``[lin_vel_b, ang_vel_b, projected_gravity_b, goal_rel_b, (prev_action)]``.
 
     Args:
@@ -683,6 +693,20 @@ class CtbrPolicyOffboard:
         """Clear the held earlier action before starting a new rollout."""
         self._prev_action[:] = 0.0
 
+    def sync_applied_rates(
+        self,
+        applied: tuple[float, float, float, float],
+        proposed: tuple[float, float, float, float],
+    ) -> None:
+        """Update ``_prev_action`` for any rate or thrust axis modified by downstream slew clamping."""
+        clip = self.action_clip
+        if applied[3] != proposed[3]:
+            a0 = 2.0 * applied[3] / (self.thrust_to_weight * self.hover_thrust) - 1.0
+            self._prev_action[0] = np.float32(max(-clip, min(clip, a0)))
+        for rate_idx, act_idx in ((0, 1), (1, 2), (2, 3)):
+            if applied[rate_idx] != proposed[rate_idx]:
+                self._prev_action[act_idx] = np.float32(max(-clip, min(clip, applied[rate_idx] / self.omega_max)))
+
     def step(
         self,
         estimate: Any,
@@ -825,6 +849,12 @@ def fly_policy_offboard(
         raise TypeError(f"safety_guard must be a PolicySafetyGuard or None, got {type(safety_guard).__name__}")
 
     path = _resolve_estimate_path(sim, state_path)
+    time_path = f"{path.rsplit('/', 1)[0]}/estimate_time"
+    try:
+        sim.read(time_path)
+        has_est_time = True
+    except KeyError:
+        has_est_time = False
     commands: list[tuple[float, float, float, float]] = []
     initial_mode = expected_initial_mode if expected_initial_mode is not None else client.mode()
     offboard_requested = False
@@ -837,6 +867,12 @@ def fly_policy_offboard(
     safety_breach: SafetyBreach | None = None
     goal_fn = goal_w if callable(goal_w) else None
     last_goal: Sequence[float] | np.ndarray | None = None if goal_fn is not None else goal_w
+
+    def _read_estimate_time() -> Any:
+        if not has_est_time:
+            return None
+        raw = sim.read(time_path)
+        return raw.item() if isinstance(raw, np.ndarray) and raw.size == 1 else raw
 
     def _goal_for(elapsed_s: float | None, estimate: Any) -> Sequence[float] | np.ndarray:
         nonlocal last_goal
@@ -862,15 +898,17 @@ def fly_policy_offboard(
         if not sim_ended and not _mode_settled(client, "Hold"):
             hold_start = float(sim.time)
             hold_deadline = hold_start + dt
+            stalled_s = 0.0
             while not _mode_settled(client, "Hold"):
-                if (
-                    client.mode() not in ("Offboard", initial_mode, "Hold")
-                    or float(sim.time) - hold_start >= timeout - 1e-9
-                ):
+                elapsed_hold = max(0.0, float(sim.time) - hold_start) + stalled_s
+                if client.mode() not in ("Offboard", initial_mode, "Hold") or elapsed_hold >= timeout - 1e-9:
                     _cancel_mode(client)
                     break
+                before_t = float(sim.time)
                 if not _advance_step(sim, min(hold_deadline, hold_start + timeout)):
                     break
+                if float(sim.time) <= before_t:
+                    stalled_s += dt
                 hold_deadline = _next_deadline(hold_start, float(sim.time), dt)
 
     def _step_guarded(est: Any, elapsed_s: float | None = None, *, hold_last: bool = False) -> bool:
@@ -881,7 +919,8 @@ def fly_policy_offboard(
             commands.append(driver.step(est, _resolve_goal(), client))
             return True
         now_t = float(sim.time)
-        if (breach := safety_guard.check_state(est, sim_time_s=now_t, dt_s=dt)) is not None:
+        est_t = _read_estimate_time()
+        if (breach := safety_guard.check_state(est, sim_time_s=now_t, dt_s=dt, estimate_time_s=est_t)) is not None:
             _trigger_breach(breach)
             return False
         goal = _resolve_goal()
@@ -894,13 +933,16 @@ def fly_policy_offboard(
                 _trigger_breach(safety_guard.record_breach("non_finite", str(exc), sim_time_s=now_t))
                 return False
             raise
-        safe_cmd, breach = safety_guard.filter_command(
-            capture.rates if capture.rates is not None else proposed, sim_time_s=now_t
-        )
+        raw_cmd = capture.rates if capture.rates is not None else proposed
+        safe_cmd, breach = safety_guard.filter_command(raw_cmd, sim_time_s=now_t)
         if breach is not None or safe_cmd is None:
             assert breach is not None
             _trigger_breach(breach)
             return False
+        if safe_cmd != raw_cmd:
+            sync = getattr(driver, "sync_applied_rates", None)
+            if callable(sync):
+                sync(safe_cmd, raw_cmd)
         client.set_body_rates(roll_rate=safe_cmd[0], pitch_rate=safe_cmd[1], yaw_rate=safe_cmd[2], thrust=safe_cmd[3])
         commands.append(safe_cmd)
         return True
@@ -1067,20 +1109,40 @@ def fly_policy_offboard(
                         # Keep the last valid setpoint live while stepping a bounded handoff until settled.
                         cleanup_start = float(sim.time)
                         deadline = cleanup_start + dt
+                        cleanup_stalled = 0.0
                         try:
                             while not _mode_settled(client, handoff_mode):
                                 if client.mode() not in ("Offboard", initial_mode, handoff_mode):
                                     _cancel_mode(client)
                                     break
-                                if float(sim.time) - cleanup_start >= timeout - 1e-9:
+                                if max(0.0, float(sim.time) - cleanup_start) + cleanup_stalled >= timeout - 1e-9:
                                     _cancel_mode(client)
                                     break
+                                if safety_guard is not None:
+                                    c_est = sim.read(path)
+                                    c_br = safety_guard.check_state(
+                                        c_est,
+                                        sim_time_s=float(sim.time),
+                                        dt_s=dt,
+                                        estimate_time_s=_read_estimate_time(),
+                                    )
+                                    if c_br is not None:
+                                        _LOGGER.warning(
+                                            f"[policy_safety_guard] cleanup breach={c_br.reason} at "
+                                            f"t={c_br.sim_time_s:.3f}s ({c_br.detail}); stopping Offboard stream"
+                                        )
+                                        client.stop_body_rates()
+                                        rates_stopped = True
+                                        break
                                 if commands:
                                     rr, pr, yr, thr = commands[-1]
                                     client.set_body_rates(roll_rate=rr, pitch_rate=pr, yaw_rate=yr, thrust=thr)
+                                before_t = float(sim.time)
                                 target_t = min(deadline, cleanup_start + timeout)
                                 if not _advance_step(sim, target_t):
                                     break
+                                if float(sim.time) <= before_t:
+                                    cleanup_stalled += dt
                                 deadline = _next_deadline(cleanup_start, float(sim.time), dt)
                         except Exception:
                             pass

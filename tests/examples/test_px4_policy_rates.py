@@ -1768,3 +1768,86 @@ def test_fly_policy_offboard_safety_guard_clamps_slew_and_holds_on_breach(caplog
     )
     assert len(r_nan) == 1 and r_nan.safety_breach is not None and r_nan.safety_breach.reason == "non_finite"
     assert c_nan.mode() == "Hold" and c_nan.events[-2:] == [("stop", None), ("mode", "Hold")]
+
+
+def test_safety_guard_edge_cases_slew_prev_action_phase_boundary_stalled_clock_and_cleanup() -> None:
+    """Covers slew-clamped prev_action sync, phase-boundary timestamp timing, stalled clock, and cleanup gating."""
+    # 1. Slew clamp updates 16-D prev_action to the applied rate (0.4/4.0 = 0.1, not unclamped 1.0).
+    seen_prev: list[np.ndarray] = []
+
+    def _record_and_jump(obs: np.ndarray) -> np.ndarray:
+        seen_prev.append(obs[12:16].copy())
+        return np.array([0.0, 0.0 if len(seen_prev) == 1 else 1.0, 0.0, 0.0], dtype=np.float32)
+
+    g_slew = PolicySafetyGuard(SafetyGuardConfig(max_rate_slew_rad_s2=20.0))
+    res_slew = fly_policy_offboard(
+        _FakeSim(_level_pose(), tick_dt=0.02),
+        _FakeClient(initial_mode="Hold", confirm_after=0),
+        CtbrPolicyOffboard(_record_and_jump, omega_max=4.0),
+        (0.0, 0.0, 2.0),
+        duration_s=0.04,
+        policy_dt=0.02,
+        prestream_s=0.02,
+        safety_guard=g_slew,
+    )
+    assert res_slew.safety_breach is None and g_slew.slew_clamps >= 1
+    # Step 0 prestream (0.0) -> active step 0 clamped to 0.4 rad/s (a1=0.1) -> active step 1 receives prev_action[1]==0.1.
+    assert seen_prev[2][1] == pytest.approx(0.1, abs=1e-6)
+
+    # 2. Shortened phase-boundary step (24 ms prestream, 50 ms limit) uses elapsed sim time, not nominal policy_dt sum.
+    g_bound = PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.05))
+    for t_s in (0.0, 0.02, 0.024, 0.044):
+        assert g_bound.check(_pose(ts=0.0), (0.0, 0.0, 0.0, 0.5), sim_time_s=t_s, dt_s=0.02)[1] is None
+    assert g_bound.check(_pose(ts=0.0), (0.0, 0.0, 0.0, 0.5), sim_time_s=0.052, dt_s=0.02)[1].reason == "stale_estimate"  # type: ignore[union-attr]
+
+    # 3. Stalled sim clock inside fly_policy_offboard exits _advance_step and trips stale_estimate -> Hold.
+    class _StallingSim(_FakeSim):
+        def step(self) -> bool:
+            self.steps += 1
+            if self.steps == 1:
+                self.time = 0.02
+            return True  # time freezes at 0.02 from step 2 onward
+
+    c_stall = _FakeClient(initial_mode="Hold", confirm_after=0)
+    r_stall = fly_policy_offboard(
+        _StallingSim(_level_pose(), tick_dt=0.02),
+        c_stall,
+        CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32)),
+        (0.0, 0.0, 2.0),
+        duration_s=0.2,
+        policy_dt=0.02,
+        prestream_s=0.02,
+        safety_guard=PolicySafetyGuard(SafetyGuardConfig(max_estimate_age_s=0.05)),
+    )
+    assert r_stall.safety_breach is not None and r_stall.safety_breach.reason == "stale_estimate"
+    assert c_stall.mode() == "Hold" and c_stall.events[-2:] == [("stop", None), ("mode", "Hold")]
+
+    # 4. Exception cleanup stops resending commands[-1] immediately when vehicle breaches geofence during Hold wait.
+    sim_clean = _FakeSim(_level_pose(), tick_dt=0.02)
+    calls = 0
+
+    def _fail_after_roll(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            sim_clean._pose = _pose(pos=(20.0, 0.0, 1.0))
+            raise RuntimeError("inference boom")
+        return np.array([0.0, 0.5, 0.0, 0.0], dtype=np.float32)
+
+    c_clean = _FakeClient(initial_mode="Hold", confirm_after=0, exit_confirm_after=5)
+    g_clean = PolicySafetyGuard(SafetyGuardConfig(min_xyz=(-5, -5, 0.2), max_xyz=(5, 5, 5)))
+    with pytest.raises(RuntimeError, match="inference boom"):
+        fly_policy_offboard(
+            sim_clean,
+            c_clean,
+            CtbrPolicyOffboard(_fail_after_roll),
+            (0.0, 0.0, 2.0),
+            duration_s=0.06,
+            policy_dt=0.02,
+            prestream_s=0.02,
+            safety_guard=g_clean,
+        )
+    assert g_clean.breach is not None and g_clean.breach.reason == "geofence"
+    hold_idx = c_clean.events.index(("mode", "Hold"))
+    assert [ev for ev in c_clean.events[hold_idx + 1 :] if ev[0] == "rates"] == []
+    assert c_clean.events[-1] == ("stop", None)

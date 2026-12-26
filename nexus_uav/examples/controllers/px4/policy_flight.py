@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Acronyms: Collective Thrust and Body Rates (CTBR), Forward Right Down (FRD), Forward Left Up (FLU), Software In The Loop (SITL), Reinforcement Learning (RL), Central Processing Unit (CPU), Real Time Factor (RTF), Multi-Layer Perceptron (MLP), Open Neural Network Exchange (ONNX).
+# Acronyms: Collective Thrust and Body Rates (CTBR), Forward Right Down (FRD), Forward Left Up (FLU), Software In The Loop (SITL), Reinforcement Learning (RL), Central Processing Unit (CPU), Real Time Factor (RTF), Multi-Layer Perceptron (MLP), Open Neural Network Exchange (ONNX), Return To Launch (RTL).
 """Stream a CTBR policy to stock PX4 SITL over Offboard body-rate setpoints.
 
 Flies the openly licensed ``quad`` vehicle (or another PX4-declared catalog vehicle such as
@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import warp as wp
 
 import nexus_uav as nx
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
@@ -184,11 +185,58 @@ def load_policy_driver(
     )
 
 
+@wp.kernel
+def _stamp_estimate_time(src_time: wp.array(dtype=wp.float64), dst_time: wp.array(dtype=wp.float64)):
+    dst_time[wp.tid()] = src_time[0]
+
+
+class TimedGroundTruthEstimator(GroundTruthEstimator):
+    """Passthrough estimator publishing a paired ``estimate_time`` freshness signal for fault watchdogs."""
+
+    def __init__(self, *, num_envs: int = 1):
+        super().__init__(num_envs=num_envs)
+        self.time = nx.Signal("time", wp.float64, shape=(1,))
+        self.estimate_time = nx.Signal("estimate_time", wp.float64, shape=(self.num_envs,), record=False)
+        self.estimate = nx.Signal("estimate", nx.PoseTwist, shape=(self.num_envs,), time_signal=self.estimate_time)
+
+    def on_reset(self, env_ids=None) -> None:
+        super().on_reset(env_ids)
+        if self.time.buffer is not None and self.estimate_time.buffer is not None:
+            wp.launch(
+                _stamp_estimate_time,
+                dim=self.num_envs,
+                inputs=(self.time.buffer,),
+                outputs=(self.estimate_time.buffer,),
+                device=self.estimate_time.buffer.device,
+            )
+
+    def stages(self) -> list[nx.Stage]:
+        return [
+            nx.Stage(
+                "estimate",
+                "device",
+                self._run,
+                reads=(self.pose, self.time),
+                writes=(self.estimate, self.estimate_time),
+            )
+        ]
+
+    def _run(self, tick) -> None:
+        super()._run(tick)
+        wp.launch(
+            _stamp_estimate_time,
+            dim=self.num_envs,
+            inputs=(self.time.buffer,),
+            outputs=(self.estimate_time.buffer,),
+            device=self.estimate_time.buffer.device,
+        )
+
+
 def attach_default_estimator(sim: nx.Sim) -> None:
-    """Attach :class:`GroundTruthEstimator` before ``sim.start()`` when the vehicle declares none."""
+    """Attach :class:`TimedGroundTruthEstimator` before ``sim.start()`` when the vehicle declares none."""
     orch = getattr(sim, "_orch", None)
     if orch is not None and not orch.estimators:
-        orch.estimators.append(GroundTruthEstimator())
+        orch.estimators.append(TimedGroundTruthEstimator())
 
 
 def _find_estimate_path(sim: Any, state_path: str | None) -> str:
@@ -210,6 +258,11 @@ class _CountingDriver:
 
     def reset(self) -> None:
         self._inner.reset()
+
+    def sync_applied_rates(
+        self, applied: tuple[float, float, float, float], proposed: tuple[float, float, float, float]
+    ) -> None:
+        self._inner.sync_applied_rates(applied, proposed)
 
     def step(self, estimate: Any, goal_w: Any, client: Any) -> tuple[float, float, float, float]:
         cmd = self._inner.step(estimate, goal_w, client)
@@ -381,6 +434,14 @@ def _build_argparser() -> argparse.ArgumentParser:
     return ap
 
 
+def _land_after_tour(sim: Any, op: Any, tour_progress: dict[str, Any], *, timeout_s: float = LAND_TIMEOUT_S) -> bool:
+    """Land from Hold after a tour while preserving external PX4 recovery modes such as RTL or Land."""
+    if op.mode() not in ("RTL", "Land"):
+        op.land()
+    sim.wait_until(lambda: op.landed_state() == "ON_GROUND", sim_timeout=timeout_s)
+    return tour_progress.get("safety_breach") is None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the PX4 Offboard CTBR policy demo and write evaluation artifacts."""
     args, _ = _build_argparser().parse_known_args(argv)
@@ -434,9 +495,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     safety_guard=default_safety_guard(tour_waypoints),
                     progress=tour_progress,
                 )
-                op.land()
-                sim.wait_until(lambda: op.landed_state() == "ON_GROUND", sim_timeout=LAND_TIMEOUT_S)
-                stats["landed"], flight_ok = True, True
+                flight_ok = _land_after_tour(sim, op, tour_progress)
+                stats["landed"] = True
     except (TimeoutError, RuntimeError) as exc:
         nx.logger.info(f"[px4_policy] flight FAIL: {exc}")
     finally:
