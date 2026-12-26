@@ -78,12 +78,18 @@ def pytest_fixture_setup(
                     deps.add(dep)
             if deps:
                 _fixture_deps[fixturedef] = deps
+            else:
+                _fixture_deps.pop(fixturedef, None)
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_setup(item: pytest.Item) -> Generator[None, object, object]:
     """Log an exception ending fixture setup after an earlier fixture for ``item`` opened a ``Sim``."""
-    with outcome_scope(owner=item, suppress=lambda exc: _is_expected_xfail(item, exc)):
+    with outcome_scope(
+        owner=item,
+        owners_fn=lambda: _item_owners(item),
+        suppress=lambda exc: _is_expected_xfail(item, exc),
+    ):
         try:
             return (yield)
         except BaseException as exc:
@@ -94,7 +100,11 @@ def pytest_runtest_setup(item: pytest.Item) -> Generator[None, object, object]:
 @pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_call(item: pytest.Item) -> Generator[None, object, object]:
     """Log an exception ending ``item`` into recordings owned by ``item`` or its fixtures, then re-raise."""
-    with outcome_scope(owner=item, suppress=lambda exc: _is_expected_xfail(item, exc)):
+    with outcome_scope(
+        owner=item,
+        owners_fn=lambda: _item_owners(item),
+        suppress=lambda exc: _is_expected_xfail(item, exc),
+    ):
         try:
             return (yield)
         except BaseException as exc:

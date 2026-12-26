@@ -414,12 +414,15 @@ class Sim:
         del exc_tb
         try:
             sink = getattr(self._orch, "sink", None)
-            if exc_val is not None and not self._stopped and self._orch is not None and sink is not None:
+            if exc_val is not None and self._orch is not None and sink is not None:
                 clock = getattr(self._orch, "clock", None)
                 sim_time = float(clock.now().sim_time) if clock is not None else None
                 log_run_exception(exc_val, run=self._orch, sink=sink, sim_time=sim_time)
         finally:
-            self._stop_run(suppress_sink_errors=exc_type is not None)
+            try:
+                self._stop_run(suppress_sink_errors=exc_type is not None)
+            finally:
+                unregister_active_sim(self, self._orch)
 
     # -- the recorded histories, by path: the run is a mapping --
     def _loop(self) -> Loop:
@@ -666,7 +669,6 @@ class Sim:
         if self._stopped:
             return
         self._stopped = True
-        unregister_active_sim(self, self._orch)
         if self._orch is None:
             return
         self._orch.stop()
