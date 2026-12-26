@@ -14,10 +14,11 @@ import pytest
 
 import nexus_uav._src.peers.containers as containers
 from nexus_uav._src.peers.pins import PeerPin
-from nexus_uav._src.peers.px4_sitl import checkout, native
+from nexus_uav._src.peers.px4_sitl import native
 from nexus_uav._src.peers.px4_sitl.replay import Sample, address, boot_params, px4_pin, samples
 from nexus_uav.px4 import replay
 from tests.peers.px4_sitl import ulog_file
+from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE
 
 _STICK = [
     ("uint64_t", "timestamp"),
@@ -221,16 +222,6 @@ def test_px4_boots_on_the_logs_parameters_without_the_skipped_ones_with_the_call
     booted = boot_params(ulog, {"MPC_XY_VEL_MAX": 5.0})
 
     assert booted == {"MPC_XY_VEL_MAX": 5.0, "MPC_Z_VEL_MAX_UP": 3.0, "UXRCE_DDS_SYNCT": 0}
-
-
-# The tree the run would fly, with no fetch: the checkout the pin names, or the pinned tree once a run fetched it.
-_TREE = checkout.tree(fetch_missing=False)
-# A skip mark, not a skip at import, so a run that deselects `px4_sitl` lists no such test.
-_NEEDS_TREE = pytest.mark.skipif(
-    _TREE is None
-    or not list((_TREE / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes").glob("*_none_astro_max")),
-    reason="needs docker and a PX4 tree on this machine, the pinned checkout or commit, carrying the none_astro_max airframe",
-)
 
 
 def _stand_in_dds(monkeypatch, *, matched: tuple[str, ...], tick: float, ends: float = float("inf")):
@@ -792,7 +783,7 @@ def _stick_positions(ulog) -> set[tuple[float, float, float, float]]:
 
 @pytest.mark.px4_sitl
 @pytest.mark.xdist_group("px4_ports")
-@_NEEDS_TREE
+@NEEDS_PX4_TREE
 def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_holds_the_logs_stick_rows(
     px4_vehicle, tmp_path, monkeypatch
 ):

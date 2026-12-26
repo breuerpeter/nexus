@@ -16,22 +16,11 @@ pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
 import nexus_uav as nx
-from nexus_uav._src.peers.px4_sitl import checkout
+from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE
 from tests.usd import sensor_vehicle as sv
 
-# The tree the run would fly, with no fetch: $PX4_DIR, or the pinned tree once a run fetched it.
-_TREE = checkout.tree(fetch_missing=False)
-# A mark, not a skip at import, so a run that deselects `px4_sitl` lists none of these tests.
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
-pytestmark = [
-    pytest.mark.px4_sitl,
-    pytest.mark.xdist_group("px4_ports"),
-    pytest.mark.skipif(
-        _TREE is None
-        or not list((_TREE / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes").glob("*_none_astro_max")),
-        reason="needs docker and a PX4 tree on this machine, $PX4_DIR or the fetched pin, carrying the none_astro_max airframe",
-    ),
-]
+pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports"), NEEDS_PX4_TREE]
 
 
 @pytest.fixture(scope="module")
