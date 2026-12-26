@@ -3,6 +3,7 @@ site_description: Flight stack simulation with Newton
 site_url: https://breuerpeter.github.io/nexus/
 repo_url: https://github.com/breuerpeter/nexus
 repo_name: breuerpeter/nexus
+edit_uri: edit/main/docs/
 copyright: 'Copyright © 2026 Peter Breuer · <a href="/nexus/license/">Apache 2.0</a>'
 
 theme:
