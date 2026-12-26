@@ -158,6 +158,7 @@ _GPU_RL_EXACT = frozenset(
         "nexus_uav/sdk.py",
         "nexus_uav/_src/diagnostics.py",
         "nexus_uav/_src/transform.py",
+        "tests/examples/test_rl_forest_avoidance.py",
         "tests/examples/test_rl_plant_parity.py",
         "tests/examples/test_rl_rotor_chain.py",
         "tests/usd/sensor_vehicle.py",

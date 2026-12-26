@@ -11,6 +11,7 @@ the **actuation**, ``_pre_physics_step`` and ``_apply_action``. It's **vehicle-a
 
 from __future__ import annotations
 
+import math
 from dataclasses import MISSING
 
 import gymnasium as gym
@@ -34,6 +35,50 @@ from nexus_uav.examples._lib.observation import (  # shared single source for tr
 
 PHYSICS_DT = 0.004  # [s] one physics step, one solver step: the core's tick
 DECIMATION = 5  # physics steps per policy step: the policy acts at 50 Hz, as the deploy controller does
+PRIVILEGED_OBS_EXTRA_DIM = 7  # thrust/drag/motor scale means (3) + wind force xyz (3) + normalized delay (1)
+
+
+def _check_range(name: str, bounds: tuple[float, float], *, positive: bool) -> None:
+    """Check a ``(low, high)`` randomization range."""
+    if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+        raise ValueError(f"{name} must be a (low, high) pair, got {bounds!r}")
+    lo, hi = bounds
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (lo, hi)):
+        raise ValueError(f"{name} bounds must be finite numbers, got {bounds!r}")
+    if (positive and lo <= 0.0) or lo > hi:
+        raise ValueError(f"{name} must satisfy {'0 < ' if positive else ''}low <= high, got {bounds!r}")
+
+
+@configclass
+class DomainRandomizationCfg:
+    """Per-episode domain randomization and asymmetric critic settings for multirotor tasks."""
+
+    enabled: bool = False
+    thrust_scale_range: tuple[float, float] = (0.85, 1.15)
+    drag_scale_range: tuple[float, float] = (0.85, 1.15)
+    motor_scale_range: tuple[float, float] = (0.90, 1.10)
+    wind_force_range: tuple[float, float] = (-0.5, 0.5)
+    obs_pos_noise_std: float = 0.0
+    obs_vel_noise_std: float = 0.0
+    obs_ang_vel_noise_std: float = 0.0
+    max_action_delay_steps: int = 0
+    privileged_critic: bool = False
+
+    def __post_init__(self) -> None:
+        self.check()
+
+    def check(self) -> None:
+        """Check all randomization ranges, noise standard deviations, and delay bounds."""
+        for k in ("thrust_scale_range", "drag_scale_range", "motor_scale_range"):
+            _check_range(k, getattr(self, k), positive=True)
+        _check_range("wind_force_range", self.wind_force_range, positive=False)
+        for k in ("obs_pos_noise_std", "obs_vel_noise_std", "obs_ang_vel_noise_std"):
+            v = getattr(self, k)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v >= 0.0):
+                raise ValueError(f"{k} must be finite and non-negative, got {v!r}")
+        d = self.max_action_delay_steps
+        if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+            raise ValueError(f"max_action_delay_steps must be a non-negative integer, got {d!r}")
 
 
 @configclass
@@ -120,6 +165,9 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
     init_lin_vel: float = 0.5  # m/s, ± per world axis
     init_ang_vel: float = 0.5  # rad/s, ± per body axis
 
+    # Per-episode physics and observation randomization plus optional asymmetric critic observations.
+    domain_randomization: DomainRandomizationCfg = DomainRandomizationCfg()
+
     # Vehicle frame: supplied by the concrete vehicle config, config/<vehicle>.py, together with
     # scene.robot; the env reads the thrust map from its Universal Scene Description (USD) file.
     base_body: str = MISSING  # base link the lumped thrust+moment applies to
@@ -127,6 +175,10 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
     thrust_sign: float = MISSING
 
     def __post_init__(self):  # configclass runs this after field init
+        self.domain_randomization.check()
+        self.state_space = (
+            int(self.observation_space) + PRIVILEGED_OBS_EXTRA_DIM if self.domain_randomization.privileged_critic else 0
+        )
         self.sim.render_interval = self.decimation
         self.sim.visualizer_cfgs = []  # headless: nothing for initialize_visualizers() to resolve
 
@@ -140,6 +192,10 @@ class QuadcopterNewtonEnv(DirectRLEnv):
     cfg: QuadcopterNewtonEnvCfg
 
     def __init__(self, cfg: QuadcopterNewtonEnvCfg, render_mode: str | None = None, **kwargs):
+        cfg.domain_randomization.check()
+        cfg.state_space = (
+            int(cfg.observation_space) + PRIVILEGED_OBS_EXTRA_DIM if cfg.domain_randomization.privileged_critic else 0
+        )
         super().__init__(cfg, render_mode, **kwargs)
         self._robot = self.scene["robot"]
         self._terrain = self.scene.terrain
