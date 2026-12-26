@@ -7,7 +7,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 check: lint imports typecheck vale
     uv run pytest tests/docs/test_agent_docs.py -q
 
-# Run pre-commit hooks (ruff, typos, heading case, lockfiles) without Vale.
+# Run pre-commit hooks (ruff, typos, lockfiles) without Vale.
 lint:
     SKIP=vale-added uvx pre-commit run -a
 
