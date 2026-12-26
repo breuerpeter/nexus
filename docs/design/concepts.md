@@ -56,8 +56,8 @@ bottom, each layer, and the override layer.
 The code that turns a launch into a run, `build_from_launch`. It resolves the launch against the
 catalog and fetches its assets. It opens the composed vehicle USD stage once and creates a
 [build context](#build-context). It then builds the physics and each declared component through the
-[registry](#registry) via `from_usd`, starts initial peers ahead of deferred [start](#start) peers,
-and hands the loop its parts.
+[registry](#registry) via `from_usd`, starts pass-one peers, leaves pass-two peers for the loop's
+[start](#start), and hands the loop its parts.
 
 ### Build context
 

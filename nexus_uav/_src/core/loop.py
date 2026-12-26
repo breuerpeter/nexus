@@ -275,6 +275,7 @@ class SessionRunner:
         self._link_state: dict[int, tuple[str, float, float, float | None]] = {}
         self.peers = list(peers)
         self._deferred_peers: list[Any] = list(deferred_peers)
+        self._cleanup_deferred: list[Any] = []
         self._deferred_peer_ids: frozenset[int] = frozenset(id(peer) for peer in self._deferred_peers)
         for peer in (*self._deferred_peers, *self.peers):
             if callable(getattr(peer, "warm_up", None)) and (
@@ -623,6 +624,8 @@ class SessionRunner:
         self._port_proxy_owners = {}
         claims = list(self._push_port_claims)
         self._push_port_claims = []
+        cleanup_deferred = list(self._cleanup_deferred)
+        self._cleanup_deferred = []
         self._deferred_peers = []
         self._link_state = {}
         stopped_peers: list = []
@@ -659,6 +662,8 @@ class SessionRunner:
             stack.callback(self.engine.release)
             stack.callback(lambda: self._record_peers(stopped_peers))
             for peer in reversed(self.peers):
+                stack.callback(stop_peer, peer)
+            for peer in cleanup_deferred:
                 stack.callback(stop_peer, peer)
             for claim in claims:
                 stack.callback(release_claim, claim)
@@ -814,6 +819,7 @@ class SessionRunner:
                     if (r_ep := port_endpoint(r_entry)) is not None:
                         reserved_by_group[group_idx].append((r_key, source, *r_ep))
             group_live_owners: dict[str, Any] = {}
+            deferred_missing_owners: dict[str, Any] = {}
             for source in group:
                 if source is pending_deferred and not getattr(source, "static_ports", False):
                     continue
@@ -825,8 +831,7 @@ class SessionRunner:
                 for key, reason in getattr(mapping, "_missing", {}).items():
                     if is_def:
                         _forbid(source, key, "suppress", component_keys, "component")
-                        _forbid(source, key, "suppress", group_live_owners, "peer")
-                        _forbid(source, key, "suppress", group_reserved_owners, "peer")
+                        deferred_missing_owners.setdefault(key, source)
                     if key in group_live_owners and group_live_owners[key] is not source:
                         if group_reserved_owners.get(key) is source:
                             raise ValueError(
@@ -860,6 +865,9 @@ class SessionRunner:
                     if group_idx == 0:
                         component_keys.setdefault(key, source)
                     merged._missing.pop(key, None)
+            for key, sup_owner in deferred_missing_owners.items():
+                _forbid(sup_owner, key, "suppress", group_live_owners, "peer")
+                _forbid(sup_owner, key, "suppress", group_reserved_owners, "peer")
         live_by_group: list[list[tuple[str, Any, str, int, str]]] = [[], []]
         for key, entry in merged.items():
             if (ep := port_endpoint(entry)) is not None:
@@ -1191,7 +1199,11 @@ class SessionRunner:
             if self._stop:
                 return
             snapshot = self._sibling_ports_snapshot()
+            if self._stop:
+                return
             peer = self._deferred_peers.pop(0)
+            # Track cleanup ownership from the first hook call so teardown stops resources acquired before start().
+            self._cleanup_deferred.append(peer)
             set_ports = getattr(peer, "set_peer_ports", None)
             if callable(set_ports):
                 set_ports(snapshot)
@@ -1200,7 +1212,8 @@ class SessionRunner:
             self._raw_ports_with_owners(pending_deferred=peer)
             if self._stop:
                 return
-            # Register before start() so teardown still calls idempotent stop() if start() fails partway through.
+            # Promote into self.peers before start() for liveness, port discovery, and reverse-order teardown.
+            self._cleanup_deferred.remove(peer)
             self.peers.insert(0, peer)
             try:
                 peer.start()

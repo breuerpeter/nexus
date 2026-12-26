@@ -802,6 +802,7 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
     from tests.usd import sensor_vehicle as sv
 
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.delenv("NEXUS_APP_CONTAINER_REF", raising=False)
     cat_src = tmp_path / "cat_src"
     cat_src.mkdir()
     cat_veh = sv.vehicle(
@@ -920,13 +921,22 @@ def test_deferred_peer_cancellation_warmup_rejection_port_guards_and_multi_order
     ev, ref = [], []
     p_skip = _Peer("skip", ev=ev)
     wlink = SimpleNamespace(warm_up=lambda _s: (ev.append("w"), ref[0].stop()))
+    snap_calls: list[int] = []
+    snap_stopper = SimpleNamespace(
+        name="snap_stop",
+        clock="on_request",
+        ports=lambda: (snap_calls.append(1), ref[0].stop() if len(snap_calls) >= 2 else None, {})[2],
+        stop=lambda: None,
+        alive=lambda: True,
+    )
     p_set = _Peer("s", ev=ev, on_set=lambda: ref[0].stop())
     p_chk = _Peer("c", ev=ev, static=True, live=lambda _s: (ev.append("c:ports"), ref[0].stop(), {})[2])
     p_a, p_b = _Peer("a", ev=ev, on_start=lambda: ref[0].stop()), _Peer("b", ev=ev)
     for exp, kw in (
         (["w"], {"deferred": [p_skip], "links": {"ovrtx": wlink}}),
-        (["s:set"], {"deferred": [p_set, p_b]}),
-        (["c:set", "c:ports"], {"deferred": [p_chk, p_b]}),
+        ([], {"peers": [snap_stopper], "deferred": [p_skip]}),
+        (["s:set", "s:stop"], {"deferred": [p_set, p_b]}),
+        (["c:set", "c:ports", "c:stop"], {"deferred": [p_chk, p_b]}),
         (["a:set", "a:start", "a:stop"], {"deferred": [p_a, p_b]}),
     ):
         ev.clear()
@@ -934,6 +944,13 @@ def test_deferred_peer_cancellation_warmup_rejection_port_guards_and_multi_order
         ref[0].run()
         assert ev == exp
     assert not p_skip.started and not p_chk.started and not p_b.started
+
+    # A peer whose set_peer_ports() raises still gets stop() called during teardown.
+    p_boom = _Peer("boom", ev=ev, on_set=lambda: (_ for _ in ()).throw(RuntimeError("bad snapshot")))
+    ev.clear()
+    with pytest.raises(RuntimeError, match="bad snapshot"):
+        _loop(deferred=[p_boom]).run()
+    assert ev == ["boom:set", "boom:stop"] and not p_boom.started
 
     # Stop during warm_up with a waiting sensor still finalizes the committed tick-0 row without launching pass-two.
     class _WaitCam(Component):
@@ -1012,7 +1029,14 @@ def test_deferred_peer_cancellation_warmup_rejection_port_guards_and_multi_order
         ):
             with pytest.raises(ValueError, match=match):
                 _loop(deferred=[peer], **kw).run()
-            assert peer.started is started and (not started or peer.stopped)
+            assert peer.started is started and peer.stopped
+
+        # Dynamic suppression by an earlier deferred peer still fails when a later deferred peer publishes the key.
+        p_early_sup = _Peer("es", live=lambda s: PortMap({}, missing={"api_b": "off"}) if s.started else {})
+        p_late_pub = _Peer("lp", live=lambda s: {"api_b": _tcp(pb)} if s.started else {})
+        with pytest.raises(ValueError, match="suppress peer port 'api_b'"):
+            _loop(deferred=[p_early_sup, p_late_pub]).run()
+        assert p_early_sup.stopped and p_late_pub.stopped
 
         ev.clear()
         p2a = _Peer("a", ev=ev, live=lambda s: {"api_a": _tcp(pa)} if s.started else {}, res={"res_a": _tcp(62010)})
