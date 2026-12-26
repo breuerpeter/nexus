@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.22.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.21.0...nexus-uav-v0.22.0) (2026-12-26)
+
+
+### Features
+
+* **api:** default wait timeouts from Sim.wait_timeout ([#555](https://github.com/breuerpeter/nexus/issues/555)) ([658585e](https://github.com/breuerpeter/nexus/commit/658585e83cbf40384b5f1be3f2b617a6de9ce605))
+* **examples:** add ONNX policy driver and safety guard for PX4 offboard ([#561](https://github.com/breuerpeter/nexus/issues/561)) ([d687a83](https://github.com/breuerpeter/nexus/commit/d687a8341ce1bba57691aba103575ab997ca5d5d))
+* **peers:** add AppContainerPeer with two-pass sibling port discovery ([#556](https://github.com/breuerpeter/nexus/issues/556)) ([da6925e](https://github.com/breuerpeter/nexus/commit/da6925eb2fa1e95f73858e939a8d5878f703adc7))
+* **peers:** add OusterUdpPeer for OS1 UDP lidar/IMU streaming and HTTP config ([#562](https://github.com/breuerpeter/nexus/issues/562)) ([c18d026](https://github.com/breuerpeter/nexus/commit/c18d026c658a08987c89da9655fd5c53a7c4f0fb))
+* **rl:** add per-env propulsion domain randomization and privileged critic support ([#565](https://github.com/breuerpeter/nexus/issues/565)) ([4052bc0](https://github.com/breuerpeter/nexus/commit/4052bc04e336a31feaeea6aaf9b9c1dab23ab015))
+* **sensors:** add batched depth output to WarpCameraSensor and OptixCameraSensor ([#564](https://github.com/breuerpeter/nexus/issues/564)) ([c06b446](https://github.com/breuerpeter/nexus/commit/c06b4463615a7750169226b007551789e56f7f9c))
+
+
+### Bug Fixes
+
+* **docs:** set mkdocs edit_uri to edit/main/docs/ ([#571](https://github.com/breuerpeter/nexus/issues/571)) ([6efabeb](https://github.com/breuerpeter/nexus/commit/6efabeb16f1049cd824206197a7b7e484e7d9f51))
+* **peers:** harden deferred peer lifecycle and AppContainerPeer edge cases ([#563](https://github.com/breuerpeter/nexus/issues/563)) ([a445101](https://github.com/breuerpeter/nexus/commit/a445101f49c91bfcb10ea99a41ee7246499f67ca))
+* **px4:** migrate legacy store layout into fs/ and persist Docker ccache ([#560](https://github.com/breuerpeter/nexus/issues/560)) ([d89713f](https://github.com/breuerpeter/nexus/commit/d89713fc4b96de2af69a55a7b40dd1b358f07c13))
+* **recording:** handle partial trailing RRD frame after SIGKILL in hard-kill reader ([#567](https://github.com/breuerpeter/nexus/issues/567)) ([01038c7](https://github.com/breuerpeter/nexus/commit/01038c71068ee9f5fcb6c369a820debd4fec864b)), closes [#449](https://github.com/breuerpeter/nexus/issues/449)
+* **sensors:** polish batched Warp/OptiX camera edge cases and Signal(record=False) docs ([#557](https://github.com/breuerpeter/nexus/issues/557)) ([dfd0c00](https://github.com/breuerpeter/nexus/commit/dfd0c00f3f9fe20cb43c26ea364adc5d2a346810))
+
 ## [0.21.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.20.1...nexus-uav-v0.21.0) (2026-12-25)
 
 
