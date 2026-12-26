@@ -41,8 +41,10 @@ import os
 import re
 import shlex
 import shutil
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+import stat
+import threading
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from nexus_uav._src.core import logger
@@ -59,6 +61,16 @@ from .native import BACKEND_ENV, BACKENDS, resolve_backend
 
 IMAGE = "nexus-px4-sitl"
 NAME = checkout.NAME  # the peer's kind: its label, its container's name and its folder in the run's folder
+CCACHE_ENV = "NEXUS_PX4_CCACHE"
+_CCACHE_MOUNT = "/ccache"
+_CCACHE_DISABLED = frozenset({"0", "false", "no", "off"})
+_CCACHE_BUILD_ERROR = re.compile(
+    r"ccache:[^\n]*(?:/ccache[^\n]*(?:permission denied|read-only file system|operation not permitted)"
+    r"|(?:permission denied|read-only file system|operation not permitted)[^\n]*/ccache)",
+    re.IGNORECASE,
+)
+_ISOLATED_BUILD_LOCK = threading.Lock()
+_ISOLATED_BUILD_TREES: dict[Path, int] = {}
 _INSTANCE = "nexus.px4.instance"  # the label that carries the container's PX4 instance
 _OWNER = "nexus.owner"  # the label that carries the process that started the container
 IMAGE_DIR = Path(__file__).with_name("image")
@@ -96,10 +108,95 @@ def _container_kwargs(tree: Path) -> dict:
     }
 
 
-def build(tree: Path, *, backend: str | None = None) -> None:
+def _dir_writable_by(path: Path, uid: int, gid: int) -> bool:
+    """Return whether container ``uid:gid`` has write and search permissions on directory ``path``."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        allowed = bool(mode & stat.S_IWUSR) and bool(mode & stat.S_IXUSR)
+    elif st.st_gid == gid:
+        allowed = bool(mode & stat.S_IWGRP) and bool(mode & stat.S_IXGRP)
+    else:
+        allowed = bool(mode & stat.S_IWOTH) and bool(mode & stat.S_IXOTH)
+    return allowed and (os.access(path, os.W_OK | os.X_OK) if (uid, gid) == (os.getuid(), os.getgid()) else True)
+
+
+def _docker_ccache_dir(uid: int, gid: int) -> Path | None:
+    """Resolve and check the persistent host ``ccache`` folder for container builds as ``uid:gid``."""
+    if (os.environ.get(CCACHE_ENV) or "").strip().lower() in _CCACHE_DISABLED:
+        logger.debug(f"skipping persistent Docker ccache ({CCACHE_ENV}={os.environ.get(CCACHE_ENV)!r})")
+        return None
+    ccache_dir = cache_root() / NAME / "ccache"
+    try:
+        if ccache_dir.is_symlink():
+            logger.warning(f"skipping persistent Docker ccache at {ccache_dir}: path is a symlink")
+            return None
+        if uid == os.getuid():
+            ccache_dir.mkdir(parents=True, exist_ok=True)
+        elif not ccache_dir.exists():
+            logger.warning(
+                f"skipping persistent Docker ccache at {ccache_dir}: build runs as user {uid}, not {os.getuid()}"
+            )
+            return None
+        if ccache_dir.is_symlink() or not _dir_writable_by(ccache_dir, uid, gid):
+            logger.warning(f"skipping persistent Docker ccache at {ccache_dir}: not writable by container user {uid}")
+            return None
+    except OSError as exc:
+        logger.warning(f"skipping persistent Docker ccache at {ccache_dir}: {exc}")
+        return None
+    return ccache_dir
+
+
+@contextmanager
+def isolate_build_cache(tree: Path) -> Generator[None]:
+    """Keep Docker builds for ``tree`` isolated from the shared host ``ccache`` inside this scope."""
+    key = tree.resolve()
+    with _ISOLATED_BUILD_LOCK:
+        _ISOLATED_BUILD_TREES[key] = _ISOLATED_BUILD_TREES.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _ISOLATED_BUILD_LOCK:
+            remaining = _ISOLATED_BUILD_TREES.get(key, 0) - 1
+            if remaining > 0:
+                _ISOLATED_BUILD_TREES[key] = remaining
+            else:
+                _ISOLATED_BUILD_TREES.pop(key, None)
+
+
+def _build_cache_isolated(tree: Path) -> bool:
+    """Return whether ``tree`` stays out of the shared host ``ccache``."""
+    key = tree.resolve()
+    with _ISOLATED_BUILD_LOCK:
+        return key in _ISOLATED_BUILD_TREES
+
+
+def _is_ccache_error(exc: BaseException, ccache_dir: Path) -> bool:
+    """Return whether ``exc`` is a Docker bind rejection or ``ccache`` permission failure for ``/ccache``."""
+    try:
+        from docker.errors import APIError, ContainerError
+    except ImportError:
+        return False
+    if isinstance(exc, APIError):
+        return str(ccache_dir) in str(exc) or _CCACHE_MOUNT in str(exc)
+    if isinstance(exc, ContainerError):
+        raw = exc.stderr
+        text = raw.decode(errors="replace") if isinstance(raw, bytes) else (raw or str(exc))
+        return bool(_CCACHE_BUILD_ERROR.search(text))
+    return False
+
+
+def build(tree: Path, *, backend: str | None = None, ccache: bool = True) -> None:
     """Build PX4 SITL over ``tree`` for ``backend`` (container or native host), with no launch.
 
     Incremental on both backends, so a second call fits the sim's preroll window while a cold build takes minutes.
+    Container builds mount a persistent host ``ccache`` folder under ``<cache_root>/px4_sitl/ccache`` when
+    ``ccache`` is true unless turned off with ``NEXUS_PX4_CCACHE=0`` or unwritable by the container user.
 
     Raises:
         ValueError: ``backend`` (or :data:`BACKEND_ENV`) isn't a supported backend.
@@ -117,7 +214,25 @@ def build(tree: Path, *, backend: str | None = None) -> None:
     # `--rm` on a FOREGROUND run is the client removing the container after it exits, which is what
     # `remove` is. The daemon-side `auto_remove` races the client here: the container disappears
     # before the client can read its logs, and every build, passing or failing, dies on a 404 instead.
-    out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **_container_kwargs(tree))
+    base_kwargs = _container_kwargs(tree)
+    uid_str, gid_str = base_kwargs["user"].split(":", 1)
+    use_ccache = ccache and not _build_cache_isolated(tree)
+    ccache_dir = _docker_ccache_dir(int(uid_str), int(gid_str)) if use_ccache else None
+    if ccache_dir is not None:
+        build_kwargs = {
+            **base_kwargs,
+            "environment": {**base_kwargs["environment"], "CCACHE_DIR": _CCACHE_MOUNT},
+            "volumes": {**base_kwargs["volumes"], str(ccache_dir): {"bind": _CCACHE_MOUNT, "mode": "rw"}},
+        }
+        try:
+            out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **build_kwargs)
+        except Exception as exc:
+            if not _is_ccache_error(exc, ccache_dir):
+                raise
+            logger.warning(f"retrying PX4 build without persistent Docker ccache at {ccache_dir}: {exc}")
+            out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **base_kwargs)
+    else:
+        out = run_container(command=["make", "px4_sitl"], detach=False, remove=True, **base_kwargs)
     if out:  # the build log, as `subprocess.run` used to stream it; a failure raises with both stdout and stderr
         print(out.decode(errors="replace"), flush=True)
 
@@ -133,7 +248,7 @@ def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
     tree = checkout.tree(pin)
     if tree is None:
         raise RuntimeError("PX4 pin resolved to no checkout directory")
-    build(tree, backend=backend)
+    build(tree, backend=backend, ccache=not (pin is not None and replay.is_log_pin(pin)))
     return tree
 
 
@@ -283,7 +398,7 @@ class Px4Sitl(ContainerPeer):
         self.tree = checkout.tree(self.pin)
         if self.tree is None:
             raise RuntimeError("PX4 pin resolved to no checkout directory")
-        build(self.tree, backend="docker")
+        build(self.tree, backend="docker", ccache=not replay.is_log_pin(self.pin))
         logger.info(
             f"launching PX4 SITL {self.container} (none_{self.airframe}, instance {self.instance}) -> {self.log_path}"
         )
@@ -438,6 +553,8 @@ class Px4Sitl(ContainerPeer):
         for entry in work.iterdir():
             if entry.is_symlink():
                 entry.unlink()
+        if not self.clean:
+            native.migrate_store_layout(work, storage_root)
         instance_dir = self.tree / "build" / "px4_sitl_default" / "rootfs" / str(self.instance)
         instance_dir.mkdir(parents=True, exist_ok=True)
         kwargs["volumes"][str(work)] = {"bind": str(instance_dir), "mode": "rw"}
@@ -851,11 +968,13 @@ def _alive(pid: int) -> bool:
 __all__ = [
     "BACKENDS",
     "BACKEND_ENV",
+    "CCACHE_ENV",
     "IMAGE",
     "IMAGE_DIR",
     "Px4Sitl",
     "append_ulog_to_rrd",
     "build",
+    "isolate_build_cache",
     "prepare",
     "resolve_backend",
 ]

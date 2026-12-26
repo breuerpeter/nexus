@@ -320,6 +320,7 @@ def build_from_launch(
                 *((f"required:{name}", peer) for name, peer in needed.items()),
             ]
             _check_unique_peers(declared, made)
+            _check_deferred_hooks(peer_entries)
             _check_peer_ports(peer_entries)
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
             # any peer so invalid vehicles, attributes, authored targets, or component-to-peer port conflicts
@@ -763,11 +764,33 @@ def _check_peer_ports(
     """
     peer_data = [(label, obj, *_static_port_entries(obj)) for label, obj in peers]
     suppressed_comp_live: set[str] = set()
-    for _, _, p_live, _, p_missing in peer_data:
+    for _, obj, p_live, _, p_missing in peer_data:
+        if callable(getattr(obj, "set_peer_ports", None)):
+            continue
         suppressed_comp_live.update(p_missing)
         suppressed_comp_live.update(key for key, _ in p_live)
 
     comp_data = [(label, obj, *_static_port_entries(obj)) for label, obj in components]
+    comp_keys = {key: label for label, _, live, res, _ in comp_data for key, _ in (*live, *res)}
+    peer_keys: dict[str, tuple[str, object]] = {}
+    for label, obj, live, res, _ in peer_data:
+        for key, _ in (*live, *res):
+            peer_keys.setdefault(key, (label, obj))
+    for label, obj, live, res, missing in peer_data:
+        if not callable(getattr(obj, "set_peer_ports", None)):
+            continue
+        for key, _ in (*live, *res):
+            if key in comp_keys:
+                raise ValueError(
+                    f"{label}: deferred peer cannot override component port {key!r} owned by {comp_keys[key]}"
+                )
+        for key in missing:
+            if key in comp_keys:
+                raise ValueError(
+                    f"{label}: deferred peer cannot suppress component port {key!r} owned by {comp_keys[key]}"
+                )
+            if (other := peer_keys.get(key)) is not None and other[1] is not obj:
+                raise ValueError(f"{label}: deferred peer cannot suppress peer port {key!r} owned by {other[0]}")
     endpoints_by_key: dict[str, list[tuple[int, str, object, str, int, str]]] = {}
 
     for group_idx, group_rows in enumerate((comp_data, peer_data)):
@@ -797,6 +820,17 @@ def _check_peer_ports(
                                 f"{label}: port {key!r} ({proto} {port}) conflicts with {o_label} port {other_key!r}"
                             )
                 endpoints_by_key.setdefault(key, []).append((group_idx, label, obj, proto, port, host))
+
+
+def _check_deferred_hooks(peers: Sequence[tuple[str, object]]) -> None:
+    """Reject deferred peers that also define ``warm_up`` before any peer starts."""
+    for label, peer in peers:
+        if callable(getattr(peer, "set_peer_ports", None)) and callable(getattr(peer, "warm_up", None)):
+            name = getattr(peer, "name", "") or type(peer).__name__
+            raise ValueError(
+                f"{label}: deferred peer {name} cannot define both set_peer_ports and warm_up: "
+                "warm_up runs before deferred peers start"
+            )
 
 
 def _check_unique_peers(declared: Sequence[PeerSpec], made: Sequence[object]) -> None:

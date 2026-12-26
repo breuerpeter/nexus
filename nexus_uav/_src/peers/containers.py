@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
+import re
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -299,13 +301,78 @@ def stop_container(target: str | Any, grace: float | None = None, *, timeout: fl
         raise failure[0]
 
 
+_GLOB_TOKEN = re.compile(r"\\(.)|\*|\?|\[([!^]?(?:\][^]]*|[^]]+))\]|(.)", re.DOTALL)
+
+
+def _compile_dockerignore(pattern: str) -> re.Pattern[str]:
+    """Compile one normalized ``.dockerignore`` pattern to a regular expression (``*``, ``?``, ``[...]``, ``**``)."""
+
+    def _sub(m: re.Match[str]) -> str:
+        if (esc := m.group(1)) is not None:
+            return re.escape(esc)
+        if (cls := m.group(2)) is not None:
+            body = cls.replace("\\", r"\\")
+            return f"(?!/)[{'^' + body[1:] if body.startswith('!') else body}]"
+        return r"[^/]*" if m.group(0) == "*" else (r"[^/]" if m.group(0) == "?" else re.escape(m.group(0)))
+
+    raw = pattern.split("/")
+    parts = [p for i, p in enumerate(raw) if not (p == "**" and i > 0 and raw[i - 1] == "**")]
+    if parts == ["**"]:
+        return re.compile(r"\A.*\Z")
+    out = [r"\A"]
+    for i, part in enumerate(parts):
+        if part == "**":
+            out.append(r"(?:.+/)?" if i == 0 else (r"/.*" if i == len(parts) - 1 else r"(?:/.*)?/"))
+        else:
+            out.append(("/" if i > 0 and parts[i - 1] != "**" else "") + _GLOB_TOKEN.sub(_sub, part))
+    return re.compile("".join([*out, r"\Z"]))
+
+
+def _dockerignore_rules(root: Path) -> list[tuple[re.Pattern[str], bool]]:
+    """Parse ``root/.dockerignore`` comments, blank lines, globs, directory prefixes, and ``!`` negations."""
+    if not (ignore_file := root / ".dockerignore").is_file():
+        return []
+    rules: list[tuple[re.Pattern[str], bool]] = []
+    for line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line or line.startswith("#") or not (pat := line.strip()):
+            continue
+        neg = pat.startswith("!")
+        pat = pat[1:].strip() if neg else pat
+        norm = posixpath.normpath(pat.lstrip("/")) if pat.strip("/") else ""
+        if norm and norm != "." and not norm.startswith(".."):
+            rules.append((_compile_dockerignore(norm), neg))
+    return rules
+
+
+def _is_dockerignored(rel_parts: tuple[str, ...], rules: Sequence[tuple[re.Pattern[str], bool]]) -> bool:
+    """Return whether ``.dockerignore`` rules exclude ``rel_parts`` (last matching rule wins)."""
+    if not rules or "/".join(rel_parts) in ("Dockerfile", ".dockerignore"):
+        return False
+    prefixes = ["/".join(rel_parts[:i]) for i in range(1, len(rel_parts) + 1)]
+    ignored = False
+    for pattern, negated in rules:
+        if any(pattern.match(prefix) for prefix in prefixes):
+            ignored = not negated
+    return ignored
+
+
 def _build_files(root: Path) -> list[Path]:
-    """The files an image build reads: the folder, minus the bytecode an installer leaves beside it."""
-    return sorted(
-        p
-        for p in root.rglob("*")
-        if p.is_file() and "__pycache__" not in p.relative_to(root).parts and p.suffix != ".pyc"
-    )
+    """Files an image build reads: ``root`` minus Python bytecode and ``.dockerignore`` exclusions."""
+    rules = _dockerignore_rules(root)
+    prune = bool(rules) and not any(neg for _, neg in rules)
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = Path(dirpath).relative_to(root)
+        dp = () if rel == Path(".") else rel.parts
+        dirnames[:] = sorted(
+            d for d in dirnames if d != "__pycache__" and not (prune and _is_dockerignored((*dp, d), rules))
+        )
+        files.extend(
+            p
+            for f in sorted(filenames)
+            if not f.endswith(".pyc") and not _is_dockerignored((*dp, f), rules) and (p := Path(dirpath) / f).is_file()
+        )
+    return sorted(files)
 
 
 def image_tag(
@@ -315,20 +382,31 @@ def image_tag(
     *,
     platform: str | None = None,
 ) -> str:
-    """The tag of the image built from ``root``: ``name:`` and a hash of the files the build reads, the
-    build arguments ``buildargs``, and any target ``platform``.
+    """The tag of the image built from ``root``: ``name:`` and a hash of the target ``platform``,
+    build arguments ``buildargs``, and every included file's relative path, mode bits, and content.
 
-    An installed package and a checkout hold the same folder at different paths, so the hash covers
-    each file's relative path and content, never its location.
+    ``platform`` hashes in its own section separate from ``buildargs``, so a build argument named
+    ``platform`` can't collide with ``platform=``. Honors ``root/.dockerignore`` comments, globs
+    (``*``, ``?``, ``[...]``, ``**``), directory prefixes, and ``!`` negations while always keeping
+    the root ``Dockerfile`` and ``.dockerignore``.
     """
-    h = hashlib.sha256()
+    h = hashlib.sha256(b"platform\0")
+
+    def _put(text: str) -> None:
+        raw = text.encode()
+        h.update(f"{len(raw)}:".encode() + raw + b"\0")
+
     if platform:
-        h.update(f"platform\0{platform}\0".encode())
+        _put(platform)
+    h.update(b"\0buildargs\0")
     for key, value in sorted((buildargs or {}).items()):
-        h.update(f"{key}\0{value}\0".encode())
+        _put(key)
+        _put(value)
+    h.update(b"\0files\0")
     for path in _build_files(root):
         data = path.read_bytes()
-        h.update(f"{path.relative_to(root).as_posix()}\0{len(data)}\0".encode())
+        _put(path.relative_to(root).as_posix())
+        h.update(f"{path.stat().st_mode & 0o777:o}\0{len(data)}\0".encode())
         h.update(data)
     return f"{name}:{h.hexdigest()[:12]}"
 

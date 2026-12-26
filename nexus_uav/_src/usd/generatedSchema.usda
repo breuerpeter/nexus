@@ -539,6 +539,60 @@ class "NexusAppContainerAPI" (
     )
 }
 
+class "NexusOusterUdpAPI" (
+    doc = """A pure-Python Ouster OS1 User Datagram Protocol (UDP) streaming peer, on a `Scope` of its own under the vehicle's root prim, named `OusterUdp` by convention: packs structured lidar scans and optional Inertial Measurement Unit (IMU) samples into Firmware 3.x UDP packets, serves sensor metadata and runtime configuration over Hypertext Transfer Protocol (HTTP) and optional legacy Transmission Control Protocol (TCP), and supports link fault injection on `ouster_lidar` and `ouster_imu`."""
+)
+{
+    string nexus:udpDest = "127.0.0.1" (
+        doc = """Initial destination IP address or hostname receiving lidar and IMU UDP packets.
+
+        Range: non-empty IP address or hostname
+        Units: none"""
+    )
+    int nexus:lidarPort = 7502 (
+        doc = """Base destination UDP port for lidar packets at instance 0; the run targets `lidarPort + 2 * instance` so concurrent runs stay disjoint from IMU ports.
+
+        Range: [1, 65535]
+        Units: none"""
+    )
+    int nexus:imuPort = 7503 (
+        doc = """Base destination UDP port for IMU packets at instance 0; the run targets `imuPort + 2 * instance` so concurrent runs stay disjoint from lidar ports.
+
+        Range: [1, 65535]
+        Units: none"""
+    )
+    int nexus:httpPort = 7580 (
+        doc = """Base TCP port for the Firmware 3.x HTTP metadata and configuration server at instance 0; the run listens on `httpPort + instance`.
+
+        Range: [1, 65535]
+        Units: none"""
+    )
+    int nexus:tcpPort = 7501 (
+        doc = """Base TCP port for the optional legacy Ouster command server at instance 0; the run listens on `tcpPort + instance`, and 0 disables it.
+
+        Range: [0, 65535]
+        Units: none"""
+    )
+    string nexus:prodLine = "OS-1-64" (
+        doc = """Product line identifier reported in `sensor_info`.
+
+        Range: non-empty product line string
+        Units: none"""
+    )
+    string nexus:prodSn = "992200000001" (
+        doc = """Decimal serial number reported in `sensor_info` and packed into lidar packet headers.
+
+        Range: decimal integer fitting in 40 unsigned bits
+        Units: none"""
+    )
+    rel nexus:inputs:lidar (
+        doc = "The lidar sensor prim whose `lidar` signal (`PointCloud` with `LidarScan`) this peer streams as Ouster UDP packets."
+    )
+    rel nexus:inputs:imu (
+        doc = "Optional IMU sensor prim whose `imu` signal (`ImuSample`) this peer streams as 48-byte `LEGACY` IMU UDP packets."
+    )
+}
+
 class "NexusSceneAPI" (
     doc = """Where a scene sits on Earth and the world's values that follow from it, on the scene's `PhysicsScene` prim. A run's build fails on a scene whose `PhysicsScene` authors no origin, and an override layer moves it. Each value is an attribute of Newton's model at world frequency, in its `nexus` namespace, which the sensors read."""
 )

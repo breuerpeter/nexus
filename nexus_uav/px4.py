@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import tempfile
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,7 @@ def replay(
     from nexus_uav._src.config import LaunchConfig, resolve
     from nexus_uav._src.config.catalog import catalog_sources
     from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.px4_sitl import runner as _runner
 
     sim.setdefault("clean", True)  # what an earlier run stored would boot PX4 on other parameters than the log's
     raw_peers = sim.pop("peers", None)
@@ -137,7 +139,8 @@ def replay(
     under = sim.pop("layer", None)
     launch.layer = under  # the vehicle the replay reads is the one the run builds: the caller's layer stacked over it
     caller_peers[_checkout.NAME] = pin.ref
-    with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder:
+    cache_scope = _runner.isolate_build_cache(tree) if _replay.is_log_pin(pin) else nullcontext()
+    with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder, cache_scope:
         vehicle_file = resolve(launch, cache_dir=sim.get("cache_dir")).vehicle_usd_path
         layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
         run = Sim(vehicle, scene=scene, layer=layer, peers=caller_peers, **sim)

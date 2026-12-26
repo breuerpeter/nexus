@@ -115,6 +115,7 @@ def test_the_conformance_fixture_applies_every_component_and_peer_schema_the_plu
         "NexusCompanionAPI",
         "NexusSerialBridgeAPI",
         "NexusAppContainerAPI",
+        "NexusOusterUdpAPI",
     }
     assert applied == components == sensors | rotor | controllers | peers | {"NexusTorqueMotorAPI", "NexusDragAPI"}
 

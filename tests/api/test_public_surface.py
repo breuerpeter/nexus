@@ -81,6 +81,7 @@ PINNED = [
     "Image",
     "ImuSample",
     "LaunchConfig",
+    "LidarScan",
     "MagSample",
     "OptixCameraSensor",
     "OptixLidarSensor",
@@ -274,4 +275,28 @@ def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
     assert (
         subprocess.run([sys.executable, "-c", no_mav_sb], check=True, capture_output=True, text=True).stdout.strip()
         == "serial_bridge serial_bridge"
+    )
+
+    import nexus_uav.ouster_udp as ouster_udp_mod
+    from nexus_uav.ouster_udp import OusterUdpFake, OusterUdpPeer
+
+    assert OusterUdpPeer.__module__ == "nexus_uav._src.peers.ouster_udp.runner"
+    assert OusterUdpFake.__module__ == "nexus_uav._src.peers.ouster_udp.fake"
+    assert dir(ouster_udp_mod) == ["OusterUdpFake", "OusterUdpPeer"]
+    with pytest.raises(AttributeError, match="no attribute 'Missing'"):
+        _ = ouster_udp_mod.Missing
+    assert not ({"OusterUdpPeer", "OusterUdpFake"} & set(nx.__all__))
+    assert not ({"OusterUdpPeer", "OusterUdpFake"} & set(sdk.__all__))
+    assert sorted(
+        re.findall(r"^::: nexus_uav\.ouster_udp\.(\w+)$", (_API_REFERENCE / "ouster_udp.md").read_text(), re.M)
+    ) == ["OusterUdpFake", "OusterUdpPeer"]
+    no_opt_ouster = (
+        "import sys\n"
+        "for m in ('ouster', 'docker', 'pymavlink', 'ovrtx', 'torch', 'rerun'): sys.modules[m] = None\n"
+        "from nexus_uav.ouster_udp import OusterUdpPeer, OusterUdpFake\n"
+        "print(OusterUdpPeer.name, OusterUdpFake.name)"
+    )
+    assert (
+        subprocess.run([sys.executable, "-c", no_opt_ouster], check=True, capture_output=True, text=True).stdout.strip()
+        == "ouster_udp ouster_udp"
     )

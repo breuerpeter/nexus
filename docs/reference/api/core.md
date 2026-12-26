@@ -6,7 +6,7 @@ description: "API reference for the signal value types a component reads or writ
 
 ```python
 from nexus_uav import SimTime, PoseTwist, PositionGoal, Waypoints, ReferenceTrajectory
-from nexus_uav import ImuSample, MagSample, BaroSample, GpsSample, Image, PointCloud
+from nexus_uav import ImuSample, MagSample, BaroSample, GpsSample, Image, LidarScan, PointCloud
 ```
 
 A [signal](../../design/concepts.md#signal) carries one of these types between components, and a
@@ -26,4 +26,5 @@ plain device row of `wp.float32`, one per actuator, so they have no type here.
 ::: nexus_uav.BaroSample
 ::: nexus_uav.GpsSample
 ::: nexus_uav.Image
+::: nexus_uav.LidarScan
 ::: nexus_uav.PointCloud

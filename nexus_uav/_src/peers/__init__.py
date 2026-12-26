@@ -8,8 +8,8 @@ Universal Scene Description (USD) file declares its peers, and the build starts 
 declares through this contract, and the run stops it. A run's override layer drops a declaration to
 attach to a process started elsewhere, and the build makes the component the same way for both.
 
-The contract is narrow on purpose: start, stop, and whether it's alive. No restart
-policy and no ordering beyond what a peer's own start does. The loop checks every started
+The contract is narrow on purpose: start, stop, and whether it's alive. No restart policy, and two-pass
+startup applies only when a peer opts into ``set_peer_ports``. The loop checks every started
 peer's ``alive`` during setup and on each steady tick, so a peer that exits ends the run at once. The run owns every address a peer
 uses and hands the peer its ports, so two runs on one machine don't collide. The builder builds a
 link's end inside the run from those addresses. A link's end outside the run, such as the client a
@@ -33,7 +33,8 @@ peer's pin the same way, :mod:`.instance`, which claims the instance a run numbe
 :mod:`.files`, the files a run's peers read, :mod:`.relay`, the bidirectional fault relay, and :mod:`.serial`,
 the serial link the run makes between two peers. The peers are the
 PX4 Software In The Loop (SITL) peer, container or native host, :mod:`.px4_sitl`, the Micro XRCE-DDS agent, :mod:`.xrce_agent`,
-the host companion, :mod:`.companion`, the pure-Python serial bridge, :mod:`.serial_bridge`, and the generic app container peer, :mod:`.app_container`.
+the host companion, :mod:`.companion`, the pure-Python serial bridge, :mod:`.serial_bridge`, the generic app container
+peer, :mod:`.app_container`, and the pure-Python Ouster User Datagram Protocol (UDP) peer, :mod:`.ouster_udp`.
 """
 
 from __future__ import annotations
@@ -73,10 +74,11 @@ class Peer(Protocol):
     keeps rows of its own for the run's recording, an autopilot's flight log, appends them to the
     ``.rrd`` in ``record(rrd, *, application_id, recording_id, timeline, origin)``, under the name of
     its folder and from ``origin``, where the vehicle started, which the loop calls after the peer's
-    stop, once its files are whole; also optional. Optional ``warm_up(state)`` lets a peer or a
+    stop, once its files are whole; also optional. Optional ``warm_up(state)`` lets a pass-one peer or a
     required link such as the render stage compile shaders and load textures against the settled
-    initial physics state after non-waiting components connect and before waiting components enter
-    lockstep.
+    initial physics state after non-waiting components connect and before waiting components connect.
+    A peer can't define both ``warm_up(state)`` and ``set_peer_ports(ports)`` because ``warm_up(state)``
+    runs before pass-two peers start.
 
     ``clock`` states how the peer keeps time, one of three ways. ``stepped``: a component steps it each
     tick, as PX4 SITL runs on the sim time the lockstep link carries. ``on_request``: it answers a request
@@ -91,9 +93,13 @@ class Peer(Protocol):
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
     names or overlapping endpoints across declared peers, required peers, and components before any peer
     starts. Optional ``set_peer_ports(ports)`` opts a declared peer into second-pass startup: pass-one
-    peers start at build, components connect and fault proxies bind, and then the run delivers a frozen
-    snapshot of live post-proxy and non-suppressed reserved sibling ports to ``set_peer_ports(ports)``
-    before calling ``start()``. Setting ``unique_per_run = True`` rejects duplicate declarations of the
+    peers start at build, components connect, graph capture and pass-one ``warm_up(state)`` hooks finish,
+    waiting components connect, and fault proxies bind. Unless the run received a stop request, pass-two
+    peers then start sequentially in USD declaration order before waiting components attach: each receives
+    a frozen snapshot of live post-proxy and non-suppressed reserved ports from components, pass-one peers,
+    and earlier pass-two peers via ``set_peer_ports(ports)``, runs ``start()``, and gets fault proxies for
+    any new faultable ports it publishes. Pass-two peers can't override or suppress any port key owned by
+    a component or another peer, and can't define ``warm_up(state)``. Setting ``unique_per_run = True`` rejects duplicate declarations of the
     same peer kind on one vehicle before any peer starts.
 
     A peer class constructs itself from USD via :meth:`from_usd`, which receives a frozen
