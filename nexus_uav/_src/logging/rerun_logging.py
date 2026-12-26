@@ -35,6 +35,8 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import subprocess
+import sys
 import threading
 from collections import deque
 from collections.abc import Mapping, Sequence
@@ -395,6 +397,8 @@ class RerunRecordingSink:
         # `serve_grpc`, and a serving endpoint isn't a `set_sinks` sink. So serve=True serves only;
         # serve=False writes the .rrd. To keep a file of a live session, save it from the connected viewer.
         self._rrd_path: str | None = None
+        self._rrd_abs_path: str | None = None
+        self._closed = False
         self._blueprint = blueprint  # None -> built after scene extraction, excluding static batches
         self._auto_blueprint = blueprint is None
         self._exclusions: list[str] | None = None
@@ -465,9 +469,11 @@ class RerunRecordingSink:
             rr.serve_grpc(grpc_port=GRPC_PORT)
         else:
             self._rrd_path = record_to_rrd or _default_rrd_path()
+            self._rrd_abs_path = os.path.abspath(self._rrd_path)
             if parent := os.path.dirname(self._rrd_path):
                 os.makedirs(parent, exist_ok=True)
             rr.save(self._rrd_path)
+        self._stream = rr.get_global_data_recording()
         rr.set_time("time", duration=0.0)
 
         self._batches: list[ShapeBatch] = []
@@ -1320,6 +1326,71 @@ class RerunRecordingSink:
                 pass
             self._img_worker = None
 
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` has finalized and disconnected this recording."""
+        return self._closed
+
+    def log_outcome(
+        self,
+        entity: str,
+        text: str,
+        *,
+        level: str = "ERROR",
+        sim_time: float | None = None,
+    ) -> None:
+        """Write one outcome ``TextLog`` row to this recording, whether still open or already closed."""
+        _require_rerun()
+        if not self._closed:
+            if sim_time is not None:
+                self._stream.set_time(TIMELINE, duration=float(sim_time))
+            self._stream.log(entity, TextLog(text, level=rr.components.TextLogLevel(level)))
+            return
+        self._append_text_log(entity, text, level=level, sim_time=sim_time)
+
+    def _append_text_log(
+        self,
+        entity: str,
+        text: str,
+        *,
+        level: str = "ERROR",
+        sim_time: float | None = None,
+    ) -> None:
+        """Append one ``TextLog`` row to a closed ``.rrd`` while preserving all chunks, properties, and layouts."""
+        target = self._rrd_abs_path
+        if not target or not os.path.isfile(target):
+            return
+        stem = f"{target}.{os.getpid()}.{threading.get_ident()}"
+        delta_path, merged_path = f"{stem}.delta.rrd", f"{stem}.merged.rrd"
+        stream = rr.RecordingStream(
+            application_id=APP_ID,
+            recording_id=RECORDING_ID,
+            make_default=False,
+            make_thread_default=False,
+        )
+        try:
+            try:
+                stream.save(delta_path)
+                if sim_time is not None:
+                    stream.set_time(TIMELINE, duration=float(sim_time))
+                stream.log(entity, TextLog(text, level=rr.components.TextLogLevel(level)))
+            finally:
+                stream.disconnect()
+            chunks = [c for c in rr.chunk.RrdReader(delta_path).stream() if c.entity_path != "/__properties"]
+            rr.chunk.ChunkStore.from_chunks(chunks).write_rrd(
+                delta_path, application_id=APP_ID, recording_id=RECORDING_ID
+            )
+            subprocess.run(
+                [sys.executable, "-m", "rerun", "rrd", "merge", "-o", merged_path, target, delta_path],
+                check=True,
+                capture_output=True,
+            )
+            os.replace(merged_path, target)
+        finally:
+            for path in (delta_path, merged_path):
+                if os.path.exists(path):
+                    os.unlink(path)
+
     def close(self) -> None:
         """Close the recording: wait for the writer thread's blocks, drain the image encoder, then
         flush and close the sink, the ``.rrd`` or the server. Every row written before this call is in
@@ -1327,6 +1398,7 @@ class RerunRecordingSink:
         """
         self._drain_writes()
         self._drain_images()
+        self._closed = True
         try:
             rr.disconnect()
         except Exception:
