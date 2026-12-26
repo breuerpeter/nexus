@@ -112,21 +112,28 @@ def observation_from_state(
 def build_observation(
     pos_w, quat_xyzw, lin_vel_w, ang_vel_w, goal_w, gravity_dir_w=(0.0, 0.0, -1.0), prev_action=None
 ) -> np.ndarray:
-    """NumPy convenience over :func:`observation_from_state` for a single env: same math, for the
-    deploy path / tests. Returns a length-12 float32 array, or length-16 with ``prev_action``.
-    """
-    import torch
-
-    obs = observation_from_state(
-        torch.as_tensor(np.asarray(pos_w), dtype=torch.float32),
-        torch.as_tensor(np.asarray(quat_xyzw), dtype=torch.float32),
-        torch.as_tensor(np.asarray(lin_vel_w), dtype=torch.float32),
-        torch.as_tensor(np.asarray(ang_vel_w), dtype=torch.float32),
-        torch.as_tensor(np.asarray(goal_w), dtype=torch.float32),
-        gravity_dir_w,
-        prev_action=None if prev_action is None else torch.as_tensor(np.asarray(prev_action), dtype=torch.float32),
+    """Pure NumPy float32 twin of :func:`observation_from_state` for a single env, with no torch import."""
+    q = np.asarray(quat_xyzw, dtype=np.float32).reshape(4)
+    x, y, z, w = q / np.maximum(np.linalg.norm(q), np.float32(1e-12))
+    one, two = np.float32(1.0), np.float32(2.0)
+    rt = np.array(
+        [
+            [one - two * (y * y + z * z), two * (x * y + z * w), two * (x * z - y * w)],
+            [two * (x * y - z * w), one - two * (x * x + z * z), two * (y * z + x * w)],
+            [two * (x * z + y * w), two * (y * z - x * w), one - two * (x * x + y * y)],
+        ],
+        dtype=np.float32,
     )
-    return obs.cpu().numpy().astype(np.float32)
+    pos, goal = np.asarray(pos_w, dtype=np.float32).reshape(3), np.asarray(goal_w, dtype=np.float32).reshape(3)
+    parts = [
+        rt @ np.asarray(lin_vel_w, dtype=np.float32).reshape(3),
+        rt @ np.asarray(ang_vel_w, dtype=np.float32).reshape(3),
+        rt @ np.asarray(gravity_dir_w, dtype=np.float32).reshape(3),
+        rt @ (goal - pos),
+    ]
+    if prev_action is not None:
+        parts.append(np.asarray(prev_action, dtype=np.float32).reshape(-1))
+    return np.concatenate(parts).astype(np.float32, copy=False)
 
 
 def quat_wxyz_to_xyzw(q) -> tuple[float, float, float, float]:

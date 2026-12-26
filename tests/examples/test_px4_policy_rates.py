@@ -1,19 +1,26 @@
-"""Tests for streaming a Collective Thrust and Body Rates (CTBR) policy to PX4 Offboard mode in Forward Right Down (FRD) coordinates."""
+"""Tests for streaming a Collective Thrust and Body Rates (CTBR) policy to PX4 Offboard mode in Forward Right Down (FRD) and Forward Left Up (FLU) coordinates, including Open Neural Network Exchange (ONNX) loading and safety guards."""
 
 from __future__ import annotations
 
+import logging
+import math
 import select
 import socket
+import sys
 import threading
 import time
+import types
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from nexus_uav.examples._lib.policy_rates import (
     CtbrPolicyOffboard,
+    PolicySafetyGuard,
+    SafetyGuardConfig,
     build_ctbr_observation,
     ctbr_to_px4_rates,
     fly_policy_offboard,
@@ -329,9 +336,9 @@ def test_driver_step_rejects_boolean_policy_outputs_before_conversion(bad_action
 
 
 def test_build_ctbr_observation_matches_torch_reference_bit_for_bit() -> None:
-    """Observation builder delegates to ``observation.build_observation`` for bit-exact float32 parity."""
+    """Observation builder matches ``observation.build_observation`` and torch ``observation_from_state``."""
     pytest.importorskip("torch")
-    from nexus_uav.examples._lib.observation import build_observation
+    from nexus_uav.examples._lib.observation import build_observation, observation_from_state
 
     # 90 deg rotation around Z combined with an FRD 180 deg roll about X.
     q = np.array([0.5, 0.5, -0.5, 0.5], dtype=np.float32)
@@ -344,9 +351,11 @@ def test_build_ctbr_observation_matches_torch_reference_bit_for_bit() -> None:
 
     actual = build_ctbr_observation(pos, q, lin, ang, goal, prev_action=prev)
     expected = build_observation(pos, q, lin, ang, goal, prev_action=prev)
+    torch_ref = observation_from_state(pos, q, lin, ang, goal, prev_action=prev).numpy()
     assert actual.shape == (16,)
     assert actual.dtype == np.float32
     np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(actual, torch_ref, atol=1e-6)
 
 
 def test_build_ctbr_observation_zero_norm_quat_falls_back_to_identity() -> None:
@@ -1488,3 +1497,274 @@ def test_fly_policy_offboard_integration_with_real_sim_biased_estimator_and_offb
     mask, rr, pr, yr, thr = post_rates[-1]
     assert mask == mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE
     assert (rr, pr, yr, thr) == pytest.approx((1.0, -0.5, 0.0, 0.5))
+
+
+@dataclass
+class _TimedPoseSnapshot(_PoseSnapshot):
+    time: float = 0.0
+
+
+def _pose(
+    pos=(0.0, 0.0, 2.0), quat=(1.0, 0.0, 0.0, 0.0), vel=(0.0, 0.0, 0.0), ang=(0.0, 0.0, 0.0), ts: float | None = None
+) -> _PoseSnapshot:
+    return _PoseSnapshot(pos, quat, vel, ang) if ts is None else _TimedPoseSnapshot(pos, quat, vel, ang, time=ts)
+
+
+def _make_linear_onnx(weights: np.ndarray, bias: np.ndarray, *, dynamic_batch: bool = False) -> bytes:
+    """Build a minimal IR7 opset-13 linear ONNX graph ``y = x @ W + b`` without external packages."""
+
+    def _vi(n: int) -> bytes:
+        out = bytearray()
+        while n > 0x7F:
+            out.append((n & 0x7F) | 0x80)
+            n >>= 7
+        out.append(n)
+        return bytes(out)
+
+    def _ld(field: int, payload: bytes) -> bytes:
+        return _vi((field << 3) | 2) + _vi(len(payload)) + payload
+
+    def _vf(field: int, val: int) -> bytes:
+        return _vi(field << 3) + _vi(val)
+
+    def _vinfo(name: str, dims: list[int | str]) -> bytes:
+        shape = b"".join(_ld(1, _ld(2, d.encode()) if isinstance(d, str) else _vf(1, d)) for d in dims)
+        return _ld(1, name.encode()) + _ld(2, _ld(1, _vf(1, 1) + _ld(2, shape)))
+
+    def _tensor(name: str, arr: np.ndarray) -> bytes:
+        raw = np.ascontiguousarray(arr, dtype="<f4")
+        return b"".join(_vf(1, d) for d in raw.shape) + _vf(2, 1) + _ld(8, name.encode()) + _ld(9, raw.tobytes())
+
+    bdim: int | str = "batch" if dynamic_batch else 1
+    graph = (
+        _ld(1, _ld(1, b"obs") + _ld(1, b"W") + _ld(2, b"mm") + _ld(4, b"MatMul"))
+        + _ld(1, _ld(1, b"mm") + _ld(1, b"B") + _ld(2, b"action") + _ld(4, b"Add"))
+        + _ld(2, b"linear")
+        + _ld(5, _tensor("W", weights))
+        + _ld(5, _tensor("B", bias))
+        + _ld(11, _vinfo("obs", [bdim, weights.shape[0]]))
+        + _ld(12, _vinfo("action", [bdim, weights.shape[1]]))
+    )
+    return _vf(1, 7) + _ld(8, _ld(1, b"") + _vf(2, 13)) + _ld(7, graph)
+
+
+def test_from_onnx_params_missing_ort_and_fake_session_without_torch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validates params, missing ``onnxruntime`` hint, 16-D/12-D probing, bad shapes, and zero ``torch`` import."""
+    missing = tmp_path / "missing.onnx"
+    for kw in ({"omega_max": -1.0}, {"providers": "CPUExecutionProvider"}, {"providers": []}):
+        with pytest.raises(ValueError):
+            CtbrPolicyOffboard.from_onnx(missing, **kw)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    with pytest.raises(ImportError, match="onnxruntime"):
+        CtbrPolicyOffboard.from_onnx(missing)
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    seen_providers, specs = [], {}
+
+    class _FakeSession:
+        def __init__(self, path: str, providers: list[str] | None = None) -> None:
+            seen_providers.append(list(providers or []))
+            self._spec = specs[Path(path).name]
+
+        def get_inputs(self):
+            return self._spec["inputs"]
+
+        def get_outputs(self):
+            return self._spec["outputs"]
+
+        def run(self, _outs, feed):
+            return [self._spec["fn"](next(iter(feed.values())))]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(InferenceSession=_FakeSession))
+
+    def _w(name: str, ins, outs, fn) -> Path:
+        p = tmp_path / name
+        p.write_bytes(b"fake")
+        specs[name] = {
+            "inputs": [types.SimpleNamespace(name=f"i{k}", shape=s) for k, s in enumerate(ins)],
+            "outputs": [types.SimpleNamespace(name=f"o{k}", shape=s) for k, s in enumerate(outs)],
+            "fn": fn,
+        }
+        return p
+
+    p16 = _w(
+        "p16.onnx", [("b", 16)], [("b", 4)], lambda x: np.array([[float(x[0, 12]) + 0.2, 0.25, 0.0, 0.0]], np.float32)
+    )
+    d16 = CtbrPolicyOffboard.from_onnx(p16, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
+    assert d16.include_prev_action is True and seen_providers[-1] == ["CPUExecutionProvider"]
+    client = _FakeClient()
+    assert d16.step(_level_pose(), (0.0, 0.0, 1.0), client) == pytest.approx((1.0, 0.0, 0.0, 0.6))
+    assert d16.step(_level_pose(), (0.0, 0.0, 1.0), client) == pytest.approx((1.0, 0.0, 0.0, 0.7))
+
+    p12 = _w("p12.onnx", [(1, 12)], [(1, 4)], lambda _x: np.array([[0.0, 0.0, -0.5, 0.0]], np.float32))
+    d12 = CtbrPolicyOffboard.from_onnx(p12, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
+    assert d12.include_prev_action is False and d12.step(_level_pose(), (0.0, 0.0, 1.0), client) == pytest.approx(
+        (0.0, -2.0, 0.0, 0.5)
+    )
+
+    def _only12(x: np.ndarray) -> np.ndarray:
+        if x.shape[1] != 12:
+            raise ValueError("need 12")
+        return np.zeros((1, 4), np.float32)
+
+    assert CtbrPolicyOffboard.from_onnx(_w("dyn.onnx", [("b", None)], [("b", 4)], _only12)).include_prev_action is False
+    for name, ins, outs, fn in (
+        ("b1.onnx", [(1, 10)], [(1, 4)], lambda _x: np.zeros((1, 4), np.float32)),
+        ("b2.onnx", [(1, 16)], [(1, 3)], lambda _x: np.zeros((1, 3), np.float32)),
+        ("b3.onnx", [(1, 16), (1, 4)], [(1, 4)], lambda _x: np.zeros((1, 4), np.float32)),
+        ("b4.onnx", [(1, 16)], [(1, 4)], lambda _x: np.array([[np.nan, 0.0, 0.0, 0.0]], np.float32)),
+    ):
+        with pytest.raises(ValueError):
+            CtbrPolicyOffboard.from_onnx(_w(name, ins, outs, fn))
+    with pytest.raises(ValueError, match="12"):
+        CtbrPolicyOffboard.from_onnx(p12, include_prev_action=True)
+    with pytest.raises(FileNotFoundError):
+        CtbrPolicyOffboard.from_onnx(missing)
+
+
+def test_from_onnx_real_onnxruntime_round_trip_without_torch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real ``onnxruntime.InferenceSession`` executes 16-D and 12-D models end-to-end without importing ``torch``."""
+    pytest.importorskip("onnxruntime")
+    monkeypatch.setitem(sys.modules, "torch", None)
+    w16 = np.zeros((16, 4), dtype=np.float32)
+    w16[12, 0] = 0.5
+    p16, p12 = tmp_path / "m16.onnx", tmp_path / "m12.onnx"
+    p16.write_bytes(_make_linear_onnx(w16, np.array([0.2, 0.25, -0.5, 0.0], np.float32), dynamic_batch=True))
+    p12.write_bytes(_make_linear_onnx(np.zeros((12, 4), np.float32), np.array([0.0, 0.5, 0.0, 0.0], np.float32)))
+    d16 = CtbrPolicyOffboard.from_onnx(p16, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
+    d12 = CtbrPolicyOffboard.from_onnx(p12, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
+    client = _FakeClient()
+    assert d16.include_prev_action is True and d12.include_prev_action is False
+    assert d16.step(_level_pose(), (0.0, 0.0, 1.0), client) == pytest.approx((1.0, -2.0, 0.0, 0.6))
+    assert d16.step(_level_pose(), (0.0, 0.0, 1.0), client) == pytest.approx((1.0, -2.0, 0.0, 0.65))
+    assert d12.step(_level_pose(), (0.0, 0.0, 1.0), client) == pytest.approx((2.0, 0.0, 0.0, 0.5))
+
+
+def test_safety_guard_config_slew_clamping_and_all_failure_modes() -> None:
+    """Validates config, nominal pass-through, slew clamping, latching, and every individual breach mode."""
+    for bad in (
+        {"min_xyz": (2.0, 0.0, 0.0), "max_xyz": (1.0, 5.0, 5.0)},
+        {"min_xyz": (float("nan"), 0.0, 0.0)},
+        {"max_tilt_deg": 0.0},
+        {"max_tilt_deg": 180.0},
+        {"max_speed_m_s": 0.0},
+        {"max_estimate_age_s": -0.01},
+        {"max_rate_slew_rad_s2": 0.0},
+        {"max_thrust_slew_per_s": -1.0},
+        {"max_tilt_deg": True},
+    ):
+        with pytest.raises(ValueError):
+            SafetyGuardConfig(**bad)  # type: ignore[arg-type]
+
+    cfg = SafetyGuardConfig(
+        min_xyz=(-2.0, -3.0, 0.5),
+        max_xyz=(2.0, 3.0, 4.0),
+        max_tilt_deg=45.0,
+        max_speed_m_s=5.0,
+        max_estimate_age_s=0.05,
+        max_rate_slew_rad_s2=20.0,
+        max_thrust_slew_per_s=2.0,
+    )
+    ok_cmd = (0.0, 0.0, 0.0, 0.5)
+    # Nominal pass-through and exact slew clamping (dt=0.02 -> max_d_rate=0.4 rad/s, max_d_thrust=0.04).
+    g = PolicySafetyGuard(cfg)
+    assert g.check(_pose(ts=0.0), ok_cmd, sim_time_s=0.0, dt_s=0.02) == (pytest.approx(ok_cmd), None)
+    assert g.check(_pose(ts=0.02), (2.0, -1.0, 0.2, 0.8), sim_time_s=0.02, dt_s=0.02) == (
+        pytest.approx((0.4, -0.4, 0.2, 0.54)),
+        None,
+    )
+    assert g.slew_clamps == 1
+    assert g.check(_pose(ts=0.04), (0.5, -0.5, 0.2, 0.55), sim_time_s=0.04, dt_s=0.02) == (
+        pytest.approx((0.5, -0.5, 0.2, 0.55)),
+        None,
+    )
+    assert g.slew_clamps == 1
+
+    # Non-finite state/action, zero-norm attitude, latching, and reset().
+    for bad_pose, reason in (
+        (_pose(pos=(float("nan"), 0.0, 2.0)), "non_finite"),
+        (_pose(vel=(float("inf"), 0.0, 0.0)), "non_finite"),
+        (_pose(quat=(float("nan"), 0.0, 0.0, 0.0)), "non_finite"),
+        (_pose(quat=(0.0, 0.0, 0.0, 0.0)), "invalid_attitude"),
+    ):
+        cmd, br = PolicySafetyGuard(cfg).check(bad_pose, ok_cmd, sim_time_s=0.1, dt_s=0.02)
+        assert cmd is None and br is not None and br.reason == reason and br.sim_time_s == 0.1
+    g_cmd = PolicySafetyGuard(cfg)
+    cmd, br = g_cmd.check(_pose(), (0.0, float("inf"), 0.0, 0.5), sim_time_s=0.2, dt_s=0.02)
+    assert cmd is None and br is not None and br.reason == "non_finite"
+    assert g_cmd.check(_pose(), ok_cmd, sim_time_s=0.22, dt_s=0.02) == (None, br)
+    g_cmd.reset()
+    assert g_cmd.breach is None and g_cmd.check(_pose(), ok_cmd, sim_time_s=0.24, dt_s=0.02)[1] is None
+
+    # Stale estimate: aged timestamp, frozen timestamp (offset epoch), and stalled untimed clock.
+    assert PolicySafetyGuard(cfg).check(_pose(ts=0.0), ok_cmd, sim_time_s=0.06, dt_s=0.02)[1].reason == "stale_estimate"  # type: ignore[union-attr]
+    g_st, g_ck = PolicySafetyGuard(cfg), PolicySafetyGuard(cfg)
+    assert g_st.check(_pose(ts=10.0), ok_cmd, sim_time_s=0.0, dt_s=0.02)[1] is None
+    assert g_st.check(_pose(ts=10.0), ok_cmd, sim_time_s=0.06, dt_s=0.02)[1].reason == "stale_estimate"  # type: ignore[union-attr]
+    assert g_ck.check(_pose(), ok_cmd, sim_time_s=1.0, dt_s=0.04)[1] is None
+    assert g_ck.check(_pose(), ok_cmd, sim_time_s=1.0, dt_s=0.06)[1].reason == "stale_estimate"  # type: ignore[union-attr]
+
+    # Geofence all 6 faces (world FLU), tilt (40 deg pass, 60 deg & 180 deg breach), speed (5.0 pass, 5.08 breach).
+    for pos in ((-2.1, 0, 2), (2.1, 0, 2), (0, -3.1, 2), (0, 3.1, 2), (0, 0, 0.4), (0, 0, 4.1)):
+        assert PolicySafetyGuard(cfg).check(_pose(pos=pos), ok_cmd, sim_time_s=0.1)[1].reason == "geofence"  # type: ignore[union-attr]
+    q40 = (math.cos(math.radians(20.0)), 0.0, 0.0, -math.sin(math.radians(20.0)))
+    q60 = (math.cos(math.radians(30.0)), 0.0, math.sin(math.radians(30.0)), 0.0)
+    assert PolicySafetyGuard(cfg).check(_pose(quat=q40), ok_cmd, sim_time_s=0.1)[1] is None
+    for q_bad in (q60, (0.0, 0.0, 0.0, 1.0)):
+        assert PolicySafetyGuard(cfg).check(_pose(quat=q_bad), ok_cmd, sim_time_s=0.1)[1].reason == "max_tilt"  # type: ignore[union-attr]
+    assert PolicySafetyGuard(cfg).check(_pose(vel=(3.0, 4.0, 0.0)), ok_cmd, sim_time_s=0.1)[1] is None
+    assert PolicySafetyGuard(cfg).check(_pose(vel=(3.0, 4.1, 0.0)), ok_cmd, sim_time_s=0.1)[1].reason == "max_speed"  # type: ignore[union-attr]
+
+
+def test_fly_policy_offboard_safety_guard_clamps_slew_and_holds_on_breach(caplog: pytest.LogCaptureFixture) -> None:
+    """Guard clamps slew rates in flight; on geofence or non-finite action breach it skips send, commands Hold, and logs."""
+    # Geofence breach on active tick 1 + slew clamping on active tick 0.
+    sim = _FakeSim(_level_pose(), tick_dt=0.02)
+    sim._on_step = lambda s: setattr(sim, "_pose", _pose(pos=(9.0, 0.0, 1.0))) if s == 2 else None
+    client = _FakeClient(initial_mode="Hold", confirm_after=0)
+    guard = PolicySafetyGuard(SafetyGuardConfig(min_xyz=(-5, -5, 0.2), max_xyz=(5, 5, 5), max_rate_slew_rad_s2=20.0))
+    step_i = 0
+
+    def _jump(_obs: np.ndarray) -> np.ndarray:
+        nonlocal step_i
+        step_i += 1
+        return np.array([0.0, 0.0 if step_i == 1 else 1.0, 0.0, 0.0], dtype=np.float32)
+
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        res = fly_policy_offboard(
+            sim,
+            client,
+            CtbrPolicyOffboard(_jump, omega_max=4.0),
+            (0, 0, 2),
+            duration_s=0.1,
+            prestream_s=0.02,
+            safety_guard=guard,
+        )
+    assert len(res) == 2 and res[1][0] == pytest.approx(0.4) and guard.slew_clamps == 1
+    assert res.safety_breach is not None and res.safety_breach == guard.breach
+    assert res.safety_breach.reason == "geofence" and res.safety_breach.sim_time_s == pytest.approx(0.04)
+    assert client.mode() == "Hold" and [ev[0] for ev in client.events] == ["rates", "mode", "rates", "stop", "mode"]
+    assert client.events[-1] == ("mode", "Hold") and any("geofence" in r.getMessage() for r in caplog.records)
+
+    # Non-finite policy output on active tick 0 -> never sent, stops stream, commands Hold without raising.
+    calls = 0
+
+    def _nan_active(_obs: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        return np.array([float("nan") if calls == 2 else 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    c_nan = _FakeClient(initial_mode="Hold", confirm_after=0)
+    r_nan = fly_policy_offboard(
+        _FakeSim(_level_pose(), tick_dt=0.02),
+        c_nan,
+        CtbrPolicyOffboard(_nan_active),
+        (0, 0, 2),
+        duration_s=0.06,
+        prestream_s=0.02,
+        safety_guard=PolicySafetyGuard(SafetyGuardConfig()),
+    )
+    assert len(r_nan) == 1 and r_nan.safety_breach is not None and r_nan.safety_breach.reason == "non_finite"
+    assert c_nan.mode() == "Hold" and c_nan.events[-2:] == [("stop", None), ("mode", "Hold")]

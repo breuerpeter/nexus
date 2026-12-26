@@ -1,12 +1,12 @@
 """Stream a Collective Thrust and Body Rates (CTBR) policy to PX4 Offboard mode.
 
 Bridges a Reinforcement Learning (RL) policy trained on ``Nexus-Quad-GoTo-Direct-v0`` (or any
-compatible 12-D / 16-D CTBR policy) onto PX4 Software In The Loop (SITL) through
-:meth:`nexus_uav.px4.OffboardClient.set_body_rates`.
+compatible 12-D / 16-D CTBR policy in TorchScript or Open Neural Network Exchange (ONNX) format)
+onto PX4 Software In The Loop (SITL) through :meth:`nexus_uav.px4.OffboardClient.set_body_rates`.
 
 Observations come from the single-source :func:`nexus_uav.examples._lib.observation.build_observation`
-over an estimator's ``estimate`` signal, never from physics ground truth. The action layout matches
-:func:`nexus_uav.examples._lib.mixer.ctbr_rate_loop`:
+over an estimator's ``estimate`` signal in world Forward Left Up (FLU) Z-up coordinates, never from
+physics ground truth. The action layout matches :func:`nexus_uav.examples._lib.mixer.ctbr_rate_loop`:
 
 - ``action[0]`` in ``[-1, 1]`` maps linearly to ``[0, thrust_to_weight * weight]``, scaled by the
   vehicle's normalized hover thrust fraction into PX4's ``[0, 1]`` collective thrust setpoint.
@@ -16,14 +16,18 @@ over an estimator's ``estimate`` signal, never from physics ground truth. The ac
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from nexus_uav.examples._lib.observation import ACTION_DIM, build_observation
+from nexus_uav.examples._lib.observation import ACTION_DIM, OBS_DIM, POLICY_OBS_DIM, build_observation
+
+_LOGGER = logging.getLogger("nexus")
 
 DEFAULT_OMEGA_MAX = 6.0  # rad/s, matching QuadcopterNewtonEnvCfg.omega_max
 DEFAULT_THRUST_TO_WEIGHT = 1.9  # matching QuadcopterNewtonEnvCfg.thrust_to_weight
@@ -117,6 +121,291 @@ def _mode_settled(client: Any, target_mode: str) -> bool:
     if client.mode() != target_mode:
         return False
     return getattr(client, "_want_mode", None) is None
+
+
+def _probe_torchscript_obs_dim(module: Any, torch_mod: Any, device: str) -> int:
+    """Probe a TorchScript module for 16-D or 12-D CTBR input width and 4-D finite output."""
+    jit_error = getattr(getattr(torch_mod, "jit", None), "Error", RuntimeError)
+    errors: list[str] = []
+    for obs_dim in (POLICY_OBS_DIM, OBS_DIM):
+        try:
+            with torch_mod.no_grad():
+                out = module(torch_mod.zeros((1, obs_dim), dtype=torch_mod.float32, device=device))
+        except (RuntimeError, ValueError, jit_error) as exc:
+            errors.append(f"{obs_dim}-D: {exc}")
+            continue
+        if (
+            isinstance(out, torch_mod.Tensor)
+            and tuple(int(d) for d in out.shape) in ((1, ACTION_DIM), (ACTION_DIM,))
+            and bool(torch_mod.isfinite(out).all().item())
+        ):
+            return obs_dim
+        errors.append(f"{obs_dim}-D: expected finite tensor shape (1, {ACTION_DIM})")
+    raise ValueError(f"TorchScript policy rejected {POLICY_OBS_DIM}-D and {OBS_DIM}-D inputs ({'; '.join(errors)})")
+
+
+def _static_pos_int(dim: object) -> int | None:
+    return dim if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else None
+
+
+def _probe_onnx_session(session: Any, *, include_prev_action: bool | None) -> tuple[str, str, int, tuple[int, ...]]:
+    """Inspect and probe an ONNX Runtime session for 16-D/12-D input and 4-D finite output."""
+    inputs, outputs = session.get_inputs(), session.get_outputs()
+    if len(inputs) != 1 or len(outputs) != 1:
+        raise ValueError(f"ONNX policy must have 1 input and 1 output tensor, got {len(inputs)} and {len(outputs)}")
+    in_name, in_shape = str(inputs[0].name), tuple(inputs[0].shape)
+    out_name, out_shape = str(outputs[0].name), tuple(outputs[0].shape)
+    for label, shape in ((f"input {in_name!r}", in_shape), (f"output {out_name!r}", out_shape)):
+        if shape and (len(shape) not in (1, 2) or (len(shape) == 2 and _static_pos_int(shape[0]) not in (None, 1))):
+            raise ValueError(f"ONNX policy {label} has unsupported shape {shape}")
+    if not in_shape:
+        raise ValueError(f"ONNX policy input {in_name!r} has empty shape")
+    if out_shape and _static_pos_int(out_shape[-1]) not in (None, ACTION_DIM):
+        raise ValueError(f"ONNX policy output {out_name!r} has unsupported shape {out_shape}")
+    feat = _static_pos_int(in_shape[-1])
+    want = None if include_prev_action is None else (POLICY_OBS_DIM if include_prev_action else OBS_DIM)
+    if feat is not None:
+        if feat not in (OBS_DIM, POLICY_OBS_DIM) or (want is not None and feat != want):
+            raise ValueError(f"ONNX policy input {in_name!r} width {feat} incompatible (expected {want or '12 or 16'})")
+        candidates: tuple[int, ...] = (feat,)
+    else:
+        candidates = (want,) if want is not None else (POLICY_OBS_DIM, OBS_DIM)
+    errors: list[str] = []
+    for obs_dim in candidates:
+        feed_shape: tuple[int, ...] = (1, obs_dim) if len(in_shape) == 2 else (obs_dim,)
+        try:
+            res = session.run([out_name], {in_name: np.zeros(feed_shape, dtype=np.float32)})
+        except Exception as exc:
+            errors.append(f"{obs_dim}-D: {exc}")
+            continue
+        arr = np.asarray(res[0]) if len(res) == 1 else np.empty(0)
+        if (
+            len(res) == 1
+            and arr.dtype != np.bool_
+            and arr.shape in ((1, ACTION_DIM), (ACTION_DIM,))
+            and np.all(np.isfinite(arr.astype(np.float32, copy=False)))
+        ):
+            return (in_name, out_name, obs_dim, feed_shape)
+        errors.append(f"{obs_dim}-D: expected single finite output shape (1, {ACTION_DIM}), got {arr.shape}")
+    raise ValueError(f"ONNX policy rejected candidate input widths {candidates} ({'; '.join(errors)})")
+
+
+@dataclass(frozen=True, slots=True)
+class SafetyGuardConfig:
+    """Immutable safety bounds in world FLU (Z-up) meters and body FRD radians per second."""
+
+    min_xyz: tuple[float, float, float] | None = None
+    max_xyz: tuple[float, float, float] | None = None
+    max_tilt_deg: float | None = 45.0
+    max_speed_m_s: float | None = 10.0
+    max_estimate_age_s: float | None = 0.25
+    max_rate_slew_rad_s2: float | None = None
+    max_thrust_slew_per_s: float | None = None
+
+    def __post_init__(self) -> None:
+        lo = None if self.min_xyz is None else tuple(float(v) for v in _as_finite_vec("min_xyz", self.min_xyz, 3))
+        hi = None if self.max_xyz is None else tuple(float(v) for v in _as_finite_vec("max_xyz", self.max_xyz, 3))
+        if lo is not None and hi is not None and any(a >= b for a, b in zip(lo, hi, strict=True)):
+            raise ValueError(f"min_xyz {lo} must be strictly less than max_xyz {hi} on every axis")
+        object.__setattr__(self, "min_xyz", lo)
+        object.__setattr__(self, "max_xyz", hi)
+        limits = (
+            ("max_tilt_deg", 0.0, 180.0, False),
+            ("max_speed_m_s", 0.0, math.inf, False),
+            ("max_rate_slew_rad_s2", 0.0, math.inf, False),
+            ("max_thrust_slew_per_s", 0.0, math.inf, False),
+            ("max_estimate_age_s", 0.0, math.inf, True),
+        )
+        for name, lower, upper, allow_zero in limits:
+            if (raw := getattr(self, name)) is not None:
+                val = _as_finite_float(name, raw)
+                if (val < lower if allow_zero else val <= lower) or val >= upper:
+                    raise ValueError(f"{name} out of range: {raw!r}")
+                object.__setattr__(self, name, val)
+
+
+@dataclass(frozen=True, slots=True)
+class SafetyBreach:
+    """First safety violation tripped by :class:`PolicySafetyGuard`."""
+
+    reason: str
+    detail: str
+    sim_time_s: float
+
+
+class OffboardFlightResult(list[tuple[float, float, float, float]]):
+    """Streamed CTBR command list carrying any :class:`SafetyBreach` that halted flight."""
+
+    def __init__(
+        self, commands: Sequence[tuple[float, float, float, float]] = (), *, safety_breach: SafetyBreach | None = None
+    ) -> None:
+        super().__init__(commands)
+        self.safety_breach: SafetyBreach | None = safety_breach
+
+
+class PolicySafetyGuard:
+    """Deterministic pre-command safety envelope and slew limiter for PX4 Offboard CTBR flight."""
+
+    def __init__(self, config: SafetyGuardConfig | None = None) -> None:
+        self.config = SafetyGuardConfig() if config is None else config
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear any latched breach, slew history, and estimate watchdog state."""
+        self.breach: SafetyBreach | None = None
+        self.slew_clamps: int = 0
+        self._last_cmd: tuple[float, float, float, float] | None = None
+        self._last_cmd_t = self._last_sim_t = self._last_est_t = self._last_adv_t = None
+        self._stalled_dt: float = 0.0
+
+    def record_breach(self, reason: str, detail: str, *, sim_time_s: float) -> SafetyBreach:
+        """Latch and return the first breach on this guard."""
+        if self.breach is None:
+            ok_t = not isinstance(sim_time_s, bool | np.bool_) and math.isfinite(float(sim_time_s))
+            safe_t = float(sim_time_s) if ok_t else (0.0 if self._last_sim_t is None else self._last_sim_t)
+            self.breach = SafetyBreach(reason=reason, detail=detail, sim_time_s=safe_t)
+        return self.breach
+
+    def _check_freshness(
+        self, estimate: Any, now_s: float, step_dt: float, estimate_time_s: float | None
+    ) -> SafetyBreach | None:
+        limit = self.config.max_estimate_age_s
+        if limit is None:
+            return None
+        raw_ts = (
+            estimate_time_s
+            if estimate_time_s is not None
+            else getattr(estimate, "time", getattr(estimate, "timestamp", None))
+        )
+        if raw_ts is not None:
+            try:
+                est_ts = _as_finite_float("estimate_time_s", raw_ts)
+            except ValueError as exc:
+                return self.record_breach("non_finite", str(exc), sim_time_s=now_s)
+            if now_s - est_ts > limit:
+                return self.record_breach("stale_estimate", f"estimate age {now_s - est_ts:.3f}s", sim_time_s=now_s)
+            if self._last_est_t is None or est_ts > self._last_est_t:
+                self._last_est_t, self._last_adv_t, self._stalled_dt = est_ts, now_s, 0.0
+                return None
+            self._stalled_dt += step_dt
+            assert self._last_adv_t is not None
+            stalled = max(now_s - self._last_adv_t, self._stalled_dt)
+            return (
+                self.record_breach("stale_estimate", f"timestamp stalled {stalled:.3f}s", sim_time_s=now_s)
+                if stalled > limit
+                else None
+            )
+        if self._last_sim_t is None or now_s > self._last_sim_t:
+            self._stalled_dt = 0.0
+            return None
+        self._stalled_dt += step_dt
+        return (
+            self.record_breach("stale_estimate", f"clock stalled {self._stalled_dt:.3f}s", sim_time_s=now_s)
+            if self._stalled_dt > limit
+            else None
+        )
+
+    def check_state(
+        self, estimate: Any, *, sim_time_s: float, dt_s: float | None = None, estimate_time_s: float | None = None
+    ) -> SafetyBreach | None:
+        """Check finiteness, freshness, world FLU geofence, FRD tilt, and speed bounds."""
+        if self.breach is not None:
+            return self.breach
+        try:
+            now_s = _as_finite_float("sim_time_s", sim_time_s)
+        except ValueError as exc:
+            return self.record_breach("non_finite", str(exc), sim_time_s=0.0)
+        step_dt = 0.0 if dt_s is None else _as_finite_float("dt_s", dt_s)
+        if step_dt < 0.0:
+            raise ValueError(f"dt_s must be non-negative, got {dt_s!r}")
+        try:
+            pos = _as_finite_vec("position", estimate.position, 3).astype(np.float64)
+            quat = _as_finite_vec("orientation", estimate.orientation, 4).astype(np.float64)
+            vel = _as_finite_vec("linear_velocity", estimate.linear_velocity, 3).astype(np.float64)
+            _as_finite_vec("angular_velocity", estimate.angular_velocity, 3)
+        except (AttributeError, ValueError) as exc:
+            return self.record_breach("non_finite", str(exc), sim_time_s=now_s)
+        q_norm = float(np.linalg.norm(quat))
+        if q_norm <= 1e-6:
+            return self.record_breach("invalid_attitude", f"zero-norm quaternion {quat.tolist()}", sim_time_s=now_s)
+        if (breach := self._check_freshness(estimate, now_s, step_dt, estimate_time_s)) is not None:
+            return breach
+        self._last_sim_t = now_s
+        cfg = self.config
+        for axis, val, lo, hi in zip(
+            "xyz", pos, cfg.min_xyz or (-math.inf,) * 3, cfg.max_xyz or (math.inf,) * 3, strict=True
+        ):
+            if float(val) < lo or float(val) > hi:
+                return self.record_breach(
+                    "geofence", f"FLU {axis}={val:.3f}m outside [{lo:.3f}, {hi:.3f}]", sim_time_s=now_s
+                )
+        if cfg.max_tilt_deg is not None:
+            qu = quat / q_norm
+            # FRD body -Z (thrust up) dotted with world FLU +Z equals projected gravity Z in FRD.
+            tilt = math.degrees(math.acos(max(-1.0, min(1.0, 2.0 * (float(qu[0]) ** 2 + float(qu[1]) ** 2) - 1.0))))
+            if tilt > cfg.max_tilt_deg:
+                return self.record_breach("max_tilt", f"tilt {tilt:.1f} deg > {cfg.max_tilt_deg:.1f}", sim_time_s=now_s)
+        if cfg.max_speed_m_s is not None and (speed := float(np.linalg.norm(vel))) > cfg.max_speed_m_s:
+            return self.record_breach("max_speed", f"speed {speed:.2f} m/s > {cfg.max_speed_m_s:.2f}", sim_time_s=now_s)
+        return None
+
+    def filter_command(
+        self, command: Sequence[float] | np.ndarray, *, sim_time_s: float, dt_s: float | None = None
+    ) -> tuple[tuple[float, float, float, float] | None, SafetyBreach | None]:
+        """Check command finiteness and apply optional body-rate and thrust slew clamping."""
+        if self.breach is not None:
+            return (None, self.breach)
+        try:
+            now_s = _as_finite_float("sim_time_s", sim_time_s)
+            arr = _as_finite_vec("command", command, ACTION_DIM).astype(np.float64)
+        except ValueError as exc:
+            return (None, self.record_breach("non_finite", str(exc), sim_time_s=sim_time_s))
+        proposed = (float(arr[0]), float(arr[1]), float(arr[2]), max(0.0, min(1.0, float(arr[3]))))
+        safe = proposed
+        if self._last_cmd is not None:
+            dt = (
+                _as_finite_float("dt_s", dt_s)
+                if dt_s is not None
+                else (0.0 if self._last_cmd_t is None else max(0.0, now_s - self._last_cmd_t))
+            )
+            if dt < 0.0:
+                raise ValueError(f"dt_s must be non-negative, got {dt_s!r}")
+            lim_r = math.inf if self.config.max_rate_slew_rad_s2 is None else self.config.max_rate_slew_rad_s2 * dt
+            lim_t = math.inf if self.config.max_thrust_slew_per_s is None else self.config.max_thrust_slew_per_s * dt
+            p = self._last_cmd
+            safe = (
+                max(p[0] - lim_r, min(p[0] + lim_r, proposed[0])),
+                max(p[1] - lim_r, min(p[1] + lim_r, proposed[1])),
+                max(p[2] - lim_r, min(p[2] + lim_r, proposed[2])),
+                max(0.0, min(1.0, max(p[3] - lim_t, min(p[3] + lim_t, proposed[3])))),
+            )
+            if safe != proposed:
+                self.slew_clamps += 1
+        self._last_cmd, self._last_cmd_t = safe, now_s
+        return (safe, None)
+
+    def check(
+        self,
+        estimate: Any,
+        command: Sequence[float] | np.ndarray,
+        *,
+        sim_time_s: float,
+        dt_s: float | None = None,
+        estimate_time_s: float | None = None,
+    ) -> tuple[tuple[float, float, float, float] | None, SafetyBreach | None]:
+        """Check state safety and filter/slew-clamp ``command``; return ``(safe_cmd, breach)``."""
+        breach = self.check_state(estimate, sim_time_s=sim_time_s, dt_s=dt_s, estimate_time_s=estimate_time_s)
+        return (None, breach) if breach is not None else self.filter_command(command, sim_time_s=sim_time_s, dt_s=dt_s)
+
+
+class _RateCapture:
+    def __init__(self) -> None:
+        self.rates: tuple[float, float, float, float] | None = None
+
+    def set_body_rates(
+        self, *, roll_rate: float = 0.0, pitch_rate: float = 0.0, yaw_rate: float = 0.0, thrust: float = 0.0
+    ) -> None:
+        self.rates = (roll_rate, pitch_rate, yaw_rate, thrust)
 
 
 def _resolve_estimate_path(sim: Any, state_path: str | None) -> str:
@@ -266,7 +555,7 @@ class CtbrPolicyOffboard:
         thrust_to_weight: float = DEFAULT_THRUST_TO_WEIGHT,
         hover_thrust: float = DEFAULT_HOVER_THRUST,
         action_clip: float = 1.0,
-        include_prev_action: bool = True,
+        include_prev_action: bool | None = True,
     ) -> CtbrPolicyOffboard:
         """Load an exported TorchScript policy and wrap it for PX4 Offboard streaming.
 
@@ -277,13 +566,13 @@ class CtbrPolicyOffboard:
             thrust_to_weight: Collective thrust-to-weight ratio at ``action[0] == +1``.
             hover_thrust: Normalized PX4 collective thrust fraction required to hover.
             action_clip: Symmetric clamp in ``(0, 1]`` applied to policy outputs.
-            include_prev_action: Append the earlier clamped action to form the 16-D observation.
+            include_prev_action: Append the earlier clamped action for 16-D observations, or ``None`` to probe.
 
         Returns:
             A configured :class:`CtbrPolicyOffboard` wrapping the loaded TorchScript module.
 
         Raises:
-            ValueError: If any scaling or clip parameter is a bool, non-finite, or out of bounds.
+            ValueError: If any scaling, clip, or observation-width parameter is invalid.
         """
         omega, ttw, hover = _validate_rate_params(
             omega_max=omega_max,
@@ -291,11 +580,18 @@ class CtbrPolicyOffboard:
             hover_thrust=hover_thrust,
         )
         clip = _validate_action_clip(action_clip)
+        if include_prev_action is not None and not isinstance(include_prev_action, bool):
+            raise ValueError(f"include_prev_action must be bool or None, got {include_prev_action!r}")
 
         import torch
 
         module = torch.jit.load(str(policy_path), map_location=device)
         module.eval()
+        use_prev = (
+            _probe_torchscript_obs_dim(module, torch, device) == POLICY_OBS_DIM
+            if include_prev_action is None
+            else include_prev_action
+        )
 
         def _infer(obs: np.ndarray) -> np.ndarray:
             with torch.no_grad():
@@ -308,7 +604,79 @@ class CtbrPolicyOffboard:
             thrust_to_weight=ttw,
             hover_thrust=hover,
             action_clip=clip,
-            include_prev_action=include_prev_action,
+            include_prev_action=use_prev,
+        )
+
+    @classmethod
+    def from_onnx(
+        cls,
+        policy_path: str | Path,
+        *,
+        providers: Sequence[str] | None = None,
+        omega_max: float = DEFAULT_OMEGA_MAX,
+        thrust_to_weight: float = DEFAULT_THRUST_TO_WEIGHT,
+        hover_thrust: float = DEFAULT_HOVER_THRUST,
+        action_clip: float = 1.0,
+        include_prev_action: bool | None = None,
+    ) -> CtbrPolicyOffboard:
+        """Load an exported ONNX policy through ``onnxruntime`` without importing ``torch``.
+
+        Args:
+            policy_path: Path to the exported ``.onnx`` policy model.
+            providers: Optional ONNX Runtime execution providers (defaults to ``["CPUExecutionProvider"]``).
+            omega_max: Peak commanded body rate in radians per second.
+            thrust_to_weight: Collective thrust-to-weight ratio at ``action[0] == +1``.
+            hover_thrust: Normalized PX4 collective thrust fraction required to hover.
+            action_clip: Symmetric clamp in ``(0, 1]`` applied to policy outputs.
+            include_prev_action: Override 16-D (``True``) or 12-D (``False``) input width, or ``None`` to auto-detect.
+
+        Returns:
+            A configured :class:`CtbrPolicyOffboard` wrapping the ONNX Runtime session.
+
+        Raises:
+            ImportError: If ``onnxruntime`` isn't installed.
+            FileNotFoundError: If ``policy_path`` doesn't exist.
+            ValueError: If any parameter or the ONNX model signature fails checks.
+        """
+        omega, ttw, hover = _validate_rate_params(
+            omega_max=omega_max, thrust_to_weight=thrust_to_weight, hover_thrust=hover_thrust
+        )
+        clip = _validate_action_clip(action_clip)
+        if include_prev_action is not None and not isinstance(include_prev_action, bool):
+            raise ValueError(f"include_prev_action must be bool or None, got {include_prev_action!r}")
+        if providers is None:
+            ort_providers = ["CPUExecutionProvider"]
+        elif isinstance(providers, str) or not providers or not all(isinstance(p, str) and p for p in providers):
+            raise ValueError(f"providers must be a non-empty sequence of provider names, got {providers!r}")
+        else:
+            ort_providers = list(providers)
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise ImportError(
+                "ONNX policy loading requires 'onnxruntime'; install with `pip install onnxruntime` or `uv add onnxruntime`"
+            ) from exc
+        path = Path(policy_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"ONNX policy file not found: {path}")
+        session = ort.InferenceSession(str(path), providers=ort_providers)
+        in_name, out_name, obs_dim, feed_shape = _probe_onnx_session(session, include_prev_action=include_prev_action)
+
+        def _infer(obs: np.ndarray) -> np.ndarray:
+            out = np.asarray(
+                session.run([out_name], {in_name: np.asarray(obs, dtype=np.float32).reshape(feed_shape)})[0]
+            )
+            if out.dtype == np.bool_ or out.shape not in ((1, ACTION_DIM), (ACTION_DIM,)):
+                raise ValueError(f"ONNX output {out_name!r} returned shape {out.shape}, expected (1, {ACTION_DIM})")
+            return out.astype(np.float32, copy=False).reshape(ACTION_DIM)
+
+        return cls(
+            _infer,
+            omega_max=omega,
+            thrust_to_weight=ttw,
+            hover_thrust=hover,
+            action_clip=clip,
+            include_prev_action=(obs_dim == POLICY_OBS_DIM),
         )
 
     def reset(self) -> None:
@@ -378,7 +746,8 @@ def fly_policy_offboard(
     expected_initial_mode: str | None = None,
     state_path: str | None = None,
     on_active_end: Callable[[float, Any], None] | None = None,
-) -> list[tuple[float, float, float, float]]:
+    safety_guard: PolicySafetyGuard | None = None,
+) -> OffboardFlightResult:
     """Pre-stream CTBR setpoints, confirm PX4 Offboard mode, and step ``driver`` for ``duration_s``.
 
     PX4 rejects switching into Offboard mode unless a live setpoint stream is already arriving. This
@@ -411,13 +780,16 @@ def fly_policy_offboard(
             ``vehicle/estimators/*/estimate`` signal.
         on_active_end: Optional callback ``(elapsed_s, estimate) -> None`` invoked once after the
             final active flight step completes and before requesting ``exit_mode``.
+        safety_guard: Optional :class:`PolicySafetyGuard` checked before every setpoint; on breach,
+            streaming stops, PX4 receives ``Hold``, and the returned list carries ``safety_breach``.
 
     Returns:
-        List of ``(roll_rate, pitch_rate, yaw_rate, thrust)`` tuples streamed during the call.
+        :class:`OffboardFlightResult` list of ``(roll_rate, pitch_rate, yaw_rate, thrust)`` tuples
+        streamed during the call, with ``safety_breach`` set when ``safety_guard`` halts flight.
 
     Raises:
         KeyError: If no estimator ``estimate`` signal exists on ``sim``.
-        TypeError: If ``on_active_end`` isn't ``None`` and isn't callable.
+        TypeError: If ``on_active_end`` isn't callable or ``safety_guard`` isn't a :class:`PolicySafetyGuard`.
         ValueError: If any timing parameter is invalid, ``exit_mode`` isn't a known non-Offboard PX4 mode
             name, ``expected_initial_mode`` isn't a known PX4 mode name, two or more estimators match, or
             ``state_path`` isn't a registered estimator signal.
@@ -449,6 +821,8 @@ def fly_policy_offboard(
         )
     if on_active_end is not None and not callable(on_active_end):
         raise TypeError(f"on_active_end must be callable or None, got {type(on_active_end).__name__}")
+    if safety_guard is not None and not isinstance(safety_guard, PolicySafetyGuard):
+        raise TypeError(f"safety_guard must be a PolicySafetyGuard or None, got {type(safety_guard).__name__}")
 
     path = _resolve_estimate_path(sim, state_path)
     commands: list[tuple[float, float, float, float]] = []
@@ -459,6 +833,8 @@ def fly_policy_offboard(
     exit_confirmed = False
     mode_lost = False
     sim_ended = False
+    rates_stopped = False
+    safety_breach: SafetyBreach | None = None
     goal_fn = goal_w if callable(goal_w) else None
     last_goal: Sequence[float] | np.ndarray | None = None if goal_fn is not None else goal_w
 
@@ -471,7 +847,67 @@ def fly_policy_offboard(
         last_goal = resolved
         return resolved
 
+    def _trigger_breach(breach: SafetyBreach) -> None:
+        nonlocal safety_breach, rates_stopped
+        safety_breach, rates_stopped = breach, True
+        _LOGGER.warning(
+            f"[policy_safety_guard] breach={breach.reason} at t={breach.sim_time_s:.3f}s ({breach.detail}); "
+            "stopping Offboard stream and commanding Hold"
+        )
+        client.stop_body_rates()
+        if client.mode() in ("RTL", "Land"):
+            _cancel_mode(client)
+            return
+        client.set_mode("Hold")
+        if not sim_ended and not _mode_settled(client, "Hold"):
+            hold_start = float(sim.time)
+            hold_deadline = hold_start + dt
+            while not _mode_settled(client, "Hold"):
+                if (
+                    client.mode() not in ("Offboard", initial_mode, "Hold")
+                    or float(sim.time) - hold_start >= timeout - 1e-9
+                ):
+                    _cancel_mode(client)
+                    break
+                if not _advance_step(sim, min(hold_deadline, hold_start + timeout)):
+                    break
+                hold_deadline = _next_deadline(hold_start, float(sim.time), dt)
+
+    def _step_guarded(est: Any, elapsed_s: float | None = None, *, hold_last: bool = False) -> bool:
+        def _resolve_goal() -> Sequence[float] | np.ndarray:
+            return last_goal if hold_last and last_goal is not None else _goal_for(elapsed_s, est)
+
+        if safety_guard is None:
+            commands.append(driver.step(est, _resolve_goal(), client))
+            return True
+        now_t = float(sim.time)
+        if (breach := safety_guard.check_state(est, sim_time_s=now_t, dt_s=dt)) is not None:
+            _trigger_breach(breach)
+            return False
+        goal = _resolve_goal()
+        _as_finite_vec("goal_w", goal, 3)
+        capture = _RateCapture()
+        try:
+            proposed = driver.step(est, goal, capture)
+        except ValueError as exc:
+            if "policy action" in str(exc) or "CTBR action" in str(exc):
+                _trigger_breach(safety_guard.record_breach("non_finite", str(exc), sim_time_s=now_t))
+                return False
+            raise
+        safe_cmd, breach = safety_guard.filter_command(
+            capture.rates if capture.rates is not None else proposed, sim_time_s=now_t
+        )
+        if breach is not None or safe_cmd is None:
+            assert breach is not None
+            _trigger_breach(breach)
+            return False
+        client.set_body_rates(roll_rate=safe_cmd[0], pitch_rate=safe_cmd[1], yaw_rate=safe_cmd[2], thrust=safe_cmd[3])
+        commands.append(safe_cmd)
+        return True
+
     driver.reset()
+    if safety_guard is not None:
+        safety_guard.reset()
     try:
         if expected_initial_mode is not None and client.mode() != expected_initial_mode:
             mode_lost = True
@@ -489,7 +925,8 @@ def fly_policy_offboard(
                     f"(expected {expected_initial_mode!r})"
                 )
             est = sim.read(path)
-            commands.append(driver.step(est, _goal_for(None, est), client))
+            if not _step_guarded(est):
+                return OffboardFlightResult(commands, safety_breach=safety_breach)
             if not _advance_step(sim, min(deadline, pre_end)):
                 sim_ended = True
                 if expected_initial_mode is not None and client.mode() != expected_initial_mode:
@@ -498,7 +935,7 @@ def fly_policy_offboard(
                         f"PX4 entered unexpected mode {client.mode()!r} during pre-stream "
                         f"(expected {expected_initial_mode!r})"
                     )
-                return commands
+                return OffboardFlightResult(commands, safety_breach=safety_breach)
             deadline = _next_deadline(pre_start, float(sim.time), dt)
         if expected_initial_mode is not None:
             live_mode = client.mode()
@@ -526,7 +963,8 @@ def fly_policy_offboard(
                         f"PX4 didn't confirm Offboard mode within {timeout}s of sim time (mode={live_mode!r})"
                     )
                 est = sim.read(path)
-                commands.append(driver.step(est, _goal_for(None, est), client))
+                if not _step_guarded(est):
+                    return OffboardFlightResult(commands, safety_breach=safety_breach)
                 target_t = min(deadline, wait_start + timeout)
                 if not _advance_step(sim, target_t):
                     sim_ended = True
@@ -535,7 +973,7 @@ def fly_policy_offboard(
                         mode_lost = True
                         _cancel_mode(client)
                         raise RuntimeError(f"PX4 entered unexpected mode {live_mode!r} while waiting for Offboard mode")
-                    return commands
+                    return OffboardFlightResult(commands, safety_breach=safety_breach)
                 deadline = _next_deadline(wait_start, float(sim.time), dt)
         offboard_entered = True
         # Clear pre-stream actions so flight step 0 starts from a clean zero prev_action.
@@ -549,7 +987,8 @@ def fly_policy_offboard(
                 raise RuntimeError(f"PX4 left Offboard mode during active flight (mode={client.mode()!r})")
             est = sim.read(path)
             elapsed = max(0.0, float(sim.time) - flight_start)
-            commands.append(driver.step(est, _goal_for(elapsed, est), client))
+            if not _step_guarded(est, elapsed):
+                return OffboardFlightResult(commands, safety_breach=safety_breach)
             if not _advance_step(sim, min(deadline, flight_end)):
                 sim_ended = True
                 break
@@ -584,8 +1023,8 @@ def fly_policy_offboard(
                             f"(mode={live_mode!r})"
                         )
                     est = sim.read(path)
-                    exit_goal = last_goal if last_goal is not None else _goal_for(None, est)
-                    commands.append(driver.step(est, exit_goal, client))
+                    if not _step_guarded(est, hold_last=True):
+                        return OffboardFlightResult(commands, safety_breach=safety_breach)
                     target_t = min(deadline, exit_start + timeout)
                     if not _advance_step(sim, target_t):
                         sim_ended = True
@@ -603,7 +1042,9 @@ def fly_policy_offboard(
     finally:
         try:
             # Recheck live mode across entry, active flight, and exit waits so recovery never gets overwritten.
-            if offboard_entered and not exit_requested and client.mode() != "Offboard":
+            if safety_breach is not None:
+                pass  # breach already stopped streaming and commanded Hold
+            elif offboard_entered and not exit_requested and client.mode() != "Offboard":
                 mode_lost = True
             elif offboard_requested and not offboard_entered and client.mode() not in (initial_mode, "Offboard"):
                 mode_lost = True
@@ -611,7 +1052,7 @@ def fly_policy_offboard(
             elif exit_requested and exit_mode is not None and client.mode() not in ("Offboard", exit_mode):
                 mode_lost = True
                 _cancel_mode(client)
-            if offboard_requested and not mode_lost and not exit_confirmed:
+            if safety_breach is None and offboard_requested and not mode_lost and not exit_confirmed:
                 if exit_mode is not None:
                     handoff_mode: str | None = exit_mode
                 elif not offboard_entered:
@@ -644,8 +1085,9 @@ def fly_policy_offboard(
                         except Exception:
                             pass
         finally:
-            client.stop_body_rates()
-    return commands
+            if not rates_stopped:
+                client.stop_body_rates()
+    return OffboardFlightResult(commands, safety_breach=safety_breach)
 
 
 __all__ = [
@@ -653,6 +1095,10 @@ __all__ = [
     "DEFAULT_OMEGA_MAX",
     "DEFAULT_THRUST_TO_WEIGHT",
     "CtbrPolicyOffboard",
+    "OffboardFlightResult",
+    "PolicySafetyGuard",
+    "SafetyBreach",
+    "SafetyGuardConfig",
     "build_ctbr_observation",
     "ctbr_to_px4_rates",
     "fly_policy_offboard",

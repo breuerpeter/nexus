@@ -1,5 +1,6 @@
 """Tests for the ``px4_policy`` example streaming Collective Thrust and Body Rates (CTBR) policies
-through stock PX4 Software In The Loop (SITL) in Forward Right Down (FRD) and Forward Left Up (FLU) frames.
+through stock PX4 Software In The Loop (SITL) in Forward Right Down (FRD) and Forward Left Up (FLU) frames,
+including Open Neural Network Exchange (ONNX) loading and safety guards.
 """
 
 from __future__ import annotations
@@ -429,6 +430,70 @@ def test_px4_policy_registered_and_help_exits_zero() -> None:
         timeout=30,
     )
     assert res.returncode == 0 and "--policy" in res.stdout and "--vehicle" in res.stdout, res.stderr
+
+
+def test_load_policy_driver_dispatches_onnx_and_torchscript(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``load_policy_driver`` routes ``.onnx`` to ``from_onnx`` without torch and ``.pt``/``.jit`` to ``from_torchscript``."""
+    calls: list[tuple[str, str]] = []
+    stub = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+    monkeypatch.setattr(
+        CtbrPolicyOffboard, "from_onnx", classmethod(lambda _c, p, **_: calls.append(("onnx", Path(p).suffix)) or stub)
+    )
+    monkeypatch.setattr(
+        CtbrPolicyOffboard,
+        "from_torchscript",
+        classmethod(lambda _c, p, **_: calls.append(("ts", Path(p).suffix)) or stub),
+    )
+    paths = [tmp_path / name for name in ("p.onnx", "p.pt", "p.jit")]
+    for p in paths:
+        p.write_bytes(b"stub")
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert [pf.load_policy_driver(p, device="cpu") for p in paths] == [stub, stub, stub]
+    assert calls == [("onnx", ".onnx"), ("ts", ".pt"), ("ts", ".jit")]
+
+
+def test_fly_waypoint_tour_records_safety_breach_and_commands_hold() -> None:
+    """``fly_waypoint_tour`` with ``default_safety_guard`` passes nominal legs and commands Hold on geofence breach."""
+    wps = ((1.5, 0.0, 2.5), (1.5, 1.5, 3.0))
+    driver = CtbrPolicyOffboard(lambda _obs: np.zeros(4, dtype=np.float32))
+    pose_ok = _PoseSnapshot((1.5, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    c_ok = _FakeClient(initial_mode="Hold", confirm_after=0)
+    ok = pf.fly_waypoint_tour(
+        _FakeSim(pose_ok, tick_dt=0.02),
+        c_ok,
+        driver,
+        wps,
+        leg_duration_s=0.04,
+        prestream_s=0.02,
+        safety_guard=pf.default_safety_guard(wps),
+    )
+    assert ok["safety_breach"] is None and c_ok.mode() == "Hold"
+
+    sim_bad = _FakeSim(pose_ok, tick_dt=0.02)
+    pose_far = _PoseSnapshot((20.0, 0.0, 2.5), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    sim_bad._on_step = lambda s: setattr(sim_bad, "_pose", pose_far) if s == 2 else None
+    c_bad, progress = _FakeClient(initial_mode="Hold", confirm_after=0), {}
+    tour = pf.fly_waypoint_tour(
+        sim_bad,
+        c_bad,
+        driver,
+        wps,
+        leg_duration_s=0.06,
+        prestream_s=0.02,
+        safety_guard=pf.default_safety_guard(wps),
+        progress=progress,
+    )
+    assert tour["safety_breach"] is not None and tour["safety_breach"]["reason"] == "geofence"
+    assert (
+        tour["safety_breach"]["sim_time_s"] == pytest.approx(0.04)
+        and progress["safety_breach"] == tour["safety_breach"]
+    )
+    assert (
+        c_bad.mode() == "Hold"
+        and c_bad.events[-2:] == [("stop", None), ("mode", "Hold")]
+        and tour["commands_sent"] == 2
+    )
+    json.dumps(tour, allow_nan=False)
 
 
 def _export_analytic_torchscript(path: Path) -> Path:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Acronyms: Collective Thrust and Body Rates (CTBR), Forward Right Down (FRD), Software In The Loop (SITL), Reinforcement Learning (RL), Central Processing Unit (CPU), Real Time Factor (RTF), Multi-Layer Perceptron (MLP).
+# Acronyms: Collective Thrust and Body Rates (CTBR), Forward Right Down (FRD), Forward Left Up (FLU), Software In The Loop (SITL), Reinforcement Learning (RL), Central Processing Unit (CPU), Real Time Factor (RTF), Multi-Layer Perceptron (MLP), Open Neural Network Exchange (ONNX).
 """Stream a CTBR policy to stock PX4 SITL over Offboard body-rate setpoints.
 
 Flies the openly licensed ``quad`` vehicle (or another PX4-declared catalog vehicle such as
@@ -29,12 +29,14 @@ import numpy as np
 import nexus_uav as nx
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
 from nexus_uav.examples._lib import dump_run
-from nexus_uav.examples._lib.observation import ACTION_DIM, OBS_DIM, POLICY_OBS_DIM
+from nexus_uav.examples._lib.observation import OBS_DIM
 from nexus_uav.examples._lib.policy_rates import (
     DEFAULT_HOVER_THRUST,
     DEFAULT_OMEGA_MAX,
     DEFAULT_THRUST_TO_WEIGHT,
     CtbrPolicyOffboard,
+    PolicySafetyGuard,
+    SafetyGuardConfig,
     build_ctbr_observation,
     fly_policy_offboard,
 )
@@ -117,32 +119,19 @@ def default_hover_thrust(vehicle: str) -> float:
     return HOVER_THRUST_BY_VEHICLE.get(vehicle, DEFAULT_HOVER_THRUST)
 
 
-def _probe_torchscript_obs_dim(module: Any, torch_mod: Any, device: str) -> int:
-    """Probe an exported TorchScript module for 16-D or 12-D CTBR observation width and 4-D output."""
-    jit_error = getattr(getattr(torch_mod, "jit", None), "Error", RuntimeError)
-    probe_errors = (RuntimeError, ValueError, jit_error)
-    errors: list[str] = []
-    for obs_dim in (POLICY_OBS_DIM, OBS_DIM):
-        sample = torch_mod.zeros((1, obs_dim), dtype=torch_mod.float32, device=device)
-        try:
-            with torch_mod.no_grad():
-                out = module(sample)
-        except probe_errors as exc:
-            errors.append(f"{obs_dim}-D: {exc}")
-            continue
-        if not isinstance(out, torch_mod.Tensor):
-            errors.append(f"{obs_dim}-D: expected a tensor output, got {type(out).__name__}")
-            continue
-        shape = tuple(int(dim) for dim in out.shape)
-        if shape not in ((1, ACTION_DIM), (ACTION_DIM,)):
-            errors.append(f"{obs_dim}-D: returned shape {shape}, expected (1, {ACTION_DIM})")
-            continue
-        if not bool(torch_mod.isfinite(out).all().item()):
-            errors.append(f"{obs_dim}-D: produced non-finite values during shape check")
-            continue
-        return obs_dim
-    raise ValueError(
-        f"TorchScript policy rejected both {POLICY_OBS_DIM}-D and {OBS_DIM}-D inputs ({'; '.join(errors)})"
+def default_safety_guard(waypoints: Sequence[Sequence[float]]) -> PolicySafetyGuard:
+    """Build a :class:`PolicySafetyGuard` enclosing ``waypoints`` in world FLU (Z-up) meters."""
+    xs, ys, zs = ([float(w[i]) for w in waypoints] for i in range(3))
+    return PolicySafetyGuard(
+        SafetyGuardConfig(
+            min_xyz=(min(xs) - 5.0, min(ys) - 5.0, max(0.3, min(zs) - 2.0)),
+            max_xyz=(max(xs) + 5.0, max(ys) + 5.0, max(zs) + 5.0),
+            max_tilt_deg=60.0,
+            max_speed_m_s=8.0,
+            max_estimate_age_s=0.5,
+            max_rate_slew_rad_s2=40.0,
+            max_thrust_slew_per_s=4.0,
+        )
     )
 
 
@@ -150,15 +139,14 @@ def load_policy_driver(
     policy_path: str | Path | None,
     *,
     device: str = "cpu",
+    providers: Sequence[str] | None = None,
     omega_max: float = DEFAULT_OMEGA_MAX,
     thrust_to_weight: float = DEFAULT_THRUST_TO_WEIGHT,
     hover_thrust: float = DEFAULT_HOVER_THRUST,
     action_clip: float = 1.0,
 ) -> CtbrPolicyOffboard:
-    """Build a :class:`CtbrPolicyOffboard` from an exported TorchScript file or the analytic fallback."""
+    """Build a :class:`CtbrPolicyOffboard` from an ONNX, TorchScript, or analytic fallback policy."""
     if policy_path is None:
-        # Warm up observation dependencies (including lazy torch import) before PX4 lockstep starts
-        # so the first Offboard tick never trips PX4's 1 s lockstep poll timeout.
         build_ctbr_observation((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         return CtbrPolicyOffboard(
             AnalyticCtbrPolicy(omega_max=omega_max, thrust_to_weight=thrust_to_weight),
@@ -171,26 +159,28 @@ def load_policy_driver(
     path = Path(policy_path)
     if not path.is_file():
         raise FileNotFoundError(f"policy file not found: {path}")
+    if path.suffix.lower() == ".onnx":
+        return CtbrPolicyOffboard.from_onnx(
+            path,
+            providers=providers,
+            omega_max=omega_max,
+            thrust_to_weight=thrust_to_weight,
+            hover_thrust=hover_thrust,
+            action_clip=action_clip,
+        )
+    torch_device = "cpu"
+    if device == "cuda":
+        import torch
 
-    import torch
-
-    torch_device = "cuda" if device == "cuda" and torch.cuda.is_available() else "cpu"
-    module = torch.jit.load(str(path), map_location=torch_device)
-    module.eval()
-    obs_dim = _probe_torchscript_obs_dim(module, torch, torch_device)
-
-    def _infer(obs: np.ndarray) -> np.ndarray:
-        with torch.no_grad():
-            tensor = torch.from_numpy(np.asarray(obs, dtype=np.float32).reshape(1, obs_dim)).to(torch_device)
-            return module(tensor).cpu().numpy().reshape(ACTION_DIM)
-
-    return CtbrPolicyOffboard(
-        _infer,
+        torch_device = "cuda" if torch.cuda.is_available() else "cpu"
+    return CtbrPolicyOffboard.from_torchscript(
+        path,
+        device=torch_device,
         omega_max=omega_max,
         thrust_to_weight=thrust_to_weight,
         hover_thrust=hover_thrust,
         action_clip=action_clip,
-        include_prev_action=(obs_dim == POLICY_OBS_DIM),
+        include_prev_action=None,
     )
 
 
@@ -241,6 +231,7 @@ def fly_waypoint_tour(
     exit_mode: str | None = "Hold",
     expected_initial_mode: str | None = "Hold",
     state_path: str | None = None,
+    safety_guard: PolicySafetyGuard | None = None,
     progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fly world-frame waypoints in one continuous :func:`fly_policy_offboard` rollout.
@@ -324,8 +315,9 @@ def fly_waypoint_tour(
             _record_leg_end(active_leg, last_active_pos, last_active_t)
 
     summary: dict[str, Any] = {}
+    flight_result: Any = None
     try:
-        fly_policy_offboard(
+        flight_result = fly_policy_offboard(
             sim,
             client,
             counter,  # type: ignore[arg-type]
@@ -338,6 +330,7 @@ def fly_waypoint_tour(
             expected_initial_mode=expected_initial_mode,
             state_path=state_path,
             on_active_end=_on_active_end,
+            safety_guard=safety_guard,
         )
     finally:
         # Score any unclosed active leg from the last finite active pose, never crediting post-flight Hold motion.
@@ -355,6 +348,9 @@ def fly_waypoint_tour(
             if t_arr is None:
                 break
             arrival_times.append(t_arr)
+        breach = getattr(flight_result, "safety_breach", None) or (
+            None if safety_guard is None else safety_guard.breach
+        )
         summary = {
             "waypoints": goals,
             "reached": len(arrival_times),
@@ -362,7 +358,11 @@ def fly_waypoint_tour(
             "max_waypoint_error_m": round(max(recorded_errors), 4) if recorded_errors else None,
             "final_tracking_error_m": recorded_errors[-1] if recorded_errors else None,
             "arrival_times": arrival_times,
-            "commands_sent": counter.count,
+            "commands_sent": len(flight_result) if flight_result is not None else counter.count,
+            "safety_breach": None
+            if breach is None
+            else {"reason": breach.reason, "detail": breach.detail, "sim_time_s": round(breach.sim_time_s, 4)},
+            "slew_clamps": 0 if safety_guard is None else safety_guard.slew_clamps,
         }
         if progress is not None:
             progress.clear()
@@ -372,7 +372,7 @@ def fly_waypoint_tour(
 
 def _build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Fly a CTBR policy through stock PX4 SITL Offboard body rates.")
-    ap.add_argument("--policy", default=None, metavar="PT", help="exported TorchScript policy.pt (default: analytic)")
+    ap.add_argument("--policy", default=None, metavar="PATH", help="exported .pt/.jit or .onnx policy")
     ap.add_argument("--vehicle", default=VEHICLE, help=f"catalog vehicle or USD path (default: {VEHICLE})")
     ap.add_argument("--scene", default=SCENE, help=f"catalog scene or USD path (default: {SCENE})")
     ap.add_argument("--device", default=DEFAULT_DEVICE, choices=("auto", "cpu", "cuda"), help="compute device")
@@ -395,6 +395,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_waypoint_error_m": None,
         "final_tracking_error_m": None,
         "commands_sent": 0,
+        "safety_breach": None,
+        "slew_clamps": 0,
         "landed": False,
         "px4_warnings": 0,
         "rtf": 0.0,
@@ -429,6 +431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     tour_waypoints,
                     expected_initial_mode="Hold",
                     state_path=est_path,
+                    safety_guard=default_safety_guard(tour_waypoints),
                     progress=tour_progress,
                 )
                 op.land()
@@ -439,12 +442,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         if tour_progress:
             arrival_times = list(tour_progress["arrival_times"])
-            stats.update(
-                reached=tour_progress["reached"],
-                max_waypoint_error_m=tour_progress["max_waypoint_error_m"],
-                final_tracking_error_m=tour_progress["final_tracking_error_m"],
-                commands_sent=tour_progress["commands_sent"],
-            )
+            for key in (
+                "reached",
+                "max_waypoint_error_m",
+                "final_tracking_error_m",
+                "commands_sent",
+                "safety_breach",
+                "slew_clamps",
+            ):
+                stats[key] = tour_progress[key]
         if sim is not None:
             warn_lines = px4_warnings(sim.artifacts()["px4_log"])
             stats["px4_warnings"] = len(warn_lines)
@@ -458,6 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ok = (
         flight_ok
         and stats["px4_warnings"] == 0
+        and stats["safety_breach"] is None
         and stats["reached"] == len(WAYPOINT_OFFSETS)
         and stats["max_waypoint_error_m"] is not None
         and stats["max_waypoint_error_m"] <= WAYPOINT_TOL_M
