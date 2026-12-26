@@ -28,10 +28,13 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from nexus_uav._src.api.sim import Sim
 
 from nexus_uav._src.peers import pins as _pins
 from nexus_uav._src.peers.px4_sitl import checkout as _checkout
@@ -57,9 +60,39 @@ __all__ = [
     "OffboardClient",
     "Plan",
     "Px4Fake",
+    "px4_command",
     "read_plan",
     "replay",
 ]
+
+
+def px4_command(sim: Sim, command: str | Sequence[str], *, timeout: float = 10.0) -> str:
+    """Run a PX4 shell applet against the running PX4 Software In The Loop (SITL) peer of ``sim``.
+
+    Args:
+        sim: Active :class:`nexus_uav.Sim` run with a started PX4 SITL peer.
+        command: Shell-style string or argument sequence (for example ``"listener vehicle_local_position -n 1"``
+            or ``["param", "show", "MPC_XY_VEL_MAX"]``), with or without the ``px4-`` prefix.
+        timeout: Wall-clock timeout in seconds. Defaults to ``10.0``.
+
+    Returns:
+        Captured text output from the PX4 command.
+
+    Raises:
+        ValueError: ``command`` or ``timeout`` is invalid.
+        TypeError: ``command`` isn't a string or sequence of strings.
+        TimeoutError: The command didn't finish within ``timeout`` seconds.
+        RuntimeError: ``sim`` isn't entered, has no running ``Px4Sitl`` peer, or the command exited non-zero.
+    """
+    orch = getattr(sim, "_orch", None)
+    if orch is None:
+        raise RuntimeError("enter the Sim context first (`with nx.Sim(...) as sim:`)")
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+
+    peer = next((p for p in getattr(orch, "peers", ()) if isinstance(p, Px4Sitl)), None)
+    if peer is None:
+        raise RuntimeError("no running PX4 SITL peer on this Sim (requires a managed Px4Sitl peer)")
+    return peer.exec_command(command, timeout=timeout)
 
 
 def replay(

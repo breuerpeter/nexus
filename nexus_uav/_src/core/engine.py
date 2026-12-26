@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import dis
 import functools
+import math
+import numbers
 import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, get_origin
@@ -46,6 +48,15 @@ def _on_cuda() -> bool:
     return bool(wp.get_device().is_cuda)
 
 
+def _check_exchange_timeout(value: float | None) -> float | None:
+    """Return ``None`` or a finite positive ``float``, raising ``ValueError`` otherwise."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"exchange_timeout must be a finite positive number or None, got {value!r}")
+    return float(value)
+
+
 def instance_label(component: Any) -> str:
     """Return a component's instance name, the leaf of its path: its ``name``, else its class's name."""
     return str(component.name or type(component).__name__)
@@ -79,7 +90,7 @@ class TickEngine:
         peer_inputs: Iterable[Component] = (),
         connections: Iterable[tuple] | None = None,
         recorder: Recorder | None = None,
-        exchange_timeout: float = 2.0,
+        exchange_timeout: float | None = 2.0,
         physics_substeps: int = 1,
         num_envs: int | None = None,
     ) -> None:
@@ -95,7 +106,7 @@ class TickEngine:
         self.peer_inputs = list(peer_inputs)
         self.connections = list(connections or ())
         self.recorder = recorder
-        self.exchange_timeout = exchange_timeout
+        self.exchange_timeout: float | None = _check_exchange_timeout(exchange_timeout)
         self.physics_substeps = int(physics_substeps)
         phys_envs = getattr(physics, "num_envs", None)
         raw_envs = (1 if phys_envs is None else phys_envs) if num_envs is None else num_envs

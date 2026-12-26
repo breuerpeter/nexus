@@ -829,3 +829,74 @@ def test_offboard_ports_matches_hil_bind_ip_and_narrows_peer_host_on_hil_attach(
     lo_entry = loopback.ports()["offboard"]
     assert lo_entry["host"] == "127.0.0.1"
     assert lo_entry["peer_host"] == "127.0.0.1"
+
+
+def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_death(monkeypatch, warp_cpu):
+    """``exchange_timeout=None`` sends ``HIL_SENSOR`` once per tick while paused and wakes promptly on ``sim.stop()`` or peer exit."""
+    import threading
+    import time
+
+    from nexus_uav._src.api.sim import Sim
+    from nexus_uav._src.core.clock import Clock
+    from nexus_uav._src.core.loop import Loop
+
+    pose0 = ((0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    class _PausePlant(_Plant):
+        def reset(self):
+            return {}
+
+        def stages(self):
+            return [
+                *(Stage(n, "device", lambda tick: None) for n in ("clear", "step")),
+                Stage("state", "device", lambda tick: self.body.write([pose0]), writes=(self.body,)),
+            ]
+
+    class _PauseLink(_Link):
+        def __init__(self):
+            super().__init__(armed=True)
+            self.port, self.paused, self.release, self.timeouts = object(), threading.Event(), threading.Event(), []
+
+        def recv_match(self, **kw):
+            self.timeouts.append(kw.get("timeout"))
+            if len(self.sent["HIL_SENSOR"]) == 2:
+                self.paused.set()
+                if not self.release.wait(timeout=kw.get("timeout") or 0.05):
+                    return None
+            return super().recv_match(**kw)
+
+    def _make_sim(pause_link: _PauseLink, peer=None) -> Sim:
+        monkeypatch.setattr(ctrl.mavutil, "mavlink_connection", lambda conn, **kw: pause_link)
+        return Sim._from_loop(Loop(clock=Clock(0.004), physics=_PausePlant(), sensors=[], controllers=[ctrl.Px4MavlinkController()], peers=[peer] if peer else (), exchange_timeout=None))  # fmt: skip
+
+    def _paused_step(trigger, *, peer=None):
+        link = _PauseLink()
+        with _make_sim(link, peer=peer) as sim:
+            assert sim.step() is True
+            t = threading.Thread(target=lambda: link.paused.wait(timeout=2.0) and trigger(sim, link))
+            t.start()
+            t0 = time.monotonic()
+            try:
+                res = sim.step()
+                return res, time.monotonic() - t0, link, sim.step() if res else False
+            finally:
+                t.join(timeout=2.0)
+
+    # 1. Delayed reply across two or more poll slices sends HIL_SENSOR once and resumes lockstep cleanly.
+    res1, _, link1, resumed = _paused_step(lambda _s, lnk: (time.sleep(0.35), lnk.release.set()))
+    assert res1 is True and resumed is True and len(link1.sent["HIL_SENSOR"]) == 3
+    assert sum(t == ctrl._EXCHANGE_POLL_S for t in link1.timeouts) >= 2
+
+    # 2. sim.stop() from another thread and 3. managed peer exit both wake promptly (< 1 s) without extra HIL_SENSOR.
+    res2, elapsed2, link2, _ = _paused_step(lambda s, _lnk: s.stop())
+    assert res2 is False and elapsed2 < 1.0 and len(link2.sent["HIL_SENSOR"]) == 2
+    state = {"up": True, "stopped": 0}
+    peer3 = types.SimpleNamespace(
+        name="px4_sitl",
+        alive=lambda: state["up"] and state["stopped"] == 0,
+        stop=lambda: state.__setitem__("stopped", state["stopped"] + 1),
+    )
+    t0 = time.monotonic()
+    with pytest.raises(RunError, match="px4_sitl exited mid-run"):
+        _paused_step(lambda _s, _lnk: state.__setitem__("up", False), peer=peer3)
+    assert time.monotonic() - t0 < 1.0 and state["stopped"] == 1

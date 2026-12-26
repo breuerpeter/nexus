@@ -436,6 +436,7 @@ def build_from_launch(
                 debug=launch.output.debug,
                 sink=sink,
                 preroll_timeout=preroll_timeout,
+                exchange_timeout=launch.runtime.exchange_timeout,
                 max_steps=launch.runtime.max_steps,
                 # The viewer's Settings tab shows the tested-config receipt, "every input that affects the
                 # simulation" per config.receipt, so a recording says what produced it.

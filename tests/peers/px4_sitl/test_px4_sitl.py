@@ -1656,3 +1656,69 @@ def test_public_replay_isolates_log_selected_commit_from_shared_ccache(daemon, t
     trusted_build = next(kw for kind, kw in daemon if kind == "create")
     assert trusted_build["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
     assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_build["mounts"]
+
+
+def test_ptrace_opt_in_adds_debug_caps_only_to_runtime_container(daemon, tree, tmp_path, monkeypatch):
+    """``NEXUS_PX4_PTRACE`` and ``ptrace=True`` add ``SYS_PTRACE`` and ``seccomp=unconfined`` only on runtime containers."""
+    for env_val, flag, want in (
+        *((v, None, False) for v in (None, "0", "false")),
+        *((v, None, True) for v in ("1", "true", "yes", "TRUE")),
+        ("1", False, False),
+        (None, True, True),
+    ):
+        daemon.clear()
+        monkeypatch.delenv("NEXUS_PX4_PTRACE", raising=False) if env_val is None else monkeypatch.setenv("NEXUS_PX4_PTRACE", env_val)  # fmt: skip
+        _peer(tree, tmp_path, **({} if flag is None else {"ptrace": flag})).start()
+        build_kw = next(kw for kind, kw in daemon if kind == "create")
+        launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+        assert "cap_add" not in build_kw and "security_opt" not in build_kw
+        if want:
+            assert launch["cap_add"] == ["SYS_PTRACE"] and launch["security_opt"] == ["seccomp=unconfined"]
+        else:
+            assert "cap_add" not in launch and "security_opt" not in launch
+
+
+def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path):
+    """Docker ``Px4Sitl.exec_command`` and ``px4_command`` normalize applets, check inputs, and surface errors."""
+    import time
+    import types
+
+    from nexus_uav.px4 import px4_command
+
+    peer = _peer(tree, tmp_path, instance=2)
+    with pytest.raises(RuntimeError, match="not running"):
+        peer.exec_command("listener vehicle_local_position -n 1")
+    peer.start()
+    calls: list[tuple[list[str], str | None]] = []
+    outcome: list[object] = [(0, b"x: 1.0\n")]
+
+    def fake_exec(cmd, *, workdir=None, **_kw):
+        calls.append((list(cmd), workdir))
+        return outcome[0]() if callable(outcome[0]) else outcome[0]
+
+    peer._container.exec_run = fake_exec  # type: ignore[union-attr]
+    bin_dir, workdir = tree / "build/px4_sitl_default/bin", str(tree / "build/px4_sitl_default/rootfs/2")
+    assert peer.exec_command("listener vehicle_local_position -n 1") == "x: 1.0\n"
+    assert calls[-1] == (
+        [str(bin_dir / "px4-listener"), "--instance", "2", "vehicle_local_position", "-n", "1"],
+        workdir,
+    )
+    sim = types.SimpleNamespace(_orch=types.SimpleNamespace(peers=[peer]))
+    assert px4_command(sim, ["px4-param", "show", "MPC_XY_VEL_MAX"]) == "x: 1.0\n"
+    assert calls[-1] == ([str(bin_dir / "px4-param"), "--instance", "2", "show", "MPC_XY_VEL_MAX"], workdir)
+    for bad in ("", "   ", [], "px4-", "../sh", "/bin/sh", "a/b", "bad..name"):
+        with pytest.raises(ValueError):
+            peer.exec_command(bad)
+    for bad_timeout in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout"):
+            peer.exec_command("ver all", timeout=bad_timeout)  # type: ignore[arg-type]
+    outcome[0] = (1, b"ERROR [param] unknown parameter\n")
+    with pytest.raises(RuntimeError, match=r"exit code 1.*unknown parameter"):
+        peer.exec_command("param show NO_SUCH")
+    outcome[0] = lambda: (time.sleep(0.5), (0, b"late"))[1]
+    with pytest.raises(TimeoutError, match="timed out"):
+        peer.exec_command("listener vehicle_local_position", timeout=0.05)
+    with pytest.raises(RuntimeError, match="Sim context"):
+        px4_command(types.SimpleNamespace(_orch=None), "ver all")
+    with pytest.raises(RuntimeError, match="PX4 SITL"):
+        px4_command(types.SimpleNamespace(_orch=types.SimpleNamespace(peers=[Px4Fake(instance=0)])), "ver all")

@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.diagnostics import diagnostics
 
-from .engine import ROLE_FOLDERS, TickEngine, instance_label
+from .engine import ROLE_FOLDERS, TickEngine, _check_exchange_timeout, instance_label
 from .errors import RunError
 from .interrupts import hold_interrupts, stop_signals
 from .locks import PushPortClaim, try_claim_push_port
@@ -133,7 +133,7 @@ class SessionRunner:
     connections = _EngineAttr("connections", list)
     signals = _EngineAttr("signals")
     recorder = _EngineAttr("recorder")
-    exchange_timeout = _EngineAttr("exchange_timeout")
+    exchange_timeout = _EngineAttr("exchange_timeout", _check_exchange_timeout)
     physics_substeps = _EngineAttr("physics_substeps", int)
 
     def __init__(
@@ -158,7 +158,7 @@ class SessionRunner:
         recorder: Recorder | None = None,
         on_tick: Callable[[newton.State, float, int], None] | None = None,
         preroll_timeout: float = 2.0,
-        exchange_timeout: float = 2.0,
+        exchange_timeout: float | None = 2.0,
         max_steps: int | None = None,
         physics_substeps: int = 1,
         num_envs: int | None = None,
@@ -513,10 +513,14 @@ class SessionRunner:
     def stop(self) -> None:
         """Cooperatively end the steady loop; checked at the top of each tick.
 
-        ``Sim`` sets this to tear a run down: its lifecycle verb. Takes effect within one ``exchange_timeout``, since the loop might be
-        waiting in ``controller.exchange``.
+        ``Sim`` sets this to tear a run down: its lifecycle verb. Takes effect within one poll slice,
+        since the loop might be waiting in ``controller.exchange``.
         """
         self._stop = True
+
+    def _should_cancel_wait(self) -> bool:
+        """Return whether a blocking host stage should cancel its wait because the run stopped or a peer exited."""
+        return self._stop or any(not peer.alive() for peer in self.peers)
 
     def _ticks(self):
         """The single execution path, as a generator that yields once per control tick, driving both
@@ -541,6 +545,7 @@ class SessionRunner:
         try:
             # Inside the try from the first line: peers started at build must still stop in finally.
             tick = self.engine.build(on_new_path=self.add_loggable)
+            tick.should_stop = self._should_cancel_wait
             logger.info(self.engine.plan_summary())
             components = self.components()
             waiting = [c for c in components if not c.attached]
@@ -1338,15 +1343,17 @@ class SessionRunner:
                     )
                     if not outcome.answered and not prerolling:
                         count -= 1  # the lost tick didn't advance the sim
+                        if self._stop:
+                            break
                         if self.peers:
                             self._check_peers_alive(confirm=True)
                         owner = _label(outcome.unanswered_owner)
                         stage_name = (
                             outcome.unanswered_stage.name if outcome.unanswered_stage is not None else "<unknown>"
                         )
+                        within = f" within {tick.timeout}s" if tick.timeout is not None else ""
                         raise RunError(
-                            f"{owner} lost its peer: no answer in its {stage_name} stage within "
-                            f"{tick.timeout}s{self._peer_report()}"
+                            f"{owner} lost its peer: no answer in its {stage_name} stage{within}{self._peer_report()}"
                         )
                     self._flush_block(outcome.drained_block)
                 except BaseException:
@@ -1679,14 +1686,21 @@ class SessionRunner:
         its ``finally``, RTF stamp + logs/controller/peers teardown. A run that never stepped runs the
         same single ``ExitStack`` teardown path. Idempotent once the run has ended or closed.
         """
-        if self._ticks_iter is not None:
-            self._suppress_sink_errors = suppress_sink_errors
+        if (it := self._ticks_iter) is not None:
+            if getattr(it, "gi_running", False):
+                self._stop = True
+                return
+            self._suppress_sink_errors, busy = suppress_sink_errors, False
             try:
-                self._ticks_iter.close()  # GeneratorExit → the loop's finally, RTF, + _ticks' finally, close
+                it.close()  # GeneratorExit → the loop's finally, RTF, + _ticks' finally, close
+            except ValueError as exc:
+                if "generator already executing" not in str(exc):
+                    raise
+                busy, self._stop = True, True
             finally:
                 self._suppress_sink_errors = False
-                self._ticks_iter = None
-                self._ended = True
+                if not busy:
+                    self._ticks_iter, self._ended = None, True
         elif not self._ended:
             self._ended = True  # torn down: a later close() or step() is a no-op
             self._teardown(suppress_errors=suppress_sink_errors)

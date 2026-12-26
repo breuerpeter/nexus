@@ -985,3 +985,42 @@ def test_migrate_store_layout_blocks_symlinks_and_prepare_work_dir_honors_clean(
         and not (work_clean / "fs/parameters.bson").exists()
         and not any("migrated" in r.getMessage() for r in caplog.records)
     )
+
+
+def test_native_exec_command_invokes_built_applet_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Native ``Px4Sitl.exec_command`` runs the built ``px4-<applet>`` binary in the store workdir and maps errors."""
+    _forbid_docker(monkeypatch)
+    monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    sleeper = f"#!{sys.executable}\nimport signal, time; signal.signal(signal.SIGTERM, lambda *_: exit(0)); time.sleep(30)\n"  # fmt: skip
+    tree = _make_fake_tree(tmp_path / "px4", script=sleeper)
+    peer = _peer(tree, tmp_path / "run", instance=2)
+    with pytest.raises(RuntimeError, match="not running"):
+        peer.exec_command("commander status")
+    peer.start()
+    try:
+        recorded: list[tuple[list[str], dict[str, object]]] = []
+        build_dir, work = (tree / "build/px4_sitl_default").resolve(), (tmp_path / "cache/px4_sitl/store/astro_max/2").resolve()  # fmt: skip
+        monkeypatch.setattr(runner.subprocess, "run", lambda c, **k: (recorded.append((list(c), dict(k))), subprocess.CompletedProcess(c, 0, "ok\n", ""))[1])  # fmt: skip
+        assert peer.exec_command("commander status", timeout=5.0) == "ok\n"
+        assert recorded[-1] == (
+            [str(build_dir / "bin/px4-commander"), "--instance", "2", "status"],
+            {"cwd": work, "timeout": 5.0, "capture_output": True, "text": True, "check": False},
+        )
+        monkeypatch.setattr(runner.subprocess, "run", lambda c, **k: subprocess.CompletedProcess(c, 1, "", "PX4 server not running\n"))  # fmt: skip
+        with pytest.raises(RuntimeError, match=r"exit code 1.*PX4 server not running"):
+            peer.exec_command(["px4-listener", "vehicle_local_position", "-n", "1"])
+        monkeypatch.setattr(
+            runner.subprocess, "run", lambda c, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(c, 0.05))
+        )
+        with pytest.raises(TimeoutError, match="timed out"):
+            peer.exec_command("listener vehicle_local_position", timeout=0.05)
+        monkeypatch.setattr(runner.subprocess, "run", lambda c, **k: (_ for _ in ()).throw(FileNotFoundError("no bin")))
+        with pytest.raises(RuntimeError, match="px4-bogus"):
+            peer.exec_command("bogus")
+    finally:
+        peer.stop()
+    with pytest.raises(RuntimeError, match="not running"):
+        peer.exec_command("commander status")

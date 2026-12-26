@@ -41,6 +41,11 @@ from nexus_uav.px4 import MissionItem, Plan, read_plan
 
 ::: nexus_uav.px4.Px4Fake
 
+`px4_command` runs PX4 shell applets such as `listener`, `param`, `commander`, `perf`, `uorb`, and
+`ver` against a running `Px4Sitl` daemon on either backend.
+
+::: nexus_uav.px4.px4_command
+
 `replay` flies PX4 on the inputs a real flight's ULog holds, see [Replaying a flight](../../guide/replaying-a-flight.md).
 
 ::: nexus_uav.px4.replay
