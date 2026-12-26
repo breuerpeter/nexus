@@ -79,8 +79,11 @@ def test_a_hard_kill_loses_at_most_one_block(tmp_path):
     assert rows(flight.rrd, POSITION, allow_partial_frame=True) >= 40
 
 
-def _frame_bounds(raw: bytes) -> list[tuple[int, int, int, int]]:
-    """Return ``(start, kind, length, end)`` for every frame in a closed ``.rrd`` file."""
+def _staged_recording(tmp_path: Path) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+    """Fly one staged run and return its ``.rrd`` bytes plus ``(start, kind, length, end)`` per frame."""
+    orch, rrd = _flight.build(tmp_path, staging=8)
+    _fly(orch, TICKS)
+    raw = Path(rrd).read_bytes()
     frames: list[tuple[int, int, int, int]] = []
     pos = 12
     while pos + 16 <= len(raw):
@@ -90,7 +93,7 @@ def _frame_bounds(raw: bytes) -> list[tuple[int, int, int, int]]:
         pos = end
         if kind == 0:
             break
-    return frames
+    return raw, frames
 
 
 def test_a_recording_cut_mid_frame_still_reads_every_whole_frame_before_the_cut(tmp_path):
@@ -101,12 +104,8 @@ def test_a_recording_cut_mid_frame_still_reads_every_whole_frame_before_the_cut(
     cuts with `exceeds file size`, while trimming a partial trailing frame reads at least 40 rows for
     every cut without modifying the file on disk.
     """
-    orch, rrd = _flight.build(tmp_path, staging=8)
-    _fly(orch, TICKS)
-    raw = Path(rrd).read_bytes()
-    frames = _frame_bounds(raw)
+    raw, frames = _staged_recording(tmp_path)
     cut = tmp_path / "cut.rrd"
-
     data_frames = [f for f in frames if f[1] != 0]
 
     def _rows_at_end(frame: tuple[int, int, int, int]) -> int:
@@ -140,8 +139,7 @@ def test_a_recording_cut_mid_frame_still_reads_every_whole_frame_before_the_cut(
     ordered_cuts = sorted(c for c in cuts if at_40_end <= c <= len(raw))
     assert len(ordered_cuts) >= 50
 
-    mid_payload_checked = 0
-    prev_rows = 40
+    mid_payload_checked, prev_rows = 0, 40
     for offset in ordered_cuts:
         blob = raw[:offset]
         cut.write_bytes(blob)
@@ -158,13 +156,11 @@ def test_a_recording_cut_mid_frame_still_reads_every_whole_frame_before_the_cut(
 
 
 def test_a_corrupt_recording_still_fails_when_allowing_a_partial_trailing_frame(tmp_path):
-    """Trimming a partial trailing frame never hides header, footer, or mid-file corruption."""
-    orch, rrd = _flight.build(tmp_path, staging=8)
-    _fly(orch, TICKS)
-    raw = Path(rrd).read_bytes()
-    frames = _frame_bounds(raw)
+    """Trimming a partial trailing frame rejects detectable header, footer, and mid-file corruption."""
+    raw, frames = _staged_recording(tmp_path)
     no_footer = raw[: frames[-1][0]]
     mid_start, _, mid_len, _ = next(f for f in frames if f[1] == 2 and f[2] >= 40)
+    after_40_start, _, after_40_len, _ = next(f for f in frames[-12:-2] if f[1] == 2)
     tail_start, _, tail_len, _ = frames[-2]
     tail_cut = tail_start + 16 + tail_len // 2
     flipped_mid = (
@@ -173,20 +169,28 @@ def test_a_corrupt_recording_still_fails_when_allowing_a_partial_trailing_frame(
         + no_footer[mid_start + 40 : tail_cut]
     )
 
-    def _with_mid_header(kind: int, length: int) -> bytes:
-        return no_footer[:mid_start] + struct.pack("<QQ", kind, length) + no_footer[mid_start + 16 :]
+    def _patch(buf: bytes, pos: int, kind: int, length: int) -> bytes:
+        return buf[:pos] + struct.pack("<QQ", kind, length) + buf[pos + 16 :]
+
+    bad_after_40 = _patch(no_footer, after_40_start, 2, after_40_len ^ (1 << 20))
+    bad = tmp_path / "corrupt.rrd"
+    bad.write_bytes(no_footer[:after_40_start])
+    assert rows(str(bad), POSITION) >= 40
+    assert _flight._whole_frame_end(_patch(raw, after_40_start, 2, after_40_len ^ (1 << 20))) is None
 
     corrupt_cases: list[tuple[str, bytes, type[Exception], str]] = [
         ("bad_magic", b"NOPE" + raw[4:], RuntimeError, "Not an RRD"),
         ("short_header", raw[:5], RuntimeError, "too small"),
         ("bad_options", raw[:10] + b"\x01\x00" + raw[12:], RuntimeError, "Reserved"),
-        ("bad_mid_kind", _with_mid_header(99, mid_len), RuntimeError, "unknown MessageHeader kind"),
-        ("oversized_mid_len", _with_mid_header(2, (16 << 30) + 1), RuntimeError, "maximum"),
+        ("bad_mid_kind", _patch(no_footer, mid_start, 99, mid_len), RuntimeError, "unknown MessageHeader kind"),
+        ("oversized_mid_len", _patch(no_footer, mid_start, 2, (16 << 30) + 1), RuntimeError, "maximum"),
+        ("in_range_mid_len_after_40", bad_after_40, RuntimeError, "exceeds file size"),
+        ("in_range_mid_len_partial_payload", bad_after_40[:tail_cut], RuntimeError, "exceeds file size"),
+        ("in_range_mid_len_partial_header", bad_after_40[: tail_start + 5], RuntimeError, "exceeds file size"),
         ("bad_mid_payload_with_partial_tail", flipped_mid, RuntimeError, "Codec error|Protobuf"),
         ("bad_footer_checksum", raw[:-13] + bytes([raw[-13] ^ 0xFF]) + raw[-12:], RuntimeError, "CRC"),
         ("cut_before_first_store", raw[: frames[0][0] + 20], ValueError, "No recording store"),
     ]
-    bad = tmp_path / "corrupt.rrd"
     for name, blob, exc_type, pattern in corrupt_cases:
         bad.write_bytes(blob)
         with pytest.raises(exc_type, match=pattern):
