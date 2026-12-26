@@ -1,0 +1,258 @@
+"""Forest canopy avoidance environment on standalone Newton with batched Warp depth sensing."""
+
+from __future__ import annotations
+
+import isaaclab.sim as sim_utils
+import newton
+import numpy as np
+import torch
+import warp as wp
+from isaaclab.assets import AssetBaseCfg
+from isaaclab.utils.configclass import configclass
+from isaaclab_newton.physics.newton_manager import PhysicsEvent
+
+from nexus_uav import SimTime, WarpCameraSensor
+from nexus_uav.examples._lib.observation import OBS_DIM, POLICY_OBS_DIM
+
+from ..goto.goto_env import GoToEnv, GoToEnvCfg
+from ..goto.quadcopter_newton import QuadcopterSceneCfg
+from .contact_oracle import ContactOracle, sample_forest_layout
+
+
+def _clean(t: torch.Tensor) -> torch.Tensor:
+    return torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _spawn_forest_cylinders(prim_path: str, cfg: TreesSpawnerCfg, translation=None, orientation=None):
+    """Author ``cfg.num_trees`` template Universal Scene Description (USD) cylinders under ``prim_path``."""
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    stage = sim_utils.get_current_stage()
+    root = UsdGeom.Xform.Define(stage, prim_path)
+    for j in range(cfg.num_trees):
+        cyl = UsdGeom.Cylinder.Define(stage, f"{prim_path}/tree_{j}")
+        cyl.GetAxisAttr().Set("Z")
+        cyl.GetRadiusAttr().Set(0.25)
+        cyl.GetHeightAttr().Set(4.0)
+        cyl.AddTranslateOp().Set(Gf.Vec3d(3.0 + j, 0.0, 2.0))
+        UsdPhysics.CollisionAPI.Apply(cyl.GetPrim())
+    return root.GetPrim()
+
+
+@configclass
+class TreesSpawnerCfg(sim_utils.SpawnerCfg):
+    func = _spawn_forest_cylinders
+    num_trees: int = 10
+
+
+@configclass
+class ForestSceneCfg(QuadcopterSceneCfg):
+    forest: AssetBaseCfg = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/Forest", spawn=TreesSpawnerCfg())
+
+
+@configclass
+class ForestAvoidanceEnvCfg(GoToEnvCfg):
+    """Vehicle-agnostic forest canopy avoidance task configuration."""
+
+    episode_length_s: float = 15.0
+    scene: ForestSceneCfg = ForestSceneCfg(num_envs=1024, env_spacing=16.0)
+    num_trees: int = 10
+    x_range: tuple[float, float] = (2.0, 10.0)
+    y_range: tuple[float, float] = (-3.5, 3.5)
+    radius_range: tuple[float, float] = (0.15, 0.35)
+    height_range: tuple[float, float] = (4.0, 6.0)
+    min_spacing: float = 0.8
+    clear_radius: float = 1.5
+    forest_seed: int = 0
+    goal_bounds: tuple[tuple[float, float], ...] = ((11.5, 13.0), (-2.0, 2.0), (1.0, 2.2))
+    altitude_bounds: tuple[float, float] = (0.1, 4.0)
+    corridor_y_limit: float = 5.0
+    airframe_radius: float = 0.40
+    airframe_half_height: float = 0.15
+    collision_penalty: float = -10.0
+    clearance_margin_m: float = 0.6
+    clearance_reward_scale: float = -4.0
+    progress_reward_scale: float = 4.0
+    privileged_nearest_k: int = 4
+    use_depth_obs: bool = True
+    depth_width: int = 24
+    depth_height: int = 16
+    depth_max_range_m: float = 12.0
+    depth_cam_offset_x: float = 0.18
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.num_trees < 0 or self.privileged_nearest_k < 0:
+            raise ValueError("num_trees and privileged_nearest_k must be non-negative")
+        if self.use_depth_obs and (self.depth_width < 1 or self.depth_height < 1 or self.depth_max_range_m <= 0.0):
+            raise ValueError("depth_width, depth_height, and depth_max_range_m must be positive")
+        self.scene.forest.spawn.num_trees = self.num_trees
+        base_dim = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
+        self.observation_space = base_dim + (self.depth_height * self.depth_width if self.use_depth_obs else 0)
+        self.state_space = base_dim + 3 * self.privileged_nearest_k if self.privileged_nearest_k > 0 else 0
+
+
+class ForestAvoidanceEnv(GoToEnv):
+    """Forest canopy avoidance task with swept-volume collision termination and batched Warp depth."""
+
+    cfg: ForestAvoidanceEnvCfg
+
+    def _setup_scene(self) -> None:
+        super()._setup_scene()
+
+        def _visible_only(_payload=None) -> None:
+            builder, flag = self.sim.backend_manager.builder, int(newton.ShapeFlags.VISIBLE)
+            for idx, label in enumerate(builder.shape_label):
+                if "/Forest/tree_" in str(label):
+                    builder.shape_flags[idx] = flag
+
+        self.sim.backend_manager.register_callback(_visible_only, PhysicsEvent.MODEL_INIT, wrap_weak_ref=False)
+
+    def __init__(self, cfg: ForestAvoidanceEnvCfg, render_mode: str | None = None, **kwargs):
+        super().__init__(cfg, render_mode, **kwargs)
+        n, dev = self.num_envs, self.device
+        for key in ("progress", "clearance", "collision"):
+            self._episode_sums[key] = torch.zeros(n, device=dev)
+        self._tree_shape_indices = self._find_tree_shape_indices()
+        s_xy = cfg.scene.robot.init_state.pos[:2]
+        g_xy = (0.5 * sum(cfg.goal_bounds[0]), 0.5 * sum(cfg.goal_bounds[1]))
+        zones = ((s_xy[0], s_xy[1], cfg.clear_radius), (g_xy[0], g_xy[1], cfg.clear_radius))
+        gen = torch.Generator().manual_seed(int(cfg.forest_seed))
+        centers, radii, heights = sample_forest_layout(
+            n, cfg.num_trees, cfg.x_range, cfg.y_range, cfg.radius_range, cfg.height_range,
+            min_spacing=cfg.min_spacing, clear_zones=zones, generator=gen, device=dev,
+        )  # fmt: skip
+        self._oracle = ContactOracle(centers, radii, heights, cfg.airframe_radius, cfg.airframe_half_height)
+        self._depth_cam: WarpCameraSensor | None = None
+        self._depth_torch: torch.Tensor | None = None
+        self._render_tick = 0
+        self.set_forest_layout(centers, radii, heights)
+        self._prev_pos_local = self._local_pos().clone()
+        self._last_clearance = torch.full((n,), float("inf"), device=dev)
+        self._last_collision = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._min_clearance = torch.full((n,), float("inf"), device=dev)
+        if cfg.use_depth_obs:
+            self._depth_cam, self._depth_torch = self._build_depth_camera()
+
+    def _find_tree_shape_indices(self) -> np.ndarray:
+        model, m = self._backend.model, self.cfg.num_trees
+        table = np.full((self.num_envs, m), -1, dtype=np.int64)
+        for si, (label, world) in enumerate(zip(model.shape_label, model.shape_world.numpy(), strict=True)):
+            if "/Forest/tree_" in str(label):
+                ti = int(str(label).rsplit("/Forest/tree_", 1)[1].split("/", 1)[0])
+                if 0 <= int(world) < self.num_envs and 0 <= ti < m:
+                    table[int(world), ti] = si
+        if m > 0 and (table < 0).any():
+            raise RuntimeError("Failed to locate all forest tree cylinder shapes in the Newton model")
+        return table
+
+    def _build_depth_camera(self) -> tuple[WarpCameraSensor, torch.Tensor]:
+        from pxr import Gf, Usd, UsdGeom
+
+        model = self._backend.model
+        base = str(model.body_label[int(self._chain.bases.numpy()[0])])
+        parent = "/Robot/" + base.split("/Robot/", 1)[1] if "/Robot/" in base else base
+        cam_path, stage = f"{parent}/DepthCam", Usd.Stage.CreateInMemory()
+        UsdGeom.Xform.Define(stage, parent)
+        prim = UsdGeom.Camera.Define(stage, cam_path)
+        prim.GetFocalLengthAttr().Set(18.0)
+        prim.GetHorizontalApertureAttr().Set(36.0)
+        # Forward Right Down (FRD) uses thrust_sign < 0 (up is -Z, right is +Y); Forward Left Up (FLU) flips both.
+        s = 1.0 if self.cfg.thrust_sign < 0.0 else -1.0
+        prim.AddTransformOp().Set(Gf.Matrix4d(0, s, 0, 0, 0, 0, -s, 0, -1, 0, 0, 0, self.cfg.depth_cam_offset_x, 0, 0, 1))  # fmt: skip
+        cam = WarpCameraSensor(
+            model, cam_path, stage=stage, num_envs=self.num_envs, width=self.cfg.depth_width,
+            height=self.cfg.depth_height, rate=0.0, backend="warp",
+            device_output=True, output_color=False, output_depth=True,
+        )  # fmt: skip
+        assert cam.out_depth is not None
+        cam.out_depth.buffer = wp.zeros(cam.out_depth.shape, dtype=cam.out_depth.type, device=model.device)
+        return cam, wp.to_torch(cam.out_depth.buffer)
+
+    def set_forest_layout(self, centers_xy: torch.Tensor, radii: torch.Tensor, heights: torch.Tensor) -> None:
+        """Update both :class:`ContactOracle` and Newton cylinder shapes to match a per-environment layout."""
+        self._oracle.update(centers_xy, radii, heights)
+        if self.cfg.num_trees == 0:
+            return
+        model, origins = self._backend.model, self.scene.env_origins.cpu().numpy()
+        c_np, r_np = self._oracle.centers_xy.cpu().numpy(), self._oracle.radii.cpu().numpy()
+        half_h, idx = 0.5 * self._oracle.heights.cpu().numpy(), self._tree_shape_indices.ravel()
+        xfs, scs = model.shape_transform.numpy().copy(), model.shape_scale.numpy().copy()
+        xfs[idx, :3] = (origins[:, None, :] + np.concatenate([c_np, half_h[..., None]], axis=-1)).reshape(-1, 3)
+        xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
+        scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np.ravel(), half_h.ravel(), 0.0
+        model.shape_transform.assign(xfs)
+        model.shape_scale.assign(scs)
+        if self._depth_cam is not None:
+            self._depth_cam.on_reset()
+
+    def _local_pos(self) -> torch.Tensor:
+        return self._robot.data.root_pos_w.torch - self._terrain.env_origins
+
+    def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self._prev_pos_local.copy_(self._local_pos())
+        super()._pre_physics_step(actions)
+
+    def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
+        time_out = self.episode_length_buf >= self.max_episode_length - 1
+        d, pos = self._robot.data, self._local_pos()
+        clear = self._oracle.signed_clearance(pos)
+        self._last_clearance = clear
+        self._min_clearance = torch.where(torch.isfinite(clear), torch.minimum(self._min_clearance, clear), self._min_clearance)  # fmt: skip
+        self._last_collision = self._oracle.swept_collision(self._prev_pos_local, pos) | (clear <= 0.0)
+        lo_z, hi_z = self.cfg.altitude_bounds
+        oob = (pos[:, 2] < lo_z) | (pos[:, 2] > hi_z) | (pos[:, 1].abs() > self.cfg.corridor_y_limit)
+        states = (d.root_pos_w.torch, d.root_lin_vel_w.torch, d.root_ang_vel_w.torch, d.root_quat_w.torch)
+        diverged = torch.stack([~torch.isfinite(t).all(dim=1) for t in states]).any(dim=0)
+        return self._last_collision | oob | diverged, time_out
+
+    def _get_rewards(self) -> torch.Tensor:
+        base_rew = super()._get_rewards()
+        pos, goal = self._local_pos(), self._desired_pos_w - self._terrain.env_origins
+        prev_d, curr_d = torch.linalg.vector_norm(goal - self._prev_pos_local, dim=1), torch.linalg.vector_norm(goal - pos, dim=1)  # fmt: skip
+        progress = _clean((prev_d - curr_d).clamp(-1.0, 1.0) * self.cfg.progress_reward_scale)
+        m = self.cfg.clearance_margin_m
+        clear = torch.zeros_like(base_rew)
+        if m > 0.0:
+            clear = _clean(((m - self._last_clearance).clamp(0.0, m) / m).square() * self.cfg.clearance_reward_scale * self.step_dt)  # fmt: skip
+        coll = self._last_collision.float() * self.cfg.collision_penalty
+        self._episode_sums["progress"] += progress
+        self._episode_sums["clearance"] += clear
+        self._episode_sums["collision"] += coll
+        return _clean(base_rew + progress + clear + coll)
+
+    def _get_observations(self) -> dict[str, torch.Tensor]:
+        base = super()._get_observations()["policy"]
+        policy = base
+        if self._depth_cam is not None and self._depth_torch is not None:
+            self._render_tick += 1
+            t = SimTime(time_ns=self._render_tick * 1_000_000, step_index=self._render_tick)
+            self._depth_cam.sample(self._backend.state_0, t)
+            raw = self._depth_torch
+            norm = (raw / self.cfg.depth_max_range_m).clamp(0.0, 1.0)
+            depth = torch.where(torch.isfinite(raw) & (raw > 0.0), norm, torch.ones_like(raw))
+            policy = torch.cat([base, depth.reshape(self.num_envs, -1)], dim=-1)
+        out: dict[str, torch.Tensor] = {"policy": policy}
+        if self.cfg.privileged_nearest_k > 0:
+            near = self._oracle.nearest_obstacles(self._local_pos(), self.cfg.privileged_nearest_k)
+            out["critic"] = torch.cat([base, near.reshape(self.num_envs, -1)], dim=-1)
+        return out
+
+    def _reset_idx(self, env_ids) -> None:
+        ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
+        coll_count = int(torch.count_nonzero(self._last_collision[ids]).item())
+        finite_clear = self._min_clearance[ids][torch.isfinite(self._min_clearance[ids])]
+        super()._reset_idx(ids)
+        self.extras["log"]["Episode_Termination/collision"] = coll_count
+        if finite_clear.numel() > 0:
+            self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.mean().item())
+        goal = torch.empty((len(ids), 3), device=self.device)
+        for ax, rng in enumerate(self.cfg.goal_bounds):
+            goal[:, ax].uniform_(*rng)
+        self._desired_pos_w[ids] = goal + self._terrain.env_origins[ids]
+        self._prev_pos_local[ids] = self._local_pos()[ids]
+        self._last_collision[ids] = False
+        self._last_clearance[ids] = float("inf")
+        self._min_clearance[ids] = float("inf")
+        if self._depth_cam is not None:
+            self._depth_cam.on_reset(ids)
