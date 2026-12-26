@@ -21,7 +21,7 @@ from nexus_uav._src.build.launch import required_sensors
 from nexus_uav._src.core import Clock, Loop, logger
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
-from nexus_uav._src.vehicle.rotors import base_body_index, hover_joint_velocities, rotors
+from nexus_uav._src.vehicle.rotors import base_body_index, hover_joint_velocities, single_controller_rotors
 
 
 def build_pid_loop(
@@ -65,7 +65,7 @@ def build_pid_loop(
 
     if vehicle_usd is None:
         raise ValueError("vehicle_usd is required (resolve it via build.launch.resolve_scenario)")
-    declared_rotors = rotors(vehicle_usd)
+    declared_rotors = single_controller_rotors(vehicle_usd, consumer="PidController")
     physics_cfg = {**cfg["physics"], "spawn": {"pos": tuple(spawn), "attitude": "native"}}
     physics = NewtonPhysics(vehicle_usd=vehicle_usd, cfg={**cfg, "physics": physics_cfg})
     physics.set_base_index(base_body_index(physics.model, declared_rotors))

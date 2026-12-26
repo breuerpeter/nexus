@@ -36,7 +36,14 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, command_lines, quat_to_R, rotor_of, rotor_speeds
+from nexus_uav._src.vehicle.rotors import (
+    RPM_PER_RADS,
+    command_lines,
+    quat_to_R,
+    rotor_of,
+    rotor_speeds,
+    single_controller_rotors,
+)
 
 
 @dataclass(slots=True)
@@ -267,11 +274,11 @@ def _thrust_map(rotors) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 def build_rotor_mixer_from_model(model, rotors, rest_body_q) -> RotorMixer:
     """Build the :class:`RotorMixer` from a finalized model's rotors + each rotor's thrust map:
-    the airframe that configures the controller, ``B_inv``, and forward ``B``. ``rotors`` are the rotors the
-    vehicle declares in channel order, from :func:`nexus_uav._src.vehicle.rotors.rotors`, so the mixer's columns are the
-    controls' entries. ``rest_body_q`` is the settled rest pose ``(nbodies, 7)`` the allocation builds
-    from, since the rest-pose geometry is rigid.
+    the airframe that configures the controller, ``B_inv``, and forward ``B``. ``rotors`` are the rotors of one
+    controller, ordered by ascending channel so the mixer's columns match the controls entries. ``rest_body_q`` is
+    the settled rest pose ``(nbodies, 7)`` the allocation builds from, since the rest-pose geometry is rigid.
     """
+    rotors = single_controller_rotors(rotors, consumer="build_rotor_mixer_from_model")
     found = [rotor_of(model, rotor.body) for rotor in rotors]  # each rotor's dof, coord, body and airframe
     bodies, base = [body for _dof, _coord, body, _base in found], found[0][3]
     kf, omega_max, kappa, lines = _thrust_map(rotors)

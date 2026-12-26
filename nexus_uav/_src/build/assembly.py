@@ -30,7 +30,7 @@ from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage
-from nexus_uav._src.vehicle.rotors import base_body_index
+from nexus_uav._src.vehicle.rotors import NoRotor, base_body_index, single_controller_rotors
 
 
 @dataclass(slots=True)
@@ -116,6 +116,10 @@ def elements(
         getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or vehicle_usd.cfg["usd_path"]
     )
     data = read_stage(source)
+    try:
+        single_controller_rotors(data, consumer="elements")
+    except NoRotor:
+        pass
     run_seed = seed if seed is not None else getattr(physics, "cfg", {}).get("seed", 42)
     built = declared_elements(physics, data, components, instance, seedtree=SeedTree(run_seed))
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
