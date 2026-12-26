@@ -11,6 +11,7 @@ import hashlib
 import os
 import platform as platform_mod
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Generator, Mapping, Sequence
@@ -31,6 +32,12 @@ BACKEND_ENV = "NEXUS_PX4_BACKEND"
 BACKENDS: tuple[str, ...] = ("auto", "docker", "native")
 LOCK_DIR = Path("/tmp")
 LOCK_DIR_ENV = "NEXUS_PX4_LOCK_DIR"
+PERSISTED_STORE_FILES: tuple[str, ...] = (
+    "parameters.bson",
+    "parameters_backup.bson",
+    "dataman",
+    "dataman.backup",
+)
 
 
 def native_lock_dir() -> Path:
@@ -295,6 +302,82 @@ def resolve_log_path(work: Path, storage_root: str) -> Path:
     return cur / "log"
 
 
+def _is_regular_file(path: Path) -> bool:
+    """Return whether ``path`` is a regular file without following symlinks."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def migrate_store_layout(work: Path, storage_root: str) -> None:
+    """Migrate persisted PX4 state files between root and nested storage layouts.
+
+    Checks ``work`` and ``storage_root`` for symlink escapes before changing the filesystem, and acts
+    only on regular non-symlink files in :data:`PERSISTED_STORE_FILES`.
+
+    When ``storage_root`` resolves below ``work`` (such as ``"./fs"``), moves allowlisted legacy files
+    from the root of ``work`` into the target folder without overwriting existing targets. When
+    ``storage_root`` resolves to ``work`` itself (such as ``"."``), warns if ``work/fs`` holds
+    allowlisted files missing from the root without moving them back.
+
+    Args:
+        work: PX4 working store directory for one airframe and instance.
+        storage_root: Relative storage root inside ``work`` from PX4's ``CONFIG_BOARD_ROOT_PATH``.
+
+    Raises:
+        ValueError: ``work`` is a symlink or non-directory, or ``storage_root`` escapes ``work`` or
+            traverses a symlink or non-directory.
+    """
+    work_resolved = validate_work_dir(work)
+    target = resolve_log_path(work, storage_root).parent
+    if not work_resolved.exists():
+        return
+    if target == work_resolved:
+        fs_dir = work_resolved / "fs"
+        if fs_dir.is_symlink() or not fs_dir.is_dir():
+            return
+        ignored = [
+            name
+            for name in PERSISTED_STORE_FILES
+            if _is_regular_file(fs_dir / name) and not os.path.lexists(work_resolved / name)
+        ]
+        if ignored:
+            logger.warning(
+                f"PX4 storage root is '.' in {work_resolved}; persisted files under {fs_dir} "
+                f"will be ignored by this PX4 pin: {', '.join(ignored)}"
+            )
+        return
+
+    to_move: list[tuple[str, Path, Path]] = []
+    conflicts: list[str] = []
+    for name in PERSISTED_STORE_FILES:
+        src = work_resolved / name
+        if src.is_symlink():
+            logger.warning(f"skipping symlinked PX4 store entry {src} during layout migration")
+            continue
+        if not _is_regular_file(src):
+            continue
+        dst = target / name
+        if os.path.lexists(dst):
+            conflicts.append(name)
+        else:
+            to_move.append((name, src, dst))
+
+    if to_move:
+        target.mkdir(parents=True, exist_ok=True)
+        for _, src, dst in to_move:
+            src.rename(dst)
+        rel_target = target.relative_to(work_resolved).as_posix()
+        migrated = ", ".join(name for name, _, _ in to_move)
+        logger.info(f"migrated PX4 store files into {rel_target}/ in {work_resolved}: {migrated}")
+
+    for name in conflicts:
+        logger.warning(
+            f"leaving legacy PX4 store file {work_resolved / name} in place because {target / name} already exists"
+        )
+
+
 def prepare_work_dir(
     work: Path, *, log_dir: Path, storage_root: str, clean: bool, store_root: Path | None = None
 ) -> Path:
@@ -314,6 +397,8 @@ def prepare_work_dir(
     for entry in work.iterdir():
         if entry.is_symlink():
             entry.unlink()
+    if not clean:
+        migrate_store_layout(work, storage_root)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_link = resolve_log_path(work, storage_root)
     log_link.parent.mkdir(parents=True, exist_ok=True)
@@ -414,12 +499,14 @@ __all__ = [
     "BACKEND_ENV",
     "LOCK_DIR",
     "LOCK_DIR_ENV",
+    "PERSISTED_STORE_FILES",
     "Backend",
     "BackendMode",
     "NativePx4Process",
     "backend_mode",
     "build_native",
     "build_native_env",
+    "migrate_store_layout",
     "native_build_dir",
     "native_build_lock",
     "native_build_lock_path",

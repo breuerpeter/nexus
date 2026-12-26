@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -21,6 +22,7 @@ from nexus_uav._src.peers.px4_sitl.native import (
     BACKEND_ENV,
     NativePx4Process,
     build_native,
+    migrate_store_layout,
     native_build_dir,
     native_build_lock_path,
     native_lock_free,
@@ -854,3 +856,139 @@ def test_build_native_includes_stdout_and_stderr_on_configure_and_build_failures
         "ModuleNotFoundError: No module named 'lark'" in str(build_err.value),
         "ninja: build stopped: subcommand failed." in str(build_err.value),
     ) == (True, True, True, True), str(build_err.value)
+
+
+def test_migrate_store_layout_upgrades_persisted_files_preserves_overlays_and_warns_on_conflicts_or_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Layout migration moves allowlisted PX4 state files into ``fs/``, keeps overlays at root, and never clobbers."""
+    upgrade = tmp_path / "upgrade"
+    upgrade.mkdir()
+    persisted = {
+        "parameters.bson": b"params-v1",
+        "parameters_backup.bson": b"params-backup",
+        "dataman": b"mission-v1",
+        "dataman.backup": b"mission-backup",
+    }
+    overlays = {
+        "rcS": "#!/bin/sh\n",
+        "px4-rc.params": "param set A 1\n",
+        "px4-rc.mavlink": "#!/bin/sh\n",
+        "serial.post": "mavlink start\n",
+    }
+    for name, data in persisted.items():
+        (upgrade / name).write_bytes(data)
+    for name, text in overlays.items():
+        (upgrade / name).write_text(text)
+
+    with caplog.at_level(logging.INFO, logger="nexus"):
+        migrate_store_layout(upgrade, "./fs")
+    assert all(not (upgrade / n).exists() and (upgrade / "fs" / n).read_bytes() == d for n, d in persisted.items())
+    assert all((upgrade / n).read_text() == t and not (upgrade / "fs" / n).exists() for n, t in overlays.items())
+    info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(info_msgs) == 1 and all(n in info_msgs[0] for n in persisted)
+
+    # No-op upgrade with no persisted state avoids creating an empty fs/ folder.
+    noop = tmp_path / "noop"
+    noop.mkdir()
+    (noop / "rcS").write_text("#!/bin/sh\n")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nexus"):
+        migrate_store_layout(noop, "./fs")
+    assert not (noop / "fs").exists() and caplog.records == []
+
+    # Existing targets stay intact with a warning while non-conflicting legacy files still migrate.
+    conflict = tmp_path / "conflict"
+    (conflict / "fs").mkdir(parents=True)
+    (conflict / "parameters.bson").write_bytes(b"legacy-params")
+    (conflict / "dataman").write_bytes(b"legacy-mission")
+    (conflict / "fs/parameters.bson").write_bytes(b"current-params")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nexus"):
+        migrate_store_layout(conflict, "./fs")
+    assert (conflict / "fs/parameters.bson").read_bytes() == b"current-params"
+    assert (conflict / "parameters.bson").read_bytes() == b"legacy-params"
+    assert not (conflict / "dataman").exists() and (conflict / "fs/dataman").read_bytes() == b"legacy-mission"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "parameters.bson" in warnings[0]
+
+    # Falling back to "." warns when fs/ holds persisted files missing from root without moving them back.
+    fallback = tmp_path / "fallback"
+    (fallback / "fs").mkdir(parents=True)
+    (fallback / "fs/parameters.bson").write_bytes(b"newer-params")
+    (fallback / "fs/dataman").write_bytes(b"newer-mission")
+    (fallback / "dataman").write_bytes(b"root-mission")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        migrate_store_layout(fallback, ".")
+    assert not (fallback / "parameters.bson").exists()
+    assert (fallback / "fs/parameters.bson").read_bytes() == b"newer-params"
+    assert (fallback / "dataman").read_bytes() == b"root-mission"
+    fb_warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(fb_warnings) == 1 and "parameters.bson" in fb_warnings[0] and "dataman" not in fb_warnings[0]
+
+
+def test_migrate_store_layout_blocks_symlinks_and_prepare_work_dir_honors_clean(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Migration never follows or moves symlinks, and ``prepare_work_dir`` migrates only when ``clean=False``."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.bson"
+    secret.write_bytes(b"outside-secret")
+
+    # Migration skips a symlinked legacy source without creating fs/.
+    sym_src = tmp_path / "sym_src"
+    sym_src.mkdir()
+    (sym_src / "parameters.bson").symlink_to(secret)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        migrate_store_layout(sym_src, "./fs")
+    assert not (sym_src / "fs").exists() and secret.read_bytes() == b"outside-secret"
+    assert any("parameters.bson" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    # Migration leaves a dangling target symlink intact and never follows it.
+    sym_dst = tmp_path / "sym_dst"
+    (sym_dst / "fs").mkdir(parents=True)
+    dangling = outside / "never_created.bson"
+    (sym_dst / "fs/parameters.bson").symlink_to(dangling)
+    (sym_dst / "parameters.bson").write_bytes(b"legacy")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        migrate_store_layout(sym_dst, "./fs")
+    assert (sym_dst / "fs/parameters.bson").is_symlink() and not dangling.exists()
+    assert (sym_dst / "parameters.bson").read_bytes() == b"legacy"
+    assert any("parameters.bson" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    # Symlinked fs/ fails on upgrade and stays untouched on fallback.
+    sym_fs = tmp_path / "sym_fs"
+    sym_fs.mkdir()
+    (outside / "parameters.bson").write_bytes(b"outside-params")
+    (sym_fs / "fs").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        migrate_store_layout(sym_fs, "./fs")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        migrate_store_layout(sym_fs, ".")
+    assert caplog.records == []
+
+    # prepare_work_dir migrates when clean=False and skips migration when clean=True.
+    work_keep = tmp_path / "work_keep"
+    work_keep.mkdir()
+    (work_keep / "parameters.bson").write_bytes(b"keep-params")
+    (work_keep / "rcS").write_text("#!/bin/sh\n")
+    prepare_work_dir(work_keep, log_dir=tmp_path / "log_keep", storage_root="./fs", clean=False)
+    assert (
+        not (work_keep / "parameters.bson").exists()
+        and (work_keep / "fs/parameters.bson").read_bytes() == b"keep-params"
+    )
+    assert (work_keep / "rcS").read_text() == "#!/bin/sh\n"
+
+    work_clean = tmp_path / "work_clean"
+    work_clean.mkdir()
+    (work_clean / "parameters.bson").write_bytes(b"wipe-me")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="nexus"):
+        prepare_work_dir(work_clean, log_dir=tmp_path / "log_clean", storage_root="./fs", clean=True)
+    assert not (work_clean / "parameters.bson").exists() and not (work_clean / "fs/parameters.bson").exists()
+    assert not any("migrated" in r.getMessage() for r in caplog.records)
