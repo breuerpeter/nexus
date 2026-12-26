@@ -194,6 +194,13 @@ class RotorPropulsion(Component):
                     "use Sim or compose AirframeDrag separately"
                 )
             declared = tuple(rotors(data))
+            rotor_controllers = {r.controller for r in declared}
+            if len(rotor_controllers) > 1:
+                named = sorted(c or "<unconnected>" for c in rotor_controllers)
+                raise ValueError(
+                    f"RotorPropulsion does not support rotors driven by multiple controllers ({named}); "
+                    "use per-rotor Esc and Motor components"
+                )
             for r in declared:
                 voltage_targets = data.connections.get(r.body, {}).get("voltage", ())
                 if any(target != r.body for target in voltage_targets):
@@ -202,6 +209,12 @@ class RotorPropulsion(Component):
                         f"({voltage_targets}); use per-rotor Esc and Motor components"
                     )
 
+        explicit_controllers = sorted({r.controller for r in declared if r.controller is not None})
+        if len(explicit_controllers) > 1:
+            raise ValueError(
+                f"RotorPropulsion does not support rotors driven by multiple controllers ({explicit_controllers}); "
+                "use per-rotor Esc and Motor components"
+            )
         channels = [int(r.channel) for r in declared]
         if len(set(channels)) != len(channels):
             raise ValueError(f"RotorPropulsion rotor channels must be unique, got {channels}")
