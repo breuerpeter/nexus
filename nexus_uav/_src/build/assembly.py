@@ -30,7 +30,7 @@ from nexus_uav._src.core.peer_inputs import PeerInputs
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage
-from nexus_uav._src.vehicle.rotors import base_body_index
+from nexus_uav._src.vehicle.rotors import NoRotor, base_body_index, single_controller_rotors
 
 
 @dataclass(slots=True)
@@ -116,6 +116,10 @@ def elements(
         getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or vehicle_usd.cfg["usd_path"]
     )
     data = read_stage(source)
+    try:
+        single_controller_rotors(data, consumer="elements")
+    except NoRotor:
+        pass
     run_seed = seed if seed is not None else getattr(physics, "cfg", {}).get("seed", 42)
     built = declared_elements(physics, data, components, instance, seedtree=SeedTree(run_seed))
     lists = [[component for spec, component in built if spec.role == role] for role in ELEMENT_ROLES]
@@ -548,6 +552,31 @@ def build_loop(
         if wiring is not None
         else resolve_wiring(a, prims=prims_map, peer_inputs=peer_inputs, connections=connections, physics=physics)
     )
+    wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
+    cmd_ids = {id(c) for c in a.commands if _reads(c, "controls")}
+    if (cmd_ids - wired_controls) and (stage_data is not None or vehicle_usd is not None):
+        data = (
+            stage_data
+            if stage_data is not None
+            else read_stage(
+                getattr(vehicle_usd, "stage_data", None)
+                or getattr(vehicle_usd, "stage", None)
+                or vehicle_usd.cfg["usd_path"]
+            )
+        )
+        authored_controllers = sorted(
+            {
+                target
+                for prim, comps in a.prims.items()
+                if any(id(c) in cmd_ids for c in comps)
+                for target in data.connections.get(prim, {}).get("controls", ())
+            }
+        )
+        if len(authored_controllers) > 1:
+            raise ValueError(
+                f"build_loop does not support rotors driven by multiple controllers ({authored_controllers}); "
+                "fly the vehicle through Sim with its declared controllers"
+            )
     active_sink = a.sink
     owned_sink = False
     if active_sink is None and rerun:
