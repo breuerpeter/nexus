@@ -863,6 +863,7 @@ def test_warp_lidar_populates_structured_lidar_scan_for_snapshot_and_rolling_swe
 _WALL_HX, _WALL_HY, _WALL_HZ = 0.1, 20.0, 5.0
 _WALL_D0, _WALL_V_RAD = 6.0, -10.0
 _WALL_PHI0_RAD, _WALL_OMEGA_RAD = math.radians(15.0), math.radians(300.0)
+_WALL_T0_NS = 5_000_000_000  # > 2^32 ns to exercise full 64-bit timestamps
 
 
 def _rotating_wall_sweep(
@@ -874,6 +875,7 @@ def _rotating_wall_sweep(
     acquisition_time: bool = True,
     channels: int = 4,
     width: int = 64,
+    t0_ns: int = _WALL_T0_NS,
 ) -> tuple[list[nx.PointCloud], Callable[[np.ndarray, np.ndarray], np.ndarray]]:
     """Run ``WarpLidarSensor`` against a rotating and approaching vertical wall and return scans and range truth."""
     from pxr import Sdf
@@ -885,11 +887,8 @@ def _rotating_wall_sweep(
     mb = newton.ModelBuilder()
     drone = mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.5), wp.quat_identity()), mass=1.0, label="/vehicle/body")
     mb.add_shape_box(body=drone, hx=0.05, hy=0.05, hz=0.05)
-    wall = mb.add_body(
-        xform=wp.transform(wp.vec3(_WALL_D0 + _WALL_HX, 0.0, sensor_z), wp.quat_identity()),
-        mass=0.0,
-        label="/world/wall",
-    )
+    wall_xf = wp.transform(wp.vec3(_WALL_D0 + _WALL_HX, 0.0, sensor_z), wp.quat_identity())
+    wall = mb.add_body(xform=wall_xf, mass=0.0, label="/world/wall")
     mb.add_shape_box(body=wall, hx=_WALL_HX, hy=_WALL_HY, hz=_WALL_HZ)
     model = mb.finalize()
     state = model.state()
@@ -897,16 +896,11 @@ def _rotating_wall_sweep(
 
     stage = _mounted_stage(offset=(0.0, 0.0, 0.1))
     prim = stage.GetPrimAtPath("/vehicle/body/Lidar")
-    prim.CreateAttribute("omni:sensor:Core:rotationDirection", Sdf.ValueTypeNames.Token).Set(
-        "CW" if clockwise else "CCW"
-    )
+    t_names = Sdf.ValueTypeNames
+    prim.CreateAttribute("omni:sensor:Core:rotationDirection", t_names.Token).Set("CW" if clockwise else "CCW")
     if start_az_deg != 0.0:
-        prim.CreateAttribute("omni:sensor:Core:startAzimuthOffsetDeg", Sdf.ValueTypeNames.Float).Set(
-            float(start_az_deg)
-        )
-    prim.CreateAttribute("omni:sensor:Core:emitterState:s001:elevationDeg", Sdf.ValueTypeNames.FloatArray).Set(
-        elev_deg.tolist()
-    )
+        prim.CreateAttribute("omni:sensor:Core:startAzimuthOffsetDeg", t_names.Float).Set(float(start_az_deg))
+    prim.CreateAttribute("omni:sensor:Core:emitterState:s001:elevationDeg", t_names.FloatArray).Set(elev_deg.tolist())
     lidar = WarpLidarSensor(
         model,
         "/vehicle/body/Lidar",
@@ -919,15 +913,16 @@ def _rotating_wall_sweep(
     )
     lidar.out.buffer = lidar.out._allocate()
 
-    def _set_wall_pose(t_s: float) -> None:
-        phi, d = _WALL_PHI0_RAD + _WALL_OMEGA_RAD * t_s, _WALL_D0 + _WALL_V_RAD * t_s
+    def _set_wall_pose(elapsed_s: float) -> None:
+        phi, d = _WALL_PHI0_RAD + _WALL_OMEGA_RAD * elapsed_s, _WALL_D0 + _WALL_V_RAD * elapsed_s
         r_c = d + _WALL_HX
         q = state.body_q.numpy().copy()
         q[1] = [r_c * math.cos(phi), r_c * math.sin(phi), sensor_z, 0.0, 0.0, math.sin(0.5 * phi), math.cos(0.5 * phi)]
         state.body_q.assign(q)
 
     def _analytic_range(az_rad: np.ndarray, t_s: np.ndarray) -> np.ndarray:
-        phi, d = _WALL_PHI0_RAD + _WALL_OMEGA_RAD * t_s, _WALL_D0 + _WALL_V_RAD * t_s
+        elapsed = t_s - t0_ns * 1e-9
+        phi, d = _WALL_PHI0_RAD + _WALL_OMEGA_RAD * elapsed, _WALL_D0 + _WALL_V_RAD * elapsed
         rel = az_rad - phi
         cos_rel = np.cos(rel)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -936,18 +931,18 @@ def _rotating_wall_sweep(
         inside = (cos_rel[None, :] > 1e-6) & (np.abs(y_loc) < _WALL_HY - 1e-3) & (np.abs(z_loc) < _WALL_HZ - 1e-3)
         return np.where(inside & (r >= 0.3) & (r <= 50.0), r, 0.0)
 
-    clouds: list[nx.PointCloud] = []
     if not acquisition_time:
         _set_wall_pose(0.1)
-        lidar.sample(state, SimTime(time_ns=100_000_000, step_index=25))
+        lidar.sample(state, SimTime(time_ns=t0_ns + 100_000_000, step_index=25))
         return [lidar.out.read()], _analytic_range
 
+    clouds: list[nx.PointCloud] = []
     steps = round(revolutions * 1000.0 / (rate * 4.0))
     prev_writes = 0
     for step in range(steps + 1):
-        t_ns = step * 4_000_000
-        _set_wall_pose(t_ns * 1e-9)
-        lidar.sample(state, SimTime(time_ns=t_ns, step_index=step))
+        elapsed_ns = step * 4_000_000
+        _set_wall_pose(elapsed_ns * 1e-9)
+        lidar.sample(state, SimTime(time_ns=t0_ns + elapsed_ns, step_index=step))
         if lidar.out.buffer.writes > prev_writes:
             prev_writes = lidar.out.buffer.writes
             clouds.append(lidar.out.read())
@@ -960,51 +955,58 @@ def test_warp_lidar_rolling_sweep_matches_analytic_rotating_wall() -> None:
     """Rolling-sweep ranges, world hits, and per-column timestamps match an analytic rotating wall."""
     width = 64
 
-    # Check both clockwise and counter-clockwise 10 Hz rolling sweeps at 4 ms control ticks.
-    for clockwise in (True, False):
-        clouds, analytic = _rotating_wall_sweep(clockwise=clockwise, rate=10.0, revolutions=1, width=width)
+    def _assert_world_points_on_wall(cloud: nx.PointCloud, hits: np.ndarray, col_ts: np.ndarray) -> None:
+        edges = [0, *(np.flatnonzero(np.diff(col_ts) != 0) + 1).tolist(), len(col_ts)]
+        hit_cols = np.concatenate([np.where(hits[:, c0:c1])[1] + c0 for c0, c1 in pairwise(edges)])
+        assert len(hit_cols) == len(cloud.points)
+        elapsed_h = (col_ts[hit_cols] - _WALL_T0_NS).astype(np.float64) * 1e-9
+        phi_h = _WALL_PHI0_RAD + _WALL_OMEGA_RAD * elapsed_h
+        plane_dist = cloud.points[:, 0] * np.cos(phi_h) + cloud.points[:, 1] * np.sin(phi_h)
+        assert float(np.max(np.abs(plane_dist - (_WALL_D0 + _WALL_V_RAD * elapsed_h)))) < 1e-4
+
+    # Check clockwise and counter-clockwise 10 Hz rolling sweeps at 4 ms ticks with 64-bit timestamps (> 2^32 ns).
+    for clockwise, start_az_deg in ((True, 0.0), (False, 10.0)):
+        clouds, analytic = _rotating_wall_sweep(
+            clockwise=clockwise, start_az_deg=start_az_deg, rate=10.0, revolutions=1, width=width
+        )
         cloud = clouds[0]
         scan = cloud.scan
         assert scan is not None
         col_ts = scan.col_timestamps_ns
         assert np.all(np.diff(col_ts) >= 0) and len(np.unique(col_ts)) == 25
-        assert int(col_ts[0]) == 4_000_000 and int(col_ts[-1]) == 100_000_000
+        assert int(col_ts[0]) == _WALL_T0_NS + 4_000_000 and int(col_ts[-1]) == _WALL_T0_NS + 100_000_000
 
         az_rad = np.deg2rad(scan.azimuth_deg.astype(np.float64))
         r_exact = analytic(az_rad, col_ts.astype(np.float64) * 1e-9)
         r_static = analytic(az_rad, np.full(width, cloud.time))
         hits = scan.ranges_m > 0.0
-        assert np.array_equal(hits, r_exact > 0.0) and int(hits.sum()) >= 80
+        both_static = hits & (r_static > 0.0)
+        assert np.array_equal(hits, r_exact > 0.0) and int(hits.sum()) >= 80 and int(both_static.sum()) >= 40
         assert float(np.max(np.abs(scan.ranges_m[hits] - r_exact[hits]))) < 1e-4
-        assert float(np.max(np.abs(scan.ranges_m[hits] - r_static[hits]))) > 5.0
+        assert float(np.max(np.abs(scan.ranges_m[both_static] - r_static[both_static]))) > 5.0
+        _assert_world_points_on_wall(cloud, hits, col_ts)
 
-        # Every emitted world point lies on the moving wall plane evaluated at its column's acquisition time.
-        edges = [0, *(np.flatnonzero(np.diff(col_ts) != 0) + 1).tolist(), len(col_ts)]
-        hit_cols = np.concatenate([np.where(hits[:, c0:c1])[1] + c0 for c0, c1 in pairwise(edges)])
-        assert len(hit_cols) == len(cloud.points)
-        t_hits = col_ts[hit_cols].astype(np.float64) * 1e-9
-        phi_h = _WALL_PHI0_RAD + _WALL_OMEGA_RAD * t_hits
-        plane_dist = cloud.points[:, 0] * np.cos(phi_h) + cloud.points[:, 1] * np.sin(phi_h)
-        assert float(np.max(np.abs(plane_dist - (_WALL_D0 + _WALL_V_RAD * t_hits)))) < 1e-4
-
-    # Snapshot contrast at end-of-frame T = 0.1 s matches the static wall formula to sub-millimeter precision.
+    # Snapshot contrast at end-of-frame T matches the static wall formula to sub-millimeter precision.
     snap_clouds, snap_analytic = _rotating_wall_sweep(clockwise=True, rate=0.0, acquisition_time=False, width=width)
     snap = snap_clouds[0].scan
-    assert snap is not None and np.all(snap.col_timestamps_ns == 100_000_000)
-    r_snap = snap_analytic(np.deg2rad(snap.azimuth_deg.astype(np.float64)), np.full(width, 0.1))
+    assert snap is not None and np.all(snap.col_timestamps_ns == _WALL_T0_NS + 100_000_000)
+    r_snap = snap_analytic(np.deg2rad(snap.azimuth_deg.astype(np.float64)), np.full(width, snap_clouds[0].time))
     snap_hits = snap.ranges_m > 0.0
     assert np.array_equal(snap_hits, r_snap > 0.0)
     assert float(np.max(np.abs(snap.ranges_m[snap_hits] - r_snap[snap_hits]))) < 1e-4
 
-    # Boundary-crossing overflow (20 Hz at 4 ms ticks): revolution 1 starts at 52 ms and completes at 100 ms.
+    # Boundary-crossing overflow (20 Hz at 4 ms ticks): rev 1 starts at +52 ms and completes at +100 ms.
     fast_clouds, fast_analytic = _rotating_wall_sweep(clockwise=True, rate=20.0, revolutions=2, width=width)
     rev1 = fast_clouds[1]
     assert rev1.scan is not None
-    assert int(rev1.scan.col_timestamps_ns[0]) == 52_000_000 and int(rev1.scan.col_timestamps_ns[-1]) == 100_000_000
+    rev1_ts = rev1.scan.col_timestamps_ns
+    assert int(rev1_ts[0]) == _WALL_T0_NS + 52_000_000 and int(rev1_ts[-1]) == _WALL_T0_NS + 100_000_000
     az_fast = np.deg2rad(rev1.scan.azimuth_deg.astype(np.float64))
-    r_rev1 = fast_analytic(az_fast, rev1.scan.col_timestamps_ns.astype(np.float64) * 1e-9)
+    r_rev1 = fast_analytic(az_fast, rev1_ts.astype(np.float64) * 1e-9)
     r_rev1_static = fast_analytic(az_fast, np.full(width, rev1.time))
     rev1_hits = rev1.scan.ranges_m > 0.0
-    assert np.array_equal(rev1_hits, r_rev1 > 0.0)
+    rev1_both = rev1_hits & (r_rev1_static > 0.0)
+    assert np.array_equal(rev1_hits, r_rev1 > 0.0) and int(rev1_both.sum()) >= 40
     assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_hits] - r_rev1[rev1_hits]))) < 1e-4
-    assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_hits] - r_rev1_static[rev1_hits]))) > 1.0
+    assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_both] - r_rev1_static[rev1_both]))) > 1.0
+    _assert_world_points_on_wall(rev1, rev1_hits, rev1_ts)
