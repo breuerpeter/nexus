@@ -17,6 +17,25 @@ def _nonneg(val: float, name: str) -> float:
     return float(val)
 
 
+def _normalize_clear_zones(
+    clear_zones: Sequence[tuple[float, float, float] | tuple[float, float, float, float, float]],
+) -> list[tuple[float, float, float, float, float]]:
+    """Normalize point ``(x, y, r)`` and box ``(x_lo, x_hi, y_lo, y_hi, r)`` clear zones."""
+    normalized: list[tuple[float, float, float, float, float]] = []
+    for zone in clear_zones:
+        if len(zone) == 3:
+            x, y, zr = zone
+            x_lo, x_hi, y_lo, y_hi = x, x, y, y
+        elif len(zone) == 5:
+            x_lo, x_hi, y_lo, y_hi, zr = zone
+        else:
+            raise ValueError(f"clear_zones entry must have 3 or 5 elements, got {zone!r}")
+        if not all(math.isfinite(v) for v in (x_lo, x_hi, y_lo, y_hi, zr)) or x_lo > x_hi or y_lo > y_hi or zr < 0.0:
+            raise ValueError(f"invalid clear_zones entry: {zone!r}")
+        normalized.append((float(x_lo), float(x_hi), float(y_lo), float(y_hi), float(zr)))
+    return normalized
+
+
 class ContactOracle:
     """Batched 3D signed-clearance and continuous swept-collision oracle against vertical cylinders."""
 
@@ -107,8 +126,8 @@ class ContactOracle:
 def sample_forest_layout(
     num_envs: int, num_trees: int, x_range: tuple[float, float], y_range: tuple[float, float],
     radius_range: tuple[float, float], height_range: tuple[float, float], min_spacing: float = 0.0,
-    clear_zones: Sequence[tuple[float, float, float]] = (), generator: torch.Generator | None = None,
-    *, device: str | torch.device = "cpu", max_attempts: int = 200,
+    clear_zones: Sequence[tuple[float, float, float] | tuple[float, float, float, float, float]] = (),
+    generator: torch.Generator | None = None, *, device: str | torch.device = "cpu", max_attempts: int = 200,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:  # fmt: skip
     """Sample non-overlapping per-environment cylinder forests with clear start and goal zones."""
     if num_envs < 1 or num_trees < 0 or max_attempts < 1:
@@ -119,8 +138,7 @@ def sample_forest_layout(
     _nonneg(radius_range[0], "radius_range[0]")
     _nonneg(height_range[0], "height_range[0]")
     _nonneg(min_spacing, "min_spacing")
-    if any(not (math.isfinite(x) and math.isfinite(y) and math.isfinite(zr)) or zr < 0.0 for x, y, zr in clear_zones):
-        raise ValueError("clear_zones entries must be finite (x, y, radius >= 0)")
+    zones = _normalize_clear_zones(clear_zones)
 
     gdev = generator.device if generator is not None else torch.device("cpu")
     centers = torch.zeros((num_envs, num_trees, 2), dtype=torch.float32, device=gdev)
@@ -135,8 +153,10 @@ def sample_forest_layout(
                 break
             cx, cy, r, h = (lo + (hi - lo) * torch.rand(count, device=gdev, generator=generator) for lo, hi in bounds)
             ok = torch.ones(count, dtype=torch.bool, device=gdev)
-            for zx, zy, zr in clear_zones:
-                ok &= torch.hypot(cx - zx, cy - zy) >= r + zr
+            for x_lo, x_hi, y_lo, y_hi, zr in zones:
+                dx = cx - cx.clamp(x_lo, x_hi)
+                dy = cy - cy.clamp(y_lo, y_hi)
+                ok &= torch.hypot(dx, dy) >= r + zr
             if j > 0:
                 pc, pr = centers[pending, :j], radii[pending, :j]
                 d_prev = torch.hypot(cx[:, None] - pc[..., 0], cy[:, None] - pc[..., 1])

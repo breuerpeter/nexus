@@ -15,7 +15,7 @@ from nexus_uav import SimTime, WarpCameraSensor
 from nexus_uav.examples._lib.observation import OBS_DIM, POLICY_OBS_DIM
 
 from ..goto.goto_env import GoToEnv, GoToEnvCfg
-from ..goto.quadcopter_newton import QuadcopterSceneCfg
+from ..goto.quadcopter_newton import PRIVILEGED_OBS_EXTRA_DIM, QuadcopterSceneCfg
 from .contact_oracle import ContactOracle, sample_forest_layout
 
 
@@ -80,16 +80,21 @@ class ForestAvoidanceEnvCfg(GoToEnvCfg):
     depth_max_range_m: float = 12.0
     depth_cam_offset_x: float = 0.18
 
-    def __post_init__(self):
-        super().__post_init__()
+    def sync_derived(self) -> None:
+        """Recompute spawner tree count and observation spaces after config mutations."""
         if self.num_trees < 0 or self.privileged_nearest_k < 0:
             raise ValueError("num_trees and privileged_nearest_k must be non-negative")
         if self.use_depth_obs and (self.depth_width < 1 or self.depth_height < 1 or self.depth_max_range_m <= 0.0):
             raise ValueError("depth_width, depth_height, and depth_max_range_m must be positive")
         self.scene.forest.spawn.num_trees = self.num_trees
         base_dim = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
+        dr_extra = PRIVILEGED_OBS_EXTRA_DIM if self.domain_randomization.privileged_critic else 0
         self.observation_space = base_dim + (self.depth_height * self.depth_width if self.use_depth_obs else 0)
-        self.state_space = base_dim + 3 * self.privileged_nearest_k if self.privileged_nearest_k > 0 else 0
+        self.state_space = base_dim + dr_extra + 3 * self.privileged_nearest_k
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.sync_derived()
 
 
 class ForestAvoidanceEnv(GoToEnv):
@@ -108,15 +113,25 @@ class ForestAvoidanceEnv(GoToEnv):
 
         self.sim.backend_manager.register_callback(_visible_only, PhysicsEvent.MODEL_INIT, wrap_weak_ref=False)
 
+    def _configure_gym_env_spaces(self) -> None:
+        self.cfg.sync_derived()
+        super()._configure_gym_env_spaces()
+
     def __init__(self, cfg: ForestAvoidanceEnvCfg, render_mode: str | None = None, **kwargs):
+        cfg.sync_derived()
         super().__init__(cfg, render_mode, **kwargs)
         n, dev = self.num_envs, self.device
         for key in ("progress", "clearance", "collision"):
             self._episode_sums[key] = torch.zeros(n, device=dev)
         self._tree_shape_indices = self._find_tree_shape_indices()
-        s_xy = cfg.scene.robot.init_state.pos[:2]
-        g_xy = (0.5 * sum(cfg.goal_bounds[0]), 0.5 * sum(cfg.goal_bounds[1]))
-        zones = ((s_xy[0], s_xy[1], cfg.clear_radius), (g_xy[0], g_xy[1], cfg.clear_radius))
+        sx, sy = cfg.scene.robot.init_state.pos[:2]
+        pad = cfg.init_pos_xy if cfg.init_randomize else 0.0
+        gx_lo, gx_hi = cfg.goal_bounds[0]
+        gy_lo, gy_hi = cfg.goal_bounds[1]
+        zones = (
+            (sx - pad, sx + pad, sy - pad, sy + pad, cfg.clear_radius),
+            (gx_lo, gx_hi, gy_lo, gy_hi, cfg.clear_radius),
+        )
         gen = torch.Generator().manual_seed(int(cfg.forest_seed))
         centers, radii, heights = sample_forest_layout(
             n, cfg.num_trees, cfg.x_range, cfg.y_range, cfg.radius_range, cfg.height_range,
@@ -198,8 +213,9 @@ class ForestAvoidanceEnv(GoToEnv):
         d, pos = self._robot.data, self._local_pos()
         clear = self._oracle.signed_clearance(pos)
         self._last_clearance = clear
-        self._min_clearance = torch.where(torch.isfinite(clear), torch.minimum(self._min_clearance, clear), self._min_clearance)  # fmt: skip
         self._last_collision = self._oracle.swept_collision(self._prev_pos_local, pos) | (clear <= 0.0)
+        eff = torch.where(self._last_collision, torch.minimum(clear, torch.zeros_like(clear)), clear)
+        self._min_clearance = torch.where(torch.isfinite(eff), torch.minimum(self._min_clearance, eff), self._min_clearance)  # fmt: skip
         lo_z, hi_z = self.cfg.altitude_bounds
         oob = (pos[:, 2] < lo_z) | (pos[:, 2] > hi_z) | (pos[:, 1].abs() > self.cfg.corridor_y_limit)
         states = (d.root_pos_w.torch, d.root_lin_vel_w.torch, d.root_ang_vel_w.torch, d.root_quat_w.torch)
@@ -222,7 +238,9 @@ class ForestAvoidanceEnv(GoToEnv):
         return _clean(base_rew + progress + clear + coll)
 
     def _get_observations(self) -> dict[str, torch.Tensor]:
-        base = super()._get_observations()["policy"]
+        parent_obs = super()._get_observations()
+        base = parent_obs["policy"]
+        critic_base = parent_obs.get("critic", base)
         policy = base
         if self._depth_cam is not None and self._depth_torch is not None:
             self._render_tick += 1
@@ -232,11 +250,12 @@ class ForestAvoidanceEnv(GoToEnv):
             norm = (raw / self.cfg.depth_max_range_m).clamp(0.0, 1.0)
             depth = torch.where(torch.isfinite(raw) & (raw > 0.0), norm, torch.ones_like(raw))
             policy = torch.cat([base, depth.reshape(self.num_envs, -1)], dim=-1)
-        out: dict[str, torch.Tensor] = {"policy": policy}
         if self.cfg.privileged_nearest_k > 0:
             near = self._oracle.nearest_obstacles(self._local_pos(), self.cfg.privileged_nearest_k)
-            out["critic"] = torch.cat([base, near.reshape(self.num_envs, -1)], dim=-1)
-        return out
+            critic = torch.cat([critic_base, near.reshape(self.num_envs, -1)], dim=-1)
+        else:
+            critic = critic_base
+        return {"policy": policy, "critic": critic}
 
     def _reset_idx(self, env_ids) -> None:
         ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
