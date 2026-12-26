@@ -441,7 +441,18 @@ def test_pytest_plugin_records_owned_outcomes_and_respects_xfail_and_isolation(t
     (suite / "conftest.py").write_text(_CONFTEST.format(records=str(records)))
     (suite / "test_outcomes.py").write_text(_SUITE.format(records=str(records)))
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:xdist", "--strict-markers", str(suite)],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:xdist",
+            "--strict-markers",
+            f"--basetemp={tmp_path / 'sub_tmp'}",
+            str(suite),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -475,7 +486,17 @@ def test_pytest_plugin_records_owned_outcomes_and_respects_xfail_and_isolation(t
     bg_dir.mkdir()
     (bg_dir / "test_bg.py").write_text(_BG_XFAIL_SUITE.format(records=str(bg_rec)))
     bg_proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:xdist", str(bg_dir)],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "-p",
+            "no:xdist",
+            f"--basetemp={tmp_path / 'bg_tmp'}",
+            str(bg_dir),
+        ],
         capture_output=True,
         text=True,
         check=False,
