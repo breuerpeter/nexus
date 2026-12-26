@@ -23,20 +23,10 @@ pytest.importorskip("pxr")
 from pyulog import ULog
 
 import nexus_uav as nx
-from nexus_uav._src.peers.px4_sitl import checkout
 from nexus_uav.px4 import OffboardClient
 from tests.usd import sensor_vehicle as sv
 
-_TREE = checkout.tree(fetch_missing=False)
-pytestmark = [
-    pytest.mark.px4_sitl,
-    pytest.mark.xdist_group("px4_ports"),
-    pytest.mark.skipif(
-        _TREE is None
-        or not list((_TREE / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes").glob("*_none_astro_max")),
-        reason="needs docker and a PX4 tree on this machine, the pinned checkout or commit, carrying the none_astro_max airframe",
-    ),
-]
+pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports")]
 
 
 def _step_for(sim: nx.Sim, seconds: float) -> None:
@@ -46,11 +36,10 @@ def _step_for(sim: nx.Sim, seconds: float) -> None:
 
 
 @pytest.fixture(scope="module")
-def battery_hover_flight(tmp_path_factory) -> SimpleNamespace:
+def battery_hover_flight(tmp_path_factory, px4_tree) -> SimpleNamespace:
     """Fly one hover flight on a small-capacity 6S pack under real PX4 SITL and capture sim + PX4 telemetry."""
-    assert _TREE is not None
     mp = pytest.MonkeyPatch()
-    mp.setenv("NEXUS_PX4_SITL_REF", str(_TREE))
+    mp.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
     mp.setenv("NEXUS_CACHE_DIR", str(tmp_path_factory.mktemp("px4_battery_cache")))
     try:
         sensors = (
