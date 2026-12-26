@@ -106,9 +106,10 @@ class WarpCameraSensor(Component):
         backend: Newton ``SensorCamera`` backend, ``"warp"`` (CPU or CUDA) or ``"optix"``
             (requires ``nexus-uav[optix]``). Defaults to ``_DEFAULT_BACKEND``.
         clear_color: Background sky Red Green Blue (RGB) color as three integers in ``0..255``.
-        device_output: Emit batched packed ``uint32`` Red Green Blue Alpha (RGBA) device buffers on
-            ``camera_rgba`` when ``True`` or host ``Image`` frames on ``camera`` when ``False``.
-            Defaults to ``num_envs > 1``.
+        device_output: Emit device-decimated buffers with ``camera_time`` when ``True``, or use
+            single-environment (``num_envs == 1``) host rate decimation and host ``Image`` output on
+            ``camera`` when ``False``. Defaults to ``num_envs > 1``; multi-environment runs require
+            ``device_output=True`` even when ``output_color=False``.
         output_color: Render color output (``camera`` or ``camera_rgba``) when ``True``. Set ``False``
             with ``output_depth=True`` for depth-only rendering with no color buffer allocation.
         output_depth: Render ray-hit distance in meters (``0.0`` on misses) to the unrecorded
@@ -119,8 +120,9 @@ class WarpCameraSensor(Component):
     Raises:
         ValueError: ``model`` is ``None``, ``width`` or ``height`` isn't positive, ``rate`` is
             invalid, ``backend`` isn't ``"warp"`` or ``"optix"``, ``clear_color`` isn't a valid
-            RGB triple, both ``output_color`` and ``output_depth`` are ``False``, or ``model`` has
-            no rigid body matching the parent of ``path``.
+            RGB triple, both ``output_color`` and ``output_depth`` are ``False``, ``device_output``
+            is ``False`` with ``num_envs > 1``, or ``model`` has no rigid body matching the parent
+            of ``path``.
     """
 
     KIND = "cameras"

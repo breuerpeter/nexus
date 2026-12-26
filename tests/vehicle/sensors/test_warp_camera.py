@@ -259,8 +259,10 @@ def _depth_engine(model: Any, state: Any, sensors: list[Any], *, recorder: Any =
     from nexus_uav._src.core import Clock, TickEngine
 
     n = sensors[0].num_envs
-    phys = _StaticBatchedPhysics(model, state, n, sensors[0]._bodies.numpy().tolist())
-    eng = TickEngine(clock=Clock(0.004), physics=phys, sensors=sensors, recorder=recorder, num_envs=n)
+    eng = TickEngine(
+        clock=Clock(0.004), physics=_StaticBatchedPhysics(model, state, n, sensors[0]._bodies.numpy().tolist()),
+        sensors=sensors, recorder=recorder, num_envs=n,
+    )  # fmt: skip
     eng.build()
     return eng
 
@@ -287,15 +289,16 @@ def test_warp_camera_depth_single_env_color_and_depth_only(monkeypatch):
     assert eng.step_once().answered
     frame, depth = cam.out.read(), sig.read()
     assert isinstance(frame, Image) and int(frame.pixels[12, 16, 0]) > 50 and depth.dtype == np.float32
-    assert depth.shape == (25, 33) and float(depth[12, 16]) == pytest.approx(4.0, abs=0.05) and float(depth[0, 0]) == 0.0  # fmt: skip
-    assert float(depth[12, 18]) == pytest.approx(4.0 / float(-cam._rays.numpy()[12, 18, 0, 1, 2]), abs=0.05)
+    assert depth.shape == (25, 33) and float(depth[12, 16]) == pytest.approx(4.0, abs=1e-3) and float(depth[0, 0]) == 0.0  # fmt: skip
+    off_expected = 4.0 / float(-cam._rays.numpy()[12, 21, 0, 1, 2])
+    assert off_expected > 4.15 and float(depth[12, 21]) == pytest.approx(off_expected, abs=1e-3)
 
     # Direct render_depth and non-due ticks leave camera_depth untouched after moving the wall.
     bq = state.body_q.numpy().copy()
     bq[1] = (6.7, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
     state.body_q.assign(bq)
-    assert float(cam.render_depth(state)[12, 16]) == pytest.approx(6.0, abs=0.05)
-    assert eng.step_once().answered and float(sig.read()[12, 16]) == pytest.approx(4.0, abs=0.05)
+    assert float(cam.render_depth(state)[12, 16]) == pytest.approx(6.0, abs=1e-3)
+    assert eng.step_once().answered and float(sig.read()[12, 16]) == pytest.approx(4.0, abs=1e-3)
 
     # Depth-only (device_output=False and True, num_envs=1) skips color allocation and Rerun 2D feed.
     model2, state2 = _depth_wall_scene("cpu", distances=(4.0,))
@@ -324,16 +327,19 @@ def test_warp_camera_batched_depth_cuda_graph_reset_and_faults(device: str, outp
     p, stage, dp = "/vehicle/body/FpvCam", _forward_camera_stage(), "vehicle/sensors/fpvcam/camera_depth"
     model, state = _depth_wall_scene(device, distances=(4.0, 7.0))
     with wp.ScopedDevice(device):
+        with pytest.raises(ValueError, match="device_output=False"):
+            WarpCameraSensor(model, p, stage=stage, num_envs=2, width=16, height=12, device_output=False, output_color=False, output_depth=True)  # fmt: skip
         cam = WarpCameraSensor(model, p, stage=stage, num_envs=2, width=33, height=25, rate=25.0, device_output=True, output_color=output_color, output_depth=True)  # fmt: skip
         aux = WarpCameraSensor(model, "/vehicle/body/AuxCam", stage=stage, num_envs=2, width=16, height=12, rate=25.0, device_output=True, output_color=False, output_depth=True)  # fmt: skip
         sig = cam.out_depth
         assert cam.device_output and cam.stages()[0].kind == "device" and not cam.recording_metadata()["image_feed"]
         assert sig is not None and cam.out_time is not None
         assert (sig.name, sig.type, sig.shape, sig.record) == ("camera_depth", wp.float32, (2, 25, 33), False)
-        if output_color:
-            assert cam.out is not None and cam.out.time_signal is cam.out_time and sig.time_signal is None
-        else:
-            assert cam.out is None and cam._color is None and sig.time_signal is cam.out_time
+        assert (
+            (cam.out is not None and cam.out.time_signal is cam.out_time and sig.time_signal is None)
+            if output_color
+            else (cam.out is None and cam._color is None and sig.time_signal is cam.out_time)
+        )
 
         refits, orig_refit = [0], model.bvh_refit_shapes
         monkeypatch.setattr(model, "bvh_refit_shapes", lambda st, *, backend="warp": (refits.__setitem__(0, refits[0] + 1), orig_refit(st, backend=backend))[1])  # fmt: skip
@@ -348,20 +354,26 @@ def test_warp_camera_batched_depth_cuda_graph_reset_and_faults(device: str, outp
 
         d0 = sig.read()
         assert d0.shape == (2, 25, 33) and d0.dtype == np.float32 and float(d0[0, 0, 0]) == 0.0 and float(d0[1, 0, 0]) == 0.0  # fmt: skip
-        assert [float(d0[0, 12, 16]), float(d0[1, 12, 16])] == pytest.approx([4.0, 7.0], abs=0.05)
-        if output_color:
-            assert cam.out is not None and int(cam.out.read().view(np.uint8).reshape(2, 25, 33, 4)[0, 12, 16, 0]) > 50
-        else:
-            assert cam._color is None and "vehicle/sensors/fpvcam/camera_rgba" not in eng.signals
+        assert [float(d0[0, 12, 16]), float(d0[1, 12, 16])] == pytest.approx([4.0, 7.0], abs=1e-3)
+        assert (
+            (cam.out is not None and int(cam.out.read().view(np.uint8).reshape(2, 25, 33, 4)[0, 12, 16, 0]) > 50)
+            if output_color
+            else (cam._color is None and "vehicle/sensors/fpvcam/camera_rgba" not in eng.signals)
+        )
 
-        # Non-due tick preserves depth via DISABLE_PRESERVE; partial reset turns env 1 away -> sky 0.0.
+        # Move env 0's wall to 5.5 m: non-due ticks preserve 4.0 m via DISABLE_PRESERVE across env 1's reset, then update at 40 ms.
+        bq = state.body_q.numpy().copy()
+        bq[int(cam._bodies.numpy()[0]) + 1] = (6.2, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        state.body_q.assign(bq)
         assert eng.step_once().answered
-        assert [float(sig.read()[0, 12, 16]), float(sig.read()[1, 12, 16])] == pytest.approx([4.0, 7.0], abs=0.05)
+        assert [float(sig.read()[0, 12, 16]), float(sig.read()[1, 12, 16])] == pytest.approx([4.0, 7.0], abs=1e-3)
         eng.reset_envs([1])
         assert eng.step_once().answered
         d1 = sig.read()
-        assert float(d1[0, 12, 16]) == pytest.approx(4.0, abs=0.05) and float(d1[1, 12, 16]) == 0.0
+        assert float(d1[0, 12, 16]) == pytest.approx(4.0, abs=1e-3) and float(d1[1, 12, 16]) == 0.0
         assert cam.out_time.read() == pytest.approx([0.0, 0.008])
+        assert all(eng.step_once().answered for _ in range(8))
+        assert float(sig.read()[0, 12, 16]) == pytest.approx(5.5, abs=1e-3) and cam.out_time.read() == pytest.approx([0.04, 0.008])  # fmt: skip
 
         # Depth-only camera couples camera_depth "off" to camera_time while "stuck" lets camera_time advance.
         if not output_color:
@@ -370,10 +382,12 @@ def test_warp_camera_batched_depth_cuda_graph_reset_and_faults(device: str, outp
             bq[int(cam._bodies.numpy()[0])] = (0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
             state.body_q.assign(bq)
             assert all(eng.step_once().answered for _ in range(10))
-            assert float(sig.read()[0, 12, 16]) == pytest.approx(4.0, abs=0.05) and cam.out_time.read() == pytest.approx([0.0, 0.008])  # fmt: skip
+            assert float(sig.read()[0, 12, 16]) == pytest.approx(5.5, abs=1e-3) and cam.out_time.read() == pytest.approx([0.04, 0.008])  # fmt: skip
             eng.inject(dp, "stuck")
+            bq[int(cam._bodies.numpy()[0])] = (0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            state.body_q.assign(bq)
             assert all(eng.step_once().answered for _ in range(10))
-            assert float(sig.read()[0, 12, 16]) == 0.0 and float(cam.out_time.read()[0]) >= 0.08 and cam._color is None
+            assert float(sig.read()[0, 12, 16]) == 0.0 and float(cam.out_time.read()[0]) == pytest.approx(0.12) and cam._color is None  # fmt: skip
 
 
 @pytest.mark.gpu
