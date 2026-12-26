@@ -28,14 +28,14 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [001-workspace-split.md](docs/decisio
 | [`peers/`](nexus_uav/_src/peers/) | Peers [`px4_sitl/`](nexus_uav/_src/peers/px4_sitl/), [`xrce_agent/`](nexus_uav/_src/peers/xrce_agent/), [`companion/`](nexus_uav/_src/peers/companion/), [`serial_bridge/`](nexus_uav/_src/peers/serial_bridge/), [`app_container/`](nexus_uav/_src/peers/app_container/), and [`ouster_udp/`](nexus_uav/_src/peers/ouster_udp/), see [`peers/AGENTS.md`](nexus_uav/_src/peers/AGENTS.md) |
 | [`recording/`](nexus_uav/_src/recording/), [`logging/`](nexus_uav/_src/logging/) | Device signal histories via `Recorder` and Rerun block writes via `RerunRecordingSink` |
 | [`examples/`](nexus_uav/examples/), [`nexus-rl/`](nexus-rl/) | Example controllers in [`examples/AGENTS.md`](nexus_uav/examples/AGENTS.md) and separate Isaac Lab `uv` project banned from importing `nexus_uav._src` |
-| [`scripts/`](scripts/), [`docs/`](docs/) | Asset, CI, and heading scripts in [`scripts/assets/AGENTS.md`](scripts/assets/AGENTS.md), plus MkDocs site configured by [`mkdocs.yml`](mkdocs.yml), [`docs/AGENTS.md`](docs/AGENTS.md), and [`docs/decisions/`](docs/decisions/) |
+| [`scripts/`](scripts/), [`docs/`](docs/) | Asset scripts in [`scripts/assets/AGENTS.md`](scripts/assets/AGENTS.md), CI scripts, and logo scripts in [`scripts/logo/README.md`](scripts/logo/README.md), plus MkDocs site configured by [`mkdocs.yml`](mkdocs.yml), [`docs/AGENTS.md`](docs/AGENTS.md), and [`docs/decisions/`](docs/decisions/) |
 
 ## Commands
 
 Run verification recipes from [`justfile`](justfile), or use `uvx --from rust-just==1.59.0 just check` if `just` isn't installed:
 
 - `just check`: runs `just lint`, `just imports`, `just typecheck`, `just vale`, and agent-doc drift tests.
-- `just lint`: runs pre-commit hooks for ruff, typos, heading case, and lock files without Vale.
+- `just lint`: runs pre-commit hooks for ruff, typos, and lock files without Vale.
 - `just imports`: verifies architectural import boundaries in [`.importlinter`](.importlinter).
 - `just typecheck`: runs pinned `ty` static type checks on core protocol modules.
 - `just test-unit`: runs fast CPU unit and contract tests under [`tests/docs/`](tests/docs/), [`tests/suite/`](tests/suite/), and [`tests/core/`](tests/core/).

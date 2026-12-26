@@ -6,7 +6,6 @@ Every script the repo tracks lives under `scripts/`. None of them ships in the w
 
 | Script | What it does | Run |
 |---|---|---|
-| `scripts/check_heading_case.py` | Fails on a docs heading that isn't sentence case. The `heading-case` pre-commit hook runs it on each changed page. | `python scripts/check_heading_case.py docs/**/*.md` |
 | `scripts/logo/generate_wordmark.py` | Draws the `nexus` word mark in the Michroma font, `docs/assets/logo.svg` and `logo-light.svg`. | `uv run --with fonttools python scripts/logo/generate_wordmark.py` |
 | `scripts/logo/generate_subtitle.py` | Draws the tagline under the word mark, `docs/assets/subtitle.svg` and `subtitle-light.svg`. | `uv run --with fonttools python scripts/logo/generate_subtitle.py` |
 | `scripts/logo/generate_lockup.py` | Stacks the word mark over the tagline, `docs/assets/lockup.svg` and `lockup-light.svg`, and sets the dark one on the home page photo, `lockup-banner.svg`. Run it after the word mark and the tagline. | `uv run python scripts/logo/generate_lockup.py` |

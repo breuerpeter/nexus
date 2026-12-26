@@ -6,4 +6,4 @@ every other `.md` here is a page.
 - **Concepts.** [`design/concepts.md`](design/concepts.md) defines each term once, and the other design pages link to
   its entries. A change that adds, renames or removes a concept updates that page and
   [`Retired.yml`](../.vale/styles/Project/Retired.yml), the rule that flags a retired word, in the same pull request.
-- Headings are sentence case. [`scripts/check_heading_case.py`](../scripts/check_heading_case.py), a pre-commit hook, checks them.
+- Headings are sentence case. Vale's `Google.Headings` rule in [`.vale.ini`](../.vale.ini) checks them, with proper nouns in [`accept.txt`](../.vale/styles/config/vocabularies/Names/accept.txt).
