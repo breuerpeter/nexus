@@ -67,6 +67,20 @@ def _reset_scales_2d(env_ids: wp.array(dtype=wp.int32), t_s: wp.array2d(dtype=fl
     m_s[e, j] = 1.0
 
 
+@wp.kernel
+def _mark_dup_ids(env_ids: wp.array(dtype=wp.int32), seen: wp.array(dtype=wp.int32), bad: wp.array(dtype=wp.int32)):
+    if wp.atomic_add(seen, env_ids[wp.tid()], 1) != 0:
+        wp.atomic_add(bad, 0, 1)
+
+
+def _has_bool(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        return obj.dtype == np.bool_
+    return isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)) and any(_has_bool(x) for x in obj)
+
+
 def _check_scale_wp(name: str, arr2d: wp.array, bad: wp.array, device: Any) -> None:
     bad.zero_()
     wp.launch(_check_pos_fin, dim=arr2d.shape, inputs=(arr2d,), outputs=(bad,), device=device)
@@ -106,8 +120,8 @@ def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.ar
             return wp_arr, f32
         host = t.cpu().numpy()
     else:
-        if isinstance(value, (bool, str, bytes)):
-            raise TypeError(f"{name} must be a numeric 1-D or 2-D array, got {type(value).__name__}")
+        if isinstance(value, (bool, str, bytes)) or _has_bool(value):
+            raise TypeError(f"{name} must contain numeric values, not booleans or text")
         host = np.asarray(value)
         if not np.issubdtype(host.dtype, np.number) or np.issubdtype(host.dtype, np.complexfloating):
             raise TypeError(f"{name} must contain numeric values, got dtype {host.dtype}")
@@ -233,6 +247,7 @@ class RotorPropulsion(Component):
             wp.ones(shape, dtype=float, device=device) for _ in range(3)
         )
         self._scale_bad = wp.zeros(1, dtype=wp.int32, device=device)
+        self._seen_ids = wp.zeros(self.num_envs, dtype=wp.int32, device=device)
         self._all_env_ids = wp.array(np.arange(self.num_envs, dtype=np.int32), dtype=wp.int32, device=device)
 
         self.escs = Escs(
@@ -302,10 +317,22 @@ class RotorPropulsion(Component):
         ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
         target_ids = self._all_env_ids if ids is None else ids
         n = len(target_ids)
+        if ids is not None and n > 1:
+            self._seen_ids.zero_()
+            self._scale_bad.zero_()
+            wp.launch(_mark_dup_ids, dim=n, inputs=(ids,), outputs=(self._seen_ids, self._scale_bad), device=device)
+            if int(self._scale_bad.numpy()[0]) != 0:
+                raise ValueError("env_ids must not contain duplicate indices")
         scales = (("thrust_scale", thrust_scale, self.thrust_scale), ("drag_scale", drag_scale, self.drag_scale), ("torque_scale", torque_scale, self.torque_scale))  # fmt: skip
         prep = [(b, *_as_scale_2d(k, v, n, self.num_rotors, device, self._scale_bad)) for k, v, b in scales if v is not None]  # fmt: skip
         if n == 0 or not prep:
             return
+        dst_spans = [(b.ptr, b.ptr + b.size * 4) for b, _, _ in prep]
+        for i, (buf, arr2d, _owner) in enumerate(prep):
+            lo, hi = arr2d.ptr, arr2d.ptr + arr2d.size * 4
+            if any(lo < d_hi and d_lo < hi for d_lo, d_hi in dst_spans):
+                snap = wp.clone(arr2d)
+                prep[i] = (buf, snap, snap)
         for buf, arr2d, _owner in prep:
             wp.launch(_set_scale_rows, dim=(n, self.num_rotors), inputs=(target_ids, arr2d), outputs=(buf,), device=device)  # fmt: skip
 

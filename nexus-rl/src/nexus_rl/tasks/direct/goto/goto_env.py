@@ -100,6 +100,7 @@ class GoToEnv(QuadcopterNewtonEnv):
     """
 
     def __init__(self, cfg, render_mode=None, **kwargs):
+        cfg.observation_space = POLICY_OBS_DIM if cfg.prev_action_obs else OBS_DIM
         super().__init__(cfg, render_mode, **kwargs)
         usd_path = self._robot.cfg.spawn.usd_path or cfg.scene.robot.spawn.usd_path
         pm = self.sim.backend_manager
@@ -133,8 +134,9 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._delay_steps = int(cfg.action_delay_steps)
         if self._delay_steps < 0:
             raise ValueError(f"action_delay_steps must be non-negative, got {cfg.action_delay_steps!r}")
-        self._max_delay = int(self._dr.max_action_delay_steps) if self._dr_enabled else 0
-        self._ring_len = self._max_delay + 1 if self._max_delay > 0 else 0
+        self._extra_delay = int(self._dr.max_action_delay_steps) if self._dr_enabled else 0
+        self._max_total_delay = self._delay_steps + self._extra_delay if self._extra_delay > 0 else 0
+        self._ring_len = self._max_total_delay + 1 if self._extra_delay > 0 else 0
         self._action_ring = torch.zeros((n, self._ring_len, 4), device=self.device) if self._ring_len else None
         self._ring_ptr = torch.zeros(n, dtype=torch.long, device=self.device) if self._ring_len else None
         self._env_delay = torch.zeros(n, dtype=torch.long, device=self.device) if self._ring_len else None
@@ -221,7 +223,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         if not self._privileged_critic:
             return {"policy": policy}
         delay = (
-            (self._env_delay.float() / float(self._max_delay)).unsqueeze(-1)
+            (self._env_delay.float() / float(self._max_total_delay)).unsqueeze(-1)
             if self._env_delay is not None
             else torch.full((self.num_envs, 1), float(self._delay_steps > 0), device=self.device)
         )
@@ -250,7 +252,7 @@ class GoToEnv(QuadcopterNewtonEnv):
             self._wind_force[idx, :2] = torch.empty((m, 2), device=self.device).uniform_(*dr.wind_force_range)
             self._wind_force[idx, 2] = 0.0
             if self._env_delay is not None:
-                self._env_delay[idx] = torch.randint(0, self._max_delay + 1, (m,), device=self.device)
+                self._env_delay[idx] = self._delay_steps + torch.randint(0, self._extra_delay + 1, (m,), device=self.device)  # fmt: skip
 
 
 __all__ = ["DomainRandomizationCfg", "GoToEnv", "GoToEnvCfg"]

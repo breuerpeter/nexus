@@ -244,16 +244,31 @@ def test_goto_domain_randomization_and_privileged_critic():
             torch.testing.assert_close(pol[:, 12:16], crit[:, 12:16], atol=0.0, rtol=0.0)
             means = [t.mean(1, keepdim=True) for t in u._scale_views]
             torch.testing.assert_close(crit[:, 16:22], torch.cat([*means, u._wind_force], dim=-1), atol=1e-6, rtol=0.0)
-            assert torch.all(u._wind_force[:, 2] == 0.0) and torch.all((crit[:, 16] >= 0.85) & (crit[:, 16] <= 1.15))
-            u._env_delay[:] = torch.tensor([0, 1, 2, 1], dtype=torch.long, device=u.device)
+            torch.testing.assert_close(crit[:, 22], u._env_delay.float() / 2.0, atol=1e-6, rtol=0.0)
+            assert not torch.allclose(crit[:, 16], torch.ones(4, device=u.device))
+            assert torch.all(u._wind_force[:, 2] == 0.0) and torch.any(u._wind_force[:, :2] != 0.0)
+            assert torch.all((crit[:, 16] >= 0.85) & (crit[:, 16] <= 1.15))
+            # Partial reset re-samples env 1 only and preserves untouched envs.
+            before_priv = crit[:, 16:22].clone()
+            u._reset_idx(torch.tensor([1], dtype=torch.int32, device=u.device))
+            after_priv = torch.cat([*[t.mean(1, keepdim=True) for t in u._scale_views], u._wind_force], dim=-1)
+            assert not torch.allclose(after_priv[1], before_priv[1])
+            torch.testing.assert_close(after_priv[[0, 2, 3]], before_priv[[0, 2, 3]], atol=0.0, rtol=0.0)
+            # Controlled wind acceleration (env 0 +6 N +x against env 1 zero wind, equal delay=0) and ring delay.
+            u._chain.reset_env_scales()
+            u._wind_force.zero_()
+            u._wind_force[0, 0] = 6.0
+            u._env_delay[:] = torch.tensor([0, 0, 1, 2], dtype=torch.long, device=u.device)
             u._action_ring.zero_()
             u._ring_ptr.zero_()
             a0, a1, a2 = (torch.full((4, 4), v, device=u.device) for v in (0.25, 0.50, 0.75))
             z = torch.zeros(4, device=u.device)
-            for act, checks in ((a0, [(0, a0[0]), (1, z)]), (a1, [(1, a0[1]), (2, z)]), (a2, [(2, a0[2])])):
+            for act, checks in ((a0, [(0, a0[0]), (2, z)]), (a1, [(2, a0[2]), (3, z)]), (a2, [(3, a0[3])])):
                 env.step(act)
                 for env_i, exp in checks:
                     torch.testing.assert_close(u._held_action[env_i], exp)
+            vx = u._robot.data.root_lin_vel_w.torch[:, 0]
+            assert float(vx[0] - vx[1]) > 0.02, (vx[0].item(), vx[1].item())
             agent_cfg = load_cfg_from_registry(TASK, "rsl_rl_cfg_entry_point")
             agent_cfg.obs_groups = {"actor": ["policy"], "critic": ["critic"]}
             vec = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
@@ -261,3 +276,21 @@ def test_goto_domain_randomization_and_privileged_critic():
             assert acts.shape == (4, 4) and torch.isfinite(acts).all()
         finally:
             env.close()
+
+    # Mutating prev_action_obs=False and composing Quad's fixed action_delay_steps=1 with randomized extra delay.
+    qcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
+    qcfg.init_randomize, qcfg.scene.num_envs, qcfg.sim.device, qcfg.prev_action_obs = False, 2, "cuda:0", False
+    qcfg.domain_randomization.enabled = qcfg.domain_randomization.privileged_critic = True
+    qcfg.domain_randomization.max_action_delay_steps = 2
+    validate_launch(qcfg, launcher)
+    with launch_simulation(qcfg, launcher):
+        qenv = gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=qcfg, render_mode=None)
+        try:
+            qu = qenv.unwrapped
+            assert qu.single_observation_space["policy"].shape == (12,)
+            assert qu.single_observation_space["critic"].shape == (19,)
+            qobs, _ = qenv.reset()
+            assert qobs["policy"].shape == (2, 12) and qobs["critic"].shape == (2, 19)
+            assert torch.all((qu._env_delay >= 1) & (qu._env_delay <= 3))
+        finally:
+            qenv.close()

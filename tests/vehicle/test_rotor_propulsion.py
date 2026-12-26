@@ -96,12 +96,21 @@ def test_scale_validation_atomicity_and_clamped_motor_scaling(tmp_path) -> None:
         np.testing.assert_array_equal(cur.numpy(), ref)
     with pytest.raises(ValueError, match="shape"):
         prop.set_env_scales([0], thrust_scale=[1.0, 1.0])
+    with pytest.raises(ValueError, match="duplicate"):
+        prop.set_env_scales([1, 1], thrust_scale=[0.8, 1.2])
     with pytest.raises(IndexError, match="out of range"):
         prop.set_env_scales([2], thrust_scale=[1.0])
     with pytest.raises(TypeError, match="numeric"):
         prop.set_env_scales([0], thrust_scale=np.array([True]))
+    with pytest.raises(TypeError, match="numeric"):
+        prop.set_env_scales([0, 1], thrust_scale=[True, 1.2])
+    for cur, ref in zip((prop.thrust_scale, prop.drag_scale, prop.torque_scale), saved, strict=True):
+        np.testing.assert_array_equal(cur.numpy(), ref)
+    # Aliasing swap across destination buffers snapshots inputs before scattering.
+    prop.set_env_scales(None, thrust_scale=prop.drag_scale, drag_scale=prop.thrust_scale)
+    np.testing.assert_array_equal(prop.thrust_scale.numpy(), saved[1])
+    np.testing.assert_array_equal(prop.drag_scale.numpy(), saved[0])
     prop.set_env_scales([], thrust_scale=np.empty((0,), dtype=np.float32))
-    prop.set_env_scales(None, thrust_scale=[1.0, 1.0])
     s = type("_S", (), {"joint_q": wp.zeros(3, dtype=float), "joint_qd": wp.zeros(2, dtype=float)})()
     c_keys = ("joint_target_q", "joint_target_qd", "joint_act", "joint_f")
     c = type("_C", (), {k: wp.zeros(3 if k.endswith("_q") else 2, dtype=float) for k in c_keys})()
