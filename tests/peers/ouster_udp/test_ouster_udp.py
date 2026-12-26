@@ -30,9 +30,12 @@ import pytest
 
 from nexus_uav import BuildContext, LidarScan, PointCloud
 from nexus_uav._src.peers.ouster_udp.protocol import (
+    CHANNEL_BLOCK_BYTES,
+    COLUMN_HEADER_BYTES,
     COLUMNS_PER_PACKET,
     IMU_PACKET_BYTES,
     MAX_RANGE_MM,
+    PACKET_HEADER_BYTES,
     STANDARD_GRAVITY,
     build_sensor_metadata,
     lidar_packet_size,
@@ -1313,3 +1316,140 @@ def test_optional_ouster_sdk_wire_compatibility(tmp_path: Path, monkeypatch) -> 
         lidar_sock1.close()
         lidar_sock2.close()
         imu_sock.close()
+
+
+def _stream_ouster_udp(clouds: list[PointCloud], pkts_per_frame: int) -> tuple[list[bytes], dict[str, Any]]:
+    """Stream ``clouds`` through a live ``OusterUdpPeer`` and return ``(udp_packets, http_metadata)``."""
+    http_port = _free_tcp_port()
+    lidar_sock, lidar_port = _free_udp_socket()
+    imu_sock, imu_port = _free_udp_socket()
+    try:
+        with OusterUdpPeer(lidar_port=lidar_port, imu_port=imu_port, http_port=http_port, tcp_port=0) as peer:
+            peer.take("lidar", "lidar", clouds[0])
+            status, meta = _http_json(http_port, "/api/v1/sensor/metadata")
+            assert status == 200
+            for cloud in clouds[1:]:
+                peer.take("lidar", "lidar", cloud)
+            pkts = [lidar_sock.recv(65536) for _ in range(len(clouds) * pkts_per_frame)]
+    finally:
+        lidar_sock.close()
+        imu_sock.close()
+    return pkts, meta
+
+
+def _unpack_lidar_frame(packets: list[bytes], channels: int, width: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack wire-format Ouster lidar UDP packets into ``(col_timestamps_ns, measurement_ids, ranges_mm)``."""
+    col_size = COLUMN_HEADER_BYTES + channels * CHANNEL_BLOCK_BYTES
+    timestamps, measurement_ids = np.zeros(width, dtype=np.int64), np.zeros(width, dtype=np.int64)
+    ranges_mm = np.zeros((channels, width), dtype=np.uint32)
+    col = 0
+    for pkt in packets:
+        for slot in range(COLUMNS_PER_PACKET):
+            off = PACKET_HEADER_BYTES + slot * col_size
+            ts, mid, status = struct.unpack_from("<QHH", pkt, off)
+            assert status == 0x0001
+            timestamps[col], measurement_ids[col] = ts, mid
+            for ch in range(channels):
+                ch_off = off + COLUMN_HEADER_BYTES + ch * CHANNEL_BLOCK_BYTES
+                ranges_mm[ch, col] = struct.unpack_from("<I", pkt, ch_off)[0] & MAX_RANGE_MM
+            col += 1
+    assert col == width
+    return timestamps, measurement_ids, ranges_mm
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_ouster_udp_rolling_wall_column_timestamps_and_ccw_permutation(tmp_path: Path, monkeypatch) -> None:
+    """UDP lidar packet column timestamps match an analytic rotating wall for clockwise and counter-clockwise sweeps."""
+    from tests.vehicle.sensors.test_warp_lidar import _WALL_T0_NS, _rotating_wall_sweep
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    channels, width = 4, 64
+    pkt_count, expected_len = width // COLUMNS_PER_PACKET, lidar_packet_size(channels)
+
+    for clockwise, start_az_deg in ((True, 0.0), (False, 10.0)):
+        clouds, analytic_range = _rotating_wall_sweep(
+            clockwise=clockwise, start_az_deg=start_az_deg, revolutions=1, channels=channels, width=width
+        )
+        cloud = clouds[0]
+        assert cloud.scan is not None
+        raw_ts = cloud.scan.col_timestamps_ns
+        expected_ts_cw = raw_ts if clockwise else raw_ts[(-np.arange(width, dtype=np.int64)) % width]
+        pkts, _ = _stream_ouster_udp([cloud], pkt_count)
+        assert all(len(p) == expected_len for p in pkts)
+
+        wire_ts, wire_mid, wire_rng_mm = _unpack_lidar_frame(pkts, channels, width)
+        assert np.array_equal(wire_mid, np.arange(width, dtype=np.int64)) and np.array_equal(wire_ts, expected_ts_cw)
+        assert int(wire_ts.min()) > (1 << 32)
+        if clockwise:
+            assert np.all(np.diff(wire_ts) >= 0)
+            assert int(wire_ts[0]) == _WALL_T0_NS + 4_000_000 and int(wire_ts[-1]) == _WALL_T0_NS + 100_000_000
+        else:
+            # Counter-clockwise permutation (-m) % W attaches the late end-of-sweep timestamp to m = 1
+            # and the early start-of-sweep timestamp to m = W - 1 so each column keeps its exact firing time.
+            assert wire_ts[0] == raw_ts[0] == _WALL_T0_NS + 4_000_000
+            assert wire_ts[1] == raw_ts[width - 1] == _WALL_T0_NS + 100_000_000
+            assert wire_ts[width - 1] == raw_ts[1] == _WALL_T0_NS + 4_000_000
+
+        az_cw = np.deg2rad(start_az_deg) - 2.0 * np.pi * np.arange(width, dtype=np.float64) / width
+        r_exact_mm = analytic_range(az_cw, wire_ts.astype(np.float64) * 1e-9) * 1000.0
+        r_static_mm = analytic_range(az_cw, np.full(width, cloud.time)) * 1000.0
+        hits, rng_mm = wire_rng_mm > 0, wire_rng_mm.astype(np.float64)
+        both_static = hits & (r_static_mm > 0.0)
+        assert np.array_equal(hits, r_exact_mm > 0.0) and int(hits.sum()) >= 80 and int(both_static.sum()) >= 40
+        assert float(np.max(np.abs(rng_mm[hits] - r_exact_mm[hits]))) <= 1.0
+        assert float(np.max(np.abs(rng_mm[both_static] - r_static_mm[both_static]))) > 5000.0
+        if not clockwise:
+            r_unperm_mm = analytic_range(az_cw, raw_ts.astype(np.float64) * 1e-9) * 1000.0
+            both_unperm = hits & (r_unperm_mm > 0.0)
+            assert int(both_unperm.sum()) >= 40
+            assert float(np.max(np.abs(rng_mm[both_unperm] - r_unperm_mm[both_unperm]))) > 5000.0
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_optional_ouster_sdk_rolling_wall_acquisition_timestamps(tmp_path: Path, monkeypatch) -> None:
+    """Optional ``ouster-sdk`` check unpacks exact rotating-wall column timestamps and ranges to millimeter precision."""
+    core = pytest.importorskip("ouster.sdk.core")
+    from tests.vehicle.sensors.test_warp_lidar import _rotating_wall_sweep
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    channels, width = 4, 64
+    el_rad = np.deg2rad(np.linspace(-9.0, 9.0, channels, dtype=np.float64))
+
+    for clockwise, start_az_deg in ((True, 0.0), (False, 10.0)):
+        clouds, analytic_range = _rotating_wall_sweep(
+            clockwise=clockwise, start_az_deg=start_az_deg, revolutions=2, channels=channels, width=width
+        )
+        assert clouds[0].scan is not None
+        raw_ts = clouds[0].scan.col_timestamps_ns
+        expected_ts_cw = raw_ts if clockwise else raw_ts[(-np.arange(width, dtype=np.int64)) % width]
+        pkts, meta = _stream_ouster_udp(clouds, width // COLUMNS_PER_PACKET)
+
+        info, issues = core.parse_and_validate_metadata(json.dumps(meta))
+        assert len(issues.critical) == 0
+        pf, batcher = core.PacketFormat(info), core.FrameBatcher(info)
+        frame, lut = core.LidarFrame(info), core.XYZLut(info)
+        completed: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+        for raw in pkts:
+            lp = core.LidarPacket(pf)
+            lp.buf[:] = np.frombuffer(raw, dtype=np.uint8)
+            if batcher.batch(lp, frame):
+                rng_f = frame.field(core.ChanField.RANGE).copy()
+                completed.append((int(frame.frame_id), frame.timestamp.copy(), rng_f, lut(frame).copy()))
+
+        assert batcher.dropped_packets() == 0 and len(completed) == 1
+        fid, sdk_ts, sdk_rng_mm, sdk_xyz = completed[0]
+        assert fid == 1 and np.array_equal(sdk_ts, expected_ts_cw) and int(sdk_ts.min()) > (1 << 32)
+
+        az_cw = np.deg2rad(start_az_deg) - 2.0 * np.pi * np.arange(width, dtype=np.float64) / width
+        r_exact_m = analytic_range(az_cw, sdk_ts.astype(np.float64) * 1e-9)
+        r_static_m = analytic_range(az_cw, np.full(width, clouds[0].time))
+        hits, rng_mm = sdk_rng_mm > 0, sdk_rng_mm.astype(np.float64)
+        both_static = hits & (r_static_m > 0.0)
+        assert np.array_equal(hits, r_exact_m > 0.0) and int(hits.sum()) >= 80 and int(both_static.sum()) >= 40
+        assert float(np.max(np.abs(rng_mm[hits] - r_exact_m[hits] * 1000.0))) <= 1.0
+        assert float(np.max(np.abs(rng_mm[both_static] - r_static_m[both_static] * 1000.0))) > 5000.0
+        cos_el, sin_el = np.cos(el_rad)[:, None], np.sin(el_rad)[:, None]
+        exp_xyz = np.stack(
+            [r_exact_m * cos_el * np.cos(az_cw), r_exact_m * cos_el * np.sin(az_cw), r_exact_m * sin_el], axis=-1
+        )
+        assert float(np.max(np.linalg.norm(sdk_xyz[hits] - exp_xyz[hits], axis=-1))) <= 1e-3
