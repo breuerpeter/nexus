@@ -462,6 +462,7 @@ def test_single_controller_consumers_reject_multi_controller_rotors(tmp_path):
         vusd = VehicleUsd({"usd_path": str(path)})
         with wp.ScopedDevice("cpu"):
             for fn in (
+                lambda p=path: quad.build(p, controller=quad.Commands((0.2, 0.9))),
                 lambda v=vusd: ArticulatedRollout(v, ticks=1, requires_grad=False),
                 lambda v=vusd: collapse_to_single_body(v),
                 lambda v=vusd: elements(type("_P", (), {"model": None, "num_envs": 1})(), v),

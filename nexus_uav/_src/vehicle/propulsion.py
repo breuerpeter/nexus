@@ -178,7 +178,11 @@ class RotorPropulsion(Component):
         if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
             if not source or not all(isinstance(r, Rotor) for r in source):
                 raise ValueError("RotorPropulsion requires a non-empty sequence of Rotor objects")
-            declared = tuple(single_controller_rotors(source, consumer="RotorPropulsion"))
+            declared = tuple(
+                single_controller_rotors(
+                    source, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
+                )
+            )
         else:
             stage_src = source.stage_source() if callable(getattr(source, "stage_source", None)) else source
             data = read_stage(stage_src)
@@ -194,7 +198,11 @@ class RotorPropulsion(Component):
                     f"{drags[0]}: RotorPropulsion does not support NexusDragAPI ({drags}); "
                     "use Sim or compose AirframeDrag separately"
                 )
-            declared = tuple(single_controller_rotors(data, consumer="RotorPropulsion"))
+            declared = tuple(
+                single_controller_rotors(
+                    data, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
+                )
+            )
             for r in declared:
                 voltage_targets = data.connections.get(r.body, {}).get("voltage", ())
                 if any(target != r.body for target in voltage_targets):
