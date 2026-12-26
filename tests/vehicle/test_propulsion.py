@@ -606,6 +606,15 @@ def test_rotor_propulsion_rejects_multi_controller_rotors(tmp_path) -> None:
     stage.GetRootLayer().Save()
     phys_partial = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(partial)}), cfg=_cfg())
     from_stage = nx.RotorPropulsion(phys_partial.model, partial)
-    from_seq = nx.RotorPropulsion(phys_partial.model, rotors(partial))
+    from_seq = nx.RotorPropulsion(phys_partial.model, rotors(partial)[::-1])
     assert [r.channel for r in from_stage.rotors] == [0, 1, 2, 3]
-    assert [r.channel for r in from_seq.rotors] == [0, 1, 2, 3]
+    assert [r.channel for r in from_seq.rotors] == [r.channel for r in rotors(partial)[::-1]]
+
+    r0, r1 = from_stage.rotors[0], from_stage.rotors[1]
+    dup_seq = [
+        Rotor(r0.body, r0.joint, r0.parent, 0, r0.esc, r0.motor, r0.propeller, controller=left),
+        Rotor(r1.body, r1.joint, r1.parent, 0, r1.esc, r1.motor, r1.propeller, controller=left),
+    ]
+    with pytest.raises(ValueError) as exc_dup:
+        nx.RotorPropulsion(phys_partial.model, dup_seq)
+    assert all(token in str(exc_dup.value) for token in (r0.body, r1.body, "channel 0", left))

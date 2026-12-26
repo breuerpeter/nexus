@@ -534,19 +534,6 @@ def build_loop(
     """
     if physics is None:
         physics = build_physics(vehicle, cfg, vehicle_usd)
-    data = stage_data
-    has_controls_wiring = any("controls" in inputs for inputs in (connections or {}).values())
-    if wiring is None and not has_controls_wiring and (data is not None or vehicle_usd is not None):
-        if data is None:
-            data = read_stage(
-                getattr(vehicle_usd, "stage_data", None)
-                or getattr(vehicle_usd, "stage", None)
-                or vehicle_usd.cfg["usd_path"]
-            )
-        try:
-            single_controller_rotors(data, consumer="build_loop")
-        except NoRotor:
-            pass
     seedtree = SeedTree(cfg.get("seed", 42))
     prims_map = dict(prims or {})
 
@@ -556,7 +543,7 @@ def build_loop(
         else assemble(
             physics, vehicle_usd, cfg,
             controllers=controllers, rerun=False, viewer=viewer, debug=debug, components=components, settings=settings,
-            record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=data,
+            record_to_rrd=record_to_rrd, sink=sink, instance=instance, specs=specs, stage_data=stage_data,
             build_ctx=build_ctx, connections=connections, seedtree=seedtree,
         )
     )  # fmt: skip
@@ -565,6 +552,22 @@ def build_loop(
         if wiring is not None
         else resolve_wiring(a, prims=prims_map, peer_inputs=peer_inputs, connections=connections, physics=physics)
     )
+    wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
+    has_unwired_esc = any(_reads(c, "controls") and id(c) not in wired_controls for c in a.commands)
+    if has_unwired_esc and (stage_data is not None or vehicle_usd is not None):
+        data = (
+            stage_data
+            if stage_data is not None
+            else read_stage(
+                getattr(vehicle_usd, "stage_data", None)
+                or getattr(vehicle_usd, "stage", None)
+                or vehicle_usd.cfg["usd_path"]
+            )
+        )
+        try:
+            single_controller_rotors(data, consumer="build_loop")
+        except NoRotor:
+            pass
     active_sink = a.sink
     owned_sink = False
     if active_sink is None and rerun:

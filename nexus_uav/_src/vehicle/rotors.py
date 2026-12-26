@@ -163,6 +163,12 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
     if len({rotor.parent for rotor in found}) > 1:
         placed = ", ".join(f"{rotor.body} on {rotor.parent}" for rotor in found)
         raise ValueError(f"the rotors don't share one parent body: {placed}")
+    _check_unique_channels(found)
+    return sorted(found, key=lambda r: (r.controller is None, r.controller or "", r.channel))
+
+
+def _check_unique_channels(found: Sequence[Rotor]) -> None:
+    """Reject duplicate channels on one controller or colliding with an unresolved controller."""
     by_channel: dict[tuple[str | None, int], Rotor] = {}
     any_by_channel: dict[int, Rotor] = {}
     for rotor in found:
@@ -184,7 +190,6 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
             )
         by_channel[key] = rotor
         any_by_channel.setdefault(rotor.channel, rotor)
-    return [by_channel[key] for key in sorted(by_channel, key=lambda item: (item[0] is None, item[0] or "", item[1]))]
 
 
 def single_controller_rotors(
@@ -193,7 +198,9 @@ def single_controller_rotors(
     consumer: str,
     remedy: str = "fly the vehicle through Sim with its declared controllers",
 ) -> list[Rotor]:
-    """Read rotors for a single-controller consumer, in ascending channel order.
+    """Read or check rotors for a single-controller consumer.
+
+    USD stage inputs return in ascending channel order; caller-supplied :class:`Rotor` sequences keep their order.
 
     Args:
         source: Vehicle USD path, open stage, :class:`StageData`, or sequence of :class:`Rotor` objects.
@@ -201,21 +208,22 @@ def single_controller_rotors(
         remedy: Actionable guidance appended when rotors read controls from two or more controllers.
 
     Returns:
-        Rotors ordered by ascending ``channel``.
+        Validated list of :class:`Rotor` objects.
 
     Raises:
         ValueError: The rotors read controls from two or more controllers or share a channel.
     """
-    declared = (
-        list(source) if (isinstance(source, Sequence) and not isinstance(source, str | bytes)) else rotors(source)
-    )
+    is_seq = isinstance(source, Sequence) and not isinstance(source, str | bytes)
+    declared = list(source) if is_seq else rotors(source)
+    if is_seq:
+        _check_unique_channels(declared)
     controllers = sorted({r.controller for r in declared if r.controller is not None})
     if len(controllers) > 1:
         raise ValueError(f"{consumer} does not support rotors driven by multiple controllers ({controllers}); {remedy}")
     channels = [int(r.channel) for r in declared]
     if len(set(channels)) != len(channels):
         raise ValueError(f"{consumer} rotor channels must be unique, got {channels}")
-    return sorted(declared, key=lambda r: r.channel)
+    return declared if is_seq else sorted(declared, key=lambda r: r.channel)
 
 
 def _prim_tail(path: str) -> str:

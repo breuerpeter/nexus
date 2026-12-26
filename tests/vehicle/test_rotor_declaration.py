@@ -446,10 +446,11 @@ def test_two_escs_on_one_controller_sharing_a_channel_fail_naming_both_and_the_c
 
 def test_single_controller_consumers_reject_multi_controller_rotors(tmp_path):
     """Single-controller helpers reject multi-controller vehicles for overlapping and disjoint channels."""
-    from nexus_uav._src.build.assembly import elements
+    from nexus_uav._src.build.assembly import assemble, build_loop, build_physics, elements, resolve_wiring
     from nexus_uav.examples._lib.articulated import ArticulatedRollout
     from nexus_uav.examples._lib.mixer import build_rotor_mixer_from_model
     from nexus_uav.examples._lib.single_body import collapse_to_single_body
+    from tests.usd.sensor_vehicle import scenario
 
     left, right = f"{ROOT}/Left", f"{ROOT}/Right"
     for label, channels in (("overlapping", (0, 1, 0, 1)), ("disjoint", (2, 3, 0, 1))):
@@ -458,6 +459,7 @@ def test_single_controller_consumers_reject_multi_controller_rotors(tmp_path):
             controllers=(("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI")),
             targets=(left, left, right, right),
             channels=channels,
+            gimbal_channel=0 if label == "overlapping" else None,
         )
         vusd = VehicleUsd({"usd_path": str(path)})
         with wp.ScopedDevice("cpu"):
@@ -470,3 +472,13 @@ def test_single_controller_consumers_reject_multi_controller_rotors(tmp_path):
             ):
                 with pytest.raises(ValueError, match="multiple controllers"):
                     fn()
+            if label == "overlapping":
+                cfg = {**scenario(), "physics": {**scenario()["physics"], "force_cpu": True}}
+                ctrl = quad.Commands((0.2, 0.9))
+                phys = build_physics("quad", cfg, vusd)
+                asm = assemble(phys, vusd, cfg, controllers=[ctrl])
+                with pytest.raises(ValueError, match="multiple controllers"):
+                    build_loop("quad", cfg, vusd, controllers=[ctrl], physics=phys, assembly=asm, wiring=resolve_wiring(asm))  # fmt: skip
+                gimbal_only = {quad.GIMBAL_JOINT: {"controls": [left]}}
+                with pytest.raises(ValueError, match="multiple controllers"):
+                    build_loop("quad", cfg, vusd, controllers=[ctrl], physics=phys, prims={left: ctrl}, connections=gimbal_only)  # fmt: skip
