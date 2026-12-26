@@ -24,7 +24,6 @@ import nexus_uav as nx
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav.px4 import OffboardClient
-from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
@@ -46,7 +45,6 @@ def _caught_as_run_error(exc: BaseException | None) -> bool:
 
 
 @pytest.mark.px4_sitl
-@NEEDS_PX4_TREE
 @pytest.mark.usefixtures("warp_cpu")
 def test_a_px4_tree_without_the_vehicles_airframe_fails_the_run_with_px4s_own_error(tmp_path):
     """A PX4 tree without the vehicle's airframe fails the run with PX4's own error in the message.
@@ -67,7 +65,6 @@ def test_a_px4_tree_without_the_vehicles_airframe_fails_the_run_with_px4s_own_er
 
 
 @pytest.mark.px4_sitl
-@NEEDS_PX4_TREE
 def test_offboard_connect_returns_a_client_that_has_px4s_heartbeat(px4_vehicle):
     """`OffboardClient.connect(sim, timeout)` returns a client that has PX4's heartbeat.
 
@@ -92,7 +89,6 @@ def test_offboard_connect_returns_a_client_that_has_px4s_heartbeat(px4_vehicle):
 
 
 @pytest.mark.px4_sitl
-@NEEDS_PX4_TREE
 def test_offboard_param_get_reads_float_int_and_rejects_unknown_on_px4(px4_vehicle):
     """`OffboardClient.param_get` reads float and INT32 parameters from live PX4 and times out on unknown names."""
     with nx.Sim(px4_vehicle, scene=sv.SCENE, clean=True) as sim:

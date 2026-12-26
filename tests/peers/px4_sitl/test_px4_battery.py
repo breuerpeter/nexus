@@ -24,10 +24,9 @@ from pyulog import ULog
 
 import nexus_uav as nx
 from nexus_uav.px4 import OffboardClient
-from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE, PX4_TREE
 from tests.usd import sensor_vehicle as sv
 
-pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports"), NEEDS_PX4_TREE]
+pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports")]
 
 
 def _step_for(sim: nx.Sim, seconds: float) -> None:
@@ -37,11 +36,10 @@ def _step_for(sim: nx.Sim, seconds: float) -> None:
 
 
 @pytest.fixture(scope="module")
-def battery_hover_flight(tmp_path_factory) -> SimpleNamespace:
+def battery_hover_flight(tmp_path_factory, px4_tree) -> SimpleNamespace:
     """Fly one hover flight on a small-capacity 6S pack under real PX4 SITL and capture sim + PX4 telemetry."""
-    assert PX4_TREE is not None
     mp = pytest.MonkeyPatch()
-    mp.setenv("NEXUS_PX4_SITL_REF", str(PX4_TREE))
+    mp.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
     mp.setenv("NEXUS_CACHE_DIR", str(tmp_path_factory.mktemp("px4_battery_cache")))
     try:
         sensors = (

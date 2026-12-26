@@ -28,11 +28,10 @@ os.environ.setdefault("MAVLINK_DIALECT", "common")
 from pymavlink import mavutil
 
 import nexus_uav as nx
-from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
-pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports"), NEEDS_PX4_TREE]
+pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports")]
 
 _GCS_LINK = "udpin:0.0.0.0:14550"  # PX4's GCS instance, :18570, sends here, where QGroundControl listens
 _DATALINK_TIMEOUT_S = 10.0  # COM_DL_LOSS_T at its default: how long PX4 waits before it counts a GCS as lost

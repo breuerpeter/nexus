@@ -18,7 +18,6 @@ from nexus_uav._src.peers.px4_sitl import native
 from nexus_uav._src.peers.px4_sitl.replay import Sample, address, boot_params, px4_pin, samples
 from nexus_uav.px4 import replay
 from tests.peers.px4_sitl import ulog_file
-from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE
 
 _STICK = [
     ("uint64_t", "timestamp"),
@@ -783,7 +782,6 @@ def _stick_positions(ulog) -> set[tuple[float, float, float, float]]:
 
 @pytest.mark.px4_sitl
 @pytest.mark.xdist_group("px4_ports")
-@NEEDS_PX4_TREE
 def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_holds_the_logs_stick_rows(
     px4_vehicle, tmp_path, monkeypatch
 ):
