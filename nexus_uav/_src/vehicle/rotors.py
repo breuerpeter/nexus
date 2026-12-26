@@ -191,12 +191,14 @@ def single_controller_rotors(
     source: str | Path | StageData | Sequence[Rotor] | Any,
     *,
     consumer: str,
+    remedy: str = "fly the vehicle through Sim with its declared controllers",
 ) -> list[Rotor]:
     """Read rotors for a single-controller consumer, in ascending channel order.
 
     Args:
         source: Vehicle USD path, open stage, :class:`StageData`, or sequence of :class:`Rotor` objects.
         consumer: Caller name reported in error messages.
+        remedy: Actionable guidance appended when rotors read controls from two or more controllers.
 
     Returns:
         Rotors ordered by ascending ``channel``.
@@ -209,10 +211,7 @@ def single_controller_rotors(
     )
     controllers = sorted({r.controller for r in declared if r.controller is not None})
     if len(controllers) > 1:
-        raise ValueError(
-            f"{consumer} does not support rotors driven by multiple controllers ({controllers}); "
-            "use per-rotor Esc and Motor components"
-        )
+        raise ValueError(f"{consumer} does not support rotors driven by multiple controllers ({controllers}); {remedy}")
     channels = [int(r.channel) for r in declared]
     if len(set(channels)) != len(channels):
         raise ValueError(f"{consumer} rotor channels must be unique, got {channels}")
