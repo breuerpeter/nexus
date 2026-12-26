@@ -206,7 +206,7 @@ def test_quad_goto_task_registers_defers_fetch_and_moves_under_command(monkeypat
     assert float(np.linalg.norm(ang_vel)) > 0.1
 
 
-def test_goto_domain_randomization_and_privileged_critic():
+def test_goto_domain_randomization_and_privileged_critic(monkeypatch):
     """Domain randomization samples per-env scales, wind, delay, and asymmetric critic observations."""
     import gymnasium as gym
     import nexus_rl  # noqa: F401
@@ -289,8 +289,28 @@ def test_goto_domain_randomization_and_privileged_critic():
             qu = qenv.unwrapped
             assert qu.single_observation_space["policy"].shape == (12,)
             assert qu.single_observation_space["critic"].shape == (19,)
-            qobs, _ = qenv.reset()
-            assert qobs["policy"].shape == (2, 12) and qobs["critic"].shape == (2, 19)
-            assert torch.all((qu._env_delay >= 1) & (qu._env_delay <= 3))
+            # Control extra-delay draws: reset yields delays [1+2, 1+0] = [3, 1], then partial reset of env 1 yields 1+1 = 2.
+            draws = iter(([2, 0], [1]))
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "randint", lambda lo, hi, size, device=None, **kw: torch.tensor(next(draws), dtype=torch.long, device=device))  # fmt: skip
+                qobs, _ = qenv.reset()
+                assert qobs["policy"].shape == (2, 12) and qobs["critic"].shape == (2, 19)
+                assert qu._env_delay.tolist() == [3, 1]
+                torch.testing.assert_close(qobs["critic"][:, 18], torch.tensor([1.0, 1.0 / 3.0], device=qu.device))
+                acts = [torch.full((2, 4), 0.1 * (i + 1), device=qu.device) for i in range(8)]
+                z2 = torch.zeros(4, device=qu.device)
+                # Steps 0..4 exercise delay 3 and ring wraparound (ring_len = 4).
+                expected_0_4 = ((z2, z2), (z2, acts[0][1]), (z2, acts[1][1]), (acts[0][0], acts[2][1]), (acts[1][0], acts[3][1]))  # fmt: skip
+                for step_i, (exp0, exp1) in enumerate(expected_0_4):
+                    qenv.step(acts[step_i])
+                    torch.testing.assert_close(qu._held_action[0], exp0)
+                    torch.testing.assert_close(qu._held_action[1], exp1)
+                # Partial reset of env 1 clears its ring and draws delay 2 while env 0 retains queued actions and delay 3.
+                qu._reset_idx(torch.tensor([1], dtype=torch.int32, device=qu.device))
+                assert qu._env_delay.tolist() == [3, 2]
+                for step_i, (exp0, exp1) in zip((5, 6, 7), ((acts[2][0], z2), (acts[3][0], z2), (acts[4][0], acts[5][1])), strict=True):  # fmt: skip
+                    qenv.step(acts[step_i])
+                    torch.testing.assert_close(qu._held_action[0], exp0)
+                    torch.testing.assert_close(qu._held_action[1], exp1)
         finally:
             qenv.close()

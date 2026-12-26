@@ -78,6 +78,10 @@ def _has_bool(obj: Any) -> bool:
         return True
     if isinstance(obj, np.ndarray):
         return obj.dtype == np.bool_
+    if isinstance(obj, wp.array):
+        return obj.dtype == wp.bool
+    if hasattr(obj, "dtype") and str(obj.dtype).removeprefix("torch.") == "bool":
+        return True
     return isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)) and any(_has_bool(x) for x in obj)
 
 
@@ -118,7 +122,7 @@ def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.ar
                     wp_arr, f32 = out, out
             _check_scale_wp(name, wp_arr, bad, target)
             return wp_arr, f32
-        host = t.cpu().numpy()
+        host = t.float().cpu().numpy()
     else:
         if isinstance(value, (bool, str, bytes)) or _has_bool(value):
             raise TypeError(f"{name} must contain numeric values, not booleans or text")
@@ -309,20 +313,25 @@ class RotorPropulsion(Component):
         """Per-rotor motor current device array of shape ``(num_envs, num_rotors)`` in amperes."""
         return self.current_signal.buffer if self.current_signal.buffer is not None else self._current
 
+    def _unique_env_ids(self, env_ids: Any) -> wp.array | None:
+        device = self.thrust_scale.device
+        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
+        if ids is not None and len(ids) > 1:
+            self._seen_ids.zero_()
+            self._scale_bad.zero_()
+            wp.launch(_mark_dup_ids, dim=len(ids), inputs=(ids,), outputs=(self._seen_ids, self._scale_bad), device=device)  # fmt: skip
+            if int(self._scale_bad.numpy()[0]) != 0:
+                raise ValueError("env_ids must not contain duplicate indices")
+        return ids
+
     def set_env_scales(
         self, env_ids: Any, *, thrust_scale: Any = None, drag_scale: Any = None, torque_scale: Any = None
     ) -> None:
         """Update per-environment propulsion scales in place (1-D ``(M,)`` or 2-D ``(M, num_rotors)``)."""
         device = self.thrust_scale.device
-        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
+        ids = self._unique_env_ids(env_ids)
         target_ids = self._all_env_ids if ids is None else ids
         n = len(target_ids)
-        if ids is not None and n > 1:
-            self._seen_ids.zero_()
-            self._scale_bad.zero_()
-            wp.launch(_mark_dup_ids, dim=n, inputs=(ids,), outputs=(self._seen_ids, self._scale_bad), device=device)
-            if int(self._scale_bad.numpy()[0]) != 0:
-                raise ValueError("env_ids must not contain duplicate indices")
         scales = (("thrust_scale", thrust_scale, self.thrust_scale), ("drag_scale", drag_scale, self.drag_scale), ("torque_scale", torque_scale, self.torque_scale))  # fmt: skip
         prep = [(b, *_as_scale_2d(k, v, n, self.num_rotors, device, self._scale_bad)) for k, v, b in scales if v is not None]  # fmt: skip
         if n == 0 or not prep:
@@ -343,7 +352,7 @@ class RotorPropulsion(Component):
             for buf in (self.thrust_scale, self.drag_scale, self.torque_scale):
                 buf.fill_(1.0)
             return
-        ids = as_env_ids(env_ids, device=device, num_envs=self.num_envs)
+        ids = self._unique_env_ids(env_ids)
         if ids is None or len(ids) == 0:
             return
         out = (self.thrust_scale, self.drag_scale, self.torque_scale)
