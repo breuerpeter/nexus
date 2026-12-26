@@ -217,7 +217,7 @@ class "NexusEscAPI" (
 )
 {
     int nexus:channel = 0 (
-        doc = """The entry of the controls this ESC reads, counted from 0: the rotor's output channel, PX4's motor number minus one. No two ESCs of one vehicle share a channel.
+        doc = """The entry of the controls this ESC reads, counted from 0: the rotor's output channel, PX4's motor number minus one. No two ESCs reading one controller share a channel.
 
         Range: [0, inf)
         Units: none"""
@@ -636,7 +636,7 @@ class "NexusEstimatorRoleAPI" (
 }
 
 class "NexusControllerRoleAPI" (
-    doc = "The controller role, which a controller's schema includes as a built-in. A controller sits on a `Scope` of its own whose parent is the vehicle's root prim, named `Controller` by convention. A vehicle declares one controller."
+    doc = "The controller role, which a controller's schema includes as a built-in. A controller sits on a `Scope` of its own whose parent is the vehicle's root prim, named `Controller` by convention. A vehicle declares one or more controllers."
 )
 {
 }
