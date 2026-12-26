@@ -16,11 +16,10 @@ pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
 import nexus_uav as nx
-from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
-pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports"), NEEDS_PX4_TREE]
+pytestmark = [pytest.mark.px4_sitl, pytest.mark.xdist_group("px4_ports")]
 
 
 @pytest.fixture(scope="module")
