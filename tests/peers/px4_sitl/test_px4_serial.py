@@ -33,24 +33,16 @@ from pymavlink import mavutil
 import nexus_uav as nx
 import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
-from nexus_uav._src.peers.px4_sitl import GCS_PORT, checkout
+from nexus_uav._src.peers.px4_sitl import GCS_PORT
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
 from nexus_uav.px4 import OffboardClient
 from tests.peers import test_pins as pins
+from tests.peers.px4_sitl.conftest import NEEDS_PX4_TREE, PX4_TREE
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
 pytestmark = pytest.mark.xdist_group("px4_ports")
-
-# The tree the run would fly, with no fetch: $PX4_DIR, or the pinned tree once a run fetched it.
-_TREE = checkout.tree(fetch_missing=False)
-# A skip mark, not a skip at import, so a run that deselects `px4_sitl` lists none of these tests.
-_NEEDS_TREE = pytest.mark.skipif(
-    _TREE is None
-    or not list((_TREE / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes").glob("*_none_astro_max")),
-    reason="needs docker and a PX4 tree on this machine, $PX4_DIR or the fetched pin, carrying the none_astro_max airframe",
-)
 
 # The stand-in docker daemon of the pin tests, with a home folder in the test's folder and the network cut.
 daemon = pins.daemon
@@ -59,8 +51,8 @@ daemon = pins.daemon
 @pytest.fixture
 def isolated_px4_store(tmp_path, monkeypatch):
     """Point PX4 at the pre-fetched tree while isolating its parameter store inside ``tmp_path``."""
-    assert _TREE is not None
-    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(_TREE))
+    assert PX4_TREE is not None
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(PX4_TREE))
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
 
 
@@ -275,7 +267,7 @@ def test_px4s_fake_answers_heartbeats_on_the_serial_link_as_on_the_hil_link(daem
 
 
 @pytest.mark.px4_sitl
-@_NEEDS_TREE
+@NEEDS_PX4_TREE
 def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(tmp_path, isolated_px4_store):
     """The pinned PX4 opens a bidirectional MAVLink instance on its serial end and keeps the offboard link alive.
 
@@ -329,7 +321,7 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
 
 
 @pytest.mark.px4_sitl
-@_NEEDS_TREE
+@NEEDS_PX4_TREE
 def test_a_serial_line_omits_px4s_stock_udp_14550_ground_station_link(tmp_path, isolated_px4_store):
     """A vehicle wiring a serial line never opens PX4's stock UDP 14550 link, leaving zero packets from that PX4
     instance across both boot and steady state while serial heartbeats stream at ~1 Hz.
@@ -373,7 +365,7 @@ def test_a_serial_line_omits_px4s_stock_udp_14550_ground_station_link(tmp_path, 
 
 
 @pytest.mark.px4_sitl
-@_NEEDS_TREE
+@NEEDS_PX4_TREE
 def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params(tmp_path, isolated_px4_store):
     """Two concurrent serial lines honor explicit ``nexus:serialSlots`` and custom ``MAV_1`` and ``MAV_2`` boot
     parameters, and both stream autopilot heartbeats alongside ``OffboardClient``.
@@ -423,7 +415,7 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
 
 
 @pytest.mark.px4_sitl
-@_NEEDS_TREE
+@NEEDS_PX4_TREE
 def test_serial_slot_zero_with_noforward_isolates_traffic_from_companion_slot_one(tmp_path, isolated_px4_store):
     """Slot 0 (`Radio=0:noforward`) runs on `MAV_0_MODE`/`MAV_0_RATE`, exchanges MAVLink directly with PX4, and
     keeps traffic isolated from `Companion=1` on real PX4 SITL.
