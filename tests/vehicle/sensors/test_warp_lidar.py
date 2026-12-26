@@ -771,3 +771,87 @@ def test_optix_lidar_subclass_extent_and_bvh_dedup(monkeypatch, caplog) -> None:
     prim_w.CreateAttribute("omni:sensor:Core:validEndAzimuthDeg", Sdf.ValueTypeNames.Float).Set(180.0)
     with pytest.raises(ValueError, match="OptixLidarSensor sweeps a full 360-degree revolution"):
         OptixLidarSensor(model, p, stage=bad_win)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_warp_lidar_populates_structured_lidar_scan_for_snapshot_and_rolling_sweeps() -> None:
+    """``WarpLidarSensor`` populates ``PointCloud.scan`` with zero no-hits and monotonic rolling timestamps."""
+    from pxr import Sdf
+
+    from nexus_uav import LidarScan
+
+    model, state = _wall_model_and_state()
+
+    # 1. Snapshot mode: preserves (H, W) shape, explicit 0.0 misses, exact wall range, and uniform timestamps.
+    snap_lidar = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=_mounted_stage(offset=(0.0, 0.0, 0.1)),
+        rate=0.0,
+        channels=4,
+        azimuth_steps=16,
+        fov_v=(-10.0, 10.0),
+        min_range=0.3,
+        max_range=50.0,
+        acquisition_time=False,
+    )
+    snap_lidar.out.buffer = snap_lidar.out._allocate()
+    snap_lidar.sample(state, SimTime(time_ns=12_000_000, step_index=3))
+    snap_cloud = snap_lidar.out.read()
+    assert isinstance(snap_cloud.scan, LidarScan)
+    scan = snap_cloud.scan
+    assert scan.ranges_m.shape == (4, 16) and scan.ranges_m.dtype == np.float32
+    assert scan.elevation_deg.shape == (4,) and scan.azimuth_deg.shape == (16,)
+    assert scan.col_timestamps_ns.shape == (16,) and scan.col_timestamps_ns.dtype == np.int64
+    assert np.all(scan.col_timestamps_ns == 12_000_000)
+    # Forward beams (col 0) hit the wall at x = 4.9 m; rear/sky beams miss with exact 0.0 range.
+    assert np.all(scan.ranges_m[:, 0] > 4.8)
+    assert np.any(scan.ranges_m == 0.0)
+    assert int(np.count_nonzero(scan.ranges_m > 0.0)) == len(snap_cloud.points)
+
+    # 2. Rolling-sweep mode (CW + authored elevationDeg): per-column timestamps are monotonic and non-aliasing.
+    cw_stage = _mounted_stage(offset=(0.0, 0.0, 0.1))
+    cw_prim = cw_stage.GetPrimAtPath("/vehicle/body/Lidar")
+    cw_prim.CreateAttribute("omni:sensor:Core:rotationDirection", Sdf.ValueTypeNames.Token).Set("CW")
+    cw_prim.CreateAttribute("omni:sensor:Core:emitterState:s001:elevationDeg", Sdf.ValueTypeNames.FloatArray).Set(
+        [-5.0, 0.0, 5.0]
+    )
+    cw_prim.CreateAttribute("omni:sensor:Core:emitterState:s001:azimuthDeg", Sdf.ValueTypeNames.FloatArray).Set(
+        [-1.0, 0.0, 1.0]
+    )
+    roll_lidar = WarpLidarSensor(
+        model,
+        "/vehicle/body/Lidar",
+        stage=cw_stage,
+        rate=10.0,
+        azimuth_steps=16,
+        min_range=0.3,
+        max_range=50.0,
+        acquisition_time=True,
+    )
+    roll_lidar.out.buffer = roll_lidar.out._allocate()
+    for step in range(26):  # 0 ms .. 100 ms at 4 ms ticks (complete one 10 Hz revolution)
+        roll_lidar.sample(state, SimTime(time_ns=step * 4_000_000, step_index=step))
+    assert roll_lidar.out.buffer.writes == 1
+    roll_cloud = roll_lidar.out.read()
+    assert isinstance(roll_cloud.scan, LidarScan)
+    rscan = roll_cloud.scan
+    assert rscan.ranges_m.shape == (3, 16)
+    assert np.allclose(rscan.elevation_deg, [-5.0, 0.0, 5.0])
+    assert rscan.azimuth_offset_deg is not None and np.allclose(rscan.azimuth_offset_deg, [-1.0, 0.0, 1.0])
+    # CW azimuth steps decrease from 0 deg.
+    assert rscan.azimuth_deg[0] == pytest.approx(0.0) and rscan.azimuth_deg[1] < 0.0
+    # Center elevation (row 1, el=0, az_offset=0) at col 0 hits wall at exact 4.9 m.
+    assert rscan.ranges_m[1, 0] == pytest.approx(4.9, abs=2e-3)
+    assert np.any(rscan.ranges_m == 0.0)
+    # Per-column timestamps are monotonically non-decreasing across control ticks.
+    assert np.all(np.diff(rscan.col_timestamps_ns) >= 0)
+    assert int(rscan.col_timestamps_ns[0]) > 0
+    assert int(rscan.col_timestamps_ns[-1]) > int(rscan.col_timestamps_ns[0])
+    assert int(np.count_nonzero(rscan.ranges_m > 0.0)) == len(roll_cloud.points)
+
+    # Copy the emitted scan array so a later reset or sweep leaves it unchanged.
+    saved_ranges = rscan.ranges_m.copy()
+    roll_lidar.on_reset()
+    assert np.array_equal(rscan.ranges_m, saved_ranges)
+    assert np.all(roll_lidar._sweep_ranges == 0.0) and np.all(roll_lidar._sweep_col_ts == 0)

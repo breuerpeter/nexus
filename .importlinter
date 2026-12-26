@@ -275,3 +275,35 @@ forbidden_modules =
 ignore_imports =
     ; Delegates container runtime operations through ContainerPeer and ensure_image (lazy docker import).
     nexus_uav._src.peers.containers -> docker
+
+; Ouster UDP peer stays self-contained and free of vehicle, companion, PX4, container, SDK, and optional stacks.
+[importlinter:contract:ouster-udp-stays-self-contained]
+name = ouster udp peer stays self-contained and free of vehicle and optional stacks
+type = forbidden
+as_packages = False
+source_modules =
+    nexus_uav.ouster_udp
+    nexus_uav._src.peers.ouster_udp
+    nexus_uav._src.peers.ouster_udp.**
+forbidden_modules =
+    nexus_uav._src.peers.px4_sitl
+    nexus_uav._src.peers.px4_sitl.**
+    nexus_uav._src.peers.companion
+    nexus_uav._src.peers.companion.**
+    nexus_uav._src.peers.app_container
+    nexus_uav._src.peers.app_container.**
+    nexus_uav._src.vehicle
+    nexus_uav._src.vehicle.**
+    nexus_uav.px4
+    nexus_uav.companion
+    nexus_uav.app_container
+    docker
+    ouster
+    ovnewton
+    ovrtx
+    ovstage
+    pymavlink
+    rerun
+    torch
+    warp_optix
+    boto3

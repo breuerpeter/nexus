@@ -67,6 +67,7 @@ _LAZY_EXPORTS = {
     "BaroSample": "nexus_uav._src.core.schema",
     "GpsSample": "nexus_uav._src.core.schema",
     "Image": "nexus_uav._src.core.schema",
+    "LidarScan": "nexus_uav._src.core.schema",
     "PointCloud": "nexus_uav._src.core.schema",
     # The framework logger. Examples report results through it, with no bare prints: always the
     # console on stderr, plus the recording's Logs pane, at sim/logs/<module>, when a RerunRecordingSink is active,
@@ -85,6 +86,7 @@ __all__ = [
     "Image",
     "ImuSample",
     "LaunchConfig",
+    "LidarScan",
     "MagSample",
     "OptixCameraSensor",
     "OptixLidarSensor",
@@ -140,6 +142,7 @@ if TYPE_CHECKING:
         GpsSample,
         Image,
         ImuSample,
+        LidarScan,
         MagSample,
         PointCloud,
         PoseTwist,

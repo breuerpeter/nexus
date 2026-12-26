@@ -13,11 +13,11 @@ Native `AGENTS.md` loading works out of the box on tested baselines `Claude Code
 
 ## Current layout
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.md](docs/decisions/001-workspace-split.md) for planned package boundaries and optional extras. Current tree covering implementation packages, top-level modules, and scripts:
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [001-workspace-split.md](docs/decisions/001-workspace-split.md) for planned boundaries and extras. Current tree:
 
 | Path | Owns |
 |---|---|
-| [`__init__.py`](nexus_uav/__init__.py), [`sdk.py`](nexus_uav/sdk.py), [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py), [`serial_bridge.py`](nexus_uav/serial_bridge.py), [`app_container.py`](nexus_uav/app_container.py) | Lazy public API re-exports, import-light SDK, and peer namespaces |
+| [`__init__.py`](nexus_uav/__init__.py), [`sdk.py`](nexus_uav/sdk.py), [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py), [`serial_bridge.py`](nexus_uav/serial_bridge.py), [`app_container.py`](nexus_uav/app_container.py), [`ouster_udp.py`](nexus_uav/ouster_udp.py) | Lazy public API re-exports, import-light SDK, and peer namespaces |
 | [`api/`](nexus_uav/_src/api/), [`cli/`](nexus_uav/_src/cli/) | Public `Sim` entry, argument parser, and the `nexus` command |
 | [`core/`](nexus_uav/_src/core/), [`transform.py`](nexus_uav/_src/transform.py), [`diagnostics.py`](nexus_uav/_src/diagnostics.py) | `Component`, `RecordingSink`, stages, signals, clock, loop, registry, errors, canonical world-to-body transforms, and process diagnostics |
 | [`usd/`](nexus_uav/_src/usd/) | No-code OpenUSD schema plugin and reader, see [`usd/AGENTS.md`](nexus_uav/_src/usd/AGENTS.md) |
@@ -25,7 +25,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/decisions/001-workspace-split.m
 | [`build/`](nexus_uav/_src/build/) | Launch resolution, Newton model build, component creation, and wiring |
 | [`physics/`](nexus_uav/_src/physics/), [`scene/`](nexus_uav/_src/scene/) | Newton solver substeps, world loading, and scene defaults |
 | [`vehicle/`](nexus_uav/_src/vehicle/), [`guidance/`](nexus_uav/_src/guidance/) | Sensors, estimators, commands, actuators, forces, controllers, and guidance. Only [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) imports `ovnewton`, `ovrtx`, and `ovstage`. |
-| [`peers/`](nexus_uav/_src/peers/) | Peers [`px4_sitl/`](nexus_uav/_src/peers/px4_sitl/), [`xrce_agent/`](nexus_uav/_src/peers/xrce_agent/), [`companion/`](nexus_uav/_src/peers/companion/), [`serial_bridge/`](nexus_uav/_src/peers/serial_bridge/), and [`app_container/`](nexus_uav/_src/peers/app_container/), see [`peers/AGENTS.md`](nexus_uav/_src/peers/AGENTS.md) |
+| [`peers/`](nexus_uav/_src/peers/) | Peers [`px4_sitl/`](nexus_uav/_src/peers/px4_sitl/), [`xrce_agent/`](nexus_uav/_src/peers/xrce_agent/), [`companion/`](nexus_uav/_src/peers/companion/), [`serial_bridge/`](nexus_uav/_src/peers/serial_bridge/), [`app_container/`](nexus_uav/_src/peers/app_container/), and [`ouster_udp/`](nexus_uav/_src/peers/ouster_udp/), see [`peers/AGENTS.md`](nexus_uav/_src/peers/AGENTS.md) |
 | [`recording/`](nexus_uav/_src/recording/), [`logging/`](nexus_uav/_src/logging/) | Device signal histories via `Recorder` and Rerun block writes via `RerunRecordingSink` |
 | [`examples/`](nexus_uav/examples/), [`nexus-rl/`](nexus-rl/) | Example controllers in [`examples/AGENTS.md`](nexus_uav/examples/AGENTS.md) and separate Isaac Lab `uv` project banned from importing `nexus_uav._src` |
 | [`scripts/`](scripts/), [`docs/`](docs/) | Asset, CI, and heading scripts in [`scripts/assets/AGENTS.md`](scripts/assets/AGENTS.md), plus MkDocs site configured by [`mkdocs.yml`](mkdocs.yml), [`docs/AGENTS.md`](docs/AGENTS.md), and [`docs/decisions/`](docs/decisions/) |

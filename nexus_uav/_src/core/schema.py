@@ -146,6 +146,31 @@ class Image:
     """The image, ``(height, width, 3)`` 8-bit RGB."""
 
 
+@dataclass(frozen=True, slots=True)
+class LidarScan:
+    """Structured sensor-frame multi-beam lidar scan on a regular ``(H, W)`` range grid.
+
+    Preserves explicit ``0.0`` entries for misses and out-of-range beams alongside exact per-beam
+    angles and per-column acquisition timestamps so downstream protocol peers can pack scans
+    without extra raycasts or renderer coupling.
+    """
+
+    ranges_m: np.ndarray
+    """Sensor-frame ranges, ``(H, W)`` float32 in meters; ``0.0`` marks a miss or out-of-range beam."""
+    elevation_deg: np.ndarray
+    """Per-channel beam elevation angles, ``(H,)`` float32 in degrees (positive upward in sensor FLU)."""
+    azimuth_deg: np.ndarray
+    """Per-column azimuth angles, ``(W,)`` float32 in degrees in sensor Forward Left Up (FLU) axes."""
+    col_timestamps_ns: np.ndarray
+    """Per-column acquisition timestamps, ``(W,)`` int64 in simulation nanoseconds."""
+    azimuth_offset_deg: np.ndarray | None = None
+    """Optional per-channel horizontal azimuth offsets, ``(H,)`` float32 in degrees."""
+    intensity: np.ndarray | None = None
+    """Optional return intensity or reflectivity grid, ``(H, W)`` float32 or uint16."""
+    near_ir: np.ndarray | None = None
+    """Optional near-infrared ambient grid, ``(H, W)`` uint16."""
+
+
 @dataclass(slots=True)
 class PointCloud:
     """A lidar's scan, the host signal a lidar writes when a scan arrives."""
@@ -154,6 +179,8 @@ class PointCloud:
     """The sim time the scan shows, seconds."""
     points: np.ndarray
     """The points, ``(n, 3)``, in the frame the render stage hands them: world axes."""
+    scan: LidarScan | None = None
+    """Optional structured sensor-frame range grid populated by ray-traced lidar backends."""
 
 
 # --- Setpoint: the guidance→controller command vocabulary ----------------

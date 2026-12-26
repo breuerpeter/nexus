@@ -7,11 +7,12 @@ description: "The public API of nexus, from Sim and the component contract to th
 The complete public API of `nexus_uav`. Everything documented here is importable directly from the
 top-level package, for example `from nexus_uav import Sim`, except PX4's own names in `nexus_uav.px4`,
 the companion peer in `nexus_uav.companion`, the serial bridge peer in `nexus_uav.serial_bridge`,
-the app container peer in `nexus_uav.app_container`, and
+the app container peer in `nexus_uav.app_container`, the Ouster User Datagram Protocol (UDP) peer in
+`nexus_uav.ouster_udp`, and
 the peer and artifact Software Development Kit (SDK) in `nexus_uav.sdk`. The `_src` layout is an
 implementation detail and **isn't** part of the public surface. Import from `nexus_uav`,
-`nexus_uav.sdk`, `nexus_uav.px4`, `nexus_uav.companion`, `nexus_uav.serial_bridge`, or
-`nexus_uav.app_container`, never from
+`nexus_uav.sdk`, `nexus_uav.px4`, `nexus_uav.companion`, `nexus_uav.serial_bridge`,
+`nexus_uav.app_container`, or `nexus_uav.ouster_udp`, never from
 `nexus_uav._src`.
 
 <div class="grid cards" markdown>
@@ -27,6 +28,7 @@ implementation detail and **isn't** part of the public surface. Import from `nex
 -   **[Companion](companion.md)**: `Companion` and `CompanionFake`, imported from `nexus_uav.companion`.
 -   **[Serial bridge](serial_bridge.md)**: `SerialBridge` and `SerialBridgeFake`, imported from `nexus_uav.serial_bridge`.
 -   **[App container](app_container.md)**: `AppContainerPeer` and `AppContainerFake`, imported from `nexus_uav.app_container`.
+-   **[Ouster UDP](ouster_udp.md)**: `OusterUdpPeer` and `OusterUdpFake`, imported from `nexus_uav.ouster_udp`.
 -   **[Logging](logging.md)**: `logger`, the framework logger, which writes to the console and tees into the Rerun recording.
 
 </div>

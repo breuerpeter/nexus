@@ -11,5 +11,7 @@ Each peer lives in one folder, `<name>/`, with its runner. Peers with fixed exte
   bridge with no external binary, no `pin.ref`, and no `prepare()`.
 - The generic app container peer, [`app_container/`](app_container/), runs a user image or local `Dockerfile`
   directory in pass two after sibling peers so discovered endpoints reach it as `NEXUS_*` environment variables.
+- The Ouster User Datagram Protocol (UDP) peer, [`ouster_udp/`](ouster_udp/), is a pure-Python OS1 Firmware 3.x
+  streamer with no external binary or `pin.ref`. It serves Hypertext Transfer Protocol (HTTP) and legacy TCP config.
 - [`px4_sitl/runner.py`](px4_sitl/runner.py) selects between the container backend and the native host `ProcessPeer`
   backend through `NEXUS_PX4_BACKEND=auto|docker|native`, defaulting to `native` on macOS and `docker` on Linux.

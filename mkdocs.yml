@@ -185,6 +185,7 @@ nav:
       - Companion: reference/api/companion.md
       - Serial bridge: reference/api/serial_bridge.md
       - App container: reference/api/app_container.md
+      - Ouster UDP: reference/api/ouster_udp.md
       - Logging: reference/api/logging.md
     - Assets:
       - reference/assets/index.md
