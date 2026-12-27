@@ -28,25 +28,15 @@ from pymavlink import mavutil
 
 import nexus_uav as nx
 from nexus_uav._src.core.cache_root import cache_root
-from nexus_uav._src.peers.px4_sitl import checkout
 from nexus_uav.examples._lib.origin import origin_layer
 from nexus_uav.examples.controllers.px4.mission import PLAN
 from nexus_uav.px4 import OffboardClient, read_plan
 from tests.usd import sensor_vehicle as sv
 
-# The tree the run would fly, with no fetch: the checkout the pin names, or the pinned tree once a run fetched it.
-_TREE = checkout.tree(fetch_missing=False)
-_AIRFRAMES = None if _TREE is None else _TREE / "ROMFS" / "px4fmu_common" / "init.d-posix" / "airframes"
-# A mark, not a skip at import, so a run that deselects `px4_sitl` lists none of these tests.
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
 pytestmark = [
-    pytest.mark.px4_sitl,
+    pytest.mark.px4_sitl("none_astro_max", "none_iris"),
     pytest.mark.xdist_group("px4_ports"),
-    pytest.mark.skipif(
-        _AIRFRAMES is None or not list(_AIRFRAMES.glob("*_none_astro_max")) or not list(_AIRFRAMES.glob("*_none_iris")),
-        reason="needs docker and a PX4 tree on this machine, the pinned checkout or commit, carrying the none_astro_max"
-        " and none_iris airframes",
-    ),
 ]
 
 _PARAM = "COM_DISARM_PRFLT"
@@ -214,20 +204,23 @@ def test_a_run_asked_to_start_clean_boots_px4_with_no_parameter_or_mission_an_ea
     assert (second, value, items) == (first, 10.0, 0)
 
 
-def test_a_runs_px4_keeps_its_store_under_the_px4_peers_cache_folder_and_nothing_in_the_tree(px4_vehicle):
+def test_a_runs_px4_keeps_its_store_under_the_px4_peers_cache_folder_and_nothing_in_the_tree(
+    px4_vehicle, px4_tree, monkeypatch
+):
     """A run's PX4 keeps its store under the PX4 peer's cache folder, and nothing in the tree.
 
     Given a real run on `astro_max` that sets a parameter and closes, then `parameters.bson` lies under
     `~/.cache/nexus/px4_sitl/`, in a folder of that airframe and instance, and the run wrote no file in the tree's
     instance folder or under `~/.cache/nexus/px4-work/`.
     """
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
     began = time.time()
 
     instance, *_ = _boot(px4_vehicle, clean=False, then=lambda gcs: gcs.set_param(_PARAM, 0.0))
 
     cache = Path("~/.cache/nexus").expanduser()
     store = cache / "px4_sitl" / "store" / "astro_max" / str(instance)
-    in_tree = _TREE / "build" / "px4_sitl_default" / "rootfs" / str(instance)
+    in_tree = px4_tree / "build" / "px4_sitl_default" / "rootfs" / str(instance)
     elsewhere = _written_since(in_tree, began) + _written_since(cache / "px4-work", began)
     # PX4 keeps the file at its storage root, the store's top folder or `fs/` in it by the PX4 commit.
     written = [Path(path).name for path in _written_since(store, began)]
@@ -258,11 +251,10 @@ def test_a_kept_store_boots_on_a_px4_tree_other_than_the_one_that_filled_it(px4_
 
 
 def test_a_legacy_root_layout_store_migrates_into_fs_and_boots_with_its_parameter_and_mission(
-    px4_vehicle, tmp_path, monkeypatch
+    px4_vehicle, px4_tree, tmp_path, monkeypatch
 ):
     """A retained root-layout store migrates into ``fs/`` on boot and keeps its parameter and mission, #455."""
-    assert _TREE is not None
-    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(_TREE))
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
     first = _upload_box(px4_vehicle, clean=True)
     setup_instance, *_ = _boot(px4_vehicle, clean=False, then=lambda gcs: gcs.set_param(_PARAM, 0.0))

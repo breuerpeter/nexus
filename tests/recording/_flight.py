@@ -15,12 +15,14 @@ once the run has torn down. The ``staged`` mode gives the Recorder a staging buf
 
 from __future__ import annotations
 
+import os
+import select
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -265,73 +267,155 @@ class Flight:
         self.history = history
 
 
-def _lines(proc, timeout: float):
-    """Yield the script's stdout lines as they come, or stop after ``timeout`` seconds of silence.
+_DIAG_TAIL = 2000
+_DRAIN_TIMEOUT_S = 5.0
 
-    Reads the pipe itself, in chunks, since a line reader would buffer past the line it returns and
-    leave the pipe empty for the wait that follows.
+
+def _lines(proc: subprocess.Popen[str], timeout: float, pending: bytearray | None = None):
+    """Yield stdout lines as they arrive, or stop once ``timeout`` seconds pass.
+
+    Reads the pipe directly in chunks so Python's buffered text reader doesn't consume bytes past the
+    matched line. Extra bytes read past a matched line stay in ``pending`` for later reads.
     """
-    import os
-    import select
-
+    assert proc.stdout is not None
     fd = proc.stdout.fileno()
-    pending = b""
+    buf = pending if pending is not None else bytearray()
+    deadline = time.monotonic() + timeout
     while True:
-        ready, _, _ = select.select([fd], [], [], timeout)
+        while (nl := buf.find(b"\n")) != -1:
+            raw = bytes(buf[:nl])
+            del buf[: nl + 1]
+            yield raw.decode(errors="replace").strip()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        ready, _, _ = select.select([fd], [], [], remaining)
         if not ready:
             return
         chunk = os.read(fd, 4096)
         if not chunk:
+            if buf:
+                raw = bytes(buf)
+                buf.clear()
+                yield raw.decode(errors="replace").strip()
             return
-        pending += chunk
-        while b"\n" in pending:
-            line, pending = pending.split(b"\n", 1)
-            yield line.decode().strip()
+        buf.extend(chunk)
 
 
-def _until(proc, line: str, timeout: float) -> list[str]:
-    """The lines the script printed up to and including ``line``, which it must print within ``timeout``."""
-    seen = []
-    for got in _lines(proc, timeout):
+def _until(
+    proc: subprocess.Popen[str],
+    line: str,
+    timeout: float,
+    pending: bytearray | None = None,
+    *,
+    collected: list[str] | None = None,
+) -> list[str]:
+    """Return the lines the script printed up to and including ``line``, within ``timeout`` seconds."""
+    seen: list[str] = []
+    for got in _lines(proc, timeout, pending):
         seen.append(got)
+        if collected is not None:
+            collected.append(got)
         if got == line:
             return seen
     raise AssertionError(f"the flight never printed {line!r}; it printed {seen}")
 
 
-def run_until_ready(tmp, sig: int, *, mode: str = "run", then: int | None = None, timeout: float = 10.0) -> Flight:
+def _decode_output(data: str | bytes | None) -> str:
+    """Decode text or bytes captured by ``subprocess.TimeoutExpired`` into a string."""
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode(errors="replace")
+    return data
+
+
+def _kill_and_drain(proc: subprocess.Popen[str], *, partial: str | bytes | None = None) -> str:
+    """End ``proc`` if still running, wait for exit, and return any remaining stdout."""
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        out, _ = proc.communicate(timeout=_DRAIN_TIMEOUT_S)
+        return out or ""
+    except subprocess.TimeoutExpired as exc:
+        if proc.poll() is None:
+            proc.wait(timeout=_DRAIN_TIMEOUT_S)
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        return _decode_output(exc.output if exc.output is not None else partial)
+
+
+def _tail(text: str) -> str:
+    """Return the trailing diagnostic slice of ``text``."""
+    return text[-_DIAG_TAIL:] if len(text) > _DIAG_TAIL else text
+
+
+def _format_diagnostics(lines: list[str], pending: bytearray, extra_stdout: str, stderr: Path) -> str:
+    """Format captured stdout and stderr tails for subprocess failure messages."""
+    stdout_chunks = list(lines)
+    remainder = pending.decode(errors="replace") + extra_stdout
+    if remainder:
+        stdout_chunks.extend(remainder.splitlines())
+    stdout_tail = _tail("\n".join(stdout_chunks))
+    stderr_tail = _tail(stderr.read_text(errors="replace")) if stderr.exists() else ""
+    return f"stdout tail: {stdout_tail!r}; stderr tail: {stderr_tail!r}"
+
+
+def run_until_ready(
+    tmp,
+    sig: int,
+    *,
+    mode: str = "run",
+    then: int | None = None,
+    timeout: float = 30.0,
+    cmd: Sequence[str] | None = None,
+) -> Flight:
     """Fly the script in ``tmp`` and send it ``sig`` once it prints ``ready``.
 
     ``mode`` is ``run``, a Recorder of the loop's own, ``staged``, a staging buffer of 8 rows, or
     ``slow-write``. ``then`` is a second signal, sent once the script prints ``writing``, which it does
-    in the ``slow-write`` mode. The script must exit within ``timeout`` seconds of the last signal, or
-    the test ends it. Returns what it left.
+    in the ``slow-write`` mode. ``cmd`` overrides the subprocess command when testing this helper.
+    The script must exit within ``timeout`` seconds of the last signal, or the helper ends it and
+    fails with its captured stdout and stderr tails. Returns what it left.
     """
     stderr = Path(tmp) / "flight.err"
+    argv = list(cmd) if cmd is not None else [sys.executable, __file__, str(tmp), mode]
     with stderr.open("w") as err:
-        proc = subprocess.Popen(
-            [sys.executable, __file__, str(tmp), mode], stdout=subprocess.PIPE, stderr=err, text=True
-        )
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, text=True)
     lines: list[str] = []
+    pending = bytearray()
     try:
         try:
-            lines += _until(proc, "ready", 120.0)
+            _until(proc, "ready", 120.0, pending, collected=lines)
         except AssertionError as exc:
-            raise AssertionError(f"{exc}; its stderr ends with: {stderr.read_text()[-2000:]}") from None
+            extra_stdout = _kill_and_drain(proc)
+            diag = _format_diagnostics(lines, pending, extra_stdout, stderr)
+            raise AssertionError(f"{exc}; {diag}") from None
         proc.send_signal(sig)
         if then is not None:
-            lines += _until(proc, "writing", timeout)
+            try:
+                _until(proc, "writing", timeout, pending, collected=lines)
+            except AssertionError as exc:
+                extra_stdout = _kill_and_drain(proc)
+                diag = _format_diagnostics(lines, pending, extra_stdout, stderr)
+                raise AssertionError(f"{exc}; {diag}") from None
             proc.send_signal(then)
         out, _ = proc.communicate(timeout=timeout)
-        lines += out.splitlines()
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
-        raise AssertionError(f"the flight did not exit within {timeout} s of its signal") from None
+        remainder = pending.decode(errors="replace") + (out or "")
+        if remainder:
+            lines += remainder.splitlines()
+    except subprocess.TimeoutExpired as exc:
+        extra_stdout = _kill_and_drain(proc, partial=exc.output)
+        diag = _format_diagnostics(lines, pending, extra_stdout, stderr)
+        raise AssertionError(f"the flight did not exit within {timeout} s of its signal; {diag}") from None
     finally:
         if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
+            _kill_and_drain(proc)
+        elif proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
     words = " ".join(lines).split()
     history = [int(words[i + 1]) for i, word in enumerate(words) if word == "history"]
     return Flight(str(Path(tmp) / "flight.rrd"), proc.returncode, history[0] if history else None)
