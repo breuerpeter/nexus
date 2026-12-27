@@ -432,7 +432,7 @@ def test_a_base_may_itself_be_a_composed_entry(tmp_path):
 
 BUNDLED_ASTRO_BASE = (
     "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/vehicles/"
-    "astro_max_base-6dccac52ce508651dff30507f84dd3714f1ee350eefe6243f626d2b533446bc0.usdz"
+    "astro_max_base-bee2591ccbf52c8395802b1cbbe7f8d97db2865f8ac6a9a7e0f75cffaa3b0540.usdz"
 )
 
 PROJECT_OVER_BUNDLED = """\

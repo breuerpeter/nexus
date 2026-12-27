@@ -489,6 +489,47 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     rl_dofs, _, _ = vehicle_rotors(rl_model, ["/astro_max/Physics/rotor_0_j"])
     assert rl_dofs.shape == (2, 1)
 
+    # 8c. RotorPropulsion binds NexusDragAPI on root-replaced /World/envs/env_k/Robot/... mounts too.
+    rl_usd = tmp_path / "rl_drag_vehicle.usda"
+    rl_stage = pxr.Usd.Stage.CreateNew(str(rl_usd))
+    pxr.UsdGeom.SetStageUpAxis(rl_stage, pxr.UsdGeom.Tokens.z)
+    pxr.UsdGeom.SetStageMetersPerUnit(rl_stage, 1.0)
+    rl_root = pxr.UsdGeom.Xform.Define(rl_stage, "/astro_max").GetPrim()
+    rl_stage.SetDefaultPrim(rl_root)
+    rl_base = pxr.UsdGeom.Xform.Define(rl_stage, "/astro_max/Geometry/base").GetPrim()
+    pxr.UsdPhysics.RigidBodyAPI.Apply(rl_base)
+    rl_base.ApplyAPI("NexusDragAPI")
+    rl_base.GetAttribute("nexus:linearDrag").Set(pxr.Gf.Vec3f(1.5, 1.5, 2.0))
+    rl_base.GetAttribute("nexus:dragArea").Set(pxr.Gf.Vec3f(0.2, 0.2, 0.4))
+    rl_r0 = pxr.UsdGeom.Xform.Define(rl_stage, "/astro_max/Geometry/rotor_0").GetPrim()
+    pxr.UsdPhysics.RigidBodyAPI.Apply(rl_r0)
+    for schema in ("NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI"):
+        rl_r0.ApplyAPI(schema)
+    rl_r0.GetAttribute("nexus:channel").Set(0)
+    rl_r0.GetAttribute("nexus:idleDuty").Set(0.05)
+    rl_r0.GetAttribute("nexus:maxDuty").Set(1.0)
+    rl_r0.GetAttribute("nexus:busVoltage").Set(24.0)
+    rl_r0.GetAttribute("nexus:kv").Set(500.0)
+    rl_r0.GetAttribute("nexus:resistance").Set(0.2)
+    rl_r0.GetAttribute("nexus:currentLimit").Set(30.0)
+    rl_r0.GetAttribute("nexus:ct").Set(1.0e-7)
+    rl_r0.GetAttribute("nexus:cd").Set(0.05)
+    rl_j0 = pxr.UsdPhysics.RevoluteJoint.Define(rl_stage, "/astro_max/Physics/rotor_0_j")
+    rl_j0.CreateBody0Rel().SetTargets(["/astro_max/Geometry/base"])
+    rl_j0.CreateBody1Rel().SetTargets(["/astro_max/Geometry/rotor_0"])
+    rl_stage.GetRootLayer().Save()
+    rl_prop = nx.RotorPropulsion(rl_model, rl_usd)
+    assert len(rl_prop.drags) == 1 and rl_prop.drags[0].num_envs == 2
+    rl_state, rl_ctrl = rl_model.state(), rl_model.control()
+    rl_bqd = np.zeros((rl_model.body_count, 6), dtype=np.float32)
+    for idx, b in enumerate(rl_prop.bases.numpy()):
+        rl_bqd[int(b), 0] = 4.0 * (idx + 1)
+    rl_state.body_qd.assign(rl_bqd)
+    rl_state.clear_forces()
+    rl_prop.step(rl_state, rl_ctrl, wp.zeros((2, 1), dtype=float), 0.004)
+    rl_bf = rl_state.body_f.numpy()[rl_prop.bases.numpy(), 0]
+    np.testing.assert_allclose(rl_bf, [-1.5 * 4.0 - 0.5 * 1.225 * 0.2 * 16.0, -1.5 * 8.0 - 0.5 * 1.225 * 0.2 * 64.0], rtol=1e-5)  # fmt: skip
+
     # 9. hover_joint_velocities uses each single-world clone's own articulation mass (not average across clones).
     one_rotor = [
         Rotor(

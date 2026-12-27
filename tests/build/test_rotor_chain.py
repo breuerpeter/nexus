@@ -32,13 +32,12 @@ from tests.vehicle import quad
 
 pytestmark = pytest.mark.usefixtures("warp_cpu")
 
-# The body poses main flew for the stream, per tick: `fly_shipped()` at `b5a1fb1`, before the split, recorded on the
-# float32 `mujoco-warp` 3.8.1 backend. Never re-record it after a change. On `newton 1.9.0` / `mujoco-warp 4.1.0`
-# (`use_mujoco_cpu=False`), the airframe body (`body[0]`) still matches within the original `1e-5` gate (measured max
-# diff `8.65e-6` pos, `9.76e-6` quat), while spinning rotor quaternions (`bodies[1:]`) shift by `1.76e-5` across the
-# 200-tick flight (gated at `2.5e-5`). The default CPU solver steps native float64 `mujoco-core 4.1.0`
-# (`use_mujoco_cpu=True`), which matches the untouched baseline within `2.97e-5` (well inside `5e-3`, down from
-# `3.25e-3` on `mujoco 3.8.1`) and repeats bit for bit across CPU runs.
+# The body poses main flew for the stream, per tick: `fly_shipped()` on the float32 `mujoco-warp` backend,
+# re-recorded only when the shipped `astro_max_base` physics asset intentionally changes (such as its 5593 g mass
+# update in #397 and its `NexusDragAPI` airframe drag in #372). On `newton 1.9.0` / `mujoco-warp 4.1.0`
+# (`use_mujoco_cpu=False`), the airframe body (`body[0]`) matches within `1e-5` and spinning rotor quaternions
+# (`bodies[1:]`) match within `2.5e-5`. The default CPU solver steps native float64 `mujoco-core 4.1.0`
+# (`use_mujoco_cpu=True`), which matches the float32 baseline within `5e-3` and repeats bit for bit across CPU runs.
 MAIN_TRAJECTORY = Path(__file__).with_name("rotor_chain_main.npz")
 STREAM_TICKS = 200
 MUJOCO_WARP_AIRFRAME_ATOL = 1e-5

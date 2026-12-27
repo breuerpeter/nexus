@@ -23,11 +23,13 @@ import newton.solvers
 import numpy as np
 import warp as wp
 
+from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.physics.vehicle import VehicleUsd
 from nexus_uav._src.scene.world import GRAVITY
+from nexus_uav._src.usd.reader import read_stage
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.commands import Escs
-from nexus_uav._src.vehicle.forces import Propellers
+from nexus_uav._src.vehicle.forces import AirframeDrag, Propellers
 from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, rotor_of, rotor_speeds, single_controller_rotors
 
 SUBSTEPS = 16  # solver steps per 4 ms control tick: 0.25 ms, the step SemiImplicit holds the rotor joints at
@@ -82,6 +84,10 @@ class ArticulatedRollout:
             rotor_bases=wp.array([[self.base] * len(found)], dtype=wp.int32),
             **values,
         )
+        stage_data = read_stage(vehicle_usd.stage_source())
+        drag_decls = [(prim, kwargs) for prim, schema, kwargs in stage_data.declarations if schema == "NexusDragAPI"]
+        base_ctx = BuildContext(stage=stage_data.stage, model=model, num_envs=1)
+        self.drags = tuple(AirframeDrag.from_usd(base_ctx.for_prim(prim), kwargs) for prim, kwargs in drag_decls)
         self.mass = float(model.body_mass.numpy().sum())
         kf = np.asarray(values["ct"], dtype=np.float64) * RPM_PER_RADS * RPM_PER_RADS
         self.hover_speed = np.sqrt(self.mass * GRAVITY / len(self.rotor_dofs) / kf)  # (nr,) rad/s, each rotor's
@@ -107,6 +113,8 @@ class ArticulatedRollout:
         self.command.write(cmd, self.bus, self.voltages[i])
         self.motors[i].step(self.voltages[i], state, control, self.dt, self.currents[i])
         self.propellers.add(state)
+        for drag in self.drags:
+            drag.add(state)
         self.solver.step(state, nxt, control, None, self.dt)
         newton.eval_ik(self.model, nxt, nxt.joint_q, nxt.joint_qd)
 

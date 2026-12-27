@@ -27,13 +27,12 @@ from tests.usd import sensor_vehicle as sv
 # the motor's no-load speed, a 32-bit float that reads 3e-8 below 3800 rpm, and again when the example
 # came to fly the vehicle's Newton motors, which had stood idle under its summed base wrench, and again
 # when the ESC came to emit a terminal voltage and the motor to droop under load, #386, and again when
-# `astro_max_base` came to weigh the Astro Max's 5593 g, and again on the Newton 1.9 / Warp 1.20 upgrade.
-# Since the second, the RTX 5080 and A10G flew the same bytes until Newton 1.9 and Warp 1.20, where
-# they diverge again and each GPU model keeps its own digest.
+# `astro_max_base` came to weigh the Astro Max's 5593 g, and again on the Newton 1.9 / Warp 1.20 upgrade,
+# and again when `astro_max_base` declared airframe drag via `NexusDragAPI`, #372. Since the Newton 1.9
+# and Warp 1.20 upgrade, each GPU model records its own digest; RTX 4050 Laptop GPU and A10G match here.
 _MAIN_TRAJECTORY = {
-    "NVIDIA GeForce RTX 5080": "71b5e7db2c292ac4929213f1401d16439b5378114cd0e76f59e3130bc1d2351a",
-    "NVIDIA GeForce RTX 4050 Laptop GPU": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
-    "NVIDIA A10G": "5717c50ed82120acf16b11aa3fb5b6768883ed0b8fcc5a64102b7405d7ebb975",
+    "NVIDIA GeForce RTX 4050 Laptop GPU": "fba2c61fef7198cafd4e894f1f442f77b2e3425da07b9173dbada4bdfd2987a2",
+    "NVIDIA A10G": "fba2c61fef7198cafd4e894f1f442f77b2e3425da07b9173dbada4bdfd2987a2",
 }
 
 

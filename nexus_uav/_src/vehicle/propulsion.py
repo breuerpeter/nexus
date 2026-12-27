@@ -1,11 +1,12 @@
 """Unified batched multirotor propulsion over ``(num_envs, num_rotors)`` tensors.
 
-:class:`RotorPropulsion` composes the core Electronic Speed Controller (ESC), motor, and propeller
-Warp kernels (:class:`~nexus_uav._src.vehicle.commands.Escs`,
-:class:`~nexus_uav._src.vehicle.actuators.Motors`, and
-:class:`~nexus_uav._src.vehicle.forces.Propellers`) into one batched component for arbitrary batch
+:class:`RotorPropulsion` composes the core Electronic Speed Controller (ESC), motor, propeller, and
+optional airframe drag Warp kernels (:class:`~nexus_uav._src.vehicle.commands.Escs`,
+:class:`~nexus_uav._src.vehicle.actuators.Motors`,
+:class:`~nexus_uav._src.vehicle.forces.Propellers`, and
+:class:`~nexus_uav._src.vehicle.forces.AirframeDrag`) into one batched component for arbitrary batch
 sizes ``num_envs >= 1``. Single-vehicle runs and parallel reinforcement learning environments run
-the same Warp kernels over ``(N, K)`` arrays with no duplicate propulsion math.
+the same Warp kernels over ``(N, K)`` arrays with no duplicate propulsion or aerodynamic math.
 """
 
 from __future__ import annotations
@@ -19,13 +20,14 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal, as_env_ids
 from nexus_uav._src.usd.reader import read_stage
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.actuators.motor import check_constants
 from nexus_uav._src.vehicle.commands import Escs
-from nexus_uav._src.vehicle.forces import Propellers
+from nexus_uav._src.vehicle.forces import AirframeDrag, Propellers
 from nexus_uav._src.vehicle.rotors import (
     RPM_PER_RADS,
     Rotor,
@@ -138,12 +140,13 @@ def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.ar
 
 
 class RotorPropulsion(Component):
-    """Batched rotor propulsion executing ESC, motor, and propeller Warp kernels over ``(N, K)`` tensors.
+    """Batched rotor propulsion executing ESC, motor, propeller, and declared airframe drag Warp kernels.
 
-    Reads the vehicle's declared rotors from a Universal Scene Description (USD) file, open stage,
-    or :class:`~nexus_uav._src.vehicle.rotors.Rotor` sequence, matches all ``N`` environment copies
-    in ``model``, and drives every copy's ``K`` rotors through the core ``Escs``, ``Motors``, and
-    ``Propellers`` kernels.
+    Reads the vehicle's declared rotors and optional ``NexusDragAPI`` airframe drag elements from a
+    Universal Scene Description (USD) file, open stage, or
+    :class:`~nexus_uav._src.vehicle.rotors.Rotor` sequence, matches all ``N`` environment copies
+    in ``model``, and drives every copy's ``K`` rotors through the core ``Escs``, ``Motors``,
+    ``Propellers``, and ``AirframeDrag`` kernels.
 
     Supports both:
 
@@ -160,10 +163,11 @@ class RotorPropulsion(Component):
             ``wp.Tape`` differentiation allocates one ``RotorPropulsion`` per recorded step.
 
     Raises:
-        ValueError: The model doesn't hold every declared rotor joint the same positive number of
-            times, rotors of one copy don't share an airframe parent, rotors read controls from two
-            or more controllers, channels duplicate, constants aren't positive, or ``source``
-            declares no rotors.
+        ValueError: The model doesn't hold every declared rotor joint or drag body the same
+            positive number of times, rotors of one copy don't share an airframe parent, rotors
+            read controls from two or more controllers, channels duplicate, constants aren't
+            valid, a ``NexusDragAPI`` prim isn't an enabled rigid body, or ``source`` declares
+            no rotors.
     """
 
     name = "propulsion"
@@ -175,6 +179,8 @@ class RotorPropulsion(Component):
         *,
         requires_grad: bool = False,
     ) -> None:
+        stage_data = None
+        drag_decls: list[tuple[str, dict[str, Any]]] = []
         if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
             if not source or not all(isinstance(r, Rotor) for r in source):
                 raise ValueError("RotorPropulsion requires a non-empty sequence of Rotor objects")
@@ -185,26 +191,23 @@ class RotorPropulsion(Component):
             )
         else:
             stage_src = source.stage_source() if callable(getattr(source, "stage_source", None)) else source
-            data = read_stage(stage_src)
-            batteries = [prim for prim, schema, _ in data.declarations if schema == "NexusBatteryAPI"]
+            stage_data = read_stage(stage_src)
+            batteries = [prim for prim, schema, _ in stage_data.declarations if schema == "NexusBatteryAPI"]
             if batteries:
                 raise ValueError(
                     f"{batteries[0]}: RotorPropulsion does not support NexusBatteryAPI ({batteries}); "
                     "use per-rotor Esc and Battery components"
                 )
-            drags = [prim for prim, schema, _ in data.declarations if schema == "NexusDragAPI"]
-            if drags:
-                raise ValueError(
-                    f"{drags[0]}: RotorPropulsion does not support NexusDragAPI ({drags}); "
-                    "use Sim or compose AirframeDrag separately"
-                )
+            drag_decls = [
+                (prim, kwargs) for prim, schema, kwargs in stage_data.declarations if schema == "NexusDragAPI"
+            ]
             declared = tuple(
                 single_controller_rotors(
-                    data, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
+                    stage_data, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
                 )
             )
             for r in declared:
-                voltage_targets = data.connections.get(r.body, {}).get("voltage", ())
+                voltage_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
                 if any(target != r.body for target in voltage_targets):
                     raise ValueError(
                         f"{r.body}: RotorPropulsion does not support cross-wired nexus:inputs:voltage "
@@ -286,6 +289,16 @@ class RotorPropulsion(Component):
             thrust_scale=self.thrust_scale,
             drag_scale=self.drag_scale,
         )
+        drags: list[AirframeDrag] = []
+        if drag_decls:
+            assert stage_data is not None
+            base_ctx = BuildContext(stage=stage_data.stage, model=model, num_envs=self.num_envs)
+            for prim, kwargs in drag_decls:
+                ctx = base_ctx.for_prim(prim)
+                drag = AirframeDrag.from_usd(ctx, kwargs)
+                drag.name = ctx.instance_name
+                drags.append(drag)
+        self.drags: tuple[AirframeDrag, ...] = tuple(drags)
 
         bus_host = np.tile(np.array([r.esc["bus_voltage"] for r in declared], dtype=np.float32), (self.num_envs, 1))
         self._bus = wp.array(bus_host, dtype=float, device=device, requires_grad=requires_grad)
@@ -377,8 +390,8 @@ class RotorPropulsion(Component):
         """Run one batched propulsion substep over ``(num_envs, num_rotors)`` on the device.
 
         Computes each rotor's terminal voltage from ``commands``, accumulates motor torque into
-        ``control.joint_f``, records motor current, and adds propeller thrust, H-force, and
-        reaction drag to ``state.body_f``.
+        ``control.joint_f``, records motor current, adds propeller thrust, H-force, and reaction
+        drag to ``state.body_f``, and applies any declared :class:`AirframeDrag` wrenches.
 
         Args:
             state: Live ``newton.State`` holding generalized velocities and body poses.
@@ -393,6 +406,8 @@ class RotorPropulsion(Component):
         self.escs.write(commands, self.bus, self.voltage)
         self.motors.step(self.voltage, state, control, dt, self.current)
         self.propellers.add(state)
+        for drag in self.drags:
+            drag.add(state)
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Zero cached terminal voltage and motor current for the indexed environments.
@@ -420,8 +435,8 @@ class RotorPropulsion(Component):
             )
 
     def stages(self) -> list[Stage]:
-        """Return ``esc``, ``motor``, and ``propeller`` device stages for ring execution."""
-        return [
+        """Return ``esc``, ``motor``, ``propeller``, and optional ``airframe_drag`` device stages for ring execution."""
+        stages = [
             Stage(
                 "esc",
                 "device",
@@ -443,6 +458,9 @@ class RotorPropulsion(Component):
                 lambda tick: self.propellers.add(tick.state),
             ),
         ]
+        for drag in self.drags:
+            stages.append(Stage("airframe_drag", "device", lambda tick, d=drag: d.add(tick.state)))
+        return stages
 
 
 __all__ = ["RotorPropulsion"]

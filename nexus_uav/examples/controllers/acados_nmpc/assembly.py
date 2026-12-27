@@ -17,6 +17,7 @@ from nexus_uav._src.build.launch import required_sensors
 from nexus_uav._src.core import Clock, Loop, logger
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+from nexus_uav._src.vehicle.forces import AirframeDrag
 
 
 def build_acados_loop(
@@ -79,10 +80,13 @@ def build_acados_loop(
     rotor_offsets = (bq[bodies, :3] - bq[base, :3]).astype(np.float32)  # (n,3) body-frame moment arms
     rotor_zz = 1.0 - 2.0 * (bq[bodies, 3] ** 2 + bq[bodies, 4] ** 2)  # rotor body +z, world z-component
     turning_dirs = (-np.sign(rotor_zz)).astype(np.float32)  # clockwise/counter-clockwise yaw-reaction sign
+    drags = [f for f in forces if isinstance(f, AirframeDrag)]
+    linear_drag = tuple(float(sum(d.linear_drag[i] for d in drags)) for i in range(3))
+    drag_area = tuple(float(sum(d.drag_area[i] for d in drags)) for i in range(3))
     logger.info(f"acados-loop: mass={mass:.4f} kg")
     controller = AcadosNMPCController(
         mass=mass, inertia=base_inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs,
-        rotors=declared_rotors, dt=dt,
+        rotors=declared_rotors, linear_drag=linear_drag, drag_area=drag_area, dt=dt,
     )  # fmt: skip
 
     if sink is None and rerun:

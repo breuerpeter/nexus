@@ -31,7 +31,7 @@ vehicles:
     usd: { name: quad, sha256: 410736e306d50e9c02970f5af88542d671ca4bd0495e8a1156ad3fe99f93b04e }
 
   astro_max_base:
-    usd: { name: astro_max_base, sha256: 6dccac52ce508651dff30507f84dd3714f1ee350eefe6243f626d2b533446bc0 }
+    usd: { name: astro_max_base, sha256: bee2591ccbf52c8395802b1cbbe7f8d97db2865f8ac6a9a7e0f75cffaa3b0540 }
 
   astro_max_fpv:
     base: astro_max_base

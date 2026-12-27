@@ -41,6 +41,7 @@ from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import PoseTwist, ReferenceTrajectory
 from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY
 from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, command_lines, rotor_speeds
 
 GRAVITY = 9.81
@@ -80,10 +81,21 @@ def _quat_to_rot_np(qw, qx, qy, qz) -> np.ndarray:
     )
 
 
-def build_acados_model(*, mass, inertia, rotor_offsets, turning_dirs, reaction_k):
+def build_acados_model(
+    *,
+    mass,
+    inertia,
+    rotor_offsets,
+    turning_dirs,
+    reaction_k,
+    linear_drag=(0.0, 0.0, 0.0),
+    drag_area=(0.0, 0.0, 0.0),
+    air_density=STANDARD_AIR_DENSITY,
+):
     """A 13-state quadrotor model whose dynamics mirror the Newton proxy exactly: per-rotor thrust →
-    body +z force and ``r×F`` moment + spin reaction, integrated as a rigid body. Inertia is the proxy's
-    full body-inertia matrix; the geometry/coeffs are the same constants the actuator kernel uses.
+    body +z force, airframe linear and quadratic drag, and ``r×F`` moment + spin reaction, integrated
+    as a rigid body. Inertia is the proxy's full body-inertia matrix; the geometry/coeffs are the same
+    constants the actuator and force kernels use.
     """
     import casadi as ca
     from acados_template import AcadosModel
@@ -110,9 +122,16 @@ def build_acados_model(*, mass, inertia, rotor_offsets, turning_dirs, reaction_k
     inv_inertia = ca.DM(np.linalg.inv(inertia))
     inertia_dm = ca.DM(inertia)
 
+    v_body = ca.mtimes(rot.T, v)
+    lin_d = ca.DM(np.asarray(linear_drag, dtype=np.float64).reshape(3))
+    area_d = ca.DM(np.asarray(drag_area, dtype=np.float64).reshape(3))
+    drag_body = -lin_d * v_body - (0.5 * float(air_density)) * area_d * ca.fabs(v_body) * v_body
+
     p_dot = v
     q_dot = 0.5 * _quat_mult_ca(q, ca.vertcat(0.0, w[0], w[1], w[2]))
-    v_dot = ca.vertcat(0.0, 0.0, -GRAVITY) + (1.0 / float(mass)) * ca.mtimes(rot, ca.vertcat(0.0, 0.0, thrust))
+    v_dot = ca.vertcat(0.0, 0.0, -GRAVITY) + (1.0 / float(mass)) * ca.mtimes(
+        rot, ca.vertcat(0.0, 0.0, thrust) + drag_body
+    )
     w_dot = ca.mtimes(inv_inertia, tau - ca.cross(w, ca.mtimes(inertia_dm, w)))
     f_expl = ca.vertcat(p_dot, q_dot, v_dot, w_dot)
 
@@ -156,6 +175,9 @@ class AcadosNMPCController(Component):
         horizon=20,  # N=20 shooting nodes
         tf=1.0,  # horizon length [s] → node dt = tf/N = 50 ms
         reaction_k=0.05,
+        linear_drag=(0.0, 0.0, 0.0),
+        drag_area=(0.0, 0.0, 0.0),
+        air_density=STANDARD_AIR_DENSITY,
         q_pos=(200.0, 200.0, 500.0),
         q_att=(5.0, 5.0, 200.0),
         q_vel=(5.0, 5.0, 5.0),
@@ -196,18 +218,38 @@ class AcadosNMPCController(Component):
 
         self._solver = self._build_solver(
             mass=mass, inertia=inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs,
-            reaction_k=reaction_k, tf=tf,
+            reaction_k=reaction_k, linear_drag=linear_drag, drag_area=drag_area, air_density=air_density, tf=tf,
             weights=np.array([*q_pos, *q_att, *q_vel, *q_omega, *r_thrust], dtype=np.float64),
         )  # fmt: skip
 
-    def _build_solver(self, *, mass, inertia, rotor_offsets, turning_dirs, reaction_k, tf, weights):
+    def _build_solver(
+        self,
+        *,
+        mass,
+        inertia,
+        rotor_offsets,
+        turning_dirs,
+        reaction_k,
+        linear_drag,
+        drag_area,
+        air_density,
+        tf,
+        weights,
+    ):
         from nexus_uav.examples.controllers.acados_nmpc.provision import require
 
         require()  # the interface and the C libraries live in the provisioned acados tree
         from acados_template import AcadosOcp, AcadosOcpSolver
 
         model, att_err = build_acados_model(
-            mass=mass, inertia=inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs, reaction_k=reaction_k
+            mass=mass,
+            inertia=inertia,
+            rotor_offsets=rotor_offsets,
+            turning_dirs=turning_dirs,
+            reaction_k=reaction_k,
+            linear_drag=linear_drag,
+            drag_area=drag_area,
+            air_density=air_density,
         )
         import casadi as ca
 
