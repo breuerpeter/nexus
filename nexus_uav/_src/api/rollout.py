@@ -194,7 +194,7 @@ def _has_bool(obj: Any) -> bool:
 def _normalize_bus_voltage(bus_voltage: Any, num_envs: int, steps: int, num_rotors: int) -> np.ndarray:
     """Normalize a scalar, ``(T,)``, ``(N, T)``, or ``(N, T, K)`` bus-voltage trace to ``(N, T, K)`` float32."""
     raw = None if isinstance(bus_voltage, (str, bytes)) or _has_bool(bus_voltage) else np.asarray(bus_voltage)
-    if raw is None or not np.issubdtype(raw.dtype, np.number) or np.issubdtype(raw.dtype, np.complexfloating):
+    if raw is None or raw.dtype.kind not in ("i", "u", "f"):
         raise ValueError(f"bus_voltage must contain finite non-negative numbers, got {bus_voltage!r}")
     arr = np.asarray(raw, dtype=np.float32)
     if raw.size == 0 or not bool(np.all(np.isfinite(raw) & (raw >= 0.0))) or not bool(np.all(np.isfinite(arr))):
@@ -210,7 +210,7 @@ def _normalize_bus_voltage(bus_voltage: Any, num_envs: int, steps: int, num_roto
 
 def _check_soc(name: str, value: Any) -> float:
     """Check one state-of-charge value in ``[0, 1]``."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+    if isinstance(value, (bool, np.bool_, np.timedelta64)) or not isinstance(value, numbers.Real):
         raise ValueError(f"{name} must be a finite number in [0, 1], got {value!r}")
     soc = float(value)
     if not (math.isfinite(soc) and 0.0 <= soc <= 1.0):

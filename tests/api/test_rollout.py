@@ -633,10 +633,10 @@ def test_rollout_open_loop_bus_voltage_override_and_validation(tmp_path) -> None
         _roll(combined, init, cmds, bus_voltage=22.0, initial_soc=0.5)
     with pytest.raises(ValueError, match="NexusBatteryAPI"):
         _roll(plain, init, cmds, initial_soc=0.5)
-    for bad in (-0.1, 1.1, float("nan"), True, {"NoSuchPack": 0.5}, {"Battery": 0.5, f"{quad.ROOT}/Battery": 0.5}):
+    for bad in (-0.1, 1.1, float("nan"), True, np.timedelta64(0, "ms"), {"NoSuchPack": 0.5}, {"Battery": 0.5, f"{quad.ROOT}/Battery": 0.5}):  # fmt: skip
         with pytest.raises(ValueError, match="initial_soc"):
             _roll(combined, init, cmds, initial_soc=bad)
-    for bad in (-1.0, float("nan"), float("inf"), True, [True, 22.0], np.full(5, 22.0), np.full((2, 20), 22.0), np.full((1, 20, 2), 22.0)):  # fmt: skip
+    for bad in (-1.0, float("nan"), float("inf"), True, [True, 22.0], np.arange(20).astype("timedelta64[ms]"), np.full(5, 22.0), np.full((2, 20), 22.0), np.full((1, 20, 2), 22.0)):  # fmt: skip
         with pytest.raises(ValueError, match="bus_voltage"):
             _roll(combined, init, cmds, bus_voltage=bad)
 
