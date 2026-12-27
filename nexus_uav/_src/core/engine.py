@@ -1237,7 +1237,7 @@ class TickEngine:
                         st.run(tick)
                     if on_mark is not None:
                         on_mark("stages")
-        except BaseException:
+        except KeyboardInterrupt:
             rewind()
             raise
 
