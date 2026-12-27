@@ -17,8 +17,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
+
+_FLOAT32_MAX = float(struct.unpack("<f", b"\xff\xff\x7f\x7f")[0])
 
 # The wire constants this module names in errors and docstrings, from the MAVLink common dialect.
 NAV_WAYPOINT = 16
@@ -154,6 +157,14 @@ def _check_finite_real(value: float, name: str) -> float:
     return out
 
 
+def _check_finite_float32(value: float, name: str) -> float:
+    """Check ``value`` as a finite 32-bit float suitable for MAVLink float wire fields."""
+    out = _check_finite_real(value, name)
+    if abs(out) > _FLOAT32_MAX:
+        raise ValueError(f"{name} must be a finite 32-bit float, got {value!r}")
+    return out
+
+
 def _check_lat_lon(lat: float, lon: float) -> tuple[float, float]:
     """Check geodetic latitude and longitude in degrees."""
     lat_f = _check_finite_real(lat, "lat")
@@ -166,9 +177,9 @@ def _check_lat_lon(lat: float, lon: float) -> tuple[float, float]:
 
 
 def _check_frame(frame: int) -> int:
-    """Check a MAVLink frame enum value."""
-    if isinstance(frame, bool) or not isinstance(frame, int) or frame < 0:
-        raise ValueError(f"frame must be a non-negative integer, got {frame!r}")
+    """Check a MAVLink uint8 ``MAV_FRAME`` enum value."""
+    if isinstance(frame, bool) or not isinstance(frame, int) or not (0 <= frame <= 255):
+        raise ValueError(f"frame must be an integer in 0..255, got {frame!r}")
     return frame
 
 
@@ -246,7 +257,7 @@ def geofence_circle(
     """
     frame_i = _check_frame(frame)
     lat_f, lon_f = _check_lat_lon(lat, lon)
-    radius = _check_finite_real(radius_m, "radius_m")
+    radius = _check_finite_float32(radius_m, "radius_m")
     if radius <= 0.0:
         raise ValueError(f"radius_m must be positive, got {radius_m!r}")
     command = NAV_FENCE_CIRCLE_INCLUSION if inclusion else NAV_FENCE_CIRCLE_EXCLUSION
@@ -286,7 +297,7 @@ def rally_point(
     """
     frame_i = _check_frame(frame)
     lat_f, lon_f = _check_lat_lon(lat, lon)
-    alt = _check_finite_real(alt_m, "alt_m")
+    alt = _check_finite_float32(alt_m, "alt_m")
     return MissionItem(
         seq=0,
         frame=frame_i,

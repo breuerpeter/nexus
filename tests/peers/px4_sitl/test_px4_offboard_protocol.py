@@ -163,9 +163,8 @@ class _FakeMavlinkAutopilot:
         if chunk_id == 0:
             self.send_msg(self._mav.statustext_encode(severity, raw[:50], 0, 0))
             return
+        # Match PX4 STATUSTEXT.hpp: exact multiples of 50 bytes stop without an empty trailing chunk.
         chunks = [raw[i : i + 50] for i in range(0, len(raw), 50)] or [b""]
-        if len(chunks[-1]) == 50:
-            chunks.append(b"")
         for seq, chunk in enumerate(chunks):
             self.send_msg(self._mav.statustext_encode(severity, chunk, chunk_id, seq))
 
@@ -1221,7 +1220,8 @@ def test_round2_hardening_concurrency_transfers_chunks_and_deadlines():
 
         client._last_fail = 0.0
         t_drop = time.monotonic()
-        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_CRITICAL, b"Preflight Fail: " + b"x" * 34, 62, 0))
+        # Orphaned non-zero chunk (missing chunk 0) still refreshes _last_fail without entering status_texts().
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_CRITICAL, b"Preflight Fail: missing head", 62, 1))
         deadline = time.monotonic() + 1.0
         while client._last_fail == 0.0 and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1539,6 +1539,439 @@ def test_edge_cases_retries_empty_uploads_conflicts_close_and_disconnected_guard
         assert len(ap.shell_packets_seen) > packets_before_close
         dev, flg, cnt, _ = ap.shell_packets_seen[-1]
         assert (dev, flg, cnt) == (ml.SERIAL_CONTROL_DEV_SHELL, 0, 0)
+    finally:
+        client.close()
+        ap.stop()
+
+
+def test_round3_hardening_reboot_gap_close_latch_exclusion_gesture_and_chunks():
+    """Verify round-3 fixes: reboot gap edge, integral float checks, close/session binding, mission-current
+    latching, param_get exclusion, disarm cancelling arm waiters, atomic gesture with cancel, transfer
+    require_open across cancel/replace, verified param cache gen guard, exact-50 STATUSTEXT flush, and
+    wire bounds checks.
+    """
+    from nexus_uav._src.peers.px4_sitl import offboard as px4mod
+
+    # 1. reboot() evaluates the completed heartbeat gap before resetting last_seen_at (poll at 1.99 s, return at 2.01 s).
+    rb_cmds: list[int] = []
+
+    class _RebootSpyMav:
+        def command_long_send(self, _s, _c, cmd, _conf, *_p) -> None:
+            rb_cmds.append(int(cmd))
+
+    class _RebootSpyConn:
+        mav = _RebootSpyMav()
+        source_system = 255
+        source_component = 240
+
+    class _GapBoundarySim:
+        def __init__(self) -> None:
+            self.time = 0.0
+            self._acked = False
+            self._schedule = [0.5, 1.99, 2.02, 2.5]
+            self._idx = 0
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            t0 = self.time
+            while True:
+                if not self._acked and ml.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN in rb_cmds:
+                    self._acked = True
+                    c_rb._on_msg(
+                        type(
+                            "_Ack",
+                            (),
+                            {
+                                "command": ml.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+                                "result": ml.MAV_RESULT_ACCEPTED,
+                                "result_param2": 0,
+                                "target_system": 255,
+                                "target_component": 240,
+                                "get_type": lambda self: "COMMAND_ACK",
+                                "get_srcSystem": lambda self: 1,
+                                "get_srcComponent": lambda self: 1,
+                            },
+                        )()
+                    )
+                if predicate():
+                    return
+                if self._idx < len(self._schedule):
+                    self.time = self._schedule[self._idx]
+                    self._idx += 1
+                    if self.time >= 2.01 and c_rb._hb_seq == 1:
+                        # Returning heartbeat arrived at sim_time=2.01 s right after the 1.99 s poll.
+                        c_rb._sim.time = 2.01
+                        c_rb._on_msg(
+                            type(
+                                "_Hb",
+                                (),
+                                {
+                                    "base_mode": 0,
+                                    "custom_mode": 0,
+                                    "system_status": ml.MAV_STATE_STANDBY,
+                                    "get_type": lambda self: "HEARTBEAT",
+                                    "get_srcSystem": lambda self: 1,
+                                    "get_srcComponent": lambda self: 1,
+                                },
+                            )()
+                        )
+                        c_rb._sim.time = 2.02
+                else:
+                    self.time += 0.5
+                if predicate():
+                    return
+                if self.time - t0 >= sim_timeout:
+                    raise TimeoutError("sim timeout")
+
+    c_rb = px4mod.OffboardClient()
+    rb_sim = _GapBoundarySim()
+    c_rb._mav = _RebootSpyConn()
+    c_rb._sim = rb_sim
+    c_rb._sysid, c_rb._compid = 1, 1
+    c_rb._on_msg(
+        type(
+            "_Hb0",
+            (),
+            {
+                "base_mode": 0,
+                "custom_mode": 0,
+                "system_status": ml.MAV_STATE_STANDBY,
+                "get_type": lambda self: "HEARTBEAT",
+                "get_srcSystem": lambda self: 1,
+                "get_srcComponent": lambda self: 1,
+            },
+        )()
+    )
+    assert c_rb.reboot(timeout=5.0, heartbeat_gap=2.0, verify_params={}, sim=rb_sim).accepted
+
+    # 2. close() marks _cmd_waiters cancelled BEFORE clearing, and session_id stops retries after close+reopen.
+    c_close = px4mod.OffboardClient()
+    sent_sessions: list[int] = []
+
+    class _SessionMav:
+        def __init__(self, sid: int) -> None:
+            self.sid = sid
+
+        def command_long_send(self, *_a) -> None:
+            sent_sessions.append(self.sid)
+
+    class _SessionConn:
+        def __init__(self, sid: int) -> None:
+            self.mav = _SessionMav(sid)
+            self.source_system = 255
+            self.source_component = 240
+
+        def close(self) -> None:
+            pass
+
+    c_close._mav = _SessionConn(1)
+    c_close._sysid, c_close._compid = 1, 1
+    w_probe = px4mod._PendingCommand(command=400, send_fn=lambda _c: None, armed=True, session_id=c_close._session_id)
+    c_close._cmd_waiters.append(w_probe)
+    c_close.close()
+    assert w_probe.cancelled is True
+    assert c_close._cmd_waiters == []
+
+    # Suspended send_command across close() + immediate reopen raises instead of retrying on the new session.
+    c_close._mav = _SessionConn(1)
+    c_close._sysid, c_close._compid = 1, 1
+
+    class _ReopenMidWaitSim:
+        def __init__(self) -> None:
+            self.time = 0.0
+            self.did_reopen = False
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            del sim_timeout
+            if not self.did_reopen:
+                self.did_reopen = True
+                c_close.close()
+                c_close._session_id += 1
+                c_close._mav = _SessionConn(2)
+                c_close._sysid, c_close._compid = 1, 1
+            self.time += 1.5
+            predicate()
+
+    with pytest.raises(RuntimeError, match="closed while waiting"):
+        c_close.send_command(400, 1.0, timeout=5.0, sim=_ReopenMidWaitSim())
+    assert sent_sessions == [1]
+
+    # 3. set_current_mission_item latches confirmation on waiter even if PX4 immediately advances 2 -> 3.
+    c_mc = px4mod.OffboardClient()
+    mc_sent: list[int] = []
+
+    class _McMav:
+        def mission_set_current_send(self, _s, _c, seq: int) -> None:
+            mc_sent.append(seq)
+
+    class _McConn:
+        mav = _McMav()
+        source_system = 255
+        source_component = 240
+
+    class _McAdvanceSim:
+        time = 0.0
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            del sim_timeout
+            assert mc_sent == [2]
+            for reported in (2, 3):
+                c_mc._on_msg(
+                    type(
+                        "_Mc",
+                        (),
+                        {
+                            "seq": reported,
+                            "get_type": lambda self: "MISSION_CURRENT",
+                            "get_srcSystem": lambda self: 1,
+                            "get_srcComponent": lambda self: 1,
+                        },
+                    )()
+                )
+            assert predicate()
+
+    class _OneStepSim:
+        time = 0.0
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            del sim_timeout
+            assert predicate()
+
+    c_mc._mav = _McConn()
+    c_mc._sysid, c_mc._compid = 1, 1
+    assert c_mc.set_current_mission_item(2, timeout=2.0, sim=_McAdvanceSim()) == 2
+    assert mc_sent == [2]
+    assert c_mc.mission_current() == 3
+
+    # 4. _record_status_text_locked never rewinds _last_fail backwards when a chunked failure completes.
+    c_st = px4mod.OffboardClient()
+    c_st._mav = _McConn()
+    c_st._sysid, c_st._compid = 1, 1
+    c_st._on_msg(
+        type(
+            "_St0",
+            (),
+            {
+                "text": "P" * 50,
+                "severity": ml.MAV_SEVERITY_CRITICAL,
+                "id": 77,
+                "chunk_seq": 0,
+                "get_type": lambda self: "STATUSTEXT",
+                "get_srcSystem": lambda self: 1,
+                "get_srcComponent": lambda self: 1,
+            },
+        )()
+    )
+    # Age chunk 0's stored first_ts by 5 s to simulate a delayed final chunk containing "denied".
+    key = (1, 1, 77)
+    first_ts, last_ts, sev, parts, end_seq = c_st._status_chunks[key]
+    old_ts = first_ts - 5.0
+    c_st._status_chunks[key] = (old_ts, last_ts, sev, parts, end_seq)
+    before_tail = time.monotonic()
+    c_st._on_msg(
+        type(
+            "_St1",
+            (),
+            {
+                "text": " arming denied",
+                "severity": ml.MAV_SEVERITY_CRITICAL,
+                "id": 77,
+                "chunk_seq": 1,
+                "get_type": lambda self: "STATUSTEXT",
+                "get_srcSystem": lambda self: 1,
+                "get_srcComponent": lambda self: 1,
+            },
+        )()
+    )
+    assert c_st._last_fail >= before_tail
+
+    # 5. Atomic gesture check with cancel_mode()/terminate() never overwrites neutral sticks with _GESTURE_RC.
+    c_g = px4mod.OffboardClient()
+    c_g._mav = _McConn()
+    c_g._sysid, c_g._compid = 1, 1
+    c_g._rel_alt = 0.0
+    c_g._mode = "Altitude"
+    c_g.arm(gesture=True)
+    real_lock = c_g._lock
+    exits = [0]
+
+    class _CancelAfterSnapshot:
+        def __enter__(self):
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            real_lock.release()
+            exits[0] += 1
+            if exits[0] == 2:  # right after snapshot of want_arm/arm_gesture, before gesture-set lock
+                c_g.cancel_mode()
+
+    c_g._lock = _CancelAfterSnapshot()  # type: ignore[assignment]
+    try:
+        c_g._service_requests(c_g._arm_since + 10.0, px4mod._RequestState())
+    finally:
+        c_g._lock = real_lock
+    assert c_g._rc == (0, 0, 500, 0)
+
+    # 6. cancel_transfer() + upload_mission() and A -> B -> C preserve require_open against delayed MISSION_ACK.
+    c_tr = px4mod.OffboardClient()
+    tr_counts: list[int] = []
+
+    class _TrMav:
+        def mission_count_send(self, _s, _c, cnt: int, _t: int) -> None:
+            tr_counts.append(cnt)
+
+    class _TrConn:
+        mav = _TrMav()
+        source_system = 255
+        source_component = 240
+
+    c_tr._mav = _TrConn()
+    c_tr._sysid, c_tr._compid = 1, 1
+    item_a = MissionItem(seq=0, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=1, y=0, z=5.0)
+    item_b = MissionItem(seq=0, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=2, y=0, z=5.0)
+    item_c = MissionItem(seq=0, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=3, y=0, z=5.0)
+    st_tr = px4mod._RequestState()
+    c_tr.upload_mission([item_a])
+    c_tr._service_requests(100.0, st_tr)
+    assert tr_counts == [1]
+    c_tr.cancel_transfer()
+    c_tr.upload_mission([item_b])
+    delayed_ack = type(
+        "_MAck",
+        (),
+        {
+            "type": ml.MAV_MISSION_ACCEPTED,
+            "mission_type": ml.MAV_MISSION_TYPE_MISSION,
+            "target_system": 255,
+            "target_component": 240,
+            "get_type": lambda self: "MISSION_ACK",
+            "get_srcSystem": lambda self: 1,
+            "get_srcComponent": lambda self: 1,
+        },
+    )()
+    c_tr._on_msg(delayed_ack)
+    assert not c_tr.mission_uploaded()
+    # Replace B with C before B even opens -> C still guards against delayed reply for A.
+    c_tr.upload_mission([item_c])
+    c_tr._on_msg(delayed_ack)
+    assert not c_tr.mission_uploaded()
+    c_tr._service_requests(102.0, st_tr)
+    assert tr_counts == [1, 1]
+    c_tr._on_msg(delayed_ack)
+    assert c_tr.mission_uploaded()
+
+    # 7. Live UDP checks: disarm cancels active try_arm, param_get with param_set exclusion,
+    #    _verified_params gen guard, reboot integral float check, exact-50 STATUSTEXT flush, wire bounds.
+    ap, client = _connected_pair()
+    try:
+        orig_handle = ap._handle
+
+        # 7a. disarm() cancels an active synchronous try_arm() waiter so no retry re-arms after disarm.
+        def drop_arm_only(msg):
+            if msg.get_type() == "COMMAND_LONG" and msg.command == ml.MAV_CMD_COMPONENT_ARM_DISARM and msg.param1 > 0.5:
+                return
+            orig_handle(msg)
+
+        ap._handle = drop_arm_only  # type: ignore[method-assign]
+        arm_exc: list[BaseException] = []
+
+        def run_try_arm() -> None:
+            try:
+                client.try_arm(timeout=5.0)
+            except BaseException as exc:
+                arm_exc.append(exc)
+
+        t_arm = threading.Thread(target=run_try_arm, daemon=True)
+        t_arm.start()
+        deadline = time.monotonic() + 2.0
+        while not client._cmd_waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.disarm()
+        t_arm.join(timeout=2.0)
+        assert len(arm_exc) == 1 and isinstance(arm_exc[0], RuntimeError) and "cancelled" in str(arm_exc[0])
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 7b. param_get() enforces the same-parameter waiter exclusion with param_set(verify=True).
+        def drop_alt_param(msg):
+            if msg.get_type() == "PARAM_SET" and msg.param_id.split("\x00", 1)[0] == "MIS_TAKEOFF_ALT":
+                return
+            orig_handle(msg)
+
+        ap._handle = drop_alt_param  # type: ignore[method-assign]
+        t_pw = threading.Thread(
+            target=lambda: pytest.raises(
+                TimeoutError, client.param_set, "MIS_TAKEOFF_ALT", 7.0, verify=True, timeout=0.4
+            ),
+            daemon=True,
+        )
+        t_pw.start()
+        deadline = time.monotonic() + 1.0
+        while not client._param_waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            client.param_get("MIS_TAKEOFF_ALT", sim=_OneStepSim(), timeout=0.5)
+        t_pw.join(timeout=2.0)
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 7c. Intervening fire-and-forget param_set invalidates _verified_params even if earlier verified write resumes after.
+        orig_wait_param = client._wait_param_reply
+
+        def _interleave_fire_and_forget(*args, **kwargs):
+            res = orig_wait_param(*args, **kwargs)
+            client.param_set("MIS_TAKEOFF_ALT", 15.0)
+            return res
+
+        client._wait_param_reply = _interleave_fire_and_forget  # type: ignore[method-assign]
+        try:
+            assert client.param_set("MIS_TAKEOFF_ALT", 7.0, verify=True, timeout=2.0) == pytest.approx(7.0)
+        finally:
+            client._wait_param_reply = orig_wait_param  # type: ignore[method-assign]
+        assert "MIS_TAKEOFF_ALT" not in client._verified_params
+
+        # 7.4 reboot() accepts integral float in verify_params for INT32 parameter and rejects non-integral / overflow.
+        ap.reboot_mode = "boot_state"
+        assert client.reboot(timeout=5.0, heartbeat_gap=1.0, verify_params={"CA_ROTOR_COUNT": 4.0}).accepted
+        with pytest.raises(RuntimeError, match="did not persist"):
+            client.reboot(timeout=5.0, heartbeat_gap=1.0, verify_params={"CA_ROTOR_COUNT": 4.5})
+        with pytest.raises(ValueError, match="32-bit float"):
+            client.reboot(timeout=5.0, heartbeat_gap=1.0, verify_params={"MIS_TAKEOFF_ALT": 1e40})
+
+        # 7e. Exact-50-byte and exact-100-byte chunked STATUSTEXT without empty terminator flush cleanly.
+        t_exact = time.monotonic()
+        exact50 = "E" * 50
+        ap.send_statustext(exact50, severity=ml.MAV_SEVERITY_INFO, chunk_id=88)
+        # Next message from same source flushes exact50 immediately in arrival order.
+        ap.send_statustext("after50", severity=ml.MAV_SEVERITY_INFO, chunk_id=89)
+        got_after = client.wait_status_text("after50", timeout=2.0, since=t_exact)
+        seen_texts = [s.text for s in client.status_texts(since=t_exact)]
+        assert exact50 in seen_texts and seen_texts.index(exact50) < seen_texts.index(got_after.text)
+
+        # Standalone exact-100-byte chunked STATUSTEXT with no follow-up flushes after idle timeout.
+        t_idle = time.monotonic()
+        exact100 = "F" * 50 + "G" * 50
+        ap.send_statustext(exact100, severity=ml.MAV_SEVERITY_WARNING, chunk_id=90)
+        got_100 = client.wait_status_text(exact100, timeout=2.0, since=t_idle)
+        assert got_100.text == exact100 and got_100.severity == ml.MAV_SEVERITY_WARNING
+
+        # 7f. Wire-bounds validation rejects float32 overflow / inf in send_command and bad MissionItem fields upfront.
+        with pytest.raises(ValueError, match="32-bit float"):
+            client.send_command(400, 1e40)
+        with pytest.raises(ValueError, match="32-bit float"):
+            client.send_command(400, math.inf)
+        # NaN remains permitted in COMMAND_LONG params as MAVLink's "unchanged/ignore" sentinel.
+        ap.command_handler = lambda msg: (ml.MAV_RESULT_ACCEPTED, [], False) if msg.command == 192 else None
+        assert client.send_command(192, math.nan, timeout=2.0).accepted
+        ap.command_handler = None
+        bad_frame_item = MissionItem(
+            seq=0, frame=256, command=5003, autocontinue=True, params=(10.0, 0.0, 0.0, 0.0), x=0, y=0, z=0.0
+        )
+        with pytest.raises(ValueError, match="frame"):
+            client.upload_geofence([bad_frame_item], timeout=1.0)
+        bad_z_item = MissionItem(
+            seq=0, frame=3, command=5100, autocontinue=True, params=(0.0, 0.0, 0.0, 0.0), x=0, y=0, z=1e40
+        )
+        with pytest.raises(ValueError, match="32-bit float"):
+            client.upload_rally_points([bad_z_item], timeout=1.0)
     finally:
         client.close()
         ap.stop()

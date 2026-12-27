@@ -201,6 +201,8 @@ def test_geofence_polygon_builds_inclusion_and_exclusion_items():
         geofence_polygon([(True, 0.0), (47.0, 8.0), (47.1, 8.1)])
     with pytest.raises(ValueError, match="frame"):
         geofence_polygon(verts[:3], frame=-1)
+    with pytest.raises(ValueError, match="frame"):
+        geofence_polygon(verts[:3], frame=256)
 
 
 def test_geofence_circle_builds_inclusion_and_exclusion_items():
@@ -216,11 +218,13 @@ def test_geofence_circle_builds_inclusion_and_exclusion_items():
     exc = geofence_circle(47.397742, 8.545594, 25.0, inclusion=False)
     assert (exc.command, exc.params[0]) == (NAV_FENCE_CIRCLE_EXCLUSION, 25.0)
 
-    for bad_radius in (0.0, -5.0, math.nan, math.inf, True):
+    for bad_radius in (0.0, -5.0, math.nan, math.inf, 1e40, True):
         with pytest.raises(ValueError):
             geofence_circle(47.0, 8.0, bad_radius)
     with pytest.raises(ValueError, match="lon must be"):
         geofence_circle(47.0, 181.0, 10.0)
+    with pytest.raises(ValueError, match="frame"):
+        geofence_circle(47.0, 8.0, 10.0, frame=256)
 
 
 def test_rally_point_builds_nav_rally_point_item():
@@ -238,5 +242,9 @@ def test_rally_point_builds_nav_rally_point_item():
 
     with pytest.raises(ValueError, match="finite number"):
         rally_point(47.0, 8.0, math.nan)
+    with pytest.raises(ValueError, match="32-bit float"):
+        rally_point(47.0, 8.0, 1e40)
     with pytest.raises(ValueError, match="frame"):
         rally_point(47.0, 8.0, 20.0, frame=True)
+    with pytest.raises(ValueError, match="frame"):
+        rally_point(47.0, 8.0, 20.0, frame=256)

@@ -122,6 +122,10 @@ _CLIENT_SYSID = 255
 _CLIENT_COMPID = 240
 # Recent STATUSTEXT window [s] attached to background COMMAND_ACK replies.
 _ACK_STATUS_WINDOW_S = 2.0
+# Idle flush window [s] for exact-50-byte chunked STATUSTEXT messages without an empty terminator,
+# and retention limit [s] for orphaned partial chunks missing chunk 0.
+_STATUSTEXT_FLUSH_S = 0.25
+_STATUSTEXT_ABANDON_S = 5.0
 # Smallest backwards jump [ms] on a single telemetry stream treated as an autopilot reboot.
 _BOOT_RESET_MARGIN_MS = 1000
 # PX4 magic param2 value for forced arming in MAV_CMD_COMPONENT_ARM_DISARM.
@@ -236,6 +240,8 @@ class _PendingParam:
     param_index: int = -1
     send_fn: Callable[[], None] | None = None
     armed: bool = False
+    cancelled: bool = False
+    session_id: int = 0
     reply: tuple[str, bytes | None, float, int] | None = None
 
 
@@ -246,6 +252,7 @@ class _PendingCommand:
     on_initial_send: Callable[[], None] | None = None
     armed: bool = False
     cancelled: bool = False
+    session_id: int = 0
     attempts: int = 0
     sent_wall: float = 0.0
     in_progress: bool = False
@@ -256,7 +263,9 @@ class _PendingCommand:
 class _PendingMissionCurrent:
     seq: int
     armed: bool = False
-    seen_before: int = 0
+    cancelled: bool = False
+    confirmed: bool = False
+    session_id: int = 0
 
 
 @dataclass
@@ -272,12 +281,14 @@ class _MissionTransfer:
     opened: bool = False
     active: bool = False
     cancelled: bool = False
+    session_id: int = 0
     started_pull: bool = False
     sent_seqs: set[int] = field(default_factory=set)
     progress_count: int = 0
+    last_progress_count: int = 0
     ack: int | None = None
-    last_kick: float = -math.inf
-    last_progress: float = -math.inf
+    last_kick: float | None = None
+    last_progress: float | None = None
 
 
 def _validate_param_name(name: str) -> bytes:
@@ -330,13 +341,43 @@ def _extract_shell_output(cleaned: str, command: str, *, require_echo: bool = Fa
     return cleaned[: prompt_match.start()].strip("\n")
 
 
+def _check_wire_float32(value: float, label: str, *, allow_nan: bool = False) -> float:
+    """Check ``value`` for a MAVLink 32-bit float wire field."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{label} must be a real number, got {value!r}")
+    fval = float(value)
+    if math.isnan(fval):
+        if allow_nan:
+            return fval
+        raise ValueError(f"{label} must be a finite 32-bit float, got {value!r}")
+    if not math.isfinite(fval) or abs(fval) > _FLOAT32_MAX:
+        raise ValueError(f"{label} must be a finite 32-bit float, got {value!r}")
+    return fval
+
+
 def _resequence(items: Sequence[MissionItem]) -> tuple[MissionItem, ...]:
-    """Return ``items`` as a tuple with consecutive sequence numbers starting at 0."""
+    """Check wire bounds and return ``items`` with consecutive sequence numbers starting at 0."""
+    if len(items) > 65535:
+        raise ValueError(f"mission-protocol transfer supports at most 65535 items, got {len(items)}")
     out: list[MissionItem] = []
     for seq, item in enumerate(items):
         if not isinstance(item, MissionItem):
             raise TypeError(f"expected MissionItem at index {seq}, got {type(item).__name__}")
-        out.append(item if item.seq == seq else replace(item, seq=seq))
+        if isinstance(item.frame, bool) or not isinstance(item.frame, int) or not (0 <= item.frame <= 255):
+            raise ValueError(f"item {seq} frame must be an integer in 0..255, got {item.frame!r}")
+        if isinstance(item.command, bool) or not isinstance(item.command, int) or not (0 <= item.command <= 65535):
+            raise ValueError(f"item {seq} command must be an integer in 0..65535, got {item.command!r}")
+        if isinstance(item.x, bool) or not isinstance(item.x, int) or not (_INT32_MIN <= item.x <= _INT32_MAX):
+            raise ValueError(f"item {seq} x must be a 32-bit integer, got {item.x!r}")
+        if isinstance(item.y, bool) or not isinstance(item.y, int) or not (_INT32_MIN <= item.y <= _INT32_MAX):
+            raise ValueError(f"item {seq} y must be a 32-bit integer, got {item.y!r}")
+        z = _check_wire_float32(item.z, f"item {seq} z")
+        if len(item.params) != 4:
+            raise ValueError(f"item {seq} params must have 4 entries, got {len(item.params)}")
+        params = tuple(
+            _check_wire_float32(p, f"item {seq} param{idx + 1}", allow_nan=True) for idx, p in enumerate(item.params)
+        )
+        out.append(replace(item, seq=seq, params=params, z=z))
     return tuple(out)
 
 
@@ -450,21 +491,24 @@ class OffboardClient:
         self._sysid = None
         self._compid = None
         self._sim: Sim | None = None
+        self._session_id = 0
         self._param_waiters: list[_PendingParam] = []
         self._cmd_waiters: list[_PendingCommand] = []
         self._mc_waiters: list[_PendingMissionCurrent] = []
         self._last_cmd_acks: dict[int, CommandAck] = {}
         self._status_texts: deque[StatusText] = deque(maxlen=_STATUS_TEXT_MAXLEN)
-        self._status_chunks: dict[tuple[int, int, int], tuple[float, int, dict[int, str], int | None]] = {}
+        self._status_chunks: dict[tuple[int, int, int], tuple[float, float, int, dict[int, str], int | None]] = {}
         self._shell_buf = bytearray()
         self._shell_used = False
         self._shell_synced = False
         self._shell_dirty = False
         self._verified_params: dict[str, float | int] = {}
+        self._param_write_gen: dict[str, int] = {}
         # cached telemetry: the pump thread writes it, callers read it
         self._armed = False
         self._mode = ""
         self._hb_seq = 0  # count of target-system HEARTBEAT messages received
+        self._hb_events: deque[tuple[int, float, float | None, int]] = deque(maxlen=64)
         self._last_hb_status = 0  # most recent target-system HEARTBEAT system_status
         self._boot_hb_seq = 0  # _hb_seq of the most recent MAV_STATE_BOOT heartbeat
         self._last_boot_ms_by_type: dict[str, int] = {}  # per-stream time_boot_ms from target autopilot
@@ -505,6 +549,7 @@ class OffboardClient:
         # Shared MAVLink mission-protocol state across mission, geofence, and rally transfers.
         self._transfers: dict[int, _MissionTransfer] = {}
         self._active_transfer: _MissionTransfer | None = None
+        self._opened_mission_types: set[int] = set()
         self._reached = -1  # highest MISSION_ITEM_REACHED seq; -1 = none reached yet
         self._mission_current = 0  # most recent MISSION_CURRENT seq
         self._mission_current_updates = 0
@@ -573,6 +618,7 @@ class OffboardClient:
         """
         self._stop.clear()
         with self._lock:
+            self._session_id += 1
             self._t0 = time.monotonic()
             self._last_rates_sent = -math.inf
             # Reset cached telemetry and navigation state for a fresh session while leaving close() reads intact.
@@ -593,6 +639,7 @@ class OffboardClient:
             self._reached = -1
             self._mission_current = 0
             self._mission_current_updates = 0
+            self._hb_events.clear()
             self._last_hb_status = 0
             self._boot_hb_seq = 0
             self._last_boot_ms_by_type = {}
@@ -609,9 +656,13 @@ class OffboardClient:
             self._shell_synced = False
             self._shell_dirty = False
             self._verified_params.clear()
+            self._param_write_gen.clear()
+            self._opened_mission_types.clear()
             if self._active_transfer is None or not self._active_transfer.active:
                 self._transfers = {}
                 self._active_transfer = None
+            else:
+                self._active_transfer.session_id = self._session_id
             self._mav = mavutil.mavlink_connection(
                 self._conn_str, source_system=_CLIENT_SYSID, source_component=_CLIENT_COMPID
             )
@@ -665,11 +716,18 @@ class OffboardClient:
             if self._mav is not None:
                 self._mav.close()
                 self._mav = None
+            self._session_id += 1
             self._sysid = None
             self._compid = None
             self._sim = None
+            for waiter in self._param_waiters:
+                waiter.cancelled = True
             self._param_waiters.clear()
+            for waiter in self._cmd_waiters:
+                waiter.cancelled = True
             self._cmd_waiters.clear()
+            for waiter in self._mc_waiters:
+                waiter.cancelled = True
             self._mc_waiters.clear()
             self._shell_used = False
             self._shell_synced = False
@@ -678,6 +736,7 @@ class OffboardClient:
             self._last_rates_sent = -math.inf
             self._rc = None
             self._hb_seq = 0
+            self._hb_events.clear()
             self._last_hb_status = 0
             self._boot_hb_seq = 0
             self._last_boot_ms_by_type = {}
@@ -691,13 +750,12 @@ class OffboardClient:
             self._want_arm = False
             self._arm_gesture = False
             self._mission_arm_pending = False
+            self._opened_mission_types.clear()
+            self._param_write_gen.clear()
             if self._active_transfer is not None:
                 self._active_transfer.active = False
                 self._active_transfer.cancelled = True
             self._want_restart = False
-            for waiter in self._cmd_waiters:
-                waiter.cancelled = True
-            self._cmd_waiters.clear()
         self._notify_wake()
 
     def _notify_wake(self) -> None:
@@ -727,11 +785,13 @@ class OffboardClient:
             pump_alive = self._thread is not None
             if pump_alive and not self._thread.is_alive():
                 raise RuntimeError("OffboardClient pump stopped")
+            session_id = self._session_id
 
         def step_check(now: float, deadline: float) -> bool:
             with self._lock:
                 closed = (
-                    self._mav is None
+                    self._session_id != session_id
+                    or self._mav is None
                     or self._sysid is None
                     or self._compid is None
                     or (pump_alive and (self._thread is None or not self._thread.is_alive()))
@@ -802,14 +862,21 @@ class OffboardClient:
             rc = self._rc
             if rc is not None and self._sysid is not None and now - last_rc > 0.05:  # ~20 Hz MANUAL_CONTROL
                 with self._lock:
-                    self._mav.mav.manual_control_send(self._sysid, rc[0], rc[1], rc[2], rc[3], 0)
-                last_rc = now
+                    rc = self._rc
+                    if rc is not None and self._mav is not None and self._sysid is not None:
+                        self._mav.mav.manual_control_send(self._sysid, rc[0], rc[1], rc[2], rc[3], 0)
+                        last_rc = now
             with self._lock:
                 rates = self._body_rates
                 if rates is not None:
                     ts = time.monotonic()
                     if ts - self._last_rates_sent >= 0.02:  # ~50 Hz keepalive while idle
                         self._send_body_rates_locked(rates, ts)
+            if self._status_chunks:
+                with self._lock:
+                    flushed = self._flush_status_chunks_locked(now)
+                if flushed:
+                    self._notify_wake()
             self._service_requests(now, state)
             self._service_waiters()
             msg = self._mav.recv_match(blocking=True, timeout=0.01)
@@ -819,9 +886,9 @@ class OffboardClient:
     def _service_waiters(self) -> None:
         """Drain queued messages before arming and sending new parameter, command, mission-current, or transfer waiters."""
         with self._lock:
-            unarmed_params = [w for w in self._param_waiters if not w.armed]
+            unarmed_params = [w for w in self._param_waiters if not w.armed and not w.cancelled]
             unarmed_cmds = [w for w in self._cmd_waiters if not w.armed and not w.cancelled]
-            unarmed_mc = [w for w in self._mc_waiters if not w.armed]
+            unarmed_mc = [w for w in self._mc_waiters if not w.armed and not w.cancelled]
             transfer = self._active_transfer
             unarmed_transfer = transfer if (transfer is not None and transfer.active and not transfer.armed) else None
             if (
@@ -845,7 +912,12 @@ class OffboardClient:
             if self._mav is None or self._sysid is None or self._compid is None:
                 return
             for waiter in unarmed_params:
-                if waiter in self._param_waiters and not waiter.armed:
+                if (
+                    waiter in self._param_waiters
+                    and not waiter.armed
+                    and not waiter.cancelled
+                    and waiter.session_id == self._session_id
+                ):
                     if waiter.send_fn is not None:
                         waiter.send_fn()
                     else:
@@ -854,7 +926,12 @@ class OffboardClient:
                         )
                     waiter.armed = True
             for cmd_waiter in unarmed_cmds:
-                if cmd_waiter in self._cmd_waiters and not cmd_waiter.armed and not cmd_waiter.cancelled:
+                if (
+                    cmd_waiter in self._cmd_waiters
+                    and not cmd_waiter.armed
+                    and not cmd_waiter.cancelled
+                    and cmd_waiter.session_id == self._session_id
+                ):
                     cmd_waiter.sent_wall = time.monotonic()
                     if cmd_waiter.on_initial_send is not None:
                         cmd_waiter.on_initial_send()
@@ -862,8 +939,12 @@ class OffboardClient:
                     cmd_waiter.attempts = 1
                     cmd_waiter.armed = True
             for mc_waiter in unarmed_mc:
-                if mc_waiter in self._mc_waiters and not mc_waiter.armed:
-                    mc_waiter.seen_before = self._mission_current_updates
+                if (
+                    mc_waiter in self._mc_waiters
+                    and not mc_waiter.armed
+                    and not mc_waiter.cancelled
+                    and mc_waiter.session_id == self._session_id
+                ):
                     self._mav.mav.mission_set_current_send(self._sysid, self._compid, mc_waiter.seq)
                     mc_waiter.armed = True
             if (
@@ -871,38 +952,64 @@ class OffboardClient:
                 and self._active_transfer is unarmed_transfer
                 and unarmed_transfer.active
                 and not unarmed_transfer.armed
+                and unarmed_transfer.session_id == self._session_id
             ):
-                if unarmed_transfer.clear:
-                    self._mav.mav.mission_clear_all_send(self._sysid, self._compid, unarmed_transfer.mission_type)
-                else:
-                    self._mav.mav.mission_count_send(
-                        self._sysid, self._compid, len(unarmed_transfer.items), unarmed_transfer.mission_type
-                    )
-                unarmed_transfer.opened = True
-                unarmed_transfer.armed = True
+                self._send_transfer_open_locked(unarmed_transfer)
 
-    def _kick_transfer_locked(self, transfer: _MissionTransfer, now: float) -> None:
-        """Send ``MISSION_COUNT`` or ``MISSION_CLEAR_ALL`` for ``transfer`` while holding ``self._lock``."""
-        if (
-            not transfer.active
-            or not transfer.armed
-            or self._mav is None
-            or self._sysid is None
-            or self._compid is None
-            or now - transfer.last_kick <= _MISSION_KICK_RETRY_S
-        ):
-            return
-        # Once PX4 starts pulling items, suppress periodic MISSION_COUNT retries while item
-        # requests keep arriving so slow multi-item transfers never restart mid-flight.
-        if transfer.started_pull and now - transfer.last_progress <= _MISSION_STALL_RETRY_S:
-            return
+    def _send_transfer_open_locked(self, transfer: _MissionTransfer, *, now: float | None = None) -> None:
+        """Send ``MISSION_COUNT`` or ``MISSION_CLEAR_ALL`` and mark ``transfer`` open under ``self._lock``."""
         if transfer.clear:
             self._mav.mav.mission_clear_all_send(self._sysid, self._compid, transfer.mission_type)
         else:
             self._mav.mav.mission_count_send(self._sysid, self._compid, len(transfer.items), transfer.mission_type)
+        self._opened_mission_types.add(transfer.mission_type)
         transfer.opened = True
-        transfer.last_kick = now
+        transfer.armed = True
         transfer.started_pull = False
+        transfer.sent_seqs.clear()
+        transfer.last_progress_count = transfer.progress_count
+        if now is not None:
+            transfer.last_kick = now
+            transfer.last_progress = now
+
+    def _maybe_retry_transfer_locked(self, transfer: _MissionTransfer, now: float) -> None:
+        """Drive opening and stall retries for ``transfer`` on the caller's clock while holding ``self._lock``."""
+        if (
+            not transfer.active
+            or not transfer.armed
+            or transfer.ack is not None
+            or transfer.cancelled
+            or transfer.session_id != self._session_id
+            or self._mav is None
+            or self._sysid is None
+            or self._compid is None
+        ):
+            return
+        if not transfer.opened:
+            self._send_transfer_open_locked(transfer, now=now)
+            return
+        if transfer.last_kick is None:
+            # First tick after _service_waiters or _wait_transfer opened the handshake on another clock.
+            transfer.last_kick = now
+            transfer.last_progress = now
+            transfer.last_progress_count = transfer.progress_count
+            return
+        if transfer.progress_count != transfer.last_progress_count:
+            transfer.last_progress_count = transfer.progress_count
+            transfer.last_progress = now
+            transfer.last_kick = now
+            return
+        if now - transfer.last_kick < _MISSION_KICK_RETRY_S:
+            return
+        # Once PX4 starts pulling items, suppress periodic MISSION_COUNT retries while item
+        # requests keep arriving so slow multi-item transfers never restart mid-flight.
+        if (
+            transfer.started_pull
+            and transfer.last_progress is not None
+            and now - transfer.last_progress < _MISSION_STALL_RETRY_S
+        ):
+            return
+        self._send_transfer_open_locked(transfer, now=now)
 
     def _service_requests(self, now: float, state: _RequestState) -> None:
         """Send the outstanding mode/arm commands, retrying until telemetry confirms them.
@@ -924,7 +1031,7 @@ class OffboardClient:
         active_transfer = self._active_transfer
         if active_transfer is not None and active_transfer.active and not active_transfer.synchronous:
             with self._lock:
-                self._kick_transfer_locked(active_transfer, now)
+                self._maybe_retry_transfer_locked(active_transfer, now)
         if self._want_restart and now - state.last_restart > 1.0:
             with self._lock:
                 self._mav.mav.mission_set_current_send(self._sysid, self._compid, 0)
@@ -1001,8 +1108,11 @@ class OffboardClient:
                 was_gesture = self._arm_gesture
                 self._arm_gesture = False
                 self._mission_arm_pending = False
+                if was_gesture:
+                    self._set_rc_locked(
+                        **_NEUTRAL_RC
+                    )  # never leave the vehicle armed at throttle-down + full-right yaw
             if was_gesture:
-                self.set_rc(**_NEUTRAL_RC)  # never leave the vehicle armed at throttle-down + full-right yaw
                 state.gesture_held, state.gesture_since = False, 0.0
             return
         # The mode change goes *first* and telemetry must confirm it before arming: PX4's arming
@@ -1018,7 +1128,9 @@ class OffboardClient:
         )
         if not armable:
             if arm_gesture and state.gesture_held:
-                self.set_rc(**_NEUTRAL_RC)  # a gesture PX4 can't act on burns the one edge it gets
+                with self._lock:
+                    if self._want_arm and self._arm_gesture:
+                        self._set_rc_locked(**_NEUTRAL_RC)  # a gesture PX4 can't act on burns the one edge it gets
                 state.gesture_held, state.gesture_since = False, 0.0
             return
         if arm_gesture:
@@ -1029,11 +1141,14 @@ class OffboardClient:
                     still_gesture = (
                         self._want_arm and self._arm_gesture and self._want_mode is None and not self._want_restart
                     )
+                    if still_gesture:
+                        self._set_rc_locked(**_GESTURE_RC)  # the rising edge PX4 arms on
                 if still_gesture:
-                    self.set_rc(**_GESTURE_RC)  # the rising edge PX4 arms on
                     state.gesture_held, state.gesture_since = True, now
             elif state.gesture_held and phase_s >= _GESTURE_HOLD_S:
-                self.set_rc(**_NEUTRAL_RC)  # denied: drop the edge so the next hold re-creates it
+                with self._lock:
+                    if self._want_arm and self._arm_gesture:
+                        self._set_rc_locked(**_NEUTRAL_RC)  # denied: drop the edge so the next hold re-creates it
                 state.gesture_held, state.gesture_since = False, now
             return
         if now - state.last_arm > 1.5:
@@ -1062,14 +1177,46 @@ class OffboardClient:
                     )
                     state.last_arm = now
 
-    def _record_status_text(self, text: str, severity: int, timestamp: float) -> None:
-        """Append one complete ``STATUSTEXT`` entry and refresh the pre-arm failure stamp."""
+    def _record_status_text_locked(
+        self,
+        text: str,
+        severity: int,
+        timestamp: float,
+        *,
+        observed_at: float | None = None,
+    ) -> None:
+        """Append one complete ``STATUSTEXT`` entry and refresh the pre-arm failure stamp under ``self._lock``."""
         sim_time = self._sim.time if self._sim is not None else None
         entry = StatusText(timestamp=timestamp, severity=severity, text=text, sim_time=sim_time)
-        with self._lock:
-            self._status_texts.append(entry)
+        self._status_texts.append(entry)
         if any(k in text for k in ("Fail", "denied", "Denied", "reject", "interference")):
-            self._last_fail = timestamp
+            self._last_fail = max(self._last_fail, timestamp if observed_at is None else observed_at)
+
+    def _flush_status_chunks_locked(
+        self,
+        now: float,
+        *,
+        src: tuple[int, int] | None = None,
+        keep_key: tuple[int, int, int] | None = None,
+    ) -> bool:
+        """Publish exact-50-byte contiguous chunked ``STATUSTEXT`` assemblies once finished or idle."""
+        flushed = False
+        for key, (first_ts, last_ts, sev, parts, end_seq) in list(self._status_chunks.items()):
+            if key == keep_key:
+                continue
+            contiguous = end_seq is None and 0 in parts and len(parts) == max(parts) + 1
+            if contiguous and ((src is not None and key[:2] == src) or (now - last_ts >= _STATUSTEXT_FLUSH_S)):
+                self._status_chunks.pop(key, None)
+                self._record_status_text_locked(
+                    "".join(parts[i] for i in range(len(parts))),
+                    sev,
+                    first_ts,
+                    observed_at=now,
+                )
+                flushed = True
+            elif now - last_ts >= _STATUSTEXT_ABANDON_S:
+                self._status_chunks.pop(key, None)
+        return flushed
 
     def _from_autopilot(self, msg) -> bool:
         """Return whether ``msg`` originated from the target autopilot system and component."""
@@ -1108,6 +1255,7 @@ class OffboardClient:
             # Ignore same-system peripheral heartbeats (for example a gimbal on component 154).
             if src_comp not in (0, mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1):
                 return
+            hb_wall = time.monotonic()
             with self._lock:
                 if self._sysid is None:
                     target_comp = src_comp or self._mav.target_component or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
@@ -1116,6 +1264,8 @@ class OffboardClient:
                 self._mode = self._decode_mode(msg.custom_mode)
                 self._last_hb_status = int(getattr(msg, "system_status", 0))
                 self._hb_seq += 1
+                hb_sim = self._sim.time if self._sim is not None else None
+                self._hb_events.append((self._hb_seq, hb_wall, hb_sim, self._last_hb_status))
                 if self._last_hb_status == mavutil.mavlink.MAV_STATE_BOOT:
                     self._boot_hb_seq = self._hb_seq
         elif t == "GLOBAL_POSITION_INT":
@@ -1171,6 +1321,8 @@ class OffboardClient:
                     self._last_mode_ack_ok = result == mavutil.mavlink.MAV_RESULT_ACCEPTED
                 now = time.monotonic()
                 with self._lock:
+                    if self._status_chunks:
+                        self._flush_status_chunks_locked(now)
                     cutoff = now - _ACK_STATUS_WINDOW_S
                     recent_statuses = tuple(s for s in self._status_texts if s.timestamp >= cutoff)
                     ack = CommandAck(
@@ -1200,7 +1352,12 @@ class OffboardClient:
                     for waiter in self._param_waiters:
                         name_match = waiter.name is not None and waiter.name == pid
                         index_match = waiter.name is None and pindex == waiter.param_index
-                        if waiter.armed and (name_match or index_match) and waiter.reply is None:
+                        if (
+                            waiter.armed
+                            and not waiter.cancelled
+                            and (name_match or index_match)
+                            and waiter.reply is None
+                        ):
                             if reply is None:
                                 raw4 = _param_value_bytes(msg) if ptype in _PARAM_INT_FORMATS else None
                                 reply = (pid, raw4, float(msg.param_value), ptype)
@@ -1210,37 +1367,46 @@ class OffboardClient:
             raw_txt = msg.text if isinstance(msg.text, str) else msg.text.decode("utf-8", errors="ignore")
             txt = raw_txt.rstrip("\x00")
             now = time.monotonic()
-            # Refresh the pre-arm failure timer per chunk so dropped trailing chunks never
-            # let the background arm pump skip its failure-free settle window.
-            if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
-                self._last_fail = now
             severity = int(getattr(msg, "severity", mavutil.mavlink.MAV_SEVERITY_INFO))
             chunk_id = int(getattr(msg, "id", 0))
-            if chunk_id == 0:
-                self._record_status_text(txt, severity, now)
-            else:
-                src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
-                chunk_seq = int(getattr(msg, "chunk_seq", 0))
-                key = (self._system_id, src_comp, chunk_id)
-                existing = self._status_chunks.get(key)
-                if existing is not None and chunk_seq == 0 and 0 in existing[2]:
-                    # Duplicate chunk 0 replaces an unfinished earlier assembly rather than publishing a prefix.
-                    self._status_chunks.pop(key, None)
-                    existing = None
-                if existing is None:
-                    if len(self._status_chunks) >= 64:
-                        self._status_chunks.pop(next(iter(self._status_chunks)))
-                    ts, sev, parts, end_seq = now, severity, {}, None
+            src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
+            src = (self._system_id, src_comp)
+            with self._lock:
+                # Refresh the pre-arm failure timer per chunk so dropped trailing chunks never
+                # let the background arm pump skip its failure-free settle window.
+                if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
+                    self._last_fail = max(self._last_fail, now)
+                if chunk_id == 0:
+                    self._flush_status_chunks_locked(now, src=src)
+                    self._record_status_text_locked(txt, severity, now, observed_at=now)
                 else:
-                    ts, sev, parts, end_seq = existing
-                parts[chunk_seq] = txt
-                if len(txt) < 50:
-                    end_seq = chunk_seq if end_seq is None else min(end_seq, chunk_seq)
-                if end_seq is not None and all(i in parts for i in range(end_seq + 1)):
-                    self._status_chunks.pop(key, None)
-                    self._record_status_text("".join(parts[i] for i in range(end_seq + 1)), sev, ts)
-                else:
-                    self._status_chunks[key] = (ts, sev, parts, end_seq)
+                    chunk_seq = int(getattr(msg, "chunk_seq", 0))
+                    key = (self._system_id, src_comp, chunk_id)
+                    self._flush_status_chunks_locked(now, src=src, keep_key=key)
+                    existing = self._status_chunks.get(key)
+                    if existing is not None and chunk_seq == 0 and 0 in existing[3]:
+                        # Duplicate chunk 0 replaces an unfinished earlier assembly rather than publishing a prefix.
+                        self._status_chunks.pop(key, None)
+                        existing = None
+                    if existing is None:
+                        if len(self._status_chunks) >= 64:
+                            self._status_chunks.pop(next(iter(self._status_chunks)))
+                        first_ts, sev, parts, end_seq = now, severity, {}, None
+                    else:
+                        first_ts, _last_ts, sev, parts, end_seq = existing
+                    parts[chunk_seq] = txt
+                    if len(txt) < 50:
+                        end_seq = chunk_seq if end_seq is None else min(end_seq, chunk_seq)
+                    if end_seq is not None and all(i in parts for i in range(end_seq + 1)):
+                        self._status_chunks.pop(key, None)
+                        self._record_status_text_locked(
+                            "".join(parts[i] for i in range(end_seq + 1)),
+                            sev,
+                            first_ts,
+                            observed_at=now,
+                        )
+                    else:
+                        self._status_chunks[key] = (first_ts, now, sev, parts, end_seq)
         elif (
             t in ("MISSION_REQUEST_INT", "MISSION_REQUEST") and self._from_autopilot(msg) and self._targets_client(msg)
         ):
@@ -1253,11 +1419,15 @@ class OffboardClient:
         elif t == "MISSION_ITEM_REACHED" and self._from_autopilot(msg):
             self._reached = max(self._reached, int(msg.seq))
         elif t == "MISSION_CURRENT" and self._from_autopilot(msg):
+            seq = int(msg.seq)
             with self._lock:
-                self._mission_current = int(msg.seq)
+                self._mission_current = seq
                 self._mission_current_updates += 1
-                if msg.seq == 0:
+                if seq == 0:
                     self._want_restart = False  # PX4 is at the first item: the mission can arm
+                for waiter in self._mc_waiters:
+                    if waiter.armed and not waiter.cancelled and not waiter.confirmed and waiter.seq == seq:
+                        waiter.confirmed = True
         elif (
             t == "SERIAL_CONTROL"
             and msg.get_srcSystem() == self._system_id
@@ -1298,12 +1468,9 @@ class OffboardClient:
                 or not 0 <= seq < len(transfer.items)
             ):
                 return
-            now = time.monotonic()
             transfer.started_pull = True
             transfer.sent_seqs.add(seq)
             transfer.progress_count += 1
-            transfer.last_progress = now
-            transfer.last_kick = now
             it = transfer.items[seq]
             # Mark seq 0 current only for flight missions so PX4 never resumes at the earlier
             # mission's last item; geofence and rally items carry current = 0.
@@ -1452,8 +1619,8 @@ class OffboardClient:
             self._arm_gesture = False
             self._mission_arm_pending = False
             self._want_restart = False
-        if was_gesture:
-            self.set_rc(**_NEUTRAL_RC)
+            if was_gesture:
+                self._set_rc_locked(**_NEUTRAL_RC)
 
     def arm(
         self,
@@ -1506,8 +1673,8 @@ class OffboardClient:
                 self._want_arm = False
                 self._arm_gesture = False
                 self._mission_arm_pending = False
-            if was_gesture:
-                self.set_rc(**_NEUTRAL_RC)
+                if was_gesture:
+                    self._set_rc_locked(**_NEUTRAL_RC)
             return self.send_command(
                 mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
                 1.0,
@@ -1557,8 +1724,8 @@ class OffboardClient:
             self._want_arm = False
             self._arm_gesture = False
             self._mission_arm_pending = False
-        if was_gesture:
-            self.set_rc(**_NEUTRAL_RC)
+            if was_gesture:
+                self._set_rc_locked(**_NEUTRAL_RC)
         return self.send_command(
             mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
             1.0,
@@ -1622,9 +1789,7 @@ class OffboardClient:
             raise ValueError(f"COMMAND_LONG accepts at most 7 parameters, got {len(params)}")
         wire_params: list[float] = []
         for idx, val in enumerate(params):
-            if isinstance(val, (bool, np.bool_)) or not isinstance(val, numbers.Real):
-                raise ValueError(f"param{idx + 1} must be a real number, got {val!r}")
-            wire_params.append(float(val))
+            wire_params.append(_check_wire_float32(val, f"param{idx + 1}", allow_nan=True))
         wire_params.extend([0.0] * (7 - len(wire_params)))
         timeout_s = _check_timeout(timeout, "timeout")
         fallback_wall = time.monotonic()
@@ -1640,11 +1805,13 @@ class OffboardClient:
                 raise RuntimeError("OffboardClient pump stopped")
             if any(w.command == command and not w.cancelled for w in self._cmd_waiters):
                 raise RuntimeError(f"another synchronous MAVLink command {command} is already in progress")
+            session_id = self._session_id
             pending = _PendingCommand(
                 command=command,
                 send_fn=_send_wire,
                 on_initial_send=on_initial_send,
                 armed=not pump_alive,
+                session_id=session_id,
             )
             self._cmd_waiters.append(pending)
             if not pump_alive:
@@ -1667,6 +1834,7 @@ class OffboardClient:
                     or pending.cancelled
                     or pending.in_progress
                     or not pending.armed
+                    or self._session_id != session_id
                     or self._mav is None
                     or self._sysid is None
                     or self._compid is None
@@ -1781,6 +1949,8 @@ class OffboardClient:
             A list of :class:`StatusText` messages.
         """
         with self._lock:
+            if self._status_chunks:
+                self._flush_status_chunks_locked(time.monotonic())
             if since is None:
                 return list(self._status_texts)
             return [entry for entry in self._status_texts if entry.timestamp >= since]
@@ -1844,14 +2014,37 @@ class OffboardClient:
     def disarm(self) -> bool:
         """Send a single disarm command, fire-and-forget and not verified.
 
+        Cancels any pending background or synchronous arm request before sending disarm so a
+        retry can't re-arm after disarm.
+
         Returns:
             ``True`` once ``MAV_CMD_COMPONENT_ARM_DISARM`` has gone out.
         """
-        self._want_arm = False  # drop any outstanding arm request, or the pump would undo this
-        self._arm_gesture = False  # … and a dropped request must not leave the pump gesturing
-        self._mission_arm_pending = False
+        with self._lock:
+            was_gesture = self._arm_gesture
+            self._want_arm = False  # drop any outstanding arm request, or the pump would undo this
+            self._arm_gesture = False  # … and a dropped request must not leave the pump gesturing
+            self._mission_arm_pending = False
+            for waiter in self._cmd_waiters:
+                if waiter.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                    waiter.cancelled = True
+            if was_gesture:
+                self._set_rc_locked(**_NEUTRAL_RC)
+        self._notify_wake()
         self._cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0.0)
         return True
+
+    def _set_rc_locked(self, *, roll: float = 0.0, pitch: float = 0.0, throttle: float = 0.5, yaw: float = 0.0) -> None:
+        """Store a clamped ``MANUAL_CONTROL`` setpoint while holding ``self._lock``."""
+
+        def clamp(v, lo, hi):
+            return max(lo, min(hi, v))
+
+        x = int(clamp(pitch, -1.0, 1.0) * 1000)
+        y = int(clamp(roll, -1.0, 1.0) * 1000)
+        z = int(clamp(throttle, 0.0, 1.0) * 1000)
+        r = int(clamp(yaw, -1.0, 1.0) * 1000)
+        self._rc = (x, y, z, r)
 
     def set_rc(self, *, roll: float = 0.0, pitch: float = 0.0, throttle: float = 0.5, yaw: float = 0.0) -> None:
         """Set the streamed MANUAL_CONTROL setpoint. roll/pitch/yaw in [-1,1]; throttle in [0,1].
@@ -1866,19 +2059,13 @@ class OffboardClient:
             throttle: Throttle stick, clamped to [0, 1]; 0.5 is mid-stick.
             yaw: Yaw stick, clamped to [-1, 1].
         """
-
-        def clamp(v, lo, hi):
-            return max(lo, min(hi, v))
-
-        x = int(clamp(pitch, -1.0, 1.0) * 1000)
-        y = int(clamp(roll, -1.0, 1.0) * 1000)
-        z = int(clamp(throttle, 0.0, 1.0) * 1000)
-        r = int(clamp(yaw, -1.0, 1.0) * 1000)
-        self._rc = (x, y, z, r)
+        with self._lock:
+            self._set_rc_locked(roll=roll, pitch=pitch, throttle=throttle, yaw=yaw)
 
     def stop_rc(self) -> None:
         """Stop streaming the MANUAL_CONTROL setpoint; the pump goes quiet until ``set_rc``."""
-        self._rc = None
+        with self._lock:
+            self._rc = None
 
     def set_body_rates(
         self,
@@ -1950,17 +2137,22 @@ class OffboardClient:
             if pump_alive and not self._thread.is_alive():
                 raise RuntimeError(f"OffboardClient pump stopped before {label}")
             if any(
-                (name is not None and w.name == name)
-                or (name is None and w.name is None and w.param_index == param_index)
+                not w.cancelled
+                and (
+                    (name is not None and w.name == name)
+                    or (name is None and w.name is None and w.param_index == param_index)
+                )
                 for w in self._param_waiters
             ):
                 raise RuntimeError(f"another operation for {label} is already in progress")
+            session_id = self._session_id
             pending = _PendingParam(
                 name=name,
                 raw_name=raw_name,
                 param_index=param_index,
                 send_fn=send_fn,
                 armed=not pump_alive,
+                session_id=session_id,
             )
             self._param_waiters.append(pending)
             last_sent: float | None = None
@@ -1977,7 +2169,12 @@ class OffboardClient:
         def retry(now: float) -> None:
             nonlocal last_sent
             with self._lock:
-                if pending.reply is not None or not pending.armed:
+                if (
+                    pending.reply is not None
+                    or pending.cancelled
+                    or not pending.armed
+                    or self._session_id != session_id
+                ):
                     return
                 if last_sent is None:
                     last_sent = now
@@ -1993,7 +2190,7 @@ class OffboardClient:
 
         try:
             self._wait(
-                lambda: pending.reply is not None,
+                lambda: pending.reply is not None or pending.cancelled,
                 timeout=timeout_s,
                 sim=sim,
                 on_tick=retry,
@@ -2004,6 +2201,9 @@ class OffboardClient:
                 if pending in self._param_waiters:
                     self._param_waiters.remove(pending)
                 reply = pending.reply
+                cancelled = pending.cancelled
+        if cancelled and reply is None:
+            raise RuntimeError(f"OffboardClient closed while waiting for {label}")
         assert reply is not None
         pid, raw4, param_value, param_type = reply
         return pid, _decode_param_reply(pid, raw4, param_value, param_type), param_type
@@ -2048,6 +2248,7 @@ class OffboardClient:
         """
         if not verify:
             with self._lock:
+                self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
                 self._verified_params.pop(name, None)
                 self._mav.mav.param_set_send(
                     self._sysid, self._compid, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
@@ -2065,8 +2266,11 @@ class OffboardClient:
             raise ValueError(f"tol must be a finite non-negative number, got {tol!r}")
         wire_val = struct.unpack("<f", struct.pack("<f", value_f))[0]
         sent_wall = time.monotonic()
+        write_gen = [0]
 
         def _send() -> None:
+            self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
+            write_gen[0] = self._param_write_gen[name]
             self._verified_params.pop(name, None)
             self._mav.mav.param_set_send(
                 self._sysid, self._compid, raw_name, wire_val, mavutil.mavlink.MAV_PARAM_TYPE_REAL32
@@ -2090,7 +2294,8 @@ class OffboardClient:
                 f"got {got!r} (type {param_type}){_format_status_suffix(self.status_texts(since=sent_wall))}"
             )
         with self._lock:
-            self._verified_params[name] = got
+            if self._param_write_gen.get(name) == write_gen[0]:
+                self._verified_params[name] = got
         return got
 
     def param_set_int(
@@ -2132,6 +2337,7 @@ class OffboardClient:
         if not verify:
             bits = struct.unpack("<f", struct.pack("<i", int(value)))[0]
             with self._lock:
+                self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
                 self._verified_params.pop(name, None)
                 self._mav.mav.param_set_send(
                     self._sysid, self._compid, name.encode(), bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
@@ -2147,8 +2353,11 @@ class OffboardClient:
             raise ValueError(f"integer parameter value for {name!r} out of INT32 range: {value_i}")
         bits = struct.unpack("<f", struct.pack("<i", value_i))[0]
         sent_wall = time.monotonic()
+        write_gen = [0]
 
         def _send() -> None:
+            self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
+            write_gen[0] = self._param_write_gen[name]
             self._verified_params.pop(name, None)
             self._mav.mav.param_set_send(
                 self._sysid, self._compid, raw_name, bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
@@ -2168,7 +2377,8 @@ class OffboardClient:
                 f"got {got!r} (type {param_type}){_format_status_suffix(self.status_texts(since=sent_wall))}"
             )
         with self._lock:
-            self._verified_params[name] = got
+            if self._param_write_gen.get(name) == write_gen[0]:
+                self._verified_params[name] = got
         return got
 
     def param_get(self, name: str, *, sim: Sim | None = None, timeout: float = 5.0) -> float | int:
@@ -2208,8 +2418,11 @@ class OffboardClient:
                 raise RuntimeError("OffboardClient is not connected to PX4")
             if self._thread is not None and not self._thread.is_alive():
                 raise RuntimeError(f"OffboardClient pump stopped before reading parameter {name!r}")
+            if any(not w.cancelled and w.name == name for w in self._param_waiters):
+                raise RuntimeError(f"another operation for parameter {name!r} is already in progress")
             pump_alive = self._thread is not None
-            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive)
+            session_id = self._session_id
+            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive, session_id=session_id)
             last_sent: float | None = None if pump_alive else start_sim
             self._param_waiters.append(pending)
             if not pump_alive:
@@ -2226,7 +2439,9 @@ class OffboardClient:
                 if pending.reply is not None:
                     return True
                 if (
-                    self._mav is None
+                    pending.cancelled
+                    or self._session_id != session_id
+                    or self._mav is None
                     or self._sysid is None
                     or self._compid is None
                     or (pump_alive and (self._thread is None or not self._thread.is_alive()))
@@ -2298,11 +2513,9 @@ class OffboardClient:
         """Lodge one mission, geofence, or rally transfer in the shared protocol state machine."""
         with self._lock:
             current = self._active_transfer
-            replacing_opened = False
             if current is not None and current.active:
                 if synchronous or current.synchronous or current.mission_type != mission_type:
                     raise RuntimeError("another MAVLink mission-protocol transfer is already in progress")
-                replacing_opened = current.opened
                 current.active = False
             pump_alive = self._thread is not None
             transfer = _MissionTransfer(
@@ -2310,9 +2523,10 @@ class OffboardClient:
                 items=items,
                 clear=clear,
                 synchronous=synchronous,
-                require_open=synchronous or replacing_opened,
+                require_open=synchronous or (mission_type in self._opened_mission_types),
                 armed=not (synchronous and pump_alive),
                 active=True,
+                session_id=self._session_id,
             )
             self._transfers[mission_type] = transfer
             self._active_transfer = transfer
@@ -2338,58 +2552,11 @@ class OffboardClient:
                 transfer.active = False
                 raise RuntimeError("OffboardClient pump stopped")
             if not pump_alive:
-                if transfer.clear:
-                    self._mav.mav.mission_clear_all_send(self._sysid, self._compid, transfer.mission_type)
-                else:
-                    self._mav.mav.mission_count_send(
-                        self._sysid, self._compid, len(transfer.items), transfer.mission_type
-                    )
-                transfer.opened = True
-                transfer.armed = True
-
-        last_kick_clock: float | None = None
-        last_progress_count = 0
-        last_progress_clock: float | None = None
+                self._send_transfer_open_locked(transfer)
 
         def _retry_transfer(now: float) -> None:
-            nonlocal last_kick_clock, last_progress_count, last_progress_clock
             with self._lock:
-                if (
-                    not transfer.active
-                    or not transfer.armed
-                    or transfer.ack is not None
-                    or transfer.cancelled
-                    or self._mav is None
-                    or self._sysid is None
-                    or self._compid is None
-                ):
-                    return
-                if last_kick_clock is None:
-                    last_kick_clock = now
-                    last_progress_count = transfer.progress_count
-                    last_progress_clock = now
-                    return
-                if transfer.progress_count != last_progress_count:
-                    last_progress_count = transfer.progress_count
-                    last_progress_clock = now
-                    last_kick_clock = now
-                    return
-                if now - last_kick_clock < _MISSION_KICK_RETRY_S:
-                    return
-                if transfer.started_pull and last_progress_clock is not None:
-                    if now - last_progress_clock < _MISSION_STALL_RETRY_S:
-                        return
-                if transfer.clear:
-                    self._mav.mav.mission_clear_all_send(self._sysid, self._compid, transfer.mission_type)
-                else:
-                    self._mav.mav.mission_count_send(
-                        self._sysid, self._compid, len(transfer.items), transfer.mission_type
-                    )
-                transfer.opened = True
-                transfer.started_pull = False
-                transfer.sent_seqs.clear()
-                last_kick_clock = now
-                last_progress_clock = now
+                self._maybe_retry_transfer_locked(transfer, now)
 
         try:
             self._wait(
@@ -2531,9 +2698,10 @@ class OffboardClient:
                 self._mission_arm_pending = False
                 self._want_arm = False
                 self._arm_gesture = False
-            else:
-                was_gesture = False
-            pending = _PendingMissionCurrent(seq=seq, armed=not pump_alive, seen_before=self._mission_current_updates)
+                if was_gesture:
+                    self._set_rc_locked(**_NEUTRAL_RC)
+            session_id = self._session_id
+            pending = _PendingMissionCurrent(seq=seq, armed=not pump_alive, session_id=session_id)
             self._mc_waiters.append(pending)
             if not pump_alive:
                 try:
@@ -2541,14 +2709,20 @@ class OffboardClient:
                 except BaseException:
                     self._mc_waiters.remove(pending)
                     raise
-        if was_gesture:
-            self.set_rc(**_NEUTRAL_RC)
         last_sent: float | None = None
 
         def _retry(now: float) -> None:
             nonlocal last_sent
             with self._lock:
-                if not pending.armed or self._mav is None or self._sysid is None or self._compid is None:
+                if (
+                    pending.confirmed
+                    or pending.cancelled
+                    or not pending.armed
+                    or self._session_id != session_id
+                    or self._mav is None
+                    or self._sysid is None
+                    or self._compid is None
+                ):
                     return
                 if last_sent is None:
                     last_sent = now
@@ -2560,11 +2734,7 @@ class OffboardClient:
 
         def _confirmed() -> bool:
             with self._lock:
-                return (
-                    pending.armed
-                    and self._mission_current_updates > pending.seen_before
-                    and self._mission_current == seq
-                )
+                return pending.confirmed or pending.cancelled
 
         try:
             self._wait(
@@ -2582,6 +2752,10 @@ class OffboardClient:
             with self._lock:
                 if pending in self._mc_waiters:
                     self._mc_waiters.remove(pending)
+                confirmed = pending.confirmed
+                cancelled = pending.cancelled
+        if cancelled and not confirmed:
+            raise RuntimeError("OffboardClient closed while waiting for MISSION_CURRENT")
         return seq
 
     def mission_complete(self) -> bool:
@@ -2979,9 +3153,18 @@ class OffboardClient:
                 _validate_param_name(pname)
                 if isinstance(pval, (bool, np.bool_)) or not isinstance(pval, numbers.Real):
                     raise ValueError(f"expected value for parameter {pname!r} must be a finite number, got {pval!r}")
-                if not math.isfinite(float(pval)):
-                    raise ValueError(f"expected value for parameter {pname!r} must be finite, got {pval!r}")
-                expected_params[pname] = int(pval) if isinstance(pval, numbers.Integral) else float(pval)
+                if isinstance(pval, numbers.Integral):
+                    ival = int(pval)
+                    if not (_INT32_MIN <= ival <= _INT32_MAX):
+                        raise ValueError(f"expected value for parameter {pname!r} out of INT32 range: {ival}")
+                    expected_params[pname] = ival
+                else:
+                    fval = float(pval)
+                    if not math.isfinite(fval) or abs(fval) > _FLOAT32_MAX:
+                        raise ValueError(
+                            f"expected value for parameter {pname!r} must be a finite 32-bit float, got {pval!r}"
+                        )
+                    expected_params[pname] = fval
         else:
             with self._lock:
                 expected_params = dict(self._verified_params)
@@ -3005,7 +3188,7 @@ class OffboardClient:
         self.cancel_mode()
         self.cancel_transfer()
         self._target = None
-        baseline = {"boot_hb_seq": 0, "boot_reset_count": 0, "send_hb_seq": 0}
+        baseline: dict[str, int | float] = {"boot_hb_seq": 0, "boot_reset_count": 0, "send_hb_seq": 0, "send_at": 0.0}
 
         def _capture_reboot_baseline() -> None:
             # Called under self._lock immediately after draining queued packets and right before
@@ -3013,6 +3196,7 @@ class OffboardClient:
             baseline["boot_hb_seq"] = self._boot_hb_seq
             baseline["boot_reset_count"] = self._boot_reset_count
             baseline["send_hb_seq"] = self._hb_seq
+            baseline["send_at"] = _now()
 
         ack = self._send_command_long(
             mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
@@ -3023,14 +3207,14 @@ class OffboardClient:
             on_initial_send=_capture_reboot_baseline,
         )
 
-        pre_boot_hb_seq = baseline["boot_hb_seq"]
-        pre_boot_reset_count = baseline["boot_reset_count"]
+        pre_boot_hb_seq = int(baseline["boot_hb_seq"])
+        pre_boot_reset_count = int(baseline["boot_reset_count"])
         with self._lock:
             ack_hb_seq = self._hb_seq
-        last_seen_seq = ack_hb_seq
-        last_seen_at = _now()
+        last_seen_seq = int(baseline["send_hb_seq"])
+        last_seen_at = float(baseline["send_at"])
         went_down = False
-        down_hb_seq = max(ack_hb_seq, baseline["send_hb_seq"])
+        down_hb_seq = max(ack_hb_seq, last_seen_seq)
         boot_state = mavutil.mavlink.MAV_STATE_BOOT
         poweroff_state = mavutil.mavlink.MAV_STATE_POWEROFF
 
@@ -3055,9 +3239,21 @@ class OffboardClient:
                 boot_hb_seq = self._boot_hb_seq
                 boot_reset_count = self._boot_reset_count
                 boot_reset_hb_seq = self._boot_reset_hb_seq
-            if hb_seq != last_seen_seq:
-                last_seen_seq = hb_seq
-                last_seen_at = now
+                new_hbs = [ev for ev in self._hb_events if ev[0] > last_seen_seq]
+            for ev_seq, ev_wall, ev_sim, ev_status in new_hbs:
+                ev_at = (
+                    ev_sim
+                    if (target_sim is not None and ev_sim is not None)
+                    else (now if target_sim is not None else ev_wall)
+                )
+                if not went_down and ev_at - last_seen_at >= gap_s:
+                    went_down = True
+                    down_hb_seq = ev_seq if ev_status in (boot_state, poweroff_state) else last_seen_seq
+                    _clear_stale_telemetry()
+                last_seen_seq = ev_seq
+                last_seen_at = max(last_seen_at, ev_at)
+                if went_down and ev_seq > down_hb_seq and ev_status not in (boot_state, poweroff_state):
+                    return True
             if not went_down:
                 if boot_hb_seq > pre_boot_hb_seq:
                     went_down = True
@@ -3096,7 +3292,9 @@ class OffboardClient:
                     label=f"post-reboot parameter {pname!r}",
                 )
                 if isinstance(got, int):
-                    ok = isinstance(expected, int) and got == expected
+                    ok = (isinstance(expected, int) and got == expected) or (
+                        isinstance(expected, float) and expected.is_integer() and int(expected) == got
+                    )
                 else:
                     expected_f32 = struct.unpack("<f", struct.pack("<f", float(expected)))[0]
                     ok = isinstance(got, float) and math.isclose(got, expected_f32, rel_tol=0.0, abs_tol=1e-4)
