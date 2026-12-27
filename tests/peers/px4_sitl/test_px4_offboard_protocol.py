@@ -1975,3 +1975,366 @@ def test_round3_hardening_reboot_gap_close_latch_exclusion_gesture_and_chunks():
     finally:
         client.close()
         ap.stop()
+
+
+def test_round4_hardening_superseded_writes_selection_reboot_clock_ack_flush_shell_and_reopen(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify round-4 fixes: superseded verified param retries, start_mission/upload_mission cancelling
+    set_current_mission_item waiters, reboot(sim=...) clock on an open() client, immediate exact-50
+    STATUSTEXT flush before COMMAND_ACK, shell_command bounded wait and session binding, open()
+    clearing prior settled geofence/rally results, and mid-pull geofence stall retry keeping sent_seqs.
+    """
+    from pymavlink import mavutil
+
+    from nexus_uav._src.peers.px4_sitl import offboard as px4mod
+
+    # 1. reboot(sim=...) on an open() client (_sim is None) stamps heartbeat arrivals on the explicit
+    #    Sim clock so continuous 1 Hz heartbeats during a slow reply never invent a fake reboot gap.
+    c_rb = px4mod.OffboardClient()
+    rb_cmds: list[int] = []
+
+    class _RbMav:
+        def command_long_send(self, _s, _c, cmd: int, _conf: int, *_p) -> None:
+            rb_cmds.append(int(cmd))
+
+    class _RbConn:
+        mav = _RbMav()
+        source_system = 255
+        source_component = 240
+
+    def _hb_msg() -> object:
+        return type(
+            "_Hb",
+            (),
+            {
+                "base_mode": 0,
+                "custom_mode": 0,
+                "system_status": ml.MAV_STATE_STANDBY,
+                "get_type": lambda self: "HEARTBEAT",
+                "get_srcSystem": lambda self: 1,
+                "get_srcComponent": lambda self: 1,
+            },
+        )()
+
+    class _ContinuousHbSim:
+        def __init__(self) -> None:
+            self.time = 0.0
+            self._acked = False
+            self._last_hb = 0.0
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            t0 = self.time
+            while True:
+                if predicate():
+                    return
+                self.time = round(self.time + 0.5, 4)
+                if self.time - self._last_hb >= 1.0:
+                    self._last_hb = self.time
+                    c_rb._on_msg(_hb_msg())
+                if not self._acked and ml.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN in rb_cmds and self.time >= 2.5:
+                    self._acked = True
+                    c_rb._on_msg(
+                        type(
+                            "_Ack",
+                            (),
+                            {
+                                "command": ml.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+                                "result": ml.MAV_RESULT_ACCEPTED,
+                                "result_param2": 0,
+                                "target_system": 255,
+                                "target_component": 240,
+                                "get_type": lambda self: "COMMAND_ACK",
+                                "get_srcSystem": lambda self: 1,
+                                "get_srcComponent": lambda self: 1,
+                            },
+                        )()
+                    )
+                if predicate():
+                    return
+                if self.time - t0 >= sim_timeout:
+                    raise TimeoutError("sim timeout")
+
+    c_rb._mav = _RbConn()
+    c_rb._sysid, c_rb._compid = 1, 1
+    c_rb._on_msg(_hb_msg())  # initial heartbeat before reboot, _sim is None
+    with pytest.raises(TimeoutError, match="did not drop heartbeats"):
+        c_rb.reboot(timeout=5.0, heartbeat_gap=2.0, verify_params={}, sim=_ContinuousHbSim())
+    assert c_rb._hb_sim_clock is None
+
+    # 2. Mid-pull stall retry on a multi-item geofence upload preserves sent_seqs when the peer keeps its place.
+    c_f = px4mod.OffboardClient()
+    f_counts: list[int] = []
+    f_items: list[int] = []
+
+    class _FenceMav:
+        def mission_count_send(self, _s, _c, count: int, _t: int) -> None:
+            f_counts.append(count)
+
+        def mission_item_int_send(self, _s, _c, seq: int, *_rest) -> None:
+            f_items.append(seq)
+
+    class _FenceConn:
+        mav = _FenceMav()
+        source_system = 255
+        source_component = 240
+
+    class _StallResumeSim:
+        def __init__(self) -> None:
+            self.time = 0.0
+            self._phase = 0
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            t0 = self.time
+            while True:
+                if predicate():
+                    return
+                if self._phase == 0:
+                    # Peer pulls items 0 and 1, then stalls for 3.5 s so a stall retry fires.
+                    for seq in (0, 1):
+                        c_f._on_msg(
+                            type(
+                                "_Req",
+                                (),
+                                {
+                                    "seq": seq,
+                                    "mission_type": ml.MAV_MISSION_TYPE_FENCE,
+                                    "target_system": 255,
+                                    "target_component": 240,
+                                    "get_type": lambda self: "MISSION_REQUEST_INT",
+                                    "get_srcSystem": lambda self: 1,
+                                    "get_srcComponent": lambda self: 1,
+                                },
+                            )()
+                        )
+                    self.time = 0.5
+                    self._phase = 1
+                elif self._phase == 1:
+                    self.time = 4.0  # > _MISSION_STALL_RETRY_S after progress at 0.5 s -> triggers stall retry
+                    self._phase = 2
+                elif self._phase == 2:
+                    assert len(f_counts) == 2
+                    # Peer kept its place and pulls only item 2, then sends MAV_MISSION_ACCEPTED.
+                    c_f._on_msg(
+                        type(
+                            "_Req2",
+                            (),
+                            {
+                                "seq": 2,
+                                "mission_type": ml.MAV_MISSION_TYPE_FENCE,
+                                "target_system": 255,
+                                "target_component": 240,
+                                "get_type": lambda self: "MISSION_REQUEST_INT",
+                                "get_srcSystem": lambda self: 1,
+                                "get_srcComponent": lambda self: 1,
+                            },
+                        )()
+                    )
+                    c_f._on_msg(
+                        type(
+                            "_Ack",
+                            (),
+                            {
+                                "type": ml.MAV_MISSION_ACCEPTED,
+                                "mission_type": ml.MAV_MISSION_TYPE_FENCE,
+                                "target_system": 255,
+                                "target_component": 240,
+                                "get_type": lambda self: "MISSION_ACK",
+                                "get_srcSystem": lambda self: 1,
+                                "get_srcComponent": lambda self: 1,
+                            },
+                        )()
+                    )
+                    self.time = 4.5
+                    self._phase = 3
+                else:
+                    self.time += 0.5
+                if predicate():
+                    return
+                if self.time - t0 >= sim_timeout:
+                    raise TimeoutError("sim timeout")
+
+    c_f._mav = _FenceConn()
+    c_f._sysid, c_f._compid = 1, 1
+    poly3 = geofence_polygon([(47.397, 8.545), (47.398, 8.545), (47.398, 8.546)])
+    assert c_f.upload_geofence(poly3, timeout=10.0, sim=_StallResumeSim()) == ml.MAV_MISSION_ACCEPTED
+    assert f_items == [0, 1, 2]
+
+    # 3. Reopening with a queued flight mission wipes settled geofence/rally results from the earlier session.
+    ap, client = _connected_pair()
+    try:
+        assert client.upload_geofence([geofence_circle(47.397, 8.545, 25.0)], timeout=2.0) == ml.MAV_MISSION_ACCEPTED
+        assert client.geofence_ack() == ml.MAV_MISSION_ACCEPTED
+        assert client.geofence_count() == 1
+        client.close()
+
+        wp0 = MissionItem(seq=0, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=1, y=2, z=5.0)
+        client.upload_mission([wp0])
+        dummy_mav = type(
+            "_DummyMav",
+            (),
+            {"heartbeat_send": lambda self, *a: None, "mission_count_send": lambda self, *a: None},
+        )()
+        dummy_conn = type(
+            "_DummyConn",
+            (),
+            {
+                "mav": dummy_mav,
+                "recv_match": lambda self, **kw: time.sleep(0.01) or None,
+                "close": lambda self: None,
+            },
+        )()
+        with monkeypatch.context() as mp:
+            mp.setattr(mavutil, "mavlink_connection", lambda *a, **kw: dummy_conn)
+            client.open()
+            assert client.mission_count() == 1
+            assert client.geofence_ack() is None
+            assert client.geofence_count() == 0
+            client.close()
+    finally:
+        client.close()
+        ap.stop()
+
+    # 4. Live UDP tests: superseded verified param retry, start_mission cancelling set_current_mission_item,
+    #    exact-50 refusal flushed before COMMAND_ACK, and shell_command bounded wait + session binding.
+    ap, client = _connected_pair()
+    try:
+        orig_handle = ap._handle
+
+        # 4a. Unverified param_set supersedes a waiting verified write so its 0.5 s retry never overwrites the new value.
+        param_sets_seen: list[tuple[str, float]] = []
+
+        def drop_first_two_alt(msg):
+            if msg.get_type() == "PARAM_SET" and msg.param_id.split("\x00", 1)[0] == "MIS_TAKEOFF_ALT":
+                param_sets_seen.append((msg.param_id.split("\x00", 1)[0], float(msg.param_value)))
+                return  # drop both replies so the verified write would retry after 0.5 s if not superseded
+            orig_handle(msg)
+
+        ap._handle = drop_first_two_alt  # type: ignore[method-assign]
+        pw_exc: list[BaseException] = []
+
+        def run_verified_write() -> None:
+            try:
+                client.param_set("MIS_TAKEOFF_ALT", 7.0, verify=True, timeout=2.0)
+            except BaseException as exc:
+                pw_exc.append(exc)
+
+        t_pw = threading.Thread(target=run_verified_write, daemon=True)
+        t_pw.start()
+        deadline = time.monotonic() + 2.0
+        while not param_sets_seen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.param_set("MIS_TAKEOFF_ALT", 15.0)
+        t_pw.join(timeout=2.0)
+        assert len(pw_exc) == 1 and isinstance(pw_exc[0], RuntimeError) and "superseded" in str(pw_exc[0])
+        time.sleep(0.65)
+        assert [round(v, 1) for _, v in param_sets_seen] == [7.0, 15.0]
+        assert "MIS_TAKEOFF_ALT" not in client._verified_params
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 4b. start_mission() cancels a pending set_current_mission_item() waiter so it never retries the old seq.
+        mc_seen: list[int] = []
+
+        def drop_mc_3(msg):
+            if msg.get_type() == "MISSION_SET_CURRENT":
+                mc_seen.append(int(msg.seq))
+                if int(msg.seq) == 3:
+                    return
+            orig_handle(msg)
+
+        ap._handle = drop_mc_3  # type: ignore[method-assign]
+        mc_exc: list[BaseException] = []
+
+        def run_select_3() -> None:
+            try:
+                client.set_current_mission_item(3, timeout=3.0)
+            except BaseException as exc:
+                mc_exc.append(exc)
+
+        t_mc = threading.Thread(target=run_select_3, daemon=True)
+        t_mc.start()
+        deadline = time.monotonic() + 2.0
+        while 3 not in mc_seen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.start_mission()
+        t_mc.join(timeout=2.0)
+        assert len(mc_exc) == 1 and isinstance(mc_exc[0], RuntimeError) and "superseded" in str(mc_exc[0])
+        client.cancel_mode()
+        count_3 = mc_seen.count(3)
+        time.sleep(0.65)
+        assert mc_seen.count(3) == count_3
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 4.3 Exact-50-byte chunked STATUSTEXT refusal followed immediately by COMMAND_ACK lands in CommandError.
+        exact_reason = "Arming denied: exact fifty byte refusal message!!!"
+        assert len(exact_reason) == 50
+
+        def exact50_refusal(msg):
+            if msg.get_type() == "COMMAND_LONG" and msg.command == ml.MAV_CMD_COMPONENT_ARM_DISARM:
+                ap.send_statustext(exact_reason, severity=ml.MAV_SEVERITY_CRITICAL, chunk_id=95)
+                ap.send_command_ack(
+                    msg.command,
+                    ml.MAV_RESULT_DENIED,
+                    target_system=msg.get_srcSystem(),
+                    target_component=msg.get_srcComponent(),
+                )
+                return
+            orig_handle(msg)
+
+        ap._handle = exact50_refusal  # type: ignore[method-assign]
+        with pytest.raises(CommandError) as exc_info:
+            client.arm(check=True, timeout=2.0)
+        assert exact_reason in str(exc_info.value)
+        assert any(s.text == exact_reason for s in exc_info.value.ack.status_texts)
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 4.4 shell_command respects its timeout while another command holds the shell, and fails if closed while waiting.
+        release_slow = threading.Event()
+        slow_entered = threading.Event()
+
+        def slow_shell(cmd: str) -> str:
+            if cmd == "slow":
+                slow_entered.set()
+                release_slow.wait(timeout=3.0)
+                return "done\r\n"
+            return f"ran: {cmd}\r\n"
+
+        ap.shell_handler = slow_shell
+        # Prime shell sync once so the first thread enters slow_shell immediately.
+        assert client.shell_command("warmup", timeout=2.0) == "ran: warmup"
+        slow_err: list[BaseException] = []
+
+        def run_slow_shell() -> None:
+            try:
+                client.shell_command("slow", timeout=4.0)
+            except BaseException as exc:
+                slow_err.append(exc)
+
+        t_slow = threading.Thread(target=run_slow_shell, daemon=True)
+        t_slow.start()
+        assert slow_entered.wait(timeout=2.0)
+        t_start = time.monotonic()
+        with pytest.raises(TimeoutError, match="MAVLink shell busy"):
+            client.shell_command("fast", timeout=0.2)
+        assert time.monotonic() - t_start < 1.0
+
+        # Closing while queued behind a busy shell wakes and raises instead of executing on a later session.
+        queued_err: list[BaseException] = []
+
+        def run_queued_shell() -> None:
+            try:
+                client.shell_command("after_close", timeout=5.0)
+            except BaseException as exc:
+                queued_err.append(exc)
+
+        t_q = threading.Thread(target=run_queued_shell, daemon=True)
+        t_q.start()
+        time.sleep(0.05)
+        release_slow.set()
+        client.close()
+        t_q.join(timeout=2.0)
+        t_slow.join(timeout=3.0)
+        assert len(queued_err) == 1 and isinstance(queued_err[0], RuntimeError) and "closed" in str(queued_err[0])
+    finally:
+        client.close()
+        ap.stop()
