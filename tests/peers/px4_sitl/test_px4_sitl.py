@@ -1763,6 +1763,19 @@ def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path, monk
     with pytest.raises(TimeoutError, match="timed out"):
         peer.exec_command("param set MPC_XY_VEL_MAX 5", timeout=0.05)
     assert len(started_execs) == starts_before and threading.active_count() == threads_before
+    # Timeout wrapped during client initialization translates to TimeoutError too.
+    with monkeypatch.context() as mp:
+
+        class _WrappedTimeout(Exception):
+            pass
+
+        mp.setattr(
+            containers,
+            "_exec_client",
+            lambda _t: (_ for _ in ()).throw(_WrappedTimeout(TimeoutError("api version timeout"))),
+        )
+        with pytest.raises(TimeoutError, match="timed out"):
+            peer.exec_command("ver all", timeout=0.05)
     # Stalled exec stream socket closes cleanly on timeout with zero extra threads behind.
     monkeypatch.setattr(runner_mod, "_EXEC_DOCKER_GRACE_S", 0.05)
     mode["stall"] = "stream"

@@ -556,7 +556,14 @@ class Px4Sitl(ContainerPeer):
             argv = [str(self._native_build_dir / "bin" / binary_name), "--instance", str(self.instance), *args]
             try:
                 proc = subprocess.run(
-                    argv, cwd=self._native_work_dir, timeout=seconds, capture_output=True, text=True, check=False
+                    argv,
+                    cwd=self._native_work_dir,
+                    stdin=subprocess.DEVNULL,
+                    timeout=seconds,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s") from exc

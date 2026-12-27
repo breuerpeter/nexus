@@ -135,6 +135,8 @@ class TickEngine:
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
         self._pending_frames: list[tuple[object, str, Any]] = []
+        self._host_buffers: list[HostBuffer] = []
+        self.last_tick_rewound = False
         self._device_clock = DeviceClock(self.clock.dt)
 
         self.ring: list[Bound] = []
@@ -419,6 +421,7 @@ class TickEngine:
         self.ring, self.segments, self.captured = ring, segments, captured
         self.graphs, self.tick = None, tick
         self.owners = {id(b.stage): b.component for b in ring}
+        self._host_buffers = [sig.buffer for sig in self.signals.values() if isinstance(sig.buffer, HostBuffer)]
         return tick
 
     def plan_summary(self) -> str:
@@ -1148,6 +1151,7 @@ class TickEngine:
         self._late_link_buffers = {}
         self._late_link_values = {}
         self._pending_frames = []
+        self._host_buffers = []
 
     def step_once(
         self,
@@ -1163,12 +1167,9 @@ class TickEngine:
         tick, graphs = self.tick, self.graphs
         replay = wp.capture_launch if graphs is not None else None
         prev_t = tick.t
-        host_snaps = [
-            (sig.buffer, sig.buffer.value, sig.buffer.writes)
-            for sig in self.signals.values()
-            if isinstance(sig.buffer, HostBuffer)
-        ]
+        host_snaps = [(buf, buf.value, buf.writes) for buf in self._host_buffers]
         opened, recorded, answered = False, False, True
+        self.last_tick_rewound = False
 
         def open_tick() -> bool:
             tick.t = self.clock.advance()
@@ -1195,6 +1196,7 @@ class TickEngine:
                 buf.value, buf.writes = val, writes
             if self.recorder is not None:
                 self.recorder.restore_last()
+            self.last_tick_rewound = True
 
         try:
             for i, seg in enumerate(self.segments):
@@ -1227,11 +1229,11 @@ class TickEngine:
                     if on_mark is not None:
                         on_mark("graph")
                 else:
-                    if any(st.name == "record" for st in seg.stages):
-                        recorded = True
                     if not opened:
                         opened = open_tick()
                     for st in seg.stages:
+                        if st.name == "record":
+                            recorded = True
                         st.run(tick)
                     if on_mark is not None:
                         on_mark("stages")

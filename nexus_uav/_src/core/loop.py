@@ -1361,7 +1361,7 @@ class SessionRunner:
                         )
                     self._flush_block(outcome.drained_block)
                 except BaseException:
-                    if not stepped:
+                    if not stepped and getattr(self.engine, "last_tick_rewound", False):
                         count -= 1
                     failed = True
                     raise

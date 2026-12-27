@@ -608,12 +608,13 @@ def exec_container(
     deadline_mono = started + timeout
     deadline_wall = time.time() + timeout
     wrapped = ["sh", "-c", _EXEC_DEADLINE_SH, "_", f"{deadline_wall:.6f}", *argv]
-    cli = _exec_client(timeout)
+    cli: Any = None
     try:
         try:
             rem = deadline_mono - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"container exec timed out after {timeout:g}s")
+            cli = _exec_client(rem)
             cli.api.timeout = rem
             cid = getattr(container, "id", None) or getattr(container, "name", None)
             exec_id = cli.api.exec_create(cid, wrapped, stdout=True, stderr=True, workdir=workdir)["Id"]
@@ -639,7 +640,7 @@ def exec_container(
                 raise TimeoutError(f"container exec timed out after {timeout:g}s") from exc
             raise
     finally:
-        close = getattr(cli, "close", None)
+        close = getattr(cli, "close", None) if cli is not None else None
         if callable(close):
             close()
     if exit_code == 124 or (exit_code == 137 and time.monotonic() - started >= timeout * 0.9):
