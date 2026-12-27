@@ -1,4 +1,4 @@
-"""Generic blueprint layout extension and peer-contributed scalar series in Rerun recordings."""
+"""Generic blueprint layout extension and derived scalar series in Rerun recordings."""
 
 from __future__ import annotations
 
@@ -67,9 +67,12 @@ def test_generic_peer_contributes_custom_tab_scene_exclusions_and_isolated_serie
     """Peer tabs, exclusions, and valid series land even when a sibling peer returns broken layout or series."""
     peer = _CustomTabPeer()
 
-    class _BrokenPeer:
+    class _PartialBrokenPeer:
         stop, alive = staticmethod(lambda: None), staticmethod(lambda: True)
-        recording_blueprint_tabs = staticmethod(lambda *, base_body=None: (_ for _ in ()).throw(RuntimeError("boom")))
+        recording_blueprint_tabs = staticmethod(
+            lambda *, base_body=None: ({"kind": "time_series", "name": "HalfTab"}, {"kind": "bogus"})
+        )
+        recording_scene_exclusions = staticmethod(lambda: ("- /broken_peer/noise/**",))
         recording_series = staticmethod(
             lambda *, origin=None: [
                 {"times": [0.0], "values": [1.0]},
@@ -77,35 +80,58 @@ def test_generic_peer_contributes_custom_tab_scene_exclusions_and_isolated_serie
             ]
         )
 
-    loop, rrd = _flight.build(tmp_path, max_steps=2, peers=[_BrokenPeer(), peer])
+    loop, rrd = _flight.build(tmp_path, max_steps=2, peers=[_PartialBrokenPeer(), peer])
     loop.run()
     assert "body" in peer.seen_base_bodies
 
     layout = rrd_layout(rrd)
     assert layout.view("CustomSeries")["contents"] == ["+ /sim/vehicle/body/body/position", "+ /custom_peer/metrics/signal"]  # fmt: skip
     assert layout.view("CustomLog")["origin"] == "/custom_peer/logs"
+    with pytest.raises(ValueError):
+        layout.view("HalfTab")  # atomic per-source tab failure leaves no partial tabs behind
+    assert not layout.shows("Scene", "/broken_peer/noise/a")  # exclusions still apply independently
     assert not layout.shows("Scene", "/custom_peer/metrics/signal") and layout.shows("Scene", "/custom_peer/vehicle")
     rows, names, has_mode = _read_series(rrd, "/custom_peer/metrics/signal")
     assert names == [["alpha", "beta"]] and has_mode
     np.testing.assert_allclose(rows, [[1.0, 5.0], [2.0, 6.0]], atol=1e-5)
 
 
-def test_controller_only_run_collects_component_tabs_and_series_and_file_only_skips_serve(tmp_path, rrd_layout):
-    """A component contributes tabs and series with no peers; file-only sources stay out of serve mode."""
+def test_components_scope_derived_series_and_model_none_sink_preserves_base_origin(tmp_path, rrd_layout):
+    """Named components stay scoped under ``/sim/<path>/`` and ``model=None`` sinks still track base origin."""
 
-    class _TabController(_flight.Controller):
-        recording_blueprint_tabs = staticmethod(
-            lambda *, base_body=None: ({"kind": "time_series", "name": "CtrlTab", "origin": "/ctrl/error"},)
-        )
-        recording_series = staticmethod(
-            lambda *, origin=None: [{"entity": "ctrl/error", "times": [0.0, 0.2], "values": [0.1, 0.2], "names": ["e"]}]
-        )
+    class _ScopedController(_flight.Controller):
+        def __init__(self, name: str, val: float) -> None:
+            super().__init__()
+            self.name, self._val = name, val
 
-    loop, rrd = _flight.build(tmp_path, max_steps=2, controller=_TabController())
+        def recording_blueprint_tabs(self, *, base_body: str | None = None) -> tuple[object, ...]:
+            return ({"kind": "time_series", "name": f"Tab-{self.name}", "origin": "error"},)
+
+        def recording_series(self, *, origin: tuple[float, float, float] | None = None) -> list[dict]:
+            return [{"entity": "error", "times": [0.0, 0.2], "values": [self._val, self._val + 1.0], "names": ["e"]}]
+
+    c1, c2 = _ScopedController("primary", 1.0), _ScopedController("backup", 10.0)
+    loop, rrd = _flight.build(tmp_path / "scoped", max_steps=2, controller=c1)
+    loop.controllers.append(c2)
     loop.run()
-    assert rrd_layout(rrd).view("CtrlTab")["origin"] == "/ctrl/error"
-    rows, names, _ = _read_series(rrd, "/ctrl/error")
-    assert names == [["e"]] and np.allclose(rows, [[0.1], [0.2]], atol=1e-6)
+    layout = rrd_layout(rrd)
+    assert layout.view("Tab-primary")["origin"] == "/sim/vehicle/controllers/primary/error"
+    assert layout.view("Tab-backup")["origin"] == "/sim/vehicle/controllers/backup/error"
+    assert np.allclose(_read_series(rrd, "/sim/vehicle/controllers/primary/error")[0], [[1.0], [2.0]], atol=1e-6)
+    assert np.allclose(_read_series(rrd, "/sim/vehicle/controllers/backup/error")[0], [[10.0], [11.0]], atol=1e-6)
+    assert all(c.entity_path.startswith(("/sim/", "/__")) for c in RrdReader(rrd).stream())
+
+    # Caller-supplied RerunRecordingSink(model=None) still receives base_body and derives origin from history.
+    peer = _CustomTabPeer()
+    loop2, _ = _flight.build(tmp_path / "nomodel", max_steps=2, peers=[peer])
+    loop2.sink.close()
+    rrd2 = str(tmp_path / "nomodel" / "custom.rrd")
+    loop2.sink = RerunRecordingSink(model=None, serve=False, record_to_rrd=rrd2)
+    loop2.run()
+    assert rrd_layout(rrd2).view("CustomSeries")["contents"] == ["+ /sim/vehicle/body/body/position", "+ /custom_peer/metrics/signal"]  # fmt: skip
+    np.testing.assert_allclose(
+        _read_series(rrd2, "/custom_peer/metrics/signal")[0], [[1.0, 5.0], [2.0, 6.0]], atol=1e-5
+    )
 
     # File-only layout sources stay excluded in serve mode so live sessions show no permanently empty tabs.
     class _FileOnlySource:

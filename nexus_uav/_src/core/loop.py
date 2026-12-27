@@ -347,7 +347,12 @@ class SessionRunner:
                 descriptors.append(entry)
         self.sink.on_start(settings=self.settings, sensors=descriptors)
         if callable(register := getattr(self.sink, "register_blueprint_sources", None)):
-            register((*self.components(), *self.peers, *self._deferred_peers))
+            scopes = {id(c): p for c in self.components() if (p := self.engine.path_of(c))}
+            register(
+                (*self.components(), *self.peers, *self._deferred_peers),
+                base_body=getattr(self.physics, "base_body", None),
+                scopes=scopes,
+            )
         self._sink_started = True
 
     def _forward_frames(self, *, suppress_errors: bool = False) -> None:
@@ -676,7 +681,8 @@ class SessionRunner:
                 for c in connected
                 if callable(getattr(c, "record", None)) or callable(getattr(c, "recording_series", None))
             ]
-            self._record_peers([*comp_sources, *stopped_peers])
+            scopes = {id(c): p for c in comp_sources if (p := self.engine.path_of(c))}
+            self._record_peers([*comp_sources, *stopped_peers], scopes=scopes)
 
         with ExitStack() as stack:
             stack.callback(self.engine.release)
@@ -1266,14 +1272,17 @@ class SessionRunner:
         """Reset per-environment state on physics and every component in ring order."""
         self.engine.reset_envs(env_ids)
 
-    def _record_peers(self, peers: list | None = None) -> None:
+    def _record_peers(self, peers: list | None = None, *, scopes: Mapping[int, str] | None = None) -> None:
         """After the peers stopped, let the active sink append peer-owned logs when it exposes ``record_peers``."""
         targets = self.peers if peers is None else peers
         record_peers = getattr(self.sink, "record_peers", None)
         if not targets or not callable(record_peers):
             return
         try:
-            record_peers(targets)
+            if scopes:
+                record_peers(targets, scopes=scopes)
+            else:
+                record_peers(targets)
         except Exception as exc:
             logger.warning(f"adding a peer's rows to the recording failed ({exc})")
 

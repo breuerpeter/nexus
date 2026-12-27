@@ -7,7 +7,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pyarrow as pa
 import pytest
 
 from nexus_uav._src.peers.pins import PeerPin
@@ -72,6 +71,7 @@ def test_px4_record_peers_appends_world_frame_comparison_series_beside_ulog(tmp_
     """record_peers appends the ULog and North-West-Up (NWU) estimate, setpoint, and flight mode series."""
     pytest.importorskip("rerun")
     ulog_rrd = pytest.importorskip("ulog_rrd")
+    import pyarrow as pa
     from rerun.chunk import RrdReader
 
     from nexus_uav._src.logging.rerun_logging import RerunRecordingSink

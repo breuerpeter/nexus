@@ -157,7 +157,8 @@ class Component:
         kind, mount transform, and pinhole optics so sinks can configure views before frames arrive.
         Components can also define optional ``recording_blueprint_tabs(base_body=...)``,
         ``recording_scene_exclusions()``, ``recording_series(origin=...)``, and ``recording_file_only``
-        hooks to extend Rerun blueprints and append post-teardown scalar series.
+        hooks to extend Rerun blueprints and append post-teardown scalar series; relative origins,
+        rules, and series entity names resolve under the component's ``sim/<path>`` scope.
         """
         return None
 
