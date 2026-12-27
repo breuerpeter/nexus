@@ -1,11 +1,12 @@
-"""Read a QGroundControl ``.plan`` file into the mission items PX4 expects on the wire.
+"""Mission, geofence, and rally item builders plus QGroundControl ``.plan`` file loading.
 
 A ``.plan`` is JSON, and its mission items are already in MAVLink's own vocabulary: each carries a
 ``command``, a ``frame`` and seven ``params``, where params 5, 6 and 7 are latitude, longitude and
 altitude. So a plan needs translating, not interpreting: :class:`MissionItem` is a
 ``MISSION_ITEM_INT`` with its fields named, and the upload in ``OffboardClient`` puts them on the wire
-verbatim. Nothing here converts through the sim's world frame: the plan is geodetic and stays
-geodetic, which is the whole point of flying a real file rather than scripted gotos.
+verbatim. :func:`geofence_polygon`, :func:`geofence_circle`, and :func:`rally_point` construct the
+matching :class:`MissionItem` entries for geofence and rally uploads. Nothing here converts through
+the sim's world frame: the coordinates stay geodetic.
 
 This module deliberately imports no pymavlink. It's pure JSON handling, so it tests without a
 MAVLink stack and the enum values it names below are the wire constants, not imported symbols.

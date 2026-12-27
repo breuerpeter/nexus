@@ -4,8 +4,8 @@
 :class:`~nexus_uav._src.peers.process.ProcessPeer` (default on macOS, selectable on Linux via ``NEXUS_PX4_BACKEND``),
 :mod:`.checkout` fetches the PX4 tree from the pin, ``pin.ref``, :mod:`.instance` claims the instance a run holds,
 :mod:`.fake` stands in for PX4 in a test, :mod:`.offboard` is the host end of the offboard link, which a script opens
-through ``nexus_uav.px4``, :mod:`.qgc_plan` reads the mission plans it uploads, and ``image/`` is the build context of
-the container toolchain image.
+through ``nexus_uav.px4``, :mod:`.qgc_plan` reads mission plans and builds geofence and rally items it uploads, and
+``image/`` is the build context of the container toolchain image.
 
 PX4 numbers every link from its instance ``i``: it dials the sim's Hardware In The Loop (HIL)
 server on ``HIL_PORT + i``, streams its offboard link to ``OFFBOARD_PORT + i`` and its

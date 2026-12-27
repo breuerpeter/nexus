@@ -172,6 +172,19 @@ class _FakeMavlinkAutopilot:
     def send_attitude(self, boot_ms: int) -> None:
         self.send_msg(self._mav.attitude_encode(boot_ms, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
 
+    def send_global_position(self, boot_ms: int) -> None:
+        self.send_msg(self._mav.global_position_int_encode(boot_ms, 473977420, 85455940, 488000, 0, 0, 0, 0, 0))
+
+    def send_command_ack(
+        self,
+        command: int,
+        result: int,
+        *,
+        target_system: int = 255,
+        target_component: int = 240,
+    ) -> None:
+        self.send_msg(self._mav.command_ack_encode(command, result, 0, 0, target_system, target_component))
+
     def _send_param_value(self, name: str, index: int) -> None:
         ptype, val = self.params[name]
         wire = _pack_int32_as_float(int(val)) if ptype == ml.MAV_PARAM_TYPE_INT32 else float(val)
@@ -222,44 +235,58 @@ class _FakeMavlinkAutopilot:
             time.sleep(0.03)
             self.boot_ms = 50
             self.send_attitude(self.boot_ms)
+            time.sleep(0.02)
             self.send_heartbeat(status=ml.MAV_STATE_STANDBY)
 
     def _handle(self, msg) -> None:
         kind = msg.get_type()
         if kind == "COMMAND_LONG":
             params = (msg.param1, msg.param2, msg.param3, msg.param4, msg.param5, msg.param6, msg.param7)
+            src_sys, src_comp = msg.get_srcSystem(), msg.get_srcComponent()
             self.commands_seen.append((int(msg.command), int(msg.confirmation), params))
             if self.command_handler is not None:
                 custom = self.command_handler(msg)
                 if custom is not None:
                     result, statuses, send_in_progress = custom
                     if send_in_progress:
-                        self.send_msg(self._mav.command_ack_encode(msg.command, ml.MAV_RESULT_IN_PROGRESS))
+                        self.send_command_ack(
+                            msg.command, ml.MAV_RESULT_IN_PROGRESS, target_system=src_sys, target_component=src_comp
+                        )
                     for sev, txt in statuses:
                         self.send_statustext(txt, severity=sev)
-                    self.send_msg(self._mav.command_ack_encode(msg.command, result))
+                    self.send_command_ack(msg.command, result, target_system=src_sys, target_component=src_comp)
                     return
             if msg.command == ml.MAV_CMD_COMPONENT_ARM_DISARM:
                 if msg.param1 > 0.5:
                     self.armed = True
                 else:
                     self.armed = False
-                self.send_msg(self._mav.command_ack_encode(msg.command, ml.MAV_RESULT_ACCEPTED))
+                self.send_command_ack(
+                    msg.command, ml.MAV_RESULT_ACCEPTED, target_system=src_sys, target_component=src_comp
+                )
             elif msg.command == ml.MAV_CMD_DO_FLIGHTTERMINATION:
                 if msg.param1 > 0.5 and self.armed:
                     self.armed = False
                     self.send_statustext("Flight termination activated", severity=ml.MAV_SEVERITY_CRITICAL)
-                    self.send_msg(self._mav.command_ack_encode(msg.command, ml.MAV_RESULT_ACCEPTED))
+                    self.send_command_ack(
+                        msg.command, ml.MAV_RESULT_ACCEPTED, target_system=src_sys, target_component=src_comp
+                    )
                 else:
                     self.send_statustext("Termination denied: not armed", severity=ml.MAV_SEVERITY_ERROR)
-                    self.send_msg(self._mav.command_ack_encode(msg.command, ml.MAV_RESULT_DENIED))
+                    self.send_command_ack(
+                        msg.command, ml.MAV_RESULT_DENIED, target_system=src_sys, target_component=src_comp
+                    )
             elif msg.command == ml.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN:
                 if round(msg.param1) == 1 and self.reboot_allowed and not self.armed:
-                    self.send_msg(self._mav.command_ack_encode(msg.command, ml.MAV_RESULT_ACCEPTED))
+                    self.send_command_ack(
+                        msg.command, ml.MAV_RESULT_ACCEPTED, target_system=src_sys, target_component=src_comp
+                    )
                     threading.Thread(target=self._run_reboot_sequence, daemon=True).start()
                 else:
                     self.send_statustext("Reboot denied while armed", severity=ml.MAV_SEVERITY_ERROR)
-                    self.send_msg(self._mav.command_ack_encode(msg.command, ml.MAV_RESULT_DENIED))
+                    self.send_command_ack(
+                        msg.command, ml.MAV_RESULT_DENIED, target_system=src_sys, target_component=src_comp
+                    )
         elif kind == "PARAM_REQUEST_READ":
             names = list(self.params)
             if msg.param_index >= 0:
@@ -362,7 +389,7 @@ class _FakeMavlinkAutopilot:
                 line_bytes, _, rest = self._shell_rx.partition(b"\n")
                 self._shell_rx = bytearray(rest)
                 cmd_str = line_bytes.decode("utf-8", errors="replace")
-                out = self.shell_handler(cmd_str)
+                out = self.shell_handler(cmd_str) if cmd_str.strip() else ""
                 reply = bytearray()
                 if self.shell_echo:
                     reply.extend((cmd_str + "\r\n").encode("utf-8"))
@@ -683,11 +710,12 @@ def test_shell_command_chunked_io_ansi_stripping_and_disabled_timeout():
         expected_flags = (
             ml.SERIAL_CONTROL_FLAG_RESPOND | ml.SERIAL_CONTROL_FLAG_EXCLUSIVE | ml.SERIAL_CONTROL_FLAG_MULTI
         )
-        assert len(ap.shell_packets_seen) == 2  # 85 bytes split into 70 + 15 byte chunks
+        # First packet is the initial sync probe (" \n"), followed by the 70 + 15 byte command chunks.
+        assert len(ap.shell_packets_seen) == 3
         assert all(
             dev == ml.SERIAL_CONTROL_DEV_SHELL and flg == expected_flags for dev, flg, _, _ in ap.shell_packets_seen
         )
-        assert [cnt for _, _, cnt, _ in ap.shell_packets_seen] == [70, 15]
+        assert [cnt for _, _, cnt, _ in ap.shell_packets_seen] == [2, 70, 15]
 
         # Empty command output (for example `param save`) returns empty string cleanly.
         ap.shell_split_prompt = False
@@ -695,15 +723,33 @@ def test_shell_command_chunked_io_ansi_stripping_and_disabled_timeout():
         ap.shell_handler = lambda _cmd: ""
         assert client.shell_command("param save", timeout=2.0) == ""
 
-        # Partial output without a prompt raises a descriptive TimeoutError.
+        # Partial output without a prompt raises TimeoutError and marks the shell for recovery.
         ap.shell_drop_prompt = True
         ap.shell_handler = lambda _cmd: "still running..."
         with pytest.raises(TimeoutError, match=r"before prompt.*still running"):
             client.shell_command("hang", timeout=0.25)
 
+        # Next command after timeout resyncs cleanly and ignores stale late output from the timed-out call.
+        ap.shell_drop_prompt = False
+        ap._send_serial_reply(b"late output from hang\r\nnsh> ")
+        ap.shell_handler = lambda cmd: f"fresh:{cmd}\n"
+        assert client.shell_command("ver", timeout=2.0) == "fresh:ver"
+
+        # Separately delivered startup prompt before first command can't complete echo-mode shell_command.
+        ap._send_serial_reply(b"nsh> ")
+        client._shell_synced = False
+        assert client.shell_command("status", timeout=2.0) == "fresh:status"
+
+        # Non-echoing custom shell works when caller opts into echo=False.
+        ap.shell_echo = False
+        client._shell_synced = False
+        assert client.shell_command("ping", timeout=2.0, echo=False) == "fresh:ping"
+        ap.shell_echo = True
+
         # Shell turned off (no SERIAL_CONTROL replies at all) raises a clear shell-off timeout.
         ap.shell_enabled = False
         ap.shell_drop_prompt = False
+        client._shell_synced = False
         with pytest.raises(TimeoutError, match=r"shell may be disabled"):
             client.shell_command("ver all", timeout=0.25)
 
@@ -789,18 +835,19 @@ def test_reboot_without_prior_writes_probes_parameter_service_responsiveness():
 
 
 def test_new_sync_methods_step_attached_sim_clock():
-    """Verify the new blocking helpers step an attached ``Sim`` (lockstep mode) rather than sleeping."""
+    """Verify every new blocking helper steps an attached ``Sim`` (lockstep mode) and honors sim deadlines."""
 
     class _StepSim:
-        def __init__(self) -> None:
+        def __init__(self, dt: float = 0.05) -> None:
             self.time = 0.0
             self.steps = 0
+            self._dt = dt
 
         def wait_until(self, predicate, sim_timeout: float) -> None:
             t0 = self.time
             while True:
                 self.steps += 1
-                self.time += 0.05
+                self.time += self._dt
                 time.sleep(0.005)
                 if predicate():
                     return
@@ -811,20 +858,350 @@ def test_new_sync_methods_step_attached_sim_clock():
     sim = _StepSim()
     client._sim = sim
     try:
-        ap.armed = True
-        ack = client.terminate(timeout=5.0)
-        assert ack.accepted and sim.steps > 0
+        # 1. wait_status_text steps sim and attaches sim_time.
+        t0 = time.monotonic()
+        ap.send_statustext("sim status check", severity=ml.MAV_SEVERITY_INFO)
+        st = client.wait_status_text("sim status check", timeout=5.0, since=t0)
+        assert st.sim_time is not None and sim.steps > 0
 
+        # 2. try_arm & arm(check=True) step sim.
         steps_before = sim.steps
-        assert client.upload_geofence([geofence_circle(47.397, 8.545, 40.0)], timeout=5.0) == ml.MAV_MISSION_ACCEPTED
+        ack = client.try_arm(timeout=5.0)
+        assert ack.accepted and sim.steps > steps_before
+        ap.armed = False
+        steps_before = sim.steps
+        ack2 = client.arm(check=True, timeout=5.0)
+        assert ack2 is not None and ack2.accepted and sim.steps > steps_before
+
+        # 3. param_set(..., verify=True) & param_set_int(..., verify=True) step sim.
+        steps_before = sim.steps
+        assert client.param_set("MIS_TAKEOFF_ALT", 14.0, verify=True, timeout=5.0) == pytest.approx(14.0)
+        assert sim.steps > steps_before
+        steps_before = sim.steps
+        assert client.param_set_int("CA_ROTOR_COUNT", 6, verify=True, timeout=5.0) == 6
         assert sim.steps > steps_before
 
+        # 4. terminate steps sim.
+        steps_before = sim.steps
+        t_ack = client.terminate(timeout=5.0)
+        assert t_ack.accepted and sim.steps > steps_before
+
+        # 5. set_current_mission_item steps sim.
+        wps = [
+            MissionItem(seq=i, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=i, y=i, z=10.0)
+            for i in range(3)
+        ]
+        client.upload_mission(wps)
+        sim.wait_until(client.mission_uploaded, sim_timeout=5.0)
+        steps_before = sim.steps
+        assert client.set_current_mission_item(2, timeout=5.0) == 2
+        assert sim.steps > steps_before
+
+        # 6. upload/clear geofence & rally points step sim.
+        steps_before = sim.steps
+        assert client.upload_geofence([geofence_circle(47.397, 8.545, 40.0)], timeout=5.0) == ml.MAV_MISSION_ACCEPTED
+        assert client.clear_geofence(timeout=5.0) == ml.MAV_MISSION_ACCEPTED
+        assert client.upload_rally_points([(47.397, 8.545, 20.0)], timeout=5.0) == ml.MAV_MISSION_ACCEPTED
+        assert client.clear_rally_points(timeout=5.0) == ml.MAV_MISSION_ACCEPTED
+        assert sim.steps > steps_before
+
+        # 7. shell_command steps sim.
         steps_before = sim.steps
         out = client.shell_command("ver", timeout=5.0)
         assert out == "ran: ver" and sim.steps > steps_before
+
+        # 8. reboot steps sim and checks verified params across sim-clock gap.
+        ap.armed = False
+        ap.reboot_mode = "gap"
+        ap.reboot_gap_s = 0.25
+        steps_before = sim.steps
+        r_ack = client.reboot(timeout=10.0, heartbeat_gap=0.15)
+        assert r_ack.accepted and sim.steps > steps_before
     finally:
         client.close()
         ap.stop()
+
+
+def test_review_hardening_protocol_edge_cases():
+    """Verify chunk integrity, target filtering, progress handling, transfer interlocks, and deadline guards."""
+    ap, client = _connected_pair()
+    try:
+        # 1. Missing-chunk STATUSTEXT stays unpublished; out-of-order contiguous chunks reassemble cleanly.
+        t0 = time.monotonic()
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_ERROR, b"0" * 50, 41, 0))
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_ERROR, b"end", 41, 2))  # missing chunk 1
+        time.sleep(0.05)
+        assert client.status_texts(since=t0) == []
+        # Out-of-order contiguous chunks (0, 2, 1) emit once chunk 1 fills the gap.
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_WARNING, b"A" * 50, 42, 0))
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_WARNING, b"tail", 42, 2))
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_WARNING, b"B" * 50, 42, 1))
+        reassembled = client.wait_status_text("tail", timeout=2.0, since=t0)
+        assert reassembled.text == ("A" * 50) + ("B" * 50) + "tail"
+
+        # 2. Foreign-targeted COMMAND_ACK and MISSION_ACK don't settle this client's requests.
+        ap.armed = False
+        orig_handle = ap._handle
+
+        def foreign_then_real(msg):
+            if msg.get_type() == "COMMAND_LONG" and msg.command == ml.MAV_CMD_DO_FLIGHTTERMINATION:
+                # Another ground station (component 190) receives ACCEPTED while this client (component 240) receives DENIED.
+                ap.send_command_ack(msg.command, ml.MAV_RESULT_ACCEPTED, target_system=255, target_component=190)
+                ap.send_command_ack(msg.command, ml.MAV_RESULT_DENIED, target_system=255, target_component=240)
+                return
+            orig_handle(msg)
+
+        ap._handle = foreign_then_real  # type: ignore[method-assign]
+        with pytest.raises(CommandError, match="DENIED"):
+            client.terminate(timeout=2.0)
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 3. MAV_RESULT_IN_PROGRESS stops send_command retransmissions while continuing to wait.
+        in_progress_cmds: list[int] = []
+
+        def slow_progress_handle(msg):
+            if msg.get_type() == "COMMAND_LONG" and msg.command == ml.MAV_CMD_COMPONENT_ARM_DISARM:
+                in_progress_cmds.append(int(msg.confirmation))
+                ap.send_command_ack(msg.command, ml.MAV_RESULT_IN_PROGRESS)
+                if len(in_progress_cmds) == 1:
+                    threading.Timer(
+                        1.15,
+                        lambda: ap.send_command_ack(msg.command, ml.MAV_RESULT_ACCEPTED),
+                    ).start()
+                return
+            orig_handle(msg)
+
+        ap._handle = slow_progress_handle  # type: ignore[method-assign]
+        ack_prog = client.send_command(ml.MAV_CMD_COMPONENT_ARM_DISARM, 1.0, timeout=3.0)
+        assert ack_prog.accepted and in_progress_cmds == [0]
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 4. Superseding arm(gesture=True) with try_arm() or arm(check=True) restores neutral sticks.
+        client.arm(gesture=True)
+        client.set_rc(roll=0.0, pitch=0.0, throttle=0.0, yaw=1.0)
+        assert client._rc == (0, 0, 0, 1000)
+        assert client.try_arm(timeout=2.0).accepted
+        assert client._rc == (0, 0, 500, 0)
+
+        # 5. Background refusal populates last_command_ack().status_texts.
+        ap.send_statustext("Preflight Fail: Baro missing", severity=ml.MAV_SEVERITY_CRITICAL)
+        time.sleep(0.03)
+        ap.send_command_ack(ml.MAV_CMD_COMPONENT_ARM_DISARM, ml.MAV_RESULT_TEMPORARILY_REJECTED)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            cached = client.last_command_ack(ml.MAV_CMD_COMPONENT_ARM_DISARM)
+            if cached is not None and cached.result == ml.MAV_RESULT_TEMPORARILY_REJECTED:
+                break
+            time.sleep(0.01)
+        cached = client.last_command_ack(ml.MAV_CMD_COMPONENT_ARM_DISARM)
+        assert cached is not None and any("Baro missing" in s.text for s in cached.status_texts)
+
+        # 6. set_current_mission_item cancels start_mission()'s pending arm interlock.
+        wps = [
+            MissionItem(seq=i, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=i, y=i, z=10.0)
+            for i in range(3)
+        ]
+        client.upload_mission(wps)
+        deadline = time.monotonic() + 2.0
+        while not client.mission_uploaded() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.start_mission()
+        assert client._want_restart is True and client._want_arm is True
+        with pytest.raises(TimeoutError):
+            client.set_current_mission_item(99, timeout=0.2)
+        assert client._want_restart is False and client._want_arm is False
+
+        # 7. terminate() cancels any active mission upload and cancel_transfer() wakes sync waiters.
+        ap.drop_mission_ack.add(ml.MAV_MISSION_TYPE_MISSION)
+        client.upload_mission(wps)
+        assert client._active_transfer is not None and client._active_transfer.active
+        ap.armed = True
+        assert client.terminate(timeout=2.0).accepted
+        assert not client._active_transfer.active
+        ap.drop_mission_ack.clear()
+
+        # 8. Concurrent same-type geofence transfer conflicts and cancel_transfer unblocks the waiter.
+        ap.drop_mission_ack.add(ml.MAV_MISSION_TYPE_FENCE)
+        sync_error: list[BaseException] = []
+
+        def run_blocked_fence() -> None:
+            try:
+                client.upload_geofence([geofence_circle(47.397, 8.545, 50.0)], timeout=5.0)
+            except BaseException as exc:
+                sync_error.append(exc)
+
+        t = threading.Thread(target=run_blocked_fence, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while (client._active_transfer is None or not client._active_transfer.active) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            client.clear_geofence(timeout=1.0)
+        client.cancel_transfer()
+        t.join(timeout=2.0)
+        assert len(sync_error) == 1 and isinstance(sync_error[0], RuntimeError) and "cancelled" in str(sync_error[0])
+        ap.drop_mission_ack.clear()
+
+        # 9. Cross-stream ATTITUDE and GLOBAL_POSITION_INT jitter never triggers a false reboot, and
+        #    fire-and-forget param_set invalidates stale _verified_params expectations.
+        ap.armed = False
+        assert client.param_set("MIS_TAKEOFF_ALT", 7.0, verify=True, timeout=2.0) == pytest.approx(7.0)
+        client.param_set("MIS_TAKEOFF_ALT", 15.0)  # fire-and-forget invalidates cached 7.0 expectation
+        assert "MIS_TAKEOFF_ALT" not in client._verified_params
+
+        ap.send_attitude(60_000)
+        ap.send_global_position(59_990)
+        time.sleep(0.05)
+        assert client._boot_reset_count == 0
+        ap.send_attitude(59_500)  # 500 ms jitter below 1000 ms margin
+        time.sleep(0.05)
+        assert client._boot_reset_count == 0
+        ap.send_attitude(200)  # credible >1 s drop on ATTITUDE stream
+        deadline = time.monotonic() + 1.0
+        while client._boot_reset_count == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client._boot_reset_count == 1
+
+        # 10. Slow multi-item geofence transfer (>1.1 s total) never restarts MISSION_COUNT mid-pull.
+        slow_fence_counts = [0]
+
+        def slow_fence_handle(msg):
+            if msg.get_type() == "MISSION_COUNT" and msg.mission_type == ml.MAV_MISSION_TYPE_FENCE:
+                slow_fence_counts[0] += 1
+            if msg.get_type() == "MISSION_ITEM_INT" and msg.mission_type == ml.MAV_MISSION_TYPE_FENCE:
+                time.sleep(0.11)  # 12 items * 0.11 s > 1.3 s (> 1 s kick interval)
+            orig_handle(msg)
+
+        ap._handle = slow_fence_handle  # type: ignore[method-assign]
+        ring = [(47.397 + 0.0001 * i, 8.545 + 0.0001 * (i % 4)) for i in range(12)]
+        assert client.upload_geofence(geofence_polygon(ring), timeout=5.0) == ml.MAV_MISSION_ACCEPTED
+        assert slow_fence_counts[0] == 1 and len(ap.missions[ml.MAV_MISSION_TYPE_FENCE]) == 12
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 11. _wait() never sends a late retry at or past the deadline.
+        late_sends: list[int] = []
+
+        def count_sends(msg):
+            if msg.get_type() == "COMMAND_LONG" and msg.command == ml.MAV_CMD_DO_FLIGHTTERMINATION:
+                late_sends.append(int(msg.confirmation))
+                return
+            orig_handle(msg)
+
+        ap._handle = count_sends  # type: ignore[method-assign]
+        with pytest.raises(TimeoutError):
+            client.send_command(ml.MAV_CMD_DO_FLIGHTTERMINATION, 1.0, timeout=0.6)
+        assert late_sends == [0]
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 12. Foreign-targeted MISSION_ACK for another component (190) doesn't settle this fence upload.
+        def foreign_mission_ack_then_real(msg):
+            if msg.get_type() == "MISSION_COUNT" and msg.mission_type == ml.MAV_MISSION_TYPE_FENCE:
+                ap.send_msg(ap._mav.mission_ack_encode(255, 190, ml.MAV_MISSION_ACCEPTED, ml.MAV_MISSION_TYPE_FENCE))
+                ap.send_msg(ap._mav.mission_ack_encode(255, 240, ml.MAV_MISSION_DENIED, ml.MAV_MISSION_TYPE_FENCE))
+                return
+            orig_handle(msg)
+
+        ap._handle = foreign_mission_ack_then_real  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="DENIED"):
+            client.upload_geofence([], timeout=2.0)
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 13. Duplicate chunk_seq=0 drops the unfinished earlier message instead of emitting a prefix.
+        t_dup = time.monotonic()
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_ERROR, b"P" * 50, 55, 0))
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_ERROR, b"fresh complete", 55, 0))
+        got_dup = client.wait_status_text("fresh complete", timeout=2.0, since=t_dup)
+        assert got_dup.text == "fresh complete"
+        assert not any("P" * 10 in s.text for s in client.status_texts(since=t_dup))
+    finally:
+        client.close()
+        ap.stop()
+
+
+def test_sim_lockstep_drain_and_deadline_guards_prevent_stale_and_late_replies():
+    """Under lockstep ``Sim``, unarmed command and mission-current waiters ignore stale step-1 packets
+    and never send a retry on the final expiring tick.
+    """
+    from nexus_uav._src.peers.px4_sitl import offboard as px4mod
+
+    class _MockMav:
+        def __init__(self) -> None:
+            self.cmds: list[tuple] = []
+            self.mc_sends: list[int] = []
+
+        def command_long_send(self, *args) -> None:
+            self.cmds.append(args)
+
+        def mission_set_current_send(self, _sys, _comp, seq: int) -> None:
+            self.mc_sends.append(seq)
+
+    class _MockConn:
+        def __init__(self) -> None:
+            self.mav = _MockMav()
+            self.source_system = 255
+            self.source_component = 240
+
+    class _FakeMsg:
+        def __init__(self, msg_type: str, **fields) -> None:
+            self._type = msg_type
+            self.__dict__.update(fields)
+
+        def get_type(self) -> str:
+            return self._type
+
+        def get_srcSystem(self) -> int:
+            return 1
+
+        def get_srcComponent(self) -> int:
+            return 1
+
+    # 1. Final sim tick at t == timeout doesn't retransmit a timed-out command.
+    client = px4mod.OffboardClient()
+    conn = _MockConn()
+    client._mav = conn
+    client._sysid, client._compid = 1, 1
+
+    class _ExactDeadlineSim:
+        def __init__(self, dt: float) -> None:
+            self.time = 0.0
+            self._dt = dt
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            t0 = self.time
+            while True:
+                self.time += self._dt
+                if predicate():
+                    return
+                if self.time - t0 >= sim_timeout:
+                    raise TimeoutError("timed out")
+
+    with pytest.raises(TimeoutError):
+        client.send_command(ml.MAV_CMD_COMPONENT_ARM_DISARM, 1.0, timeout=1.0, sim=_ExactDeadlineSim(dt=0.5))
+    # Initial send at t=0.0, tick at t=0.5 (elapsed 0.5 < 1.0), tick at t=1.0 == deadline (no retry!).
+    assert [c[3] for c in conn.mav.cmds] == [0]
+
+    # 2. Unarmed command waiter ignores a delayed disarm ACCEPTED ack until the pump arms it.
+    conn.mav.cmds.clear()
+    pending_cmd = px4mod._PendingCommand(
+        command=ml.MAV_CMD_COMPONENT_ARM_DISARM, send_fn=lambda c: conn.mav.command_long_send(1, 1, 400, c), armed=False
+    )
+    client._cmd_waiters.append(pending_cmd)
+    client._on_msg(_FakeMsg("COMMAND_ACK", command=ml.MAV_CMD_COMPONENT_ARM_DISARM, result=ml.MAV_RESULT_ACCEPTED))
+    assert pending_cmd.ack is None  # stale disarm ack ignored while unarmed
+    pending_cmd.armed = True
+    client._on_msg(_FakeMsg("COMMAND_ACK", command=ml.MAV_CMD_COMPONENT_ARM_DISARM, result=ml.MAV_RESULT_DENIED))
+    assert pending_cmd.ack is not None and pending_cmd.ack.result == ml.MAV_RESULT_DENIED
+    client._cmd_waiters.clear()
+
+    # 3. Periodic MISSION_CURRENT before set_current_mission_item can't complete an atomic baseline.
+    client._on_msg(_FakeMsg("MISSION_CURRENT", seq=2))
+
+    class _NoReplySim(_ExactDeadlineSim):
+        pass
+
+    with pytest.raises(TimeoutError):
+        client.set_current_mission_item(2, timeout=0.5, sim=_NoReplySim(dt=0.25))
+    assert conn.mav.mc_sends == [2]  # sent once at t=0.0, no retry at deadline t=0.5
 
 
 def test_edge_cases_retries_empty_uploads_conflicts_close_and_disconnected_guards():
@@ -858,9 +1235,7 @@ def test_edge_cases_retries_empty_uploads_conflicts_close_and_disconnected_guard
         client.upload_mission([wp])
         with pytest.raises(RuntimeError, match="already in progress"):
             client.upload_geofence([], timeout=1.0)
-        # Clear active flag so later tests proceed cleanly.
-        assert client._active_transfer is not None
-        client._active_transfer.active = False
+        client.cancel_transfer()
         ap.drop_mission_ack.clear()
 
         # Retransmission of COMMAND_LONG increments `confirmation` (0 -> 1) when the server drops try 1.
