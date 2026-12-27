@@ -1,0 +1,173 @@
+"""Install or refresh curated upstream Rerun and NVIDIA agent skills locally.
+
+Installs into gitignored project folders (``.agents/skills/``, ``.claude/skills/``) or user
+scope (``--scope global``) via ``npx`` and the ``skills`` command-line tool so third-party
+skills stay out of git and refresh from upstream repositories in one command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_AGENTS: tuple[str, ...] = ("antigravity", "claude-code", "codex")
+SKILLS_PKG_LEGACY, SKILLS_PKG_LATEST = "skills@1.5.16", "skills@latest"
+MIN_NODE_VERSION, MIN_LATEST_NODE_VERSION = (18, 0, 0), (22, 20, 0)
+_NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
+
+SKILL_BUNDLES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "rerun-io/rerun",
+        tuple("rerun-data-model rerun-chunk-processing rerun-blueprint rerun-docs rerun-update".split()),
+    ),
+    (
+        "NVIDIA/skills",
+        tuple(
+            "newton-usage newton-performance using-ovnewton physical-ai-physics-selection "
+            "warp-compile-time-optimizer warp-debug-gradients warp-eval "
+            "omniverse-usd-performance-tuning omniverse-cad-to-simready "
+            "physical-ai-neural-reconstruction nvidia-skill-finder".split()
+        ),
+    ),
+    (
+        "NVIDIA-Omniverse/ovrtx",
+        tuple(
+            "renderer-creation stepping-and-rendering reading-render-output camera-outputs-rt2 "
+            "configuring-lidar-sensors interpreting-lidar-pointclouds reading-sensor-pointclouds "
+            "render-product-device-pinning render-settings sliced-rendering warmup cuda-interop update-0-6-to-0-7".split()
+        ),
+    ),
+    (
+        "NVIDIA-Omniverse/ovstage",
+        tuple(
+            "clone-subtree-multienv cpu-ahead-gpu-async dlpack-tensor-exchange path-dictionary "
+            "runtime-loop usd-to-ovstage-migration update-0-3-to-0-4".split()
+        ),
+    ),
+    ("NVIDIA-Omniverse/usd-exchange", ("usd-authoring",)),
+    (
+        "isaac-sim/IsaacLab",
+        tuple(
+            "isaaclab-preparing-assets-for-newton isaaclab-selecting-backends isaaclab-training-rl-agents "
+            "isaaclab-debugging-rl-training isaaclab-randomizing-with-events "
+            "isaaclab-using-sensors-actuators isaaclab-transferring-policies-sim-to-sim".split()
+        ),
+    ),
+)
+
+
+def validate_bundles(bundles: Sequence[tuple[str, Sequence[str]]] = SKILL_BUNDLES) -> None:
+    """Verify every bundle is non-empty and all skill names are globally unique."""
+    seen: dict[str, str] = {}
+    duplicates: list[str] = []
+    for source, skills in bundles:
+        if not source.strip() or not skills or any(not skill.strip() for skill in skills):
+            raise ValueError(f"skill bundle {source!r} must have a non-empty source and skill names")
+        for skill in skills:
+            if skill in seen:
+                duplicates.append(f"{skill} ({seen[skill]} and {source})")
+            seen.setdefault(skill, source)
+    if duplicates:
+        raise ValueError(f"duplicate skill names across bundles: {', '.join(duplicates)}")
+
+
+def parse_node_version(raw: str) -> tuple[int, int, int]:
+    """Parse ``node --version`` output such as ``v20.19.4`` into a three-integer tuple."""
+    match = _NODE_VERSION_RE.match(raw.strip())
+    if not match:
+        raise ValueError(f"unrecognized Node.js version string: {raw!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def detect_node_version() -> tuple[int, int, int] | None:
+    """Return the local Node.js version tuple, or ``None`` if ``node`` isn't installed."""
+    if shutil.which("node") is None:
+        return None
+    return parse_node_version(subprocess.run(["node", "--version"], capture_output=True, text=True, check=True).stdout)
+
+
+def select_skills_pkg(node_version: tuple[int, int, int] | None, override: str | None = None) -> str:
+    """Select a Node-compatible ``skills`` npm package specifier."""
+    if override is not None:
+        if not override.strip():
+            raise ValueError("--skills-pkg must be non-empty")
+        return override.strip()
+    if node_version is None:
+        return SKILLS_PKG_LEGACY
+    if node_version < MIN_NODE_VERSION:
+        found = ".".join(map(str, node_version))
+        raise RuntimeError(f"Node.js 18 or newer is required for the skills command-line tool (found v{found})")
+    return SKILLS_PKG_LATEST if node_version >= MIN_LATEST_NODE_VERSION else SKILLS_PKG_LEGACY
+
+
+def project_cwd(cwd: Path | None = None) -> Path:
+    """Resolve the repo root when run inside this checkout so rooted gitignore rules apply."""
+    current = (cwd or Path.cwd()).resolve()
+    return REPO_ROOT if current.is_relative_to(REPO_ROOT) else current
+
+
+def build_commands(
+    *,
+    scope: str,
+    agents: Sequence[str],
+    update: bool,
+    skills_pkg: str,
+    bundles: Sequence[tuple[str, Sequence[str]]] = SKILL_BUNDLES,
+) -> list[list[str]]:
+    """Build the ordered ``npx`` commands to install or update agent skills."""
+    if scope not in {"project", "global"}:
+        raise ValueError(f"unsupported scope: {scope!r}")
+    if update:
+        return [["npx", "--yes", skills_pkg, "update", "-p" if scope == "project" else "-g", "-y"]]
+    if not agents or any(not agent.strip() for agent in agents):
+        raise ValueError("at least one non-empty agent name is required")
+    validate_bundles(bundles)
+    scope_args = ["-g"] if scope == "global" else []
+    return [
+        ["npx", "--yes", skills_pkg, "add", source, *scope_args, "--agent", *agents, "--skill", *skills, "-y"]
+        for source, skills in bundles
+    ]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse arguments and run or print the skill installation commands."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--scope", choices=("project", "global"), default="project", help="Installation scope.")
+    parser.add_argument("--agents", nargs="+", default=list(DEFAULT_AGENTS), help="Target agents for `skills add`.")
+    parser.add_argument("--update", action="store_true", help="Refresh already-installed skills from upstream.")
+    parser.add_argument("--skills-pkg", default=None, help="Override the npm `skills` package specifier.")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned commands without executing `npx`.")
+    args = parser.parse_args(argv)
+    try:
+        node_version = None if args.skills_pkg is not None else detect_node_version()
+        skills_pkg = select_skills_pkg(node_version, override=args.skills_pkg)
+        commands = build_commands(scope=args.scope, agents=args.agents, update=args.update, skills_pkg=skills_pkg)
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print("\n".join(shlex.join(cmd) for cmd in commands))
+        return 0
+    if shutil.which("npx") is None:
+        print("error: `npx` was not found on PATH; install Node.js 18 or newer.", file=sys.stderr)
+        return 1
+    run_cwd = project_cwd() if args.scope == "project" else None
+    for cmd in commands:
+        print(f"+ {shlex.join(cmd)}", flush=True)
+        try:
+            subprocess.run(cmd, cwd=run_cwd, check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

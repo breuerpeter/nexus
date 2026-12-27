@@ -44,6 +44,7 @@ Esri
 Wiris
 DLPack
 OpenUSD
+Model Context Protocol
 CasADi
 LiDAR
 acados

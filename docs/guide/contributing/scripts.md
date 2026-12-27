@@ -50,3 +50,9 @@ The workflows under `.github/workflows/` run these. Each also runs by hand with 
 | `scripts/ci/check_rl_stats.py` | Gates a training run's statistics against `nexus-rl/stats_baseline.json`. | `python scripts/ci/check_rl_stats.py --train-stats train.json` |
 | `scripts/ci/px4_image_cache.sh` | Loads the PX4 Software In The Loop (SITL) image from a GPU box's cache before a run, and saves it after. | `bash scripts/ci/px4_image_cache.sh load` |
 | `scripts/ci/discover_aws_runner_config.py` | Lists the Amazon Web Services (AWS) zones, images and subnets where a GPU box can start, for the start step to try in order. Every GPU run calls it through `gpu-runner.yml`. By hand, it helps to debug a box that won't start, and it needs AWS credentials. | `AWS_REGION_CANDIDATES="us-west-2 us-east-1" AWS_INSTANCE_TYPE=g5.2xlarge python3 scripts/ci/discover_aws_runner_config.py` |
+
+## Developer setup
+
+| Script | What it does | Run |
+|---|---|---|
+| `scripts/setup_agent_skills.py` | Installs or refreshes curated upstream Rerun and NVIDIA agent skills locally for Antigravity, Claude Code, and Codex. | `just setup-agents` or `python3 scripts/setup_agent_skills.py --dry-run` |

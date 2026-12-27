@@ -2,7 +2,7 @@
   "mcpServers": {
     "rerun": {
       "command": "uv",
-      "args": ["run", "rerun", "viewer-mcp"]
+      "args": ["run", "--extra", "rerun", "rerun", "viewer-mcp"]
     }
   }
 }

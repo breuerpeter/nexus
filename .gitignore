@@ -30,9 +30,13 @@ assets/cache/
 # Legacy local Cesium ion token file; kept ignored to prevent accidental commits of old developer tokens.
 .cesium_token
 
-# Claude Code local state — keep only the checked-in project skills
+# Claude Code local state
 /.claude/*
-!/.claude/skills/
+
+# Locally installed agent skills synced from upstream sources by `just setup-agents`
+/.agents/skills/
+/.claude/skills/
+/skills-lock.json
 
 # Claude Code per-checkout instructions; never committed
 CLAUDE.local.md
