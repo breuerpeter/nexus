@@ -346,6 +346,8 @@ class SessionRunner:
                 self._sensor_meta[id(sensor)] = entry
                 descriptors.append(entry)
         self.sink.on_start(settings=self.settings, sensors=descriptors)
+        if callable(register := getattr(self.sink, "register_blueprint_sources", None)):
+            register((*self.components(), *self.peers, *self._deferred_peers))
         self._sink_started = True
 
     def _forward_frames(self, *, suppress_errors: bool = False) -> None:
