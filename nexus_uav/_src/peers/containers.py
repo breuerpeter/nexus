@@ -13,10 +13,12 @@ and a first PX4 run.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import posixpath
 import re
+import struct
 import sys
 import threading
 import time
@@ -513,7 +515,136 @@ class _ContainerWatch:
 
 _WATCH_WAIT_TIMEOUT = 0.5  # seconds per container.wait() call so stop() exits promptly without leaking sockets
 _WATCH_POLL_INITIAL = 0.05  # seconds before retrying reload() during background polling
-_WATCH_POLL_MAX = 0.15  # upper bound on background reload() backoff, seconds
+_WATCH_POLL_MAX = 0.08  # upper bound on background reload() backoff, seconds
+_EXEC_DEADLINE_SH = (
+    'rem=$(awk -v e="$1" -v n="$(date +%s.%N)" '
+    "'BEGIN{d=e-n; if(d<=0) exit 124; printf \"%.6f\", d}') || exit 124; "
+    'shift; exec timeout -k 1 "$rem" "$@"'
+)
+
+
+def _exec_client(timeout: float) -> Any:
+    """Open a short-lived Docker client bounded to ``timeout`` seconds for one exec operation."""
+    import docker
+
+    return docker.from_env(timeout=timeout)
+
+
+def _is_timeout_exc(exc: BaseException) -> bool:
+    """Return whether ``exc`` or its cause chain represents a socket or HTTP timeout."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError) or type(cur).__name__ in (
+            "ReadTimeout",
+            "ConnectTimeout",
+            "Timeout",
+            "ReadTimeoutError",
+            "ConnectTimeoutError",
+        ):
+            return True
+        nxt = cur.__cause__ or cur.__context__
+        if nxt is None and cur.args and isinstance(cur.args[0], BaseException):
+            nxt = cur.args[0]
+        cur = nxt
+    return False
+
+
+def _demux_docker_stream(data: bytes) -> tuple[bytes, bytes]:
+    """Decode Docker multiplexed stdout/stderr frames into ``(stdout, stderr)``."""
+    out, err, pos, end = bytearray(), bytearray(), 0, len(data)
+    while pos + 8 <= end:
+        stream_type, size = struct.unpack(">BxxxI", data[pos : pos + 8])
+        pos += 8
+        payload = data[pos : pos + size]
+        pos += size
+        if stream_type == 1:
+            out.extend(payload)
+        elif stream_type == 2:
+            err.extend(payload)
+    return bytes(out), bytes(err)
+
+
+def _read_stream_until(sock: Any, deadline: float) -> bytes:
+    """Read a Docker exec stream socket to end of stream before ``deadline``, always closing ``sock``."""
+    raw = getattr(sock, "_sock", sock)
+    buf = bytearray()
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError
+            if hasattr(raw, "settimeout"):
+                raw.settimeout(rem)
+            try:
+                chunk = raw.recv(65536) if hasattr(raw, "recv") else sock.read(65536)
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if not chunk:
+                return bytes(buf)
+            buf.extend(chunk)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def exec_container(
+    container: Any,
+    argv: Sequence[str],
+    *,
+    workdir: str,
+    timeout: float,
+    grace: float = 2.0,
+) -> tuple[int, bytes, bytes]:
+    """Run ``argv`` inside ``container`` under a bounded host and container deadline with demuxed output."""
+    started = time.monotonic()
+    deadline_mono = started + timeout
+    deadline_wall = time.time() + timeout
+    wrapped = ["sh", "-c", _EXEC_DEADLINE_SH, "_", f"{deadline_wall:.6f}", *argv]
+    cli = _exec_client(timeout)
+    try:
+        try:
+            rem = deadline_mono - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"container exec timed out after {timeout:g}s")
+            cli.api.timeout = rem
+            cid = getattr(container, "id", None) or getattr(container, "name", None)
+            exec_id = cli.api.exec_create(cid, wrapped, stdout=True, stderr=True, workdir=workdir)["Id"]
+            rem = deadline_mono - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"container exec timed out after {timeout:g}s")
+            cli.api.timeout = rem + grace
+            sock = cli.api.exec_start(exec_id, socket=True)
+            raw_stream = _read_stream_until(sock, deadline_mono + grace)
+            stdout_bytes, stderr_bytes = _demux_docker_stream(raw_stream)
+            while True:
+                rem = deadline_mono + grace - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"container exec timed out after {timeout:g}s")
+                cli.api.timeout = rem
+                info = cli.api.exec_inspect(exec_id)
+                if not info.get("Running") and info.get("ExitCode") is not None:
+                    exit_code = int(info["ExitCode"])
+                    break
+                time.sleep(min(0.01, rem))
+        except BaseException as exc:
+            if _is_timeout_exc(exc):
+                raise TimeoutError(f"container exec timed out after {timeout:g}s") from exc
+            raise
+    finally:
+        close = getattr(cli, "close", None)
+        if callable(close):
+            close()
+    if exit_code == 124 or (exit_code == 137 and time.monotonic() - started >= timeout * 0.9):
+        raise TimeoutError(f"container exec timed out after {timeout:g}s")
+    return exit_code, stdout_bytes, stderr_bytes
 
 
 def _daemon_errors() -> tuple[type[BaseException], ...]:

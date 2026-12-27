@@ -46,7 +46,6 @@ import shutil
 import stat
 import subprocess
 import threading
-import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -569,39 +568,19 @@ class Px4Sitl(ContainerPeer):
             if not self.alive() or self._container is None or self.tree is None:
                 raise RuntimeError("PX4 SITL peer is not running")
             build_dir = self.tree / "build/px4_sitl_default"
-            dur = f"{max(seconds, 1e-6):.6f}".rstrip("0").rstrip(".")
-            argv = [
-                "timeout",
-                "-k",
-                "1",
-                dur,
-                str(build_dir / "bin" / binary_name),
-                "--instance",
-                str(self.instance),
-                *args,
-            ]
+            argv = [str(build_dir / "bin" / binary_name), "--instance", str(self.instance), *args]
             workdir = str(build_dir / "rootfs" / str(self.instance))
-            container, done, started = self._container, threading.Event(), time.monotonic()
-            out: list[tuple[int | None, bytes | str | None] | BaseException] = []
-
-            def _exec() -> None:
-                try:
-                    out.append(container.exec_run(argv, workdir=workdir))
-                except BaseException as exc:
-                    out.append(exc)
-                finally:
-                    done.set()
-
-            threading.Thread(target=_exec, daemon=True, name=f"nexus-exec-{self.container}").start()
-            if not done.wait(timeout=seconds + _EXEC_DOCKER_GRACE_S):
-                raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s")
-            if isinstance(out[0], BaseException):
-                raise RuntimeError(f"PX4 command {display!r} failed: {out[0]}") from out[0]
-            exit_code, raw_output = out[0]
-            if exit_code == 124 or (exit_code == 137 and time.monotonic() - started >= seconds * 0.9):
-                raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s")
-            text = raw_output.decode(errors="replace") if isinstance(raw_output, bytes) else (raw_output or "")
-            detail = text.strip()
+            try:
+                exit_code, raw_stdout, raw_stderr = containers.exec_container(
+                    self._container, argv, workdir=workdir, timeout=seconds, grace=_EXEC_DOCKER_GRACE_S
+                )
+            except TimeoutError as exc:
+                raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s") from exc
+            except Exception as exc:
+                raise RuntimeError(f"PX4 command {display!r} failed: {exc}") from exc
+            text = raw_stdout.decode(errors="replace")
+            err_text = raw_stderr.decode(errors="replace")
+            detail = "\n".join(p for s in (text, err_text) if (p := s.strip()))
         if exit_code != 0:
             raise RuntimeError(
                 f"PX4 command {display!r} failed (exit code {exit_code}){f': {detail}' if detail else ''}"

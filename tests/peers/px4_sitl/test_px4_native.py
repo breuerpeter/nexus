@@ -994,30 +994,30 @@ def test_native_exec_command_invokes_built_applet_and_handles_errors(
     _forbid_docker(monkeypatch)
     monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
-    sock_dir = tmp_path / "socks"
-    sock_dir.mkdir()
     fake_px4 = (
         f"#!{sys.executable}\n"
         "import os, pathlib, signal, socket, sys, time\n"
-        f"sdir = pathlib.Path({str(sock_dir)!r})\n"
         "base = os.path.basename(sys.argv[0])\n"
         "if base.startswith('px4-'):\n"
         "    assert sys.argv[1] == '--instance'\n"
         "    inst, applet, rest = sys.argv[2], base[4:], sys.argv[3:]\n"
         "    if applet == 'hang':\n"
-        "        (sdir / 'hang.pid').write_text(str(os.getpid()))\n"
+        "        pathlib.Path('hang.pid').write_text(str(os.getpid()))\n"
         "        time.sleep(30)\n"
         "    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-        "    c.connect(str(sdir / f'px4-{inst}.sock'))\n"
+        "    c.connect(f'px4-{inst}.sock')\n"
         "    c.sendall(' '.join([applet, *rest]).encode())\n"
         "    c.shutdown(socket.SHUT_WR)\n"
         "    reply = c.recv(4096).decode()\n"
         "    rc, body = reply.split(':', 1)\n"
-        "    (sys.stdout if rc == '0' else sys.stderr).write(body)\n"
+        "    if rc == '0':\n"
+        "        sys.stdout.write(body); sys.stderr.write('warn: benign\\n')\n"
+        "    else:\n"
+        "        sys.stderr.write(body)\n"
         "    sys.exit(int(rc))\n"
         "inst = sys.argv[sys.argv.index('-i') + 1]\n"
         "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-        "srv.bind(str(sdir / f'px4-{inst}.sock')); srv.listen(4); srv.settimeout(0.05)\n"
+        "srv.bind(f'px4-{inst}.sock'); srv.listen(4); srv.settimeout(0.05)\n"
         "running = True\n"
         "signal.signal(signal.SIGTERM, lambda *_: globals().__setitem__('running', False))\n"
         "while running:\n"
@@ -1038,7 +1038,7 @@ def test_native_exec_command_invokes_built_applet_and_handles_errors(
     try:
         work = (tmp_path / "cache/px4_sitl/store/astro_max/2").resolve()
         deadline = time.monotonic() + 5.0
-        while not (sock_dir / "px4-2.sock").exists() and time.monotonic() < deadline:
+        while not (work / "px4-2.sock").exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert peer.exec_command("commander status", timeout=5.0) == f"inst=2 cwd={work} cmd=commander status\n"
         assert (
@@ -1049,7 +1049,7 @@ def test_native_exec_command_invokes_built_applet_and_handles_errors(
             peer.exec_command("fail bad")
         with pytest.raises(TimeoutError, match="timed out"):
             peer.exec_command("hang", timeout=0.1)
-        if (pid_file := sock_dir / "hang.pid").exists():
+        if (pid_file := work / "hang.pid").exists():
             with pytest.raises(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), 0)
         with pytest.raises(RuntimeError, match="px4-bogus"):

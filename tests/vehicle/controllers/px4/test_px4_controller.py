@@ -856,6 +856,8 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
             ]
 
     class _FreshGps(Component):
+        name = "gps"
+
         def __init__(self):
             self.out = Signal("gps", GpsSample, shape=(1,))
 
@@ -910,44 +912,54 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
                 res = sim.step()
                 wake_s = time.monotonic() - (fired[0] or t0)
                 hist_t = float(sim["vehicle/body/body"].history()["t"][-1])
-                return res, wake_s, link, sim, hist_t
+                gps_t = float(sim.read("vehicle/sensors/gps/gps").time)
+                return res, wake_s, link, sim, hist_t, gps_t
             except BaseException:
                 if out is not None:
                     out["wake_s"], out["sim"] = time.monotonic() - (fired[0] or t0), sim
+                    out["gps_t"] = float(sim.read("vehicle/sensors/gps/gps").time)
+                    out["hist_t"] = float(sim["vehicle/body/body"].history()["t"][-1])
                 raise
             finally:
                 t.join(timeout=2.0)
 
     # 1. Pauses past the 2.0 s default with single HIL_SENSOR/HIL_GPS/HIL_STATE_QUATERNION sends and resumes cleanly.
-    res1, elapsed1, link1, sim1, _ = _paused_step(lambda _s, lnk: (time.sleep(2.1), lnk.release.set()))
-    assert res1 is True and elapsed1 >= 2.0 and sim1.results()["control_steps"] == 2
+    res1, elapsed1, link1, sim1, _, gps_t1 = _paused_step(lambda _s, lnk: (time.sleep(2.1), lnk.release.set()))
+    assert res1 is True and elapsed1 >= 2.0 and sim1.results()["control_steps"] == 2 and gps_t1 == pytest.approx(0.008)
     assert (len(link1.sent["HIL_SENSOR"]), len(link1.sent["HIL_GPS"]), len(link1.sent["HIL_STATE_QUATERNION"])) == (
         2,
         2,
         2,
     )
-    assert sum(t == ctrl._EXCHANGE_POLL_S for t in link1.timeouts) >= 10
+    assert sum(t == ctrl._EXCHANGE_POLL_S for t in link1.timeouts) >= 20
     with pytest.raises(RunError, match=r"within 0\.15s"):
         _paused_step(lambda _s, _lnk: None, exchange_timeout=0.15)
 
-    # 2. Cross-thread sim.stop() wakes <= 0.25 s and keeps sim.time, recorded history, and control_steps consistent.
-    res2, elapsed2, link2, sim2, hist_t2 = _paused_step(lambda s, _lnk: s.stop())
-    assert res2 is False and elapsed2 <= 0.25 and sim2.time == pytest.approx(hist_t2) == pytest.approx(0.004)
+    # 2. Cross-thread sim.stop() wakes <= 0.25 s and restores sim.time, live reads, history, and control_steps.
+    res2, elapsed2, link2, sim2, hist_t2, gps_t2 = _paused_step(lambda s, _lnk: s.stop())
+    assert res2 is False and elapsed2 <= 0.25
+    assert sim2.time == pytest.approx(hist_t2) == pytest.approx(gps_t2) == pytest.approx(0.004)
     assert (
         sim2.results()["control_steps"] == 1 and len(link2.sent["HIL_SENSOR"]) == 2 and len(link2.sent["HIL_GPS"]) == 2
     )
 
     # 3. sim.stop() racing with a delayed reply finishes teardown before step() returns.
-    res_race, _, _, sim_race, _ = _paused_step(lambda _s, _lnk: None, on_reply=lambda s: s.stop())
+    res_race, _, _, sim_race, _, _ = _paused_step(lambda _s, _lnk: None, on_reply=lambda s: s.stop())
     assert res_race is False and sim_race._orch._ended is True and sim_race.results()["control_steps"] == 2
 
-    # 4. Ctrl-C (SIGINT) interrupts pause within <= 0.25 s and runs teardown.
+    # 4. Ctrl-C (SIGINT) interrupts pause within <= 0.25 s, runs teardown, and preserves completed tick state.
     sig_out: dict[str, object] = {}
     with pytest.raises(KeyboardInterrupt):
         _paused_step(lambda _s, _lnk: signal.raise_signal(signal.SIGINT), out=sig_out)
-    assert sig_out["wake_s"] <= 0.25 and sig_out["sim"]._orch._ended is True  # type: ignore[operator,attr-defined]
+    sig_sim = sig_out["sim"]
+    assert sig_out["wake_s"] <= 0.25 and sig_sim._orch._ended is True  # type: ignore[operator,attr-defined]
+    assert sig_sim.time == pytest.approx(sig_out["hist_t"]) == pytest.approx(sig_out["gps_t"]) == pytest.approx(0.004)  # type: ignore[attr-defined]
+    assert sig_sim.results()["control_steps"] == 1  # type: ignore[attr-defined]
 
-    # 5. Degraded ContainerPeer fallback watcher detects container exit and wakes <= 0.5 s with RunError.
+    # 5. Degraded ContainerPeer fallback watcher at max backoff detects exit and wakes <= 0.25 s with RunError.
+    reloads = threading.Event()
+    reload_count = [0]
+
     class _DegradedContainer:
         status = "running"
 
@@ -955,7 +967,9 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
             raise OSError("wait stream dropped")
 
         def reload(self):
-            pass
+            reload_count[0] += 1
+            if reload_count[0] >= 3:
+                reloads.set()
 
         def remove(self, force=False):
             pass
@@ -964,7 +978,8 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
     cpeer.name, cpeer.container, cpeer.stop_grace = "px4_sitl", "fake-px4", None
     cpeer._container, cpeer._watcher, cpeer._lost_reason, cpeer._stopped = _DegradedContainer(), None, None, False
     cpeer._watch(cpeer._container)
+    assert reloads.wait(timeout=2.0)  # watcher reached _WATCH_POLL_MAX before simulating container exit
     peer_out: dict[str, object] = {}
     with pytest.raises(RunError, match="px4_sitl exited mid-run"):
         _paused_step(lambda _s, _lnk: setattr(cpeer._container, "status", "exited"), peer=cpeer, out=peer_out)
-    assert peer_out["wake_s"] <= 0.5 and cpeer._container is None  # type: ignore[operator]
+    assert peer_out["wake_s"] <= 0.25 and cpeer._container is None  # type: ignore[operator]

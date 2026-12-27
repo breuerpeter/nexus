@@ -666,8 +666,10 @@ class Sim:
 
         Signals the loop to stop, then closes the tick generator so its teardown runs:
         the Real-Time Factor (RTF) stamp, ``controller.close()``, the stop of every peer the build
-        started, the PX4 container, and the logging flush. Idempotent: repeat calls are no-ops.
-        ``__exit__`` calls it automatically.
+        started, the PX4 container, and the logging flush. When called from another thread while
+        ``step()`` is executing, this signals the active step to stop asynchronously and teardown
+        completes before ``step()`` returns. Idempotent: repeat calls are no-ops. ``__exit__``
+        calls it automatically.
         """
         self._stop_run(suppress_sink_errors=False)
 

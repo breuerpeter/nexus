@@ -1335,6 +1335,7 @@ class SessionRunner:
                 if count == warmup_steps:
                     t_warm, steps_warm = time.monotonic(), count
                 failed = False
+                stepped = False
                 try:
                     outcome = self.engine.step_once(
                         on_tick_open=self._begin_log,
@@ -1343,6 +1344,7 @@ class SessionRunner:
                         on_mark=prof.mark,
                         allow_unanswered=prerolling,
                     )
+                    stepped = True
                     if not outcome.answered and not prerolling:
                         count -= 1  # the lost tick didn't advance the sim
                         if self._stop:
@@ -1359,6 +1361,8 @@ class SessionRunner:
                         )
                     self._flush_block(outcome.drained_block)
                 except BaseException:
+                    if not stepped:
+                        count -= 1
                     failed = True
                     raise
                 finally:
@@ -1693,8 +1697,10 @@ class SessionRunner:
         if (it := self._ticks_iter) is not None:
             if getattr(it, "gi_running", False):
                 self._stop = self._close_pending = True
+                self._suppress_sink_errors = self._suppress_sink_errors or suppress_sink_errors
                 return
-            self._suppress_sink_errors, busy = suppress_sink_errors, False
+            busy = False
+            self._suppress_sink_errors = self._suppress_sink_errors or suppress_sink_errors
             try:
                 it.close()  # GeneratorExit → the loop's finally, RTF, + _ticks' finally, close
             except ValueError as exc:
@@ -1702,8 +1708,8 @@ class SessionRunner:
                     raise
                 busy = self._stop = self._close_pending = True
             finally:
-                self._suppress_sink_errors = False
                 if not busy:
+                    self._suppress_sink_errors = False
                     self._ticks_iter, self._ended = None, True
         elif not self._ended:
             self._ended = True  # torn down: a later close() or step() is a no-op
