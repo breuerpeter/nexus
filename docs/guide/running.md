@@ -398,7 +398,7 @@ The PX4 runtime container mounts the PX4 tree, the store, and the run's folder a
     version-matched viewer, whereas a global `rerun` might be a different version.
 
 !!! note "Agent-driven viewer over the Model Context Protocol (MCP)"
-    The checked-in `.mcp.json` registers Rerun's MCP server, `uv run rerun viewer-mcp`,
+    The checked-in `.mcp.json` registers Rerun's MCP server, `uv run --extra rerun rerun viewer-mcp`,
     with Claude Code. An agent can then open recordings, seek the timeline, and take
     screenshots itself. The MCP server controls a separately running viewer over gRPC.
     On a machine without a display, start one with `uv run rerun --headless`.

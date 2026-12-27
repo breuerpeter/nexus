@@ -34,21 +34,22 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) and [001-workspace-split.md](docs/decisio
 
 Run verification recipes from [`justfile`](justfile), or use `uvx --from rust-just==1.59.0 just check` if `just` isn't installed:
 
-- `just check`: runs `just lint`, `just imports`, `just typecheck`, `just vale`, and agent-doc drift tests.
+- `just check`: runs `lint`, `imports`, `typecheck`, `vale`, and agent-doc drift tests.
 - `just lint`: runs pre-commit hooks for ruff, typos, and lock files without Vale.
 - `just imports`: verifies architectural import boundaries in [`.importlinter`](.importlinter).
 - `just typecheck`: runs pinned `ty` static type checks on core protocol modules.
-- `just test-unit`: runs fast CPU unit and contract tests under [`tests/docs/`](tests/docs/), [`tests/suite/`](tests/suite/), and [`tests/core/`](tests/core/).
-- `just test-cpu`: runs the full CPU suite on CPU only while skipping [`tests/packaging`](tests/packaging) locally.
+- `just test-unit`: runs fast CPU tests under [`tests/docs/`](tests/docs/), [`tests/suite/`](tests/suite/), and [`tests/core/`](tests/core/).
+- `just test-cpu`: runs the CPU suite locally, skipping [`tests/packaging`](tests/packaging).
 - `just docs-build`: builds the MkDocs site strictly from [`mkdocs.yml`](mkdocs.yml).
 - `just vale`: checks Vale prose rules on lines added by this branch after running `vale sync` once.
+- `just setup-agents` and `just update-agents`: install or refresh upstream Rerun and NVIDIA agent skills locally.
 
 ## Guardrails
 
 - **Identity:** verify local `git config user.name`, `git config user.email`, and the authenticated GitHub user before pushing commits or opening pull requests.
 - **Naming:** `nexus-uav` is the PyPI distribution, `nexus_uav` is the Python import, and `nexus` is the project and command. Write `nexus` lowercase in prose and never start a sentence with it.
 - **Commits and releases:** use conventional `type(scope): description` subjects, with scope required in pull-request titles. `release-please` derives releases from conventional commits and updates [`pyproject.toml`](pyproject.toml) and lock files: `feat` bumps minor, `fix` bumps patch, and `bump-minor-pre-major` keeps breaking changes minor below `1.0.0`. Prefer clean breaks with no compatibility shims.
-- **Boundaries:** core never imports `nexus_uav.examples`. Generic code never imports PX4 outside [`px4_sitl/`](nexus_uav/_src/peers/px4_sitl/) and [`controllers/px4/`](nexus_uav/_src/vehicle/controllers/px4/), enforced by [`.importlinter`](.importlinter). Only [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) imports `ovnewton`, `ovrtx`, and `ovstage`, enforced by [`.importlinter`](.importlinter).
+- **Boundaries:** enforced by [`.importlinter`](.importlinter). Core never imports `nexus_uav.examples`. Generic code never imports PX4 outside [`px4_sitl/`](nexus_uav/_src/peers/px4_sitl/) and [`controllers/px4/`](nexus_uav/_src/vehicle/controllers/px4/). Only [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) imports `ovnewton`, `ovrtx`, and `ovstage`.
 - **Prose:** `just vale` checks added Markdown and Python lines against [`.vale.ini`](.vale.ini). Add domain words with no plain rewrite to [`accept.txt`](.vale/styles/config/vocabularies/Names/accept.txt). A Python file starting with a shebang or leading comment defines its acronyms in a `# Acronyms:` comment after that header, because Vale skips a module docstring behind one.
 - **Tests:** [`tests/`](tests/) mirrors [`nexus_uav/_src/`](nexus_uav/_src/) plus `ci`, `docs`, `examples`, `packaging`, and `suite`, checked by [`test_layout.py`](tests/suite/test_layout.py). Mark PX4 port tests and tests running a gimbal-controller vehicle, which binds User Datagram Protocol (UDP) `13280 + instance`, with `pytest.mark.xdist_group("px4_ports")`. Mark CUDA tests with `gpu` and real PX4 tests with `px4_sitl`.
 

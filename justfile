@@ -34,3 +34,11 @@ docs-build:
 # Check Vale prose rules on lines added by this branch.
 vale:
     python3 scripts/ci/vale_added.py
+
+# Install curated upstream Rerun and NVIDIA agent skills locally.
+setup-agents *args:
+    python3 scripts/setup_agent_skills.py "$@"
+
+# Refresh locally installed agent skills from their upstream sources.
+update-agents *args:
+    python3 scripts/setup_agent_skills.py --update "$@"
