@@ -59,9 +59,9 @@ just setup-agents      # install into gitignored .agents/skills/ and .claude/ski
 just update-agents     # refresh installed skills from upstream GitHub sources
 ```
 
-`scripts/setup_agent_skills.py` pairs `NVIDIA/skills` for Newton, `ovnewton`, Warp, and Omniverse OpenUSD guidance with the direct component repositories `NVIDIA-Omniverse/ovrtx`, `NVIDIA-Omniverse/ovstage`, `NVIDIA-Omniverse/usd-exchange`, and `isaac-sim/IsaacLab`, plus `rerun-io/rerun`. Those component skills stay in their own repositories rather than in `NVIDIA/skills`, and installing them locally keeps third-party proprietary skill files out of this Apache-2.0 repository. Project installs allow only the ignored agents `antigravity`, `claude-code`, and `codex`, and `--update` refreshes only the curated skills. Pass `--scope global` for user-level installs with any `--agents` or `--dry-run` to print the `npx` commands without running them.
+`scripts/setup_agent_skills.py` pairs `NVIDIA/skills` for Newton, `ovnewton`, Warp, and Omniverse OpenUSD guidance with the direct component repositories `NVIDIA-Omniverse/ovrtx`, `NVIDIA-Omniverse/ovstage`, `NVIDIA-Omniverse/usd-exchange`, and `isaac-sim/IsaacLab`, plus `rerun-io/rerun`. Those component skills stay in their own repositories rather than in `NVIDIA/skills`, and installing them locally keeps third-party proprietary skill files out of this Apache-2.0 repository. Project installs allow only the ignored agents `antigravity`, `claude-code`, and `codex`, and `--update` refreshes only curated skills already installed from matching upstream sources. Pass `--scope global` for user-level installs with any `--agents` or `--dry-run` to print the `npx` commands without running them.
 
-The repository `.mcp.json` registers the Rerun viewer MCP server with `uv run --extra rerun rerun viewer-mcp`, because `rerun-sdk` is an optional extra in `pyproject.toml`. Clients that configure MCP servers outside the repository, such as Antigravity or Codex, can run the pinned release globally:
+The repository `.mcp.json` registers the Rerun viewer MCP server with `uv run --extra rerun rerun viewer-mcp`, because `rerun-sdk` is an optional extra in `pyproject.toml`. Clients that configure MCP servers outside the repository can run the pinned release globally, using JSON in Antigravity or `[mcp_servers.rerun]` in `~/.codex/config.toml` for Codex:
 
 ```json
 {
@@ -72,6 +72,12 @@ The repository `.mcp.json` registers the Rerun viewer MCP server with `uv run --
     }
   }
 }
+```
+
+```toml
+[mcp_servers.rerun]
+command = "uvx"
+args = ["--from", "rerun-sdk==0.41.0", "rerun", "viewer-mcp"]
 ```
 
 ## Tests

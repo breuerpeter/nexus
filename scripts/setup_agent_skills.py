@@ -8,12 +8,14 @@ skills stay out of git and refresh from upstream repositories in one command.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +116,46 @@ def project_cwd(cwd: Path | None = None) -> Path:
     return REPO_ROOT if current.is_relative_to(REPO_ROOT) else current
 
 
+def lock_file_path(scope: str, *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> Path:
+    """Return the lock path written by the ``skills`` command-line tool for ``scope``."""
+    if scope == "project":
+        return project_cwd(cwd) / "skills-lock.json"
+    xdg = (os.environ if env is None else env).get("XDG_STATE_HOME")
+    return (Path(xdg) / "skills" / ".skill-lock.json") if xdg else (Path.home() / ".agents" / ".skill-lock.json")
+
+
+def _normalize_source(raw: str) -> str:
+    text = raw.strip().rstrip("/")
+    if text.lower().startswith("https://github.com/"):
+        text = text[len("https://github.com/") :]
+    return text.removesuffix(".git").lower()
+
+
+def installed_curated_skills(
+    lock_path: Path, bundles: Sequence[tuple[str, Sequence[str]]] = SKILL_BUNDLES
+) -> list[str]:
+    """Return curated skill names recorded in ``lock_path`` with a matching upstream source."""
+    if not lock_path.is_file():
+        return []
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    entries = data.get("skills", {}) if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        raise ValueError(f"invalid lock file {lock_path}: expected a JSON object with a 'skills' map")
+    matched: list[str] = []
+    for source, skills in bundles:
+        expected = source.lower()
+        for skill in skills:
+            entry = entries.get(skill)
+            if (
+                isinstance(entry, dict)
+                and entry.get("sourceType", "github") == "github"
+                and isinstance(entry.get("source"), str)
+                and _normalize_source(entry["source"]) == expected
+            ):
+                matched.append(skill)
+    return matched
+
+
 def build_commands(
     *,
     scope: str,
@@ -121,14 +163,19 @@ def build_commands(
     update: bool,
     skills_pkg: str,
     bundles: Sequence[tuple[str, Sequence[str]]] = SKILL_BUNDLES,
+    lock_path: Path | None = None,
 ) -> list[list[str]]:
     """Build the ordered ``npx`` commands to install or update agent skills."""
     if scope not in {"project", "global"}:
         raise ValueError(f"unsupported scope: {scope!r}")
     validate_bundles(bundles)
     if update:
-        curated = [skill for _, skills in bundles for skill in skills]
-        return [["npx", "--yes", skills_pkg, "update", "-p" if scope == "project" else "-g", "-y", *curated]]
+        installed = installed_curated_skills(lock_file_path(scope) if lock_path is None else lock_path, bundles)
+        return (
+            [["npx", "--yes", skills_pkg, "update", "-p" if scope == "project" else "-g", "-y", *installed]]
+            if installed
+            else []
+        )
     if not agents or any(not agent.strip() for agent in agents):
         raise ValueError("at least one non-empty agent name is required")
     if scope == "project" and (bad := sorted(set(agents) - PROJECT_SCOPE_AGENTS)):
@@ -153,12 +200,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.update and args.agents is not None:
             raise ValueError("--agents cannot be used with --update")
         agents = DEFAULT_AGENTS if args.agents is None else args.agents
-        node_version = None if args.skills_pkg is not None else detect_node_version()
-        skills_pkg = select_skills_pkg(node_version, override=args.skills_pkg)
+        skills_pkg = select_skills_pkg(
+            None if args.skills_pkg is not None else detect_node_version(), override=args.skills_pkg
+        )
         commands = build_commands(scope=args.scope, agents=agents, update=args.update, skills_pkg=skills_pkg)
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    if not commands:
+        print(f"No installed curated skills found in {lock_file_path(args.scope)}; run `just setup-agents` first.")
+        return 0
     if args.dry_run:
         print("\n".join(shlex.join(cmd) for cmd in commands))
         return 0
