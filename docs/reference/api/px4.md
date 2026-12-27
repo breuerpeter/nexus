@@ -33,9 +33,15 @@ from nexus_uav.px4 import MissionItem, Plan, read_plan
 ```
 
 ::: nexus_uav.px4.OffboardClient
+::: nexus_uav.px4.StatusText
+::: nexus_uav.px4.CommandAck
+::: nexus_uav.px4.CommandError
 ::: nexus_uav.px4.Plan
 ::: nexus_uav.px4.MissionItem
 ::: nexus_uav.px4.read_plan
+::: nexus_uav.px4.geofence_polygon
+::: nexus_uav.px4.geofence_circle
+::: nexus_uav.px4.rally_point
 
 `Px4Fake` stands in for the PX4 SITL peer in tests without Docker or a PX4 checkout.
 

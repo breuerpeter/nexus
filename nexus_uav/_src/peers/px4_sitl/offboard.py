@@ -1,13 +1,16 @@
-"""OffboardClient: the host end of the PX4 Software In The Loop (SITL) peer's offboard link, a thin,
-non-blocking pymavlink client. A background daemon thread keeps the MAVLink link alive: it sends
-the Ground Control Station (GCS) heartbeat plus the current MANUAL_CONTROL setpoint, services the
-outstanding mode, arm, mission, and parameter-read requests, and caches telemetry. Every flight
-verb is a **request**: it returns immediately and the pump commands PX4 until telemetry confirms
-it, so no flight verb ever blocks the thread that drives the sim. A script waits on the result
-instead, ``sim.wait_until(op.at_target, …)``. :meth:`OffboardClient.connect` and
-:meth:`OffboardClient.param_get` are the two synchronous helpers that step the sim until PX4
-answers. The arm and mode recipe is the proven headless one: switch mode before arming, and wait
-until armable before hammering arm.
+"""OffboardClient: the host end of the PX4 Software In The Loop (SITL) peer's offboard link, a thin
+pymavlink client. A background daemon thread keeps the MAVLink link alive: it sends the Ground
+Control Station (GCS) heartbeat plus the current MANUAL_CONTROL setpoint, services outstanding
+mode, arm, mission-protocol, command, and parameter requests, and caches telemetry and
+``STATUSTEXT`` messages. Default flight verbs (``set_mode``, ``arm()``, ``takeoff``, ``land``,
+``goto``, ``upload_mission``, ``param_set()``) are non-blocking requests that return immediately so
+the caller drives the sim with ``sim.wait_until(...)``. Synchronous protocol helpers
+(``connect``, ``param_get``, ``send_command``, ``try_arm``, ``arm(check=True)``, ``terminate``,
+``param_set(..., verify=True)``, ``wait_status_text``, ``set_current_mission_item``,
+``upload_geofence``, ``clear_geofence``, ``upload_rally_points``, ``clear_rally_points``,
+``shell_command``, and ``reboot``) wait for PX4's reply, stepping an attached :class:`nexus_uav.Sim`
+under lockstep or waiting on incoming packets when used standalone. The arm and mode recipe is the
+proven headless one: switch mode before arming, and wait until armable before hammering arm.
 
 The name refers to the **link**: PX4's offboard and onboard API where PX4 pushes
 User Datagram Protocol (UDP) traffic to ``14540 + instance``, where MAVSDK connects with ``-m onboard``,
@@ -25,11 +28,13 @@ from __future__ import annotations
 import math
 import numbers
 import os
+import re
 import struct
 import threading
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -38,7 +43,7 @@ from nexus_uav._src.core.errors import MissingExtraError, RunError
 from nexus_uav._src.core.schema import Setpoint, as_position_goal
 
 from . import OFFBOARD_PORT
-from .qgc_plan import NAV_WAYPOINT, MissionItem, Plan, read_plan
+from .qgc_plan import NAV_WAYPOINT, MissionItem, Plan, rally_point, read_plan
 
 # Pin the MAVLink dialect before importing mavutil; this matches Px4MavlinkController. Because the
 # package might eagerly import OffboardClient, this can be the *first* pymavlink import in the process;
@@ -95,7 +100,6 @@ class _RequestState:
     mode_cmd_times: list[float] = field(default_factory=list)  # recent DO_SET_MODE send times in this session
     conflict_ack_target: int = 0  # target _mode_ack_seq required after overriding an unconfirmed mode
     last_arm: float = 0.0
-    last_count: float = 0.0  # when MISSION_COUNT last went out, the mission upload handshake
     last_restart: float = 0.0  # when MISSION_SET_CURRENT last went out, starting a mission
     gesture_since: float = 0.0  # when the current stick phase started; 0.0 = nothing held yet
     gesture_held: bool = False  # True = streaming the gesture, False = streaming neutral
@@ -103,10 +107,63 @@ class _RequestState:
 
 # Largest finite 32-bit float value accepted by MAVLink float wire fields.
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
 # Window over which earlier unconfirmed DO_SET_MODE commands can still be in flight.
 _MODE_IN_FLIGHT_WINDOW_S = 5.0
-# Sim-time retry cadence and MAVLink wire formats for PARAM_REQUEST_READ and PARAM_VALUE.
+# Retry cadences for MAVLink request/response handshakes.
 _PARAM_RETRY_SIM_S = 0.5
+_CMD_RETRY_S = 1.0
+_MISSION_KICK_RETRY_S = 1.0
+_MISSION_STALL_RETRY_S = 3.0
+_MISSION_SET_CURRENT_RETRY_S = 0.5
+# Client source MAVLink identity used when opening connections and filtering addressed replies.
+_CLIENT_SYSID = 255
+_CLIENT_COMPID = 240
+# Recent STATUSTEXT window [s] attached to background COMMAND_ACK replies.
+_ACK_STATUS_WINDOW_S = 2.0
+# Idle flush window [s] for exact-50-byte chunked STATUSTEXT messages without an empty terminator,
+# and retention limit [s] for orphaned partial chunks missing chunk 0.
+_STATUSTEXT_FLUSH_S = 0.25
+_STATUSTEXT_ABANDON_S = 5.0
+# Smallest backwards jump [ms] on a single telemetry stream treated as an autopilot reboot.
+_BOOT_RESET_MARGIN_MS = 1000
+# PX4 magic param2 value for forced arming in MAV_CMD_COMPONENT_ARM_DISARM.
+_FORCE_ARM_MAGIC = 21196.0
+# MAVLink SERIAL_CONTROL payload width and PX4 shell prompt patterns.
+_SERIAL_CONTROL_MAX_BYTES = 70
+_SHELL_PROMPT_RE = re.compile(r"(?:^|\n)(?:nsh|pxh)> ?$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Ring buffer size for STATUSTEXT messages.
+_STATUS_TEXT_MAXLEN = 1000
+_MAV_RESULT_NAMES = {
+    mavutil.mavlink.MAV_RESULT_ACCEPTED: "ACCEPTED",
+    mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED: "TEMPORARILY_REJECTED",
+    mavutil.mavlink.MAV_RESULT_DENIED: "DENIED",
+    mavutil.mavlink.MAV_RESULT_UNSUPPORTED: "UNSUPPORTED",
+    mavutil.mavlink.MAV_RESULT_FAILED: "FAILED",
+    mavutil.mavlink.MAV_RESULT_IN_PROGRESS: "IN_PROGRESS",
+    mavutil.mavlink.MAV_RESULT_COMMAND_LONG_ONLY: "COMMAND_LONG_ONLY",
+    mavutil.mavlink.MAV_RESULT_COMMAND_INT_ONLY: "COMMAND_INT_ONLY",
+}
+_MAV_MISSION_RESULT_NAMES = {
+    mavutil.mavlink.MAV_MISSION_ACCEPTED: "ACCEPTED",
+    mavutil.mavlink.MAV_MISSION_ERROR: "ERROR",
+    mavutil.mavlink.MAV_MISSION_UNSUPPORTED_FRAME: "UNSUPPORTED_FRAME",
+    mavutil.mavlink.MAV_MISSION_UNSUPPORTED: "UNSUPPORTED",
+    mavutil.mavlink.MAV_MISSION_NO_SPACE: "NO_SPACE",
+    mavutil.mavlink.MAV_MISSION_INVALID: "INVALID",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM1: "INVALID_PARAM1",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM2: "INVALID_PARAM2",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM3: "INVALID_PARAM3",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM4: "INVALID_PARAM4",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM5_X: "INVALID_PARAM5_X",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM6_Y: "INVALID_PARAM6_Y",
+    mavutil.mavlink.MAV_MISSION_INVALID_PARAM7: "INVALID_PARAM7",
+    mavutil.mavlink.MAV_MISSION_INVALID_SEQUENCE: "INVALID_SEQUENCE",
+    mavutil.mavlink.MAV_MISSION_DENIED: "DENIED",
+    mavutil.mavlink.MAV_MISSION_OPERATION_CANCELLED: "OPERATION_CANCELLED",
+}
 _PARAM_INT_FORMATS = {
     mavutil.mavlink.MAV_PARAM_TYPE_UINT8: "<B",
     mavutil.mavlink.MAV_PARAM_TYPE_INT8: "<b",
@@ -118,12 +175,215 @@ _PARAM_INT_FORMATS = {
 _PARAM_FLOAT_TYPES = frozenset({mavutil.mavlink.MAV_PARAM_TYPE_REAL32, mavutil.mavlink.MAV_PARAM_TYPE_REAL64})
 
 
+@dataclass(frozen=True)
+class StatusText:
+    """One ``STATUSTEXT`` message received from PX4 on the offboard link.
+
+    Attributes:
+        timestamp: Monotonic host time in seconds when the message arrived.
+        severity: MAVLink ``MAV_SEVERITY`` integer (``0`` = emergency through ``7`` = debug).
+        text: Decoded message text with trailing null bytes removed.
+        sim_time: Simulation time in seconds when attached to a :class:`nexus_uav.Sim`, else ``None``.
+    """
+
+    timestamp: float
+    severity: int
+    text: str
+    sim_time: float | None = None
+
+
+@dataclass(frozen=True)
+class CommandAck:
+    """One final ``COMMAND_ACK`` reply from PX4.
+
+    Attributes:
+        command: MAVLink ``MAV_CMD`` integer that PX4 acknowledged.
+        result: MAVLink ``MAV_RESULT`` integer (``0`` = accepted).
+        result_param2: Optional secondary result parameter from ``COMMAND_ACK``.
+        timestamp: Monotonic host time in seconds when the reply arrived.
+        status_texts: Recent :class:`StatusText` messages captured around this command.
+    """
+
+    command: int
+    result: int
+    result_param2: int = 0
+    timestamp: float = 0.0
+    status_texts: tuple[StatusText, ...] = ()
+
+    @property
+    def accepted(self) -> bool:
+        """Whether ``result`` equals ``MAV_RESULT_ACCEPTED`` (``0``)."""
+        return self.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+
+    @property
+    def result_name(self) -> str:
+        """Readable name for ``result``, such as ``"ACCEPTED"`` or ``"DENIED"``."""
+        return _MAV_RESULT_NAMES.get(self.result, f"RESULT_{self.result}")
+
+
+class CommandError(RuntimeError):
+    """Raised when PX4 refuses or fails a MAVLink command.
+
+    Attributes:
+        ack: The :class:`CommandAck` returned by PX4, including any captured ``STATUSTEXT`` reasons.
+    """
+
+    def __init__(self, message: str, *, ack: CommandAck) -> None:
+        super().__init__(message)
+        self.ack = ack
+
+
 @dataclass(eq=False)
 class _PendingParam:
-    name: str
+    name: str | None
     raw_name: bytes
+    param_index: int = -1
+    send_fn: Callable[[], None] | None = None
     armed: bool = False
-    reply: tuple[bytes | None, float, int] | None = None
+    cancelled: bool = False
+    session_id: int = 0
+    reply: tuple[str, bytes | None, float, int] | None = None
+
+
+@dataclass(eq=False)
+class _PendingCommand:
+    command: int
+    send_fn: Callable[[int], None]
+    on_initial_send: Callable[[], None] | None = None
+    armed: bool = False
+    cancelled: bool = False
+    session_id: int = 0
+    attempts: int = 0
+    sent_wall: float = 0.0
+    in_progress: bool = False
+    ack: CommandAck | None = None
+
+
+@dataclass(eq=False)
+class _PendingMissionCurrent:
+    seq: int
+    armed: bool = False
+    cancelled: bool = False
+    confirmed: bool = False
+    session_id: int = 0
+
+
+@dataclass
+class _MissionTransfer:
+    """Active or settled MAVLink mission-protocol transfer for mission, geofence, or rally items."""
+
+    mission_type: int
+    items: tuple[MissionItem, ...] = ()
+    clear: bool = False
+    synchronous: bool = False
+    require_open: bool = False
+    armed: bool = True
+    opened: bool = False
+    active: bool = False
+    cancelled: bool = False
+    session_id: int = 0
+    started_pull: bool = False
+    sent_seqs: set[int] = field(default_factory=set)
+    progress_count: int = 0
+    last_progress_count: int = 0
+    ack: int | None = None
+    last_kick: float | None = None
+    last_progress: float | None = None
+
+
+def _validate_param_name(name: str) -> bytes:
+    """Check a MAVLink parameter identifier (1..16 plain 7-bit characters without null bytes)."""
+    if not isinstance(name, str) or not (0 < len(name) <= 16) or "\x00" in name or not name.isascii():
+        raise ValueError(f"parameter name must be 1..16 plain 7-bit characters, got {name!r}")
+    return name.encode("ascii")
+
+
+def _decode_param_reply(name: str, raw4: bytes | None, param_value: float, param_type: int) -> float | int:
+    """Decode one ``PARAM_VALUE`` payload into ``int`` or ``float``."""
+    fmt = _PARAM_INT_FORMATS.get(param_type)
+    if fmt is not None and raw4 is not None:
+        return int(struct.unpack_from(fmt, raw4, 0)[0])
+    if param_type in _PARAM_FLOAT_TYPES:
+        return float(param_value)
+    raise ValueError(f"unsupported MAVLink parameter type {param_type!r} for {name!r}")
+
+
+def _format_status_suffix(statuses: Sequence[StatusText]) -> str:
+    """Format recent ``STATUSTEXT`` entries as a diagnostic suffix, or empty string when none exist."""
+    if not statuses:
+        return ""
+    joined = " | ".join(entry.text for entry in statuses[-5:])
+    return f"; status: {joined}"
+
+
+def _clean_shell_text(raw: bytes) -> str:
+    """Normalize MAVLink shell bytes by decoding text, normalizing newlines, and stripping terminal escape codes."""
+    text = raw.decode("utf-8", errors="replace").replace("\x00", "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _extract_shell_output(cleaned: str, command: str, *, require_echo: bool = False) -> str | None:
+    """Return stripped command output once ``cleaned`` ends with a PX4 shell prompt, else ``None``."""
+    echo_re = re.compile(rf"(?m)^(?:(?:nsh|pxh)> ?)?{re.escape(command)}\n")
+    echo_match = echo_re.search(cleaned)
+    if echo_match is not None:
+        after = cleaned[echo_match.end() :]
+        prompt_match = _SHELL_PROMPT_RE.search(after)
+        if prompt_match is None:
+            return None
+        return after[: prompt_match.start()].strip("\n")
+    if require_echo:
+        return None
+    prompt_match = _SHELL_PROMPT_RE.search(cleaned)
+    if prompt_match is None:
+        return None
+    return cleaned[: prompt_match.start()].strip("\n")
+
+
+def _check_wire_float32(value: float, label: str, *, allow_nan: bool = False) -> float:
+    """Check ``value`` for a MAVLink 32-bit float wire field."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{label} must be a real number, got {value!r}")
+    fval = float(value)
+    if math.isnan(fval):
+        if allow_nan:
+            return fval
+        raise ValueError(f"{label} must be a finite 32-bit float, got {value!r}")
+    if not math.isfinite(fval) or abs(fval) > _FLOAT32_MAX:
+        raise ValueError(f"{label} must be a finite 32-bit float, got {value!r}")
+    return fval
+
+
+def _resequence(items: Sequence[MissionItem]) -> tuple[MissionItem, ...]:
+    """Check wire bounds and return ``items`` with consecutive sequence numbers starting at 0."""
+    if len(items) > 65535:
+        raise ValueError(f"mission-protocol transfer supports at most 65535 items, got {len(items)}")
+    out: list[MissionItem] = []
+    for seq, item in enumerate(items):
+        if not isinstance(item, MissionItem):
+            raise TypeError(f"expected MissionItem at index {seq}, got {type(item).__name__}")
+        if isinstance(item.frame, bool) or not isinstance(item.frame, int) or not (0 <= item.frame <= 255):
+            raise ValueError(f"item {seq} frame must be an integer in 0..255, got {item.frame!r}")
+        if isinstance(item.command, bool) or not isinstance(item.command, int) or not (0 <= item.command <= 65535):
+            raise ValueError(f"item {seq} command must be an integer in 0..65535, got {item.command!r}")
+        if isinstance(item.x, bool) or not isinstance(item.x, int) or not (_INT32_MIN <= item.x <= _INT32_MAX):
+            raise ValueError(f"item {seq} x must be a 32-bit integer, got {item.x!r}")
+        if isinstance(item.y, bool) or not isinstance(item.y, int) or not (_INT32_MIN <= item.y <= _INT32_MAX):
+            raise ValueError(f"item {seq} y must be a 32-bit integer, got {item.y!r}")
+        z = _check_wire_float32(item.z, f"item {seq} z")
+        if len(item.params) != 4:
+            raise ValueError(f"item {seq} params must have 4 entries, got {len(item.params)}")
+        params = tuple(
+            _check_wire_float32(p, f"item {seq} param{idx + 1}", allow_nan=True) for idx, p in enumerate(item.params)
+        )
+        out.append(replace(item, seq=seq, params=params, z=z))
+    return tuple(out)
+
+
+def _mission_result_name(result: int) -> str:
+    """Readable name for a MAVLink ``MAV_MISSION_RESULT`` code."""
+    return _MAV_MISSION_RESULT_NAMES.get(result, f"RESULT_{result}")
 
 
 def _param_value_bytes(msg) -> bytes:
@@ -223,16 +483,38 @@ class OffboardClient:
         self._wait_clear_s = wait_clear_s
         self._mav = None
         self._lock = threading.Lock()  # guards every send on the shared connection
+        self._wake = threading.Condition()  # wakes standalone waiters on any incoming message or close
+        self._wake_seq = 0
+        self._shell_owner: object | None = None  # serializes MAVLink shell commands on the link
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._sysid = None
         self._compid = None
         self._sim: Sim | None = None
+        self._hb_sim_clock: Sim | None = None
+        self._session_id = 0
         self._param_waiters: list[_PendingParam] = []
+        self._cmd_waiters: list[_PendingCommand] = []
+        self._mc_waiters: list[_PendingMissionCurrent] = []
+        self._last_cmd_acks: dict[int, CommandAck] = {}
+        self._status_texts: deque[StatusText] = deque(maxlen=_STATUS_TEXT_MAXLEN)
+        self._status_chunks: dict[tuple[int, int, int], tuple[float, float, int, dict[int, str], int | None]] = {}
+        self._shell_buf = bytearray()
+        self._shell_used = False
+        self._shell_synced = False
+        self._shell_dirty = False
+        self._verified_params: dict[str, float | int] = {}
+        self._param_write_gen: dict[str, int] = {}
         # cached telemetry: the pump thread writes it, callers read it
         self._armed = False
         self._mode = ""
         self._hb_seq = 0  # count of target-system HEARTBEAT messages received
+        self._hb_events: deque[tuple[int, float, float | None, int]] = deque(maxlen=64)
+        self._last_hb_status = 0  # most recent target-system HEARTBEAT system_status
+        self._boot_hb_seq = 0  # _hb_seq of the most recent MAV_STATE_BOOT heartbeat
+        self._last_boot_ms_by_type: dict[str, int] = {}  # per-stream time_boot_ms from target autopilot
+        self._boot_reset_count = 0  # count of credible per-stream time_boot_ms resets from target autopilot
+        self._boot_reset_hb_seq = 0  # _hb_seq when the most recent time_boot_ms reset occurred
         self._mode_cmds_sent = 0  # count of MAV_CMD_DO_SET_MODE commands sent in this session
         self._mode_ack_seq = 0  # count of final COMMAND_ACK replies for MAV_CMD_DO_SET_MODE
         self._last_mode_ack_hb = 0  # _hb_seq when the most recent mode COMMAND_ACK arrived
@@ -258,20 +540,20 @@ class OffboardClient:
         self._want_mode: str | None = None  # guarded by _lock
         self._want_arm = False
         self._arm_gesture = False  # the outstanding arm is a stick gesture, not a command
+        self._mission_arm_pending = False  # True while _want_arm came from start_mission()
         self._arm_since = 0.0  # when the caller requested the arm; the settle window starts here
         # The local tangent-plane anchor, lat0 [deg], lon0 [deg] and home altitude over mean sea level
         # [m], captured lazily on the first goto, and the target the last verb commanded, which
         # at_target measures against.
         self._anchor: tuple[float, float, float] | None = None
         self._target: _ClimbTarget | _GotoTarget | None = None
-        # The uploaded mission; see upload_mission. The upload is a *handshake*, not a send: this
-        # client puts MISSION_COUNT on the wire and PX4 then asks for each item by seq, so the pump
-        # drives it from _on_msg and the caller waits on mission_uploaded().
-        self._mission_items: tuple[MissionItem, ...] = ()
-        self._want_upload = False  # outstanding upload: keep re-sending MISSION_COUNT until acked
-        self._mission_ack: int | None = None  # MISSION_ACK type; 0 = accepted, None = not settled
+        # Shared MAVLink mission-protocol state across mission, geofence, and rally transfers.
+        self._transfers: dict[int, _MissionTransfer] = {}
+        self._active_transfer: _MissionTransfer | None = None
+        self._opened_mission_types: set[int] = set()
         self._reached = -1  # highest MISSION_ITEM_REACHED seq; -1 = none reached yet
         self._mission_current = 0  # most recent MISSION_CURRENT seq
+        self._mission_current_updates = 0
         # Outstanding start from the first item: keep sending MISSION_SET_CURRENT 0 until PX4 reports
         # item 0 current, and hold the arm until then.
         self._want_restart = False
@@ -337,6 +619,7 @@ class OffboardClient:
         """
         self._stop.clear()
         with self._lock:
+            self._session_id += 1
             self._t0 = time.monotonic()
             self._last_rates_sent = -math.inf
             # Reset cached telemetry and navigation state for a fresh session while leaving close() reads intact.
@@ -356,11 +639,37 @@ class OffboardClient:
             self._target = None
             self._reached = -1
             self._mission_current = 0
+            self._mission_current_updates = 0
+            self._hb_events.clear()
+            self._last_hb_status = 0
+            self._boot_hb_seq = 0
+            self._last_boot_ms_by_type = {}
+            self._boot_reset_count = 0
+            self._boot_reset_hb_seq = 0
             self._param_waiters = []
-            if not self._want_upload:
-                self._mission_items = ()
-                self._mission_ack = None
-            self._mav = mavutil.mavlink_connection(self._conn_str, source_system=255, source_component=240)
+            self._cmd_waiters = []
+            self._mc_waiters = []
+            self._last_cmd_acks = {}
+            self._status_texts.clear()
+            self._status_chunks.clear()
+            self._shell_buf.clear()
+            self._shell_owner = None
+            self._shell_used = False
+            self._shell_synced = False
+            self._shell_dirty = False
+            self._hb_sim_clock = None
+            self._verified_params.clear()
+            self._param_write_gen.clear()
+            self._opened_mission_types.clear()
+            if self._active_transfer is None or not self._active_transfer.active:
+                self._transfers = {}
+                self._active_transfer = None
+            else:
+                self._active_transfer.session_id = self._session_id
+                self._transfers = {self._active_transfer.mission_type: self._active_transfer}
+            self._mav = mavutil.mavlink_connection(
+                self._conn_str, source_system=_CLIENT_SYSID, source_component=_CLIENT_COMPID
+            )
         self._thread = threading.Thread(target=self._pump, name="px4-offboard", daemon=True)
         self._thread.start()
         return self
@@ -396,17 +705,48 @@ class OffboardClient:
             self._thread.join(timeout=5.0)
             self._thread = None
         with self._lock:
+            if self._shell_used and self._mav is not None and self._sysid is not None:
+                try:
+                    self._mav.mav.serial_control_send(
+                        mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL,
+                        0,
+                        0,
+                        0,
+                        0,
+                        [0] * _SERIAL_CONTROL_MAX_BYTES,
+                    )
+                except Exception:
+                    pass
             if self._mav is not None:
                 self._mav.close()
                 self._mav = None
+            self._session_id += 1
             self._sysid = None
             self._compid = None
             self._sim = None
+            self._hb_sim_clock = None
+            for waiter in self._param_waiters:
+                waiter.cancelled = True
             self._param_waiters.clear()
+            for waiter in self._cmd_waiters:
+                waiter.cancelled = True
+            self._cmd_waiters.clear()
+            for waiter in self._mc_waiters:
+                waiter.cancelled = True
+            self._mc_waiters.clear()
+            self._shell_used = False
+            self._shell_synced = False
+            self._shell_dirty = False
             self._body_rates = None
             self._last_rates_sent = -math.inf
             self._rc = None
             self._hb_seq = 0
+            self._hb_events.clear()
+            self._last_hb_status = 0
+            self._boot_hb_seq = 0
+            self._last_boot_ms_by_type = {}
+            self._boot_reset_count = 0
+            self._boot_reset_hb_seq = 0
             self._mode_cmds_sent = 0
             self._mode_ack_seq = 0
             self._last_mode_ack_hb = 0
@@ -414,8 +754,84 @@ class OffboardClient:
             self._want_mode = None
             self._want_arm = False
             self._arm_gesture = False
-            self._want_upload = False
+            self._mission_arm_pending = False
+            self._opened_mission_types.clear()
+            self._param_write_gen.clear()
+            if self._active_transfer is not None:
+                self._active_transfer.active = False
+                self._active_transfer.cancelled = True
             self._want_restart = False
+        self._notify_wake()
+
+    def _notify_wake(self) -> None:
+        """Wake standalone waiters waiting on incoming MAVLink messages or client close."""
+        with self._wake:
+            self._wake_seq += 1
+            self._wake.notify_all()
+
+    def _wait(
+        self,
+        predicate: Callable[[], bool],
+        *,
+        timeout: float,
+        sim: Sim | None = None,
+        on_tick: Callable[[float], None] | None = None,
+        timeout_message: Callable[[], str],
+    ) -> None:
+        """Wait until ``predicate()`` becomes true, stepping ``sim`` when available or waiting on messages.
+
+        Calls ``on_tick`` only strictly before the deadline so expired waits never send late retries.
+        """
+        timeout_s = _check_timeout(timeout, "timeout")
+        with self._lock:
+            target_sim = sim if sim is not None else self._sim
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None
+            if pump_alive and not self._thread.is_alive():
+                raise RuntimeError("OffboardClient pump stopped")
+            session_id = self._session_id
+
+        def step_check(now: float, deadline: float) -> bool:
+            with self._lock:
+                closed = (
+                    self._session_id != session_id
+                    or self._mav is None
+                    or self._sysid is None
+                    or self._compid is None
+                    or (pump_alive and (self._thread is None or not self._thread.is_alive()))
+                )
+            if closed:
+                raise RuntimeError("OffboardClient closed while waiting")
+            if predicate():
+                return True
+            if on_tick is not None and now < deadline:
+                on_tick(now)
+            return bool(predicate())
+
+        if target_sim is not None:
+            start_sim = target_sim.time
+            deadline_sim = start_sim + timeout_s
+            try:
+                target_sim.wait_until(lambda: step_check(target_sim.time, deadline_sim), sim_timeout=timeout_s)
+            except TimeoutError:
+                if target_sim.time - start_sim < timeout_s:
+                    raise TimeoutError(f"the run ended early: {timeout_message()}") from None
+                raise TimeoutError(timeout_message()) from None
+            return
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._wake:
+                seq = self._wake_seq
+            if step_check(time.monotonic(), deadline):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(timeout_message())
+            with self._wake:
+                if self._wake_seq == seq:
+                    self._wake.wait(timeout=min(remaining, 0.05))
 
     # ---- background pump: heartbeat + RC streaming + request service + telemetry cache ----
     def _send_body_rates_locked(self, rates: tuple[float, float, float, float], ts: float) -> bool:
@@ -451,25 +867,41 @@ class OffboardClient:
             rc = self._rc
             if rc is not None and self._sysid is not None and now - last_rc > 0.05:  # ~20 Hz MANUAL_CONTROL
                 with self._lock:
-                    self._mav.mav.manual_control_send(self._sysid, rc[0], rc[1], rc[2], rc[3], 0)
-                last_rc = now
+                    rc = self._rc
+                    if rc is not None and self._mav is not None and self._sysid is not None:
+                        self._mav.mav.manual_control_send(self._sysid, rc[0], rc[1], rc[2], rc[3], 0)
+                        last_rc = now
             with self._lock:
                 rates = self._body_rates
                 if rates is not None:
                     ts = time.monotonic()
                     if ts - self._last_rates_sent >= 0.02:  # ~50 Hz keepalive while idle
                         self._send_body_rates_locked(rates, ts)
+            if self._status_chunks:
+                with self._lock:
+                    flushed = self._flush_status_chunks_locked(now)
+                if flushed:
+                    self._notify_wake()
             self._service_requests(now, state)
-            self._service_param_waiters()
+            self._service_waiters()
             msg = self._mav.recv_match(blocking=True, timeout=0.01)
             if msg is not None:
                 self._on_msg(msg)
 
-    def _service_param_waiters(self) -> None:
-        """Drain queued messages before arming and sending new parameter reads."""
+    def _service_waiters(self) -> None:
+        """Drain queued messages before arming and sending new parameter, command, mission-current, or transfer waiters."""
         with self._lock:
-            unarmed = [w for w in self._param_waiters if not w.armed]
-            if not unarmed or self._mav is None or self._sysid is None or self._compid is None:
+            unarmed_params = [w for w in self._param_waiters if not w.armed and not w.cancelled]
+            unarmed_cmds = [w for w in self._cmd_waiters if not w.armed and not w.cancelled]
+            unarmed_mc = [w for w in self._mc_waiters if not w.armed and not w.cancelled]
+            transfer = self._active_transfer
+            unarmed_transfer = transfer if (transfer is not None and transfer.active and not transfer.armed) else None
+            if (
+                (not unarmed_params and not unarmed_cmds and not unarmed_mc and unarmed_transfer is None)
+                or self._mav is None
+                or self._sysid is None
+                or self._compid is None
+            ):
                 return
             mav = self._mav
         for _ in range(256):
@@ -484,10 +916,104 @@ class OffboardClient:
         with self._lock:
             if self._mav is None or self._sysid is None or self._compid is None:
                 return
-            for waiter in unarmed:
-                if waiter in self._param_waiters and not waiter.armed:
-                    self._mav.mav.param_request_read_send(self._sysid, self._compid, waiter.raw_name, -1)
+            for waiter in unarmed_params:
+                if (
+                    waiter in self._param_waiters
+                    and not waiter.armed
+                    and not waiter.cancelled
+                    and waiter.session_id == self._session_id
+                ):
+                    if waiter.send_fn is not None:
+                        waiter.send_fn()
+                    else:
+                        self._mav.mav.param_request_read_send(
+                            self._sysid, self._compid, waiter.raw_name, waiter.param_index
+                        )
                     waiter.armed = True
+            for cmd_waiter in unarmed_cmds:
+                if (
+                    cmd_waiter in self._cmd_waiters
+                    and not cmd_waiter.armed
+                    and not cmd_waiter.cancelled
+                    and cmd_waiter.session_id == self._session_id
+                ):
+                    cmd_waiter.sent_wall = time.monotonic()
+                    if cmd_waiter.on_initial_send is not None:
+                        cmd_waiter.on_initial_send()
+                    cmd_waiter.send_fn(0)
+                    cmd_waiter.attempts = 1
+                    cmd_waiter.armed = True
+            for mc_waiter in unarmed_mc:
+                if (
+                    mc_waiter in self._mc_waiters
+                    and not mc_waiter.armed
+                    and not mc_waiter.cancelled
+                    and mc_waiter.session_id == self._session_id
+                ):
+                    self._mav.mav.mission_set_current_send(self._sysid, self._compid, mc_waiter.seq)
+                    mc_waiter.armed = True
+            if (
+                unarmed_transfer is not None
+                and self._active_transfer is unarmed_transfer
+                and unarmed_transfer.active
+                and not unarmed_transfer.armed
+                and unarmed_transfer.session_id == self._session_id
+            ):
+                self._send_transfer_open_locked(unarmed_transfer)
+
+    def _send_transfer_open_locked(self, transfer: _MissionTransfer, *, now: float | None = None) -> None:
+        """Send ``MISSION_COUNT`` or ``MISSION_CLEAR_ALL`` and mark ``transfer`` open under ``self._lock``."""
+        if transfer.clear:
+            self._mav.mav.mission_clear_all_send(self._sysid, self._compid, transfer.mission_type)
+        else:
+            self._mav.mav.mission_count_send(self._sysid, self._compid, len(transfer.items), transfer.mission_type)
+        self._opened_mission_types.add(transfer.mission_type)
+        transfer.opened = True
+        transfer.armed = True
+        transfer.started_pull = False
+        transfer.last_progress_count = transfer.progress_count
+        if now is not None:
+            transfer.last_kick = now
+            transfer.last_progress = now
+
+    def _maybe_retry_transfer_locked(self, transfer: _MissionTransfer, now: float) -> None:
+        """Drive opening and stall retries for ``transfer`` on the caller's clock while holding ``self._lock``."""
+        if (
+            not transfer.active
+            or not transfer.armed
+            or transfer.ack is not None
+            or transfer.cancelled
+            or transfer.session_id != self._session_id
+            or self._mav is None
+            or self._sysid is None
+            or self._compid is None
+        ):
+            return
+        if not transfer.opened:
+            self._send_transfer_open_locked(transfer, now=now)
+            return
+        if transfer.last_kick is None:
+            # First tick after _service_waiters or _wait_transfer opened the handshake on another clock.
+            transfer.last_kick = now
+            transfer.last_progress = now
+            transfer.last_progress_count = transfer.progress_count
+            return
+        if transfer.progress_count != transfer.last_progress_count:
+            transfer.last_progress_count = transfer.progress_count
+            transfer.last_progress = now
+            transfer.last_kick = now
+            return
+        if now - transfer.last_kick < _MISSION_KICK_RETRY_S:
+            return
+        # Once PX4 starts pulling items, suppress periodic MISSION_COUNT retries while item
+        # requests keep arriving so slow multi-item transfers never restart mid-flight.
+        if (
+            transfer.started_pull
+            and transfer.last_progress is not None
+            and now - transfer.last_progress < _MISSION_STALL_RETRY_S
+        ):
+            return
+        self._send_transfer_open_locked(transfer, now=now)
 
     def _service_requests(self, now: float, state: _RequestState) -> None:
         """Send the outstanding mode/arm commands, retrying until telemetry confirms them.
@@ -504,15 +1030,12 @@ class OffboardClient:
         """
         if self._sysid is None:
             return
-        # The mission upload starts with MISSION_COUNT and PX4 drives the rest, so a lost
-        # MISSION_COUNT stalls the whole handshake with nothing to retry it, hence the same
-        # once-a-second resend the mode and arm requests use, until MISSION_ACK settles it.
-        if self._want_upload and now - state.last_count > 1.0:
+        # Asynchronous mission transfers retry on the pump; synchronous geofence and rally
+        # transfers drive retries from their selected wait clock under a strict deadline.
+        active_transfer = self._active_transfer
+        if active_transfer is not None and active_transfer.active and not active_transfer.synchronous:
             with self._lock:
-                self._mav.mav.mission_count_send(
-                    self._sysid, self._compid, len(self._mission_items), mavutil.mavlink.MAV_MISSION_TYPE_MISSION
-                )
-            state.last_count = now
+                self._maybe_retry_transfer_locked(active_transfer, now)
         if self._want_restart and now - state.last_restart > 1.0:
             with self._lock:
                 self._mav.mav.mission_set_current_send(self._sysid, self._compid, 0)
@@ -588,8 +1111,12 @@ class OffboardClient:
                 self._want_arm = False  # confirmed: never re-arm after PX4's own post-landing disarm
                 was_gesture = self._arm_gesture
                 self._arm_gesture = False
+                self._mission_arm_pending = False
+                if was_gesture:
+                    self._set_rc_locked(
+                        **_NEUTRAL_RC
+                    )  # never leave the vehicle armed at throttle-down + full-right yaw
             if was_gesture:
-                self.set_rc(**_NEUTRAL_RC)  # never leave the vehicle armed at throttle-down + full-right yaw
                 state.gesture_held, state.gesture_since = False, 0.0
             return
         # The mode change goes *first* and telemetry must confirm it before arming: PX4's arming
@@ -605,7 +1132,9 @@ class OffboardClient:
         )
         if not armable:
             if arm_gesture and state.gesture_held:
-                self.set_rc(**_NEUTRAL_RC)  # a gesture PX4 can't act on burns the one edge it gets
+                with self._lock:
+                    if self._want_arm and self._arm_gesture:
+                        self._set_rc_locked(**_NEUTRAL_RC)  # a gesture PX4 can't act on burns the one edge it gets
                 state.gesture_held, state.gesture_since = False, 0.0
             return
         if arm_gesture:
@@ -616,11 +1145,14 @@ class OffboardClient:
                     still_gesture = (
                         self._want_arm and self._arm_gesture and self._want_mode is None and not self._want_restart
                     )
+                    if still_gesture:
+                        self._set_rc_locked(**_GESTURE_RC)  # the rising edge PX4 arms on
                 if still_gesture:
-                    self.set_rc(**_GESTURE_RC)  # the rising edge PX4 arms on
                     state.gesture_held, state.gesture_since = True, now
             elif state.gesture_held and phase_s >= _GESTURE_HOLD_S:
-                self.set_rc(**_NEUTRAL_RC)  # denied: drop the edge so the next hold re-creates it
+                with self._lock:
+                    if self._want_arm and self._arm_gesture:
+                        self._set_rc_locked(**_NEUTRAL_RC)  # denied: drop the edge so the next hold re-creates it
                 state.gesture_held, state.gesture_since = False, now
             return
         if now - state.last_arm > 1.5:
@@ -649,6 +1181,77 @@ class OffboardClient:
                     )
                     state.last_arm = now
 
+    def _record_status_text_locked(
+        self,
+        text: str,
+        severity: int,
+        timestamp: float,
+        *,
+        observed_at: float | None = None,
+    ) -> None:
+        """Append one complete ``STATUSTEXT`` entry and refresh the pre-arm failure stamp under ``self._lock``."""
+        sim_time = self._sim.time if self._sim is not None else None
+        entry = StatusText(timestamp=timestamp, severity=severity, text=text, sim_time=sim_time)
+        self._status_texts.append(entry)
+        if any(k in text for k in ("Fail", "denied", "Denied", "reject", "interference")):
+            self._last_fail = max(self._last_fail, timestamp if observed_at is None else observed_at)
+
+    def _flush_status_chunks_locked(
+        self,
+        now: float,
+        *,
+        src: tuple[int, int] | None = None,
+        keep_key: tuple[int, int, int] | None = None,
+    ) -> bool:
+        """Publish exact-50-byte contiguous chunked ``STATUSTEXT`` assemblies once finished or idle."""
+        flushed = False
+        for key, (first_ts, last_ts, sev, parts, end_seq) in list(self._status_chunks.items()):
+            if key == keep_key:
+                continue
+            contiguous = end_seq is None and 0 in parts and len(parts) == max(parts) + 1
+            if contiguous and ((src is not None and key[:2] == src) or (now - last_ts >= _STATUSTEXT_FLUSH_S)):
+                self._status_chunks.pop(key, None)
+                self._record_status_text_locked(
+                    "".join(parts[i] for i in range(len(parts))),
+                    sev,
+                    first_ts,
+                    observed_at=now,
+                )
+                flushed = True
+            elif now - last_ts >= _STATUSTEXT_ABANDON_S:
+                self._status_chunks.pop(key, None)
+        return flushed
+
+    def _from_autopilot(self, msg) -> bool:
+        """Return whether ``msg`` originated from the target autopilot system and component."""
+        if msg.get_srcSystem() != self._system_id:
+            return False
+        if not hasattr(msg, "get_srcComponent"):
+            return True
+        src_comp = msg.get_srcComponent()
+        expected = self._compid or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
+        return src_comp in (0, expected)
+
+    def _targets_client(self, msg) -> bool:
+        """Return whether ``msg`` targets all stations or this client's MAVLink system and component."""
+        client_sys = getattr(self._mav, "source_system", _CLIENT_SYSID)
+        client_comp = getattr(self._mav, "source_component", _CLIENT_COMPID)
+        tgt_sys = int(getattr(msg, "target_system", 0))
+        tgt_comp = int(getattr(msg, "target_component", 0))
+        return tgt_sys in (0, client_sys) and tgt_comp in (0, client_comp)
+
+    def _record_boot_ms(self, stream: str, msg) -> None:
+        """Track per-stream ``time_boot_ms`` and count credible backwards resets from the autopilot."""
+        if not hasattr(msg, "time_boot_ms") or not self._from_autopilot(msg):
+            return
+        boot_ms = int(msg.time_boot_ms)
+        with self._lock:
+            prev = self._last_boot_ms_by_type.get(stream)
+            if prev is not None and prev - boot_ms >= _BOOT_RESET_MARGIN_MS:
+                self._boot_reset_count += 1
+                self._boot_reset_hb_seq = self._hb_seq
+            self._last_boot_ms_by_type[stream] = boot_ms
+
     def _on_msg(self, msg) -> None:
         t = msg.get_type()
         if t == "HEARTBEAT" and msg.get_srcSystem() == self._system_id:
@@ -656,20 +1259,29 @@ class OffboardClient:
             # Ignore same-system peripheral heartbeats (for example a gimbal on component 154).
             if src_comp not in (0, mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1):
                 return
-            if self._sysid is None:
-                with self._lock:
+            hb_wall = time.monotonic()
+            with self._lock:
+                if self._sysid is None:
                     target_comp = src_comp or self._mav.target_component or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1
                     self._sysid, self._compid = self._system_id, target_comp
-            self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-            self._mode = self._decode_mode(msg.custom_mode)
-            self._hb_seq += 1
+                self._armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                self._mode = self._decode_mode(msg.custom_mode)
+                self._last_hb_status = int(getattr(msg, "system_status", 0))
+                self._hb_seq += 1
+                clock_sim = self._sim if self._sim is not None else self._hb_sim_clock
+                hb_sim = clock_sim.time if clock_sim is not None else None
+                self._hb_events.append((self._hb_seq, hb_wall, hb_sim, self._last_hb_status))
+                if self._last_hb_status == mavutil.mavlink.MAV_STATE_BOOT:
+                    self._boot_hb_seq = self._hb_seq
         elif t == "GLOBAL_POSITION_INT":
             self._rel_alt = msg.relative_alt / 1000.0
             self._lat = msg.lat / 1e7
             self._lon = msg.lon / 1e7
             self._amsl = msg.alt / 1000.0
+            self._record_boot_ms("GLOBAL_POSITION_INT", msg)
         elif t == "ATTITUDE":
             self._yaw = msg.yaw
+            self._record_boot_ms("ATTITUDE", msg)
         elif t == "EXTENDED_SYS_STATE":
             self._landed = _LANDED.get(msg.landed_state, "UNKNOWN")
         elif (
@@ -698,18 +1310,39 @@ class OffboardClient:
                 self._battery_current = msg.current_battery / 100.0
             if msg.battery_remaining >= 0:
                 self._battery_remaining = msg.battery_remaining / 100.0
-        elif (
-            t == "COMMAND_ACK"
-            and self._sysid is not None
-            and msg.get_srcSystem() == self._system_id
-            and msg.get_srcComponent() == (self._compid or mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1)
-            and msg.command == mavutil.mavlink.MAV_CMD_DO_SET_MODE
-            and msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS
-            and self._mode_ack_seq < self._mode_cmds_sent
-        ):
-            self._mode_ack_seq += 1
-            self._last_mode_ack_hb = self._hb_seq
-            self._last_mode_ack_ok = msg.result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+        elif t == "COMMAND_ACK" and self._sysid is not None and self._from_autopilot(msg) and self._targets_client(msg):
+            cmd_id = int(msg.command)
+            result = int(msg.result)
+            if result == mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
+                with self._lock:
+                    for waiter in self._cmd_waiters:
+                        if waiter.armed and not waiter.cancelled and waiter.command == cmd_id and waiter.ack is None:
+                            waiter.in_progress = True
+                            break
+            else:
+                if cmd_id == mavutil.mavlink.MAV_CMD_DO_SET_MODE and self._mode_ack_seq < self._mode_cmds_sent:
+                    self._mode_ack_seq += 1
+                    self._last_mode_ack_hb = self._hb_seq
+                    self._last_mode_ack_ok = result == mavutil.mavlink.MAV_RESULT_ACCEPTED
+                now = time.monotonic()
+                ack_src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
+                with self._lock:
+                    if self._status_chunks:
+                        self._flush_status_chunks_locked(now, src=(self._system_id, ack_src_comp))
+                    cutoff = now - _ACK_STATUS_WINDOW_S
+                    recent_statuses = tuple(s for s in self._status_texts if s.timestamp >= cutoff)
+                    ack = CommandAck(
+                        command=cmd_id,
+                        result=result,
+                        result_param2=int(getattr(msg, "result_param2", 0)),
+                        timestamp=now,
+                        status_texts=recent_statuses,
+                    )
+                    self._last_cmd_acks[cmd_id] = ack
+                    for waiter in self._cmd_waiters:
+                        if waiter.armed and not waiter.cancelled and waiter.command == cmd_id and waiter.ack is None:
+                            waiter.ack = ack
+                            break
         elif (
             t == "PARAM_VALUE"
             and self._sysid is not None
@@ -720,57 +1353,141 @@ class OffboardClient:
                 if self._param_waiters:
                     rid = msg.param_id
                     pid = (rid.decode("ascii", "ignore") if isinstance(rid, bytes) else str(rid)).split("\x00", 1)[0]
+                    pindex = int(getattr(msg, "param_index", 0))
                     ptype, reply = int(msg.param_type), None
                     for waiter in self._param_waiters:
-                        if waiter.armed and waiter.name == pid and waiter.reply is None:
+                        name_match = waiter.name is not None and waiter.name == pid
+                        index_match = waiter.name is None and pindex == waiter.param_index
+                        if (
+                            waiter.armed
+                            and not waiter.cancelled
+                            and (name_match or index_match)
+                            and waiter.reply is None
+                        ):
                             if reply is None:
                                 raw4 = _param_value_bytes(msg) if ptype in _PARAM_INT_FORMATS else None
-                                reply = (raw4, float(msg.param_value), ptype)
+                                reply = (pid, raw4, float(msg.param_value), ptype)
                             waiter.reply = reply
-        elif t == "STATUSTEXT":
-            txt = msg.text if isinstance(msg.text, str) else msg.text.decode(errors="ignore")
-            if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
-                self._last_fail = time.monotonic()
-        elif t in ("MISSION_REQUEST_INT", "MISSION_REQUEST"):
-            # PX4 pulls the mission item by item. It asks with the MISSION_REQUEST_INT form; the plain
-            # form costs one name in this tuple and makes this client robust to a peer that doesn't.
-            self._send_mission_item(msg.seq)
-        elif t == "MISSION_ACK":
-            # Settles the upload either way: on an error ack, stop resending MISSION_COUNT rather
-            # than loop forever on a mission PX4 has already refused.
-            self._mission_ack = msg.type
-            if msg.type != mavutil.mavlink.MAV_MISSION_ACCEPTED:
-                self._want_restart = False  # a refused mission has no first item to start at
-            self._want_upload = False
-        elif t == "MISSION_ITEM_REACHED":
-            self._reached = max(self._reached, msg.seq)
-        elif t == "MISSION_CURRENT":
-            self._mission_current = msg.seq
-            if msg.seq == 0:
-                self._want_restart = False  # PX4 is at the first item: the mission can arm
+                            break
+        elif t == "STATUSTEXT" and msg.get_srcSystem() == self._system_id:
+            raw_txt = msg.text if isinstance(msg.text, str) else msg.text.decode("utf-8", errors="ignore")
+            txt = raw_txt.rstrip("\x00")
+            now = time.monotonic()
+            severity = int(getattr(msg, "severity", mavutil.mavlink.MAV_SEVERITY_INFO))
+            chunk_id = int(getattr(msg, "id", 0))
+            src_comp = msg.get_srcComponent() if hasattr(msg, "get_srcComponent") else 0
+            src = (self._system_id, src_comp)
+            with self._lock:
+                # Refresh the pre-arm failure timer per chunk so dropped trailing chunks never
+                # let the background arm pump skip its failure-free settle window.
+                if any(k in txt for k in ("Fail", "denied", "Denied", "reject", "interference")):
+                    self._last_fail = max(self._last_fail, now)
+                if chunk_id == 0:
+                    self._flush_status_chunks_locked(now, src=src)
+                    self._record_status_text_locked(txt, severity, now, observed_at=now)
+                else:
+                    chunk_seq = int(getattr(msg, "chunk_seq", 0))
+                    key = (self._system_id, src_comp, chunk_id)
+                    self._flush_status_chunks_locked(now, src=src, keep_key=key)
+                    existing = self._status_chunks.get(key)
+                    if existing is not None and chunk_seq == 0 and 0 in existing[3]:
+                        # Duplicate chunk 0 replaces an unfinished earlier assembly rather than publishing a prefix.
+                        self._status_chunks.pop(key, None)
+                        existing = None
+                    if existing is None:
+                        if len(self._status_chunks) >= 64:
+                            self._status_chunks.pop(next(iter(self._status_chunks)))
+                        first_ts, sev, parts, end_seq = now, severity, {}, None
+                    else:
+                        first_ts, _last_ts, sev, parts, end_seq = existing
+                    parts[chunk_seq] = txt
+                    if len(txt) < 50:
+                        end_seq = chunk_seq if end_seq is None else min(end_seq, chunk_seq)
+                    if end_seq is not None and all(i in parts for i in range(end_seq + 1)):
+                        self._status_chunks.pop(key, None)
+                        self._record_status_text_locked(
+                            "".join(parts[i] for i in range(end_seq + 1)),
+                            sev,
+                            first_ts,
+                            observed_at=now,
+                        )
+                    else:
+                        self._status_chunks[key] = (first_ts, now, sev, parts, end_seq)
+        elif (
+            t in ("MISSION_REQUEST_INT", "MISSION_REQUEST") and self._from_autopilot(msg) and self._targets_client(msg)
+        ):
+            # PX4 pulls each mission, fence, or rally item by seq with MISSION_REQUEST_INT; the
+            # plain MISSION_REQUEST form keeps the client compatible with older peers.
+            self._send_transfer_item(int(msg.seq), getattr(msg, "mission_type", None))
+        elif t == "MISSION_ACK" and self._from_autopilot(msg) and self._targets_client(msg):
+            # Settles the active transfer either way so an error ack stops retries immediately.
+            self._handle_mission_ack(int(msg.type), getattr(msg, "mission_type", None))
+        elif t == "MISSION_ITEM_REACHED" and self._from_autopilot(msg):
+            self._reached = max(self._reached, int(msg.seq))
+        elif t == "MISSION_CURRENT" and self._from_autopilot(msg):
+            seq = int(msg.seq)
+            with self._lock:
+                self._mission_current = seq
+                self._mission_current_updates += 1
+                if seq == 0:
+                    self._want_restart = False  # PX4 is at the first item: the mission can arm
+                for waiter in self._mc_waiters:
+                    if waiter.armed and not waiter.cancelled and not waiter.confirmed and waiter.seq == seq:
+                        waiter.confirmed = True
+        elif (
+            t == "SERIAL_CONTROL"
+            and msg.get_srcSystem() == self._system_id
+            and getattr(msg, "device", None) == mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL
+            and (
+                getattr(msg, "flags", mavutil.mavlink.SERIAL_CONTROL_FLAG_REPLY)
+                & mavutil.mavlink.SERIAL_CONTROL_FLAG_REPLY
+            )
+        ):
+            data = getattr(msg, "data", ())
+            count = max(0, min(int(getattr(msg, "count", 0)), len(data)))
+            if count > 0:
+                chunk = bytes(data[:count])
+                with self._lock:
+                    self._shell_buf.extend(chunk)
+        self._notify_wake()
 
-    def _send_mission_item(self, seq: int) -> None:
-        """Answer PX4's request for one mission item; a no-op outside an active connected upload."""
+    def _transfer_matches_type(self, transfer: _MissionTransfer, mission_type: int | None) -> bool:
+        """Whether an incoming mission-protocol message with ``mission_type`` belongs to ``transfer``."""
+        if mission_type is None:
+            return transfer.mission_type == mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+        return int(mission_type) == transfer.mission_type
+
+    def _send_transfer_item(self, seq: int, mission_type: int | None) -> None:
+        """Answer PX4's request for one item of the active mission, geofence, or rally transfer."""
         with self._lock:
+            transfer = self._active_transfer
             if (
-                not self._want_upload
+                transfer is None
+                or not transfer.active
+                or not transfer.armed
+                or (transfer.require_open and not transfer.opened)
+                or transfer.clear
+                or not self._transfer_matches_type(transfer, mission_type)
                 or self._mav is None
                 or self._sysid is None
                 or self._compid is None
-                or not 0 <= seq < len(self._mission_items)
+                or not 0 <= seq < len(transfer.items)
             ):
                 return
-            it = self._mission_items[seq]
+            transfer.started_pull = True
+            transfer.sent_seqs.add(seq)
+            transfer.progress_count += 1
+            it = transfer.items[seq]
+            # Mark seq 0 current only for flight missions so PX4 never resumes at the earlier
+            # mission's last item; geofence and rally items carry current = 0.
+            is_current = int(transfer.mission_type == mavutil.mavlink.MAV_MISSION_TYPE_MISSION and it.seq == 0)
             self._mav.mav.mission_item_int_send(
                 self._sysid,
                 self._compid,
                 it.seq,
                 it.frame,
                 it.command,
-                # current: the first item only. With no item marked, PX4 keeps the last
-                # mission's current item, which survives a restart, so a new mission would start
-                # where the last one ended.
-                int(it.seq == 0),
+                is_current,
                 int(it.autocontinue),
                 it.params[0],
                 it.params[1],
@@ -779,8 +1496,39 @@ class OffboardClient:
                 it.x,
                 it.y,
                 it.z,
-                mavutil.mavlink.MAV_MISSION_TYPE_MISSION,
+                transfer.mission_type,
             )
+
+    def _handle_mission_ack(self, ack_type: int, mission_type: int | None) -> None:
+        """Settle the active mission-protocol transfer on ``MISSION_ACK``."""
+        with self._lock:
+            transfer = self._active_transfer
+            if (
+                transfer is None
+                or not transfer.active
+                or not transfer.armed
+                or (transfer.require_open and not transfer.opened)
+                or not self._transfer_matches_type(transfer, mission_type)
+            ):
+                return
+            # A non-empty synchronous upload requires PX4 to pull every item before accepting
+            # MAV_MISSION_ACCEPTED, so a stale ACCEPTED from an earlier clear or upload can't
+            # falsely complete the new upload.
+            if (
+                transfer.synchronous
+                and not transfer.clear
+                and transfer.items
+                and ack_type == mavutil.mavlink.MAV_MISSION_ACCEPTED
+                and len(transfer.sent_seqs) < len(transfer.items)
+            ):
+                return
+            transfer.ack = ack_type
+            transfer.active = False
+            if (
+                transfer.mission_type == mavutil.mavlink.MAV_MISSION_TYPE_MISSION
+                and ack_type != mavutil.mavlink.MAV_MISSION_ACCEPTED
+            ):
+                self._want_restart = False  # a refused mission has no first item to start at
 
     @staticmethod
     def _decode_mode(custom_mode: int) -> str:
@@ -844,7 +1592,7 @@ class OffboardClient:
         lon = lon0 + math.degrees(east / (_R_EARTH * math.cos(math.radians(lat0))))
         return lat, lon
 
-    # ---- verbs: every one returns immediately; the caller waits on telemetry ----
+    # ---- verbs: default flight verbs return at once; protocol helpers wait for confirmation ----
     def set_mode(self, mode: str) -> None:
         """Request a flight mode. Returns at once; the pump commands it until telemetry confirms.
 
@@ -875,41 +1623,434 @@ class OffboardClient:
             self._want_mode = None
             self._want_arm = False
             self._arm_gesture = False
+            self._mission_arm_pending = False
             self._want_restart = False
-        if was_gesture:
-            self.set_rc(**_NEUTRAL_RC)
+            if was_gesture:
+                self._set_rc_locked(**_NEUTRAL_RC)
 
-    def arm(self, *, gesture: bool = False) -> None:
-        """Request arming. Returns at once; the pump arms once the vehicle is armable.
+    def arm(
+        self,
+        *,
+        gesture: bool = False,
+        check: bool = False,
+        force: bool = False,
+        timeout: float = 5.0,
+        sim: Sim | None = None,
+    ) -> CommandAck | None:
+        """Request arming, either asynchronously through the pump or synchronously with ``COMMAND_ACK`` verification.
 
-        Armable means telemetry has confirmed any pending mode change, PX4 is publishing a position
-        estimate, so the EKF has converged, and it has been failure-free for the configured settle
-        period. Observe the result with :meth:`is_armed`.
+        With the default ``check=False``, this returns immediately and the pump arms once the vehicle
+        is armable: telemetry has confirmed any pending mode change, PX4 is publishing a position
+        estimate, so the Extended Kalman Filter (EKF) has converged, and the link has been
+        failure-free for the configured settle period. Observe the result with :meth:`is_armed`.
+
+        With ``check=True``, this sends ``MAV_CMD_COMPONENT_ARM_DISARM`` directly, waits for PX4's
+        ``COMMAND_ACK``, and raises :class:`CommandError` carrying the result code and recent
+        ``STATUSTEXT`` reasons if PX4 refuses arming. Use :meth:`try_arm` to inspect refusals without
+        raising.
 
         Args:
             gesture: Arm with the pilot's throttle-down plus yaw-right **stick gesture** rather than
                 ``MAV_CMD_COMPONENT_ARM_DISARM``: the manual path a real pilot flies. The pump
                 holds neutral sticks until the vehicle is armable, then presents the gesture, so
                 PX4 only ever gets an edge it can act on. Needs a live manual-control source, which
-                this starts if none is running. The default, ``False``, is the command arm, which is
-                what :meth:`takeoff` and every autonomous script use.
+                this starts if none is running. Incompatible with ``check=True``.
+            check: When ``True``, send one arm command synchronously, verify ``COMMAND_ACK``, and
+                raise :class:`CommandError` on refusal. Defaults to ``False``.
+            force: When ``True`` with ``check=True``, pass PX4's force-arm magic value in ``param2``.
+                Ignored when ``check=False``.
+            timeout: Seconds to wait for ``COMMAND_ACK`` when ``check=True``.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting when ``check=True``.
+
+        Returns:
+            ``None`` when ``check=False``, or the accepted :class:`CommandAck` when ``check=True``.
+
+        Raises:
+            ValueError: ``gesture=True`` and ``check=True`` are both set, or ``timeout`` is invalid.
+            RuntimeError: ``check=True`` and the client isn't connected or closed while waiting.
+            CommandError: ``check=True`` and PX4 refused or failed the arm command.
+            TimeoutError: ``check=True`` and no ``COMMAND_ACK`` arrived within ``timeout``.
         """
+        if check:
+            if gesture:
+                raise ValueError("arm(check=True) cannot be combined with gesture=True")
+            with self._lock:
+                was_gesture = self._arm_gesture
+                self._want_arm = False
+                self._arm_gesture = False
+                self._mission_arm_pending = False
+                if was_gesture:
+                    self._set_rc_locked(**_NEUTRAL_RC)
+            return self.send_command(
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                1.0,
+                _FORCE_ARM_MAGIC if force else 0.0,
+                timeout=timeout,
+                sim=sim,
+                check=True,
+            )
         self._arm_since = time.monotonic()  # the settle window starts now
         self._want_arm = True
         self._arm_gesture = gesture
+        self._mission_arm_pending = False
         if gesture and self._rc is None:
             self.set_rc(**_NEUTRAL_RC)  # PX4 needs a live manual-control source before a gesture can arm
+        return None
+
+    def try_arm(
+        self,
+        *,
+        force: bool = False,
+        timeout: float = 5.0,
+        sim: Sim | None = None,
+    ) -> CommandAck:
+        """Send one arm command and return PX4's ``COMMAND_ACK`` without raising on refusal.
+
+        Clears any pending background arm request before sending so a deliberate preflight refusal
+        check isn't retried by the pump. Inspect ``ack.accepted``, ``ack.result``,
+        ``ack.result_name``, and ``ack.status_texts`` to verify why PX4 accepted or rejected arming.
+
+        Args:
+            force: When ``True``, pass PX4's force-arm magic value in ``param2``.
+            timeout: Seconds to wait for ``COMMAND_ACK`` (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            The :class:`CommandAck` from PX4, carrying any recent ``STATUSTEXT`` messages.
+
+        Raises:
+            ValueError: ``timeout`` isn't a finite positive number.
+            RuntimeError: The client isn't connected or closed while waiting.
+            TimeoutError: No ``COMMAND_ACK`` arrived within ``timeout``.
+        """
+        with self._lock:
+            was_gesture = self._arm_gesture
+            self._want_arm = False
+            self._arm_gesture = False
+            self._mission_arm_pending = False
+            if was_gesture:
+                self._set_rc_locked(**_NEUTRAL_RC)
+        return self.send_command(
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            1.0,
+            _FORCE_ARM_MAGIC if force else 0.0,
+            timeout=timeout,
+            sim=sim,
+            check=False,
+        )
+
+    def terminate(self, timeout: float = 5.0, *, sim: Sim | None = None) -> CommandAck:
+        """Trigger flight termination via ``MAV_CMD_DO_FLIGHTTERMINATION`` and verify ``COMMAND_ACK``.
+
+        Drops any pending mode, arm, mission-start, mission-protocol transfer, or conflicting
+        synchronous command waiter before sending ``MAV_CMD_DO_FLIGHTTERMINATION`` with
+        ``param1=1.0`` so no background or concurrent retry can re-arm or override termination.
+
+        Args:
+            timeout: Seconds to wait for ``COMMAND_ACK`` (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            The accepted :class:`CommandAck` from PX4.
+
+        Raises:
+            ValueError: ``timeout`` isn't a finite positive number.
+            RuntimeError: The client isn't connected or closed while waiting.
+            CommandError: PX4 refused or failed flight termination (for example while disarmed).
+            TimeoutError: No ``COMMAND_ACK`` arrived within ``timeout``.
+        """
+        self.cancel_mode()
+        self.cancel_transfer()
+        with self._lock:
+            for waiter in self._cmd_waiters:
+                waiter.cancelled = True
+            self._cmd_waiters.clear()
+        self._notify_wake()
+        self._target = None
+        return self.send_command(
+            mavutil.mavlink.MAV_CMD_DO_FLIGHTTERMINATION,
+            1.0,
+            timeout=timeout,
+            sim=sim,
+            check=True,
+        )
+
+    def _send_command_long(
+        self,
+        command: int,
+        *params: float,
+        timeout: float = 5.0,
+        sim: Sim | None = None,
+        check: bool = True,
+        on_initial_send: Callable[[], None] | None = None,
+    ) -> CommandAck:
+        """Send one ``COMMAND_LONG`` and wait for PX4's final ``COMMAND_ACK``."""
+        if isinstance(command, bool) or not isinstance(command, int) or not (0 <= command <= 65535):
+            raise ValueError(f"command must be an integer in 0..65535, got {command!r}")
+        if len(params) > 7:
+            raise ValueError(f"COMMAND_LONG accepts at most 7 parameters, got {len(params)}")
+        wire_params: list[float] = []
+        for idx, val in enumerate(params):
+            wire_params.append(_check_wire_float32(val, f"param{idx + 1}", allow_nan=True))
+        wire_params.extend([0.0] * (7 - len(wire_params)))
+        timeout_s = _check_timeout(timeout, "timeout")
+        fallback_wall = time.monotonic()
+
+        def _send_wire(confirmation: int) -> None:
+            self._mav.mav.command_long_send(self._sysid, self._compid, command, confirmation, *wire_params)
+
+        with self._lock:
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None
+            if pump_alive and not self._thread.is_alive():
+                raise RuntimeError("OffboardClient pump stopped")
+            if any(w.command == command and not w.cancelled for w in self._cmd_waiters):
+                raise RuntimeError(f"another synchronous MAVLink command {command} is already in progress")
+            session_id = self._session_id
+            pending = _PendingCommand(
+                command=command,
+                send_fn=_send_wire,
+                on_initial_send=on_initial_send,
+                armed=not pump_alive,
+                session_id=session_id,
+            )
+            self._cmd_waiters.append(pending)
+            if not pump_alive:
+                try:
+                    pending.sent_wall = time.monotonic()
+                    if on_initial_send is not None:
+                        on_initial_send()
+                    _send_wire(0)
+                    pending.attempts = 1
+                except BaseException:
+                    self._cmd_waiters.remove(pending)
+                    raise
+        last_sent: float | None = None
+
+        def _retry_send(now: float) -> None:
+            nonlocal last_sent
+            with self._lock:
+                if (
+                    pending.ack is not None
+                    or pending.cancelled
+                    or pending.in_progress
+                    or not pending.armed
+                    or self._session_id != session_id
+                    or self._mav is None
+                    or self._sysid is None
+                    or self._compid is None
+                ):
+                    return
+                if last_sent is None:
+                    last_sent = now
+                    return
+                if now - last_sent < _CMD_RETRY_S:
+                    return
+                confirmation = min(pending.attempts, 255)
+                pending.send_fn(confirmation)
+                pending.attempts += 1
+                last_sent = now
+
+        try:
+            self._wait(
+                lambda: pending.ack is not None or pending.cancelled,
+                timeout=timeout_s,
+                sim=sim,
+                on_tick=_retry_send,
+                timeout_message=lambda: (
+                    f"no COMMAND_ACK for MAVLink command {command} within {timeout_s}s"
+                    f"{_format_status_suffix(self.status_texts(since=pending.sent_wall or fallback_wall))}"
+                ),
+            )
+        finally:
+            with self._lock:
+                if pending in self._cmd_waiters:
+                    self._cmd_waiters.remove(pending)
+                raw_ack = pending.ack
+                cancelled = pending.cancelled
+                since_wall = pending.sent_wall or fallback_wall
+        if cancelled and raw_ack is None:
+            raise RuntimeError(f"MAVLink command {command} cancelled before COMMAND_ACK")
+        assert raw_ack is not None
+        statuses = tuple(self.status_texts(since=since_wall))
+        ack = replace(raw_ack, status_texts=statuses)
+        with self._lock:
+            if self._last_cmd_acks.get(command) is raw_ack:
+                self._last_cmd_acks[command] = ack
+        if check and not ack.accepted:
+            raise CommandError(
+                f"MAVLink command {command} rejected with {ack.result_name} (result={ack.result})"
+                f"{_format_status_suffix(statuses)}",
+                ack=ack,
+            )
+        return ack
+
+    def send_command(
+        self,
+        command: int,
+        *params: float,
+        timeout: float = 5.0,
+        sim: Sim | None = None,
+        check: bool = True,
+    ) -> CommandAck:
+        """Send a ``COMMAND_LONG`` and wait for PX4's final ``COMMAND_ACK``.
+
+        Drains queued messages on the pump thread before arming the waiter and sending the command,
+        stops retransmitting once ``MAV_RESULT_IN_PROGRESS`` arrives while continuing to wait for a
+        final result, retransmits with incrementing ``confirmation`` every 1 s while unacknowledged,
+        and attaches ``STATUSTEXT`` messages received since the send to the returned
+        :class:`CommandAck`. Because MAVLink ``COMMAND_ACK`` carries only the command identifier and
+        no request token, concurrent synchronous calls for the same ``command`` fail with
+        :class:`RuntimeError`; also avoid overlapping an unacknowledged fire-and-forget command with
+        the same ``command`` identifier under link delay or lockstep.
+
+        Args:
+            command: MAVLink ``MAV_CMD`` integer (``0..65535``).
+            *params: Up to seven float parameters (``param1`` through ``param7``); omitted trailing
+                parameters default to ``0.0``.
+            timeout: Seconds to wait for ``COMMAND_ACK`` (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+            check: When ``True``, raise :class:`CommandError` if ``ack.accepted`` is ``False``.
+
+        Returns:
+            The final :class:`CommandAck` from PX4, with recent ``status_texts`` attached.
+
+        Raises:
+            ValueError: ``command``, ``params``, or ``timeout`` is invalid.
+            RuntimeError: The client isn't connected, another call for ``command`` is active, or
+                another call cancelled or closed the client while waiting.
+            CommandError: ``check=True`` and PX4 refused or failed the command.
+            TimeoutError: No final ``COMMAND_ACK`` arrived within ``timeout``.
+        """
+        return self._send_command_long(command, *params, timeout=timeout, sim=sim, check=check)
+
+    def last_command_ack(self, command: int) -> CommandAck | None:
+        """Return the most recent final ``COMMAND_ACK`` received for ``command``, or ``None``.
+
+        Args:
+            command: MAVLink ``MAV_CMD`` integer to look up.
+
+        Returns:
+            The most recent cached :class:`CommandAck` for ``command``, or ``None`` if none arrived.
+        """
+        with self._lock:
+            return self._last_cmd_acks.get(command)
+
+    def status_texts(self, since: float | None = None) -> list[StatusText]:
+        """Return buffered ``STATUSTEXT`` messages received from PX4 in arrival order.
+
+        Args:
+            since: Optional monotonic host timestamp (for example from ``time.monotonic()`` or an
+                earlier :attr:`StatusText.timestamp`). When given, returns entries with
+                ``entry.timestamp >= since``.
+
+        Returns:
+            A list of :class:`StatusText` messages.
+        """
+        with self._lock:
+            if self._status_chunks:
+                self._flush_status_chunks_locked(time.monotonic())
+            if since is None:
+                return list(self._status_texts)
+            return [entry for entry in self._status_texts if entry.timestamp >= since]
+
+    def wait_status_text(
+        self,
+        pattern: str | re.Pattern[str],
+        timeout: float = 5.0,
+        *,
+        since: float | None = None,
+        sim: Sim | None = None,
+    ) -> StatusText:
+        """Wait for a buffered or incoming ``STATUSTEXT`` whose text matches ``pattern``.
+
+        Args:
+            pattern: Regular expression string or compiled pattern matched with ``re.search``.
+            timeout: Seconds to wait (sim time if attached to a :class:`nexus_uav.Sim`,
+                else wall time).
+            since: Optional monotonic timestamp lower bound; pass ``time.monotonic()`` captured
+                before an action to ignore older buffered messages. ``None`` checks the entire
+                current buffer and incoming messages.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            The first matching :class:`StatusText`.
+
+        Raises:
+            TypeError: ``pattern`` isn't a string or compiled ``re.Pattern``.
+            ValueError: ``timeout`` isn't a finite positive number.
+            RuntimeError: The client isn't connected or closed while waiting.
+            TimeoutError: No matching ``STATUSTEXT`` arrived within ``timeout``.
+        """
+        if isinstance(pattern, str):
+            regex = re.compile(pattern)
+        elif isinstance(pattern, re.Pattern):
+            regex = pattern
+        else:
+            raise TypeError(f"pattern must be a str or re.Pattern, got {type(pattern).__name__}")
+        timeout_s = _check_timeout(timeout, "timeout")
+        matched: list[StatusText] = []
+
+        def found() -> bool:
+            for entry in self.status_texts(since=since):
+                if regex.search(entry.text):
+                    matched.append(entry)
+                    return True
+            return False
+
+        self._wait(
+            found,
+            timeout=timeout_s,
+            sim=sim,
+            timeout_message=lambda: (
+                f"no STATUSTEXT matching {regex.pattern!r} within {timeout_s}s"
+                f"{_format_status_suffix(self.status_texts(since=since))}"
+            ),
+        )
+        return matched[0]
 
     def disarm(self) -> bool:
         """Send a single disarm command, fire-and-forget and not verified.
 
+        Cancels any pending background or synchronous arm request before sending disarm so a
+        retry can't re-arm after disarm.
+
         Returns:
             ``True`` once ``MAV_CMD_COMPONENT_ARM_DISARM`` has gone out.
         """
-        self._want_arm = False  # drop any outstanding arm request, or the pump would undo this
-        self._arm_gesture = False  # … and a dropped request must not leave the pump gesturing
+        with self._lock:
+            was_gesture = self._arm_gesture
+            self._want_arm = False  # drop any outstanding arm request, or the pump would undo this
+            self._arm_gesture = False  # … and a dropped request must not leave the pump gesturing
+            self._mission_arm_pending = False
+            for waiter in self._cmd_waiters:
+                if waiter.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                    waiter.cancelled = True
+            if was_gesture:
+                self._set_rc_locked(**_NEUTRAL_RC)
+        self._notify_wake()
         self._cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0.0)
         return True
+
+    def _set_rc_locked(self, *, roll: float = 0.0, pitch: float = 0.0, throttle: float = 0.5, yaw: float = 0.0) -> None:
+        """Store a clamped ``MANUAL_CONTROL`` setpoint while holding ``self._lock``."""
+
+        def clamp(v, lo, hi):
+            return max(lo, min(hi, v))
+
+        x = int(clamp(pitch, -1.0, 1.0) * 1000)
+        y = int(clamp(roll, -1.0, 1.0) * 1000)
+        z = int(clamp(throttle, 0.0, 1.0) * 1000)
+        r = int(clamp(yaw, -1.0, 1.0) * 1000)
+        self._rc = (x, y, z, r)
 
     def set_rc(self, *, roll: float = 0.0, pitch: float = 0.0, throttle: float = 0.5, yaw: float = 0.0) -> None:
         """Set the streamed MANUAL_CONTROL setpoint. roll/pitch/yaw in [-1,1]; throttle in [0,1].
@@ -924,19 +2065,13 @@ class OffboardClient:
             throttle: Throttle stick, clamped to [0, 1]; 0.5 is mid-stick.
             yaw: Yaw stick, clamped to [-1, 1].
         """
-
-        def clamp(v, lo, hi):
-            return max(lo, min(hi, v))
-
-        x = int(clamp(pitch, -1.0, 1.0) * 1000)
-        y = int(clamp(roll, -1.0, 1.0) * 1000)
-        z = int(clamp(throttle, 0.0, 1.0) * 1000)
-        r = int(clamp(yaw, -1.0, 1.0) * 1000)
-        self._rc = (x, y, z, r)
+        with self._lock:
+            self._set_rc_locked(roll=roll, pitch=pitch, throttle=throttle, yaw=yaw)
 
     def stop_rc(self) -> None:
         """Stop streaming the MANUAL_CONTROL setpoint; the pump goes quiet until ``set_rc``."""
-        self._rc = None
+        with self._lock:
+            self._rc = None
 
     def set_body_rates(
         self,
@@ -988,37 +2123,291 @@ class OffboardClient:
         with self._lock:
             self._body_rates = None
 
-    def param_set(self, name: str, value: float) -> None:
-        """Set a REAL32 PX4 parameter: a fire-and-forget ``PARAM_SET`` that awaits no acknowledgement.
+    def _wait_param_reply(
+        self,
+        *,
+        name: str | None,
+        raw_name: bytes,
+        param_index: int = -1,
+        send_fn: Callable[[], None] | None = None,
+        timeout: float,
+        sim: Sim | None = None,
+        label: str,
+    ) -> tuple[str, float | int, int]:
+        """Send a parameter read or write and wait for PX4's matching ``PARAM_VALUE`` reply."""
+        timeout_s = _check_timeout(timeout, "timeout")
+        with self._lock:
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None
+            if pump_alive and not self._thread.is_alive():
+                raise RuntimeError(f"OffboardClient pump stopped before {label}")
+            if any(
+                not w.cancelled
+                and (
+                    (name is not None and w.name == name)
+                    or (name is None and w.name is None and w.param_index == param_index)
+                )
+                for w in self._param_waiters
+            ):
+                raise RuntimeError(f"another operation for {label} is already in progress")
+            session_id = self._session_id
+            pending = _PendingParam(
+                name=name,
+                raw_name=raw_name,
+                param_index=param_index,
+                send_fn=send_fn,
+                armed=not pump_alive,
+                session_id=session_id,
+            )
+            self._param_waiters.append(pending)
+            last_sent: float | None = None
+            if not pump_alive:
+                try:
+                    if send_fn is not None:
+                        send_fn()
+                    else:
+                        self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, param_index)
+                except BaseException:
+                    self._param_waiters.remove(pending)
+                    raise
+
+        def retry(now: float) -> None:
+            nonlocal last_sent
+            with self._lock:
+                if (
+                    pending.reply is not None
+                    or pending.cancelled
+                    or not pending.armed
+                    or self._session_id != session_id
+                ):
+                    return
+                if last_sent is None:
+                    last_sent = now
+                    return
+                if now - last_sent >= _PARAM_RETRY_SIM_S:
+                    if self._mav is None or self._sysid is None or self._compid is None:
+                        return
+                    if send_fn is not None:
+                        send_fn()
+                    else:
+                        self._mav.mav.param_request_read_send(self._sysid, self._compid, raw_name, param_index)
+                    last_sent = now
+
+        try:
+            self._wait(
+                lambda: pending.reply is not None or pending.cancelled,
+                timeout=timeout_s,
+                sim=sim,
+                on_tick=retry,
+                timeout_message=lambda: f"no PX4 reply for {label} within {timeout_s}s",
+            )
+        finally:
+            with self._lock:
+                if pending in self._param_waiters:
+                    self._param_waiters.remove(pending)
+                reply = pending.reply
+                cancelled = pending.cancelled
+                session_closed = self._session_id != session_id or self._mav is None
+        if cancelled and reply is None:
+            if session_closed:
+                raise RuntimeError(f"OffboardClient closed while waiting for {label}")
+            raise RuntimeError(f"{label} was superseded by a newer write")
+        assert reply is not None
+        pid, raw4, param_value, param_type = reply
+        return pid, _decode_param_reply(pid, raw4, param_value, param_type), param_type
+
+    def _supersede_param_writes_locked(self, name: str) -> bool:
+        """Advance ``name``'s write generation and cancel any active verified write waiter for it."""
+        self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
+        self._verified_params.pop(name, None)
+        cancelled = False
+        for waiter in self._param_waiters:
+            if waiter.name == name and waiter.send_fn is not None and not waiter.cancelled:
+                waiter.cancelled = True
+                cancelled = True
+        return cancelled
+
+    def param_set(
+        self,
+        name: str,
+        value: float,
+        *,
+        verify: bool = False,
+        timeout: float = 5.0,
+        sim: Sim | None = None,
+        tol: float = 1e-4,
+    ) -> float | None:
+        """Set a REAL32 PX4 parameter, optionally waiting for PX4's ``PARAM_VALUE`` confirmation.
 
         Float-only on purpose: an integer parameter doesn't ride the wire as a float, so it gets
         its own verb rather than a type argument this one can't honour; see :meth:`param_set_int`.
 
+        With the default ``verify=False``, this sends one fire-and-forget ``PARAM_SET`` and returns
+        ``None``. With ``verify=True``, this waits for PX4's echoed ``PARAM_VALUE`` and raises
+        :class:`RuntimeError` if PX4 rejected, clamped, or type-mismatched the write, or
+        :class:`TimeoutError` if PX4 never replied (for example on an unknown parameter name).
+
         Args:
             name: Parameter name, for example ``"MIS_TAKEOFF_ALT"``.
-            value: New value, sent as a float.
+            value: New value, sent as a 32-bit float.
+            verify: When ``True``, wait for ``PARAM_VALUE`` and verify PX4 stored ``value``.
+                Defaults to ``False``.
+            timeout: Seconds to wait when ``verify=True``.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting when ``verify=True``.
+            tol: Absolute float tolerance for verifying the returned 32-bit float value.
+
+        Returns:
+            ``None`` when ``verify=False``, or the confirmed ``float`` value when ``verify=True``.
+
+        Raises:
+            ValueError: ``verify=True`` and ``name``, ``value``, ``timeout``, or ``tol`` is invalid.
+            RuntimeError: ``verify=True`` and the client isn't connected, or PX4 rejected or altered
+                the parameter write.
+            TimeoutError: ``verify=True`` and no ``PARAM_VALUE`` arrived within ``timeout``.
         """
-        with self._lock:
+        if not verify:
+            with self._lock:
+                cancelled = self._supersede_param_writes_locked(name)
+                self._mav.mav.param_set_send(
+                    self._sysid, self._compid, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+                )
+            if cancelled:
+                self._notify_wake()
+            return None
+
+        raw_name = _validate_param_name(name)
+        timeout_s = _check_timeout(timeout, "timeout")
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+            raise ValueError(f"parameter value for {name!r} must be a finite number, got {value!r}")
+        value_f = float(value)
+        if not math.isfinite(value_f) or abs(value_f) > _FLOAT32_MAX:
+            raise ValueError(f"parameter value for {name!r} must be a finite 32-bit float, got {value!r}")
+        if isinstance(tol, (bool, np.bool_)) or not isinstance(tol, numbers.Real) or not math.isfinite(tol) or tol < 0:
+            raise ValueError(f"tol must be a finite non-negative number, got {tol!r}")
+        wire_val = struct.unpack("<f", struct.pack("<f", value_f))[0]
+        sent_wall = time.monotonic()
+        write_gen = [0]
+
+        def _send() -> None:
+            if write_gen[0] == 0:
+                self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
+                write_gen[0] = self._param_write_gen[name]
+                self._verified_params.pop(name, None)
+            elif self._param_write_gen.get(name) != write_gen[0]:
+                return
             self._mav.mav.param_set_send(
-                self._sysid, self._compid, name.encode(), float(value), mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+                self._sysid, self._compid, raw_name, wire_val, mavutil.mavlink.MAV_PARAM_TYPE_REAL32
             )
 
-    def param_set_int(self, name: str, value: int) -> None:
-        """Set an INT32 PX4 parameter: a fire-and-forget ``PARAM_SET`` that awaits no acknowledgement.
+        _, got, param_type = self._wait_param_reply(
+            name=name,
+            raw_name=raw_name,
+            send_fn=_send,
+            timeout=timeout_s,
+            sim=sim,
+            label=f"parameter write {name!r}",
+        )
+        if (
+            param_type not in _PARAM_FLOAT_TYPES
+            or not isinstance(got, float)
+            or not math.isclose(got, wire_val, rel_tol=0.0, abs_tol=float(tol))
+        ):
+            raise RuntimeError(
+                f"PX4 rejected parameter write {name!r}: requested {wire_val!r}, "
+                f"got {got!r} (type {param_type}){_format_status_suffix(self.status_texts(since=sent_wall))}"
+            )
+        with self._lock:
+            if self._param_write_gen.get(name) == write_gen[0]:
+                self._verified_params[name] = got
+        return got
+
+    def param_set_int(
+        self,
+        name: str,
+        value: int,
+        *,
+        verify: bool = False,
+        timeout: float = 5.0,
+        sim: Sim | None = None,
+    ) -> int | None:
+        """Set an INT32 PX4 parameter, optionally waiting for PX4's ``PARAM_VALUE`` confirmation.
 
         PARAM_SET carries every value in one float field, and PX4 reads an integer parameter out of
         that field's **bits** rather than its numeric value. So this reinterprets the int rather than
         casting it: sending ``float(1)`` would have PX4 read 1065353216.
 
+        With the default ``verify=False``, this sends one fire-and-forget ``PARAM_SET`` and returns
+        ``None``. With ``verify=True``, this waits for PX4's echoed ``PARAM_VALUE`` and raises
+        :class:`RuntimeError` if PX4 rejected or type-mismatched the write.
+
         Args:
             name: Parameter name, for example ``"COM_RC_IN_MODE"``.
             value: New value, sent as the INT32 bit pattern of the float field.
+            verify: When ``True``, wait for ``PARAM_VALUE`` and verify PX4 stored ``value``.
+                Defaults to ``False``.
+            timeout: Seconds to wait when ``verify=True``.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting when ``verify=True``.
+
+        Returns:
+            ``None`` when ``verify=False``, or the confirmed ``int`` value when ``verify=True``.
+
+        Raises:
+            ValueError: ``verify=True`` and ``name``, ``value``, or ``timeout`` is invalid.
+            RuntimeError: ``verify=True`` and the client isn't connected, or PX4 rejected or altered
+                the parameter write.
+            TimeoutError: ``verify=True`` and no ``PARAM_VALUE`` arrived within ``timeout``.
         """
-        bits = struct.unpack("<f", struct.pack("<i", int(value)))[0]
-        with self._lock:
+        if not verify:
+            bits = struct.unpack("<f", struct.pack("<i", int(value)))[0]
+            with self._lock:
+                cancelled = self._supersede_param_writes_locked(name)
+                self._mav.mav.param_set_send(
+                    self._sysid, self._compid, name.encode(), bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
+                )
+            if cancelled:
+                self._notify_wake()
+            return None
+
+        raw_name = _validate_param_name(name)
+        timeout_s = _check_timeout(timeout, "timeout")
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
+            raise ValueError(f"integer parameter value for {name!r} must be an int, got {value!r}")
+        value_i = int(value)
+        if not (_INT32_MIN <= value_i <= _INT32_MAX):
+            raise ValueError(f"integer parameter value for {name!r} out of INT32 range: {value_i}")
+        bits = struct.unpack("<f", struct.pack("<i", value_i))[0]
+        sent_wall = time.monotonic()
+        write_gen = [0]
+
+        def _send() -> None:
+            if write_gen[0] == 0:
+                self._param_write_gen[name] = self._param_write_gen.get(name, 0) + 1
+                write_gen[0] = self._param_write_gen[name]
+                self._verified_params.pop(name, None)
+            elif self._param_write_gen.get(name) != write_gen[0]:
+                return
             self._mav.mav.param_set_send(
-                self._sysid, self._compid, name.encode(), bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
+                self._sysid, self._compid, raw_name, bits, mavutil.mavlink.MAV_PARAM_TYPE_INT32
             )
+
+        _, got, param_type = self._wait_param_reply(
+            name=name,
+            raw_name=raw_name,
+            send_fn=_send,
+            timeout=timeout_s,
+            sim=sim,
+            label=f"parameter write {name!r}",
+        )
+        if param_type not in _PARAM_INT_FORMATS or not isinstance(got, int) or got != value_i:
+            raise RuntimeError(
+                f"PX4 rejected parameter write {name!r}: requested {value_i!r}, "
+                f"got {got!r} (type {param_type}){_format_status_suffix(self.status_texts(since=sent_wall))}"
+            )
+        with self._lock:
+            if self._param_write_gen.get(name) == write_gen[0]:
+                self._verified_params[name] = got
+        return got
 
     def param_get(self, name: str, *, sim: Sim | None = None, timeout: float = 5.0) -> float | int:
         """Read a PX4 parameter by name, stepping ``sim`` until a fresh ``PARAM_VALUE`` arrives.
@@ -1045,9 +2434,7 @@ class OffboardClient:
                 parameter-error reply.
             RunError: The run lost a peer while stepping.
         """
-        if not isinstance(name, str) or not (0 < len(name) <= 16) or "\x00" in name or not name.isascii():
-            raise ValueError(f"parameter name must be 1..16 plain 7-bit characters, got {name!r}")
-        raw_name = name.encode("ascii")
+        raw_name = _validate_param_name(name)
         timeout_s = _check_timeout(timeout, "timeout")
         with self._lock:
             target_sim = sim if sim is not None else self._sim
@@ -1059,8 +2446,11 @@ class OffboardClient:
                 raise RuntimeError("OffboardClient is not connected to PX4")
             if self._thread is not None and not self._thread.is_alive():
                 raise RuntimeError(f"OffboardClient pump stopped before reading parameter {name!r}")
+            if any(not w.cancelled and w.name == name for w in self._param_waiters):
+                raise RuntimeError(f"another operation for parameter {name!r} is already in progress")
             pump_alive = self._thread is not None
-            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive)
+            session_id = self._session_id
+            pending = _PendingParam(name=name, raw_name=raw_name, armed=not pump_alive, session_id=session_id)
             last_sent: float | None = None if pump_alive else start_sim
             self._param_waiters.append(pending)
             if not pump_alive:
@@ -1077,7 +2467,9 @@ class OffboardClient:
                 if pending.reply is not None:
                     return True
                 if (
-                    self._mav is None
+                    pending.cancelled
+                    or self._session_id != session_id
+                    or self._mav is None
                     or self._sysid is None
                     or self._compid is None
                     or (pump_alive and (self._thread is None or not self._thread.is_alive()))
@@ -1104,13 +2496,8 @@ class OffboardClient:
                     self._param_waiters.remove(pending)
                 reply = pending.reply
         assert reply is not None
-        raw4, param_value, param_type = reply
-        fmt = _PARAM_INT_FORMATS.get(param_type)
-        if fmt is not None and raw4 is not None:
-            return int(struct.unpack_from(fmt, raw4, 0)[0])
-        if param_type in _PARAM_FLOAT_TYPES:
-            return float(param_value)
-        raise ValueError(f"unsupported MAVLink parameter type {param_type!r} for {name!r}")
+        pid, raw4, param_value, param_type = reply
+        return _decode_param_reply(pid, raw4, param_value, param_type)
 
     def takeoff(self, alt_m: float) -> None:
         """Set the takeoff altitude, request Takeoff mode, then request arming. Returns at once.
@@ -1134,7 +2521,109 @@ class OffboardClient:
         self._want_restart = False  # a landing replaces any mission start still waiting on PX4
         self.set_mode("Land")
 
-    # ---- the mission: a QGroundControl .plan, uploaded and flown in Mission mode ----
+    # ---- shared MAVLink mission protocol: missions, geofences, and rally points ----
+    def cancel_transfer(self) -> None:
+        """Cancel any active mission, geofence, or rally transfer and wake synchronous waiters."""
+        with self._lock:
+            if self._active_transfer is not None and self._active_transfer.active:
+                self._active_transfer.active = False
+                self._active_transfer.cancelled = True
+        self._notify_wake()
+
+    def _begin_transfer(
+        self,
+        mission_type: int,
+        items: tuple[MissionItem, ...],
+        *,
+        clear: bool = False,
+        synchronous: bool = False,
+    ) -> _MissionTransfer:
+        """Lodge one mission, geofence, or rally transfer in the shared protocol state machine."""
+        with self._lock:
+            current = self._active_transfer
+            if current is not None and current.active:
+                if synchronous or current.synchronous or current.mission_type != mission_type:
+                    raise RuntimeError("another MAVLink mission-protocol transfer is already in progress")
+                current.active = False
+            pump_alive = self._thread is not None
+            transfer = _MissionTransfer(
+                mission_type=mission_type,
+                items=items,
+                clear=clear,
+                synchronous=synchronous,
+                require_open=synchronous or (mission_type in self._opened_mission_types),
+                armed=not (synchronous and pump_alive),
+                active=True,
+                session_id=self._session_id,
+            )
+            self._transfers[mission_type] = transfer
+            self._active_transfer = transfer
+            return transfer
+
+    def _wait_transfer(
+        self,
+        transfer: _MissionTransfer,
+        *,
+        label: str,
+        timeout: float,
+        sim: Sim | None,
+    ) -> int:
+        """Drive a lodged synchronous ``_MissionTransfer`` to ``MISSION_ACK`` on the wait clock."""
+        timeout_s = _check_timeout(timeout, "timeout")
+        sent_wall = time.monotonic()
+        with self._lock:
+            if self._mav is None or self._sysid is None or self._compid is None:
+                transfer.active = False
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None
+            if pump_alive and not self._thread.is_alive():
+                transfer.active = False
+                raise RuntimeError("OffboardClient pump stopped")
+            if not pump_alive:
+                self._send_transfer_open_locked(transfer)
+
+        def _retry_transfer(now: float) -> None:
+            with self._lock:
+                self._maybe_retry_transfer_locked(transfer, now)
+
+        try:
+            self._wait(
+                lambda: transfer.ack is not None or transfer.cancelled,
+                timeout=timeout_s,
+                sim=sim,
+                on_tick=_retry_transfer,
+                timeout_message=lambda: (
+                    f"no MISSION_ACK for {label} within {timeout_s}s"
+                    f"{_format_status_suffix(self.status_texts(since=sent_wall))}"
+                ),
+            )
+        finally:
+            with self._lock:
+                transfer.active = False
+                ack = transfer.ack
+                cancelled = transfer.cancelled
+        if cancelled and ack is None:
+            raise RuntimeError(f"{label} was cancelled before MISSION_ACK")
+        assert ack is not None
+        if ack != mavutil.mavlink.MAV_MISSION_ACCEPTED:
+            raise RuntimeError(
+                f"PX4 rejected {label} with {_mission_result_name(ack)} (type={ack})"
+                f"{_format_status_suffix(self.status_texts(since=sent_wall))}"
+            )
+        return ack
+
+    def _transfer_for(self, mission_type: int) -> _MissionTransfer | None:
+        return self._transfers.get(mission_type)
+
+    def _cancel_mc_waiters_locked(self) -> bool:
+        """Cancel any pending ``MISSION_SET_CURRENT`` waiters while holding ``self._lock``."""
+        cancelled = False
+        for waiter in self._mc_waiters:
+            if not waiter.cancelled:
+                waiter.cancelled = True
+                cancelled = True
+        return cancelled
+
     def upload_mission(self, plan: Plan | Sequence[MissionItem] | str | os.PathLike) -> None:
         """Upload a mission to PX4. Returns at once; wait for it with :meth:`mission_uploaded`.
 
@@ -1153,12 +2642,15 @@ class OffboardClient:
         """
         if isinstance(plan, (str, os.PathLike)):
             plan = read_plan(plan)
-        self._mission_items = tuple(plan.items if isinstance(plan, Plan) else plan)
-        self._mission_ack = None
-        self._reached = -1
-        self._mission_current = 0
-        self._want_upload = True
-        self._want_restart = False  # a new mission replaces any start still waiting on PX4
+        items = tuple(plan.items if isinstance(plan, Plan) else plan)
+        self._begin_transfer(mavutil.mavlink.MAV_MISSION_TYPE_MISSION, items)
+        with self._lock:
+            cancelled = self._cancel_mc_waiters_locked()
+            self._reached = -1
+            self._mission_current = 0
+            self._want_restart = False  # a new mission replaces any start still waiting on PX4
+        if cancelled:
+            self._notify_wake()
 
     def mission_uploaded(self) -> bool:
         """Report whether PX4 has accepted the uploaded mission.
@@ -1168,16 +2660,18 @@ class OffboardClient:
             is in flight, and also when PX4 **rejected** the mission; check :meth:`mission_ack`
             to tell a "not yet" from a "refused" answer.
         """
-        return self._mission_ack == mavutil.mavlink.MAV_MISSION_ACCEPTED
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        return transfer is not None and transfer.ack == mavutil.mavlink.MAV_MISSION_ACCEPTED
 
     def mission_ack(self) -> int | None:
-        """Report PX4's ``MISSION_ACK`` result code.
+        """Report PX4's ``MISSION_ACK`` result code for the flight mission.
 
         Returns:
             The MAV_MISSION_RESULT value, where ``0`` = accepted, or ``None`` if PX4 hasn't
             acknowledged an upload yet.
         """
-        return self._mission_ack
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        return None if transfer is None else transfer.ack
 
     def mission_count(self) -> int:
         """Report how many items are in the uploaded mission.
@@ -1185,7 +2679,8 @@ class OffboardClient:
         Returns:
             The item count, or ``0`` before any upload.
         """
-        return len(self._mission_items)
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        return 0 if transfer is None else len(transfer.items)
 
     def mission_reached(self) -> int:
         """Report the highest mission item PX4 says it has reached.
@@ -1204,6 +2699,109 @@ class OffboardClient:
         """
         return self._mission_current
 
+    def set_current_mission_item(self, seq: int, timeout: float = 5.0, *, sim: Sim | None = None) -> int:
+        """Set PX4's current mission item via ``MISSION_SET_CURRENT`` and wait for ``MISSION_CURRENT``.
+
+        Clears any pending mission-start restart request so the pump doesn't override ``seq`` back
+        to ``0``. Waits for a fresh ``MISSION_CURRENT`` reporting ``seq`` so a stale cached sequence
+        never returns falsely.
+
+        Args:
+            seq: Zero-based mission item index (``0..65535``).
+            timeout: Seconds to wait for confirmation (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            The confirmed mission sequence index ``seq``.
+
+        Raises:
+            ValueError: ``seq`` or ``timeout`` is invalid.
+            RuntimeError: The client isn't connected or closed while waiting.
+            TimeoutError: No fresh ``MISSION_CURRENT`` matching ``seq`` arrived within ``timeout``.
+        """
+        if isinstance(seq, bool) or not isinstance(seq, int) or not (0 <= seq <= 65535):
+            raise ValueError(f"seq must be an integer in 0..65535, got {seq!r}")
+        timeout_s = _check_timeout(timeout, "timeout")
+        sent_wall = time.monotonic()
+        with self._lock:
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None
+            if pump_alive and not self._thread.is_alive():
+                raise RuntimeError("OffboardClient pump stopped")
+            # If start_mission() has a pending arm or restart, cancel both so the pump never arms
+            # on the earlier sequence while selection runs or after it times out.
+            if self._want_restart or self._mission_arm_pending:
+                was_gesture = self._arm_gesture
+                self._want_restart = False
+                self._mission_arm_pending = False
+                self._want_arm = False
+                self._arm_gesture = False
+                if was_gesture:
+                    self._set_rc_locked(**_NEUTRAL_RC)
+            session_id = self._session_id
+            pending = _PendingMissionCurrent(seq=seq, armed=not pump_alive, session_id=session_id)
+            self._mc_waiters.append(pending)
+            if not pump_alive:
+                try:
+                    self._mav.mav.mission_set_current_send(self._sysid, self._compid, seq)
+                except BaseException:
+                    self._mc_waiters.remove(pending)
+                    raise
+        last_sent: float | None = None
+
+        def _retry(now: float) -> None:
+            nonlocal last_sent
+            with self._lock:
+                if (
+                    pending.confirmed
+                    or pending.cancelled
+                    or not pending.armed
+                    or self._session_id != session_id
+                    or self._mav is None
+                    or self._sysid is None
+                    or self._compid is None
+                ):
+                    return
+                if last_sent is None:
+                    last_sent = now
+                    return
+                if now - last_sent < _MISSION_SET_CURRENT_RETRY_S:
+                    return
+                self._mav.mav.mission_set_current_send(self._sysid, self._compid, seq)
+                last_sent = now
+
+        def _confirmed() -> bool:
+            with self._lock:
+                return pending.confirmed or pending.cancelled
+
+        try:
+            self._wait(
+                _confirmed,
+                timeout=timeout_s,
+                sim=sim,
+                on_tick=_retry,
+                timeout_message=lambda: (
+                    f"no MISSION_CURRENT confirmation for seq {seq} within {timeout_s}s "
+                    f"(last current={self._mission_current})"
+                    f"{_format_status_suffix(self.status_texts(since=sent_wall))}"
+                ),
+            )
+        finally:
+            with self._lock:
+                if pending in self._mc_waiters:
+                    self._mc_waiters.remove(pending)
+                confirmed = pending.confirmed
+                cancelled = pending.cancelled
+                session_closed = self._session_id != session_id or self._mav is None
+        if cancelled and not confirmed:
+            if session_closed:
+                raise RuntimeError("OffboardClient closed while waiting for MISSION_CURRENT")
+            raise RuntimeError(f"MISSION_SET_CURRENT for seq {seq} was superseded")
+        return seq
+
     def mission_complete(self) -> bool:
         """Report whether the vehicle has reached the mission's last **waypoint**.
 
@@ -1216,8 +2814,614 @@ class OffboardClient:
             ``True`` once the vehicle has reached the final waypoint; ``False`` with no uploaded
             mission, or one that carries no waypoint at all.
         """
-        last_wp = [it.seq for it in self._mission_items if it.command == NAV_WAYPOINT]
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
+        if transfer is None:
+            return False
+        last_wp = [it.seq for it in transfer.items if it.command == NAV_WAYPOINT]
         return bool(last_wp) and self._reached >= last_wp[-1]
+
+    def upload_geofence(
+        self,
+        items: Sequence[MissionItem],
+        *,
+        timeout: float = 10.0,
+        sim: Sim | None = None,
+    ) -> int:
+        """Upload geofence items to PX4 over ``MAV_MISSION_TYPE_FENCE`` and wait for ``MISSION_ACK``.
+
+        Re-sequences ``items`` from ``0`` so callers can concatenate polygons from
+        :func:`~nexus_uav.px4.geofence_polygon` and circles from
+        :func:`~nexus_uav.px4.geofence_circle` directly.
+
+        Args:
+            items: Geofence :class:`~nexus_uav.px4.MissionItem` entries to upload.
+            timeout: Seconds to wait for ``MISSION_ACK`` (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            ``MAV_MISSION_ACCEPTED`` (``0``).
+
+        Raises:
+            TypeError: An entry in ``items`` isn't a :class:`~nexus_uav.px4.MissionItem`.
+            ValueError: ``timeout`` isn't a finite positive number.
+            RuntimeError: The client isn't connected, another transfer is active, or PX4 rejected
+                the geofence.
+            TimeoutError: No ``MISSION_ACK`` arrived within ``timeout``.
+        """
+        timeout_s = _check_timeout(timeout, "timeout")
+        sequenced = _resequence(items)
+        transfer = self._begin_transfer(mavutil.mavlink.MAV_MISSION_TYPE_FENCE, sequenced, synchronous=True)
+        return self._wait_transfer(transfer, label="geofence upload", timeout=timeout_s, sim=sim)
+
+    def clear_geofence(self, *, timeout: float = 10.0, sim: Sim | None = None) -> int:
+        """Clear PX4's geofence via ``MISSION_CLEAR_ALL`` (``MAV_MISSION_TYPE_FENCE``).
+
+        Args:
+            timeout: Seconds to wait for ``MISSION_ACK``.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            ``MAV_MISSION_ACCEPTED`` (``0``).
+
+        Raises:
+            ValueError: ``timeout`` isn't a finite positive number.
+            RuntimeError: The client isn't connected, another transfer is active, or PX4 rejected
+                the clear command.
+            TimeoutError: No ``MISSION_ACK`` arrived within ``timeout``.
+        """
+        timeout_s = _check_timeout(timeout, "timeout")
+        transfer = self._begin_transfer(mavutil.mavlink.MAV_MISSION_TYPE_FENCE, (), clear=True, synchronous=True)
+        return self._wait_transfer(transfer, label="geofence clear", timeout=timeout_s, sim=sim)
+
+    def geofence_ack(self) -> int | None:
+        """Report PX4's last ``MISSION_ACK`` result code for the geofence, or ``None``."""
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_FENCE)
+        return None if transfer is None else transfer.ack
+
+    def geofence_count(self) -> int:
+        """Report how many items are in the most recent geofence upload, or ``0``."""
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_FENCE)
+        return 0 if transfer is None else len(transfer.items)
+
+    def upload_rally_points(
+        self,
+        points: Sequence[MissionItem | tuple[float, float, float]],
+        *,
+        timeout: float = 10.0,
+        sim: Sim | None = None,
+    ) -> int:
+        """Upload rally points to PX4 over ``MAV_MISSION_TYPE_RALLY`` and wait for ``MISSION_ACK``.
+
+        Each entry can be a :class:`~nexus_uav.px4.MissionItem` (for example from
+        :func:`~nexus_uav.px4.rally_point`) or a ``(lat, lon, alt_m)`` tuple in degrees and
+        relative altitude meters.
+
+        Args:
+            points: Rally point items or ``(lat, lon, alt_m)`` coordinate tuples.
+            timeout: Seconds to wait for ``MISSION_ACK`` (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            ``MAV_MISSION_ACCEPTED`` (``0``).
+
+        Raises:
+            TypeError: An entry isn't a :class:`~nexus_uav.px4.MissionItem` or a 3-tuple.
+            ValueError: Invalid coordinates or ``timeout``.
+            RuntimeError: The client isn't connected, another transfer is active, or PX4 rejected
+                the rally points.
+            TimeoutError: No ``MISSION_ACK`` arrived within ``timeout``.
+        """
+        timeout_s = _check_timeout(timeout, "timeout")
+        items: list[MissionItem] = []
+        for idx, pt in enumerate(points):
+            if isinstance(pt, MissionItem):
+                items.append(pt)
+            elif isinstance(pt, tuple) and len(pt) == 3:
+                items.append(rally_point(pt[0], pt[1], pt[2]))
+            else:
+                raise TypeError(f"rally point {idx} must be a MissionItem or (lat, lon, alt_m) tuple, got {pt!r}")
+        sequenced = _resequence(items)
+        transfer = self._begin_transfer(mavutil.mavlink.MAV_MISSION_TYPE_RALLY, sequenced, synchronous=True)
+        return self._wait_transfer(transfer, label="rally point upload", timeout=timeout_s, sim=sim)
+
+    def clear_rally_points(self, *, timeout: float = 10.0, sim: Sim | None = None) -> int:
+        """Clear PX4's rally points via ``MISSION_CLEAR_ALL`` (``MAV_MISSION_TYPE_RALLY``).
+
+        Args:
+            timeout: Seconds to wait for ``MISSION_ACK``.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            ``MAV_MISSION_ACCEPTED`` (``0``).
+
+        Raises:
+            ValueError: ``timeout`` isn't a finite positive number.
+            RuntimeError: The client isn't connected, another transfer is active, or PX4 rejected
+                the clear command.
+            TimeoutError: No ``MISSION_ACK`` arrived within ``timeout``.
+        """
+        timeout_s = _check_timeout(timeout, "timeout")
+        transfer = self._begin_transfer(mavutil.mavlink.MAV_MISSION_TYPE_RALLY, (), clear=True, synchronous=True)
+        return self._wait_transfer(transfer, label="rally point clear", timeout=timeout_s, sim=sim)
+
+    def rally_ack(self) -> int | None:
+        """Report PX4's last ``MISSION_ACK`` result code for rally points, or ``None``."""
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_RALLY)
+        return None if transfer is None else transfer.ack
+
+    def rally_count(self) -> int:
+        """Report how many items are in the most recent rally point upload, or ``0``."""
+        transfer = self._transfer_for(mavutil.mavlink.MAV_MISSION_TYPE_RALLY)
+        return 0 if transfer is None else len(transfer.items)
+
+    # ---- MAVLink shell (SERIAL_CONTROL) and autopilot reboot ----
+    def shell_command(
+        self,
+        command: str,
+        timeout: float = 5.0,
+        *,
+        sim: Sim | None = None,
+        echo: bool = True,
+    ) -> str:
+        """Run a command on PX4's MAVLink shell over ``SERIAL_CONTROL`` and return its output.
+
+        Synchronizes the shell session on first use and after an earlier timeout (closing the remote
+        shell on timeout so late output can't bleed into the next call), sends ``command`` in
+        70-byte ``SERIAL_CONTROL`` chunks to ``SERIAL_CONTROL_DEV_SHELL`` with
+        ``SERIAL_CONTROL_FLAG_RESPOND | SERIAL_CONTROL_FLAG_EXCLUSIVE | SERIAL_CONTROL_FLAG_MULTI``,
+        accumulates reply chunks until PX4 prints a shell prompt (``nsh>`` or ``pxh>``), and strips
+        the echoed command line and trailing prompt.
+
+        Args:
+            command: Shell command line to run, for example ``"ver all"`` or
+                ``"param show COM_DISARM_PRFLT"``.
+            timeout: Seconds to wait for the shell prompt (sim time if attached to a
+                :class:`nexus_uav.Sim`, else wall time).
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+            echo: Expect PX4's standard input echo before accepting a trailing prompt, preventing
+                startup prompts or late output from an earlier command from ending the call early.
+                Set ``False`` only for custom non-echoing shells. Defaults to ``True``.
+
+        Returns:
+            Captured command output text with terminal escape codes, echoed input, and trailing
+            prompt removed.
+
+        Raises:
+            TypeError: ``command`` isn't a string.
+            ValueError: ``command`` is empty or has null bytes, or ``timeout`` is invalid.
+            RuntimeError: The client isn't connected or closed while waiting.
+            TimeoutError: No shell prompt arrived within ``timeout`` (including when PX4 turns off
+                its MAVLink shell).
+        """
+        if not isinstance(command, str):
+            raise TypeError(f"command must be a str, got {type(command).__name__}")
+        if "\x00" in command:
+            raise ValueError("command must not contain NUL bytes")
+        clean_cmd = command.rstrip("\r\n")
+        if not clean_cmd.strip():
+            raise ValueError("command must not be empty")
+        timeout_s = _check_timeout(timeout, "timeout")
+        payload = (clean_cmd + "\n").encode("utf-8")
+        flags = (
+            mavutil.mavlink.SERIAL_CONTROL_FLAG_RESPOND
+            | mavutil.mavlink.SERIAL_CONTROL_FLAG_EXCLUSIVE
+            | mavutil.mavlink.SERIAL_CONTROL_FLAG_MULTI
+        )
+
+        sent_wall = time.monotonic()
+        with self._lock:
+            target_sim = sim if sim is not None else self._sim
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            pump_alive = self._thread is not None
+            if pump_alive and not self._thread.is_alive():
+                raise RuntimeError("OffboardClient pump stopped")
+            session_id = self._session_id
+
+        def _now() -> float:
+            return target_sim.time if target_sim is not None else time.monotonic()
+
+        start_clock = _now()
+
+        def _check_session() -> None:
+            with self._lock:
+                closed = (
+                    self._session_id != session_id
+                    or self._mav is None
+                    or self._sysid is None
+                    or self._compid is None
+                    or (pump_alive and (self._thread is None or not self._thread.is_alive()))
+                )
+            if closed:
+                raise RuntimeError("OffboardClient closed while waiting")
+
+        def _remaining(msg_fn: Callable[[], str]) -> float:
+            left = timeout_s - (_now() - start_clock)
+            if left <= 0.0:
+                raise TimeoutError(msg_fn())
+            return left
+
+        owner_token = object()
+        acquired = False
+
+        def _try_acquire_shell() -> bool:
+            nonlocal acquired
+            with self._lock:
+                if self._shell_owner is None:
+                    self._shell_owner = owner_token
+                    acquired = True
+                    return True
+            return False
+
+        if not _try_acquire_shell():
+            self._wait(
+                _try_acquire_shell,
+                timeout=timeout_s,
+                sim=sim,
+                timeout_message=lambda: f"MAVLink shell busy for {timeout_s}s before running {clean_cmd!r}",
+            )
+        try:
+            _check_session()
+
+            def _send_shell_bytes_locked(data: bytes, send_flags: int) -> None:
+                if not data:
+                    self._mav.mav.serial_control_send(
+                        mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL,
+                        send_flags,
+                        0,
+                        0,
+                        0,
+                        [0] * _SERIAL_CONTROL_MAX_BYTES,
+                    )
+                    return
+                for offset in range(0, len(data), _SERIAL_CONTROL_MAX_BYTES):
+                    chunk = data[offset : offset + _SERIAL_CONTROL_MAX_BYTES]
+                    padded = list(chunk.ljust(_SERIAL_CONTROL_MAX_BYTES, b"\x00"))
+                    self._mav.mav.serial_control_send(
+                        mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL,
+                        send_flags,
+                        0,
+                        0,
+                        len(chunk),
+                        padded,
+                    )
+
+            def _timeout_msg() -> str:
+                with self._lock:
+                    raw = bytes(self._shell_buf)
+                suffix = _format_status_suffix(self.status_texts(since=sent_wall))
+                if not raw:
+                    return (
+                        f"no MAVLink shell response for {clean_cmd!r} within {timeout_s}s "
+                        f"(shell may be disabled){suffix}"
+                    )
+                partial = _clean_shell_text(raw)
+                return (
+                    f"MAVLink shell command {clean_cmd!r} timed out after {timeout_s}s before prompt; "
+                    f"partial output: {partial!r}{suffix}"
+                )
+
+            # Synchronize the shell on first use or after an earlier timeout so startup banners or
+            # late output from a timed-out command can't complete this call.
+            def _pre_send_timeout_msg() -> str:
+                return f"MAVLink shell timed out after {timeout_s}s before running {clean_cmd!r}"
+
+            if not self._shell_synced or self._shell_dirty:
+                sync_timeout = _remaining(_pre_send_timeout_msg)
+                sync_probe = b" \n" if echo else b"\n"
+                with self._lock:
+                    if (
+                        self._session_id != session_id
+                        or self._mav is None
+                        or self._sysid is None
+                        or self._compid is None
+                    ):
+                        raise RuntimeError("OffboardClient closed while waiting")
+                    if self._shell_dirty:
+                        _send_shell_bytes_locked(b"", 0)
+                    self._shell_buf.clear()
+                    self._shell_used = True
+                    _send_shell_bytes_locked(sync_probe, flags)
+
+                def _sync_ready() -> bool:
+                    with self._lock:
+                        raw = bytes(self._shell_buf)
+                    if not raw:
+                        return False
+                    cleaned = _clean_shell_text(raw)
+                    if echo:
+                        return _extract_shell_output(cleaned, " ", require_echo=True) is not None
+                    return _SHELL_PROMPT_RE.search(cleaned) is not None
+
+                try:
+                    self._wait(_sync_ready, timeout=sync_timeout, sim=sim, timeout_message=_timeout_msg)
+                except TimeoutError:
+                    self._shell_dirty = True
+                    with self._lock:
+                        if self._session_id == session_id and self._mav is not None and self._sysid is not None:
+                            _send_shell_bytes_locked(b"", 0)
+                    raise
+                self._shell_synced = True
+                self._shell_dirty = False
+
+            cmd_timeout = _remaining(_pre_send_timeout_msg)
+            with self._lock:
+                if self._session_id != session_id or self._mav is None or self._sysid is None or self._compid is None:
+                    raise RuntimeError("OffboardClient closed while waiting")
+                self._shell_buf.clear()
+                self._shell_used = True
+                _send_shell_bytes_locked(payload, flags)
+
+            captured: list[str] = []
+
+            def _prompt_ready() -> bool:
+                with self._lock:
+                    raw = bytes(self._shell_buf)
+                if not raw:
+                    return False
+                cleaned = _clean_shell_text(raw)
+                extracted = _extract_shell_output(cleaned, clean_cmd, require_echo=echo)
+                if extracted is None:
+                    return False
+                captured.append(extracted)
+                return True
+
+            try:
+                self._wait(
+                    _prompt_ready,
+                    timeout=cmd_timeout,
+                    sim=sim,
+                    timeout_message=_timeout_msg,
+                )
+            except TimeoutError:
+                self._shell_dirty = True
+                with self._lock:
+                    if self._session_id == session_id and self._mav is not None and self._sysid is not None:
+                        _send_shell_bytes_locked(b"", 0)
+                raise
+            return captured[0]
+        finally:
+            if acquired:
+                with self._lock:
+                    if self._shell_owner is owner_token:
+                        self._shell_owner = None
+                self._notify_wake()
+
+    def reboot(
+        self,
+        timeout: float = 30.0,
+        *,
+        heartbeat_gap: float = 2.0,
+        verify_params: Mapping[str, float | int] | None = None,
+        sim: Sim | None = None,
+    ) -> CommandAck:
+        """Reboot PX4 via ``MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN``, wait for return, and verify parameters.
+
+        Sends ``MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN`` with ``param1=1.0`` (reboot autopilot without
+        clearing parameters), checks ``COMMAND_ACK``, waits for the autopilot to drop heartbeats for
+        ``heartbeat_gap`` seconds (or signal ``MAV_STATE_BOOT`` or a ``time_boot_ms`` reset) and
+        then resume non-boot heartbeats, and finally verifies PX4 answers parameter reads with
+        parameters intact.
+
+        When the caller omits ``verify_params`` (``None``), this method reads back and checks every
+        parameter written with ``param_set(..., verify=True)`` or ``param_set_int(..., verify=True)``
+        in this session; when no verified writes exist, it probes parameter index ``0`` to confirm
+        the parameter service responds. Pass ``verify_params={}`` to skip parameter verification
+        after heartbeats resume.
+
+        Args:
+            timeout: Total seconds for acknowledgment, reboot cycle, and post-reboot verification
+                (sim time if attached to a :class:`nexus_uav.Sim`, else wall time).
+            heartbeat_gap: Silence interval in seconds that proves heartbeats stopped during reboot.
+                Must be smaller than ``timeout``.
+            verify_params: Optional mapping of parameter names to expected values to verify after
+                reboot. ``None`` checks earlier verified parameter writes (or probes index ``0``);
+                ``{}`` skips parameter checks.
+            sim: Optional started :class:`nexus_uav.Sim` to step while waiting; defaults to the run
+                from :meth:`connect`.
+
+        Returns:
+            The accepted :class:`CommandAck` for ``MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN``.
+
+        Raises:
+            ValueError: ``timeout``, ``heartbeat_gap``, or ``verify_params`` is invalid.
+            RuntimeError: The client isn't connected, closed while waiting, or a verified parameter
+                changed across the reboot.
+            CommandError: PX4 refused the reboot command (for example while armed).
+            TimeoutError: Acknowledgment, reboot cycle, or post-reboot parameter read timed out.
+        """
+        timeout_s = _check_timeout(timeout, "timeout")
+        gap_s = _check_timeout(heartbeat_gap, "heartbeat_gap")
+        if gap_s >= timeout_s:
+            raise ValueError(f"heartbeat_gap ({gap_s}) must be smaller than timeout ({timeout_s})")
+        expected_params: dict[str, float | int] = {}
+        if verify_params is not None:
+            if not isinstance(verify_params, Mapping):
+                raise TypeError(f"verify_params must be a mapping or None, got {type(verify_params).__name__}")
+            for pname, pval in verify_params.items():
+                _validate_param_name(pname)
+                if isinstance(pval, (bool, np.bool_)) or not isinstance(pval, numbers.Real):
+                    raise ValueError(f"expected value for parameter {pname!r} must be a finite number, got {pval!r}")
+                if isinstance(pval, numbers.Integral):
+                    ival = int(pval)
+                    if not (_INT32_MIN <= ival <= _INT32_MAX):
+                        raise ValueError(f"expected value for parameter {pname!r} out of INT32 range: {ival}")
+                    expected_params[pname] = ival
+                else:
+                    fval = float(pval)
+                    if not math.isfinite(fval) or abs(fval) > _FLOAT32_MAX:
+                        raise ValueError(
+                            f"expected value for parameter {pname!r} must be a finite 32-bit float, got {pval!r}"
+                        )
+                    expected_params[pname] = fval
+        else:
+            with self._lock:
+                expected_params = dict(self._verified_params)
+
+        with self._lock:
+            target_sim = sim if sim is not None else self._sim
+            if self._mav is None or self._sysid is None or self._compid is None:
+                raise RuntimeError("OffboardClient is not connected to PX4")
+            prev_hb_clock = self._hb_sim_clock
+            if target_sim is not None and self._sim is None:
+                self._hb_sim_clock = target_sim
+
+        try:
+
+            def _now() -> float:
+                return target_sim.time if target_sim is not None else time.monotonic()
+
+            start_clock = _now()
+
+            def _remaining(stage: str) -> float:
+                left = timeout_s - (_now() - start_clock)
+                if left <= 0.0:
+                    raise TimeoutError(f"PX4 reboot timed out after {timeout_s}s during {stage}")
+                return left
+
+            self.cancel_mode()
+            self.cancel_transfer()
+            self._target = None
+            baseline: dict[str, int | float] = {
+                "boot_hb_seq": 0,
+                "boot_reset_count": 0,
+                "send_hb_seq": 0,
+                "send_at": 0.0,
+            }
+
+            def _capture_reboot_baseline() -> None:
+                # Called under self._lock immediately after draining queued packets and right before
+                # MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN goes on the wire.
+                baseline["boot_hb_seq"] = self._boot_hb_seq
+                baseline["boot_reset_count"] = self._boot_reset_count
+                baseline["send_hb_seq"] = self._hb_seq
+                baseline["send_at"] = _now()
+
+            ack = self._send_command_long(
+                mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+                1.0,
+                timeout=min(_remaining("command acknowledgment"), 5.0),
+                sim=sim,
+                check=True,
+                on_initial_send=_capture_reboot_baseline,
+            )
+
+            pre_boot_hb_seq = int(baseline["boot_hb_seq"])
+            pre_boot_reset_count = int(baseline["boot_reset_count"])
+            with self._lock:
+                ack_hb_seq = self._hb_seq
+            last_seen_seq = int(baseline["send_hb_seq"])
+            last_seen_at = float(baseline["send_at"])
+            went_down = False
+            down_hb_seq = max(ack_hb_seq, last_seen_seq)
+            boot_state = mavutil.mavlink.MAV_STATE_BOOT
+            poweroff_state = mavutil.mavlink.MAV_STATE_POWEROFF
+
+            def _clear_stale_telemetry() -> None:
+                self._anchor = None
+                self._target = None
+                self._last_fail = 0.0
+                self._reached = -1
+                self._landed = "UNKNOWN"
+                self._rel_alt = None
+                self._lat = None
+                self._lon = None
+                self._amsl = None
+                self._yaw = None
+
+            def _back_online() -> bool:
+                nonlocal last_seen_seq, last_seen_at, went_down, down_hb_seq
+                now = _now()
+                with self._lock:
+                    hb_seq = self._hb_seq
+                    hb_status = self._last_hb_status
+                    boot_hb_seq = self._boot_hb_seq
+                    boot_reset_count = self._boot_reset_count
+                    boot_reset_hb_seq = self._boot_reset_hb_seq
+                    new_hbs = [ev for ev in self._hb_events if ev[0] > last_seen_seq]
+                for ev_seq, ev_wall, ev_sim, ev_status in new_hbs:
+                    ev_at = ev_sim if target_sim is not None else ev_wall
+                    if ev_at is None:
+                        last_seen_seq = ev_seq
+                        last_seen_at = max(last_seen_at, now)
+                        continue
+                    if not went_down and ev_at - last_seen_at >= gap_s:
+                        went_down = True
+                        down_hb_seq = ev_seq if ev_status in (boot_state, poweroff_state) else last_seen_seq
+                        _clear_stale_telemetry()
+                    last_seen_seq = ev_seq
+                    last_seen_at = max(last_seen_at, ev_at)
+                    if went_down and ev_seq > down_hb_seq and ev_status not in (boot_state, poweroff_state):
+                        return True
+                if not went_down:
+                    if boot_hb_seq > pre_boot_hb_seq:
+                        went_down = True
+                        down_hb_seq = boot_hb_seq
+                        _clear_stale_telemetry()
+                    elif boot_reset_count > pre_boot_reset_count:
+                        went_down = True
+                        down_hb_seq = max(ack_hb_seq, boot_reset_hb_seq)
+                        _clear_stale_telemetry()
+                    elif now - last_seen_at >= gap_s:
+                        went_down = True
+                        down_hb_seq = hb_seq
+                        _clear_stale_telemetry()
+                if not went_down:
+                    return False
+                return hb_seq > down_hb_seq and hb_status not in (boot_state, poweroff_state)
+
+            self._wait(
+                _back_online,
+                timeout=_remaining("reboot wait"),
+                sim=sim,
+                timeout_message=lambda: (
+                    f"PX4 did not resume heartbeats after reboot within {timeout_s}s"
+                    if went_down
+                    else f"PX4 did not drop heartbeats or signal reboot within {timeout_s}s"
+                ),
+            )
+
+            if expected_params:
+                for pname, expected in expected_params.items():
+                    _, got, _ = self._wait_param_reply(
+                        name=pname,
+                        raw_name=pname.encode("ascii"),
+                        timeout=_remaining(f"post-reboot verification of {pname!r}"),
+                        sim=sim,
+                        label=f"post-reboot parameter {pname!r}",
+                    )
+                    if isinstance(got, int):
+                        ok = (isinstance(expected, int) and got == expected) or (
+                            isinstance(expected, float) and expected.is_integer() and int(expected) == got
+                        )
+                    else:
+                        expected_f32 = struct.unpack("<f", struct.pack("<f", float(expected)))[0]
+                        ok = isinstance(got, float) and math.isclose(got, expected_f32, rel_tol=0.0, abs_tol=1e-4)
+                    if not ok:
+                        raise RuntimeError(
+                            f"parameter {pname!r} did not persist across reboot: expected {expected!r}, got {got!r}"
+                        )
+            elif verify_params is None:
+                self._wait_param_reply(
+                    name=None,
+                    raw_name=b"",
+                    param_index=0,
+                    timeout=_remaining("post-reboot parameter probe"),
+                    sim=sim,
+                    label="post-reboot parameter probe",
+                )
+            return ack
+        finally:
+            with self._lock:
+                if self._hb_sim_clock is target_sim:
+                    self._hb_sim_clock = prev_hb_clock
 
     def start_mission(self) -> None:
         """Request the mission's first item, Mission mode, then arming. Returns at once.
@@ -1232,9 +3436,14 @@ class OffboardClient:
         Upload the mission first and wait for :meth:`mission_uploaded`: PX4 refuses Mission mode
         while it has no valid mission, so engaging early just burns retries.
         """
-        self._want_restart = True
+        with self._lock:
+            cancelled = self._cancel_mc_waiters_locked()
+            self._want_restart = True
+        if cancelled:
+            self._notify_wake()
         self.set_mode("Mission")
         self.arm()
+        self._mission_arm_pending = True
 
     def goto(self, setpoint: Setpoint, *, yaw: float | None = None) -> None:
         """Fly to a world-frame position. Returns at once; wait for it with :meth:`at_target`.
