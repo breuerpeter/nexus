@@ -89,3 +89,52 @@ def test_a_px4_run_with_run_dir_leaves_its_recording_console_and_ulog_there_and_
         ["nexus.rrd", "px4_sitl/*/*.ulg", "px4_sitl/console.log"],
         {"rrd": True, "px4_log": True, "ulog": True},
     )
+
+
+def test_a_real_px4_flight_recording_carries_the_px4_layout_and_comparison_series(tmp_path, rrd_layout):
+    """A real PX4 flight recording holds the PX4 tab, 3D estimate, world-frame position, setpoint, and mode."""
+    pytest.importorskip("rerun")
+    pytest.importorskip("ulog_rrd")
+    import numpy as np
+    from rerun.chunk import RrdReader
+
+    from nexus_uav._src.peers.px4_sitl.runner import (
+        ESTIMATE_POSITION_ENTITY,
+        FLIGHT_MODE_ENTITY,
+        SETPOINT_POSITION_ENTITY,
+    )
+    from nexus_uav.px4 import OffboardClient
+
+    with nx.Sim("astro_max_base", scene="empty", device="cpu", log=True, run_dir=tmp_path / "flight") as sim:
+        sim.start(timeout=120.0)
+        with OffboardClient.connect(sim, 60.0) as op:
+            op.takeoff(2.0)
+            sim.wait_until(op.at_target, sim_timeout=60.0)
+        body = sim.base_body
+    rrd = sim.artifacts()["rrd"]
+    assert rrd is not None
+
+    layout = rrd_layout(rrd)
+    assert layout.shows("Scene", "/sim/model/shapes/shape_1") and layout.shows("Scene", "/px4_sitl/logs/vehicle")
+    assert layout.view("Position (Truth vs. PX4)")["contents"] == [
+        f"+ /sim/vehicle/body/{body}/position",
+        f"+ /{ESTIMATE_POSITION_ENTITY}",
+        f"+ /{SETPOINT_POSITION_ENTITY}",
+    ]
+    assert layout.view("Flight Mode")["origin"] == f"/{FLIGHT_MODE_ENTITY}"
+    assert set(layout.origins("ULog")) == {"/px4_sitl/logs/vehicle", "/px4_sitl/logs", "/px4_sitl/logs/log"}
+
+    scalars: dict[str, list[list[float]]] = {}
+    has_px4_vehicle = False
+    for chunk in RrdReader(rrd).stream():
+        batch = chunk.to_record_batch()
+        if chunk.entity_path == "/px4_sitl/logs/vehicle" and "Transform3D:translation" in batch.schema.names:
+            has_px4_vehicle = True
+        if not chunk.is_static and "Scalars:scalars" in batch.schema.names:
+            scalars.setdefault(chunk.entity_path, []).extend(batch.column("Scalars:scalars").to_pylist())
+
+    est = np.asarray(scalars.get(f"/{ESTIMATE_POSITION_ENTITY}", []), dtype=np.float64)
+    sp = np.asarray(scalars.get(f"/{SETPOINT_POSITION_ENTITY}", []), dtype=np.float64)
+    mode = scalars.get(f"/{FLIGHT_MODE_ENTITY}", [])
+    assert has_px4_vehicle and est.size > 0 and float(np.nanmax(est[:, 2])) > 0.8
+    assert sp.size > 0 and bool(np.isfinite(sp).any()) and len(mode) > 0

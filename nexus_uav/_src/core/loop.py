@@ -670,9 +670,17 @@ class SessionRunner:
             else:
                 stopped_peers.append(peer)
 
+        def record_sources() -> None:
+            comp_sources = [
+                c
+                for c in connected
+                if callable(getattr(c, "record", None)) or callable(getattr(c, "recording_series", None))
+            ]
+            self._record_peers([*comp_sources, *stopped_peers])
+
         with ExitStack() as stack:
             stack.callback(self.engine.release)
-            stack.callback(lambda: self._record_peers(stopped_peers))
+            stack.callback(record_sources)
             for peer in reversed(self.peers):
                 stack.callback(stop_peer, peer)
             for peer in cleanup_deferred:

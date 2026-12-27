@@ -62,6 +62,10 @@ def test_px4_blueprint_tab_contains_truth_comparison_mode_and_ulog_views(tmp_pat
     assert layout.view("Position (Truth vs. PX4)")["contents"] == ["+ /sim/vehicle/body/body_frd/position", f"+ /{ESTIMATE_POSITION_ENTITY}", f"+ /{SETPOINT_POSITION_ENTITY}"]  # fmt: skip
     assert layout.view("Flight Mode")["origin"] == f"/{FLIGHT_MODE_ENTITY}"
     assert set(layout.origins("ULog")) == {"/px4_sitl/logs/vehicle", "/px4_sitl/logs", "/px4_sitl/logs/log"}
+    assert peer.recording_file_only is True
+    no_body_tab = peer.recording_blueprint_tabs(base_body=None)[0]
+    pos_contents = no_body_tab["contents"][0]["contents"][0]["contents"]  # type: ignore[index]
+    assert pos_contents == [f"+ /{ESTIMATE_POSITION_ENTITY}", f"+ /{SETPOINT_POSITION_ENTITY}"]
 
 
 def test_px4_record_peers_appends_world_frame_comparison_series_beside_ulog(tmp_path, rrd_layout):

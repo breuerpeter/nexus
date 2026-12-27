@@ -368,6 +368,7 @@ class Px4Sitl(ContainerPeer):
     clock = "stepped"
     static_ports = True
     stop_grace = STOP_GRACE_S
+    recording_file_only = True
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -873,8 +874,9 @@ class Px4Sitl(ContainerPeer):
             ulog_views = list(ulog_rrd.views(f"{NAME}/logs"))
         except ImportError:
             return ()
-        body = base_body.strip("/") if base_body else "**"
-        pos_entities = [f"+ /sim/vehicle/body/{body}/position", f"+ /{ESTIMATE_POSITION_ENTITY}", f"+ /{SETPOINT_POSITION_ENTITY}"]  # fmt: skip
+        clean_body = base_body.strip("/") if base_body else ""
+        truth = [f"+ /sim/vehicle/body/{clean_body}/position"] if clean_body else []
+        pos_entities = [*truth, f"+ /{ESTIMATE_POSITION_ENTITY}", f"+ /{SETPOINT_POSITION_ENTITY}"]
         pos = {"kind": "time_series", "name": "Position (Truth vs. PX4)", "origin": "/", "contents": pos_entities}
         mode = {"kind": "time_series", "name": "Flight Mode", "origin": f"/{FLIGHT_MODE_ENTITY}", "contents": ["+ $origin"]}  # fmt: skip
         tabs: list[object] = [{"kind": "vertical", "name": "Truth vs. PX4", "row_shares": [3, 1], "contents": [pos, mode]}]  # fmt: skip

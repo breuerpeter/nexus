@@ -104,7 +104,7 @@ path.
 
 ## Default viewer layout
 
-The default Rerun blueprint puts the live RTF readout over the 3D `Scene` on the top left, and `Logs`, `Settings`, and `Profile` on the top right. The full-width bottom row holds `Physics`, `Sensors`, and any other recorded role. Components and peers extend that layout through optional `recording_blueprint_tabs`, `recording_scene_exclusions`, and `recording_series` hooks. When the PX4 Software In The Loop (SITL) peer is active, it adds a `PX4` tab containing `Truth vs. PX4` and `ULog` views from `ulog_rrd.views("px4_sitl/logs")`. PX4's estimated vehicle also stays visible in the shared 3D `Scene`. Runs without that peer keep the standard tabs unchanged.
+The default Rerun blueprint puts the live RTF readout over the 3D `Scene` on the top left, and `Logs`, `Settings`, and `Profile` on the top right. The full-width bottom row holds `Physics`, `Sensors`, and any other recorded role. Components and peers extend that layout through optional `recording_blueprint_tabs`, `recording_scene_exclusions`, and `recording_series` hooks, and can set `recording_file_only = True` for file-only teardown data. In file recordings with `log=True`, an active PX4 Software In The Loop (SITL) peer adds a `PX4` tab containing `Truth vs. PX4` and `ULog` views from `ulog_rrd.views("px4_sitl/logs")`, appended at teardown beside PX4's estimated vehicle in the 3D `Scene`. Live serve sessions with `view=True` and runs without that peer keep the standard tabs unchanged.
 
 ## Custom recording sinks
 

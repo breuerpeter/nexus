@@ -782,6 +782,8 @@ class RerunRecordingSink:
     def _collect_layout_extensions(self) -> tuple[list[Any], list[str]]:
         tabs, exclusions, base_body = [], [], self._base_body_name()
         for source in self._layout_sources:
+            if self._serve and getattr(source, "recording_file_only", False):
+                continue
             try:
                 if callable(tabs_fn := getattr(source, "recording_blueprint_tabs", None)):
                     tabs.extend(_build_blueprint_item(item) for item in (tabs_fn(base_body=base_body) or ()))
@@ -1486,21 +1488,28 @@ class RerunRecordingSink:
 
         def _write(stream: Any) -> None:
             for entry in series:
-                entity = str(entry["entity"]).strip("/")
-                times, values = np.asarray(entry["times"], dtype=np.float64), np.asarray(entry["values"], dtype=np.float64)  # fmt: skip
-                if times.size == 0 or values.size == 0:
-                    continue
-                values = values[:, None] if values.ndim == 1 else values
-                if times.ndim != 1 or values.shape[0] != times.size:
-                    raise ValueError(f"series {entity!r} length mismatch: times {times.shape} vs values {values.shape}")
-                style: dict[str, Any] = {}
-                if names := entry.get("names"):
-                    style["names"] = [str(n) for n in names]
-                if mode_attr := _INTERPOLATION_MODES.get(str(entry.get("interpolation") or "").lower()):
-                    style["interpolation_mode"] = getattr(rr.components.InterpolationMode, mode_attr)
-                if style:
-                    stream.log(entity, rr.SeriesLines(**style), static=True)
-                stream.send_columns(entity, indexes=[rr.TimeColumn(TIMELINE, duration=times)], columns=rr.Scalars.columns(scalars=values))  # fmt: skip
+                try:
+                    entity = str(entry["entity"]).strip("/")
+                    if not entity:
+                        raise ValueError("series entity must be non-empty")
+                    times, values = np.asarray(entry["times"], dtype=np.float64), np.asarray(entry["values"], dtype=np.float64)  # fmt: skip
+                    if times.size == 0 or values.size == 0:
+                        continue
+                    values = values[:, None] if values.ndim == 1 else values
+                    if times.ndim != 1 or values.shape[0] != times.size:
+                        raise ValueError(f"series {entity!r} length mismatch: times {times.shape} vs values {values.shape}")  # fmt: skip
+                    style: dict[str, Any] = {}
+                    if names := entry.get("names"):
+                        style["names"] = [str(n) for n in names]
+                    if mode_attr := _INTERPOLATION_MODES.get(str(entry.get("interpolation") or "").lower()):
+                        style["interpolation_mode"] = getattr(rr.components.InterpolationMode, mode_attr)
+                    cols = rr.Scalars.columns(scalars=values)
+                    idx = [rr.TimeColumn(TIMELINE, duration=times)]
+                    if style:
+                        stream.log(entity, rr.SeriesLines(**style), static=True)
+                    stream.send_columns(entity, indexes=idx, columns=cols)
+                except Exception as exc:
+                    logger.warning(f"skipping invalid derived series entry ({exc})")
 
         self._merge_delta_chunks(_write)
 
