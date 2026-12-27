@@ -32,6 +32,7 @@ The sink is output-only and so can't perturb determinism.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import queue
@@ -203,6 +204,99 @@ def _recording_tabs(recording: dict | None, cameras: dict | None) -> list:
     return [rrb.Tabs(*groups[g].values(), name=g) for g in titles]
 
 
+_INTERPOLATION_MODES = {
+    "linear": "Linear",
+    "step_after": "StepAfter",
+    "step_before": "StepBefore",
+    "step_mid": "StepMid",
+}
+
+
+def _scope_entity(entity: str, scope: str | None) -> str:
+    """Resolve ``entity`` under a component's ``sim/<path>`` scope, leaving peer-owned roots unchanged."""
+    clean = entity.strip("/")
+    if not scope:
+        return clean
+    if not clean:
+        return scope
+    return clean if clean == scope or clean.startswith(f"{scope}/") else f"{scope}/{clean}"
+
+
+def _scope_blueprint_rule(rule: str, scope: str | None) -> str:
+    """Resolve a relative ``ViewContents`` rule under ``scope``, preserving absolute and ``$origin`` rules."""
+    if not scope or not isinstance(rule, str):
+        return rule
+    stripped = rule.strip()
+    sign = ""
+    if stripped.startswith(("+", "-")):
+        sign, rest = stripped[0], stripped[1:].strip()
+    else:
+        rest = stripped
+    if not rest or rest.startswith(("/", "$origin")):
+        return rule
+    resolved = f"/{_scope_entity(rest, scope)}"
+    return f"{sign} {resolved}" if sign else resolved
+
+
+def _scope_blueprint_node(node: Any, scope: str | None) -> Any:
+    """Return a copy of prebuilt ``node`` with relative origins and content rules resolved under ``scope``."""
+    if not scope:
+        return node
+    copied = copy.deepcopy(node)
+    if isinstance(copied, rrb.Container):
+        copied.contents = tuple(_scope_blueprint_node(child, scope) for child in copied.contents)
+        return copied
+    if isinstance(copied, rrb.View):
+        raw_origin = getattr(copied, "origin", None)
+        if raw_origin is not None:
+            origin_str = str(raw_origin)
+            if not origin_str.startswith(("/", "$origin")):
+                copied.origin = f"/{_scope_entity(origin_str, scope)}"
+        if hasattr(copied, "contents"):
+            raw_contents = copied.contents
+            if isinstance(raw_contents, Sequence) and not isinstance(raw_contents, str):
+                copied.contents = [_scope_blueprint_rule(r, scope) for r in raw_contents]
+            elif isinstance(raw_contents, str):
+                copied.contents = _scope_blueprint_rule(raw_contents, scope)
+    return copied
+
+
+def _build_blueprint_item(item: Any, *, scope: str | None = None) -> Any:
+    """Convert a prebuilt Rerun blueprint node or declarative layout mapping into a blueprint item."""
+    _require_rerun()
+    if isinstance(item, rrb.View | rrb.Container):
+        return _scope_blueprint_node(item, scope)
+    if not isinstance(item, Mapping):
+        raise ValueError(f"unsupported blueprint item type {type(item).__name__}")
+    kind, name = item.get("kind"), item.get("name")
+    if kind in ("tabs", "vertical", "horizontal"):
+        kids = [_build_blueprint_item(c, scope=scope) for c in item.get("contents", ())]
+        kw = {k: item[k] for k in ("row_shares", "column_shares") if k in item}
+        return {"tabs": rrb.Tabs, "vertical": rrb.Vertical, "horizontal": rrb.Horizontal}[kind](*kids, name=name, **kw)
+    raw_origin = item.get("origin", "/" if scope is None else "")
+    origin = (
+        f"/{_scope_entity(raw_origin, scope)}"
+        if scope and isinstance(raw_origin, str) and not raw_origin.startswith(("/", "$origin"))
+        else raw_origin
+    )
+    if cls := {
+        "time_series": rrb.TimeSeriesView,
+        "spatial3d": rrb.Spatial3DView,
+        "spatial2d": rrb.Spatial2DView,
+        "text_log": rrb.TextLogView,
+    }.get(str(kind)):
+        raw_contents = item.get("contents", "$origin/**")
+        contents = (
+            [_scope_blueprint_rule(r, scope) for r in raw_contents]
+            if isinstance(raw_contents, Sequence) and not isinstance(raw_contents, str)
+            else _scope_blueprint_rule(raw_contents, scope)
+        )
+        return cls(origin=origin, contents=contents, name=name)
+    if kind == "text_document":
+        return rrb.TextDocumentView(origin=origin, name=name)
+    raise ValueError(f"unknown blueprint item kind {kind!r}")
+
+
 def _blueprint(
     exclude: list[str] | None = None,
     cameras: dict[str, str | None] | None = None,
@@ -211,6 +305,8 @@ def _blueprint(
     has_settings: bool = False,
     has_profile: bool = False,
     tracking_entity: str = VEHICLE_SHAPE_ENTITY,
+    extra_tabs: Sequence[Any] = (),
+    extra_scene_exclusions: Sequence[str] = (),
 ) -> rrb.Blueprint:
     """Two rows: [RTF-over-Scene | Logs|Settings] on top, the full-width debug tab tree below.
 
@@ -229,7 +325,7 @@ def _blueprint(
     segment from the start of the run to the time cursor, so the trail grows with the vehicle.
     """
     _require_rerun()
-    tabs = _recording_tabs(recording, cameras)
+    tabs = [*_recording_tabs(recording, cameras), *(_build_blueprint_item(t) for t in extra_tabs)]
     bottom = rrb.Tabs(*tabs) if tabs else rrb.Spatial2DView(origin=SENSORS_ENTITY, name="FPV")
     log_tabs: list = [
         rrb.TextLogView(
@@ -263,6 +359,7 @@ def _blueprint(
                             *(exclude if exclude is not None else [f"- /{ROOT}/model/shapes/shape_0"]),
                             *(f"- /{ROOT}/{key}/**" for key in (recording or {})),
                             f"- /{ROOT}/run/**",
+                            *extra_scene_exclusions,
                         ],
                         eye_controls=rrb.archetypes.EyeControls3D(tracking_entity=tracking_entity),
                         overrides={
@@ -407,6 +504,10 @@ class RerunRecordingSink:
         self._cameras: dict[str, str | None] = {}
         self._frustum_logged: set[str] = set()
         self._recording: dict | None = None  # the end-of-run dump's tab tree, from show_recording
+        self._layout_sources: list[Any] = []
+        self._layout_scopes: dict[int, str] = {}
+        self._layout_warned: set[tuple[int, str]] = set()
+        self._base_body_hint: str | None = None
         self._has_settings = settings is not None
         self._has_profile = False  # set by log_profile at teardown, when the Profile tab shows up
         # Debug, axes-only, mode: log each body's coordinate-frame triad instead of its mesh. The meshes make
@@ -724,24 +825,98 @@ class RerunRecordingSink:
         """Return ``{"rrd": path}`` for this recording."""
         return {"rrd": self._rrd_path}
 
+    def register_blueprint_sources(
+        self,
+        sources: Sequence[Any],
+        *,
+        base_body: str | None = None,
+        scopes: Mapping[int, str] | None = None,
+    ) -> None:
+        """Register components or peers contributing extra blueprint tabs or scene exclusions."""
+        body_changed = bool(base_body) and self._base_body_hint != base_body
+        if base_body:
+            self._base_body_hint = base_body
+        if scopes:
+            self._layout_scopes.update({sid: _under_root(path) for sid, path in scopes.items()})
+        seen = {id(s) for s in self._layout_sources}
+        hooks = ("recording_blueprint_tabs", "recording_scene_exclusions")
+        new = [s for s in sources if id(s) not in seen and any(callable(getattr(s, h, None)) for h in hooks)]
+        if new:
+            self._layout_sources.extend(new)
+        if (new or body_changed) and self._auto_blueprint:
+            tabs, excl = self._collect_layout_extensions()
+            if tabs or excl:
+                self._send_blueprint(extra_tabs=tabs, extra_exclusions=excl)
+
+    def _base_body_name(self) -> str | None:
+        if 0 <= self._base < len(self._body_labels):
+            return self._body_labels[self._base]
+        return self._base_body_hint
+
+    def _collect_layout_extensions(self) -> tuple[list[Any], list[str]]:
+        tabs, exclusions, base_body = [], [], self._base_body_name()
+        for source in self._layout_sources:
+            if self._serve and getattr(source, "recording_file_only", False):
+                continue
+            sid, scope = id(source), self._layout_scopes.get(id(source))
+            if callable(tabs_fn := getattr(source, "recording_blueprint_tabs", None)):
+                try:
+                    built = [_build_blueprint_item(item, scope=scope) for item in (tabs_fn(base_body=base_body) or ())]
+                    tabs.extend(built)
+                except Exception as exc:
+                    if (sid, "tabs") not in self._layout_warned:
+                        self._layout_warned.add((sid, "tabs"))
+                        logger.warning(f"recording layout tabs on {type(source).__name__} failed ({exc})")
+            if callable(excl_fn := getattr(source, "recording_scene_exclusions", None)):
+                try:
+                    built_excl = [_scope_blueprint_rule(str(rule), scope) for rule in (excl_fn() or ())]
+                    exclusions.extend(built_excl)
+                except Exception as exc:
+                    if (sid, "exclusions") not in self._layout_warned:
+                        self._layout_warned.add((sid, "exclusions"))
+                        logger.warning(f"recording scene exclusions on {type(source).__name__} failed ({exc})")
+        return tabs, exclusions
+
     def record_peers(self, peers: Sequence[Any]) -> None:
-        """Append peer-owned logs to the closed ``.rrd`` recording; no-op in serve mode."""
+        """Append peer-owned logs and derived scalar series to the closed ``.rrd`` recording; no-op in serve mode."""
         if self._rrd_path is None:
             return
+        extra_series: list[tuple[Mapping[str, Any], str | None]] = []
         for peer in peers:
-            record = getattr(peer, "record", None)
-            if record is None:
-                continue
+            if (record := getattr(peer, "record", None)) is not None:
+                try:
+                    record(self._rrd_path, application_id=APP_ID, recording_id=RECORDING_ID, timeline=TIMELINE, origin=self.origin)  # fmt: skip
+                except Exception as exc:
+                    logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+            if callable(series_fn := getattr(peer, "recording_series", None)):
+                try:
+                    extra_series.extend((entry, None) for entry in (series_fn(origin=self.origin) or ()))
+                except Exception as exc:
+                    logger.warning(f"reading a peer's derived series failed ({exc})")
+        if extra_series:
             try:
-                record(
-                    self._rrd_path,
-                    application_id=APP_ID,
-                    recording_id=RECORDING_ID,
-                    timeline=TIMELINE,
-                    origin=self.origin,
-                )
+                self._append_scalar_series(extra_series)
             except Exception as exc:
-                logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+                logger.warning(f"adding a peer's derived series to the recording failed ({exc})")
+
+    def record_component_series(self, components: Sequence[Any], *, scopes: Mapping[int, str] | None = None) -> None:
+        """Append scoped scalar series from components to the closed ``.rrd`` recording; no-op in serve mode."""
+        if self._rrd_path is None:
+            return
+        extra_series: list[tuple[Mapping[str, Any], str | None]] = []
+        for component in components:
+            if callable(series_fn := getattr(component, "recording_series", None)):
+                raw_scope = (scopes or {}).get(id(component))
+                scope = _under_root(raw_scope) if raw_scope else self._layout_scopes.get(id(component))
+                try:
+                    extra_series.extend((entry, scope) for entry in (series_fn(origin=self.origin) or ()))
+                except Exception as exc:
+                    logger.warning(f"reading a component's derived series failed ({exc})")
+        if extra_series:
+            try:
+                self._append_scalar_series(extra_series)
+            except Exception as exc:
+                logger.warning(f"adding a component's derived series to the recording failed ({exc})")
 
     def scoped(self, path: str) -> ScopedLogger:
         """A component's view of this sink: every row it logs lands under ``sim/<path>``.
@@ -765,12 +940,14 @@ class RerunRecordingSink:
         self._sim_time = float(sim_time)
         rr.set_time("time", duration=self._sim_time)
 
-    def _send_blueprint(self) -> None:
+    def _send_blueprint(self, *, extra_tabs: Sequence[Any] | None = None, extra_exclusions: Sequence[str] | None = None) -> None:  # fmt: skip
         """Rebuild and activate the default blueprint from current logger state."""
+        if extra_tabs is None or extra_exclusions is None:
+            extra_tabs, extra_exclusions = self._collect_layout_extensions()
         self._blueprint = _blueprint(
-            self._exclusions, cameras=self._cameras, recording=self._recording,
-            has_settings=self._has_settings, has_profile=self._has_profile,
-            tracking_entity=self._tracking_entity,
+            self._exclusions, cameras=self._cameras, recording=self._recording, has_settings=self._has_settings,
+            has_profile=self._has_profile, tracking_entity=self._tracking_entity, extra_tabs=extra_tabs,
+            extra_scene_exclusions=extra_exclusions,
         )  # fmt: skip
         rr.send_blueprint(self._blueprint, make_active=True)
 
@@ -1153,6 +1330,13 @@ class RerunRecordingSink:
         rows = [primary_bodies.get(label) for label in self._body_labels]
         base = rows[self._base] if 0 <= self._base < len(rows) else None
         if base is None:
+            if (
+                self._origin is None
+                and self._base_body_hint
+                and (hint := primary_bodies.get(self._base_body_hint)) is not None
+                and len(hint["position"])
+            ):
+                self._origin = hint["position"][0].astype(np.float32)
             return
         t = base["t"]
         pos, quat = base["position"].astype(np.float32), base["orientation"].astype(np.float32)
@@ -1348,15 +1532,8 @@ class RerunRecordingSink:
             return
         self._append_text_log(entity, text, level=level, sim_time=sim_time)
 
-    def _append_text_log(
-        self,
-        entity: str,
-        text: str,
-        *,
-        level: str = "ERROR",
-        sim_time: float | None = None,
-    ) -> None:
-        """Append one ``TextLog`` row to a closed ``.rrd`` while preserving all chunks, properties, and layouts."""
+    def _merge_delta_chunks(self, write_delta: Any) -> None:
+        """Write delta chunks via a temporary stream and merge them into the closed ``.rrd`` losslessly."""
         target = self._rrd_abs_path
         if not target or not os.path.isfile(target):
             return
@@ -1371,12 +1548,12 @@ class RerunRecordingSink:
         try:
             try:
                 stream.save(delta_path)
-                if sim_time is not None:
-                    stream.set_time(TIMELINE, duration=float(sim_time))
-                stream.log(entity, TextLog(text, level=rr.components.TextLogLevel(level)))
+                write_delta(stream)
             finally:
                 stream.disconnect()
             chunks = [c for c in rr.chunk.RrdReader(delta_path).stream() if c.entity_path != "/__properties"]
+            if not chunks:
+                return
             rr.chunk.ChunkStore.from_chunks(chunks).write_rrd(
                 delta_path, application_id=APP_ID, recording_id=RECORDING_ID
             )
@@ -1390,6 +1567,54 @@ class RerunRecordingSink:
             for path in (delta_path, merged_path):
                 if os.path.exists(path):
                     os.unlink(path)
+
+    def _append_text_log(
+        self,
+        entity: str,
+        text: str,
+        *,
+        level: str = "ERROR",
+        sim_time: float | None = None,
+    ) -> None:
+        """Append one ``TextLog`` row to a closed ``.rrd`` while preserving all chunks, properties, and layouts."""
+
+        def _write(stream: Any) -> None:
+            if sim_time is not None:
+                stream.set_time(TIMELINE, duration=float(sim_time))
+            stream.log(entity, TextLog(text, level=rr.components.TextLogLevel(level)))
+
+        self._merge_delta_chunks(_write)
+
+    def _append_scalar_series(self, series: Sequence[tuple[Mapping[str, Any], str | None]]) -> None:
+        """Append derived scalar time series to the closed ``.rrd`` while preserving layouts and chunks."""
+
+        def _write(stream: Any) -> None:
+            for entry, scope in series:
+                try:
+                    raw_entity = str(entry["entity"]).strip("/")
+                    if not raw_entity:
+                        raise ValueError("series entity must be non-empty")
+                    entity = _scope_entity(raw_entity, scope)
+                    times, values = np.asarray(entry["times"], dtype=np.float64), np.asarray(entry["values"], dtype=np.float64)  # fmt: skip
+                    if times.size == 0 or values.size == 0:
+                        continue
+                    values = values[:, None] if values.ndim == 1 else values
+                    if times.ndim != 1 or values.shape[0] != times.size:
+                        raise ValueError(f"series {entity!r} length mismatch: times {times.shape} vs values {values.shape}")  # fmt: skip
+                    style: dict[str, Any] = {}
+                    if names := entry.get("names"):
+                        style["names"] = [str(n) for n in names]
+                    if mode_attr := _INTERPOLATION_MODES.get(str(entry.get("interpolation") or "").lower()):
+                        style["interpolation_mode"] = getattr(rr.components.InterpolationMode, mode_attr)
+                    cols = rr.Scalars.columns(scalars=values)
+                    idx = [rr.TimeColumn(TIMELINE, duration=times)]
+                    if style:
+                        stream.log(entity, rr.SeriesLines(**style), static=True)
+                    stream.send_columns(entity, indexes=idx, columns=cols)
+                except Exception as exc:
+                    logger.warning(f"skipping invalid derived series entry ({exc})")
+
+        self._merge_delta_chunks(_write)
 
     def close(self) -> None:
         """Close the recording: wait for the writer thread's blocks, drain the image encoder, then

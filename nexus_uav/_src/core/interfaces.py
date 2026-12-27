@@ -155,6 +155,10 @@ class Component:
         """Return static descriptor metadata for recording sinks once :meth:`connect` has run, or
         ``None`` when the component publishes no descriptor. Sensors such as cameras return their
         kind, mount transform, and pinhole optics so sinks can configure views before frames arrive.
+        Components can also define optional ``recording_blueprint_tabs(base_body=...)``,
+        ``recording_scene_exclusions()``, ``recording_series(origin=...)``, and ``recording_file_only``
+        hooks to extend Rerun blueprints and append post-teardown scalar series; relative origins,
+        rules, and series entity names resolve under the component's ``sim/<path>`` scope.
         """
         return None
 

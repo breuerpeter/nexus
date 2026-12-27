@@ -346,6 +346,13 @@ class SessionRunner:
                 self._sensor_meta[id(sensor)] = entry
                 descriptors.append(entry)
         self.sink.on_start(settings=self.settings, sensors=descriptors)
+        if callable(register := getattr(self.sink, "register_blueprint_sources", None)):
+            scopes = {id(c): p for c in self.components() if (p := self.engine.path_of(c))}
+            register(
+                (*self.components(), *self.peers, *self._deferred_peers),
+                base_body=getattr(self.physics, "base_body", None),
+                scopes=scopes,
+            )
         self._sink_started = True
 
     def _forward_frames(self, *, suppress_errors: bool = False) -> None:
@@ -670,6 +677,7 @@ class SessionRunner:
 
         with ExitStack() as stack:
             stack.callback(self.engine.release)
+            stack.callback(lambda: self._record_component_series(connected))
             stack.callback(lambda: self._record_peers(stopped_peers))
             for peer in reversed(self.peers):
                 stack.callback(stop_peer, peer)
@@ -1266,6 +1274,18 @@ class SessionRunner:
             record_peers(targets)
         except Exception as exc:
             logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+
+    def _record_component_series(self, components: list) -> None:
+        """After teardown closes the recording, append scoped derived series from opting-in components."""
+        sources = [c for c in components if callable(getattr(c, "recording_series", None))]
+        record_series = getattr(self.sink, "record_component_series", None)
+        if not sources or not callable(record_series):
+            return
+        scopes = {id(c): p for c in sources if (p := self.engine.path_of(c))}
+        try:
+            record_series(sources, scopes=scopes)
+        except Exception as exc:
+            logger.warning(f"adding a component's derived series to the recording failed ({exc})")
 
     def _attach(self, tick, waiting: list) -> None:
         """Hold the sim clock until every component in ``waiting`` has attached, running each one's host stages

@@ -99,7 +99,12 @@ path.
 | `sim/guidance/<name>/waypoints/wp_<i>`, `sim/guidance/<name>/reference` | A guidance's mission: its waypoints and its tracked reference |
 | `sim/model/shapes/…` | The scene: each shape's mesh once, posed from the bodies' histories |
 | `<peer>/logs` | A peer's own rows, under the name of its folder. PX4's flight log, which the peer appends at teardown: `px4_sitl/logs/vehicle` and the rest of what [ulog-rrd](https://github.com/breuerpeter/ulog-rrd) draws in 3D, its text log at `px4_sitl/logs/log`, and each topic as a series under `px4_sitl/logs/timeseries` |
+| `px4_sitl/comparison/*` | World-frame PX4 comparison series extracted at teardown: `estimate_position`, `setpoint_position`, and `flight_mode` |
 | `real/logs` | Source flight ULog appended by `nexus_uav.px4.replay` beside `px4_sitl/logs` when `log=True` on the replay timeline and vehicle origin |
+
+## Default viewer layout
+
+The default Rerun blueprint puts the live RTF readout over the 3D `Scene` on the top left, and `Logs`, `Settings`, and `Profile` on the top right. The full-width bottom row holds `Physics`, `Sensors`, and any other recorded role. Components and peers extend that layout through optional `recording_blueprint_tabs`, `recording_scene_exclusions`, and `recording_series` hooks, and can set `recording_file_only = True` for file-only teardown data. In file recordings with `log=True`, an active PX4 Software In The Loop (SITL) peer adds a `PX4` tab containing `Truth vs. PX4` and `ULog` views from `ulog_rrd.views("px4_sitl/logs")`, appended at teardown beside PX4's estimated vehicle in the 3D `Scene`. Live serve sessions with `view=True` and runs without that peer keep the standard tabs unchanged.
 
 ## Custom recording sinks
 
