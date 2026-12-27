@@ -32,6 +32,7 @@ The sink is output-only and so can't perturb determinism.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import queue
@@ -237,11 +238,34 @@ def _scope_blueprint_rule(rule: str, scope: str | None) -> str:
     return f"{sign} {resolved}" if sign else resolved
 
 
+def _scope_blueprint_node(node: Any, scope: str | None) -> Any:
+    """Return a copy of prebuilt ``node`` with relative origins and content rules resolved under ``scope``."""
+    if not scope:
+        return node
+    copied = copy.deepcopy(node)
+    if isinstance(copied, rrb.Container):
+        copied.contents = tuple(_scope_blueprint_node(child, scope) for child in copied.contents)
+        return copied
+    if isinstance(copied, rrb.View):
+        raw_origin = getattr(copied, "origin", None)
+        if raw_origin is not None:
+            origin_str = str(raw_origin)
+            if not origin_str.startswith(("/", "$origin")):
+                copied.origin = f"/{_scope_entity(origin_str, scope)}"
+        if hasattr(copied, "contents"):
+            raw_contents = copied.contents
+            if isinstance(raw_contents, Sequence) and not isinstance(raw_contents, str):
+                copied.contents = [_scope_blueprint_rule(r, scope) for r in raw_contents]
+            elif isinstance(raw_contents, str):
+                copied.contents = _scope_blueprint_rule(raw_contents, scope)
+    return copied
+
+
 def _build_blueprint_item(item: Any, *, scope: str | None = None) -> Any:
     """Convert a prebuilt Rerun blueprint node or declarative layout mapping into a blueprint item."""
     _require_rerun()
     if isinstance(item, rrb.View | rrb.Container):
-        return item
+        return _scope_blueprint_node(item, scope)
     if not isinstance(item, Mapping):
         raise ValueError(f"unsupported blueprint item type {type(item).__name__}")
     kind, name = item.get("kind"), item.get("name")
@@ -853,7 +877,7 @@ class RerunRecordingSink:
                         logger.warning(f"recording scene exclusions on {type(source).__name__} failed ({exc})")
         return tabs, exclusions
 
-    def record_peers(self, peers: Sequence[Any], *, scopes: Mapping[int, str] | None = None) -> None:
+    def record_peers(self, peers: Sequence[Any]) -> None:
         """Append peer-owned logs and derived scalar series to the closed ``.rrd`` recording; no-op in serve mode."""
         if self._rrd_path is None:
             return
@@ -865,10 +889,8 @@ class RerunRecordingSink:
                 except Exception as exc:
                     logger.warning(f"adding a peer's rows to the recording failed ({exc})")
             if callable(series_fn := getattr(peer, "recording_series", None)):
-                raw_scope = (scopes or {}).get(id(peer))
-                scope = _under_root(raw_scope) if raw_scope else self._layout_scopes.get(id(peer))
                 try:
-                    extra_series.extend((entry, scope) for entry in (series_fn(origin=self.origin) or ()))
+                    extra_series.extend((entry, None) for entry in (series_fn(origin=self.origin) or ()))
                 except Exception as exc:
                     logger.warning(f"reading a peer's derived series failed ({exc})")
         if extra_series:
@@ -876,6 +898,25 @@ class RerunRecordingSink:
                 self._append_scalar_series(extra_series)
             except Exception as exc:
                 logger.warning(f"adding a peer's derived series to the recording failed ({exc})")
+
+    def record_component_series(self, components: Sequence[Any], *, scopes: Mapping[int, str] | None = None) -> None:
+        """Append scoped scalar series from components to the closed ``.rrd`` recording; no-op in serve mode."""
+        if self._rrd_path is None:
+            return
+        extra_series: list[tuple[Mapping[str, Any], str | None]] = []
+        for component in components:
+            if callable(series_fn := getattr(component, "recording_series", None)):
+                raw_scope = (scopes or {}).get(id(component))
+                scope = _under_root(raw_scope) if raw_scope else self._layout_scopes.get(id(component))
+                try:
+                    extra_series.extend((entry, scope) for entry in (series_fn(origin=self.origin) or ()))
+                except Exception as exc:
+                    logger.warning(f"reading a component's derived series failed ({exc})")
+        if extra_series:
+            try:
+                self._append_scalar_series(extra_series)
+            except Exception as exc:
+                logger.warning(f"adding a component's derived series to the recording failed ({exc})")
 
     def scoped(self, path: str) -> ScopedLogger:
         """A component's view of this sink: every row it logs lands under ``sim/<path>``.

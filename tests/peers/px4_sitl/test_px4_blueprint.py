@@ -116,6 +116,26 @@ def test_px4_record_peers_appends_world_frame_comparison_series_beside_ulog(tmp_
         f"/{FLIGHT_MODE_ENTITY}": ["nav_state", "arming_state"],
     }
 
+    # Verify trajectory_setpoint fallback when vehicle_local_position_setpoint is missing.
+    import struct
+
+    msg = lambda k, p: struct.pack("<HB", len(p), ord(k)) + p  # noqa: E731
+    traj_peer = _make_px4_peer(tmp_path / "traj")
+    traj_ulog = traj_peer.dir / "2026-12-27" / "02_00_00.ulg"
+    traj_ulog.parent.mkdir(parents=True)
+    traj_ulog.write_bytes(
+        b"ULog\x01\x12\x35\x01"
+        + struct.pack("<Q", 0)
+        + msg("B", bytes(40))
+        + msg("F", b"trajectory_setpoint:uint64_t timestamp;float[3] position;")
+        + msg("A", struct.pack("<BH", 0, 0) + b"trajectory_setpoint")
+        + msg("D", struct.pack("<HQfff", 0, 1_500_000, 1.0, -2.0, -3.0))
+    )
+    traj_series = traj_peer.recording_series(origin=(10.0, 20.0, 0.5))
+    assert len(traj_series) == 1 and traj_series[0]["entity"] == SETPOINT_POSITION_ENTITY
+    np.testing.assert_allclose(traj_series[0]["times"], [1.5], atol=1e-6)
+    np.testing.assert_allclose(traj_series[0]["values"], [[11.0, 22.0, 3.5]], atol=1e-5)
+
 
 @pytest.mark.parametrize("blocked", ["ulog_rrd", "rerun"])
 def test_px4_blueprint_and_series_degrade_cleanly_without_optional_extras(tmp_path, monkeypatch, blocked):

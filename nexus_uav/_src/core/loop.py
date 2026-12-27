@@ -675,18 +675,10 @@ class SessionRunner:
             else:
                 stopped_peers.append(peer)
 
-        def record_sources() -> None:
-            comp_sources = [
-                c
-                for c in connected
-                if callable(getattr(c, "record", None)) or callable(getattr(c, "recording_series", None))
-            ]
-            scopes = {id(c): p for c in comp_sources if (p := self.engine.path_of(c))}
-            self._record_peers([*comp_sources, *stopped_peers], scopes=scopes)
-
         with ExitStack() as stack:
             stack.callback(self.engine.release)
-            stack.callback(record_sources)
+            stack.callback(lambda: self._record_component_series(connected))
+            stack.callback(lambda: self._record_peers(stopped_peers))
             for peer in reversed(self.peers):
                 stack.callback(stop_peer, peer)
             for peer in cleanup_deferred:
@@ -1272,19 +1264,28 @@ class SessionRunner:
         """Reset per-environment state on physics and every component in ring order."""
         self.engine.reset_envs(env_ids)
 
-    def _record_peers(self, peers: list | None = None, *, scopes: Mapping[int, str] | None = None) -> None:
+    def _record_peers(self, peers: list | None = None) -> None:
         """After the peers stopped, let the active sink append peer-owned logs when it exposes ``record_peers``."""
         targets = self.peers if peers is None else peers
         record_peers = getattr(self.sink, "record_peers", None)
         if not targets or not callable(record_peers):
             return
         try:
-            if scopes:
-                record_peers(targets, scopes=scopes)
-            else:
-                record_peers(targets)
+            record_peers(targets)
         except Exception as exc:
             logger.warning(f"adding a peer's rows to the recording failed ({exc})")
+
+    def _record_component_series(self, components: list) -> None:
+        """After teardown closes the recording, append scoped derived series from opting-in components."""
+        sources = [c for c in components if callable(getattr(c, "recording_series", None))]
+        record_series = getattr(self.sink, "record_component_series", None)
+        if not sources or not callable(record_series):
+            return
+        scopes = {id(c): p for c in sources if (p := self.engine.path_of(c))}
+        try:
+            record_series(sources, scopes=scopes)
+        except Exception as exc:
+            logger.warning(f"adding a component's derived series to the recording failed ({exc})")
 
     def _attach(self, tick, waiting: list) -> None:
         """Hold the sim clock until every component in ``waiting`` has attached, running each one's host stages

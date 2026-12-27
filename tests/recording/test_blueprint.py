@@ -100,26 +100,53 @@ def test_components_scope_derived_series_and_model_none_sink_preserves_base_orig
     """Named components stay scoped under ``/sim/<path>/`` and ``model=None`` sinks still track base origin."""
 
     class _ScopedController(_flight.Controller):
-        def __init__(self, name: str, val: float) -> None:
+        def __init__(self, name: str, val: float, *, prebuilt: bool = False) -> None:
             super().__init__()
-            self.name, self._val = name, val
+            self.name, self._val, self._prebuilt = name, val, prebuilt
+            self.record_called = False
+
+        def record(self, *args, **kwargs) -> None:
+            self.record_called = True
 
         def recording_blueprint_tabs(self, *, base_body: str | None = None) -> tuple[object, ...]:
+            if self._prebuilt:
+                return (rrb.Vertical(rrb.TimeSeriesView(origin="error", name=f"Tab-{self.name}"), name=f"Box-{self.name}"),)  # fmt: skip
             return ({"kind": "time_series", "name": f"Tab-{self.name}", "origin": "error"},)
 
         def recording_series(self, *, origin: tuple[float, float, float] | None = None) -> list[dict]:
             return [{"entity": "error", "times": [0.0, 0.2], "values": [self._val, self._val + 1.0], "names": ["e"]}]
 
-    c1, c2 = _ScopedController("primary", 1.0), _ScopedController("backup", 10.0)
+    c1, c2 = _ScopedController("primary", 1.0), _ScopedController("backup", 10.0, prebuilt=True)
     loop, rrd = _flight.build(tmp_path / "scoped", max_steps=2, controller=c1)
     loop.controllers.append(c2)
     loop.run()
+    assert not c1.record_called and not c2.record_called
     layout = rrd_layout(rrd)
     assert layout.view("Tab-primary")["origin"] == "/sim/vehicle/controllers/primary/error"
     assert layout.view("Tab-backup")["origin"] == "/sim/vehicle/controllers/backup/error"
     assert np.allclose(_read_series(rrd, "/sim/vehicle/controllers/primary/error")[0], [[1.0], [2.0]], atol=1e-6)
     assert np.allclose(_read_series(rrd, "/sim/vehicle/controllers/backup/error")[0], [[10.0], [11.0]], atol=1e-6)
     assert all(c.entity_path.startswith(("/sim/", "/__")) for c in RrdReader(rrd).stream())
+
+    # Legacy sinks implementing only record_peers(peers) still receive peers alongside series-producing controllers.
+    recorded_peers: list[list] = []
+
+    class _LegacySink:
+        on_start = staticmethod(lambda *, settings=None, sensors=(): None)
+        write_block = staticmethod(lambda histories, start, stop=None: None)
+        log_frame = staticmethod(lambda path, frame, *, metadata=None: None)
+        on_stop = staticmethod(lambda *, stats=None, sim_time=None: None)
+        artifacts = staticmethod(lambda: {})
+
+        def record_peers(self, peers):
+            recorded_peers.append(list(peers))
+
+    legacy_peer = _CustomTabPeer()
+    loop_legacy, _ = _flight.build(tmp_path / "legacy", max_steps=2, controller=_ScopedController("c", 1.0), peers=[legacy_peer])  # fmt: skip
+    loop_legacy.sink.close()
+    loop_legacy.sink = _LegacySink()
+    loop_legacy.run()
+    assert recorded_peers == [[legacy_peer]]
 
     # Caller-supplied RerunRecordingSink(model=None) still receives base_body and derives origin from history.
     peer = _CustomTabPeer()
