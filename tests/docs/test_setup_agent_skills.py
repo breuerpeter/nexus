@@ -26,15 +26,8 @@ def _load_script() -> ModuleType:
 def test_skill_bundles_are_unique_and_curated() -> None:
     mod = _load_script()
     mod.validate_bundles(mod.SKILL_BUNDLES)
-    expected_sources = [
-        "rerun-io/rerun",
-        "NVIDIA/skills",
-        "NVIDIA-Omniverse/ovrtx",
-        "NVIDIA-Omniverse/ovstage",
-        "NVIDIA-Omniverse/usd-exchange",
-        "isaac-sim/IsaacLab",
-    ]
-    assert [source for source, _ in mod.SKILL_BUNDLES] == expected_sources
+    sources = ["rerun-io/rerun", "NVIDIA/skills", "NVIDIA-Omniverse/ovrtx", "NVIDIA-Omniverse/ovstage", "NVIDIA-Omniverse/usd-exchange", "isaac-sim/IsaacLab"]
+    assert [source for source, _ in mod.SKILL_BUNDLES] == sources
     all_skills = [skill for _, skills in mod.SKILL_BUNDLES for skill in skills]
     assert len(all_skills) == len(set(all_skills)) == 44
     nvidia_skills = dict(mod.SKILL_BUNDLES)["NVIDIA/skills"]
@@ -43,17 +36,22 @@ def test_skill_bundles_are_unique_and_curated() -> None:
         mod.validate_bundles((("org/a", ("shared",)), ("org/b", ("shared",))))
 
 
-def test_select_skills_pkg_and_project_cwd(tmp_path: Path) -> None:
+def test_select_skills_pkg_and_project_cwd() -> None:
     mod = _load_script()
     assert mod.parse_node_version("v20.19.4\n") == (20, 19, 4)
     assert mod.select_skills_pkg((20, 19, 4)) == mod.select_skills_pkg((22, 19, 0)) == "skills@1.5.16"
     assert mod.select_skills_pkg((22, 20, 0)) == mod.select_skills_pkg((24, 0, 0)) == "skills@latest"
     assert mod.select_skills_pkg((20, 19, 4), override="skills@1.5.16") == "skills@1.5.16"
-    assert mod.project_cwd(REPO / "docs") == REPO.resolve() and mod.project_cwd(tmp_path) == tmp_path.resolve()
+    assert mod.project_cwd(REPO / "docs") == REPO.resolve() and mod.project_cwd(REPO.parent) == REPO.parent.resolve()
     with pytest.raises(ValueError, match="non-empty"):
         mod.select_skills_pkg((20, 19, 4), override="   ")
     with pytest.raises(RuntimeError, match="Node.js 18 or newer"):
         mod.select_skills_pkg((16, 20, 0))
+    with pytest.raises(ValueError, match="unsupported project-scope agent"):
+        mod.build_commands(scope="project", agents=("windsurf",), update=False, skills_pkg="skills@1.5.16")
+    global_cmds = mod.build_commands(scope="global", agents=("windsurf",), update=False, skills_pkg="skills@1.5.16")
+    assert all("--agent" in cmd and "windsurf" in cmd and "-g" in cmd for cmd in global_cmds)
+    assert mod.main(["--update", "--agents", "codex", "--dry-run"]) == 1
 
 
 @pytest.mark.parametrize(("node_ver", "expected_pkg"), [((20, 19, 4), "skills@1.5.16"), ((22, 20, 0), "skills@latest")])
@@ -71,7 +69,10 @@ def test_dry_run_install_and_update_commands(
         assert line == shlex.join([*expected, "--agent", "antigravity", "claude-code", "codex", "--skill", *skills, "-y"])
     assert mod.main(["--scope", scope, "--update", "--dry-run"]) == 0
     scope_flag = "-p" if scope == "project" else "-g"
-    assert capsys.readouterr().out.splitlines() == [shlex.join(["npx", "--yes", expected_pkg, "update", scope_flag, "-y"])]
+    curated = [skill for _, skills in mod.SKILL_BUNDLES for skill in skills]
+    assert capsys.readouterr().out.splitlines() == [
+        shlex.join(["npx", "--yes", expected_pkg, "update", scope_flag, "-y", *curated])
+    ]
 
 
 def test_mcp_json_and_gitignore_contracts() -> None:

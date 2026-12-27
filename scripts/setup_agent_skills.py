@@ -18,6 +18,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_AGENTS: tuple[str, ...] = ("antigravity", "claude-code", "codex")
+PROJECT_SCOPE_AGENTS: frozenset[str] = frozenset(DEFAULT_AGENTS)
 SKILLS_PKG_LEGACY, SKILLS_PKG_LATEST = "skills@1.5.16", "skills@latest"
 MIN_NODE_VERSION, MIN_LATEST_NODE_VERSION = (18, 0, 0), (22, 20, 0)
 _NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
@@ -124,11 +125,14 @@ def build_commands(
     """Build the ordered ``npx`` commands to install or update agent skills."""
     if scope not in {"project", "global"}:
         raise ValueError(f"unsupported scope: {scope!r}")
+    validate_bundles(bundles)
     if update:
-        return [["npx", "--yes", skills_pkg, "update", "-p" if scope == "project" else "-g", "-y"]]
+        curated = [skill for _, skills in bundles for skill in skills]
+        return [["npx", "--yes", skills_pkg, "update", "-p" if scope == "project" else "-g", "-y", *curated]]
     if not agents or any(not agent.strip() for agent in agents):
         raise ValueError("at least one non-empty agent name is required")
-    validate_bundles(bundles)
+    if scope == "project" and (bad := sorted(set(agents) - PROJECT_SCOPE_AGENTS)):
+        raise ValueError(f"unsupported project-scope agent(s): {', '.join(bad)} (allowed: {', '.join(DEFAULT_AGENTS)})")
     scope_args = ["-g"] if scope == "global" else []
     return [
         ["npx", "--yes", skills_pkg, "add", source, *scope_args, "--agent", *agents, "--skill", *skills, "-y"]
@@ -140,15 +144,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Parse arguments and run or print the skill installation commands."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scope", choices=("project", "global"), default="project", help="Installation scope.")
-    parser.add_argument("--agents", nargs="+", default=list(DEFAULT_AGENTS), help="Target agents for `skills add`.")
-    parser.add_argument("--update", action="store_true", help="Refresh already-installed skills from upstream.")
+    parser.add_argument("--agents", nargs="+", default=None, help="Target agents for `skills add` (install only).")
+    parser.add_argument("--update", action="store_true", help="Refresh curated installed skills from upstream.")
     parser.add_argument("--skills-pkg", default=None, help="Override the npm `skills` package specifier.")
     parser.add_argument("--dry-run", action="store_true", help="Print planned commands without executing `npx`.")
     args = parser.parse_args(argv)
     try:
+        if args.update and args.agents is not None:
+            raise ValueError("--agents cannot be used with --update")
+        agents = DEFAULT_AGENTS if args.agents is None else args.agents
         node_version = None if args.skills_pkg is not None else detect_node_version()
         skills_pkg = select_skills_pkg(node_version, override=args.skills_pkg)
-        commands = build_commands(scope=args.scope, agents=args.agents, update=args.update, skills_pkg=skills_pkg)
+        commands = build_commands(scope=args.scope, agents=agents, update=args.update, skills_pkg=skills_pkg)
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
