@@ -1179,8 +1179,6 @@ class TickEngine:
                             tick.t = prev_t
                             if callable(rewind := getattr(self.clock, "rewind", None)):
                                 rewind(prev_t)
-                            elif hasattr(self.clock, "_t"):
-                                self.clock._t = prev_t
                             self._device_clock.set(prev_t)
                         return TickOutcome(
                             answered=False,
