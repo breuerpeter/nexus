@@ -40,27 +40,48 @@ from nexus_uav._src.peers import pins as _pins
 from nexus_uav._src.peers.px4_sitl import checkout as _checkout
 from nexus_uav._src.peers.px4_sitl import replay as _replay
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
-from nexus_uav._src.peers.px4_sitl.offboard import OffboardClient
+from nexus_uav._src.peers.px4_sitl.offboard import CommandAck, CommandError, OffboardClient, StatusText
 from nexus_uav._src.peers.px4_sitl.qgc_plan import (
+    FRAME_GLOBAL,
     FRAME_GLOBAL_RELATIVE_ALT,
+    NAV_FENCE_CIRCLE_EXCLUSION,
+    NAV_FENCE_CIRCLE_INCLUSION,
+    NAV_FENCE_POLYGON_VERTEX_EXCLUSION,
+    NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+    NAV_RALLY_POINT,
     NAV_RETURN_TO_LAUNCH,
     NAV_TAKEOFF,
     NAV_WAYPOINT,
     MissionItem,
     Plan,
+    geofence_circle,
+    geofence_polygon,
+    rally_point,
     read_plan,
 )
 
 __all__ = [
+    "FRAME_GLOBAL",
     "FRAME_GLOBAL_RELATIVE_ALT",
+    "NAV_FENCE_CIRCLE_EXCLUSION",
+    "NAV_FENCE_CIRCLE_INCLUSION",
+    "NAV_FENCE_POLYGON_VERTEX_EXCLUSION",
+    "NAV_FENCE_POLYGON_VERTEX_INCLUSION",
+    "NAV_RALLY_POINT",
     "NAV_RETURN_TO_LAUNCH",
     "NAV_TAKEOFF",
     "NAV_WAYPOINT",
+    "CommandAck",
+    "CommandError",
     "MissionItem",
     "OffboardClient",
     "Plan",
     "Px4Fake",
+    "StatusText",
+    "geofence_circle",
+    "geofence_polygon",
     "px4_command",
+    "rally_point",
     "read_plan",
     "replay",
 ]

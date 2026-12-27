@@ -16,12 +16,19 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 # The wire constants this module names in errors and docstrings, from the MAVLink common dialect.
 NAV_WAYPOINT = 16
 NAV_RETURN_TO_LAUNCH = 20
 NAV_TAKEOFF = 22
+NAV_FENCE_POLYGON_VERTEX_INCLUSION = 5001
+NAV_FENCE_POLYGON_VERTEX_EXCLUSION = 5002
+NAV_FENCE_CIRCLE_INCLUSION = 5003
+NAV_FENCE_CIRCLE_EXCLUSION = 5004
+NAV_RALLY_POINT = 5100
+FRAME_GLOBAL = 0
 FRAME_GLOBAL_RELATIVE_ALT = 3
 
 
@@ -134,3 +141,158 @@ def read_plan(path: str | os.PathLike) -> Plan:
 
     lat, lon, alt = mission.get("plannedHomePosition", [0.0, 0.0, 0.0])
     return Plan(home=(float(lat), float(lon), float(alt)), items=tuple(items))
+
+
+def _check_finite_real(value: float, name: str) -> float:
+    """Check ``value`` as a finite non-boolean real number and return it as ``float``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return out
+
+
+def _check_lat_lon(lat: float, lon: float) -> tuple[float, float]:
+    """Check geodetic latitude and longitude in degrees."""
+    lat_f = _check_finite_real(lat, "lat")
+    lon_f = _check_finite_real(lon, "lon")
+    if not (-90.0 <= lat_f <= 90.0):
+        raise ValueError(f"lat must be in [-90, 90], got {lat_f!r}")
+    if not (-180.0 <= lon_f <= 180.0):
+        raise ValueError(f"lon must be in [-180, 180], got {lon_f!r}")
+    return lat_f, lon_f
+
+
+def _check_frame(frame: int) -> int:
+    """Check a MAVLink frame enum value."""
+    if isinstance(frame, bool) or not isinstance(frame, int) or frame < 0:
+        raise ValueError(f"frame must be a non-negative integer, got {frame!r}")
+    return frame
+
+
+def geofence_polygon(
+    vertices: Sequence[tuple[float, float]],
+    *,
+    inclusion: bool = True,
+    frame: int = FRAME_GLOBAL,
+) -> tuple[MissionItem, ...]:
+    """Build MAVLink polygon geofence items from ``(lat, lon)`` vertices in degrees.
+
+    Args:
+        vertices: At least three ``(lat, lon)`` coordinate pairs in degrees.
+        inclusion: ``True`` for an inclusion polygon (``NAV_FENCE_POLYGON_VERTEX_INCLUSION``),
+            or ``False`` for an exclusion polygon (``NAV_FENCE_POLYGON_VERTEX_EXCLUSION``).
+        frame: MAVLink ``MAV_FRAME`` integer. Defaults to ``FRAME_GLOBAL`` (``0``).
+
+    Returns:
+        A tuple of :class:`MissionItem` entries carrying ``param1 = len(vertices)`` and
+        integer ``degE7`` coordinates, ready for :meth:`OffboardClient.upload_geofence`.
+
+    Raises:
+        ValueError: Fewer than three vertices, invalid coordinates, or an invalid ``frame``.
+    """
+    frame_i = _check_frame(frame)
+    pts = list(vertices)
+    if len(pts) < 3:
+        raise ValueError(f"a polygon geofence needs at least 3 vertices, got {len(pts)}")
+    command = NAV_FENCE_POLYGON_VERTEX_INCLUSION if inclusion else NAV_FENCE_POLYGON_VERTEX_EXCLUSION
+    count = float(len(pts))
+    items: list[MissionItem] = []
+    for seq, vertex in enumerate(pts):
+        if len(vertex) != 2:
+            raise ValueError(f"polygon vertex {seq} must be a (lat, lon) pair, got {vertex!r}")
+        lat, lon = _check_lat_lon(vertex[0], vertex[1])
+        items.append(
+            MissionItem(
+                seq=seq,
+                frame=frame_i,
+                command=command,
+                autocontinue=True,
+                params=(count, 0.0, 0.0, 0.0),
+                x=round(lat * 1e7),
+                y=round(lon * 1e7),
+                z=0.0,
+            )
+        )
+    return tuple(items)
+
+
+def geofence_circle(
+    lat: float,
+    lon: float,
+    radius_m: float,
+    *,
+    inclusion: bool = True,
+    frame: int = FRAME_GLOBAL,
+) -> MissionItem:
+    """Build a MAVLink circular geofence item.
+
+    Args:
+        lat: Circle center latitude in degrees.
+        lon: Circle center longitude in degrees.
+        radius_m: Circle radius in meters; must be positive.
+        inclusion: ``True`` for an inclusion circle (``NAV_FENCE_CIRCLE_INCLUSION``),
+            or ``False`` for an exclusion circle (``NAV_FENCE_CIRCLE_EXCLUSION``).
+        frame: MAVLink ``MAV_FRAME`` integer. Defaults to ``FRAME_GLOBAL`` (``0``).
+
+    Returns:
+        A :class:`MissionItem` carrying ``param1 = radius_m`` and integer ``degE7``
+        coordinates, ready for :meth:`OffboardClient.upload_geofence`.
+
+    Raises:
+        ValueError: Invalid coordinates, non-positive ``radius_m``, or an invalid ``frame``.
+    """
+    frame_i = _check_frame(frame)
+    lat_f, lon_f = _check_lat_lon(lat, lon)
+    radius = _check_finite_real(radius_m, "radius_m")
+    if radius <= 0.0:
+        raise ValueError(f"radius_m must be positive, got {radius_m!r}")
+    command = NAV_FENCE_CIRCLE_INCLUSION if inclusion else NAV_FENCE_CIRCLE_EXCLUSION
+    return MissionItem(
+        seq=0,
+        frame=frame_i,
+        command=command,
+        autocontinue=True,
+        params=(radius, 0.0, 0.0, 0.0),
+        x=round(lat_f * 1e7),
+        y=round(lon_f * 1e7),
+        z=0.0,
+    )
+
+
+def rally_point(
+    lat: float,
+    lon: float,
+    alt_m: float,
+    *,
+    frame: int = FRAME_GLOBAL_RELATIVE_ALT,
+) -> MissionItem:
+    """Build a MAVLink rally point (safe point) item.
+
+    Args:
+        lat: Rally point latitude in degrees.
+        lon: Rally point longitude in degrees.
+        alt_m: Rally point altitude in meters in ``frame``.
+        frame: MAVLink ``MAV_FRAME`` integer. Defaults to ``FRAME_GLOBAL_RELATIVE_ALT`` (``3``).
+
+    Returns:
+        A :class:`MissionItem` with ``NAV_RALLY_POINT`` and integer ``degE7`` coordinates,
+        ready for :meth:`OffboardClient.upload_rally_points`.
+
+    Raises:
+        ValueError: Invalid coordinates, non-finite ``alt_m``, or an invalid ``frame``.
+    """
+    frame_i = _check_frame(frame)
+    lat_f, lon_f = _check_lat_lon(lat, lon)
+    alt = _check_finite_real(alt_m, "alt_m")
+    return MissionItem(
+        seq=0,
+        frame=frame_i,
+        command=NAV_RALLY_POINT,
+        autocontinue=True,
+        params=(0.0, 0.0, 0.0, 0.0),
+        x=round(lat_f * 1e7),
+        y=round(lon_f * 1e7),
+        z=alt,
+    )

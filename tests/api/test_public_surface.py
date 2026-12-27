@@ -40,23 +40,79 @@ def test_a_script_imports_the_px4_client_and_the_mission_plan_types_from_nexus_p
     """
     import nexus_uav as nx
     from nexus_uav.px4 import (
+        FRAME_GLOBAL,
         FRAME_GLOBAL_RELATIVE_ALT,
+        NAV_FENCE_CIRCLE_EXCLUSION,
+        NAV_FENCE_CIRCLE_INCLUSION,
+        NAV_FENCE_POLYGON_VERTEX_EXCLUSION,
+        NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+        NAV_RALLY_POINT,
         NAV_TAKEOFF,
         NAV_WAYPOINT,
+        CommandAck,
+        CommandError,
         MissionItem,
         OffboardClient,
         Plan,
+        StatusText,
+        geofence_circle,
+        geofence_polygon,
+        rally_point,
         read_plan,
     )
 
     in_peer_folder = all(
         obj.__module__.startswith("nexus_uav._src.peers.px4_sitl.")
-        for obj in (OffboardClient, MissionItem, Plan, read_plan)
+        for obj in (
+            OffboardClient,
+            StatusText,
+            CommandAck,
+            CommandError,
+            MissionItem,
+            Plan,
+            read_plan,
+            geofence_polygon,
+            geofence_circle,
+            rally_point,
+        )
     )
-    # The MAVLink values of the three constants, which PX4 reads in a mission item.
-    constants = (NAV_WAYPOINT, NAV_TAKEOFF, FRAME_GLOBAL_RELATIVE_ALT)
-    px4_names = [n for n in nx.__all__ if "px4" in n.lower() or n in ("MissionItem", "Plan", "read_plan")]
-    assert (in_peer_folder, constants, px4_names) == (True, (16, 22, 3), [])
+    # The MAVLink values of the exported mission, geofence, and rally constants.
+    constants = (
+        NAV_WAYPOINT,
+        NAV_TAKEOFF,
+        FRAME_GLOBAL,
+        FRAME_GLOBAL_RELATIVE_ALT,
+        NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+        NAV_FENCE_POLYGON_VERTEX_EXCLUSION,
+        NAV_FENCE_CIRCLE_INCLUSION,
+        NAV_FENCE_CIRCLE_EXCLUSION,
+        NAV_RALLY_POINT,
+    )
+    px4_names = [
+        n
+        for n in nx.__all__
+        if "px4" in n.lower()
+        or n
+        in (
+            "MissionItem",
+            "Plan",
+            "read_plan",
+            "StatusText",
+            "CommandAck",
+            "CommandError",
+            "geofence_polygon",
+            "geofence_circle",
+            "rally_point",
+        )
+    ]
+    assert (in_peer_folder, constants, px4_names) == (
+        True,
+        (16, 22, 0, 3, 5001, 5002, 5003, 5004, 5100),
+        [],
+    )
+    px4_doc = (_API_REFERENCE / "px4.md").read_text()
+    for name in ("StatusText", "CommandAck", "CommandError", "geofence_polygon", "geofence_circle", "rally_point"):
+        assert f"::: nexus_uav.px4.{name}" in px4_doc
 
 
 # The API reference pages: a `::: nexus.<Name>` directive with one dotted segment documents a

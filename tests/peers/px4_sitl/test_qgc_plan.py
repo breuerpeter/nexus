@@ -11,7 +11,19 @@ import pathlib
 import pytest
 
 import nexus_uav
-from nexus_uav._src.peers.px4_sitl.qgc_plan import read_plan
+from nexus_uav._src.peers.px4_sitl.qgc_plan import (
+    FRAME_GLOBAL,
+    FRAME_GLOBAL_RELATIVE_ALT,
+    NAV_FENCE_CIRCLE_EXCLUSION,
+    NAV_FENCE_CIRCLE_INCLUSION,
+    NAV_FENCE_POLYGON_VERTEX_EXCLUSION,
+    NAV_FENCE_POLYGON_VERTEX_INCLUSION,
+    NAV_RALLY_POINT,
+    geofence_circle,
+    geofence_polygon,
+    rally_point,
+    read_plan,
+)
 
 BOX_PLAN = pathlib.Path(nexus_uav.__file__).parent / "examples" / "controllers" / "px4" / "box.plan"
 
@@ -163,3 +175,68 @@ def test_box_plan_flies_a_100m_box_at_40m():
 def test_box_plan_leaves_the_waypoint_yaw_to_px4():
     for item in read_plan(BOX_PLAN).items[:5]:
         assert math.isnan(item.params[3])  # param4 NaN = PX4 chooses the heading
+
+
+def test_geofence_polygon_builds_inclusion_and_exclusion_items():
+    verts = [(47.3977, 8.5455), (47.3987, 8.5455), (47.3987, 8.5465), (47.3977, 8.5465)]
+    inc = geofence_polygon(verts, inclusion=True)
+    assert len(inc) == 4
+    assert [it.seq for it in inc] == [0, 1, 2, 3]
+    assert all(it.command == NAV_FENCE_POLYGON_VERTEX_INCLUSION for it in inc)
+    assert all(it.frame == FRAME_GLOBAL for it in inc)
+    assert all(it.params == (4.0, 0.0, 0.0, 0.0) for it in inc)
+    assert (inc[0].x, inc[0].y, inc[0].z) == (473977000, 85455000, 0.0)
+
+    exc = geofence_polygon(verts[:3], inclusion=False, frame=FRAME_GLOBAL_RELATIVE_ALT)
+    assert len(exc) == 3
+    assert all(it.command == NAV_FENCE_POLYGON_VERTEX_EXCLUSION for it in exc)
+    assert all(it.frame == FRAME_GLOBAL_RELATIVE_ALT for it in exc)
+    assert all(it.params[0] == 3.0 for it in exc)
+
+    with pytest.raises(ValueError, match="at least 3 vertices"):
+        geofence_polygon(verts[:2])
+    with pytest.raises(ValueError, match="lat must be"):
+        geofence_polygon([(91.0, 0.0), (47.0, 8.0), (47.1, 8.1)])
+    with pytest.raises(ValueError, match="finite number"):
+        geofence_polygon([(True, 0.0), (47.0, 8.0), (47.1, 8.1)])
+    with pytest.raises(ValueError, match="frame"):
+        geofence_polygon(verts[:3], frame=-1)
+
+
+def test_geofence_circle_builds_inclusion_and_exclusion_items():
+    inc = geofence_circle(47.397742, 8.545594, 75.5)
+    assert (inc.command, inc.frame, inc.params, inc.x, inc.y, inc.z) == (
+        NAV_FENCE_CIRCLE_INCLUSION,
+        FRAME_GLOBAL,
+        (75.5, 0.0, 0.0, 0.0),
+        473977420,
+        85455940,
+        0.0,
+    )
+    exc = geofence_circle(47.397742, 8.545594, 25.0, inclusion=False)
+    assert (exc.command, exc.params[0]) == (NAV_FENCE_CIRCLE_EXCLUSION, 25.0)
+
+    for bad_radius in (0.0, -5.0, math.nan, math.inf, True):
+        with pytest.raises(ValueError):
+            geofence_circle(47.0, 8.0, bad_radius)
+    with pytest.raises(ValueError, match="lon must be"):
+        geofence_circle(47.0, 181.0, 10.0)
+
+
+def test_rally_point_builds_nav_rally_point_item():
+    pt = rally_point(47.398, 8.546, 35.0)
+    assert (pt.command, pt.frame, pt.params, pt.x, pt.y, pt.z) == (
+        NAV_RALLY_POINT,
+        FRAME_GLOBAL_RELATIVE_ALT,
+        (0.0, 0.0, 0.0, 0.0),
+        473980000,
+        85460000,
+        35.0,
+    )
+    amsl = rally_point(47.398, 8.546, 510.0, frame=FRAME_GLOBAL)
+    assert (amsl.frame, amsl.z) == (FRAME_GLOBAL, 510.0)
+
+    with pytest.raises(ValueError, match="finite number"):
+        rally_point(47.0, 8.0, math.nan)
+    with pytest.raises(ValueError, match="frame"):
+        rally_point(47.0, 8.0, 20.0, frame=True)

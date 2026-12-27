@@ -63,6 +63,13 @@ class _FakeMav:
         finally:
             self._leave()
 
+    def mission_count_send(self, *args) -> None:
+        self._enter()
+        try:
+            pass
+        finally:
+            self._leave()
+
     def mission_item_int_send(self, *args) -> None:
         self._enter()
         try:
@@ -191,7 +198,7 @@ def test_close_clears_target_ids_body_rates_and_pending_requests_across_reopen()
     client.set_body_rates(roll_rate=0.2, pitch_rate=-0.1, yaw_rate=0.0, thrust=0.9)
     client.set_mode("Offboard")
     client.arm()
-    client._want_upload = True
+    client.upload_mission(())
     client._want_restart = True
     assert len(conn.mav.att_targets) == 1
 
@@ -205,7 +212,7 @@ def test_close_clears_target_ids_body_rates_and_pending_requests_across_reopen()
     assert client._want_mode is None
     assert client._want_arm is False
     assert client._arm_gesture is False
-    assert client._want_upload is False
+    assert client._active_transfer is not None and client._active_transfer.active is False
     assert client._want_restart is False
     assert client._mode_ack_seq == 0
     assert client._last_mode_ack_hb == 0
@@ -589,9 +596,8 @@ def test_close_preserves_mission_results_and_guards_stale_mission_requests(monke
 
     item = MissionItem(seq=0, frame=3, command=16, autocontinue=True, params=(0, 0, 0, 0), x=0, y=0, z=5.0)
     client, _ = _connected_client()
-    client._mission_items = (item,)
-    client._want_upload = True
-    client._mission_ack = 0
+    client.upload_mission((item,))
+    client._on_msg(_FakeMsg("MISSION_ACK", type=0))
     client._reached = 0
     client.close()
     assert client.mission_uploaded() is True
@@ -618,7 +624,7 @@ def test_close_preserves_mission_results_and_guards_stale_mission_requests(monke
     monkeypatch.setattr(mavutil, "mavlink_connection", lambda *a, **kw: conn3)
     client.open()
     try:
-        assert client._want_upload is True
+        assert client._active_transfer is not None and client._active_transfer.active is True
         assert client.mission_count() == 1
     finally:
         client.close()
@@ -636,7 +642,8 @@ def test_open_resets_navigation_cache_while_close_preserves_telemetry(monkeypatc
     client._amsl = 488.0
     client._rel_alt = 5.0
     client._anchor = (47.397742, 8.545594, 483.0)
-    client._mission_ack = 0
+    client.upload_mission(())
+    client._on_msg(_FakeMsg("MISSION_ACK", type=0))
 
     client.close()
     assert client.mode() == "Hold"
