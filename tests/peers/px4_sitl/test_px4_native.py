@@ -985,3 +985,76 @@ def test_migrate_store_layout_blocks_symlinks_and_prepare_work_dir_honors_clean(
         and not (work_clean / "fs/parameters.bson").exists()
         and not any("migrated" in r.getMessage() for r in caplog.records)
     )
+
+
+def test_native_exec_command_invokes_built_applet_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Native ``Px4Sitl.exec_command`` executes real ``px4-<applet>`` symlinks against the daemon and kills timed-out calls."""
+    _forbid_docker(monkeypatch)
+    monkeypatch.setattr(native, "LOCK_DIR", tmp_path / "locks")
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    fake_px4 = (
+        f"#!{sys.executable}\n"
+        "import os, pathlib, signal, socket, sys, time\n"
+        "base = os.path.basename(sys.argv[0])\n"
+        "if base.startswith('px4-'):\n"
+        "    assert sys.argv[1] == '--instance'\n"
+        "    inst, applet, rest = sys.argv[2], base[4:], sys.argv[3:]\n"
+        "    if applet == 'hang':\n"
+        "        pathlib.Path('hang.pid').write_text(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
+        "    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "    c.connect(f'px4-{inst}.sock')\n"
+        "    c.sendall(' '.join([applet, *rest]).encode())\n"
+        "    c.shutdown(socket.SHUT_WR)\n"
+        "    reply = c.recv(4096).decode()\n"
+        "    rc, body = reply.split(':', 1)\n"
+        "    if rc == '0':\n"
+        "        sys.stdout.write(body); sys.stderr.write('warn: benign\\n')\n"
+        "    else:\n"
+        "        sys.stderr.write(body)\n"
+        "    sys.exit(int(rc))\n"
+        "inst = sys.argv[sys.argv.index('-i') + 1]\n"
+        "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "srv.bind(f'px4-{inst}.sock'); srv.listen(4); srv.settimeout(0.05)\n"
+        "running = True\n"
+        "signal.signal(signal.SIGTERM, lambda *_: globals().__setitem__('running', False))\n"
+        "while running:\n"
+        "    try: conn, _ = srv.accept()\n"
+        "    except TimeoutError: continue\n"
+        "    cmd = conn.recv(4096).decode()\n"
+        "    msg = f'0:inst={inst} cwd={os.getcwd()} cmd={cmd}\\n' if not cmd.startswith('fail') else '1:unknown cmd\\n'\n"
+        "    conn.sendall(msg.encode()); conn.close()\n"
+    )
+    tree = _make_fake_tree(tmp_path / "px4", script=fake_px4)
+    bin_dir = tree / "build/px4_sitl_default/bin"
+    for applet in ("px4-commander", "px4-listener", "px4-fail", "px4-hang"):
+        (bin_dir / applet).symlink_to("px4")
+    peer = _peer(tree, tmp_path / "run", instance=2)
+    with pytest.raises(RuntimeError, match="not running"):
+        peer.exec_command("commander status")
+    peer.start()
+    try:
+        work = (tmp_path / "cache/px4_sitl/store/astro_max/2").resolve()
+        deadline = time.monotonic() + 5.0
+        while not (work / "px4-2.sock").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert peer.exec_command("commander status", timeout=5.0) == f"inst=2 cwd={work} cmd=commander status\n"
+        assert (
+            peer.exec_command(["px4-listener", "vehicle_local_position", "-n", "1"])
+            == f"inst=2 cwd={work} cmd=listener vehicle_local_position -n 1\n"
+        )
+        with pytest.raises(RuntimeError, match=r"exit code 1.*unknown cmd"):
+            peer.exec_command("fail bad")
+        with pytest.raises(TimeoutError, match="timed out"):
+            peer.exec_command("hang", timeout=0.1)
+        if (pid_file := work / "hang.pid").exists():
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+        with pytest.raises(RuntimeError, match="px4-bogus"):
+            peer.exec_command("bogus")
+    finally:
+        peer.stop()
+    with pytest.raises(RuntimeError, match="not running"):
+        peer.exec_command("commander status")

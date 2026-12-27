@@ -6,6 +6,8 @@ serialize to and deserialize from: one model, two front doors.
 
 from __future__ import annotations
 
+import math
+import numbers
 import os
 import pathlib
 from collections.abc import Callable, Hashable
@@ -113,6 +115,18 @@ class Runtime(_Base):
     # parameters and mission, keeps it across runs by default, as a real vehicle keeps its own across a
     # reboot. $NEXUS_CLEAN=1 makes clean the default, as the test suite sets it.
     clean: bool = Field(default_factory=lambda: os.environ.get("NEXUS_CLEAN") == "1")
+    # Per-tick timeout in seconds waiting for a lockstep controller's reply; None waits indefinitely
+    # while an autopilot pauses at a debugger breakpoint, until stopped or a peer exits.
+    exchange_timeout: float | None = 2.0
+
+    @field_validator("exchange_timeout", mode="before")
+    @classmethod
+    def _check_exchange_timeout(cls, value: object) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"exchange_timeout must be a finite positive number or None, got {value!r}")
+        return float(value)
 
 
 class Output(_Base):

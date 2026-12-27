@@ -82,3 +82,36 @@ def test_a_launch_that_names_a_device_ordinal_fails_to_load():
     """
     with pytest.raises(ValidationError, match="'auto', 'cpu' or 'cuda'"):
         LaunchConfig.from_dict({"runtime": {"device": "cuda:1"}})
+
+
+def test_exchange_timeout_config_sim_and_cli_parsing():
+    """``exchange_timeout`` checks positive finite floats or ``None``, and ``--exchange-timeout`` maps ``0`` and ``none`` to ``None``."""
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+    from nexus_uav._src.core.engine import _check_exchange_timeout
+
+    assert LaunchConfig().runtime.exchange_timeout == 2.0
+    assert LaunchConfig.from_dict({"runtime": {"exchange_timeout": None}}).runtime.exchange_timeout is None
+    assert LaunchConfig.from_dict({"runtime": {"exchange_timeout": 5}}).runtime.exchange_timeout == 5.0
+    assert _check_exchange_timeout(None) is None and _check_exchange_timeout(3) == 3.0
+    assert Sim("astro_max_base", scene="empty", exchange_timeout=None)._launch.runtime.exchange_timeout is None
+    assert Sim("astro_max_base", scene="empty", exchange_timeout=4.5)._launch.runtime.exchange_timeout == 4.5
+    for bad in (0, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="exchange_timeout"):
+            LaunchConfig.from_dict({"runtime": {"exchange_timeout": bad}})
+        with pytest.raises(ValueError, match="exchange_timeout"):
+            Sim("astro_max_base", scene="empty", exchange_timeout=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="exchange_timeout"):
+            _check_exchange_timeout(bad)  # type: ignore[arg-type]
+
+    parser, base = sim_argparser(), ["--vehicle", "astro_max_base", "--scene", "empty"]
+    assert parser.parse_args(base).exchange_timeout == 2.0
+    for raw, expected in (("0", None), ("0.0", None), ("none", None), ("None", None), ("3.5", 3.5)):
+        parsed = parser.parse_args([*base, "--exchange-timeout", raw])
+        assert (
+            parsed.exchange_timeout == expected and Sim.from_args(parsed)._launch.runtime.exchange_timeout == expected
+        )
+    for bad_cli in ("-1", "-0", "nan", "inf", "-inf", "bogus"):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args([*base, "--exchange-timeout", bad_cli])
+        assert exc.value.code == 2

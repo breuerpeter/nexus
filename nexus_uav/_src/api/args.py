@@ -8,6 +8,7 @@ The ``nexus`` command-line tool parses args before the run builds, so the parser
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,21 @@ from nexus_uav._src.diagnostics import add_diagnostics_args  # stdlib-only, as i
 
 if TYPE_CHECKING:
     from .sim import Sim
+
+
+def parse_exchange_timeout(raw: str) -> float | None:
+    """Parse ``--exchange-timeout``: finite positive seconds, or ``0`` / ``none`` for no timeout."""
+    text = raw.strip()
+    if text.lower() == "none":
+        return None
+    err = f"invalid --exchange-timeout {raw!r}; expected a positive number, 0, or none"
+    try:
+        seconds = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(err) from None
+    if not math.isfinite(seconds) or seconds < 0.0 or (seconds == 0.0 and text.startswith("-")):
+        raise argparse.ArgumentTypeError(err)
+    return None if seconds == 0.0 else seconds
 
 
 def add_catalog_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -51,6 +67,11 @@ def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--rtf", type=float, default=0.0,
         help="real-time-factor throttle: 0 = unthrottled (default); 1.0 = pace to wall-clock for interactive flying, "
         "which a vehicle with a free-running peer needs",
+    )  # fmt: skip
+    parser.add_argument(
+        "--exchange-timeout", type=parse_exchange_timeout, default=2.0, metavar="SECONDS",
+        help="per-tick timeout in seconds waiting for a lockstep controller's reply; 0 or none waits indefinitely "
+        "(for debugger breakpoints)",
     )  # fmt: skip
     parser.add_argument(
         "--layer", default=None, metavar="PATH",

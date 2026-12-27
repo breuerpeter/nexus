@@ -507,3 +507,16 @@ class Recorder:
         if not any(drained):
             return None
         return (self.rows - self.staging, self.rows)
+
+    def restore_last(self) -> None:
+        """Restore each tapped signal buffer to the last committed tick row when an uncommitted tick cancels."""
+        for h, src in self._taps:
+            if h.rows <= 0:
+                continue
+            last = h.rows - 1
+            with h._lock:
+                if last < h._drained:
+                    row = h._blocks[-1][1][-1]
+                else:
+                    row = h.values.numpy()[last % h.staging]
+                src.assign(np.ascontiguousarray(row))

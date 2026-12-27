@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import dis
 import functools
+import math
+import numbers
 import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, get_origin
@@ -46,6 +48,15 @@ def _on_cuda() -> bool:
     return bool(wp.get_device().is_cuda)
 
 
+def _check_exchange_timeout(value: float | None) -> float | None:
+    """Return ``None`` or a finite positive ``float``, raising ``ValueError`` otherwise."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"exchange_timeout must be a finite positive number or None, got {value!r}")
+    return float(value)
+
+
 def instance_label(component: Any) -> str:
     """Return a component's instance name, the leaf of its path: its ``name``, else its class's name."""
     return str(component.name or type(component).__name__)
@@ -79,7 +90,7 @@ class TickEngine:
         peer_inputs: Iterable[Component] = (),
         connections: Iterable[tuple] | None = None,
         recorder: Recorder | None = None,
-        exchange_timeout: float = 2.0,
+        exchange_timeout: float | None = 2.0,
         physics_substeps: int = 1,
         num_envs: int | None = None,
     ) -> None:
@@ -95,7 +106,7 @@ class TickEngine:
         self.peer_inputs = list(peer_inputs)
         self.connections = list(connections or ())
         self.recorder = recorder
-        self.exchange_timeout = exchange_timeout
+        self.exchange_timeout: float | None = _check_exchange_timeout(exchange_timeout)
         self.physics_substeps = int(physics_substeps)
         phys_envs = getattr(physics, "num_envs", None)
         raw_envs = (1 if phys_envs is None else phys_envs) if num_envs is None else num_envs
@@ -123,6 +134,9 @@ class TickEngine:
         self._late_link_values: dict[int, tuple[int, float, float, float]] = {}
         self._frame_signals: list[tuple[object, str, Signal]] = []
         self._frame_writes: dict[str, int] = {}
+        self._pending_frames: list[tuple[object, str, Any]] = []
+        self._host_buffers: list[HostBuffer] = []
+        self.last_tick_rewound = False
         self._device_clock = DeviceClock(self.clock.dt)
 
         self.ring: list[Bound] = []
@@ -353,6 +367,8 @@ class TickEngine:
 
     def iter_frames(self) -> Iterator[tuple[object, str, Any]]:
         """Yield newly written host camera frames and point clouds one signal at a time."""
+        while self._pending_frames:
+            yield self._pending_frames.pop(0)
         for component, full, signal in self._frame_signals:
             buf = signal.buffer
             if isinstance(buf, HostBuffer) and buf.writes != self._frame_writes.get(full, 0):
@@ -405,6 +421,7 @@ class TickEngine:
         self.ring, self.segments, self.captured = ring, segments, captured
         self.graphs, self.tick = None, tick
         self.owners = {id(b.stage): b.component for b in ring}
+        self._host_buffers = [sig.buffer for sig in self.signals.values() if isinstance(sig.buffer, HostBuffer)]
         return tick
 
     def plan_summary(self) -> str:
@@ -1133,6 +1150,8 @@ class TickEngine:
         self._link_modes_tapped = False
         self._late_link_buffers = {}
         self._late_link_values = {}
+        self._pending_frames = []
+        self._host_buffers = []
 
     def step_once(
         self,
@@ -1147,7 +1166,10 @@ class TickEngine:
         assert self.tick is not None
         tick, graphs = self.tick, self.graphs
         replay = wp.capture_launch if graphs is not None else None
-        opened, answered = False, True
+        prev_t = tick.t
+        host_snaps = [(buf, buf.value, buf.writes) for buf in self._host_buffers]
+        opened, recorded, answered = False, False, True
+        self.last_tick_rewound = False
 
         def open_tick() -> bool:
             tick.t = self.clock.advance()
@@ -1155,39 +1177,69 @@ class TickEngine:
                 on_tick_open(tick.t)
             return True
 
-        for i, seg in enumerate(self.segments):
-            if seg.kind == "host":
-                if not opened:
-                    opened = open_tick()
-                st = seg.stages[0]
-                if st.run(tick) is False:
-                    answered = False
-                    if not allow_unanswered:
-                        return TickOutcome(
-                            answered=False,
-                            unanswered_stage=st,
-                            unanswered_owner=self.owners[id(st)],
-                            drained_block=None,
-                        )
-                if on_mark is not None:
-                    on_mark(st.name)
-            elif replay is not None and graphs is not None:
-                if on_gpu_begin is not None:
-                    on_gpu_begin()
-                replay(graphs[i])
-                if on_gpu_end is not None:
-                    on_gpu_end()
-                if not opened:  # advance clock while the first graph runs on the device
-                    opened = open_tick()
-                if on_mark is not None:
-                    on_mark("graph")
-            else:
-                if not opened:
-                    opened = open_tick()
-                for st in seg.stages:
-                    st.run(tick)
-                if on_mark is not None:
-                    on_mark("stages")
+        def rewind() -> None:
+            if not opened or recorded:
+                return
+            for component, full, signal in self._frame_signals:
+                buf = signal.buffer
+                if (
+                    isinstance(buf, HostBuffer)
+                    and buf.writes != self._frame_writes.get(full, 0)
+                    and buf.value is not None
+                ):
+                    self._pending_frames.append((component, full, buf.value))
+            tick.t = prev_t
+            if callable(clock_rewind := getattr(self.clock, "rewind", None)):
+                clock_rewind(prev_t)
+            self._device_clock.set(prev_t)
+            for buf, val, writes in host_snaps:
+                buf.value, buf.writes = val, writes
+            if self.recorder is not None:
+                self.recorder.restore_last()
+            self.last_tick_rewound = True
+
+        try:
+            for i, seg in enumerate(self.segments):
+                if seg.kind == "host":
+                    if not opened:
+                        opened = open_tick()
+                    st = seg.stages[0]
+                    if st.run(tick) is False:
+                        answered = False
+                        if not allow_unanswered:
+                            rewind()
+                            return TickOutcome(
+                                answered=False,
+                                unanswered_stage=st,
+                                unanswered_owner=self.owners[id(st)],
+                                drained_block=None,
+                            )
+                    if on_mark is not None:
+                        on_mark(st.name)
+                elif replay is not None and graphs is not None:
+                    if any(st.name == "record" for st in seg.stages):
+                        recorded = True
+                    if on_gpu_begin is not None:
+                        on_gpu_begin()
+                    replay(graphs[i])
+                    if on_gpu_end is not None:
+                        on_gpu_end()
+                    if not opened:  # advance clock while the first graph runs on the device
+                        opened = open_tick()
+                    if on_mark is not None:
+                        on_mark("graph")
+                else:
+                    if not opened:
+                        opened = open_tick()
+                    for st in seg.stages:
+                        if st.name == "record":
+                            recorded = True
+                        st.run(tick)
+                    if on_mark is not None:
+                        on_mark("stages")
+        except KeyboardInterrupt:
+            rewind()
+            raise
 
         return TickOutcome(answered=answered, drained_block=self.commit())
 

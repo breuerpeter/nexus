@@ -126,9 +126,12 @@ class Sim:
         wait_timeout: Default sim-time budget in seconds for :meth:`wait_until` and for clients
             that wait on this run when a call omits its timeout. Must be a finite positive number;
             defaults to ``30.0``.
+        exchange_timeout: Per-tick wall-clock timeout in seconds waiting for a lockstep controller's
+            reply; ``None`` waits indefinitely (for debugger breakpoints) until stopped or a peer
+            exits. Must be a finite positive number or ``None``; defaults to ``2.0``.
 
     Raises:
-        ValueError: ``wait_timeout`` isn't a finite positive number, or ``sink``, ``log``, and
+        ValueError: ``wait_timeout`` or ``exchange_timeout`` isn't valid, or ``sink``, ``log``, and
             ``view`` conflict.
         FileExistsError: On entry, ``run_dir`` holds files already; raised before any peer starts.
 
@@ -162,6 +165,7 @@ class Sim:
         run_dir: str | os.PathLike | None = None,
         clean: bool | None = None,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
+        exchange_timeout: float | None = 2.0,
     ):
         self._wait_timeout = _check_timeout(wait_timeout, "wait_timeout")
         self._registry = registry  # the registry the build resolves each schema with, or None for the default
@@ -187,6 +191,7 @@ class Sim:
         if max_steps is not None:
             self._launch.runtime.max_steps = int(max_steps)
         self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
+        self._launch.runtime.exchange_timeout = exchange_timeout
         if clean is not None:  # None keeps the launch's default, $NEXUS_CLEAN
             self._launch.runtime.clean = clean
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
@@ -272,6 +277,7 @@ class Sim:
             "debug": getattr(args, "debug", False),
             "max_steps": getattr(args, "max_steps", None),
             "rtf": getattr(args, "rtf", 0.0),
+            "exchange_timeout": getattr(args, "exchange_timeout", 2.0),
             "layer": getattr(args, "layer", None),
             "clean": True if getattr(args, "clean", False) else None,
         }
@@ -660,20 +666,26 @@ class Sim:
 
         Signals the loop to stop, then closes the tick generator so its teardown runs:
         the Real-Time Factor (RTF) stamp, ``controller.close()``, the stop of every peer the build
-        started, the PX4 container, and the logging flush. Idempotent: repeat calls are no-ops.
-        ``__exit__`` calls it automatically.
+        started, the PX4 container, and the logging flush. When called from another thread while
+        ``step()`` is executing, this signals the active step to stop asynchronously and teardown
+        completes before ``step()`` returns. Idempotent: repeat calls are no-ops. ``__exit__``
+        calls it automatically.
         """
         self._stop_run(suppress_sink_errors=False)
 
     def _stop_run(self, *, suppress_sink_errors: bool) -> None:
         if self._stopped:
             return
-        self._stopped = True
         if self._orch is None:
+            self._stopped = True
             return
         self._orch.stop()
         # Step/run-driven, this closes the tick generator so its teardown, the RTF stamp plus renderer,
         # controller, peers and logs close, runs; a no-op if run() drove to completion. Entered but
         # never driven, it stops the peers started at build, the renderer's and PX4, and closes the
         # recording sink built at construction, so the .rrd flushes or the :9876 server releases.
-        self._orch.close(suppress_sink_errors=suppress_sink_errors)
+        try:
+            self._orch.close(suppress_sink_errors=suppress_sink_errors)
+        finally:
+            if getattr(self._orch, "_ended", True):
+                self._stopped = True

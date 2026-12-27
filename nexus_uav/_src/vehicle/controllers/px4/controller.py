@@ -27,9 +27,14 @@ import glob
 import math
 import os
 import socket
+import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 import warp as wp
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Set the MAVLink 2 common dialect before importing mavutil, which reads it at import.
 os.environ["MAVLINK20"] = "1"
@@ -93,6 +98,8 @@ _BATTERY_RATE_HZ = 10.0
 _BATTERY_MAX_CELLS = 10
 _BATTERY_NOMINAL_CELL_MV = 4200
 _BATTERY_MAX_TOTAL_MV = _BATTERY_MAX_CELLS * _UINT16_KNOWN_MAX
+# Bounded poll slice [s] while waiting on HIL_ACTUATOR_CONTROLS so stop() and dead-peer checks wake promptly.
+_EXCHANGE_POLL_S = 0.05
 
 
 def _clamp_float(
@@ -431,7 +438,7 @@ class Px4MavlinkController(Component):
         """The exchange stage: one lockstep round trip, which writes the controls PX4 sent, or reports the peer
         gone by returning ``False``, which ends the run.
         """
-        controls = self.exchange(tick.t, tick.timeout)
+        controls = self.exchange(tick.t, tick.timeout, should_stop=tick.should_stop)
         if controls is None:
             return False
         self._cmd[0, :] = controls
@@ -586,7 +593,25 @@ class Px4MavlinkController(Component):
             updated_cells[idx] = n_cells
         return packets, updated_cells
 
-    def exchange(self, t, timeout):
+    def _recv_controls(self, timeout: float | None, should_stop: Callable[[], bool] | None = None):
+        """Wait for ``HIL_ACTUATOR_CONTROLS`` in bounded slices so stop and dead-peer checks wake promptly."""
+        mav = self.mav
+        assert mav is not None
+        if timeout is not None and (should_stop is None or timeout <= _EXCHANGE_POLL_S):
+            if should_stop is not None and should_stop():
+                return None
+            return mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if should_stop is not None and should_stop():
+                return None
+            slice_s = _EXCHANGE_POLL_S if deadline is None else min(_EXCHANGE_POLL_S, deadline - time.monotonic())
+            if slice_s <= 0.0:
+                return None
+            if (msg := mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=slice_s)) is not None:
+                return msg
+
+    def exchange(self, t, timeout: float | None, *, should_stop: Callable[[], bool] | None = None):
         owner = self._owner_label()
         time_usec = _clamp_int(t.time_usec, 0, _UINT64_MAX, field="time_usec", owner=owner)
         imu, mag, baro, gps = (signal.read() for signal in (self.imu, self.mag, self.baro, self.gps))
@@ -692,8 +717,8 @@ class Px4MavlinkController(Component):
             self.proto.hil_gps_send(*gps_args, id=0, yaw=0)
             self.proto.hil_state_quaternion_send(*state_args)
 
-        # Block for actuator controls, the lockstep. None on timeout -> run ends.
-        msg = self.mav.recv_match(type="HIL_ACTUATOR_CONTROLS", blocking=True, timeout=timeout)
+        # Block for actuator controls, the lockstep. None on timeout or stop -> run ends.
+        msg = self._recv_controls(timeout, should_stop)
         if msg is None:
             return None
         # Send battery telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.

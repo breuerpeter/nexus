@@ -47,8 +47,11 @@ A run that never starts, or that loses PX4 before it ends, stops with an error
 and exits non-zero. The message names each peer's console log and quotes the peer's own error lines,
 so the output alone says why. A PX4 tree without the vehicle's airframe, for example, gives
 `ERROR [init] Unknown model none_astro_max`. A PX4 that exits while it boots fails the run at once.
-PX4 counts as lost when it sends no answer for 2 s. A script catches the same error as
-`nexus_uav.RunError`, which separates a broken run from its own check failing.
+PX4 counts as lost when it sends no answer for 2 s. Pass `--exchange-timeout 0` or
+`Sim(..., exchange_timeout=None)` to turn off that per-tick timeout while PX4 pauses at a debugger
+breakpoint. Even with the timeout off, `sim.stop()`, Ctrl-C, and peer exit detection still wake
+within 0.25 s. A script catches the same error as `nexus_uav.RunError`, which separates a broken
+run from its own check failing.
 
 **3. Rerun viewer, optional:**
 
@@ -233,7 +236,9 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
   package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
   Container builds mount `px4_sitl/ccache/` from the [cache root](#the-cache-root) at `/ccache` to
   reuse compiled objects across builds unless `NEXUS_PX4_CCACHE=0` turns it off or the commit comes
-  from a flight log.
+  from a flight log. Set `NEXUS_PX4_PTRACE=1` to add `SYS_PTRACE` and `seccomp=unconfined` to the
+  runtime container when attaching a debugger such as `gdb` or `lldb`. Leave it unset for
+  least-privilege defaults.
 - On the `native` backend, the peer configures and builds an out-of-tree `cmake` build under
   `px4_sitl/native_build/` in the [cache root](#the-cache-root), stages a per-run startup overlay
   under `px4_sitl/etc`, and launches `bin/px4` with no container runtime. Out-of-tree native builds
@@ -241,6 +246,11 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
   compiler toolchain, `ccache` when the board enables `CONFIG_MODULES_ZENOH`, and PX4's Python build
   packages, `empy>=3.3,<4`, `jinja2`, `future`, `jsonschema`, `kconfiglib`, `lark`, `pyros-genmsg`,
   and `pyyaml`, available to the active `python3` on `PATH`.
+
+**Inspecting the running PX4 daemon.** Use [`nexus_uav.px4.px4_command`](../reference/api/px4.md)
+from Python to run PX4 client applets such as `listener vehicle_local_position -n 1`,
+`param show MPC_XY_VEL_MAX`, `commander status`, `perf`, or `uorb top -1` against the running
+`px4 -d` daemon on either the Docker or native backend.
 
 **A script in a container.** The daemon that starts PX4 reads each folder the PX4 container mounts
 on its own host. Take a script that runs in a container of its own and starts PX4 on the host's

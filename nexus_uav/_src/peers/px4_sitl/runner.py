@@ -37,11 +37,14 @@ No flight logic lives here: the flight is always a script against ``nexus_uav.px
 
 from __future__ import annotations
 
+import math
+import numbers
 import os
 import re
 import shlex
 import shutil
 import stat
+import subprocess
 import threading
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -62,8 +65,12 @@ from .native import BACKEND_ENV, BACKENDS, resolve_backend
 IMAGE = "nexus-px4-sitl"
 NAME = checkout.NAME  # the peer's kind: its label, its container's name and its folder in the run's folder
 CCACHE_ENV = "NEXUS_PX4_CCACHE"
+PTRACE_ENV = "NEXUS_PX4_PTRACE"
 _CCACHE_MOUNT = "/ccache"
 _CCACHE_DISABLED = frozenset({"0", "false", "no", "off"})
+_PTRACE_ENABLED = frozenset({"1", "true", "yes"})
+_APPLET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_EXEC_DOCKER_GRACE_S = 2.0
 _CCACHE_BUILD_ERROR = re.compile(
     r"ccache:[^\n]*(?:/ccache[^\n]*(?:permission denied|read-only file system|operation not permitted)"
     r"|(?:permission denied|read-only file system|operation not permitted)[^\n]*/ccache)",
@@ -87,6 +94,32 @@ STOP_GRACE_S = 10.0
 # (x, y, z, w). The sim's geodetic kernel in sensors.py maps world +x to north and +y to west. One
 # transform at the peer's root, which the viewer applies to every row below.
 ULOG_TO_WORLD = (1.0, 0.0, 0.0, 0.0)
+
+
+def _check_exec_timeout(timeout: float) -> float:
+    """Check ``exec_command`` wall-clock ``timeout`` as a finite positive float."""
+    if isinstance(timeout, bool) or not isinstance(timeout, numbers.Real) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    return float(timeout)
+
+
+def _parse_px4_command(command: str | Sequence[str]) -> tuple[str, list[str]]:
+    """Parse and normalize a PX4 daemon command into ``('px4-<applet>', args)``."""
+    if isinstance(command, str):
+        tokens = shlex.split(command)
+    elif isinstance(command, bytes) or not isinstance(command, Sequence):
+        raise TypeError(f"PX4 command must be a string or sequence of strings, got {type(command).__name__}")
+    else:
+        tokens = list(command)
+        if not all(isinstance(part, str) for part in tokens):
+            raise TypeError("PX4 command sequence elements must all be strings")
+    if not tokens:
+        raise ValueError("PX4 command must not be empty")
+    raw = tokens[0]
+    applet = raw[4:] if raw.startswith("px4-") else raw
+    if not _APPLET_NAME.fullmatch(applet):
+        raise ValueError(f"invalid PX4 applet {raw!r}; expected a plain applet name")
+    return f"px4-{applet}", tokens[1:]
 
 
 def _container_kwargs(tree: Path) -> dict:
@@ -350,6 +383,7 @@ class Px4Sitl(ContainerPeer):
         params: Sequence[str] = (),
         has_battery: bool = False,
         backend: str | None = None,
+        ptrace: bool | None = None,
         **run,
     ) -> None:
         if not airframe:
@@ -363,12 +397,15 @@ class Px4Sitl(ContainerPeer):
                 f"NexusPx4SitlAPI authors the nexus:airframe {airframe!r}, which is no airframe's name; name the PX4 "
                 "SITL airframe the peer boots, such as astro_max"
             )
+        if ptrace is not None and not isinstance(ptrace, bool):
+            raise ValueError(f"ptrace must be a bool or None, got {ptrace!r}")
         backend_mode = native.backend_mode(backend)
         resolved_backend = resolve_backend(backend_mode)
         super().__init__(instance=instance, log_dir=log_dir)
         self.pin = pin
         self._backend_mode = backend_mode
         self.backend = resolved_backend
+        self._ptrace = ptrace
         self.tree: Path | None = None  # resolved at start, which can fetch it
         self.airframe = airframe
         self.serial_slots = bind_serial_slots(serial, serial_slots)
@@ -377,6 +414,8 @@ class Px4Sitl(ContainerPeer):
         self.params = parse_params(params)
         self.has_battery = bool(has_battery)
         self._process: native.NativePx4Process | None = None
+        self._native_build_dir: Path | None = None
+        self._native_work_dir: Path | None = None
 
     def reserved_ports(self) -> dict[str, dict[str, object]]:
         """Return the internal HIL Transmission Control Protocol (TCP) port reserved for this instance."""
@@ -496,14 +535,64 @@ class Px4Sitl(ContainerPeer):
                 if errs := self.errors():
                     raise RunError(f"{exc}{''.join(f'\n{NAME}: {line}' for line in errs)}") from exc
                 raise
+            self._native_build_dir, self._native_work_dir = build_dir.resolve(), work.resolve()
 
     def stop(self) -> None:
         """Stop the PX4 container or native host subprocess after ``stop_grace``. Idempotent."""
         if self.backend == "native":
             if self._process is not None:
                 self._process.stop()
+            self._native_build_dir = self._native_work_dir = None
             return
         super().stop()
+
+    def exec_command(self, command: str | Sequence[str], *, timeout: float = 10.0) -> str:
+        """Run one PX4 client applet against this running ``px4 -d`` daemon and return its output."""
+        seconds, (binary_name, args) = _check_exec_timeout(timeout), _parse_px4_command(command)
+        display = " ".join([binary_name, *args])
+        if self.backend == "native":
+            if not self.alive() or self._native_build_dir is None or self._native_work_dir is None:
+                raise RuntimeError("PX4 SITL peer is not running")
+            argv = [str(self._native_build_dir / "bin" / binary_name), "--instance", str(self.instance), *args]
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=self._native_work_dir,
+                    stdin=subprocess.DEVNULL,
+                    timeout=seconds,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s") from exc
+            except FileNotFoundError as exc:
+                raise RuntimeError(f"PX4 applet {binary_name!r} not found in {self._native_build_dir / 'bin'}") from exc
+            exit_code, text = proc.returncode, proc.stdout
+            detail = "\n".join(p for s in (proc.stdout, proc.stderr) if (p := s.strip()))
+        else:
+            if not self.alive() or self._container is None or self.tree is None:
+                raise RuntimeError("PX4 SITL peer is not running")
+            build_dir = self.tree / "build/px4_sitl_default"
+            argv = [str(build_dir / "bin" / binary_name), "--instance", str(self.instance), *args]
+            workdir = str(build_dir / "rootfs" / str(self.instance))
+            try:
+                exit_code, raw_stdout, raw_stderr = containers.exec_container(
+                    self._container, argv, workdir=workdir, timeout=seconds, grace=_EXEC_DOCKER_GRACE_S
+                )
+            except TimeoutError as exc:
+                raise TimeoutError(f"PX4 command {display!r} timed out after {seconds:g}s") from exc
+            except Exception as exc:
+                raise RuntimeError(f"PX4 command {display!r} failed: {exc}") from exc
+            text = raw_stdout.decode(errors="replace")
+            err_text = raw_stderr.decode(errors="replace")
+            detail = "\n".join(p for s in (text, err_text) if (p := s.strip()))
+        if exit_code != 0:
+            raise RuntimeError(
+                f"PX4 command {display!r} failed (exit code {exit_code}){f': {detail}' if detail else ''}"
+            )
+        return text
 
     def alive(self) -> bool:
         """Return whether the PX4 container or native host subprocess is still running, without blocking."""
@@ -618,7 +707,7 @@ class Px4Sitl(ContainerPeer):
             for name, path in self.serial.items():
                 _give(path, uid)
                 kwargs["volumes"][path] = {"bind": f"/dev/serial/{name}", "mode": "rw"}
-        return {
+        options = {
             "command": ["build/px4_sitl_default/bin/px4", "-i", str(self.instance), "-d"],
             "network_mode": "host",
             # No auto-remove: a PX4 that exits at once, on an airframe the tree lacks, would leave before its
@@ -626,6 +715,15 @@ class Px4Sitl(ContainerPeer):
             "labels": {_INSTANCE: str(self.instance), _OWNER: str(os.getpid())},
             **kwargs,
         }
+        ptrace = (
+            self._ptrace
+            if self._ptrace is not None
+            else (os.environ.get(PTRACE_ENV) or "").strip().lower() in _PTRACE_ENABLED
+        )
+        if ptrace:
+            options["cap_add"] = ["SYS_PTRACE"]
+            options["security_opt"] = ["seccomp=unconfined"]
+        return options
 
     instance_free = _InstanceFreeDescriptor()
 
@@ -971,6 +1069,7 @@ __all__ = [
     "CCACHE_ENV",
     "IMAGE",
     "IMAGE_DIR",
+    "PTRACE_ENV",
     "Px4Sitl",
     "append_ulog_to_rrd",
     "build",

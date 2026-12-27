@@ -31,7 +31,8 @@ class Tick:
     writes in place. A value between two components is a signal the stages declare, not a field here, a
     sensor's sample among them. ``dt`` is one physics step, the control timestep over
     ``physics_substeps``, and ``period`` is the control timestep itself, what a stage that runs once per tick
-    integrates over. ``timeout`` bounds a host stage's wait on its peer. ``base`` is the index of the
+    integrates over. ``timeout`` bounds a host stage's wait on its peer; ``None`` waits until ``should_stop``
+    fires. ``base`` is the index of the
     vehicle's base body, its airframe, in ``state``: a stage that reads the vehicle's true state reads that
     row. ``control`` is Newton's control the physics steps with, whose inputs a command element writes.
 
@@ -48,6 +49,7 @@ class Tick:
     control: Any = None
     period: float = 0.0
     num_envs: int = 1
+    should_stop: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -480,6 +480,7 @@ def build_loop(
     connections=None,
     prims=None,
     preroll_timeout: float = 30.0,
+    exchange_timeout: float | None = 2.0,
     max_steps: int | None = None,
     settings: dict | None = None,
     components=None,
@@ -514,6 +515,7 @@ def build_loop(
         connections: Authored ``nexus:inputs:*`` map of reader prim to signal name to target prim paths.
         prims: Mapping of already-constructed scope prim paths to component instances.
         preroll_timeout: Seconds to wait for peers to dial in and answer on the first tick.
+        exchange_timeout: Per-tick timeout in seconds waiting for a lockstep controller's reply, or ``None`` to wait indefinitely.
         max_steps: Optional tick limit; ``None`` runs until a controller or guidance ends the run.
         settings: Tested-config receipt recorded with the run and displayed in the viewer.
         components: Optional :class:`~nexus_uav._src.core.registry.Registry` overriding the install's.
@@ -611,6 +613,7 @@ def build_loop(
             peer_inputs=list(ends.values()),
             connections=links,
             preroll_timeout=preroll_timeout,
+            exchange_timeout=exchange_timeout,
             max_steps=max_steps,
             num_envs=int(getattr(a.physics, "num_envs", 1)),
             settings=settings,

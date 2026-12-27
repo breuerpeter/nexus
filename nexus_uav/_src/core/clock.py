@@ -42,6 +42,10 @@ class Clock:
         self._t = SimTime(step * self.dt_ns, step)
         return self._t
 
+    def rewind(self, t: SimTime) -> None:
+        """Restore the clock to ``t`` when a tick cancels before recording."""
+        self._t = t
+
     def throttle(self) -> None:
         """Apply the rtf wall-clock throttle, a no-op when rtf == 0.
 

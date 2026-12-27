@@ -70,6 +70,7 @@ def daemon(monkeypatch, tmp_path):
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     monkeypatch.setenv("NEXUS_PX4_LOCK_DIR", str(tmp_path / "px4_locks"))
     monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
+    monkeypatch.delenv("NEXUS_PX4_PTRACE", raising=False)
     calls = _Calls()
 
     class Images:
@@ -1656,3 +1657,176 @@ def test_public_replay_isolates_log_selected_commit_from_shared_ccache(daemon, t
     trusted_build = next(kw for kind, kw in daemon if kind == "create")
     assert trusted_build["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
     assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_build["mounts"]
+
+
+def test_ptrace_opt_in_adds_debug_caps_only_to_runtime_container(daemon, tree, tmp_path, monkeypatch):
+    """``NEXUS_PX4_PTRACE`` and ``ptrace=True`` add ``SYS_PTRACE`` and ``seccomp=unconfined`` only on runtime containers."""
+    for env_val, flag, want in (
+        *((v, None, False) for v in (None, "0", "false")),
+        *((v, None, True) for v in ("1", "true", "yes", "TRUE")),
+        ("1", False, False),
+        (None, True, True),
+    ):
+        daemon.clear()
+        monkeypatch.delenv("NEXUS_PX4_PTRACE", raising=False) if env_val is None else monkeypatch.setenv("NEXUS_PX4_PTRACE", env_val)  # fmt: skip
+        _peer(tree, tmp_path, **({} if flag is None else {"ptrace": flag})).start()
+        build_kw = next(kw for kind, kw in daemon if kind == "create")
+        launch = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
+        assert "cap_add" not in build_kw and "security_opt" not in build_kw
+        if want:
+            assert launch["cap_add"] == ["SYS_PTRACE"] and launch["security_opt"] == ["seccomp=unconfined"]
+        else:
+            assert "cap_add" not in launch and "security_opt" not in launch
+
+
+def test_docker_exec_command_and_public_px4_command(daemon, tree, tmp_path, monkeypatch):
+    """Docker ``Px4Sitl.exec_command`` and ``px4_command`` bound Docker API calls, demux output, and enforce deadlines."""
+    import socket
+    import struct
+    import threading
+    import time
+    import types
+
+    import nexus_uav._src.peers.px4_sitl.runner as runner_mod
+    from nexus_uav.px4 import px4_command
+
+    def _frame(stream_type: int, payload: bytes) -> bytes:
+        return struct.pack(">BxxxI", stream_type, len(payload)) + payload
+
+    peer = _peer(tree, tmp_path, instance=2)
+    with pytest.raises(RuntimeError, match="not running"):
+        peer.exec_command("listener vehicle_local_position -n 1")
+    peer.start()
+    peer._container.id = "cid-px4"  # type: ignore[union-attr]
+    calls: list[tuple[list[str], str | None]] = []
+    started_execs: list[str] = []
+    closed_clients: list[bool] = []
+    mode: dict[str, object] = {"code": 0, "out": b"x: 1.0\n", "err": b"warn: benign\n", "stall": None}
+
+    class _FakeExecApi:
+        def __init__(self, timeout: float):
+            self.timeout = timeout
+
+        def exec_create(self, cid, cmd, *, stdout=True, stderr=True, workdir=None):
+            assert cid == "cid-px4" and stdout and stderr
+            calls.append((list(cmd), workdir))
+            if mode["stall"] == "create":
+                raise TimeoutError("exec_create stalled")
+            return {"Id": f"exec-{len(calls)}"}
+
+        def exec_start(self, exec_id, *, socket: bool = False):
+            assert socket is True
+            started_execs.append(exec_id)
+            s_client, s_server = __import__("socket").socketpair()
+            if mode["stall"] == "stream":
+                mode["held_server"] = s_server
+                return s_client
+            payload = _frame(1, mode["out"]) + _frame(2, mode["err"])  # type: ignore[arg-type]
+            s_server.sendall(payload)
+            s_server.close()
+            return s_client
+
+        def exec_inspect(self, exec_id):
+            return {"Running": False, "ExitCode": mode["code"]}
+
+    class _FakeExecClient:
+        def __init__(self, timeout: float):
+            self.api = _FakeExecApi(timeout)
+
+        def close(self):
+            closed_clients.append(True)
+
+    monkeypatch.setattr(containers, "_exec_client", _FakeExecClient)
+    bin_dir, workdir = tree / "build/px4_sitl_default/bin", str(tree / "build/px4_sitl_default/rootfs/2")
+    assert peer.exec_command("listener vehicle_local_position -n 1") == "x: 1.0\n"
+    assert calls[-1][0][:4] == ["sh", "-c", containers._EXEC_DEADLINE_SH, "_"]
+    assert calls[-1][0][5:] == [str(bin_dir / "px4-listener"), "--instance", "2", "vehicle_local_position", "-n", "1"]
+    assert calls[-1][1] == workdir
+    sim = types.SimpleNamespace(_orch=types.SimpleNamespace(peers=[peer]))
+    assert px4_command(sim, ["px4-param", "show", "MPC_XY_VEL_MAX"], timeout=2.5) == "x: 1.0\n"
+    assert calls[-1][0][5:] == [str(bin_dir / "px4-param"), "--instance", "2", "show", "MPC_XY_VEL_MAX"]
+    for bad in ("", "   ", [], "px4-", "../sh", "/bin/sh", "a/b", "bad..name"):
+        with pytest.raises(ValueError):
+            peer.exec_command(bad)
+    for bad_timeout in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout"):
+            peer.exec_command("ver all", timeout=bad_timeout)  # type: ignore[arg-type]
+    mode.update(code=1, out=b"", err=b"ERROR [param] unknown parameter\n")
+    with pytest.raises(RuntimeError, match=r"exit code 1.*unknown parameter"):
+        peer.exec_command("param show NO_SUCH")
+    mode.update(code=124, out=b"", err=b"")
+    with pytest.raises(TimeoutError, match="timed out"):
+        peer.exec_command("uorb top", timeout=0.5)
+    # Stalled exec_create never calls exec_start and leaves zero extra threads behind.
+    threads_before, starts_before = threading.active_count(), len(started_execs)
+    mode["stall"] = "create"
+    with pytest.raises(TimeoutError, match="timed out"):
+        peer.exec_command("param set MPC_XY_VEL_MAX 5", timeout=0.05)
+    assert len(started_execs) == starts_before and threading.active_count() == threads_before
+    # Timeout wrapped during client initialization translates to TimeoutError too.
+    with monkeypatch.context() as mp:
+
+        class _WrappedTimeout(Exception):
+            pass
+
+        mp.setattr(
+            containers,
+            "_exec_client",
+            lambda _t: (_ for _ in ()).throw(_WrappedTimeout(TimeoutError("api version timeout"))),
+        )
+        with pytest.raises(TimeoutError, match="timed out"):
+            peer.exec_command("ver all", timeout=0.05)
+    # Stalled exec stream socket closes cleanly on timeout with zero extra threads behind.
+    monkeypatch.setattr(runner_mod, "_EXEC_DOCKER_GRACE_S", 0.05)
+    mode["stall"] = "stream"
+    with pytest.raises(TimeoutError, match="timed out"):
+        peer.exec_command("listener vehicle_local_position", timeout=0.05)
+    held = mode.pop("held_server")
+    assert isinstance(held, socket.socket)
+    held.close()
+    assert threading.active_count() == threads_before and len(closed_clients) >= 4
+    # Expired container-side deadline exits 124 without running the target command.
+    marker = tmp_path / "should_not_exist"
+    late = subprocess.run(
+        ["sh", "-c", containers._EXEC_DEADLINE_SH, "_", f"{time.time() - 1.0:.6f}", "touch", str(marker)],
+        check=False,
+    )
+    assert late.returncode == 124 and not marker.exists()
+    with pytest.raises(RuntimeError, match="Sim context"):
+        px4_command(types.SimpleNamespace(_orch=None), "ver all")
+    with pytest.raises(RuntimeError, match="PX4 SITL"):
+        px4_command(types.SimpleNamespace(_orch=types.SimpleNamespace(peers=[Px4Fake(instance=0)])), "ver all")
+
+
+@pytest.mark.px4_sitl
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_px4_command_runs_real_applets_and_stops_timed_out_exec(tmp_path, monkeypatch):
+    """Live SITL: ``px4_command`` queries real PX4 applets and kills timed-out commands with isolated cache."""
+    import nexus_uav as nx
+    from nexus_uav._src.peers.px4_sitl import checkout
+    from nexus_uav.px4 import px4_command
+
+    if (prepared := checkout.tree(fetch_missing=False)) is not None:
+        monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(prepared))
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
+    with nx.Sim("astro_max_base", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+        sim.start()
+        assert "HW arch" in px4_command(sim, "ver all")
+        assert "SYS_AUTOSTART" in px4_command(sim, ["param", "show", "SYS_AUTOSTART"])
+        with pytest.raises(TimeoutError, match="timed out"):
+            px4_command(sim, "uorb top", timeout=0.5)
+        peer = next(p for p in sim._orch.peers if isinstance(p, Px4Sitl))
+        if peer.backend == "docker":
+            code, leftover = peer._container.exec_run(
+                ["sh", "-c", "grep -al '[p]x4-uorb' /proc/[0-9]*/cmdline 2>/dev/null || true"]
+            )  # type: ignore[union-attr]
+            assert code == 0 and leftover.strip() == b""
+        else:
+            probe = subprocess.run(
+                ["sh", "-c", f"ps -eo args | grep '[p]x4-uorb.*--instance {peer.instance}' || true"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert probe.returncode == 0 and probe.stdout.strip() == ""

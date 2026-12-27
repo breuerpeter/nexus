@@ -256,6 +256,10 @@ def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
         re.findall(r"^::: nexus_uav\.serial_bridge\.(\w+)$", (_API_REFERENCE / "serial_bridge.md").read_text(), re.M)
     ) == ["SerialBridge", "SerialBridgeFake"]
     assert "::: nexus_uav.px4.Px4Fake" in (_API_REFERENCE / "px4.md").read_text()
+    from nexus_uav.px4 import px4_command
+
+    assert callable(px4_command) and "px4_command" not in nx.__all__
+    assert "::: nexus_uav.px4.px4_command" in (_API_REFERENCE / "px4.md").read_text()
 
     code = (
         "import json, sys, nexus_uav.sdk as sdk\n"
