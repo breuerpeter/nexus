@@ -1204,6 +1204,260 @@ def test_sim_lockstep_drain_and_deadline_guards_prevent_stale_and_late_replies()
     assert conn.mav.mc_sends == [2]  # sent once at t=0.0, no retry at deadline t=0.5
 
 
+def test_round2_hardening_concurrency_transfers_chunks_and_deadlines():
+    """Verify round-2 protocol fixes across termination, transfers, chunks, params, shell, and sim clocks."""
+    from nexus_uav._src.peers.px4_sitl import offboard as px4mod
+
+    ap, client = _connected_pair()
+    try:
+        orig_handle = ap._handle
+
+        # 1. Out-of-order STATUSTEXT (1, 0) completes cleanly, and a dropped-tail failure chunk still refreshes _last_fail.
+        t0 = time.monotonic()
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_WARNING, b"second half", 61, 1))
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_WARNING, b"A" * 50, 61, 0))
+        got_10 = client.wait_status_text("second half", timeout=2.0, since=t0)
+        assert got_10.text == ("A" * 50) + "second half"
+
+        client._last_fail = 0.0
+        t_drop = time.monotonic()
+        ap.send_msg(ap._mav.statustext_encode(ml.MAV_SEVERITY_CRITICAL, b"Preflight Fail: " + b"x" * 34, 62, 0))
+        deadline = time.monotonic() + 1.0
+        while client._last_fail == 0.0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client._last_fail > 0.0
+        assert client.status_texts(since=t_drop) == []  # incomplete message stays out of public buffer
+
+        # 2. Failed verified rewrite invalidates the earlier _verified_params expectation.
+        assert client.param_set("CLAMP_PARAM", 1.0, verify=True, timeout=2.0) == pytest.approx(1.0)
+        assert client._verified_params["CLAMP_PARAM"] == pytest.approx(1.0)
+        with pytest.raises(RuntimeError, match=r"rejected parameter write 'CLAMP_PARAM'"):
+            client.param_set("CLAMP_PARAM", 5.0, verify=True, timeout=2.0)
+        assert "CLAMP_PARAM" not in client._verified_params
+
+        # 3. set_current_mission_item cancels start_mission()'s pending arm even after MISSION_CURRENT(0).
+        wps = [
+            MissionItem(seq=i, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=i, y=i, z=10.0)
+            for i in range(3)
+        ]
+        client.upload_mission(wps)
+        deadline = time.monotonic() + 2.0
+        while not client.mission_uploaded() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.start_mission()
+        ap.send_msg(ap._mav.mission_current_encode(0))
+        deadline = time.monotonic() + 1.0
+        while client._want_restart and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not client._want_restart and client._want_arm and client._mission_arm_pending
+        with pytest.raises(TimeoutError):
+            client.set_current_mission_item(99, timeout=0.2)
+        assert not client._want_arm and not client._mission_arm_pending
+
+        # 4. Stale ACCEPTED before PX4 pulls items can't prematurely settle a non-empty geofence upload.
+        stale_injected = [False]
+
+        def stale_fence_ack_handle(msg):
+            if (
+                msg.get_type() == "MISSION_COUNT"
+                and msg.mission_type == ml.MAV_MISSION_TYPE_FENCE
+                and not stale_injected[0]
+            ):
+                stale_injected[0] = True
+                # Inject a stale ACCEPTED right before starting the normal item pull.
+                ap.send_msg(
+                    ap._mav.mission_ack_encode(
+                        msg.get_srcSystem(),
+                        msg.get_srcComponent(),
+                        ml.MAV_MISSION_ACCEPTED,
+                        ml.MAV_MISSION_TYPE_FENCE,
+                    )
+                )
+            orig_handle(msg)
+
+        ap._handle = stale_fence_ack_handle  # type: ignore[method-assign]
+        assert client.upload_geofence([geofence_circle(47.397, 8.545, 30.0)], timeout=3.0) == ml.MAV_MISSION_ACCEPTED
+        assert len(ap.missions[ml.MAV_MISSION_TYPE_FENCE]) == 1
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 5. Concurrent same-command send_command fails, and terminate() cancels an in-flight command waiter.
+        def drop_arm_ack(msg):
+            if msg.get_type() == "COMMAND_LONG" and msg.command == ml.MAV_CMD_COMPONENT_ARM_DISARM:
+                return
+            orig_handle(msg)
+
+        ap._handle = drop_arm_ack  # type: ignore[method-assign]
+        arm_err: list[BaseException] = []
+
+        def run_blocked_arm() -> None:
+            try:
+                client.try_arm(timeout=5.0)
+            except BaseException as exc:
+                arm_err.append(exc)
+
+        t_arm = threading.Thread(target=run_blocked_arm, daemon=True)
+        t_arm.start()
+        deadline = time.monotonic() + 2.0
+        while not client._cmd_waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            client.arm(check=True, force=True, timeout=1.0)
+        ap.armed = True
+        assert client.terminate(timeout=2.0).accepted
+        t_arm.join(timeout=2.0)
+        assert len(arm_err) == 1 and isinstance(arm_err[0], RuntimeError) and "cancelled" in str(arm_err[0])
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 6. Overlapping same-parameter verified write raises RuntimeError.
+        def drop_param(msg):
+            if msg.get_type() == "PARAM_SET" and msg.param_id.split("\x00", 1)[0] == "MIS_TAKEOFF_ALT":
+                return
+            orig_handle(msg)
+
+        ap._handle = drop_param  # type: ignore[method-assign]
+        param_err: list[BaseException] = []
+
+        def run_blocked_param() -> None:
+            try:
+                client.param_set("MIS_TAKEOFF_ALT", 9.0, verify=True, timeout=0.6)
+            except BaseException as exc:
+                param_err.append(exc)
+
+        t_param = threading.Thread(target=run_blocked_param, daemon=True)
+        t_param.start()
+        deadline = time.monotonic() + 1.0
+        while not client._param_waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            client.param_set("MIS_TAKEOFF_ALT", 12.0, verify=True, timeout=0.5)
+        t_param.join(timeout=2.0)
+        ap._handle = orig_handle  # type: ignore[method-assign]
+
+        # 7. Stale queued STATUSTEXT before send_command isn't attached to its refusal diagnostics.
+        ap.send_statustext("Arming denied: Stale reason", severity=ml.MAV_SEVERITY_CRITICAL)
+        time.sleep(0.05)
+        ap.command_handler = lambda msg: (
+            (ml.MAV_RESULT_DENIED, [], False) if msg.command == ml.MAV_CMD_COMPONENT_ARM_DISARM else None
+        )
+        ack_clean = client.try_arm(timeout=2.0)
+        assert not ack_clean.accepted
+        assert not any("Stale reason" in s.text for s in ack_clean.status_texts)
+        ap.command_handler = None
+    finally:
+        client.close()
+        ap.stop()
+
+    # 8. Replacing an opened async upload_mission ignores stale item pulls until the new MISSION_COUNT goes out.
+    class _SpyMav:
+        def __init__(self) -> None:
+            self.counts: list[int] = []
+            self.items: list[tuple] = []
+
+        def mission_count_send(self, _s, _c, count: int, _t: int) -> None:
+            self.counts.append(count)
+
+        def mission_item_int_send(self, *args) -> None:
+            self.items.append(args)
+
+    class _SpyConn:
+        def __init__(self) -> None:
+            self.mav = _SpyMav()
+            self.source_system = 255
+            self.source_component = 240
+
+    class _ReqMsg:
+        def __init__(self, seq: int) -> None:
+            self.seq = seq
+            self.mission_type = ml.MAV_MISSION_TYPE_MISSION
+
+        def get_type(self) -> str:
+            return "MISSION_REQUEST_INT"
+
+        def get_srcSystem(self) -> int:
+            return 1
+
+        def get_srcComponent(self) -> int:
+            return 1
+
+    c_async = px4mod.OffboardClient()
+    c_async._mav = _SpyConn()
+    c_async._sysid, c_async._compid = 1, 1
+    m_a = [
+        MissionItem(seq=i, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=10 + i, y=0, z=5.0)
+        for i in range(2)
+    ]
+    m_b = [
+        MissionItem(seq=i, frame=3, command=NAV_WAYPOINT, autocontinue=True, params=(0, 0, 0, 0), x=20 + i, y=0, z=5.0)
+        for i in range(2)
+    ]
+    c_async.upload_mission(m_a)
+    st = px4mod._RequestState()
+    c_async._service_requests(100.0, st)
+    assert c_async._mav.mav.counts == [2]
+    c_async.upload_mission(m_b)
+    # Stale pull for seq 1 from mission A arrives before mission B's MISSION_COUNT goes out -> ignored.
+    c_async._on_msg(_ReqMsg(1))
+    assert c_async._mav.mav.items == []
+    # Once B's opening MISSION_COUNT goes out, pulls for B succeed.
+    c_async._service_requests(102.0, st)
+    assert c_async._mav.mav.counts == [2, 2]
+    c_async._on_msg(_ReqMsg(0))
+    assert len(c_async._mav.mav.items) == 1 and c_async._mav.mav.items[0][11] == 20
+
+    # 9. Synchronous fence retries run on the attached Sim clock and stop strictly before the deadline.
+    c_sim = px4mod.OffboardClient()
+    c_sim._mav = _SpyConn()
+    c_sim._sysid, c_sim._compid = 1, 1
+
+    class _ClockSim:
+        def __init__(self, dt: float) -> None:
+            self.time = 0.0
+            self._dt = dt
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            t0 = self.time
+            while True:
+                self.time += self._dt
+                if predicate():
+                    return
+                if self.time - t0 >= sim_timeout:
+                    raise TimeoutError("sim timeout")
+
+    with pytest.raises(TimeoutError):
+        c_sim.upload_geofence([geofence_circle(47.397, 8.545, 30.0)], timeout=2.0, sim=_ClockSim(dt=0.5))
+    # Opening send at t=0.0, first retry at t=1.5 (1.0 s after first on_tick baseline at t=0.5), no send at t=2.0.
+    assert c_sim._mav.mav.counts == [1, 1]
+
+    # 10. shell_command checks remaining timeout before sending command payload after sync.
+    c_sh = px4mod.OffboardClient()
+    sent_payloads: list[bytes] = []
+
+    class _ShMav:
+        def serial_control_send(self, _dev, _flg, _to, _baud, cnt: int, data) -> None:
+            sent_payloads.append(bytes(data[:cnt]))
+
+    class _ShConn:
+        mav = _ShMav()
+        source_system = 255
+        source_component = 240
+
+    class _ExpiringSyncSim:
+        def __init__(self) -> None:
+            self.time = 0.0
+
+        def wait_until(self, predicate, sim_timeout: float) -> None:
+            self.time += sim_timeout
+            c_sh._shell_buf.extend(b" \r\npxh> ")
+            assert predicate()
+
+    c_sh._mav = _ShConn()
+    c_sh._sysid, c_sh._compid = 1, 1
+    with pytest.raises(TimeoutError):
+        c_sh.shell_command("param save", timeout=1.0, sim=_ExpiringSyncSim())
+    # Only the sync probe (" \n") went out; "param save\n" never went out after budget expired.
+    assert sent_payloads == [b" \n"]
+
+
 def test_edge_cases_retries_empty_uploads_conflicts_close_and_disconnected_guards():
     # Disconnected client fails cleanly across every synchronous helper.
     cold = OffboardClient()
