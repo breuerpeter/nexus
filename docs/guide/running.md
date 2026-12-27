@@ -336,8 +336,10 @@ Everything lands in **one** recording, app ID `nexus` and recording ID
 - **PX4's own view of the flight**: its flight log, the `ULog`, which the peer converts with
   [ulog-rrd](https://github.com/breuerpeter/ulog-rrd) and appends to the `.rrd` once PX4 has
   stopped. The vehicle PX4 estimated flies beside the sim's in the Scene, its messages join the Logs
-  pane, and every topic sits under `px4_sitl/logs/timeseries`. PX4's console, `px4_sitl/console.log`,
-  and the `ULog`, `px4_sitl/<date>/<time>.ulg`, stay in the run's folder, both artifacts of the run.
+  pane, every topic sits under `px4_sitl/logs/timeseries`, and the default `PX4` tab plots world-frame
+  comparison series under `px4_sitl/comparison/*` beside the `ULog` views in file recordings. PX4's
+  console, `px4_sitl/console.log`, and the `ULog`, `px4_sitl/<date>/<time>.ulg`, stay in the run's
+  folder, both artifacts of the run.
 - **test and driver stages**: a driver in the sim's process logs each stage with `nx.logger.info("…")`,
   which writes to the console and, when recording, the Logs pane.
 

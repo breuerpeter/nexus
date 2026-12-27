@@ -74,7 +74,14 @@ class Peer(Protocol):
     keeps rows of its own for the run's recording, an autopilot's flight log, appends them to the
     ``.rrd`` in ``record(rrd, *, application_id, recording_id, timeline, origin)``, under the name of
     its folder and from ``origin``, where the vehicle started, which the loop calls after the peer's
-    stop, once its files are whole; also optional. Optional ``warm_up(state)`` lets a pass-one peer or a
+    stop, once its files are whole; also optional. Optional recording-layout hooks customize the Rerun
+    blueprint and post-teardown series without importing Rerun: ``recording_blueprint_tabs(base_body=...)``
+    returns prebuilt Rerun views or containers or declarative mappings with ``kind`` in ``"tabs"``,
+    ``"vertical"``, ``"horizontal"``, ``"time_series"``, ``"spatial3d"``, ``"spatial2d"``, ``"text_log"``,
+    or ``"text_document"``; ``recording_scene_exclusions()`` returns 3D ``Scene`` exclusion rules;
+    ``recording_series(origin=...)`` returns mappings with ``entity``, ``times``, ``values``, and optional
+    ``names`` and ``interpolation`` (``"linear"``, ``"step_after"``, ``"step_before"``, ``"step_mid"``);
+    and ``recording_file_only = True`` skips layout hooks in live serve mode. Optional ``warm_up(state)`` lets a pass-one peer or a
     required link such as the render stage compile shaders and load textures against the settled
     initial physics state after non-waiting components connect and before waiting components connect.
     A peer can't define both ``warm_up(state)`` and ``set_peer_ports(ports)`` because ``warm_up(state)``

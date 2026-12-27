@@ -94,6 +94,10 @@ STOP_GRACE_S = 10.0
 # (x, y, z, w). The sim's geodetic kernel in sensors.py maps world +x to north and +y to west. One
 # transform at the peer's root, which the viewer applies to every row below.
 ULOG_TO_WORLD = (1.0, 0.0, 0.0, 0.0)
+COMPARISON_PREFIX = f"{NAME}/comparison"
+ESTIMATE_POSITION_ENTITY = f"{COMPARISON_PREFIX}/estimate_position"
+SETPOINT_POSITION_ENTITY = f"{COMPARISON_PREFIX}/setpoint_position"
+FLIGHT_MODE_ENTITY = f"{COMPARISON_PREFIX}/flight_mode"
 
 
 def _check_exec_timeout(timeout: float) -> float:
@@ -364,6 +368,7 @@ class Px4Sitl(ContainerPeer):
     clock = "stepped"
     static_ports = True
     stop_grace = STOP_GRACE_S
+    recording_file_only = True
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -856,6 +861,75 @@ class Px4Sitl(ContainerPeer):
             origin=origin,
         )
 
+    def recording_scene_exclusions(self) -> tuple[str, ...]:
+        """Keep non-spatial PX4 log subtrees out of the shared 3D Scene view."""
+        sub = ("logs/log", "logs/timeseries/**", "logs/params/**", "logs/info/**", "logs/header/**", "comparison/**")
+        return tuple(f"- /{NAME}/{p}" for p in sub)
+
+    def recording_blueprint_tabs(self, *, base_body: str | None = None) -> tuple[dict[str, object], ...]:
+        """Return the PX4 tab pairing sim truth against PX4 estimate, setpoint, mode, and ULog views."""
+        try:
+            import ulog_rrd
+
+            ulog_views = list(ulog_rrd.views(f"{NAME}/logs"))
+        except ImportError:
+            return ()
+        clean_body = base_body.strip("/") if base_body else ""
+        truth = [f"+ /sim/vehicle/body/{clean_body}/position"] if clean_body else []
+        pos_entities = [*truth, f"+ /{ESTIMATE_POSITION_ENTITY}", f"+ /{SETPOINT_POSITION_ENTITY}"]
+        pos = {"kind": "time_series", "name": "Position (Truth vs. PX4)", "origin": "/", "contents": pos_entities}
+        mode = {"kind": "time_series", "name": "Flight Mode", "origin": f"/{FLIGHT_MODE_ENTITY}", "contents": ["+ $origin"]}  # fmt: skip
+        tabs: list[object] = [{"kind": "vertical", "name": "Truth vs. PX4", "row_shares": [3, 1], "contents": [pos, mode]}]  # fmt: skip
+        if ulog_views:
+            tabs.append({"kind": "vertical", "name": "ULog", "row_shares": [3, 1], "contents": ulog_views})
+        return ({"kind": "tabs", "name": "PX4", "contents": tabs},)
+
+    def recording_series(self, *, origin: tuple[float, float, float] | None = None) -> list[dict[str, object]]:
+        """Extract world-frame estimate, setpoint, and flight mode series from the ULog."""
+        if (ulog := self.artifacts()["ulog"]) is None:
+            return []
+        try:
+            import numpy as np
+            import ulog_rrd
+        except ImportError:
+            return []
+        logs = ulog_rrd.read(ulog_rrd.convert(Path(ulog).read_bytes(), scalars=True))
+        if not logs:
+            return []
+        topics = {(t.name, t.instance): t for t in logs[0].topics}
+        out: list[dict[str, object]] = []
+        if est := _ned_to_world_columns(topics.get(("vehicle_local_position", 0)), ("x", "y", "z"), origin):
+            out.append({"entity": ESTIMATE_POSITION_ENTITY, "times": est[0], "values": est[1], "names": ["est_x", "est_y", "est_z"]})  # fmt: skip
+        sp_cols = None
+        for topic_name, keys in (("vehicle_local_position_setpoint", ("x", "y", "z")), ("trajectory_setpoint", ("position[0]", "position[1]", "position[2]"))):  # fmt: skip
+            if cand := _ned_to_world_columns(topics.get((topic_name, 0)), keys, origin):
+                if sp_cols is None or np.isfinite(cand[1]).any():
+                    sp_cols = cand
+                if np.isfinite(cand[1]).any():
+                    break
+        if sp_cols:
+            out.append({"entity": SETPOINT_POSITION_ENTITY, "times": sp_cols[0], "values": sp_cols[1], "names": ["sp_x", "sp_y", "sp_z"]})  # fmt: skip
+        if (status := topics.get(("vehicle_status", 0))) is not None and status.timestamps_us:
+            if fields := [k for k in ("nav_state", "arming_state") if k in status.columns]:
+                t = np.asarray(status.timestamps_us, dtype=np.float64) * 1e-6
+                v = np.column_stack([np.asarray(status.columns[k], dtype=np.float64) for k in fields])
+                out.append({"entity": FLIGHT_MODE_ENTITY, "times": t, "values": v, "names": fields, "interpolation": "step_after"})  # fmt: skip
+        return out
+
+
+def _ned_to_world_columns(
+    topic: object, keys: tuple[str, str, str], origin: tuple[float, float, float] | None
+) -> tuple[object, object] | None:
+    """Convert three local North-East-Down (NED) ULog columns to world North-West-Up (NWU) coordinates."""
+    import numpy as np
+
+    timestamps, columns = getattr(topic, "timestamps_us", None), getattr(topic, "columns", None)
+    if not timestamps or not isinstance(columns, Mapping) or not all(k in columns for k in keys):
+        return None
+    ox, oy, oz = (0.0, 0.0, 0.0) if origin is None else (float(origin[0]), float(origin[1]), float(origin[2]))
+    x, y, z = (np.asarray(columns[k], dtype=np.float64) for k in keys)
+    return np.asarray(timestamps, dtype=np.float64) * 1e-6, np.column_stack((ox + x, oy - y, oz - z))
+
 
 def append_ulog_to_rrd(
     ulog: str | os.PathLike,
@@ -1067,9 +1141,13 @@ __all__ = [
     "BACKENDS",
     "BACKEND_ENV",
     "CCACHE_ENV",
+    "COMPARISON_PREFIX",
+    "ESTIMATE_POSITION_ENTITY",
+    "FLIGHT_MODE_ENTITY",
     "IMAGE",
     "IMAGE_DIR",
     "PTRACE_ENV",
+    "SETPOINT_POSITION_ENTITY",
     "Px4Sitl",
     "append_ulog_to_rrd",
     "build",
