@@ -139,14 +139,68 @@ def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.ar
     return wp.array(f32_host[:, None] if f32_host.ndim == 1 else f32_host, dtype=float, device=target), None
 
 
+def _resolve_drag_bodies(
+    model: Any,
+    prim: str,
+    base_path: str,
+    base_indices: np.ndarray,
+) -> np.ndarray | None:
+    """Resolve a ``NexusDragAPI`` prim against the vehicle copies already identified by ``vehicle_rotors``.
+
+    Returns per-environment rigid body indices for any declaring prim under the same vehicle root
+    as ``base_path`` (supporting exact paths, prefixed clones such as ``/World/astro_max_0``, and
+    root-replaced mounts such as ``/World/envs/env_0/Robot`` while never binding unrelated scene
+    bodies). Returns ``None`` to fall back to label matching when ``prim`` sits outside that root.
+    """
+    if prim == base_path:
+        return np.asarray(base_indices, dtype=np.int32)
+    base_parts = tuple(p for p in base_path.split("/") if p)
+    prim_parts = tuple(p for p in prim.split("/") if p)
+    if not base_parts or not prim_parts or prim_parts[0] != base_parts[0]:
+        return None
+    base_tail, prim_tail = base_parts[1:], prim_parts[1:]
+    labels = [str(label) for label in model.body_label]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    use_worlds = body_worlds is not None and world_count > 1
+
+    by_key: dict[tuple[int, str], list[int]] = {}
+    for idx, label in enumerate(labels):
+        world = int(body_worlds[idx]) if use_worlds else 0
+        if use_worlds and world < 0:
+            continue
+        by_key.setdefault((world, label), []).append(idx)
+
+    resolved: list[int] = []
+    for base_idx in (int(b) for b in base_indices):
+        b_parts = tuple(p for p in labels[base_idx].split("/") if p)
+        if base_tail and (len(b_parts) <= len(base_tail) or b_parts[-len(base_tail) :] != base_tail):
+            return None
+        copy_root = b_parts[: -len(base_tail)] if base_tail else b_parts
+        expected = "/" + "/".join((*copy_root, *prim_tail))
+        world = int(body_worlds[base_idx]) if use_worlds else 0
+        hits = by_key.get((world, expected), [])
+        if len(hits) != 1:
+            raise ValueError(
+                f"{prim}: expected 1 matching rigid body at {expected!r} for vehicle copy "
+                f"{labels[base_idx]!r}, found {len(hits)}"
+            )
+        resolved.append(hits[0])
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"{prim}: resolved duplicate rigid body indices {resolved}")
+    return np.asarray(resolved, dtype=np.int32)
+
+
 class RotorPropulsion(Component):
     """Batched rotor propulsion executing ESC, motor, propeller, and declared airframe drag Warp kernels.
 
-    Reads the vehicle's declared rotors and optional ``NexusDragAPI`` airframe drag elements from a
-    Universal Scene Description (USD) file, open stage, or
-    :class:`~nexus_uav._src.vehicle.rotors.Rotor` sequence, matches all ``N`` environment copies
-    in ``model``, and drives every copy's ``K`` rotors through the core ``Escs``, ``Motors``,
-    ``Propellers``, and ``AirframeDrag`` kernels.
+    Reads the vehicle's declared rotors from a Universal Scene Description (USD) file, open stage,
+    parsed stage data, or :class:`~nexus_uav._src.vehicle.rotors.Rotor` sequence, matches all ``N``
+    environment copies in ``model``, and drives every copy's ``K`` rotors through the core
+    ``Escs``, ``Motors``, and ``Propellers`` kernels. When ``source`` is a USD file, open stage, or
+    parsed stage data, any declared ``NexusDragAPI`` elements also build into ``self.drags`` and
+    run through ``AirframeDrag``; a ``Rotor`` sequence carries rotor data only and builds no
+    airframe drag.
 
     Supports both:
 
@@ -156,8 +210,10 @@ class RotorPropulsion(Component):
 
     Args:
         model: Finalized Newton model containing ``N >= 1`` copies of the vehicle.
-        source: Vehicle USD path, open ``pxr.Usd.Stage``, parsed stage data, or sequence of
-            declared :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects for one controller.
+        source: Vehicle USD path, open ``pxr.Usd.Stage``, parsed stage data (builds declared
+            ``NexusDragAPI`` airframe drag alongside rotors), or sequence of declared
+            :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects for one controller (rotors only,
+            no automatic drag).
         requires_grad: Enable gradient buffers on the underlying Newton motor actuators and
             propulsion scratch arrays. Each instance owns single-step buffers, so multi-step
             ``wp.Tape`` differentiation allocates one ``RotorPropulsion`` per recorded step.
@@ -295,7 +351,9 @@ class RotorPropulsion(Component):
             base_ctx = BuildContext(stage=stage_data.stage, model=model, num_envs=self.num_envs)
             for prim, kwargs in drag_decls:
                 ctx = base_ctx.for_prim(prim)
-                drag = AirframeDrag.from_usd(ctx, kwargs)
+                AirframeDrag._check_usd_prim(ctx)
+                drag_bodies = _resolve_drag_bodies(model, prim, declared[0].parent, bases[:, 0])
+                drag = AirframeDrag.from_usd(ctx, kwargs, body_indices=drag_bodies)
                 drag.name = ctx.instance_name
                 drags.append(drag)
         self.drags: tuple[AirframeDrag, ...] = tuple(drags)

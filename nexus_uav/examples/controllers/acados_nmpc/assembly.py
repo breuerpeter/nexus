@@ -80,7 +80,9 @@ def build_acados_loop(
     rotor_offsets = (bq[bodies, :3] - bq[base, :3]).astype(np.float32)  # (n,3) body-frame moment arms
     rotor_zz = 1.0 - 2.0 * (bq[bodies, 3] ** 2 + bq[bodies, 4] ** 2)  # rotor body +z, world z-component
     turning_dirs = (-np.sign(rotor_zz)).astype(np.float32)  # clockwise/counter-clockwise yaw-reaction sign
-    drags = [f for f in forces if isinstance(f, AirframeDrag)]
+    # Feed airframe-body NexusDragAPI drag into the single-body NMPC model; non-airframe drag bodies aren't modeled.
+    airframe_path = declared_rotors[0].parent
+    drags = [f for f in forces if isinstance(f, AirframeDrag) and f.path == airframe_path]
     linear_drag = tuple(float(sum(d.linear_drag[i] for d in drags)) for i in range(3))
     drag_area = tuple(float(sum(d.drag_area[i] for d in drags)) for i in range(3))
     logger.info(f"acados-loop: mass={mass:.4f} kg")

@@ -54,6 +54,6 @@ with `nexus-uav[optix]`.
 
 ## Batched rotor propulsion
 
-`RotorPropulsion` composes the ESC, motor, and propeller Warp kernels over `(num_envs, num_rotors)` tensors for both direct batched stepping and ring execution.
+`RotorPropulsion` composes the ESC, motor, propeller, and declared airframe drag Warp kernels over `(num_envs, num_rotors)` tensors for both direct batched stepping and ring execution.
 
 ::: nexus_uav.RotorPropulsion

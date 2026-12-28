@@ -530,6 +530,52 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     rl_bf = rl_state.body_f.numpy()[rl_prop.bases.numpy(), 0]
     np.testing.assert_allclose(rl_bf, [-1.5 * 4.0 - 0.5 * 1.225 * 0.2 * 16.0, -1.5 * 8.0 - 0.5 * 1.225 * 0.2 * 64.0], rtol=1e-5)  # fmt: skip
 
+    # Prefixed clone drag: RotorPropulsion binds NexusDragAPI on /World/<root>_k clones (airframe + sibling body)
+    # while leaving unrelated /World scene bystanders untouched.
+    prefixed_mb = newton.ModelBuilder()
+    bystander = prefixed_mb.add_link(label="/World/Crate/Geometry/base", mass=1.0, inertia=eye)
+    prefixed_mb.add_shape_box(bystander, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+    prefixed_mb.add_articulation([prefixed_mb.add_joint_fixed(parent=-1, child=bystander, label="/World/Crate/fix")])
+    for clone_idx in range(2):
+        pfx = f"/World/astro_max_{clone_idx}"
+        base = prefixed_mb.add_link(label=f"{pfx}/Geometry/base", mass=1.0, inertia=eye)
+        prefixed_mb.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+        j_fix = prefixed_mb.add_joint_fixed(parent=-1, child=base, label=f"{pfx}/Physics/fix")
+        r_body = prefixed_mb.add_link(label=f"{pfx}/Geometry/rotor_0", mass=0.05, inertia=eye)
+        prefixed_mb.add_shape_cylinder(r_body, radius=0.05, half_height=0.01, cfg=no_mass)
+        j_rev = prefixed_mb.add_joint_revolute(
+            parent=base, child=r_body, axis=(0.0, 0.0, 1.0), label=f"{pfx}/Physics/rotor_0_j"
+        )
+        pod = prefixed_mb.add_link(label=f"{pfx}/Geometry/pod", mass=0.2, inertia=eye)
+        prefixed_mb.add_shape_box(pod, hx=0.05, hy=0.05, hz=0.05, cfg=no_mass)
+        j_pod = prefixed_mb.add_joint_fixed(parent=base, child=pod, label=f"{pfx}/Physics/pod_fix")
+        prefixed_mb.add_articulation([j_fix, j_rev, j_pod])
+    prefixed_model = prefixed_mb.finalize()
+
+    prefixed_usd = tmp_path / "prefixed_drag_vehicle.usda"
+    p_stage = pxr.Usd.Stage.Open(str(rl_usd))
+    pod_prim = pxr.UsdGeom.Xform.Define(p_stage, "/astro_max/Geometry/pod").GetPrim()
+    pxr.UsdPhysics.RigidBodyAPI.Apply(pod_prim)
+    pod_prim.ApplyAPI("NexusDragAPI")
+    pod_prim.GetAttribute("nexus:linearDrag").Set(pxr.Gf.Vec3f(0.5, 0.0, 0.0))
+    pod_prim.GetAttribute("nexus:dragArea").Set(pxr.Gf.Vec3f(0.0, 0.0, 0.0))
+    p_stage.Export(str(prefixed_usd))
+
+    prefixed_prop = nx.RotorPropulsion(prefixed_model, prefixed_usd)
+    assert len(prefixed_prop.drags) == 2 and all(d.num_envs == 2 for d in prefixed_prop.drags)
+    p_state, p_ctrl = prefixed_model.state(), prefixed_model.control()
+    p_bqd = np.zeros((prefixed_model.body_count, 6), dtype=np.float32)
+    p_bqd[:, 0] = 6.0  # bystander and both clones move at 6 m/s
+    p_state.body_qd.assign(p_bqd)
+    p_state.clear_forces()
+    prefixed_prop.step(p_state, p_ctrl, wp.zeros((2, 1), dtype=float), 0.004)
+    p_bf = p_state.body_f.numpy()
+    bystander_idx = prefixed_model.body_label.index("/World/Crate/Geometry/base")
+    np.testing.assert_array_equal(p_bf[bystander_idx], np.zeros(6))
+    np.testing.assert_allclose(p_bf[prefixed_prop.bases.numpy(), 0], -1.5 * 6.0 - 0.5 * 1.225 * 0.2 * 36.0, rtol=1e-5)
+    pod_indices = [prefixed_model.body_label.index(f"/World/astro_max_{i}/Geometry/pod") for i in range(2)]
+    np.testing.assert_allclose(p_bf[pod_indices, 0], -0.5 * 6.0, rtol=1e-5)
+
     # 9. hover_joint_velocities uses each single-world clone's own articulation mass (not average across clones).
     one_rotor = [
         Rotor(

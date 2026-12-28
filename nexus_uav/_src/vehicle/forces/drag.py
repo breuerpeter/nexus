@@ -186,15 +186,17 @@ class AirframeDrag(Component):
             ``nexus:dragArea``. Each entry must be finite and non-negative.
         air_density: Ambient air density in kg/m³. Defaults to :data:`STANDARD_AIR_DENSITY`.
         num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
+        body_indices: Optional explicit per-environment rigid body indices in ``model``, bypassing
+            label matching when the caller has already identified each vehicle copy.
 
     Raises:
-        ValueError: A drag parameter or air density is negative, non-finite, or malformed, or
-            ``path`` matches no rigid body in ``model``.
+        ValueError: A drag parameter or air density is negative, non-finite, or malformed,
+            ``body_indices`` is invalid, or ``path`` matches no rigid body in ``model``.
     """
 
-    @classmethod
-    def from_usd(cls, ctx, attrs):
-        """Construct the airframe drag force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+    @staticmethod
+    def _check_usd_prim(ctx) -> None:
+        """Check that the declaring USD prim path exists and applies an enabled rigid body API."""
         if not ctx.prim_path:
             raise ValueError("NexusDragAPI requires a declaring prim path")
         if ctx.stage is not None:
@@ -210,7 +212,12 @@ class AirframeDrag(Component):
                     f"{ctx.prim_path}: NexusDragAPI applies to an enabled rigid body prim "
                     "(physics:rigidBodyEnabled is false)"
                 )
-        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, **attrs)
+
+    @classmethod
+    def from_usd(cls, ctx, attrs, *, body_indices: Sequence[int] | np.ndarray | None = None):
+        """Construct the airframe drag force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        cls._check_usd_prim(ctx)
+        return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, body_indices=body_indices, **attrs)
 
     def __init__(
         self,
@@ -221,12 +228,39 @@ class AirframeDrag(Component):
         drag_area: Sequence[float] = (0.0, 0.0, 0.0),
         air_density: float = STANDARD_AIR_DENSITY,
         num_envs: int | None = None,
+        body_indices: Sequence[int] | np.ndarray | None = None,
     ) -> None:
         self.path = str(path)
         lin = _check_vec3_non_negative(self.path, "nexus:linearDrag", linear_drag)
         area = _check_vec3_non_negative(self.path, "nexus:dragArea", drag_area)
         rho = _check_air_density(self.path, air_density)
-        bodies = _body_indices(model, self.path, num_envs=num_envs)
+        if body_indices is None:
+            bodies = _body_indices(model, self.path, num_envs=num_envs)
+        else:
+            if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
+                raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")
+            if isinstance(body_indices, np.ndarray):
+                raw = body_indices
+            else:
+                if isinstance(body_indices, (str, bytes)):
+                    raise ValueError(f"{self.path}: body_indices must be a non-empty 1-D integer sequence")
+                try:
+                    items = list(body_indices)
+                except TypeError as exc:
+                    raise ValueError(f"{self.path}: body_indices must be a non-empty 1-D integer sequence") from exc
+                if any(isinstance(x, (bool, np.bool_)) for x in items):
+                    raise ValueError(f"{self.path}: body_indices must contain integers, not booleans")
+                raw = np.asarray(items)
+            if raw.ndim != 1 or raw.size == 0 or not np.issubdtype(raw.dtype, np.integer):
+                raise ValueError(f"{self.path}: body_indices must be a non-empty 1-D integer sequence")
+            body_count = len(model.body_label)
+            if int(raw.min()) < 0 or int(raw.max()) >= body_count:
+                raise ValueError(f"{self.path}: body_indices out of range for model with {body_count} bodies")
+            bodies = raw.astype(np.int32, copy=True)
+            if len(set(bodies.tolist())) != len(bodies):
+                raise ValueError(f"{self.path}: body_indices must not contain duplicates")
+            if num_envs is not None and len(bodies) != num_envs:
+                raise ValueError(f"{self.path}: got {len(bodies)} body_indices for num_envs={num_envs}")
         self.num_envs = len(bodies)
         self.linear_drag = lin
         self.drag_area = area

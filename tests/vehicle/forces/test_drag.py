@@ -674,6 +674,31 @@ def test_rotor_propulsion_supports_nexus_drag_api_parity_tape_and_validation(tmp
         np.testing.assert_allclose(got_dv, expected_dv, rtol=1e-5, atol=1e-5)
 
 
+def test_airframe_drag_validates_explicit_body_indices():
+    """Explicit ``body_indices`` rejects booleans, duplicates, out-of-range or wrapped integers, and count mismatches."""
+    builder = newton.ModelBuilder()
+    builder.gravity = (0.0, 0.0, 0.0)
+    for idx in range(2):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.05), label=f"/World/clone_{idx}/body")
+        builder.add_articulation([builder.add_joint_free(link)])
+    model = builder.finalize(device="cpu")
+
+    drag = AirframeDrag(model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0), num_envs=2, body_indices=[0, 1])
+    assert drag.num_envs == 2
+    for bad, pattern in (
+        ([], "non-empty"),
+        ([False, 1], "booleans"),
+        ([0, 0], "duplicates"),
+        ([-1, 0], "out of range"),
+        ([0, 2], "out of range"),
+        ([0, 1 << 32], "out of range"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            AirframeDrag(model, "/Vehicle/body", body_indices=bad)
+    with pytest.raises(ValueError, match="num_envs"):
+        AirframeDrag(model, "/Vehicle/body", num_envs=1, body_indices=[0, 1])
+
+
 @pytest.mark.gpu
 def test_rotor_propulsion_with_drag_captures_into_cuda_graph(tmp_path):
     """``RotorPropulsion.step()`` with ``NexusDragAPI`` captures cleanly into a CUDA graph with zero host syncs."""
