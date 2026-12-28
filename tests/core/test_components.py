@@ -4,12 +4,13 @@ attributes through ``siblings``, and #386 The ESC emits a terminal voltage and t
 empties it.
 """
 
-from importlib.metadata import entry_points
+from nexus_uav._src.core.plugins import BUNDLED_PLUGIN, load_import_target
 
 
 def _shipped() -> list[type]:
-    """Every class the shipped package registers in the `nexus.registry` group."""
-    return [ep.load() for ep in entry_points(group="nexus.registry") if ep.value.startswith("nexus_uav.")]
+    """Every class registered by the bundled plugin manifest."""
+    targets = (*BUNDLED_PLUGIN.components.values(), *BUNDLED_PLUGIN.peers.values())
+    return [target if isinstance(target, type) else load_import_target(target) for target in targets]
 
 
 def test_the_siblings_exemption_is_empty_and_no_shipped_class_declares_siblings():

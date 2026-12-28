@@ -11,10 +11,12 @@ import numbers
 import os
 import pathlib
 from collections.abc import Callable, Hashable
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from nexus_uav._src.core.plugins import AuthConfig
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -80,18 +82,44 @@ class _Base(BaseModel):
 class AssetRef(_Base):
     """A content-addressed asset resolved to a verified local path: ``{url, sha256, filename}``.
 
-    The catalog declares the compact ``{name, sha256}`` form; a load-time validator expands it to
-    this, deriving the ``.usdz`` URL + cache filename from the shared hosting scheme. The sha *is*
-    the version pin: the resolver verifies it on fetch.
+    The catalog declares the compact ``{name, sha256}`` form, a full ``{url, sha256}``, or a local
+    ``{path}`` entry. Load-time validation normalizes each form here, deriving hosted URLs or computing
+    runtime sha256 digests for local files.
     """
 
     url: str
     sha256: str
     filename: str | None = None
     credentials: Callable[[], dict[str, str]] | None = Field(default=None, exclude=True, repr=False)
-    """The ``s3_credentials`` of the package whose catalog lists the asset, or ``None``: an ``s3://`` fetch
-    calls it for the keyword arguments of its boto3 session. Never part of a dump or the receipt.
+    """Optional ``s3://`` credentials provider supplied by the asset's plugin, or ``None``."""
+    auth: AuthConfig = Field(default=None, exclude=True, repr=False)
+    """Optional scheme-keyed auth provider mapping supplied by the asset's plugin, or ``None``."""
+    local_path: pathlib.Path | None = Field(default=None, exclude=True, repr=False)
+    """Resolved on-disk path for a catalog ``path:`` entry, used in place so sibling asset references resolve."""
+
+
+class LayerRef(AssetRef):
+    """A resolved Universal Scene Description (USD) layer or mountable physical payload reference.
+
+    With ``mount=None`` (the default), the layer stacks as a standard OpenUSD sublayer. With ``mount``
+    set to a mount prim name or path on the vehicle, the layer mounts via OpenUSD ``AddReference`` under
+    that mount prim, allowing reusable payloads across vehicles with distinct root prims.
     """
+
+    mount: str | None = None
+    prim: str | None = None
+
+    @model_validator(mode="after")
+    def _check_mount_and_prim(self) -> LayerRef:
+        if self.mount is not None:
+            if not self.mount.strip() or self.mount != self.mount.strip() or "\n" in self.mount or "\r" in self.mount:
+                raise ValueError(f"layer mount must be a non-empty single-line prim name or path, got {self.mount!r}")
+        if self.prim is not None:
+            if self.mount is None:
+                raise ValueError("layer `prim` requires `mount` to be set")
+            if not self.prim.startswith("/") or "\n" in self.prim or "\r" in self.prim:
+                raise ValueError(f"layer prim must be an absolute USD prim path starting with '/', got {self.prim!r}")
+        return self
 
 
 class Runtime(_Base):
@@ -171,20 +199,28 @@ class LaunchConfig(_Base):
 
     ``None`` until set; a launch that still names none fails to resolve.
     """
-    layer: str | None = None
-    """Path to an override layer, a local Universal Scene Description (USD) file the run composes over
-    the vehicle and the scene, the ``--layer`` value.
+    preset: str | None = None
+    """Optional named run preset from the merged catalog's ``presets`` map (``--preset <name>``).
 
-    Its opinions win over theirs: it changes a declared value, selects a variant, or drops a
-    declaration, or moves the scene's geodetic origin on its ``PhysicsScene`` prim. The receipt records
-    its sha256 beside the vehicle's. ``None`` flies the vehicle and the scene as their files declare them.
+    Bundles controllers, peers, layers, and runtime parameters orthogonally to the physical vehicle;
+    explicit launch fields always override preset values.
+    """
+    layer: str | None = None
+    """Single override layer: a catalog layer name or local USD file path composed over the vehicle and scene.
+
+    Mutually exclusive with ``layers``; pass ``layers`` when composing more than one override layer.
+    """
+    layers: list[str] = Field(default_factory=list)
+    """Ordered override layers or mountable payloads (catalog layer names or local USD paths), strongest first.
+
+    Mutually exclusive with ``layer``.
     """
     peers: dict[str, str | None] = Field(default_factory=dict)
     """Per-run peer selection keyed by peer name, overriding environment variables and pin files.
 
-    A string value overrides that peer's pin reference for this run, such as a local checkout path or
-    a pinned commit. ``None`` disables launching that declared peer so an externally started process
-    stands behind it, with no temporary Universal Scene Description (USD) layer required.
+    A string value overrides that peer's pin for this run, such as a local checkout path or a pinned
+    commit. ``None`` disables launching that declared peer so an externally started process stands
+    behind it, with no temporary Universal Scene Description (USD) layer required.
     """
     runtime: Runtime = Field(default_factory=Runtime)
     """Solver, device, timestep, and seed settings for the run.
@@ -197,9 +233,40 @@ class LaunchConfig(_Base):
     Defaults to an ``Output`` with no recording and no viewer.
     """
 
+    @field_validator("preset")
+    @classmethod
+    def _check_preset(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or "\n" in value or "\r" in value:
+            raise ValueError(f"preset name must be a non-empty single-line string, got {value!r}")
+        return value.strip()
+
+    @field_validator("layers")
+    @classmethod
+    def _check_layers(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip() or "\n" in item or "\r" in item:
+                raise ValueError(f"layer entry must be a non-empty single-line string, got {item!r}")
+            cleaned.append(item.strip())
+        return cleaned
+
+    @model_validator(mode="after")
+    def _check_layer_exclusive(self) -> LaunchConfig:
+        if self.layer is not None and self.layers:
+            raise ValueError("pass `layer` or `layers`, not both")
+        return self
+
+    def effective_layers(self) -> list[str]:
+        """Return all launch override layers, strongest first, normalizing ``layer`` and ``layers``."""
+        if self.layer is not None:
+            return [self.layer]
+        return list(self.layers)
+
     # --- front-doors: dict / YAML / programmatic all build the one model ---
     @classmethod
-    def from_dict(cls, data: dict | None) -> LaunchConfig:
+    def from_dict(cls, data: dict[str, Any] | None) -> LaunchConfig:
         """Build and validate a config from a plain dict.
 
         Args:
@@ -235,9 +302,8 @@ class LaunchConfig(_Base):
         """Set the vehicle to fly in place: a catalog ``name`` handle or a local ``.usd`` path.
 
         ``resolve()`` reads a value with a path separator or a ``.usd`` suffix as a file and every other
-        value as a catalog name, so this setter takes
-        a ``--vehicle`` command-line value unchanged. ``Sim`` and the command-line tool both select
-        through it, so the two behave identically.
+        value as a catalog name, so this setter takes a ``--vehicle`` command-line value unchanged.
+        ``Sim`` and the command-line tool both select through it, so the two behave identically.
 
         Args:
             vehicle: The catalog name or the local ``.usd`` path.
@@ -258,6 +324,32 @@ class LaunchConfig(_Base):
             ``self``, so calls chain.
         """
         self.scene = scene
+        return self
+
+    def set_preset(self, preset: str) -> LaunchConfig:
+        """Set the named run preset in place.
+
+        Args:
+            preset: The preset name to key into the catalog's ``presets``.
+
+        Returns:
+            ``self``, so calls chain.
+        """
+        self.preset = preset
+        return self
+
+    def add_layer(self, layer: str) -> LaunchConfig:
+        """Append an override layer or mountable payload name or path in place.
+
+        Args:
+            layer: Named layer from the catalog or local USD path.
+
+        Returns:
+            ``self``, so calls chain.
+        """
+        current = self.effective_layers()
+        self.layer = None
+        self.layers = [*current, layer]
         return self
 
     @field_validator("peers")

@@ -422,7 +422,7 @@ def fake_ffmpeg(tmp_path, monkeypatch):
 
 
 def test_companion_schema_and_entry_point_register_peer():
-    """``NexusCompanionAPI`` registers its attributes, relationships, peer name, and ``nexus.registry`` class."""
+    """``NexusCompanionAPI`` registers its attributes, relationships, peer name, and bundled plugin class."""
     definition = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("NexusCompanionAPI")
     assert definition is not None
     assert sorted(definition.GetPropertyNames()) == [

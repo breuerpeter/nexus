@@ -547,3 +547,209 @@ def test_receipt_skips_uninstalled_stack_distributions(monkeypatch):
     rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
 
     assert list(rl.tested_config.packages) == ["newton", "nexus-uav", "warp-lang"]
+
+
+def test_local_path_layers_and_sibling_usd_references_work_in_place_with_runtime_sha(tmp_path, monkeypatch):
+    """Plain-text local ``path:`` layers resolve in place so relative sibling USD references stay valid,
+    and their runtime sha256 values land in ``TestedConfig``.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    proj = tmp_path / "proj"
+    (proj / "layers").mkdir(parents=True)
+    # A sibling USD file referenced by relative path from the plain-text overlay.
+    (proj / "layers" / "cal_values.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalData"\n)\ndef Scope "CalData"\n{\n    custom float gain = 1.75\n}\n'
+    )
+    (proj / "layers" / "cal_overlay.usda").write_text(
+        '#usda 1.0\n\nover "veh"\n{\n    def Scope "Cal" (\n        prepend references = @./cal_values.usda@\n    ) {}\n}\n'
+    )
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  local_veh:\n"
+        "    usd: { path: veh.usda }\n"
+        "    px4_airframe: quad_local\n"
+        "layers:\n"
+        "  calibration:\n"
+        "    path: layers/cal_overlay.usda\n"
+        "scenes:\n"
+        "  local_scene:\n"
+        "    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    launch = LaunchConfig(vehicle="local_veh", scene="local_scene", layers=["calibration"])
+    rl = resolve(launch, fetch=True, cache_dir=tmp_path / "cache")
+
+    stage = Usd.Stage.Open(rl.vehicle_usd_path)
+    assert stage.GetAttributeAtPath("/veh/Cal.gain").Get() == pytest.approx(1.75)
+    expected_cal_sha = hashlib.sha256((proj / "layers" / "cal_overlay.usda").read_bytes()).hexdigest()
+    assert [layer.sha256 for layer in rl.tested_config.layers] == [expected_cal_sha]
+    assert rl.tested_config.vehicle_metadata == {"px4_airframe": "quad_local"}
+
+
+def test_repeatable_layers_and_payload_reference_mounts_compose_orthogonally_with_scene(tmp_path, monkeypatch):
+    """Repeatable ``--layer`` / ``Sim(layers=...)`` stacks strongest-first; mounted payloads attach to
+    distinct vehicles' mount prims without affecting the scene, while sublayers apply to both.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    proj = tmp_path / "proj"
+    (proj / "layers").mkdir(parents=True)
+    (proj / "veh_a.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "alpha"\n)\ndef Xform "alpha"\n{\n    def Xform "body"\n    {\n'
+        '        custom int probe = 0\n        def Xform "PayloadMount" {}\n    }\n}\n'
+    )
+    (proj / "veh_b.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "beta"\n)\ndef Xform "beta"\n{\n    def Scope "Geom"\n    {\n'
+        '        def Xform "PayloadMount" {}\n    }\n}\n'
+    )
+    (proj / "layers" / "pod.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int pod_ver = 1\n}\n'
+    )
+    (proj / "layers" / "sub_strong.usda").write_text(
+        '#usda 1.0\n\nover "alpha"\n{\n    over "body"\n    {\n        custom int probe = 10\n    }\n}\n\n'
+        'over "World"\n{\n    custom int scene_tag = 42\n}\n'
+    )
+    (proj / "layers" / "sub_weak.usda").write_text(
+        '#usda 1.0\n\nover "alpha"\n{\n    over "body"\n    {\n        custom int probe = 5\n    }\n}\n'
+    )
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  alpha:\n"
+        "    usd: { path: veh_a.usda }\n"
+        "  beta:\n"
+        "    usd: { path: veh_b.usda }\n"
+        "layers:\n"
+        "  pod:\n"
+        "    path: layers/pod.usda\n"
+        "    mount: PayloadMount\n"
+        "  strong:\n"
+        "    path: layers/sub_strong.usda\n"
+        "  weak:\n"
+        "    path: layers/sub_weak.usda\n"
+        "scenes:\n"
+        "  flat:\n"
+        "    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # First listed launch layer is strongest (`strong` beats `weak`); `pod` mounts onto vehicle only.
+    rl_a = resolve(
+        LaunchConfig(vehicle="alpha", scene="flat", layers=["strong", "weak", "pod"]),
+        fetch=True,
+        cache_dir=tmp_path / "cache",
+    )
+    stage_a = Usd.Stage.Open(rl_a.vehicle_usd_path)
+    scene_a = Usd.Stage.Open(rl_a.scene_usd_path)
+    assert stage_a.GetAttributeAtPath("/alpha/body.probe").Get() == 10
+    assert stage_a.GetAttributeAtPath("/alpha/body/PayloadMount/Pod.pod_ver").Get() == 1
+    assert scene_a.GetAttributeAtPath("/World.scene_tag").Get() == 42
+
+    # Same `pod` layer mounts cleanly onto `beta` despite its distinct root prim hierarchy.
+    rl_b = resolve(
+        LaunchConfig(vehicle="beta", scene="flat", layers=["pod"]),
+        fetch=True,
+        cache_dir=tmp_path / "cache",
+    )
+    stage_b = Usd.Stage.Open(rl_b.vehicle_usd_path)
+    assert stage_b.GetAttributeAtPath("/beta/Geom/PayloadMount/Pod.pod_ver").Get() == 1
+
+    # LaunchConfig rejects passing both singular `layer` and plural `layers`.
+    with pytest.raises(ValueError, match="not both"):
+        LaunchConfig(vehicle="alpha", scene="flat", layer="strong", layers=["weak"])
+
+
+def test_preset_resolution_and_cli_sim_override_precedence(tmp_path, monkeypatch):
+    """Named ``presets:`` merge runtime, output, peers, and layers with strict ``preset < command-line or Sim`` precedence."""
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "preset_layer.usda").write_text(_probe_layer(3))
+    (proj / "cli_layer.usda").write_text(_probe_layer(9))
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  v:\n"
+        "    usd: { path: veh.usda }\n"
+        "layers:\n"
+        "  preset_l:\n"
+        "    path: preset_layer.usda\n"
+        "  cli_l:\n"
+        "    path: cli_layer.usda\n"
+        "scenes:\n"
+        "  s:\n"
+        "    usd: { path: scene.usda }\n"
+        "presets:\n"
+        "  bench:\n"
+        "    description: Bench test\n"
+        "    layers: [preset_l]\n"
+        "    peers:\n"
+        "      px4_sitl: { ref: example/px4@1111111 }\n"
+        "    runtime:\n"
+        "      device: cpu\n"
+        "      rtf: 1.0\n"
+        "      max_steps: 250\n"
+        "      seed: 7\n"
+        "    output:\n"
+        "      view: true\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # Preset alone applies all bundled settings.
+    rl_preset = resolve(LaunchConfig(vehicle="v", scene="s", preset="bench"), fetch=False)
+    assert rl_preset.tested_config.preset == "bench"
+    assert rl_preset.tested_config.runtime.device == "cpu"
+    assert rl_preset.tested_config.runtime.rtf == 1.0
+    assert rl_preset.tested_config.runtime.max_steps == 250
+    assert rl_preset.tested_config.runtime.seed == 7
+    assert rl_preset.effective_output.view is True
+    assert rl_preset.effective_peers == {"px4_sitl": "example/px4@1111111"}
+    assert [layer.filename for layer in rl_preset.tested_config.layers] == ["preset_layer.usda"]
+
+    # Command-line flags parsed through sim_argparser + Sim.from_args override only explicitly passed fields.
+    parser = sim_argparser()
+    args = parser.parse_args(
+        [
+            "--vehicle",
+            "v",
+            "--scene",
+            "s",
+            "--preset",
+            "bench",
+            "--rtf",
+            "0.0",
+            "--log",
+            "--layer",
+            "cli_l",
+            "--peer",
+            "px4_sitl=example/px4@2222222",
+        ]
+    )
+    sim = Sim.from_args(args)
+    rl_cli = resolve(sim._launch, fetch=False)
+    assert rl_cli.tested_config.runtime.rtf == 0.0  # overridden by command-line flag
+    assert rl_cli.tested_config.runtime.max_steps == 250  # inherited from preset
+    assert rl_cli.tested_config.runtime.seed == 7  # inherited from preset
+    assert rl_cli.effective_output.log is True and rl_cli.effective_output.view is False  # --log overrides preset view
+    assert rl_cli.effective_peers == {"px4_sitl": "example/px4@2222222"}
+    assert [layer.filename for layer in rl_cli.tested_config.layers] == ["cli_layer.usda", "preset_layer.usda"]
+
+    # Sim(...) kwargs also preserve preset defaults when omitted and override when explicit.
+    sim_py = Sim("v", scene="s", preset="bench", max_steps=10, layers=["cli_l"])
+    rl_py = resolve(sim_py._launch, fetch=False)
+    assert rl_py.tested_config.runtime.max_steps == 10
+    assert rl_py.tested_config.runtime.rtf == 1.0
+    assert rl_py.effective_output.view is True
+
+    # Unknown preset fails cleanly listing known presets.
+    with pytest.raises(Exception, match=r"unknown preset 'nope'.*bench"):
+        resolve(LaunchConfig(vehicle="v", scene="s", preset="nope"), fetch=False)

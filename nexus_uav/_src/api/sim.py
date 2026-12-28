@@ -14,7 +14,7 @@ import argparse
 import math
 import numbers
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.api.args import (  # noqa: F401  # re-export; defs are import-light
@@ -37,6 +37,16 @@ if TYPE_CHECKING:
 
 
 _DEFAULT_WAIT_TIMEOUT: float = 30.0
+
+
+class _Unset:
+    """Sentinel distinguishing omitted ``Sim`` keyword arguments from explicit defaults."""
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_UNSET: Any = _Unset()
 
 
 def _check_timeout(value: float, name: str) -> float:
@@ -89,6 +99,9 @@ class Sim:
             a directory over it, and only the bundled and installed catalogs when no directory holds one.
         scene: Catalog scene *name* to fly in, for example ``"empty"`` for flat ground or the
             ``"slalom"`` obstacle pillars, or a local scene .usd path.
+        preset: Optional named run preset from the merged catalog bundling controllers, peers, layers,
+            and runtime parameters orthogonally to the vehicle. Explicit ``Sim`` arguments always win
+            over preset values.
         device: Compute device for the runtime: ``"auto"``, the default, which picks CUDA when
             present, or an explicit ``"cpu"``, for bit-exact determinism, or ``"cuda"``.
         log: Record the run to a ``.rrd``; ``False`` writes no recording, at max speed.
@@ -102,9 +115,10 @@ class Sim:
             flying: 1:1 stick feel, and sim-time protocol timeouts align with wall-clock peers. A
             vehicle that declares a free-running peer, one on its own wall clock, needs ``1.0``, and
             the build fails at any other value before a peer starts.
-        layer: Path to an override layer, a local Universal Scene Description (USD) file the run
-            composes over the vehicle and the scene: it changes a declared value, such as the scene's
-            geodetic origin on its ``PhysicsScene`` prim, selects a variant, or drops a declaration.
+        layer: Single override layer: a named layer from the catalog or a local Universal Scene
+            Description (USD) path. Mutually exclusive with ``layers``.
+        layers: Ordered override layers or mountable physical payloads (named layers from the catalog
+            or local USD paths), strongest first. Mutually exclusive with ``layer``.
         peers: Per-run peer overrides keyed by peer name. Pass a string to override a peer's pin for
             this run (winning over environment variables and pin files), or ``None`` to skip launching
             that declared peer so an externally started process stands behind it.
@@ -150,59 +164,76 @@ class Sim:
         *,
         scene: str,
         catalog: str | None = None,
-        device: str = "auto",
+        preset: str | None = None,
+        device: str = _UNSET,
         sink: RecordingSink | None = None,
-        log: bool = False,
-        view: bool = False,
-        debug: bool = False,
+        log: bool = _UNSET,
+        view: bool = _UNSET,
+        debug: bool = _UNSET,
         cache_dir: str | None = None,
-        solver: str | None = None,
-        max_steps: int | None = None,
-        rtf: float = 0.0,
-        layer: str | None = None,
+        solver: str | None = _UNSET,
+        max_steps: int | None = _UNSET,
+        rtf: float = _UNSET,
+        layer: str | os.PathLike[str] | None = None,
+        layers: Sequence[str | os.PathLike[str]] | None = None,
         peers: Mapping[str, str | None] | None = None,
         registry: Registry | None = None,
         run_dir: str | os.PathLike | None = None,
-        clean: bool | None = None,
+        clean: bool | None = _UNSET,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
-        exchange_timeout: float | None = 2.0,
+        exchange_timeout: float | None = _UNSET,
     ):
         self._wait_timeout = _check_timeout(wait_timeout, "wait_timeout")
         self._registry = registry  # the registry the build resolves each schema with, or None for the default
         self._sink = sink
         self._launch = LaunchConfig()
         self._launch.set_vehicle(vehicle)  # a catalog *name* or a local .usd path
-        self._launch.layer = layer  # an override layer the run composes over the vehicle and the scene, or None
+        if layer is not None and layers:
+            raise ValueError("Sim(layer=, layers=): pass `layer` or `layers`, not both")
+        if layer is not None:
+            self._launch.layer = os.fspath(layer)
+        elif layers is not None:
+            self._launch.layers = [os.fspath(item) for item in layers]
+        if preset is not None:
+            self._launch.set_preset(preset)
         if peers is not None:
             self._launch.peers = dict(peers)
         self._launch.catalog = catalog  # None: the run finds its own catalog, see load_catalog
-        if solver is not None:  # physics integrator override: mujoco | semi_implicit | featherstone
+        if solver is not _UNSET and solver is not None:
             self._launch.runtime.solver = solver
         self._launch.set_scene(scene)  # catalog scene, for example the 'slalom' obstacle pillars for sampling-mpc
         # 'gpu' is an alias of 'cuda'. The launch takes 'auto', 'cpu' or 'cuda', and the resolve picks the
         # device: CUDA when a CUDA device is present, else the CPU. The receipt records the pick.
-        if device == "gpu":
-            import warp as wp
+        if device is not _UNSET:
+            if device == "gpu":
+                import warp as wp
 
-            if not wp.is_cuda_available():
-                logger.warning("device=gpu requested but no CUDA device found, falling back to CPU")
-            device = "cuda"
-        self._launch.runtime.device = device
-        if max_steps is not None:
+                if not wp.is_cuda_available():
+                    logger.warning("device=gpu requested but no CUDA device found, falling back to CPU")
+                device = "cuda"
+            self._launch.runtime.device = device
+        if max_steps is not _UNSET and max_steps is not None:
             self._launch.runtime.max_steps = int(max_steps)
-        self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
-        self._launch.runtime.exchange_timeout = exchange_timeout
-        if clean is not None:  # None keeps the launch's default, $NEXUS_CLEAN
+        if rtf is not _UNSET:
+            self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
+        if exchange_timeout is not _UNSET:
+            self._launch.runtime.exchange_timeout = exchange_timeout
+        if clean is not _UNSET and clean is not None:  # None keeps the launch's default, $NEXUS_CLEAN
             self._launch.runtime.clean = clean
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
         # builds no recording sink at all: no recording, no rerun import, max headless speed.
-        if sink is not None and (log or view):
+        eff_log = False if log is _UNSET else bool(log)
+        eff_view = False if view is _UNSET else bool(view)
+        if sink is not None and (eff_log or eff_view):
             raise ValueError("Sim(sink=, log=, view=): pass a custom sink or log/view, not both")
-        if log and view:
+        if eff_log and eff_view:
             raise ValueError("Sim(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
-        self._launch.output.log = log
-        self._launch.output.view = view
-        self._launch.output.debug = debug  # axes-only scene: coordinate triads, no meshes → a small .rrd
+        if log is not _UNSET:
+            self._launch.output.log = bool(log)
+        if view is not _UNSET:
+            self._launch.output.view = bool(view)
+        if debug is not _UNSET:
+            self._launch.output.debug = bool(debug)  # axes-only scene: coordinate triads, no meshes → a small .rrd
         self._cache_dir = cache_dir
         # Absolute now, so a relative folder is the working folder's at construction, and a container's mount
         # gets the absolute path docker requires.
@@ -266,21 +297,41 @@ class Sim:
         from nexus_uav._src.diagnostics import diagnostics
 
         diagnostics.configure(args)  # the shared --profile and --trace flags, process-wide
-        kw = {
+        kw: dict[str, Any] = {
             "vehicle": args.vehicle,
             "catalog": getattr(args, "catalog", None),
-            "device": getattr(args, "device", "auto"),
             "scene": args.scene,
-            "solver": getattr(args, "solver", None),
-            "log": getattr(args, "log", False),
-            "view": getattr(args, "view", False),
-            "debug": getattr(args, "debug", False),
-            "max_steps": getattr(args, "max_steps", None),
-            "rtf": getattr(args, "rtf", 0.0),
-            "exchange_timeout": getattr(args, "exchange_timeout", 2.0),
-            "layer": getattr(args, "layer", None),
-            "clean": True if getattr(args, "clean", False) else None,
         }
+        if (preset := getattr(args, "preset", None)) is not None:
+            kw["preset"] = preset
+        explicit = getattr(args, "_explicit_args", None)
+        if explicit is not None:
+            for key in ("device", "solver", "max_steps", "rtf", "exchange_timeout", "log", "view", "debug"):
+                if key in explicit:
+                    kw[key] = getattr(args, key)
+            if "clean" in explicit and getattr(args, "clean", False):
+                kw["clean"] = True
+        else:
+            # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute.
+            for key, default in (
+                ("device", "auto"),
+                ("solver", None),
+                ("log", False),
+                ("view", False),
+                ("debug", False),
+                ("max_steps", None),
+                ("rtf", 0.0),
+                ("exchange_timeout", 2.0),
+            ):
+                if hasattr(args, key):
+                    kw[key] = getattr(args, key, default)
+            if getattr(args, "clean", False):
+                kw["clean"] = True
+        raw_layer = getattr(args, "layer", None)
+        if isinstance(raw_layer, str):
+            kw["layer"] = raw_layer
+        elif raw_layer:
+            kw["layers"] = list(raw_layer)
         parsed_peers = parse_peer_args(getattr(args, "peer", ()) or (), getattr(args, "no_peer", ()) or ())
         if parsed_peers:
             kw["peers"] = parsed_peers

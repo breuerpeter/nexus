@@ -204,3 +204,431 @@ def test_fetch_rejects_path_escaping_filename_and_sha256(tmp_path):
 
     assert not outside.exists()
     assert not cache.exists()
+
+
+def test_hosted_url_supports_github_release_bases():
+    """``hosted_url`` maps ``github://owner/repo/releases/<tag>`` bases to flat release asset filenames."""
+    assert (
+        hosted_url("github://acme/assets/releases/v1.2.3", "usd/vehicles", "quad", "abc")
+        == "github://acme/assets/releases/v1.2.3/quad-abc.usdz"
+    )
+    assert (
+        hosted_url("github://acme/assets/releases/v1.2.3/", "usd/layers", "pod", "def")
+        == "github://acme/assets/releases/v1.2.3/pod-def.usdz"
+    )
+
+
+def test_parse_github_url_handles_nested_tags_and_rejects_malformed_urls():
+    """``_parse_github_url`` parses standard and slash-containing tags and rejects malformed strings."""
+    from nexus_uav._src.assets.resolver import _parse_github_url
+
+    assert _parse_github_url("github://acme/drones/releases/v1.0/quad.usdz") == (
+        "acme",
+        "drones",
+        "v1.0",
+        "quad.usdz",
+    )
+    assert _parse_github_url("github://acme/drones/releases/release/2026/quad.usdz") == (
+        "acme",
+        "drones",
+        "release/2026",
+        "quad.usdz",
+    )
+    for bad in (
+        "https://github.com/acme/drones/releases/v1/quad.usdz",
+        "github://acme/drones/tags/v1/quad.usdz",
+        "github://acme/drones/releases/v1",
+        "github:///drones/releases/v1/quad.usdz",
+    ):
+        with pytest.raises(ValueError, match="invalid github://"):
+            _parse_github_url(bad)
+
+
+def test_github_release_fetch_authenticates_strips_auth_on_redirect_verifies_and_caches(tmp_path, monkeypatch):
+    """A ``github://`` fetch queries the GitHub Releases API, strips auth on cross-origin redirect,
+    verifies sha256, and serves later fetches from the content-addressed cache with zero requests.
+    """
+    import json
+
+    payload = b"private-github-release-usdz-bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    api_requests: list[tuple[str, str | None, str | None]] = []
+    cdn_requests: list[tuple[str, str | None, str | None]] = []
+
+    class CdnHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            cdn_requests.append(
+                (self.path, self.headers.get("Authorization"), self.headers.get("X-GitHub-Api-Version"))
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    cdn_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
+    cdn_port = cdn_server.server_port
+
+    class ApiHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            api_requests.append((self.path, self.headers.get("Authorization"), self.headers.get("Accept")))
+            if self.headers.get("Authorization") != "Bearer secret-gh-token":
+                self.send_response(401)
+                self.end_headers()
+                return
+            if self.path == "/repos/acme/assets/releases/tags/v2.0":
+                body = json.dumps(
+                    {
+                        "assets": [
+                            {
+                                "name": "quad-v2.usdz",
+                                "url": f"http://127.0.0.1:{api_server.server_port}/repos/acme/assets/releases/assets/42",
+                            }
+                        ]
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/repos/acme/assets/releases/assets/42":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{cdn_port}/signed/quad-v2.usdz")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    api_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler)
+    threading.Thread(target=cdn_server.serve_forever, daemon=True).start()
+    threading.Thread(target=api_server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("NEXUS_GITHUB_API_URL", f"http://127.0.0.1:{api_server.server_port}")
+        monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "secret-gh-token")
+        cache = tmp_path / "cache"
+        url = "github://acme/assets/releases/v2.0/quad-v2.usdz"
+
+        first = fetch(url, digest, cache_dir=cache)
+        assert first.read_bytes() == payload
+        assert first == cache / digest / "quad-v2.usdz"
+        assert api_requests == [
+            ("/repos/acme/assets/releases/tags/v2.0", "Bearer secret-gh-token", "application/vnd.github+json"),
+            ("/repos/acme/assets/releases/assets/42", "Bearer secret-gh-token", "application/octet-stream"),
+        ]
+        # Cross-origin 302 redirect (different port) must strip Authorization and X-GitHub-Api-Version.
+        assert cdn_requests == [("/signed/quad-v2.usdz", None, None)]
+
+        # Second fetch hits the content-addressed cache with zero API or host requests and no token required.
+        monkeypatch.delenv("NEXUS_GITHUB_TOKEN")
+        second = fetch(url, digest, cache_dir=cache)
+        assert second == first
+        assert len(api_requests) == 2 and len(cdn_requests) == 1
+    finally:
+        api_server.shutdown()
+        api_server.server_close()
+        cdn_server.shutdown()
+        cdn_server.server_close()
+
+
+def test_github_token_resolution_chain_and_plugin_auth(monkeypatch):
+    """GitHub token resolution follows plugin auth -> ``NEXUS_GITHUB_TOKEN`` -> ``GH_TOKEN`` ->
+    ``GITHUB_TOKEN`` -> ``gh auth token`` -> ``git credential fill``.
+    """
+    import subprocess
+
+    from nexus_uav._src.assets.resolver import _resolve_github_token
+
+    for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    url = "github://acme/assets/releases/v1.0/a.usdz"
+
+    # 1. Plugin auth callable beats environment variables (supports raw str or dict).
+    monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "env-nexus")
+    assert _resolve_github_token(url, lambda: "plugin-str") == "plugin-str"
+    assert _resolve_github_token(url, lambda: {"token": "plugin-dict"}) == "plugin-dict"
+
+    # 2. NEXUS_GITHUB_TOKEN > GH_TOKEN > GITHUB_TOKEN.
+    monkeypatch.setenv("GH_TOKEN", "env-gh")
+    monkeypatch.setenv("GITHUB_TOKEN", "env-github")
+    assert _resolve_github_token(url) == "env-nexus"
+    monkeypatch.delenv("NEXUS_GITHUB_TOKEN")
+    assert _resolve_github_token(url) == "env-gh"
+    monkeypatch.delenv("GH_TOKEN")
+    assert _resolve_github_token(url) == "env-github"
+    monkeypatch.delenv("GITHUB_TOKEN")
+
+    # 3. `gh auth token` subprocess fallback.
+    def _gh_ok(cmd, **_kw):
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="from-gh-cli\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _gh_ok)
+    assert _resolve_github_token(url) == "from-gh-cli"
+
+    # 4. `git credential fill` fallback when `gh` is unavailable.
+    def _git_ok(cmd, **_kw):
+        if cmd[:3] == ["gh", "auth", "token"]:
+            raise FileNotFoundError("gh")
+        if cmd[:3] == ["git", "credential", "fill"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="protocol=https\nhost=github.com\nusername=x\npassword=from-git-cred\n\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _git_ok)
+    assert _resolve_github_token(url) == "from-git-cred"
+
+    # 5. Raises RuntimeError naming the URL and auth options when no source supplies a token.
+    def _all_missing(cmd, **_kw):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(subprocess, "run", _all_missing)
+    with pytest.raises(RuntimeError, match=r"NEXUS_GITHUB_TOKEN.*gh auth login"):
+        _resolve_github_token(url)
+
+
+def test_github_release_fetch_errors_for_unauthenticated_404_missing_asset_and_sha_mismatch(tmp_path, monkeypatch):
+    """``github://`` fails with actionable errors on missing auth, 404 release, missing asset, and hash mismatch."""
+    import json
+    import subprocess
+
+    for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kw: (_ for _ in ()).throw(FileNotFoundError(cmd[0])))
+
+    url = "github://acme/assets/releases/v1.0/missing.usdz"
+    with pytest.raises(RuntimeError) as unauth:
+        fetch(url, "0" * 64, cache_dir=tmp_path / "cache-unauth")
+    assert all(s in str(unauth.value) for s in (url, "NEXUS_GITHUB_TOKEN", "gh auth login"))
+
+    class ErrorApiHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/repos/acme/assets/releases/tags/v404":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path == "/repos/acme/assets/releases/tags/v403":
+                self.send_response(403)
+                self.end_headers()
+                return
+            if self.path == "/repos/acme/assets/releases/tags/v1.0":
+                body = json.dumps(
+                    {
+                        "assets": [
+                            {
+                                "name": "other.usdz",
+                                "url": f"http://127.0.0.1:{server.server_port}/repos/acme/assets/releases/assets/9",
+                            }
+                        ]
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/repos/acme/assets/releases/assets/9":
+                data = b"actual-bytes"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ErrorApiHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("NEXUS_GITHUB_API_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "tok")
+
+        with pytest.raises(RuntimeError, match=r"404.*v404"):
+            fetch("github://acme/assets/releases/v404/a.usdz", "0" * 64, cache_dir=tmp_path / "c1")
+        with pytest.raises(RuntimeError, match=r"GitHub rejected authentication \(HTTP 403\)"):
+            fetch("github://acme/assets/releases/v403/a.usdz", "0" * 64, cache_dir=tmp_path / "c2")
+        with pytest.raises(RuntimeError, match=r"missing\.usdz.*other\.usdz"):
+            fetch("github://acme/assets/releases/v1.0/missing.usdz", "0" * 64, cache_dir=tmp_path / "c3")
+        cache_bad = tmp_path / "c4"
+        with pytest.raises(ValueError, match="hash mismatch"):
+            fetch("github://acme/assets/releases/v1.0/other.usdz", "f" * 64, cache_dir=cache_bad)
+        assert not list(cache_bad.rglob("*.tmp"))
+        assert not list(cache_bad.rglob("*.usdz"))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stack_layers_mounts_reusable_payload_across_distinct_vehicle_root_prims(tmp_path):
+    """OpenUSD Payload References mount one physical payload Universal Scene Description (USD) file onto a
+    named mount prim across vehicles with distinct root prims, preserve prim types and transforms, and obey
+    LIVRPS overrides.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd, UsdGeom
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    payload_usd = tmp_path / "thermal_pod.usda"
+    payload_usd.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "ThermalPod"\n    metersPerUnit = 1\n    upAxis = "Z"\n)\n\n'
+        'def Xform "ThermalPod"\n{\n'
+        "    double3 xformOp:translate = (0, 0, -0.05)\n"
+        '    uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        '    def Camera "ThermalCam" (\n        prepend apiSchemas = ["NexusThermalCameraAPI"]\n    )\n'
+        "    {\n        int nexus:width = 320\n        int nexus:height = 240\n        float nexus:rate = 15\n    }\n"
+        "}\n"
+    )
+    payload_sha = sha256_file(payload_usd)
+
+    veh_a = tmp_path / "quad.usda"
+    veh_a.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "quad"\n    metersPerUnit = 1\n    upAxis = "Z"\n)\n\n'
+        'def Xform "quad"\n{\n'
+        '    def Xform "body_frd"\n    {\n'
+        '        def Xform "PayloadMount"\n        {\n'
+        "            double3 xformOp:translate = (0.1, 0, -0.1)\n"
+        '            uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        "        }\n    }\n}\n"
+    )
+    veh_b = tmp_path / "heavy_hex.usda"
+    veh_b.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "heavy_hex"\n    metersPerUnit = 1\n    upAxis = "Z"\n)\n\n'
+        'def Xform "heavy_hex"\n{\n'
+        '    def Scope "Geometry"\n    {\n'
+        '        def Xform "Chassis"\n        {\n'
+        '            def Xform "PayloadMount"\n            {\n'
+        "                double3 xformOp:translate = (0.2, 0.05, -0.2)\n"
+        '                uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+        "            }\n        }\n    }\n}\n"
+    )
+
+    # Stronger sublayer override preceding the mounted payload overrides width on vehicle A.
+    override_usd = tmp_path / "override_rate.usda"
+    override_usd.write_text(
+        '#usda 1.0\n\nover "quad"\n{\n    over "body_frd"\n    {\n        over "PayloadMount"\n        {\n'
+        '            over "ThermalPod"\n            {\n                over "ThermalCam"\n                {\n'
+        "                    int nexus:width = 640\n"
+        "                }\n            }\n        }\n    }\n}\n"
+    )
+
+    cache = tmp_path / "cache"
+    composed_a = stack_layers(
+        [
+            StageLayer(path=override_usd, sha256=sha256_file(override_usd)),
+            StageLayer(path=payload_usd, sha256=payload_sha, mount="PayloadMount"),
+        ],
+        veh_a,
+        sha256_file(veh_a),
+        cache_dir=cache,
+    )
+    composed_b = stack_layers(
+        [StageLayer(path=payload_usd, sha256=payload_sha, mount="PayloadMount")],
+        veh_b,
+        sha256_file(veh_b),
+        cache_dir=cache,
+    )
+
+    stage_a = Usd.Stage.Open(str(composed_a))
+    cam_a = stage_a.GetPrimAtPath("/quad/body_frd/PayloadMount/ThermalPod/ThermalCam")
+    assert cam_a.IsValid() and cam_a.GetTypeName() == "Camera"
+    assert "NexusThermalCameraAPI" in cam_a.GetAppliedSchemas()
+    assert cam_a.GetAttribute("nexus:width").Get() == 640
+    assert cam_a.GetAttribute("nexus:height").Get() == 240
+    t_a = UsdGeom.XformCache().GetLocalToWorldTransform(cam_a).ExtractTranslation()
+    assert tuple(t_a) == pytest.approx((0.1, 0.0, -0.15))
+
+    stage_b = Usd.Stage.Open(str(composed_b))
+    cam_b = stage_b.GetPrimAtPath("/heavy_hex/Geometry/Chassis/PayloadMount/ThermalPod/ThermalCam")
+    assert cam_b.IsValid() and cam_b.GetTypeName() == "Camera"
+    assert cam_b.GetAttribute("nexus:width").Get() == 320
+    t_b = UsdGeom.XformCache().GetLocalToWorldTransform(cam_b).ExtractTranslation()
+    assert tuple(t_b) == pytest.approx((0.2, 0.05, -0.25))
+
+
+def test_stack_layers_payload_reference_bare_sensor_prim_override_and_errors(tmp_path):
+    """Payload Reference mounting supports bare typed prims, explicit ``prim`` targets, cascaded mounts,
+    and clear errors on missing/ambiguous mounts or missing ``defaultPrim``.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    # Bare Camera as defaultPrim inherits Camera type via untyped `def`.
+    bare_cam = tmp_path / "fpv.usda"
+    bare_cam.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "FpvCam"\n)\n\n'
+        'def Camera "FpvCam" (\n    prepend apiSchemas = ["NexusCameraAPI"]\n)\n'
+        "{\n    int nexus:width = 160\n}\n"
+    )
+    # Multi-prim file with no defaultPrim requires explicit `prim`.
+    no_default = tmp_path / "multi.usda"
+    no_default.write_text(
+        '#usda 1.0\n\ndef Xform "Root"\n{\n    def Xform "Accessory"\n    {\n        def Xform "SubMount" {}\n    }\n}\n'
+    )
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\n\ndef Xform "veh"\n{\n    def Xform "body_frd" {}\n}\n')
+    cache = tmp_path / "cache"
+
+    # Cascaded mount: first mount `Accessory` (introducing `SubMount`) onto `body_frd`, then mount `FpvCam` onto `SubMount`.
+    composed = stack_layers(
+        [
+            StageLayer(path=bare_cam, sha256=sha256_file(bare_cam), mount="SubMount"),
+            StageLayer(path=no_default, sha256=sha256_file(no_default), mount="body_frd", prim="/Root/Accessory"),
+        ],
+        veh,
+        sha256_file(veh),
+        cache_dir=cache,
+    )
+    stage = Usd.Stage.Open(str(composed))
+    cam = stage.GetPrimAtPath("/veh/body_frd/Accessory/SubMount/FpvCam")
+    assert cam.IsValid() and cam.GetTypeName() == "Camera" and cam.GetAttribute("nexus:width").Get() == 160
+
+    # Missing mount prim raises ValueError.
+    with pytest.raises(ValueError, match=r"mount prim 'NoSuchMount' not found"):
+        stack_layers(
+            [StageLayer(path=bare_cam, sha256=sha256_file(bare_cam), mount="NoSuchMount")],
+            veh,
+            sha256_file(veh),
+            cache_dir=cache,
+        )
+
+    # Missing defaultPrim without explicit `prim` raises ValueError.
+    with pytest.raises(ValueError, match="no defaultPrim"):
+        stack_layers(
+            [StageLayer(path=no_default, sha256=sha256_file(no_default), mount="body_frd")],
+            veh,
+            sha256_file(veh),
+            cache_dir=cache,
+        )
+
+    # Ambiguous bare mount name raises ValueError listing candidate paths.
+    dup_veh = tmp_path / "dup.usda"
+    dup_veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "Left"\n    {\n        def Xform "Mount"\n        {\n        }\n    }\n'
+        '    def Xform "Right"\n    {\n        def Xform "Mount"\n        {\n        }\n    }\n'
+        "}\n"
+    )
+    with pytest.raises(ValueError, match=r"ambiguous.*/veh/Left/Mount.*/veh/Right/Mount"):
+        stack_layers(
+            [StageLayer(path=bare_cam, sha256=sha256_file(bare_cam), mount="Mount")],
+            dup_veh,
+            sha256_file(dup_veh),
+            cache_dir=cache,
+        )

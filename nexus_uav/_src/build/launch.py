@@ -51,6 +51,7 @@ from nexus_uav._src.config import Catalog, LaunchConfig, ResolvedLaunch, Runtime
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, resolve_declarations
 from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.plugins import merged_peer_names
 from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
@@ -192,8 +193,10 @@ def build_from_launch(
     if sink is not None and (launch.output.log or launch.output.view):
         raise ValueError("build_from_launch(sink=): pass a custom sink or launch.output.log/view, not both")
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
+    effective_output = resolved.effective_output or launch.output
+    effective_runtime = resolved.tested_config.runtime
     if cfg is None:
-        cfg = _scenario_from_receipt(resolved.tested_config.runtime)
+        cfg = _scenario_from_receipt(effective_runtime)
     _thread_scene(cfg, resolved)
     label = resolved.tested_config.vehicle or "vehicle"
     registry = components if components is not None else Registry()
@@ -203,7 +206,7 @@ def build_from_launch(
     vehicle_usd.stage = stage
     vehicle_usd.stage_data = stage_data
     try:
-        cleaned_overrides = LaunchConfig._check_peers(launch.peers) if launch.peers else {}
+        cleaned_overrides = LaunchConfig._check_peers(resolved.effective_peers) if resolved.effective_peers else {}
         schema_peers = peer_schemas()
         requested_disabled = {name for name, ref in cleaned_overrides.items() if ref is None}
         skipped_prims: dict[str, str] = {}
@@ -232,7 +235,9 @@ def build_from_launch(
         # before any peer starts, so a stale or broken pin file fails each run, not only the runs of its peer.
         layers = resolved.tested_config.catalogs
         classes = [spec.cls for spec in declared] + list(required_peers.values())
-        registered = {peer for schema, (peer, _) in schema_peers.items() if schema in registry}
+        registered = merged_peer_names(schema_peers) | {
+            peer for schema, (peer, _) in schema_peers.items() if schema in registry
+        }
         known_peers = sorted(
             {
                 *pins.shipped(),
@@ -252,16 +257,16 @@ def build_from_launch(
                 raise ValueError(f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
             else:
                 peer_pins[name] = cls.check_pin(pin)
-        _check_clocks(classes, launch.runtime.rtf)
+        _check_clocks(classes, effective_runtime.rtf)
         # Fail missing optional recording extras before creating run dirs, claiming instances, or starting peers
         # (so ``clean=True`` never wipes a peer's stored parameters or mission before aborting).
-        if sink is None and (launch.output.log or launch.output.view):
+        if sink is None and (effective_output.log or effective_output.view):
             from nexus_uav._src.logging import require_rerun
 
             require_rerun()
             for cls in classes:
                 if callable(check := getattr(cls, "check_recording", None)):
-                    check(log=launch.output.log, view=launch.output.view)
+                    check(log=effective_output.log, view=effective_output.view)
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
         probes = [_instance_probe(spec) for spec in declared]
         # Every file the run writes lands in one folder: the recording and each peer's logs.
@@ -281,7 +286,7 @@ def build_from_launch(
             run_instance=run_instance,
             run_dir=logs,
             cache_dir=resolved_cache,
-            clean=launch.runtime.clean,
+            clean=effective_runtime.clean,
             pins=dict(peer_pins),
             files=tuple(run_files(usd, resolved.scene_usd_path)),
             vehicle_file=usd,
@@ -365,8 +370,8 @@ def build_from_launch(
                     cfg,
                     controllers=built["controller"],
                     rerun=False,
-                    viewer=launch.output.view,
-                    debug=launch.output.debug,
+                    viewer=effective_output.view,
+                    debug=effective_output.debug,
                     components=registry,
                     settings=settings,
                     record_to_rrd=str(logs / "nexus.rrd"),
@@ -431,13 +436,13 @@ def build_from_launch(
                 peer_inputs=peer_inputs_map,
                 connections=connections,
                 prims=prims_map,
-                rerun=sink is None and (launch.output.log or launch.output.view),
-                viewer=launch.output.view,
-                debug=launch.output.debug,
+                rerun=sink is None and (effective_output.log or effective_output.view),
+                viewer=effective_output.view,
+                debug=effective_output.debug,
                 sink=sink,
                 preroll_timeout=preroll_timeout,
-                exchange_timeout=launch.runtime.exchange_timeout,
-                max_steps=launch.runtime.max_steps,
+                exchange_timeout=effective_runtime.exchange_timeout,
+                max_steps=effective_runtime.max_steps,
                 # The viewer's Settings tab shows the tested-config receipt, "every input that affects the
                 # simulation" per config.receipt, so a recording says what produced it.
                 settings=settings,
@@ -604,7 +609,7 @@ def _required(specs: list[ComponentSpec], registry: Registry) -> dict[str, type]
             if cls is None:
                 raise ValueError(
                     f"{spec.prim}: {spec.cls.__name__} requires the peer {name!r}, and no class claims it; map it "
-                    "with register or a nexus.registry entry point"
+                    "with register or a NexusPlugin entry point"
                 )
             required[name] = cls
     return dict(sorted(required.items()))

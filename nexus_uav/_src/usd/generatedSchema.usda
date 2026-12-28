@@ -502,7 +502,7 @@ class "NexusAppContainerAPI" (
 )
 {
     string nexus:image = "" (
-        doc = """Container image reference (`repo:tag` or `repo@sha256:...`) or local `Dockerfile` directory. Overridden by a run peer pin (`peers={"app_container": ...}`, `NEXUS_APP_CONTAINER_REF`, or `nexus.app_container.ref`).
+        doc = """Container image reference (`repo:tag` or `repo@sha256:...`) or local `Dockerfile` directory. Overridden by a run peer pin (`peers={"app_container": ...}`, `NEXUS_APP_CONTAINER_REF`, or `pins.app_container` in `nexus.catalog.yaml` / `NexusPlugin.pins`).
 
         Range: non-empty image reference or Dockerfile directory
         Units: none"""

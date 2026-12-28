@@ -179,32 +179,74 @@ def pytest_runtest_makereport(item, call):
 
 @pytest.fixture
 def install_package(tmp_path, monkeypatch):
-    """Install a package beside the framework when called, the way an installer lays one out: its folder
-    and a `.dist-info` with a `nexus.catalog` entry point, on a site folder the test puts on the path.
-
-    The call takes the package's name, the files its folder holds, name to text, the entry point's name
-    and the distribution's name, each the package's by default. It returns the package's folder.
+    """Install a plugin package beside the framework when called, the way an installer lays one out:
+    its folder, a ``plugin.py`` exporting a :class:`~nexus_uav.NexusPlugin`, and a ``.dist-info``
+    with a ``nexus.plugins`` entry point, on a site folder the test puts on ``sys.path``.
     """
+    from nexus_uav._src.core.plugins import clear_plugin_cache
+
     site = tmp_path / "site-packages"
     site.mkdir()
     monkeypatch.syspath_prepend(str(site))
 
-    def install(name: str, files: dict[str, str], *, entry: str | None = None, distribution: str | None = None) -> Path:
+    def install(
+        name: str,
+        files: dict[str, str] | None = None,
+        *,
+        entry: str | None = None,
+        distribution: str | None = None,
+        plugin_name: str | None = None,
+        catalog: str | None = "nexus.catalog.yaml",
+        pins: dict | None = None,
+        components: dict | None = None,
+        peers: dict | None = None,
+        sinks: dict | None = None,
+        presets: dict | None = None,
+        auth: str | dict[str, str] | None = None,
+        plugin_code: str | None = None,
+    ) -> Path:
         folder = site / name
-        folder.mkdir()
+        folder.mkdir(parents=True, exist_ok=True)
         (folder / "__init__.py").write_text("")
-        for filename, text in files.items():
-            (folder / filename).write_text(text)
+        for filename, text in (files or {}).items():
+            target = folder / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
         distribution = distribution or name
+        resolved_plugin_name = plugin_name or distribution
+        if plugin_code is not None:
+            (folder / "plugin.py").write_text(plugin_code)
+        elif "plugin.py" not in (files or {}):
+            fields = [f"name={resolved_plugin_name!r}"]
+            if catalog is not None:
+                fields.append(f"catalog={catalog!r}")
+            if pins is not None:
+                fields.append(f"pins={pins!r}")
+            if components is not None:
+                fields.append(f"components={components!r}")
+            if peers is not None:
+                fields.append(f"peers={peers!r}")
+            if sinks is not None:
+                fields.append(f"sinks={sinks!r}")
+            if presets is not None:
+                fields.append(f"presets={presets!r}")
+            if auth is not None:
+                fields.append(f"auth={auth!r}")
+            (folder / "plugin.py").write_text(
+                f"from nexus_uav import NexusPlugin\n\nPLUGIN = NexusPlugin({', '.join(fields)})\n"
+            )
         info = site / f"{distribution.replace('-', '_')}-0.1.dist-info"
-        info.mkdir()
+        info.mkdir(exist_ok=True)
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {distribution}\nVersion: 0.1\n")
-        (info / "entry_points.txt").write_text(f"[nexus.catalog]\n{entry or name} = {name}\n")
-        monkeypatch.delitem(sys.modules, name, raising=False)  # an earlier test's package of this name
+        (info / "entry_points.txt").write_text(f"[nexus.plugins]\n{entry or name} = {name}.plugin:PLUGIN\n")
+        for mod in [m for m in list(sys.modules) if m == name or m.startswith(f"{name}.")]:
+            monkeypatch.delitem(sys.modules, mod, raising=False)
         importlib.invalidate_caches()
+        clear_plugin_cache()
         return folder
 
-    return install
+    yield install
+    clear_plugin_cache()
 
 
 @pytest.fixture

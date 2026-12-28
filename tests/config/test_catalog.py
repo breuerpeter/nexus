@@ -455,3 +455,180 @@ def test_an_entry_with_both_usd_and_a_base_fails_at_load(tmp_path):
         nexus_uav.Catalog.from_yaml(catalog)
 
     assert [word in str(e.value) for word in ("probe", "usd", "base")] == [True, True, True]
+
+
+def test_local_path_entries_resolve_relative_to_catalog_and_compute_runtime_sha256(tmp_path):
+    """Relative ``path:`` entries resolve against the catalog YAML folder and compute sha256 at load time."""
+    layers_dir = tmp_path / "layers"
+    layers_dir.mkdir()
+    veh_file = tmp_path / "veh.usda"
+    veh_file.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh" {}\n')
+    layer_file = layers_dir / "cal.usda"
+    layer_file.write_text('#usda 1.0\nover "veh" { custom float drag = 0.4 }\n')
+    scene_file = tmp_path / "yard.usda"
+    scene_file.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+
+    cat_path = tmp_path / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n"
+        "  local_quad:\n"
+        "    usd: { path: veh.usda }\n"
+        "    px4_airframe: custom_x\n"
+        "    metadata:\n"
+        "      battery_cells: 6\n"
+        "  calibrated_quad:\n"
+        "    base: local_quad\n"
+        "    layers:\n"
+        "      - cal_layer\n"
+        "    metadata:\n"
+        "      calibrated: true\n"
+        "layers:\n"
+        "  cal_layer:\n"
+        "    path: layers/cal.usda\n"
+        "scenes:\n"
+        "  local_yard:\n"
+        "    usd: { path: yard.usda }\n"
+    )
+
+    catalog = Catalog.from_yaml(cat_path)
+    veh_ref, stacked_layers = catalog.stack("calibrated_quad")
+    assert veh_ref.sha256 == hashlib.sha256(veh_file.read_bytes()).hexdigest()
+    assert veh_ref.local_path == veh_file.resolve()
+    assert len(stacked_layers) == 1
+    assert stacked_layers[0].sha256 == hashlib.sha256(layer_file.read_bytes()).hexdigest()
+    assert stacked_layers[0].local_path == layer_file.resolve()
+    assert catalog.scenes["local_yard"].usd.sha256 == hashlib.sha256(scene_file.read_bytes()).hexdigest()
+    assert catalog.vehicle_px4_airframe("calibrated_quad") == "custom_x"
+    assert catalog.vehicle_metadata("calibrated_quad") == {
+        "px4_airframe": "custom_x",
+        "battery_cells": 6,
+        "calibrated": True,
+    }
+
+
+def test_local_path_validation_errors(tmp_path):
+    """Missing ``path:`` files, mismatched optional sha256, and combining ``path`` with ``URL`` or ``name`` fail cleanly."""
+    existing = tmp_path / "ok.usda"
+    existing.write_text("#usda 1.0\n")
+
+    missing_cat = tmp_path / "missing.yaml"
+    missing_cat.write_text("vehicles:\n  v:\n    usd: { path: does_not_exist.usda }\n")
+    with pytest.raises(CatalogError, match="local file not found"):
+        Catalog.from_yaml(missing_cat)
+
+    bad_sha_cat = tmp_path / "bad_sha.yaml"
+    bad_sha_cat.write_text(f'vehicles:\n  v:\n    usd: {{ path: ok.usda, sha256: "{"0" * 64}" }}\n')
+    with pytest.raises(ValueError, match="hash mismatch"):
+        Catalog.from_yaml(bad_sha_cat)
+
+    combo_cat = tmp_path / "combo.yaml"
+    combo_cat.write_text('vehicles:\n  v:\n    usd: { path: ok.usda, url: "file:///ok.usda" }\n')
+    with pytest.raises(CatalogError, match="cannot combine"):
+        Catalog.from_yaml(combo_cat)
+
+
+def test_bundled_catalog_exposes_layers_presets_and_px4_airframe_metadata():
+    """The bundled catalog carries named ``layers:``, named ``presets:``, and non-USD ``px4_airframe`` metadata."""
+    catalog = Catalog.from_yaml()
+    assert "fpv_camera" in catalog.layers
+    assert {"px4_sitl", "px4_interactive"} <= set(catalog.presets)
+    assert catalog.vehicle_px4_airframe("quad") == "iris"
+    assert catalog.vehicle_px4_airframe("astro_max_base") == "astro_max"
+    assert catalog.vehicle_px4_airframe("astro_max_fpv") == "astro_max"
+
+
+def test_uniform_precedence_and_plugin_collisions_across_layers_scenes_presets_and_pins(
+    tmp_path, monkeypatch, install_package
+):
+    """``bundled < plugin < project`` holds across every catalog namespace and plugin collisions fail."""
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # Plugin overrides bundled layer and preset; project overrides plugin.
+    install_package(
+        "acme_pkg",
+        {
+            "nexus.catalog.yaml": (
+                "layers:\n"
+                "  fpv_camera:\n"
+                '    url: "file:///acme/fpv.usda"\n'
+                '    sha256: "aaaa"\n'
+                "presets:\n"
+                "  px4_sitl:\n"
+                "    description: Plugin PX4\n"
+                "    runtime: { device: cpu }\n"
+                "  acme_mode:\n"
+                "    description: Acme mode\n"
+                "    runtime: { rtf: 0.5 }\n"
+            )
+        },
+        presets={"python_preset": {"description": "From NexusPlugin.presets", "runtime": {"seed": 99}}},
+    )
+    merged = load_catalog()
+    assert merged.layers["fpv_camera"].sha256 == "aaaa"
+    assert merged.origins[("layer", "fpv_camera")] == "acme_pkg"
+    assert merged.presets["px4_sitl"].description == "Plugin PX4"
+    assert merged.presets["python_preset"].runtime.seed == 99
+
+    (work / "nexus.catalog.yaml").write_text(
+        "layers:\n"
+        "  fpv_camera:\n"
+        '    url: "file:///proj/fpv.usda"\n'
+        '    sha256: "bbbb"\n'
+        "presets:\n"
+        "  acme_mode:\n"
+        "    description: Project override\n"
+        "    runtime: { rtf: 1.0 }\n"
+    )
+    proj_merged = load_catalog()
+    assert proj_merged.layers["fpv_camera"].sha256 == "bbbb"
+    assert proj_merged.origins[("layer", "fpv_camera")] == "project"
+    assert proj_merged.presets["acme_mode"].runtime.rtf == 1.0
+    assert proj_merged.origins[("preset", "acme_mode")] == "project"
+
+    # Second plugin colliding on layers raises CatalogError.
+    install_package(
+        "bravo_pkg",
+        {"nexus.catalog.yaml": ('layers:\n  fpv_camera:\n    url: "file:///bravo/fpv.usda"\n    sha256: "cccc"\n')},
+    )
+    with pytest.raises(CatalogError, match=r"layer 'fpv_camera'.*acme_pkg.*bravo_pkg"):
+        load_catalog()
+
+
+@pytest.mark.parametrize(
+    ("namespace", "yaml_a", "yaml_b", "expected"),
+    [
+        (
+            "scene",
+            'scenes:\n  yard:\n    usd: { url: "file:///a.usda", sha256: "1" }\n',
+            'scenes:\n  yard:\n    usd: { url: "file:///b.usda", sha256: "2" }\n',
+            "scene 'yard'",
+        ),
+        (
+            "preset",
+            "presets:\n  hover:\n    runtime: { device: cpu }\n",
+            "presets:\n  hover:\n    runtime: { device: cuda }\n",
+            "preset 'hover'",
+        ),
+        (
+            "pin",
+            "pins:\n  px4_sitl: a/px4@111\n",
+            "pins:\n  px4_sitl: b/px4@222\n",
+            "pin 'px4_sitl'",
+        ),
+    ],
+)
+def test_plugin_vs_plugin_collisions_fail_across_scenes_presets_and_pins(
+    tmp_path, monkeypatch, install_package, namespace, yaml_a, yaml_b, expected
+):
+    """Two installed plugins defining the same scene, preset, or pin fail with ``CatalogError``."""
+    work = tmp_path / f"work_{namespace}"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    install_package(f"alpha_{namespace}", {"nexus.catalog.yaml": yaml_a})
+    install_package(f"beta_{namespace}", {"nexus.catalog.yaml": yaml_b})
+    with pytest.raises(CatalogError) as exc:
+        load_catalog()
+    msg = str(exc.value)
+    assert all(token in msg for token in (expected, f"alpha_{namespace}", f"beta_{namespace}")), msg

@@ -114,7 +114,7 @@ def resolve_declarations(
                 continue
         cls = registry.resolve(schema)
         if cls is None:
-            raise ValueError(f"{prim}: no class claims {schema}; map it with register or a nexus.registry entry point")
+            raise ValueError(f"{prim}: no class claims {schema}; map it with register or a NexusPlugin entry point")
         if is_peer(cls):
             if stated:
                 raise ValueError(f"{prim}: {schema} declares a peer, {cls.__name__}, and states the {stated[0]} role")

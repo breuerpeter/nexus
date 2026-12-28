@@ -1,8 +1,8 @@
 """The shared command-line arg surface, import-light BY DESIGN and stdlib only.
 
 The ``nexus`` command-line tool parses args before the run builds, so the parser must not live with
-``Sim``, whose module pulls the whole physics stack: this module imports nothing but the stdlib. ``Sim``-side consumers get these via
-``nexus_uav._src.api`` / ``nx.sim_argparser`` as before.
+``Sim``, whose module pulls the whole physics stack: this module imports nothing but the stdlib. ``Sim``-side
+consumers get these via ``nexus_uav._src.api`` / ``nx.sim_argparser`` as before.
 """
 
 from __future__ import annotations
@@ -16,6 +16,30 @@ from nexus_uav._src.diagnostics import add_diagnostics_args  # stdlib-only, as i
 
 if TYPE_CHECKING:
     from .sim import Sim
+
+
+class _TrackStoreAction(argparse._StoreAction):
+    """Store option value and record its destination in ``namespace._explicit_args``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            namespace._explicit_args = explicit
+        explicit.add(self.dest)
+
+
+class _TrackStoreTrueAction(argparse._StoreTrueAction):
+    """Store ``True`` and record its destination in ``namespace._explicit_args``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            namespace._explicit_args = explicit
+        explicit.add(self.dest)
 
 
 def parse_exchange_timeout(raw: str) -> float | None:
@@ -51,32 +75,38 @@ def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )  # fmt: skip
     add_catalog_arg(parser)
     parser.add_argument(
-        "--device", default="auto", choices=["cpu", "cuda", "auto"], help="compute device (cpu=deterministic)"
-    )
+        "--preset", default=None, metavar="NAME",
+        help="named run preset from the catalog bundling controllers, peers, layers, and runtime settings",
+    )  # fmt: skip
+    parser.add_argument(
+        "--device", action=_TrackStoreAction, default="auto", choices=["cpu", "cuda", "auto"],
+        help="compute device (cpu=deterministic)",
+    )  # fmt: skip
     parser.add_argument(
         "--scene", required=True,
         help="catalog scene NAME (e.g. 'empty', 'slalom', or 'powerline') or a local scene .usdz path\n"
         "(flown as the visual world)",
     )  # fmt: skip
     parser.add_argument(
-        "--solver", default=None, choices=["mujoco", "semi_implicit", "featherstone"],
+        "--solver", action=_TrackStoreAction, default=None, choices=["mujoco", "semi_implicit", "featherstone"],
         help="physics integrator (default: catalog default, mujoco)",
     )  # fmt: skip
-    parser.add_argument("--max-steps", type=int, default=None, help="cap the run at N control steps")
     parser.add_argument(
-        "--rtf", type=float, default=0.0,
+        "--max-steps", action=_TrackStoreAction, type=int, default=None, help="cap the run at N control steps"
+    )
+    parser.add_argument(
+        "--rtf", action=_TrackStoreAction, type=float, default=0.0,
         help="real-time-factor throttle: 0 = unthrottled (default); 1.0 = pace to wall-clock for interactive flying, "
         "which a vehicle with a free-running peer needs",
     )  # fmt: skip
     parser.add_argument(
-        "--exchange-timeout", type=parse_exchange_timeout, default=2.0, metavar="SECONDS",
+        "--exchange-timeout", action=_TrackStoreAction, type=parse_exchange_timeout, default=2.0, metavar="SECONDS",
         help="per-tick timeout in seconds waiting for a lockstep controller's reply; 0 or none waits indefinitely "
         "(for debugger breakpoints)",
     )  # fmt: skip
     parser.add_argument(
-        "--layer", default=None, metavar="PATH",
-        help="an override layer, a local USD file composed over the vehicle and the scene: it changes a\n"
-        "declared value, such as the scene's nexus:geodeticOrigin, selects a variant, or drops a declaration",
+        "--layer", action="append", default=[], metavar="NAME_OR_PATH",
+        help="override layer or mountable payload (catalog layer name or local USD path, repeatable, strongest first)",
     )  # fmt: skip
     parser.add_argument(
         "--peer", action="append", default=[], metavar="NAME=REF",
@@ -88,14 +118,16 @@ def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="skip launching declared peer NAME for this run (repeatable) so an external process stands behind it",
     )  # fmt: skip
     parser.add_argument(
-        "--clean", action="store_true",
+        "--clean", action=_TrackStoreTrueAction, default=False,
         help="start every peer from nothing an earlier run stored, such as PX4's parameters and mission; without it\n"
         "PX4 boots with what the last run on its airframe and instance stored, unless $NEXUS_CLEAN is 1",
     )  # fmt: skip
-    parser.add_argument("--log", action="store_true", help="write the Rerun .rrd to disk")
-    parser.add_argument("--view", action="store_true", help="serve the live Rerun viewer on :9876")
+    parser.add_argument("--log", action=_TrackStoreTrueAction, default=False, help="write the Rerun .rrd to disk")
     parser.add_argument(
-        "--debug", action="store_true",
+        "--view", action=_TrackStoreTrueAction, default=False, help="serve the live Rerun viewer on :9876"
+    )
+    parser.add_argument(
+        "--debug", action=_TrackStoreTrueAction, default=False,
         help="axes-only scene: log each body's coordinate-frame triad instead of its mesh (much smaller .rrd)",
     )  # fmt: skip
     parser.add_argument("--stats-json", default=None, help="write the run's stats dict to this JSON path")
@@ -107,10 +139,9 @@ def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     """The shared argument parser for ``Sim``-driven scripts and the ``nexus`` command-line tool.
 
-    Carries the common flags :meth:`Sim.from_args` reads, ``--vehicle`` / ``--device``
-    / ``--scene`` / ``--layer`` / ``--max-steps`` / ``--log`` / ``--view``, so the
-    command-line tool and any Sim-driven script share one arg surface. The bundled examples are zero-arg by design, and their configuration
-    lives in the script; this parser serves the ``nexus`` command-line tool.
+    Carries the common flags :meth:`Sim.from_args` reads, ``--vehicle`` / ``--preset`` / ``--device``
+    / ``--scene`` / ``--layer`` / ``--max-steps`` / ``--log`` / ``--view``, so the command-line tool
+    and any Sim-driven script share one arg surface.
     """
     p = argparse.ArgumentParser(description=description, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     return add_sim_args(p)

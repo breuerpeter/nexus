@@ -16,6 +16,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ContainerPeer": ("nexus_uav._src.peers.containers", "ContainerPeer"),
     "InstanceClaim": ("nexus_uav._src.peers.instance", "InstanceClaim"),
     "LinkFaultRelay": ("nexus_uav._src.peers.relay", "LinkFaultRelay"),
+    "NexusPlugin": ("nexus_uav._src.core.plugins", "NexusPlugin"),
     "Peer": ("nexus_uav._src.peers", "Peer"),
     "PeerPin": ("nexus_uav._src.peers.pins", "PeerPin"),
     "ProcessPeer": ("nexus_uav._src.peers.process", "ProcessPeer"),
@@ -38,6 +39,7 @@ __all__ = [
     "ContainerPeer",
     "InstanceClaim",
     "LinkFaultRelay",
+    "NexusPlugin",
     "Peer",
     "PeerPin",
     "ProcessPeer",
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
     from nexus_uav._src.config.receipt import TestedConfig
     from nexus_uav._src.core.cache_root import cache_root
     from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.plugins import NexusPlugin
     from nexus_uav._src.core.sink import RecordingSink, list_sinks, register_sink, resolve_sink
     from nexus_uav._src.peers import Peer
     from nexus_uav._src.peers.containers import ContainerPeer, ensure_image

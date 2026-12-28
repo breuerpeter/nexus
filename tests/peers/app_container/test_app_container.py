@@ -710,8 +710,9 @@ def test_app_container_clock_duplicates_pin_overrides_and_fake_in_sim(tmp_path: 
 
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "nexus.catalog.yaml").write_text("vehicles: {}\nscenes: {}\n")
-    (proj / "nexus.app_container.ref").write_text("ghcr.io/example/file:v4\n")
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles: {}\nscenes: {}\npins:\n  app_container: ghcr.io/example/file:v4\n"
+    )
     monkeypatch.chdir(proj)
     with nx.Sim(
         vehicle=empty_veh,

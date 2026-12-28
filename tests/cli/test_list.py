@@ -37,21 +37,28 @@ def test_list_prints_bundled_vehicles_and_scenes_sorted(tmp_path, monkeypatch, c
 
     assert out == (
         "Vehicles:\n"
-        "  astro_max_base  usd: astro_max_base.usdz\n"
-        "  astro_max_fpv   base: astro_max_base  layers: fpv_camera.usdz\n"
-        "  quad            usd: quad.usdz\n"
+        "  astro_max_base  usd: astro_max_base.usdz  [bundled]\n"
+        "  astro_max_fpv   base: astro_max_base  layers: fpv_camera.usdz  [bundled]\n"
+        "  quad            usd: quad.usdz  [bundled]\n"
+        "\n"
+        "Layers:\n"
+        "  fpv_camera  usd: fpv_camera.usdz  [bundled]\n"
         "\n"
         "Scenes:\n"
-        "  empty      usd: empty.usdz\n"
-        "  powerline  usd: powerline.usdz\n"
-        "  slalom     usd: slalom.usdz\n"
+        "  empty      usd: empty.usdz  [bundled]\n"
+        "  powerline  usd: powerline.usdz  [bundled]\n"
+        "  slalom     usd: slalom.usdz  [bundled]\n"
+        "\n"
+        "Presets:\n"
+        "  px4_interactive  peers: px4_sitl  rtf: 1.0  view  Real-time PX4 Software In The Loop with live Rerun viewer  [bundled]\n"
+        "  px4_sitl         peers: px4_sitl  rtf: 0.0  PX4 Software In The Loop flight stack  [bundled]\n"
     )
 
 
 def test_list_merges_installed_package_catalog_with_flat_composed_and_override(
     tmp_path, monkeypatch, capsys, caplog, install_package
 ):
-    """``nexus list`` merges ``nexus.catalog`` entry-point packages, including overrides and multi-layer vehicles."""
+    """``nexus list`` merges ``nexus.plugins`` catalogs, including layers, presets, overrides, and multi-layer vehicles."""
     install_package(
         "acme_drones",
         {
@@ -72,11 +79,23 @@ def test_list_merges_installed_package_catalog_with_flat_composed_and_override(
                 "    base: astro_max_base\n"
                 "    layers:\n"
                 '      - { name: custom_fpv, sha256: "4444" }\n'
+                "layers:\n"
+                "  thermal_pod:\n"
+                "    name: thermal_pod\n"
+                '    sha256: "7777"\n'
+                "    mount: PayloadMount\n"
                 "scenes:\n"
                 "  acme_yard:\n"
                 '    usd: { name: acme_yard, sha256: "5555" }\n'
                 "  empty:\n"
                 '    usd: { url: "file:///acme/custom_empty.usda", sha256: "6666" }\n'
+                "presets:\n"
+                "  night_inspection:\n"
+                "    description: Thermal payload inspection\n"
+                "    layers:\n"
+                "      - thermal_pod\n"
+                "    runtime:\n"
+                "      device: cpu\n"
             )
         },
     )
@@ -89,18 +108,27 @@ def test_list_merges_installed_package_catalog_with_flat_composed_and_override(
 
     assert out == (
         "Vehicles:\n"
-        "  acme_alias      base: quad\n"
-        "  acme_flat       usd: acme_flat.usda\n"
-        "  acme_multi      base: astro_max_fpv  layers: lidar_top.usdz, payload_cam.usda\n"
-        "  astro_max_base  usd: astro_max_base.usdz\n"
-        "  astro_max_fpv   base: astro_max_base  layers: custom_fpv.usdz\n"
-        "  quad            usd: quad.usdz\n"
+        "  acme_alias      base: quad  [acme_drones]\n"
+        "  acme_flat       usd: acme_flat.usda  [acme_drones]\n"
+        "  acme_multi      base: astro_max_fpv  layers: lidar_top.usdz, payload_cam.usda  [acme_drones]\n"
+        "  astro_max_base  usd: astro_max_base.usdz  [bundled]\n"
+        "  astro_max_fpv   base: astro_max_base  layers: custom_fpv.usdz  [acme_drones]\n"
+        "  quad            usd: quad.usdz  [bundled]\n"
+        "\n"
+        "Layers:\n"
+        "  fpv_camera   usd: fpv_camera.usdz  [bundled]\n"
+        "  thermal_pod  usd: thermal_pod.usdz  mount: PayloadMount  [acme_drones]\n"
         "\n"
         "Scenes:\n"
-        "  acme_yard  usd: acme_yard.usdz\n"
-        "  empty      usd: custom_empty.usda\n"
-        "  powerline  usd: powerline.usdz\n"
-        "  slalom     usd: slalom.usdz\n"
+        "  acme_yard  usd: acme_yard.usdz  [acme_drones]\n"
+        "  empty      usd: custom_empty.usda  [acme_drones]\n"
+        "  powerline  usd: powerline.usdz  [bundled]\n"
+        "  slalom     usd: slalom.usdz  [bundled]\n"
+        "\n"
+        "Presets:\n"
+        "  night_inspection  layers: thermal_pod  device: cpu  Thermal payload inspection  [acme_drones]\n"
+        "  px4_interactive   peers: px4_sitl  rtf: 1.0  view  Real-time PX4 Software In The Loop with live Rerun viewer  [bundled]\n"
+        "  px4_sitl          peers: px4_sitl  rtf: 0.0  PX4 Software In The Loop flight stack  [bundled]\n"
     )
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("astro_max_fpv" in w and "4444" in w for w in warnings)
@@ -133,13 +161,11 @@ def test_list_honors_discovered_and_explicit_project_catalog(tmp_path, monkeypat
 
 
 def test_list_performs_zero_network_or_s3_fetches(tmp_path, monkeypatch, capsys, cut_network, no_aws, install_package):
-    """``nexus list`` never hits the network, calls ``fetch``, or invokes package ``s3_credentials``."""
+    """``nexus list`` never hits the network, calls ``fetch``, or invokes plugin ``auth`` callbacks."""
     install_package(
         "private_drones",
         {
-            "__init__.py": (
-                'def s3_credentials():\n    raise AssertionError("nexus list must not call s3_credentials")\n'
-            ),
+            "auth.py": ('raise AssertionError("nexus list must not import lazy auth modules")\n'),
             "nexus.catalog.yaml": (
                 "assets:\n"
                 "  base: s3://example-private-bucket/catalog\n"
@@ -152,6 +178,7 @@ def test_list_performs_zero_network_or_s3_fetches(tmp_path, monkeypatch, capsys,
                 '      - { name: s3_camera, sha256: "bbbb" }\n'
             ),
         },
+        auth={"s3": "private_drones.auth:credentials"},
     )
     _empty_dir(tmp_path, monkeypatch)
     monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "empty-cache"))
@@ -167,24 +194,39 @@ def test_list_performs_zero_network_or_s3_fetches(tmp_path, monkeypatch, capsys,
 
     cli.main()
     out = capsys.readouterr().out
-    assert "private_drones" not in sys.modules
+    assert "private_drones.auth" not in sys.modules
     assert "s3_quad" in out
     assert "s3_cam" in out
     assert "base: s3_quad  layers: s3_camera.usdz" in out
 
 
-def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
-    """``nexus list`` imports no heavy stacks and skips ``__init__.py`` for top-level, nested, and namespace packages."""
+def test_list_imports_no_heavy_packages_or_lazy_plugin_targets(tmp_path):
+    """``nexus list`` imports no heavy stacks and skips lazy plugin component, peer, and auth modules."""
     site = tmp_path / "site-packages"
     src = tmp_path / "editable-src"
     pkg = site / "heavy_drones"
     sub = pkg / "nested"
     sub.mkdir(parents=True)
-    (pkg / "__init__.py").write_text('raise AssertionError("parent __init__.py must not run during nexus list")\n')
+    (pkg / "__init__.py").write_text("")
+    (pkg / "heavy_impl.py").write_text(
+        'raise AssertionError("heavy component module must not load during nexus list")\n'
+    )
+    (pkg / "plugin.py").write_text(
+        "from nexus_uav import NexusPlugin\n"
+        "PLUGIN = NexusPlugin(\n"
+        '    name="heavy_drones",\n'
+        '    catalog="nexus.catalog.yaml",\n'
+        '    components={"HeavyAPI": "heavy_drones.heavy_impl:HeavyComp"},\n'
+        '    auth={"s3": "heavy_drones.heavy_impl:creds"},\n'
+        ")\n"
+    )
     (pkg / "nexus.catalog.yaml").write_text(
         'vehicles:\n  heavy_quad:\n    usd: { url: "file:///heavy/quad.usda", sha256: "1111" }\n'
     )
-    (sub / "__init__.py").write_text('raise AssertionError("subpackage __init__.py must not run during nexus list")\n')
+    (sub / "__init__.py").write_text("")
+    (sub / "plugin.py").write_text(
+        'from nexus_uav import NexusPlugin\nPLUGIN = NexusPlugin(name="heavy_nested", catalog="nexus.catalog.yaml")\n'
+    )
     (sub / "nexus.catalog.yaml").write_text(
         "vehicles:\n"
         "  nested_cam:\n"
@@ -196,22 +238,31 @@ def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
     info.mkdir()
     (info / "METADATA").write_text("Metadata-Version: 2.1\nName: heavy-drones\nVersion: 0.1\n")
     (info / "entry_points.txt").write_text(
-        "[nexus.catalog]\nheavy = heavy_drones\nheavy_nested = heavy_drones.nested\n"
+        "[nexus.plugins]\nheavy = heavy_drones.plugin:PLUGIN\nheavy_nested = heavy_drones.nested.plugin:PLUGIN\n"
     )
 
-    # Editable-style nested namespace package: source lives outside site-packages, and intermediate
-    # `plugins` has no `__init__.py` while both parent `ns_root` and leaf `drones` reject imports.
     ns_drones = src / "ns_root" / "plugins" / "drones"
     ns_drones.mkdir(parents=True)
-    (src / "ns_root" / "__init__.py").write_text('raise AssertionError("ns_root __init__.py must not run")\n')
-    (ns_drones / "__init__.py").write_text('raise AssertionError("drones __init__.py must not run")\n')
+    (src / "ns_root" / "__init__.py").write_text("")
+    (ns_drones / "__init__.py").write_text("")
+    (ns_drones / "peer_impl.py").write_text(
+        'raise AssertionError("lazy peer module must not load during nexus list")\n'
+    )
+    (ns_drones / "plugin.py").write_text(
+        "from nexus_uav import NexusPlugin\n"
+        "PLUGIN = NexusPlugin(\n"
+        '    name="ns_editable",\n'
+        '    catalog="nexus.catalog.yaml",\n'
+        '    peers={"NsPeerAPI": "ns_root.plugins.drones.peer_impl:NsPeer"},\n'
+        ")\n"
+    )
     (ns_drones / "nexus.catalog.yaml").write_text(
         'vehicles:\n  ns_editable_quad:\n    usd: { url: "file:///editable/ns_quad.usda", sha256: "3333" }\n'
     )
     ns_info = site / "ns_editable-0.1.dist-info"
     ns_info.mkdir()
     (ns_info / "METADATA").write_text("Metadata-Version: 2.1\nName: ns-editable\nVersion: 0.1\n")
-    (ns_info / "entry_points.txt").write_text("[nexus.catalog]\nns_editable = ns_root.plugins.drones\n")
+    (ns_info / "entry_points.txt").write_text("[nexus.plugins]\nns_editable = ns_root.plugins.drones.plugin:PLUGIN\n")
 
     forbidden = (
         "newton",
@@ -229,7 +280,7 @@ def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
         "ovstage",
         "torch",
     )
-    pkg_names = ("heavy_drones", "heavy_drones.nested", "ns_root", "ns_root.plugins", "ns_root.plugins.drones")
+    lazy_mods = ("heavy_drones.heavy_impl", "ns_root.plugins.drones.peer_impl")
     work = tmp_path / "fresh"
     work.mkdir()
     env = dict(os.environ)
@@ -241,13 +292,13 @@ def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
         script = (
             "import json, sys\n"
             f"forbidden = {forbidden!r}\n"
-            f"pkg_names = {pkg_names!r}\n"
+            f"lazy_mods = {lazy_mods!r}\n"
             f"{block_lines}"
             "from nexus_uav._src.cli.main import main\n"
             "main(['list'])\n"
             "loaded = [name for name in forbidden if sys.modules.get(name) is not None]\n"
-            "pkg_loaded = [name for name in pkg_names if name in sys.modules]\n"
-            "print('>', json.dumps({'loaded': loaded, 'pkg_loaded': pkg_loaded}))\n"
+            "lazy_loaded = [name for name in lazy_mods if name in sys.modules]\n"
+            "print('>', json.dumps({'loaded': loaded, 'lazy_loaded': lazy_loaded}))\n"
         )
         proc = subprocess.run(
             [sys.executable, "-c", script],
@@ -264,48 +315,60 @@ def test_list_imports_no_heavy_packages_or_catalog_initializers(tmp_path):
         assert "ns_editable_quad" in proc.stdout
         report_line = next(line[2:] for line in proc.stdout.splitlines() if line.startswith("> "))
         report = json.loads(report_line)
-        assert report == {"loaded": [], "pkg_loaded": []}
+        assert report == {"loaded": [], "lazy_loaded": []}
 
 
 def test_list_does_not_fall_back_to_shadowed_wheel_and_distinguishes_missing_packages(tmp_path, monkeypatch):
     """A shadowing checkout without a catalog fails, and an unlocatable entry point names that distinct failure."""
+    from nexus_uav._src.core.plugins import clear_plugin_cache
+
     _empty_dir(tmp_path, monkeypatch)
 
     wheel_site = tmp_path / "wheel-site"
     wheel_pkg = wheel_site / "shadow_pkg"
     wheel_pkg.mkdir(parents=True)
     (wheel_pkg / "__init__.py").write_text("")
+    (wheel_pkg / "plugin.py").write_text(
+        'from nexus_uav import NexusPlugin\nPLUGIN = NexusPlugin(name="shadow", catalog="nexus.catalog.yaml")\n'
+    )
     (wheel_pkg / "nexus.catalog.yaml").write_text(
         'vehicles:\n  wheel_quad:\n    usd: { url: "file:///wheel/quad.usda", sha256: "aaaa" }\n'
     )
     info = wheel_site / "shadow_pkg-0.1.dist-info"
     info.mkdir()
     (info / "METADATA").write_text("Metadata-Version: 2.1\nName: shadow-pkg\nVersion: 0.1\n")
-    (info / "entry_points.txt").write_text("[nexus.catalog]\nshadow = shadow_pkg\n")
+    (info / "entry_points.txt").write_text("[nexus.plugins]\nshadow = shadow_pkg.plugin:PLUGIN\n")
 
     checkout = tmp_path / "checkout"
     checkout_pkg = checkout / "shadow_pkg"
     checkout_pkg.mkdir(parents=True)
     (checkout_pkg / "__init__.py").write_text("")
+    (checkout_pkg / "plugin.py").write_text(
+        'from nexus_uav import NexusPlugin\nPLUGIN = NexusPlugin(name="shadow", catalog="nexus.catalog.yaml")\n'
+    )
 
     monkeypatch.syspath_prepend(str(wheel_site))
     monkeypatch.syspath_prepend(str(checkout))
-    monkeypatch.delitem(sys.modules, "shadow_pkg", raising=False)
+    for mod in ("shadow_pkg", "shadow_pkg.plugin"):
+        monkeypatch.delitem(sys.modules, mod, raising=False)
     importlib.invalidate_caches()
+    clear_plugin_cache()
 
     monkeypatch.setattr("sys.argv", ["nexus", "list"])
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert "shadow_pkg" in str(exc.value)
-    assert "holds no nexus.catalog.yaml" in str(exc.value)
+    assert "does not exist" in str(exc.value)
 
-    # Stale distribution metadata pointing to a missing module reports that no package directory resolved.
-    (info / "entry_points.txt").write_text("[nexus.catalog]\nstale = nonexistent_catalog_pkg\n")
+    # Stale distribution metadata pointing to a missing module reports the failed plugin load without traceback.
+    (info / "entry_points.txt").write_text("[nexus.plugins]\nstale = nonexistent_catalog_pkg.plugin:PLUGIN\n")
     importlib.invalidate_caches()
+    clear_plugin_cache()
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert "nonexistent_catalog_pkg" in str(exc.value)
-    assert "could not be located as a package" in str(exc.value)
+    assert "failed to load" in str(exc.value)
+    clear_plugin_cache()
 
 
 def test_list_handles_malformed_asset_url_without_traceback(tmp_path, monkeypatch, capsys):
@@ -467,8 +530,11 @@ def test_run_and_implicit_default_run_parsing_are_unaffected(tmp_path, monkeypat
 
 
 def test_format_catalog_handles_empty_catalog():
-    """Formatting an empty catalog renders explicit placeholders under both sections."""
-    assert cli.format_catalog(Catalog()) == "Vehicles:\n  (none)\n\nScenes:\n  (none)"
+    """Formatting an empty catalog renders explicit placeholders under every section."""
+    assert (
+        cli.format_catalog(Catalog())
+        == "Vehicles:\n  (none)\n\nLayers:\n  (none)\n\nScenes:\n  (none)\n\nPresets:\n  (none)"
+    )
 
 
 def test_console_script_list_runs(tmp_path):

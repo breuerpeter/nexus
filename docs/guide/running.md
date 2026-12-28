@@ -212,20 +212,18 @@ a machine fetches that commit into `px4_sitl/<commit>/` in the [cache root](#the
 once. Later runs rebuild only what changed. Every peer resolves its pin the same way, so PX4 has
 the three overrides every peer has:
 
-- A project that keeps its own catalog, `nexus.catalog.yaml`, keeps its own pin beside it in
-  `nexus.px4_sitl.ref`, of the same form, `owner/repo@<commit>`. Every vehicle of the project then
-  flies that tree, and a bump is one edit. An installed package that
-  [adds a catalog](your-own-assets.md#a-package-that-adds-a-catalog) ships its pin the same way, and
-  a project's file overrides a package's.
-- `NEXUS_PX4_SITL_REF` overrides every pin file and touches no tracked file. It takes a pin of the same form,
+- An installed plugin sets its pin in `NexusPlugin.pins` or its catalog's `pins:` map, and a project
+  overrides both in `nexus.catalog.yaml` under `pins:` with `px4_sitl: owner/repo@<commit>`, see
+  [A plugin that adds a catalog](your-own-assets.md#a-plugin-that-adds-a-catalog).
+- `NEXUS_PX4_SITL_REF` overrides every catalog pin and touches no tracked file. It takes a pin of the same form,
   or the absolute path of a checkout of your own, for work on PX4 itself. The run builds and flies
   that checkout and fetches nothing.
 - `--peer px4_sitl=<ref>`, or `Sim(peers={"px4_sitl": "<ref>"})`, overrides the pin for one run and wins
-  over environment variables and pin files alike.
+  over environment variables and catalog pins alike.
 
-The file, the variable, and the flag take the peer's folder name. A pin file beside a catalog
-that names no peer fails the run, and so does a pin not in its peer's form. The run's receipt records
-each peer's pin under `peers`, with the file, the variable, or `"launch"` it came from, and for a
+The key, the variable, and the flag take the peer's folder name. A catalog pin entry that names no
+known peer fails the run, and so does a pin not in its peer's form. The run receipt records each peer
+pin under `peers`, with its catalog path, plugin name, variable, or `"launch"` source, and for a
 checkout its checked-out commit.
 
 **The image and native host backend.** `NEXUS_PX4_BACKEND` selects how the peer runs PX4: `auto`,

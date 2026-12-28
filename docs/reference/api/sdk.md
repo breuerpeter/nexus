@@ -17,6 +17,7 @@ from nexus_uav.sdk import (
     ContainerPeer,
     InstanceClaim,
     LinkFaultRelay,
+    NexusPlugin,
     Peer,
     PeerPin,
     ProcessPeer,
@@ -38,6 +39,7 @@ from nexus_uav.sdk import (
 
 ::: nexus_uav.sdk.cache_root
 ::: nexus_uav.sdk.fetch_artifact
+::: nexus_uav.sdk.NexusPlugin
 ::: nexus_uav.sdk.Peer
 ::: nexus_uav.sdk.PeerPin
 ::: nexus_uav.sdk.resolve_pin

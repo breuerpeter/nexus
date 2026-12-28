@@ -14,8 +14,8 @@ catalog beside it, with no fork of this one and no patch on top of it.
 A run loads its catalogs in order, each over the ones before it:
 
 1. the catalog bundled in the package
-2. the catalog of each installed package that adds one, see
-   [A package that adds a catalog](#a-package-that-adds-a-catalog)
+2. the catalog of each installed plugin, see
+   [A plugin that adds a catalog](#a-plugin-that-adds-a-catalog)
 3. a project catalog of your own, the first hit of:
     1. the path a run names: `nexus run --vehicle <name> --scene <name> --catalog <path>`, or
        `Sim("<name>", scene="<name>", catalog=<path>)` in a script
@@ -32,35 +32,38 @@ holds no defaults: every run names its vehicle and its scene, `nexus run --vehic
 Every run names the catalogs it loaded in its first log line. Its tested-config receipt lists them, in load order, under
 `catalogs`: each one's kind, `bundled`, `package` or `project`, its owner, such as the package's distribution name, and its file. A recording then says whose entries produced it.
 
-Run `uv run nexus list` to print the vehicles, with each composed entry's base and layers, and the
-scenes from the merged catalog without starting a simulation or fetching assets. Pass
-`--catalog <path>` to inspect a specific project catalog file.
+Run `uv run nexus list` to print the vehicles, layers, scenes, and presets from the merged catalog
+with their sources without starting a simulation or fetching assets. Pass `--catalog <path>` to
+inspect a specific project catalog file.
 
-## A package that adds a catalog
+## A plugin that adds a catalog
 
-A package installed beside the framework adds its catalog on install, the way it adds its
-[components](your-own-component.md#the-registration). One entry in the `nexus.catalog` group of its
-`pyproject.toml` names the package, and the framework reads `nexus.catalog.yaml` from that package's
-folder:
+A package installed beside the framework registers everything through one `nexus.plugins` entry point
+returning a `NexusPlugin` manifest in its `pyproject.toml`:
 
 ```toml
-[project.entry-points."nexus.catalog"]
-my_drones = "my_drones"
+[project.entry-points."nexus.plugins"]
+my_drones = "my_drones.plugin:PLUGIN"
 ```
 
-```text
-my_drones/
-├── __init__.py
-├── nexus.catalog.yaml     # the vehicles and scenes the package adds
-└── nexus.px4_sitl.ref     # optional: the PX4 tree its vehicles fly
+```python
+from pathlib import Path
+
+from nexus_uav import NexusPlugin
+
+PLUGIN = NexusPlugin(
+    name="my_drones",
+    catalog=Path(__file__).with_name("nexus.catalog.yaml"),
+    pins={"px4_sitl": "owner/PX4-Autopilot@<commit>"},
+    components={"MySensorAPI": "my_drones.sensor:MySensor"},
+)
 ```
 
-Once installed, a script names a vehicle of the package from any directory, with no catalog path. An
-entry point whose package holds no `nexus.catalog.yaml` fails the load. The package ships the catalog
-file in its wheel as package data. A pin file beside it, such as `nexus.px4_sitl.ref`, pins a peer as a
-project's does, and a project's own pin file overrides it, see [PX4 as a peer](running.md#px4-as-a-peer).
-Two installed packages that pin one peer fail the run unless a project's file or the peer's variable
-picks the pin.
+Once installed, a script names a vehicle, layer, scene, or preset of the plugin from any directory
+with no catalog path. A plugin whose `catalog` points at a missing file fails the load. Two installed
+plugins defining the same vehicle, layer, scene, preset, pin, component, peer, or sink fail loudly.
+Project entries in `nexus.catalog.yaml` override bundled and plugin entries with uniform precedence:
+`bundled < installed plugin < project catalog < command-line flags or Sim`.
 
 ## What a catalog looks like
 
@@ -124,31 +127,41 @@ policy the `goto_policy` example flies sits beside them at `<base>/assets/polici
 The sha256 is the version pin: the resolver verifies it on fetch, and because it sits in the key the object
 never changes and caches forever.
 
-The scheme of the URL decides how a run reads it. `https://` is an anonymous GET with no
-credentials. `file://` reads from disk. `s3://` goes through boto3, so the ordinary credential
-chain applies: the environment, a profile named by `AWS_PROFILE`, an instance profile or
-`aws sso login`. That's how a catalog keeps blobs nobody else can read. boto3 comes with the `s3`
-extra, so a package whose catalog lists `s3://` assets depends on `nexus-uav[s3]`, and a plain
-`nexus-uav` install carries no Amazon Web Services (AWS) package.
+The scheme of the URL decides how a run reads it. `https://` is an anonymous GET with no credentials.
+`file://` reads from disk. Relative `path:` entries resolve against the catalog YAML folder and hash
+at load time, so plain-text `.usda` overlays need no `.usdz` packaging or remote upload.
+`github://owner/repo/releases/<tag>/<filename>` fetches authenticated private GitHub Release assets
+through `NEXUS_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `gh auth token`, or `git credential fill`
+with zero Amazon Web Services (AWS) setup. `s3://` goes through boto3 and the AWS credential chain,
+installed with `nexus-uav[s3]`.
 
-A package whose bucket hands out credentials another way, such as a token exchange, supplies them
-itself. The module its `nexus.catalog` entry point names defines `s3_credentials`, a function with no
-arguments that returns the keyword arguments of a boto3 session:
+A plugin whose private bucket or GitHub host issues credentials through custom logic supplies an
+`auth` callback or scheme mapping on `NexusPlugin`:
 
 ```python
+from nexus_uav import NexusPlugin
+
+
 def s3_credentials() -> dict[str, str]:
-    token = exchange_token()  # the package's own way to get them
+    token = exchange_token()  # custom credential exchange
     return {
         "aws_access_key_id": token.key_id,
         "aws_secret_access_key": token.secret,
         "aws_session_token": token.session,
     }
+
+
+PLUGIN = NexusPlugin(
+    name="my_drones",
+    catalog="nexus.catalog.yaml",
+    auth={"s3": s3_credentials},
+)
 ```
 
-The framework calls it at each download of an `s3://` asset that the package's catalog lists. It never
-calls it at import, on a cache hit, or for another catalog's assets. An error it raises fails the fetch,
-and the message names the asset's URL. A package that defines no `s3_credentials` fetches through the
-ordinary credential chain.
+The framework calls the auth callback only on a cache-miss download of an asset from that plugin's
+catalog. It never runs at import, on a cache hit, or for another catalog's assets. An error it raises
+fails the fetch and names the asset URL. A plugin with no `auth` callback uses the standard credential
+chain.
 
 ## Hosting your own
 

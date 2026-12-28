@@ -1,20 +1,19 @@
 """How every peer finds its pin: what it runs, a commit or an image.
 
-Each peer ships its pin in its own folder, ``peers/<name>/pin.ref``, with the pin on line one. An
-installed package that adds a catalog overrides it with a ``nexus.<name>.ref`` of the same form beside
-that catalog, a project's file beside its own catalog overrides a package's, and a variable named for
-the peer overrides them all, for a pin or a local source such as a checkout of your own. The name is the
-peer's folder name, as in ``nexus.px4_sitl.ref`` and ``NEXUS_PX4_SITL_REF``. This module reads the value and
-its source. The peer states the form the value takes and checks it.
+Precedence is uniform across the stack:
+``bundled (peers/<name>/pin.ref) < installed plugin (NexusPlugin.pins / plugin catalog pins:) < project catalog (nexus.catalog.yaml pins:) < $NEXUS_<peer>_REF < command-line tool or Sim (--peer / Sim(peers=...))``.
+Collisions between installed plugins fail loudly. This module reads the pin value and its source; each
+peer states the form the value takes and checks it.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
@@ -27,11 +26,10 @@ _RESERVED_KEYS = frozenset({"track"})
 class PeerPin(BaseModel):
     """What a peer runs, as the receipt records it: its pin as its source states it, and that source.
 
-    The source is the variable that set it, ``NEXUS_PX4_SITL_REF`` for PX4, or the path of the pin file: a
-    ``nexus.<name>.ref`` beside a project's or an installed package's catalog, or the one the peer ships in
-    its folder. ``commit`` is the checked-out commit of a pin that names a local checkout, else ``None``.
-    ``artifacts`` holds extra ``key = value`` entries from lines after line 1 of a pin file, excluding reserved
-    metadata keys such as ``track``.
+    The source is the variable that set it (``NEXUS_PX4_SITL_REF`` for PX4), ``"launch"`` for a
+    command-line tool or ``Sim`` override, a catalog YAML path, ``"plugin <name>"`` for a
+    :class:`~nexus_uav.NexusPlugin` pin, or the shipped ``pin.ref`` file in the peer's folder. ``commit`` is the checked-out commit of
+    a pin that names a local checkout, else ``None``. ``artifacts`` holds extra ``key = value`` entries.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -52,13 +50,8 @@ def shipped() -> list[str]:
     return sorted(folder.name for folder in _PEERS.iterdir() if (folder / "pin.ref").is_file())
 
 
-def _pin_folders(sources: Sequence[CatalogSource]) -> list[CatalogSource]:
-    """The sources that can hold pin files: every one but the bundled catalog, whose pins live in the peers' folders."""
-    return [source for source in sources if source.kind != "bundled"]
-
-
 def _parse_pin_file(text: str, source: Path) -> tuple[str, dict[str, str]]:
-    """Parse a pin file into its line-one reference and extra ``key = value`` artifact pins."""
+    """Parse a bundled ``pin.ref`` file into its line-one reference and extra ``key = value`` artifact pins."""
     lines = text.splitlines()
     ref = lines[0].strip() if lines else ""
     artifacts: dict[str, str] = {}
@@ -78,52 +71,134 @@ def _parse_pin_file(text: str, source: Path) -> tuple[str, dict[str, str]]:
     return ref, artifacts
 
 
-def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
-    """Peer ``name``'s pin and its source: the variable, else the pin file of the top source that holds one,
-    else the pin file the peer ships, or ``None`` for a peer, a project's own, that no source pins. The variable
-    wins whenever the environment holds it, empty or not, so the peer's form check fails on it rather than fly a
-    pin the variable meant to replace.
+def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
+    """Convert a string, mapping, or :class:`PeerPin` from a catalog or plugin into a :class:`PeerPin`."""
+    if isinstance(raw, PeerPin):
+        return PeerPin(
+            ref=raw.ref.strip(), source=raw.source or source_label, commit=raw.commit, artifacts=dict(raw.artifacts)
+        )
+    if isinstance(raw, str):
+        if "\n" in raw or "\r" in raw:
+            raise ValueError(f"{source_label}: pin ref must be a single-line string, got {raw!r}")
+        return PeerPin(ref=raw.strip(), source=source_label)
+    if isinstance(raw, Mapping):
+        unknown = sorted(set(raw) - {"ref", "artifacts"})
+        if unknown:
+            raise ValueError(f"{source_label}: unexpected pin field(s): {', '.join(unknown)}")
+        raw_ref = raw.get("ref")
+        if not isinstance(raw_ref, str) or "\n" in raw_ref or "\r" in raw_ref:
+            raise ValueError(f"{source_label}: pin `ref` must be a single-line string, got {raw_ref!r}")
+        raw_artifacts = raw.get("artifacts", {})
+        if not isinstance(raw_artifacts, Mapping):
+            raise ValueError(f"{source_label}: pin `artifacts` must be a mapping")
+        artifacts: dict[str, str] = {}
+        for k, v in raw_artifacts.items():
+            if not isinstance(k, str) or not k.strip() or "\n" in k or "\r" in k:
+                raise ValueError(f"{source_label}: invalid artifact key {k!r}")
+            if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
+                raise ValueError(f"{source_label}: invalid artifact entry for {k!r}: {v!r}")
+            artifacts[k.strip()] = v.strip()
+        return PeerPin(ref=raw_ref.strip(), source=source_label, artifacts=artifacts)
+    raise ValueError(f"{source_label}: invalid pin value {raw!r}; expected a string or {{ref, artifacts}} mapping")
 
-    Line 1 of a pin file is ``ref``. Later non-empty, non-comment ``key = value`` lines populate ``artifacts``,
-    skipping reserved metadata keys such as ``track``.
+
+def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
+    """Read every peer pin contributed by one non-bundled :class:`CatalogSource` (YAML ``pins:`` + plugin ``pins``)."""
+    out: dict[str, PeerPin] = {}
+    src_path = getattr(source, "path", None)
+    if src_path is not None and Path(src_path).is_file():
+        data = yaml.safe_load(Path(src_path).read_text()) or {}
+        if isinstance(data, Mapping) and "pins" in data and data["pins"] is not None:
+            raw_pins = data["pins"]
+            if not isinstance(raw_pins, Mapping):
+                raise ValueError(f"{src_path}: `pins` must be a mapping")
+            for peer_name, raw_val in raw_pins.items():
+                if not isinstance(peer_name, str) or not peer_name.strip():
+                    raise ValueError(f"{src_path}: pin peer name must be a non-empty string, got {peer_name!r}")
+                out[peer_name.strip()] = _coerce_pin(raw_val, str(src_path))
+
+    plugin_pins = getattr(source, "pins", None) or {}
+    if plugin_pins:
+        plugin_label = f"plugin {source.name}"
+        for peer_name, raw_val in plugin_pins.items():
+            key = str(peer_name).strip()
+            if key in out:
+                raise ValueError(
+                    f"plugin {source.name!r} pins peer {key!r} in both its catalog file and NexusPlugin.pins"
+                )
+            out[key] = _coerce_pin(raw_val, plugin_label)
+    return out
+
+
+def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
+    """Resolve peer ``name``'s pin and its source with uniform precedence.
+
+    Order: ``NEXUS_<peer>_REF`` environment variable > project catalog ``pins:`` > installed plugin
+    ``NexusPlugin.pins`` / plugin catalog ``pins:`` > bundled ``peers/<name>/pin.ref`` > ``None``.
 
     Args:
-        name: The peer's folder name, such as ``px4_sitl``.
-        sources: The catalog sources the run loaded, in load order; none for a run handed its catalog.
+        name: The peer's name, such as ``px4_sitl``.
+        sources: The catalog sources the run loaded, in load order; empty for a run handed its catalog.
 
     Returns:
         The resolved :class:`PeerPin`, or ``None`` when no source pins the peer.
 
     Raises:
-        ValueError: Two installed packages ship a pin file for the peer and neither a project file nor the
-            variable picks one, or a pin file has a malformed or duplicate entry.
+        ValueError: Two installed plugins pin ``name``, or a pin entry fails parsing.
     """
     if (value := os.environ.get(variable(name))) is not None:
         return PeerPin(ref=value.strip(), source=variable(name))
-    filename = f"nexus.{name}.ref"
-    holding = [source for source in _pin_folders(sources) if (source.path.parent / filename).is_file()]
-    if len(holding) > 1 and holding[-1].kind == "package":
-        packages = " and ".join(source.name for source in holding)
+
+    plugin_hits: list[tuple[str, PeerPin]] = []
+    project_hit: PeerPin | None = None
+    for source in sources:
+        if source.kind == "bundled":
+            continue
+        pins_map = _source_pins(source)
+        if name not in pins_map:
+            continue
+        if source.kind == "plugin":
+            plugin_hits.append((source.name, pins_map[name]))
+        elif source.kind == "project":
+            project_hit = pins_map[name]
+
+    if len(plugin_hits) > 1:
+        names = " and ".join(plugin_name for plugin_name, _ in plugin_hits)
         raise ValueError(
-            f"peer {name!r}: installed packages {packages} each ship {filename}, and no order between them means "
-            f"anything; a project's {filename} or {variable(name)} picks the pin"
+            f"peer {name!r}: installed plugins {names} each pin it, and no order between them means anything"
         )
-    source = holding[-1].path.parent / filename if holding else _PEERS / name / "pin.ref"
-    if not source.is_file():
+    if project_hit is not None:
+        return project_hit
+    if plugin_hits:
+        return plugin_hits[0][1]
+
+    shipped_file = _PEERS / name / "pin.ref"
+    if not shipped_file.is_file():
         return None
-    ref, artifacts = _parse_pin_file(source.read_text(), source)
-    return PeerPin(ref=ref, source=str(source), artifacts=artifacts)
+    ref, artifacts = _parse_pin_file(shipped_file.read_text(), shipped_file)
+    return PeerPin(ref=ref, source=str(shipped_file), artifacts=artifacts)
 
 
 def check(sources: Sequence[CatalogSource], names: list[str]) -> None:
-    """Fail on a pin file beside a catalog of ``sources`` that names no peer of ``names``.
+    """Fail on any plugin or project pin naming an unknown peer, or any collision between installed plugins.
 
     Raises:
-        ValueError: A ``nexus.<name>.ref`` beside a catalog names no peer; the message names the
-            file and the peer names a pin file takes.
+        ValueError: A pin entry names a peer outside ``names``, or two installed plugins pin the same peer.
     """
-    for source in _pin_folders(sources):
-        for path in sorted(source.path.parent.glob("nexus.*.ref")):
-            if path.name.removeprefix("nexus.").removesuffix(".ref") not in names:
-                accepted = ", ".join(f"nexus.{n}.ref" for n in sorted(names))
-                raise ValueError(f"{path} names no peer; a pin file beside a catalog is one of {accepted}")
+    known = set(names)
+    accepted = ", ".join(sorted(known))
+    plugin_owners: dict[str, str] = {}
+    for source in sources:
+        if source.kind == "bundled":
+            continue
+        pins_map = _source_pins(source)
+        for peer_name, pin in sorted(pins_map.items()):
+            if peer_name not in known:
+                raise ValueError(f"{pin.source} pins unknown peer {peer_name!r}; known peers: {accepted}")
+            if source.kind == "plugin":
+                if peer_name in plugin_owners:
+                    raise ValueError(
+                        f"peer {peer_name!r}: installed plugins {plugin_owners[peer_name]} and {source.name} "
+                        "each pin it, and no order between them means anything"
+                    )
+                plugin_owners[peer_name] = source.name

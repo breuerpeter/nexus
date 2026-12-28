@@ -112,19 +112,28 @@ class RangeSensor(Component):
 
 ## The registration
 
-Installing your package registers it. One entry per schema in the `nexus.registry` group of your
-`pyproject.toml` names the class by import path. `import nexus_uav` then registers your schema plugin
-with OpenUSD, and the [registry](../design/concepts.md#registry) resolves the schema to your class:
+Installing your package registers it through one `nexus.plugins` entry point returning a
+`NexusPlugin` manifest. `import nexus_uav` registers your schema plugin with OpenUSD without importing
+heavy runtime code, and the [registry](../design/concepts.md#registry) resolves each schema lazily:
 
 ```toml
-[project.entry-points."nexus.registry"]
-HoverAPI = "my_project.hover:HoverController"
+[project.entry-points."nexus.plugins"]
+my_project = "my_project.plugin:PLUGIN"
+```
+
+```python
+from nexus_uav import NexusPlugin
+
+PLUGIN = NexusPlugin(
+    name="my_project",
+    components={"HoverAPI": "my_project.hover:HoverController"},
+)
 ```
 
 A class a script defines rather than installs goes in through `register("HoverAPI", HoverController)`.
-A test maps a schema to a stand-in without touching the table of the install. It hands the run a
-registry of its own, `Sim("my_quad", scene="empty", registry=Registry({"HoverAPI": StandIn}))`. The
-rows of that registry answer first, and the install answers the rest.
+A test maps a schema to a stand-in without touching the install table. It hands the run a registry of
+its own, `Sim("my_quad", scene="empty", registry=Registry({"HoverAPI": StandIn}))`. The rows of that
+registry answer first, and the install answers the rest.
 
 ## The peer and its fake
 
@@ -196,15 +205,14 @@ and drops what it takes. A test hands the row of the fake to the run through the
 a stand-in component.
 
 Peers with external binaries, checkouts, or images pin what they run in `pin.ref` in their own
-folder, with the pin on line one, while pure-Python in-process peers need none. A project overrides
-a pin with `nexus.<peer>.ref` beside its catalog, in the same form, and the variable
-`NEXUS_<PEER>_REF` overrides both, where `<peer>` is the folder name of the peer. The run's
-receipt records each pin and where it came from. A peer of your own follows the same rule: its
-package ships `nexus.<peer>.ref` beside its catalog. A peer that no source pins runs with none.
-Every run fails on a pin file that names no peer the install knows, so a typo can't go unseen. The
-install knows a peer by its schema: its type in `plugInfo.json` names it, `"nexusPeer": "radio"`, as
-`NexusPx4SitlAPI` names `px4_sitl`, and its `nexus.registry` entry maps the schema. A run that doesn't start your peer then accepts its pin file and
-imports nothing of its class.
+folder, with the pin on line one, while pure-Python in-process peers need none. A plugin overrides a
+pin in `NexusPlugin.pins` or its catalog `pins:` map, a project overrides both in `nexus.catalog.yaml`
+under `pins:`, `NEXUS_<PEER>_REF` overrides catalogs, and `--peer` overrides everything. The run
+receipt records each pin and its source. A peer that no source pins runs with none. Every run fails on
+a pin entry that names no peer the install knows, so a typo fails before launch. The install knows a
+peer by its schema type `"nexusPeer"` in `plugInfo.json` paired with a `NexusPlugin.peers` mapping, or
+by a direct peer key in `NexusPlugin.peers`. A run that never starts your peer still accepts its pin
+entry and imports nothing of its class.
 
 A peer whose process is one container subclasses
 [`ContainerPeer`](../reference/api/components.md), as the shipped peers do. The subclass states

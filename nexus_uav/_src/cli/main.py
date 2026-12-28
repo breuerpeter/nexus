@@ -2,8 +2,8 @@
 
 ``run`` builds a :class:`~nexus_uav._src.api.sim.Sim` from the shared ``sim_argparser`` flags and
 drives it to completion. A vehicle whose Universal Scene Description (USD) file declares RTX sensors
-renders them in the run's own process, through its render stage. ``list`` prints the vehicles and
-scenes from the merged catalog without starting a simulation or fetching assets.
+renders them in the run's own process, through its render stage. ``list`` prints the merged catalog's
+vehicles, layers, scenes, and presets without starting a simulation or fetching assets.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from nexus_uav._src.api.args import (
 )  # import-light: parses before the run builds
 
 if TYPE_CHECKING:
-    from nexus_uav._src.config.catalog import Catalog, VehicleVariant
+    from nexus_uav._src.config.catalog import Catalog, LayerSpec, PresetSpec, VehicleVariant
     from nexus_uav._src.config.models import AssetRef
 
 
@@ -117,43 +117,93 @@ def _format_vehicle(entry: VehicleVariant) -> str:
         return f"usd: {_asset_label(entry.usd)}"
     parts = [f"base: {entry.base}"]
     if entry.layers:
-        parts.append(f"layers: {', '.join(_asset_label(layer) for layer in entry.layers)}")
+        labels = [layer if isinstance(layer, str) else _asset_label(layer) for layer in entry.layers]
+        parts.append(f"layers: {', '.join(labels)}")
     return "  ".join(parts)
 
 
-def format_catalog(catalog: Catalog) -> str:
-    """Format a catalog's vehicles and scenes as aligned text for ``nexus list``."""
-    lines = ["Vehicles:"]
-    if catalog.vehicles:
-        vehicle_names = sorted(catalog.vehicles)
-        width = max(len(name) for name in vehicle_names)
-        for name in vehicle_names:
-            lines.append(f"  {name:<{width}}  {_format_vehicle(catalog.vehicles[name])}")
-    else:
-        lines.append("  (none)")
+def _format_layer(entry: LayerSpec) -> str:
+    """Format one named layer entry: its USD file plus optional mount prim target."""
+    parts = [f"usd: {_asset_label(entry.usd)}"]
+    if entry.mount is not None:
+        parts.append(f"mount: {entry.mount}")
+    return "  ".join(parts)
 
-    lines.append("")
-    lines.append("Scenes:")
-    if catalog.scenes:
-        scene_names = sorted(catalog.scenes)
-        width = max(len(name) for name in scene_names)
-        for name in scene_names:
-            lines.append(f"  {name:<{width}}  usd: {_asset_label(catalog.scenes[name].usd)}")
-    else:
+
+def _format_preset(entry: PresetSpec) -> str:
+    """Format one catalog preset entry: its description, peers, layers, and key runtime overrides."""
+    parts: list[str] = []
+    if entry.peers:
+        parts.append(f"peers: {', '.join(sorted(entry.peers))}")
+    if entry.layers:
+        labels = [layer if isinstance(layer, str) else _asset_label(layer) for layer in entry.layers]
+        parts.append(f"layers: {', '.join(labels)}")
+    for field in ("device", "solver", "rtf", "max_steps"):
+        if field in entry.runtime.model_fields_set:
+            parts.append(f"{field}: {getattr(entry.runtime, field)}")
+    if entry.output.log is True:
+        parts.append("log")
+    elif entry.output.view is True:
+        parts.append("view")
+    if entry.description:
+        parts.append(entry.description)
+    return "  ".join(parts) or "(empty)"
+
+
+def _format_section(
+    title: str,
+    kind: str,
+    items: dict,
+    formatter,
+    origins: dict[tuple[str, str], str],
+) -> list[str]:
+    """Render one aligned section of ``nexus list`` output with optional ``[origin]`` tags."""
+    lines = [f"{title}:"]
+    if not items:
         lines.append("  (none)")
-    return "\n".join(lines)
+        return lines
+    names = sorted(items)
+    width = max(len(name) for name in names)
+    for name in names:
+        detail = formatter(items[name])
+        origin = origins.get((kind, name))
+        suffix = f"  [{origin}]" if origin else ""
+        lines.append(f"  {name:<{width}}  {detail}{suffix}")
+    return lines
+
+
+def format_catalog(catalog: Catalog) -> str:
+    """Format a catalog's vehicles, layers, scenes, and presets as aligned text for ``nexus list``."""
+    origins = catalog.origins
+    sections = [
+        _format_section("Vehicles", "vehicle", catalog.vehicles, _format_vehicle, origins),
+        _format_section("Layers", "layer", catalog.layers, _format_layer, origins),
+        _format_section("Scenes", "scene", catalog.scenes, lambda s: f"usd: {_asset_label(s.usd)}", origins),
+        _format_section("Presets", "preset", catalog.presets, _format_preset, origins),
+    ]
+    return "\n\n".join("\n".join(section) for section in sections)
 
 
 def _list(args: argparse.Namespace) -> None:
-    """Load the merged catalog without fetching assets and print its vehicles and scenes."""
+    """Load the merged catalog without fetching assets and print its vehicles, layers, scenes, and presets."""
     import yaml
     from pydantic import ValidationError
 
     from nexus_uav._src.config.catalog import CatalogError, load_catalog
 
     try:
-        catalog = load_catalog(args.catalog, load_credentials=False)
-    except (CatalogError, OSError, UnicodeDecodeError, ValidationError, yaml.YAMLError) as exc:
+        catalog = load_catalog(args.catalog)
+    except (
+        AttributeError,
+        CatalogError,
+        ImportError,
+        OSError,
+        TypeError,
+        UnicodeDecodeError,
+        ValidationError,
+        ValueError,
+        yaml.YAMLError,
+    ) as exc:
         raise SystemExit(f"nexus: {exc}") from None
     print(format_catalog(catalog))
 
@@ -186,8 +236,8 @@ def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
 
     list_parser = subparsers.add_parser(
         "list",
-        help="print the catalog's vehicles and scenes",
-        description="Print the vehicles and scenes in the catalog.",
+        help="print the catalog's vehicles, layers, scenes, and presets",
+        description="Print the vehicles, layers, scenes, and presets in the catalog.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     list_parser.allow_abbrev = False

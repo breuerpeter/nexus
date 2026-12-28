@@ -368,7 +368,8 @@ class Companion:
     ) -> None:
         if pin is None:
             raise ValueError(
-                f"no source pins the companion peer: nexus.{NAME}.ref beside a catalog, or {pins.variable(NAME)}, "
+                f"no source pins the companion peer: `pins.{NAME}` in nexus.catalog.yaml, NexusPlugin.pins, "
+                f"or {pins.variable(NAME)}, "
                 "names the mavp2p it runs"
             )
         ends = dict(serial or ())
@@ -677,7 +678,8 @@ def prepare(pin: PeerPin | None = None, *, cache: Path | None = None) -> tuple[P
     candidate = pin if pin is not None else pins.resolve(NAME)
     if candidate is None:
         raise ValueError(
-            f"no source pins the companion peer: nexus.{NAME}.ref beside a catalog, or {pins.variable(NAME)}, "
+            f"no source pins the companion peer: `pins.{NAME}` in nexus.catalog.yaml, NexusPlugin.pins, "
+            f"or {pins.variable(NAME)}, "
             "names the mavp2p it runs"
         )
     resolved = check_pin(candidate)

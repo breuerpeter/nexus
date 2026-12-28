@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import numbers
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -313,6 +313,7 @@ def rollout_open_loop(
     catalog: str | Catalog | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     layer: str | os.PathLike[str] | None = None,
+    layers: Sequence[str | os.PathLike[str]] | None = None,
     device: str = "auto",
     solver: str = "mujoco",
     contacts: bool = False,
@@ -336,7 +337,8 @@ def rollout_open_loop(
         scene: Scene name from ``catalog`` or local scene USD path, defaulting to ``"empty"``.
         catalog: Optional :class:`~nexus_uav.Catalog` or catalog YAML path.
         cache_dir: Optional asset cache directory.
-        layer: Optional local USD override layer path.
+        layer: Optional override layer: a named layer from the catalog or a local USD path.
+        layers: Optional ordered list of override layers or mountable payloads, strongest first.
         device: Warp device selector: ``"auto"``, ``"cpu"``, or ``"cuda"``.
         solver: Newton solver name; ``rollout_open_loop`` accepts only ``"mujoco"`` because it integrates
             articulated rotor joint velocities directly.
@@ -381,7 +383,12 @@ def rollout_open_loop(
     launch.set_scene(os.fspath(scene))
     if catalog is not None and not isinstance(catalog, Catalog):
         launch.catalog = os.fspath(catalog)
-    launch.layer = None if layer is None else os.fspath(layer)
+    if layer is not None and layers:
+        raise ValueError("rollout_open_loop: pass `layer` or `layers`, not both")
+    if layer is not None:
+        launch.layer = os.fspath(layer)
+    elif layers is not None:
+        launch.layers = [os.fspath(item) for item in layers]
     launch.runtime.device = device
     launch.runtime.dt = float(dt)
     launch.runtime.solver = solver

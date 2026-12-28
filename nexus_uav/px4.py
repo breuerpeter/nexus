@@ -191,13 +191,26 @@ def replay(
     _replay.check_backend_for_pin(pin)
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
     under = sim.pop("layer", None)
-    launch.layer = under  # the vehicle the replay reads is the one the run builds: the caller's layer stacked over it
+    under_layers = sim.pop("layers", None)
+    if under is not None and under_layers:
+        raise ValueError("replay: pass `layer` or `layers`, not both")
+    if under is not None:
+        launch.layer = os.fspath(under)
+    elif under_layers is not None:
+        launch.layers = [os.fspath(item) for item in under_layers]
+    if sim.get("preset") is not None:
+        launch.set_preset(sim["preset"])
     caller_peers[_checkout.NAME] = pin.ref
     cache_scope = _runner.isolate_build_cache(tree) if _replay.is_log_pin(pin) else nullcontext()
     with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder, cache_scope:
         vehicle_file = resolve(launch, cache_dir=sim.get("cache_dir")).vehicle_usd_path
-        layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
-        run = Sim(vehicle, scene=scene, layer=layer, peers=caller_peers, **sim)
+        replay_layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
+        layer_kw: dict[str, Any] = (
+            {"layers": [replay_layer, *(os.fspath(item) for item in under_layers)]}
+            if under_layers
+            else {"layer": replay_layer}
+        )
+        run = Sim(vehicle, scene=scene, peers=caller_peers, **layer_kw, **sim)
         try:
             with run:
                 run.start()

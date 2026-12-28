@@ -1,9 +1,11 @@
-"""A package that adds a catalog supplies the credentials for its catalog's `s3://` assets through an
-`s3_credentials` attribute of the module its `nexus.catalog` entry point names. The framework calls it at
-the fetch of such an asset, never at load and never for another catalog's assets.
+"""A plugin that adds a catalog supplies credentials for its catalog's `s3://` assets through
+`NexusPlugin.auth` (a callable, a scheme mapping, or a lazy `"module:function"` import string). The
+framework calls it on a cache-miss fetch of such an asset, never at load and never for another
+catalog's assets.
 """
 
 import importlib
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,19 +19,19 @@ DATA_SHA = "f64912b37b15da27a2aa364a89fb43ceb77550d414b81b51ce7179f2e0cf97f6"
 KEY = "bkt/catalog/assets/usd/vehicles/pkg_quad.usdz"
 URL = f"s3://{KEY}"
 
-# A package module whose credential attribute counts its calls and hands out the stand-in bucket's keys.
+# A plugin auth module whose callback counts calls and returns the stand-in bucket's keys.
 COUNTING = """
 calls = []
 
 
-def s3_credentials():
+def credentials():
     calls.append(1)
     return {"aws_access_key_id": "test-key", "aws_secret_access_key": "test-secret"}
 """
 
-# A package module whose credential attribute fails, as a refused token exchange would.
+# A plugin auth module whose callback fails, as a refused token exchange would.
 REFUSING = """
-def s3_credentials():
+def credentials():
     raise RuntimeError("token exchange refused")
 """
 
@@ -78,16 +80,20 @@ def test_a_packages_credential_attribute_supplies_its_s3_credentials_at_the_fetc
     and the count is 1.
     """
     bucket[KEY] = DATA
-    install_package("acme_drones", {"__init__.py": COUNTING, "nexus.catalog.yaml": _s3_vehicle("pkg_quad")})
+    install_package(
+        "acme_drones",
+        {"auth.py": COUNTING, "nexus.catalog.yaml": _s3_vehicle("pkg_quad")},
+        auth={"s3": "acme_drones.auth:credentials"},
+    )
     _no_credentials_in_the_environment(monkeypatch)
     _in_empty_folder(tmp_path, monkeypatch)
 
     load_catalog()
-    at_load = list(importlib.import_module("acme_drones").calls)
+    at_load_imported = "acme_drones.auth" in sys.modules
     fetched = _fetch_vehicle(tmp_path, "pkg_quad")
-    at_fetch = list(importlib.import_module("acme_drones").calls)
+    at_fetch = list(importlib.import_module("acme_drones.auth").calls)
 
-    assert (at_load, fetched, at_fetch) == ([], DATA, [1])
+    assert (at_load_imported, fetched, at_fetch) == (False, DATA, [1])
 
 
 def test_a_run_that_fetches_only_another_catalogs_assets_never_calls_a_packages_credential_attribute(
@@ -99,13 +105,17 @@ def test_a_run_that_fetches_only_another_catalogs_assets_never_calls_a_packages_
     credentials in the environment; when `resolve` fetches B's vehicle, A's count is 0.
     """
     bucket[KEY] = DATA
-    install_package("acme_drones", {"__init__.py": COUNTING, "nexus.catalog.yaml": "vehicles: {}\n"})
+    install_package(
+        "acme_drones",
+        {"auth.py": COUNTING, "nexus.catalog.yaml": "vehicles: {}\n"},
+        auth="acme_drones.auth:credentials",
+    )
     install_package("bravo_drones", {"nexus.catalog.yaml": _s3_vehicle("bravo_quad")})
     _in_empty_folder(tmp_path, monkeypatch)
 
     fetched = _fetch_vehicle(tmp_path, "bravo_quad")
 
-    assert (fetched, importlib.import_module("acme_drones").calls) == (DATA, [])
+    assert (fetched, "acme_drones.auth" in sys.modules) == (DATA, False)
 
 
 def test_an_error_the_credential_attribute_raises_fails_the_fetch_naming_the_assets_url(
@@ -119,7 +129,11 @@ def test_an_error_the_credential_attribute_raises_fails_the_fetch_naming_the_ass
     error.
     """
     bucket[KEY] = DATA
-    install_package("acme_drones", {"__init__.py": REFUSING, "nexus.catalog.yaml": _s3_vehicle("pkg_quad")})
+    install_package(
+        "acme_drones",
+        {"auth.py": REFUSING, "nexus.catalog.yaml": _s3_vehicle("pkg_quad")},
+        auth={"s3": "acme_drones.auth:credentials"},
+    )
     _no_credentials_in_the_environment(monkeypatch)
     _in_empty_folder(tmp_path, monkeypatch)
 

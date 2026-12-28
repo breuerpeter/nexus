@@ -35,21 +35,22 @@ trajectories in `RolloutResult`.
 
 ### Catalog
 
-The list of named vehicles and scenes a run resolves by name, the class `Catalog`. Each entry pins
-a content-addressed USD file by its `url` and `sha256`, or names a base entry and the
-[layers](#layer) over it. A run loads its catalogs in order: the one
-bundled in the wheel, `nexus_uav/_src/config/catalog.yaml`, then the catalog of each installed
-package that adds one, then a project's `nexus.catalog.yaml` or the file `--catalog` names. Each
-extends the ones before it. [Your own assets](../guide/your-own-assets.md) says how a run finds them.
+The list of named vehicles, reusable layers, scenes, run presets, and peer pins a run resolves by name,
+the class `Catalog`. Each entry pins a content-addressed Universal Scene Description (USD) file by
+`url` and `sha256`, references a local file via relative `path:`, or names a base entry and the
+[layers](#layer) over it. A run loads its catalogs with uniform precedence: the bundled
+`nexus_uav/_src/config/catalog.yaml`, then installed plugins via `nexus.plugins`, then a project's
+`nexus.catalog.yaml` or `--catalog`. Each tier extends the ones below it, and collisions between
+installed plugins fail loudly. [Your own assets](../guide/your-own-assets.md) says how a run finds them.
 
 ### Layer
 
-A small USD file a run stacks over a vehicle or a scene, as a USD sublayer. It adds a prim, such as a
-payload camera with its API schema or a companion's scope, or overrides a declared value. A catalog
-vehicle entry names its base entry and its layers, the first listed strongest. Each layer is a
-content-addressed asset, as the vehicle's file is, and a base can itself be a composed entry. A
-launch's override layer, `--layer`, composes over them all. The receipt records the file at the
-bottom, each layer, and the override layer.
+A USD file a run composes over a vehicle or a scene. Layers without `mount` stack as OpenUSD sublayer
+overlays for airframe-specific overrides. Reusable physical payloads set `mount` to a named vehicle mount
+prim and compose via OpenUSD `AddReference` links, mounting cleanly across vehicles with distinct root
+prims. Reusable layers live in the catalog's `layers:` map, and repeatable `--layer` flags or
+`Sim(layers=...)` compose over vehicle and preset layers, strongest first. The receipt records the
+base file, vehicle layers, and launch layers with each sha256.
 
 ### Builder
 
@@ -278,10 +279,10 @@ the model, and an override layer composed over the scene moves the origin.
 ### Registry
 
 The map from each name a run resolves to its class, `Registry`, a component's schema and a peer's
-alike. The own rows of a registry answer first, and the install answers the rest: the `nexus.registry`
-entry-point group of each installed package, which `register` adds to for a class a script defines. A
-test hands the run a registry of its own, with its stand-ins and its fakes as rows, through
-`Sim(registry=...)`.
+alike. The own rows of a registry answer first, and the install answers the rest. Bundled framework
+entries sit below every installed `NexusPlugin` in the `nexus.plugins` entry-point group, and `register`
+adds a class a script defines. A test hands the run a registry of its own, with its stand-ins and its
+fakes as rows, through `Sim(registry=...)`.
 
 ## Recording
 
@@ -294,9 +295,9 @@ flushes. The built-in `RerunRecordingSink` writes the Recorder's histories and s
 Rerun `.rrd` file or a live viewer, and hands each component a `ScopedLogger` view for live
 overlays, [Logging](../reference/api/logging.md#entity-paths). Pass a custom sink through
 `Sim(..., sink=...)`, or omit `log`, `view`, and `sink` for a headless run that never imports Rerun.
-External packages advertise recording sinks through the `nexus.sinks` entry-point group, which ships
-with `rerun`, and scripts override or add sinks in process via `register_sink`, discovered lazily
-through `list_sinks` and `resolve_sink` in `nexus_uav.sdk`.
+External packages advertise recording sinks on `NexusPlugin.sinks` under the `nexus.plugins`
+entry-point group, which ships with `rerun`, and scripts register sinks in process via
+`register_sink`, discovered lazily through `list_sinks` and `resolve_sink` in `nexus_uav.sdk`.
 
 ### Recorder
 

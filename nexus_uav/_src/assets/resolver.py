@@ -1,43 +1,60 @@
 """Content-addressed asset resolver: fetch a remote asset to a verified local cache.
 
-Hosting is content-addressed, the asset's sha256 is in its URL key, which gives three
-things at once: CloudFront caches immutable URLs forever, with no invalidations; the hash IS
-the version pin, because assets are inputs to a run, so a run references {url, sha256} and is
-reproducible; and the same blobs dedup. The runtime path is pure stdlib, urllib plus hashlib,
-with no Amazon Web Services (AWS) deps, so it stays light for the standalone runtime and works for a
-public-read Content Delivery Network (CDN), anonymous GET, and ``file://`` URLs alike. The one
-exception is an ``s3://`` URL, which has no CDN in front of it: boto3 fetches that, with the credentials
-the package whose catalog lists the asset supplies, else through the standard credential chain: the
-environment, a profile, an instance profile or ``aws sso login``. The
-``s3`` extra, ``nexus-uav[s3]``, installs boto3, and a plain install carries no AWS package.
+Hosting is content-addressed: the asset's sha256 is in its URL key, which gives three
+things at once. CloudFront caches immutable URLs forever with no invalidations. The hash is
+the version pin, because assets are inputs to a run, so a run references ``{url, sha256}`` and is
+reproducible. Matching blobs also deduplicate. The runtime path uses pure stdlib (urllib and hashlib)
+with no Amazon Web Services (AWS) dependencies, so it stays light for the standalone runtime and handles
+public-read Content Delivery Network (CDN) ``https://`` URLs, ``file://`` URLs, and authenticated
+``github://`` private GitHub Release assets without extra packages. For ``s3://`` URLs, boto3 fetches
+with the credentials the catalog's plugin supplies, else through the standard credential chain: the
+environment, a profile, an instance profile, or ``aws sso login``. The ``s3`` extra,
+``nexus-uav[s3]``, installs boto3, and a plain install carries no AWS package.
 
 Multi-file Universal Scene Description (USD) assets ship as a single self-contained ``.usdz``, one blob
-that ``newton.add_usd`` / Isaac Lab ``UsdFileCfg`` open in place, so one sha256 pins the whole asset.
+that ``newton.add_usd`` or Isaac Lab ``UsdFileCfg`` open in place, so one sha256 pins the whole asset.
 """
 
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import shutil
+import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.core.plugins import AuthConfig, resolve_auth_callable
 
 # Hosted assets sit on a flat, content-addressed scheme under a catalog's base:
 # ``<base>/assets/<kind>/<name>-<sha256>.<ext>``, where ``<kind>`` is the whole folder under
 # ``assets/``: ``usd/vehicles`` and ``usd/scenes`` for the self-contained ``.usdz`` files and their
 # ``.glb`` previews, ``usd/layers`` for the layers a composed vehicle entry stacks over its base,
-# ``policies`` for an example's exported ``.pt`` policy. ``<name>`` is
-# human-readable and the sha in the key makes objects immutable, cached forever. This is the single
-# source of truth for the scheme; the base is the catalog's own, so where the blobs live is data a
-# catalog carries and not a name in this package. The docs preview hook and
-# ``scripts/assets/prepare_asset_upload.py`` derive their URLs here.
+# ``policies`` for an example's exported ``.pt`` policy. For a ``github://owner/repo/releases/<tag>``
+# base, GitHub Releases uses flat filenames under the tag: ``<base>/<name>-<sha256>.<ext>``.
+
+
+@dataclass(frozen=True, slots=True)
+class StageLayer:
+    """One USD layer entry passed to :func:`stack_layers`.
+
+    With ``mount=None``, ``path`` stacks as a standard OpenUSD sublayer. With ``mount`` set to a mount
+    prim name or path on the vehicle, ``path`` mounts as an OpenUSD Reference under that mount prim.
+    """
+
+    path: Path
+    sha256: str
+    mount: str | None = None
+    prim: str | None = None
 
 
 def hosted_url(base: str, kind: str, name: str, sha256: str, ext: str = "usdz") -> str:
@@ -45,9 +62,11 @@ def hosted_url(base: str, kind: str, name: str, sha256: str, ext: str = "usdz") 
     ``assets/``: ``usd/vehicles``, ``usd/scenes``, ``usd/layers`` or ``policies``.
 
     The scheme of *base* decides how :func:`fetch` reads it: ``https://`` anonymously, ``file://``
-    from disk, and ``s3://`` through boto3's credential chain. An entry that
-    carries a full URL of its own never reaches here.
+    from disk, ``github://`` through GitHub Releases authentication, and ``s3://`` through boto3's
+    credential chain. An entry that carries a full URL of its own never reaches here.
     """
+    if urllib.parse.urlparse(base).scheme == "github":
+        return f"{base.rstrip('/')}/{name}-{sha256}.{ext}"
     return f"{base.rstrip('/')}/assets/{kind}/{name}-{sha256}.{ext}"
 
 
@@ -74,6 +93,182 @@ def sha256_file(path: str | Path, _chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+def _parse_github_url(url: str) -> tuple[str, str, str, str]:
+    """Parse ``github://owner/repo/releases/<tag>/<filename>`` into ``(owner, repo, tag, filename)``."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "github" or parsed.query or parsed.fragment:
+        raise ValueError(f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>")
+    owner = parsed.netloc
+    raw_parts = parsed.path.lstrip("/").split("/") if parsed.path.startswith("/") else []
+    if (
+        not owner
+        or any(ch.isspace() for ch in owner)
+        or len(raw_parts) < 4
+        or raw_parts[1] != "releases"
+        or any(not seg or seg in (".", "..") for seg in raw_parts)
+    ):
+        raise ValueError(f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>")
+    repo = raw_parts[0]
+    tag = urllib.parse.unquote("/".join(raw_parts[2:-1]))
+    filename = urllib.parse.unquote(raw_parts[-1])
+    if (
+        not repo
+        or not tag
+        or not filename
+        or any(ch.isspace() for ch in repo)
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+    ):
+        raise ValueError(f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>")
+    return owner, repo, tag, filename
+
+
+def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = None) -> str:
+    """Resolve a GitHub token through the plugin auth hook, env vars, ``gh auth token``, or ``git credential fill``."""
+    if auth_provider is not None:
+        try:
+            provided = auth_provider()
+        except Exception as exc:
+            raise RuntimeError(
+                f"fetching {url} needs the credentials its catalog's plugin supplies, which failed: {exc}"
+            ) from exc
+        if isinstance(provided, Mapping):
+            token_val = provided.get("token")
+            if isinstance(token_val, str) and token_val.strip():
+                return token_val.strip()
+        elif isinstance(provided, str) and provided.strip():
+            return provided.strip()
+
+    for env_var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        value = os.environ.get(env_var, "").strip()
+        if value:
+            return value
+
+    try:
+        proc = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5.0, check=False)
+        if proc.returncode == 0:
+            lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            if lines:
+                return lines[0]
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        pass
+
+    try:
+        git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        proc = subprocess.run(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            capture_output=True,
+            text=True,
+            env=git_env,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("password="):
+                    password = line.partition("=")[2].strip()
+                    if password:
+                        return password
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        pass
+
+    raise RuntimeError(
+        f"fetching {url} needs GitHub authentication: set NEXUS_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN, "
+        "sign in with `gh auth login`, or configure a git credential helper for github.com"
+    )
+
+
+class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTP redirect handler that strips ``Authorization`` when crossing origins (such as GitHub to storage)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        src = urllib.parse.urlparse(req.full_url)
+        dst = urllib.parse.urlparse(new_req.full_url)
+        if (src.scheme.lower(), src.netloc.lower()) != (dst.scheme.lower(), dst.netloc.lower()):
+            for header_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(header_dict):
+                    if key.lower() in ("authorization", "x-github-api-version"):
+                        del header_dict[key]
+        return new_req
+
+
+def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callable[[], Any] | None = None) -> None:
+    """Download a private GitHub Release asset via the GitHub Releases API."""
+    owner, repo, tag, filename = _parse_github_url(url)
+    token = _resolve_github_token(url, auth_provider)
+    api_base = os.environ.get("NEXUS_GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    quoted_tag = urllib.parse.quote(tag, safe="/")
+    release_url = f"{api_base}/repos/{owner}/{repo}/releases/tags/{quoted_tag}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _NoAuthRedirectHandler())
+
+    meta_req = urllib.request.Request(
+        release_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "nexus-uav",
+        },
+    )
+    try:
+        with opener.open(meta_req, timeout=timeout) as resp:
+            release = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise RuntimeError(
+                f"fetching {url} failed: GitHub rejected authentication (HTTP {exc.code}); "
+                f"check token permissions for {owner}/{repo}"
+            ) from exc
+        if exc.code == 404:
+            raise RuntimeError(
+                f"fetching {url} failed: release tag {tag!r} not found in {owner}/{repo} "
+                "(HTTP 404; verify repository, tag, and token access)"
+            ) from exc
+        raise RuntimeError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"fetching {url} failed: {exc}") from exc
+
+    assets = release.get("assets") if isinstance(release, dict) else None
+    if not isinstance(assets, list):
+        raise RuntimeError(f"fetching {url} failed: unexpected GitHub release response payload")
+    asset = next((item for item in assets if isinstance(item, dict) and item.get("name") == filename), None)
+    if asset is None or not isinstance(asset.get("url"), str) or not asset["url"]:
+        available = sorted(str(item["name"]) for item in assets if isinstance(item, dict) and item.get("name"))
+        listed = ", ".join(available) if available else "none"
+        raise RuntimeError(
+            f"fetching {url} failed: asset {filename!r} not found in release {tag!r} of {owner}/{repo} "
+            f"(available assets: {listed})"
+        )
+
+    download_req = urllib.request.Request(
+        asset["url"],
+        headers={
+            "Accept": "application/octet-stream",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "nexus-uav",
+        },
+    )
+    try:
+        with opener.open(download_req, timeout=timeout) as resp, open(dst, "wb") as out:
+            shutil.copyfileobj(resp, out)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise RuntimeError(
+                f"fetching {url} failed: GitHub rejected asset download authentication (HTTP {exc.code})"
+            ) from exc
+        if exc.code == 404:
+            raise RuntimeError(f"fetching {url} failed: release asset {filename!r} returned HTTP 404") from exc
+        raise RuntimeError(f"fetching {url} failed: asset download returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise RuntimeError(f"fetching {url} failed: {exc}") from exc
+
+
 def _download_s3(url: str, dst: Path, timeout: float, credentials: Callable[[], dict[str, str]] | None) -> None:
     """Download an ``s3://`` asset with boto3, with the session keyword arguments *credentials* returns, else
     through the standard AWS credential chain.
@@ -93,7 +288,7 @@ def _download_s3(url: str, dst: Path, timeout: float, credentials: Callable[[], 
         session = credentials() if credentials is not None else {}
     except Exception as e:
         raise RuntimeError(
-            f"fetching {url} needs the credentials its catalog's package supplies, which failed: {e}"
+            f"fetching {url} needs the credentials its catalog's plugin supplies, which failed: {e}"
         ) from e
     # A session of its own per fetch: boto3's default session would keep the credentials it found
     # first for the life of the process, past a change to the environment or the profile.
@@ -117,23 +312,26 @@ def fetch(
     filename: str | None = None,
     timeout: float = 30.0,
     credentials: Callable[[], dict[str, str]] | None = None,
+    auth: AuthConfig = None,
 ) -> Path:
-    """Resolve a content-addressed asset to a local path: cache-hit, else download + verify.
+    """Resolve a content-addressed asset to a local path: cache-hit, else download and verify.
 
     Args:
-        url: the asset URL: an ``https://`` URL for anonymous GET, ``file://`` for local/tests, or
-            ``s3://``, fetched by boto3 through the AWS credential chain; that needs
-            ``nexus-uav[s3]``.
-        sha256: expected content hash; a mismatch raises, for integrity plus the version pin.
-        cache_dir: cache root; defaults to :func:`default_cache`.
-        filename: cached filename; defaults to the URL basename.
-        timeout: per-connection socket timeout in seconds; a stalled host raises rather than
-            hanging the caller, for example import-time resolution in a training app.
-        credentials: for an ``s3://`` download, a function that returns the keyword arguments of the
-            boto3 session, such as ``aws_access_key_id``; called once per download, never on a cache hit.
-            ``None`` takes the standard AWS credential chain.
+        url: The asset URL: an ``https://`` URL for anonymous GET, ``file://`` for local files,
+            ``github://owner/repo/releases/<tag>/<filename>`` for private GitHub Release assets, or
+            ``s3://``, fetched by boto3 through the AWS credential chain (requires ``nexus-uav[s3]``).
+        sha256: Expected content hash; a mismatch raises for integrity and version pinning.
+        cache_dir: Cache root; defaults to :func:`default_cache`.
+        filename: Cached filename; defaults to the URL basename.
+        timeout: Per-connection socket timeout in seconds; a stalled host raises rather than
+            hanging the caller.
+        credentials: For an ``s3://`` download, a zero-argument callable returning boto3 session
+            keyword arguments; called once per download, never on a cache hit.
+        auth: Optional plugin auth provider mapping keyed by URL scheme (or callable for ``s3://``);
+            never called on a cache hit.
 
-    Returns the cached local path. Idempotent and offline after the first fetch.
+    Returns:
+        The cached local path. Idempotent and offline after the first fetch.
     """
     cache = Path(cache_dir) if cache_dir else default_cache()
     if (
@@ -173,9 +371,15 @@ def fetch(
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{aux_tag}.", suffix=".tmp", dir=dst.parent)
         tmp = Path(tmp_name)
         try:
-            if urllib.parse.urlparse(url).scheme == "s3":
+            scheme = urllib.parse.urlparse(url).scheme
+            if scheme == "s3":
                 os.close(tmp_fd)
-                _download_s3(url, tmp, timeout, credentials)
+                s3_creds = credentials if credentials is not None else resolve_auth_callable(auth, "s3")
+                _download_s3(url, tmp, timeout, s3_creds)
+            elif scheme == "github":
+                os.close(tmp_fd)
+                gh_auth = resolve_auth_callable(auth, "github")
+                _download_github(url, tmp, timeout, gh_auth)
             else:
                 with os.fdopen(tmp_fd, "wb") as out, urllib.request.urlopen(url, timeout=timeout) as resp:
                     shutil.copyfileobj(resp, out)
@@ -193,20 +397,120 @@ def resolve(ref: dict, **kw) -> Path:
     return fetch(ref["url"], ref["sha256"], filename=ref.get("filename"), **kw)
 
 
+def _normalize_stage_layer(entry: StageLayer | tuple[Path, str]) -> StageLayer:
+    if isinstance(entry, StageLayer):
+        return entry
+    path, sha = entry
+    return StageLayer(path=Path(path), sha256=sha)
+
+
+def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
+    """Locate the target mount prim on *stage* by absolute path, defaultPrim-relative path, or bare prim name."""
+    from pxr import Sdf, Usd
+
+    if mount.startswith("/"):
+        prim = stage.GetPrimAtPath(Sdf.Path(mount))
+        if not prim or not prim.IsValid():
+            raise ValueError(f"mount prim {mount!r} not found in vehicle stage for payload {payload_path.name!r}")
+        return prim.GetPath()
+
+    default = stage.GetDefaultPrim()
+    if "/" in mount:
+        if not default or not default.IsValid():
+            raise ValueError(
+                f"relative mount path {mount!r} requires a defaultPrim on the vehicle stage "
+                f"for payload {payload_path.name!r}"
+            )
+        target = default.GetPath().AppendPath(mount)
+        prim = stage.GetPrimAtPath(target)
+        if not prim or not prim.IsValid():
+            raise ValueError(
+                f"mount prim {str(target)!r} (from {mount!r}) not found in vehicle stage "
+                f"for payload {payload_path.name!r}"
+            )
+        return prim.GetPath()
+
+    root = default if (default and default.IsValid()) else stage.GetPseudoRoot()
+    matches = [p for p in Usd.PrimRange(root) if p.GetName() == mount]
+    if not matches:
+        root_label = str(root.GetPath()) if root else "/"
+        raise ValueError(
+            f"mount prim {mount!r} not found under {root_label} in vehicle stage for payload {payload_path.name!r}"
+        )
+    if len(matches) > 1:
+        found = ", ".join(str(p.GetPath()) for p in matches)
+        raise ValueError(
+            f"mount prim {mount!r} is ambiguous in vehicle stage for payload {payload_path.name!r}; "
+            f"matches: {found}; specify a relative or absolute prim path"
+        )
+    return matches[0].GetPath()
+
+
+def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tuple[str, str | None]:
+    """Return ``(child_prim_name, reference_prim_path_or_None)`` for a mounted physical payload USD."""
+    from pxr import Sdf, Usd
+
+    if prim_override is not None:
+        target_path = Sdf.Path(prim_override)
+        if not target_path.IsAbsolutePath() or not target_path.IsPrimPath():
+            raise ValueError(f"invalid payload prim path {prim_override!r} for {payload_path}")
+        ref_stage = Usd.Stage.Open(str(payload_path), Usd.Stage.LoadNone)
+        ref_stage.Reload()
+        if not ref_stage.GetPrimAtPath(target_path).IsValid():
+            raise ValueError(f"payload USD {payload_path} defines no prim at {prim_override!r}")
+        return target_path.name, str(target_path)
+
+    ref_layer = Sdf.Layer.FindOrOpen(str(payload_path))
+    if ref_layer is None:
+        raise ValueError(f"could not open payload USD {payload_path}")
+    ref_layer.Reload()
+    default_prim = ref_layer.defaultPrim
+    if not default_prim:
+        raise ValueError(
+            f"payload USD {payload_path} defines no defaultPrim; author defaultPrim or set `prim` on the layer entry"
+        )
+    return default_prim, None
+
+
+def _write_mount_layer(
+    out_path: Path,
+    mount_path: Any,
+    child_name: str,
+    payload_path: Path,
+    ref_prim: str | None,
+) -> None:
+    """Write a wrapper USD layer that references *payload_path* onto *mount_path*/*child_name*."""
+    from pxr import Sdf, Usd
+
+    mount_stage = Usd.Stage.CreateInMemory(".usda")
+    for prefix in mount_path.GetPrefixes():
+        mount_stage.OverridePrim(prefix)
+    child_prim = mount_stage.DefinePrim(mount_path.AppendChild(child_name))
+    if ref_prim is not None:
+        child_prim.GetReferences().AddReference(str(payload_path), Sdf.Path(ref_prim))
+    else:
+        child_prim.GetReferences().AddReference(str(payload_path))
+    mount_stage.GetRootLayer().Export(str(out_path))
+
+
 def stack_layers(
-    layers: list[tuple[Path, str]], asset: Path, asset_sha: str, cache_dir: str | Path | None = None
+    layers: Sequence[StageLayer | tuple[Path, str]],
+    asset: Path,
+    asset_sha: str,
+    cache_dir: str | Path | None = None,
 ) -> Path:
-    """A root file in the asset cache that stacks *layers* over *asset*, a vehicle or a scene, so each
+    """A root file in the asset cache that composes *layers* over *asset*, a vehicle or a scene, so each
     reader opens the composed asset by one path.
 
-    USD composes the files; the root only lists them, strongest first, and carries the asset's stage
-    metadata: its default prim, units, up axis and layer data, such as a scene's render recipe, which a
-    stage reads from its root file alone. The root sits under ``layered/<hash>/``, the hash over the
-    asset's sha256 and each layer's, so one stack writes one file.
+    Layers with ``mount=None`` stack as standard OpenUSD sublayers, strongest first. Layers with
+    ``mount`` set author standard OpenUSD References (``AddReference``) onto the named vehicle mount prim
+    via generated wrapper sublayers positioned in exact strength order, letting reusable physical payloads
+    mount across vehicles with distinct root prims. The root carries the asset's stage metadata: its
+    default prim, units, up axis, and layer data, such as a scene's render recipe, which a stage reads
+    from its root file alone.
 
     Args:
-        layers: Each layer's local path and sha256, strongest first: a launch's override layer, then a
-            composed entry's layers in the entry's order.
+        layers: Each layer as a :class:`StageLayer` or ``(path, sha256)`` tuple, strongest first.
         asset: The local path of the asset under them.
         asset_sha: The asset's sha256.
         cache_dir: The cache root; defaults to :func:`default_cache`.
@@ -214,15 +518,49 @@ def stack_layers(
     Returns:
         The root file's path.
     """
-    from pxr import Sdf
+    from pxr import Sdf, Usd
 
-    key = hashlib.sha256("\n".join([asset_sha, *(sha for _, sha in layers)]).encode()).hexdigest()
-    out = Path(cache_dir or default_cache()) / "layered" / key / f"{asset.stem}.usda"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    root = Sdf.Layer.CreateAnonymous(".usda")
-    root.subLayerPaths = [*(str(path) for path, _ in layers), str(asset)]
+    items = [_normalize_stage_layer(entry) for entry in layers]
+    has_mounts = any(item.mount is not None for item in items)
+    if has_mounts:
+        key_parts = [
+            asset_sha,
+            *(f"{item.sha256}|{item.mount or ''}|{item.prim or ''}" for item in items),
+        ]
+    else:
+        key_parts = [asset_sha, *(item.sha256 for item in items)]
+    key = hashlib.sha256("\n".join(key_parts).encode()).hexdigest()
+    out_dir = Path(cache_dir or default_cache()) / "layered" / key
+    out = out_dir / f"{asset.stem}.usda"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     source = Sdf.Layer.FindOrOpen(str(asset))  # held, so its spec outlives the read
     source.Reload()  # refresh cached root metadata before copying it to the composed layer
+
+    sublayer_paths: list[str] = [str(item.path) for item in items]
+    if has_mounts:
+        # Resolve mounts bottom-up (weakest to strongest) so a payload can mount onto a prim added by
+        # a weaker sublayer or payload, while preserving strongest-first subLayerPaths order on the root.
+        working_sublayers = [str(item.path) for item in items if item.mount is None] + [str(asset)]
+        for idx in range(len(items) - 1, -1, -1):
+            item = items[idx]
+            if item.mount is None:
+                continue
+            probe_layer = Sdf.Layer.CreateAnonymous(".usda")
+            probe_layer.subLayerPaths = working_sublayers
+            for info in source.pseudoRoot.ListInfoKeys():
+                if not info.startswith("subLayer"):
+                    probe_layer.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))
+            probe_stage = Usd.Stage.Open(probe_layer, Usd.Stage.LoadAll)
+            mount_path = _resolve_mount_prim(probe_stage, item.mount, item.path)
+            child_name, ref_prim = _resolve_payload_target(item.path, item.prim)
+            mount_file = out_dir / f"mount_{idx}_{child_name}.usda"
+            _write_mount_layer(mount_file, mount_path, child_name, item.path, ref_prim)
+            sublayer_paths[idx] = str(mount_file)
+            working_sublayers = [str(mount_file), *working_sublayers]
+
+    root = Sdf.Layer.CreateAnonymous(".usda")
+    root.subLayerPaths = [*sublayer_paths, str(asset)]
     for info in source.pseudoRoot.ListInfoKeys():
         if not info.startswith("subLayer"):  # its own sublayers and their offsets stay the asset's
             root.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))

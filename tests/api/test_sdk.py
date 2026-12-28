@@ -1,4 +1,4 @@
-"""Contract tests for the public ``nexus_uav.sdk`` surface and ``nexus.sinks`` discovery.
+"""Contract tests for the public ``nexus_uav.sdk`` surface and ``nexus.plugins`` sink discovery.
 
 This test module imports only ``nexus_uav`` and ``nexus_uav.sdk`` (zero ``nexus_uav._src`` imports) to prove an
 external package can build and fly a custom peer end to end against the public surface alone.
@@ -23,6 +23,7 @@ _EXPECTED_SDK_EXPORTS = [
     "ContainerPeer",
     "InstanceClaim",
     "LinkFaultRelay",
+    "NexusPlugin",
     "Peer",
     "PeerPin",
     "ProcessPeer",
@@ -74,7 +75,7 @@ def test_sdk_api_reference_documents_every_export():
 
 
 def test_sink_discovery_resolves_rerun_and_supports_custom_registration(monkeypatch):
-    """``nexus.sinks`` resolves the shipped ``rerun`` sink lazily and validates custom script registrations."""
+    """``nexus.plugins`` resolves the shipped ``rerun`` sink lazily and validates custom script registrations."""
     assert "rerun" in sdk.list_sinks()
     rerun_cls = sdk.resolve_sink("rerun")
     assert rerun_cls.__name__ == "RerunRecordingSink"

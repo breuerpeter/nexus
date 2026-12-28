@@ -1,9 +1,9 @@
-"""A package's pin file for a peer it registers is a pin file the install knows, on a run that starts the peer or not.
+"""A plugin's pin for a peer it registers is a known peer pin, on a run that starts the peer or not.
 
-Each test installs a package that maps its own peer, `radio`, through a `nexus.registry` entry point, ships the
-schema plugin whose peer type names `radio`, and ships a pin file beside its catalog, then builds a run with or
-without declaring the peer. An installed entry point changes the install's table, so the build runs in a child
-process and no test mutates module state.
+Each test installs a package exporting a ``NexusPlugin`` through a ``nexus.plugins`` entry point that
+registers its own peer `radio`, ships the schema plugin whose peer type names `radio`, and declares
+pins, then builds a run with or without declaring the peer. An installed entry point changes the
+install's table, so the build runs in a child process and no test mutates module state.
 """
 
 import os
@@ -119,39 +119,47 @@ print(">", error)
 """
 
 
-def _install(site: Path, files: dict[str, str]) -> Path:
-    """Install `acme_radio` under `site`: its folder holds `files`, its peer module and its schema plugin, and its
-    `.dist-info` names its catalog in `nexus.catalog` and maps `AcmeRadioAPI` to its peer class in `nexus.registry`.
+def _install(site: Path, files: dict[str, str], *, pins: dict[str, str] | None = None) -> Path:
+    """Install `acme_radio` under `site`: its folder holds `files`, its peer module, its schema plugin,
+    and a ``plugin.py`` exporting a ``NexusPlugin`` registered in ``nexus.plugins``.
     """
     folder = site / "acme_radio"
     folder.mkdir(parents=True)
     (folder / "__init__.py").write_text("")
     (folder / "peer.py").write_text(_PEER)
+    (folder / "plugin.py").write_text(
+        "from nexus_uav import NexusPlugin\n\n"
+        "PLUGIN = NexusPlugin(\n"
+        '    name="acme_radio",\n'
+        '    catalog="nexus.catalog.yaml",\n'
+        '    peers={"AcmeRadioAPI": "acme_radio.peer:Radio"},\n'
+        f"    pins={dict(pins or {})!r},\n"
+        ")\n"
+    )
     plugin = {"plugInfo.json": _PLUG_INFO, "generatedSchema.usda": _SCHEMA}
     for filename, text in {"nexus.catalog.yaml": "vehicles: {}\nscenes: {}\n", **plugin, **files}.items():
         (folder / filename).write_text(text)
     info = site / "acme_radio-0.1.dist-info"
     info.mkdir()
     (info / "METADATA").write_text("Metadata-Version: 2.1\nName: acme_radio\nVersion: 0.1\n")
-    (info / "entry_points.txt").write_text(
-        "[nexus.catalog]\nacme_radio = acme_radio\n\n[nexus.registry]\nAcmeRadioAPI = acme_radio.peer:Radio\n"
-    )
+    (info / "entry_points.txt").write_text("[nexus.plugins]\nacme_radio = acme_radio.plugin:PLUGIN\n")
     return folder
 
 
 def _build(
     tmp_path: Path,
-    files: dict[str, str],
+    files: dict[str, str] | None = None,
     *,
+    pins: dict[str, str] | None = None,
     root_prim: str = "",
     peers: dict[str, str | None] | None = None,
     px4: bool = False,
 ) -> str:
-    """Install the package with `files` beside its catalog under `tmp_path`, build the run in a child process, and
-    return the build's message, empty when it raised none.
+    """Install the package under `tmp_path`, build the run in a child process, and return the build's
+    error message, empty when it raised none.
     """
     site = tmp_path / "site-packages"
-    _install(site, files)
+    _install(site, files or {}, pins=pins)
     env = {k: v for k, v in os.environ.items() if not (k.startswith("NEXUS_") and k.endswith("_REF"))}
     env |= {
         "PYTHONPATH": os.pathsep.join([str(site), str(ROOT)]),
@@ -167,30 +175,29 @@ def _build(
     return next(line[2:] for line in r.stdout.splitlines() if line.startswith("> "))
 
 
-def test_a_packages_pin_file_for_a_peer_it_registers_breaks_no_run_that_doesnt_declare_it(tmp_path):
-    """A package's pin file for a peer it registers breaks no run of a vehicle that doesn't declare that peer.
+def test_a_plugins_pin_for_a_peer_it_registers_breaks_no_run_that_doesnt_declare_it(tmp_path):
+    """A plugin's pin for a peer it registers breaks no run of a vehicle that doesn't declare that peer.
 
-    Given an installed package that maps a peer `radio` through a `nexus.registry` entry point and ships
-    `nexus.radio.ref` beside its catalog, when a run of a vehicle that doesn't declare `radio` builds, then it
-    builds with no error.
+    Given an installed plugin that registers peer `radio` and pins it, when a run of a vehicle that
+    doesn't declare `radio` builds, then it builds with no error.
     """
-    assert _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"}) == ""
+    assert _build(tmp_path, pins={"radio": "radio@1.2"}) == ""
 
 
 def test_a_run_imports_nothing_of_a_registered_peer_it_doesnt_start(tmp_path):
     """That run imports nothing of the registered peer it doesn't start.
 
-    Given that package, with `radio`'s class in a module that records its import, when the same run builds, then
+    Given that plugin, with `radio`'s class in a module that records its import, when the same run builds, then
     the module stays unimported.
     """
-    _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"})
+    _build(tmp_path, pins={"radio": "radio@1.2"})
 
     assert not (tmp_path / "site-packages" / "acme_radio" / "imported").exists()
 
 
 def test_a_run_imports_nothing_of_a_declared_peer_it_disables(tmp_path):
     """Disabling a declared peer with ``peers={"radio": None}`` skips importing its implementation module."""
-    error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n"}, root_prim=_RADIO_SCOPE, peers={"radio": None})
+    error = _build(tmp_path, pins={"radio": "radio@1.2"}, root_prim=_RADIO_SCOPE, peers={"radio": None})
 
     assert error == ""
     assert not (tmp_path / "site-packages" / "acme_radio" / "imported").exists()
@@ -202,8 +209,8 @@ def test_a_declared_peer_whose_nexus_peer_disagrees_with_its_class_name_fails_be
 ):
     """A declared peer whose plugin ``nexusPeer`` differs from its class ``name`` fails before any peer starts."""
     mismatched_plug = _PLUG_INFO.replace('"nexusPeer": "radio"', f'"nexusPeer": "{bad_peer}"')
-    pin_files = {f"nexus.{bad_peer}.ref": "radio@1.2\n"} if bad_peer else {}
-    error = _build(tmp_path, {"plugInfo.json": mismatched_plug, **pin_files}, root_prim=_RADIO_SCOPE, px4=True)
+    pin_map = {bad_peer: "radio@1.2"} if bad_peer else {}
+    error = _build(tmp_path, {"plugInfo.json": mismatched_plug}, pins=pin_map, root_prim=_RADIO_SCOPE, px4=True)
 
     assert error.startswith("ValueError: "), error
     assert all(s in error for s in ("AcmeRadioAPI", repr(bad_peer), "'radio'", "acme_radio")), error
@@ -217,45 +224,33 @@ def test_a_declared_peer_whose_nexus_peer_matches_its_class_name_builds_and_rece
     overrides = {
         "plugInfo.json": _PLUG_INFO.replace('"nexusPeer": "radio"', f'"nexusPeer": "{peer_name}"'),
         "peer.py": _PEER.replace('name, clock = "radio"', f'name, clock = "{peer_name}"'),
-        f"nexus.{peer_name}.ref": "radio@1.2\n",
     }
-    error = _build(tmp_path, overrides, root_prim=_RADIO_SCOPE)
+    error = _build(tmp_path, overrides, pins={peer_name: "radio@1.2"}, root_prim=_RADIO_SCOPE)
 
     assert error == ""
     assert (tmp_path / "site-packages" / "acme_radio" / "started").read_text() == "radio@1.2"
 
 
-def test_a_pin_file_that_names_no_shipped_or_registered_peer_fails_listing_the_registered_peers_pin_files(tmp_path):
-    """A pin file that names no shipped or registered peer still fails, and the message lists the registered peers'
-    pin files among those accepted.
+def test_a_pin_that_names_no_shipped_or_registered_peer_fails_listing_the_registered_peers(tmp_path):
+    """A pin that names no shipped or registered peer still fails, and the message lists the registered
+    peers among those accepted.
 
-    Given that package and a second pin file `nexus.nosuch.ref` beside its catalog, when a run builds, then it fails
-    before any peer starts naming `nexus.nosuch.ref`, `nexus.radio.ref`, `nexus.companion.ref`, `nexus.px4_sitl.ref`
-    and `nexus.xrce_agent.ref`.
+    Given that plugin pinning `radio` and `nosuch`, when a run builds, then it fails before any peer
+    starts naming `nosuch`, `radio`, `companion`, `px4_sitl` and `xrce_agent`.
     """
-    error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n", "nexus.nosuch.ref": "x\n"})
+    error = _build(tmp_path, pins={"radio": "radio@1.2", "nosuch": "x"})
 
-    named = [
-        s in error
-        for s in (
-            "nexus.nosuch.ref",
-            "nexus.radio.ref",
-            "nexus.companion.ref",
-            "nexus.px4_sitl.ref",
-            "nexus.xrce_agent.ref",
-        )
-    ]
+    named = [s in error for s in ("'nosuch'", "radio", "companion", "px4_sitl", "xrce_agent")]
     assert named == [True, True, True, True, True], error
 
 
-def test_a_pin_file_for_a_peer_only_an_unmapped_schema_names_still_fails(tmp_path):
-    """A pin file that names no shipped or registered peer still fails: a peer that a schema names, and that no
-    registry entry maps, is no registered peer.
+def test_a_pin_for_a_peer_only_an_unmapped_schema_names_still_fails(tmp_path):
+    """A pin that names no shipped or registered peer still fails: a peer that a schema names, and that no
+    plugin entry maps, is no registered peer.
 
-    Given that package, whose plugin also holds `AcmeOldRadioAPI` naming the peer `old_radio` with no registry
-    entry, and the pin file `nexus.old_radio.ref` beside its catalog, when a run builds, then it fails naming
-    `nexus.old_radio.ref`.
+    Given that plugin, whose schema plugin also holds `AcmeOldRadioAPI` naming `old_radio` with no entry
+    in `NexusPlugin.peers`, and a pin for `old_radio`, when a run builds, then it fails naming `old_radio`.
     """
-    error = _build(tmp_path, {"nexus.radio.ref": "radio@1.2\n", "nexus.old_radio.ref": "radio@0.9\n"})
+    error = _build(tmp_path, pins={"radio": "radio@1.2", "old_radio": "radio@0.9"})
 
-    assert "nexus.old_radio.ref names no peer" in error, error
+    assert "unknown peer 'old_radio'" in error, error
