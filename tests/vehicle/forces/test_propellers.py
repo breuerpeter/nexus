@@ -595,3 +595,274 @@ def test_usd_rollout_translational_lift_and_axial_inflow_and_backward_compatibil
     bad_esc = quad.author(tmp_path / "bad_esc.usda", esc={"nexus:throttleMode": "voltage_compensated"})
     with pytest.raises(ValueError, match="nexus:nominalVoltage"):
         nx.rollout_open_loop(bad_esc, init_fwd, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+
+
+@pytest.mark.gpu
+def test_cuda_translational_lift_and_axial_inflow_match_analytical_and_cpu():
+    """CUDA ``propeller_force`` and ``Propellers.add`` match analytical equations and CPU across unflipped and flipped rotors."""
+    import newton
+
+    k_tl, k_ax, k_hf, aero_h = 9.26e-4, 1.285e-3, 1.1e-3, 0.02
+    rho = 0.98
+    sigma = rho / STANDARD_AIR_DENSITY
+    cases = (
+        (OMEGA, 0.0, 0.0, 0.0),
+        (OMEGA, 12.0, -5.0, 0.0),
+        (OMEGA, 8.0, -6.0, 4.5),
+        (OMEGA, -4.0, 7.0, -3.5),
+        (OMEGA, 0.0, 0.0, 1.0e4),
+        (0.0, 10.0, -4.0, 3.0),
+    )
+    cpu_ref = [
+        _run(
+            om,
+            vx,
+            vy,
+            v_axial=vz,
+            aero_h=aero_h,
+            aero_hforce=k_hf,
+            translational_lift=k_tl,
+            axial_inflow=k_ax,
+            air_density=rho,
+        )
+        for om, vx, vy, vz in cases
+    ]
+
+    with wp.ScopedDevice("cuda:0"):
+        om_arr = wp.array([c[0] for c in cases], dtype=float)
+        v_arr = wp.array([wp.vec3(c[1], c[2], c[3]) for c in cases], dtype=wp.vec3)
+        out = wp.zeros(len(cases), dtype=wp.vec3)
+        wp.launch(
+            _prop_array, dim=len(cases), inputs=(om_arr, v_arr, KF, aero_h, k_hf, k_tl, k_ax, rho), outputs=(out,)
+        )
+        wp.synchronize()
+        gpu_vals = out.numpy()
+
+        for idx, (om, vx, vy, vz) in enumerate(cases):
+            v_hor = math.hypot(vx, vy)
+            exp_t = max(
+                sigma * (KF * om * om + k_tl * abs(om) * v_hor - k_ax * abs(om) * vz - aero_h * (vx * vx + vy * vy)),
+                0.0,
+            )
+            exp_hx = -sigma * k_hf * abs(om) * vx
+            exp_hy = -sigma * k_hf * abs(om) * vy
+            np.testing.assert_allclose(gpu_vals[idx], [exp_hx, exp_hy, exp_t], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(gpu_vals[idx], cpu_ref[idx], rtol=1e-5, atol=1e-5)
+
+        # Articulated unflipped and flipped rotors on CUDA match analytical thrust, H-force, and reaction torque.
+        q_frd = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi)
+        q_flipped = wp.quat_identity()
+        builder = newton.ModelBuilder()
+        base = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=2.0, inertia=wp.mat33(np.eye(3) * 0.02)
+        )
+        r0 = builder.add_link(
+            xform=wp.transform(wp.vec3(0.2, 0.2, 2.0), q_frd), mass=0.02, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        r1 = builder.add_link(
+            xform=wp.transform(wp.vec3(-0.2, 0.2, 2.0), q_flipped), mass=0.02, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        free = builder.add_joint_free(base)
+        j0 = builder.add_joint_revolute(base, r0, axis=(0.0, 0.0, 1.0))
+        j1 = builder.add_joint_revolute(base, r1, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([free, j0, j1])
+        model = builder.finalize()
+
+        starts = model.joint_qd_start.numpy()
+        dofs = [int(starts[j0]), int(starts[j1])]
+        cd = 0.03
+        omega = 240.0
+        props = Propellers(
+            rotor_vel_dofs=wp.array([dofs], dtype=wp.int32),
+            rotor_bodies=wp.array([[r0, r1]], dtype=wp.int32),
+            rotor_bases=wp.array([[base, base]], dtype=wp.int32),
+            ct=[CT, CT],
+            cd=[cd, cd],
+            aero_h=[0.0, 0.0],
+            aero_hforce=[k_hf, k_hf],
+            translational_lift=[k_tl, k_tl],
+            axial_inflow=[k_ax, k_ax],
+            air_density=rho,
+        )
+        for v_world in ((10.0, -4.0, 5.0), (10.0, -4.0, -5.0)):
+            state = model.state()
+            bq = np.array(
+                [
+                    [0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+                    [0.2, 0.2, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+                    [-0.2, 0.2, 2.0, q_flipped[0], q_flipped[1], q_flipped[2], q_flipped[3]],
+                ],
+                dtype=np.float32,
+            )
+            bqd = np.tile(np.array([*v_world, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1))
+            jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+            jqd[dofs] = omega
+            state.body_q.assign(bq)
+            state.body_qd.assign(bqd)
+            state.joint_qd.assign(jqd)
+            state.clear_forces()
+
+            props.add(state)
+            wp.synchronize()
+            bf = state.body_f.numpy()
+
+            v_hor = math.hypot(v_world[0], v_world[1])
+            exp_t = sigma * (KF * omega * omega + k_tl * omega * v_hor - k_ax * omega * v_world[2])
+            exp_fx = -sigma * k_hf * omega * v_world[0]
+            exp_fy = -sigma * k_hf * omega * v_world[1]
+            np.testing.assert_allclose(bf[r0, :3], [exp_fx, exp_fy, exp_t], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(bf[r1, :3], [exp_fx, exp_fy, exp_t], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(bf[r0, 3:], [0.0, 0.0, cd * exp_t], rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(bf[r1, 3:], [0.0, 0.0, -cd * exp_t], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.gpu
+def test_cuda_propeller_tape_gradients_match_central_finite_differences():
+    """CUDA ``wp.Tape`` gradients for ``propeller_force`` and ``Propellers.add`` match finite differences and stay finite at zero horizontal speed."""
+    import newton
+
+    aero_h, aero_hforce, k_tl, k_ax, rho = 0.02, 1.1e-3, 9.26e-4, 1.285e-3, 1.05
+    sigma = rho / STANDARD_AIR_DENSITY
+
+    with wp.ScopedDevice("cuda:0"):
+
+        def _eval_loss(omega_val: float, vel_val: tuple[float, float, float]) -> float:
+            om_a = wp.array([omega_val], dtype=float)
+            v_a = wp.array([wp.vec3(*vel_val)], dtype=wp.vec3)
+            out = wp.zeros(1, dtype=wp.vec3)
+            loss = wp.zeros(1, dtype=float)
+            wp.launch(_prop_array, dim=1, inputs=(om_a, v_a, KF, aero_h, aero_hforce, k_tl, k_ax, rho), outputs=(out,))
+            wp.launch(_weighted_vec3_loss, dim=1, inputs=(out,), outputs=(loss,))
+            wp.synchronize()
+            return float(loss.numpy()[0])
+
+        for omega_val, vel_val in ((250.0, (9.0, -6.0, 3.5)), (220.0, (-4.0, 7.0, -2.5))):
+            om_a = wp.array([omega_val], dtype=float, requires_grad=True)
+            v_a = wp.array([wp.vec3(*vel_val)], dtype=wp.vec3, requires_grad=True)
+            out = wp.zeros(1, dtype=wp.vec3, requires_grad=True)
+            loss = wp.zeros(1, dtype=float, requires_grad=True)
+            tape = wp.Tape()
+            with tape:
+                wp.launch(
+                    _prop_array, dim=1, inputs=(om_a, v_a, KF, aero_h, aero_hforce, k_tl, k_ax, rho), outputs=(out,)
+                )
+                wp.launch(_weighted_vec3_loss, dim=1, inputs=(out,), outputs=(loss,))
+            tape.backward(loss=loss)
+            wp.synchronize()
+            grad_om = float(om_a.grad.numpy()[0])
+            grad_v = v_a.grad.numpy()[0]
+
+            h_om = 5.0e-2
+            fd_om = (_eval_loss(omega_val + h_om, vel_val) - _eval_loss(omega_val - h_om, vel_val)) / (2.0 * h_om)
+            assert math.isclose(grad_om, fd_om, rel_tol=2e-3, abs_tol=1e-4)
+
+            h_v = 2.0e-2
+            for axis in range(3):
+                vp, vm = list(vel_val), list(vel_val)
+                vp[axis] += h_v
+                vm[axis] -= h_v
+                fd_v = (_eval_loss(omega_val, tuple(vp)) - _eval_loss(omega_val, tuple(vm))) / (2.0 * h_v)
+                assert math.isclose(float(grad_v[axis]), fd_v, rel_tol=2e-3, abs_tol=1e-4)
+
+        for omega_val, vel_val in (
+            (250.0, (0.0, 0.0, 2.0)),
+            (250.0, (0.0, 0.0, 0.0)),
+            (250.0, (1.0e-7, 0.0, 0.0)),
+            (0.0, (0.0, 0.0, 0.0)),
+        ):
+            om_a = wp.array([omega_val], dtype=float, requires_grad=True)
+            v_a = wp.array([wp.vec3(*vel_val)], dtype=wp.vec3, requires_grad=True)
+            out = wp.zeros(1, dtype=wp.vec3, requires_grad=True)
+            loss = wp.zeros(1, dtype=float, requires_grad=True)
+            tape = wp.Tape()
+            with tape:
+                wp.launch(
+                    _prop_array, dim=1, inputs=(om_a, v_a, KF, aero_h, aero_hforce, k_tl, k_ax, rho), outputs=(out,)
+                )
+                wp.launch(_weighted_vec3_loss, dim=1, inputs=(out,), outputs=(loss,))
+            tape.backward(loss=loss)
+            wp.synchronize()
+            grad_om = float(om_a.grad.numpy()[0])
+            grad_v = v_a.grad.numpy()[0]
+            assert math.isfinite(grad_om) and np.all(np.isfinite(grad_v))
+            if omega_val > 0.0 and vel_val[0] == 0.0 and vel_val[1] == 0.0:
+                expected_dv = [
+                    1.3 * (-sigma * aero_hforce * omega_val),
+                    -0.7 * (-sigma * aero_hforce * omega_val),
+                    2.1 * (-sigma * k_ax * omega_val),
+                ]
+                np.testing.assert_allclose(grad_v, expected_dv, rtol=1e-5, atol=1e-5)
+
+        # Full Propellers.add kernel wp.Tape check on CUDA (interior point and zero horizontal velocity).
+        builder = newton.ModelBuilder()
+        q_frd = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi)
+        base = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)
+        )
+        rotor = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=0.01, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        free = builder.add_joint_free(base)
+        spin = builder.add_joint_revolute(base, rotor, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([free, spin])
+        model = builder.finalize(requires_grad=True)
+
+        dof = int(model.joint_qd_start.numpy()[spin])
+        props = Propellers(
+            rotor_vel_dofs=wp.array([[dof]], dtype=wp.int32),
+            rotor_bodies=wp.array([[rotor]], dtype=wp.int32),
+            rotor_bases=wp.array([[base]], dtype=wp.int32),
+            ct=[CT],
+            cd=[0.04],
+            aero_h=[0.01],
+            aero_hforce=[1.0e-3],
+            translational_lift=[9.0e-4],
+            axial_inflow=[1.3e-3],
+            air_density=1.1,
+        )
+        bodies_1d = wp.array([rotor], dtype=wp.int32)
+
+        def _run_kernel(omega_val: float, v_world: tuple[float, float, float], record: bool):
+            state = model.state(requires_grad=record)
+            bq = np.tile(np.array([0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]], dtype=np.float32), (2, 1))
+            bqd = np.zeros((2, 6), dtype=np.float32)
+            bqd[rotor, :3] = v_world
+            jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+            jqd[dof] = omega_val
+            state.body_q.assign(bq)
+            state.body_qd.assign(bqd)
+            state.joint_qd.assign(jqd)
+            state.clear_forces()
+            loss = wp.zeros(1, dtype=float, requires_grad=record)
+            if not record:
+                props.add(state)
+                wp.launch(_rotor_wrench_loss, dim=1, inputs=(state.body_f, bodies_1d), outputs=(loss,))
+                wp.synchronize()
+                return float(loss.numpy()[0]), None, None
+            tape = wp.Tape()
+            with tape:
+                props.add(state)
+                wp.launch(_rotor_wrench_loss, dim=1, inputs=(state.body_f, bodies_1d), outputs=(loss,))
+            tape.backward(loss=loss)
+            wp.synchronize()
+            return (
+                float(loss.numpy()[0]),
+                float(state.joint_qd.grad.numpy()[dof]),
+                state.body_qd.grad.numpy()[rotor, :3].copy(),
+            )
+
+        om0, v0 = 240.0, (8.0, -5.0, 3.0)
+        _, grad_om, grad_v = _run_kernel(om0, v0, record=True)
+        h_om = 5.0e-2
+        fd_om = (_run_kernel(om0 + h_om, v0, False)[0] - _run_kernel(om0 - h_om, v0, False)[0]) / (2.0 * h_om)
+        assert math.isclose(grad_om, fd_om, rel_tol=2e-3, abs_tol=1e-4)
+        h_v = 2.0e-2
+        for axis in range(3):
+            vp, vm = list(v0), list(v0)
+            vp[axis] += h_v
+            vm[axis] -= h_v
+            fd_v = (_run_kernel(om0, tuple(vp), False)[0] - _run_kernel(om0, tuple(vm), False)[0]) / (2.0 * h_v)
+            assert math.isclose(float(grad_v[axis]), fd_v, rel_tol=2e-3, abs_tol=1e-4)
+
+        _, grad_om_zero, grad_v_zero = _run_kernel(om0, (0.0, 0.0, 2.0), record=True)
+        assert math.isfinite(grad_om_zero) and np.all(np.isfinite(grad_v_zero))

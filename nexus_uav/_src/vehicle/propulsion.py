@@ -370,10 +370,13 @@ class RotorPropulsion(Component):
         self.rotor_bases: np.ndarray = bases
         self.bases: wp.array = wp.array(bases[:, 0], dtype=wp.int32, device=device)
 
-        self.kf: np.ndarray = np.array([r.propeller["ct"] for r in declared], dtype=np.float64) * RPM_PER_RADS**2
+        sigma = self.air_density / STANDARD_AIR_DENSITY
+        self.kf: np.ndarray = (
+            np.array([r.propeller["ct"] for r in declared], dtype=np.float64) * RPM_PER_RADS**2 * sigma
+        )
         self.cd: np.ndarray = np.array([r.propeller["cd"] for r in declared], dtype=np.float64)
-        self.rpm_max: np.ndarray = rotor_speeds(declared)
-        self.command_lines: np.ndarray = command_lines(declared)
+        self.rpm_max: np.ndarray = rotor_speeds(declared, air_density=self.air_density)
+        self.command_lines: np.ndarray = command_lines(declared, air_density=self.air_density)
 
         shape = (self.num_envs, self.num_rotors)
         self.thrust_scale, self.drag_scale, self.torque_scale = (

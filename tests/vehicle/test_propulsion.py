@@ -771,6 +771,56 @@ def test_rotor_propulsion_rejects_multi_controller_rotors(tmp_path) -> None:
     assert all(token in str(exc_dup.value) for token in (r0.body, r1.body, "channel 0", left))
 
 
+@pytest.mark.usefixtures("warp_cpu")
+def test_rotor_propulsion_density_adjusted_rpm_max_and_command_lines_match_equilibrium(tmp_path) -> None:
+    """At non-standard air density, ``rpm_max``, ``command_lines``, and ``kf`` match simulated steady state."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, STANDARD_AIR_DENSITY, command_lines, rotor_speeds
+    from tests.vehicle import quad
+
+    usd = quad.author(tmp_path / "quad_alt_rho.usda")
+    declared = rotors(usd)
+    rho = 0.98  # high-altitude air density [kg/m^3], sigma = 0.8
+
+    def _run_steady(u_cmd: float) -> tuple[nx.RotorPropulsion, float, float]:
+        phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(usd)}), cfg=_cfg())
+        prop = nx.RotorPropulsion(phys.model, usd, air_density=rho)
+        cmds = wp.array(np.full((1, 4), u_cmd, dtype=np.float32), dtype=float)
+        for _ in range(150):
+            phys.clear_forces(phys.state0)
+            prop.step(phys.state0, phys.control, cmds, 0.004, zero_joint_f=True)
+            phys.step(phys.state0, 0.004)
+        # Compute propeller wrench at settled speed to check static thrust against prop.kf * omega^2.
+        phys.clear_forces(phys.state0)
+        prop.step(phys.state0, phys.control, cmds, 0.004, zero_joint_f=True)
+        omega_ss = float(phys.state0.joint_qd.numpy()[prop.rotor_dofs[0, 0]])
+        thrust_ss = float(np.linalg.norm(phys.state0.body_f.numpy()[prop.rotor_bodies[0, 0], :3]))
+        return prop, omega_ss, thrust_ss
+
+    prop_full, omega_full, thrust_full = _run_steady(1.0)
+    sea_rpm_max = rotor_speeds(declared)
+    # Lower air density reduces propeller drag torque, raising steady-state full-command speed over sea level.
+    assert np.all(prop_full.rpm_max > sea_rpm_max + 20.0)
+    np.testing.assert_allclose(prop_full.rpm_max, rotor_speeds(declared, air_density=rho), rtol=1e-6)
+    np.testing.assert_allclose(prop_full.command_lines, command_lines(declared, air_density=rho), rtol=1e-6)
+    assert omega_full * RPM_PER_RADS == pytest.approx(float(prop_full.rpm_max[0]), rel=3e-3)
+    assert thrust_full == pytest.approx(float(prop_full.kf[0]) * omega_full * omega_full, rel=1e-4)
+
+    # Interior command u = 0.6: density-adjusted command_lines inverts simulated equilibrium speed back to u = 0.6.
+    u_mid = 0.6
+    prop_mid, omega_mid, thrust_mid = _run_steady(u_mid)
+    a, b, c = prop_mid.command_lines[0]
+    u_recovered = a * omega_mid + b * omega_mid * omega_mid - c
+    assert u_recovered == pytest.approx(u_mid, abs=1e-3)
+    assert thrust_mid == pytest.approx(float(prop_mid.kf[0]) * omega_mid * omega_mid, rel=1e-4)
+    # Sea-level command_lines over-predicts the command required at lower air density.
+    a0, b0, c0 = command_lines(declared)[0]
+    u_sea = a0 * omega_mid + b0 * omega_mid * omega_mid - c0
+    assert u_sea - u_mid > 4.0e-3 and abs(u_recovered - u_mid) < 0.25 * abs(u_sea - u_mid)
+    assert rho < STANDARD_AIR_DENSITY
+
+
 @pytest.mark.gpu
 def test_rotor_propulsion_aero_and_voltage_compensated_esc_capture_in_cuda_graph(tmp_path) -> None:
     """``RotorPropulsion`` with translational lift, axial inflow, and voltage-compensated ESC captures cleanly on CUDA."""
