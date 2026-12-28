@@ -6,6 +6,7 @@ frame against North, East, Down, with x along the view, y right and z down, so a
 """
 
 import math
+import struct
 
 import newton
 import numpy as np
@@ -31,19 +32,39 @@ INFORMATION, ATTITUDE = 283, 30  # message ids
 ACCEPTED, UNSUPPORTED = 0, 3  # MAV_RESULT
 
 
-def _pack(message) -> bytes:
-    """`message` as a datagram from the manager, the autopilot of system 3."""
-    return message.pack(mavlink.MAVLink(None, srcSystem=SYSTEM, srcComponent=1))
+def _pack(message, *, system: int = SYSTEM) -> bytes:
+    """`message` as a datagram from the manager, the autopilot of `system` (system 3 by default)."""
+    return message.pack(mavlink.MAVLink(None, srcSystem=system, srcComponent=1))
 
 
-def _set_attitude(q, rate, flags: int, component: int = GIMBAL) -> bytes:
-    """A `GIMBAL_DEVICE_SET_ATTITUDE` for `component`: `q` as `(w, x, y, z)`, `rate` [rad/s] and `flags`."""
-    return _pack(mavlink.MAVLink_gimbal_device_set_attitude_message(SYSTEM, component, flags, list(q), *rate))
+def _set_attitude(q, rate, flags: int, component: int = GIMBAL, *, system: int = SYSTEM, target: int = SYSTEM) -> bytes:
+    """A `GIMBAL_DEVICE_SET_ATTITUDE` for `target` and `component`: `q` as `(w, x, y, z)`, `rate` [rad/s] and
+    `flags`.
+    """
+    return _pack(
+        mavlink.MAVLink_gimbal_device_set_attitude_message(target, component, flags, list(q), *rate), system=system
+    )
 
 
-def _command(command: int, param1: float = 0.0, component: int = GIMBAL) -> bytes:
-    """A `COMMAND_LONG` for `component` of every system."""
-    return _pack(mavlink.MAVLink_command_long_message(0, component, command, 0, param1, 0, 0, 0, 0, 0, 0))
+def _command(
+    command: int, param1: float = 0.0, component: int = GIMBAL, *, system: int = SYSTEM, target: int = 0
+) -> bytes:
+    """A `COMMAND_LONG` for `target` and `component`."""
+    return _pack(
+        mavlink.MAVLink_command_long_message(target, component, command, 0, param1, 0, 0, 0, 0, 0, 0), system=system
+    )
+
+
+def _unknown_frame(msgid: int = 411, *, system: int = 1) -> bytes:
+    """One MAVLink v2 frame for a message id outside the `common` dialect, which pymavlink decodes as an unknown
+    message with source system 0.
+    """
+    payload = struct.pack("<HB", 0, 0)
+    header = struct.pack(
+        "<BBBBBBBBBB", 0xFD, len(payload), 0, 0, 0, system, 1, msgid & 0xFF, (msgid >> 8) & 0xFF, (msgid >> 16) & 0xFF
+    )
+    crc = mavlink.x25crc(header[1:] + payload)
+    return header + payload + struct.pack("<H", crc.crc)
 
 
 def _decode(datagrams) -> list:
@@ -297,3 +318,93 @@ def test_the_status_carries_the_cameras_attitude_its_rate_and_the_locks_in_force
     numbers = [0.68301, 0.18301, -0.18301, 0.68301, 0.0, 0.1, 0.0, NAN]
     locks = ROLL_LOCK | PITCH_LOCK | IN_EARTH | ACCEPTS_EARTH
     np.testing.assert_equal(seen, [(1500, numbers, locks | YAW_LOCK, 0), (1500, numbers, locks, 0)])
+
+
+def test_an_unknown_message_does_not_latch_system_zero_or_drop_later_setpoints():
+    """An unknown dialect message arriving first doesn't latch system 0: a later message from system 1 latches
+    system 1, tags outgoing messages with system 1, and delivers setpoints and replies addressed to system 1.
+
+    Given an unknown MAVLink v2 frame for message 411 arriving before a `HEARTBEAT`, a
+    `GIMBAL_DEVICE_SET_ATTITUDE` and a `GIMBAL_DEVICE_INFORMATION` request from system 1 targeting system 1,
+    component 154, when the device handles each, then the unknown frame leaves `system` and `manager` unset, the
+    heartbeat latches system 1, outgoing heartbeats, statuses and replies carry source system 1, and the setpoint
+    reaches the law; the same holds when the unknown frame and the setpoint share one datagram.
+    """
+    sender = ("127.0.0.1", 50001)
+    unknown = _unknown_frame(411, system=1)
+    beat = _pack(
+        mavlink.MAVLink_heartbeat_message(mavlink.MAV_TYPE_QUADROTOR, mavlink.MAV_AUTOPILOT_PX4, 0, 0, 0, 3), system=1
+    )
+    set_attitude = _set_attitude(DOWN_30_WXYZ, RATE, YAW_LOCK | IN_EARTH, system=1, target=1)
+    info_request = _command(REQUEST_MESSAGE, INFORMATION, system=1, target=1)
+
+    device = GimbalDevice()
+    ignored = device.handle(unknown, sender=sender)
+    after_unknown = (device.system, device.manager)
+
+    device.handle(beat, sender=sender)
+    after_beat = (device.system, device.manager)
+    emitted = _decode([device.heartbeat(), device.status(1000, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0))])
+    emitted_sources = [(m.get_type(), m.get_srcSystem(), m.get_srcComponent()) for m in emitted]
+
+    setpoints, _ = device.handle(set_attitude, sender=sender)
+    _, replies = device.handle(info_request, time_ms=1000, sender=sender)
+    reply_sources = [(m.get_type(), m.get_srcSystem(), m.get_srcComponent()) for m in _decode(replies)]
+
+    combined = GimbalDevice()
+    combined_setpoints, _ = combined.handle(unknown + set_attitude, sender=sender)
+
+    assert (ignored, after_unknown, after_beat, emitted_sources, reply_sources) == (
+        ([], []),
+        (None, None),
+        (1, sender),
+        [("HEARTBEAT", 1, GIMBAL), ("GIMBAL_DEVICE_ATTITUDE_STATUS", 1, GIMBAL)],
+        [("COMMAND_ACK", 1, GIMBAL), ("GIMBAL_DEVICE_INFORMATION", 1, GIMBAL)],
+    )
+    assert (combined.system, combined.manager) == (1, sender)
+    np.testing.assert_allclose(
+        [_row(_only(setpoints)), _row(_only(combined_setpoints))],
+        [[*DOWN_30, *RATE, 1.0], [*DOWN_30, *RATE, 1.0]],
+        atol=1e-6,
+    )
+
+
+def test_a_message_from_system_zero_does_not_latch_reply_or_move_the_manager():
+    """A known message carrying source system 0 neither latches the system, nor emits a reply or setpoint, nor
+    moves the manager's address.
+
+    Given a fresh device receiving a `HEARTBEAT`, a broadcast `GIMBAL_DEVICE_SET_ATTITUDE` and a broadcast
+    `GIMBAL_DEVICE_INFORMATION` request from source system 0, when the device handles each, then every call gives
+    no setpoint and no reply and leaves `system` and `manager` unset; a later setpoint from system 1 latches
+    system 1 and its sender; and later unknown or source-system-0 frames from a second address keep the first
+    manager address.
+    """
+    first, second = ("127.0.0.1", 50001), ("127.0.0.1", 50002)
+    beat_zero = _pack(
+        mavlink.MAVLink_heartbeat_message(mavlink.MAV_TYPE_QUADROTOR, mavlink.MAV_AUTOPILOT_PX4, 0, 0, 0, 3), system=0
+    )
+    set_zero = _set_attitude(DOWN_30_WXYZ, RATE, YAW_LOCK | IN_EARTH, system=0, target=0)
+    info_zero = _command(REQUEST_MESSAGE, INFORMATION, system=0, target=0)
+    set_one = _set_attitude(DOWN_30_WXYZ, RATE, YAW_LOCK | IN_EARTH, system=1, target=1)
+
+    device = GimbalDevice()
+    outcomes_zero = [device.handle(datagram, sender=first) for datagram in (beat_zero, set_zero, info_zero)]
+    before_valid = (device.system, device.manager)
+
+    setpoints, _ = device.handle(set_one, sender=first)
+    after_valid = (device.system, device.manager)
+
+    after_stray_outcomes = [
+        device.handle(_unknown_frame(411, system=1), sender=second),
+        device.handle(beat_zero, sender=second),
+    ]
+    after_stray = (device.system, device.manager)
+
+    assert (outcomes_zero, before_valid, after_valid, after_stray_outcomes, after_stray) == (
+        [([], [])] * 3,
+        (None, None),
+        (1, first),
+        [([], [])] * 2,
+        (1, first),
+    )
+    np.testing.assert_allclose(_row(_only(setpoints)), [*DOWN_30, *RATE, 1.0], atol=1e-6)
