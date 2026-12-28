@@ -4,9 +4,11 @@ description: "Every term the framework's code and docs use, each defined once, i
 
 # Concepts
 
-This page defines each term the design pages use, once. The other pages link here instead of
-defining a term again. A change that adds, renames or removes a concept updates this page in the
-same pull request, and a rule in the `Project` Vale style flags each word a change retires.
+This page defines the live system contracts and code-level terms the design pages use, once. For
+pure domain vocabulary independent of implementation details, see [Glossary](glossary.md). The other
+design pages link here instead of defining a contract term again. A change that adds, renames, or
+removes a live concept updates this page in the same pull request, and a rule in the `Project` Vale
+style flags each word a change retires.
 
 ## A run
 

@@ -2,7 +2,7 @@
 
 Open source, pluggable aerial robotics and flight-stack simulation built on Newton, Warp, and OpenUSD.
 Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing package boundaries, schemas, or core protocols.
-Canonical domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md), settled decision records live under [`docs/adr/`](docs/adr/), and current contracts live under [`docs/design/`](docs/design/).
+Pure domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md), settled decision records live under [`docs/adr/`](docs/adr/), and live system contracts live under [`docs/design/`](docs/design/) starting with [concepts.md](docs/design/concepts.md).
 
 ## Non-goals and anti-drift rules
 
