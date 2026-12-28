@@ -1,11 +1,12 @@
 """Unified batched multirotor propulsion over ``(num_envs, num_rotors)`` tensors.
 
-:class:`RotorPropulsion` composes the core Electronic Speed Controller (ESC), motor, and propeller
-Warp kernels (:class:`~nexus_uav._src.vehicle.commands.Escs`,
-:class:`~nexus_uav._src.vehicle.actuators.Motors`, and
-:class:`~nexus_uav._src.vehicle.forces.Propellers`) into one batched component for arbitrary batch
+:class:`RotorPropulsion` composes the core Electronic Speed Controller (ESC), motor, propeller, and
+optional airframe drag Warp kernels (:class:`~nexus_uav._src.vehicle.commands.Escs`,
+:class:`~nexus_uav._src.vehicle.actuators.Motors`,
+:class:`~nexus_uav._src.vehicle.forces.Propellers`, and
+:class:`~nexus_uav._src.vehicle.forces.AirframeDrag`) into one batched component for arbitrary batch
 sizes ``num_envs >= 1``. Single-vehicle runs and parallel reinforcement learning environments run
-the same Warp kernels over ``(N, K)`` arrays with no duplicate propulsion math.
+the same Warp kernels over ``(N, K)`` arrays with no duplicate propulsion or aerodynamic math.
 """
 
 from __future__ import annotations
@@ -19,13 +20,14 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal, as_env_ids
 from nexus_uav._src.usd.reader import read_stage
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.actuators.motor import check_constants
 from nexus_uav._src.vehicle.commands import Escs
-from nexus_uav._src.vehicle.forces import Propellers
+from nexus_uav._src.vehicle.forces import AirframeDrag, Propellers
 from nexus_uav._src.vehicle.rotors import (
     RPM_PER_RADS,
     Rotor,
@@ -137,13 +139,107 @@ def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.ar
     return wp.array(f32_host[:, None] if f32_host.ndim == 1 else f32_host, dtype=float, device=target), None
 
 
+def _articulation_neighbors(model: Any) -> dict[int, list[int]]:
+    """Build an undirected body adjacency map from ``model`` joints for articulation scoping."""
+    j_parent_arr = getattr(model, "joint_parent", None)
+    j_child_arr = getattr(model, "joint_child", None)
+    if j_parent_arr is None or j_child_arr is None:
+        return {}
+    neighbors: dict[int, list[int]] = {}
+    for p, c in zip(j_parent_arr.numpy().tolist(), j_child_arr.numpy().tolist(), strict=True):
+        if p >= 0 and c >= 0:
+            neighbors.setdefault(p, []).append(c)
+            neighbors.setdefault(c, []).append(p)
+    return neighbors
+
+
+def _articulation_bodies(base_idx: int, neighbors: dict[int, list[int]]) -> set[int]:
+    """Return every rigid body index connected to ``base_idx`` in the joint graph."""
+    seen = {base_idx}
+    stack = [base_idx]
+    while stack:
+        node = stack.pop()
+        for nxt in neighbors.get(node, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def _resolve_drag_bodies(
+    model: Any,
+    prim: str,
+    base_path: str,
+    base_indices: np.ndarray,
+) -> np.ndarray | None:
+    """Resolve a ``NexusDragAPI`` prim against the vehicle copies already identified by ``vehicle_rotors``.
+
+    Returns per-environment rigid body indices for any declaring prim under the same vehicle root
+    as ``base_path`` (supporting exact paths, repeated exact labels in one builder, prefixed clones
+    such as ``/World/astro_max_0``, and root-replaced mounts such as ``/World/envs/env_0/Robot``
+    while never binding unrelated scene bodies). Matches sibling bodies within each copy's
+    articulation first, falling back to a unique world-scoped label match only for detached bodies.
+    Returns ``None`` to fall back to label matching when ``prim`` sits outside that root.
+    """
+    if prim == base_path:
+        return np.asarray(base_indices, dtype=np.int32)
+    base_parts = tuple(p for p in base_path.split("/") if p)
+    prim_parts = tuple(p for p in prim.split("/") if p)
+    if not base_parts or not prim_parts or prim_parts[0] != base_parts[0]:
+        return None
+    base_tail, prim_tail = base_parts[1:], prim_parts[1:]
+    labels = [str(label) for label in model.body_label]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    use_worlds = body_worlds is not None and world_count > 1
+    neighbors = _articulation_neighbors(model)
+
+    by_key: dict[tuple[int, str], list[int]] = {}
+    for idx, label in enumerate(labels):
+        world = int(body_worlds[idx]) if use_worlds else 0
+        if use_worlds and world < 0:
+            continue
+        by_key.setdefault((world, label), []).append(idx)
+
+    resolved: list[int] = []
+    for base_idx in (int(b) for b in base_indices):
+        b_parts = tuple(p for p in labels[base_idx].split("/") if p)
+        if base_tail and (len(b_parts) <= len(base_tail) or b_parts[-len(base_tail) :] != base_tail):
+            return None
+        copy_root = b_parts[: -len(base_tail)] if base_tail else b_parts
+        expected = "/" + "/".join((*copy_root, *prim_tail))
+        art_hits = [idx for idx in _articulation_bodies(base_idx, neighbors) if labels[idx] == expected]
+        if len(art_hits) == 1:
+            resolved.append(art_hits[0])
+            continue
+        if len(art_hits) > 1:
+            raise ValueError(
+                f"{prim}: expected 1 matching rigid body at {expected!r} in articulation of "
+                f"{labels[base_idx]!r}, found {len(art_hits)}"
+            )
+        world = int(body_worlds[base_idx]) if use_worlds else 0
+        hits = by_key.get((world, expected), [])
+        if len(hits) != 1:
+            raise ValueError(
+                f"{prim}: expected 1 matching rigid body at {expected!r} for vehicle copy "
+                f"{labels[base_idx]!r}, found {len(hits)}"
+            )
+        resolved.append(hits[0])
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"{prim}: resolved duplicate rigid body indices {resolved}")
+    return np.asarray(resolved, dtype=np.int32)
+
+
 class RotorPropulsion(Component):
-    """Batched rotor propulsion executing ESC, motor, and propeller Warp kernels over ``(N, K)`` tensors.
+    """Batched rotor propulsion executing ESC, motor, propeller, and declared airframe drag Warp kernels.
 
     Reads the vehicle's declared rotors from a Universal Scene Description (USD) file, open stage,
-    or :class:`~nexus_uav._src.vehicle.rotors.Rotor` sequence, matches all ``N`` environment copies
-    in ``model``, and drives every copy's ``K`` rotors through the core ``Escs``, ``Motors``, and
-    ``Propellers`` kernels.
+    parsed stage data, or :class:`~nexus_uav._src.vehicle.rotors.Rotor` sequence, matches all ``N``
+    environment copies in ``model``, and drives every copy's ``K`` rotors through the core
+    ``Escs``, ``Motors``, and ``Propellers`` kernels. When ``source`` is a USD file, open stage, or
+    parsed stage data, any declared ``NexusDragAPI`` elements also build into ``self.drags`` and
+    run through ``AirframeDrag``; a ``Rotor`` sequence carries rotor data only and builds no
+    airframe drag.
 
     Supports both:
 
@@ -153,17 +249,20 @@ class RotorPropulsion(Component):
 
     Args:
         model: Finalized Newton model containing ``N >= 1`` copies of the vehicle.
-        source: Vehicle USD path, open ``pxr.Usd.Stage``, parsed stage data, or sequence of
-            declared :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects for one controller.
+        source: Vehicle USD path, open ``pxr.Usd.Stage``, parsed stage data (builds declared
+            ``NexusDragAPI`` airframe drag alongside rotors), or sequence of declared
+            :class:`~nexus_uav._src.vehicle.rotors.Rotor` objects for one controller (rotors only,
+            no automatic drag).
         requires_grad: Enable gradient buffers on the underlying Newton motor actuators and
             propulsion scratch arrays. Each instance owns single-step buffers, so multi-step
             ``wp.Tape`` differentiation allocates one ``RotorPropulsion`` per recorded step.
 
     Raises:
-        ValueError: The model doesn't hold every declared rotor joint the same positive number of
-            times, rotors of one copy don't share an airframe parent, rotors read controls from two
-            or more controllers, channels duplicate, constants aren't positive, or ``source``
-            declares no rotors.
+        ValueError: The model doesn't hold every declared rotor joint or drag body the same
+            positive number of times, rotors of one copy don't share an airframe parent, rotors
+            read controls from two or more controllers, channels duplicate, constants aren't
+            valid, a ``NexusDragAPI`` prim isn't an enabled rigid body, or ``source`` declares
+            no rotors.
     """
 
     name = "propulsion"
@@ -175,6 +274,8 @@ class RotorPropulsion(Component):
         *,
         requires_grad: bool = False,
     ) -> None:
+        stage_data = None
+        drag_decls: list[tuple[str, dict[str, Any]]] = []
         if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
             if not source or not all(isinstance(r, Rotor) for r in source):
                 raise ValueError("RotorPropulsion requires a non-empty sequence of Rotor objects")
@@ -185,26 +286,23 @@ class RotorPropulsion(Component):
             )
         else:
             stage_src = source.stage_source() if callable(getattr(source, "stage_source", None)) else source
-            data = read_stage(stage_src)
-            batteries = [prim for prim, schema, _ in data.declarations if schema == "NexusBatteryAPI"]
+            stage_data = read_stage(stage_src)
+            batteries = [prim for prim, schema, _ in stage_data.declarations if schema == "NexusBatteryAPI"]
             if batteries:
                 raise ValueError(
                     f"{batteries[0]}: RotorPropulsion does not support NexusBatteryAPI ({batteries}); "
                     "use per-rotor Esc and Battery components"
                 )
-            drags = [prim for prim, schema, _ in data.declarations if schema == "NexusDragAPI"]
-            if drags:
-                raise ValueError(
-                    f"{drags[0]}: RotorPropulsion does not support NexusDragAPI ({drags}); "
-                    "use Sim or compose AirframeDrag separately"
-                )
+            drag_decls = [
+                (prim, kwargs) for prim, schema, kwargs in stage_data.declarations if schema == "NexusDragAPI"
+            ]
             declared = tuple(
                 single_controller_rotors(
-                    data, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
+                    stage_data, consumer="RotorPropulsion", remedy="use per-rotor Esc and Motor components"
                 )
             )
             for r in declared:
-                voltage_targets = data.connections.get(r.body, {}).get("voltage", ())
+                voltage_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
                 if any(target != r.body for target in voltage_targets):
                     raise ValueError(
                         f"{r.body}: RotorPropulsion does not support cross-wired nexus:inputs:voltage "
@@ -286,6 +384,20 @@ class RotorPropulsion(Component):
             thrust_scale=self.thrust_scale,
             drag_scale=self.drag_scale,
         )
+        drags: list[AirframeDrag] = []
+        if drag_decls:
+            assert stage_data is not None
+            base_ctx = BuildContext(stage=stage_data.stage, model=model, num_envs=self.num_envs)
+            for prim, kwargs in drag_decls:
+                ctx = base_ctx.for_prim(prim)
+                drag = AirframeDrag.from_usd(
+                    ctx,
+                    kwargs,
+                    resolve_bodies=lambda p=prim: _resolve_drag_bodies(model, p, declared[0].parent, bases[:, 0]),
+                )
+                drag.name = ctx.instance_name
+                drags.append(drag)
+        self.drags: tuple[AirframeDrag, ...] = tuple(drags)
 
         bus_host = np.tile(np.array([r.esc["bus_voltage"] for r in declared], dtype=np.float32), (self.num_envs, 1))
         self._bus = wp.array(bus_host, dtype=float, device=device, requires_grad=requires_grad)
@@ -377,8 +489,8 @@ class RotorPropulsion(Component):
         """Run one batched propulsion substep over ``(num_envs, num_rotors)`` on the device.
 
         Computes each rotor's terminal voltage from ``commands``, accumulates motor torque into
-        ``control.joint_f``, records motor current, and adds propeller thrust, H-force, and
-        reaction drag to ``state.body_f``.
+        ``control.joint_f``, records motor current, adds propeller thrust, H-force, and reaction
+        drag to ``state.body_f``, and applies any declared :class:`AirframeDrag` wrenches.
 
         Args:
             state: Live ``newton.State`` holding generalized velocities and body poses.
@@ -393,6 +505,8 @@ class RotorPropulsion(Component):
         self.escs.write(commands, self.bus, self.voltage)
         self.motors.step(self.voltage, state, control, dt, self.current)
         self.propellers.add(state)
+        for drag in self.drags:
+            drag.add(state)
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Zero cached terminal voltage and motor current for the indexed environments.
@@ -420,8 +534,8 @@ class RotorPropulsion(Component):
             )
 
     def stages(self) -> list[Stage]:
-        """Return ``esc``, ``motor``, and ``propeller`` device stages for ring execution."""
-        return [
+        """Return ``esc``, ``motor``, ``propeller``, and optional ``airframe_drag`` device stages for ring execution."""
+        stages = [
             Stage(
                 "esc",
                 "device",
@@ -443,6 +557,9 @@ class RotorPropulsion(Component):
                 lambda tick: self.propellers.add(tick.state),
             ),
         ]
+        for drag in self.drags:
+            stages.append(Stage("airframe_drag", "device", lambda tick, d=drag: d.add(tick.state)))
+        return stages
 
 
 __all__ = ["RotorPropulsion"]

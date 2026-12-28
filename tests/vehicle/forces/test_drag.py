@@ -480,10 +480,252 @@ def test_mixed_exact_and_clone_layouts_and_renamed_env_mounts_all_receive_drag()
     np.testing.assert_allclose(rl_forces[2, :3], [-3.0, 0.0, 0.0], rtol=1e-6)
 
 
-def test_rotor_propulsion_rejects_nexus_drag_api(tmp_path):
-    """``RotorPropulsion`` refuses a vehicle declaring ``NexusDragAPI`` instead of silently omitting drag."""
+def test_rotor_propulsion_supports_nexus_drag_api_parity_tape_and_validation(tmp_path):
+    """``RotorPropulsion`` builds ``AirframeDrag``, matches ``rollout_open_loop`` and 1-env ``Sim`` bit-for-bit, and differentiates on ``wp.Tape``."""
+    import nexus_uav as nx
+    from nexus_uav._src.core import Clock, Loop, TickEngine
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.recording import Recorder
+
     base = quad.author(tmp_path / "quad.usda")
-    composed = _author_drag_overlay(tmp_path / "quad_drag.usda", base, drag_area=(0.3, 0.3, 0.5))
-    phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(composed)}), cfg=_FREE_CFG, use_mujoco_cpu=False)
-    with pytest.raises(ValueError, match="NexusDragAPI"):
-        RotorPropulsion(phys.model, composed)
+    lin_d, area_d = (0.35, 0.45, 0.6), (0.25, 0.30, 0.5)
+    composed = _author_drag_overlay(tmp_path / "quad_drag.usda", base, linear_drag=lin_d, drag_area=area_d)
+
+    # Validation: non-rigid NexusDragAPI prim fails in RotorPropulsion via AirframeDrag.from_usd.
+    bad_stage = Usd.Stage.Open(str(quad.author(tmp_path / "bad_drag.usda")))
+    UsdGeom.Xform.Define(bad_stage, f"{quad.ROOT}/NotRigid").GetPrim().ApplyAPI("NexusDragAPI")
+    bad_stage.GetRootLayer().Save()
+    phys_bad = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(tmp_path / "bad_drag.usda")}), cfg=_FREE_CFG, use_mujoco_cpu=False)  # fmt: skip
+    with pytest.raises(ValueError, match="RigidBodyAPI"):
+        RotorPropulsion(phys_bad.model, tmp_path / "bad_drag.usda")
+
+    # Batched (num_envs=2) RotorPropulsion matches rollout_open_loop and 1-env Sim bit-for-bit.
+    cmds = np.array([[[0.55, 0.50, 0.55, 0.50]] * 15, [[0.70, 0.65, 0.60, 0.75]] * 15], dtype=np.float32)
+    init_pos = np.array([[0.0, 0.0, 20.0], [1.0, -0.5, 18.0]], dtype=np.float32)
+    init_quat = np.array([[1.0, 0.0, 0.0, 0.0], [0.95, 0.1, -0.2, 0.21794495]], dtype=np.float32)
+    init_quat /= np.linalg.norm(init_quat, axis=1, keepdims=True)
+    init_vel = np.array([[8.0, -2.0, 0.5], [-4.0, 6.0, -1.0]], dtype=np.float32)
+    init_ang = np.array([[0.1, -0.1, 0.2], [-0.2, 0.15, -0.1]], dtype=np.float32)
+    init_w = np.array([[220.0] * 4, [260.0, 250.0, 240.0, 270.0]], dtype=np.float32)
+
+    class _Replay(Component):
+        name = "replay"
+
+        def __init__(self, trace: np.ndarray) -> None:
+            self._trace = trace
+            self._i = 0
+            self.controls = Signal("controls", wp.float32, shape=(trace.shape[0], trace.shape[2]))
+
+        def _write(self, tick) -> None:
+            if self._i < self._trace.shape[1]:
+                self.controls.write(self._trace[:, self._i, :])
+                self._i += 1
+
+        def stages(self) -> list[Stage]:
+            return [Stage("replay", "host", self._write, writes=(self.controls,))]
+
+    def _seed_state(phys: NewtonPhysics, pos, quat, vel, ang, w, rotor_dofs):
+        roots = phys._base_free_joints()
+        qs, qds = phys.model.joint_q_start.numpy(), phys.model.joint_qd_start.numpy()
+        jq, jqd = phys.model.joint_q.numpy().copy(), phys.model.joint_qd.numpy().copy()
+        for e, r in enumerate(roots):
+            q0, qd0 = int(qs[r]), int(qds[r])
+            jq[q0 : q0 + 3], jq[q0 + 3 : q0 + 7] = pos[e], quat[e]
+            jqd[qd0 : qd0 + 3], jqd[qd0 + 3 : qd0 + 6] = vel[e], ang[e]
+            jqd[rotor_dofs[e]] = w[e]
+        for dst in (phys.model, phys.state0):
+            dst.joint_q.assign(jq)
+            dst.joint_qd.assign(jqd)
+        newton.eval_fk(phys.model, phys.state0.joint_q, phys.state0.joint_qd, phys.state0)
+        phys._snapshot_initial_state()
+
+    # 1. RotorPropulsion inside batched TickEngine.
+    phys_rp = NewtonPhysics(
+        vehicle_usd=VehicleUsd({"usd_path": str(composed)}),
+        cfg={**_FREE_CFG, "scene_usd_path": sv.SCENE},
+        use_mujoco_cpu=False,
+        deterministic=True,
+        num_envs=2,
+        env_spacing=(0.0, 0.0, 0.0),
+    )
+    prop = RotorPropulsion(phys_rp.model, composed)
+    assert len(prop.drags) == 1 and prop.drags[0].num_envs == 2
+    assert any(st.name == "airframe_drag" for st in prop.stages())
+    rec_rp = Recorder()
+    eng_rp = TickEngine(
+        clock=Clock(0.004), physics=phys_rp, actuators=[prop], controllers=[_Replay(cmds)], recorder=rec_rp, num_envs=2
+    )
+    eng_rp.build()
+    _seed_state(phys_rp, init_pos, init_quat, init_vel, init_ang, init_w, prop.rotor_dofs)
+    eng_rp.run_start()
+    eng_rp.capture()
+    for _ in range(cmds.shape[1]):
+        eng_rp.step_once()
+    rp_body = rec_rp.histories[f"vehicle/body/{phys_rp.base_body}"].arrays()
+    rp_pos = np.swapaxes(rp_body["position"], 0, 1).astype(np.float32)
+    rp_vel = np.swapaxes(rp_body["linear_velocity"], 0, 1).astype(np.float32)
+
+    # 2. Standalone RotorPropulsion.step() matches TickEngine bit-for-bit on the same initial state.
+    phys_st = NewtonPhysics(
+        vehicle_usd=VehicleUsd({"usd_path": str(composed)}),
+        cfg={**_FREE_CFG, "scene_usd_path": sv.SCENE},
+        use_mujoco_cpu=False,
+        deterministic=True,
+        num_envs=2,
+        env_spacing=(0.0, 0.0, 0.0),
+    )
+    prop_st = RotorPropulsion(phys_st.model, composed)
+    _seed_state(phys_st, init_pos, init_quat, init_vel, init_ang, init_w, prop_st.rotor_dofs)
+    for t in range(cmds.shape[1]):
+        phys_st.clear_forces(phys_st.state0)
+        prop_st.step(phys_st.state0, phys_st.control, wp.array(cmds[:, t, :], dtype=float), 0.004, zero_joint_f=True)
+        phys_st.step(phys_st.state0, 0.004)
+    st_bases = prop_st.bases.numpy()
+    np.testing.assert_array_equal(phys_st.state0.body_q.numpy()[st_bases, :3], rp_pos[:, -1, :])
+    np.testing.assert_array_equal(phys_st.state0.body_qd.numpy()[st_bases, :3], rp_vel[:, -1, :])
+
+    # 3. rollout_open_loop matches RotorPropulsion bit-for-bit.
+    ro = nx.rollout_open_loop(
+        composed,
+        nx.RolloutState(init_pos, init_quat, init_vel, init_ang, init_w),
+        cmds,
+        dt=0.004,
+        scene=sv.SCENE,
+        device="cpu",
+        contacts=False,
+        use_mujoco_cpu=False,
+    )
+    np.testing.assert_array_equal(rp_pos, ro.position)
+    np.testing.assert_array_equal(rp_vel, ro.linear_velocity)
+
+    # 4. 1-env Sim (per-rotor Esc/Motor/Propeller + AirframeDrag) matches RotorPropulsion bit-for-bit.
+    from nexus_uav._src.build.assembly import elements as build_elements
+
+    for env in range(2):
+        vusd = VehicleUsd({"usd_path": str(composed)})
+        phys_sim = NewtonPhysics(
+            vehicle_usd=vusd, cfg={**_FREE_CFG, "scene_usd_path": sv.SCENE}, use_mujoco_cpu=False, deterministic=True
+        )
+        c, a, f, links = build_elements(phys_sim, vusd)
+        loop = Loop(
+            clock=Clock(0.004),
+            physics=phys_sim,
+            commands=c,
+            actuators=a,
+            forces=f,
+            sensors=[],
+            controllers=[_Replay(cmds[env : env + 1])],
+            connections=links,
+            recorder=Recorder(),
+            max_steps=cmds.shape[1],
+        )
+        with Sim._from_loop(loop) as sim:
+            sim._orch.engine.build()
+            _seed_state(
+                phys_sim,
+                init_pos[env : env + 1],
+                init_quat[env : env + 1],
+                init_vel[env : env + 1],
+                init_ang[env : env + 1],
+                init_w[env : env + 1],
+                prop.rotor_dofs[0:1],
+            )
+            sim._orch.engine.run_start()
+            for _ in range(cmds.shape[1]):
+                sim._orch.engine.step_once()
+            sim_body = sim[f"vehicle/body/{sim.base_body}"].history_arrays()
+        np.testing.assert_array_equal(rp_pos[env], sim_body["position"].astype(np.float32))
+        np.testing.assert_array_equal(rp_vel[env], sim_body["linear_velocity"].astype(np.float32))
+
+    # 5. wp.Tape differentiation through RotorPropulsion.step() computes exact analytical drag gradients at v != 0 and v == 0.
+    grad_mb = newton.ModelBuilder()
+    VehicleUsd({"usd_path": str(composed), "spawn_pos": (0.0, 0.0, 5.0)}).build(grad_mb)
+    grad_model = grad_mb.finalize(requires_grad=True)
+    grad_prop = RotorPropulsion(grad_model, composed, requires_grad=True)
+    base_idx = int(grad_prop.bases.numpy()[0])
+
+    @wp.kernel
+    def _dot_base_force(body_f: wp.array(dtype=wp.spatial_vector), idx: int, out: wp.array(dtype=float)):
+        f = wp.spatial_top(body_f[idx])
+        out[0] = f[0] + 2.0 * f[1] - 3.0 * f[2]
+
+    for v_test in ((6.0, -4.0, 2.0), (0.0, 0.0, 0.0)):
+        g_state = grad_model.state(requires_grad=True)
+        g_ctrl = grad_model.control(requires_grad=True)
+        bq = np.tile(np.array([0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32), (grad_model.body_count, 1))
+        bqd = np.zeros((grad_model.body_count, 6), dtype=np.float32)
+        bqd[base_idx, :3] = v_test
+        g_state.body_q.assign(bq)
+        g_state.body_qd.assign(bqd)
+        g_state.joint_qd.zero_()
+        g_state.clear_forces()
+        cmd = wp.array(np.full((1, 4), 0.3, dtype=np.float32), dtype=float, requires_grad=True)
+        loss = wp.zeros(1, dtype=float, requires_grad=True)
+        tape = wp.Tape()
+        with tape:
+            grad_prop.step(g_state, g_ctrl, cmd, 0.004, zero_joint_f=True)
+            wp.launch(_dot_base_force, dim=1, inputs=(g_state.body_f, base_idx), outputs=(loss,))
+        tape.backward(loss=loss)
+        weights = np.array([1.0, 2.0, -3.0], dtype=np.float64)
+        expected_dv = weights * (-np.array(lin_d) - STANDARD_AIR_DENSITY * np.array(area_d) * np.abs(v_test))
+        got_dv = g_state.body_qd.grad.numpy()[base_idx, :3]
+        assert np.all(np.isfinite(got_dv))
+        np.testing.assert_allclose(got_dv, expected_dv, rtol=1e-5, atol=1e-5)
+
+
+def test_airframe_drag_validates_explicit_body_indices():
+    """Explicit ``body_indices`` rejects booleans, duplicates, out-of-range or wrapped integers, and count mismatches."""
+    builder = newton.ModelBuilder()
+    builder.gravity = (0.0, 0.0, 0.0)
+    for idx in range(2):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.05), label=f"/World/clone_{idx}/body")
+        builder.add_articulation([builder.add_joint_free(link)])
+    model = builder.finalize(device="cpu")
+
+    drag = AirframeDrag(model, "/Vehicle/body", linear_drag=(1.0, 0.0, 0.0), num_envs=2, body_indices=[0, 1])
+    assert drag.num_envs == 2
+    for bad, pattern in (
+        ([], "non-empty"),
+        ([False, 1], "booleans"),
+        ([0, 0], "duplicates"),
+        ([-1, 0], "out of range"),
+        ([0, 2], "out of range"),
+        ([0, 1 << 32], "out of range"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            AirframeDrag(model, "/Vehicle/body", body_indices=bad)
+    with pytest.raises(ValueError, match="num_envs"):
+        AirframeDrag(model, "/Vehicle/body", num_envs=1, body_indices=[0, 1])
+
+
+@pytest.mark.gpu
+def test_rotor_propulsion_with_drag_captures_into_cuda_graph(tmp_path):
+    """``RotorPropulsion.step()`` with ``NexusDragAPI`` captures cleanly into a CUDA graph with zero host syncs."""
+    base = quad.author(tmp_path / "quad_gpu.usda")
+    composed = _author_drag_overlay(tmp_path / "quad_gpu_drag.usda", base, linear_drag=(0.4, 0.4, 0.6), drag_area=(0.2, 0.2, 0.4))  # fmt: skip
+    with wp.ScopedDevice("cuda:0"):
+        root, vb = newton.ModelBuilder(), newton.ModelBuilder()
+        VehicleUsd({"usd_path": str(composed), "spawn_pos": (0.0, 0.0, 5.0)}).build(vb)
+        root.replicate(vb, 4, spacing=(3.0, 0.0, 0.0))
+        model = root.finalize()
+        prop = RotorPropulsion(model, composed)
+        assert len(prop.drags) == 1 and prop.drags[0].num_envs == 4
+        state, ctrl = model.state(), model.control()
+        bqd = np.zeros((model.body_count, 6), dtype=np.float32)
+        for i, b in enumerate(prop.bases.numpy()):
+            bqd[int(b), :3] = [float(i + 2), -float(i + 1), 0.5]
+        state.body_qd.assign(bqd)
+        cmds = wp.array(np.full((4, 4), 0.5, dtype=np.float32), dtype=float, device="cuda:0")
+        state.clear_forces()
+        prop.step(state, ctrl, cmds, 0.004)
+        wp.synchronize()
+        eager_f = state.body_f.numpy()[prop.bases.numpy()].copy()
+        assert np.all(eager_f[:, 0] < -0.5)
+        with wp.ScopedCapture() as capture:
+            state.clear_forces()
+            prop.step(state, ctrl, cmds, 0.004)
+        state.body_f.zero_()
+        wp.capture_launch(capture.graph)
+        wp.synchronize()
+        np.testing.assert_array_equal(state.body_f.numpy()[prop.bases.numpy()], eager_f)

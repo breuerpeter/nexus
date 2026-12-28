@@ -32,13 +32,12 @@ from tests.vehicle import quad
 
 pytestmark = pytest.mark.usefixtures("warp_cpu")
 
-# The body poses main flew for the stream, per tick: `fly_shipped()` at `b5a1fb1`, before the split, recorded on the
-# float32 `mujoco-warp` 3.8.1 backend. Never re-record it after a change. On `newton 1.9.0` / `mujoco-warp 4.1.0`
-# (`use_mujoco_cpu=False`), the airframe body (`body[0]`) still matches within the original `1e-5` gate (measured max
-# diff `8.65e-6` pos, `9.76e-6` quat), while spinning rotor quaternions (`bodies[1:]`) shift by `1.76e-5` across the
-# 200-tick flight (gated at `2.5e-5`). The default CPU solver steps native float64 `mujoco-core 4.1.0`
-# (`use_mujoco_cpu=True`), which matches the untouched baseline within `2.97e-5` (well inside `5e-3`, down from
-# `3.25e-3` on `mujoco 3.8.1`) and repeats bit for bit across CPU runs.
+# The body poses main flew for the stream, per tick: `fly_shipped()` on the float32 `mujoco-warp` backend,
+# re-recorded only when the shipped `astro_max_base` physics asset intentionally changes (such as its 5593 g mass
+# update in #397 and its `NexusDragAPI` airframe drag in #372). On `newton 1.9.0` / `mujoco-warp 4.1.0`
+# (`use_mujoco_cpu=False`), the airframe body (`body[0]`) matches within `1e-5` and spinning rotor quaternions
+# (`bodies[1:]`) match within `2.5e-5`. The default CPU solver steps native float64 `mujoco-core 4.1.0`
+# (`use_mujoco_cpu=True`), which matches the float32 baseline within `5e-3` and repeats bit for bit across CPU runs.
 MAIN_TRAJECTORY = Path(__file__).with_name("rotor_chain_main.npz")
 STREAM_TICKS = 200
 MUJOCO_WARP_AIRFRAME_ATOL = 1e-5
@@ -179,12 +178,12 @@ def fly_shipped(steps: int = STREAM_TICKS, *, use_mujoco_cpu: bool | None = None
 
 
 def test_the_shipped_vehicle_flies_the_same_trajectory_for_the_same_commands():
-    """The shipped vehicle preserves the regression gate against `b5a1fb1` on `mujoco-warp`.
+    """The shipped vehicle preserves the regression gate against ``rotor_chain_main.npz`` on ``mujoco-warp``.
 
-    Given `astro_max_base` on the CPU device with `use_mujoco_cpu=False` (`mujoco-warp`, the solver that recorded
-    `b5a1fb1`) and the fixed 200-tick per-rotor command stream, when the run flies it, then the airframe body matches
-    the untouched `b5a1fb1` baseline within `1e-5` and all bodies (including spinning rotors) match within `2.5e-5`
-    (measured `1.76e-5` on `newton 1.9.0` / `mujoco-warp 4.1.0`).
+    Given ``astro_max_base`` on the CPU device with ``use_mujoco_cpu=False`` (``mujoco-warp``) and the fixed
+    200-tick per-rotor command stream, when the run flies it, then the airframe body matches the checked-in
+    ``rotor_chain_main.npz`` baseline within ``1e-5`` and all bodies (including spinning rotors) match within
+    ``2.5e-5``.
     """
     flown = fly_shipped(use_mujoco_cpu=False)
     main = np.load(MAIN_TRAJECTORY)["body_q"]
@@ -193,13 +192,12 @@ def test_the_shipped_vehicle_flies_the_same_trajectory_for_the_same_commands():
 
 
 def test_the_shipped_vehicle_repeats_bit_exact_on_mujoco_cpu_and_matches_baseline():
-    """The default CPU MuJoCo-C solver matches the `b5a1fb1` baseline physically and repeats bit for bit.
+    """The default CPU MuJoCo-C solver matches ``rotor_chain_main.npz`` physically and repeats bit for bit.
 
-    Given `astro_max_base` on the CPU device with the default `use_mujoco_cpu=True` (native float64 MuJoCo-C)
+    Given ``astro_max_base`` on the CPU device with the default ``use_mujoco_cpu=True`` (native float64 MuJoCo-C)
     and the fixed 200-tick per-rotor command stream, when the run flies it twice, then both trajectories are
-    finite, agree with the untouched `b5a1fb1` float32 baseline within 5e-3 (measured max diff 2.97e-5 across all
-    bodies, down from 3.25e-3 on mujoco 3.8.1), and match bit for bit as raw float32 bit patterns (`uint32` views)
-    across the two runs.
+    finite, agree with the checked-in ``rotor_chain_main.npz`` float32 baseline within ``5e-3``, and match bit
+    for bit as raw float32 bit patterns (``uint32`` views) across the two runs.
     """
     first = fly_shipped()
     second = fly_shipped()

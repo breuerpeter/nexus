@@ -9,7 +9,8 @@ The plant is the articulated vehicle: its rotor joints turn under the Newton mot
 rotor's propeller lifts its own body. Before each solver substep, Isaac Lab's state-force callback runs
 :meth:`GoToEnv._step_rotors`, which steps the two halves a run steps around its solver, in the same order: the
 controller's CTBR mixer turns the held action and the airframe's body rate into each rotor's command, then
-:class:`~nexus_uav.RotorPropulsion` computes terminal voltage, steps each motor, and adds each propeller's force.
+:class:`~nexus_uav.RotorPropulsion` computes terminal voltage, steps each motor, adds each propeller's force,
+and applies any declared airframe drag.
 Isaac Lab's own Newton actuator path stays off: it steps the motors before the callback, a step before the command
 reaches them.
 

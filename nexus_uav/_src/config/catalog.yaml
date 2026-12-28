@@ -10,9 +10,10 @@
 # self-contained `.usdz` at <base>/assets/usd/{vehicles,scenes,layers}/<name>-<sha256>.usdz; see
 # nexus_uav/_src/assets/resolver.py, which also places an example's hosted policy at
 # <base>/assets/policies/<name>-<sha256>.pt. An entry may carry a full `url` instead, which is how a catalog
-# names a blob hosted somewhere else, or a local file. Each vehicle USD declares
-# its rotors: a `NexusEscAPI` ESC, a `NexusMotorAPI` motor and a `NexusPropellerAPI` propeller on each rotor
-# body. The fpv_camera layer adds the FpvCam the render stage renders under the body.
+# names a blob hosted somewhere else, or a local file. Each vehicle USD declares its rotors: a
+# `NexusEscAPI` ESC, a `NexusMotorAPI` motor and a `NexusPropellerAPI` propeller on each rotor
+# body, and `astro_max_base` also declares airframe drag with `NexusDragAPI` on its body. The
+# fpv_camera layer adds the FpvCam the render stage renders under the body.
 #
 # Each vehicle USD declares PX4 with `NexusPx4API_1` on its controller scope and the PX4 SITL peer,
 # which the run starts, with `NexusPx4SitlAPI` on a Scope of its own: `/quad/Controller` and
@@ -31,7 +32,7 @@ vehicles:
     usd: { name: quad, sha256: 410736e306d50e9c02970f5af88542d671ca4bd0495e8a1156ad3fe99f93b04e }
 
   astro_max_base:
-    usd: { name: astro_max_base, sha256: 6dccac52ce508651dff30507f84dd3714f1ee350eefe6243f626d2b533446bc0 }
+    usd: { name: astro_max_base, sha256: bee2591ccbf52c8395802b1cbbe7f8d97db2865f8ac6a9a7e0f75cffaa3b0540 }
 
   astro_max_fpv:
     base: astro_max_base
