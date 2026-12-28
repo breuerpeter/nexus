@@ -3,7 +3,7 @@
 Status: accepted.
 Rollout: planned. Current `main` still uses legacy discovery hooks and peer Universal Scene Description (USD) schemas until follow-up changes land.
 
-Today, single-file local overlays work via `--layer`, and custom components register via `nexus.registry` or `register()`. Catalog-managed overlays, cross-airframe payloads, private assets, and downstream packages still require `.usdz` S3 packaging, hand-authored `plugInfo.json` and `generatedSchema.usda` schemas, or five separate hooks. Meanwhile, flight-stack targets, containers, host ports, and bridges leak into vehicle USD schemas. This design adopts a strict **Pure Plant USD** boundary, explicit peer launching, and one typed extension contract aligned with Newton and OpenUSD practices.
+Today, single-file overlays work via `--layer`, catalogs resolve explicit file or remote URLs with `sha256` hashes, and custom components register via `nexus.registry` or `register()`. Missing pieces remain: relative catalog paths, named reusable layers, cross-airframe payload references, generated component schemas, and one unified plugin contract instead of five separate hooks. Meanwhile, flight-stack targets, containers, host ports, and bridges leak into vehicle USD schemas. This design adopts a strict **Pure Plant USD** boundary, explicit peer launching, and one typed extension contract aligned with Newton and OpenUSD practices.
 
 ## Considered options
 

@@ -15,15 +15,15 @@ A physical environment in which a **Vehicle** flies, including terrain, obstacle
 _Avoid_: map, world file
 
 **Layer**:
-A composable override stacked onto a **Vehicle** or **Scene** to adjust physical parameters or add airframe-specific hardware.
-_Avoid_: runtime overlay
+A composable overlay stacked onto a **Vehicle** or **Scene** to override authored properties or add airframe-specific elements. ADR 0005 narrows vehicle layers to physical changes.
+_Avoid_: config patch
 
 **Payload Reference**:
 A reusable physical payload assembly mounted onto a **Vehicle** attachment point so airframes share one definition without copying. Planned in ADR 0005.
 _Avoid_: copied payload layer
 
 **Catalog**:
-A named directory of **Vehicle**s, **Scene**s, reusable **Layer**s, and, once ADR 0005 lands, **Run Preset**s that a **Run** resolves by name.
+A named directory of **Vehicle**s and **Scene**s that a **Run** resolves by name. ADR 0005 extends catalogs with independently named reusable **Layer**s and **Run Preset**s.
 _Avoid_: asset manifest, config table
 
 **Run**:

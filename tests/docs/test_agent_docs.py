@@ -387,19 +387,26 @@ def _check_just_commands(
     return sorted(referenced), errors
 
 
-def _mkdocs_nav_paths(text: str) -> list[str]:
-    def walk(node: Any) -> list[str]:
-        if isinstance(node, str):
-            return [node]
-        items = node.values() if isinstance(node, dict) else node if isinstance(node, list) else []
-        return [p for v in items for p in walk(v)]
+def _walk_nav(node: Any) -> list[str]:
+    if isinstance(node, str):
+        return [node]
+    items = node.values() if isinstance(node, dict) else node if isinstance(node, list) else []
+    return [p for v in items for p in _walk_nav(v)]
 
+
+def _mkdocs_nav_paths(text: str) -> list[str]:
     nav = (yaml.load(text, Loader=_MkDocsLoader) or {}).get("nav", [])
-    return walk(nav)
+    return _walk_nav(nav)
+
+
+def _mkdocs_design_nav_paths(text: str) -> list[str]:
+    nav = (yaml.load(text, Loader=_MkDocsLoader) or {}).get("nav", [])
+    design_nodes = [entry["Design"] for entry in nav if isinstance(entry, dict) and "Design" in entry]
+    return _walk_nav(design_nodes)
 
 
 def _mkdocs_decision_nav(text: str) -> list[str]:
-    return [p for p in _mkdocs_nav_paths(text) if p.startswith("adr/") and p.endswith(".md")]
+    return [p for p in _mkdocs_design_nav_paths(text) if p.startswith("adr/") and p.endswith(".md")]
 
 
 def test_tracked_agent_docs_and_zero_claude_md() -> None:
@@ -438,7 +445,9 @@ def test_decision_records_and_mkdocs_nav_parity() -> None:
         assert any(_STATUS_LINE.match(line.strip()) for line in _split_fences(text)[0].splitlines())
         assert _budget_errors(adr.name, text, MAX_ADR_LINES, MAX_ADR_CHARS) == []
     mkdocs_text = MKDOCS_YML.read_text(encoding="utf-8")
-    assert _mkdocs_decision_nav(mkdocs_text) == [f"adr/{a.name}" for a in adrs]
+    expected_adrs = [f"adr/{a.name}" for a in adrs]
+    assert _mkdocs_decision_nav(mkdocs_text) == expected_adrs
+    assert [p for p in _mkdocs_nav_paths(mkdocs_text) if p.startswith("adr/") and p.endswith(".md")] == expected_adrs
 
 
 def test_glossary_and_mkdocs_nav_parity() -> None:
@@ -446,7 +455,7 @@ def test_glossary_and_mkdocs_nav_parity() -> None:
     assert _headings(glossary, 1) and "## Language" in _headings(glossary, 2)
     assert GLOSSARY_DOC.is_file()
     assert '--8<-- "GLOSSARY.md"' in GLOSSARY_DOC.read_text(encoding="utf-8")
-    assert "design/glossary.md" in _mkdocs_nav_paths(MKDOCS_YML.read_text(encoding="utf-8"))
+    assert "design/glossary.md" in _mkdocs_design_nav_paths(MKDOCS_YML.read_text(encoding="utf-8"))
 
 
 def test_markdown_links_resolve_across_all_docs() -> None:
@@ -483,7 +492,12 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert _headings("## Holding today ##\n## Real # heading ###\n", 2) == ["## Holding today", "## Real # heading"]
     assert not (set(REQUIRED_ADRS) <= {"0001-workspace-split.md"})
     assert _ADR_FILENAME.match("0001-workspace-split.md") and not _ADR_FILENAME.match("001-workspace-split.md")
-    assert _mkdocs_decision_nav("nav:\n  - Wrong: other/0001.md\n  - Bad: adr/sub/0001.md\n") == ["adr/sub/0001.md"]
+    assert _mkdocs_decision_nav(
+        "nav:\n  - Reference:\n      - Stray: adr/0001.md\n  - Design:\n      - Wrong: other/0001.md\n      - Bad: adr/sub/0001.md\n"
+    ) == ["adr/sub/0001.md"]
+    assert "design/glossary.md" not in _mkdocs_design_nav_paths(
+        "nav:\n  - Reference:\n      - Glossary: design/glossary.md\n"
+    )
 
     # GitHub heading slug parity, literal underscores inside code spans, trailing hashes, and percent-encoded anchors.
     (tmp_path / "ok.md").write_text(
