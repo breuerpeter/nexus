@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.23.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.22.0...nexus-uav-v0.23.0) (2026-12-28)
+
+
+### Features
+
+* **px4:** expand OffboardClient MAVLink protocol capabilities ([#581](https://github.com/breuerpeter/nexus/issues/581)) ([0716f5c](https://github.com/breuerpeter/nexus/commit/0716f5cab91acdc124392676293082179e70b7b9))
+* **vehicle:** support NexusDragAPI in RotorPropulsion and author airframe drag on astro_max_base ([#583](https://github.com/breuerpeter/nexus/issues/583)) ([14a4d73](https://github.com/breuerpeter/nexus/commit/14a4d738e1a8129814ff246326064989a0ee1934))
+
+
+### Bug Fixes
+
+* **gimbal:** ignore srcSystem 0 when latching autopilot system ID ([#585](https://github.com/breuerpeter/nexus/issues/585)) ([a0077bb](https://github.com/breuerpeter/nexus/commit/a0077bb5ba0cf535e3849a6bce3ef30398fc41af))
+
 ## [0.22.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.21.0...nexus-uav-v0.22.0) (2026-12-27)
 
 
