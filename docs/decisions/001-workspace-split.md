@@ -1,7 +1,7 @@
 # Package boundaries and optional extras
 
 Status: accepted.
-Rollout: planned for Wave 2. Not on `main` yet.
+Rollout: live on `main` across all optional extras, `.importlinter` contracts, the base-only CI install-and-import job, and separate-lock `nexus-rl/` with zero `override-dependencies`. Nightly newest-dependency CI per `#130` remains planned.
 
 ## Context
 
@@ -12,9 +12,9 @@ Shipping `nexus-uav` with `pymavlink`, `docker`, `rerun-sdk`, and `ulog-rrd` as 
 Ship one distribution, `nexus-uav`, with `.importlinter` contracts keeping internal folders apart and optional extras isolating non-core dependencies:
 
 - **Base `nexus-uav`:** batched `(N,)` component engine, `BuildContext`, generic `NewtonPhysics`, `FaultTable`, `Recorder`, open flight dynamics, CPU test-camera stand-in, and peer SDK with zero transport, container, renderer, or ML dependencies. One CI job installs the base package alone and imports it.
-- **Optional extras:** move `pymavlink`, `docker`, `rerun-sdk`, and `ulog-rrd` into optional extras beside `rtx` for `ovnewton`, `ovrtx`, and `ovstage`, `s3`, `policy` for `torch`, `replay`, and `examples`.
+- **Optional extras:** isolate non-core dependencies across `px4`, `companion`, `rerun`, `rtx`, `optix`, `s3`, `policy`, `examples`, `acados`, `replay`, and the convenience `all` extra. `pymavlink`, `docker`, `rerun-sdk`, `ulog-rrd`, `ovnewton`, `ovstage`, `ovrtx`, `newton[optix]`, `boto3`, `torch`, `ruckig`, `casadi`, `pyulog`, and `cyclonedds` stay out of base dependencies, while GPLv3 `evo` stays in the `ci` dependency group only.
 - **Distribution boundary:** a folder becomes its own distribution only when an external consumer needs its own release clock.
-- **Standing dependency rule:** core runs the `newton`, `warp-lang`, and `mujoco-warp` versions pinned by the newest released `isaaclab`, today `isaaclab==3.1.0`, `newton[sim]==1.9.0`, and `warp-lang==1.20.1`. One physics stack flies both core runs and RL training, so `nexus-rl` carries no `override-dependencies`. A nightly CI leg per `#130` installs the newest released set to signal the next bump.
+- **Standing dependency rule:** core runs the `newton`, `warp-lang`, and `mujoco-warp` versions pinned by the newest released `isaaclab`, today `isaaclab==3.1.0`, `newton[sim]==1.9.0`, and `warp-lang==1.20.1`. One physics stack flies both core runs and RL training, so `nexus-rl` carries no `override-dependencies`. A planned nightly CI leg per `#130` installs the newest released set to signal the next bump.
 - **Separate `nexus-rl/` lock:** keep `nexus-rl/` as a standalone `uv` project with its own lock solely to isolate the heavy ML and Isaac Lab stack and keep `isaaclab 3.1.0`'s `newton-usd-schemas>=0.9.0` floor apart from `ovnewton 0.3.0`'s `<0.7` cap in `nexus-uav[rtx]`.
 
 ## Consequences
