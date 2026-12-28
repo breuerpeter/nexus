@@ -27,7 +27,7 @@ test-unit *args:
 test-cpu *args:
     CUDA_VISIBLE_DEVICES="" uv run --extra policy pytest -m "not gpu and not px4_sitl" --ignore=tests/packaging -q "$@"
 
-# Run real PX4 SITL tests on CPU only (requires a prepared local PX4 tree and Docker or native toolchain).
+# Run real PX4 SITL tests on CPU only (requires Docker and a prepared local PX4 tree).
 test-sitl *args:
     CUDA_VISIBLE_DEVICES="" uv run --extra policy pytest -m px4_sitl --require px4_sitl -n 0 -q "$@"
 

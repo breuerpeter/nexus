@@ -1,7 +1,7 @@
 The nexus component schemas: a no-code Universal Scene Description (USD) plugin in [`plugInfo.json`](plugInfo.json) and [`generatedSchema.usda`](generatedSchema.usda), plus [`reader.py`](reader.py) mapping applied schemas to keyword arguments.
 
 - `import nexus_uav` registers this plugin and every `nexus.registry` plugin. OpenUSD reads plugins once on first schema registry build, so import `nexus_uav` before opening any stage.
-- Multi-writer signal readers declare `nexus:inputs:<signal>`, as `NexusPx4API_1` declares PX4's four, see [`your-own-component.md`](../../../docs/guide/your-own-component.md). Schemas reading `controls` declare `nexus:inputs:controls`, checked by [`test_component_roles.py`](../../../tests/build/test_component_roles.py).
+- Multi-writer signal readers declare `nexus:inputs:<signal>`, as `NexusPx4API_1` declares four sensor and four optional battery inputs, see [`your-own-component.md`](../../../docs/guide/your-own-component.md). Schemas reading `controls` declare `nexus:inputs:controls`, checked by [`test_component_roles.py`](../../../tests/build/test_component_roles.py).
 - Peer schemas declare serial lines via `nexus:serial:<line>` targeting the far-end peer prim and inputs via `rel nexus:inputs:<signal>`, see [`tests/usd/stand_in/`](../../../tests/usd/stand_in/).
 - Put a nexus schema on a Newton prim only when Newton's parser reads it, since Newton skips unknown schemas. The build rejects `NewtonActuator` prims because nexus actuators drive joints.
 - Components read only their own attributes and read other components via signals. [`test_components.py`](../../../tests/core/test_components.py) and `check_siblings` in [`components.py`](../core/components.py) reject `siblings`.

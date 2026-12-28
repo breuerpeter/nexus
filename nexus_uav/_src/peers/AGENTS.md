@@ -15,5 +15,6 @@ Each peer lives in one folder, `<name>/`, with its runner. Peers with fixed exte
   streamer with no external binary or `pin.ref`. It serves Hypertext Transfer Protocol (HTTP) and legacy TCP config.
 - [`px4_sitl/runner.py`](px4_sitl/runner.py) selects between the container backend and the native host `ProcessPeer`
   backend through `NEXUS_PX4_BACKEND=auto|docker|native`, defaulting to `native` on macOS and `docker` on Linux.
-  It also supports persistent `ccache`, lockstep pause via `exchange_timeout=None`, opt-in container debugging via
-  `NEXUS_PX4_PTRACE`, and daemon commands via `px4_command`.
+  It also supports persistent `ccache`, opt-in container debugging via `NEXUS_PX4_PTRACE`, and daemon applets via
+  `Px4Sitl.exec_command`, wrapped by `nexus_uav.px4.px4_command`. Pair with `Sim(exchange_timeout=None)` to pause
+  lockstep timeouts while debugging.
