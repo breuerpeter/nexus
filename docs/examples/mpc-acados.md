@@ -58,11 +58,14 @@ $$
 \dot p = v, \qquad
 \dot q = \tfrac{1}{2}\, q \otimes \begin{pmatrix} 0 \\ \omega \end{pmatrix}, \qquad
 \dot v = \begin{pmatrix} 0 \\ 0 \\ -g \end{pmatrix}
-       + \frac{1}{m}\, R(q) \begin{pmatrix} 0 \\ 0 \\ \sum_i T_i \end{pmatrix}, \qquad
+       + \frac{1}{m}\, R(q)\!\left(\begin{pmatrix} 0 \\ 0 \\ \sum_i T_i \end{pmatrix} + f_d(v_b)\right), \qquad
 \dot \omega = J^{-1}\!\left( \tau - \omega \times J \omega \right)
 $$
 
-with the body torque assembled per rotor, moment arm cross thrust plus the spin-reaction yaw:
+with body-frame velocity $v_b = R(q)^\top v$, body-axis airframe drag
+$f_{d,k}(v_b) = -c_{l,k}\, v_{b,k} - \tfrac{1}{2}\rho\, (C_d A)_k\, |v_{b,k}|\, v_{b,k}$ along each
+axis $k \in \{x, y, z\}$, and body torque assembled per rotor, moment arm cross thrust plus the
+spin-reaction yaw:
 
 $$
 \tau = \sum_{i=1}^{4} \, r_i \times \begin{pmatrix} 0 \\ 0 \\ T_i \end{pmatrix}
@@ -70,9 +73,10 @@ $$
 $$
 
 The numbers are deliberately *not* textbook constants. `assembly.py` reads the mass $m$, full
-inertia matrix $J$, rotor moment arms $r_i$, and spin directions $d_i \in \{\pm 1\}$ off the real
-articulated Newton model at assembly time. Those are the same constants the actuator kernel flies,
-so the internal model mirrors the plant.
+inertia matrix $J$, rotor moment arms $r_i$, spin directions $d_i \in \{\pm 1\}$, and airframe
+`NexusDragAPI` linear drag $c_l$ and effective drag area $C_d A$ off the real articulated Newton
+model and declared force elements at assembly time. Those are the same constants the actuator and
+drag kernels fly, so the internal model mirrors the plant.
 
 ### The optimal-control problem
 

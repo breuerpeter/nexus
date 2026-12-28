@@ -139,6 +139,33 @@ def _as_scale_2d(name: str, value: Any, n: int, nr: int, device: Any, bad: wp.ar
     return wp.array(f32_host[:, None] if f32_host.ndim == 1 else f32_host, dtype=float, device=target), None
 
 
+def _articulation_neighbors(model: Any) -> dict[int, list[int]]:
+    """Build an undirected body adjacency map from ``model`` joints for articulation scoping."""
+    j_parent_arr = getattr(model, "joint_parent", None)
+    j_child_arr = getattr(model, "joint_child", None)
+    if j_parent_arr is None or j_child_arr is None:
+        return {}
+    neighbors: dict[int, list[int]] = {}
+    for p, c in zip(j_parent_arr.numpy().tolist(), j_child_arr.numpy().tolist(), strict=True):
+        if p >= 0 and c >= 0:
+            neighbors.setdefault(p, []).append(c)
+            neighbors.setdefault(c, []).append(p)
+    return neighbors
+
+
+def _articulation_bodies(base_idx: int, neighbors: dict[int, list[int]]) -> set[int]:
+    """Return every rigid body index connected to ``base_idx`` in the joint graph."""
+    seen = {base_idx}
+    stack = [base_idx]
+    while stack:
+        node = stack.pop()
+        for nxt in neighbors.get(node, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
 def _resolve_drag_bodies(
     model: Any,
     prim: str,
@@ -148,9 +175,11 @@ def _resolve_drag_bodies(
     """Resolve a ``NexusDragAPI`` prim against the vehicle copies already identified by ``vehicle_rotors``.
 
     Returns per-environment rigid body indices for any declaring prim under the same vehicle root
-    as ``base_path`` (supporting exact paths, prefixed clones such as ``/World/astro_max_0``, and
-    root-replaced mounts such as ``/World/envs/env_0/Robot`` while never binding unrelated scene
-    bodies). Returns ``None`` to fall back to label matching when ``prim`` sits outside that root.
+    as ``base_path`` (supporting exact paths, repeated exact labels in one builder, prefixed clones
+    such as ``/World/astro_max_0``, and root-replaced mounts such as ``/World/envs/env_0/Robot``
+    while never binding unrelated scene bodies). Matches sibling bodies within each copy's
+    articulation first, falling back to a unique world-scoped label match only for detached bodies.
+    Returns ``None`` to fall back to label matching when ``prim`` sits outside that root.
     """
     if prim == base_path:
         return np.asarray(base_indices, dtype=np.int32)
@@ -163,6 +192,7 @@ def _resolve_drag_bodies(
     world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
     use_worlds = body_worlds is not None and world_count > 1
+    neighbors = _articulation_neighbors(model)
 
     by_key: dict[tuple[int, str], list[int]] = {}
     for idx, label in enumerate(labels):
@@ -178,6 +208,15 @@ def _resolve_drag_bodies(
             return None
         copy_root = b_parts[: -len(base_tail)] if base_tail else b_parts
         expected = "/" + "/".join((*copy_root, *prim_tail))
+        art_hits = [idx for idx in _articulation_bodies(base_idx, neighbors) if labels[idx] == expected]
+        if len(art_hits) == 1:
+            resolved.append(art_hits[0])
+            continue
+        if len(art_hits) > 1:
+            raise ValueError(
+                f"{prim}: expected 1 matching rigid body at {expected!r} in articulation of "
+                f"{labels[base_idx]!r}, found {len(art_hits)}"
+            )
         world = int(body_worlds[base_idx]) if use_worlds else 0
         hits = by_key.get((world, expected), [])
         if len(hits) != 1:
@@ -351,9 +390,11 @@ class RotorPropulsion(Component):
             base_ctx = BuildContext(stage=stage_data.stage, model=model, num_envs=self.num_envs)
             for prim, kwargs in drag_decls:
                 ctx = base_ctx.for_prim(prim)
-                AirframeDrag._check_usd_prim(ctx)
-                drag_bodies = _resolve_drag_bodies(model, prim, declared[0].parent, bases[:, 0])
-                drag = AirframeDrag.from_usd(ctx, kwargs, body_indices=drag_bodies)
+                drag = AirframeDrag.from_usd(
+                    ctx,
+                    kwargs,
+                    resolve_bodies=lambda p=prim: _resolve_drag_bodies(model, p, declared[0].parent, bases[:, 0]),
+                )
                 drag.name = ctx.instance_name
                 drags.append(drag)
         self.drags: tuple[AirframeDrag, ...] = tuple(drags)

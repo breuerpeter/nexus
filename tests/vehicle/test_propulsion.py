@@ -576,6 +576,47 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
     pod_indices = [prefixed_model.body_label.index(f"/World/astro_max_{i}/Geometry/pod") for i in range(2)]
     np.testing.assert_allclose(p_bf[pod_indices, 0], -0.5 * 6.0, rtol=1e-5)
 
+    # Repeated exact labels in one builder: sibling bodies resolve within each vehicle copy's articulation.
+    dup_mb = newton.ModelBuilder()
+    bystander = dup_mb.add_link(label="/World/Crate/Geometry/pod", mass=1.0, inertia=eye)
+    dup_mb.add_shape_box(bystander, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+    dup_mb.add_articulation([dup_mb.add_joint_fixed(parent=-1, child=bystander, label="/World/Crate/fix")])
+    dup_pods: list[int] = []
+    for _ in range(2):
+        base = dup_mb.add_link(label="/astro_max/Geometry/base", mass=1.0, inertia=eye)
+        dup_mb.add_shape_box(base, hx=0.1, hy=0.1, hz=0.05, cfg=no_mass)
+        j_fix = dup_mb.add_joint_fixed(parent=-1, child=base, label="/astro_max/Physics/fix")
+        r_body = dup_mb.add_link(label="/astro_max/Geometry/rotor_0", mass=0.05, inertia=eye)
+        dup_mb.add_shape_cylinder(r_body, radius=0.05, half_height=0.01, cfg=no_mass)
+        j_rev = dup_mb.add_joint_revolute(
+            parent=base, child=r_body, axis=(0.0, 0.0, 1.0), label="/astro_max/Physics/rotor_0_j"
+        )
+        pod = dup_mb.add_link(label="/astro_max/Geometry/pod", mass=0.2, inertia=eye)
+        dup_mb.add_shape_box(pod, hx=0.05, hy=0.05, hz=0.05, cfg=no_mass)
+        j_pod = dup_mb.add_joint_fixed(parent=base, child=pod, label="/astro_max/Physics/pod_fix")
+        dup_mb.add_articulation([j_fix, j_rev, j_pod])
+        dup_pods.append(pod)
+    dup_model = dup_mb.finalize()
+    dup_prop = nx.RotorPropulsion(dup_model, prefixed_usd)
+    assert len(dup_prop.drags) == 2 and all(d.num_envs == 2 for d in dup_prop.drags)
+    d_state, d_ctrl = dup_model.state(), dup_model.control()
+    d_bqd = np.zeros((dup_model.body_count, 6), dtype=np.float32)
+    d_bqd[bystander, 0] = 6.0
+    for idx, (b_idx, p_idx) in enumerate(zip(dup_prop.bases.numpy(), dup_pods, strict=True)):
+        d_bqd[int(b_idx), 0] = 3.0 * (idx + 1)
+        d_bqd[p_idx, 0] = 2.0 * (idx + 1)
+    d_state.body_qd.assign(d_bqd)
+    d_state.clear_forces()
+    dup_prop.step(d_state, d_ctrl, wp.zeros((2, 1), dtype=float), 0.004)
+    d_bf = d_state.body_f.numpy()
+    np.testing.assert_array_equal(d_bf[bystander], np.zeros(6))
+    np.testing.assert_allclose(
+        d_bf[dup_prop.bases.numpy(), 0],
+        [-1.5 * 3.0 - 0.5 * 1.225 * 0.2 * 9.0, -1.5 * 6.0 - 0.5 * 1.225 * 0.2 * 36.0],
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(d_bf[dup_pods, 0], [-0.5 * 2.0, -0.5 * 4.0], rtol=1e-5)
+
     # 9. hover_joint_velocities uses each single-world clone's own articulation mass (not average across clones).
     one_rotor = [
         Rotor(

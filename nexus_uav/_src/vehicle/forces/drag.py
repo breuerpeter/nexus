@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -214,9 +214,20 @@ class AirframeDrag(Component):
                 )
 
     @classmethod
-    def from_usd(cls, ctx, attrs, *, body_indices: Sequence[int] | np.ndarray | None = None):
+    def from_usd(
+        cls,
+        ctx,
+        attrs,
+        *,
+        body_indices: Sequence[int] | np.ndarray | None = None,
+        resolve_bodies: Callable[[], Sequence[int] | np.ndarray | None] | None = None,
+    ):
         """Construct the airframe drag force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        if body_indices is not None and resolve_bodies is not None:
+            raise ValueError("pass at most one of body_indices and resolve_bodies")
         cls._check_usd_prim(ctx)
+        if resolve_bodies is not None:
+            body_indices = resolve_bodies()
         return cls(ctx.model, ctx.prim_path, num_envs=ctx.num_envs, body_indices=body_indices, **attrs)
 
     def __init__(
