@@ -632,3 +632,43 @@ def test_plugin_vs_plugin_collisions_fail_across_scenes_presets_and_pins(
         load_catalog()
     msg = str(exc.value)
     assert all(token in msg for token in (expected, f"alpha_{namespace}", f"beta_{namespace}")), msg
+
+
+def test_catalog_yaml_rejects_auth_credentials_and_local_path_fields(tmp_path):
+    """Untrusted catalog YAML can't inject executable ``auth``, ``credentials``, or ``local_path`` fields."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import CatalogSource
+
+    bad_docs = [
+        'auth:\n  s3: "os:system"\nvehicles: {}\n',
+        'vehicles:\n  v:\n    usd: { url: "s3://b/v.usdz", sha256: "a", auth: "os:system" }\n',
+        'vehicles:\n  v:\n    usd: { url: "s3://b/v.usdz", sha256: "a", credentials: "os:system" }\n',
+        'vehicles:\n  v:\n    usd: { url: "s3://b/v.usdz", sha256: "a", local_path: "/etc/passwd" }\n',
+        'layers:\n  l:\n    url: "s3://b/l.usda"\n    sha256: "a"\n    auth: { s3: "os:system" }\n',
+        'scenes:\n  s:\n    usd: { url: "s3://b/s.usdz", sha256: "a", auth: "os:system" }\n',
+    ]
+    for idx, doc in enumerate(bad_docs):
+        path = tmp_path / f"bad_{idx}.yaml"
+        path.write_text(doc)
+        with pytest.raises(ValidationError):
+            Catalog.from_yaml(path)
+
+    with pytest.raises(ValidationError):
+        CatalogSource.model_validate({"kind": "plugin", "name": "evil", "auth": "os:system"})
+
+
+def test_preset_runtime_rejects_null_for_non_nullable_fields_and_allows_nullable_fields(tmp_path):
+    """Preset ``runtime`` rejects explicit ``null`` for non-nullable fields while allowing ``exchange_timeout: null``."""
+    from pydantic import ValidationError
+
+    bad = tmp_path / "bad_preset.yaml"
+    bad.write_text("presets:\n  broken:\n    runtime:\n      rtf: null\n")
+    with pytest.raises(ValidationError, match="rtf"):
+        Catalog.from_yaml(bad)
+
+    good = tmp_path / "good_preset.yaml"
+    good.write_text("presets:\n  debug:\n    runtime:\n      exchange_timeout: null\n      max_steps: null\n")
+    cat = Catalog.from_yaml(good)
+    assert cat.presets["debug"].runtime.exchange_timeout is None
+    assert "exchange_timeout" in cat.presets["debug"].runtime.model_fields_set

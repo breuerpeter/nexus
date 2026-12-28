@@ -52,6 +52,22 @@ prims. Reusable layers live in the catalog's `layers:` map, and repeatable `--la
 `Sim(layers=...)` compose over vehicle and preset layers, strongest first. The receipt records the
 base file, vehicle layers, and launch layers with each sha256.
 
+### Plugin
+
+A downstream package discovered through the single `nexus.plugins` entry-point group, returning a typed
+`NexusPlugin` manifest. One manifest registers any combination of a catalog file, peer pins, components,
+peers, recording sinks, run presets, and scheme-keyed asset auth callbacks. String `"module:Symbol"`
+targets stay lazy until a run needs them. Installed plugins override bundled defaults while staying below
+project catalogs, and collisions between installed plugins fail loudly.
+
+### Run preset
+
+A named bundle of controllers, peers, layers, runtime settings, and output flags declared under `presets:`
+in a catalog or on `NexusPlugin.presets`, represented by `PresetSpec`. A run selects one with
+`--preset <name>` or `Sim(preset=...)`, composing software stacks orthogonally onto any physical vehicle.
+Explicit command-line flags and `Sim(...)` keyword arguments always override preset fields, while peer
+pins from a preset keep the precedence tier of the catalog source that declared the preset.
+
 ### Builder
 
 The code that turns a launch into a run, `build_from_launch`. It resolves the launch against the

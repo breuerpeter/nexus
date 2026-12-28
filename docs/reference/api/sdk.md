@@ -5,7 +5,7 @@ description: "API reference for nexus_uav.sdk: peer base classes, content-addres
 # Peer and artifact SDK
 
 `nexus_uav.sdk` is the public peer and artifact Software Development Kit (SDK) for external packages.
-Projects build custom peers, fetch content-addressed artifacts, parse multi-artifact pin files, claim
+Projects build custom peers, fetch content-addressed artifacts, resolve multi-artifact peer pins, claim
 machine-wide instances, inject link faults, discover recording sinks, and inspect run receipts using
 `nexus_uav` and `nexus_uav.sdk` without importing `nexus_uav._src`.
 

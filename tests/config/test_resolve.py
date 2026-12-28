@@ -712,7 +712,8 @@ def test_preset_resolution_and_cli_sim_override_precedence(tmp_path, monkeypatch
     assert rl_preset.tested_config.runtime.max_steps == 250
     assert rl_preset.tested_config.runtime.seed == 7
     assert rl_preset.effective_output.view is True
-    assert rl_preset.effective_peers == {"px4_sitl": "example/px4@1111111"}
+    assert rl_preset.effective_peers == {}
+    assert rl_preset.preset_peer_pins == {"px4_sitl": "example/px4@1111111"}
     assert [layer.filename for layer in rl_preset.tested_config.layers] == ["preset_layer.usda"]
 
     # Command-line flags parsed through sim_argparser + Sim.from_args override only explicitly passed fields.
@@ -753,3 +754,106 @@ def test_preset_resolution_and_cli_sim_override_precedence(tmp_path, monkeypatch
     # Unknown preset fails cleanly listing known presets.
     with pytest.raises(Exception, match=r"unknown preset 'nope'.*bench"):
         resolve(LaunchConfig(vehicle="v", scene="s", preset="nope"), fetch=False)
+
+
+def test_cli_preset_only_invocation_applies_preset_defaults_without_extra_flags(tmp_path, monkeypatch):
+    """``nexus run --vehicle quad --scene empty --preset px4_interactive`` applies preset ``rtf`` and ``view``."""
+    import importlib
+
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    cli = importlib.import_module("nexus_uav._src.cli.main")
+    monkeypatch.chdir(tmp_path)
+
+    parser, _ = cli._build_parser()
+    cli_args = parser.parse_args(["run", "--vehicle", "quad", "--scene", "empty", "--preset", "px4_interactive"])
+    assert cli_args._explicit_args == set()
+    cli_rl = resolve(Sim.from_args(cli_args)._launch, fetch=False)
+    assert cli_rl.tested_config.runtime.rtf == 1.0
+    assert cli_rl.effective_output.view is True
+
+    sim_args = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "px4_interactive"])
+    assert sim_args._explicit_args == set()
+    sim_rl = resolve(Sim.from_args(sim_args)._launch, fetch=False)
+    assert sim_rl.tested_config.runtime.rtf == 1.0
+    assert sim_rl.effective_output.view is True
+
+
+def test_sim_from_args_layer_override_replaces_parsed_layer_without_conflict():
+    """``Sim.from_args(args, layer=...)`` and ``Sim.from_args(args, layers=...)`` cleanly replace parsed layers."""
+    import argparse
+
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    parsed = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--layer", "first.usda"])
+    sim_single = Sim.from_args(parsed, layer="second.usda")
+    assert sim_single._launch.effective_layers() == ["second.usda"]
+
+    ns = argparse.Namespace(vehicle="quad", scene="empty", layer="first.usda")
+    sim_multi = Sim.from_args(ns, layers=["a.usda", "b.usda"])
+    assert sim_multi._launch.effective_layers() == ["a.usda", "b.usda"]
+
+
+def test_preset_exchange_timeout_null_merges_via_runtime_validation(tmp_path, monkeypatch):
+    """A preset with ``exchange_timeout: null`` merges to ``None`` through full ``Runtime`` validation."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n  debugger:\n    runtime:\n      exchange_timeout: null\n      rtf: 1.0\n"
+    )
+    monkeypatch.chdir(proj)
+    rl = resolve(LaunchConfig(vehicle="quad", scene="empty", preset="debugger"), fetch=False)
+    assert rl.tested_config.runtime.exchange_timeout is None
+    assert rl.tested_config.runtime.rtf == 1.0
+
+
+def test_editing_sibling_usd_dependency_changes_recorded_receipt_digest(tmp_path, monkeypatch):
+    """Editing a sibling ``.usda`` referenced by a local ``path:`` layer changes ``TestedConfig`` dependency hashes."""
+    pytest.importorskip("pxr")
+
+    proj = tmp_path / "proj"
+    (proj / "layers").mkdir(parents=True)
+    sibling = proj / "layers" / "cal_values.usda"
+    sibling.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalData"\n)\ndef Scope "CalData"\n{\n    custom float gain = 1.0\n}\n'
+    )
+    (proj / "layers" / "cal_overlay.usda").write_text(
+        '#usda 1.0\n\nover "veh"\n{\n    def Scope "Cal" (\n        prepend references = @./cal_values.usda@\n    ) {}\n}\n'
+    )
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  cal:\n    path: layers/cal_overlay.usda\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    first = resolve(LaunchConfig(vehicle="v", scene="s", layers=["cal"]), fetch=True, cache_dir=tmp_path / "cache")
+    first_dep = first.tested_config.layers[0].dependencies["cal_values.usda"]
+    assert first_dep == hashlib.sha256(sibling.read_bytes()).hexdigest()
+
+    # Sibling-only edit (cal_overlay.usda bytes stay the same): receipt dependency hash changes.
+    sibling.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalData"\n)\ndef Scope "CalData"\n{\n    custom float gain = 2.5\n}\n'
+    )
+    second = resolve(LaunchConfig(vehicle="v", scene="s", layers=["cal"]), fetch=True, cache_dir=tmp_path / "cache")
+    second_dep = second.tested_config.layers[0].dependencies["cal_values.usda"]
+    assert second_dep == hashlib.sha256(sibling.read_bytes()).hexdigest()
+    assert second_dep != first_dep
+    assert second.tested_config.to_json() != first.tested_config.to_json()
+
+
+def test_historical_receipt_with_legacy_package_catalog_kind_deserializes_as_plugin():
+    """Historical ``TestedConfig`` JSON receipts using ``kind: 'package'`` still deserialize cleanly."""
+    reg = _reg({"url": "https://x/astro.usdz", "sha256": "deadbeef"})
+    rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
+    raw = json.loads(rl.tested_config.to_json())
+    raw["catalogs"] = [{"kind": "package", "name": "legacy-drones", "path": "/tmp/nexus.catalog.yaml"}]
+
+    restored = TestedConfig.model_validate_json(json.dumps(raw))
+    assert restored.catalogs[0].kind == "plugin"
+    assert restored.catalogs[0].name == "legacy-drones"
+    assert json.loads(restored.to_json())["catalogs"][0]["kind"] == "plugin"

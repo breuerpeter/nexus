@@ -18,6 +18,34 @@ if TYPE_CHECKING:
     from .sim import Sim
 
 
+class _TrackingArgumentParser(argparse.ArgumentParser):
+    """``ArgumentParser`` subclass that seeds ``namespace._explicit_args`` on every parse."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        if namespace is None:
+            namespace = argparse.Namespace()
+        if not hasattr(namespace, "_explicit_args"):
+            namespace._explicit_args = set()
+        return super().parse_known_args(args, namespace)
+
+
+def _ensure_explicit_tracking(parser: argparse.ArgumentParser) -> None:
+    """Ensure ``parser.parse_known_args`` seeds a fresh ``_explicit_args`` set on every parse."""
+    if isinstance(parser, _TrackingArgumentParser) or getattr(parser, "_tracks_explicit_args", False):
+        return
+    orig = parser.parse_known_args
+
+    def _tracked_parse_known_args(args=None, namespace=None):
+        if namespace is None:
+            namespace = argparse.Namespace()
+        if not hasattr(namespace, "_explicit_args"):
+            namespace._explicit_args = set()
+        return orig(args, namespace)
+
+    parser.parse_known_args = _tracked_parse_known_args  # type: ignore[method-assign]
+    parser._tracks_explicit_args = True  # type: ignore[attr-defined]
+
+
 class _TrackStoreAction(argparse._StoreAction):
     """Store option value and record its destination in ``namespace._explicit_args``."""
 
@@ -69,6 +97,7 @@ def add_catalog_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Register the shared ``Sim.from_args`` flags on an ``argparse`` parser."""
+    _ensure_explicit_tracking(parser)
     parser.add_argument(
         "--vehicle", required=True,
         help="catalog vehicle NAME (e.g. astro_max_fpv) or a local .usd path",
@@ -106,12 +135,12 @@ def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )  # fmt: skip
     parser.add_argument(
         "--layer", action="append", default=[], metavar="NAME_OR_PATH",
-        help="override layer or mountable payload (catalog layer name or local USD path, repeatable, strongest first)",
+        help="override layer or mountable payload (named layer or local USD path, repeatable, strongest first)",
     )  # fmt: skip
     parser.add_argument(
         "--peer", action="append", default=[], metavar="NAME=REF",
         help="override peer NAME's pin for this run (repeatable), such as a local checkout path or commit;\n"
-        "wins over environment variables and pin files",
+        "wins over environment variables and catalog pins",
     )  # fmt: skip
     parser.add_argument(
         "--no-peer", action="append", default=[], metavar="NAME",
@@ -143,7 +172,7 @@ def sim_argparser(description: str | None = None) -> argparse.ArgumentParser:
     / ``--scene`` / ``--layer`` / ``--max-steps`` / ``--log`` / ``--view``, so the command-line tool
     and any Sim-driven script share one arg surface.
     """
-    p = argparse.ArgumentParser(description=description, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p = _TrackingArgumentParser(description=description, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     return add_sim_args(p)
 
 

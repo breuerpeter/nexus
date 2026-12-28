@@ -131,20 +131,24 @@ def _format_layer(entry: LayerSpec) -> str:
 
 
 def _format_preset(entry: PresetSpec) -> str:
-    """Format one catalog preset entry: its description, peers, layers, and key runtime overrides."""
+    """Format one catalog preset entry: its controllers, peers, layers, runtime and output overrides, and description."""
     parts: list[str] = []
+    if entry.controllers:
+        parts.append(f"controllers: {', '.join(ctrl.name for ctrl in entry.controllers)}")
     if entry.peers:
         parts.append(f"peers: {', '.join(sorted(entry.peers))}")
     if entry.layers:
         labels = [layer if isinstance(layer, str) else _asset_label(layer) for layer in entry.layers]
         parts.append(f"layers: {', '.join(labels)}")
-    for field in ("device", "solver", "rtf", "max_steps"):
+    for field in ("device", "solver", "rtf", "max_steps", "seed", "dt", "clean", "exchange_timeout"):
         if field in entry.runtime.model_fields_set:
             parts.append(f"{field}: {getattr(entry.runtime, field)}")
     if entry.output.log is True:
         parts.append("log")
     elif entry.output.view is True:
         parts.append("view")
+    if entry.output.debug is True:
+        parts.append("debug")
     if entry.description:
         parts.append(entry.description)
     return "  ".join(parts) or "(empty)"
@@ -210,7 +214,9 @@ def _list(args: argparse.Namespace) -> None:
 
 def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     """Build the top-level ``nexus`` parser with its ``run`` and ``list`` subcommands."""
-    parser = argparse.ArgumentParser(
+    from nexus_uav._src.api.args import _TrackingArgumentParser
+
+    parser = _TrackingArgumentParser(
         prog="nexus",
         description="Fly vehicles and inspect the catalog.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,

@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+from typing import Literal
 
-from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+from nexus_uav._src.assets.resolver import StageLayer, local_usd_dependencies, stack_layers
 from nexus_uav._src.core import logger
 
 from .catalog import (
@@ -46,9 +47,16 @@ def _local_usd(name: str | None, kind: str) -> pathlib.Path | None:
 
 
 def _local_ref(path: pathlib.Path) -> AssetRef:
-    """The receipt entry for a local file: its URL, its sha256, and its filename."""
+    """The receipt entry for a local file: its URL, sha256, filename, and local USD dependency hashes."""
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    return AssetRef(url=path.as_uri(), sha256=sha, filename=path.name, local_path=path)
+    ref = AssetRef(
+        url=path.as_uri(),
+        sha256=sha,
+        filename=path.name,
+        dependencies=local_usd_dependencies(path),
+    )
+    ref.local_path = path
+    return ref
 
 
 def _resolve_launch_layer(spec: str, catalog: Catalog) -> LayerRef:
@@ -66,7 +74,14 @@ def _resolve_launch_layer(spec: str, catalog: Catalog) -> LayerRef:
     if local.is_file():
         resolved = local.resolve()
         sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        return LayerRef(url=resolved.as_uri(), sha256=sha, filename=resolved.name, local_path=resolved)
+        ref = LayerRef(
+            url=resolved.as_uri(),
+            sha256=sha,
+            filename=resolved.name,
+            dependencies=local_usd_dependencies(resolved),
+        )
+        ref.local_path = resolved
+        return ref
     if looks_like_path:
         raise FileNotFoundError(f"override layer not found: {local}")
     raise CatalogError(f"unknown layer {spec!r}; catalog layers: {list(catalog.layers)}")
@@ -76,16 +91,21 @@ def _merge_preset(
     launch: LaunchConfig,
     preset: PresetSpec | None,
     catalog: Catalog,
-) -> tuple[Runtime, Output, dict[str, str | None], list[LayerRef]]:
-    """Merge *preset* under explicit *launch* settings with strict ``preset < CLI/Sim`` precedence."""
+) -> tuple[Runtime, Output, dict[str, str | None], dict[str, str], list[LayerRef]]:
+    """Merge *preset* under explicit *launch* settings with strict ``preset < command-line or Sim`` precedence.
+
+    Preset peer ``ref`` values stay separate from ``launch.peers`` so they keep the preset's own
+    precedence tier (``bundled``, ``plugin``, or ``project``) below environment variables and launch flags.
+    """
     if preset is None:
-        return launch.runtime, launch.output, dict(launch.peers), []
+        return launch.runtime, launch.output, dict(launch.peers), {}, []
 
     explicit_rt = set(launch.runtime.model_fields_set)
-    rt_updates = {
-        field: getattr(preset.runtime, field) for field in preset.runtime.model_fields_set if field not in explicit_rt
-    }
-    effective_runtime = launch.runtime.model_copy(update=rt_updates) if rt_updates else launch.runtime
+    rt_data = launch.runtime.model_dump()
+    for field in preset.runtime.model_fields_set:
+        if field not in explicit_rt:
+            rt_data[field] = getattr(preset.runtime, field)
+    effective_runtime = Runtime.model_validate(rt_data)
 
     explicit_out = set(launch.output.model_fields_set)
     out_data = launch.output.model_dump()
@@ -101,18 +121,16 @@ def _merge_preset(
         out_data["log"] = False
     effective_output = Output.model_validate(out_data)
 
-    preset_peer_overrides: dict[str, str | None] = {}
+    preset_peer_pins: dict[str, str] = {}
     for peer_name, peer_val in preset.peers.items():
-        if peer_val is None:
-            preset_peer_overrides[peer_name] = None
-        elif isinstance(peer_val, str):
-            preset_peer_overrides[peer_name] = peer_val
+        if isinstance(peer_val, str):
+            preset_peer_pins[peer_name] = peer_val
         elif isinstance(peer_val, PresetPeer) and peer_val.ref is not None:
-            preset_peer_overrides[peer_name] = peer_val.ref
-    effective_peers = {**preset_peer_overrides, **launch.peers}
+            preset_peer_pins[peer_name] = peer_val.ref
+    launch_peers = dict(launch.peers)
 
     preset_layers = [catalog.resolve_layer(item, owner=f"preset {launch.preset!r}") for item in preset.layers]
-    return effective_runtime, effective_output, effective_peers, preset_layers
+    return effective_runtime, effective_output, launch_peers, preset_peer_pins, preset_layers
 
 
 def resolve(
@@ -134,14 +152,31 @@ def resolve(
         catalog = load_sources(sources)
         labels = [str(source.path) if source.path is not None else f"plugin:{source.name}" for source in sources]
         logger.info(f"catalogs: {', '.join(labels)}")
+        pin_sources = list(sources)
+    elif catalog.sources:
+        pin_sources = list(catalog.sources)
+    elif catalog.pins:
+        pin_sources = [
+            CatalogSource(kind="project", name="catalog").with_runtime(
+                pins={name: spec.model_dump() for name, spec in catalog.pins.items()}
+            )
+        ]
+    else:
+        pin_sources = []
 
     preset_spec: PresetSpec | None = None
+    preset_origin_kind: Literal["bundled", "plugin", "project"] | None = None
+    preset_origin_name: str | None = None
     if launch.preset is not None:
         if launch.preset not in catalog.presets:
             raise CatalogError(f"unknown preset {launch.preset!r}; catalog presets: {list(catalog.presets)}")
         preset_spec = catalog.presets[launch.preset]
+        preset_origin_kind = catalog.origin_kinds.get(("preset", launch.preset), "project")
+        preset_origin_name = catalog.origins.get(("preset", launch.preset), "catalog")
 
-    effective_runtime, effective_output, effective_peers, preset_layers = _merge_preset(launch, preset_spec, catalog)
+    effective_runtime, effective_output, launch_peers, preset_peer_pins, preset_layers = _merge_preset(
+        launch, preset_spec, catalog
+    )
 
     if launch.vehicle is None:
         raise NoMatchError(f"the launch names no vehicle; name one of {list(catalog.vehicles)}")
@@ -214,7 +249,12 @@ def resolve(
     single_layer: AssetRef | None = None
     if len(override_layers) == 1:
         only = override_layers[0]
-        single_layer = AssetRef(url=only.url, sha256=only.sha256, filename=only.filename)
+        single_layer = AssetRef(
+            url=only.url,
+            sha256=only.sha256,
+            filename=only.filename,
+            dependencies=dict(only.dependencies),
+        )
 
     tested = TestedConfig(
         vehicle=str(local) if local is not None else launch.vehicle,
@@ -235,7 +275,11 @@ def resolve(
         tested_config=tested,
         vehicle_usd_path=str(veh_path) if veh_path is not None else None,
         scene_usd_path=str(scn_path) if scn_path is not None else None,
-        effective_peers=effective_peers,
+        effective_peers=launch_peers,
         effective_output=effective_output,
         preset_spec=preset_spec,
+        preset_origin_kind=preset_origin_kind,
+        preset_origin_name=preset_origin_name,
+        preset_peer_pins=preset_peer_pins,
+        pin_sources=pin_sources,
     )

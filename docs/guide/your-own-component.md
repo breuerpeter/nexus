@@ -162,7 +162,7 @@ peers by forwarding those fields as `pin`, `instance`, `log_dir`, `files`, `cach
 plus `serial` and `inputs` when wired. A peer that keeps a store across runs, as a
 companion computer keeps its disk, keeps it under `<name>/` in the [cache root](running.md#the-cache-root) and empties it first when
 `clean` is true. A peer or service a class requires, as an RTX camera requires `ovrtx`, the registry maps by that
-name. The class states its `name`, the folder name its pin file takes, and `check_pin`, which fails
+name. The class states its `name`, the key its pin takes under `pins:`, and `check_pin`, which fails
 a pin not in its form and returns the pin it checked. It states `clock`, how it keeps time: `stepped`,
 `on_request` or `free`, per [Peer](../design/concepts.md#peer). A run that declares a free-running
 peer needs `--rtf 1`, and fails before any peer starts without it. It can state `instance_free`, which says whether an instance is free for it, or the optional

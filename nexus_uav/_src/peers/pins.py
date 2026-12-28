@@ -130,15 +130,23 @@ def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
     return out
 
 
-def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
+def resolve(
+    name: str,
+    sources: Sequence[CatalogSource] = (),
+    *,
+    preset_pin: tuple[str, str, str] | None = None,
+) -> PeerPin | None:
     """Resolve peer ``name``'s pin and its source with uniform precedence.
 
-    Order: ``NEXUS_<peer>_REF`` environment variable > project catalog ``pins:`` > installed plugin
-    ``NexusPlugin.pins`` / plugin catalog ``pins:`` > bundled ``peers/<name>/pin.ref`` > ``None``.
+    Order: ``NEXUS_<peer>_REF`` environment variable > project tier (project preset ref or project
+    catalog ``pins:``) > plugin tier (plugin preset ref or installed plugin ``pins``) > bundled tier
+    (bundled preset ref or bundled ``peers/<name>/pin.ref``) > ``None``.
 
     Args:
         name: The peer's name, such as ``px4_sitl``.
         sources: The catalog sources the run loaded, in load order; empty for a run handed its catalog.
+        preset_pin: Optional ``(ref, source_label, origin_kind)`` from a selected run preset, where
+            ``origin_kind`` is ``"bundled"``, ``"plugin"``, or ``"project"``.
 
     Returns:
         The resolved :class:`PeerPin`, or ``None`` when no source pins the peer.
@@ -167,10 +175,18 @@ def resolve(name: str, sources: Sequence[CatalogSource] = ()) -> PeerPin | None:
         raise ValueError(
             f"peer {name!r}: installed plugins {names} each pin it, and no order between them means anything"
         )
+
+    preset_ref, preset_source, preset_kind = preset_pin if preset_pin is not None else (None, None, None)
+    if preset_kind == "project" and preset_ref is not None and preset_source is not None:
+        return PeerPin(ref=preset_ref.strip(), source=preset_source)
     if project_hit is not None:
         return project_hit
+    if preset_kind == "plugin" and preset_ref is not None and preset_source is not None:
+        return PeerPin(ref=preset_ref.strip(), source=preset_source)
     if plugin_hits:
         return plugin_hits[0][1]
+    if preset_kind == "bundled" and preset_ref is not None and preset_source is not None:
+        return PeerPin(ref=preset_ref.strip(), source=preset_source)
 
     shipped_file = _PEERS / name / "pin.ref"
     if not shipped_file.is_file():

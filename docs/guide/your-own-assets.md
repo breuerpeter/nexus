@@ -30,7 +30,7 @@ the load, since no order between them means anything. A catalog
 holds no defaults: every run names its vehicle and its scene, `nexus run --vehicle my_quad --scene empty` or
 `Sim("my_quad", scene="empty")`, and a catalog that still carries a `defaults` block fails to load.
 Every run names the catalogs it loaded in its first log line. Its tested-config receipt lists them, in load order, under
-`catalogs`: each one's kind, `bundled`, `package` or `project`, its owner, such as the package's distribution name, and its file. A recording then says whose entries produced it.
+`catalogs`: each one's kind, `bundled`, `plugin` or `project`, its owner, such as the plugin name, and its file. A recording then says whose entries produced it.
 
 Run `uv run nexus list` to print the vehicles, layers, scenes, and presets from the merged catalog
 with their sources without starting a simulation or fetching assets. Pass `--catalog <path>` to
@@ -82,7 +82,29 @@ vehicles:
     base: my_quad                                        # another entry, by its key
     layers:
       - { name: lidar_payload, sha256: 7c0e…1a3 }        # strongest first, each completed against the base
+
+layers:
+  calibration:
+    path: layers/calibration.usda                        # local overlay, hashed at load time
+  thermal_pod:
+    path: layers/thermal_pod.usda
+    mount: PayloadMount                                  # OpenUSD AddReference onto any vehicle mount prim
+
+presets:
+  px4_bench:
+    description: PX4 flight stack on CPU
+    controllers: [NexusPx4API_1]
+    peers:
+      px4_sitl: {}
+    layers: [calibration]
+    runtime: { device: cpu, rtf: 0.0 }
 ```
+
+Vehicle definitions, presets, repeatable `--layer` flags, and `Sim(layers=...)` can all reference named
+entries under `layers:`. Entries without `mount` stack as OpenUSD sublayer overlays, while entries with
+`mount` attach reusable physical payloads onto named vehicle mount prims via OpenUSD `AddReference` links
+across distinct airframes. Named entries under `presets:` bundle controllers, peers, layers, and runtime
+flags orthogonally to physical vehicles, selected with `--preset <name>` or `Sim(preset=...)`.
 
 A vehicle entry is flat or composed. A flat entry carries `usd`, the vehicle's file. A composed entry
 names its `base`, another vehicle entry by its key, and its `layers`, the first listed strongest. Each

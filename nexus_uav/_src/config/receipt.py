@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pathlib
 from importlib import metadata as _metadata
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -92,3 +92,7 @@ class ResolvedLaunch(_Base):
     effective_peers: dict[str, str | None] = Field(default_factory=dict, exclude=True, repr=False)
     effective_output: Output | None = Field(default=None, exclude=True, repr=False)
     preset_spec: PresetSpec | None = Field(default=None, exclude=True, repr=False)
+    preset_origin_kind: Literal["bundled", "plugin", "project"] | None = Field(default=None, exclude=True, repr=False)
+    preset_origin_name: str | None = Field(default=None, exclude=True, repr=False)
+    preset_peer_pins: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
+    pin_sources: list[CatalogSource] = Field(default_factory=list, exclude=True, repr=False)

@@ -14,7 +14,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from importlib.metadata import EntryPoint, entry_points
+from importlib.metadata import entry_points
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -26,8 +26,11 @@ AuthCallback = Callable[[], Any] | str
 AuthConfig = AuthCallback | Mapping[str, AuthCallback] | None
 
 _PLUGINS_LOCK = threading.Lock()
-_CACHED_SIGNATURE: tuple[tuple[str, str, str | None, str], ...] | None = None
+_CACHE_EPOCH = 0
+_CACHED_PATH_KEY: tuple[tuple[str, ...], int] | None = None
 _CACHED_PLUGINS: tuple[LoadedPlugin, ...] = ()
+_CACHED_REGISTRY: Mapping[str, Target] | None = None
+_CACHED_SINKS: Mapping[str, Target] | None = None
 
 
 def _is_dotted_ident(text: str) -> bool:
@@ -263,18 +266,6 @@ BUNDLED_PLUGIN = NexusPlugin(
 )
 
 
-def _entry_signature(entries: list[EntryPoint]) -> tuple[tuple[str, str, str | None, str], ...]:
-    return tuple(
-        (
-            ep.name,
-            ep.value,
-            ep.dist.name if ep.dist is not None else None,
-            str(getattr(ep.dist, "_path", "")),
-        )
-        for ep in entries
-    )
-
-
 def _module_dir(module_name: str) -> Path | None:
     module = sys.modules.get(module_name)
     if module is None:
@@ -291,30 +282,34 @@ def _module_dir(module_name: str) -> Path | None:
 
 
 def clear_plugin_cache() -> None:
-    """Clear the memoized ``nexus.plugins`` discovery snapshot."""
-    global _CACHED_SIGNATURE, _CACHED_PLUGINS
+    """Clear the memoized ``nexus.plugins`` discovery snapshot and merged lookup tables."""
+    global _CACHE_EPOCH, _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_SINKS
     with _PLUGINS_LOCK:
-        _CACHED_SIGNATURE = None
+        _CACHE_EPOCH += 1
+        _CACHED_PATH_KEY = None
         _CACHED_PLUGINS = ()
+        _CACHED_REGISTRY = None
+        _CACHED_SINKS = None
 
 
 def discover_plugins() -> tuple[LoadedPlugin, ...]:
     """Load and check every installed ``nexus.plugins`` entry point, sorted by entry-point name.
 
-    Memoizes per entry-point signature so repeated lookups stay fast while test fixtures that change
-    ``sys.path`` or distribution metadata invalidate automatically.
+    Caches per ``sys.path`` snapshot and invalidation epoch so steady-state lookups avoid rescanning
+    ``importlib.metadata.entry_points()``. Call :func:`clear_plugin_cache` after changing installed
+    distribution metadata in place under an unchanged ``sys.path``.
 
     Raises:
         TypeError: An entry point didn't return a :class:`NexusPlugin`.
         ValueError: Two installed entry points declare the same plugin ``name``.
     """
-    global _CACHED_SIGNATURE, _CACHED_PLUGINS
-    entries = sorted(entry_points(group=PLUGIN_ENTRY_POINT_GROUP), key=lambda ep: (ep.name, ep.value))
-    signature = _entry_signature(entries)
+    global _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_SINKS
+    path_key = (tuple(sys.path), _CACHE_EPOCH)
     with _PLUGINS_LOCK:
-        if _CACHED_SIGNATURE == signature:
+        if _CACHED_PATH_KEY == path_key:
             return _CACHED_PLUGINS
 
+    entries = sorted(entry_points(group=PLUGIN_ENTRY_POINT_GROUP), key=lambda ep: (ep.name, ep.value))
     loaded: list[LoadedPlugin] = []
     seen_names: dict[str, str] = {}
     for entry in entries:
@@ -347,20 +342,30 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
 
     result = tuple(loaded)
     with _PLUGINS_LOCK:
-        _CACHED_SIGNATURE = signature
-        _CACHED_PLUGINS = result
+        if _CACHE_EPOCH == path_key[1]:
+            _CACHED_PATH_KEY = path_key
+            _CACHED_PLUGINS = result
+            _CACHED_REGISTRY = None
+            _CACHED_SINKS = None
     return result
 
 
-def merged_registry_entries() -> dict[str, Target]:
-    """Return merged ``components`` and ``peers`` mappings with ``bundled < installed plugins``.
+def merged_registry_entries() -> Mapping[str, Target]:
+    """Return cached merged ``components`` and ``peers`` mappings with ``bundled < installed plugins``.
 
     Raises:
         ValueError: Two installed plugins claim the same component or peer key.
     """
+    global _CACHED_REGISTRY
+    plugins = discover_plugins()
+    path_key = (tuple(sys.path), _CACHE_EPOCH)
+    with _PLUGINS_LOCK:
+        if _CACHED_PATH_KEY == path_key and _CACHED_REGISTRY is not None:
+            return _CACHED_REGISTRY
+
     table: dict[str, Target] = {**BUNDLED_PLUGIN.components, **BUNDLED_PLUGIN.peers}
     plugin_owners: dict[str, tuple[str, str]] = {}
-    for loaded in discover_plugins():
+    for loaded in plugins:
         plugin = loaded.plugin
         for namespace, entries in (("component", plugin.components), ("peer", plugin.peers)):
             for key, target in entries.items():
@@ -372,7 +377,11 @@ def merged_registry_entries() -> dict[str, Target]:
                     )
                 plugin_owners[key] = (namespace, plugin.name)
                 table[key] = target
-    return table
+    frozen = MappingProxyType(table)
+    with _PLUGINS_LOCK:
+        if _CACHED_PATH_KEY == path_key:
+            _CACHED_REGISTRY = frozen
+    return frozen
 
 
 def merged_peer_names(schema_peers: Mapping[str, tuple[str, str]]) -> set[str]:
@@ -392,15 +401,22 @@ def merged_peer_names(schema_peers: Mapping[str, tuple[str, str]]) -> set[str]:
     return names
 
 
-def merged_sinks() -> dict[str, Target]:
-    """Return merged recording sink mappings with ``bundled < installed plugins``.
+def merged_sinks() -> Mapping[str, Target]:
+    """Return cached merged recording sink mappings with ``bundled < installed plugins``.
 
     Raises:
         ValueError: Two installed plugins register the same sink name.
     """
+    global _CACHED_SINKS
+    plugins = discover_plugins()
+    path_key = (tuple(sys.path), _CACHE_EPOCH)
+    with _PLUGINS_LOCK:
+        if _CACHED_PATH_KEY == path_key and _CACHED_SINKS is not None:
+            return _CACHED_SINKS
+
     table: dict[str, Target] = dict(BUNDLED_PLUGIN.sinks)
     plugin_owners: dict[str, str] = {}
-    for loaded in discover_plugins():
+    for loaded in plugins:
         plugin = loaded.plugin
         for key, target in plugin.sinks.items():
             if key in plugin_owners:
@@ -410,7 +426,11 @@ def merged_sinks() -> dict[str, Target]:
                 )
             plugin_owners[key] = plugin.name
             table[key] = target
-    return table
+    frozen = MappingProxyType(table)
+    with _PLUGINS_LOCK:
+        if _CACHED_PATH_KEY == path_key:
+            _CACHED_SINKS = frozen
+    return frozen
 
 
 __all__ = [

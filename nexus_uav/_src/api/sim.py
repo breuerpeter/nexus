@@ -120,7 +120,7 @@ class Sim:
         layers: Ordered override layers or mountable physical payloads (named layers from the catalog
             or local USD paths), strongest first. Mutually exclusive with ``layer``.
         peers: Per-run peer overrides keyed by peer name. Pass a string to override a peer's pin for
-            this run (winning over environment variables and pin files), or ``None`` to skip launching
+            this run (winning over environment variables and catalog pins), or ``None`` to skip launching
             that declared peer so an externally started process stands behind it.
         registry: The :class:`~nexus_uav.Registry` the build resolves each schema with, its own rows first
             and the install's for the rest, so a test maps a schema to a stand-in or a peer to its fake;
@@ -335,6 +335,10 @@ class Sim:
         parsed_peers = parse_peer_args(getattr(args, "peer", ()) or (), getattr(args, "no_peer", ()) or ())
         if parsed_peers:
             kw["peers"] = parsed_peers
+        if "layer" in overrides and "layers" not in overrides:
+            kw.pop("layers", None)
+        elif "layers" in overrides and "layer" not in overrides:
+            kw.pop("layer", None)
         kw.update(overrides)
         return cls(**kw)
 

@@ -14,7 +14,7 @@ from collections.abc import Callable, Hashable
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nexus_uav._src.core.plugins import AuthConfig
 
@@ -84,18 +84,44 @@ class AssetRef(_Base):
 
     The catalog declares the compact ``{name, sha256}`` form, a full ``{url, sha256}``, or a local
     ``{path}`` entry. Load-time validation normalizes each form here, deriving hosted URLs or computing
-    runtime sha256 digests for local files.
+    runtime sha256 digests for local files and any local Universal Scene Description (USD) dependencies.
+    Auth callbacks and resolved local paths stay strictly private so untrusted YAML can't inject them.
     """
 
     url: str
     sha256: str
     filename: str | None = None
-    credentials: Callable[[], dict[str, str]] | None = Field(default=None, exclude=True, repr=False)
-    """Optional ``s3://`` credentials provider supplied by the asset's plugin, or ``None``."""
-    auth: AuthConfig = Field(default=None, exclude=True, repr=False)
-    """Optional scheme-keyed auth provider mapping supplied by the asset's plugin, or ``None``."""
-    local_path: pathlib.Path | None = Field(default=None, exclude=True, repr=False)
-    """Resolved on-disk path for a catalog ``path:`` entry, used in place so sibling asset references resolve."""
+    dependencies: dict[str, str] = Field(default_factory=dict)
+    _credentials: Callable[[], dict[str, str]] | None = PrivateAttr(default=None)
+    _auth: AuthConfig = PrivateAttr(default=None)
+    _local_path: pathlib.Path | None = PrivateAttr(default=None)
+
+    @property
+    def credentials(self) -> Callable[[], dict[str, str]] | None:
+        """Optional ``s3://`` credentials provider bound from the asset's trusted installed plugin."""
+        return self._credentials
+
+    @credentials.setter
+    def credentials(self, value: Callable[[], dict[str, str]] | None) -> None:
+        self._credentials = value
+
+    @property
+    def auth(self) -> AuthConfig:
+        """Optional scheme-keyed auth provider bound from the asset's trusted installed plugin."""
+        return self._auth
+
+    @auth.setter
+    def auth(self, value: AuthConfig) -> None:
+        self._auth = value
+
+    @property
+    def local_path(self) -> pathlib.Path | None:
+        """Resolved on-disk path for a catalog ``path:`` entry, used in place for relative sibling refs."""
+        return self._local_path
+
+    @local_path.setter
+    def local_path(self, value: pathlib.Path | None) -> None:
+        self._local_path = value
 
 
 class LayerRef(AssetRef):
@@ -216,7 +242,7 @@ class LaunchConfig(_Base):
     Mutually exclusive with ``layer``.
     """
     peers: dict[str, str | None] = Field(default_factory=dict)
-    """Per-run peer selection keyed by peer name, overriding environment variables and pin files.
+    """Per-run peer selection keyed by peer name, overriding environment variables and catalog pins.
 
     A string value overrides that peer's pin for this run, such as a local checkout path or a pinned
     commit. ``None`` disables launching that declared peer so an externally started process stands

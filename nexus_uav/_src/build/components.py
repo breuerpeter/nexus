@@ -26,6 +26,7 @@ def scope_specs(
     registry: Registry | None = None,
     *,
     specs: list[ComponentSpec] | None = None,
+    allow_empty_controller: bool = False,
 ) -> list[ComponentSpec]:
     """Each component the vehicle stage `source` declares in `role`, one of :data:`SCOPE_ROLES`, in the order
     of their prims, which is the order their stages run in.
@@ -61,7 +62,7 @@ def scope_specs(
                 f"a Scope of its own under the vehicle's root prim {root}; give one a Scope of its own"
             )
         on[spec.prim] = spec.schema
-    if role == "controller" and not role_specs:
+    if role == "controller" and not role_specs and not allow_empty_controller:
         raise ValueError(
             f"{root}: the vehicle declares no controller; apply one, such as NexusPx4API_1, to a Scope under this prim"
         )

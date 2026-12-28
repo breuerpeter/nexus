@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.core.errors import AssetError
 from nexus_uav._src.core.plugins import AuthConfig, resolve_auth_callable
 
 # Hosted assets sit on a flat, content-addressed scheme under a catalog's base:
@@ -130,7 +131,7 @@ def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = No
         try:
             provided = auth_provider()
         except Exception as exc:
-            raise RuntimeError(
+            raise AssetError(
                 f"fetching {url} needs the credentials its catalog's plugin supplies, which failed: {exc}"
             ) from exc
         if isinstance(provided, Mapping):
@@ -174,7 +175,7 @@ def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = No
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         pass
 
-    raise RuntimeError(
+    raise AssetError(
         f"fetching {url} needs GitHub authentication: set NEXUS_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN, "
         "sign in with `gh auth login`, or configure a git credential helper for github.com"
     )
@@ -220,27 +221,27 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
             release = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            raise RuntimeError(
+            raise AssetError(
                 f"fetching {url} failed: GitHub rejected authentication (HTTP {exc.code}); "
                 f"check token permissions for {owner}/{repo}"
             ) from exc
         if exc.code == 404:
-            raise RuntimeError(
+            raise AssetError(
                 f"fetching {url} failed: release tag {tag!r} not found in {owner}/{repo} "
                 "(HTTP 404; verify repository, tag, and token access)"
             ) from exc
-        raise RuntimeError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
+        raise AssetError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
     except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(f"fetching {url} failed: {exc}") from exc
+        raise AssetError(f"fetching {url} failed: {exc}") from exc
 
     assets = release.get("assets") if isinstance(release, dict) else None
     if not isinstance(assets, list):
-        raise RuntimeError(f"fetching {url} failed: unexpected GitHub release response payload")
+        raise AssetError(f"fetching {url} failed: unexpected GitHub release response payload")
     asset = next((item for item in assets if isinstance(item, dict) and item.get("name") == filename), None)
     if asset is None or not isinstance(asset.get("url"), str) or not asset["url"]:
         available = sorted(str(item["name"]) for item in assets if isinstance(item, dict) and item.get("name"))
         listed = ", ".join(available) if available else "none"
-        raise RuntimeError(
+        raise AssetError(
             f"fetching {url} failed: asset {filename!r} not found in release {tag!r} of {owner}/{repo} "
             f"(available assets: {listed})"
         )
@@ -259,14 +260,14 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
             shutil.copyfileobj(resp, out)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            raise RuntimeError(
+            raise AssetError(
                 f"fetching {url} failed: GitHub rejected asset download authentication (HTTP {exc.code})"
             ) from exc
         if exc.code == 404:
-            raise RuntimeError(f"fetching {url} failed: release asset {filename!r} returned HTTP 404") from exc
-        raise RuntimeError(f"fetching {url} failed: asset download returned HTTP {exc.code}") from exc
+            raise AssetError(f"fetching {url} failed: release asset {filename!r} returned HTTP 404") from exc
+        raise AssetError(f"fetching {url} failed: asset download returned HTTP {exc.code}") from exc
     except (urllib.error.URLError, OSError) as exc:
-        raise RuntimeError(f"fetching {url} failed: {exc}") from exc
+        raise AssetError(f"fetching {url} failed: {exc}") from exc
 
 
 def _download_s3(url: str, dst: Path, timeout: float, credentials: Callable[[], dict[str, str]] | None) -> None:
@@ -446,6 +447,78 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
     return matches[0].GetPath()
 
 
+def _resolve_local_asset_ref(base_dir: Path, raw_ref: str) -> Path | None:
+    """Resolve a local asset path relative to *base_dir*, returning ``None`` for remote URLs or missing files."""
+    if not raw_ref or "://" in raw_ref:
+        return None
+    candidate = Path(raw_ref)
+    resolved = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+    return resolved if resolved.is_file() else None
+
+
+def local_usd_dependencies(path: str | Path) -> dict[str, str]:
+    """Recursively hash external local sublayers, references, and payloads of a local USD file.
+
+    Returns a sorted mapping of relative slash-separated paths (relative to ``path.parent``) to sha256 hex digests.
+    Returns ``{}`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
+    """
+    root_path = Path(path).resolve()
+    if root_path.suffix.lower() not in {".usd", ".usda", ".usdc"} or not root_path.is_file():
+        return {}
+    # Fast path for plain-text .usda files without any @asset@ paths, avoiding a pxr import on simple overlays.
+    if root_path.suffix.lower() == ".usda" and b"@" not in root_path.read_bytes():
+        return {}
+    try:
+        from pxr import Sdf
+    except ImportError:
+        return {}
+
+    root_dir = root_path.parent
+    deps: dict[str, str] = {}
+    visited: set[Path] = {root_path}
+
+    def _walk(layer_path: Path) -> None:
+        try:
+            layer = Sdf.Layer.FindOrOpen(str(layer_path))
+        except Exception:
+            return
+        if layer is None:
+            return
+        layer.Reload()
+        base_dir = Path(layer.realPath).resolve().parent if layer.realPath else layer_path.parent
+
+        referenced: list[str] = list(layer.subLayerPaths)
+
+        def _collect_prim(prim_spec: Any) -> None:
+            for list_op in (prim_spec.referenceList, prim_spec.payloadList):
+                for item in (
+                    *list_op.explicitItems,
+                    *list_op.prependedItems,
+                    *list_op.appendedItems,
+                    *list_op.addedItems,
+                ):
+                    if item.assetPath:
+                        referenced.append(item.assetPath)
+            for child in prim_spec.nameChildren:
+                _collect_prim(child)
+
+        for root_prim in layer.rootPrims:
+            _collect_prim(root_prim)
+
+        for raw_ref in referenced:
+            dep_path = _resolve_local_asset_ref(base_dir, raw_ref)
+            if dep_path is None or dep_path in visited:
+                continue
+            visited.add(dep_path)
+            rel_key = Path(os.path.relpath(dep_path, root_dir)).as_posix()
+            deps[rel_key] = sha256_file(dep_path)
+            if dep_path.suffix.lower() in {".usd", ".usda", ".usdc"}:
+                _walk(dep_path)
+
+    _walk(root_path)
+    return dict(sorted(deps.items()))
+
+
 def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tuple[str, str | None]:
     """Return ``(child_prim_name, reference_prim_path_or_None)`` for a mounted physical payload USD."""
     from pxr import Sdf, Usd
@@ -469,7 +542,14 @@ def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tu
         raise ValueError(
             f"payload USD {payload_path} defines no defaultPrim; author defaultPrim or set `prim` on the layer entry"
         )
-    return default_prim, None
+    ref_stage = Usd.Stage.Open(str(payload_path), Usd.Stage.LoadNone)
+    ref_stage.Reload()
+    default_path = Sdf.Path(f"/{default_prim.lstrip('/')}")
+    if not ref_stage.GetPrimAtPath(default_path).IsValid():
+        raise ValueError(
+            f"payload USD {payload_path} declares defaultPrim {default_prim!r}, which doesn't exist on the stage"
+        )
+    return default_path.name, None
 
 
 def _write_mount_layer(
@@ -522,13 +602,13 @@ def stack_layers(
 
     items = [_normalize_stage_layer(entry) for entry in layers]
     has_mounts = any(item.mount is not None for item in items)
-    if has_mounts:
-        key_parts = [
-            asset_sha,
-            *(f"{item.sha256}|{item.mount or ''}|{item.prim or ''}" for item in items),
-        ]
-    else:
-        key_parts = [asset_sha, *(item.sha256 for item in items)]
+    asset_resolved = Path(asset).resolve()
+    asset_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(asset_resolved).items())
+    key_parts = [f"{asset_sha}|{asset_resolved}|{asset_deps}"]
+    for item in items:
+        item_resolved = Path(item.path).resolve()
+        item_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(item_resolved).items())
+        key_parts.append(f"{item.sha256}|{item_resolved}|{item.mount or ''}|{item.prim or ''}|{item_deps}")
     key = hashlib.sha256("\n".join(key_parts).encode()).hexdigest()
     out_dir = Path(cache_dir or default_cache()) / "layered" / key
     out = out_dir / f"{asset.stem}.usda"
@@ -568,13 +648,44 @@ def stack_layers(
     return out
 
 
+def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
+    """Recursively hash *path* by flattening its layer stack and replacing local asset paths with content hashes."""
+    from pxr import Usd, UsdUtils
+
+    resolved = path.resolve()
+    if resolved in seen:
+        return "cycle"
+    if resolved.suffix.lower() not in {".usd", ".usda", ".usdc"}:
+        return sha256_file(resolved)
+
+    stage = Usd.Stage.Open(str(resolved))
+    stage.Reload()
+    next_seen = seen | {resolved}
+
+    def _resolve_asset(source_layer: Any, asset_path: str) -> str:
+        if not asset_path or "://" in asset_path:
+            return asset_path
+        abs_str = source_layer.ComputeAbsolutePath(asset_path)
+        candidate = Path(abs_str) if abs_str else None
+        if (candidate is None or not candidate.is_file()) and source_layer.realPath:
+            candidate = _resolve_local_asset_ref(Path(source_layer.realPath).resolve().parent, asset_path)
+        if candidate is None or not candidate.is_file():
+            return asset_path
+        return f"sha256:{_canonical_stage_hash(candidate, next_seen)}"
+
+    flat = UsdUtils.FlattenLayerStack(stage, resolveAssetPathFn=_resolve_asset)
+    flat.comment = ""  # the flattener names the root file's path in both
+    flat.documentation = ""
+    return hashlib.sha256(flat.ExportToString().encode()).hexdigest()
+
+
 def stage_hash(path: str | Path) -> str:
-    """The sha256 of the stage at *path* with its layer stack flattened into one layer: the content a
-    composed vehicle entry resolves to, the same wherever its files sit in a cache.
+    """The sha256 of the stage at *path* with its layer stack flattened and external local references hashed
+    by content: the content a composed vehicle entry resolves to, the same wherever its files sit in a cache.
 
     A composed entry has no file of its own to hash, so its preview ``.glb`` takes this hash as its key.
-    The flattened layer stack is deterministic text; a full flatten numbers its prototypes in no fixed
-    order, so it isn't.
+    The flattened layer stack is deterministic text; replacing local referenced paths with recursive
+    content digests keeps the hash independent of cache paths while reflecting edits to referenced files.
 
     Args:
         path: The stage's root file, such as the one :func:`stack_layers` writes.
@@ -582,9 +693,4 @@ def stage_hash(path: str | Path) -> str:
     Returns:
         The hex digest.
     """
-    from pxr import Usd, UsdUtils
-
-    flat = UsdUtils.FlattenLayerStack(Usd.Stage.Open(str(path)))
-    flat.comment = ""  # the flattener names the root file's path in both
-    flat.documentation = ""
-    return hashlib.sha256(flat.ExportToString().encode()).hexdigest()
+    return _canonical_stage_hash(Path(path), frozenset())

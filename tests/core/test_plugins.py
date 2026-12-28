@@ -287,3 +287,34 @@ def test_legacy_entry_point_groups_and_pin_files_are_completely_ignored(tmp_path
         for mod in [m for m in list(sys.modules) if m.startswith("legacy_pkg")]:
             monkeypatch.delitem(sys.modules, mod, raising=False)
         clear_plugin_cache()
+
+
+def test_plugin_discovery_and_merged_tables_cache_without_rescanning_entry_points(monkeypatch):
+    """Repeated ``discover_plugins``, ``merged_registry_entries``, and ``merged_sinks`` avoid rescanning entry points."""
+    import nexus_uav._src.core.plugins as plugins_mod
+
+    clear_plugin_cache()
+    calls = 0
+    real_entry_points = plugins_mod.entry_points
+
+    def _counting_entry_points(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_entry_points(*args, **kwargs)
+
+    monkeypatch.setattr(plugins_mod, "entry_points", _counting_entry_points)
+    try:
+        discover_plugins()
+        reg1 = merged_registry_entries()
+        reg2 = merged_registry_entries()
+        sinks1 = merged_sinks()
+        sinks2 = merged_sinks()
+        assert calls == 1
+        assert reg1 is reg2
+        assert sinks1 is sinks2
+
+        clear_plugin_cache()
+        discover_plugins()
+        assert calls == 2
+    finally:
+        clear_plugin_cache()

@@ -632,3 +632,86 @@ def test_stack_layers_payload_reference_bare_sensor_prim_override_and_errors(tmp
             sha256_file(dup_veh),
             cache_dir=cache,
         )
+
+    # Stale defaultPrim that doesn't exist on the payload stage raises ValueError.
+    stale_default = tmp_path / "stale_default.usda"
+    stale_default.write_text('#usda 1.0\n(\n    defaultPrim = "Ghost"\n)\n\ndef Xform "Real"\n{\n}\n')
+    with pytest.raises(ValueError, match=r"defaultPrim 'Ghost'"):
+        stack_layers(
+            [StageLayer(path=stale_default, sha256=sha256_file(stale_default), mount="body_frd")],
+            veh,
+            sha256_file(veh),
+            cache_dir=cache,
+        )
+
+
+def test_mount_wrapper_cache_isolates_identical_entry_files_with_distinct_siblings_and_stage_hash_is_location_independent(
+    tmp_path,
+):
+    """Matching payload entry files in two worktrees with distinct sibling files get distinct mount
+    wrapper cache directories; ``stage_hash`` matches across distinct caches and reflects in-place edits.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers, stage_hash
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "PayloadMount" {}\n}\n')
+    veh_sha = sha256_file(veh)
+
+    pod_text = (
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" (\n    prepend references = @./mesh.usda@\n)\n{\n}\n'
+    )
+    wt1, wt2 = tmp_path / "wt1", tmp_path / "wt2"
+    wt1.mkdir()
+    wt2.mkdir()
+    (wt1 / "pod.usda").write_text(pod_text)
+    (wt2 / "pod.usda").write_text(pod_text)
+    (wt1 / "mesh.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Mesh"\n)\ndef Xform "Mesh"\n{\n    custom int v = 1\n}\n'
+    )
+    (wt2 / "mesh.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Mesh"\n)\ndef Xform "Mesh"\n{\n    custom int v = 2\n}\n'
+    )
+
+    shared_cache = tmp_path / "shared_cache"
+    comp1 = stack_layers(
+        [StageLayer(path=wt1 / "pod.usda", sha256=sha256_file(wt1 / "pod.usda"), mount="PayloadMount")],
+        veh,
+        veh_sha,
+        cache_dir=shared_cache,
+    )
+    comp2 = stack_layers(
+        [StageLayer(path=wt2 / "pod.usda", sha256=sha256_file(wt2 / "pod.usda"), mount="PayloadMount")],
+        veh,
+        veh_sha,
+        cache_dir=shared_cache,
+    )
+    assert comp1.parent != comp2.parent
+    assert Usd.Stage.Open(str(comp1)).GetAttributeAtPath("/veh/PayloadMount/Pod.v").Get() == 1
+    assert Usd.Stage.Open(str(comp2)).GetAttributeAtPath("/veh/PayloadMount/Pod.v").Get() == 2
+
+    # Same mounted payload composed into two separate cache directories yields the same stage_hash.
+    cache_a, cache_b = tmp_path / "cache_a", tmp_path / "cache_b"
+    out_a = stack_layers(
+        [StageLayer(path=wt1 / "pod.usda", sha256=sha256_file(wt1 / "pod.usda"), mount="PayloadMount")],
+        veh,
+        veh_sha,
+        cache_dir=cache_a,
+    )
+    out_b = stack_layers(
+        [StageLayer(path=wt1 / "pod.usda", sha256=sha256_file(wt1 / "pod.usda"), mount="PayloadMount")],
+        veh,
+        veh_sha,
+        cache_dir=cache_b,
+    )
+    h_a = stage_hash(out_a)
+    assert h_a == stage_hash(out_b)
+    assert h_a != stage_hash(comp2)
+
+    # Editing the local referenced sibling in place changes stage_hash immediately.
+    (wt1 / "mesh.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Mesh"\n)\ndef Xform "Mesh"\n{\n    custom int v = 99\n}\n'
+    )
+    assert stage_hash(out_a) != h_a

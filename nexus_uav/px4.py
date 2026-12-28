@@ -159,7 +159,7 @@ def replay(
     """
     from nexus_uav._src.api.sim import Sim
     from nexus_uav._src.config import LaunchConfig, resolve
-    from nexus_uav._src.config.catalog import catalog_sources
+    from nexus_uav._src.config.catalog import _materialize_asset, catalog_sources
     from nexus_uav._src.peers.pins import PeerPin
     from nexus_uav._src.peers.px4_sitl import runner as _runner
 
@@ -194,29 +194,51 @@ def replay(
     under_layers = sim.pop("layers", None)
     if under is not None and under_layers:
         raise ValueError("replay: pass `layer` or `layers`, not both")
+    caller_layers: list[str] = []
     if under is not None:
-        launch.layer = os.fspath(under)
+        caller_layers = [os.fspath(under)]
     elif under_layers is not None:
-        launch.layers = [os.fspath(item) for item in under_layers]
+        caller_layers = [os.fspath(item) for item in under_layers]
+    if caller_layers:
+        launch.layers = caller_layers
     if sim.get("preset") is not None:
         launch.set_preset(sim["preset"])
+    if "max_steps" in sim and sim["max_steps"] is not None:
+        launch.runtime.max_steps = int(sim["max_steps"])
+    if "log" in sim:
+        launch.output.log = bool(sim["log"])
+    if "view" in sim:
+        launch.output.view = bool(sim["view"])
     caller_peers[_checkout.NAME] = pin.ref
     cache_scope = _runner.isolate_build_cache(tree) if _replay.is_log_pin(pin) else nullcontext()
     with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder, cache_scope:
-        vehicle_file = resolve(launch, cache_dir=sim.get("cache_dir")).vehicle_usd_path
-        replay_layer = _replay.layer(Path(folder), vehicle_file, _replay.log_params(log, params), under)
-        layer_kw: dict[str, Any] = (
-            {"layers": [replay_layer, *(os.fspath(item) for item in under_layers)]}
-            if under_layers
-            else {"layer": replay_layer}
+        resolved = resolve(launch, cache_dir=sim.get("cache_dir"))
+        single_sublayer_path: Path | None = None
+        if under is not None and len(caller_layers) == 1 and resolved.tested_config.layers:
+            first_ref = resolved.tested_config.layers[0]
+            if first_ref.mount is None:
+                single_sublayer_path = _materialize_asset(first_ref, sim.get("cache_dir"))
+        replay_layer = _replay.layer(
+            Path(folder),
+            resolved.vehicle_usd_path,
+            _replay.log_params(log, params),
+            single_sublayer_path,
+        )
+        if single_sublayer_path is not None or not caller_layers:
+            layer_kw: dict[str, Any] = {"layer": replay_layer}
+        else:
+            layer_kw = {"layers": [replay_layer, *caller_layers]}
+        effective_capped = resolved.tested_config.runtime.max_steps is not None
+        effective_log = (
+            bool(resolved.effective_output.log) if resolved.effective_output is not None else bool(sim.get("log"))
         )
         run = Sim(vehicle, scene=scene, peers=caller_peers, **layer_kw, **sim)
         try:
             with run:
                 run.start()
-                _replay.fly(run, log, tree, capped=sim.get("max_steps") is not None)
+                _replay.fly(run, log, tree, capped=effective_capped)
         finally:
-            if sim.get("log"):
+            if effective_log:
                 orch = getattr(run, "_orch", None)
                 sink = getattr(orch, "sink", None)
                 record_peers = getattr(sink, "record_peers", None)

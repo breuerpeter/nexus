@@ -396,6 +396,7 @@ def test_a_replay_starts_px4_clean_unless_the_caller_keeps_the_store(tmp_path, m
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
+
     import nexus_uav._src.api.sim as api
     from nexus_uav._src.peers.px4_sitl import replay as module
     from tests.usd import sensor_vehicle as sv
@@ -843,3 +844,77 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
     )
     sticks = _stick_positions(replayed) if replayed else set()
     assert (in_step, sticks) == (True, _stick_positions(flown)), f"the log's steps {log}, the replay's {again}"
+
+
+def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(tmp_path, monkeypatch):
+    """``replay(..., layer='calibration', preset=...)`` resolves named layers from the catalog and honors
+    effective post-preset ``max_steps`` (``capped``) and ``output.log`` (source flight recording).
+    """
+    pytest.importorskip("pxr")
+    from pathlib import Path
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    cal_layer = proj / "calibration.usda"
+    cal_layer.write_text('#usda 1.0\n\nover "vehicle"\n{\n    custom int cal_applied = 1\n}\n')
+    veh_file = sv.vehicle(proj, px4=True)
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n"
+        "layers:\n"
+        "  calibration:\n"
+        "    path: calibration.usda\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  recorded_cap:\n"
+        "    runtime: { max_steps: 25 }\n"
+        "    output: { log: true }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    seen: dict = {}
+
+    class _FakeSink:
+        def record_peers(self, records):
+            seen["recorded_peers"] = records
+
+    class _FakeOrch:
+        sink = _FakeSink()
+
+    class _FakeSim:
+        def __init__(self, vehicle, **keywords):
+            seen["layer_text"] = Path(keywords["layer"]).read_text()
+            seen["preset"] = keywords.get("preset")
+            self._orch = _FakeOrch()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _FakeSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: seen.update(fly_kw=kw))
+
+    replay(ulog, "px4_quad", scene="flat", px4=str(px4), layer="calibration", preset="recorded_cap")
+
+    assert str(cal_layer.resolve()) in seen["layer_text"]
+    assert seen["preset"] == "recorded_cap"
+    assert seen["fly_kw"] == {"capped": True}
+    assert len(seen.get("recorded_peers", [])) == 1

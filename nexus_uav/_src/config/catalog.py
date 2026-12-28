@@ -14,9 +14,15 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 import yaml
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
-from nexus_uav._src.assets.resolver import StageLayer, hosted_url, sha256_file, stack_layers
+from nexus_uav._src.assets.resolver import (
+    StageLayer,
+    hosted_url,
+    local_usd_dependencies,
+    sha256_file,
+    stack_layers,
+)
 from nexus_uav._src.assets.resolver import resolve as fetch_asset
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.plugins import AuthConfig, discover_plugins, resolve_auth_callable
@@ -40,12 +46,14 @@ def _complete_ref(
     base: str | None,
     what: str,
     base_dir: pathlib.Path | None,
+    local_paths: dict[str, pathlib.Path] | None = None,
 ) -> Any:
     """Normalize a compact ``{name, sha256}``, local ``{path}``, or explicit ``{url, sha256}`` ref dict.
 
     Relative ``path:`` entries resolve against *base_dir* (the catalog YAML file's folder), verify
-    existence, compute a runtime ``sha256`` (or validate an explicit one), and keep ``local_path`` so
-    sibling references inside plain-text ``.usda`` files stay resolvable in place.
+    existence, compute a runtime ``sha256`` (or validate an explicit one) plus local Universal Scene
+    Description (USD) dependency hashes, and record ``local_paths[uri]`` so sibling references stay
+    resolvable in place.
     """
     if not isinstance(ref, dict):
         return ref
@@ -75,11 +83,16 @@ def _complete_ref(
         expected_sha = ref.get("sha256")
         if expected_sha is not None and expected_sha != actual_sha:
             raise ValueError(f"asset hash mismatch for {resolved}: expected {expected_sha}, got {actual_sha}")
+        uri = resolved.as_uri()
+        if local_paths is not None:
+            local_paths[uri] = resolved
         out = {k: v for k, v in ref.items() if k != "path"}
-        out["url"] = resolved.as_uri()
+        out["url"] = uri
         out["sha256"] = actual_sha
         out["filename"] = ref.get("filename") or resolved.name
-        out["local_path"] = resolved
+        deps = local_usd_dependencies(resolved)
+        if deps:
+            out["dependencies"] = deps
         return out
 
     if has_name and not has_url:
@@ -95,56 +108,77 @@ def _complete_ref(
     return ref
 
 
-def _expand_layer_item(item: Any, base: str | None, base_dir: pathlib.Path | None) -> Any:
+def _expand_layer_item(
+    item: Any,
+    base: str | None,
+    base_dir: pathlib.Path | None,
+    local_paths: dict[str, pathlib.Path] | None = None,
+) -> Any:
     """Normalize one layer entry in ``vehicles.<k>.layers`` or ``presets.<k>.layers``."""
     if isinstance(item, str) or isinstance(item, LayerRef):
         return item
     if isinstance(item, dict):
         if "usd" in item and isinstance(item["usd"], dict):
-            expanded_usd = _complete_ref(item["usd"], "usd/layers", base, "layer", base_dir)
+            expanded_usd = _complete_ref(item["usd"], "usd/layers", base, "layer", base_dir, local_paths)
             merged = {k: v for k, v in item.items() if k != "usd"}
             merged.update(expanded_usd)
             return merged
-        return _complete_ref(item, "usd/layers", base, "layer", base_dir)
+        return _complete_ref(item, "usd/layers", base, "layer", base_dir, local_paths)
     return item
 
 
-def _expand_named_layer(data: Any, base: str | None, base_dir: pathlib.Path | None) -> Any:
+def _expand_named_layer(
+    data: Any,
+    base: str | None,
+    base_dir: pathlib.Path | None,
+    local_paths: dict[str, pathlib.Path] | None = None,
+) -> Any:
     """Normalize one entry in ``Catalog.layers`` (accepting either ``{usd: {...}}`` or flat ref keys)."""
     if not isinstance(data, dict):
         return data
     if "usd" in data:
         out = dict(data)
         if isinstance(out["usd"], dict):
-            out["usd"] = _complete_ref(out["usd"], "usd/layers", base, "layer", base_dir)
+            out["usd"] = _complete_ref(out["usd"], "usd/layers", base, "layer", base_dir, local_paths)
         return out
     if any(key in data for key in ("path", "url", "name")):
         usd_part = {k: v for k, v in data.items() if k in _ASSET_REF_KEYS}
         rest = {k: v for k, v in data.items() if k not in _ASSET_REF_KEYS}
-        rest["usd"] = _complete_ref(usd_part, "usd/layers", base, "layer", base_dir)
+        rest["usd"] = _complete_ref(usd_part, "usd/layers", base, "layer", base_dir, local_paths)
         return rest
     return data
 
 
-def _expand_vehicle_or_scene(data: Any, kind: str, base: str | None, base_dir: pathlib.Path | None) -> Any:
+def _expand_vehicle_or_scene(
+    data: Any,
+    kind: str,
+    base: str | None,
+    base_dir: pathlib.Path | None,
+    local_paths: dict[str, pathlib.Path] | None = None,
+) -> Any:
     """Complete a vehicle or scene entry's asset refs and layer list against *base* and *base_dir*."""
     if not isinstance(data, dict):
         return data
     out = dict(data)
     if isinstance(out.get("usd"), dict):
-        out["usd"] = _complete_ref(out["usd"], f"usd/{kind}", base, kind[:-1], base_dir)
+        out["usd"] = _complete_ref(out["usd"], f"usd/{kind}", base, kind[:-1], base_dir, local_paths)
     if isinstance(out.get("layers"), list):
-        out["layers"] = [_expand_layer_item(layer, base, base_dir) for layer in out["layers"]]
+        out["layers"] = [_expand_layer_item(layer, base, base_dir, local_paths) for layer in out["layers"]]
     return out
 
 
-def _expand_preset(data: Any, base: str | None, base_dir: pathlib.Path | None) -> Any:
+def _expand_preset(
+    data: Any,
+    base: str | None,
+    base_dir: pathlib.Path | None,
+    local_paths: dict[str, pathlib.Path] | None = None,
+) -> Any:
     """Complete inline layer entries inside a preset dict against *base* and *base_dir*."""
     if not isinstance(data, dict):
         return data
     out = dict(data)
     if isinstance(out.get("layers"), list):
-        out["layers"] = [_expand_layer_item(layer, base, base_dir) for layer in out["layers"]]
+        out["layers"] = [_expand_layer_item(layer, base, base_dir, local_paths) for layer in out["layers"]]
     return out
 
 
@@ -188,16 +222,18 @@ class LayerSpec(_Base):
 
     def to_ref(self) -> LayerRef:
         """Convert this named layer specification into a resolved :class:`LayerRef`."""
-        return LayerRef(
+        ref = LayerRef(
             url=self.usd.url,
             sha256=self.usd.sha256,
             filename=self.usd.filename,
+            dependencies=dict(self.usd.dependencies),
             mount=self.mount,
             prim=self.prim,
-            credentials=self.usd.credentials,
-            auth=self.usd.auth,
-            local_path=self.usd.local_path,
         )
+        ref.credentials = self.usd.credentials
+        ref.auth = self.usd.auth
+        ref.local_path = self.usd.local_path
+        return ref
 
 
 class PinSpec(_Base):
@@ -256,6 +292,13 @@ class PresetRuntime(_Base):
             raise ValueError(f"exchange_timeout must be a finite positive number or None, got {value!r}")
         return float(value)
 
+    @model_validator(mode="after")
+    def _check_non_nullable_fields(self) -> PresetRuntime:
+        for field in ("device", "seed", "dt", "rtf", "solver", "clean"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"preset runtime.{field} cannot be null")
+        return self
+
 
 class PresetOutput(_Base):
     """Optional recording output flags bundled in a :class:`PresetSpec`."""
@@ -266,6 +309,9 @@ class PresetOutput(_Base):
 
     @model_validator(mode="after")
     def _check_log_view(self) -> PresetOutput:
+        for field in ("log", "view", "debug"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"preset output.{field} cannot be null")
         if self.log is True and self.view is True:
             raise ValueError("preset output.log and output.view are mutually exclusive")
         return self
@@ -432,6 +478,18 @@ class Catalog(_Base):
     """Source label (``bundled``, plugin name, or ``project``) that supplied each ``(kind, name)`` entry."""
     pin_sources: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     """Source path or plugin label that supplied each entry in :attr:`pins`."""
+    _sources: tuple[CatalogSource, ...] = PrivateAttr(default=())
+    _origin_kinds: dict[tuple[str, str], Literal["bundled", "plugin", "project"]] = PrivateAttr(default_factory=dict)
+
+    @property
+    def sources(self) -> tuple[CatalogSource, ...]:
+        """Catalog sources merged to construct this catalog (populated by :func:`load_sources` / :meth:`from_yaml`)."""
+        return self._sources
+
+    @property
+    def origin_kinds(self) -> dict[tuple[str, str], Literal["bundled", "plugin", "project"]]:
+        """Precedence tier (``bundled``, ``plugin``, or ``project``) that supplied each ``(kind, name)`` entry."""
+        return dict(self._origin_kinds)
 
     @model_validator(mode="before")
     @classmethod
@@ -447,17 +505,21 @@ class Catalog(_Base):
         base = (data.get("assets") or {}).get("base") if isinstance(data.get("assets"), dict) else None
         if base is not None and not isinstance(base, str):
             raise ValueError(f"assets.base must be a string, got {type(base).__name__}")
-        raw_base_dir = (info.context or {}).get("base_dir") if info.context else None
+        ctx = info.context if isinstance(info.context, dict) else None
+        raw_base_dir = ctx.get("base_dir") if ctx else None
         base_dir = pathlib.Path(raw_base_dir).resolve() if raw_base_dir is not None else None
+        local_paths = ctx.get("local_paths") if ctx else None
 
         out = dict(data)
         for kind in ("vehicles", "scenes"):
             if isinstance(out.get(kind), dict):
-                out[kind] = {k: _expand_vehicle_or_scene(e, kind, base, base_dir) for k, e in out[kind].items()}
+                out[kind] = {
+                    k: _expand_vehicle_or_scene(e, kind, base, base_dir, local_paths) for k, e in out[kind].items()
+                }
         if isinstance(out.get("layers"), dict):
-            out["layers"] = {k: _expand_named_layer(e, base, base_dir) for k, e in out["layers"].items()}
+            out["layers"] = {k: _expand_named_layer(e, base, base_dir, local_paths) for k, e in out["layers"].items()}
         if isinstance(out.get("presets"), dict):
-            out["presets"] = {k: _expand_preset(e, base, base_dir) for k, e in out["presets"].items()}
+            out["presets"] = {k: _expand_preset(e, base, base_dir, local_paths) for k, e in out["presets"].items()}
         return out
 
     @classmethod
@@ -477,8 +539,14 @@ class Catalog(_Base):
             CatalogError: If a compact ``{name, sha256}`` entry has no ``assets.base`` or a ``path:``
                 entry is missing or can't resolve.
         """
-        context = {"base_dir": pathlib.Path(base_dir).resolve()} if base_dir is not None else None
-        return cls.model_validate(data or {}, context=context)
+        local_paths: dict[str, pathlib.Path] = {}
+        context: dict[str, Any] = {"local_paths": local_paths}
+        if base_dir is not None:
+            context["base_dir"] = pathlib.Path(base_dir).resolve()
+        catalog = cls.model_validate(data or {}, context=context)
+        if local_paths:
+            _attach_local_paths(catalog, local_paths)
+        return catalog
 
     @classmethod
     def from_yaml(cls, path: str | pathlib.Path | None = None) -> Catalog:
@@ -495,7 +563,10 @@ class Catalog(_Base):
             CatalogError: If a compact ref has no ``assets.base`` or a relative ``path:`` is missing.
         """
         resolved_path = (pathlib.Path(path) if path is not None else _DEFAULT_CATALOG).resolve()
-        return cls.from_dict(yaml.safe_load(resolved_path.read_text()), base_dir=resolved_path.parent)
+        catalog = cls.from_dict(yaml.safe_load(resolved_path.read_text()), base_dir=resolved_path.parent)
+        kind: Literal["bundled", "project"] = "bundled" if path is None else "project"
+        catalog._sources = (CatalogSource(kind=kind, name=kind, path=resolved_path),)
+        return catalog
 
     def resolve_layer(self, spec: str | LayerRef, *, owner: str | None = None) -> LayerRef:
         """Resolve a named layer string or inline :class:`LayerRef` to a :class:`LayerRef`."""
@@ -600,6 +671,28 @@ class Catalog(_Base):
         return stack_layers(stage_layers, path, blob.sha256)
 
 
+def _attach_local_paths(catalog: Catalog, local_paths: Mapping[str, pathlib.Path]) -> None:
+    """Bind resolved filesystem paths onto local ``path:`` :class:`AssetRef` entries in *catalog*."""
+
+    def _bind(ref: AssetRef | None) -> None:
+        if ref is not None and ref.url in local_paths:
+            ref.local_path = local_paths[ref.url]
+
+    for vehicle in catalog.vehicles.values():
+        _bind(vehicle.usd)
+        for layer in vehicle.layers:
+            if isinstance(layer, AssetRef):
+                _bind(layer)
+    for layer_spec in catalog.layers.values():
+        _bind(layer_spec.usd)
+    for scene in catalog.scenes.values():
+        _bind(scene.usd)
+    for preset in catalog.presets.values():
+        for layer in preset.layers:
+            if isinstance(layer, AssetRef):
+                _bind(layer)
+
+
 def _materialize_asset(ref: AssetRef, cache_dir: str | pathlib.Path | None = None) -> pathlib.Path:
     """Resolve *ref* to a local path: use ``local_path`` in place for ``path:`` entries, else fetch."""
     if ref.local_path is not None:
@@ -608,6 +701,13 @@ def _materialize_asset(ref: AssetRef, cache_dir: str | pathlib.Path | None = Non
         actual = sha256_file(ref.local_path)
         if actual != ref.sha256:
             raise ValueError(f"asset hash mismatch for {ref.local_path}: expected {ref.sha256}, got {actual}")
+        if ref.dependencies:
+            current_deps = local_usd_dependencies(ref.local_path)
+            if current_deps != ref.dependencies:
+                raise ValueError(
+                    f"asset dependency hash mismatch for {ref.local_path}: "
+                    f"expected {ref.dependencies}, got {current_deps}"
+                )
         return ref.local_path
     kw: dict[str, Any] = {"cache_dir": cache_dir} if (cache_dir is not None and cache_dir != "") else {}
     return fetch_asset(ref.model_dump(exclude_none=True), credentials=ref.credentials, auth=ref.auth, **kw)
@@ -644,14 +744,48 @@ class CatalogSource(_Base):
     """``"bundled"``, the plugin's declared name (or distribution name), or ``"project"``."""
     path: pathlib.Path | None = None
     """The source's catalog YAML file, or ``None`` for a plugin that supplies only Python pins or presets."""
-    auth: AuthConfig = Field(default=None, exclude=True, repr=False)
-    """Optional plugin asset auth provider, invoked only on cache-miss downloads."""
-    presets: Mapping[str, Any] = Field(default_factory=dict, exclude=True, repr=False)
-    """Optional presets supplied directly on :attr:`~nexus_uav.NexusPlugin.presets`."""
-    pins: Mapping[str, Any] = Field(default_factory=dict, exclude=True, repr=False)
-    """Optional peer pins supplied directly on :attr:`~nexus_uav.NexusPlugin.pins`."""
-    module_dir: pathlib.Path | None = Field(default=None, exclude=True, repr=False)
-    """Directory of the plugin module, used to resolve relative paths in Python-supplied presets."""
+    _auth: AuthConfig = PrivateAttr(default=None)
+    _presets: Mapping[str, Any] = PrivateAttr(default_factory=dict)
+    _pins: Mapping[str, Any] = PrivateAttr(default_factory=dict)
+    _module_dir: pathlib.Path | None = PrivateAttr(default=None)
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _coerce_legacy_kind(cls, value: Any) -> Any:
+        if value == "package":
+            return "plugin"
+        return value
+
+    def with_runtime(
+        self,
+        *,
+        auth: AuthConfig = None,
+        presets: Mapping[str, Any] | None = None,
+        pins: Mapping[str, Any] | None = None,
+        module_dir: pathlib.Path | None = None,
+    ) -> CatalogSource:
+        """Bind trusted runtime plugin metadata onto this source without exposing it to JSON/YAML input."""
+        self._auth = auth
+        self._presets = presets if presets is not None else {}
+        self._pins = pins if pins is not None else {}
+        self._module_dir = module_dir
+        return self
+
+    @property
+    def auth(self) -> AuthConfig:
+        return self._auth
+
+    @property
+    def presets(self) -> Mapping[str, Any]:
+        return self._presets
+
+    @property
+    def pins(self) -> Mapping[str, Any]:
+        return self._pins
+
+    @property
+    def module_dir(self) -> pathlib.Path | None:
+        return self._module_dir
 
     @property
     def label(self) -> str:
@@ -677,10 +811,7 @@ def _installed_sources() -> list[CatalogSource]:
         if cat_path is None and not plugin.presets and not plugin.pins:
             continue
         sources.append(
-            CatalogSource(
-                kind="plugin",
-                name=plugin.name,
-                path=cat_path,
+            CatalogSource(kind="plugin", name=plugin.name, path=cat_path).with_runtime(
                 auth=plugin.auth,
                 presets=plugin.presets,
                 pins=plugin.pins,
@@ -766,6 +897,7 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
     if source.presets:
         base_dir = source.path.resolve().parent if source.path is not None else source.module_dir
         merged_presets = dict(own.presets)
+        local_paths: dict[str, pathlib.Path] = {}
         for name, raw_preset in source.presets.items():
             if name in merged_presets:
                 raise CatalogError(
@@ -774,8 +906,13 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
             if isinstance(raw_preset, PresetSpec):
                 merged_presets[name] = raw_preset
             else:
-                expanded = _expand_preset(raw_preset, own.assets.base, base_dir)
-                merged_presets[name] = PresetSpec.model_validate(expanded)
+                expanded = _expand_preset(raw_preset, own.assets.base, base_dir, local_paths)
+                preset_spec = PresetSpec.model_validate(expanded)
+                if local_paths:
+                    for layer in preset_spec.layers:
+                        if isinstance(layer, AssetRef) and layer.url in local_paths:
+                            layer.local_path = local_paths[layer.url]
+                merged_presets[name] = preset_spec
         own = own.model_copy(update={"presets": merged_presets})
 
     if source.pins:
@@ -854,6 +991,8 @@ def load_sources(sources: list[CatalogSource]) -> Catalog:
         catalog = catalog.model_copy(
             update={"origins": {key: src.name for key, src in owners.items()}, "pin_sources": pin_sources}
         )
+    catalog._sources = tuple(sources)
+    catalog._origin_kinds = {key: src.kind for key, src in owners.items()}
 
     # Validate cross-catalog base chains and named layer references after all sources merge.
     for name in catalog.vehicles:

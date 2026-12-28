@@ -24,3 +24,7 @@ class RunError(RuntimeError):
 
 class MissingExtraError(RuntimeError):
     """A requested feature needs an optional ``nexus-uav[...]`` extra that isn't installed."""
+
+
+class AssetError(RunError):
+    """Fetching or authenticating a remote asset failed."""

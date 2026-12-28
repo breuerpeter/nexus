@@ -50,8 +50,8 @@ def test_list_prints_bundled_vehicles_and_scenes_sorted(tmp_path, monkeypatch, c
         "  slalom     usd: slalom.usdz  [bundled]\n"
         "\n"
         "Presets:\n"
-        "  px4_interactive  peers: px4_sitl  rtf: 1.0  view  Real-time PX4 Software In The Loop with live Rerun viewer  [bundled]\n"
-        "  px4_sitl         peers: px4_sitl  rtf: 0.0  PX4 Software In The Loop flight stack  [bundled]\n"
+        "  px4_interactive  controllers: NexusPx4API_1  peers: px4_sitl  rtf: 1.0  view  Real-time PX4 Software In The Loop with live Rerun viewer  [bundled]\n"
+        "  px4_sitl         controllers: NexusPx4API_1  peers: px4_sitl  rtf: 0.0  PX4 Software In The Loop flight stack  [bundled]\n"
     )
 
 
@@ -127,8 +127,8 @@ def test_list_merges_installed_package_catalog_with_flat_composed_and_override(
         "\n"
         "Presets:\n"
         "  night_inspection  layers: thermal_pod  device: cpu  Thermal payload inspection  [acme_drones]\n"
-        "  px4_interactive   peers: px4_sitl  rtf: 1.0  view  Real-time PX4 Software In The Loop with live Rerun viewer  [bundled]\n"
-        "  px4_sitl          peers: px4_sitl  rtf: 0.0  PX4 Software In The Loop flight stack  [bundled]\n"
+        "  px4_interactive   controllers: NexusPx4API_1  peers: px4_sitl  rtf: 1.0  view  Real-time PX4 Software In The Loop with live Rerun viewer  [bundled]\n"
+        "  px4_sitl          controllers: NexusPx4API_1  peers: px4_sitl  rtf: 0.0  PX4 Software In The Loop flight stack  [bundled]\n"
     )
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any("astro_max_fpv" in w and "4444" in w for w in warnings)
@@ -535,6 +535,48 @@ def test_format_catalog_handles_empty_catalog():
         cli.format_catalog(Catalog())
         == "Vehicles:\n  (none)\n\nLayers:\n  (none)\n\nScenes:\n  (none)\n\nPresets:\n  (none)"
     )
+
+
+def test_format_preset_surfaces_controllers_seed_dt_clean_exchange_timeout_and_debug():
+    """Presets defining controllers or secondary runtime/output flags render a non-empty summary."""
+    cat = Catalog.from_dict(
+        {
+            "presets": {
+                "controller_only": {"controllers": ["NexusPx4API_1"]},
+                "tuned": {
+                    "runtime": {"seed": 7, "dt": 0.002, "clean": True, "exchange_timeout": None},
+                    "output": {"debug": True},
+                },
+            }
+        }
+    )
+    out = cli.format_catalog(cat)
+    assert "(empty)" not in out
+    assert "controllers: NexusPx4API_1" in out
+    assert all(token in out for token in ("seed: 7", "dt: 0.002", "clean: True", "exchange_timeout: None", "debug"))
+
+
+def test_run_exits_cleanly_without_traceback_on_missing_github_credentials(tmp_path, monkeypatch):
+    """``nexus run`` catches missing GitHub credentials as ``RunError`` and exits with a ``nexus:`` diagnostic."""
+    for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kw: (_ for _ in ()).throw(FileNotFoundError(cmd[0])))
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  priv:\n"
+        '    usd: { url: "github://acme/assets/releases/v1/priv.usdz", sha256: "' + "a" * 64 + '" }\n'
+    )
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["nexus", "run", "--vehicle", "priv", "--scene", "empty", "--device", "cpu"])
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    msg = str(exc.value)
+    assert msg.startswith("nexus: ")
+    assert "github://acme/assets/releases/v1/priv.usdz" in msg
+    assert "NEXUS_GITHUB_TOKEN" in msg
 
 
 def test_console_script_list_runs(tmp_path):
