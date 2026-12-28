@@ -73,10 +73,12 @@ class GimbalDevice:
         yaw: The same for yaw.
 
     Attributes:
-        system: The MAVLink system the device is a component of, its manager's: the system of the first message
-            it took. ``None`` until a message arrives, and the device has nothing to send before.
-        manager: The address the device answers, its manager's: the sender of the last datagram that held a
-            MAVLink message. Bytes that are no MAVLink move it nowhere. ``None`` until a message arrives.
+        system: The MAVLink system the device is a component of, its manager's: the system of the first known
+            message with a nonzero source system. ``None`` until one arrives, and the device has nothing to send
+            before.
+        manager: The address the device answers, its manager's: the sender of the last datagram that held a known
+            MAVLink message with a nonzero source system. Unknown messages, messages from system 0 and bytes that
+            are no MAVLink move it nowhere. ``None`` until one arrives.
         locked: The yaw lock bit in force, from the last setpoint, which the status reports.
     """
 
@@ -105,10 +107,15 @@ class GimbalDevice:
         parser.robust_parsing = True
         for message in parser.parse_buffer(datagram) or ():
             kind = message.get_type()
-            if kind == "BAD_DATA":
+            # Skip bad frames, unknown dialect messages (which skip checksum checks and carry system 0), and
+            # messages from system 0, which MAVLink reserves for broadcast targets rather than senders.
+            if kind == "BAD_DATA" or message.get_msgId() == mavlink.MAVLINK_MSG_ID_UNKNOWN:
+                continue
+            src = message.get_srcSystem()
+            if src <= 0:
                 continue
             if self.system is None:
-                self.system = self._mav.srcSystem = message.get_srcSystem()
+                self.system = self._mav.srcSystem = src
             self.manager = sender
             if kind == "GIMBAL_DEVICE_SET_ATTITUDE" and self._addressed(message):
                 setpoints.append(self._setpoint(message))
