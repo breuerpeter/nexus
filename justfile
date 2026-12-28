@@ -15,9 +15,9 @@ lint:
 imports:
     uv run --locked lint-imports
 
-# Run pinned ty static type checks on core, scene-ingest, SDK, and generic peer modules.
+# Run pinned ty static type checks on core, scene-ingest, SDK, HTTP control, and generic peer modules.
 typecheck:
-    uvx ty==1.5.0 check nexus_uav/_src/core/ nexus_uav/_src/scene/ingest.py nexus_uav/sdk.py nexus_uav/_src/peers/instance.py nexus_uav/_src/peers/pins.py nexus_uav/_src/peers/process.py nexus_uav/_src/peers/relay.py nexus_uav/_src/peers/companion/ nexus_uav/_src/peers/px4_sitl/native.py
+    uvx ty==1.5.0 check nexus_uav/_src/core/ nexus_uav/_src/scene/ingest.py nexus_uav/sdk.py nexus_uav/_src/cli/control.py nexus_uav/_src/peers/instance.py nexus_uav/_src/peers/pins.py nexus_uav/_src/peers/process.py nexus_uav/_src/peers/relay.py nexus_uav/_src/peers/companion/ nexus_uav/_src/peers/px4_sitl/native.py nexus_uav/_src/peers/serial_bridge/ nexus_uav/_src/peers/app_container/ nexus_uav/_src/peers/ouster_udp/
 
 # Run fast CPU unit and contract tests on CPU only.
 test-unit *args:
@@ -26,6 +26,10 @@ test-unit *args:
 # Run the full CPU test suite on CPU only (skipping packaging locally for uv 0.9.22).
 test-cpu *args:
     CUDA_VISIBLE_DEVICES="" uv run --extra policy pytest -m "not gpu and not px4_sitl" --ignore=tests/packaging -q "$@"
+
+# Run real PX4 SITL tests on CPU only (requires a prepared local PX4 tree and Docker or native toolchain).
+test-sitl *args:
+    CUDA_VISIBLE_DEVICES="" uv run --extra policy pytest -m px4_sitl --require px4_sitl -n 0 -q "$@"
 
 # Build the MkDocs documentation site strictly.
 docs-build:

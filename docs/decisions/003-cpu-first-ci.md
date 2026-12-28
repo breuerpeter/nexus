@@ -1,7 +1,7 @@
 # Headless CPU testing and label-free CI
 
 Status: accepted.
-Rollout: `use_mujoco_cpu=True`, `MuJoCo` contact ownership, `TestCameraSensor`, and the three-tier pipeline in `.github/workflows/ci.yml` are live with required checks `pr-title` and `ci-gate`.
+Rollout: `use_mujoco_cpu=True`, `MuJoCo` contact ownership, `TestCameraSensor`, and the three-tier pipeline in `.github/workflows/ci.yml` are live with required checks `pr-title` and `ci-gate`. Refreshing hosted CPU Real Time Factor (RTF) benchmark figures remains a follow-up.
 
 ## Context
 
