@@ -53,9 +53,11 @@ class Rotor:
         joint: The path of the revolute joint that has the body as its child.
         parent: The joint's parent body, the airframe.
         channel: The entry of the controls the ESC reads.
-        esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, and ``efficiency``.
+        esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, ``efficiency``,
+            ``throttle_mode``, and ``nominal_voltage``.
         motor: The motor's values: ``kv``, ``resistance`` and ``current_limit``.
-        propeller: The propeller's values: ``ct``, ``cd``, ``aero_h`` and ``aero_hforce``.
+        propeller: The propeller's values: ``ct``, ``cd``, ``aero_h``, ``aero_hforce``,
+            ``translational_lift``, and ``axial_inflow``.
         controller: Prim path of the controller supplying this ESC's controls via ``nexus:inputs:controls``,
             the vehicle's sole declared controller when unauthored, or ``None`` when no single controller resolves.
     """
@@ -148,7 +150,9 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 joint=str(joint.GetPath()),
                 parent=str(parent),
                 channel=int(schemas[ESC_SCHEMA]["channel"]),
-                esc={k: float(v) for k, v in schemas[ESC_SCHEMA].items() if k != "channel"},
+                esc={
+                    k: v if isinstance(v, str) else float(v) for k, v in schemas[ESC_SCHEMA].items() if k != "channel"
+                },
                 motor={k: float(v) for k, v in schemas[MOTOR_SCHEMA].items()},
                 propeller={k: float(v) for k, v in schemas[PROPELLER_SCHEMA].items()},
                 controller=controller,
@@ -457,31 +461,49 @@ def loaded_speed(voltage: float, ke: float, resistance: float, cd: float, ct: fl
     return (-b + math.sqrt(b * b - 4.0 * a * c)) / (2.0 * a)
 
 
+def _esc_voltage_scale(rotor: Rotor) -> float:
+    """Reference voltage scaling the ESC duty map: ``nominal_voltage`` when compensated, else ``bus_voltage``."""
+    mode = rotor.esc.get("throttle_mode", "open_loop")
+    if mode not in ("open_loop", "voltage_compensated"):
+        raise ValueError(f"{rotor.body}: nexus:throttleMode must be 'open_loop' or 'voltage_compensated', got {mode!r}")
+    if mode == "voltage_compensated":
+        nom = float(rotor.esc.get("nominal_voltage", 0.0))
+        if not (math.isfinite(nom) and nom > 0.0):
+            raise ValueError(
+                f"{rotor.body}: nexus:nominalVoltage must be positive when nexus:throttleMode is 'voltage_compensated'"
+            )
+        return nom
+    return float(rotor.esc["bus_voltage"])
+
+
 def rotor_speeds(rotors) -> np.ndarray:
     """Each rotor's loaded speed at full command [rpm], in the order of `rotors`, the rotors the vehicle declares,
     each with its ESC's, its motor's and its propeller's values: the speed where the motor's torque at the voltage
     the ESC switches at command 1 meets the propeller's drag, :func:`loaded_speed`.
     """
-    return np.array(
-        [
+    speeds = []
+    for r in rotors:
+        v_full = r.esc["max_duty"] * _esc_voltage_scale(r)
+        if r.esc.get("throttle_mode", "open_loop") == "voltage_compensated":
+            v_full = min(v_full, max(float(r.esc["bus_voltage"]), 0.0))
+        speeds.append(
             loaded_speed(
-                r.esc["max_duty"] * r.esc["bus_voltage"],
+                v_full,
                 RPM_PER_RADS / r.motor["kv"],
                 r.motor["resistance"],
                 r.propeller["cd"],
                 r.propeller["ct"],
             )
             * RPM_PER_RADS
-            for r in rotors
-        ]
-    )
+        )
+    return np.array(speeds)
 
 
 def command_lines(rotors) -> np.ndarray:
     """Each rotor's command line, ``(nr, 3)``: the ``a``, ``b`` and ``c`` of ``u = a·Ω + b·Ω² − c``, the command
     that holds the rotor at the steady speed ``Ω`` [rad/s], in the order of `rotors`. From the motor's torque
     against the propeller's drag, ``kd·(V/Ke − Ω) = cd·kf·Ω²``, and the ESC's duty map, ``V = (idle + (max −
-    idle)·u)·bus``: ``a = Ke / (bus·(max − idle))``, ``b = a·cd·kf/kd`` and ``c = idle / (max − idle)``. The
+    idle)·u)·V_scale``: ``a = Ke / (V_scale·(max − idle))``, ``b = a·cd·kf/kd`` and ``c = idle / (max − idle)``. The
     inverse, the steady speed a command holds, is the positive root of ``b·Ω² + a·Ω − (u + c) = 0``.
     """
     lines = []
@@ -489,7 +511,7 @@ def command_lines(rotors) -> np.ndarray:
         ke = RPM_PER_RADS / r.motor["kv"]
         kd = ke * ke / r.motor["resistance"]
         span = r.esc["max_duty"] - r.esc["idle_duty"]
-        a = ke / (r.esc["bus_voltage"] * span)
+        a = ke / (_esc_voltage_scale(r) * span)
         lines.append((a, a * r.propeller["cd"] * r.propeller["ct"] * RPM_PER_RADS**2 / kd, r.esc["idle_duty"] / span))
     return np.array(lines, dtype=np.float64)
 

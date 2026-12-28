@@ -658,8 +658,14 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
         mw_speeds.append(mw_hv[int(mw_dofs[0])])
     assert mw_speeds[0] == pytest.approx(mw_speeds[1], rel=1e-6)
 
-    # 10. Negative or NaN aero_h / aero_hforce raise ValueError, and external voltage wiring can't alias ESC output.
-    for bad_key, bad_val in (("aero_h", -0.1), ("aero_hforce", -1.0), ("aero_hforce", float("nan"))):
+    # 10. Negative or NaN propeller aero terms and invalid ESC throttle modes raise ValueError.
+    for bad_key, bad_val in (
+        ("aero_h", -0.1),
+        ("aero_hforce", -1.0),
+        ("aero_hforce", float("nan")),
+        ("translational_lift", -0.01),
+        ("axial_inflow", float("nan")),
+    ):
         bad_prop = {**declared[0].propeller, bad_key: bad_val}
         bad_rotors = [
             Rotor(
@@ -667,6 +673,23 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
             )
         ]
         with pytest.raises(ValueError, match=bad_key):
+            nx.RotorPropulsion(phys.model, bad_rotors)
+    for bad_esc, pattern in (
+        ({"throttle_mode": "invalid"}, "nexus:throttleMode"),
+        ({"throttle_mode": "voltage_compensated", "nominal_voltage": 0.0}, "nexus:nominalVoltage"),
+    ):
+        bad_rotors = [
+            Rotor(
+                declared[0].body,
+                declared[0].joint,
+                declared[0].parent,
+                0,
+                {**declared[0].esc, **bad_esc},
+                declared[0].motor,
+                declared[0].propeller,
+            )
+        ]
+        with pytest.raises(ValueError, match=pattern):
             nx.RotorPropulsion(phys.model, bad_rotors)
 
     class _ExtVoltage(Component):
@@ -746,3 +769,56 @@ def test_rotor_propulsion_rejects_multi_controller_rotors(tmp_path) -> None:
     with pytest.raises(ValueError) as exc_dup:
         nx.RotorPropulsion(phys_partial.model, dup_seq)
     assert all(token in str(exc_dup.value) for token in (r0.body, r1.body, "channel 0", left))
+
+
+@pytest.mark.gpu
+def test_rotor_propulsion_aero_and_voltage_compensated_esc_capture_in_cuda_graph(tmp_path) -> None:
+    """``RotorPropulsion`` with translational lift, axial inflow, and voltage-compensated ESC captures cleanly on CUDA."""
+    newton = pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from tests.vehicle import quad
+
+    usd = quad.author(
+        tmp_path / "quad_aero_comp.usda",
+        esc={
+            "nexus:idleDuty": 0.088,
+            "nexus:maxDuty": 0.624,
+            "nexus:busVoltage": 20.0,
+            "nexus:throttleMode": "voltage_compensated",
+            "nexus:nominalVoltage": 24.8,
+        },
+        propeller_attrs={"nexus:translationalLift": 9.26e-4, "nexus:axialInflow": 1.285e-3},
+    )
+    with wp.ScopedDevice("cuda:0"):
+        root, vb = newton.ModelBuilder(), newton.ModelBuilder()
+        VehicleUsd({"usd_path": str(usd), "spawn_pos": (0.0, 0.0, 5.0)}).build(vb)
+        root.replicate(vb, 4, spacing=(3.0, 0.0, 0.0))
+        model = root.finalize()
+        prop = nx.RotorPropulsion(model, usd, air_density=1.1)
+        state, ctrl = model.state(), model.control()
+        jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        jqd[prop.rotor_dofs.ravel()] = 240.0
+        state.joint_qd.assign(jqd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        bqd = state.body_qd.numpy().copy()
+        for e in range(4):
+            for b in prop.rotor_bodies[e]:
+                bqd[int(b), :3] = [10.0, -3.0, 2.0 * (e - 1)]
+        state.body_qd.assign(bqd)
+        cmds = wp.array(np.full((4, 4), 0.7, dtype=np.float32), dtype=float, device="cuda:0")
+        state.clear_forces()
+        prop.step(state, ctrl, cmds, 0.004)
+        wp.synchronize()
+        eager_f = state.body_f.numpy()[prop.rotor_bodies].copy()
+        eager_v = prop.voltage.numpy().copy()
+        # Voltage-compensated at 20 V bus holds duty * 24.8 V (unsaturated: 0.4632 * 24.8 = 11.487 V).
+        np.testing.assert_allclose(eager_v, (0.088 + 0.536 * 0.7) * 24.8, rtol=1e-5)
+        with wp.ScopedCapture() as capture:
+            state.clear_forces()
+            prop.step(state, ctrl, cmds, 0.004)
+        state.body_f.zero_()
+        prop.voltage.zero_()
+        wp.capture_launch(capture.graph)
+        wp.synchronize()
+        np.testing.assert_array_equal(state.body_f.numpy()[prop.rotor_bodies], eager_f)
+        np.testing.assert_array_equal(prop.voltage.numpy(), eager_v)

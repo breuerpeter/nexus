@@ -190,6 +190,18 @@ class "NexusPropellerAPI" (
         Range: [0, inf)
         Units: kilograms per radian"""
     )
+    float nexus:translationalLift = 0 (
+        doc = """Effective translational lift coefficient: axial thrust increases by this value times rotor angular speed and in-plane airflow speed, scaled by ambient air density relative to standard sea-level density 1.225 kg/m³. At 0 translational lift is disabled.
+
+        Range: [0, inf)
+        Units: kilograms per radian"""
+    )
+    float nexus:axialInflow = 0 (
+        doc = """Axial inflow thrust coefficient: axial thrust decreases by this value times rotor angular speed and hub velocity along the thrust axis (reducing thrust in climb and increasing thrust in descent), scaled by ambient air density relative to standard sea-level density 1.225 kg/m³. At 0 axial inflow modulation is disabled.
+
+        Range: [0, inf)
+        Units: kilograms per radian"""
+    )
 }
 
 class "NexusDragAPI" (
@@ -245,6 +257,18 @@ class "NexusEscAPI" (
 
         Range: (0, 1]
         Units: none"""
+    )
+    string nexus:throttleMode = "open_loop" (
+        doc = """Throttle mapping mode: `open_loop` applies `duty * bus_voltage`, whereas `voltage_compensated` regulates terminal voltage to `min(duty * nominalVoltage, bus_voltage)` so commanded motor speed stays invariant across battery sag until bus-voltage saturation.
+
+        Range: open_loop, voltage_compensated
+        Units: none"""
+    )
+    float nexus:nominalVoltage = 0 (
+        doc = """Reference bus voltage for `voltage_compensated` throttle mode: commanded terminal voltage is `duty * nominalVoltage`, clamped to the live `bus_voltage`. Ignored in `open_loop` mode; the build fails a value that is not positive when `nexus:throttleMode` is `voltage_compensated`.
+
+        Range: [0, inf)
+        Units: V"""
     )
     rel nexus:inputs:bus_voltage (
         doc = "The prim whose battery writes the bus voltage this ESC switches. Unauthored, the vehicle's one battery, or the ESC's own `nexus:busVoltage` when no battery is declared; a vehicle with two or more batteries authors it on every ESC."
