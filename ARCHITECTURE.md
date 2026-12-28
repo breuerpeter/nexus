@@ -1,7 +1,7 @@
 # Architecture
 
 What holds on `main` today and what remains planned.
-Rules live in [AGENTS.md](AGENTS.md) and decisions live in [`docs/decisions/`](docs/decisions/).
+Rules live in [AGENTS.md](AGENTS.md), vocabulary lives in [GLOSSARY.md](GLOSSARY.md), and decisions live in [`docs/adr/`](docs/adr/).
 
 ## Holding today
 
@@ -37,7 +37,7 @@ Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | wa
 
 Open work:
 
-- **PX4 lockstep gaps and replay:** upstream three `SimulatorMavlink` patches for Global Positioning System (GPS) heading yaw, dual-battery instances, and real ESC telemetry, logging gaps in receipts on older tags. Add an interactive `pxh>` shell and drop `replay.py`'s `replay.usda`. PX4 `v1.14.4` to `v1.18.0` `dds_topics.yaml` lacks ESC, battery, and GPS topics, so no `uORB` fallback exists, see [004-px4-bridge-strategy.md](docs/decisions/004-px4-bridge-strategy.md).
+- **PX4 lockstep gaps and replay:** upstream three `SimulatorMavlink` patches for Global Positioning System (GPS) heading yaw, dual-battery instances, and real ESC telemetry, logging gaps in receipts on older tags. Add an interactive `pxh>` shell and drop `replay.py`'s `replay.usda`. PX4 `v1.14.4` to `v1.18.0` `dds_topics.yaml` lacks ESC, battery, and GPS topics, so no `uORB` fallback exists, see [0004-px4-bridge-strategy.md](docs/adr/0004-px4-bridge-strategy.md).
 - **Streaming and middleware:** add Robot Operating System (ROS) 2 `/clock` over `XrceAgent`, RTSP Real-time Transport Protocol (RTP) over UDP, `WebRTC` with `WebRTC`-HTTP Egress Protocol (WHEP), and an `ovstream` trial.
 - **Photorealistic rendering and RL vision:** add 3D Gaussian splats with relighting, physical multi-return RTX LiDAR, and tiled multi-env RTX rendering with an `OVRTXRenderer` comparison gate per `#363` and `#364`.
 - **Physics, recording, CI, and edge runtime:** test Newton `MotorDC` and `PowerSupplyDCSource`, bound `.rrd` recording size per `#267`, add a nightly newest-dependency CI leg per `#130`, and add a C++ ONNX `arm64` runtime.
