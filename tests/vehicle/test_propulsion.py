@@ -821,6 +821,110 @@ def test_rotor_propulsion_density_adjusted_rpm_max_and_command_lines_match_equil
     assert rho < STANDARD_AIR_DENSITY
 
 
+@pytest.mark.usefixtures("warp_cpu")
+def test_rotor_speeds_and_rpm_max_respect_motor_current_limit_in_propulsion_and_sim(tmp_path) -> None:
+    """``loaded_speed``, ``rotor_speeds``, and ``RotorPropulsion.rpm_max`` match current-limited equilibrium."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import math
+
+    from nexus_uav._src.api.sim import Sim
+    from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, STANDARD_AIR_DENSITY, loaded_speed, rotor_speeds
+    from tests.vehicle import quad
+
+    kv, resistance, current_limit = 900.0, 0.15, 30.0
+    ct, cd = 8.0e-8, 0.05
+    idle_duty, max_duty, bus_v, nom_v = 0.0, 0.85, 16.0, 18.5
+    ke = RPM_PER_RADS / kv
+    a_drag = cd * ct * RPM_PER_RADS**2
+
+    # Analytical expectations for open_loop (V = 13.6 V, current ~ 27.45 A < 30 A) and voltage_compensated
+    # (V = 15.725 V, unclamped current ~ 34.24 A > 30 A -> clamped at 30 A).
+    v_open = max_duty * bus_v
+    v_comp = min(max_duty * nom_v, bus_v)
+    omega_open_exp = loaded_speed(v_open, ke, resistance, cd, ct, current_limit=current_limit)
+    omega_comp_unclamped = loaded_speed(v_comp, ke, resistance, cd, ct)
+    omega_comp_lim = math.sqrt(ke * current_limit / a_drag)
+    omega_comp_exp = loaded_speed(v_comp, ke, resistance, cd, ct, current_limit=current_limit)
+
+    assert omega_open_exp * RPM_PER_RADS == pytest.approx(8533.69, abs=0.5)
+    assert (v_open - ke * omega_open_exp) / resistance == pytest.approx(27.454, abs=0.05)
+    assert omega_comp_unclamped * RPM_PER_RADS == pytest.approx(9530.17, abs=0.5)
+    assert (v_comp - ke * omega_comp_unclamped) / resistance == pytest.approx(34.24, abs=0.05)
+    assert omega_comp_exp == pytest.approx(omega_comp_lim, rel=1e-12)
+    assert omega_comp_exp * RPM_PER_RADS == pytest.approx(8920.62, abs=0.5)
+
+    # Zero aerodynamic drag still yields the no-load speed (zero steady current), and invalid limits raise.
+    assert loaded_speed(v_comp, ke, resistance, 0.0, ct, current_limit=current_limit) == pytest.approx(v_comp / ke)
+    for bad_limit in (0.0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="current_limit"):
+            loaded_speed(v_comp, ke, resistance, cd, ct, current_limit=bad_limit)
+
+    # Non-standard air density scales the current-limited ceiling as 1 / sqrt(sigma).
+    rho_alt = 0.98
+    sigma_alt = rho_alt / STANDARD_AIR_DENSITY
+    omega_comp_alt = loaded_speed(v_comp, ke, resistance, cd, ct, current_limit=current_limit, air_density=rho_alt)
+    assert omega_comp_alt == pytest.approx(
+        min(loaded_speed(v_comp, ke, resistance, cd, ct, air_density=rho_alt), omega_comp_lim / math.sqrt(sigma_alt)),
+        rel=1e-12,
+    )
+
+    motor_attrs = {"nexus:kv": kv, "nexus:resistance": resistance, "nexus:currentLimit": current_limit}
+    base_esc = {"nexus:idleDuty": idle_duty, "nexus:maxDuty": max_duty, "nexus:busVoltage": bus_v}
+    open_usd = quad.author(
+        tmp_path / "quad_ilim_open.usda",
+        ct=ct,
+        esc={**base_esc, "nexus:throttleMode": "open_loop"},
+        motor_attrs=motor_attrs,
+        propeller_attrs={"nexus:cd": cd},
+    )
+    comp_usd = quad.author(
+        tmp_path / "quad_ilim_comp.usda",
+        ct=ct,
+        esc={**base_esc, "nexus:throttleMode": "voltage_compensated", "nexus:nominalVoltage": nom_v},
+        motor_attrs=motor_attrs,
+        propeller_attrs={"nexus:cd": cd},
+    )
+
+    def _settle_propulsion(usd_path, u_cmd: float) -> tuple[nx.RotorPropulsion, float, float]:
+        phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(usd_path)}), cfg=_cfg())
+        prop = nx.RotorPropulsion(phys.model, usd_path)
+        cmds = wp.array(np.full((1, 4), u_cmd, dtype=np.float32), dtype=float)
+        for _ in range(300):
+            phys.clear_forces(phys.state0)
+            prop.step(phys.state0, phys.control, cmds, 0.004, zero_joint_f=True)
+            phys.step(phys.state0, 0.004)
+        omega_ss = float(phys.state0.joint_qd.numpy()[prop.rotor_dofs[0, 0]])
+        curr_ss = float(prop.current.numpy()[0, 0])
+        return prop, omega_ss, curr_ss
+
+    prop_open, omega_open_sim, curr_open_sim = _settle_propulsion(open_usd, 1.0)
+    np.testing.assert_allclose(prop_open.rpm_max, omega_open_exp * RPM_PER_RADS, rtol=1e-6)
+    np.testing.assert_allclose(rotor_speeds(rotors(open_usd)), omega_open_exp * RPM_PER_RADS, rtol=1e-6)
+    assert omega_open_sim * RPM_PER_RADS == pytest.approx(float(prop_open.rpm_max[0]), rel=3e-3)
+    assert curr_open_sim == pytest.approx(27.454, rel=1e-2)
+
+    prop_comp, omega_comp_sim, curr_comp_sim = _settle_propulsion(comp_usd, 1.0)
+    np.testing.assert_allclose(prop_comp.rpm_max, omega_comp_exp * RPM_PER_RADS, rtol=1e-6)
+    np.testing.assert_allclose(rotor_speeds(rotors(comp_usd)), omega_comp_exp * RPM_PER_RADS, rtol=1e-6)
+    assert omega_comp_sim * RPM_PER_RADS == pytest.approx(float(prop_comp.rpm_max[0]), rel=3e-3)
+    assert curr_comp_sim == pytest.approx(current_limit, rel=1e-4)
+
+    # Interior unsaturated command (u = 0.7, below current limit) inverts cleanly through command_lines.
+    prop_mid, omega_mid_sim, curr_mid_sim = _settle_propulsion(comp_usd, 0.7)
+    assert curr_mid_sim < current_limit - 5.0
+    a_line, b_line, c_line = prop_mid.command_lines[0]
+    assert a_line * omega_mid_sim + b_line * omega_mid_sim * omega_mid_sim - c_line == pytest.approx(0.7, abs=2e-3)
+
+    # Live Sim with per-rotor Esc/Motor/Propeller settles at the same current-limited equilibrium.
+    with Sim._from_loop(quad.build(comp_usd, 300, quad.Commands((1.0, 1.0, 1.0, 1.0)))) as sim:
+        sim.run()
+        sim_rpm = float(sim["vehicle/joints/rotor_0_joint"].history()[-1]["qd"][0]) * RPM_PER_RADS
+        sim_curr = float(sim["vehicle/actuators/rotor_0/current"].history()[-1]["current"])
+    assert sim_rpm == pytest.approx(float(prop_comp.rpm_max[0]), rel=3e-3)
+    assert sim_curr == pytest.approx(current_limit, rel=1e-4)
+
+
 @pytest.mark.gpu
 def test_rotor_propulsion_aero_and_voltage_compensated_esc_capture_in_cuda_graph(tmp_path) -> None:
     """``RotorPropulsion`` with translational lift, axial inflow, and voltage-compensated ESC captures cleanly on CUDA."""

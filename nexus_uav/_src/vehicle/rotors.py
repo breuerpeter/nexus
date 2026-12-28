@@ -6,10 +6,10 @@ per-consumer copy.
 * :func:`rotor_of`: find one rotor in a finalized model by its rigid body's prim path: the Degrees Of
   Freedom (DOF) and coord index of its revolute joint, its body and the joint's parent body, so a declared
   ESC or propeller finds its rotor from its own prim, with no list of joints.
-* :func:`rotor_speeds`: each declared rotor's loaded speed at full command, where its motor's torque at the
-  voltage its ESC switches at command 1 meets its propeller's drag, and :func:`command_lines`, each rotor's
-  steady map from its speed to the command that holds it, ``u = a·Ω + b·Ω² − c``: the declaration is the one
-  source of both, and a model-based controller inverts the plant through them.
+* :func:`rotor_speeds`: each declared rotor's loaded speed at full command, where its motor's current-limited
+  torque at the voltage its ESC switches at command 1 meets its propeller's drag, and :func:`command_lines`,
+  each rotor's steady map from its speed to the command that holds it, ``u = a·Ω + b·Ω² − c``: the declaration
+  is the one source of both, and a model-based controller inverts the plant through them.
 * :func:`find_rotor_joints`: find the joints the vehicle declares its rotors on in a finalized model,
   returning the DOF and coord indices, the rotor child bodies and the shared airframe
   parent, so the rotor indexing comes from the declaration and the model rather than an assumption, and
@@ -467,19 +467,33 @@ def loaded_speed(
     cd: float,
     ct: float,
     *,
+    current_limit: float | None = None,
     air_density: float = STANDARD_AIR_DENSITY,
 ) -> float:
     """The speed [rad/s] a rotor settles at under the terminal voltage `voltage` [V]: the positive root of
-    ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, where ``kd = Ke²/R``, ``kf = ct·RPM_PER_RADS²``, and
-    ``sigma = air_density / STANDARD_AIR_DENSITY``.
+    ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, capped by the motor's current-limited equilibrium
+    ``sqrt(Kt·current_limit / (cd·sigma·kf))`` when the caller supplies ``current_limit`` [A], where ``Kt = Ke``,
+    ``kd = Ke²/R``, ``kf = ct·RPM_PER_RADS²``, and ``sigma = air_density / STANDARD_AIR_DENSITY``.
     """
     rho = _check_air_density("loaded_speed", air_density)
+    i_lim: float | None = None
+    if current_limit is not None:
+        if isinstance(current_limit, (bool, np.bool_)) or not isinstance(
+            current_limit, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"loaded_speed: current_limit must be a number, got {current_limit!r}")
+        i_lim = float(current_limit)
+        if not (math.isfinite(i_lim) and i_lim > 0.0):
+            raise ValueError(f"loaded_speed: current_limit must be finite and positive, got {i_lim:g}")
     sigma = rho / STANDARD_AIR_DENSITY
     kd = ke * ke / resistance
     a, b, c = cd * sigma * ct * RPM_PER_RADS**2, kd, -kd * voltage / ke
     if a == 0.0:
-        return voltage / ke  # no drag: the no-load speed
-    return (-b + math.sqrt(b * b - 4.0 * a * c)) / (2.0 * a)
+        return voltage / ke  # no drag: the no-load speed (steady current is zero)
+    omega = (-b + math.sqrt(b * b - 4.0 * a * c)) / (2.0 * a)
+    if i_lim is not None:
+        omega = min(omega, math.sqrt(ke * i_lim / a))
+    return omega
 
 
 def _esc_voltage_scale(rotor: Rotor) -> float:
@@ -499,8 +513,9 @@ def _esc_voltage_scale(rotor: Rotor) -> float:
 
 def rotor_speeds(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.ndarray:
     """Each rotor's loaded speed at full command [rpm], in the order of `rotors`, the rotors the vehicle declares,
-    each with its ESC's, its motor's and its propeller's values: the speed where the motor's torque at the voltage
-    the ESC switches at command 1 meets the propeller's density-scaled drag, :func:`loaded_speed`.
+    each with its ESC's, its motor's and its propeller's values: the speed where the motor's current-limited
+    torque at the voltage the ESC switches at command 1 meets the propeller's density-scaled drag,
+    :func:`loaded_speed`.
     """
     rho = _check_air_density("rotor_speeds", air_density)
     speeds = []
@@ -515,6 +530,7 @@ def rotor_speeds(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.nda
                 r.motor["resistance"],
                 r.propeller["cd"],
                 r.propeller["ct"],
+                current_limit=r.motor.get("current_limit"),
                 air_density=rho,
             )
             * RPM_PER_RADS
@@ -524,10 +540,11 @@ def rotor_speeds(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.nda
 
 def command_lines(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.ndarray:
     """Each rotor's command line, ``(nr, 3)``: the ``a``, ``b`` and ``c`` of ``u = a·Ω + b·Ω² − c``, the command
-    that holds the rotor at the steady speed ``Ω`` [rad/s], in the order of `rotors`. From the motor's torque
-    against the propeller's density-scaled drag, ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, and the ESC's duty map,
-    ``V = (idle + (max − idle)·u)·V_scale``: ``a = Ke / (V_scale·(max − idle))``, ``b = a·cd·sigma·kf/kd`` and
-    ``c = idle / (max − idle)``. The inverse, the steady speed a command holds, is the positive root of
+    that holds the rotor at the steady speed ``Ω`` [rad/s] up to its reachable ceiling from :func:`rotor_speeds`,
+    in the order of `rotors`. From the motor's torque against the propeller's density-scaled drag,
+    ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, and the ESC's duty map, ``V = (idle + (max − idle)·u)·V_scale``:
+    ``a = Ke / (V_scale·(max − idle))``, ``b = a·cd·sigma·kf/kd`` and ``c = idle / (max − idle)``. The inverse,
+    the steady speed a command holds before bus-voltage or current-limit saturation, is the positive root of
     ``b·Ω² + a·Ω − (u + c) = 0``.
     """
     rho = _check_air_density("command_lines", air_density)
