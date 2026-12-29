@@ -214,7 +214,16 @@ def resolve(
 
     launch_layers = [_resolve_launch_layer(spec, catalog) for spec in launch.effective_layers()]
     # Precedence (strongest first): CLI/Sim launch layers > preset layers > vehicle layers > base vehicle.
-    override_layers = [*launch_layers, *preset_layers]
+    # Deduplicate repeated ordinary sublayers keeping their strongest occurrence while preserving distinct mounts.
+    override_layers: list[LayerRef] = []
+    seen_override_sublayers: set[object] = set()
+    for ref in (*launch_layers, *preset_layers):
+        if ref.mount is None:
+            key: object = ref.local_path.resolve() if ref.local_path is not None else (ref.url, ref.sha256)
+            if key in seen_override_sublayers:
+                continue
+            seen_override_sublayers.add(key)
+        override_layers.append(ref)
 
     veh_path: pathlib.Path | None
     if local is not None:
@@ -227,15 +236,23 @@ def resolve(
     if veh_path is not None:
         all_vehicle_layers = [*override_layers, *vehicle_layers]
         if all_vehicle_layers and (fetch or all(ref.local_path is not None for ref in all_vehicle_layers)):
-            stage_layers = [
-                StageLayer(
-                    path=_materialize_asset(ref, cache_dir),
-                    sha256=ref.sha256,
-                    mount=ref.mount,
-                    prim=ref.prim,
+            stage_layers: list[StageLayer] = []
+            seen_sublayer_paths: set[pathlib.Path] = set()
+            for ref in all_vehicle_layers:
+                mat_path = _materialize_asset(ref, cache_dir)
+                if ref.mount is None:
+                    resolved_mat = mat_path.resolve()
+                    if resolved_mat in seen_sublayer_paths:
+                        continue
+                    seen_sublayer_paths.add(resolved_mat)
+                stage_layers.append(
+                    StageLayer(
+                        path=mat_path,
+                        sha256=ref.sha256,
+                        mount=ref.mount,
+                        prim=ref.prim,
+                    )
                 )
-                for ref in all_vehicle_layers
-            ]
             veh_path = stack_layers(stage_layers, pathlib.Path(veh_path), vehicle_usd.sha256, cache_dir)
 
     scn_path: pathlib.Path | None
@@ -253,9 +270,15 @@ def resolve(
         and scn_path is not None
         and (fetch or all(ref.local_path is not None for ref in scene_overrides))
     ):
-        scene_stage_layers = [
-            StageLayer(path=_materialize_asset(ref, cache_dir), sha256=ref.sha256) for ref in scene_overrides
-        ]
+        scene_stage_layers: list[StageLayer] = []
+        seen_scene_sublayers: set[pathlib.Path] = set()
+        for ref in scene_overrides:
+            mat_path = _materialize_asset(ref, cache_dir)
+            resolved_mat = mat_path.resolve()
+            if resolved_mat in seen_scene_sublayers:
+                continue
+            seen_scene_sublayers.add(resolved_mat)
+            scene_stage_layers.append(StageLayer(path=mat_path, sha256=ref.sha256))
         scn_path = stack_layers(scene_stage_layers, pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
 
     single_layer: AssetRef | None = None

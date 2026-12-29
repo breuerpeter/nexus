@@ -13,7 +13,6 @@ import pathlib
 from collections.abc import Mapping
 from typing import Any, Literal
 
-import yaml
 from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from nexus_uav._src.assets.resolver import (
@@ -26,6 +25,7 @@ from nexus_uav._src.assets.resolver import (
 from nexus_uav._src.assets.resolver import resolve as fetch_asset
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.plugins import AuthConfig, discover_plugins, resolve_auth_callable
+from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
 from .models import AssetRef, LayerRef, _Base
 
@@ -563,7 +563,7 @@ class Catalog(_Base):
             CatalogError: If a compact ref has no ``assets.base`` or a relative ``path:`` is missing.
         """
         resolved_path = (pathlib.Path(path) if path is not None else _DEFAULT_CATALOG).resolve()
-        catalog = cls.from_dict(yaml.safe_load(resolved_path.read_text()), base_dir=resolved_path.parent)
+        catalog = cls.from_dict(load_yaml_unique(resolved_path.read_text()), base_dir=resolved_path.parent)
         kind: Literal["bundled", "project"] = "bundled" if path is None else "project"
         snap_source = CatalogSource(kind=kind, name=kind, path=resolved_path).with_loaded_pins(
             {peer: (spec.model_dump(), str(resolved_path)) for peer, spec in catalog.pins.items()}

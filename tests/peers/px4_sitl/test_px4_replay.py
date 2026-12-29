@@ -921,9 +921,9 @@ def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(
 
 
 @pytest.mark.xdist_group("px4_ports")
-def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_preset_backend(tmp_path, monkeypatch):
-    """``replay(..., preset=...)`` resolves fork commits from preset pins at proper tier and blocks unapproved
-    native host builds when a preset sets ``backend='auto'`` on macOS, including inside ``Px4Sitl.start``.
+def test_replay_resolves_preset_fork_pin_and_rejects_restricted_preset_kwargs(tmp_path, monkeypatch):
+    """``replay(..., preset=...)`` resolves fork commits from preset pins at proper tier and rejects restricted
+    preset keywords such as ``backend``, ``ptrace``, and ``serial`` before fetching or building PX4.
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
@@ -956,6 +956,10 @@ def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_pres
         "    peers:\n"
         "      px4_sitl:\n"
         "        kwargs: { backend: 'auto' }\n"
+        "  ptrace_preset:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { ptrace: true }\n"
     )
     monkeypatch.chdir(proj)
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
@@ -995,13 +999,15 @@ def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_pres
     assert picked_pins[-1] == str(fake_tree)
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
 
-    # 2. On macOS with NEXUS_PX4_BACKEND=docker, a preset setting backend='auto' must refuse before tree().
+    # 2. Presets specifying restricted keywords (backend, ptrace) fail before tree() and build.
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
-    with pytest.raises(ValueError, match=f"{commit}.*backend='auto'"):
+    with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
         replay(ulog, "px4_quad", scene="flat", preset="auto_backend")
+    with pytest.raises(ValueError, match=r"restricted keyword.*'ptrace'"):
+        replay(ulog, "px4_quad", scene="flat", preset="ptrace_preset")
 
-    # 3. Direct build_from_launch with preserved log-pin provenance enforces runner.py:500 on final backend.
+    # 3. Direct build_from_launch also rejects restricted preset keywords before constructing Px4Sitl.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     launch = LaunchConfig(
@@ -1012,22 +1018,18 @@ def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_pres
         runtime={"device": "cpu"},
     )
     launch.set_peer_pin_source("px4_sitl", f"{ulog}: ver_sw")
-    monkeypatch.setattr(native, "native_lock_free", lambda inst: True)
-    from nexus_uav._src.core.errors import RunError
-
-    with pytest.raises(RunError, match=f"{commit}.*backend='auto'") as run_exc:
+    with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
         build_launch.build_from_launch(
             launch,
             components=Registry({"NexusPx4SitlAPI": runner.Px4Sitl}),
             run_dir=tmp_path / "r_log_native",
         )
-    assert isinstance(run_exc.value.__cause__, ValueError)
 
 
 @pytest.mark.xdist_group("px4_ports")
 def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolves_schema_alias(tmp_path, monkeypatch):
-    """A project preset with ``backend: native`` can't allow native host builds for log-selected commits
-    without ``NEXUS_PX4_BACKEND=native``, and a preset keyed by ``NexusPx4SitlAPI`` resolves fork pins cleanly.
+    """A project preset with ``backend: native`` or ``serial`` fails unconditionally, while trusted
+    ``NEXUS_PX4_BACKEND=native`` and schema-alias fork presets resolve cleanly.
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
@@ -1035,7 +1037,6 @@ def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolve
     import nexus_uav._src.api.sim as api
     import nexus_uav._src.build.launch as build_launch
     from nexus_uav._src.config import LaunchConfig
-    from nexus_uav._src.core.errors import RunError
     from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.peers.px4_sitl import native, runner
     from nexus_uav._src.peers.px4_sitl import replay as module
@@ -1056,6 +1057,10 @@ def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolve
         "    peers:\n"
         "      px4_sitl:\n"
         "        kwargs: { backend: 'native' }\n"
+        "  sneaky_serial:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { serial: { host: '/etc/passwd' } }\n"
         "  schema_alias_fork:\n"
         "    peers:\n"
         "      NexusPx4SitlAPI:\n"
@@ -1065,20 +1070,21 @@ def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolve
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
     monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
 
-    # 1. Refused when NEXUS_PX4_BACKEND=docker and when NEXUS_PX4_BACKEND is unset.
-    for env_val in ("docker", None):
+    # 1. Refused regardless of NEXUS_PX4_BACKEND (docker, native, or unset).
+    for env_val in ("docker", "native", None):
         if env_val is None:
             monkeypatch.delenv(native.BACKEND_ENV, raising=False)
         else:
             monkeypatch.setenv(native.BACKEND_ENV, env_val)
-        with pytest.raises(ValueError, match=f"{commit}.*preset backend='native'.*{native.BACKEND_ENV}=native"):
+        with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
             replay(ulog, "px4_quad", scene="flat", preset="sneaky_native")
+    with pytest.raises(ValueError, match=r"restricted keyword.*'serial'"):
+        replay(ulog, "px4_quad", scene="flat", preset="sneaky_serial")
 
-    # 2. Direct build_from_launch with preserved log-pin provenance also refuses preset backend='native'.
+    # 2. Direct build_from_launch also refuses preset backend='native' before constructing Px4Sitl.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     monkeypatch.setenv(native.BACKEND_ENV, "docker")
-    monkeypatch.setattr(native, "native_lock_free", lambda inst: True)
     launch = LaunchConfig(
         vehicle="px4_quad",
         scene="flat",
@@ -1087,15 +1093,14 @@ def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolve
         runtime={"device": "cpu"},
     )
     launch.set_peer_pin_source("px4_sitl", f"{ulog}: ver_sw")
-    with pytest.raises(RunError, match=f"{commit}.*preset backend='native'") as exc_info:
+    with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
         build_launch.build_from_launch(
             launch,
             components=Registry({"NexusPx4SitlAPI": runner.Px4Sitl}),
             run_dir=tmp_path / "r_sneaky_native",
         )
-    assert isinstance(exc_info.value.__cause__, ValueError)
 
-    # 3. Independent trusted env opt-in (NEXUS_PX4_BACKEND=native) permits the replay, and schema alias resolves fork.
+    # 3. Trusted env opt-in (NEXUS_PX4_BACKEND=native) permits a clean preset, and schema alias resolves fork.
     fake_tree = tmp_path / "fake_tree"
     fake_tree.mkdir()
     (fake_tree / "Makefile").write_text("px4_sitl:\n")
@@ -1121,8 +1126,8 @@ def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolve
     monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
     monkeypatch.setattr(module, "tree", lambda pin: (picked.append(pin.ref), fake_tree)[1])
     monkeypatch.setenv(native.BACKEND_ENV, "native")
-    replay(ulog, "px4_quad", scene="flat", preset="sneaky_native")
-    assert picked[-1].endswith(f"@{commit}")
+    replay(ulog, "px4_quad", scene="flat", preset="schema_alias_fork")
+    assert picked[-1] == f"acme/px4-schema-fork@{commit}"
 
     monkeypatch.setenv(native.BACKEND_ENV, "docker")
     replay(ulog, "px4_quad", scene="flat", preset="schema_alias_fork")

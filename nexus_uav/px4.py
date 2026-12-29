@@ -194,7 +194,6 @@ def replay(
     sources = catalog_sources(launch.catalog)
     loaded_catalog = load_sources(sources)
     preset_pin = None
-    preset_backend: str | None = None
     if preset_name is not None:
         if preset_name not in loaded_catalog.presets:
             raise CatalogError(f"unknown preset {preset_name!r}; catalog presets: {list(loaded_catalog.presets)}")
@@ -214,9 +213,13 @@ def replay(
         if isinstance(preset_peer, str):
             preset_ref = preset_peer
         elif isinstance(preset_peer, PresetPeer):
+            blocked = sorted(set(_runner.Px4Sitl.preset_forbidden_kwargs) & set(preset_peer.kwargs))
+            if blocked:
+                raise ValueError(
+                    f"preset {preset_name!r}: peer {_checkout.NAME!r} can't set restricted keyword(s) "
+                    f"{', '.join(repr(k) for k in blocked)}"
+                )
             preset_ref = preset_peer.ref
-            if "backend" in preset_peer.kwargs:
-                preset_backend = preset_peer.kwargs["backend"]
         if preset_ref is not None:
             origin_kind = loaded_catalog.origin_kinds.get(("preset", preset_name), "project")
             origin_name = loaded_catalog.origins.get(("preset", preset_name), "catalog")
@@ -233,10 +236,7 @@ def replay(
         )
         default = _checkout.check(resolved_default)
         pin = _replay.log_pin(log, ulog, None, default)
-    if preset_backend is not None:
-        _replay.check_backend_for_pin(pin, backend=preset_backend, allow_explicit_native=False)
-    else:
-        _replay.check_backend_for_pin(pin)
+    _replay.check_backend_for_pin(pin)
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
     under = sim.pop("layer", None)
     under_layers = sim.pop("layers", None)

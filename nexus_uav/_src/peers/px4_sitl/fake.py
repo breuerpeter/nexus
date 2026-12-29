@@ -21,7 +21,7 @@ import socket
 import threading
 import tty
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core.errors import MissingExtraError
 
@@ -64,6 +64,7 @@ class Px4Fake:
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
     static_ports = True
+    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial"})
 
     @staticmethod
     def instance_free(instance: int) -> bool:

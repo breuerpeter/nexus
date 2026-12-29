@@ -13,8 +13,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field
+
+from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
 if TYPE_CHECKING:
     from nexus_uav._src.config.catalog import CatalogSource
@@ -111,7 +112,7 @@ def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
     out: dict[str, PeerPin] = {}
     src_path = getattr(source, "path", None)
     if src_path is not None and Path(src_path).is_file():
-        data = yaml.safe_load(Path(src_path).read_text()) or {}
+        data = load_yaml_unique(Path(src_path).read_text()) or {}
         if isinstance(data, Mapping) and "pins" in data and data["pins"] is not None:
             raw_pins = data["pins"]
             if not isinstance(raw_pins, Mapping):

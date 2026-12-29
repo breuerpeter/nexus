@@ -941,3 +941,46 @@ def test_materialize_detects_newly_created_local_usd_dependency_when_initial_map
         resolve(
             LaunchConfig(vehicle="v", scene="s", layers=["cal"]), catalog=loaded, fetch=True, cache_dir=tmp_path / "c"
         )
+
+
+def test_resolve_deduplicates_identical_ordinary_sublayers_keeping_strongest_occurrence(tmp_path):
+    """Repeating an ordinary sublayer across launch, preset, and vehicle keeps the strongest occurrence cleanly."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf, Usd
+
+    from nexus_uav._src.config.catalog import load_catalog
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "cal.usda").write_text(_probe_layer(10))
+    (proj / "strong_veh.usda").write_text(_probe_layer(2))
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "layers:\n"
+        "  cal:\n    path: cal.usda\n"
+        "  strong_veh:\n    path: strong_veh.usda\n"
+        "vehicles:\n"
+        "  base_v:\n    usd: { path: veh.usda }\n"
+        "  v:\n    base: base_v\n    layers: [strong_veh, cal]\n"
+        "scenes:\n"
+        "  s:\n    usd: { path: scene.usda }\n"
+        "presets:\n"
+        "  with_cal:\n    layers: [cal]\n"
+    )
+
+    loaded = load_catalog(cat_path)
+    resolved = resolve(
+        LaunchConfig(vehicle="v", scene="s", preset="with_cal", layers=["cal"]),
+        catalog=loaded,
+        fetch=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert resolved.vehicle_usd_path is not None
+    root_layer = Sdf.Layer.FindOrOpen(resolved.vehicle_usd_path)
+    sublayers = list(root_layer.subLayerPaths)
+    assert len(sublayers) == len(set(sublayers))
+    # Launch/preset occurrence of 'cal' stays strongest over 'strong_veh', so probe resolves to 10.
+    stage = Usd.Stage.Open(resolved.vehicle_usd_path)
+    assert stage.GetAttributeAtPath("/veh/body.probe").Get() == 10

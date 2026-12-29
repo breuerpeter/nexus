@@ -1196,3 +1196,222 @@ def test_sim_explicit_max_steps_none_clears_preset_cap(tmp_path, monkeypatch):
     sim_uncapped = nx.Sim("pure_quad", scene="flat", preset="capped", device="cpu", max_steps=None)
     assert "max_steps" in sim_uncapped._launch.runtime.model_fields_set
     assert resolve(sim_uncapped._launch, fetch=False).tested_config.runtime.max_steps is None
+
+
+def test_preset_forbids_serial_backend_and_ptrace_peer_kwargs(tmp_path, monkeypatch):
+    """Presets can't pass restricted ``serial``, ``backend``, or ``ptrace`` keywords to peers."""
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  bad_serial:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { serial: { evil: '/etc/shadow' } }\n"
+        "  bad_backend:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { backend: 'native' }\n"
+        "  bad_ptrace:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { ptrace: true }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # The builder blocks generic 'serial' even on custom peers before from_usd executes.
+    constructed: list[dict] = []
+
+    class _GuardedPeer(_PresetTestPeer):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            constructed.append(dict(attrs))
+            return super().from_usd(ctx, attrs)
+
+    reg_fake = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _GuardedPeer})
+    with pytest.raises(ValueError, match=r"restricted keyword.*'serial'"):
+        L.build_from_launch(
+            LaunchConfig(vehicle="pure_quad", scene="flat", preset="bad_serial", runtime={"device": "cpu"}),
+            components=reg_fake,
+            run_dir=tmp_path / "r_serial",
+        )
+    assert constructed == []
+
+    # Px4Sitl forbids backend, ptrace, and serial in presets before constructing the peer.
+    reg_px4 = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": Px4Sitl})
+    for preset_name, kw_name in (("bad_backend", "backend"), ("bad_ptrace", "ptrace"), ("bad_serial", "serial")):
+        with pytest.raises(ValueError, match=rf"restricted keyword.*'{kw_name}'"):
+            L.build_from_launch(
+                LaunchConfig(vehicle="pure_quad", scene="flat", preset=preset_name, runtime={"device": "cpu"}),
+                components=reg_px4,
+                run_dir=tmp_path / f"r_{preset_name}",
+            )
+
+
+def test_component_required_peer_resolves_schema_alias_and_preserves_link_name(tmp_path, monkeypatch):
+    """A component requiring ``app_container`` resolves ``NexusAppContainerAPI`` and receives ``links['app_container']``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _AppPeerFake(Peer):
+        name = "app_container"
+        clock = "on_request"
+        built: ClassVar[list[_AppPeerFake]] = []
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            obj = cls()
+            cls.built.append(obj)
+            return obj
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _AppClientController(_PresetTestController):
+        requires = ("app_container",)
+        received_links: ClassVar[list[dict]] = []
+
+        def connect(self, links) -> None:
+            type(self).received_links.append(dict(links))
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  app_stack:\n"
+        "    controllers: [AppClientCtrlAPI]\n"
+    )
+    monkeypatch.chdir(proj)
+    _AppPeerFake.built = []
+    _AppClientController.received_links = []
+    reg = Registry({"AppClientCtrlAPI": _AppClientController, "NexusAppContainerAPI": _AppPeerFake})
+
+    with nx.Sim(
+        "pure_quad", scene="flat", preset="app_stack", device="cpu", registry=reg, run_dir=tmp_path / "r_req_alias"
+    ) as sim:
+        sim.start()
+        assert len(_AppPeerFake.built) == 1
+        assert _AppClientController.received_links == [{"app_container": _AppPeerFake.built[0]}]
+
+
+def test_shared_required_pass2_peer_preserves_usd_declaration_order(tmp_path, monkeypatch):
+    """A USD-declared pass-two peer required by a component stays in USD declaration order behind earlier pass-two peers."""
+    from nexus_uav._src.core.ports import PortMap
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    order: list[str] = []
+
+    class _Pass2ServiceA(Peer):
+        name = "companion"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def __init__(self) -> None:
+            self._up = False
+
+        def set_peer_ports(self, ports) -> None:
+            order.append("service_a:set_peer_ports")
+
+        def ports(self) -> PortMap:
+            return PortMap({"service_a": {"protocol": "tcp", "host": "127.0.0.1", "port": 18221}})
+
+        def start(self) -> None:
+            order.append("service_a:start")
+            self._up = True
+
+        def stop(self) -> None:
+            self._up = False
+
+        def alive(self) -> bool:
+            return self._up
+
+    class _Pass2ClientB(Peer):
+        name = "app_container"
+        clock = "on_request"
+        seen_ports: ClassVar[list[dict]] = []
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def __init__(self) -> None:
+            self._up = False
+
+        def set_peer_ports(self, ports) -> None:
+            order.append("client_b:set_peer_ports")
+            type(self).seen_ports.append(dict(ports))
+
+        def start(self) -> None:
+            order.append("client_b:start")
+            self._up = True
+
+        def stop(self) -> None:
+            self._up = False
+
+        def alive(self) -> bool:
+            return self._up
+
+    class _ClientBController(_PresetTestController):
+        requires = ("app_container",)
+
+    # USD declares ServiceA (NexusCompanionAPI) BEFORE ClientB (NexusAppContainerAPI).
+    extra_scopes = (
+        '    def Scope "ServiceA" (\n'
+        '        prepend apiSchemas = ["NexusCompanionAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "    }\n"
+        '    def Scope "ClientB" (\n'
+        '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "    }\n"
+    )
+    veh = sv.vehicle(tmp_path, root=extra_scopes, px4=False)
+    reg = Registry(
+        {
+            "StandInControllerAPI": _ClientBController,
+            "NexusCompanionAPI": _Pass2ServiceA,
+            "NexusAppContainerAPI": _Pass2ClientB,
+        }
+    )
+    _Pass2ClientB.seen_ports = []
+
+    with nx.Sim(veh, scene=sv.SCENE, device="cpu", registry=reg, run_dir=tmp_path / "r_pass2_order") as sim:
+        sim.start()
+        assert order == [
+            "service_a:set_peer_ports",
+            "service_a:start",
+            "client_b:set_peer_ports",
+            "client_b:start",
+        ]
+        assert len(_Pass2ClientB.seen_ports) == 1
+        assert "service_a" in _Pass2ClientB.seen_ports[0]

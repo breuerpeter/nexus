@@ -672,3 +672,28 @@ def test_preset_runtime_rejects_null_for_non_nullable_fields_and_allows_nullable
     cat = Catalog.from_yaml(good)
     assert cat.presets["debug"].runtime.exchange_timeout is None
     assert "exchange_timeout" in cat.presets["debug"].runtime.model_fields_set
+
+
+def test_catalog_yaml_rejects_duplicate_mapping_keys_at_any_depth(tmp_path):
+    """``Catalog.from_yaml`` rejects duplicate keys at top level and inside nested mappings."""
+    import yaml
+
+    dup_top = tmp_path / "dup_top.yaml"
+    dup_top.write_text(
+        'vehicles:\n  a:\n    usd: { url: "file:///a.usda", sha256: "1" }\n'
+        '  a:\n    usd: { url: "file:///b.usda", sha256: "2" }\n'
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key 'a'"):
+        Catalog.from_yaml(dup_top)
+
+    dup_nested = tmp_path / "dup_nested.yaml"
+    dup_nested.write_text(
+        "pins:\n"
+        "  companion:\n"
+        "    ref: https://example.invalid/main@1\n"
+        "    artifacts:\n"
+        "      helper: https://example.invalid/h1@1\n"
+        "      helper: https://example.invalid/h2@2\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key 'helper'"):
+        Catalog.from_yaml(dup_nested)

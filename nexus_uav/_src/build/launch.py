@@ -81,6 +81,7 @@ from .assembly import assemble, build_component, build_loop, build_physics, buil
 from .components import SCOPE_ROLES, scope_specs
 
 logger = logging.getLogger("nexus")
+_PRESET_FORBIDDEN_PEER_KWARGS = frozenset({"serial"})
 
 
 def _stop_all(items) -> None:
@@ -280,7 +281,7 @@ def build_from_launch(
         if added_preset_controllers:
             roles["controller"] = [*roles["controller"], *added_preset_controllers]
             specs = [*specs, *added_preset_controllers]
-        required_peers = _required(specs, registry)
+        required_peers = _required(specs, registry, schema_peers)
         required_peer_names = {cls.name for cls in required_peers.values()} | set(required_peers)
         declared_peer_names = {s.cls.name for s in all_declared} | set(skipped_prims.values())
         if preset_spec is not None and preset_spec.peers:
@@ -299,23 +300,26 @@ def build_from_launch(
         declared, disabled_prims, disabled_names, peer_overrides = _apply_peer_overrides(
             all_declared, required_peers, applied_overrides, skipped_prims=skipped_prims
         )
-        # Merge declared peers that match component-required peers (such as preset-configured ovrtx)
-        # so the build constructs, configures, starts, and links one shared instance.
+        # Merge declared peers that match component-required peers (such as preset-configured ovrtx or
+        # USD-declared peers) so the build constructs, configures, starts, and links one shared instance.
         required_declared: dict[str, PeerSpec] = {}
         standalone_declared: list[PeerSpec] = []
         for spec in declared:
-            req_key = (
-                spec.cls.name
-                if spec.cls.name in required_peers
-                else (spec.schema if spec.schema in required_peers else None)
-            )
-            if req_key is not None:
-                if req_key in required_declared:
-                    raise ValueError(
-                        f"{spec.prim}: duplicate {req_key!r} peer declaration, "
-                        f"already declared by {required_declared[req_key].prim}"
-                    )
-                required_declared[req_key] = spec
+            matched_req_keys = [
+                req_key
+                for req_key, req_cls in required_peers.items()
+                if req_key in (spec.cls.name, spec.schema)
+                or req_cls is spec.cls
+                or getattr(req_cls, "name", None) == spec.cls.name
+            ]
+            if matched_req_keys:
+                for req_key in matched_req_keys:
+                    if req_key in required_declared:
+                        raise ValueError(
+                            f"{spec.prim}: duplicate {req_key!r} peer declaration, "
+                            f"already declared by {required_declared[req_key].prim}"
+                        )
+                    required_declared[req_key] = spec
             else:
                 standalone_declared.append(spec)
         # Every catalog pin names a peer the install knows, one shipped, one whose schema the registry
@@ -450,36 +454,44 @@ def build_from_launch(
                 )
                 for spec in standalone_declared
             ]
+            declared_peers_by_prim: dict[str, Any] = {
+                spec.prim: peer for spec, peer in zip(standalone_declared, made, strict=True)
+            }
             needed: dict[str, Any] = {}
+            pure_required_entries: list[tuple[str, Any]] = []
+            pure_required_by_cls: dict[type, Any] = {}
             for name, cls in required_peers.items():
                 if name in required_declared:
                     spec = required_declared[name]
-                    needed[name] = _make_peer(
-                        spec.cls,
-                        base_ctx.for_prim(
-                            spec.prim,
-                            instance_name=spec.cls.name,
-                            inputs=connections.get(spec.prim, {}),
-                            serial=ends.get(spec.prim, {}),
-                            pin=peer_pins[spec.cls.name],
-                            preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
-                        ),
-                        spec.kwargs,
-                    )
+                    if spec.prim not in declared_peers_by_prim:
+                        declared_peers_by_prim[spec.prim] = _make_peer(
+                            spec.cls,
+                            base_ctx.for_prim(
+                                spec.prim,
+                                instance_name=spec.cls.name,
+                                inputs=connections.get(spec.prim, {}),
+                                serial=ends.get(spec.prim, {}),
+                                pin=peer_pins[spec.cls.name],
+                                preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
+                            ),
+                            spec.kwargs,
+                        )
+                    needed[name] = declared_peers_by_prim[spec.prim]
                 else:
-                    needed[name] = _make_peer(
-                        cls,
-                        base_ctx.for_prim(None, instance_name=cls.name, pin=peer_pins[cls.name]),
-                        {},
-                    )
+                    if cls not in pure_required_by_cls:
+                        peer = _make_peer(
+                            cls,
+                            base_ctx.for_prim(None, instance_name=cls.name, pin=peer_pins[cls.name]),
+                            {},
+                        )
+                        pure_required_by_cls[cls] = peer
+                        pure_required_entries.append((f"required:{name}", peer))
+                    needed[name] = pure_required_by_cls[cls]
             peer_entries: list[tuple[str, object]] = [
-                *((spec.prim, peer) for spec, peer in zip(standalone_declared, made, strict=True)),
-                *(
-                    (required_declared[name].prim if name in required_declared else f"required:{name}", peer)
-                    for name, peer in needed.items()
-                ),
+                *((spec.prim, declared_peers_by_prim[spec.prim]) for spec in declared),
+                *pure_required_entries,
             ]
-            _check_unique_peers(standalone_declared, made)
+            _check_unique_peers(declared, [declared_peers_by_prim[spec.prim] for spec in declared])
             _check_deferred_hooks(peer_entries)
             _check_peer_ports(peer_entries)
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
@@ -509,10 +521,7 @@ def build_from_launch(
                 for role, role_specs in roles.items()
                 for spec, component in zip(role_specs, built[role], strict=True)
             }
-            peer_inputs_map = {
-                **{spec.prim: peer for spec, peer in zip(standalone_declared, made, strict=True)},
-                **{spec.prim: needed[req_name] for req_name, spec in required_declared.items()},
-            }
+            peer_inputs_map = dict(declared_peers_by_prim)
             assembled = (
                 assemble(
                     physics,
@@ -557,19 +566,30 @@ def build_from_launch(
                     (prim, component) for prim, comps in assembled.prims.items() for component in comps
                 )
             _check_peer_ports(peer_entries, components=component_entries)
-            # Required pass-one peers start before declared pass-one peers so render stages populate first.
-            # Any peer defining set_peer_ports (standalone or shared required+declared) defers to pass two
-            # so SessionRunner delivers live sibling ports before calling start().
-            needed_pass1 = [peer for peer in needed.values() if not callable(getattr(peer, "set_peer_ports", None))]
-            needed_pass2 = [peer for peer in needed.values() if callable(getattr(peer, "set_peer_ports", None))]
-            for peer in needed_pass1:
-                _start(peer, started)
-            # Pass-one peers start before Loop construction; pass-two peers (defining set_peer_ports) start inside
-            # SessionRunner after components connect and fault proxies bind so they receive live client ports.
-            pass1 = [peer for peer in made if not callable(getattr(peer, "set_peer_ports", None))]
-            pass2 = [*needed_pass2, *(peer for peer in made if callable(getattr(peer, "set_peer_ports", None)))]
-            for peer in pass1:
-                _start(peer, started)
+            # Required pass-one peers start before standalone declared pass-one peers so render stages populate first.
+            # Pass-two peers keep their original USD declaration order, followed by purely required pass-two peers,
+            # so SessionRunner delivers live sibling ports sequentially before calling start().
+            started_pass1_ids: set[int] = set()
+            for peer in needed.values():
+                if not callable(getattr(peer, "set_peer_ports", None)) and id(peer) not in started_pass1_ids:
+                    started_pass1_ids.add(id(peer))
+                    _start(peer, started)
+            for spec in standalone_declared:
+                peer = declared_peers_by_prim[spec.prim]
+                if not callable(getattr(peer, "set_peer_ports", None)) and id(peer) not in started_pass1_ids:
+                    started_pass1_ids.add(id(peer))
+                    _start(peer, started)
+            pass2: list[Any] = []
+            pass2_ids: set[int] = set()
+            for spec in declared:
+                peer = declared_peers_by_prim[spec.prim]
+                if callable(getattr(peer, "set_peer_ports", None)) and id(peer) not in pass2_ids:
+                    pass2_ids.add(id(peer))
+                    pass2.append(peer)
+            for _, peer in pure_required_entries:
+                if callable(getattr(peer, "set_peer_ports", None)) and id(peer) not in pass2_ids:
+                    pass2_ids.add(id(peer))
+                    pass2.append(peer)
             # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
             return build_loop(
                 label,
@@ -940,6 +960,13 @@ def _resolve_preset_peers(
             existing = declared[matched_idx]
             existing_tier = max(registry.source_tier(existing.schema), registry.source_tier(existing.cls.name))
             eff_cls = peer_cls if registry.source_tier(peer_schema) > existing_tier else existing.cls
+            forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(eff_cls, "preset_forbidden_kwargs", ()))
+            blocked = sorted(forbidden & set(preset_kwargs))
+            if blocked:
+                raise ValueError(
+                    f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
+                    f"{', '.join(repr(k) for k in blocked)}"
+                )
             authored = authored_keywords(stage, existing.prim)
             merged_kwargs = dict(existing.kwargs)
             applied_keys: set[str] = set()
@@ -954,6 +981,13 @@ def _resolve_preset_peers(
                     applied_keys
                 )
             continue
+        forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(peer_cls, "preset_forbidden_kwargs", ()))
+        blocked = sorted(forbidden & set(preset_kwargs))
+        if blocked:
+            raise ValueError(
+                f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
+                f"{', '.join(repr(k) for k in blocked)}"
+            )
         prim = f"{root}/PresetPeer_{peer_cls.name}" if root else f"/PresetPeer_{peer_cls.name}"
         declared.append(PeerSpec(prim, peer_schema, peer_cls, dict(preset_kwargs)))
         if preset_kwargs:
@@ -1000,22 +1034,28 @@ def _resolve_peer_pin(
     return pins.resolve(name, layers, preset_pin=preset_pin)
 
 
-def _required(specs: list[ComponentSpec], registry: Registry) -> dict[str, type]:
+def _required(
+    specs: list[ComponentSpec],
+    registry: Registry,
+    schema_peers: Mapping[str, tuple[str, str]] | None = None,
+) -> dict[str, type]:
     """Each peer a declared component's class requires, by the name it requires it by, to the class that answers
-    that name.
+    that name, resolving canonical peer names and schema aliases by registry precedence tier.
 
     Raises:
         ValueError: No class answers a name a class requires; the message names the class and the name.
     """
-    required = {}
+    resolved_schema_peers = peer_schemas() if schema_peers is None else schema_peers
+    required: dict[str, type] = {}
     for spec in specs:
         for name in getattr(spec.cls, "requires", ()):
-            cls = registry.resolve(name)
-            if cls is None:
+            resolved = _resolve_preset_peer_key(name, registry, resolved_schema_peers)
+            if resolved is None:
                 raise ValueError(
                     f"{spec.prim}: {spec.cls.__name__} requires the peer {name!r}, and no class claims it; map it "
                     "with register or a NexusPlugin entry point"
                 )
+            _, cls = resolved
             required[name] = cls
     return dict(sorted(required.items()))
 

@@ -915,3 +915,63 @@ def test_stage_hash_preserves_usdz_package_member_selectors(tmp_path):
         "    prepend references = @./components.usdz[right.usda]@\n)\n{}\n"
     )
     assert stage_hash(left_ref) != stage_hash(right_ref)
+
+
+def test_local_usd_dependencies_preserves_unsaved_open_sdf_layer_and_ignores_value_block(tmp_path):
+    """Dependency collection reads via ``OpenAsAnonymous`` without clobbering open layers and ignores ``Sdf.ValueBlock``."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf
+
+    from nexus_uav._src.assets.resolver import local_usd_dependencies
+    from nexus_uav._src.config.catalog import load_catalog
+
+    weights = tmp_path / "weights.pt"
+    weights.write_bytes(b"weights-payload")
+    overlay = tmp_path / "overlay.usda"
+    overlay.write_text(
+        "#usda 1.0\n"
+        'def Xform "Root"\n'
+        "{\n"
+        "    asset inputs:file = None\n"
+        "    asset nexus:weights = @./weights.pt@\n"
+        "    custom int draft = 1\n"
+        "}\n"
+    )
+    cat_path = tmp_path / "nexus.catalog.yaml"
+    cat_path.write_text("layers:\n  ov:\n    usd: { path: overlay.usda }\n")
+
+    open_layer = Sdf.Layer.FindOrOpen(str(overlay))
+    assert open_layer is not None
+    open_layer.GetAttributeAtPath("/Root.draft").default = 42
+
+    deps = local_usd_dependencies(overlay)
+    assert deps == {"weights.pt": sha256_file(weights)}
+    assert open_layer.GetAttributeAtPath("/Root.draft").default == 42
+
+    loaded = load_catalog(cat_path)
+    assert loaded.layers["ov"].usd.dependencies == deps
+    assert open_layer.GetAttributeAtPath("/Root.draft").default == 42
+
+
+def test_stack_layers_rejects_colliding_mounted_payload_child_paths(tmp_path):
+    """Mounting two payloads with the same ``defaultPrim`` onto one mount prim fails loudly."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    pod_a = tmp_path / "pod_a.usda"
+    pod_a.write_text('#usda 1.0\n(\n    defaultPrim = "Payload"\n)\ndef Xform "Payload"\n{\n    custom int id = 1\n}\n')
+    pod_b = tmp_path / "pod_b.usda"
+    pod_b.write_text('#usda 1.0\n(\n    defaultPrim = "Payload"\n)\ndef Xform "Payload"\n{\n    custom int id = 2\n}\n')
+
+    with pytest.raises(ValueError, match=r"/veh/Mount/Payload.*already exists"):
+        stack_layers(
+            [
+                StageLayer(path=pod_a, sha256=sha256_file(pod_a), mount="Mount"),
+                StageLayer(path=pod_b, sha256=sha256_file(pod_b), mount="Mount"),
+            ],
+            veh,
+            sha256_file(veh),
+            cache_dir=tmp_path / "cache",
+        )

@@ -115,7 +115,8 @@ class Peer(Protocol):
     ``inputs`` / ``input_names``, alongside the snake-case schema attributes in ``attrs``.
     Optional ``vehicle_metadata_kwargs`` maps catalog vehicle metadata keys to fallback ``attrs``
     keyword names used whenever the Universal Scene Description (USD) declaration or preset leaves
-    that keyword unset or empty.
+    that keyword unset or empty. Optional ``preset_forbidden_kwargs`` lists keyword names that run
+    presets can't supply for this peer, such as host-isolation or debugging controls.
     :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields as
     keyword arguments to ``__init__``.
 

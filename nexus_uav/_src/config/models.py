@@ -10,66 +10,13 @@ import math
 import numbers
 import os
 import pathlib
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 from typing import Any, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nexus_uav._src.core.plugins import AuthConfig
-
-
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate authored mapping keys while preserving ``<<`` merges."""
-
-    def __init__(self, stream) -> None:
-        super().__init__(stream)
-        self._checked_mappings: dict[int, yaml.MappingNode] = {}
-
-    def _check_mapping_keys(self, node: yaml.MappingNode, deep: bool = False) -> None:
-        node_id = id(node)
-        if node_id in self._checked_mappings:
-            return
-        self._checked_mappings[node_id] = node
-        seen: set[object] = set()
-        seen_merge = False
-        for key_node, value_node in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                if seen_merge:
-                    raise yaml.constructor.ConstructorError(
-                        "while constructing a mapping",
-                        node.start_mark,
-                        "found duplicate key '<<'",
-                        key_node.start_mark,
-                    )
-                seen_merge = True
-                if isinstance(value_node, yaml.MappingNode):
-                    self._check_mapping_keys(value_node, deep=deep)
-                elif isinstance(value_node, yaml.SequenceNode):
-                    for subnode in value_node.value:
-                        if isinstance(subnode, yaml.MappingNode):
-                            self._check_mapping_keys(subnode, deep=deep)
-                continue
-            key = self.construct_object(key_node, deep=deep)
-            if not isinstance(key, Hashable):
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found unhashable key",
-                    key_node.start_mark,
-                )
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {key!r}",
-                    key_node.start_mark,
-                )
-            seen.add(key)
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        self._check_mapping_keys(node, deep=deep)
-        return super().construct_mapping(node, deep=deep)
+from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
 
 class _Base(BaseModel):
@@ -332,7 +279,7 @@ class LaunchConfig(_Base):
             yaml.YAMLError: If the YAML document fails to parse or repeats a mapping key.
             pydantic.ValidationError: If the parsed document fails validation.
         """
-        return cls.from_dict(yaml.load(pathlib.Path(path).read_text(), Loader=_UniqueKeyLoader))
+        return cls.from_dict(load_yaml_unique(pathlib.Path(path).read_text()))
 
     def set_vehicle(self, vehicle: str) -> LaunchConfig:
         """Set the vehicle to fly in place: a catalog ``name`` handle or a local ``.usd`` path.

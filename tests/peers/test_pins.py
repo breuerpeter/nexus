@@ -558,3 +558,23 @@ def test_invalid_or_duplicate_artifact_line_in_bundled_pin_file_raises_value_err
 
     with pytest.raises(ValueError, match=match):
         _parse_pin_file(body, tmp_path / "pin.ref")
+
+
+def test_catalog_pin_loader_rejects_duplicate_yaml_keys_in_nested_artifacts(tmp_path):
+    """Reading pins directly from a catalog YAML file rejects duplicate peer keys and nested ``artifacts`` keys."""
+    import yaml
+
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers.pins import resolve
+
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "pins:\n"
+        "  companion:\n"
+        "    ref: https://example.invalid/main@1\n"
+        "    artifacts:\n"
+        "      mediamtx: https://example.invalid/a@1\n"
+        "      mediamtx: https://example.invalid/b@2\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key 'mediamtx'"):
+        resolve("companion", [CatalogSource(kind="project", name="project", path=cat)])
