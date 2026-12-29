@@ -1398,7 +1398,7 @@ def test_shared_required_pass2_peer_preserves_usd_declaration_order(tmp_path, mo
     veh = sv.vehicle(tmp_path, root=extra_scopes, px4=False)
     reg = Registry(
         {
-            "StandInControllerAPI": _ClientBController,
+            "NexusPx4API_1": _ClientBController,
             "NexusCompanionAPI": _Pass2ServiceA,
             "NexusAppContainerAPI": _Pass2ClientB,
         }
@@ -1415,3 +1415,174 @@ def test_shared_required_pass2_peer_preserves_usd_declaration_order(tmp_path, mo
         ]
         assert len(_Pass2ClientB.seen_ports) == 1
         assert "service_a" in _Pass2ClientB.seen_ports[0]
+
+
+def test_purely_required_peer_claims_instance_and_receives_vehicle_metadata(tmp_path, monkeypatch):
+    """Purely component-required peers run instance probes, hold an instance lock, and receive vehicle metadata."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _XrceFake(Peer):
+        name = "xrce_agent"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+        seen_instances: ClassVar[list[int]] = []
+
+        @staticmethod
+        def instance_free(inst: int) -> bool:
+            return inst != 0
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            cls.seen_instances.append(ctx.run_instance)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _Px4MetaFake(Peer):
+        name = "px4_sitl"
+        clock = "stepped"
+        check_pin = staticmethod(lambda pin: pin)
+        vehicle_metadata_kwargs: ClassVar[dict[str, str]] = {"px4_airframe": "airframe"}
+        seen: ClassVar[list[tuple[int, dict]]] = []
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            if not attrs.get("airframe"):
+                raise ValueError("airframe is required")
+            cls.seen.append((ctx.run_instance, dict(attrs)))
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _RequiringController(_PresetTestController):
+        requires = ("xrce_agent", "px4_sitl")
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  iris_phys:\n"
+        f"    usd: {{ path: {str(veh)!r} }}\n"
+        "    px4_airframe: iris\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  req_only:\n"
+        "    controllers: [ReqCtrlAPI]\n"
+    )
+    monkeypatch.chdir(proj)
+    _XrceFake.seen_instances = []
+    _Px4MetaFake.seen = []
+    reg = Registry(
+        {
+            "ReqCtrlAPI": _RequiringController,
+            "NexusXrceAgentAPI": _XrceFake,
+            "NexusPx4SitlAPI": _Px4MetaFake,
+        }
+    )
+
+    with nx.Sim(
+        "iris_phys", scene="flat", preset="req_only", device="cpu", registry=reg, run_dir=tmp_path / "r_req_inst"
+    ) as sim:
+        sim.start()
+        assert _XrceFake.seen_instances == [1]
+        assert _Px4MetaFake.seen == [(1, {"airframe": "iris"})]
+        assert (tmp_path / "instances" / "1.lock").exists()
+
+
+def test_preset_controllers_preserve_multiple_same_class_instances_and_reject_ambiguous_usd_override(
+    tmp_path, monkeypatch
+):
+    """Presets build every duplicate-class controller on a physical vehicle and reject ambiguous USD overrides."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _AxisController(Component):
+        built: ClassVar[list[tuple[str, str]]] = []
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            obj = cls(axis=str(attrs.get("axis", "default")), prim=ctx.prim_path)
+            cls.built.append((ctx.prim_path, obj.axis))
+            return obj
+
+        def __init__(self, *, axis: str, prim: str) -> None:
+            self.axis = axis
+            self.prim = prim
+            self.out = Signal(f"cmd_{axis}", object, record=False)
+
+        def stages(self):
+            return [Stage("act", "host", lambda tick: None, writes=(self.out,))]
+
+    veh_phys = _pure_physical_vehicle(tmp_path, name="phys.usda")
+    veh_one_usd = sv.vehicle(tmp_path, px4=False)
+    extra_ctrl = (
+        '    def Scope "SecondController" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
+    )
+    veh_two_usd = sv.vehicle(tmp_path, root=extra_ctrl, px4=False)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  phys:\n    usd: {{ path: {str(veh_phys)!r} }}\n"
+        f"  one_usd:\n    usd: {{ path: {str(veh_one_usd)!r} }}\n"
+        f"  two_usd:\n    usd: {{ path: {str(veh_two_usd)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  dual_axis:\n"
+        "    controllers:\n"
+        "      - name: AxisController\n"
+        "        kwargs: { axis: roll }\n"
+        "      - name: AxisController\n"
+        "        kwargs: { axis: pitch }\n"
+        "  single_axis:\n"
+        "    controllers:\n"
+        "      - name: AxisController\n"
+        "        kwargs: { axis: yaw }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"AxisController": _AxisController, "NexusPx4API_1": _AxisController})
+
+    # 1. Pure physical vehicle gets both roll and pitch instances with distinct prim paths.
+    _AxisController.built = []
+    loop = L.build_from_launch(
+        LaunchConfig(vehicle="phys", scene="flat", preset="dual_axis", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_dual",
+    )
+    loop.close()
+    assert [axis for _, axis in _AxisController.built] == ["roll", "pitch"]
+    assert len({prim for prim, _ in _AxisController.built}) == 2
+
+    # 2. Multi-entry preset against an existing USD controller of the same class raises loudly.
+    with pytest.raises(ValueError, match=r"ambiguous controller 'AxisController'.*2 entry/entries"):
+        L.build_from_launch(
+            LaunchConfig(vehicle="one_usd", scene="flat", preset="dual_axis", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_ambig_1",
+        )
+
+    # 3. Single-entry preset against two existing USD controllers of the same class raises loudly.
+    with pytest.raises(ValueError, match=r"ambiguous controller 'AxisController'.*2 matching controller"):
+        L.build_from_launch(
+            LaunchConfig(vehicle="two_usd", scene="flat", preset="single_axis", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_ambig_2",
+        )

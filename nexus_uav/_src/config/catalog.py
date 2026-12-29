@@ -915,7 +915,7 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
                     f"plugin {source.name!r} defines preset {name!r} in both its catalog file and NexusPlugin.presets"
                 )
             if isinstance(raw_preset, PresetSpec):
-                merged_presets[name] = raw_preset
+                merged_presets[name] = raw_preset.model_copy(deep=True)
             else:
                 expanded = _expand_preset(raw_preset, own.assets.base, base_dir, local_paths)
                 preset_spec = PresetSpec.model_validate(expanded)

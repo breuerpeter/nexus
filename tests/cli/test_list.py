@@ -597,6 +597,40 @@ def test_run_exits_cleanly_without_traceback_on_missing_github_credentials(tmp_p
     assert "NEXUS_GITHUB_TOKEN" in msg
 
 
+def test_run_exits_cleanly_without_traceback_on_catalog_error(tmp_path, monkeypatch):
+    """``nexus run`` catches ``CatalogError`` on unknown presets and exits with a ``nexus:`` diagnostic."""
+    work = _empty_dir(tmp_path, monkeypatch)
+    monkeypatch.setattr("sys.argv", ["nexus", "run", "--vehicle", "quad", "--scene", "empty", "--preset", "typo"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    msg = str(exc.value)
+    assert msg.startswith("nexus: ")
+    assert "typo" in msg
+    assert "px4_sitl" in msg
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "nexus_uav._src.cli.main",
+            "run",
+            "--vehicle",
+            "quad",
+            "--scene",
+            "empty",
+            "--preset",
+            "typo",
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Traceback" not in proc.stderr
+    assert "nexus: unknown preset 'typo'" in proc.stderr
+
+
 def test_console_script_list_runs(tmp_path):
     """The installed ``nexus list`` console script exits 0 and prints the catalog."""
     exe = shutil.which("nexus")

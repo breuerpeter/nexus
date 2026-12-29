@@ -400,11 +400,31 @@ def build_from_launch(
             for cls in classes:
                 if callable(check := getattr(cls, "check_recording", None)):
                     check(log=effective_output.log, view=effective_output.view)
+        # Build specs for purely component-required peers (not already declared in USD or preset)
+        # with catalog vehicle metadata fallbacks applied before probing instances or constructing peers.
+        pure_required_specs: list[tuple[str, PeerSpec]] = []
+        seen_pure_cls: dict[type, PeerSpec] = {}
+        for req_name, req_cls in required_peers.items():
+            if req_name in required_declared:
+                continue
+            if req_cls not in seen_pure_cls:
+                raw_spec = PeerSpec(f"required:{req_name}", req_name, req_cls, {})
+                (enriched_spec,) = _apply_vehicle_metadata([raw_spec], resolved.tested_config.vehicle_metadata)
+                seen_pure_cls[req_cls] = enriched_spec
+                pure_required_specs.append((req_name, enriched_spec))
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
         probes = [_instance_probe(spec) for spec in declared]
+        declared_classes = {spec.cls for spec in declared}
+        for _, req_spec in pure_required_specs:
+            if req_spec.cls in declared_classes:
+                continue
+            if callable(getattr(req_spec.cls, "instance_free_for", None)) or callable(
+                getattr(req_spec.cls, "instance_free", None)
+            ):
+                probes.append(_instance_probe(req_spec))
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
-        # The run numbers every address its declared peers use from one instance; with none, an autopilot started
+        # The run numbers every address its peers use from one instance; with none, an autopilot started
         # elsewhere dials instance 0's.
         claim = instance.claim_instance(probes) if probes else None
         run_instance = claim.instance if claim is not None else 0
@@ -479,13 +499,14 @@ def build_from_launch(
                     needed[name] = declared_peers_by_prim[spec.prim]
                 else:
                     if cls not in pure_required_by_cls:
+                        req_spec = seen_pure_cls[cls]
                         peer = _make_peer(
-                            cls,
-                            base_ctx.for_prim(None, instance_name=cls.name, pin=peer_pins[cls.name]),
-                            {},
+                            req_spec.cls,
+                            base_ctx.for_prim(None, instance_name=req_spec.cls.name, pin=peer_pins[req_spec.cls.name]),
+                            dict(req_spec.kwargs),
                         )
                         pure_required_by_cls[cls] = peer
-                        pure_required_entries.append((f"required:{name}", peer))
+                        pure_required_entries.append((req_spec.prim, peer))
                     needed[name] = pure_required_by_cls[cls]
             peer_entries: list[tuple[str, object]] = [
                 *((spec.prim, declared_peers_by_prim[spec.prim]) for spec in declared),
@@ -774,6 +795,8 @@ def _resolve_preset_controllers(
     root = str(default.GetPath()) if (default and default.IsValid()) else ""
     updated = list(existing_specs)
     added: list[ComponentSpec] = []
+    resolved_entries: list[tuple[int, Any, type]] = []
+    class_counts: dict[type, int] = {}
     for idx, ctrl in enumerate(preset_spec.controllers):
         cls = registry.resolve(ctrl.name)
         if cls is None:
@@ -791,15 +814,24 @@ def _resolve_preset_controllers(
             raise ValueError(
                 f"preset {preset_name!r}: controller {ctrl.name!r} has role {stated[0]!r}, expected 'controller'"
             )
-        matched_idx = next(
-            (
-                i
-                for i, spec in enumerate(updated)
-                if spec.role == "controller" and (spec.schema == ctrl.name or spec.cls is cls)
-            ),
-            None,
-        )
-        if matched_idx is not None:
+        resolved_entries.append((idx, ctrl, cls))
+        class_counts[cls] = class_counts.get(cls, 0) + 1
+
+    for idx, ctrl, cls in resolved_entries:
+        matching_indices = [
+            i
+            for i, spec in enumerate(updated)
+            if spec.role == "controller" and (spec.schema == ctrl.name or spec.cls is cls)
+        ]
+        if matching_indices:
+            if len(matching_indices) > 1 or class_counts[cls] > 1:
+                prims = ", ".join(updated[i].prim for i in matching_indices)
+                raise ValueError(
+                    f"preset {preset_name!r}: ambiguous controller {ctrl.name!r} ({cls.__name__}): "
+                    f"preset lists {class_counts[cls]} entry/entries while vehicle already declares "
+                    f"{len(matching_indices)} matching controller prim(s) ({prims})"
+                )
+            matched_idx = matching_indices[0]
             if ctrl.kwargs:
                 existing = updated[matched_idx]
                 authored = authored_keywords(stage, existing.prim)
@@ -810,8 +842,6 @@ def _resolve_preset_controllers(
                 updated[matched_idx] = ComponentSpec(
                     existing.prim, existing.schema, existing.cls, merged_kwargs, existing.role
                 )
-            continue
-        if any(spec.schema == ctrl.name or spec.cls is cls for spec in added):
             continue
         prim = f"{root}/PresetController_{idx}" if root else f"/PresetController_{idx}"
         added.append(ComponentSpec(prim, ctrl.name, cls, dict(ctrl.kwargs), "controller"))

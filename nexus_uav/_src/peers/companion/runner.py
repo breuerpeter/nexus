@@ -73,7 +73,7 @@ from .http_server import CameraHttpServer
 from .media import burn_clock
 
 NAME = "companion"
-"""Peer folder name, pin filename stem, and environment variable token."""
+"""Peer folder name, pin key under ``pins:``, and environment variable token."""
 LINE = "autopilot"
 """Serial line name declared by ``nexus:serial:autopilot`` toward the flight controller."""
 BAUD = 921600
@@ -175,7 +175,8 @@ def _check_platform_mediamtx(ref: str, source: str) -> None:
     if "_linux_" in urlparse(url).path or (shipped_linux_sha is not None and sha == shipped_linux_sha):
         raise ValueError(
             f"{source}: mediamtx archive {ref!r} targets Linux and cannot run on macOS; set "
-            f"{MEDIAMTX_DARWIN_ARM64_ARTIFACT} or a local macOS mediamtx binary in the pin file"
+            f"{MEDIAMTX_DARWIN_ARM64_ARTIFACT} or a local macOS mediamtx binary under `pins:` in "
+            "`nexus.catalog.yaml` or `NexusPlugin.pins`"
         )
 
 

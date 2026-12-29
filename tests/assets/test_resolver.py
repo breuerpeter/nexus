@@ -975,3 +975,121 @@ def test_stack_layers_rejects_colliding_mounted_payload_child_paths(tmp_path):
             sha256_file(veh),
             cache_dir=tmp_path / "cache",
         )
+
+
+def test_stage_hash_and_payload_composition_preserve_unsaved_open_sdf_layers(tmp_path):
+    """``stage_hash()`` and payload mounting read on-disk content without discarding unsaved edits on open ``Sdf.Layer`` objects."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers, stage_hash
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    sub = tmp_path / "pod_sub.usda"
+    sub.write_text('#usda 1.0\ndef Xform "Pod"\n{\n    custom int sub_v = 1\n}\n')
+    pod = tmp_path / "pod.usda"
+    pod.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n    subLayers = [@./pod_sub.usda@]\n)\n'
+        'def Xform "Pod"\n{\n    custom int draft = 1\n}\n'
+    )
+
+    h_clean = stage_hash(pod)
+    open_pod = Sdf.Layer.FindOrOpen(str(pod))
+    open_sub = Sdf.Layer.FindOrOpen(str(sub))
+    open_veh = Sdf.Layer.FindOrOpen(str(veh))
+    assert open_pod is not None and open_sub is not None and open_veh is not None
+    open_pod.GetAttributeAtPath("/Pod.draft").default = 42
+    open_sub.GetAttributeAtPath("/Pod.sub_v").default = 99
+    open_veh.comment = "unsaved-veh-edit"
+
+    assert stage_hash(pod) == h_clean
+    composed = stack_layers(
+        [StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")],
+        veh,
+        sha256_file(veh),
+        cache_dir=tmp_path / "cache",
+    )
+    assert stage_hash(composed)
+    assert open_pod.GetAttributeAtPath("/Pod.draft").default == 42
+    assert open_sub.GetAttributeAtPath("/Pod.sub_v").default == 99
+    assert open_veh.comment == "unsaved-veh-edit"
+
+    # Editing on disk changes stage_hash while keeping unsaved in-memory opinions intact.
+    sub.write_text('#usda 1.0\ndef Xform "Pod"\n{\n    custom int sub_v = 2\n}\n')
+    assert stage_hash(pod) != h_clean
+    assert open_sub.GetAttributeAtPath("/Pod.sub_v").default == 99
+
+
+def test_collect_local_usd_dependencies_resolves_root_anchored_search_paths_from_other_cwd(tmp_path, monkeypatch):
+    """Nested sublayers referencing bare root-directory assets resolve from any working directory."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import local_usd_dependencies
+    from nexus_uav._src.config.catalog import _materialize_asset, load_catalog
+    from nexus_uav._src.peers.files import run_files
+
+    vehicles_dir = tmp_path / "vehicles"
+    parts_dir = vehicles_dir / "parts"
+    other_cwd = tmp_path / "other_cwd"
+    parts_dir.mkdir(parents=True)
+    other_cwd.mkdir()
+
+    shared = vehicles_dir / "shared.usda"
+    shared.write_text('#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int v = 1\n}\n')
+    body = parts_dir / "body.usda"
+    body.write_text(
+        '#usda 1.0\ndef Xform "veh"\n{\n    def Xform "Part" (\n        prepend references = @shared.usda@\n    )\n    {}\n}\n'
+    )
+    root = vehicles_dir / "root.usda"
+    root.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n    subLayers = [@./parts/body.usda@]\n)\n')
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text("vehicles:\n  v:\n    usd: { path: vehicles/root.usda }\n")
+
+    monkeypatch.chdir(other_cwd)
+    deps = local_usd_dependencies(root)
+    assert "parts/body.usda" in deps
+    assert "shared.usda" in deps
+    assert str(shared.resolve()) in run_files(root)
+
+    cat = load_catalog(cat_file)
+    ref = cat.vehicles["v"].usd
+    assert ref is not None
+    assert "shared.usda" in ref.dependencies
+
+    shared.write_text('#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int v = 2\n}\n')
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        _materialize_asset(ref)
+
+
+def test_resolve_mount_prim_rejects_inactive_mount_and_inactive_ancestor(tmp_path):
+    """Absolute, relative, and bare mount targets fail when the mount prim or any ancestor is inactive."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "body"\n    {\n'
+        '        def Xform "InactiveMount" (\n            active = false\n        )\n        {}\n'
+        "    }\n"
+        '    def Xform "InactiveArm" (\n        active = false\n    )\n    {\n'
+        '        def Xform "ChildMount"\n        {}\n'
+        "    }\n"
+        "}\n"
+    )
+    pod = tmp_path / "pod.usda"
+    pod.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n}\n')
+    veh_sha = sha256_file(veh)
+    pod_sha = sha256_file(pod)
+    cache = tmp_path / "cache"
+
+    for mount in ("/veh/body/InactiveMount", "body/InactiveMount"):
+        with pytest.raises(ValueError, match="inactive"):
+            stack_layers([StageLayer(path=pod, sha256=pod_sha, mount=mount)], veh, veh_sha, cache_dir=cache)
+
+    for mount in ("/veh/InactiveArm/ChildMount", "InactiveArm/ChildMount", "InactiveMount", "ChildMount"):
+        with pytest.raises(ValueError, match=r"not found|inactive"):
+            stack_layers([StageLayer(path=pod, sha256=pod_sha, mount=mount)], veh, veh_sha, cache_dir=cache)
