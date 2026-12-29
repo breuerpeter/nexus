@@ -110,43 +110,44 @@ def propeller_force(
     ``v_axial`` is the rotor hub velocity along the thrust axis (positive when climbing into inflow).
     Reduces to ``(0, 0, kf·Ω²)`` when all airflow coefficients are 0 at standard air density.
     """
-    sigma = air_density / STANDARD_AIR_DENSITY
     abs_omega = wp.abs(omega)
     f0 = kf * omega * omega  # scalar static thrust [N], always >= 0
     vh2 = vx * vx + vy * vy  # in-plane airflow speed squared
-    v_hor = wp.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
-    raw_thrust = sigma * (
-        f0 + translational_lift * abs_omega * v_hor - axial_inflow * abs_omega * v_axial - aero_h * vh2
-    )
-    thrust = wp.max(raw_thrust, 0.0)
-    drag = -sigma * aero_hforce * abs_omega  # H-force scales with rotor speed and opposes in-plane motion
+    raw_thrust = f0 - aero_h * vh2  # exact pre-patch float32 order when new airflow terms are 0
+    if translational_lift != 0.0 or axial_inflow != 0.0:
+        v_hor = wp.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
+        raw_thrust = raw_thrust + (translational_lift * v_hor - axial_inflow * v_axial) * abs_omega
+    if air_density != STANDARD_AIR_DENSITY:
+        sigma = air_density / STANDARD_AIR_DENSITY
+        thrust = wp.max(sigma * raw_thrust, 0.0)
+        drag = -sigma * aero_hforce * abs_omega  # H-force scales with rotor speed and opposes in-plane motion
+    else:
+        thrust = wp.max(raw_thrust, 0.0)
+        drag = -aero_hforce * abs_omega
     return wp.vec3(drag * vx, drag * vy, thrust)
 
 
 @wp.func
-def _signed_propeller_thrust(
+def _signed_thrust_at_zero(
     omega: float,
     vx: float,
     vy: float,
-    kf: float,
-    aero_h: float,
     v_axial: float,
+    aero_h: float,
     translational_lift: float,
     axial_inflow: float,
     air_density: float,
 ) -> float:
-    """Spin-signed axial thrust scalar for reaction drag torque, preserving smooth ``omega = 0`` derivatives."""
-    sigma = air_density / STANDARD_AIR_DENSITY
-    abs_omega = wp.abs(omega)
+    """Smooth ``omega = 0`` signed-thrust tangent for reaction drag torque when linear airflow lift is active."""
+    if translational_lift == 0.0 and axial_inflow == 0.0:
+        return 0.0
     vh2 = vx * vx + vy * vy
+    if aero_h * vh2 != 0.0:
+        return 0.0
     v_hor = wp.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
     aero_lin = translational_lift * v_hor - axial_inflow * v_axial
-    aero_quad = aero_h * vh2
-    raw_thrust = sigma * (kf * omega * omega + aero_lin * abs_omega - aero_quad)
-    spin_sign = wp.where(omega > 0.0, 1.0, wp.where(omega < 0.0, -1.0, 0.0))
-    signed_thrust = sigma * (kf * omega * abs_omega + aero_lin * omega - spin_sign * aero_quad)
-    if raw_thrust > 0.0 or (omega == 0.0 and aero_quad == 0.0 and aero_lin > 0.0):
-        return signed_thrust
+    if aero_lin > 0.0:
+        return (air_density / STANDARD_AIR_DENSITY) * aero_lin * omega
     return 0.0
 
 
@@ -197,17 +198,21 @@ def _propeller_wrench(
     )
     force_world = wp.quat_rotate(q_rot, wp.vec3(f_b[0], f_b[1], thrust_sign * f_b[2]))
     # Matches -f_b[2] * cd * drag_scale * rotor_z_world for omega >= 0; opposes reverse spin for omega < 0.
-    signed_t = _signed_propeller_thrust(
-        omega,
-        v_rot[0],
-        v_rot[1],
-        kf[i] * thrust_scale[v, i],
-        aero_h[i],
-        v_axial,
-        translational_lift[i],
-        axial_inflow[i],
-        air_density,
-    )
+    if omega > 0.0:
+        signed_t = f_b[2]
+    elif omega < 0.0:
+        signed_t = -f_b[2]
+    else:
+        signed_t = _signed_thrust_at_zero(
+            omega,
+            v_rot[0],
+            v_rot[1],
+            v_axial,
+            aero_h[i],
+            translational_lift[i],
+            axial_inflow[i],
+            air_density,
+        )
     drag_world = -signed_t * (cd[i] * drag_scale[v, i]) * rotor_z_world  # reaction drag opposes actual spin
     # Both on the rotor body: force in the top slot, w, torque in the bottom slot, v. Added, never assigned:
     # another force element on the body keeps its wrench.

@@ -100,6 +100,49 @@ def _rotor_drag_z_loss(
     wp.atomic_add(loss, 0, wp.spatial_bottom(body_f[bi])[2])
 
 
+@wp.func
+def _legacy_propeller_force(
+    omega: float, vx: float, vy: float, kf: float, aero_h: float, aero_hforce: float
+) -> wp.vec3:
+    """Verbatim pre-patch ``propeller_force`` equations for exact bit-for-bit regression checks."""
+    f0 = kf * omega * omega
+    vh2 = vx * vx + vy * vy
+    thrust = wp.max(f0 - aero_h * vh2, 0.0)
+    drag = -aero_hforce * wp.abs(omega)
+    return wp.vec3(drag * vx, drag * vy, thrust)
+
+
+@wp.kernel
+def _legacy_propeller_wrench(
+    kf: wp.array(dtype=float),
+    cd: wp.array(dtype=float),
+    aero_h: wp.array(dtype=float),
+    aero_hforce: wp.array(dtype=float),
+    thrust_scale: wp.array2d(dtype=float),
+    drag_scale: wp.array2d(dtype=float),
+    rotor_bases: wp.array2d(dtype=wp.int32),
+    rotor_vel_dofs: wp.array2d(dtype=wp.int32),
+    rotor_bodies: wp.array2d(dtype=wp.int32),
+    joint_qd: wp.array(dtype=float),
+    body_q: wp.array(dtype=wp.transform),
+    body_qd: wp.array(dtype=wp.spatial_vector),
+    body_f: wp.array(dtype=wp.spatial_vector),
+):
+    """Verbatim pre-patch ``_propeller_wrench`` kernel for exact bit-for-bit regression checks."""
+    v, i = wp.tid()
+    omega = joint_qd[rotor_vel_dofs[v, i]]
+    bi = rotor_bodies[v, i]
+    q_rot = wp.transform_get_rotation(body_q[bi])
+    base_z_world = wp.quat_rotate(wp.transform_get_rotation(body_q[rotor_bases[v, i]]), wp.vec3(0.0, 0.0, 1.0))
+    rotor_z_world = wp.quat_rotate(q_rot, wp.vec3(0.0, 0.0, 1.0))
+    v_rot = wp.quat_rotate_inv(q_rot, wp.spatial_top(body_qd[bi]))
+    f_b = _legacy_propeller_force(omega, v_rot[0], v_rot[1], kf[i] * thrust_scale[v, i], aero_h[i], aero_hforce[i])
+    thrust_sign = -wp.sign(wp.dot(rotor_z_world, base_z_world))
+    force_world = wp.quat_rotate(q_rot, wp.vec3(f_b[0], f_b[1], thrust_sign * f_b[2]))
+    drag_world = -f_b[2] * (cd[i] * drag_scale[v, i]) * rotor_z_world
+    wp.atomic_add(body_f, bi, wp.spatial_vector(w=force_world, v=drag_world))
+
+
 def _run(
     omega,
     vx,
@@ -784,6 +827,136 @@ def test_usd_rollout_translational_lift_and_axial_inflow_and_backward_compatibil
     bad_esc = quad.author(tmp_path / "bad_esc.usda", esc={"nexus:throttleMode": "voltage_compensated"})
     with pytest.raises(ValueError, match="nexus:nominalVoltage"):
         nx.rollout_open_loop(bad_esc, init_fwd, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+
+
+def _check_bit_for_bit_default_parity(device: str) -> None:
+    """Verify exact float32 bit-for-bit equality against pre-patch equations for ``omega >= 0``."""
+    import newton
+
+    from nexus_uav._src.vehicle.actuators.motor import Motors
+
+    with wp.ScopedDevice(device):
+        q_frd = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi)
+        q_flipped = wp.quat_identity()
+        builder = newton.ModelBuilder()
+        base = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=2.0, inertia=wp.mat33(np.eye(3) * 0.02)
+        )
+        r0 = builder.add_link(
+            xform=wp.transform(wp.vec3(0.2, 0.2, 2.0), q_frd), mass=0.02, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        r1 = builder.add_link(
+            xform=wp.transform(wp.vec3(-0.2, 0.2, 2.0), q_flipped), mass=0.02, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        free = builder.add_joint_free(base)
+        j0 = builder.add_joint_revolute(base, r0, axis=(0.0, 0.0, 1.0))
+        j1 = builder.add_joint_revolute(base, r1, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([free, j0, j1])
+        model = builder.finalize()
+
+        starts = model.joint_qd_start.numpy()
+        dofs = wp.array([[int(starts[j0]), int(starts[j1])]], dtype=wp.int32)
+        bodies = wp.array([[r0, r1]], dtype=wp.int32)
+        bases = wp.array([[base, base]], dtype=wp.int32)
+        ct = [CT, CT * 0.73]
+        cd = [0.05, 0.037]
+        aero_h = [0.023, 0.0]
+        aero_hforce = [1.13e-3, 0.0]
+        thrust_scale = wp.array([[1.07, 0.91]], dtype=float)
+        drag_scale = wp.array([[0.94, 1.12]], dtype=float)
+        props = Propellers(
+            rotor_vel_dofs=dofs,
+            rotor_bodies=bodies,
+            rotor_bases=bases,
+            ct=ct,
+            cd=cd,
+            aero_h=aero_h,
+            aero_hforce=aero_hforce,
+            translational_lift=[0.0, 0.0],
+            axial_inflow=[0.0, 0.0],
+            air_density=STANDARD_AIR_DENSITY,
+            thrust_scale=thrust_scale,
+            drag_scale=drag_scale,
+        )
+        motors = Motors(rotor_vel_dofs=dofs, kv=[500.0, 500.0], resistance=[0.2, 0.2], current_limit=[40.0, 40.0])
+        kf_wp = wp.array((np.asarray(ct, dtype=np.float64) * RPM_PER_RADS * RPM_PER_RADS).astype(np.float32), dtype=float)  # fmt: skip
+        cd_wp = wp.array(np.asarray(cd, dtype=np.float32), dtype=float)
+        ah_wp = wp.array(np.asarray(aero_h, dtype=np.float32), dtype=float)
+        ahf_wp = wp.array(np.asarray(aero_hforce, dtype=np.float32), dtype=float)
+        bq = np.array(
+            [
+                [0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+                [0.2, 0.2, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+                [-0.2, 0.2, 2.0, q_flipped[0], q_flipped[1], q_flipped[2], q_flipped[3]],
+            ],
+            dtype=np.float32,
+        )
+        voltage = wp.array([[12.5, 14.0]], dtype=float)
+        cur_new = wp.zeros((1, 2), dtype=float)
+        cur_ref = wp.zeros((1, 2), dtype=float)
+
+        for om_pair, v_world in (
+            ((247.3, 189.1), (11.7, -6.3, 4.2)),
+            ((247.3, 189.1), (0.0, 0.0, 0.0)),
+            ((12.5, 0.0), (35.0, -28.0, 3.0)),  # clamps thrust to 0 on rotor 0 via aero_h, stopped rotor 1
+            ((0.0, 0.0), (15.0, 8.0, -4.0)),
+        ):
+            st_new, st_ref = model.state(), model.state()
+            ctrl_new, ctrl_ref = model.control(), model.control()
+            bqd = np.tile(np.array([*v_world, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1))
+            jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+            jqd[int(starts[j0])] = om_pair[0]
+            jqd[int(starts[j1])] = om_pair[1]
+            for st, ctrl in ((st_new, ctrl_new), (st_ref, ctrl_ref)):
+                st.body_q.assign(bq)
+                st.body_qd.assign(bqd)
+                st.joint_qd.assign(jqd)
+                st.clear_forces()
+                ctrl.joint_f.zero_()
+
+            motors.step(voltage, st_new, ctrl_new, 0.004, cur_new)
+            props.add(st_new)
+
+            motors.step(voltage, st_ref, ctrl_ref, 0.004, cur_ref)
+            wp.launch(
+                _legacy_propeller_wrench,
+                dim=(1, 2),
+                inputs=(
+                    kf_wp,
+                    cd_wp,
+                    ah_wp,
+                    ahf_wp,
+                    thrust_scale,
+                    drag_scale,
+                    bases,
+                    dofs,
+                    bodies,
+                    st_ref.joint_qd,
+                    st_ref.body_q,
+                    st_ref.body_qd,
+                ),
+                outputs=(st_ref.body_f,),
+            )
+            wp.synchronize()
+            assert np.array_equal(st_new.body_f.numpy(), st_ref.body_f.numpy()), (
+                device,
+                om_pair,
+                v_world,
+                st_new.body_f.numpy(),
+                st_ref.body_f.numpy(),
+            )
+            assert np.array_equal(ctrl_new.joint_f.numpy(), ctrl_ref.joint_f.numpy())
+
+
+def test_default_propellers_match_pre_patch_equations_bit_for_bit_on_cpu():
+    """With default zero new airflow coefficients at sea-level density, CPU wrenches match pre-patch bit-for-bit."""
+    _check_bit_for_bit_default_parity("cpu")
+
+
+@pytest.mark.gpu
+def test_default_propellers_match_pre_patch_equations_bit_for_bit_on_cuda():
+    """With default zero new airflow coefficients at sea-level density, CUDA wrenches match pre-patch bit-for-bit."""
+    _check_bit_for_bit_default_parity("cuda:0")
 
 
 @pytest.mark.gpu
