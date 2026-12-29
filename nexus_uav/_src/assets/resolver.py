@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +37,7 @@ from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import AssetError, AssetValueError
 from nexus_uav._src.core.plugins import AuthConfig, resolve_auth_callable
 from nexus_uav._src.usd.snapshot import (
+    ANCHORED_REFS_KEY,
     SOURCE_PATH_KEY,
     USD_LAYER_EXTENSIONS,
     clone_anonymous_layer_stack,
@@ -922,9 +924,10 @@ def stack_layers(
     for info in source.pseudoRoot.ListInfoKeys():
         if not info.startswith("subLayer"):  # its own sublayers and their offsets stay the asset's
             root.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))
-    if root.customLayerData and SOURCE_PATH_KEY in root.customLayerData:
+    if root.customLayerData and (SOURCE_PATH_KEY in root.customLayerData or ANCHORED_REFS_KEY in root.customLayerData):
         cleaned_custom = dict(root.customLayerData)
         cleaned_custom.pop(SOURCE_PATH_KEY, None)
+        cleaned_custom.pop(ANCHORED_REFS_KEY, None)
         if cleaned_custom:
             root.customLayerData = cleaned_custom
         else:
@@ -992,6 +995,20 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
         anchor = origin_by_id.get(source_layer.identifier)
         resolved_parts = resolve_local_usd_asset_parts(source_layer, asset_path, anchor_path=anchor)
         if resolved_parts is None:
+            layer_custom = getattr(source_layer, "customLayerData", None)
+            if isinstance(layer_custom, dict):
+                anchored_map = layer_custom.get(ANCHORED_REFS_KEY)
+                if isinstance(anchored_map, dict) and asset_path in anchored_map:
+                    return str(anchored_map[asset_path])
+            if asset_path and "://" not in asset_path and not asset_path.startswith("anon:"):
+                raw_outer, raw_inner = (
+                    Ar.SplitPackageRelativePathOuter(asset_path)
+                    if Ar.IsPackageRelativePath(asset_path)
+                    else (asset_path, "")
+                )
+                if raw_outer.startswith(("./", "../", ".\\", "..\\")) or raw_outer in (".", ".."):
+                    norm_outer = posixpath.normpath(raw_outer.replace("\\", "/"))
+                    return f"{norm_outer}[{raw_inner}]" if raw_inner else norm_outer
             return asset_path
         candidate, inner = resolved_parts
         digest = f"sha256:{_canonical_stage_hash(candidate, next_seen)}"
@@ -1005,6 +1022,7 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
     if flat.customLayerData:
         cleaned = dict(flat.customLayerData)
         cleaned.pop(SOURCE_PATH_KEY, None)
+        cleaned.pop(ANCHORED_REFS_KEY, None)
         if cleaned:
             flat.customLayerData = cleaned
         else:

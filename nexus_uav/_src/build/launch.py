@@ -256,7 +256,6 @@ def build_from_launch(
                     skipped_prims[(prim, schema)] = peer_name
                     skip_schemas.add(schema)
         specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
-        all_declared = _upgrade_peer_aliases(all_declared, registry, schema_peers)
         added_preset_controllers: list[ComponentSpec] = []
         controller_preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
         if preset_spec is not None and preset_spec.controllers:
@@ -314,13 +313,7 @@ def build_from_launch(
         required_declared: dict[str, PeerSpec] = {}
         standalone_declared: list[PeerSpec] = []
         for spec in declared:
-            matched_req_keys = [
-                req_key
-                for req_key, req_cls in required_peers.items()
-                if req_key in (spec.cls.name, spec.schema)
-                or req_cls is spec.cls
-                or getattr(req_cls, "name", None) == spec.cls.name
-            ]
+            matched_req_keys = [req_key for req_key, req_cls in required_peers.items() if spec.cls is req_cls]
             if matched_req_keys:
                 for req_key in matched_req_keys:
                     if req_key in required_declared:
@@ -398,19 +391,59 @@ def build_from_launch(
                     pin_sources_override=resolved.peer_pin_sources,
                 ),
             )
-        peer_pins = {}
+        peer_pins: dict[str, Any] = {}
+        peer_pins_by_cls: dict[type, Any] = {}
         for name, (impls, pin) in found.items():
             if pin is None:
                 peer_pins[name] = None
+                for cls in impls:
+                    peer_pins_by_cls[cls] = None
             else:
-                checked_pin = None
+                checked_list = []
                 for cls in impls:
                     if not callable(getattr(cls, "check_pin", None)):
                         raise ValueError(
                             f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
                         )
-                    checked_pin = cls.check_pin(pin)
-                peer_pins[name] = checked_pin
+                    checked = cls.check_pin(pin)
+                    peer_pins_by_cls[cls] = checked
+                    checked_list.append(checked)
+                if len(checked_list) == 1:
+                    peer_pins[name] = checked_list[0]
+                else:
+                    first_checked = checked_list[0]
+                    first_ref = getattr(first_checked, "ref", None)
+                    merged_commit = getattr(first_checked, "commit", None)
+                    merged_artifacts: dict[str, str] = {}
+                    for checked in checked_list:
+                        if getattr(checked, "ref", None) != first_ref:
+                            raise ValueError(
+                                f"peer {name!r}: distinct implementations disagree on pin ref "
+                                f"({first_ref!r} vs {getattr(checked, 'ref', None)!r})"
+                            )
+                        checked_commit = getattr(checked, "commit", None)
+                        if checked_commit is not None:
+                            if merged_commit is not None and merged_commit != checked_commit:
+                                raise ValueError(
+                                    f"peer {name!r}: distinct implementations disagree on pin commit "
+                                    f"({merged_commit!r} vs {checked_commit!r})"
+                                )
+                            merged_commit = checked_commit
+                        for art_key, art_val in (getattr(checked, "artifacts", None) or {}).items():
+                            if art_key in merged_artifacts and merged_artifacts[art_key] != art_val:
+                                raise ValueError(
+                                    f"peer {name!r}: distinct implementations disagree on pin artifact {art_key!r}"
+                                )
+                            merged_artifacts[art_key] = art_val
+                    if hasattr(first_checked, "model_copy"):
+                        updates: dict[str, Any] = {}
+                        if merged_artifacts:
+                            updates["artifacts"] = merged_artifacts
+                        if merged_commit != getattr(first_checked, "commit", None):
+                            updates["commit"] = merged_commit
+                        peer_pins[name] = first_checked.model_copy(update=updates) if updates else first_checked
+                    else:
+                        peer_pins[name] = first_checked
         _check_clocks(all_classes, effective_runtime.rtf)
         # Fail missing optional recording extras before creating run dirs, claiming instances, or starting peers
         # (so ``clean=True`` never wipes a peer's stored parameters or mission before aborting).
@@ -504,7 +537,7 @@ def build_from_launch(
                         instance_name=spec.cls.name,
                         inputs=connections.get(spec.prim, {}),
                         serial=ends.get((spec.prim, spec.schema), {}),
-                        pin=peer_pins[spec.cls.name],
+                        pin=peer_pins_by_cls[spec.cls],
                         preset_kwargs=preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                     ),
                     spec.kwargs,
@@ -529,7 +562,7 @@ def build_from_launch(
                                 instance_name=spec.cls.name,
                                 inputs=connections.get(spec.prim, {}),
                                 serial=ends.get(spec_key, {}),
-                                pin=peer_pins[spec.cls.name],
+                                pin=peer_pins_by_cls[spec.cls],
                                 preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                             ),
                             spec.kwargs,
@@ -540,7 +573,9 @@ def build_from_launch(
                         req_spec = seen_pure_cls[cls]
                         peer = _make_peer(
                             req_spec.cls,
-                            base_ctx.for_prim(None, instance_name=req_spec.cls.name, pin=peer_pins[req_spec.cls.name]),
+                            base_ctx.for_prim(
+                                None, instance_name=req_spec.cls.name, pin=peer_pins_by_cls[req_spec.cls]
+                            ),
                             dict(req_spec.kwargs),
                         )
                         pure_required_by_cls[cls] = peer
@@ -550,7 +585,12 @@ def build_from_launch(
                 *((spec.prim, declared_peers[(spec.prim, spec.schema)]) for spec in declared),
                 *pure_required_entries,
             ]
-            _check_unique_peers(declared, [declared_peers[(spec.prim, spec.schema)] for spec in declared])
+            all_peer_specs = [*declared, *(req_spec for _, req_spec in pure_required_specs)]
+            all_peer_objs = [
+                *(declared_peers[(spec.prim, spec.schema)] for spec in declared),
+                *(peer for _, peer in pure_required_entries),
+            ]
+            _check_unique_peers(all_peer_specs, all_peer_objs)
             _check_deferred_hooks(peer_entries)
             _check_peer_ports(peer_entries)
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
@@ -990,11 +1030,15 @@ def _resolve_preset_peer_key(
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> tuple[str, type] | None:
-    """Resolve *peer_name* across canonical peer name and matching schema keys by registry precedence tier."""
+    """Resolve *peer_name* across itself, its canonical peer name, and sibling schemas by precedence tier.
+
+    Prefer *peer_name* on ties (matching :func:`resolve_declarations`) so an explicitly named schema
+    implementation wins without importing a same-tier canonical alias.
+    """
     canonical = canonical_peer_name(peer_name, schema_peers)
-    candidates: list[str] = [canonical]
-    if peer_name not in candidates:
-        candidates.append(peer_name)
+    candidates: list[str] = [peer_name]
+    if canonical not in candidates:
+        candidates.append(canonical)
     for schema, (p_name, _) in schema_peers.items():
         if p_name == canonical and schema not in candidates:
             candidates.append(schema)
@@ -1009,30 +1053,6 @@ def _resolve_preset_peer_key(
         return None
     cls = registry.resolve(best_key)
     return (best_key, cls) if cls is not None else None
-
-
-def _upgrade_peer_aliases(
-    declared: list[PeerSpec],
-    registry: Registry,
-    schema_peers: Mapping[str, tuple[str, str]],
-) -> list[PeerSpec]:
-    """Upgrade USD-declared peer classes when a strictly higher-tier canonical peer alias overrides the schema."""
-    out: list[PeerSpec] = []
-    for spec in declared:
-        entry = schema_peers.get(spec.schema)
-        if entry is None:
-            out.append(spec)
-            continue
-        canonical = entry[0]
-        schema_tier = registry.source_tier(spec.schema)
-        canonical_tier = registry.source_tier(canonical)
-        if schema_tier >= 0 and canonical_tier > schema_tier:
-            best_cls = registry.resolve(canonical)
-            if best_cls is not None and is_peer(best_cls):
-                out.append(PeerSpec(spec.prim, spec.schema, best_cls, spec.kwargs))
-                continue
-        out.append(spec)
-    return out
 
 
 def _check_preset_disabled_peers(
@@ -1126,9 +1146,7 @@ def _resolve_preset_peers(
             ),
         )
         preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
-        matched_indices = [
-            i for i, spec in enumerate(declared) if spec.cls.name == peer_cls.name or spec.cls is peer_cls
-        ]
+        matched_indices = [i for i, spec in enumerate(declared) if spec.cls is peer_cls or spec.schema == peer_schema]
         if matched_indices:
             for matched_idx in matched_indices:
                 existing = declared[matched_idx]

@@ -29,6 +29,7 @@ from nexus_uav._src.assets.resolver import (
     StageLayer,
     hosted_url,
     local_usd_dependencies,
+    materialize_standalone_asset,
     sha256_file,
     stack_layers,
 )
@@ -713,15 +714,17 @@ class Catalog(_Base):
                 merged["px4_airframe"] = entry.px4_airframe
         return merged
 
-    def fetch_vehicle(self, name: str) -> pathlib.Path:
+    def fetch_vehicle(self, name: str, *, cache_dir: str | pathlib.Path | None = None) -> pathlib.Path:
         """Fetch the named vehicle's Universal Scene Description (USD) file and return its local path.
 
         Hosted blobs land in the asset cache, which ``$NEXUS_ASSET_CACHE`` overrides, and later calls read
-        from cache with no download. Local ``path:`` entries resolve in place. A composed entry's layers
-        and mounted payloads compose into a cached wrapper root file.
+        from cache with no download. Local ``path:`` entries resolve in place, materializing self-contained
+        copies into cache only when search-path or ``.usdz`` references require anchoring. A composed entry's
+        layers and mounted payloads compose into a cached wrapper root file.
 
         Args:
             name: The vehicle's key in :attr:`vehicles`, such as ``astro_max_base``.
+            cache_dir: Optional asset cache directory overriding ``$NEXUS_ASSET_CACHE``.
 
         Returns:
             The path of the verified local or composed USD file.
@@ -732,14 +735,19 @@ class Catalog(_Base):
             ValueError: If a fetched file's sha256 differs from the catalog entry's.
         """
         blob, layers = self.stack(name)
-        path = _materialize_asset(blob)
+        path = _materialize_asset(blob, cache_dir)
         if not layers:
-            return path
+            return materialize_standalone_asset(path, blob.sha256, cache_dir)
         stage_layers = [
-            StageLayer(path=_materialize_asset(layer), sha256=layer.sha256, mount=layer.mount, prim=layer.prim)
+            StageLayer(
+                path=_materialize_asset(layer, cache_dir),
+                sha256=layer.sha256,
+                mount=layer.mount,
+                prim=layer.prim,
+            )
             for layer in layers
         ]
-        return stack_layers(stage_layers, path, blob.sha256)
+        return stack_layers(stage_layers, path, blob.sha256, cache_dir)
 
 
 def _attach_local_paths(catalog: Catalog, local_paths: Mapping[str, pathlib.Path]) -> None:

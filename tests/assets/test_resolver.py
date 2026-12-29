@@ -1939,6 +1939,20 @@ def test_standalone_local_vehicle_materializes_search_path_refs_against_scene_co
     stage = Usd.Stage.Open(str(scene_with_ref), Usd.Stage.LoadAll)
     assert stage.GetPrimAtPath("/World/veh/Part").GetAttribute("src").Get() == 10
 
+    # Catalog.fetch_vehicle() applies the same standalone materialization for external stage consumers.
+    from nexus_uav._src.config import load_catalog
+
+    fetched_veh = load_catalog(cat).fetch_vehicle("v", cache_dir=tmp_path / "cache_fetch")
+    scene_with_fetched = scene_dir / "composed_fetch.usda"
+    scene_with_fetched.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "World"\n)\n'
+        'def Xform "World"\n{\n'
+        f'    def Xform "veh" (\n        prepend references = @{fetched_veh}@\n    ) {{}}\n'
+        "}\n"
+    )
+    fetched_stage = Usd.Stage.Open(str(scene_with_fetched), Usd.Stage.LoadAll)
+    assert fetched_stage.GetPrimAtPath("/World/veh/Part").GetAttribute("src").Get() == 10
+
 
 def test_open_stage_anchors_unresolved_explicit_relative_paths_away_from_cwd(tmp_path, monkeypatch):
     """Missing explicit ``./`` and ``../`` arcs stay anchored to the authoring folder instead of resolving in cwd."""
@@ -1971,3 +1985,75 @@ def test_open_stage_anchors_unresolved_explicit_relative_paths_away_from_cwd(tmp
     tex_val = stage.GetAttributeAtPath("/veh.tex").Get()
     assert tex_val.path == str((models / "missing_tex.png").resolve())
     assert tex_val.resolvedPath == ""
+
+
+def test_stage_hash_is_location_independent_for_rewritten_layers_with_unresolved_relative_assets(tmp_path, monkeypatch):
+    """``stage_hash`` matches across two checkout paths when a rewritten layer anchors missing relative assets."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers, stage_hash
+    from nexus_uav._src.usd.reader import open_stage
+
+    def _make_tree(root):
+        payload_dir = root / "payload"
+        payload_dir.mkdir(parents=True)
+        part_usdz = payload_dir / "part.usdz"
+        with zipfile.ZipFile(part_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "part.usda",
+                '#usda 1.0\n(\n    defaultPrim = "Part"\n)\ndef Xform "Part"\n{\n    custom int part_id = 7\n}\n',
+            )
+        payload = payload_dir / "pod.usda"
+        payload.write_text(
+            '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\n'
+            'def Xform "Pod"\n{\n'
+            '    def Xform "Mesh" (\n        prepend references = @./part.usdz@\n    ) {}\n'
+            '    def Xform "OptLocal" (\n        prepend references = @./optional.usda@\n    ) {}\n'
+            '    def Xform "OptParent" (\n        prepend references = @../parent_optional.usda@\n    ) {}\n'
+            "    asset opt_tex = @./missing_tex.png@\n"
+            "}\n"
+        )
+        veh = root / "veh.usda"
+        veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+        return veh, payload
+
+    veh_a, payload_a = _make_tree(tmp_path / "tree_a" / "nested" / "proj")
+    veh_b, payload_b = _make_tree(tmp_path / "tree_b" / "proj")
+
+    cache_a = tmp_path / "cache_a"
+    cache_b = tmp_path / "cache_b"
+    composed_a = stack_layers(
+        [StageLayer(path=payload_a, sha256=sha256_file(payload_a), mount="/veh/Mount")],
+        veh_a,
+        sha256_file(veh_a),
+        cache_dir=cache_a,
+    )
+    composed_b = stack_layers(
+        [StageLayer(path=payload_b, sha256=sha256_file(payload_b), mount="/veh/Mount")],
+        veh_b,
+        sha256_file(veh_b),
+        cache_dir=cache_b,
+    )
+    assert stage_hash(composed_a) == stage_hash(composed_b)
+
+    # Runtime anchoring still blocks cwd decoy files when opening the composed stage directly or via open_stage.
+    decoy_cwd = tmp_path / "decoy_cwd"
+    decoy_cwd.mkdir()
+    (decoy_cwd / "optional.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    def Xform "Injected" {}\n}\n'
+    )
+    (decoy_cwd / "missing_tex.png").write_bytes(b"DECOY")
+    monkeypatch.chdir(decoy_cwd)
+
+    for stage in (
+        open_stage(composed_a, cache_dir=cache_a),
+        Usd.Stage.Open(str(composed_a), Usd.Stage.LoadAll),
+    ):
+        assert stage.GetPrimAtPath("/veh/Mount/Pod/Mesh").GetAttribute("part_id").Get() == 7
+        assert not stage.GetPrimAtPath("/veh/Mount/Pod/OptLocal/Injected").IsValid()
+        tex = stage.GetAttributeAtPath("/veh/Mount/Pod.opt_tex").Get()
+        assert tex.path == str((payload_a.parent / "missing_tex.png").resolve())
+        assert tex.resolvedPath == ""

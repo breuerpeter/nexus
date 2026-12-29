@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import shutil
 import tempfile
 import threading
@@ -21,6 +22,8 @@ from typing import Any
 
 # Custom layer data key attached to cloned or rewritten layers so readers recover the source path.
 SOURCE_PATH_KEY = "_nexusSourcePath"
+# Custom layer data mapping anchored unresolved absolute paths back to their canonical relative text for hashing.
+ANCHORED_REFS_KEY = "_nexusAnchoredUnresolved"
 # Local file extensions that Sdf.Layer.OpenAsAnonymous clones cleanly.
 USD_LAYER_EXTENSIONS = frozenset({".usd", ".usda", ".usdc"})
 
@@ -298,6 +301,17 @@ def _format_target(target_path: Path, inner: str, *, cache_dir: str | Path | Non
     return f"{effective}[{inner}]" if inner else str(effective)
 
 
+def _canonical_unresolved_relative(raw_ref: str) -> str:
+    """Normalize an explicit relative path such as ``./missing.png`` to a canonical relative string."""
+    from pxr import Ar
+
+    raw_outer, raw_inner = (
+        Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
+    )
+    norm_outer = posixpath.normpath(raw_outer.replace("\\", "/"))
+    return f"{norm_outer}[{raw_inner}]" if raw_inner else norm_outer
+
+
 def _anchor_unresolved_explicit_relative(anchor_path: Path, raw_ref: str) -> str | None:
     """Anchor an unresolved explicit ``./`` or ``../`` relative path to *anchor_path*'s folder.
 
@@ -326,6 +340,7 @@ def _rewrite_asset_value(
     asset_array_cls: type,
     value_block_cls: type,
     cache_dir: str | Path | None = None,
+    anchored_unresolved: dict[str, str] | None = None,
 ) -> tuple[Any, bool]:
     """Rewrite resolvable ``Sdf.AssetPath`` entries and explicit relative paths to absolute paths."""
     if value is None or isinstance(value, value_block_cls):
@@ -338,6 +353,8 @@ def _rewrite_asset_value(
             anchored = _anchor_unresolved_explicit_relative(anchor_path, value.path)
             if anchored is None or anchored == value.path:
                 return value, False
+            if anchored_unresolved is not None:
+                anchored_unresolved[anchored] = _canonical_unresolved_relative(value.path)
             return asset_path_cls(anchored), True
         target, inner = parts
         rewritten = _format_target(target, inner, cache_dir=cache_dir)
@@ -356,6 +373,7 @@ def _rewrite_asset_value(
                 asset_array_cls=asset_array_cls,
                 value_block_cls=value_block_cls,
                 cache_dir=cache_dir,
+                anchored_unresolved=anchored_unresolved,
             )
             out.append(new_item)
             changed = changed or item_changed
@@ -480,10 +498,15 @@ def materialize_self_contained_source(
                 memo[layer_path] = (layer_path, False)
                 return layer_path, False
 
+            anchored_unresolved: dict[str, str] = {}
+
             def _resolve_rewritten_target(raw_ref: str) -> str | None:
                 parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=layer_path)
                 if parts is None:
-                    return _anchor_unresolved_explicit_relative(layer_path, raw_ref)
+                    anchored = _anchor_unresolved_explicit_relative(layer_path, raw_ref)
+                    if anchored is not None:
+                        anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_ref)
+                    return anchored
                 target_path, inner = parts
                 if target_path.suffix.lower() == ".usdz":
                     return _format_target(target_path, inner, cache_dir=cache_dir)
@@ -547,6 +570,7 @@ def materialize_self_contained_source(
                             asset_array_cls=Sdf.AssetPathArray,
                             value_block_cls=Sdf.ValueBlock,
                             cache_dir=cache_dir,
+                            anchored_unresolved=anchored_unresolved,
                         )
                         if changed:
                             attr_spec.default = new_val
@@ -560,6 +584,7 @@ def materialize_self_contained_source(
                             asset_array_cls=Sdf.AssetPathArray,
                             value_block_cls=Sdf.ValueBlock,
                             cache_dir=cache_dir,
+                            anchored_unresolved=anchored_unresolved,
                         )
                         if changed:
                             anon.SetTimeSample(attr_spec.path, sample_time, new_val)
@@ -574,8 +599,17 @@ def materialize_self_contained_source(
                 _rewrite_prim(root_prim)
 
             custom = dict(anon.customLayerData) if anon.customLayerData else {}
+            custom_changed = False
             if SOURCE_PATH_KEY not in custom:
                 custom[SOURCE_PATH_KEY] = str(layer_path)
+                custom_changed = True
+            if anchored_unresolved:
+                existing_anchored = custom.get(ANCHORED_REFS_KEY)
+                merged_anchored = dict(existing_anchored) if isinstance(existing_anchored, dict) else {}
+                merged_anchored.update(anchored_unresolved)
+                custom[ANCHORED_REFS_KEY] = merged_anchored
+                custom_changed = True
+            if custom_changed:
                 anon.customLayerData = custom
 
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -632,11 +666,7 @@ def clone_anonymous_layer_stack(
             return None
         cache[layer_path] = anon
         _track(layer_path, anon)
-        if record_source_path:
-            custom = dict(anon.customLayerData) if anon.customLayerData else {}
-            if SOURCE_PATH_KEY not in custom:
-                custom[SOURCE_PATH_KEY] = str(layer_path)
-                anon.customLayerData = custom
+        anchored_unresolved: dict[str, str] = {}
 
         next_stack = active_stack | {layer_path}
         for idx in range(len(anon.subLayerPaths)):
@@ -645,6 +675,7 @@ def clone_anonymous_layer_stack(
             if parts is None:
                 anchored = _anchor_unresolved_explicit_relative(layer_path, raw_sub)
                 if anchored is not None and anchored != raw_sub:
+                    anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_sub)
                     anon.subLayerPaths[idx] = anchored
                 continue
             sub_path, inner = parts
@@ -660,7 +691,10 @@ def clone_anonymous_layer_stack(
             def _resolve_arc_target(raw_asset: str) -> str | None:
                 parts = resolve_local_usd_asset_parts(anon, raw_asset, anchor_path=layer_path)
                 if parts is None:
-                    return _anchor_unresolved_explicit_relative(layer_path, raw_asset)
+                    anchored = _anchor_unresolved_explicit_relative(layer_path, raw_asset)
+                    if anchored is not None:
+                        anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_asset)
+                    return anchored
                 target_path, inner = parts
                 if not inner and target_path.suffix.lower() in USD_LAYER_EXTENSIONS:
                     if target_path in cache:
@@ -722,6 +756,7 @@ def clone_anonymous_layer_stack(
                             asset_array_cls=Sdf.AssetPathArray,
                             value_block_cls=Sdf.ValueBlock,
                             cache_dir=cache_dir,
+                            anchored_unresolved=anchored_unresolved,
                         )
                         if changed:
                             attr_spec.default = new_val
@@ -735,6 +770,7 @@ def clone_anonymous_layer_stack(
                             asset_array_cls=Sdf.AssetPathArray,
                             value_block_cls=Sdf.ValueBlock,
                             cache_dir=cache_dir,
+                            anchored_unresolved=anchored_unresolved,
                         )
                         if changed:
                             anon.SetTimeSample(attr_spec.path, sample_time, new_val)
@@ -747,6 +783,20 @@ def clone_anonymous_layer_stack(
 
             for root_prim in anon.rootPrims:
                 _rewrite_prim(root_prim)
+
+        custom = dict(anon.customLayerData) if anon.customLayerData else {}
+        custom_changed = False
+        if record_source_path and SOURCE_PATH_KEY not in custom:
+            custom[SOURCE_PATH_KEY] = str(layer_path)
+            custom_changed = True
+        if anchored_unresolved:
+            existing_anchored = custom.get(ANCHORED_REFS_KEY)
+            merged_anchored = dict(existing_anchored) if isinstance(existing_anchored, dict) else {}
+            merged_anchored.update(anchored_unresolved)
+            custom[ANCHORED_REFS_KEY] = merged_anchored
+            custom_changed = True
+        if custom_changed:
+            anon.customLayerData = custom
 
         return anon
 
