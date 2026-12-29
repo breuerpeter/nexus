@@ -679,3 +679,42 @@ assert not (pkg / "radio_a.json").exists()
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"
+
+
+def test_active_false_with_preset_skips_importing_lazy_optional_peer(tmp_path):
+    """Deactivating a peer Scope with ``active = false`` skips importing a lazy optional peer listed in a preset."""
+    site = tmp_path / "site-packages"
+    _install(
+        site,
+        {
+            "broken_extra.py": 'raise ImportError("missing optional radio extra")\n',
+            "nexus.catalog.yaml": (
+                "vehicles: {}\nscenes: {}\npresets:\n  radio_preset:\n    peers:\n      radio: {}\n"
+            ),
+        },
+        pins={"radio": "radio@2.0"},
+        plugin_peers={"radio": "acme_radio.broken_extra:Radio"},
+    )
+    code = f"""
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+veh = sv.vehicle(TMP, root={_RADIO_SCOPE!r})
+drop = TMP / "drop_radio.usda"
+drop.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "Radio" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+launch = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh,
+        "scene": sv.SCENE,
+        "layers": [str(drop)],
+        "preset": "radio_preset",
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+L.build_from_launch(launch, components=sv.components(), run_dir=TMP / "run").close()
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"

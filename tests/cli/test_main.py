@@ -318,9 +318,16 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         "      px4_sitl:\n"
         "        kwargs:\n"
         "          backend: native\n"
+        "  bad_pin:\n"
+        "    peers:\n"
+        "      px4_sitl: not-a-pin\n"
     )
 
-    for preset_name, needle in (("bad_ctrl", "UnknownControllerAPI"), ("bad_kwarg", "backend")):
+    for preset_name, needle in (
+        ("bad_ctrl", "UnknownControllerAPI"),
+        ("bad_kwarg", "backend"),
+        ("bad_pin", "not-a-pin"),
+    ):
         with pytest.raises(SystemExit) as exc_info:
             cli.main(
                 [

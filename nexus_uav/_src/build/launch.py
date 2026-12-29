@@ -271,6 +271,7 @@ def build_from_launch(
             specs, added_preset_controllers, controller_preset_kwarg_keys = _resolve_preset_controllers(
                 preset_name, preset_spec, stage, registry, specs
             )
+        deactivated_schemas = _deactivated_peer_schemas(stage, schema_peers)
         preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
         if preset_spec is not None and preset_spec.peers:
             all_declared, preset_kwarg_keys = _resolve_preset_peers(
@@ -282,6 +283,7 @@ def build_from_launch(
                 all_declared,
                 requested_disabled,
                 skipped_prims,
+                deactivated_schemas=deactivated_schemas,
             )
         all_declared = _apply_vehicle_metadata(all_declared, resolved.tested_config.vehicle_metadata)
         _check_peer_names(all_declared, schema_peers)
@@ -337,6 +339,24 @@ def build_from_launch(
                     required_declared[req_key] = spec
             else:
                 standalone_declared.append(spec)
+        if deactivated_schemas:
+            for req_key, req_cls in required_peers.items():
+                if req_key in required_declared:
+                    continue
+                req_canonical = canonical_peer_name(req_key, schema_peers)
+                if _is_peer_deactivated(
+                    req_key,
+                    req_canonical,
+                    req_key,
+                    req_cls,
+                    deactivated_schemas,
+                    registry,
+                    schema_peers,
+                ):
+                    raise CatalogValueError(
+                        f"cannot deactivate required peer {req_cls.name!r} via active = false; "
+                        "a component in this run requires it"
+                    )
         # Every catalog pin names a peer the install knows, one shipped, one whose schema the registry
         # maps, or one the vehicle declares or requires, and the pin of each peer the run starts is in its form,
         # before any peer starts, so a stale or broken pin fails each run, not only the runs of its peer.
@@ -414,14 +434,18 @@ def build_from_launch(
             else:
                 checked_list = []
                 for cls in impls:
+                    is_preset_pin = getattr(pin, "source", "").startswith("preset ")
                     if not callable(getattr(cls, "check_pin", None)):
-                        err_cls: type[ValueError] = (
-                            CatalogValueError if getattr(pin, "source", "").startswith("preset ") else ValueError
-                        )
+                        err_cls: type[ValueError] = CatalogValueError if is_preset_pin else ValueError
                         raise err_cls(
                             f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
                         )
-                    checked = cls.check_pin(pin)
+                    try:
+                        checked = cls.check_pin(pin)
+                    except ValueError as exc:
+                        if is_preset_pin and not isinstance(exc, CatalogValueError):
+                            raise CatalogValueError(str(exc)) from exc
+                        raise
                     peer_pins_by_cls[cls] = checked
                     checked_list.append(checked)
                 if len(checked_list) == 1:
@@ -1228,6 +1252,34 @@ def _is_peer_deactivated(
     return False
 
 
+def _is_unambiguously_deactivated_before_import(
+    peer_name: str,
+    canonical: str,
+    deactivated_schemas: set[str],
+    declared: Sequence[PeerSpec],
+    schema_peers: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Return whether *peer_name* matches a deactivated USD Scope without importing its peer module.
+
+    Returns ``False`` if any active peer declaration in *declared* matches *peer_name* or *canonical*
+    so preset defaults still apply to active Scopes alongside an inactive sibling.
+    """
+    if not deactivated_schemas:
+        return False
+    if any(
+        spec.schema == peer_name
+        or spec.cls.name == canonical
+        or canonical_peer_name(spec.schema, schema_peers) == canonical
+        for spec in declared
+    ):
+        return False
+    if peer_name in deactivated_schemas:
+        return True
+    return peer_name == canonical and any(
+        canonical_peer_name(deact_schema, schema_peers) == canonical for deact_schema in deactivated_schemas
+    )
+
+
 def _resolve_preset_peers(
     preset_name: str,
     preset_spec: PresetSpec,
@@ -1237,6 +1289,8 @@ def _resolve_preset_peers(
     existing_declared: list[PeerSpec],
     requested_disabled: set[str],
     skipped_prims: dict[tuple[str, str], str],
+    *,
+    deactivated_schemas: set[str] | None = None,
 ) -> tuple[list[PeerSpec], dict[tuple[str, str], frozenset[str]]]:
     """Resolve ``preset_spec.peers`` without duplicating USD-declared peers and forwarding ``kwargs``.
 
@@ -1250,7 +1304,7 @@ def _resolve_preset_peers(
     root = str(default.GetPath()) if (default and default.IsValid()) else ""
     declared = list(existing_declared)
     preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
-    deactivated_schemas = _deactivated_peer_schemas(stage, schema_peers)
+    deactivated = _deactivated_peer_schemas(stage, schema_peers) if deactivated_schemas is None else deactivated_schemas
     for peer_name, peer_val in preset_spec.peers.items():
         if peer_val is None:
             continue
@@ -1258,6 +1312,15 @@ def _resolve_preset_peers(
         if canonical in requested_disabled or peer_name in requested_disabled:
             prim = f"{root}/PresetPeer_{canonical}" if root else f"/PresetPeer_{canonical}"
             skipped_prims.setdefault((prim, canonical), canonical)
+            continue
+        preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
+        if _is_unambiguously_deactivated_before_import(peer_name, canonical, deactivated, declared, schema_peers):
+            blocked = sorted(_PRESET_FORBIDDEN_PEER_KWARGS & set(preset_kwargs))
+            if blocked:
+                raise CatalogValueError(
+                    f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
+                    f"{', '.join(repr(k) for k in blocked)}"
+                )
             continue
         resolved_entry = _resolve_preset_peer_key(peer_name, registry, schema_peers)
         if resolved_entry is None:
@@ -1280,7 +1343,6 @@ def _resolve_preset_peers(
             ),
             error_cls=CatalogValueError,
         )
-        preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
         matched_indices = [i for i, spec in enumerate(declared) if spec.cls is peer_cls or spec.schema == peer_schema]
         if matched_indices:
             for matched_idx in matched_indices:
@@ -1314,9 +1376,7 @@ def _resolve_preset_peers(
                 f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
                 f"{', '.join(repr(k) for k in blocked)}"
             )
-        if _is_peer_deactivated(
-            peer_name, canonical, peer_schema, peer_cls, deactivated_schemas, registry, schema_peers
-        ):
+        if _is_peer_deactivated(peer_name, canonical, peer_schema, peer_cls, deactivated, registry, schema_peers):
             continue
         prim = f"{root}/PresetPeer_{peer_cls.name}" if root else f"/PresetPeer_{peer_cls.name}"
         declared.append(PeerSpec(prim, peer_schema, peer_cls, dict(preset_kwargs)))

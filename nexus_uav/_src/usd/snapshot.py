@@ -313,11 +313,14 @@ def _canonical_unresolved_relative(raw_ref: str) -> str:
     return f"{norm_outer}[{raw_inner}]" if raw_inner else norm_outer
 
 
-def _anchor_unresolved_explicit_relative(anchor_path: Path, raw_ref: str) -> str | None:
-    """Anchor an unresolved explicit ``./`` or ``../`` relative path to *anchor_path*'s folder.
+def _anchor_unresolved_local_path(anchor_path: Path, raw_ref: str, *, allow_mdl: bool = False) -> str | None:
+    """Anchor an unresolved local relative or bare path to *anchor_path*'s folder.
 
-    Prevents anonymous snapshots or rewritten layers from resolving a missing explicit file-relative arc
-    (such as ``@./optional.usda@``) against an unrelated file in the current working directory.
+    Prevents anonymous snapshots or rewritten layers from resolving a missing file-relative or
+    search-path arc (such as ``@./optional.usda@`` or ``@shared.usda@``) against an unrelated file
+    in the current working directory or another stage's resolver context. When *allow_mdl* is true,
+    leaves bare ``.mdl`` library names (such as ``@OmniPBR.mdl@``) untouched for renderer Material
+    Definition Language (MDL) search paths.
     """
     if not raw_ref or "://" in raw_ref or raw_ref.startswith("anon:"):
         return None
@@ -326,7 +329,14 @@ def _anchor_unresolved_explicit_relative(anchor_path: Path, raw_ref: str) -> str
     raw_outer, raw_inner = (
         Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
     )
-    if not (raw_outer.startswith(("./", "../", ".\\", "..\\")) or raw_outer in (".", "..")):
+    if not raw_outer:
+        return None
+    if Path(raw_outer).is_absolute() or raw_outer.startswith(("/", "\\")):
+        return None
+    if ":" in raw_outer.split("/", 1)[0].split("\\", 1)[0]:
+        return None
+    is_explicit = raw_outer.startswith(("./", "../", ".\\", "..\\")) or raw_outer in (".", "..")
+    if allow_mdl and not is_explicit and raw_outer.lower().endswith(".mdl"):
         return None
     anchored = str((anchor_path.resolve().parent / raw_outer).resolve())
     return f"{anchored}[{raw_inner}]" if raw_inner else anchored
@@ -352,7 +362,7 @@ def _rewrite_asset_value(
             return value, False
         parts = resolve_local_usd_asset_parts(layer, value.path, anchor_path=anchor_path)
         if parts is None:
-            anchored = _anchor_unresolved_explicit_relative(anchor_path, value.path)
+            anchored = _anchor_unresolved_local_path(anchor_path, value.path, allow_mdl=True)
             if anchored is None or anchored == value.path:
                 return value, False
             if anchored_unresolved is not None:
@@ -448,22 +458,26 @@ def materialize_self_contained_source(
 
         visiting.add(layer_path)
         try:
-            raw_arcs: list[str] = list(anon.subLayerPaths)
+            raw_arcs: list[tuple[str, bool]] = [(sub, False) for sub in anon.subLayerPaths]
 
             def _scan_prim(prim_spec: Any) -> None:
                 for list_op in (prim_spec.referenceList, prim_spec.payloadList):
                     for field in _LIST_OP_FIELDS:
                         for item in getattr(list_op, field):
                             if item.assetPath:
-                                raw_arcs.append(item.assetPath)
+                                raw_arcs.append((item.assetPath, False))
                 for attr_spec in prim_spec.attributes:
                     if attr_spec.HasDefaultValue():
                         raw_arcs.extend(
-                            _iter_asset_strings(attr_spec.default, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock)
+                            (path_str, True)
+                            for path_str in _iter_asset_strings(
+                                attr_spec.default, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock
+                            )
                         )
                     for sample_time in anon.ListTimeSamplesForPath(attr_spec.path):
                         raw_arcs.extend(
-                            _iter_asset_strings(
+                            (path_str, True)
+                            for path_str in _iter_asset_strings(
                                 anon.QueryTimeSample(attr_spec.path, sample_time),
                                 Sdf.AssetPath,
                                 Sdf.AssetPathArray,
@@ -481,9 +495,12 @@ def materialize_self_contained_source(
 
             needs_rewrite = False
             resolved_children: dict[Path, Path] = {}
-            for raw_ref in raw_arcs:
+            for raw_ref, is_attr in raw_arcs:
                 parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=layer_path)
                 if parts is None:
+                    anchored = _anchor_unresolved_local_path(layer_path, raw_ref, allow_mdl=is_attr)
+                    if anchored is not None and anchored != raw_ref:
+                        needs_rewrite = True
                     continue
                 target_path, inner = parts
                 if target_path.suffix.lower() == ".usdz":
@@ -509,7 +526,7 @@ def materialize_self_contained_source(
             def _resolve_rewritten_target(raw_ref: str) -> str | None:
                 parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=layer_path)
                 if parts is None:
-                    anchored = _anchor_unresolved_explicit_relative(layer_path, raw_ref)
+                    anchored = _anchor_unresolved_local_path(layer_path, raw_ref)
                     if anchored is not None:
                         anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_ref)
                     return anchored
@@ -681,7 +698,7 @@ def clone_anonymous_layer_stack(
             raw_sub = anon.subLayerPaths[idx]
             parts = resolve_local_usd_asset_parts(anon, raw_sub, anchor_path=layer_path)
             if parts is None:
-                anchored = _anchor_unresolved_explicit_relative(layer_path, raw_sub)
+                anchored = _anchor_unresolved_local_path(layer_path, raw_sub)
                 if anchored is not None and anchored != raw_sub:
                     anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_sub)
                     anon.subLayerPaths[idx] = anchored
@@ -699,7 +716,7 @@ def clone_anonymous_layer_stack(
             def _resolve_arc_target(raw_asset: str) -> str | None:
                 parts = resolve_local_usd_asset_parts(anon, raw_asset, anchor_path=layer_path)
                 if parts is None:
-                    anchored = _anchor_unresolved_explicit_relative(layer_path, raw_asset)
+                    anchored = _anchor_unresolved_local_path(layer_path, raw_asset)
                     if anchored is not None:
                         anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_asset)
                     return anchored

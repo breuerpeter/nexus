@@ -2473,3 +2473,74 @@ def test_preloaded_catalog_respects_in_memory_pin_mutations(tmp_path, monkeypatc
     assert px4_pin is not None
     assert px4_pin.ref not in (str(px4_a), str(px4_b))
     assert px4_pin.source.endswith("pin.ref")
+
+
+def test_deactivating_component_required_peer_via_active_false_fails_before_startup(tmp_path, monkeypatch):
+    """Turning off a component-required peer Scope via ``active = false`` raises ``CatalogValueError`` before startup."""
+    from nexus_uav._src.config import CatalogValueError
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    built: list[object] = []
+
+    class _TrackedAppPeer(Peer):
+        name = "app_container"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            obj = cls()
+            built.append(obj)
+            return obj
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _AppClientCtrl(_PresetTestController):
+        requires = ("app_container",)
+
+    app_scope = (
+        '    def Scope "App" (\n'
+        '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+        "    )\n"
+        "    {\n"
+        '        string nexus:image = "alpine:latest"\n'
+        "    }\n"
+    )
+    veh = sv.vehicle(tmp_path, root=app_scope, px4=False)
+    drop_app = tmp_path / "drop_app.usda"
+    drop_app.write_text('#usda 1.0\nover "vehicle"\n{\n    over "App" (\n        active = false\n    ) {}\n}\n')
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  with_peer:\n"
+        "    controllers: [AppClientCtrlAPI]\n"
+        "    peers:\n"
+        "      app_container: {}\n"
+        "  ctrl_only:\n"
+        "    controllers: [AppClientCtrlAPI]\n"
+    )
+    reg = sv.components(AppClientCtrlAPI=_AppClientCtrl, NexusAppContainerAPI=_TrackedAppPeer)
+
+    for preset_name in ("with_peer", "ctrl_only"):
+        with pytest.raises(CatalogValueError, match=r"cannot deactivate required peer 'app_container'"):
+            L.build_from_launch(
+                LaunchConfig(
+                    vehicle=veh,
+                    scene=sv.SCENE,
+                    catalog=str(cat),
+                    layers=[str(drop_app)],
+                    preset=preset_name,
+                    runtime={"device": "cpu"},
+                ),
+                components=reg,
+                run_dir=tmp_path / f"r_{preset_name}",
+            )
+    assert built == []

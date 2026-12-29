@@ -2002,8 +2002,10 @@ def test_stage_hash_is_location_independent_for_rewritten_layers_with_unresolved
         payload_dir.mkdir(parents=True)
         part_usdz = payload_dir / "part.usdz"
         with zipfile.ZipFile(part_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            info = zipfile.ZipInfo("part.usda", date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_STORED
             zf.writestr(
-                "part.usda",
+                info,
                 '#usda 1.0\n(\n    defaultPrim = "Part"\n)\ndef Xform "Part"\n{\n    custom int part_id = 7\n}\n',
             )
         payload = payload_dir / "pod.usda"
@@ -2190,3 +2192,72 @@ def test_open_isolated_stage_retains_unselected_variant_and_unloaded_payload_lay
     gc.collect()
     assert Sdf.Layer.Find(var_b_id) is None
     assert Sdf.Layer.Find(extra_id) is None
+
+
+def test_missing_bare_vehicle_ref_stays_isolated_from_scene_context(tmp_path, monkeypatch):
+    """A missing bare ref in a standalone vehicle doesn't resolve against a scene's matching file when referenced there."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import stage_hash
+    from nexus_uav._src.config import LaunchConfig, load_catalog, resolve
+
+    def _make_project(base):
+        veh_dir = base / "vehicles"
+        veh_parts = veh_dir / "parts"
+        scene_dir = base / "scenes"
+        veh_parts.mkdir(parents=True)
+        scene_dir.mkdir()
+        # vehicles/shared.usda is intentionally missing, while scenes/shared.usda exists with src = 99.
+        (veh_parts / "body.usda").write_text(
+            "#usda 1.0\n"
+            'def Xform "veh"\n'
+            "{\n"
+            '    def Xform "Part" (\n'
+            "        prepend references = @shared.usda@\n"
+            "    ) {}\n"
+            "    asset info:mdl:sourceAsset = @OmniPBR.mdl@\n"
+            "}\n"
+        )
+        (veh_dir / "root.usda").write_text(
+            '#usda 1.0\n(\n    defaultPrim = "veh"\n    subLayers = [@./parts/body.usda@]\n)\n'
+        )
+        (scene_dir / "shared.usda").write_text(
+            '#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S"\n{\n    custom int src = 99\n}\n'
+        )
+        (scene_dir / "world.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+        cat = base / "nexus.catalog.yaml"
+        cat.write_text(
+            "vehicles:\n  v:\n    usd: { path: vehicles/root.usda }\nscenes:\n  s:\n    usd: { path: scenes/world.usda }\n"
+        )
+        return cat, scene_dir
+
+    cat_a, scene_dir_a = _make_project(tmp_path / "tree_a" / "nested")
+    cat_b, _scene_dir_b = _make_project(tmp_path / "tree_b")
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    rl_a = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat_a)), cache_dir=tmp_path / "cache_a")
+    rl_b = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat_b)), cache_dir=tmp_path / "cache_b")
+    assert rl_a.vehicle_usd_path is not None and rl_b.vehicle_usd_path is not None
+    assert "shared.usda" not in rl_a.tested_config.vehicle_usd.dependencies
+    assert stage_hash(rl_a.vehicle_usd_path) == stage_hash(rl_b.vehicle_usd_path)
+
+    for veh_path, name in (
+        (rl_a.vehicle_usd_path, "composed_resolve.usda"),
+        (load_catalog(cat_a).fetch_vehicle("v", cache_dir=tmp_path / "cache_fetch"), "composed_fetch.usda"),
+    ):
+        scene_with_ref = scene_dir_a / name
+        scene_with_ref.write_text(
+            '#usda 1.0\n(\n    defaultPrim = "World"\n)\n'
+            'def Xform "World"\n{\n'
+            f'    def Xform "veh" (\n        prepend references = @{veh_path}@\n    ) {{}}\n'
+            "}\n"
+        )
+        stage = Usd.Stage.Open(str(scene_with_ref), Usd.Stage.LoadAll)
+        part = stage.GetPrimAtPath("/World/veh/Part")
+        assert part.IsValid()
+        assert not part.HasAttribute("src")
+        # Built-in bare Material Definition Language (MDL) identifiers stay untouched for renderer search paths.
+        assert stage.GetPrimAtPath("/World/veh").GetAttribute("info:mdl:sourceAsset").Get().path == "OmniPBR.mdl"
