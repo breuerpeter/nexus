@@ -1,7 +1,7 @@
 # Architecture
 
 What holds on `main` today and what remains planned.
-Rules live in [AGENTS.md](AGENTS.md) and decisions live in [`docs/decisions/`](docs/decisions/).
+Rules live in [AGENTS.md](AGENTS.md), vocabulary lives in [GLOSSARY.md](GLOSSARY.md), and decisions live in [`docs/adr/`](docs/adr/).
 
 ## Holding today
 
@@ -30,14 +30,16 @@ Read [architecture](docs/design/architecture.md), [concepts](docs/design/concept
 ```text
 Layer 3: Live    MAVLink, UDP, HTTP control, Micro XRCE-DDS, RTSP, Ouster UDP, serial bridge, app containers
          Planned ROS 2 /clock, RTSP RTP over UDP, WebRTC/WHEP, ovstream trial, C++ ONNX arm64 runtime
-Layer 2: Plugins (nexus.registry, nexus.catalog, nexus.sinks)
+Layer 2: Live    Plugins (nexus.registry, nexus.catalog, nexus.sinks, s3_credentials, nexus.<peer>.ref)
+         Planned Single NexusPlugin contract, pure-plant USD, explicit peers, Run Presets
 Layer 1: nexus-uav (base + extras) and separate-lock nexus-rl (Isaac Lab)
 Layer 0: OpenUSD | Newton + Warp + MuJoCo-Warp | ovnewton + ovstage + ovrtx | warp-optix | Isaac Lab | Rerun + ulog-rrd
 ```
 
 Open work:
 
-- **PX4 lockstep gaps and replay:** upstream three `SimulatorMavlink` patches for Global Positioning System (GPS) heading yaw, dual-battery instances, and real ESC telemetry, logging gaps in receipts on older tags. Add an interactive `pxh>` shell and drop `replay.py`'s `replay.usda`. PX4 `v1.14.4` to `v1.18.0` `dds_topics.yaml` lacks ESC, battery, and GPS topics, so no `uORB` fallback exists, see [004-px4-bridge-strategy.md](docs/decisions/004-px4-bridge-strategy.md).
+- **Pure-plant USD and extension model:** remove flight-stack, peer, and role schemas from vehicle USD and make peer launch explicit via run configuration or presets. Add relative catalog paths, top-level reusable `layers:`, and one `NexusPlugin` contract replacing the five legacy hooks, see [0005-extension-model-and-usd-boundary.md](docs/adr/0005-extension-model-and-usd-boundary.md).
+- **PX4 lockstep gaps and replay:** upstream three `SimulatorMavlink` patches for Global Positioning System (GPS) heading yaw, dual-battery instances, and real ESC telemetry, logging gaps in receipts on older tags. Add an interactive `pxh>` shell and drop `replay.py`'s `replay.usda`. PX4 `v1.14.4` to `v1.18.0` `dds_topics.yaml` lacks ESC, battery, and GPS topics, so no `uORB` fallback exists, see [0004-px4-bridge-strategy.md](docs/adr/0004-px4-bridge-strategy.md).
 - **Streaming and middleware:** add Robot Operating System (ROS) 2 `/clock` over `XrceAgent`, RTSP Real-time Transport Protocol (RTP) over UDP, `WebRTC` with `WebRTC`-HTTP Egress Protocol (WHEP), and an `ovstream` trial.
 - **Photorealistic rendering and RL vision:** add 3D Gaussian splats with relighting, physical multi-return RTX LiDAR, and tiled multi-env RTX rendering with an `OVRTXRenderer` comparison gate per `#363` and `#364`.
 - **Physics, recording, CI, and edge runtime:** test Newton `MotorDC` and `PowerSupplyDCSource`, bound `.rrd` recording size per `#267`, add a nightly newest-dependency CI leg per `#130`, and add a C++ ONNX `arm64` runtime.

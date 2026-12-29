@@ -1,12 +1,14 @@
 ---
-description: "Every term the framework's code and docs use, each defined once, in the words the code uses: a run and its loop, the tick with its stages and signals, components and their roles, peers and links, declaration, and recording."
+description: "Live system contracts and code-level terms in nexus, defined once in the words the code uses, paired with Glossary for pure domain vocabulary: runs, loops, ticks, stages, signals, components, roles, peers, links, declaration, and recording."
 ---
 
 # Concepts
 
-This page defines each term the design pages use, once. The other pages link here instead of
-defining a term again. A change that adds, renames or removes a concept updates this page in the
-same pull request, and a rule in the `Project` Vale style flags each word a change retires.
+This page defines the live system contracts and code-level terms the design pages use, once. For
+pure domain vocabulary independent of implementation details, see [Glossary](glossary.md). The other
+design pages link here instead of defining a contract term again. A change that adds, renames, or
+removes a live concept updates this page in the same pull request, and a rule in the `Project` Vale
+style flags each word a change retires.
 
 ## A run
 

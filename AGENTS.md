@@ -2,7 +2,7 @@
 
 Open source, pluggable aerial robotics and flight-stack simulation built on Newton, Warp, and OpenUSD.
 Read [ARCHITECTURE.md](ARCHITECTURE.md) before changing package boundaries, schemas, or core protocols.
-Settled decision records live under [`docs/decisions/`](docs/decisions/), and current contracts live under [`docs/design/`](docs/design/).
+Pure domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md), settled decision records live under [`docs/adr/`](docs/adr/), and live system contracts live under [`docs/design/`](docs/design/) starting with [concepts.md](docs/design/concepts.md).
 
 ## Non-goals and anti-drift rules
 
@@ -12,7 +12,7 @@ Settled decision records live under [`docs/decisions/`](docs/decisions/), and cu
 
 ## Where things live
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) and [001-workspace-split.md](docs/decisions/001-workspace-split.md) for live layers and extras:
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [0001-workspace-split.md](docs/adr/0001-workspace-split.md) for live layers and extras:
 
 - **Public namespaces:** [`__init__.py`](nexus_uav/__init__.py) for lazy API re-exports, [`sdk.py`](nexus_uav/sdk.py) for the import-light peer and artifact SDK, [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py), [`serial_bridge.py`](nexus_uav/serial_bridge.py), [`app_container.py`](nexus_uav/app_container.py), and [`ouster_udp.py`](nexus_uav/ouster_udp.py).
 - **Scoped guides:** [`peers/AGENTS.md`](nexus_uav/_src/peers/AGENTS.md), [`usd/AGENTS.md`](nexus_uav/_src/usd/AGENTS.md), [`examples/AGENTS.md`](nexus_uav/examples/AGENTS.md), [`docs/AGENTS.md`](docs/AGENTS.md), [`scripts/assets/AGENTS.md`](scripts/assets/AGENTS.md), and separate-lock [`nexus-rl/README.md`](nexus-rl/README.md), which never imports `nexus_uav._src`.
