@@ -239,6 +239,8 @@ def test_run_options_ports_env_platform_command_mounts_relative_dir_and_collisio
         ({"image": "ubuntu:24.04", "env": ["NO_EQUALS"]}, "KEY=VALUE"),
         ({"image": "ubuntu:24.04", "env": ["1BAD=val"]}, "KEY=VALUE"),
         ({"image": "ubuntu:24.04", "env": ["GOOD=bad\x00val"]}, "NUL"),
+        ({"image": "ubuntu:24.04", "mount_run_dir": "false"}, "mount_run_dir"),
+        ({"image": "ubuntu:24.04", "mount_run_dir": 1}, "mount_run_dir"),
     ],
 )
 def test_app_container_rejects_invalid_config(tmp_path: Path, kwargs: dict[str, Any], match: str) -> None:

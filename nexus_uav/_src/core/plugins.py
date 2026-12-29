@@ -19,7 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from nexus_uav._src.core.errors import PluginError
+from nexus_uav._src.core.errors import PluginError, PluginImportError, PluginTypeError
 from nexus_uav._src.usd import PLUGIN_ENTRY_POINT_GROUP
 
 Target = type | str
@@ -303,8 +303,9 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
     distribution metadata in place under an unchanged ``sys.path``.
 
     Raises:
-        TypeError: An entry point didn't return a :class:`NexusPlugin`.
-        ValueError: Two installed entry points declare the same plugin ``name``.
+        PluginImportError: An entry point failed to import or resolve its attribute.
+        PluginTypeError: An entry point didn't return a :class:`NexusPlugin`.
+        PluginError: Two installed entry points declare the same plugin ``name``.
     """
     global _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_PLUGIN_KEYS, _CACHED_SINKS
     path_key = (tuple(sys.path), _CACHE_EPOCH)
@@ -320,14 +321,14 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
         try:
             obj = entry.load()
         except (ImportError, AttributeError) as exc:
-            raise ImportError(
+            raise PluginImportError(
                 f"failed to load {PLUGIN_ENTRY_POINT_GROUP!r} entry point {entry.name!r} "
                 f"of {dist_name} ({entry.value}): {exc}"
             ) from exc
         if callable(obj) and not isinstance(obj, NexusPlugin):
             obj = obj()
         if not isinstance(obj, NexusPlugin):
-            raise TypeError(
+            raise PluginTypeError(
                 f"{PLUGIN_ENTRY_POINT_GROUP!r} entry point {entry.name!r} of {dist_name} returned "
                 f"{type(obj).__name__}, expected NexusPlugin"
             )

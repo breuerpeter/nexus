@@ -314,14 +314,19 @@ def resolve(
     else:
         veh_path = _materialize_asset(vehicle_usd, cache_dir) if fetch else None
 
+    all_vehicle_layers = [*override_layers, *vehicle_layers]
+    # Verify every selected local layer unconditionally so offline resolution never skips stale local files.
+    verified_local_layers: dict[int, pathlib.Path] = {
+        id(ref): _materialize_asset(ref, cache_dir) for ref in all_vehicle_layers if ref.local_path is not None
+    }
+
     if veh_path is not None:
-        all_vehicle_layers = [*override_layers, *vehicle_layers]
         if all_vehicle_layers:
             if fetch or all(ref.local_path is not None for ref in all_vehicle_layers):
                 stage_layers: list[StageLayer] = []
                 seen_sublayer_paths: set[pathlib.Path] = set()
                 for ref in all_vehicle_layers:
-                    mat_path = _materialize_asset(ref, cache_dir)
+                    mat_path = verified_local_layers.get(id(ref)) or _materialize_asset(ref, cache_dir)
                     if ref.mount is None:
                         resolved_mat = mat_path.resolve()
                         if resolved_mat in seen_sublayer_paths:
@@ -357,7 +362,7 @@ def resolve(
                 scene_stage_layers: list[StageLayer] = []
                 seen_scene_sublayers: set[pathlib.Path] = set()
                 for ref in scene_overrides:
-                    mat_path = _materialize_asset(ref, cache_dir)
+                    mat_path = verified_local_layers.get(id(ref)) or _materialize_asset(ref, cache_dir)
                     resolved_mat = mat_path.resolve()
                     if resolved_mat in seen_scene_sublayers:
                         continue

@@ -11,10 +11,12 @@ search-path dependencies independently.
 from __future__ import annotations
 
 import atexit
+import ctypes
 import hashlib
 import os
 import posixpath
 import shutil
+import sys
 import tempfile
 import threading
 import weakref
@@ -32,18 +34,99 @@ USD_LAYER_EXTENSIONS = frozenset({".usd", ".usda", ".usdc"})
 _USDZ_LOCK = threading.Lock()
 # Maps each content-addressed .usdz snapshot path back to its original non-snapshot source path.
 _USDZ_SNAPSHOT_SOURCES: dict[str, str] = {}
-_CWD_RESOLVE_LOCK = threading.Lock()
+_CLONE_FS = 0x00000200
+_SEARCH_PATH_LOCK = threading.Lock()
+_RECORDED_DEFAULT_SEARCH_PATHS: tuple[Path, ...] = ()
+_SET_DEFAULT_SEARCH_PATH_HOOKED = False
 _EMPTY_RESOLVE_DIR: Path | None = None
 
 
 def _empty_resolve_dir() -> Path:
     """Return a dedicated empty temp directory used to probe ``Ar.Resolve`` without ``cwd`` shadowing."""
     global _EMPTY_RESOLVE_DIR
-    if _EMPTY_RESOLVE_DIR is None or not _EMPTY_RESOLVE_DIR.is_dir():
-        path = Path(tempfile.mkdtemp(prefix="nexus_ar_empty_"))
-        _EMPTY_RESOLVE_DIR = path
-        atexit.register(shutil.rmtree, path, True)
-    return _EMPTY_RESOLVE_DIR
+    with _SEARCH_PATH_LOCK:
+        if _EMPTY_RESOLVE_DIR is None or not _EMPTY_RESOLVE_DIR.is_dir():
+            path = Path(tempfile.mkdtemp(prefix="nexus_ar_empty_"))
+            _EMPTY_RESOLVE_DIR = path
+            atexit.register(shutil.rmtree, path, True)
+        return _EMPTY_RESOLVE_DIR
+
+
+def _ensure_default_search_path_hook(ar_mod: Any) -> None:
+    """Wrap ``Ar.DefaultResolver.SetDefaultSearchPath`` once to record absolutized search paths."""
+    global _SET_DEFAULT_SEARCH_PATH_HOOKED
+    with _SEARCH_PATH_LOCK:
+        if _SET_DEFAULT_SEARCH_PATH_HOOKED:
+            return
+        resolver_cls = getattr(ar_mod, "DefaultResolver", None)
+        original = getattr(resolver_cls, "SetDefaultSearchPath", None)
+        if resolver_cls is None or not callable(original):
+            return
+
+        def _wrapped_set_default_search_path(paths: Sequence[str]) -> Any:
+            path_list = list(paths)
+            result = original(path_list)
+            resolved = tuple(Path(p).resolve() for p in path_list if p)
+            with _SEARCH_PATH_LOCK:
+                global _RECORDED_DEFAULT_SEARCH_PATHS
+                _RECORDED_DEFAULT_SEARCH_PATHS = resolved
+            return result
+
+        try:
+            resolver_cls.SetDefaultSearchPath = staticmethod(_wrapped_set_default_search_path)
+            _SET_DEFAULT_SEARCH_PATH_HOOKED = True
+        except (AttributeError, TypeError):
+            pass
+
+
+def _detach_and_chdir_thread(target_dir: str) -> bool:
+    """Detach only the calling worker thread's cwd from the host process and switch it to *target_dir*."""
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            unshare = getattr(libc, "unshare", None)
+            if unshare is None:
+                return False
+            unshare.argtypes = [ctypes.c_int]
+            unshare.restype = ctypes.c_int
+            if unshare(_CLONE_FS) != 0:
+                return False
+            os.chdir(target_dir)
+            return True
+        except OSError:
+            return False
+    if sys.platform == "darwin":
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            chdir_fn = getattr(libc, "pthread_chdir_np", None) or getattr(libc, "__pthread_chdir", None)
+            if chdir_fn is None:
+                return False
+            chdir_fn.argtypes = [ctypes.c_char_p]
+            chdir_fn.restype = ctypes.c_int
+            return chdir_fn(os.fsencode(target_dir)) == 0
+        except OSError:
+            return False
+    return False
+
+
+def _resolve_in_isolated_cwd(raw_ref: str) -> str:
+    """Resolve *raw_ref* inside a worker thread holding a separate cwd from the host process."""
+    from pxr import Ar
+
+    current_ctx = Ar.GetResolver().GetCurrentContext()
+    empty_dir = str(_empty_resolve_dir())
+    resolved_out: list[str] = [""]
+
+    def _worker() -> None:
+        if not _detach_and_chdir_thread(empty_dir):
+            return
+        with Ar.ResolverContextBinder(current_ctx):
+            resolved_out[0] = str(Ar.GetResolver().Resolve(raw_ref))
+
+    worker = threading.Thread(target=_worker, name="nexus-ar-resolve", daemon=True)
+    worker.start()
+    worker.join()
+    return resolved_out[0]
 
 
 _LIST_OP_FIELDS = (
@@ -194,6 +277,7 @@ def resolve_local_usd_asset_parts(
         return None
     from pxr import Ar
 
+    _ensure_default_search_path_hook(Ar)
     resolver = Ar.GetResolver()
     real = layer_real_path(layer)
     # Assets authored inside a .usdz package resolve internal members before any host sibling file beside the archive.
@@ -243,25 +327,21 @@ def resolve_local_usd_asset_parts(
                         sp_cand = (Path(sp) / raw_outer).resolve()
                         if sp_cand.is_file():
                             return sp_cand, raw_inner
+            with _SEARCH_PATH_LOCK:
+                recorded_search_paths = _RECORDED_DEFAULT_SEARCH_PATHS
+            for sp_dir in recorded_search_paths:
+                sp_cand = (sp_dir / raw_outer).resolve()
+                if sp_cand.is_file():
+                    return sp_cand, raw_inner
             for sp in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep):
                 if not sp:
                     continue
                 sp_cand = (Path(sp) / raw_outer).resolve()
                 if sp_cand.is_file():
                     return sp_cand, raw_inner
-            # Fall back to configured Ar resolver default search paths (such as SetDefaultSearchPath) while
-            # blocking accidental resolution against an unrelated file in the current working directory.
+            # Fall back to configured Ar resolver search paths without ever mutating the host process cwd.
             cwd_cand = (Path.cwd() / raw_outer).resolve()
-            if cwd_cand.is_file():
-                with _CWD_RESOLVE_LOCK:
-                    prev_cwd = os.getcwd()
-                    try:
-                        os.chdir(_empty_resolve_dir())
-                        ar_resolved = str(resolver.Resolve(raw_ref))
-                    finally:
-                        os.chdir(prev_cwd)
-            else:
-                ar_resolved = str(resolver.Resolve(raw_ref))
+            ar_resolved = _resolve_in_isolated_cwd(raw_ref) if cwd_cand.is_file() else str(resolver.Resolve(raw_ref))
             if ar_resolved:
                 ar_outer, ar_inner = (
                     Ar.SplitPackageRelativePathOuter(ar_resolved)

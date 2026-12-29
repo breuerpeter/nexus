@@ -15,12 +15,13 @@ import threading
 import time
 import tty
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers import check_peer_attrs
 
 if TYPE_CHECKING:
     from nexus_uav._src.peers.pins import PeerPin
@@ -57,6 +58,9 @@ class CompanionFake:
     name = "companion"
     clock = "on_request"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"codec", "advertise_host", "overlay_clock", "max_captures", "heartbeat"}
+    )
 
     @staticmethod
     def check_pin(pin: PeerPin) -> PeerPin:
@@ -66,6 +70,7 @@ class CompanionFake:
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> CompanionFake:
         """Construct the fake companion peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(
             **attrs,
             pin=ctx.pin,
@@ -93,12 +98,18 @@ class CompanionFake:
         inputs: Mapping[str, tuple[str, ...]] | None = None,
         pin: PeerPin | None = None,
         device: str | None = None,
+        overlay_clock: bool = False,
         heartbeat: bool = False,
         **run: Any,
     ) -> None:
+        if not isinstance(overlay_clock, bool):
+            raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
+        if not isinstance(heartbeat, bool):
+            raise ValueError(f"heartbeat must be a bool, got {heartbeat!r}")
         self.instance = instance
         self.pin = pin
         self.device = device
+        self._overlay_clock = overlay_clock
         self.serial: dict[str, str] = dict(serial or ())
         self.serial_end: str | None = self.serial.get("autopilot")
         self.inputs: dict[str, tuple[str, ...]] = dict(inputs or ())
@@ -108,7 +119,7 @@ class CompanionFake:
         """Most recent value delivered to :meth:`take`, keyed by ``(signal, writer)``."""
         self.heartbeats = 0
         """Autopilot heartbeats received over the serial line when ``heartbeat=True``."""
-        self._heartbeat = bool(heartbeat)
+        self._heartbeat = heartbeat
         self._up = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None

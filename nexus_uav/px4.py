@@ -221,11 +221,21 @@ def replay(
         if isinstance(preset_peer, str):
             preset_ref = preset_peer
         elif isinstance(preset_peer, PresetPeer):
-            blocked = sorted(set(_runner.Px4Sitl.preset_forbidden_kwargs) & set(preset_peer.kwargs))
+            forbidden = set(_runner.Px4Sitl.preset_forbidden_kwargs)
+            blocked = sorted(forbidden & set(preset_peer.kwargs))
             if blocked:
                 raise ValueError(
                     f"preset {preset_name!r}: peer {_checkout.NAME!r} can't set restricted keyword(s) "
                     f"{', '.join(repr(k) for k in blocked)}"
+                )
+            preset_allowed = set(_runner.Px4Sitl.allowed_attrs) - forbidden
+            unknown = sorted(set(preset_peer.kwargs) - preset_allowed)
+            if unknown:
+                bad = ", ".join(repr(k) for k in unknown)
+                supported = ", ".join(repr(k) for k in sorted(preset_allowed))
+                raise ValueError(
+                    f"preset {preset_name!r}: peer {_checkout.NAME!r} received unsupported keyword(s) {bad}; "
+                    f"supported keywords: {supported}"
                 )
             preset_ref = preset_peer.ref
         if preset_ref is not None:

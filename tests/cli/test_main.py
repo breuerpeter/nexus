@@ -298,6 +298,7 @@ def test_the_px4_flags_are_gone(monkeypatch, tmp_path, capsys):
     assert (flags, kwargs) == ((True, True), (True, True))
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch, tmp_path):
     """Preset controller and restricted peer keyword errors exit through ``SystemExit`` with a ``nexus:`` message."""
     import nexus_uav._src.peers.containers as containers
@@ -351,6 +352,26 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         "          airframe: astro_max\n"
         "          serial_slots:\n"
         "            - 123\n"
+        "  bad_px4_camel:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          serialSlots: ['Radio=0:noforward']\n"
+        "  bad_px4_unknown:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          bogus_opt: 1\n"
+        "  bad_app_mount:\n"
+        "    runtime:\n"
+        "      rtf: 1.0\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        "          image: alpine:latest\n"
+        "          mount_run_dir: 'false'\n"
     )
 
     for preset_name, needle in (
@@ -361,6 +382,9 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         ("bad_app_net", "bridge"),
         ("bad_px4_params", "SYS_AUTOSTART"),
         ("bad_px4_slots", "123"),
+        ("bad_px4_camel", "serialSlots"),
+        ("bad_px4_unknown", "bogus_opt"),
+        ("bad_app_mount", "mount_run_dir"),
     ):
         with pytest.raises(SystemExit) as exc_info:
             cli.main(
@@ -550,5 +574,51 @@ def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(m
             cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
         dup_msg = str(dup_exc.value.code)
         assert dup_msg.startswith("nexus: ") and "dup_plugin" in dup_msg, dup_msg
+
+        # 5) Broken plugin entry-point import exits via PluginImportError (no traceback).
+        class _ImportFailEP(_FakeEP):
+            def load(self):
+                raise ModuleNotFoundError("no module named missing_plugin_mod")
+
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_ImportFailEP("broken_ep", "broken_pkg")])
+        with pytest.raises(SystemExit) as imp_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        imp_msg = str(imp_exc.value.code)
+        assert imp_msg.startswith("nexus: ") and "broken_ep" in imp_msg, imp_msg
+
+        # 6) Plugin entry point returning a non-NexusPlugin object exits via PluginTypeError (no traceback).
+        class _WrongTypeEP(_FakeEP):
+            def load(self):
+                return object()
+
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_WrongTypeEP("bad_type_ep", "bad_pkg")])
+        with pytest.raises(SystemExit) as type_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        type_msg = str(type_exc.value.code)
+        assert type_msg.startswith("nexus: ") and "bad_type_ep" in type_msg, type_msg
+
+        # 7) Malformed github:// asset URL exits via AssetValueError (no traceback).
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [])
+        bad_cat = tmp_path / "bad_github.catalog.yaml"
+        bad_cat.write_text(f"vehicles:\n  bad_gh:\n    usd:\n      url: github://bad\n      sha256: {'a' * 64}\n")
+        with pytest.raises(SystemExit) as gh_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(bad_cat),
+                    "--vehicle",
+                    "bad_gh",
+                    "--scene",
+                    sv.SCENE,
+                    "--device",
+                    "cpu",
+                ]
+            )
+        gh_msg = str(gh_exc.value.code)
+        assert gh_msg.startswith("nexus: ") and "github://bad" in gh_msg, gh_msg
     finally:
         plugins_mod.clear_plugin_cache()

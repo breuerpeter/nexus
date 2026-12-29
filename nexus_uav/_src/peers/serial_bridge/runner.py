@@ -12,9 +12,10 @@ import time
 import tty
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core import logger
+from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.instance import port_free
 
 NAME, DEFAULT_PORT, DEFAULT_PORT_NAME, HOST = "serial_bridge", 5890, "controller", "0.0.0.0"
@@ -88,6 +89,7 @@ class SerialBridge:
     """Pure-Python Transmission Control Protocol (TCP) to serial byte bridge on the ``Peer`` contract."""
 
     name, clock, static_ports = NAME, "on_request", True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"port", "port_name"})
     instance_free = _InstanceFreeDescriptor()
 
     @classmethod
@@ -99,6 +101,7 @@ class SerialBridge:
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridge:
         """Construct the serial bridge peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
 
     def __init__(

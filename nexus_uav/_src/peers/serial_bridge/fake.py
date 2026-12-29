@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers import check_peer_attrs
 
 from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, HOST, NAME, _check_port, _check_port_name, _check_serial
 
@@ -14,10 +15,12 @@ class SerialBridgeFake:
     """In-process stand-in for :class:`~nexus_uav._src.peers.serial_bridge.runner.SerialBridge`."""
 
     name, clock, static_ports = NAME, "on_request", True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"port", "port_name"})
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridgeFake:
         """Construct the fake serial bridge from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
 
     def __init__(

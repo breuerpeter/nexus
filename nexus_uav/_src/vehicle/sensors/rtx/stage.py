@@ -19,11 +19,13 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.peers import check_peer_attrs
 
 NAME = "ovrtx"
 RENDER_MODE = "RealTimePathTracing"
@@ -180,10 +182,12 @@ class RenderStage:
     name = NAME
     clock = "on_request"
     uses_instance = False
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the render stage from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(
             list(ctx.files),
             vehicle_file=ctx.vehicle_file,

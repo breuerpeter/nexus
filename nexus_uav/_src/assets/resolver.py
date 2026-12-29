@@ -110,7 +110,9 @@ def _parse_github_url(url: str) -> tuple[str, str, str, str]:
     """Parse ``github://owner/repo/releases/<tag>/<filename>`` into ``(owner, repo, tag, filename)``."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "github" or parsed.query or parsed.fragment:
-        raise ValueError(f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>")
+        raise AssetValueError(
+            f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>"
+        )
     owner = parsed.netloc
     raw_parts = parsed.path.lstrip("/").split("/") if parsed.path.startswith("/") else []
     if (
@@ -120,7 +122,9 @@ def _parse_github_url(url: str) -> tuple[str, str, str, str]:
         or raw_parts[1] != "releases"
         or any(not seg or seg in (".", "..") for seg in raw_parts)
     ):
-        raise ValueError(f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>")
+        raise AssetValueError(
+            f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>"
+        )
     repo = raw_parts[0]
     tag = urllib.parse.unquote("/".join(raw_parts[2:-1]))
     filename = urllib.parse.unquote(raw_parts[-1])
@@ -133,7 +137,9 @@ def _parse_github_url(url: str) -> tuple[str, str, str, str]:
         or "\\" in filename
         or filename in (".", "..")
     ):
-        raise ValueError(f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>")
+        raise AssetValueError(
+            f"invalid github:// asset URL {url!r}; expected github://owner/repo/releases/<tag>/<filename>"
+        )
     return owner, repo, tag, filename
 
 

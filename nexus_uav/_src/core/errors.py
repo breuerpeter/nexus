@@ -36,3 +36,11 @@ class AssetValueError(AssetError, ValueError):
 
 class PluginError(RunError, ValueError):
     """Plugin discovery or registration conflict; both a :class:`RunError` and a ``ValueError``."""
+
+
+class PluginImportError(PluginError, ImportError):
+    """Plugin entry-point import failure; a :class:`PluginError`, :class:`RunError`, and ``ImportError``."""
+
+
+class PluginTypeError(PluginError, TypeError):
+    """Plugin entry point returned an invalid object; a :class:`PluginError`, :class:`RunError`, and ``TypeError``."""

@@ -4,17 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
+from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.pins import PeerPin
 
-from .runner import NAME, _check_command, _check_network, _check_platform, _freeze, _parse_env
+from .runner import NAME, _check_command, _check_mount_run_dir, _check_network, _check_platform, _freeze, _parse_env
 
 
 class AppContainerFake:
     """In-process stand-in for :class:`AppContainerPeer` without Docker or wall-clock pacing."""
 
     name, clock, static_ports, unique_per_run = NAME, "on_request", True, True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"image", "command", "platform", "env", "network", "mount_run_dir"}
+    )
 
     @staticmethod
     def check_pin(pin: PeerPin) -> PeerPin:
@@ -24,6 +28,7 @@ class AppContainerFake:
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> AppContainerFake:
         """Construct the fake peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(**attrs, pin=ctx.pin, instance=ctx.run_instance, log_dir=ctx.run_dir)
 
     def __init__(
@@ -42,7 +47,11 @@ class AppContainerFake:
         del run
         self.image, self.pin, self.instance = (pin.ref if pin is not None else image), pin, instance
         self.network, self.platform = _check_network(network), _check_platform(platform)
-        self.command, self.env, self.mount_run_dir = _check_command(command), _parse_env(env), bool(mount_run_dir)
+        self.command, self.env, self.mount_run_dir = (
+            _check_command(command),
+            _parse_env(env),
+            _check_mount_run_dir(mount_run_dir),
+        )
         self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
         self._up = False
 

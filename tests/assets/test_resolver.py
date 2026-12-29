@@ -2321,15 +2321,58 @@ def test_pxr_ar_default_search_path_resolves_bare_refs_while_blocking_cwd(tmp_pa
     stage_no_sp = Usd.Stage.Open(str(rl_no_sp.vehicle_usd_path), Usd.Stage.LoadAll)
     assert not stage_no_sp.GetPrimAtPath("/veh/Part").HasAttribute("src")
 
-    # Ar.DefaultResolver.SetDefaultSearchPath also resolves search_root even when cwd holds a colliding shared.usda.
+    # Ar.DefaultResolver.SetDefaultSearchPath also resolves search_root even when cwd holds a colliding shared.usda,
+    # and never mutates the host process working directory for concurrent threads.
+    import os
+    import threading
+
     from pxr import Ar
 
-    Ar.DefaultResolver.SetDefaultSearchPath([str(search_dir)])
+    from nexus_uav._src.usd import snapshot as snapshot_mod
+
+    stop_watch = threading.Event()
+    observed_cwds: list[str] = []
+    expected_cwd = os.getcwd()
+
+    def _watch_cwd() -> None:
+        while not stop_watch.is_set():
+            cur = os.getcwd()
+            if cur != expected_cwd:
+                observed_cwds.append(cur)
+
+    watcher = threading.Thread(target=_watch_cwd, daemon=True)
+    watcher.start()
     try:
-        rl_api = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache_api")
+        Ar.DefaultResolver.SetDefaultSearchPath([str(search_dir)])
+        try:
+            rl_api = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache_api")
+            # Also cover the pre-hook fallback path (clear recorded list while Ar keeps search_dir configured).
+            with snapshot_mod._SEARCH_PATH_LOCK:
+                saved_recorded = snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS
+                snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = ()
+            try:
+                rl_unhooked = resolve(
+                    LaunchConfig(vehicle="v", scene="s", catalog=str(cat)),
+                    cache_dir=tmp_path / "cache_api_unhooked",
+                )
+            finally:
+                with snapshot_mod._SEARCH_PATH_LOCK:
+                    snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = saved_recorded
+        finally:
+            Ar.DefaultResolver.SetDefaultSearchPath([])
+        # Missing bare ref with colliding cwd/shared.usda must keep host cwd unchanged too.
+        for i in range(5):
+            resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / f"cache_nosp_{i}")
     finally:
-        Ar.DefaultResolver.SetDefaultSearchPath([])
+        stop_watch.set()
+        watcher.join(timeout=5.0)
+    assert observed_cwds == []
+    assert os.getcwd() == expected_cwd
     assert rl_api.vehicle_usd_path is not None
     assert sha256_file(search_shared) in rl_api.tested_config.vehicle_usd.dependencies.values()
     stage_api = Usd.Stage.Open(str(rl_api.vehicle_usd_path), Usd.Stage.LoadAll)
     assert stage_api.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 77
+    assert rl_unhooked.vehicle_usd_path is not None
+    assert sha256_file(search_shared) in rl_unhooked.tested_config.vehicle_usd.dependencies.values()
+    stage_unhooked = Usd.Stage.Open(str(rl_unhooked.vehicle_usd_path), Usd.Stage.LoadAll)
+    assert stage_unhooked.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 77

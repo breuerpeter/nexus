@@ -20,7 +20,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from nexus_uav._src.core import logger
 from nexus_uav._src.core.locks import PushPortClaim, is_push_port_claimed, try_claim_push_port
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
+from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.usd.reader import ancestor_paths, relative_mount_transform, resolve_enclosing_body
 
@@ -597,6 +598,9 @@ class OusterUdpPeer:
     name = NAME
     clock = "on_request"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"udp_dest", "lidar_port", "imu_port", "http_port", "tcp_port", "prod_line", "prod_sn", "bind_host"}
+    )
     instance_free = _InstanceFreeDescriptor()
 
     @classmethod
@@ -616,6 +620,7 @@ class OusterUdpPeer:
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> OusterUdpPeer:
         """Construct the Ouster UDP peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         _check_inputs(ctx.inputs, require_lidar=True)
         lidar_prim = ctx.inputs[_SIGNAL_LIDAR][0]
         intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)

@@ -1217,3 +1217,41 @@ def test_resolve_fetch_false_verifies_local_base_vehicle_and_scene_integrity(tmp
     scn.write_text(scn_orig.replace("World", "Tampered"))
     with pytest.raises(AssetValueError, match="hash mismatch"):
         resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache2")
+
+
+def test_resolve_fetch_false_verifies_local_layers_when_bases_are_remote(tmp_path):
+    """Offline ``resolve(..., fetch=False)`` checks selected local layers and their references even with remote bases."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.config import load_catalog
+    from nexus_uav._src.core.errors import AssetValueError
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    coeff = proj / "coeff.usda"
+    coeff_orig = '#usda 1.0\n(\n    defaultPrim = "Coeff"\n)\ndef Xform "Coeff"\n{\n    custom int k = 1\n}\n'
+    coeff.write_text(coeff_orig)
+    cal = proj / "cal.usda"
+    cal_orig = (
+        '#usda 1.0\nover "quad"\n{\n    def Xform "Cal" (\n        prepend references = @./coeff.usda@\n    ) {}\n}\n'
+    )
+    cal.write_text(cal_orig)
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text("layers:\n  cal:\n    path: cal.usda\n")
+
+    loaded = load_catalog(cat)
+    launch = LaunchConfig(vehicle="quad", scene="empty", layers=["cal"])
+
+    # Unmodified local layer resolves offline with remote bundled bases unmaterialized.
+    rl_ok = resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache_ok")
+    assert rl_ok.vehicle_usd_path is None and rl_ok.scene_usd_path is None
+
+    # Editing a file referenced by the local layer fails even though both bundled bases are None offline.
+    coeff.write_text(coeff_orig.replace("k = 1", "k = 2"))
+    with pytest.raises(AssetValueError, match="dependency"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache_dep")
+    coeff.write_text(coeff_orig)
+
+    # Editing the local layer file itself also fails integrity checks offline.
+    cal.write_text(cal_orig + "// tampered\n")
+    with pytest.raises(AssetValueError, match="hash mismatch"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache_cal")

@@ -39,7 +39,7 @@ import urllib.request
 from collections import deque
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 import numpy as np
@@ -47,7 +47,7 @@ import numpy as np
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.peers import pins
+from nexus_uav._src.peers import check_peer_attrs, pins
 from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
 
@@ -338,10 +338,12 @@ class Companion:
     check_pin = staticmethod(check_pin)
     clock = "free"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"codec", "advertise_host", "overlay_clock", "max_captures"})
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> Companion:
         """Construct the companion peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(
             **attrs,
             pin=ctx.pin,
@@ -378,8 +380,14 @@ class Companion:
             raise ValueError(
                 f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
             )
-        if max_captures < 0:
-            raise ValueError(f"max_captures must be non-negative, got {max_captures}")
+        if not isinstance(overlay_clock, bool):
+            raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
+        if isinstance(max_captures, bool) or not isinstance(max_captures, int) or max_captures < 0:
+            raise ValueError(f"max_captures must be a non-negative integer, got {max_captures!r}")
+        if codec is not None and not isinstance(codec, str):
+            raise ValueError(f"codec must be a string or None, got {codec!r}")
+        if advertise_host is not None and not isinstance(advertise_host, str):
+            raise ValueError(f"advertise_host must be a string or None, got {advertise_host!r}")
         try:
             resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + instance)
             self._overlay_clock = resolve_overlay_clock(overlay_clock)

@@ -10,9 +10,9 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
-from nexus_uav._src.peers import pins
+from nexus_uav._src.peers import check_peer_attrs, pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
 from nexus_uav._src.peers.instance import port_free
 from nexus_uav._src.peers.pins import PeerPin
@@ -88,9 +88,16 @@ class XrceAgent(ContainerPeer):
     check_pin = staticmethod(check)
     clock = "on_request"  # the agent keeps no time of its own: it forwards a message when one end sends it
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"transport"})
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the Micro XRCE-DDS agent peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
+        return super().from_usd(ctx, attrs)
 
     def __init__(self, *, transport: str = "udp4", pin: PeerPin, instance: int, log_dir: Path, **run) -> None:
-        if transport not in TRANSPORTS:
+        if not isinstance(transport, str) or transport not in TRANSPORTS:
             raise ValueError(f"NexusXrceAgentAPI authors nexus:transport {transport!r}; it is one of {TRANSPORTS}")
         super().__init__(instance=instance, log_dir=log_dir)
         self.pin = pin

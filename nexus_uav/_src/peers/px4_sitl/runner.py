@@ -54,7 +54,7 @@ from typing import Any, ClassVar
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.peers import LABEL, containers
+from nexus_uav._src.peers import LABEL, check_peer_attrs, containers
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_container
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
@@ -372,6 +372,7 @@ class Px4Sitl(ContainerPeer):
     recording_file_only = True
     vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe"}
     preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial"})
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
 
     @classmethod
     def instance_free_for(cls, attrs: Mapping[str, Any]):
@@ -382,6 +383,7 @@ class Px4Sitl(ContainerPeer):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the PX4 SITL peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return super().from_usd(ctx, {**attrs, "has_battery": has_declared_battery(ctx.stage)})
 
     def __init__(
@@ -400,7 +402,7 @@ class Px4Sitl(ContainerPeer):
         ptrace: bool | None = None,
         **run,
     ) -> None:
-        if not airframe:
+        if not isinstance(airframe, str) or not airframe:
             raise ValueError(
                 "NexusPx4SitlAPI authors no nexus:airframe; name the PX4 SITL airframe the peer boots, such as astro_max"
             )
@@ -411,6 +413,10 @@ class Px4Sitl(ContainerPeer):
                 f"NexusPx4SitlAPI authors the nexus:airframe {airframe!r}, which is no airframe's name; name the PX4 "
                 "SITL airframe the peer boots, such as astro_max"
             )
+        if not isinstance(clean, bool):
+            raise ValueError(f"clean must be a bool, got {clean!r}")
+        if not isinstance(has_battery, bool):
+            raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
         if ptrace is not None and not isinstance(ptrace, bool):
             raise ValueError(f"ptrace must be a bool or None, got {ptrace!r}")
         backend_mode = native.backend_mode(backend)
@@ -426,7 +432,7 @@ class Px4Sitl(ContainerPeer):
         self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.clean = clean
         self.params = parse_params(params)
-        self.has_battery = bool(has_battery)
+        self.has_battery = has_battery
         self._process: native.NativePx4Process | None = None
         self._native_build_dir: Path | None = None
         self._native_work_dir: Path | None = None

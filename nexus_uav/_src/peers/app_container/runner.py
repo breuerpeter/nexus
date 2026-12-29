@@ -9,9 +9,10 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.assets.resolver import default_cache
+from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.usd.snapshot import layer_real_path
@@ -31,6 +32,13 @@ _IMAGE_REF = re.compile(rf"(?:(?P<domain>{_DOMAIN})/)?{_SEG}(?:/{_SEG})*(?:{_TAG
 _PLATFORM = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_PORT_NORM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _check_mount_run_dir(value: Any) -> bool:
+    """Check that ``mount_run_dir`` is an explicit boolean rather than a truthy string or integer."""
+    if not isinstance(value, bool):
+        raise ValueError(f"mount_run_dir must be a bool, got {value!r}")
+    return value
 
 
 def _check_dir(raw: str, path: Path, source: str) -> Path:
@@ -260,10 +268,14 @@ class AppContainerPeer(ContainerPeer):
 
     name, clock, static_ports, stop_grace, unique_per_run = NAME, "free", True, 5.0, True
     check_pin = staticmethod(check_pin)
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"image", "command", "platform", "env", "network", "mount_run_dir"}
+    )
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> AppContainerPeer:
         """Construct the peer from ``ctx`` and USD attributes, anchoring relative paths consistently."""
+        check_peer_attrs(cls, attrs)
         base_dir = Path.cwd() if "image" in getattr(ctx, "preset_kwargs", ()) else _authoring_dir(ctx)
         return super().from_usd(ctx, {**attrs, "image_base_dir": base_dir})
 
@@ -291,7 +303,7 @@ class AppContainerPeer(ContainerPeer):
         )
         self.network, self.platform = _check_network(network), _check_platform(platform)
         self.command, self.env = _check_command(command), _parse_env(env)
-        self.mount_run_dir, self.pin = bool(mount_run_dir), pin
+        self.mount_run_dir, self.pin = _check_mount_run_dir(mount_run_dir), pin
         self._image_dir = resolved if isinstance(resolved, Path) else None
         self._image_ref = str(resolved)
         super().__init__(instance=instance, log_dir=Path(log_dir).resolve())

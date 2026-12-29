@@ -2581,3 +2581,89 @@ def test_sim_explicit_clean_none_overrides_preset_runtime_clean(tmp_path, monkey
     assert resolve(nx.Sim.from_args(ns_omitted)._launch, fetch=False).tested_config.runtime.clean is True
     ns_true = argparse.Namespace(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="clean_off", clean=True)
     assert resolve(nx.Sim.from_args(ns_true)._launch, fetch=False).tested_config.runtime.clean is True
+
+
+def test_preset_and_from_usd_reject_unknown_peer_kwargs_and_non_bool_flags(tmp_path, monkeypatch):
+    """Unsupported peer keywords and stringified booleans fail loudly with ``CatalogValueError`` or ``ValueError``."""
+    from nexus_uav._src.config.catalog import CatalogValueError
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.app_container import AppContainerFake, AppContainerPeer
+    from nexus_uav._src.peers.companion import CompanionFake
+    from nexus_uav._src.peers.companion.camera import resolve_overlay_clock
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  px4_camel:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: quad\n"
+        "          serialSlots: ['Radio=0:noforward']\n"
+        "  px4_bogus:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: quad\n"
+        "          bogus_opt: 1\n"
+        "  app_str_bool:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        "          image: alpine:latest\n"
+        "          mount_run_dir: 'false'\n"
+        "  comp_str_bool:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      companion:\n"
+        "        kwargs:\n"
+        "          overlay_clock: 'false'\n"
+    )
+    reg = sv.components(
+        NexusPx4API_1=_PresetTestController,
+        NexusPx4SitlAPI=Px4Fake,
+        NexusAppContainerAPI=AppContainerFake,
+        NexusCompanionAPI=CompanionFake,
+    )
+    for preset_name, pattern in (
+        ("px4_camel", r"serialSlots"),
+        ("px4_bogus", r"bogus_opt"),
+        ("app_str_bool", r"mount_run_dir"),
+        ("comp_str_bool", r"overlay_clock"),
+    ):
+        with pytest.raises(CatalogValueError, match=pattern):
+            L.build_from_launch(
+                LaunchConfig(
+                    vehicle=veh,
+                    scene=sv.SCENE,
+                    catalog=str(cat),
+                    preset=preset_name,
+                    runtime={"device": "cpu"},
+                ),
+                components=reg,
+                run_dir=tmp_path / f"r_{preset_name}",
+            )
+
+    ctx = BuildContext(run_dir=tmp_path / "direct")
+    with pytest.raises(ValueError, match="serialSlots"):
+        Px4Sitl.from_usd(ctx, {"airframe": "quad", "serialSlots": ["Radio=0"]})
+    with pytest.raises(ValueError, match="bogus_opt"):
+        Px4Fake.from_usd(ctx, {"airframe": "quad", "bogus_opt": 1})
+    with pytest.raises(ValueError, match="image_base_dir"):
+        AppContainerPeer.from_usd(ctx, {"image": "alpine:latest", "image_base_dir": "/tmp"})
+    with pytest.raises(ValueError, match="mount_run_dir"):
+        AppContainerFake(image="alpine:latest", mount_run_dir="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="overlay_clock"):
+        resolve_overlay_clock("false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="heartbeat"):
+        CompanionFake(heartbeat="false")  # type: ignore[arg-type]

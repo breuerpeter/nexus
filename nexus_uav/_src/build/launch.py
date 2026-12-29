@@ -70,7 +70,7 @@ from nexus_uav._src.core.plugins import (
 from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
-from nexus_uav._src.peers import CLOCKS, Peer, instance, pins
+from nexus_uav._src.peers import CLOCKS, Peer, instance, peer_allowed_attrs, pins
 from nexus_uav._src.peers.files import run_files
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.serial import SerialLink
@@ -1302,6 +1302,39 @@ def _is_unambiguously_deactivated_before_import(
     )
 
 
+def _check_preset_peer_kwargs(
+    preset_name: str,
+    peer_name: str,
+    peer_cls: type,
+    preset_kwargs: Mapping[str, Any],
+) -> None:
+    """Reject restricted or unsupported preset keywords for ``peer_cls`` before instance claim or startup."""
+    if not preset_kwargs:
+        return
+    forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(peer_cls, "preset_forbidden_kwargs", ()))
+    blocked = sorted(forbidden & set(preset_kwargs))
+    if blocked:
+        raise CatalogValueError(
+            f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
+            f"{', '.join(repr(k) for k in blocked)}"
+        )
+    allowed = peer_allowed_attrs(peer_cls)
+    if allowed is not None:
+        preset_allowed = allowed - forbidden
+        unknown = sorted(set(preset_kwargs) - preset_allowed)
+        if unknown:
+            bad = ", ".join(repr(k) for k in unknown)
+            if preset_allowed:
+                supported = ", ".join(repr(k) for k in sorted(preset_allowed))
+                raise CatalogValueError(
+                    f"preset {preset_name!r}: peer {peer_name!r} received unsupported keyword(s) {bad}; "
+                    f"supported keywords: {supported}"
+                )
+            raise CatalogValueError(
+                f"preset {preset_name!r}: peer {peer_name!r} accepts no configuration keywords, got {bad}"
+            )
+
+
 def _resolve_preset_peers(
     preset_name: str,
     preset_spec: PresetSpec,
@@ -1371,13 +1404,7 @@ def _resolve_preset_peers(
                 existing = declared[matched_idx]
                 existing_tier = max(registry.source_tier(existing.schema), registry.source_tier(existing.cls.name))
                 eff_cls = peer_cls if registry.source_tier(peer_schema) > existing_tier else existing.cls
-                forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(eff_cls, "preset_forbidden_kwargs", ()))
-                blocked = sorted(forbidden & set(preset_kwargs))
-                if blocked:
-                    raise CatalogValueError(
-                        f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
-                        f"{', '.join(repr(k) for k in blocked)}"
-                    )
+                _check_preset_peer_kwargs(preset_name, peer_name, eff_cls, preset_kwargs)
                 authored = authored_keywords(stage, existing.prim)
                 merged_kwargs = dict(existing.kwargs)
                 applied_keys: set[str] = set()
@@ -1391,13 +1418,7 @@ def _resolve_preset_peers(
                     spec_key = (existing.prim, existing.schema)
                     preset_kwarg_keys[spec_key] = preset_kwarg_keys.get(spec_key, frozenset()) | frozenset(applied_keys)
             continue
-        forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(peer_cls, "preset_forbidden_kwargs", ()))
-        blocked = sorted(forbidden & set(preset_kwargs))
-        if blocked:
-            raise CatalogValueError(
-                f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
-                f"{', '.join(repr(k) for k in blocked)}"
-            )
+        _check_preset_peer_kwargs(preset_name, peer_name, peer_cls, preset_kwargs)
         if _is_peer_deactivated(peer_name, canonical, peer_schema, peer_cls, deactivated, registry, schema_peers):
             continue
         prim = f"{root}/PresetPeer_{peer_cls.name}" if root else f"/PresetPeer_{peer_cls.name}"

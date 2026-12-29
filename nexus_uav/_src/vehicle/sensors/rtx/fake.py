@@ -10,7 +10,11 @@ A test sends the render stage to this class with a row of its own registry, ``ov
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import numpy as np
+
+from nexus_uav._src.peers import check_peer_attrs
 
 from .stage import NAME
 
@@ -41,10 +45,12 @@ class RenderStageFake:
     name = NAME
     clock = "on_request"
     uses_instance = False
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"points"})
 
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the fake render stage from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(list(ctx.files), vehicle_file=ctx.vehicle_file, stage=ctx.stage, **attrs)
 
     def __init__(self, files: list = (), *, vehicle_file: str, points=(), stage=None, **run) -> None:
