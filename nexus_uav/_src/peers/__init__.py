@@ -96,6 +96,8 @@ class Peer(Protocol):
 
     Optional ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
     schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Setting
+    ``uses_instance = False`` marks an instance-independent service (such as the in-process render stage)
+    so it doesn't claim a numbered run instance on its own. Setting
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
     names or overlapping endpoints across declared peers, required peers, and components before any peer

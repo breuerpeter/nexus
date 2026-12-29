@@ -2124,3 +2124,64 @@ def test_mismatched_direct_peer_registration_key_fails_loudly_for_presets_and_re
             components=reg,
             run_dir=tmp_path / "r_bad_req_peer",
         )
+
+
+def test_instance_independent_required_service_stays_at_instance_zero(tmp_path, monkeypatch):
+    """Instance-independent required services (such as ``ovrtx``) leave ``run_instance`` at 0 even when another run holds lock 0."""
+    from nexus_uav._src.peers import instance as inst_mod
+    from nexus_uav._src.vehicle.sensors.rtx.stage import RenderStage
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    assert RenderStage.uses_instance is False
+
+    seen_instances: list[int] = []
+
+    class _StatelessRenderFake(Peer):
+        name = "ovrtx"
+        clock = "on_request"
+        uses_instance = False
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_instances.append(ctx.run_instance)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _CtrlNeedingRender(sv.HostController):
+        requires = ("ovrtx",)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_instances.append(ctx.run_instance)
+            return cls()
+
+    phys_veh = str(_pure_physical_vehicle(tmp_path))
+    (tmp_path / "nexus.catalog.yaml").write_text("presets:\n  render_only:\n    controllers: [render_ctrl]\n")
+    monkeypatch.chdir(tmp_path)
+    reg = sv.components(render_ctrl=_CtrlNeedingRender, ovrtx=_StatelessRenderFake)
+
+    # Hold instance 0's lock in another run; stateless ovrtx must not advance this run to instance 1.
+    held = inst_mod.claim_instance([lambda _i: True])
+    assert held.instance == 0
+    try:
+        with nx.Sim(
+            phys_veh,
+            scene=sv.SCENE,
+            preset="render_only",
+            device="cpu",
+            registry=reg,
+            run_dir=tmp_path / "r_stateless_render",
+        ):
+            pass
+    finally:
+        held.stop()
+    assert seen_instances == [0, 0]

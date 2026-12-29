@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from nexus_uav._src.core.cache_root import cache_root
-from nexus_uav._src.core.errors import AssetError
+from nexus_uav._src.core.errors import AssetError, AssetValueError
 from nexus_uav._src.core.plugins import AuthConfig, resolve_auth_callable
 from nexus_uav._src.usd.snapshot import (
     SOURCE_PATH_KEY,
@@ -431,7 +431,7 @@ def fetch(
                     shutil.copyfileobj(resp, out)
             got = sha256_file(tmp)
             if got != sha256:
-                raise ValueError(f"asset hash mismatch for {url}: expected {sha256}, got {got}")
+                raise AssetValueError(f"asset hash mismatch for {url}: expected {sha256}, got {got}")
             os.replace(tmp, dst)
         finally:
             tmp.unlink(missing_ok=True)
@@ -477,15 +477,17 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
     if mount.startswith("/"):
         prim = stage.GetPrimAtPath(Sdf.Path(mount))
         if not prim or not prim.IsValid():
-            raise ValueError(f"mount prim {mount!r} not found in vehicle stage for payload {payload_path.name!r}")
+            raise AssetValueError(f"mount prim {mount!r} not found in vehicle stage for payload {payload_path.name!r}")
         if not prim.IsDefined():
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {mount!r} is undefined (over-only) in vehicle stage for payload {payload_path.name!r}"
             )
         if not _is_prim_active_in_hierarchy(prim):
-            raise ValueError(f"mount prim {mount!r} is inactive in vehicle stage for payload {payload_path.name!r}")
+            raise AssetValueError(
+                f"mount prim {mount!r} is inactive in vehicle stage for payload {payload_path.name!r}"
+            )
         if _is_instance_or_proxy(prim):
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {mount!r} is an instance or instance proxy in vehicle stage for payload "
                 f"{payload_path.name!r}; OpenUSD ignores opinions authored under instances"
             )
@@ -494,29 +496,29 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
     default = stage.GetDefaultPrim()
     if "/" in mount:
         if not default or not default.IsValid():
-            raise ValueError(
+            raise AssetValueError(
                 f"relative mount path {mount!r} requires a defaultPrim on the vehicle stage "
                 f"for payload {payload_path.name!r}"
             )
         target = default.GetPath().AppendPath(mount)
         prim = stage.GetPrimAtPath(target)
         if not prim or not prim.IsValid():
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {str(target)!r} (from {mount!r}) not found in vehicle stage "
                 f"for payload {payload_path.name!r}"
             )
         if not prim.IsDefined():
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {str(target)!r} (from {mount!r}) is undefined (over-only) in vehicle stage "
                 f"for payload {payload_path.name!r}"
             )
         if not _is_prim_active_in_hierarchy(prim):
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {str(target)!r} (from {mount!r}) is inactive in vehicle stage "
                 f"for payload {payload_path.name!r}"
             )
         if _is_instance_or_proxy(prim):
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {str(target)!r} (from {mount!r}) is an instance or instance proxy in vehicle stage "
                 f"for payload {payload_path.name!r}; OpenUSD ignores opinions authored under instances"
             )
@@ -534,22 +536,22 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
         ]
         if proxy_matches:
             found = ", ".join(str(p.GetPath()) for p in proxy_matches)
-            raise ValueError(
+            raise AssetValueError(
                 f"mount prim {mount!r} ({found}) sits inside an instanceable prim in vehicle stage for payload "
                 f"{payload_path.name!r}; OpenUSD ignores opinions authored under instances"
             )
         root_label = str(root.GetPath()) if root else "/"
-        raise ValueError(
+        raise AssetValueError(
             f"mount prim {mount!r} not found under {root_label} in vehicle stage for payload {payload_path.name!r}"
         )
     if len(matches) > 1:
         found = ", ".join(str(p.GetPath()) for p in matches)
-        raise ValueError(
+        raise AssetValueError(
             f"mount prim {mount!r} is ambiguous in vehicle stage for payload {payload_path.name!r}; "
             f"matches: {found}; specify a relative or absolute prim path"
         )
     if _is_instance_or_proxy(matches[0]):
-        raise ValueError(
+        raise AssetValueError(
             f"mount prim {str(matches[0].GetPath())!r} is an instance or instance proxy in vehicle stage for payload "
             f"{payload_path.name!r}; OpenUSD ignores opinions authored under instances"
         )
@@ -692,15 +694,15 @@ def _check_payload_prim(
         for prefix in target_path.GetPrefixes()[:-1]:
             ancestor = ref_stage.GetPrimAtPath(prefix)
             if ancestor and ancestor.IsValid() and not ancestor.IsActive():
-                raise ValueError(
+                raise AssetValueError(
                     f"payload USD {payload_path} {target_desc} sits under inactive ancestor "
                     f"{str(prefix)!r} and cannot mount"
                 )
-        raise ValueError(missing_msg)
+        raise AssetValueError(missing_msg)
     if not prim.IsDefined():
-        raise ValueError(f"payload USD {payload_path} {target_desc} is undefined (over-only prim cannot mount)")
+        raise AssetValueError(f"payload USD {payload_path} {target_desc} is undefined (over-only prim cannot mount)")
     if not _is_prim_active_in_hierarchy(prim):
-        raise ValueError(f"payload USD {payload_path} {target_desc} is inactive and cannot mount")
+        raise AssetValueError(f"payload USD {payload_path} {target_desc} is inactive and cannot mount")
 
 
 def _resolve_payload_target(
@@ -716,10 +718,10 @@ def _resolve_payload_target(
     if prim_override is not None:
         target_path = Sdf.Path(prim_override)
         if not target_path.IsAbsolutePath() or not target_path.IsPrimPath():
-            raise ValueError(f"invalid payload prim path {prim_override!r} for {payload_path}")
+            raise AssetValueError(f"invalid payload prim path {prim_override!r} for {payload_path}")
         ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll, cache_dir=cache_dir)
         if ref_stage is None:
-            raise ValueError(f"could not open payload USD {payload_path}")
+            raise AssetValueError(f"could not open payload USD {payload_path}")
         _check_payload_prim(
             ref_stage,
             target_path,
@@ -731,10 +733,10 @@ def _resolve_payload_target(
 
     ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll, cache_dir=cache_dir)
     if ref_stage is None:
-        raise ValueError(f"could not open payload USD {payload_path}")
+        raise AssetValueError(f"could not open payload USD {payload_path}")
     default_prim = ref_stage.GetRootLayer().defaultPrim
     if not default_prim:
-        raise ValueError(
+        raise AssetValueError(
             f"payload USD {payload_path} defines no defaultPrim; author defaultPrim or set `prim` on the layer entry"
         )
     default_path = Sdf.Path(f"/{default_prim.lstrip('/')}")
@@ -746,6 +748,26 @@ def _resolve_payload_target(
         missing_msg=f"payload USD {payload_path} declares defaultPrim {default_prim!r}, which doesn't exist on the stage",
     )
     return default_path.name, None
+
+
+def materialize_standalone_asset(
+    asset: Path,
+    asset_sha: str,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    """Return a self-contained USD path for standalone *asset* when its graph uses search-path or ``.usdz`` refs.
+
+    Leaves simple self-contained files and ``.usdz`` archives untouched on disk, writing rewritten copies
+    under *cache_dir* only when a layer relies on source-root search paths or references a local ``.usdz``.
+    """
+    asset_resolved = Path(asset).resolve()
+    if asset_resolved.suffix.lower() not in USD_LAYER_EXTENSIONS or not asset_resolved.is_file():
+        return asset_resolved
+    asset_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(asset_resolved).items())
+    key = hashlib.sha256(f"{asset_sha}|{asset_resolved}|{asset_deps}".encode()).hexdigest()
+    resolved_cache = Path(cache_dir or default_cache()).expanduser().resolve()
+    out_dir = resolved_cache / "materialized" / key
+    return materialize_self_contained_source(asset_resolved, out_dir=out_dir, cache_dir=resolved_cache)
 
 
 def _write_mount_layer(
@@ -885,7 +907,7 @@ def stack_layers(
                 target_child_path = mount_path.AppendChild(child_name)
                 existing_prim = probe_stage.GetPrimAtPath(target_child_path)
                 if existing_prim.IsValid() and existing_prim.IsDefined():
-                    raise ValueError(
+                    raise AssetValueError(
                         f"mounted payload {item.path} targets {target_child_path}, which already exists on the stage; "
                         "rename the payload's defaultPrim or mount onto a distinct mount prim"
                     )
@@ -924,7 +946,7 @@ def stack_layers(
                 or not mounted_prim.IsDefined()
                 or not _is_prim_active_in_hierarchy(mounted_prim)
             ):
-                raise ValueError(
+                raise AssetValueError(
                     f"mounted payload {orig_payload} failed to compose an active defined prim at {mounted_path}"
                 )
             has_payload_ref = False
@@ -938,7 +960,7 @@ def stack_layers(
                         has_payload_ref = True
                         break
             if not has_payload_ref:
-                raise ValueError(
+                raise AssetValueError(
                     f"mounted payload {orig_payload} reference at {mounted_path} failed to contribute specs "
                     "(a stronger layer blocked or cleared references)"
                 )

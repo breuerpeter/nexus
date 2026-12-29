@@ -1887,3 +1887,87 @@ def test_stage_hash_prefers_packaged_usdz_assets_over_host_sibling_files(tmp_pat
         cache_dir=tmp_path / "cache_sibling",
     )
     assert stage_hash(wrapped_with_sibling) == hash_without_sibling
+
+
+def test_standalone_local_vehicle_materializes_search_path_refs_against_scene_context(tmp_path, monkeypatch):
+    """A standalone local vehicle using search-path refs keeps its own refs when referenced from a scene stage."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.config import LaunchConfig, resolve
+
+    veh_dir = tmp_path / "vehicles"
+    veh_parts = veh_dir / "parts"
+    scene_dir = tmp_path / "scenes"
+    other_cwd = tmp_path / "other"
+    veh_parts.mkdir(parents=True)
+    scene_dir.mkdir()
+    other_cwd.mkdir()
+
+    veh_shared = veh_dir / "shared.usda"
+    veh_shared.write_text('#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S"\n{\n    custom int src = 10\n}\n')
+    (veh_parts / "body.usda").write_text(
+        '#usda 1.0\ndef Xform "veh"\n{\n    def Xform "Part" (\n        prepend references = @shared.usda@\n    ) {}\n}\n'
+    )
+    veh_root = veh_dir / "root.usda"
+    veh_root.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n    subLayers = [@./parts/body.usda@]\n)\n')
+
+    # Scene folder holds a colliding shared.usda with src = 99.
+    (scene_dir / "shared.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S"\n{\n    custom int src = 99\n}\n'
+    )
+    scene_root = scene_dir / "world.usda"
+    scene_root.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n  v:\n    usd: { path: vehicles/root.usda }\nscenes:\n  s:\n    usd: { path: scenes/world.usda }\n"
+    )
+    monkeypatch.chdir(other_cwd)
+    rl = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache")
+    assert rl.vehicle_usd_path is not None
+    assert rl.tested_config.vehicle_usd.dependencies["shared.usda"] == sha256_file(veh_shared)
+
+    # Simulate RenderStage referencing the resolved standalone vehicle inside scene_dir's resolver context.
+    scene_with_ref = scene_dir / "composed_render.usda"
+    scene_with_ref.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "World"\n)\n'
+        'def Xform "World"\n{\n'
+        f'    def Xform "veh" (\n        prepend references = @{rl.vehicle_usd_path}@\n    ) {{}}\n'
+        "}\n"
+    )
+    stage = Usd.Stage.Open(str(scene_with_ref), Usd.Stage.LoadAll)
+    assert stage.GetPrimAtPath("/World/veh/Part").GetAttribute("src").Get() == 10
+
+
+def test_open_stage_anchors_unresolved_explicit_relative_paths_away_from_cwd(tmp_path, monkeypatch):
+    """Missing explicit ``./`` and ``../`` arcs stay anchored to the authoring folder instead of resolving in cwd."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.usd.reader import open_stage
+
+    models = tmp_path / "models"
+    cwd_dir = tmp_path / "cwd"
+    models.mkdir()
+    cwd_dir.mkdir()
+
+    # Unrelated files with matching basenames sitting in cwd must never hijack missing ./ refs from models/.
+    (cwd_dir / "optional.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    def Xform "Injected" {}\n}\n'
+    )
+    (cwd_dir / "missing_tex.png").write_bytes(b"CWD_DECOY")
+
+    veh = models / "vehicle.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "OptSlot" (\n        prepend references = @./optional.usda@\n    ) {}\n'
+        "    asset tex = @./missing_tex.png@\n"
+        "}\n"
+    )
+    monkeypatch.chdir(cwd_dir)
+    stage = open_stage(veh, cache_dir=tmp_path / "cache")
+    assert not stage.GetPrimAtPath("/veh/OptSlot/Injected").IsValid()
+    tex_val = stage.GetAttributeAtPath("/veh.tex").Get()
+    assert tex_val.path == str((models / "missing_tex.png").resolve())
+    assert tex_val.resolvedPath == ""

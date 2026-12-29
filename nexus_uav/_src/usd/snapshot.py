@@ -298,6 +298,25 @@ def _format_target(target_path: Path, inner: str, *, cache_dir: str | Path | Non
     return f"{effective}[{inner}]" if inner else str(effective)
 
 
+def _anchor_unresolved_explicit_relative(anchor_path: Path, raw_ref: str) -> str | None:
+    """Anchor an unresolved explicit ``./`` or ``../`` relative path to *anchor_path*'s folder.
+
+    Prevents anonymous snapshots or rewritten layers from resolving a missing explicit file-relative arc
+    (such as ``@./optional.usda@``) against an unrelated file in the current working directory.
+    """
+    if not raw_ref or "://" in raw_ref or raw_ref.startswith("anon:"):
+        return None
+    from pxr import Ar
+
+    raw_outer, raw_inner = (
+        Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
+    )
+    if not (raw_outer.startswith(("./", "../", ".\\", "..\\")) or raw_outer in (".", "..")):
+        return None
+    anchored = str((anchor_path.resolve().parent / raw_outer).resolve())
+    return f"{anchored}[{raw_inner}]" if raw_inner else anchored
+
+
 def _rewrite_asset_value(
     value: Any,
     *,
@@ -308,7 +327,7 @@ def _rewrite_asset_value(
     value_block_cls: type,
     cache_dir: str | Path | None = None,
 ) -> tuple[Any, bool]:
-    """Rewrite resolvable ``Sdf.AssetPath`` entries to absolute paths; leave missing paths and blocks untouched."""
+    """Rewrite resolvable ``Sdf.AssetPath`` entries and explicit relative paths to absolute paths."""
     if value is None or isinstance(value, value_block_cls):
         return value, False
     if isinstance(value, asset_path_cls):
@@ -316,7 +335,10 @@ def _rewrite_asset_value(
             return value, False
         parts = resolve_local_usd_asset_parts(layer, value.path, anchor_path=anchor_path)
         if parts is None:
-            return value, False
+            anchored = _anchor_unresolved_explicit_relative(anchor_path, value.path)
+            if anchored is None or anchored == value.path:
+                return value, False
+            return asset_path_cls(anchored), True
         target, inner = parts
         rewritten = _format_target(target, inner, cache_dir=cache_dir)
         if rewritten == value.path:
@@ -461,7 +483,7 @@ def materialize_self_contained_source(
             def _resolve_rewritten_target(raw_ref: str) -> str | None:
                 parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=layer_path)
                 if parts is None:
-                    return None
+                    return _anchor_unresolved_explicit_relative(layer_path, raw_ref)
                 target_path, inner = parts
                 if target_path.suffix.lower() == ".usdz":
                     return _format_target(target_path, inner, cache_dir=cache_dir)
@@ -621,6 +643,9 @@ def clone_anonymous_layer_stack(
             raw_sub = anon.subLayerPaths[idx]
             parts = resolve_local_usd_asset_parts(anon, raw_sub, anchor_path=layer_path)
             if parts is None:
+                anchored = _anchor_unresolved_explicit_relative(layer_path, raw_sub)
+                if anchored is not None and anchored != raw_sub:
+                    anon.subLayerPaths[idx] = anchored
                 continue
             sub_path, inner = parts
             if not inner and sub_path.suffix.lower() in USD_LAYER_EXTENSIONS and sub_path not in next_stack:
@@ -635,7 +660,7 @@ def clone_anonymous_layer_stack(
             def _resolve_arc_target(raw_asset: str) -> str | None:
                 parts = resolve_local_usd_asset_parts(anon, raw_asset, anchor_path=layer_path)
                 if parts is None:
-                    return None
+                    return _anchor_unresolved_explicit_relative(layer_path, raw_asset)
                 target_path, inner = parts
                 if not inner and target_path.suffix.lower() in USD_LAYER_EXTENSIONS:
                     if target_path in cache:

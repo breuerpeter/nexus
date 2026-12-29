@@ -179,6 +179,7 @@ class RenderStage:
 
     name = NAME
     clock = "on_request"
+    uses_instance = False
 
     @classmethod
     def from_usd(cls, ctx, attrs):

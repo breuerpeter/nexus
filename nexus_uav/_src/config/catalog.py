@@ -34,6 +34,7 @@ from nexus_uav._src.assets.resolver import (
 )
 from nexus_uav._src.assets.resolver import resolve as fetch_asset
 from nexus_uav._src.core import logger
+from nexus_uav._src.core.errors import AssetValueError
 from nexus_uav._src.core.plugins import AuthConfig, discover_plugins, resolve_auth_callable
 from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
@@ -92,7 +93,7 @@ def _complete_ref(
         actual_sha = sha256_file(resolved)
         expected_sha = ref.get("sha256")
         if expected_sha is not None and expected_sha != actual_sha:
-            raise ValueError(f"asset hash mismatch for {resolved}: expected {expected_sha}, got {actual_sha}")
+            raise AssetValueError(f"asset hash mismatch for {resolved}: expected {expected_sha}, got {actual_sha}")
         uri = resolved.as_uri()
         if local_paths is not None:
             local_paths[uri] = resolved
@@ -770,10 +771,10 @@ def _materialize_asset(ref: AssetRef, cache_dir: str | pathlib.Path | None = Non
             raise CatalogError(f"local catalog asset not found: {ref.local_path}")
         actual = sha256_file(ref.local_path)
         if actual != ref.sha256:
-            raise ValueError(f"asset hash mismatch for {ref.local_path}: expected {ref.sha256}, got {actual}")
+            raise AssetValueError(f"asset hash mismatch for {ref.local_path}: expected {ref.sha256}, got {actual}")
         current_deps = local_usd_dependencies(ref.local_path)
         if current_deps != ref.dependencies:
-            raise ValueError(
+            raise AssetValueError(
                 f"asset dependency hash mismatch for {ref.local_path}: expected {ref.dependencies}, got {current_deps}"
             )
         return ref.local_path

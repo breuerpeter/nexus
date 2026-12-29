@@ -13,7 +13,12 @@ import hashlib
 import pathlib
 from typing import Literal
 
-from nexus_uav._src.assets.resolver import StageLayer, local_usd_dependencies, stack_layers
+from nexus_uav._src.assets.resolver import (
+    StageLayer,
+    local_usd_dependencies,
+    materialize_standalone_asset,
+    stack_layers,
+)
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.plugins import canonical_peer_name
 
@@ -275,6 +280,8 @@ def resolve(
                     )
                 )
             veh_path = stack_layers(stage_layers, pathlib.Path(veh_path), vehicle_usd.sha256, cache_dir)
+        elif fetch:
+            veh_path = materialize_standalone_asset(pathlib.Path(veh_path), vehicle_usd.sha256, cache_dir)
 
     scn_path: pathlib.Path | None
     if local_scene is not None:
@@ -301,6 +308,8 @@ def resolve(
             seen_scene_sublayers.add(resolved_mat)
             scene_stage_layers.append(StageLayer(path=mat_path, sha256=ref.sha256))
         scn_path = stack_layers(scene_stage_layers, pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
+    elif fetch and scn_path is not None:
+        scn_path = materialize_standalone_asset(pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
 
     single_layer: AssetRef | None = None
     if len(override_layers) == 1:

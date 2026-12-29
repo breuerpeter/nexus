@@ -704,6 +704,38 @@ def test_run_exits_cleanly_without_traceback_on_catalog_validation_error(tmp_pat
     assert "dt" in proc.stderr
 
 
+def test_run_exits_cleanly_without_traceback_on_missing_mount_prim(tmp_path, monkeypatch):
+    """``nexus run`` catches ``AssetValueError`` on missing mount targets and exits cleanly without a traceback."""
+    work = _empty_dir(tmp_path, monkeypatch)
+    (work / "veh.usda").write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh" {}\n')
+    (work / "pod.usda").write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" {}\n')
+    (work / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (work / "nexus.catalog.yaml").write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  bad_mount:\n    usd: { path: pod.usda }\n    mount: MissingMount\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    argv = ["nexus", "run", "--vehicle", "v", "--scene", "s", "--layer", "bad_mount", "--device", "cpu"]
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    msg = str(exc.value)
+    assert msg.startswith("nexus: ")
+    assert "MissingMount" in msg
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "nexus_uav._src.cli.main", *argv[1:]],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Traceback" not in proc.stderr
+    assert "nexus:" in proc.stderr
+    assert "MissingMount" in proc.stderr
+
+
 def test_console_script_list_runs(tmp_path):
     """The installed ``nexus list`` console script exits 0 and prints the catalog."""
     exe = shutil.which("nexus")

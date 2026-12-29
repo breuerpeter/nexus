@@ -335,13 +335,20 @@ def build_from_launch(
         # maps, or one the vehicle declares or requires, and the pin of each peer the run starts is in its form,
         # before any peer starts, so a stale or broken pin fails each run, not only the runs of its peer.
         pin_layers = resolved.pin_sources or resolved.tested_config.catalogs
-        classes_by_name: dict[str, type] = {}
+        all_classes: list[type] = []
+        seen_classes: set[type] = set()
         for spec in standalone_declared:
-            classes_by_name.setdefault(spec.cls.name, spec.cls)
+            if spec.cls not in seen_classes:
+                seen_classes.add(spec.cls)
+                all_classes.append(spec.cls)
         for req_name, req_cls in required_peers.items():
             eff_cls = required_declared[req_name].cls if req_name in required_declared else req_cls
-            classes_by_name.setdefault(eff_cls.name, eff_cls)
-        classes = list(classes_by_name.values())
+            if eff_cls not in seen_classes:
+                seen_classes.add(eff_cls)
+                all_classes.append(eff_cls)
+        classes_by_name: dict[str, list[type]] = {}
+        for cls in all_classes:
+            classes_by_name.setdefault(cls.name, []).append(cls)
         registered = merged_peer_names(schema_peers) | {
             peer
             for schema, (peer, _) in schema_peers.items()
@@ -353,7 +360,7 @@ def build_from_launch(
                 *registered,
                 *(s.cls.name for s in all_declared),
                 *skipped_prims.values(),
-                *(c.name for c in classes),
+                *classes_by_name,
             }
         )
         normalized_preset_pins = {
@@ -366,25 +373,25 @@ def build_from_launch(
             preset_origin_kind=resolved.preset_origin_kind,
             preset_origin_name=resolved.preset_origin_name,
         )
-        found = {}
-        for cls in classes:
+        found: dict[str, tuple[list[type], Any]] = {}
+        for peer_name, impls in classes_by_name.items():
             preset_pin = None
-            if cls.name in normalized_preset_pins and resolved.preset_origin_kind is not None:
+            if peer_name in normalized_preset_pins and resolved.preset_origin_kind is not None:
                 origin_label = (
                     f"plugin {resolved.preset_origin_name}"
                     if resolved.preset_origin_kind == "plugin"
                     else resolved.preset_origin_kind
                 )
                 preset_pin = (
-                    normalized_preset_pins[cls.name],
+                    normalized_preset_pins[peer_name],
                     f"preset {preset_name} ({origin_label})",
                     resolved.preset_origin_kind,
                     resolved.preset_origin_name,
                 )
-            found[cls.name] = (
-                cls,
+            found[peer_name] = (
+                impls,
                 _resolve_peer_pin(
-                    cls.name,
+                    peer_name,
                     pin_layers,
                     peer_overrides,
                     preset_pin=preset_pin,
@@ -392,21 +399,26 @@ def build_from_launch(
                 ),
             )
         peer_pins = {}
-        for name, (cls, pin) in found.items():
+        for name, (impls, pin) in found.items():
             if pin is None:
                 peer_pins[name] = None
-            elif not callable(getattr(cls, "check_pin", None)):
-                raise ValueError(f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
             else:
-                peer_pins[name] = cls.check_pin(pin)
-        _check_clocks(classes, effective_runtime.rtf)
+                checked_pin = None
+                for cls in impls:
+                    if not callable(getattr(cls, "check_pin", None)):
+                        raise ValueError(
+                            f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
+                        )
+                    checked_pin = cls.check_pin(pin)
+                peer_pins[name] = checked_pin
+        _check_clocks(all_classes, effective_runtime.rtf)
         # Fail missing optional recording extras before creating run dirs, claiming instances, or starting peers
         # (so ``clean=True`` never wipes a peer's stored parameters or mission before aborting).
         if sink is None and (effective_output.log or effective_output.view):
             from nexus_uav._src.logging import require_rerun
 
             require_rerun()
-            for cls in classes:
+            for cls in all_classes:
                 if callable(check := getattr(cls, "check_recording", None)):
                     check(log=effective_output.log, view=effective_output.view)
         # Build specs for purely component-required peers (not already declared in USD or preset)
@@ -422,10 +434,10 @@ def build_from_launch(
                 seen_pure_cls[req_cls] = enriched_spec
                 pure_required_specs.append((req_name, enriched_spec))
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
-        probes = [_instance_probe(spec) for spec in declared]
+        probes = [_instance_probe(spec) for spec in declared if getattr(spec.cls, "uses_instance", True)]
         declared_classes = {spec.cls for spec in declared}
         for _, req_spec in pure_required_specs:
-            if req_spec.cls in declared_classes:
+            if req_spec.cls in declared_classes or not getattr(req_spec.cls, "uses_instance", True):
                 continue
             probes.append(_instance_probe(req_spec))
         # Every file the run writes lands in one folder: the recording and each peer's logs.
@@ -1004,9 +1016,7 @@ def _upgrade_peer_aliases(
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> list[PeerSpec]:
-    """Upgrade USD-declared peer classes when a higher-tier peer alias (such as a plugin's ``peers={'px4_sitl': ...}``)
-    overrides the bundled schema registration.
-    """
+    """Upgrade USD-declared peer classes when a strictly higher-tier canonical peer alias overrides the schema."""
     out: list[PeerSpec] = []
     for spec in declared:
         entry = schema_peers.get(spec.schema)
@@ -1014,16 +1024,14 @@ def _upgrade_peer_aliases(
             out.append(spec)
             continue
         canonical = entry[0]
-        resolved = _resolve_preset_peer_key(canonical, registry, schema_peers)
-        if resolved is None:
-            out.append(spec)
-            continue
-        best_key, best_cls = resolved
-        existing_tier = max(registry.source_tier(spec.schema), registry.source_tier(canonical))
-        if registry.source_tier(best_key) > existing_tier and is_peer(best_cls):
-            out.append(PeerSpec(spec.prim, spec.schema, best_cls, spec.kwargs))
-        else:
-            out.append(spec)
+        schema_tier = registry.source_tier(spec.schema)
+        canonical_tier = registry.source_tier(canonical)
+        if schema_tier >= 0 and canonical_tier > schema_tier:
+            best_cls = registry.resolve(canonical)
+            if best_cls is not None and is_peer(best_cls):
+                out.append(PeerSpec(spec.prim, spec.schema, best_cls, spec.kwargs))
+                continue
+        out.append(spec)
     return out
 
 

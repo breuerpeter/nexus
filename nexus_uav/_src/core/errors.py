@@ -28,3 +28,7 @@ class MissingExtraError(RuntimeError):
 
 class AssetError(RunError):
     """Fetching or authenticating a remote asset failed."""
+
+
+class AssetValueError(AssetError, ValueError):
+    """Asset digest or stage-composition check failed; both an :class:`AssetError` and a ``ValueError``."""
