@@ -179,13 +179,13 @@ class "NexusPropellerAPI" (
         Units: meters"""
     )
     float nexus:aeroH = 0 (
-        doc = """Quadratic forward-flight thrust loss: thrust falls by this value times the square of in-plane airflow speed. At 0 this quadratic loss vanishes, though `nexus:translationalLift` and `nexus:axialInflow` can still modulate thrust in moving air.
+        doc = """Quadratic forward-flight thrust loss: thrust falls by this value times the square of in-plane airflow speed, scaled by ambient air density relative to standard sea-level density 1.225 kg/m³. At 0 this quadratic loss vanishes, though `nexus:translationalLift` and `nexus:axialInflow` can still modulate thrust in moving air.
 
         Range: [0, inf)
         Units: kilograms per meter"""
     )
     float nexus:aeroHforce = 0 (
-        doc = """In-plane drag of the rotor: a force against the airflow in the rotor's plane, of this value times the rotor speed times the airflow speed.
+        doc = """In-plane drag of the rotor: a force against the airflow in the rotor's plane, of this value times rotor angular speed and in-plane airflow speed, scaled by ambient air density relative to standard sea-level density 1.225 kg/m³.
 
         Range: [0, inf)
         Units: kilograms per radian"""

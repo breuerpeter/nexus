@@ -44,6 +44,10 @@ class NoRotor(ValueError):
     """The vehicle declares no rotor: no body applies the ESC's, the motor's or the propeller's schema."""
 
 
+_ESC_DEFAULTS: dict[str, Any] = {"throttle_mode": "open_loop", "nominal_voltage": 0.0}
+_PROPELLER_DEFAULTS: dict[str, Any] = {"translational_lift": 0.0, "axial_inflow": 0.0}
+
+
 @dataclass(frozen=True)
 class Rotor:
     """One rotor the vehicle declares: an Electronic Speed Controller (ESC), a motor and a propeller on one rigid
@@ -55,10 +59,12 @@ class Rotor:
         parent: The joint's parent body, the airframe.
         channel: The entry of the controls the ESC reads.
         esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, ``efficiency``,
-            ``throttle_mode``, and ``nominal_voltage``.
+            ``throttle_mode``, and ``nominal_voltage`` (``throttle_mode`` defaults to ``"open_loop"``
+            and ``nominal_voltage`` defaults to ``0.0`` when omitted on hand-built instances).
         motor: The motor's values: ``kv``, ``resistance`` and ``current_limit``.
         propeller: The propeller's values: ``ct``, ``cd``, ``aero_h``, ``aero_hforce``,
-            ``translational_lift``, and ``axial_inflow``.
+            ``translational_lift``, and ``axial_inflow`` (``translational_lift`` and ``axial_inflow``
+            default to ``0.0`` when omitted on hand-built instances).
         controller: Prim path of the controller supplying this ESC's controls via ``nexus:inputs:controls``,
             the vehicle's sole declared controller when unauthored, or ``None`` when no single controller resolves.
     """
@@ -71,6 +77,11 @@ class Rotor:
     motor: dict
     propeller: dict
     controller: str | None = None
+
+    def __post_init__(self) -> None:
+        # Copy and populate optional schema defaults so hand-built pre-extension dicts stay valid without mutating them.
+        object.__setattr__(self, "esc", {**_ESC_DEFAULTS, **self.esc})
+        object.__setattr__(self, "propeller", {**_PROPELLER_DEFAULTS, **self.propeller})
 
 
 def rotors(source: str | Path | StageData | Any) -> list[Rotor]:

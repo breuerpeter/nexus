@@ -962,6 +962,78 @@ def test_rotor_speeds_and_rpm_max_respect_motor_current_limit_in_propulsion_and_
     assert sim_curr == pytest.approx(current_limit, rel=1e-4)
 
 
+@pytest.mark.usefixtures("warp_cpu")
+def test_rotor_propulsion_accepts_pre_change_four_key_rotor_dicts(tmp_path) -> None:
+    """Hand-built ``Rotor`` instances with original 4-key ``esc`` and ``propeller`` dicts normalize without mutating inputs."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from nexus_uav._src.vehicle.rotors import command_lines, rotor_speeds
+    from tests.vehicle import quad
+
+    usd = quad.author(tmp_path / "quad_legacy_dicts.usda")
+    declared = rotors(usd)
+
+    raw_escs: list[dict] = []
+    raw_props: list[dict] = []
+    legacy_rotors: list[Rotor] = []
+    for r in declared:
+        esc_4 = {k: r.esc[k] for k in ("idle_duty", "max_duty", "bus_voltage", "efficiency")}
+        prop_4 = {k: r.propeller[k] for k in ("ct", "cd", "aero_h", "aero_hforce")}
+        raw_escs.append(esc_4)
+        raw_props.append(prop_4)
+        legacy_rotors.append(Rotor(r.body, r.joint, r.parent, r.channel, esc_4, dict(r.motor), prop_4))
+
+    # Caller-supplied dicts stay untouched while Rotor fills schema defaults for the four new keys.
+    for esc_4, prop_4, lr in zip(raw_escs, raw_props, legacy_rotors, strict=True):
+        assert set(esc_4) == {"idle_duty", "max_duty", "bus_voltage", "efficiency"}
+        assert set(prop_4) == {"ct", "cd", "aero_h", "aero_hforce"}
+        assert lr.esc["throttle_mode"] == "open_loop" and lr.esc["nominal_voltage"] == 0.0
+        assert lr.propeller["translational_lift"] == 0.0 and lr.propeller["axial_inflow"] == 0.0
+
+    np.testing.assert_array_equal(rotor_speeds(legacy_rotors), rotor_speeds(declared))
+    np.testing.assert_array_equal(command_lines(legacy_rotors), command_lines(declared))
+
+    phys = NewtonPhysics(vehicle_usd=VehicleUsd({"usd_path": str(usd)}), cfg=_cfg())
+    prop_legacy = nx.RotorPropulsion(phys.model, legacy_rotors)
+    prop_ref = nx.RotorPropulsion(phys.model, usd)
+    np.testing.assert_array_equal(prop_legacy.rpm_max, prop_ref.rpm_max)
+    np.testing.assert_array_equal(prop_legacy.command_lines, prop_ref.command_lines)
+    np.testing.assert_array_equal(prop_legacy.kf, prop_ref.kf)
+
+    st_leg, st_ref = phys.model.state(), phys.model.state()
+    ctrl_leg, ctrl_ref = phys.model.control(), phys.model.control()
+    jqd = np.zeros(phys.model.joint_dof_count, dtype=np.float32)
+    jqd[prop_ref.rotor_dofs[0]] = 220.0
+    for st in (st_leg, st_ref):
+        st.joint_qd.assign(jqd)
+        st.clear_forces()
+    cmds = wp.array(np.array([[0.3, 0.5, 0.7, 0.9]], dtype=np.float32), dtype=float)
+    prop_legacy.step(st_leg, ctrl_leg, cmds, 0.004, zero_joint_f=True)
+    prop_ref.step(st_ref, ctrl_ref, cmds, 0.004, zero_joint_f=True)
+    np.testing.assert_array_equal(prop_legacy.voltage.numpy(), prop_ref.voltage.numpy())
+    np.testing.assert_array_equal(prop_legacy.current.numpy(), prop_ref.current.numpy())
+    np.testing.assert_array_equal(ctrl_leg.joint_f.numpy(), ctrl_ref.joint_f.numpy())
+    np.testing.assert_array_equal(st_leg.body_f.numpy(), st_ref.body_f.numpy())
+
+    # Missing required pre-existing keys still fail fast with KeyError.
+    bad_esc = {k: declared[0].esc[k] for k in ("idle_duty", "bus_voltage", "efficiency")}
+    with pytest.raises(KeyError, match="max_duty"):
+        nx.RotorPropulsion(
+            phys.model,
+            [
+                Rotor(
+                    declared[0].body,
+                    declared[0].joint,
+                    declared[0].parent,
+                    0,
+                    bad_esc,
+                    dict(declared[0].motor),
+                    raw_props[0],
+                )
+            ],
+        )
+
+
 @pytest.mark.gpu
 def test_rotor_propulsion_aero_and_voltage_compensated_esc_capture_in_cuda_graph(tmp_path) -> None:
     """``RotorPropulsion`` with translational lift, axial inflow, and voltage-compensated ESC captures cleanly on CUDA."""
