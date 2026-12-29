@@ -247,7 +247,8 @@ jobs:
           echo "logic=$logic" >> "$GITHUB_OUTPUT"
           echo "pin=$pin" >> "$GITHUB_OUTPUT"
       - name: Restore PX4 tree and image cache
-        uses: actions/cache@v4
+        id: px4-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/nexus/px4_sitl
@@ -255,7 +256,6 @@ jobs:
           key: px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-${{ steps.px4-key.outputs.pin }}
           restore-keys: |
             px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-
-          save-always: true
       - name: Prepare PX4 SITL image and tree
         run: |
           bash scripts/ci/px4_image_cache.sh load
@@ -266,6 +266,14 @@ jobs:
             find "$HOME/.cache/nexus/px4_sitl" -mindepth 1 -maxdepth 1 ! -name "$pin_sha" -exec rm -rf {} +
           fi
           bash scripts/ci/px4_image_cache.sh save
+      - name: Save PX4 tree and image cache
+        if: steps.px4-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/nexus/px4_sitl
+            ~/.cache/nexus/ci/px4-sitl.tar
+          key: px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-${{ steps.px4-key.outputs.pin }}
       - name: Run PX4 SITL tests on CPU
         run: >-
           uv run --locked --extra policy pytest -m px4_sitl --require px4_sitl -n 0 -rfEsp
