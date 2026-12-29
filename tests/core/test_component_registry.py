@@ -156,7 +156,16 @@ def test_the_default_registry_resolves_a_propeller_to_its_class_with_its_schemas
     from nexus_uav._src.vehicle.forces.propellers import Propeller
 
     (rotor,) = [spec for spec in resolve_components(FIXTURE) if spec.schema == "NexusPropellerAPI"]
-    expected = pytest.approx({"ct": 3.463e-6, "cd": 0.0, "aero_h": 0.0, "aero_hforce": 0.0})
+    expected = pytest.approx(
+        {
+            "ct": 3.463e-6,
+            "cd": 0.0,
+            "aero_h": 0.0,
+            "aero_hforce": 0.0,
+            "translational_lift": 0.0,
+            "axial_inflow": 0.0,
+        }
+    )
     assert (rotor.cls, rotor.kwargs) == (Propeller, expected)
 
 

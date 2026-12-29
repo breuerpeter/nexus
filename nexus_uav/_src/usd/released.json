@@ -164,6 +164,16 @@
       "fallback": "1",
       "type": "float",
       "units": "none"
+    },
+    "nexus:nominalVoltage": {
+      "fallback": "0",
+      "type": "float",
+      "units": "V"
+    },
+    "nexus:throttleMode": {
+      "fallback": "open_loop",
+      "type": "string",
+      "units": "none"
     }
   },
   "NexusEstimatorRoleAPI": {},
@@ -339,6 +349,11 @@
       "type": "float",
       "units": "kilograms per radian"
     },
+    "nexus:axialInflow": {
+      "fallback": "0",
+      "type": "float",
+      "units": "kilograms per radian"
+    },
     "nexus:cd": {
       "fallback": "0",
       "type": "float",
@@ -348,6 +363,11 @@
       "fallback": "0",
       "type": "float",
       "units": "newtons per (revolution per minute) squared"
+    },
+    "nexus:translationalLift": {
+      "fallback": "0",
+      "type": "float",
+      "units": "kilograms per radian"
     }
   },
   "NexusPx4API": {

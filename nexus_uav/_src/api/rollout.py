@@ -31,6 +31,8 @@ from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage, roles
+from nexus_uav._src.vehicle.commands.esc import check_esc_throttle_mode
+from nexus_uav._src.vehicle.forces.propellers import check_propeller_coeffs
 from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import Rotor, base_body_index, single_controller_rotors, vehicle_rotors
 
@@ -408,10 +410,20 @@ def rollout_open_loop(
     for r in declared:
         if not (math.isfinite(float(r.esc["bus_voltage"])) and float(r.esc["bus_voltage"]) > 0.0):
             raise ValueError(f"{r.body}: bus_voltage must be finite and positive, got {r.esc['bus_voltage']}")
-        for coeff in ("ct", "cd", "aero_h", "aero_hforce"):
-            val = float(r.propeller[coeff])
-            if not (math.isfinite(val) and val >= 0.0):
-                raise ValueError(f"{r.body}: propeller {coeff} must be finite and non-negative, got {val}")
+        check_esc_throttle_mode(
+            r.body,
+            r.esc["throttle_mode"],
+            r.esc["nominal_voltage"],
+        )
+        check_propeller_coeffs(
+            r.body,
+            ct=r.propeller["ct"],
+            cd=r.propeller["cd"],
+            aero_h=r.propeller["aero_h"],
+            aero_hforce=r.propeller["aero_hforce"],
+            translational_lift=r.propeller["translational_lift"],
+            axial_inflow=r.propeller["axial_inflow"],
+        )
     num_rotors = len(declared)
     max_channel = max(r.channel for r in declared)
     if cmd.shape[2] <= max_channel:
