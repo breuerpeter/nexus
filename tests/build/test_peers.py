@@ -486,6 +486,7 @@ def test_every_shipped_peer_in_bundled_plugin_agrees_with_its_registered_class_n
         "ouster_udp",
         "ovrtx",
         "px4_sitl",
+        "qemu_arm64",
         "serial_bridge",
         "xrce_agent",
     ]

@@ -17,7 +17,7 @@ imports:
 
 # Run pinned ty static type checks on core, scene-ingest, SDK, HTTP control, and generic peer modules.
 typecheck:
-    uvx ty==1.5.0 check nexus_uav/_src/core/ nexus_uav/_src/scene/ingest.py nexus_uav/sdk.py nexus_uav/_src/cli/control.py nexus_uav/_src/peers/instance.py nexus_uav/_src/peers/pins.py nexus_uav/_src/peers/process.py nexus_uav/_src/peers/relay.py nexus_uav/_src/peers/companion/ nexus_uav/_src/peers/px4_sitl/native.py nexus_uav/_src/peers/serial_bridge/ nexus_uav/_src/peers/app_container/ nexus_uav/_src/peers/ouster_udp/
+    uvx ty==1.5.0 check nexus_uav/_src/core/ nexus_uav/_src/scene/ingest.py nexus_uav/sdk.py nexus_uav/_src/cli/control.py nexus_uav/_src/peers/instance.py nexus_uav/_src/peers/pins.py nexus_uav/_src/peers/process.py nexus_uav/_src/peers/relay.py nexus_uav/_src/peers/companion/ nexus_uav/_src/peers/qemu_arm64/ nexus_uav/_src/peers/px4_sitl/native.py nexus_uav/_src/peers/serial_bridge/ nexus_uav/_src/peers/app_container/ nexus_uav/_src/peers/ouster_udp/
 
 # Run fast CPU unit and contract tests on CPU only.
 test-unit *args:

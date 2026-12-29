@@ -292,25 +292,32 @@ def test_bodystate_and_jointstate_leave_the_public_surface():
 def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
     """``nexus_uav.companion``, ``nexus_uav.serial_bridge``, and ``nexus_uav.px4`` export peers and test fakes while ``nexus_uav.sdk`` stays isolated."""
     import nexus_uav as nx
+    import nexus_uav.companion as companion_mod
     import nexus_uav.sdk as sdk
     import nexus_uav.serial_bridge as serial_bridge_mod
-    from nexus_uav.companion import Companion, CompanionFake
+    from nexus_uav.companion import Companion, CompanionFake, QemuArm64Fake, QemuArm64Peer
     from nexus_uav.px4 import Px4Fake
     from nexus_uav.serial_bridge import SerialBridge, SerialBridgeFake
 
     assert Companion.__module__ == "nexus_uav._src.peers.companion.runner"
     assert CompanionFake.__module__ == "nexus_uav._src.peers.companion.fake"
+    assert QemuArm64Peer.__module__ == "nexus_uav._src.peers.qemu_arm64.runner"
+    assert QemuArm64Fake.__module__ == "nexus_uav._src.peers.qemu_arm64.fake"
+    assert dir(companion_mod) == ["Companion", "CompanionFake", "QemuArm64Fake", "QemuArm64Peer"]
     assert SerialBridge.__module__ == "nexus_uav._src.peers.serial_bridge.runner"
     assert SerialBridgeFake.__module__ == "nexus_uav._src.peers.serial_bridge.fake"
     assert Px4Fake.__module__ == "nexus_uav._src.peers.px4_sitl.fake"
     assert dir(serial_bridge_mod) == ["SerialBridge", "SerialBridgeFake"]
     with pytest.raises(AttributeError, match="no attribute 'Missing'"):
         _ = serial_bridge_mod.Missing
-    assert not ({"Companion", "CompanionFake", "Px4Fake", "SerialBridge", "SerialBridgeFake"} & set(nx.__all__))
-    assert not ({"SerialBridge", "SerialBridgeFake"} & set(sdk.__all__))
-    assert sorted(re.findall(r"^::: nexus_uav\.companion\.(\w+)$", (_API_REFERENCE / "companion.md").read_text(), re.M)) == [
-        "Companion", "CompanionFake",
-    ]  # fmt: skip
+    assert not (
+        {"Companion", "CompanionFake", "QemuArm64Peer", "QemuArm64Fake", "Px4Fake", "SerialBridge", "SerialBridgeFake"}
+        & set(nx.__all__)
+    )
+    assert not ({"SerialBridge", "SerialBridgeFake", "QemuArm64Peer", "QemuArm64Fake"} & set(sdk.__all__))
+    assert sorted(
+        re.findall(r"^::: nexus_uav\.companion\.(\w+)$", (_API_REFERENCE / "companion.md").read_text(), re.M)
+    ) == ["Companion", "CompanionFake", "QemuArm64Fake", "QemuArm64Peer"]
     assert sorted(
         re.findall(r"^::: nexus_uav\.serial_bridge\.(\w+)$", (_API_REFERENCE / "serial_bridge.md").read_text(), re.M)
     ) == ["SerialBridge", "SerialBridgeFake"]
@@ -323,13 +330,21 @@ def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
     code = (
         "import json, sys, nexus_uav.sdk as sdk\n"
         "for n in sdk.__all__: getattr(sdk, n)\n"
-        "print('>', json.dumps([m for m in sys.modules if 'companion' in m or 'px4' in m or 'serial_bridge' in m]))\n"
+        "print('>', json.dumps([m for m in sys.modules if 'companion' in m or 'qemu_arm64' in m or 'px4' in m or 'serial_bridge' in m]))\n"
     )
     out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
     assert json.loads(next(ln[2:] for ln in out.stdout.splitlines() if ln.startswith("> "))) == []
 
-    no_mav = "import sys; sys.modules['pymavlink'] = None; from nexus_uav.companion import CompanionFake; print(CompanionFake.name)"
-    assert subprocess.run([sys.executable, "-c", no_mav], check=True, capture_output=True, text=True).stdout.strip() == "companion"  # fmt: skip
+    no_mav = (
+        "import sys\n"
+        "for m in ('pymavlink', 'docker', 'boto3', 'rerun', 'ovrtx', 'torch', 'warp_optix'): sys.modules[m] = None\n"
+        "from nexus_uav.companion import CompanionFake, QemuArm64Peer, QemuArm64Fake\n"
+        "print(CompanionFake.name, QemuArm64Peer.name, QemuArm64Fake.name)"
+    )
+    assert (
+        subprocess.run([sys.executable, "-c", no_mav], check=True, capture_output=True, text=True).stdout.strip()
+        == "companion qemu_arm64 qemu_arm64"
+    )
     no_mav_sb = (
         "import sys; sys.modules['pymavlink'] = None; "
         "from nexus_uav.serial_bridge import SerialBridge, SerialBridgeFake; "
