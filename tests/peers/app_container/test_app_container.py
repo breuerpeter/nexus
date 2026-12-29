@@ -1280,3 +1280,74 @@ def test_byte_identical_usdz_archives_in_different_dirs_preserve_distinct_author
     )
     assert peer_a._image_dir == (dir_a / "app").resolve()
     assert peer_b._image_dir == (dir_b / "app").resolve()
+
+
+def test_preset_supplied_app_container_image_anchors_consistently_to_cwd_with_or_without_layers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Preset-supplied relative ``image`` paths anchor to the working folder with or without stacked layers."""
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    work_cwd = tmp_path / "work"
+    (work_cwd / "app").mkdir(parents=True)
+    (work_cwd / "app" / "Dockerfile").write_text("FROM scratch\n")
+
+    vehicles_dir = tmp_path / "vehicles"
+    (vehicles_dir / "app").mkdir(parents=True)
+    (vehicles_dir / "app" / "Dockerfile").write_text("FROM scratch\n")
+    veh = sv.vehicle(vehicles_dir)
+    cal = tmp_path / "cal.usda"
+    cal.write_text('#usda 1.0\nover "vehicle"\n{\n    custom int cal = 1\n}\n')
+
+    seen_dirs: list[Path | None] = []
+
+    class _SpyAppContainer(AppContainerPeer):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            inst = super().from_usd(ctx, attrs)
+            seen_dirs.append(inst._image_dir)
+            return inst
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    (work_cwd / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  with_app:\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      app_container:\n"
+        '        kwargs: { image: "./app" }\n'
+    )
+    monkeypatch.chdir(work_cwd)
+    reg = sv.components(NexusAppContainerAPI=_SpyAppContainer, app_container=_SpyAppContainer)
+
+    # 1. Standalone unlayered local vehicle: preset image anchors to work_cwd/app, not vehicles_dir/app.
+    L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="with_app", runtime={"device": "cpu"}),
+        components=reg,
+        cache_dir=tmp_path / "cache",
+        run_dir=tmp_path / "run_plain",
+    ).close()
+    # 2. Same vehicle with an unrelated calibration layer: preset image still anchors to work_cwd/app.
+    L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, layers=[str(cal)], preset="with_app", runtime={"device": "cpu"}),
+        components=reg,
+        cache_dir=tmp_path / "cache",
+        run_dir=tmp_path / "run_layered",
+    ).close()
+
+    expected = (work_cwd / "app").resolve()
+    assert seen_dirs == [expected, expected]

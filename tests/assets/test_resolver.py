@@ -1464,6 +1464,27 @@ def test_stack_layers_isolates_per_source_search_paths_and_works_with_plain_usd_
     assert str(veh_shared.resolve()) in files
     assert str(layer_shared.resolve()) in files
 
+    # Even when cwd is vehicles_dir (containing a colliding shared.usda), the payload's bare @shared.usda@
+    # resolves to layers_dir/shared.usda across receipt dependencies, run_files(), open_stage(), and plain Usd.Stage.Open().
+    monkeypatch.chdir(vehicles_dir)
+    rl_from_veh_cwd = resolve(
+        LaunchConfig(vehicle="v", scene="flat", layers=["pod"], catalog=str(cat)),
+        cache_dir=tmp_path / "cache_veh_cwd",
+    )
+    assert rl_from_veh_cwd.vehicle_usd_path is not None
+    assert rl_from_veh_cwd.tested_config.vehicle_usd.dependencies["shared.usda"] == sha256_file(veh_shared)
+    assert rl_from_veh_cwd.tested_config.layers[0].dependencies["shared.usda"] == sha256_file(layer_shared)
+    plain_veh_cwd = Usd.Stage.Open(rl_from_veh_cwd.vehicle_usd_path, Usd.Stage.LoadAll)
+    assert plain_veh_cwd.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 10
+    assert plain_veh_cwd.GetPrimAtPath("/veh/Mount/Pod/PodPart").GetAttribute("src").Get() == 20
+    iso_veh_cwd = open_stage(rl_from_veh_cwd.vehicle_usd_path, cache_dir=tmp_path / "cache_veh_cwd")
+    assert iso_veh_cwd.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 10
+    assert iso_veh_cwd.GetPrimAtPath("/veh/Mount/Pod/PodPart").GetAttribute("src").Get() == 20
+    files_veh_cwd = run_files(rl_from_veh_cwd.vehicle_usd_path)
+    assert str(veh_shared.resolve()) in files_veh_cwd
+    assert str(layer_shared.resolve()) in files_veh_cwd
+    monkeypatch.chdir(other_cwd)
+
     rl_b = resolve(
         LaunchConfig(vehicle="v", scene="flat", layers=["pod"], catalog=str(cat)),
         cache_dir=tmp_path / "cache_b",

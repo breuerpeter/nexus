@@ -404,7 +404,9 @@ def rollout_open_loop(
     cfg["physics"]["contacts"] = bool(contacts)
     cfg["physics"]["spawn"] = {"pos": [0.0, 0.0, 1.0]}
     target_device = "cpu" if resolved.tested_config.runtime.device == "cpu" else "cuda:0"
-    stage_data = read_stage(vehicle_usd.stage_source())
+    stage_data = read_stage(vehicle_usd.stage_source(), cache_dir=resolved_cache)
+    vehicle_usd.stage = stage_data.stage
+    vehicle_usd.stage_data = stage_data
     unsupported = [
         f"{prim} ({schema})"
         for prim, schema, _ in stage_data.declarations

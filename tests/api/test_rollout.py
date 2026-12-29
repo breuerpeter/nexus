@@ -714,3 +714,83 @@ def test_rollout_open_loop_pathlike_layer_prefers_local_file_over_named_catalog_
     )
     np.testing.assert_array_equal(res_plural.rotor_speeds, res_singular.rotor_speeds)
     assert float(res_plural.rotor_speeds[0, -1, 0]) > float(res_base.rotor_speeds[0, -1, 0]) + 5.0
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_usdz_cache_dir_propagation_stays_inside_explicit_cache_with_readonly_home(tmp_path, monkeypatch) -> None:
+    """``read_stage``, ``rollout_open_loop``, and ``build_from_launch`` honor ``cache_dir`` and hash each ``.usdz`` once."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import zipfile
+    from pathlib import Path
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.usd import snapshot as snap_mod
+    from nexus_uav._src.usd.reader import read_stage
+
+    ro_home = tmp_path / "ro_home"
+    ro_xdg = tmp_path / "ro_xdg"
+    ro_home.mkdir()
+    ro_xdg.mkdir()
+    ro_home.chmod(0o555)
+    ro_xdg.chmod(0o555)
+    monkeypatch.setenv("HOME", str(ro_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(ro_xdg))
+    monkeypatch.delenv("NEXUS_ASSET_CACHE", raising=False)
+
+    try:
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        veh_usda = _quad_usd(src_dir, "quad.usda")
+        veh_usdz = src_dir / "quad.usdz"
+        with zipfile.ZipFile(veh_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(veh_usda, arcname="quad.usda")
+
+        scene_usdz = src_dir / "scene.usdz"
+        with zipfile.ZipFile(scene_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(Path(sv.SCENE), arcname="scene.usda")
+
+        no_origin_usdz = src_dir / "no_origin_scene.usdz"
+        with zipfile.ZipFile(no_origin_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "scene.usda",
+                '#usda 1.0\n(\n    defaultPrim = "World"\n    upAxis = "Z"\n    metersPerUnit = 1\n)\n'
+                'def Xform "World" {}\n',
+            )
+
+        explicit_cache = tmp_path / "writable_cache"
+        stage_data = read_stage(veh_usdz, cache_dir=explicit_cache)
+        assert stage_data.declarations
+
+        # Repeat snapshot_usdz() hashes the archive only once per call even when the snapshot exists.
+        hash_calls = 0
+        real_hash = snap_mod._sha256_file
+
+        def _count_hash(path: Path) -> str:
+            nonlocal hash_calls
+            hash_calls += 1
+            return real_hash(path)
+
+        monkeypatch.setattr(snap_mod, "_sha256_file", _count_hash)
+        snap = snap_mod.snapshot_usdz(veh_usdz, cache_dir=explicit_cache)
+        assert snap.parent == explicit_cache / "usdz_snapshots"
+        assert hash_calls == 1
+        monkeypatch.setattr(snap_mod, "_sha256_file", real_hash)
+
+        init = _state([[0, 0, 10]])
+        cmds = np.full((3, 4), 0.4, dtype=np.float32)
+        res = nx.rollout_open_loop(veh_usdz, init, cmds, scene=scene_usdz, device="cpu", cache_dir=explicit_cache)
+        assert res.position.shape == (1, 4, 3)
+
+        # Scene .usdz missing PhysicsScene triggers world.missing_origin() strictly within explicit_cache.
+        with pytest.raises(ValueError, match="PhysicsScene"):
+            build_from_launch(
+                LaunchConfig(vehicle=str(veh_usdz), scene=str(no_origin_usdz), runtime={"device": "cpu"}),
+                cache_dir=explicit_cache,
+                components=sv.components(),
+                run_dir=tmp_path / "run_no_origin",
+            )
+    finally:
+        ro_home.chmod(0o755)
+        ro_xdg.chmod(0o755)

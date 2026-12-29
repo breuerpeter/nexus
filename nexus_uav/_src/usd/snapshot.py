@@ -107,7 +107,7 @@ def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> P
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES.setdefault(str(dst), orig)
         return dst
-    if dst.is_file() and _sha256_file(dst) == digest:
+    if dst.is_file() and dst.stat().st_size == resolved.stat().st_size:
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES[str(dst)] = orig
         return dst
@@ -174,24 +174,45 @@ def resolve_local_usd_asset_parts(
     resolver = Ar.GetResolver()
     real = layer_real_path(layer)
     anchor = str(anchor_path) if anchor_path is not None else (real or getattr(layer, "identifier", ""))
+    raw_outer, raw_inner = (
+        Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
+    )
+    anchor_file: Path | None = None
+    if anchor_path is not None:
+        anchor_file = anchor_path.resolve()
+    elif real:
+        real_outer = Ar.SplitPackageRelativePathOuter(real)[0] if Ar.IsPackageRelativePath(real) else real
+        anchor_file = Path(real_outer).resolve()
+    anchor_dir = anchor_file.parent if anchor_file is not None else None
+    is_bare_relative = (
+        bool(raw_outer)
+        and not Path(raw_outer).is_absolute()
+        and not raw_outer.startswith(("./", "../", ".\\", "..\\"))
+        and raw_outer not in (".", "..")
+    )
+    if is_bare_relative:
+        if anchor_dir is not None:
+            local_cand = (anchor_dir / raw_outer).resolve()
+            if local_cand.is_file():
+                return local_cand, raw_inner
+        for ctx_item in resolver.GetCurrentContext().Get():
+            if isinstance(ctx_item, Ar.DefaultResolverContext):
+                for sp in ctx_item.GetSearchPath():
+                    if not sp:
+                        continue
+                    sp_cand = (Path(sp) / raw_outer).resolve()
+                    if sp_cand.is_file():
+                        return sp_cand, raw_inner
+
     anchored = resolver.CreateIdentifier(raw_ref, Ar.ResolvedPath(anchor)) if anchor else raw_ref
     resolved = str(resolver.Resolve(anchored))
     if not resolved:
-        if anchor_path is not None:
-            raw_outer, raw_inner = (
-                Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
-            )
-            fallback = _resolve_local_asset_ref(anchor_path.resolve().parent, raw_outer)
+        if anchor_dir is not None:
+            fallback = _resolve_local_asset_ref(anchor_dir, raw_outer)
             return (fallback, raw_inner) if fallback is not None else None
         abs_str = layer.ComputeAbsolutePath(raw_ref) if hasattr(layer, "ComputeAbsolutePath") else ""
         if abs_str:
             resolved = abs_str
-        elif real:
-            raw_outer, raw_inner = (
-                Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
-            )
-            fallback = _resolve_local_asset_ref(Path(real).resolve().parent, raw_outer)
-            return (fallback, raw_inner) if fallback is not None else None
         else:
             return None
     inner = ""

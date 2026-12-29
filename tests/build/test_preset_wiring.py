@@ -1992,3 +1992,79 @@ def test_shared_scope_ambiguous_serial_endpoint_is_rejected_and_unique_owner_get
         assert "autopilot" in seen_serial["companion"]
         assert seen_serial["xrce_agent"] == {}
         assert "Peers" in seen_serial["px4_sitl"]
+
+
+def test_preset_controller_populates_build_context_preset_kwargs_accurately(tmp_path, monkeypatch):
+    """Preset controllers receive ``BuildContext.preset_kwargs`` for preset-supplied values only, excluding USD overrides."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    seen_synth: list[tuple[frozenset[str], dict[str, object]]] = []
+    seen_existing: list[tuple[frozenset[str], dict[str, object]]] = []
+
+    class _SynthCtrl(sv.HostController):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_synth.append((ctx.preset_kwargs, dict(attrs)))
+            return cls()
+
+    class _ExistingCtrl(sv.HostController):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_existing.append((ctx.preset_kwargs, dict(attrs)))
+            return cls()
+
+    # 1. Pure physical vehicle with a synthesized preset controller supplying gain=2.5.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    phys_veh = str(_pure_physical_vehicle(proj))
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  synth:\n"
+        "    controllers:\n"
+        "      - name: synth_ctrl\n"
+        "        kwargs: { gain: 2.5 }\n"
+        "  override_existing:\n"
+        "    controllers:\n"
+        "      - name: NexusGimbalControllerAPI\n"
+        "        kwargs: { attitude_gain: 9.0, rate_limit: 4.5 }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(synth_ctrl=_SynthCtrl, NexusGimbalControllerAPI=_ExistingCtrl)
+    with nx.Sim(
+        phys_veh,
+        scene=sv.SCENE,
+        preset="synth",
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_synth_ctx",
+    ):
+        pass
+    assert seen_synth == [(frozenset({"gain"}), {"gain": 2.5})]
+
+    # 2. Existing USD controller authoring nexus:attitudeGain while preset adds rate_limit and attempts attitude_gain.
+    usd_dir = tmp_path / "with_usd_ctrl"
+    usd_dir.mkdir()
+    gimbal_scope = (
+        '    def Scope "GimbalCtrl" (\n'
+        '        prepend apiSchemas = ["NexusGimbalControllerAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        float nexus:attitudeGain = 3.0\n"
+        "    }\n"
+    )
+    veh_with_ctrl = sv.vehicle(usd_dir, root=gimbal_scope)
+    with nx.Sim(
+        veh_with_ctrl,
+        scene=sv.SCENE,
+        preset="override_existing",
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_existing_ctx",
+    ):
+        pass
+    assert len(seen_existing) == 1
+    preset_keys, attrs = seen_existing[0]
+    assert preset_keys == frozenset({"rate_limit"})
+    assert attrs["attitude_gain"] == pytest.approx(3.0)
+    assert attrs["rate_limit"] == pytest.approx(4.5)

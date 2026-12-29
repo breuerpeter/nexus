@@ -270,6 +270,7 @@ def replay(
             resolved.vehicle_usd_path,
             _replay.log_params(log, params),
             None,
+            cache_dir=sim.get("cache_dir"),
         )
         if not caller_layers:
             layer_kw: dict[str, Any] = {"layer": replay_layer}

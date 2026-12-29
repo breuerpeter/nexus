@@ -177,7 +177,10 @@ def assemble(
     data = (
         stage_data
         if stage_data is not None
-        else read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd_path)
+        else read_stage(
+            getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd_path,
+            cache_dir=cfg.get("cache_dir") or vehicle_usd.cfg.get("cache_dir"),
+        )
     )
     num_envs = int(getattr(physics, "num_envs", 1))
     model_ctx = (
@@ -563,7 +566,8 @@ def build_loop(
             else read_stage(
                 getattr(vehicle_usd, "stage_data", None)
                 or getattr(vehicle_usd, "stage", None)
-                or vehicle_usd.cfg["usd_path"]
+                or vehicle_usd.cfg["usd_path"],
+                cache_dir=vehicle_usd.cfg.get("cache_dir"),
             )
         )
         authored_controllers = sorted(

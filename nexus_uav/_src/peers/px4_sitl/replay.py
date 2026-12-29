@@ -301,7 +301,14 @@ def tree(pin: PeerPin) -> Path:
         ) from exc
 
 
-def layer(folder: Path, vehicle_file: str, params: Mapping[str, float], under: str | os.PathLike | None) -> str:
+def layer(
+    folder: Path,
+    vehicle_file: str,
+    params: Mapping[str, float],
+    under: str | os.PathLike | None,
+    *,
+    cache_dir: str | os.PathLike[str] | None = None,
+) -> str:
     """Write the replay's override layer in ``folder`` and return its path: the boot parameters on the
     vehicle's PX4 peer, and the agent peer on a scope of its own when the vehicle declares none. The caller's
     layer ``under`` goes below it by its absolute path, since a relative one would resolve against ``folder``.
@@ -318,7 +325,7 @@ def layer(folder: Path, vehicle_file: str, params: Mapping[str, float], under: s
             raise FileNotFoundError(f"override layer not found: {under}")
         under = under.resolve()
 
-    declared = {schema: prim for prim, schema, _ in read_declarations(vehicle_file)}
+    declared = {schema: prim for prim, schema, _ in read_declarations(vehicle_file, cache_dir=cache_dir)}
     if _PEER_SCHEMA not in declared:
         raise ValueError(f"{vehicle_file} declares no PX4 SITL peer, {_PEER_SCHEMA}, for the replay to fly")
     root, _, peer = declared[_PEER_SCHEMA].strip("/").partition("/")

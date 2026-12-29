@@ -41,7 +41,7 @@ def add_scene(builder: newton.ModelBuilder, cfg: dict) -> list[int]:
         xform=wp.transform((-sx, -sy, -sz), wp.quat_identity()),
     )
     if world.origin(builder) is None:
-        raise ValueError(world.missing_origin(path))
+        raise ValueError(world.missing_origin(path, cache_dir=cfg.get("cache_dir")))
     return list(range(before, builder.shape_count))
 
 

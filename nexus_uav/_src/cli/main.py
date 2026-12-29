@@ -300,12 +300,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ValueError as exc:
         run_parser.error(str(exc))
 
+    import yaml
+
     from nexus_uav._src.config.catalog import CatalogError
     from nexus_uav._src.core.errors import MissingExtraError, RunError
 
     try:
         _run(args)
-    except (RunError, MissingExtraError, CatalogError) as exc:
+    except (RunError, MissingExtraError, CatalogError, yaml.YAMLError) as exc:
         raise SystemExit(f"nexus: {exc}") from None
 
 

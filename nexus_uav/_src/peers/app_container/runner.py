@@ -263,8 +263,9 @@ class AppContainerPeer(ContainerPeer):
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> AppContainerPeer:
-        """Construct the peer from ``ctx`` and USD attributes, anchoring relative paths to the authoring file."""
-        return super().from_usd(ctx, {**attrs, "image_base_dir": _authoring_dir(ctx)})
+        """Construct the peer from ``ctx`` and USD attributes, anchoring relative paths consistently."""
+        base_dir = Path.cwd() if "image" in getattr(ctx, "preset_kwargs", ()) else _authoring_dir(ctx)
+        return super().from_usd(ctx, {**attrs, "image_base_dir": base_dir})
 
     def __init__(
         self,

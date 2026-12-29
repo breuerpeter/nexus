@@ -98,7 +98,10 @@ def build_sensors(
     opened = (
         build_ctx.stage
         if (build_ctx is not None and build_ctx.stage is not None)
-        else open_stage(stage if stage is not None else usd_path)
+        else open_stage(
+            stage if stage is not None else usd_path,
+            cache_dir=getattr(build_ctx, "cache_dir", None),
+        )
     )
     target_model = build_ctx.model if (build_ctx is not None and build_ctx.model is not None) else model
     world_count = max(int(getattr(target_model, "world_count", 1)), 1)

@@ -38,7 +38,7 @@ class VehicleUsd:
         )
 
     @staticmethod
-    def _ground_spawn(usd_path, att, *, stage: Any = None) -> tuple:
+    def _ground_spawn(usd_path, att, *, stage: Any = None, cache_dir: str | Path | None = None) -> tuple:
         """Support-height placement: place the base so the model's lowest point, its USD bounds
         rotated into the start attitude, touches the ground plane. This is the conventional
         floating-base placement, a bounds-based snap to ground, for any vehicle USD. Replaces the old
@@ -47,7 +47,7 @@ class VehicleUsd:
         from pxr import Gf, Usd, UsdGeom
 
         try:
-            opened = stage if stage is not None else open_stage(usd_path)
+            opened = stage if stage is not None else open_stage(usd_path, cache_dir=cache_dir)
             root = opened.GetDefaultPrim() or opened.GetPseudoRoot()
             cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render"])
             rng = cache.ComputeWorldBound(root).ComputeAlignedRange()
@@ -78,7 +78,9 @@ class VehicleUsd:
                 raise FileNotFoundError(f"USD asset not found: {usd_path}")
         # FRD body → Newton Z-up world: rotors up plus the FRD sensor frame. See the class docstring.
         att = self.cfg.get("spawn_att", wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi))
-        pos = self.cfg.get("spawn_pos") or self._ground_spawn(usd_path, att, stage=self.stage)
+        pos = self.cfg.get("spawn_pos") or self._ground_spawn(
+            usd_path, att, stage=self.stage, cache_dir=self.cfg.get("cache_dir")
+        )
         return pos, att
 
     def build(self, builder: newton.ModelBuilder) -> None:

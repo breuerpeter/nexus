@@ -155,13 +155,13 @@ def open_stage(source: str | Path | StageData | Any, *, cache_dir: str | Path | 
     return source
 
 
-def read_stage(source: str | Path | StageData | Any) -> StageData:
+def read_stage(source: str | Path | StageData | Any, *, cache_dir: str | Path | None = None) -> StageData:
     """Traverse a stage once to collect declarations, ``nexus:inputs:*``, and ``nexus:serial:*``."""
     if isinstance(source, StageData):
         return source
     from pxr import Usd
 
-    stage = open_stage(source)
+    stage = open_stage(source, cache_dir=cache_dir)
     registry = Usd.SchemaRegistry()
     retired = _retired()
     open_serial = _open_serial_schemas()
@@ -221,7 +221,11 @@ def read_stage(source: str | Path | StageData | Any) -> StageData:
     )
 
 
-def read_declarations(source: str | Path | StageData | Any) -> list[tuple[str, str, dict]]:
+def read_declarations(
+    source: str | Path | StageData | Any,
+    *,
+    cache_dir: str | Path | None = None,
+) -> list[tuple[str, str, dict]]:
     """One `(prim path, schema, keyword arguments)` per applied nexus schema on the stage's active prims.
 
     Each attribute the schema defines becomes the keyword of the same name in snake case. A relationship it
@@ -235,10 +239,14 @@ def read_declarations(source: str | Path | StageData | Any) -> list[tuple[str, s
             of a schema that no plugin defines, of a family a plugin defines or has retired; the message
             names the prim, the version and the nexus version reading it.
     """
-    return list(read_stage(source).declarations)
+    return list(read_stage(source, cache_dir=cache_dir).declarations)
 
 
-def read_connections(source: str | Path | StageData | Any) -> dict[str, dict[str, list[str]]]:
+def read_connections(
+    source: str | Path | StageData | Any,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, list[str]]]:
     """Each connection the stage's active prims author, by prim: the signal a relationship `nexus:inputs:<signal>`
     names, and the paths of the prims it targets, whose components write that signal, in the authored order. A
     component's input takes one writer, and the builder fails a second; a peer's input takes each writer the
@@ -247,11 +255,15 @@ def read_connections(source: str | Path | StageData | Any) -> dict[str, dict[str
     The reader of :func:`read_declarations` fails a relationship no applied schema declares, so each
     connection here is one a schema declares.
     """
-    data = read_stage(source)
+    data = read_stage(source, cache_dir=cache_dir)
     return {prim: {sig: list(targets) for sig, targets in rels.items()} for prim, rels in data.connections.items()}
 
 
-def read_serial_lines(source: str | Path | StageData | Any) -> dict[str, dict[str, str]]:
+def read_serial_lines(
+    source: str | Path | StageData | Any,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, str]]:
     """Each serial line the stage's active prims author, by prim: the line a relationship `nexus:serial:<line>`
     names, and the path of the prim it targets, the peer at the line's other end.
 
@@ -261,7 +273,7 @@ def read_serial_lines(source: str | Path | StageData | Any) -> dict[str, dict[st
     Raises:
         ValueError: A line targets more than one prim; the message names the prim and the line.
     """
-    data = read_stage(source)
+    data = read_stage(source, cache_dir=cache_dir)
     found: dict[str, dict[str, str]] = {}
     for prim_path, rels in data.serial_targets.items():
         for line, targets in rels.items():

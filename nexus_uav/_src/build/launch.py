@@ -111,7 +111,10 @@ def resolve_vehicle_usd(
     rt = resolved.tested_config.runtime
     picked = "cpu" if rt.device == "cpu" or not wp.is_cuda_available() else "cuda"
     resolved.tested_config.runtime = rt.model_copy(update={"device": picked})
-    vehicle_usd = VehicleUsd({"usd_path": resolved.vehicle_usd_path})
+    vehicle_cfg: dict[str, Any] = {"usd_path": resolved.vehicle_usd_path}
+    if cache_dir is not None:
+        vehicle_cfg["cache_dir"] = str(pathlib.Path(cache_dir))
+    vehicle_usd = VehicleUsd(vehicle_cfg)
     return vehicle_usd, resolved
 
 
@@ -162,6 +165,8 @@ def resolve_scenario(
     vehicle_usd, resolved = resolve_vehicle_usd(launch, catalog, cache_dir=cache_dir)
     cfg = _scenario_from_receipt(resolved.tested_config.runtime)
     _thread_scene(cfg, resolved)
+    if cache_dir is not None:
+        cfg["cache_dir"] = str(pathlib.Path(cache_dir))
     return vehicle_usd, resolved, cfg
 
 
@@ -254,8 +259,9 @@ def build_from_launch(
         specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
         all_declared = _upgrade_peer_aliases(all_declared, registry, schema_peers)
         added_preset_controllers: list[ComponentSpec] = []
+        controller_preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
         if preset_spec is not None and preset_spec.controllers:
-            specs, added_preset_controllers = _resolve_preset_controllers(
+            specs, added_preset_controllers, controller_preset_kwarg_keys = _resolve_preset_controllers(
                 preset_name, preset_spec, stage, registry, specs
             )
         preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
@@ -550,6 +556,7 @@ def build_from_launch(
                             spec.prim,
                             seed=seedtree.seed_for(spec.prim),
                             inputs=connections.get(spec.prim, {}),
+                            preset_kwargs=controller_preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                         ),
                     )
                     for spec in role_specs
@@ -730,10 +737,14 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
 
     registry = components if components is not None else Registry()
     usd = vehicle_usd.cfg["usd_path"]
+    cfg_cache = cfg.get("cache_dir") or vehicle_usd.cfg.get("cache_dir")
     data = (
         stage_data
         if stage_data is not None
-        else read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd)
+        else read_stage(
+            getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd,
+            cache_dir=cfg_cache,
+        )
     )
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
@@ -743,7 +754,7 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
         stage=data.stage,
         run_instance=0,
         run_dir=run_folder(),
-        cache_dir=default_cache(),
+        cache_dir=pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache(),
         clean=False,
         files=tuple(run_files(usd, cfg.get("scene_usd_path"))),
         vehicle_file=usd,
@@ -780,12 +791,21 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
 
     registry = components if components is not None else Registry()
     usd = vehicle_usd.cfg["usd_path"]
-    data = read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd)
+    cfg_cache = cfg.get("cache_dir") or vehicle_usd.cfg.get("cache_dir")
+    data = read_stage(
+        getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd,
+        cache_dir=cfg_cache,
+    )
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
         return [], {}, []
     ctx = BuildContext(
-        stage=data.stage, model=physics.model, run_instance=0, vehicle_file=usd, device=_effective_device(cfg)
+        stage=data.stage,
+        model=physics.model,
+        run_instance=0,
+        cache_dir=pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache(),
+        vehicle_file=usd,
+        device=_effective_device(cfg),
     )
     sensors = build_sensors(specs, build_ctx=ctx, seedtree=SeedTree(cfg.get("seed", 42)))
     needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data)
@@ -887,12 +907,13 @@ def _resolve_preset_controllers(
     stage: Any,
     registry: Registry,
     existing_specs: list[ComponentSpec],
-) -> tuple[list[ComponentSpec], list[ComponentSpec]]:
-    """Resolve ``preset_spec.controllers`` into existing spec updates and synthesized controller specs."""
+) -> tuple[list[ComponentSpec], list[ComponentSpec], dict[tuple[str, str], frozenset[str]]]:
+    """Resolve ``preset_spec.controllers`` into existing spec updates, synthesized specs, and preset kwarg keys."""
     default = stage.GetDefaultPrim()
     root = str(default.GetPath()) if (default and default.IsValid()) else ""
     updated = list(existing_specs)
     added: list[ComponentSpec] = []
+    preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
     resolved_entries: list[tuple[int, Any, type]] = []
     class_counts: dict[type, int] = {}
     for idx, ctrl in enumerate(preset_spec.controllers):
@@ -934,16 +955,23 @@ def _resolve_preset_controllers(
                 existing = updated[matched_idx]
                 authored = authored_keywords(stage, existing.prim)
                 merged_kwargs = dict(existing.kwargs)
+                applied_keys: set[str] = set()
                 for k, v in ctrl.kwargs.items():
                     if k not in authored:
                         merged_kwargs[k] = v
+                        applied_keys.add(k)
                 updated[matched_idx] = ComponentSpec(
                     existing.prim, existing.schema, existing.cls, merged_kwargs, existing.role
                 )
+                if applied_keys:
+                    key = (existing.prim, existing.schema)
+                    preset_kwarg_keys[key] = preset_kwarg_keys.get(key, frozenset()) | frozenset(applied_keys)
             continue
         prim = f"{root}/PresetController_{idx}" if root else f"/PresetController_{idx}"
         added.append(ComponentSpec(prim, ctrl.name, cls, dict(ctrl.kwargs), "controller"))
-    return updated, added
+        if ctrl.kwargs:
+            preset_kwarg_keys[(prim, ctrl.name)] = frozenset(ctrl.kwargs)
+    return updated, added, preset_kwarg_keys
 
 
 def _resolve_preset_peer_key(
