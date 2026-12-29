@@ -217,7 +217,7 @@ jobs:
     needs: scope
     if: ${{ needs.scope.outputs.cpu_sitl == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -255,6 +255,7 @@ jobs:
           key: px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-${{ steps.px4-key.outputs.pin }}
           restore-keys: |
             px4-sitl-cpu-${{ steps.px4-key.outputs.logic }}-
+          save-always: true
       - name: Prepare PX4 SITL image and tree
         run: |
           bash scripts/ci/px4_image_cache.sh load
