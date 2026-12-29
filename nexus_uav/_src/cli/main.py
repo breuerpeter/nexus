@@ -305,10 +305,18 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     from nexus_uav._src.config.catalog import CatalogError
     from nexus_uav._src.core.errors import MissingExtraError, RunError
+    from nexus_uav._src.usd.snapshot import UsdAssetResolutionError
 
     try:
         _run(args)
-    except (RunError, MissingExtraError, CatalogError, yaml.YAMLError, ValidationError) as exc:
+    except (
+        RunError,
+        MissingExtraError,
+        CatalogError,
+        UsdAssetResolutionError,
+        yaml.YAMLError,
+        ValidationError,
+    ) as exc:
         raise SystemExit(f"nexus: {exc}") from None
 
 

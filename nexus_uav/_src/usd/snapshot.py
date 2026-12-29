@@ -36,9 +36,13 @@ _USDZ_LOCK = threading.Lock()
 _USDZ_SNAPSHOT_SOURCES: dict[str, str] = {}
 _CLONE_FS = 0x00000200
 _SEARCH_PATH_LOCK = threading.Lock()
-_RECORDED_DEFAULT_SEARCH_PATHS: tuple[Path, ...] = ()
+_RECORDED_DEFAULT_SEARCH_PATHS: tuple[Path, ...] | None = None
 _SET_DEFAULT_SEARCH_PATH_HOOKED = False
 _EMPTY_RESOLVE_DIR: Path | None = None
+
+
+class UsdAssetResolutionError(RuntimeError):
+    """Local USD asset resolution couldn't isolate an ambiguous working-directory lookup."""
 
 
 def _empty_resolve_dir() -> Path:
@@ -109,13 +113,16 @@ def _detach_and_chdir_thread(target_dir: str) -> bool:
     return False
 
 
-def _resolve_in_isolated_cwd(raw_ref: str) -> str:
-    """Resolve *raw_ref* inside a worker thread holding a separate cwd from the host process."""
+def _resolve_in_isolated_cwd(raw_ref: str) -> str | None:
+    """Resolve *raw_ref* inside a worker thread holding a separate cwd from the host process.
+
+    Returns ``None`` when thread-isolated cwd switching isn't available on this host or container policy.
+    """
     from pxr import Ar
 
     current_ctx = Ar.GetResolver().GetCurrentContext()
     empty_dir = str(_empty_resolve_dir())
-    resolved_out: list[str] = [""]
+    resolved_out: list[str | None] = [None]
 
     def _worker() -> None:
         if not _detach_and_chdir_thread(empty_dir):
@@ -329,10 +336,11 @@ def resolve_local_usd_asset_parts(
                             return sp_cand, raw_inner
             with _SEARCH_PATH_LOCK:
                 recorded_search_paths = _RECORDED_DEFAULT_SEARCH_PATHS
-            for sp_dir in recorded_search_paths:
-                sp_cand = (sp_dir / raw_outer).resolve()
-                if sp_cand.is_file():
-                    return sp_cand, raw_inner
+            if recorded_search_paths is not None:
+                for sp_dir in recorded_search_paths:
+                    sp_cand = (sp_dir / raw_outer).resolve()
+                    if sp_cand.is_file():
+                        return sp_cand, raw_inner
             for sp in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep):
                 if not sp:
                     continue
@@ -341,7 +349,19 @@ def resolve_local_usd_asset_parts(
                     return sp_cand, raw_inner
             # Fall back to configured Ar resolver search paths without ever mutating the host process cwd.
             cwd_cand = (Path.cwd() / raw_outer).resolve()
-            ar_resolved = _resolve_in_isolated_cwd(raw_ref) if cwd_cand.is_file() else str(resolver.Resolve(raw_ref))
+            if cwd_cand.is_file():
+                if recorded_search_paths is not None:
+                    return None
+                ar_resolved = _resolve_in_isolated_cwd(raw_ref)
+                if ar_resolved is None:
+                    raise UsdAssetResolutionError(
+                        f"can't safely resolve bare USD asset {raw_ref!r} while {cwd_cand} exists in the working "
+                        "directory and thread-isolated cwd resolution isn't available; set "
+                        "PXR_AR_DEFAULT_SEARCH_PATH, call Ar.DefaultResolver.SetDefaultSearchPath(...), or run "
+                        "from a working directory without that colliding file"
+                    )
+            else:
+                ar_resolved = str(resolver.Resolve(raw_ref))
             if ar_resolved:
                 ar_outer, ar_inner = (
                     Ar.SplitPackageRelativePathOuter(ar_resolved)
@@ -544,11 +564,27 @@ def _iter_asset_strings(value: Any, asset_path_cls: type, asset_array_cls: type,
     return []
 
 
+def _context_search_paths(ctx: Any) -> tuple[str, ...]:
+    """Return normalized search paths carried by *ctx*'s ``Ar.DefaultResolverContext`` items."""
+    from pxr import Ar
+
+    out: list[str] = []
+    for item in ctx.Get():
+        if isinstance(item, Ar.DefaultResolverContext):
+            for sp in item.GetSearchPath():
+                if sp:
+                    norm = str(Path(sp).resolve())
+                    if norm not in out:
+                        out.append(norm)
+    return tuple(out)
+
+
 def materialize_self_contained_source(
     src_path: str | Path,
     *,
     out_dir: Path,
     cache_dir: str | Path | None = None,
+    shared_memo: dict[tuple[Path, tuple[str, ...]], tuple[Path, bool]] | None = None,
 ) -> Path:
     """Prepare one local USD source asset so plain file-based consumers resolve every arc under its own context.
 
@@ -556,6 +592,9 @@ def materialize_self_contained_source(
     stages. Rewriting local ``.usd``/``.usda``/``.usdc`` files under *out_dir* happens only when a layer or
     its transitive dependencies rely on search-path resolution or target a ``.usdz`` archive, anchoring every
     resolved arc strictly against *src_path*'s own ``Ar.ResolverContext`` with zero cross-source pooling.
+    Passing a shared *out_dir* and *shared_memo* across stacked layers preserves the same rewritten target
+    path whenever two layers resolve the same dependency with matching content, so reference and payload
+    list-op deletions match cleanly across layers.
     """
     resolved_src = Path(src_path).resolve()
     if resolved_src.suffix.lower() == ".usdz":
@@ -566,19 +605,19 @@ def materialize_self_contained_source(
     from pxr import Ar, Sdf
 
     src_ctx = resolver_context_for_asset(resolved_src)
-    memo: dict[Path, tuple[Path, bool]] = {}
+    search_paths = _context_search_paths(src_ctx)
+    memo: dict[tuple[Path, tuple[str, ...]], tuple[Path, bool]] = {} if shared_memo is None else shared_memo
     visiting: set[Path] = set()
-    written_count = 0
 
     def _prepare(layer_path: Path) -> tuple[Path, bool]:
-        nonlocal written_count
-        if layer_path in memo:
-            return memo[layer_path]
+        memo_key = (layer_path, search_paths)
+        if memo_key in memo:
+            return memo[memo_key]
         if layer_path in visiting:
             return layer_path, False
         anon = Sdf.Layer.OpenAsAnonymous(str(layer_path))
         if anon is None:
-            memo[layer_path] = (layer_path, False)
+            memo[memo_key] = (layer_path, False)
             return layer_path, False
 
         visiting.add(layer_path)
@@ -643,7 +682,7 @@ def materialize_self_contained_source(
                     needs_rewrite = True
 
             if not needs_rewrite:
-                memo[layer_path] = (layer_path, False)
+                memo[memo_key] = (layer_path, False)
                 return layer_path, False
 
             anchored_unresolved: dict[str, str] = {}
@@ -762,11 +801,28 @@ def materialize_self_contained_source(
             if custom_changed:
                 anon.customLayerData = custom
 
+            exported_bytes = anon.ExportToString().encode("utf-8")
+            content_sha = hashlib.sha256(exported_bytes).hexdigest()
+            safe_stem = layer_path.stem[:100]
             out_dir.mkdir(parents=True, exist_ok=True)
-            rewritten_path = (out_dir / f"{written_count}_{layer_path.stem}.usda").resolve()
-            written_count += 1
-            anon.Export(str(rewritten_path))
-            memo[layer_path] = (rewritten_path, True)
+            rewritten_path = (out_dir / f"{content_sha[:16]}_{safe_stem}.usda").resolve()
+            if not rewritten_path.is_file() or _sha256_file(rewritten_path) != content_sha:
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        dir=out_dir,
+                        prefix=f".{content_sha[:12]}-",
+                        suffix=".usda",
+                        delete=False,
+                    ) as tmp_file:
+                        tmp_path = Path(tmp_file.name)
+                        tmp_file.write(exported_bytes)
+                    os.replace(tmp_path, rewritten_path)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None and tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+            memo[memo_key] = (rewritten_path, True)
             return rewritten_path, True
         finally:
             visiting.discard(layer_path)

@@ -449,16 +449,14 @@ def build_from_launch(
             else:
                 checked_list = []
                 for cls in impls:
-                    is_preset_pin = getattr(pin, "source", "").startswith("preset ")
                     if not callable(getattr(cls, "check_pin", None)):
-                        err_cls: type[ValueError] = CatalogValueError if is_preset_pin else ValueError
-                        raise err_cls(
+                        raise CatalogValueError(
                             f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
                         )
                     try:
                         checked = cls.check_pin(pin)
                     except ValueError as exc:
-                        if is_preset_pin and not isinstance(exc, CatalogValueError):
+                        if not isinstance(exc, CatalogValueError):
                             raise CatalogValueError(str(exc)) from exc
                         raise
                     peer_pins_by_cls[cls] = checked

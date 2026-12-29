@@ -326,3 +326,16 @@ def test_plugin_peer_alias_collision_between_peer_name_and_schema_fails_loudly(i
     install_package("beta_px4", catalog=None, peers={"NexusPx4SitlAPI": "json:JSONEncoder"})
     with pytest.raises(ValueError, match=r"peer 'px4_sitl'.*alpha_px4.*beta_px4"):
         merged_registry_entries()
+
+
+def test_plugin_peer_alias_collision_across_components_and_peers_fails_loudly(install_package):
+    """Conflicting canonical peer ownership across ``components`` and ``peers`` fails with ``PluginError``."""
+    from nexus_uav._src.core.errors import PluginError
+    from nexus_uav._src.core.plugins import check_plugin_peer_aliases
+
+    install_package("alpha_comp_px4", catalog=None, components={"NexusPx4SitlAPI": "json:JSONDecoder"})
+    install_package("beta_peer_px4", catalog=None, peers={"px4_sitl": "json:JSONEncoder"})
+    with pytest.raises(PluginError, match=r"peer 'px4_sitl'.*alpha_comp_px4.*beta_peer_px4"):
+        merged_registry_entries()
+    with pytest.raises(PluginError, match=r"peer 'px4_sitl'.*alpha_comp_px4.*beta_peer_px4"):
+        check_plugin_peer_aliases({"NexusPx4SitlAPI": ("px4_sitl", "NexusPx4SitlAPI")})

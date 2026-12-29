@@ -2197,11 +2197,19 @@ def test_open_isolated_stage_retains_unselected_variant_and_unloaded_payload_lay
 def test_missing_bare_vehicle_ref_stays_isolated_from_scene_context(tmp_path, monkeypatch):
     """A missing bare ref in a standalone vehicle doesn't resolve against a scene's matching file when referenced there."""
     pytest.importorskip("pxr")
-    from pxr import Usd
+    from pxr import Ar, Usd
 
     from nexus_uav._src.assets.resolver import stage_hash
     from nexus_uav._src.config import LaunchConfig, load_catalog, resolve
 
+    Ar.DefaultResolver.SetDefaultSearchPath([])
+    try:
+        _run_missing_bare_vehicle_ref_check(tmp_path, monkeypatch, Usd, stage_hash, LaunchConfig, load_catalog, resolve)
+    finally:
+        Ar.DefaultResolver.SetDefaultSearchPath([])
+
+
+def _run_missing_bare_vehicle_ref_check(tmp_path, monkeypatch, Usd, stage_hash, LaunchConfig, load_catalog, resolve):
     def _make_project(base):
         veh_dir = base / "vehicles"
         veh_parts = veh_dir / "parts"
@@ -2346,10 +2354,10 @@ def test_pxr_ar_default_search_path_resolves_bare_refs_while_blocking_cwd(tmp_pa
         Ar.DefaultResolver.SetDefaultSearchPath([str(search_dir)])
         try:
             rl_api = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache_api")
-            # Also cover the pre-hook fallback path (clear recorded list while Ar keeps search_dir configured).
+            # Also cover the pre-hook fallback path (clear recorded state while Ar keeps search_dir configured).
             with snapshot_mod._SEARCH_PATH_LOCK:
                 saved_recorded = snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS
-                snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = ()
+                snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = None
             try:
                 rl_unhooked = resolve(
                     LaunchConfig(vehicle="v", scene="s", catalog=str(cat)),
@@ -2376,3 +2384,111 @@ def test_pxr_ar_default_search_path_resolves_bare_refs_while_blocking_cwd(tmp_pa
     assert sha256_file(search_shared) in rl_unhooked.tested_config.vehicle_usd.dependencies.values()
     stage_unhooked = Usd.Stage.Open(str(rl_unhooked.vehicle_usd_path), Usd.Stage.LoadAll)
     assert stage_unhooked.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 77
+
+
+def test_denied_thread_cwd_isolation_raises_asset_error_on_colliding_cwd(tmp_path, monkeypatch):
+    """When thread-isolated cwd switching fails and cwd collides with a bare ref, raise ``AssetError``."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.assets.resolver import collect_local_usd_dependencies, materialize_standalone_asset
+    from nexus_uav._src.core.errors import AssetError
+    from nexus_uav._src.usd import snapshot as snapshot_mod
+
+    cwd_dir = tmp_path / "cwd_dir"
+    veh_dir = tmp_path / "vehicles"
+    cwd_dir.mkdir()
+    veh_dir.mkdir()
+    (cwd_dir / "shared.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S"\n{\n    custom int src = 99\n}\n'
+    )
+    veh = veh_dir / "root.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "Part" (\n        prepend references = @shared.usda@\n    ) {}\n'
+        "}\n"
+    )
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.delenv("PXR_AR_DEFAULT_SEARCH_PATH", raising=False)
+    monkeypatch.setattr(snapshot_mod, "_detach_and_chdir_thread", lambda _target: False)
+    with snapshot_mod._SEARCH_PATH_LOCK:
+        saved_recorded = snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS
+        snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = None
+    try:
+        with pytest.raises(AssetError, match=r"shared\.usda"):
+            collect_local_usd_dependencies(veh)
+        with pytest.raises(AssetError, match=r"shared\.usda"):
+            materialize_standalone_asset(veh, sha256_file(veh), cache_dir=tmp_path / "cache")
+    finally:
+        with snapshot_mod._SEARCH_PATH_LOCK:
+            snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = saved_recorded
+
+
+def test_stack_layers_preserves_shared_reference_and_payload_deletion_across_layers(tmp_path):
+    """Stronger overlay ``delete references`` and ``delete payloads`` remove rewritten local ``.usdz`` pods cleanly."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+    from nexus_uav._src.usd.reader import open_stage
+
+    proj = tmp_path / "proj"
+    other_dir = tmp_path / "overlays"
+    proj.mkdir()
+    other_dir.mkdir()
+
+    mesh_usdz = proj / "mesh.usdz"
+    with zipfile.ZipFile(mesh_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(
+            "mesh.usda",
+            '#usda 1.0\n(\n    defaultPrim = "Mesh"\n)\ndef Xform "Mesh"\n{\n    custom int mesh_ok = 1\n}\n',
+        )
+
+    pod = proj / "pod.usda"
+    pod.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\n'
+        'def Xform "Pod"\n{\n'
+        "    custom int pod_active = 1\n"
+        '    def Scope "PodDevice" {}\n'
+        '    def Xform "Body" (\n        prepend references = @./mesh.usdz@\n    ) {}\n'
+        "}\n"
+    )
+    veh = proj / "vehicle.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "RefSlot" (\n        prepend references = @./pod.usda@\n    ) {}\n'
+        '    def Xform "PayloadSlot" (\n        prepend payload = @./pod.usda@\n    ) {}\n'
+        "}\n"
+    )
+    same_dir_overlay = proj / "remove_pod.usda"
+    same_dir_overlay.write_text(
+        '#usda 1.0\nover "veh"\n{\n'
+        '    over "RefSlot" (\n        delete references = @./pod.usda@\n    ) {}\n'
+        '    over "PayloadSlot" (\n        delete payload = @./pod.usda@\n    ) {}\n'
+        "}\n"
+    )
+    other_dir_overlay = other_dir / "remove_pod_external.usda"
+    other_dir_overlay.write_text(
+        '#usda 1.0\nover "veh"\n{\n'
+        '    over "RefSlot" (\n        delete references = @../proj/pod.usda@\n    ) {}\n'
+        '    over "PayloadSlot" (\n        delete payload = @../proj/pod.usda@\n    ) {}\n'
+        "}\n"
+    )
+
+    for idx, overlay in enumerate((same_dir_overlay, other_dir_overlay)):
+        cache = tmp_path / f"cache_{idx}"
+        composed = stack_layers(
+            [StageLayer(path=overlay, sha256=sha256_file(overlay))],
+            veh,
+            sha256_file(veh),
+            cache_dir=cache,
+        )
+        for stage in (Usd.Stage.Open(str(composed), Usd.Stage.LoadAll), open_stage(composed, cache_dir=cache)):
+            for slot_path in ("/veh/RefSlot", "/veh/PayloadSlot"):
+                slot = stage.GetPrimAtPath(slot_path)
+                assert slot.IsValid()
+                assert not slot.HasAttribute("pod_active"), f"{slot_path} retained pod_active via {overlay.name}"
+                assert not stage.GetPrimAtPath(f"{slot_path}/PodDevice").IsValid()
+                assert not stage.GetPrimAtPath(f"{slot_path}/Body").IsValid()

@@ -40,6 +40,7 @@ from nexus_uav._src.usd.snapshot import (
     ANCHORED_REFS_KEY,
     SOURCE_PATH_KEY,
     USD_LAYER_EXTENSIONS,
+    UsdAssetResolutionError,
     clone_anonymous_layer_stack,
     layer_real_path,
     materialize_self_contained_source,
@@ -669,7 +670,10 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
                 _walk(dep_path)
 
     with Ar.ResolverContextBinder(resolver_context_for_asset(root_path)):
-        _walk(root_path)
+        try:
+            _walk(root_path)
+        except UsdAssetResolutionError as exc:
+            raise AssetError(str(exc)) from exc
     return deps
 
 
@@ -775,7 +779,10 @@ def materialize_standalone_asset(
     key = hashlib.sha256(f"{asset_sha}|{asset_resolved}|{asset_deps}".encode()).hexdigest()
     resolved_cache = Path(cache_dir or default_cache()).expanduser().resolve()
     out_dir = resolved_cache / "materialized" / key
-    return materialize_self_contained_source(asset_resolved, out_dir=out_dir, cache_dir=resolved_cache)
+    try:
+        return materialize_self_contained_source(asset_resolved, out_dir=out_dir, cache_dir=resolved_cache)
+    except UsdAssetResolutionError as exc:
+        raise AssetError(str(exc)) from exc
 
 
 def _write_mount_layer(
@@ -850,21 +857,29 @@ def stack_layers(
     out = out_dir / f"{asset_resolved.stem}.usda"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Materialize each source independently under its own Ar.ResolverContext so bare search-path refs
-    # never shadow across sources and file-based consumers (such as ovstage) open self-contained paths.
-    prepared_asset = materialize_self_contained_source(
-        asset_resolved,
-        out_dir=out_dir / "src_base",
-        cache_dir=resolved_cache,
-    )
-    prepared_items = [
-        materialize_self_contained_source(
-            item.path,
-            out_dir=out_dir / f"src_{idx}",
+    # Materialize each source under its own Ar.ResolverContext while sharing one content-addressed dependency
+    # directory and memo so shared reference/payload targets keep one path across stacked layers without
+    # cross-source search-path shadowing.
+    deps_dir = out_dir / "deps"
+    shared_memo: dict[tuple[Path, tuple[str, ...]], tuple[Path, bool]] = {}
+    try:
+        prepared_asset = materialize_self_contained_source(
+            asset_resolved,
+            out_dir=deps_dir,
             cache_dir=resolved_cache,
+            shared_memo=shared_memo,
         )
-        for idx, item in enumerate(resolved_items)
-    ]
+        prepared_items = [
+            materialize_self_contained_source(
+                item.path,
+                out_dir=deps_dir,
+                cache_dir=resolved_cache,
+                shared_memo=shared_memo,
+            )
+            for item in resolved_items
+        ]
+    except UsdAssetResolutionError as exc:
+        raise AssetError(str(exc)) from exc
 
     source = Sdf.Layer.OpenAsAnonymous(str(prepared_asset))
     if source is None:

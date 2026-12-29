@@ -382,19 +382,28 @@ def canonical_peer_name(
 
 def check_plugin_peer_aliases(schema_peers: Mapping[str, tuple[str, str]]) -> None:
     """Reject two installed plugins registering conflicting aliases for the same canonical peer."""
+    plugins = discover_plugins()
     aliases = {schema: peer_name for schema, (peer_name, _) in schema_peers.items()}
-    canonical_owners: dict[str, tuple[str, str]] = {}
-    for loaded in discover_plugins():
+    known_peer_keys = (
+        set(aliases)
+        | set(aliases.values())
+        | {key for plugin in (BUNDLED_PLUGIN, *(lp.plugin for lp in plugins)) for key in plugin.peers}
+    )
+    canonical_owners: dict[str, tuple[str, str, str]] = {}
+    for loaded in plugins:
         plugin = loaded.plugin
-        for key in plugin.peers:
-            canonical = aliases.get(key, key)
-            prev = canonical_owners.get(canonical)
-            if prev is not None and prev[0] != plugin.name:
-                raise PluginError(
-                    f"peer {canonical!r} is defined by two installed plugins, "
-                    f"{prev[0]} ({prev[1]!r}) and {plugin.name} ({key!r})"
-                )
-            canonical_owners[canonical] = (plugin.name, key)
+        for namespace, entries in (("component", plugin.components), ("peer", plugin.peers)):
+            for key in entries:
+                if namespace != "peer" and key not in known_peer_keys:
+                    continue
+                canonical = aliases.get(key, key)
+                prev = canonical_owners.get(canonical)
+                if prev is not None and prev[0] != plugin.name:
+                    raise PluginError(
+                        f"peer {canonical!r} is defined by two installed plugins, "
+                        f"{prev[0]} ({prev[1]} {prev[2]!r}) and {plugin.name} ({namespace} {key!r})"
+                    )
+                canonical_owners[canonical] = (plugin.name, namespace, key)
 
 
 def merged_registry_entries() -> Mapping[str, Target]:
@@ -411,9 +420,14 @@ def merged_registry_entries() -> Mapping[str, Target]:
             return _CACHED_REGISTRY
 
     aliases = _peer_alias_map(plugins)
+    known_peer_keys = (
+        set(aliases)
+        | set(aliases.values())
+        | {key for plugin in (BUNDLED_PLUGIN, *(lp.plugin for lp in plugins)) for key in plugin.peers}
+    )
     table: dict[str, Target] = {**BUNDLED_PLUGIN.components, **BUNDLED_PLUGIN.peers}
     plugin_owners: dict[str, tuple[str, str]] = {}
-    canonical_peer_owners: dict[str, tuple[str, str]] = {}
+    canonical_peer_owners: dict[str, tuple[str, str, str]] = {}
     for loaded in plugins:
         plugin = loaded.plugin
         for namespace, entries in (("component", plugin.components), ("peer", plugin.peers)):
@@ -424,15 +438,15 @@ def merged_registry_entries() -> Mapping[str, Target]:
                         f"{namespace} {key!r} is defined by two installed plugins, "
                         f"{prev_plugin} ({prev_ns}) and {plugin.name} ({namespace})"
                     )
-                if namespace == "peer":
+                if namespace == "peer" or key in known_peer_keys:
                     canonical = aliases.get(key, key)
                     prev_alias = canonical_peer_owners.get(canonical)
                     if prev_alias is not None and prev_alias[0] != plugin.name:
                         raise PluginError(
                             f"peer {canonical!r} is defined by two installed plugins, "
-                            f"{prev_alias[0]} ({prev_alias[1]!r}) and {plugin.name} ({key!r})"
+                            f"{prev_alias[0]} ({prev_alias[1]} {prev_alias[2]!r}) and {plugin.name} ({namespace} {key!r})"
                         )
-                    canonical_peer_owners[canonical] = (plugin.name, key)
+                    canonical_peer_owners[canonical] = (plugin.name, namespace, key)
                 plugin_owners[key] = (namespace, plugin.name)
                 table[key] = target
     frozen = MappingProxyType(table)

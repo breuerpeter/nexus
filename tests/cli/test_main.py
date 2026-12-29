@@ -406,6 +406,28 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         assert msg.startswith("nexus: "), msg
         assert needle in msg, msg
 
+    # Top-level catalog pins (outside preset.peers) also exit cleanly through CatalogValueError without a traceback.
+    bad_pin_cat = tmp_path / "bad_pins.catalog.yaml"
+    bad_pin_cat.write_text("pins:\n  px4_sitl: not-a-pin\n")
+    with pytest.raises(SystemExit) as cat_pin_exc:
+        cli.main(
+            [
+                "run",
+                "--catalog",
+                str(bad_pin_cat),
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "px4_sitl",
+                "--device",
+                "cpu",
+            ]
+        )
+    cat_pin_msg = str(cat_pin_exc.value.code)
+    assert cat_pin_msg.startswith("nexus: ") and "not-a-pin" in cat_pin_msg, cat_pin_msg
+
 
 def test_cli_run_handles_plugin_pin_vs_plugin_preset_collision_without_traceback(monkeypatch, tmp_path):
     """A plugin pin colliding with another plugin's preset ref exits cleanly with a ``nexus:`` message."""
@@ -525,6 +547,32 @@ def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(m
         cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "px4_sitl", "--device", "cpu"])
     alias_msg = str(alias_exc.value.code)
     assert alias_msg.startswith("nexus: ") and "plugin_a" in alias_msg and "plugin_b" in alias_msg, alias_msg
+
+    # 2b) Peer alias collision across components and peers namespaces.
+    cross_ns_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_comp", components={"NexusPx4SitlAPI": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}
+            ),
+            entry_name="plugin_comp",
+            distribution="plugin-comp",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(name="plugin_peer", peers={"px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}),
+            entry_name="plugin_peer",
+            distribution="plugin-peer",
+            module_dir=tmp_path,
+        ),
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: cross_ns_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: cross_ns_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: cross_ns_plugins)
+    with pytest.raises(SystemExit) as cross_exc:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "px4_sitl", "--device", "cpu"])
+    cross_msg = str(cross_exc.value.code)
+    assert cross_msg.startswith("nexus: ") and "plugin_comp" in cross_msg and "plugin_peer" in cross_msg, cross_msg
 
     # 3) Merged plugin registry collision on a component key.
     comp_plugins = (
