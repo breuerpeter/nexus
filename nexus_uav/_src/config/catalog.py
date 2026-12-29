@@ -435,6 +435,13 @@ class PresetSpec(_Base):
         return cleaned
 
 
+def _validate_px4_airframe(value: Any, *, field_name: str = "px4_airframe") -> str:
+    """Validate that a catalog ``px4_airframe`` value is a non-empty trimmed single-line string."""
+    if not isinstance(value, str) or not value.strip() or value != value.strip() or "\n" in value or "\r" in value:
+        raise ValueError(f"{field_name} must be a non-empty single-line string, got {value!r}")
+    return value
+
+
 class VehicleVariant(_Base):
     """One catalog entry: a Universal Scene Description (USD) file or a base vehicle with stacked layers.
 
@@ -460,9 +467,7 @@ class VehicleVariant(_Base):
     def _check_px4_airframe(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if not value.strip() or value != value.strip() or "\n" in value or "\r" in value:
-            raise ValueError(f"px4_airframe must be a non-empty single-line string, got {value!r}")
-        return value
+        return _validate_px4_airframe(value)
 
     @model_validator(mode="after")
     def _one_form(self) -> VehicleVariant:
@@ -471,6 +476,13 @@ class VehicleVariant(_Base):
             raise ValueError("a vehicle entry carries `usd`, or `base` and `layers`, not both and not neither")
         if self.usd is not None and self.layers:
             raise ValueError("a vehicle entry with `usd` carries no `layers`: layers stack over a `base`")
+        if "px4_airframe" in self.metadata:
+            meta_airframe = _validate_px4_airframe(self.metadata["px4_airframe"], field_name="metadata.px4_airframe")
+            if self.px4_airframe is not None and self.px4_airframe != meta_airframe:
+                raise ValueError(
+                    f"conflicting px4_airframe values on vehicle entry: {self.px4_airframe!r} vs "
+                    f"metadata.px4_airframe {meta_airframe!r}"
+                )
         return self
 
 
@@ -720,12 +732,9 @@ class Catalog(_Base):
         raise AssertionError("unreachable")  # pragma: no cover
 
     def vehicle_px4_airframe(self, name: str) -> str | None:
-        """Return the effective ``px4_airframe`` for vehicle *name*, walking down its ``base`` chain."""
-        for entry_name in self._vehicle_chain(name):
-            airframe = self.vehicles[entry_name].px4_airframe
-            if airframe is not None:
-                return airframe
-        return None
+        """Return the effective ``px4_airframe`` for vehicle *name*, derived from :meth:`vehicle_metadata`."""
+        airframe = self.vehicle_metadata(name).get("px4_airframe")
+        return airframe if isinstance(airframe, str) else None
 
     def vehicle_metadata(self, name: str) -> dict[str, Any]:
         """Return merged non-USD metadata for vehicle *name* (child overrides base), including ``px4_airframe``."""

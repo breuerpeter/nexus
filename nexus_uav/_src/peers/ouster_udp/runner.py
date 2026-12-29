@@ -614,8 +614,16 @@ class OusterUdpPeer:
         imu_port = _check_instance_port(
             attrs.get("imu_port", DEFAULT_IMU_PORT), 0, name="imu_port", stride=UDP_PORT_STRIDE
         )
+        bind_host = validate_udp_dest(attrs.get("bind_host", DEFAULT_BIND_HOST))
         udp_dest = validate_udp_dest(attrs.get("udp_dest", DEFAULT_UDP_DEST))
-        return _make_instance_probe(http_port, tcp_port, lidar_port, imu_port, udp_dest=udp_dest)
+        return _make_instance_probe(
+            http_port,
+            tcp_port,
+            lidar_port,
+            imu_port,
+            bind_host=bind_host,
+            udp_dest=udp_dest,
+        )
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> OusterUdpPeer:

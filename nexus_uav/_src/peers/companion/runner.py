@@ -500,8 +500,15 @@ class Companion:
         ``HTTP_PORT + instance``, and ``mavp2p``, and wait until ready.
 
         Raises:
-            RuntimeError: Fetching or verifying a binary failed, a process exited early, or a server timed out.
+            RunError: Project-selected host binaries aren't explicitly trusted, fetching or verifying a binary failed,
+                a process exited early, or a server timed out.
         """
+        if self.pin.from_project and not pins.project_pins_trusted():
+            raise RunError(
+                f"refusing to run project-selected companion binaries from {self.pin.source}: "
+                f"set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly for trusted projects, or override via "
+                f"{pins.variable(NAME)} or --peer {NAME}=..."
+            )
         router, rtsp = binary(self.pin), mediamtx_binary(self.pin)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._encoder_logs = {}

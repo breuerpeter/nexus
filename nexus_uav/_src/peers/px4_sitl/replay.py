@@ -210,17 +210,24 @@ def check_backend_for_pin(
     *,
     backend: str | None = None,
 ) -> None:
-    """Refuse unapproved native host builds for a PX4 commit read from an input flight log."""
-    if not is_log_pin(pin):
-        return
+    """Refuse unapproved native host builds for log-selected or project-selected PX4 pins."""
     if native.resolve_backend(backend) != "native":
         return
-    if native.backend_mode(backend) == "auto":
+    if is_log_pin(pin):
+        if native.backend_mode(backend) == "auto":
+            raise ValueError(
+                f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
+                f"commits from {pin.source} stay container-isolated; set {native.BACKEND_ENV}=docker to run in a "
+                f"container, set {native.BACKEND_ENV}=native explicitly for trusted local logs, or pass a trusted PX4 "
+                "via px4="
+            )
+        return
+    if pin.from_project and not pins.project_pins_trusted() and native.backend_mode(backend) == "auto":
         raise ValueError(
-            f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
-            f"commits from {pin.source} stay container-isolated; set {native.BACKEND_ENV}=docker to run in a "
-            f"container, set {native.BACKEND_ENV}=native explicitly for trusted local logs, or pass a trusted PX4 "
-            "via px4="
+            f"refusing to build project-selected PX4 pin {pin.ref} natively under backend='auto': "
+            f"pins from {pin.source} stay container-isolated until trusted; set {native.BACKEND_ENV}=docker to run "
+            f"in a container, set {pins.TRUST_PROJECT_PINS_ENV}=1 or {native.BACKEND_ENV}=native explicitly for "
+            f"trusted projects, or override via {pins.variable(checkout.NAME)} or --peer"
         )
 
 

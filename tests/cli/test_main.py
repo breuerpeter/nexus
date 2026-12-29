@@ -647,6 +647,20 @@ def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(m
         type_msg = str(type_exc.value.code)
         assert type_msg.startswith("nexus: ") and "bad_type_ep" in type_msg, type_msg
 
+        # 6b) Plugin entry point raising ValueError on malformed NexusPlugin manifest exits cleanly via PluginError.
+        class _BadManifestEP(_FakeEP):
+            def load(self):
+                return lambda: NexusPlugin(name="bad_manifest", components={"BadAPI": "not-an-import-path"})
+
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(
+            plugins_mod, "entry_points", lambda *, group: [_BadManifestEP("bad_manifest_ep", "bad_manifest_pkg")]
+        )
+        with pytest.raises(SystemExit) as man_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        man_msg = str(man_exc.value.code)
+        assert man_msg.startswith("nexus: ") and "bad_manifest_ep" in man_msg and "bad_manifest_pkg" in man_msg, man_msg
+
         # 7) Malformed github:// asset URL exits via AssetValueError (no traceback).
         plugins_mod.clear_plugin_cache()
         monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [])

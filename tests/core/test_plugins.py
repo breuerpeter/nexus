@@ -339,3 +339,71 @@ def test_plugin_peer_alias_collision_across_components_and_peers_fails_loudly(in
         merged_registry_entries()
     with pytest.raises(PluginError, match=r"peer 'px4_sitl'.*alpha_comp_px4.*beta_peer_px4"):
         check_plugin_peer_aliases({"NexusPx4SitlAPI": ("px4_sitl", "NexusPx4SitlAPI")})
+
+
+def test_discover_plugins_wraps_manifest_validation_errors_in_plugin_error(monkeypatch):
+    """Manifest ``ValueError`` and ``TypeError`` during entry-point load or factory call wrap in ``PluginError``."""
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.errors import PluginError, PluginTypeError
+
+    class _BadEP:
+        def __init__(self, name: str, dist: str, fn) -> None:
+            self.name = name
+            self.value = f"{dist}:PLUGIN"
+            self.module = dist
+            self.dist = type("_Dist", (), {"name": dist})()
+            self._fn = fn
+
+        def load(self):
+            return self._fn()
+
+    clear_plugin_cache()
+    try:
+        # ValueError during entry.load() (module-level NexusPlugin construction with malformed import path).
+        monkeypatch.setattr(
+            plugins_mod,
+            "entry_points",
+            lambda *, group: [
+                _BadEP(
+                    "bad_mod_ep",
+                    "bad-mod-pkg",
+                    lambda: NexusPlugin(name="bad_mod", components={"BadAPI": "not-an-import-path"}),
+                )
+            ],
+        )
+        with pytest.raises(PluginError, match=r"bad_mod_ep.*bad-mod-pkg.*not-an-import-path"):
+            discover_plugins()
+
+        # ValueError inside factory callable obj().
+        clear_plugin_cache()
+        monkeypatch.setattr(
+            plugins_mod,
+            "entry_points",
+            lambda *, group: [
+                _BadEP(
+                    "bad_factory_ep",
+                    "bad-factory-pkg",
+                    lambda: lambda: NexusPlugin(name="bad_factory", components={"BadAPI": "missing-colon"}),
+                )
+            ],
+        )
+        with pytest.raises(PluginError, match=r"bad_factory_ep.*bad-factory-pkg.*missing-colon"):
+            discover_plugins()
+
+        # TypeError inside factory callable obj().
+        clear_plugin_cache()
+        monkeypatch.setattr(
+            plugins_mod,
+            "entry_points",
+            lambda *, group: [
+                _BadEP(
+                    "bad_type_factory_ep",
+                    "bad-type-pkg",
+                    lambda: lambda: NexusPlugin(unknown_field=1),  # type: ignore[call-arg]
+                )
+            ],
+        )
+        with pytest.raises(PluginTypeError, match=r"bad_type_factory_ep.*bad-type-pkg"):
+            discover_plugins()
+    finally:
+        clear_plugin_cache()

@@ -1551,3 +1551,37 @@ def test_ouster_peer_and_fake_compose_intervening_mount_xforms(tmp_path: Path, m
         OusterUdpPeer.from_usd(ctx_two, {})
     with pytest.raises(ValueError, match="same parent rigid body"):
         OusterUdpFake.from_usd(ctx_two, {})
+
+
+def test_instance_free_for_honors_bind_host(tmp_path, monkeypatch):
+    """``OusterUdpPeer.instance_free_for()`` probes the configured ``bind_host`` instead of hardcoding ``127.0.0.1``."""
+    from nexus_uav._src.peers import instance as instance_mod
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    http_port = _free_consecutive_tcp_ports()
+    alt_host = "127.0.0.2"
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        try:
+            blocker.bind((alt_host, http_port))
+            blocker.listen(1)
+        except OSError as exc:
+            pytest.skip(f"loopback alias {alt_host} unavailable on this host: {exc}")
+
+        alt_probe = OusterUdpPeer.instance_free_for({"bind_host": alt_host, "http_port": http_port, "tcp_port": 0})
+        default_probe = OusterUdpPeer.instance_free_for({"http_port": http_port, "tcp_port": 0})
+        assert default_probe(0) is True
+        assert alt_probe(0) is False
+        assert alt_probe(1) is True
+
+        probe_cls = type("_Probe", (), {"instance_free": staticmethod(alt_probe)})
+        claim = instance_mod.claim_instance([probe_cls])
+        try:
+            assert claim.instance == 1
+        finally:
+            claim.stop()
+    finally:
+        blocker.close()
+
+    with pytest.raises(ValueError, match="udp_dest"):
+        OusterUdpPeer.instance_free_for({"bind_host": "bad host"})

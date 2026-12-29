@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
@@ -22,6 +22,13 @@ if TYPE_CHECKING:
 
 _PEERS = Path(__file__).parent
 _RESERVED_KEYS = frozenset({"track"})
+TRUST_PROJECT_PINS_ENV = "NEXUS_TRUST_PROJECT_PINS"
+"""Environment variable (``1``) opting in to executing project-catalog or project-preset peer pins on the host."""
+
+
+def project_pins_trusted() -> bool:
+    """Return whether the operator set :data:`TRUST_PROJECT_PINS_ENV` to ``"1"`` for project-selected host pins."""
+    return os.environ.get(TRUST_PROJECT_PINS_ENV) == "1"
 
 
 class PeerPin(BaseModel):
@@ -39,6 +46,30 @@ class PeerPin(BaseModel):
     source: str
     commit: str | None = None
     artifacts: dict[str, str] = Field(default_factory=dict)
+    _from_project: bool = PrivateAttr(default=False)
+
+    @property
+    def from_project(self) -> bool:
+        """Whether this pin came from a project catalog or project preset rather than a trusted install or explicit override."""
+        return self._from_project
+
+    def with_project_origin(self, from_project: bool = True) -> PeerPin:
+        """Return a copy of this pin with its internal project-origin marker set to *from_project*."""
+        copied = self.model_copy()
+        copied._from_project = from_project
+        return copied
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PeerPin):
+            return NotImplemented
+        return (self.ref, self.source, self.commit, self.artifacts) == (
+            other.ref,
+            other.source,
+            other.commit,
+            other.artifacts,
+        )
 
 
 def variable(name: str) -> str:
@@ -77,7 +108,7 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
     if isinstance(raw, PeerPin):
         return PeerPin(
             ref=raw.ref.strip(), source=raw.source or source_label, commit=raw.commit, artifacts=dict(raw.artifacts)
-        )
+        ).with_project_origin(raw.from_project)
     if isinstance(raw, str):
         if "\n" in raw or "\r" in raw:
             raise ValueError(f"{source_label}: pin ref must be a single-line string, got {raw!r}")
@@ -207,7 +238,7 @@ def resolve(
         if source.kind == "plugin":
             plugin_hits.append((source.name, pins_map[name]))
         elif source.kind == "project":
-            project_hit = pins_map[name]
+            project_hit = pins_map[name].with_project_origin(True)
 
     if len(plugin_hits) > 1:
         names = " and ".join(plugin_name for plugin_name, _ in plugin_hits)
@@ -229,7 +260,7 @@ def resolve(
         return PeerPin(ref=value.strip(), source=variable(name))
 
     if preset_kind == "project" and preset_ref is not None and preset_source is not None:
-        return PeerPin(ref=preset_ref.strip(), source=preset_source)
+        return PeerPin(ref=preset_ref.strip(), source=preset_source).with_project_origin(True)
     if project_hit is not None:
         return project_hit
     if preset_kind == "plugin" and preset_ref is not None and preset_source is not None:

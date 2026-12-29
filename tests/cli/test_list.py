@@ -748,3 +748,37 @@ def test_console_script_list_runs(tmp_path):
     assert "astro_max_fpv" in out.stdout
     assert "Scenes:" in out.stdout
     assert "powerline" in out.stdout
+
+
+def test_list_exits_cleanly_without_traceback_on_asset_error(tmp_path, monkeypatch):
+    """``nexus list`` catches ``AssetError`` during local Universal Scene Description (USD) hashing without a traceback."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.usd import snapshot as snapshot_mod
+
+    work = _empty_dir(tmp_path, monkeypatch)
+    (work / "shared.usda").write_text('#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S" {}\n')
+    veh_dir = work / "vehicles"
+    veh_dir.mkdir()
+    (veh_dir / "v.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "Part" (\n        prepend references = @shared.usda@\n    ) {}\n'
+        "}\n"
+    )
+    (work / "nexus.catalog.yaml").write_text("vehicles:\n  v:\n    usd: { path: vehicles/v.usda }\n")
+
+    monkeypatch.delenv("PXR_AR_DEFAULT_SEARCH_PATH", raising=False)
+    monkeypatch.setattr(snapshot_mod, "_detach_and_chdir_thread", lambda _target: False)
+    with snapshot_mod._SEARCH_PATH_LOCK:
+        saved_recorded = snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS
+        snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = None
+    try:
+        monkeypatch.setattr("sys.argv", ["nexus", "list"])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        msg = str(exc.value)
+        assert msg.startswith("nexus: ")
+        assert "shared.usda" in msg
+    finally:
+        with snapshot_mod._SEARCH_PATH_LOCK:
+            snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = saved_recorded

@@ -217,6 +217,8 @@ def _list(args: argparse.Namespace) -> None:
     from pydantic import ValidationError
 
     from nexus_uav._src.config.catalog import CatalogError, load_catalog
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.usd.snapshot import UsdAssetResolutionError
 
     try:
         catalog = load_catalog(args.catalog)
@@ -225,8 +227,10 @@ def _list(args: argparse.Namespace) -> None:
         CatalogError,
         ImportError,
         OSError,
+        RunError,
         TypeError,
         UnicodeDecodeError,
+        UsdAssetResolutionError,
         ValidationError,
         ValueError,
         yaml.YAMLError,

@@ -876,3 +876,57 @@ def test_direct_catalog_constructor_preserves_local_path_and_dependency_verifica
             catalog=cat,
             cache_dir=tmp_path / "cache",
         )
+
+
+def test_vehicle_px4_airframe_and_metadata_single_source_of_truth():
+    """``Catalog.vehicle_px4_airframe()`` and ``vehicle_metadata()`` agree across inheritance and check values."""
+    from pydantic import ValidationError
+
+    cat = Catalog(
+        vehicles={
+            "base_v": {
+                "usd": {"url": "file:///base.usda", "sha256": "1" * 64},
+                "px4_airframe": "iris",
+            },
+            "derived_meta": {
+                "base": "base_v",
+                "metadata": {"px4_airframe": "astro_max"},
+            },
+            "base_meta": {
+                "usd": {"url": "file:///base2.usda", "sha256": "2" * 64},
+                "metadata": {"px4_airframe": "iris"},
+            },
+            "derived_field": {
+                "base": "base_meta",
+                "px4_airframe": "astro_max",
+            },
+        }
+    )
+    assert cat.vehicle_metadata("derived_meta")["px4_airframe"] == "astro_max"
+    assert cat.vehicle_px4_airframe("derived_meta") == "astro_max"
+    assert cat.vehicle_metadata("derived_field")["px4_airframe"] == "astro_max"
+    assert cat.vehicle_px4_airframe("derived_field") == "astro_max"
+
+    # Empty, non-string, or multiline metadata.px4_airframe fails catalog validation.
+    for bad in ("", "  ", 123, "astro\nmax"):
+        with pytest.raises(ValidationError, match="px4_airframe"):
+            Catalog(
+                vehicles={
+                    "bad_v": {
+                        "usd": {"url": "file:///bad.usda", "sha256": "3" * 64},
+                        "metadata": {"px4_airframe": bad},
+                    }
+                }
+            )
+
+    # Same vehicle entry specifying conflicting px4_airframe and metadata.px4_airframe fails validation.
+    with pytest.raises(ValidationError, match="conflicting px4_airframe"):
+        Catalog(
+            vehicles={
+                "conflict_v": {
+                    "usd": {"url": "file:///conflict.usda", "sha256": "4" * 64},
+                    "px4_airframe": "iris",
+                    "metadata": {"px4_airframe": "astro_max"},
+                }
+            }
+        )

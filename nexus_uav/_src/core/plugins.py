@@ -320,13 +320,23 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
         dist_name = entry.dist.name if entry.dist is not None else entry.module
         try:
             obj = entry.load()
+            if callable(obj) and not isinstance(obj, NexusPlugin):
+                obj = obj()
+        except PluginError:
+            raise
         except (ImportError, AttributeError) as exc:
             raise PluginImportError(
                 f"failed to load {PLUGIN_ENTRY_POINT_GROUP!r} entry point {entry.name!r} "
                 f"of {dist_name} ({entry.value}): {exc}"
             ) from exc
-        if callable(obj) and not isinstance(obj, NexusPlugin):
-            obj = obj()
+        except TypeError as exc:
+            raise PluginTypeError(
+                f"{PLUGIN_ENTRY_POINT_GROUP!r} entry point {entry.name!r} of {dist_name} ({entry.value}): {exc}"
+            ) from exc
+        except ValueError as exc:
+            raise PluginError(
+                f"{PLUGIN_ENTRY_POINT_GROUP!r} entry point {entry.name!r} of {dist_name} ({entry.value}): {exc}"
+            ) from exc
         if not isinstance(obj, NexusPlugin):
             raise PluginTypeError(
                 f"{PLUGIN_ENTRY_POINT_GROUP!r} entry point {entry.name!r} of {dist_name} returned "

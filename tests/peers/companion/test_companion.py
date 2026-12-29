@@ -3420,3 +3420,82 @@ def test_http_server_failed_thread_start_and_camera_edge_cases(tmp_path, monkeyp
             assert cam_retry.image_count == 1
         finally:
             adv_retry.stop()
+
+
+def test_project_catalog_and_preset_companion_pins_require_explicit_trust(tmp_path, monkeypatch):
+    """Project catalog and project preset companion pins fail before downloading or executing until trusted."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.companion import runner as companion_runner
+
+    _clear_companion_env(monkeypatch)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable(companion_runner.NAME), raising=False)
+
+    sha = "a" * 64
+    archive_ref = f"https://example.invalid/mavp2p_v1.tar.gz@{sha}"
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(f"pins:\n  companion: {archive_ref}\n")
+    project_src = CatalogSource(kind="project", name="project", path=cat_file)
+
+    cat_pin = companion_runner.check_pin(pins.resolve(companion_runner.NAME, [project_src]))
+    preset_pin = companion_runner.check_pin(
+        pins.resolve(
+            companion_runner.NAME,
+            [],
+            preset_pin=(archive_ref, "preset custom (project)", "project", "project"),
+        )
+    )
+
+    monkeypatch.setattr(companion_runner, "binary", lambda _pin: pytest.fail("must refuse before binary fetch"))
+    monkeypatch.setattr(
+        companion_runner, "mediamtx_binary", lambda _pin: pytest.fail("must refuse before mediamtx fetch")
+    )
+
+    for idx, pin in enumerate((cat_pin, preset_pin)):
+        assert pin.from_project is True
+        peer = Companion(
+            pin=pin,
+            instance=idx,
+            log_dir=tmp_path / f"run_{idx}",
+            serial={"autopilot": "/dev/null"},
+        )
+        with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+            peer.start()
+
+    # Setting NEXUS_TRUST_PROJECT_PINS=1 allows reaching binary resolution.
+    reached: list[PeerPin] = []
+
+    class _StopAfterTrust(Exception):
+        pass
+
+    def _record_binary(p: PeerPin) -> Path:
+        reached.append(p)
+        raise _StopAfterTrust
+
+    monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+    monkeypatch.setattr(companion_runner, "binary", _record_binary)
+    trusted_peer = Companion(
+        pin=cat_pin,
+        instance=0,
+        log_dir=tmp_path / "run_trusted",
+        serial={"autopilot": "/dev/null"},
+    )
+    with pytest.raises(_StopAfterTrust):
+        trusted_peer.start()
+    assert reached == [cat_pin]
+
+    # Explicit NEXUS_COMPANION_REF override clears project origin and runs without NEXUS_TRUST_PROJECT_PINS.
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.setenv(pins.variable(companion_runner.NAME), archive_ref)
+    env_pin = companion_runner.check_pin(pins.resolve(companion_runner.NAME, [project_src]))
+    assert env_pin.from_project is False
+    env_peer = Companion(
+        pin=env_pin,
+        instance=0,
+        log_dir=tmp_path / "run_env",
+        serial={"autopilot": "/dev/null"},
+    )
+    with pytest.raises(_StopAfterTrust):
+        env_peer.start()
+    assert reached[-1] == env_pin
