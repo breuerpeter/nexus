@@ -351,9 +351,11 @@ def mag_kernel(
     body_q: wp.array(dtype=wp.transform),
     magnetic_field: wp.array(dtype=wp.vec3),  # the model's field in the world's axes, per world
     body_world: wp.array(dtype=int),
+    shape_transform: wp.array(dtype=wp.transform),  # each shape's transform in its body's axes
     offset: wp.vec3,
     seed: int,
     sigma: wp.vec3,
+    sites: wp.array(dtype=wp.int32),  # (N,) each env's sensor site shape index
     bodies: wp.array(dtype=wp.int32),  # (N,) each env's body index
     time: wp.array(dtype=wp.float64),
     time_ns: wp.array(dtype=wp.int64),
@@ -365,19 +367,21 @@ def mag_kernel(
     env = wp.tid()
     if not _due(env, time_ns[0], rate, start, taken):
         return
+    site = sites[env]
     body = bodies[env]
     st = taken[env]
     env_seed = _env_seed(seed, env)
     q = wp.transform_get_rotation(body_q[body])
+    q_sensor = q * wp.transform_get_rotation(shape_transform[site])  # the mount's axes in the world
     # The field is in the world's axes, X north, Y west, Z up, a PROPER rotation of North East Down;
     # the frame contract lives in ``nexus_uav._src.transform``. The old Y=+E map was a reflection, GH #61.
-    mag_b = wp.quat_rotate_inv(q, magnetic_field[_world(body_world, body)])
+    mag_s = wp.quat_rotate_inv(q_sensor, magnetic_field[_world(body_world, body)])
     s = MagSample()
     s.time = time[0]
     s.field = wp.vec3(
-        mag_b[0] + offset[0] + _noise(env_seed, st, 0, sigma[0]),
-        mag_b[1] + offset[1] + _noise(env_seed, st, 1, sigma[1]),
-        mag_b[2] + offset[2] + _noise(env_seed, st, 2, sigma[2]),
+        mag_s[0] + offset[0] + _noise(env_seed, st, 0, sigma[0]),
+        mag_s[1] + offset[1] + _noise(env_seed, st, 1, sigma[1]),
+        mag_s[2] + offset[2] + _noise(env_seed, st, 2, sigma[2]),
     )
     sample[env] = s
 
@@ -571,15 +575,18 @@ class ImuSensor(DeviceSensor):
 
 
 class MagSensor(DeviceSensor):
-    """Magnetometer at the origin of the body it rides: the model's magnetic field in the body's axes, with
-    an offset and white noise.
+    """Magnetometer at the origin of the body it rides: the model's magnetic field in the axes of
+    the sensor's site, with an offset and white noise.
+
+    The mount rotation comes from the sensor's site on the body it rides, as :class:`ImuSensor`
+    reads it; a non-zero translation still fails the build.
 
     Args:
         model: Newton's model, which holds the site and the field.
         site: The label of the sensor's site: the path of the prim that declares it.
         seed: The sensor's noise seed.
-        offset: A constant offset on each body axis, gauss.
-        noise: Standard deviation of the white noise on each body axis, gauss. The default,
+        offset: A constant offset on each sensor axis, gauss.
+        noise: Standard deviation of the white noise on each sensor axis, gauss. The default,
             0.02/0.02/0.03, is the bridge value, about ten times a real magnetometer's, and against PX4's
             strict per-sample World Magnetic Model (WMM) strength check it trips the "magnetic interference"
             check now and then, so the shipped vehicles author a lower sigma.
@@ -620,9 +627,11 @@ class MagSensor(DeviceSensor):
                 state.body_q,
                 self.model.nexus.magnetic_field,
                 self.model.body_world,
+                self.model.shape_transform,
                 self._offset,
                 self.seed,
                 self._sigma,
+                self._sites,
                 self._bodies,
                 self.time.buffer,
                 self.time_ns.buffer,
