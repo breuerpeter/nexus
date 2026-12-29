@@ -412,8 +412,8 @@ def rollout_open_loop(
             raise ValueError(f"{r.body}: bus_voltage must be finite and positive, got {r.esc['bus_voltage']}")
         check_esc_throttle_mode(
             r.body,
-            r.esc.get("throttle_mode", "open_loop"),
-            r.esc.get("nominal_voltage", 0.0),
+            r.esc["throttle_mode"],
+            r.esc["nominal_voltage"],
         )
         check_propeller_coeffs(
             r.body,
@@ -421,8 +421,8 @@ def rollout_open_loop(
             cd=r.propeller["cd"],
             aero_h=r.propeller["aero_h"],
             aero_hforce=r.propeller["aero_hforce"],
-            translational_lift=r.propeller.get("translational_lift", 0.0),
-            axial_inflow=r.propeller.get("axial_inflow", 0.0),
+            translational_lift=r.propeller["translational_lift"],
+            axial_inflow=r.propeller["axial_inflow"],
         )
     num_rotors = len(declared)
     max_channel = max(r.channel for r in declared)

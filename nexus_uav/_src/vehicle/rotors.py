@@ -501,11 +501,11 @@ def loaded_speed(
 
 def _esc_voltage_scale(rotor: Rotor) -> float:
     """Reference voltage scaling the ESC duty map: ``nominal_voltage`` when compensated, else ``bus_voltage``."""
-    mode = rotor.esc.get("throttle_mode", "open_loop")
+    mode = rotor.esc["throttle_mode"]
     if mode not in ("open_loop", "voltage_compensated"):
         raise ValueError(f"{rotor.body}: nexus:throttleMode must be 'open_loop' or 'voltage_compensated', got {mode!r}")
     if mode == "voltage_compensated":
-        nom = float(rotor.esc.get("nominal_voltage", 0.0))
+        nom = float(rotor.esc["nominal_voltage"])
         if not (math.isfinite(nom) and nom > 0.0):
             raise ValueError(
                 f"{rotor.body}: nexus:nominalVoltage must be positive when nexus:throttleMode is 'voltage_compensated'"
@@ -524,7 +524,7 @@ def rotor_speeds(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.nda
     speeds = []
     for r in rotors:
         v_full = r.esc["max_duty"] * _esc_voltage_scale(r)
-        if r.esc.get("throttle_mode", "open_loop") == "voltage_compensated":
+        if r.esc["throttle_mode"] == "voltage_compensated":
             v_full = min(v_full, max(float(r.esc["bus_voltage"]), 0.0))
         speeds.append(
             loaded_speed(
@@ -533,7 +533,7 @@ def rotor_speeds(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.nda
                 r.motor["resistance"],
                 r.propeller["cd"],
                 r.propeller["ct"],
-                current_limit=r.motor.get("current_limit"),
+                current_limit=r.motor["current_limit"],
                 air_density=rho,
             )
             * RPM_PER_RADS

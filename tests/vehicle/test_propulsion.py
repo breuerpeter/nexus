@@ -626,7 +626,14 @@ def test_propulsion_edge_cases_clones_joints_wiring_and_wide_bus(tmp_path) -> No
             channel=0,
             esc=declared[0].esc,
             motor=declared[0].motor,
-            propeller={"ct": 1.0e-7, "cd": 0.0, "aero_h": 0.0, "aero_hforce": 0.0},
+            propeller={
+                "ct": 1.0e-7,
+                "cd": 0.0,
+                "aero_h": 0.0,
+                "aero_hforce": 0.0,
+                "translational_lift": 0.0,
+                "axial_inflow": 0.0,
+            },
         )
     ]
     hv = hover_joint_velocities(iso_model, one_rotor, gravity=9.81)
@@ -870,11 +877,19 @@ def test_rotor_speeds_and_rpm_max_respect_motor_current_limit_in_propulsion_and_
                 "idle_duty": idle_duty,
                 "max_duty": max_duty,
                 "bus_voltage": bus_v,
+                "efficiency": 1.0,
                 "throttle_mode": "voltage_compensated",
                 "nominal_voltage": nom_v,
             },
             motor={"kv": kv, "resistance": resistance, "current_limit": float("inf")},
-            propeller={"ct": ct, "cd": cd, "aero_h": 0.0, "aero_hforce": 0.0},
+            propeller={
+                "ct": ct,
+                "cd": cd,
+                "aero_h": 0.0,
+                "aero_hforce": 0.0,
+                "translational_lift": 0.0,
+                "axial_inflow": 0.0,
+            },
         )
     ]
     np.testing.assert_allclose(rotor_speeds(inf_rotor), omega_comp_unclamped * RPM_PER_RADS, rtol=1e-12)

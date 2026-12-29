@@ -340,8 +340,8 @@ class RotorPropulsion(Component):
                 raise ValueError(f"{r.body}: bus_voltage must be positive, got {r.esc['bus_voltage']}")
             mode, nom_v = check_esc_throttle_mode(
                 r.body,
-                r.esc.get("throttle_mode", "open_loop"),
-                r.esc.get("nominal_voltage", 0.0),
+                r.esc["throttle_mode"],
+                r.esc["nominal_voltage"],
             )
             throttle_modes.append(mode)
             nominal_voltages.append(nom_v)
@@ -352,8 +352,8 @@ class RotorPropulsion(Component):
                     cd=r.propeller["cd"],
                     aero_h=r.propeller["aero_h"],
                     aero_hforce=r.propeller["aero_hforce"],
-                    translational_lift=r.propeller.get("translational_lift", 0.0),
-                    axial_inflow=r.propeller.get("axial_inflow", 0.0),
+                    translational_lift=r.propeller["translational_lift"],
+                    axial_inflow=r.propeller["axial_inflow"],
                 )
             )
 

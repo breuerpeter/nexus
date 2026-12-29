@@ -110,21 +110,16 @@ def propeller_force(
     ``v_axial`` is the rotor hub velocity along the thrust axis (positive when climbing into inflow).
     Reduces to ``(0, 0, kf·Ω²)`` when all airflow coefficients are 0 at standard air density.
     """
+    sigma = air_density / STANDARD_AIR_DENSITY
     abs_omega = wp.abs(omega)
     f0 = kf * omega * omega  # scalar static thrust [N], always >= 0
     vh2 = vx * vx + vy * vy  # in-plane airflow speed squared
-    raw_thrust = f0 - aero_h * vh2  # exact pre-patch float32 order when new airflow terms are 0
-    if translational_lift != 0.0 or axial_inflow != 0.0:
-        v_hor = wp.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
-        raw_thrust = raw_thrust + (translational_lift * v_hor - axial_inflow * v_axial) * abs_omega
-    if air_density != STANDARD_AIR_DENSITY:
-        sigma = air_density / STANDARD_AIR_DENSITY
-        thrust = wp.max(sigma * raw_thrust, 0.0)
-        drag = -sigma * aero_hforce * abs_omega  # H-force scales with rotor speed and opposes in-plane motion
-    else:
-        thrust = wp.max(raw_thrust, 0.0)
-        drag = -aero_hforce * abs_omega
-    return wp.vec3(drag * vx, drag * vy, thrust)
+    base_thrust = f0 - aero_h * vh2  # preserve pre-patch float32 evaluation order when new airflow terms are 0
+    v_hor = wp.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
+    raw_thrust = sigma * (base_thrust + (translational_lift * v_hor - axial_inflow * v_axial) * abs_omega)
+    thrust = wp.max(raw_thrust, 0.0)
+    drag = -aero_hforce * abs_omega  # H-force scales with rotor speed and opposes in-plane motion
+    return wp.vec3(sigma * (drag * vx), sigma * (drag * vy), thrust)
 
 
 @wp.func

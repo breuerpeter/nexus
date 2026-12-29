@@ -73,6 +73,26 @@ def _prop_array(
 
 
 @wp.kernel
+def _prop_param_thrust(
+    omega: float,
+    vx: float,
+    vy: float,
+    v_axial: float,
+    kf: float,
+    aero_h: float,
+    aero_hforce: float,
+    translational_lift: wp.array(dtype=float),
+    axial_inflow: wp.array(dtype=float),
+    air_density: wp.array(dtype=float),
+    out_thrust: wp.array(dtype=float),
+):
+    f = propeller_force(
+        omega, vx, vy, kf, aero_h, aero_hforce, v_axial, translational_lift[0], axial_inflow[0], air_density[0]
+    )
+    out_thrust[0] = f[2]
+
+
+@wp.kernel
 def _weighted_vec3_loss(vals: wp.array(dtype=wp.vec3), loss: wp.array(dtype=float)):
     f = vals[wp.tid()]
     wp.atomic_add(loss, 0, 1.3 * f[0] - 0.7 * f[1] + 2.1 * f[2])
@@ -957,6 +977,130 @@ def test_default_propellers_match_pre_patch_equations_bit_for_bit_on_cpu():
 def test_default_propellers_match_pre_patch_equations_bit_for_bit_on_cuda():
     """With default zero new airflow coefficients at sea-level density, CUDA wrenches match pre-patch bit-for-bit."""
     _check_bit_for_bit_default_parity("cuda:0")
+
+
+def _check_default_parameter_gradients(device: str) -> None:
+    """Verify ``wp.Tape`` parameter gradients at defaults ``(0.0, 0.0, 1.225)`` match analytical values and finite differences."""
+    import newton
+
+    omega, vx, vy, v_axial, kf, aero_h, aero_hforce = 250.0, 10.0, 0.0, 2.0, 1.0e-4, 0.0, 0.0
+    t0 = kf * omega * omega  # 6.25 N
+
+    with wp.ScopedDevice(device):
+
+        def _eval_t(tl: float, ax: float, rho: float) -> float:
+            tl_a = wp.array([tl], dtype=float)
+            ax_a = wp.array([ax], dtype=float)
+            rho_a = wp.array([rho], dtype=float)
+            out = wp.zeros(1, dtype=float)
+            wp.launch(
+                _prop_param_thrust,
+                dim=1,
+                inputs=(omega, vx, vy, v_axial, kf, aero_h, aero_hforce, tl_a, ax_a, rho_a),
+                outputs=(out,),
+            )
+            wp.synchronize()
+            return float(out.numpy()[0])
+
+        tl_a = wp.array([0.0], dtype=float, requires_grad=True)
+        ax_a = wp.array([0.0], dtype=float, requires_grad=True)
+        rho_a = wp.array([STANDARD_AIR_DENSITY], dtype=float, requires_grad=True)
+        out = wp.zeros(1, dtype=float, requires_grad=True)
+        tape = wp.Tape()
+        with tape:
+            wp.launch(
+                _prop_param_thrust,
+                dim=1,
+                inputs=(omega, vx, vy, v_axial, kf, aero_h, aero_hforce, tl_a, ax_a, rho_a),
+                outputs=(out,),
+            )
+        tape.backward(loss=out)
+        wp.synchronize()
+
+        g_tl = float(tl_a.grad.numpy()[0])
+        g_ax = float(ax_a.grad.numpy()[0])
+        g_rho = float(rho_a.grad.numpy()[0])
+
+        # Exact analytical slopes at defaults: dT/d(tl) = 2500, dT/d(ax) = -500, dT/d(rho) = T / 1.225.
+        assert math.isclose(g_tl, omega * vx, rel_tol=1e-5)
+        assert math.isclose(g_ax, -omega * v_axial, rel_tol=1e-5)
+        assert math.isclose(g_rho, t0 / STANDARD_AIR_DENSITY, rel_tol=1e-5)
+
+        h_coeff, h_rho = 1.0e-5, 1.0e-3
+        fd_tl = (_eval_t(h_coeff, 0.0, STANDARD_AIR_DENSITY) - _eval_t(-h_coeff, 0.0, STANDARD_AIR_DENSITY)) / (
+            2.0 * h_coeff
+        )
+        fd_ax = (_eval_t(0.0, h_coeff, STANDARD_AIR_DENSITY) - _eval_t(0.0, -h_coeff, STANDARD_AIR_DENSITY)) / (
+            2.0 * h_coeff
+        )
+        fd_rho = (_eval_t(0.0, 0.0, STANDARD_AIR_DENSITY + h_rho) - _eval_t(0.0, 0.0, STANDARD_AIR_DENSITY - h_rho)) / (
+            2.0 * h_rho
+        )
+        assert math.isclose(g_tl, fd_tl, rel_tol=2e-3)
+        assert math.isclose(g_ax, fd_ax, rel_tol=2e-3)
+        assert math.isclose(g_rho, fd_rho, rel_tol=2e-3)
+
+        # Also verify Propellers.add propagates parameter gradients into _translational_lift and _axial_inflow at 0.0.
+        q_frd = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi)
+        builder = newton.ModelBuilder()
+        base = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)
+        )
+        rotor = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=0.01, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        free = builder.add_joint_free(base)
+        spin = builder.add_joint_revolute(base, rotor, axis=(0.0, 0.0, 1.0))
+        builder.add_articulation([free, spin])
+        model = builder.finalize(requires_grad=True)
+        dof = int(model.joint_qd_start.numpy()[spin])
+        props = Propellers(
+            rotor_vel_dofs=wp.array([[dof]], dtype=wp.int32),
+            rotor_bodies=wp.array([[rotor]], dtype=wp.int32),
+            rotor_bases=wp.array([[base]], dtype=wp.int32),
+            ct=[kf / RPM_PER_RADS**2],
+            cd=[0.05],
+            aero_h=[0.0],
+            aero_hforce=[0.0],
+            translational_lift=[0.0],
+            axial_inflow=[0.0],
+            air_density=STANDARD_AIR_DENSITY,
+        )
+        props._translational_lift = wp.array([0.0], dtype=float, requires_grad=True)
+        props._axial_inflow = wp.array([0.0], dtype=float, requires_grad=True)
+        state = model.state(requires_grad=True)
+        bq = np.tile(np.array([0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]], dtype=np.float32), (2, 1))
+        bqd = np.zeros((2, 6), dtype=np.float32)
+        bqd[rotor, :3] = (vx, vy, v_axial)
+        jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        jqd[dof] = omega
+        state.body_q.assign(bq)
+        state.body_qd.assign(bqd)
+        state.joint_qd.assign(jqd)
+        state.clear_forces()
+        bodies_1d = wp.array([rotor], dtype=wp.int32)
+        loss = wp.zeros(1, dtype=float, requires_grad=True)
+        tape_w = wp.Tape()
+        with tape_w:
+            props.add(state)
+            wp.launch(_rotor_wrench_loss, dim=1, inputs=(state.body_f, bodies_1d), outputs=(loss,))
+        tape_w.backward(loss=loss)
+        wp.synchronize()
+        # _rotor_wrench_loss weighs f_z by 2.3 and tau_z by 0.5 (tau_z = +0.05 * T for q_frd rotor).
+        scale = 2.3 + 0.5 * 0.05
+        assert math.isclose(float(props._translational_lift.grad.numpy()[0]), scale * omega * vx, rel_tol=1e-4)
+        assert math.isclose(float(props._axial_inflow.grad.numpy()[0]), -scale * omega * v_axial, rel_tol=1e-4)
+
+
+def test_default_parameter_gradients_at_zero_and_sea_level_on_cpu():
+    """``wp.Tape`` parameter gradients at defaults ``(0.0, 0.0, 1.225)`` are exact on CPU."""
+    _check_default_parameter_gradients("cpu")
+
+
+@pytest.mark.gpu
+def test_default_parameter_gradients_at_zero_and_sea_level_on_cuda():
+    """``wp.Tape`` parameter gradients at defaults ``(0.0, 0.0, 1.225)`` are exact on CUDA."""
+    _check_default_parameter_gradients("cuda:0")
 
 
 @pytest.mark.gpu
