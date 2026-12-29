@@ -494,7 +494,9 @@ def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_
 
     class Run:
         def __init__(self, vehicle, **keywords):
-            seen["layer"] = open(keywords["layer"]).read()
+            layer_path = keywords.get("layer") or keywords["layers"][0]
+            seen["layer"] = open(layer_path).read()
+            seen["layers"] = keywords.get("layers")
             seen["peers"] = keywords.get("peers")
             seen["variable"] = os.environ.get("NEXUS_PX4_SITL_REF")
 
@@ -893,7 +895,9 @@ def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(
 
     class _FakeSim:
         def __init__(self, vehicle, **keywords):
-            seen["layer_text"] = Path(keywords["layer"]).read_text()
+            seen["layers"] = keywords.get("layers")
+            layer_path = keywords.get("layer") or keywords["layers"][0]
+            seen["layer_text"] = Path(layer_path).read_text()
             seen["preset"] = keywords.get("preset")
             self._orch = _FakeOrch()
 
@@ -914,10 +918,132 @@ def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(
 
     replay(ulog, "px4_quad", scene="flat", px4=str(px4), layer="calibration", preset="recorded_cap")
 
-    assert str(cal_layer.resolve()) in seen["layer_text"]
+    assert seen["layers"][1:] == ["calibration"]
     assert seen["preset"] == "recorded_cap"
     assert seen["fly_kw"] == {"capped": True}
     assert len(seen.get("recorded_peers", [])) == 1
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_single_layer_and_plural_layers_preserve_calibration_search_root(tmp_path, monkeypatch):
+    """``replay(layer='calibration')`` keeps the caller layer separate and composes identically to ``layers=['calibration']``."""
+    pytest.importorskip("pxr")
+    pytest.importorskip("newton")
+    from pxr import Usd
+
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    proj = tmp_path / "proj"
+    cal_dir = proj / "cal"
+    cal_parts = cal_dir / "parts"
+    other_cwd = tmp_path / "other_cwd"
+    cal_parts.mkdir(parents=True)
+    other_cwd.mkdir()
+
+    cal_shared = cal_dir / "shared.usda"
+    cal_shared.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalShared"\n)\ndef Xform "CalShared"\n{\n    custom int cal_ok = 77\n}\n'
+    )
+    cal_sub = cal_parts / "cal_sub.usda"
+    cal_sub.write_text(
+        '#usda 1.0\nover "vehicle"\n{\n'
+        '    def Xform "CalRef" (\n        prepend references = @shared.usda@\n    )\n    {}\n'
+        '    def Scope "Bridge" (\n        prepend apiSchemas = ["NexusXrceAgentAPI"]\n    )\n    {}\n}\n'
+    )
+    cal_root = cal_dir / "root.usda"
+    cal_root.write_text("#usda 1.0\n(\n    subLayers = [@./parts/cal_sub.usda@]\n)\n")
+
+    veh_dir = proj / "veh"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "layers:\n"
+        "  calibration:\n    usd: { path: cal/root.usda }\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    observed: list[tuple[int, int, bool, dict[str, str]]] = []
+    built_ctx: dict = {}
+
+    class _XrceNoop:
+        name = "xrce_agent"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            built_ctx["stage"] = ctx.stage
+            built_ctx["vehicle_file"] = ctx.vehicle_file
+            built_ctx["files"] = ctx.files
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    def _capture_fly(run, log, tree, **kw):
+        assert run._orch is not None
+        cal_val = built_ctx["stage"].GetPrimAtPath("/vehicle/CalRef").GetAttribute("cal_ok").Get()
+        plain_stage = Usd.Stage.Open(str(built_ctx["vehicle_file"]), Usd.Stage.LoadAll)
+        plain_val = plain_stage.GetPrimAtPath("/vehicle/CalRef").GetAttribute("cal_ok").Get()
+        cal_deps = run._orch.settings["layers"][1]["dependencies"]
+        observed.append((cal_val, plain_val, str(cal_shared.resolve()) in built_ctx["files"], cal_deps))
+
+    monkeypatch.setattr(module, "fly", _capture_fly)
+    monkeypatch.chdir(other_cwd)
+    reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusXrceAgentAPI": _XrceNoop})
+
+    replay(
+        ulog,
+        "px4_quad",
+        scene="flat",
+        px4=str(px4),
+        catalog=str(cat_path),
+        layer="calibration",
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "run_singular",
+        cache_dir=tmp_path / "cache",
+    )
+    replay(
+        ulog,
+        "px4_quad",
+        scene="flat",
+        px4=str(px4),
+        catalog=str(cat_path),
+        layers=["calibration"],
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "run_plural",
+        cache_dir=tmp_path / "cache",
+    )
+    assert len(observed) == 2
+    assert observed[0] == observed[1]
+    assert observed[0][0] == 77
+    assert observed[0][1] == 77
+    assert observed[0][2] is True
+    assert "shared.usda" in observed[0][3]
 
 
 @pytest.mark.xdist_group("px4_ports")

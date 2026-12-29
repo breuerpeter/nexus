@@ -162,7 +162,6 @@ def replay(
     from nexus_uav._src.config.catalog import (
         CatalogError,
         PresetPeer,
-        _materialize_asset,
         catalog_sources,
         load_sources,
     )
@@ -261,18 +260,13 @@ def replay(
     cache_scope = _runner.isolate_build_cache(tree) if _replay.is_log_pin(pin) else nullcontext()
     with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder, cache_scope:
         resolved = resolve(launch, catalog=loaded_catalog, cache_dir=sim.get("cache_dir"))
-        single_sublayer_path: Path | None = None
-        if under is not None and len(caller_layers) == 1 and resolved.tested_config.layers:
-            first_ref = resolved.tested_config.layers[0]
-            if first_ref.mount is None:
-                single_sublayer_path = _materialize_asset(first_ref, sim.get("cache_dir"))
         replay_layer = _replay.layer(
             Path(folder),
             resolved.vehicle_usd_path,
             _replay.log_params(log, params),
-            single_sublayer_path,
+            None,
         )
-        if single_sublayer_path is not None or not caller_layers:
+        if not caller_layers:
             layer_kw: dict[str, Any] = {"layer": replay_layer}
         else:
             layer_kw = {"layers": [replay_layer, *caller_layers]}

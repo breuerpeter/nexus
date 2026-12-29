@@ -13,7 +13,16 @@ import pathlib
 from collections.abc import Callable
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from nexus_uav._src.core.plugins import AuthConfig
 from nexus_uav._src.core.yaml_loader import load_yaml_unique
@@ -206,6 +215,16 @@ class LaunchConfig(_Base):
     Defaults to an ``Output`` with no recording and no viewer.
     """
     _peer_pin_sources: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @field_serializer("runtime", "output", when_used="always")
+    def _serialize_override_section(self, value: Runtime | Output, info: SerializationInfo) -> dict[str, Any]:
+        """Serialize only explicitly set override fields so preset merging survives serialization round trips."""
+        return value.model_dump(
+            mode=info.mode,
+            exclude_unset=True,
+            exclude_none=info.exclude_none,
+            exclude_defaults=info.exclude_defaults,
+        )
 
     @property
     def peer_pin_sources(self) -> dict[str, str]:

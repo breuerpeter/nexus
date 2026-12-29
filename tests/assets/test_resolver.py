@@ -1383,3 +1383,253 @@ def test_resolve_payload_target_rejects_inactive_and_undefined_over_targets(tmp_
             veh_sha,
             cache_dir=cache,
         )
+
+
+def test_stack_layers_isolates_per_source_search_paths_and_works_with_plain_usd_stage_open(tmp_path, monkeypatch):
+    """Per-source wrapper rewriting keeps distinct ``shared.usda`` files isolated and works with plain ``Usd.Stage.Open``."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers, stage_hash
+    from nexus_uav._src.config import LaunchConfig, resolve
+    from nexus_uav._src.peers.files import run_files
+    from nexus_uav._src.usd.reader import open_stage
+
+    vehicles_dir = tmp_path / "vehicles"
+    veh_parts = vehicles_dir / "parts"
+    layers_dir = tmp_path / "layers"
+    layer_parts = layers_dir / "parts"
+    other_cwd = tmp_path / "other_cwd"
+    veh_parts.mkdir(parents=True)
+    layer_parts.mkdir(parents=True)
+    other_cwd.mkdir()
+
+    veh_shared = vehicles_dir / "shared.usda"
+    veh_shared.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int src = 10\n}\n'
+    )
+    veh_body = veh_parts / "body.usda"
+    veh_body.write_text(
+        '#usda 1.0\ndef Xform "veh"\n{\n'
+        '    def Xform "Mount" {}\n'
+        '    def Xform "Part" (\n        prepend references = @shared.usda@\n    )\n    {}\n}\n'
+    )
+    veh_root = vehicles_dir / "root.usda"
+    veh_root.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n    subLayers = [@./parts/body.usda@]\n)\n')
+
+    layer_shared = layers_dir / "shared.usda"
+    layer_shared.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int src = 20\n}\n'
+    )
+    pod_part = layer_parts / "pod_part.usda"
+    pod_part.write_text(
+        '#usda 1.0\ndef Xform "Pod"\n{\n'
+        '    def Xform "PodPart" (\n        prepend references = @shared.usda@\n    )\n    {}\n}\n'
+    )
+    pod_root = layers_dir / "pod.usda"
+    pod_root.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n    subLayers = [@./parts/pod_part.usda@]\n)\n')
+
+    scene = tmp_path / "scene.usda"
+    scene.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  v:\n    usd: { path: vehicles/root.usda }\n"
+        "layers:\n"
+        "  pod:\n    usd: { path: layers/pod.usda }\n    mount: Mount\n"
+        "scenes:\n"
+        "  flat:\n    usd: { path: scene.usda }\n"
+    )
+
+    monkeypatch.chdir(other_cwd)
+    rl = resolve(
+        LaunchConfig(vehicle="v", scene="flat", layers=["pod"], catalog=str(cat)),
+        cache_dir=tmp_path / "cache_a",
+    )
+    assert rl.vehicle_usd_path is not None
+    assert rl.tested_config.vehicle_usd.dependencies["shared.usda"] == sha256_file(veh_shared)
+    assert rl.tested_config.layers[0].dependencies["shared.usda"] == sha256_file(layer_shared)
+
+    # Plain file-based Usd.Stage.Open (simulating ovstage / external USD readers from another cwd).
+    plain_stage = Usd.Stage.Open(rl.vehicle_usd_path, Usd.Stage.LoadAll)
+    assert plain_stage.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 10
+    assert plain_stage.GetPrimAtPath("/veh/Mount/Pod/PodPart").GetAttribute("src").Get() == 20
+
+    # Isolated open_stage() agrees identically.
+    iso_stage = open_stage(rl.vehicle_usd_path)
+    assert iso_stage.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 10
+    assert iso_stage.GetPrimAtPath("/veh/Mount/Pod/PodPart").GetAttribute("src").Get() == 20
+
+    files = run_files(rl.vehicle_usd_path)
+    assert str(veh_shared.resolve()) in files
+    assert str(layer_shared.resolve()) in files
+
+    rl_b = resolve(
+        LaunchConfig(vehicle="v", scene="flat", layers=["pod"], catalog=str(cat)),
+        cache_dir=tmp_path / "cache_b",
+    )
+    assert rl_b.vehicle_usd_path is not None
+    assert stage_hash(rl.vehicle_usd_path) == stage_hash(rl_b.vehicle_usd_path)
+
+    # Editing either source's shared.usda invalidates the wrapper cache key.
+    base_composed = stack_layers(
+        [StageLayer(path=pod_root, sha256=sha256_file(pod_root), mount="Mount")],
+        veh_root,
+        sha256_file(veh_root),
+        cache_dir=tmp_path / "cache_key",
+    )
+    veh_shared.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int src = 11\n}\n'
+    )
+    after_veh_edit = stack_layers(
+        [StageLayer(path=pod_root, sha256=sha256_file(pod_root), mount="Mount")],
+        veh_root,
+        sha256_file(veh_root),
+        cache_dir=tmp_path / "cache_key",
+    )
+    assert after_veh_edit != base_composed
+    layer_shared.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int src = 21\n}\n'
+    )
+    after_layer_edit = stack_layers(
+        [StageLayer(path=pod_root, sha256=sha256_file(pod_root), mount="Mount")],
+        veh_root,
+        sha256_file(veh_root),
+        cache_dir=tmp_path / "cache_key",
+    )
+    assert after_layer_edit not in (base_composed, after_veh_edit)
+
+
+def test_local_usdz_replacement_isolated_from_earlier_open_stage(tmp_path, monkeypatch):
+    """Replacing local ``.usdz`` archives on disk leaves earlier open stages intact while new opens read the replacement."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+    from nexus_uav._src.usd.reader import open_stage
+
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "nexus_cache"))
+
+    def _write_usdz(dst, members: dict[str, str]) -> None:
+        with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as zf:
+            for name, text in members.items():
+                zf.writestr(name, text)
+
+    veh_usdz = tmp_path / "veh.usdz"
+    pod_usdz = tmp_path / "pod.usdz"
+    parts_usdz = tmp_path / "parts.usdz"
+    _write_usdz(
+        veh_usdz,
+        {
+            "veh.usda": (
+                '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+                'def Xform "veh"\n{\n    custom int rev = 1\n    def Xform "Mount" {}\n}\n'
+            )
+        },
+    )
+    _write_usdz(
+        pod_usdz,
+        {"pod.usda": '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int pod_rev = 1\n}\n'},
+    )
+    _write_usdz(
+        parts_usdz,
+        {
+            "left.usda": '#usda 1.0\n(\n    defaultPrim = "Left"\n)\ndef Xform "Left"\n{\n    custom int left_rev = 1\n}\n'
+        },
+    )
+    holder = tmp_path / "holder.usda"
+    holder.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Holder"\n)\n'
+        'def Xform "Holder"\n{\n'
+        '    def Xform "PodRef" (\n        prepend references = @./pod.usdz@\n    )\n    {}\n'
+        '    def Xform "LeftRef" (\n        prepend references = @./parts.usdz[left.usda]@\n    )\n    {}\n'
+        "}\n"
+    )
+
+    stage_v1 = open_stage(veh_usdz)
+    holder_v1 = open_stage(holder)
+    composed_v1 = stack_layers(
+        [StageLayer(path=pod_usdz, sha256=sha256_file(pod_usdz), mount="Mount")],
+        veh_usdz,
+        sha256_file(veh_usdz),
+        cache_dir=tmp_path / "cache",
+    )
+    comp_v1 = open_stage(composed_v1)
+    assert stage_v1.GetPrimAtPath("/veh").GetAttribute("rev").Get() == 1
+    assert holder_v1.GetPrimAtPath("/Holder/PodRef").GetAttribute("pod_rev").Get() == 1
+    assert holder_v1.GetPrimAtPath("/Holder/LeftRef").GetAttribute("left_rev").Get() == 1
+    assert comp_v1.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("pod_rev").Get() == 1
+
+    # Replace all three local .usdz archives on disk while v1 stages remain open.
+    _write_usdz(
+        veh_usdz,
+        {
+            "veh.usda": (
+                '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+                'def Xform "veh"\n{\n    custom int rev = 2\n    def Xform "Mount" {}\n}\n'
+            )
+        },
+    )
+    _write_usdz(
+        pod_usdz,
+        {"pod.usda": '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int pod_rev = 2\n}\n'},
+    )
+    _write_usdz(
+        parts_usdz,
+        {
+            "left.usda": '#usda 1.0\n(\n    defaultPrim = "Left"\n)\ndef Xform "Left"\n{\n    custom int left_rev = 2\n}\n'
+        },
+    )
+
+    stage_v2 = open_stage(veh_usdz)
+    holder_v2 = open_stage(holder)
+    composed_v2 = stack_layers(
+        [StageLayer(path=pod_usdz, sha256=sha256_file(pod_usdz), mount="Mount")],
+        veh_usdz,
+        sha256_file(veh_usdz),
+        cache_dir=tmp_path / "cache",
+    )
+    comp_v2 = open_stage(composed_v2)
+    plain_v2 = Usd.Stage.Open(str(composed_v2), Usd.Stage.LoadAll)
+
+    # New opens read v2 while earlier live stages stay unmutated at v1.
+    assert stage_v2.GetPrimAtPath("/veh").GetAttribute("rev").Get() == 2
+    assert holder_v2.GetPrimAtPath("/Holder/PodRef").GetAttribute("pod_rev").Get() == 2
+    assert holder_v2.GetPrimAtPath("/Holder/LeftRef").GetAttribute("left_rev").Get() == 2
+    assert comp_v2.GetPrimAtPath("/veh").GetAttribute("rev").Get() == 2
+    assert comp_v2.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("pod_rev").Get() == 2
+    assert plain_v2.GetPrimAtPath("/veh").GetAttribute("rev").Get() == 2
+    assert plain_v2.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("pod_rev").Get() == 2
+
+    assert stage_v1.GetPrimAtPath("/veh").GetAttribute("rev").Get() == 1
+    assert holder_v1.GetPrimAtPath("/Holder/PodRef").GetAttribute("pod_rev").Get() == 1
+    assert holder_v1.GetPrimAtPath("/Holder/LeftRef").GetAttribute("left_rev").Get() == 1
+    assert comp_v1.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("pod_rev").Get() == 1
+
+
+def test_stack_layers_rejects_instance_and_instance_proxy_mount_targets(tmp_path):
+    """Mounting a payload onto an instanceable prim or an instance proxy fails loudly."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    proto = tmp_path / "proto.usda"
+    proto.write_text('#usda 1.0\n(\n    defaultPrim = "Body"\n)\ndef Xform "Body"\n{\n    def Xform "Mount" {}\n}\n')
+    veh = tmp_path / "veh.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "body" (\n        instanceable = true\n        prepend references = @./proto.usda@\n    )\n'
+        "    {}\n}\n"
+    )
+    pod = tmp_path / "pod.usda"
+    pod.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" {}\n')
+    veh_sha = sha256_file(veh)
+    pod_sha = sha256_file(pod)
+    cache = tmp_path / "cache"
+
+    for mount in ("/veh/body", "/veh/body/Mount", "body/Mount", "body", "Mount"):
+        with pytest.raises(ValueError, match="instance"):
+            stack_layers([StageLayer(path=pod, sha256=pod_sha, mount=mount)], veh, veh_sha, cache_dir=cache)

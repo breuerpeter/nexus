@@ -36,11 +36,10 @@ from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import AssetError
 from nexus_uav._src.core.plugins import AuthConfig, resolve_auth_callable
 from nexus_uav._src.usd.snapshot import (
-    SEARCH_PATHS_KEY,
     SOURCE_PATH_KEY,
     USD_LAYER_EXTENSIONS,
     clone_anonymous_layer_stack,
-    layer_search_paths,
+    materialize_self_contained_source,
     open_isolated_stage,
     resolve_local_usd_asset_parts,
     resolver_context_for_asset,
@@ -432,6 +431,16 @@ def _is_prim_active_in_hierarchy(prim: Any) -> bool:
     return True
 
 
+def _is_instance_or_proxy(prim: Any) -> bool:
+    """Return whether *prim* or any ancestor is an OpenUSD instance or instance proxy."""
+    cur = prim
+    while cur and cur.IsValid() and not cur.IsPseudoRoot():
+        if cur.IsInstance() or cur.IsInstanceProxy():
+            return True
+        cur = cur.GetParent()
+    return False
+
+
 def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
     """Locate the target mount prim on *stage* by absolute path, defaultPrim-relative path, or bare prim name."""
     from pxr import Sdf, Usd
@@ -442,6 +451,11 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
             raise ValueError(f"mount prim {mount!r} not found in vehicle stage for payload {payload_path.name!r}")
         if not _is_prim_active_in_hierarchy(prim):
             raise ValueError(f"mount prim {mount!r} is inactive in vehicle stage for payload {payload_path.name!r}")
+        if _is_instance_or_proxy(prim):
+            raise ValueError(
+                f"mount prim {mount!r} is an instance or instance proxy in vehicle stage for payload "
+                f"{payload_path.name!r}; OpenUSD ignores opinions authored under instances"
+            )
         return prim.GetPath()
 
     default = stage.GetDefaultPrim()
@@ -463,11 +477,27 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
                 f"mount prim {str(target)!r} (from {mount!r}) is inactive in vehicle stage "
                 f"for payload {payload_path.name!r}"
             )
+        if _is_instance_or_proxy(prim):
+            raise ValueError(
+                f"mount prim {str(target)!r} (from {mount!r}) is an instance or instance proxy in vehicle stage "
+                f"for payload {payload_path.name!r}; OpenUSD ignores opinions authored under instances"
+            )
         return prim.GetPath()
 
     root = default if (default and default.IsValid()) else stage.GetPseudoRoot()
     matches = [p for p in Usd.PrimRange(root) if p.GetName() == mount and _is_prim_active_in_hierarchy(p)]
     if not matches:
+        proxy_matches = [
+            p
+            for p in Usd.PrimRange(root, Usd.TraverseInstanceProxies())
+            if p.GetName() == mount and _is_prim_active_in_hierarchy(p) and _is_instance_or_proxy(p)
+        ]
+        if proxy_matches:
+            found = ", ".join(str(p.GetPath()) for p in proxy_matches)
+            raise ValueError(
+                f"mount prim {mount!r} ({found}) sits inside an instanceable prim in vehicle stage for payload "
+                f"{payload_path.name!r}; OpenUSD ignores opinions authored under instances"
+            )
         root_label = str(root.GetPath()) if root else "/"
         raise ValueError(
             f"mount prim {mount!r} not found under {root_label} in vehicle stage for payload {payload_path.name!r}"
@@ -477,6 +507,11 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
         raise ValueError(
             f"mount prim {mount!r} is ambiguous in vehicle stage for payload {payload_path.name!r}; "
             f"matches: {found}; specify a relative or absolute prim path"
+        )
+    if _is_instance_or_proxy(matches[0]):
+        raise ValueError(
+            f"mount prim {str(matches[0].GetPath())!r} is an instance or instance proxy in vehicle stage for payload "
+            f"{payload_path.name!r}; OpenUSD ignores opinions authored under instances"
         )
     return matches[0].GetPath()
 
@@ -628,7 +663,12 @@ def _check_payload_prim(
         raise ValueError(f"payload USD {payload_path} {target_desc} is inactive and cannot mount")
 
 
-def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tuple[str, str | None]:
+def _resolve_payload_target(
+    payload_path: Path,
+    prim_override: str | None,
+    *,
+    cache_dir: str | Path | None = None,
+) -> tuple[str, str | None]:
     """Return ``(child_prim_name, reference_prim_path_or_None)`` for a mounted physical payload USD."""
     from pxr import Sdf, Usd
 
@@ -637,7 +677,7 @@ def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tu
         target_path = Sdf.Path(prim_override)
         if not target_path.IsAbsolutePath() or not target_path.IsPrimPath():
             raise ValueError(f"invalid payload prim path {prim_override!r} for {payload_path}")
-        ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll)
+        ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll, cache_dir=cache_dir)
         if ref_stage is None:
             raise ValueError(f"could not open payload USD {payload_path}")
         _check_payload_prim(
@@ -649,7 +689,7 @@ def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tu
         )
         return target_path.name, str(target_path)
 
-    ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll)
+    ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll, cache_dir=cache_dir)
     if ref_stage is None:
         raise ValueError(f"could not open payload USD {payload_path}")
     default_prim = ref_stage.GetRootLayer().defaultPrim
@@ -715,7 +755,7 @@ def stack_layers(
     Returns:
         The root file's path.
     """
-    from pxr import Ar, Sdf, Usd, Vt
+    from pxr import Ar, Sdf, Usd
 
     items = [_normalize_stage_layer(entry) for entry in layers]
     resolved_items: list[StageLayer] = []
@@ -735,40 +775,46 @@ def stack_layers(
         item_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(item.path).items())
         key_parts.append(f"{item.sha256}|{item.path}|{item.mount or ''}|{item.prim or ''}|{item_deps}")
     key = hashlib.sha256("\n".join(key_parts).encode()).hexdigest()
-    out_dir = Path(cache_dir or default_cache()).expanduser().resolve() / "layered" / key
+    resolved_cache = Path(cache_dir or default_cache()).expanduser().resolve()
+    out_dir = resolved_cache / "layered" / key
     out = out_dir / f"{asset_resolved.stem}.usda"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    source = Sdf.Layer.OpenAsAnonymous(str(asset_resolved))
+    # Materialize each source independently under its own Ar.ResolverContext so bare search-path refs
+    # never shadow across sources and file-based consumers (such as ovstage) open self-contained paths.
+    prepared_asset = materialize_self_contained_source(
+        asset_resolved,
+        out_dir=out_dir / "src_base",
+        cache_dir=resolved_cache,
+    )
+    prepared_items = [
+        materialize_self_contained_source(
+            item.path,
+            out_dir=out_dir / f"src_{idx}",
+            cache_dir=resolved_cache,
+        )
+        for idx, item in enumerate(resolved_items)
+    ]
+
+    source = Sdf.Layer.OpenAsAnonymous(str(prepared_asset))
     if source is None:
         raise ValueError(f"could not open USD asset {asset_resolved}")
 
-    search_paths: list[str] = []
-
-    def _add_search_dir(directory: str | Path) -> None:
-        text = str(Path(directory).resolve())
-        if text != str(out_dir) and text not in search_paths:
-            search_paths.append(text)
-
-    _add_search_dir(asset_resolved.parent)
-    for sp in layer_search_paths(asset_resolved):
-        _add_search_dir(sp)
-    for item in resolved_items:
-        _add_search_dir(item.path.parent)
-        for sp in layer_search_paths(item.path):
-            _add_search_dir(sp)
-
-    sublayer_paths: list[str] = [str(item.path) for item in resolved_items]
+    sublayer_paths: list[str] = [str(p) for p in prepared_items]
+    expected_mounted: list[tuple[Any, Path]] = []
     if has_mounts:
         # Resolve mounts bottom-up (weakest to strongest) from isolated on-disk snapshots so open in-memory
         # Sdf.Layer edits never influence probing, while preserving strongest-first subLayerPaths order on root.
-        probe_ctx = resolver_context_for_asset(asset_resolved, extra_search_paths=search_paths)
+        probe_ctx = resolver_context_for_asset(prepared_asset)
         probe_cache: dict[Path, Any] = {}
-        working_paths: list[Path] = [item.path for item in resolved_items if item.mount is None] + [asset_resolved]
+        working_paths: list[Path] = [
+            prepared_items[i] for i, item in enumerate(resolved_items) if item.mount is None
+        ] + [prepared_asset]
         for idx in range(len(resolved_items) - 1, -1, -1):
             item = resolved_items[idx]
             if item.mount is None:
                 continue
+            prepared_payload = prepared_items[idx]
             probe_sublayers: list[str] = []
             probe_keep_alive: list[Any] = []
             for sub_path in working_paths:
@@ -779,6 +825,7 @@ def stack_layers(
                         clone_references=True,
                         cloned_cache=probe_cache,
                         record_source_path=False,
+                        cache_dir=resolved_cache,
                     )
                     if sub_anon is None:
                         raise ValueError(f"could not open USD layer {sub_path}")
@@ -794,7 +841,7 @@ def stack_layers(
             with Ar.ResolverContextBinder(probe_ctx):
                 probe_stage = Usd.Stage.Open(probe_layer, probe_ctx, Usd.Stage.LoadAll)
                 mount_path = _resolve_mount_prim(probe_stage, item.mount, item.path)
-                child_name, ref_prim = _resolve_payload_target(item.path, item.prim)
+                child_name, ref_prim = _resolve_payload_target(prepared_payload, item.prim, cache_dir=resolved_cache)
                 target_child_path = mount_path.AppendChild(child_name)
                 existing_prim = probe_stage.GetPrimAtPath(target_child_path)
                 if existing_prim.IsValid() and existing_prim.IsDefined():
@@ -803,22 +850,38 @@ def stack_layers(
                         "rename the payload's defaultPrim or mount onto a distinct mount prim"
                     )
             mount_file = (out_dir / f"mount_{idx}_{child_name}.usda").resolve()
-            _write_mount_layer(mount_file, mount_path, child_name, item.path, ref_prim)
+            _write_mount_layer(mount_file, mount_path, child_name, prepared_payload, ref_prim)
             sublayer_paths[idx] = str(mount_file)
             working_paths = [mount_file, *working_paths]
+            expected_mounted.append((target_child_path, item.path))
 
     root = Sdf.Layer.CreateAnonymous(".usda")
-    root.subLayerPaths = [*sublayer_paths, str(asset_resolved)]
+    root.subLayerPaths = [*sublayer_paths, str(prepared_asset)]
     for info in source.pseudoRoot.ListInfoKeys():
         if not info.startswith("subLayer"):  # its own sublayers and their offsets stay the asset's
             root.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))
-    custom_data = dict(root.customLayerData) if root.customLayerData else {}
-    custom_data.pop(SOURCE_PATH_KEY, None)
-    if search_paths:
-        custom_data[SEARCH_PATHS_KEY] = Vt.StringArray(search_paths)
-    if custom_data:
-        root.customLayerData = custom_data
+    if root.customLayerData and SOURCE_PATH_KEY in root.customLayerData:
+        cleaned_custom = dict(root.customLayerData)
+        cleaned_custom.pop(SOURCE_PATH_KEY, None)
+        if cleaned_custom:
+            root.customLayerData = cleaned_custom
+        else:
+            root.pseudoRoot.ClearInfo("customLayerData")
     root.Export(str(out))
+
+    if expected_mounted:
+        verify_stage = open_isolated_stage(out, load_set=Usd.Stage.LoadAll, cache_dir=resolved_cache)
+        for mounted_path, orig_payload in expected_mounted:
+            mounted_prim = verify_stage.GetPrimAtPath(mounted_path)
+            if (
+                not mounted_prim
+                or not mounted_prim.IsValid()
+                or not mounted_prim.IsDefined()
+                or not _is_prim_active_in_hierarchy(mounted_prim)
+            ):
+                raise ValueError(
+                    f"mounted payload {orig_payload} failed to compose an active defined prim at {mounted_path}"
+                )
     return out
 
 
@@ -859,7 +922,6 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
     flat.documentation = ""
     if flat.customLayerData:
         cleaned = dict(flat.customLayerData)
-        cleaned.pop(SEARCH_PATHS_KEY, None)
         cleaned.pop(SOURCE_PATH_KEY, None)
         if cleaned:
             flat.customLayerData = cleaned

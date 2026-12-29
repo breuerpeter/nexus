@@ -233,7 +233,7 @@ def build_from_launch(
             else set()
         )
         requested_disabled = {name for name, ref in launch_overrides.items() if ref is None} | preset_disabled
-        skipped_prims: dict[str, str] = {}
+        skipped_prims: dict[tuple[str, str], str] = {}
         skip_schemas: set[str] = set()
         if requested_disabled:
             for prim, schema, _kwargs in read_declarations(stage_data):
@@ -246,7 +246,7 @@ def build_from_launch(
                     if alias_peer == peer_name and alias_schema not in candidates:
                         candidates.append(alias_schema)
                 if any(key in registry for key in candidates) and not schema_roles(schema):
-                    skipped_prims[prim] = peer_name
+                    skipped_prims[(prim, schema)] = peer_name
                     skip_schemas.add(schema)
         specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
         all_declared = _upgrade_peer_aliases(all_declared, registry, schema_peers)
@@ -255,7 +255,7 @@ def build_from_launch(
             specs, added_preset_controllers = _resolve_preset_controllers(
                 preset_name, preset_spec, stage, registry, specs
             )
-        preset_kwarg_keys: dict[str, frozenset[str]] = {}
+        preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
         if preset_spec is not None and preset_spec.peers:
             all_declared, preset_kwarg_keys = _resolve_preset_peers(
                 preset_name,
@@ -468,14 +468,14 @@ def build_from_launch(
                         inputs=connections.get(spec.prim, {}),
                         serial=ends.get(spec.prim, {}),
                         pin=peer_pins[spec.cls.name],
-                        preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
+                        preset_kwargs=preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                     ),
                     spec.kwargs,
                 )
                 for spec in standalone_declared
             ]
-            declared_peers_by_prim: dict[str, Any] = {
-                spec.prim: peer for spec, peer in zip(standalone_declared, made, strict=True)
+            declared_peers: dict[tuple[str, str], Any] = {
+                (spec.prim, spec.schema): peer for spec, peer in zip(standalone_declared, made, strict=True)
             }
             needed: dict[str, Any] = {}
             pure_required_entries: list[tuple[str, Any]] = []
@@ -483,8 +483,9 @@ def build_from_launch(
             for name, cls in required_peers.items():
                 if name in required_declared:
                     spec = required_declared[name]
-                    if spec.prim not in declared_peers_by_prim:
-                        declared_peers_by_prim[spec.prim] = _make_peer(
+                    spec_key = (spec.prim, spec.schema)
+                    if spec_key not in declared_peers:
+                        declared_peers[spec_key] = _make_peer(
                             spec.cls,
                             base_ctx.for_prim(
                                 spec.prim,
@@ -492,11 +493,11 @@ def build_from_launch(
                                 inputs=connections.get(spec.prim, {}),
                                 serial=ends.get(spec.prim, {}),
                                 pin=peer_pins[spec.cls.name],
-                                preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
+                                preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                             ),
                             spec.kwargs,
                         )
-                    needed[name] = declared_peers_by_prim[spec.prim]
+                    needed[name] = declared_peers[spec_key]
                 else:
                     if cls not in pure_required_by_cls:
                         req_spec = seen_pure_cls[cls]
@@ -509,10 +510,10 @@ def build_from_launch(
                         pure_required_entries.append((req_spec.prim, peer))
                     needed[name] = pure_required_by_cls[cls]
             peer_entries: list[tuple[str, object]] = [
-                *((spec.prim, declared_peers_by_prim[spec.prim]) for spec in declared),
+                *((spec.prim, declared_peers[(spec.prim, spec.schema)]) for spec in declared),
                 *pure_required_entries,
             ]
-            _check_unique_peers(declared, [declared_peers_by_prim[spec.prim] for spec in declared])
+            _check_unique_peers(declared, [declared_peers[(spec.prim, spec.schema)] for spec in declared])
             _check_deferred_hooks(peer_entries)
             _check_peer_ports(peer_entries)
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
@@ -542,7 +543,34 @@ def build_from_launch(
                 for role, role_specs in roles.items()
                 for spec, component in zip(role_specs, built[role], strict=True)
             }
-            peer_inputs_map = dict(declared_peers_by_prim)
+            peer_inputs_map: dict[str, Any] = {}
+            peers_per_prim: dict[str, list[PeerSpec]] = {}
+            for spec in declared:
+                peers_per_prim.setdefault(spec.prim, []).append(spec)
+            for prim_path, prim_specs in peers_per_prim.items():
+                if len(prim_specs) == 1:
+                    only = prim_specs[0]
+                    peer_inputs_map[prim_path] = declared_peers[(only.prim, only.schema)]
+                elif prim_path in connections:
+                    from pxr import Usd
+
+                    schema_reg = Usd.SchemaRegistry()
+                    owners: list[PeerSpec] = []
+                    for candidate in prim_specs:
+                        defn = schema_reg.FindAppliedAPIPrimDefinition(candidate.schema)
+                        if defn is not None and any(
+                            defn.GetRelationshipDefinition(f"nexus:inputs:{sig}") is not None
+                            for sig in connections[prim_path]
+                        ):
+                            owners.append(candidate)
+                    if len(owners) == 1:
+                        peer_inputs_map[prim_path] = declared_peers[(owners[0].prim, owners[0].schema)]
+                    else:
+                        names = ", ".join(s.schema for s in prim_specs)
+                        raise ValueError(
+                            f"{prim_path}: multiple peers ({names}) share one Scope with nexus:inputs:* connections; "
+                            "place peers with wired inputs on separate Scopes"
+                        )
             assembled = (
                 assemble(
                     physics,
@@ -596,14 +624,14 @@ def build_from_launch(
                     started_pass1_ids.add(id(peer))
                     _start(peer, started)
             for spec in standalone_declared:
-                peer = declared_peers_by_prim[spec.prim]
+                peer = declared_peers[(spec.prim, spec.schema)]
                 if not callable(getattr(peer, "set_peer_ports", None)) and id(peer) not in started_pass1_ids:
                     started_pass1_ids.add(id(peer))
                     _start(peer, started)
             pass2: list[Any] = []
             pass2_ids: set[int] = set()
             for spec in declared:
-                peer = declared_peers_by_prim[spec.prim]
+                peer = declared_peers[(spec.prim, spec.schema)]
                 if callable(getattr(peer, "set_peer_ports", None)) and id(peer) not in pass2_ids:
                     pass2_ids.add(id(peer))
                     pass2.append(peer)
@@ -749,7 +777,7 @@ def _apply_peer_overrides(
     required_peers: dict[str, type],
     overrides: dict[str, str | None],
     *,
-    skipped_prims: dict[str, str] | None = None,
+    skipped_prims: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[PeerSpec], set[str], list[str], dict[str, str | None]]:
     """Revalidate ``launch.peers`` overrides and drop declared peers turned off before launch."""
     if not overrides:
@@ -777,9 +805,11 @@ def _apply_peer_overrides(
             raise ValueError(f"peer {name!r} does not accept pin overrides")
     disabled_set = set(disabled_names)
     active = [spec for spec in declared if spec.cls.name not in disabled_set]
-    disabled_prims = {spec.prim for spec in declared if spec.cls.name in disabled_set} | {
-        prim for prim, name in skipped.items() if name in disabled_set
+    active_prims = {spec.prim for spec in active}
+    candidate_disabled_prims = {spec.prim for spec in declared if spec.cls.name in disabled_set} | {
+        prim for (prim, _schema), name in skipped.items() if name in disabled_set
     }
+    disabled_prims = {prim for prim in candidate_disabled_prims if prim not in active_prims}
     return active, disabled_prims, disabled_names, cleaned
 
 
@@ -952,24 +982,25 @@ def _resolve_preset_peers(
     schema_peers: Mapping[str, tuple[str, str]],
     existing_declared: list[PeerSpec],
     requested_disabled: set[str],
-    skipped_prims: dict[str, str],
-) -> tuple[list[PeerSpec], dict[str, frozenset[str]]]:
+    skipped_prims: dict[tuple[str, str], str],
+) -> tuple[list[PeerSpec], dict[tuple[str, str], frozenset[str]]]:
     """Resolve ``preset_spec.peers`` without duplicating USD-declared peers and forwarding ``kwargs``.
 
     Explicitly authored Universal Scene Description (USD) layer attributes (such as replay overrides)
-    always take precedence over preset peer ``kwargs``. Returns ``(declared_peers, preset_kwarg_keys_by_prim)``.
+    always take precedence over preset peer ``kwargs``. Applies preset defaults to every matching
+    USD declaration independently of Scope order. Returns ``(declared_peers, preset_kwarg_keys)``.
     """
     default = stage.GetDefaultPrim()
     root = str(default.GetPath()) if (default and default.IsValid()) else ""
     declared = list(existing_declared)
-    preset_kwarg_keys: dict[str, frozenset[str]] = {}
+    preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
     for peer_name, peer_val in preset_spec.peers.items():
         if peer_val is None:
             continue
         canonical = canonical_peer_name(peer_name, schema_peers)
         if canonical in requested_disabled or peer_name in requested_disabled:
             prim = f"{root}/PresetPeer_{canonical}" if root else f"/PresetPeer_{canonical}"
-            skipped_prims.setdefault(prim, canonical)
+            skipped_prims.setdefault((prim, canonical), canonical)
             continue
         resolved_entry = _resolve_preset_peer_key(peer_name, registry, schema_peers)
         if resolved_entry is None:
@@ -982,34 +1013,33 @@ def _resolve_preset_peers(
                 f"preset {preset_name!r}: peer {peer_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
             )
         preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
-        matched_idx = next(
-            (i for i, spec in enumerate(declared) if spec.cls.name == peer_cls.name or spec.cls is peer_cls),
-            None,
-        )
-        if matched_idx is not None:
-            existing = declared[matched_idx]
-            existing_tier = max(registry.source_tier(existing.schema), registry.source_tier(existing.cls.name))
-            eff_cls = peer_cls if registry.source_tier(peer_schema) > existing_tier else existing.cls
-            forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(eff_cls, "preset_forbidden_kwargs", ()))
-            blocked = sorted(forbidden & set(preset_kwargs))
-            if blocked:
-                raise ValueError(
-                    f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
-                    f"{', '.join(repr(k) for k in blocked)}"
-                )
-            authored = authored_keywords(stage, existing.prim)
-            merged_kwargs = dict(existing.kwargs)
-            applied_keys: set[str] = set()
-            for k, v in preset_kwargs.items():
-                if k not in authored:
-                    merged_kwargs[k] = v
-                    applied_keys.add(k)
-            if eff_cls is not existing.cls or applied_keys:
-                declared[matched_idx] = PeerSpec(existing.prim, existing.schema, eff_cls, merged_kwargs)
-            if applied_keys:
-                preset_kwarg_keys[existing.prim] = preset_kwarg_keys.get(existing.prim, frozenset()) | frozenset(
-                    applied_keys
-                )
+        matched_indices = [
+            i for i, spec in enumerate(declared) if spec.cls.name == peer_cls.name or spec.cls is peer_cls
+        ]
+        if matched_indices:
+            for matched_idx in matched_indices:
+                existing = declared[matched_idx]
+                existing_tier = max(registry.source_tier(existing.schema), registry.source_tier(existing.cls.name))
+                eff_cls = peer_cls if registry.source_tier(peer_schema) > existing_tier else existing.cls
+                forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(eff_cls, "preset_forbidden_kwargs", ()))
+                blocked = sorted(forbidden & set(preset_kwargs))
+                if blocked:
+                    raise ValueError(
+                        f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
+                        f"{', '.join(repr(k) for k in blocked)}"
+                    )
+                authored = authored_keywords(stage, existing.prim)
+                merged_kwargs = dict(existing.kwargs)
+                applied_keys: set[str] = set()
+                for k, v in preset_kwargs.items():
+                    if k not in authored:
+                        merged_kwargs[k] = v
+                        applied_keys.add(k)
+                if eff_cls is not existing.cls or applied_keys:
+                    declared[matched_idx] = PeerSpec(existing.prim, existing.schema, eff_cls, merged_kwargs)
+                if applied_keys:
+                    spec_key = (existing.prim, existing.schema)
+                    preset_kwarg_keys[spec_key] = preset_kwarg_keys.get(spec_key, frozenset()) | frozenset(applied_keys)
             continue
         forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(peer_cls, "preset_forbidden_kwargs", ()))
         blocked = sorted(forbidden & set(preset_kwargs))
@@ -1021,7 +1051,7 @@ def _resolve_preset_peers(
         prim = f"{root}/PresetPeer_{peer_cls.name}" if root else f"/PresetPeer_{peer_cls.name}"
         declared.append(PeerSpec(prim, peer_schema, peer_cls, dict(preset_kwargs)))
         if preset_kwargs:
-            preset_kwarg_keys[prim] = frozenset(preset_kwargs)
+            preset_kwarg_keys[(prim, peer_schema)] = frozenset(preset_kwargs)
     return declared, preset_kwarg_keys
 
 
@@ -1106,7 +1136,11 @@ def _serial_links(
     peers = {spec.prim for spec in declared}
     wanted: list[tuple[str, str, str]] = []
     taken: dict[tuple[str, str], str] = {}  # the line that named an end of `target` `name`
+    seen_prims: set[str] = set()
     for spec in declared:
+        if spec.prim in seen_prims:
+            continue
+        seen_prims.add(spec.prim)
         for line, target in sorted(lines.get(spec.prim, {}).items()):
             if target not in peers or target == spec.prim:
                 raise ValueError(

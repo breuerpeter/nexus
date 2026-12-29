@@ -1,21 +1,24 @@
-"""Isolated on-disk Universal Scene Description (USD) snapshot layers and search-path context helpers.
+"""Isolated on-disk Universal Scene Description (USD) snapshot layers and self-contained source rewriting.
 
-Opening USD files through ``Sdf.Layer.OpenAsAnonymous`` keeps fresh disk reads separate from
-globally cached ``Sdf.Layer`` objects, so unsaved in-memory edits on open layers survive intact. Cached
-wrapper layers written by :func:`~nexus_uav._src.assets.resolver.stack_layers` record their original
-source directories in ``customLayerData["nexusSearchPaths"]`` so bare relative search-path assets
-continue to resolve from any working directory.
+Opening local ``.usd``/``.usda``/``.usdc`` files through ``Sdf.Layer.OpenAsAnonymous`` keeps fresh disk
+reads separate from globally cached ``Sdf.Layer`` objects, so unsaved in-memory edits survive intact.
+Local ``.usdz`` archives snapshot to content-addressed paths keyed by on-disk sha256 so replacing an
+archive on disk never collides with an earlier open stage's cached layer. Stacked wrappers rewrite each
+source asset under its own ``Ar.ResolverContext`` so plain file-based consumers resolve every source's
+search-path dependencies independently.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import hashlib
+import os
+import shutil
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-# Custom layer data key written on stacked cache wrappers to preserve original source search roots.
-SEARCH_PATHS_KEY = "nexusSearchPaths"
-# Custom layer data key attached to cloned anonymous layers so readers can recover the source path.
+# Custom layer data key attached to cloned or rewritten layers so readers recover the source path.
 SOURCE_PATH_KEY = "_nexusSourcePath"
 # Local file extensions that Sdf.Layer.OpenAsAnonymous clones cleanly.
 USD_LAYER_EXTENSIONS = frozenset({".usd", ".usda", ".usdc"})
@@ -30,19 +33,71 @@ _LIST_OP_FIELDS = (
 )
 
 
+def _sha256_file(path: Path) -> str:
+    """Compute the sha256 hex digest of *path* in streaming chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _usdz_snapshot_dir(cache_dir: str | Path | None = None) -> Path:
+    """Return the content-addressed ``.usdz`` snapshot folder under *cache_dir* or the default cache root."""
+    if cache_dir is not None:
+        base = Path(cache_dir).expanduser().resolve()
+    elif env_root := os.environ.get("NEXUS_CACHE_DIR"):
+        base = Path(env_root).expanduser().absolute()
+    elif xdg := os.environ.get("XDG_CACHE_HOME"):
+        base = Path(xdg).expanduser().absolute() / "nexus"
+    else:
+        base = Path.home() / ".cache" / "nexus"
+    return base / "usdz_snapshots"
+
+
+def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> Path:
+    """Return an immutable content-addressed copy of local ``.usdz`` archive *path* keyed by its on-disk sha256.
+
+    Two different on-disk versions of the same local ``.usdz`` path receive distinct snapshot paths, so
+    OpenUSD's global ``Sdf.Layer`` cache never serves stale bytes to a new build or mutates an open stage.
+    """
+    resolved = Path(path).resolve()
+    digest = _sha256_file(resolved)
+    snap_dir = _usdz_snapshot_dir(cache_dir)
+    dst = snap_dir / f"{digest}-{resolved.stem}.usdz"
+    if resolved == dst or (dst.is_file() and _sha256_file(dst) == digest):
+        return dst
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=snap_dir,
+            prefix=f".{digest[:12]}-",
+            suffix=".usdz",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            with resolved.open("rb") as src_file:
+                shutil.copyfileobj(src_file, tmp_file, length=1 << 20)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return dst
+
+
 def layer_real_path(layer: Any) -> str:
-    """Return the host path backing *layer*, falling back to the source path stamped on anonymous clones."""
+    """Return the original host path backing *layer*, preferring the stamped source path over cache copies."""
     if layer is None:
         return ""
-    real = getattr(layer, "realPath", "")
-    if real:
-        return str(real)
     custom = getattr(layer, "customLayerData", None)
     if isinstance(custom, dict):
         stamped = custom.get(SOURCE_PATH_KEY)
         if isinstance(stamped, str) and stamped:
             return stamped
-    return ""
+    real = getattr(layer, "realPath", "")
+    return str(real) if real else ""
 
 
 def _resolve_local_asset_ref(base_dir: Path, raw_ref: str) -> Path | None:
@@ -100,35 +155,12 @@ def resolve_local_usd_asset_parts(
     return (candidate.resolve(), inner) if candidate.is_file() else None
 
 
-def layer_search_paths(path: Path) -> list[str]:
-    """Read any ``nexusSearchPaths`` entries stamped on *path*'s ``customLayerData`` without touching global layers."""
-    resolved = Path(path).resolve()
-    if resolved.suffix.lower() not in USD_LAYER_EXTENSIONS or not resolved.is_file():
-        return []
-    if resolved.suffix.lower() == ".usda" and SEARCH_PATHS_KEY.encode() not in resolved.read_bytes():
-        return []
-    from pxr import Sdf
-
-    try:
-        layer = Sdf.Layer.OpenAsAnonymous(str(resolved))
-    except Exception:
-        return []
-    if layer is None:
-        return []
-    raw = (layer.customLayerData or {}).get(SEARCH_PATHS_KEY)
-    if isinstance(raw, str):
-        return [raw] if raw else []
-    if isinstance(raw, Iterable):
-        return [str(item) for item in raw if isinstance(item, str) and item]
-    return []
-
-
 def resolver_context_for_asset(
     root_path: Path,
     *,
     extra_search_paths: Sequence[str | Path] = (),
 ) -> Any:
-    """Build an ``Ar.ResolverContext`` merging ambient search paths, recorded wrapper search roots, and *root_path*'s default context."""
+    """Build an ``Ar.ResolverContext`` merging ambient search paths, extra roots, and *root_path*'s default context."""
     from pxr import Ar
 
     resolved = Path(root_path).resolve()
@@ -150,9 +182,6 @@ def resolver_context_for_asset(
         elif item not in other_contexts:
             other_contexts.append(item)
 
-    # Search recorded wrapper roots and explicit extra roots ahead of the wrapper directory itself.
-    for sp in layer_search_paths(resolved):
-        _add_search(sp)
     for sp in extra_search_paths:
         _add_search(str(sp))
 
@@ -174,6 +203,14 @@ def resolver_context_for_asset(
     return Ar.ResolverContext(merged_items)
 
 
+def _format_target(target_path: Path, inner: str, *, cache_dir: str | Path | None = None) -> str:
+    """Format a resolved target path, snapshotting local ``.usdz`` archives to content-addressed copies."""
+    effective = (
+        snapshot_usdz(target_path, cache_dir=cache_dir) if target_path.suffix.lower() == ".usdz" else target_path
+    )
+    return f"{effective}[{inner}]" if inner else str(effective)
+
+
 def _rewrite_asset_value(
     value: Any,
     *,
@@ -182,6 +219,7 @@ def _rewrite_asset_value(
     asset_path_cls: type,
     asset_array_cls: type,
     value_block_cls: type,
+    cache_dir: str | Path | None = None,
 ) -> tuple[Any, bool]:
     """Rewrite resolvable ``Sdf.AssetPath`` entries to absolute paths; leave missing paths and blocks untouched."""
     if value is None or isinstance(value, value_block_cls):
@@ -193,7 +231,7 @@ def _rewrite_asset_value(
         if parts is None:
             return value, False
         target, inner = parts
-        rewritten = f"{target}[{inner}]" if inner else str(target)
+        rewritten = _format_target(target, inner, cache_dir=cache_dir)
         if rewritten == value.path:
             return value, False
         return asset_path_cls(rewritten), True
@@ -208,11 +246,241 @@ def _rewrite_asset_value(
                 asset_path_cls=asset_path_cls,
                 asset_array_cls=asset_array_cls,
                 value_block_cls=value_block_cls,
+                cache_dir=cache_dir,
             )
             out.append(new_item)
             changed = changed or item_changed
         return (asset_array_cls(out), True) if changed else (value, False)
     return value, False
+
+
+def _is_anchor_local(layer_path: Path, raw_ref: str, target_path: Path) -> bool:
+    """Return whether *raw_ref* resolves to *target_path* from *layer_path*'s own folder without search paths."""
+    from pxr import Ar
+
+    raw_outer, _ = Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
+    candidate_raw = Path(raw_outer)
+    candidate = (
+        candidate_raw.resolve() if candidate_raw.is_absolute() else (layer_path.parent / candidate_raw).resolve()
+    )
+    return candidate.is_file() and candidate == target_path
+
+
+def _iter_asset_strings(value: Any, asset_path_cls: type, asset_array_cls: type, value_block_cls: type) -> list[str]:
+    if value is None or isinstance(value, value_block_cls):
+        return []
+    if isinstance(value, asset_path_cls):
+        return [value.path] if value.path else []
+    if isinstance(value, asset_array_cls):
+        return [item.path for item in value if isinstance(item, asset_path_cls) and item.path]
+    return []
+
+
+def materialize_self_contained_source(
+    src_path: str | Path,
+    *,
+    out_dir: Path,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    """Prepare one local USD source asset so plain file-based consumers resolve every arc under its own context.
+
+    Snapshotting ``.usdz`` archives to content-addressed paths isolates mutable local archives from open
+    stages. Rewriting local ``.usd``/``.usda``/``.usdc`` files under *out_dir* happens only when a layer or
+    its transitive dependencies rely on search-path resolution or target a ``.usdz`` archive, anchoring every
+    resolved arc strictly against *src_path*'s own ``Ar.ResolverContext`` with zero cross-source pooling.
+    """
+    resolved_src = Path(src_path).resolve()
+    if resolved_src.suffix.lower() == ".usdz":
+        return snapshot_usdz(resolved_src, cache_dir=cache_dir)
+    if resolved_src.suffix.lower() not in USD_LAYER_EXTENSIONS or not resolved_src.is_file():
+        return resolved_src
+
+    from pxr import Ar, Sdf
+
+    src_ctx = resolver_context_for_asset(resolved_src)
+    memo: dict[Path, tuple[Path, bool]] = {}
+    visiting: set[Path] = set()
+    written_count = 0
+
+    def _prepare(layer_path: Path) -> tuple[Path, bool]:
+        nonlocal written_count
+        if layer_path in memo:
+            return memo[layer_path]
+        if layer_path in visiting:
+            return layer_path, False
+        anon = Sdf.Layer.OpenAsAnonymous(str(layer_path))
+        if anon is None:
+            memo[layer_path] = (layer_path, False)
+            return layer_path, False
+
+        visiting.add(layer_path)
+        try:
+            raw_arcs: list[str] = list(anon.subLayerPaths)
+
+            def _scan_prim(prim_spec: Any) -> None:
+                for list_op in (prim_spec.referenceList, prim_spec.payloadList):
+                    for field in _LIST_OP_FIELDS:
+                        for item in getattr(list_op, field):
+                            if item.assetPath:
+                                raw_arcs.append(item.assetPath)
+                for attr_spec in prim_spec.attributes:
+                    if attr_spec.HasDefaultValue():
+                        raw_arcs.extend(
+                            _iter_asset_strings(attr_spec.default, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock)
+                        )
+                    for sample_time in anon.ListTimeSamplesForPath(attr_spec.path):
+                        raw_arcs.extend(
+                            _iter_asset_strings(
+                                anon.QueryTimeSample(attr_spec.path, sample_time),
+                                Sdf.AssetPath,
+                                Sdf.AssetPathArray,
+                                Sdf.ValueBlock,
+                            )
+                        )
+                for child in prim_spec.nameChildren:
+                    _scan_prim(child)
+                for variant_set in prim_spec.variantSets.values():
+                    for variant in variant_set.variants.values():
+                        _scan_prim(variant.primSpec)
+
+            for root_prim in anon.rootPrims:
+                _scan_prim(root_prim)
+
+            needs_rewrite = False
+            resolved_children: dict[Path, Path] = {}
+            for raw_ref in raw_arcs:
+                parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=layer_path)
+                if parts is None:
+                    continue
+                target_path, inner = parts
+                if target_path.suffix.lower() == ".usdz":
+                    needs_rewrite = True
+                    continue
+                if not inner and target_path.suffix.lower() in USD_LAYER_EXTENSIONS:
+                    if target_path not in resolved_children:
+                        child_eff, child_rewritten = _prepare(target_path)
+                        resolved_children[target_path] = child_eff
+                        if child_rewritten:
+                            needs_rewrite = True
+                    if not _is_anchor_local(layer_path, raw_ref, target_path):
+                        needs_rewrite = True
+                elif not _is_anchor_local(layer_path, raw_ref, target_path):
+                    needs_rewrite = True
+
+            if not needs_rewrite:
+                memo[layer_path] = (layer_path, False)
+                return layer_path, False
+
+            def _resolve_rewritten_target(raw_ref: str) -> str | None:
+                parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=layer_path)
+                if parts is None:
+                    return None
+                target_path, inner = parts
+                if target_path.suffix.lower() == ".usdz":
+                    return _format_target(target_path, inner, cache_dir=cache_dir)
+                if not inner and target_path in resolved_children:
+                    return str(resolved_children[target_path])
+                return f"{target_path}[{inner}]" if inner else str(target_path)
+
+            for idx in range(len(anon.subLayerPaths)):
+                replacement = _resolve_rewritten_target(anon.subLayerPaths[idx])
+                if replacement is not None and replacement != anon.subLayerPaths[idx]:
+                    anon.subLayerPaths[idx] = replacement
+
+            def _rewrite_prim(prim_spec: Any) -> None:
+                for field in _LIST_OP_FIELDS:
+                    refs = list(getattr(prim_spec.referenceList, field))
+                    if refs:
+                        new_refs = []
+                        changed = False
+                        for ref in refs:
+                            new_ref = ref
+                            if ref.assetPath:
+                                replacement = _resolve_rewritten_target(ref.assetPath)
+                                if replacement is not None and replacement != ref.assetPath:
+                                    new_ref = Sdf.Reference(
+                                        assetPath=replacement,
+                                        primPath=ref.primPath,
+                                        layerOffset=ref.layerOffset,
+                                        customData=ref.customData,
+                                    )
+                                    changed = True
+                            new_refs.append(new_ref)
+                        if changed:
+                            setattr(prim_spec.referenceList, field, new_refs)
+
+                    payloads = list(getattr(prim_spec.payloadList, field))
+                    if payloads:
+                        new_payloads = []
+                        changed = False
+                        for pl in payloads:
+                            new_pl = pl
+                            if pl.assetPath:
+                                replacement = _resolve_rewritten_target(pl.assetPath)
+                                if replacement is not None and replacement != pl.assetPath:
+                                    new_pl = Sdf.Payload(
+                                        assetPath=replacement,
+                                        primPath=pl.primPath,
+                                        layerOffset=pl.layerOffset,
+                                    )
+                                    changed = True
+                            new_payloads.append(new_pl)
+                        if changed:
+                            setattr(prim_spec.payloadList, field, new_payloads)
+
+                for attr_spec in prim_spec.attributes:
+                    if attr_spec.HasDefaultValue():
+                        new_val, changed = _rewrite_asset_value(
+                            attr_spec.default,
+                            layer=anon,
+                            anchor_path=layer_path,
+                            asset_path_cls=Sdf.AssetPath,
+                            asset_array_cls=Sdf.AssetPathArray,
+                            value_block_cls=Sdf.ValueBlock,
+                            cache_dir=cache_dir,
+                        )
+                        if changed:
+                            attr_spec.default = new_val
+                    for sample_time in anon.ListTimeSamplesForPath(attr_spec.path):
+                        sample_val = anon.QueryTimeSample(attr_spec.path, sample_time)
+                        new_val, changed = _rewrite_asset_value(
+                            sample_val,
+                            layer=anon,
+                            anchor_path=layer_path,
+                            asset_path_cls=Sdf.AssetPath,
+                            asset_array_cls=Sdf.AssetPathArray,
+                            value_block_cls=Sdf.ValueBlock,
+                            cache_dir=cache_dir,
+                        )
+                        if changed:
+                            anon.SetTimeSample(attr_spec.path, sample_time, new_val)
+
+                for child in prim_spec.nameChildren:
+                    _rewrite_prim(child)
+                for variant_set in prim_spec.variantSets.values():
+                    for variant in variant_set.variants.values():
+                        _rewrite_prim(variant.primSpec)
+
+            for root_prim in anon.rootPrims:
+                _rewrite_prim(root_prim)
+
+            custom = dict(anon.customLayerData) if anon.customLayerData else {}
+            if SOURCE_PATH_KEY not in custom:
+                custom[SOURCE_PATH_KEY] = str(layer_path)
+                anon.customLayerData = custom
+
+            out_dir.mkdir(parents=True, exist_ok=True)
+            rewritten_path = (out_dir / f"{written_count}_{layer_path.stem}.usda").resolve()
+            written_count += 1
+            anon.Export(str(rewritten_path))
+            memo[layer_path] = (rewritten_path, True)
+            return rewritten_path, True
+        finally:
+            visiting.discard(layer_path)
+
+    with Ar.ResolverContextBinder(src_ctx):
+        effective_path, _ = _prepare(resolved_src)
+    return effective_path
 
 
 def clone_anonymous_layer_stack(
@@ -222,13 +490,14 @@ def clone_anonymous_layer_stack(
     clone_references: bool = True,
     cloned_cache: dict[Path, Any] | None = None,
     record_source_path: bool = True,
+    cache_dir: str | Path | None = None,
 ) -> tuple[Any, dict[str, Path], list[Any]]:
     """Open *root_path* and its local file layers via ``Sdf.Layer.OpenAsAnonymous`` without mutating global layers.
 
-    Rewrites local sublayers to cloned anonymous layers (or absolute ``.usdz`` paths). When
+    Rewrites local sublayers to cloned anonymous layers (or content-addressed ``.usdz`` snapshots). When
     *clone_references* is true, recursively clones local reference and payload arcs across prims,
-    descendants, and ``variantSets``, and rewrites resolvable ``Sdf.AssetPath`` attribute values so
-    anonymous layers preserve the authoring layer's base directory.
+    descendants, and ``variantSets``, snapshots local ``.usdz`` targets, and rewrites resolvable
+    ``Sdf.AssetPath`` attribute values so anonymous layers preserve the authoring layer's base folder.
 
     Returns ``(anon_root, origin_by_identifier, keep_alive_layers)``.
     """
@@ -256,8 +525,9 @@ def clone_anonymous_layer_stack(
         _track(layer_path, anon)
         if record_source_path:
             custom = dict(anon.customLayerData) if anon.customLayerData else {}
-            custom[SOURCE_PATH_KEY] = str(layer_path)
-            anon.customLayerData = custom
+            if SOURCE_PATH_KEY not in custom:
+                custom[SOURCE_PATH_KEY] = str(layer_path)
+                anon.customLayerData = custom
 
         next_stack = active_stack | {layer_path}
         for idx in range(len(anon.subLayerPaths)):
@@ -271,7 +541,7 @@ def clone_anonymous_layer_stack(
                 if child_anon is not None:
                     anon.subLayerPaths[idx] = child_anon.identifier
             else:
-                anon.subLayerPaths[idx] = f"{sub_path}[{inner}]" if inner else str(sub_path)
+                anon.subLayerPaths[idx] = _format_target(sub_path, inner, cache_dir=cache_dir)
 
         if clone_references:
 
@@ -287,7 +557,7 @@ def clone_anonymous_layer_stack(
                         child_anon = _clone(target_path, next_stack)
                         if child_anon is not None:
                             return child_anon.identifier
-                return f"{target_path}[{inner}]" if inner else str(target_path)
+                return _format_target(target_path, inner, cache_dir=cache_dir)
 
             def _rewrite_prim(prim_spec: Any) -> None:
                 for field in _LIST_OP_FIELDS:
@@ -339,6 +609,7 @@ def clone_anonymous_layer_stack(
                             asset_path_cls=Sdf.AssetPath,
                             asset_array_cls=Sdf.AssetPathArray,
                             value_block_cls=Sdf.ValueBlock,
+                            cache_dir=cache_dir,
                         )
                         if changed:
                             attr_spec.default = new_val
@@ -351,6 +622,7 @@ def clone_anonymous_layer_stack(
                             asset_path_cls=Sdf.AssetPath,
                             asset_array_cls=Sdf.AssetPathArray,
                             value_block_cls=Sdf.ValueBlock,
+                            cache_dir=cache_dir,
                         )
                         if changed:
                             anon.SetTimeSample(attr_spec.path, sample_time, new_val)
@@ -376,6 +648,7 @@ def open_isolated_stage(
     *,
     load_set: Any = None,
     extra_search_paths: Sequence[str | Path] = (),
+    cache_dir: str | Path | None = None,
 ) -> Any:
     """Open *path* as an isolated ``Usd.Stage`` reading fresh on-disk content without mutating global ``Sdf.Layer`` objects."""
     from pxr import Ar, Usd
@@ -387,11 +660,20 @@ def open_isolated_stage(
 
     resolved = raw_path.resolve()
     ctx = resolver_context_for_asset(resolved, extra_search_paths=extra_search_paths)
+    if resolved.suffix.lower() == ".usdz":
+        snap = snapshot_usdz(resolved, cache_dir=cache_dir)
+        with Ar.ResolverContextBinder(ctx):
+            return Usd.Stage.Open(str(snap), ctx, load)
     if resolved.suffix.lower() not in USD_LAYER_EXTENSIONS:
         with Ar.ResolverContextBinder(ctx):
             return Usd.Stage.Open(str(resolved), ctx, load)
 
-    anon_root, _origins, _keep_alive = clone_anonymous_layer_stack(resolved, ctx, clone_references=True)
+    anon_root, _origins, _keep_alive = clone_anonymous_layer_stack(
+        resolved,
+        ctx,
+        clone_references=True,
+        cache_dir=cache_dir,
+    )
     if anon_root is None:
         with Ar.ResolverContextBinder(ctx):
             return Usd.Stage.Open(str(resolved), ctx, load)

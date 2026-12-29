@@ -115,3 +115,44 @@ def test_exchange_timeout_config_sim_and_cli_parsing():
         with pytest.raises(SystemExit) as exc:
             parser.parse_args([*base, "--exchange-timeout", bad_cli])
         assert exc.value.code == 2
+
+
+def test_launch_config_serialization_round_trip_preserves_preset_override_semantics():
+    """Serializing ``LaunchConfig`` via ``model_dump`` or ``model_dump_json`` preserves unset and explicit overrides."""
+    import json
+
+    from nexus_uav._src.config import Output, Runtime, resolve
+
+    plain = LaunchConfig(vehicle="quad", scene="empty", preset="px4_interactive")
+    from_json = LaunchConfig.model_validate_json(plain.model_dump_json())
+    from_dict = LaunchConfig.model_validate(plain.model_dump())
+
+    for restored in (from_json, from_dict):
+        assert restored == plain
+        assert restored.runtime.model_fields_set == set()
+        assert restored.output.model_fields_set == set()
+        resolved = resolve(restored, fetch=False)
+        assert resolved.tested_config.runtime.rtf == 1.0
+        assert resolved.effective_output is not None and resolved.effective_output.view is True
+        # TestedConfig receipts still serialize every Runtime field.
+        receipt_rt = json.loads(resolved.tested_config.to_json())["runtime"]
+        assert {"device", "seed", "dt", "max_steps", "rtf", "solver", "clean", "exchange_timeout"} <= set(receipt_rt)
+
+    explicit = LaunchConfig(
+        vehicle="quad",
+        scene="empty",
+        preset="px4_interactive",
+        runtime=Runtime(rtf=0.0, max_steps=None),
+        output=Output(view=False),
+    )
+    explicit_from_json = LaunchConfig.model_validate_json(explicit.model_dump_json())
+    explicit_from_dict = LaunchConfig.model_validate(explicit.model_dump())
+
+    for restored in (explicit_from_json, explicit_from_dict):
+        assert restored == explicit
+        assert restored.runtime.model_fields_set == {"rtf", "max_steps"}
+        assert restored.output.model_fields_set == {"view"}
+        resolved = resolve(restored, fetch=False)
+        assert resolved.tested_config.runtime.rtf == 0.0
+        assert resolved.tested_config.runtime.max_steps is None
+        assert resolved.effective_output is not None and resolved.effective_output.view is False

@@ -1661,3 +1661,179 @@ def test_preset_controllers_preserve_multiple_same_class_instances_and_reject_am
             components=reg,
             run_dir=tmp_path / "r_ambig_2",
         )
+
+
+def test_two_distinct_peer_schemas_on_same_scope_both_validate_record_and_start(tmp_path, monkeypatch):
+    """Two distinct peer schemas applied to one Scope both build, record in declarations, and start."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    started: list[str] = []
+
+    class _Px4ScopeFake(Peer):
+        name = "px4_sitl"
+        clock = "stepped"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            started.append("px4_sitl")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _XrceScopeFake(Peer):
+        name = "xrce_agent"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            started.append("xrce_agent")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    veh_dir = tmp_path / "veh"
+    veh_dir.mkdir()
+    shared_scope = '    def Scope "Peers"\n    {\n    }\n'
+    veh = sv.vehicle(veh_dir, root=shared_scope, px4=False)
+    ov_px4 = tmp_path / "ov_px4.usda"
+    ov_px4.write_text(
+        '#usda 1.0\nover "vehicle"\n{\n    over "Peers" (\n'
+        '        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n    {\n    }\n}\n'
+    )
+    ov_xrce = tmp_path / "ov_xrce.usda"
+    ov_xrce.write_text(
+        '#usda 1.0\nover "vehicle"\n{\n    over "Peers" (\n'
+        '        prepend apiSchemas = ["NexusXrceAgentAPI"]\n    )\n    {\n    }\n}\n'
+    )
+    reg = sv.components(NexusPx4SitlAPI=_Px4ScopeFake, NexusXrceAgentAPI=_XrceScopeFake)
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        layers=[str(ov_px4), str(ov_xrce)],
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_shared_scope",
+    ) as sim:
+        sim.start()
+        assert set(started) == {"px4_sitl", "xrce_agent"}
+        assert sim._orch is not None
+        peer_decls = [
+            (entry["prim"], entry["schema"])
+            for entry in sim._orch.settings["declarations"]
+            if entry["prim"] == "/vehicle/Peers"
+        ]
+        assert set(peer_decls) == {
+            ("/vehicle/Peers", "NexusPx4SitlAPI"),
+            ("/vehicle/Peers", "NexusXrceAgentAPI"),
+        }
+
+    # Turning off one peer on the shared Scope still starts the remaining active peer cleanly.
+    started.clear()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        layers=[str(ov_px4), str(ov_xrce)],
+        peers={"xrce_agent": None},
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_shared_scope_one_off",
+    ) as sim2:
+        sim2.start()
+        assert started == ["px4_sitl"]
+
+
+def test_preset_peer_kwargs_apply_to_all_matching_declarations_regardless_of_order(tmp_path, monkeypatch):
+    """Preset peer ``kwargs`` fill defaults on every matching USD Scope independently of declaration order."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _MultiBridgeFake(Peer):
+        name = "serial_bridge"
+        clock = "on_request"
+        seen: ClassVar[dict[str, dict]] = {}
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            cls.seen[ctx.prim_path] = dict(attrs)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    scope_authored = (
+        '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n'
+        "    {\n        int nexus:port = 9101\n    }\n"
+    )
+    scope_default = (
+        '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n    }\n'
+    )
+
+    dir_a_first = tmp_path / "a_first"
+    dir_b_first = tmp_path / "b_first"
+    dir_a_first.mkdir()
+    dir_b_first.mkdir()
+    veh_a_first = sv.vehicle(dir_a_first, root=scope_authored + scope_default, px4=False)
+    veh_b_first = sv.vehicle(dir_b_first, root=scope_default + scope_authored, px4=False)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  a_first:\n    usd: {{ path: {str(veh_a_first)!r} }}\n"
+        f"  b_first:\n    usd: {{ path: {str(veh_b_first)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  bridge_defaults:\n"
+        "    peers:\n"
+        "      serial_bridge:\n"
+        "        kwargs: { port: 9555 }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(NexusSerialBridgeAPI=_MultiBridgeFake)
+
+    results = []
+    for label in ("a_first", "b_first"):
+        _MultiBridgeFake.seen = {}
+        with nx.Sim(
+            label,
+            scene="flat",
+            preset="bridge_defaults",
+            device="cpu",
+            registry=reg,
+            run_dir=tmp_path / f"r_{label}",
+        ) as sim:
+            sim.start()
+        results.append(
+            {
+                "RadioA": _MultiBridgeFake.seen["/vehicle/RadioA"]["port"],
+                "RadioB": _MultiBridgeFake.seen["/vehicle/RadioB"]["port"],
+            }
+        )
+
+    assert results == [
+        {"RadioA": 9101, "RadioB": 9555},
+        {"RadioA": 9101, "RadioB": 9555},
+    ]
