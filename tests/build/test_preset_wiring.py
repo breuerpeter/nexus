@@ -2068,3 +2068,59 @@ def test_preset_controller_populates_build_context_preset_kwargs_accurately(tmp_
     assert preset_keys == frozenset({"rate_limit"})
     assert attrs["attitude_gain"] == pytest.approx(3.0)
     assert attrs["rate_limit"] == pytest.approx(4.5)
+
+
+def test_mismatched_direct_peer_registration_key_fails_loudly_for_presets_and_required_peers(tmp_path, monkeypatch):
+    """Direct peer registration keys that disagree with ``cls.name`` fail loudly for presets and required peers."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _RadioV2(Peer):
+        name = "radio_v2"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _CtrlRequiringRadio(sv.HostController):
+        requires = ("radio",)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    phys_veh = str(_pure_physical_vehicle(proj))
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  bad_peer_ref:\n"
+        "    controllers: [host_ctrl]\n"
+        "    peers:\n"
+        "      radio: { ref: 'radio@1.0' }\n"
+        "  bad_req_peer:\n"
+        "    controllers: [ctrl_req_radio]\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(radio=_RadioV2, host_ctrl=sv.HostController, ctrl_req_radio=_CtrlRequiringRadio)
+
+    with pytest.raises(ValueError, match=r"registered peer key 'radio'.*_RadioV2.*'radio_v2'"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=phys_veh, scene=sv.SCENE, preset="bad_peer_ref", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_bad_preset_peer",
+        )
+
+    with pytest.raises(ValueError, match=r"registered peer key 'radio'.*_RadioV2.*'radio_v2'"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=phys_veh, scene=sv.SCENE, preset="bad_req_peer", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_bad_req_peer",
+        )

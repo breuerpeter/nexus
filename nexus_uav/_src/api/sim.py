@@ -189,6 +189,11 @@ class Sim:
         self._sink = sink
         self._launch = LaunchConfig()
         self._launch.set_vehicle(vehicle)  # a catalog *name* or a local .usd path
+        if layers is not None and isinstance(layers, (str, bytes, os.PathLike)):
+            raise TypeError(
+                "Sim(layers=): expected a sequence of layer names or paths, not a single string or path; "
+                "use layer= for one layer"
+            )
         if layer is not None and layers:
             raise ValueError("Sim(layer=, layers=): pass `layer` or `layers`, not both")
         if layer is not None:
@@ -331,7 +336,7 @@ class Sim:
                 if hasattr(args, key):
                     kw[key] = getattr(args, key, default)
         raw_layer = getattr(args, "layer", None)
-        if isinstance(raw_layer, str):
+        if isinstance(raw_layer, str | os.PathLike):
             kw["layer"] = raw_layer
         elif raw_layer:
             kw["layers"] = list(raw_layer)

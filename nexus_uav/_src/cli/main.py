@@ -301,13 +301,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_parser.error(str(exc))
 
     import yaml
+    from pydantic import ValidationError
 
     from nexus_uav._src.config.catalog import CatalogError
     from nexus_uav._src.core.errors import MissingExtraError, RunError
 
     try:
         _run(args)
-    except (RunError, MissingExtraError, CatalogError, yaml.YAMLError) as exc:
+    except (RunError, MissingExtraError, CatalogError, yaml.YAMLError, ValidationError) as exc:
         raise SystemExit(f"nexus: {exc}") from None
 
 

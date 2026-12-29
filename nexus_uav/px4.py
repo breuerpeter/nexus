@@ -170,6 +170,15 @@ def replay(
     from nexus_uav._src.peers.px4_sitl import runner as _runner
 
     sim.setdefault("clean", True)  # what an earlier run stored would boot PX4 on other parameters than the log's
+    under = sim.pop("layer", None)
+    under_layers = sim.pop("layers", None)
+    if under_layers is not None and isinstance(under_layers, (str, bytes, os.PathLike)):
+        raise TypeError(
+            "replay(layers=): expected a sequence of layer names or paths, not a single string or path; "
+            "use layer= for one layer"
+        )
+    if under is not None and under_layers:
+        raise ValueError("replay: pass `layer` or `layers`, not both")
     raw_peers = sim.pop("peers", None)
     if raw_peers is not None and not isinstance(raw_peers, Mapping):
         raise TypeError(f"peers must be a mapping, got {type(raw_peers).__name__}")
@@ -237,10 +246,6 @@ def replay(
         pin = _replay.log_pin(log, ulog, None, default)
     _replay.check_backend_for_pin(pin)
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
-    under = sim.pop("layer", None)
-    under_layers = sim.pop("layers", None)
-    if under is not None and under_layers:
-        raise ValueError("replay: pass `layer` or `layers`, not both")
     caller_layers: list[str] = []
     if under is not None:
         caller_layers = [

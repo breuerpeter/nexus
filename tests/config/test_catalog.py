@@ -825,3 +825,54 @@ def test_preset_spec_rejects_whitespace_normalized_duplicate_peer_keys():
 
     with pytest.raises(ValidationError, match=r"duplicate preset peer 'px4_sitl'"):
         PresetSpec.model_validate({"peers": {"px4_sitl": None, " px4_sitl": {}}})
+
+
+def test_direct_catalog_constructor_preserves_local_path_and_dependency_verification(tmp_path):
+    """Direct ``Catalog(...)`` with absolute ``path:`` entries keeps ``local_path`` and verifies sibling deps."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.config import LaunchConfig, resolve
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = proj / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh" {}\n')
+    scene = proj / "scene.usda"
+    scene.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    coeff = proj / "coefficients.usda"
+    coeff.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Coeffs"\n)\ndef Scope "Coeffs"\n{\n    custom float k = 1.25\n}\n'
+    )
+    cal = proj / "calibration.usda"
+    cal.write_text(
+        '#usda 1.0\nover "veh"\n{\n    def Scope "Cal" (\n        prepend references = @./coefficients.usda@\n    ) {}\n}\n'
+    )
+
+    cat = Catalog(
+        vehicles={"v": {"usd": {"path": str(veh)}}},
+        layers={"calibration": {"path": str(cal)}},
+        scenes={"s": {"usd": {"path": str(scene)}}},
+    )
+    assert cat.layers["calibration"].usd.local_path == cal.resolve()
+    assert cat.vehicles["v"].usd is not None and cat.vehicles["v"].usd.local_path == veh.resolve()
+
+    rl = resolve(
+        LaunchConfig(vehicle="v", scene="s", layers=["calibration"]),
+        catalog=cat,
+        cache_dir=tmp_path / "cache",
+    )
+    assert rl.vehicle_usd_path is not None
+    stage = Usd.Stage.Open(rl.vehicle_usd_path, Usd.Stage.LoadAll)
+    assert stage.GetAttributeAtPath("/veh/Cal.k").Get() == pytest.approx(1.25)
+
+    # Mutating sibling coefficients.usda invalidates dependency verification on the loaded Catalog.
+    coeff.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Coeffs"\n)\ndef Scope "Coeffs"\n{\n    custom float k = 9.0\n}\n'
+    )
+    with pytest.raises(ValueError, match="dependency hash mismatch"):
+        resolve(
+            LaunchConfig(vehicle="v", scene="s", layers=["calibration"]),
+            catalog=cat,
+            cache_dir=tmp_path / "cache",
+        )

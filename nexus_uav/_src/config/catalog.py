@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from pydantic import (
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
     SerializerFunctionWrapHandler,
     ValidationInfo,
@@ -547,12 +548,17 @@ class Catalog(_Base):
                 )
         return value
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _expand_refs(cls, data: Any, info: ValidationInfo) -> Any:
-        """Complete compact ``{name, sha256}`` and local ``{path}`` refs before field validation."""
+    def _expand_refs(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler[Catalog],
+        info: ValidationInfo,
+    ) -> Catalog:
+        """Complete compact ``{name, sha256}`` and local ``{path}`` refs and attach resolved ``local_path``."""
         if not isinstance(data, dict):
-            return data
+            return handler(data)
         if "defaults" in data:
             raise ValueError(
                 "the catalog's `defaults` block was removed: a run names its vehicle and scene, "
@@ -564,7 +570,9 @@ class Catalog(_Base):
         ctx = info.context if isinstance(info.context, dict) else None
         raw_base_dir = ctx.get("base_dir") if ctx else None
         base_dir = pathlib.Path(raw_base_dir).resolve() if raw_base_dir is not None else None
-        local_paths = ctx.get("local_paths") if ctx else None
+        local_paths: dict[str, pathlib.Path] = (
+            ctx["local_paths"] if (ctx is not None and isinstance(ctx.get("local_paths"), dict)) else {}
+        )
 
         out = dict(data)
         for kind in ("vehicles", "scenes"):
@@ -576,7 +584,10 @@ class Catalog(_Base):
             out["layers"] = {k: _expand_named_layer(e, base, base_dir, local_paths) for k, e in out["layers"].items()}
         if isinstance(out.get("presets"), dict):
             out["presets"] = {k: _expand_preset(e, base, base_dir, local_paths) for k, e in out["presets"].items()}
-        return out
+        catalog = handler(out)
+        if local_paths:
+            _attach_local_paths(catalog, local_paths)
+        return catalog
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None, *, base_dir: str | pathlib.Path | None = None) -> Catalog:

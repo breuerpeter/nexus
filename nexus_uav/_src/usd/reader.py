@@ -346,14 +346,25 @@ def resolve_enclosing_body(
     """Find the nearest rigid-body ancestor of ``path`` in ``bodies``.
 
     Walks intervening non-rigid-body ``Xform`` or ``Scope`` prims such as mounted payload containers
-    until a rigid body label matches, returning ``(ancestor_path, matched_body_indices)``.
+    until a rigid body label matches, returning ``(ancestor_path, matched_body_indices)``. Exact
+    ancestor matches anywhere in ``path``'s hierarchy take precedence over clone or suffix matches.
     """
-    for ancestor in ancestor_paths(path):
+    ancestors = ancestor_paths(path)
+    exact_map: dict[str, list[int]] = {}
+    for i, label in enumerate(bodies):
+        exact_map.setdefault(label, []).append(i)
+    for ancestor in ancestors:
+        if ancestor in exact_map:
+            matched = match_labels(bodies, ancestor, world_count)
+            if matched:
+                exact = [i for i in matched if bodies[i] == ancestor]
+                if exact:
+                    matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
+                return ancestor, matched
+            return ancestor, exact_map[ancestor]
+    for ancestor in ancestors:
         matched = match_labels(bodies, ancestor, world_count)
         if matched:
-            exact = [i for i in matched if bodies[i] == ancestor]
-            if exact:
-                matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
             return ancestor, matched
     return None, []
 

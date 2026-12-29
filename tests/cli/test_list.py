@@ -669,6 +669,41 @@ def test_run_exits_cleanly_without_traceback_on_duplicate_yaml_keys(tmp_path, mo
     assert "dup" in proc.stderr
 
 
+def test_run_exits_cleanly_without_traceback_on_catalog_validation_error(tmp_path, monkeypatch):
+    """``nexus run`` catches Pydantic ``ValidationError`` on invalid project catalogs without a traceback."""
+    work = _empty_dir(tmp_path, monkeypatch)
+    (work / "nexus.catalog.yaml").write_text("presets:\n  bad_dt:\n    runtime: { dt: 0 }\n")
+    monkeypatch.setattr("sys.argv", ["nexus", "run", "--vehicle", "quad", "--scene", "empty", "--preset", "bad_dt"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    msg = str(exc.value)
+    assert msg.startswith("nexus: ")
+    assert "dt" in msg
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "nexus_uav._src.cli.main",
+            "run",
+            "--vehicle",
+            "quad",
+            "--scene",
+            "empty",
+            "--preset",
+            "bad_dt",
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Traceback" not in proc.stderr
+    assert "nexus:" in proc.stderr
+    assert "dt" in proc.stderr
+
+
 def test_console_script_list_runs(tmp_path):
     """The installed ``nexus list`` console script exits 0 and prints the catalog."""
     exe = shutil.which("nexus")

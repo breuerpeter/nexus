@@ -1010,3 +1010,44 @@ def test_warp_lidar_rolling_sweep_matches_analytic_rotating_wall() -> None:
     assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_hits] - r_rev1[rev1_hits]))) < 1e-4
     assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_both] - r_rev1_static[rev1_both]))) > 1.0
     _assert_world_points_on_wall(rev1, rev1_hits, rev1_ts)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_enclosing_body_prefers_exact_ancestor_over_cloned_child_body() -> None:
+    """Exact ancestors across the full prim hierarchy take precedence over cloned child body labels."""
+    from pxr import Gf, Usd, UsdGeom
+
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+    from nexus_uav._src.vehicle.sensors._warp_bvh import match_enclosing_bodies_with_path
+    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
+
+    mb = newton.ModelBuilder()
+    mb.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body/Pod")
+    mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    model = mb.finalize()
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/quad")
+    UsdGeom.Xform.Define(stage, "/quad/body")
+    pod = UsdGeom.Xform.Define(stage, "/quad/body/Pod")
+    pod.AddTranslateOp().Set(Gf.Vec3d(0.3, 0.0, 0.2))
+    lidar_prim = UsdGeom.Xform.Define(stage, "/quad/body/Pod/Lidar")
+    lidar_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.1, 0.0))
+    cam_prim = UsdGeom.Camera.Define(stage, "/quad/body/Pod/Cam")
+    cam_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.1, 0.0))
+
+    bodies = [str(label) for label in model.body_label]
+    assert resolve_enclosing_body("/quad/body/Pod/Lidar", bodies) == ("/quad/body", [1])
+    body_path, body_arr, _worlds = match_enclosing_bodies_with_path(model, "/quad/body/Pod/Cam", num_envs=1)
+    assert body_path == "/quad/body"
+    assert body_arr.tolist() == [1]
+
+    lidar = WarpLidarSensor(model, "/quad/body/Pod/Lidar", stage=stage, channels=4, azimuth_steps=16)
+    assert lidar.body == 1
+    np.testing.assert_allclose(np.array(lidar._mount_xform.p), [0.3, 0.1, 0.2], atol=1e-6)
+
+    cam = WarpCameraSensor(model, "/quad/body/Pod/Cam", stage=stage, width=16, height=12)
+    assert cam.body == 1
+    np.testing.assert_allclose(np.array(cam._mount_xform.p), [0.3, 0.1, 0.2], atol=1e-6)

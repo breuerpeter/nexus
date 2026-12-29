@@ -1073,3 +1073,39 @@ def test_repeatable_cli_layer_flags_compose_in_order_and_record_all_hashes(tmp_p
     assert stage.GetAttributeAtPath("/veh/body.shared").Get() == 10
     assert stage.GetAttributeAtPath("/veh/body.only_first").Get() == 1
     assert stage.GetAttributeAtPath("/veh/body.only_second").Get() == 2
+
+
+def test_scalar_layers_rejected_with_type_error_and_from_args_accepts_pathlike_layer(tmp_path, monkeypatch):
+    """Scalar ``layers=`` raises ``TypeError`` across ``Sim``, ``rollout_open_loop``, and ``px4.replay``, while ``Sim.from_args`` accepts ``Path``."""
+    import argparse
+    from pathlib import Path
+
+    import numpy as np
+
+    import nexus_uav as nx
+    from nexus_uav import px4 as px4_api
+    from nexus_uav._src.api.sim import Sim
+
+    for bad_layers in ("calibration", Path("calibration.usda"), b"calibration"):
+        with pytest.raises(TypeError, match="layers"):
+            Sim("quad", scene="empty", layers=bad_layers)  # type: ignore[arg-type]
+
+        init = nx.RolloutState(
+            position=np.zeros((1, 3), dtype=np.float32),
+            orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            linear_velocity=np.zeros((1, 3), dtype=np.float32),
+            angular_velocity=np.zeros((1, 3), dtype=np.float32),
+        )
+        with pytest.raises(TypeError, match="layers"):
+            nx.rollout_open_loop("quad", init, np.zeros((2, 4), dtype=np.float32), layers=bad_layers)  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError, match="layers"):
+            px4_api.replay(tmp_path / "missing.ulg", "quad", scene="empty", layers=bad_layers)
+
+    monkeypatch.chdir(tmp_path)
+    cal = tmp_path / "calibration.usda"
+    cal.write_text("#usda 1.0\n")
+    ns = argparse.Namespace(vehicle="quad", scene="empty", layer=Path("calibration.usda"))
+    sim = Sim.from_args(ns)
+    assert sim._launch.layer == str(cal.resolve())
+    assert sim._launch.layers == []

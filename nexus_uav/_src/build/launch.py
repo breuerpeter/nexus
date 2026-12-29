@@ -1107,6 +1107,16 @@ def _resolve_preset_peers(
             raise ValueError(
                 f"preset {preset_name!r}: peer {peer_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
             )
+        _check_direct_peer_key(
+            peer_schema,
+            peer_cls,
+            schema_peers,
+            where=f"preset {preset_name!r}: peer {peer_name!r}",
+            requested_canonical=canonical,
+            require_canonical_match=(
+                isinstance(peer_val, str) or (isinstance(peer_val, PresetPeer) and peer_val.ref is not None)
+            ),
+        )
         preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
         matched_indices = [
             i for i, spec in enumerate(declared) if spec.cls.name == peer_cls.name or spec.cls is peer_cls
@@ -1210,7 +1220,14 @@ def _required(
                     f"{spec.prim}: {spec.cls.__name__} requires the peer {name!r}, and no class claims it; map it "
                     "with register or a NexusPlugin entry point"
                 )
-            _, cls = resolved
+            resolved_key, cls = resolved
+            _check_direct_peer_key(
+                resolved_key,
+                cls,
+                resolved_schema_peers,
+                where=f"{spec.prim}: {spec.cls.__name__} requires peer {name!r}",
+                requested_canonical=canonical_peer_name(name, resolved_schema_peers),
+            )
             required[name] = cls
     return dict(sorted(required.items()))
 
@@ -1319,17 +1336,59 @@ def _serial_links(
     return links, ends
 
 
+def _check_direct_peer_key(
+    resolved_key: str,
+    peer_cls: type,
+    schema_peers: Mapping[str, tuple[str, str]],
+    *,
+    where: str,
+    requested_canonical: str | None = None,
+    require_canonical_match: bool = False,
+) -> None:
+    """Reject a peer class whose ``name`` disagrees with its direct registry key or schema ``nexusPeer``."""
+    class_name = getattr(peer_cls, "name", None)
+    entry = schema_peers.get(resolved_key)
+    if entry is not None:
+        schema_peer, plugin = entry
+        if class_name != schema_peer:
+            raise ValueError(
+                f"{where}: {resolved_key} in plugin {plugin!r} declares nexusPeer {schema_peer!r}, "
+                f"but {peer_cls.__name__}.name is {class_name!r}"
+            )
+        return
+    from pxr import Usd
+
+    is_usd_schema = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition(resolved_key) is not None
+    if not is_usd_schema:
+        if class_name != resolved_key:
+            raise ValueError(
+                f"{where}: registered peer key {resolved_key!r} resolves to {peer_cls.__name__} whose name is "
+                f"{class_name!r}; register it under {class_name!r} or a USD schema declaring nexusPeer={class_name!r}"
+            )
+        if requested_canonical is not None and class_name != requested_canonical:
+            raise ValueError(
+                f"{where}: requested peer {requested_canonical!r} resolves to {peer_cls.__name__} whose name is "
+                f"{class_name!r}"
+            )
+    elif require_canonical_match and requested_canonical is not None and class_name != requested_canonical:
+        raise ValueError(
+            f"{where}: USD schema {resolved_key!r} declares no nexusPeer matching {peer_cls.__name__}.name "
+            f"({class_name!r}); reference the peer by {class_name!r} or declare nexusPeer in plugInfo.json"
+        )
+
+
 def _check_peer_names(declared: Sequence[PeerSpec], schema_peers: Mapping[str, tuple[str, str]]) -> None:
-    """Fail before any peer starts when a declared peer's class ``name`` disagrees with its schema's ``nexusPeer``.
+    """Fail before any peer starts when a declared peer's class ``name`` disagrees with its schema or direct key.
 
     Raises:
-        ValueError: A declared peer schema states an invalid ``nexusPeer`` in its plugin's ``plugInfo.json``, or
-            its resolved class's ``name`` differs from ``nexusPeer``; the message names the prim, the schema,
-            both names, and the defining plugin.
+        ValueError: A declared peer schema states an invalid ``nexusPeer`` in its plugin's ``plugInfo.json``,
+            its resolved class's ``name`` differs from ``nexusPeer``, or a direct non-schema registration key
+            differs from the peer class's ``name``; the message names the prim, the schema or key, and both names.
     """
     for spec in declared:
         entry = schema_peers.get(spec.schema)
         if entry is None:
+            _check_direct_peer_key(spec.schema, spec.cls, schema_peers, where=spec.prim)
             continue
         schema_peer, plugin = entry
         class_name = getattr(spec.cls, "name", None)
