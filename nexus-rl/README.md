@@ -25,6 +25,7 @@ nexus-rl/
 ├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab==3.1.0
 ├── config/extension.toml                  # Isaac Lab extension metadata
 ├── src/nexus_rl/
+│   ├── action_adapters.py                 # selectable CTBR, SRT, force_torque, and velocity adapters
 │   ├── curriculum.py                      # pure-Python EMA difficulty curriculum manager
 │   ├── dagger.py                          # pure-PyTorch teacher-student DAgger and export
 │   └── tasks/direct/
@@ -147,6 +148,8 @@ uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.p
   `ContactOracle` exact 3D signed clearance and swept-volume collision termination, and batched
   `WarpCameraSensor` depth on `quad`. The `"policy"` view appends normalized depth to 16-D
   kinematics, while `"critic"` supplies nearest trunk offsets and clearances.
+- **`ActionModeCfg` and `ActionAdapter`**: selects among `ctbr`, `srt` for single-rotor thrust,
+  `force_torque`, and `velocity` setpoint control on the shared `RotorPropulsion` plant.
 - **`DomainRandomizationCfg` and `CurriculumCfg`**: randomizes per-episode thrust, propeller drag,
   motor torque, body mass, base-body inertia, airframe drag, 3D wind force, disturbance torque,
   observation and gravity noise, observation dropout, and command delay on `GoToEnv` and

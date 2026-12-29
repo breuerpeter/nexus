@@ -12,7 +12,7 @@ from isaaclab.utils.configclass import configclass
 from isaaclab_newton.physics.newton_manager import PhysicsEvent
 
 from nexus_uav import SimTime, WarpCameraSensor
-from nexus_uav.examples._lib.observation import OBS_DIM, POLICY_OBS_DIM
+from nexus_uav.examples._lib.observation import OBS_DIM
 
 from ..goto.goto_env import GoToEnv, GoToEnvCfg
 from ..goto.quadcopter_newton import QuadcopterSceneCfg
@@ -87,7 +87,7 @@ class ForestAvoidanceEnvCfg(GoToEnvCfg):
         if self.use_depth_obs and (self.depth_width < 1 or self.depth_height < 1 or self.depth_max_range_m <= 0.0):
             raise ValueError("depth_width, depth_height, and depth_max_range_m must be positive")
         self.scene.forest.spawn.num_trees = self.num_trees
-        base_dim = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
+        base_dim = OBS_DIM + int(self.action_space) if self.prev_action_obs else OBS_DIM
         dr_extra = self.domain_randomization.privileged_extra_dim()
         self.observation_space = base_dim + (self.depth_height * self.depth_width if self.use_depth_obs else 0)
         self.state_space = base_dim + dr_extra + 3 * self.privileged_nearest_k

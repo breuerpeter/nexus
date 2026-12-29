@@ -25,15 +25,12 @@ import torch
 import warp as wp
 from isaaclab.utils.configclass import configclass
 
+from nexus_rl.action_adapters import ActionAdapter, ActionModeCfg
 from nexus_rl.curriculum import CurriculumCfg, CurriculumManager
 from nexus_uav import RotorPropulsion
-from nexus_uav.examples._lib import (  # the controller half and allocation builder a run flies
-    build_allocation,  # the one allocation builder the deploy mixer builds from too
-    ctbr_to_cmd_batched,  # the same CTBR mixer the deploy policy controller runs, with dim=N here
-)
+from nexus_uav.examples._lib import build_allocation  # the one allocation builder the deploy mixer builds from too
 from nexus_uav.examples._lib.observation import (  # shared single source for train+deploy obs
     OBS_DIM,  # kinematic obs dim, 12
-    POLICY_OBS_DIM,  # kinematic + last-action obs dim, 16
     observation_from_state,  # shared obs-from-state, the single source
 )
 
@@ -45,17 +42,19 @@ from .quadcopter_newton import (
 
 
 @wp.kernel
-def _airframe_attitude(
+def _airframe_kinematics(
     body_q: wp.array(dtype=wp.transform),
     body_qd: wp.array(dtype=wp.spatial_vector),
     bases: wp.array(dtype=wp.int32),  # (N,) each env's airframe body
     quat: wp.array(dtype=wp.quat),  # (N,) out: the airframe's attitude, x, y, z, w order
+    lin_vel_w: wp.array(dtype=wp.vec3),  # (N,) out: its world-frame linear velocity
     omega_w: wp.array(dtype=wp.vec3),  # (N,) out: its world-frame angular velocity
 ):
-    """Each env's airframe attitude and angular velocity, the CTBR mixer's state inputs, from the solver's state."""
+    """Extract each environment's airframe attitude, linear velocity, and angular velocity."""
     n = wp.tid()
     b = bases[n]
     quat[n] = wp.transform_get_rotation(body_q[b])
+    lin_vel_w[n] = wp.spatial_top(body_qd[b])
     omega_w[n] = wp.spatial_bottom(body_qd[b])
 
 
@@ -153,25 +152,29 @@ class GoToEnvCfg(QuadcopterNewtonEnvCfg):
     njmax: int = 150  # MuJoCo-Warp per-world constraint cap; the stock 40 overflows on crashes early in training
     nconmax: int = 60  # matches the standalone deploy's njmax/nconmax
 
-    def __post_init__(self):
-        super().__post_init__()  # Newton MJWarp + kitless hygiene + CTBR params
-        self.observation_space = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
+    def sync_derived(self) -> None:
+        """Recompute observation and critic spaces after config overrides."""
+        self.observation_space = OBS_DIM + int(self.action_space) if self.prev_action_obs else OBS_DIM
         priv = self.domain_randomization.privileged_extra_dim()
         self.state_space = int(self.observation_space) + priv if priv else 0
+
+    def __post_init__(self):
+        super().__post_init__()  # Newton MJWarp + kitless hygiene + CTBR params
+        self.sync_derived()
         self.sim.physics.solver_cfg.njmax = self.njmax
         self.sim.physics.solver_cfg.nconmax = self.nconmax
 
 
 class GoToEnv(QuadcopterNewtonEnv):
-    """The GoTo task on the articulated vehicle: CTBR action → inner rate loop → ``B⁻¹`` → each rotor's command →
-    the rotor chain, before each solver step. Reuses the base env's CTBR params, obs including the last action,
-    reward, NaN-robustness and start-state randomization. The env reads the rotors and each one's values, its
-    channel, ct, cd, its ESC's duty map and its motor's constants, from the vehicle's USD file, so it carries no
+    """The GoTo task on the articulated vehicle: action adapter → each rotor's command → the rotor chain,
+    before each solver step. Reuses the base env's CTBR params, obs including the last action, reward,
+    NaN-robustness and start-state randomization. The env reads the rotors and each one's values, its channel,
+    ct, cd, its ESC's duty map and its motor's constants, from the vehicle's USD file, so it carries no
     per-vehicle constants.
     """
 
     def __init__(self, cfg, render_mode=None, **kwargs):
-        cfg.observation_space = POLICY_OBS_DIM if cfg.prev_action_obs else OBS_DIM
+        cfg.sync_derived()
         super().__init__(cfg, render_mode, **kwargs)
         usd_path = self._robot.cfg.spawn.usd_path or cfg.scene.robot.spawn.usd_path
         pm = self.sim.backend_manager
@@ -194,12 +197,35 @@ class GoToEnv(QuadcopterNewtonEnv):
         body_q = self._backend.state_0.body_q.numpy()
         base, bodies = int(self._chain.rotor_bases[0, 0]), self._chain.rotor_bodies[0]
         kappa = np.array([rotor.propeller["cd"] for rotor in declared])
-        _B, B_inv, _spins = build_allocation(body_q[:, :3], body_q[:, 3:7], base, bodies, kappa)
+        B, B_inv, _spins = build_allocation(
+            body_q[:, :3], body_q[:, 3:7], base, bodies, kappa, thrust_sign=float(cfg.thrust_sign)
+        )
         self._B_inv = wp.array(B_inv.astype(np.float32), dtype=float, device=self.device)
+        self._action_adapter = ActionAdapter(
+            self._action_mode,
+            num_envs=self.num_envs,
+            num_rotors=self._nr,
+            B=B,
+            B_inv=self._B_inv,
+            kf=self._kf,
+            lines=self._lines,
+            kf_host=self._chain.kf,
+            lines_host=self._chain.command_lines,
+            ctbr_params=self._ctbr_params,
+            gravity=float(self._gravity_magnitude),
+            device=self.device,
+        )
+        action_dim = self._actions.shape[1]
+        if action_dim != self._action_adapter.action_dim:
+            raise ValueError(
+                f"action_space={action_dim} does not match action_mode={self._action_mode.mode!r} "
+                f"(expected {self._action_adapter.action_dim})"
+            )
         n = self.num_envs
-        # The action the callback holds over a policy step, a persistent buffer the mixer reads through a view.
-        self._held_action = torch.zeros((n, 4), device=self.device)
-        self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4)
+        # The action the callback holds over a policy step, a persistent buffer the adapter reads through a view.
+        self._held_action = torch.zeros((n, action_dim), device=self.device)
+        self._held_action_2d_wp = wp.from_torch(self._held_action, dtype=wp.float32)
+        self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4) if action_dim == 4 else None
         self._dr = cfg.domain_randomization.freeze()
         self._dr_enabled, self._privileged_critic = self._dr.enabled, self._dr.privileged_critic
         self._extended_critic = self._dr.has_extended_dynamics()
@@ -209,12 +235,12 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._extra_delay = int(self._dr.max_action_delay_steps) if self._dr_enabled else 0
         self._max_total_delay = self._delay_steps + self._extra_delay if self._extra_delay > 0 else 0
         self._ring_len = self._max_total_delay + 1 if self._extra_delay > 0 else 0
-        self._action_ring = torch.zeros((n, self._ring_len, 4), device=self.device) if self._ring_len else None
+        self._action_ring = torch.zeros((n, self._ring_len, action_dim), device=self.device) if self._ring_len else None
         self._ring_ptr = torch.zeros(n, dtype=torch.long, device=self.device) if self._ring_len else None
         self._env_delay = torch.zeros(n, dtype=torch.long, device=self.device) if self._ring_len else None
         self._env_indices = torch.arange(n, dtype=torch.long, device=self.device) if self._ring_len else None
         use_q = self._ring_len == 0 and self._delay_steps > 0
-        self._action_queue = torch.zeros((self._delay_steps, n, 4), device=self.device) if use_q else None
+        self._action_queue = torch.zeros((self._delay_steps, n, action_dim), device=self.device) if use_q else None
         self._wind_force = torch.zeros((n, 3), dtype=torch.float32, device=self.device)
         self._wind_force_wp = wp.from_torch(self._wind_force, dtype=wp.vec3)
         self._disturbance_torque = torch.zeros((n, 3), dtype=torch.float32, device=self.device)
@@ -239,8 +265,9 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._last_obs_drop = torch.zeros(n, dtype=torch.bool, device=self.device)
         self._scale_views = tuple(wp.to_torch(b) for b in (self._chain.thrust_scale, self._chain.drag_scale, self._chain.torque_scale))  # fmt: skip
         self._quat = wp.zeros(n, dtype=wp.quat, device=self.device)
+        self._lin_vel_w = wp.zeros(n, dtype=wp.vec3, device=self.device)
         self._omega_w = wp.zeros(n, dtype=wp.vec3, device=self.device)
-        self._cmd = wp.zeros((n, self._nr), dtype=float, device=self.device)  # each rotor's command, mixer → chain
+        self._cmd = wp.zeros((n, self._nr), dtype=float, device=self.device)  # each rotor's command, adapter → chain
         pm.register_state_force_callback(self._step_rotors)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
@@ -264,29 +291,22 @@ class GoToEnv(QuadcopterNewtonEnv):
         """Nothing: the rotors lift the vehicle, through :meth:`_step_rotors` before each solver step."""
 
     def _step_rotors(self, state) -> None:
-        """Before each solver substep, run the CTBR mixer, rotor propulsion chain, and optional disturbances."""
+        """Before each solver substep, run the action adapter, rotor propulsion chain, and optional disturbances."""
         control = self._backend.control
         n = self.num_envs
         wp.launch(
-            _airframe_attitude,
+            _airframe_kinematics,
             dim=n,
             inputs=(state.body_q, state.body_qd, self._chain.bases),
-            outputs=(self._quat, self._omega_w),
+            outputs=(self._quat, self._lin_vel_w, self._omega_w),
         )
-        wp.launch(
-            ctbr_to_cmd_batched,
-            dim=n,
-            inputs=(
-                self._held_action_wp,
-                self._ctbr_params,
-                self._quat,
-                self._omega_w,
-                self._B_inv,
-                self._kf,
-                self._lines,
-                self._nr,
-            ),
-            outputs=(self._cmd,),
+        self._action_adapter.to_rotor_commands(
+            self._held_action_2d_wp,
+            self._held_action_wp,
+            self._quat,
+            self._lin_vel_w,
+            self._omega_w,
+            self._cmd,
         )
         self._chain.step(state, control, self._cmd, self._backend.solver_dt)
         if self._dr_enabled:
@@ -433,4 +453,4 @@ class GoToEnv(QuadcopterNewtonEnv):
                 self._env_delay[idx] = self._delay_steps + torch.randint(0, self._extra_delay + 1, (m,), device=self.device)  # fmt: skip
 
 
-__all__ = ["CurriculumCfg", "CurriculumManager", "DomainRandomizationCfg", "GoToEnv", "GoToEnvCfg"]
+__all__ = ["ActionModeCfg", "CurriculumCfg", "CurriculumManager", "DomainRandomizationCfg", "GoToEnv", "GoToEnvCfg"]
