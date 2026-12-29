@@ -41,6 +41,7 @@ extra:
 
 watch:
   - nexus_uav
+  - GLOSSARY.md
 
 extra_css:
   - stylesheets/extra.css

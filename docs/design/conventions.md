@@ -5,7 +5,7 @@ description: "The conventions of nexus: where a contract lives, who declares eac
 # Conventions
 
 The rules for the [components](concepts.md#component)' contracts and for the project's names, then the structure of every
-shipped vehicle. [Concepts](concepts.md) defines each term.
+shipped vehicle. [Glossary](glossary.md) defines domain vocabulary, and [Concepts](concepts.md) defines live system contracts.
 
 ## Where a contract lives
 

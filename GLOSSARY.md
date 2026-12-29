@@ -23,7 +23,7 @@ A reusable physical payload assembly mounted onto a **Vehicle** attachment point
 _Avoid_: copied payload layer
 
 **Catalog**:
-A named directory of **Vehicle**s and **Scene**s that a **Run** resolves by name. ADR 0005 extends catalogs with independently named reusable **Layer**s and **Run Preset**s.
+A named directory of **Vehicle**s, including layered vehicle entries, and **Scene**s that a **Run** resolves by name. ADR 0005 adds top-level named **Layer**s and **Run Preset**s.
 _Avoid_: asset manifest, config table
 
 **Run**:
@@ -35,11 +35,11 @@ A unit of in-process simulation logic occupying one **Role** in each simulation 
 _Avoid_: module, controller-only hook
 
 **Role**:
-A fixed responsibility slot a **Component** fills in each simulation step, covering sensing, estimation, guidance, control, actuation, and forces. ADR 0005 moves role declaration out of vehicle assets.
+A fixed responsibility slot a **Component** fills in each simulation step, covering sensing, estimation, guidance, control, command processing, actuation, and forces. ADR 0005 moves role declaration out of vehicle assets.
 _Avoid_: pipeline phase
 
 **Peer**:
-A separate process, emulator, container, or protocol bridge started and stopped by a **Run** to speak a real protocol with the simulation. ADR 0005 makes every peer run-configured rather than vehicle-declared.
+A companion service, process, emulator, container, or bridge whose lifecycle a **Run** manages to communicate with the simulation or external clients. ADR 0005 makes every peer run-configured rather than vehicle-declared.
 _Avoid_: sidecar, helper daemon
 
 **Run Preset**:
