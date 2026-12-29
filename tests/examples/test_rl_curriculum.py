@@ -1,4 +1,4 @@
-"""CPU unit tests for RL curriculum progression without Isaac Lab."""
+"""CPU unit tests for RL curriculum progression and ContactOracle masking without Isaac Lab."""
 
 from __future__ import annotations
 
@@ -8,14 +8,16 @@ from pathlib import Path
 
 import pytest
 
+torch = pytest.importorskip("torch")
 RL_SRC = str(Path(__file__).resolve().parents[2] / "nexus-rl/src")
 if RL_SRC not in sys.path:
     sys.path.insert(0, RL_SRC)
 
 from nexus_rl.curriculum import CurriculumCfg, CurriculumManager  # noqa: E402
+from nexus_rl.tasks.direct.forest import ContactOracle  # noqa: E402
 
 
-def test_curriculum_cfg_rejects_invalid_bounds_and_disabled_is_identity() -> None:
+def test_curriculum_cfg_rejects_invalid_bounds_and_inactive_is_identity() -> None:
     """CurriculumCfg checks every field and an inactive CurriculumManager returns unity scales."""
     if importlib.util.find_spec("isaaclab") is None:
         assert "isaaclab" not in sys.modules
@@ -37,32 +39,53 @@ def test_curriculum_cfg_rejects_invalid_bounds_and_disabled_is_identity() -> Non
         off.active_count(-1)
 
 
-def test_curriculum_manager_promotes_clamps_and_demotes_with_ema() -> None:
-    """CurriculumManager gates level updates by min_episodes using an Exponential Moving Average (EMA)."""
+def test_curriculum_manager_promotes_resets_ema_and_weights_by_episodes() -> None:
+    """CurriculumManager resets its Exponential Moving Average (EMA) on level change and weights by episodes."""
     cfg = CurriculumCfg(
         enabled=True, initial_level=0.0, max_level=1.0, step_size=0.25, promote_threshold=0.8,
-        demote_threshold=0.3, ema_alpha=0.5, min_episodes=10,
+        demote_threshold=0.3, ema_alpha=0.2, min_episodes=10,
         target_distance_scale_range=(0.4, 1.0), disturbance_scale_range=(0.0, 1.0), obstacle_density_range=(0.2, 1.0),
     )  # fmt: skip
     mgr = CurriculumManager(cfg)
     assert mgr.level == pytest.approx(0.0) and mgr.active_count(10) == 2
     assert mgr.target_distance_scale == pytest.approx(0.4) and mgr.disturbance_scale == pytest.approx(0.0)
-    # Ignore non-positive episode counts or NaN success rates cleanly.
     assert mgr.update(1.0, 0) is False and mgr.update(float("nan"), 20) is False
-    # Below min_episodes updates the EMA without promoting.
     assert mgr.update(0.9, 5) is False and mgr.level == pytest.approx(0.0)
-    # Reaching min_episodes promotes once by step_size and resets episode counter.
     assert mgr.update(0.9, 5) is True and mgr.level == pytest.approx(0.25)
+    # Level change resets EMA so a later low-success batch can't inherit the prior level's high EMA.
+    assert mgr.success_ema is None
     assert mgr.target_distance_scale == pytest.approx(0.55) and mgr.disturbance_scale == pytest.approx(0.25)
     assert mgr.active_count(10) == 4
-    # Repeated promotions clamp cleanly at max_level=1.0.
-    for _ in range(4):
+    assert mgr.update(0.2, 10) is True and mgr.level == pytest.approx(0.0) and mgr.success_ema is None
+    # Per-episode weighting moves the EMA farther for an 8-episode batch than for a 1-episode batch.
+    m1, m8 = CurriculumManager(cfg), CurriculumManager(cfg)
+    m1.update(0.0, 1)
+    m8.update(0.0, 1)
+    m1.update(1.0, 1)
+    m8.update(1.0, 8)
+    assert m8.success_ema == pytest.approx(1.0 - 0.8**8, abs=1e-6)
+    assert m1.success_ema == pytest.approx(0.2, abs=1e-6) and m8.success_ema > m1.success_ema
+    # Repeated promotions clamp cleanly at max_level=1.0, and zero density activates 0 obstacles.
+    for _ in range(5):
         mgr.update(1.0, 10)
     assert mgr.level == pytest.approx(1.0) and mgr.active_count(10) == 10
-    # Sustained failure drags EMA below demote_threshold and steps difficulty down.
-    for _ in range(4):
-        mgr.update(0.0, 10)
-    assert mgr.level < 1.0 and "Curriculum/success_ema" in mgr.metrics()
-    # Zero obstacle density returns 0 active obstacles.
-    zero_obs = CurriculumManager(CurriculumCfg(enabled=True, obstacle_density_range=(0.0, 1.0)))
-    assert zero_obs.active_count(10) == 0
+    assert CurriculumManager(CurriculumCfg(enabled=True, obstacle_density_range=(0.0, 1.0))).active_count(10) == 0
+
+
+def test_contact_oracle_active_mask_excludes_inactive_trunks_and_pads_nearest() -> None:
+    """ContactOracle ignores masked trunks in clearance, swept checks, and nearest-obstacle padding."""
+    t = torch.tensor
+    oracle = ContactOracle(
+        t([[[2.0, 0.0], [4.0, 0.0], [6.0, 0.0]]]), t([[0.25, 0.25, 0.25]]), t([[4.0, 4.0, 4.0]]), 0.35, 0.15
+    )
+    oracle.set_active_mask(t([[False, True, False]]))
+    pos = t([[2.0, 0.0, 1.5]])
+    # Trunk 0 sits right at pos, yet masking it leaves clearance at trunk 1 (distance 2.0 - 0.6 = 1.4).
+    assert float(oracle.signed_clearance(pos)[0]) == pytest.approx(1.4, abs=1e-5)
+    assert not bool(oracle.swept_collision(t([[1.0, 0.0, 1.5]]), t([[3.0, 0.0, 1.5]]))[0])
+    near = oracle.nearest_obstacles(pos, k=3, pad_distance=100.0)
+    assert near[0, 0].tolist() == pytest.approx([2.0, 0.0, 1.4], abs=1e-5)
+    assert near[0, 1].tolist() == pytest.approx([0.0, 0.0, 100.0], abs=1e-5)
+    assert near[0, 2].tolist() == pytest.approx([0.0, 0.0, 100.0], abs=1e-5)
+    with pytest.raises(ValueError, match="active_mask"):
+        oracle.set_active_mask(t([[True, False]]))

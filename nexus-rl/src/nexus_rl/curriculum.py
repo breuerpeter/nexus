@@ -14,8 +14,7 @@ def _check_float(name: str, value: float, *, lo: float | None = None, hi: float 
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     val = float(value)
     if lo is not None and (val <= lo if strict_lo else val < lo):
-        op = ">" if strict_lo else ">="
-        raise ValueError(f"{name} must be {op} {lo}, got {value!r}")
+        raise ValueError(f"{name} must be {'>' if strict_lo else '>='} {lo}, got {value!r}")
     if hi is not None and val > hi:
         raise ValueError(f"{name} must be <= {hi}, got {value!r}")
     return val
@@ -84,32 +83,26 @@ class CurriculumManager:
 
     @property
     def enabled(self) -> bool:
-        """Whether curriculum progression is active."""
         return bool(self.cfg.enabled)
 
     @property
     def level(self) -> float:
-        """Current normalized difficulty level in ``[initial_level, max_level]`` (``1.0`` when off)."""
         return self._level
 
     @property
     def success_ema(self) -> float | None:
-        """Smoothed episode success rate, or ``None`` before the first update."""
         return self._success_ema
 
     @property
     def target_distance_scale(self) -> float:
-        """Multiplier for target distance sampling at the current difficulty level."""
         return _lerp(self.cfg.target_distance_scale_range, self._level) if self.cfg.enabled else 1.0
 
     @property
     def disturbance_scale(self) -> float:
-        """Multiplier for wind, torque disturbance, and sensor noise at the current difficulty level."""
         return _lerp(self.cfg.disturbance_scale_range, self._level) if self.cfg.enabled else 1.0
 
     @property
     def obstacle_density(self) -> float:
-        """Fraction of scene obstacles active at the current difficulty level."""
         return _lerp(self.cfg.obstacle_density_range, self._level) if self.cfg.enabled else 1.0
 
     def active_count(self, total: int) -> int:
@@ -119,41 +112,30 @@ class CurriculumManager:
         if not self.cfg.enabled or total == 0:
             return total
         density = self.obstacle_density
-        if density <= 0.0:
-            return 0
-        return max(1, min(total, math.ceil(density * total)))
+        return 0 if density <= 0.0 else max(1, min(total, math.ceil(density * total)))
 
     def update(self, success_rate: float, num_episodes: int) -> bool:
-        """Record a completed reset batch and promote or demote the difficulty level if eligible.
-
-        Returns:
-            ``True`` when the difficulty level changed, ``False`` otherwise.
-        """
-        if not self.cfg.enabled or num_episodes <= 0:
-            return False
-        if isinstance(success_rate, bool) or not math.isfinite(success_rate):
+        """Record a completed batch from the current level and return whether the difficulty level changed."""
+        if not self.cfg.enabled or num_episodes <= 0 or isinstance(success_rate, bool) or not math.isfinite(success_rate):  # fmt: skip
             return False
         rate = min(1.0, max(0.0, float(success_rate)))
         if self._success_ema is None:
             self._success_ema = rate
         else:
-            alpha = float(self.cfg.ema_alpha)
-            self._success_ema = (1.0 - alpha) * self._success_ema + alpha * rate
+            weight = 1.0 - (1.0 - float(self.cfg.ema_alpha)) ** int(num_episodes)
+            self._success_ema = (1.0 - weight) * self._success_ema + weight * rate
         self._episodes_at_level += int(num_episodes)
         if self._episodes_at_level < self.cfg.min_episodes:
             return False
         prev = self._level
         if self._success_ema >= self.cfg.promote_threshold and self._level < self.cfg.max_level:
             self._level = min(float(self.cfg.max_level), self._level + float(self.cfg.step_size))
-            self._episodes_at_level = 0
-        elif (
-            self.cfg.demote_threshold > 0.0
-            and self._success_ema <= self.cfg.demote_threshold
-            and self._level > self.cfg.initial_level
-        ):
+        elif self.cfg.demote_threshold > 0.0 and self._success_ema <= self.cfg.demote_threshold and self._level > self.cfg.initial_level:  # fmt: skip
             self._level = max(float(self.cfg.initial_level), self._level - float(self.cfg.step_size))
-            self._episodes_at_level = 0
-        return self._level != prev
+        if self._level != prev:
+            self._episodes_at_level, self._success_ema = 0, None
+            return True
+        return False
 
     def metrics(self) -> dict[str, float]:
         """Return scalar curriculum telemetry suitable for ``extras['log']``."""

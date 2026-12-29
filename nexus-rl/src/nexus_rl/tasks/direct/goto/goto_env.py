@@ -59,47 +59,101 @@ def _airframe_attitude(
     omega_w[n] = wp.spatial_bottom(body_qd[b])
 
 
+@wp.func
+def _body_drag_world(
+    q: wp.quat,
+    v_w: wp.vec3,
+    lin_c: wp.vec3,
+    area_c: wp.vec3,
+    air_density: float,
+) -> wp.vec3:
+    """World-frame linear and quadratic aerodynamic drag opposing a rigid body's velocity."""
+    vb = wp.quat_rotate_inv(q, v_w)
+    hr = 0.5 * air_density
+    fb = wp.vec3(
+        -lin_c[0] * vb[0] - hr * area_c[0] * wp.abs(vb[0]) * vb[0],
+        -lin_c[1] * vb[1] - hr * area_c[1] * wp.abs(vb[1]) * vb[1],
+        -lin_c[2] * vb[2] - hr * area_c[2] * wp.abs(vb[2]) * vb[2],
+    )
+    return wp.quat_rotate(q, fb)
+
+
 @wp.kernel
-def _add_disturbance_and_airframe_drag(
-    bases: wp.array(dtype=wp.int32),  # (N,) each env's airframe body
-    wind_force: wp.array(dtype=wp.vec3),  # (N,) constant per-episode world-frame wind force [N]
-    disturbance_torque: wp.array(dtype=wp.vec3),  # (N,) constant per-episode world-frame torque [N*m]
-    airframe_drag_scale: wp.array(dtype=float),  # (N,) multiplier on declared and configured airframe drag
-    usd_linear_drag: wp.vec3,  # base-body linear drag already added once by RotorPropulsion
-    usd_drag_area: wp.vec3,  # base-body quadratic drag area already added once by RotorPropulsion
-    cfg_linear_drag: wp.vec3,  # extra baseline linear drag configured in DomainRandomizationCfg
-    cfg_drag_area: wp.vec3,  # extra baseline quadratic drag area configured in DomainRandomizationCfg
+def _add_disturbance_wrench(
+    bases: wp.array(dtype=wp.int32),
+    wind_force: wp.array(dtype=wp.vec3),
+    disturbance_torque: wp.array(dtype=wp.vec3),
+    airframe_drag_scale: wp.array(dtype=float),
+    cfg_linear_drag: wp.vec3,
+    cfg_drag_area: wp.vec3,
     air_density: float,
     body_q: wp.array(dtype=wp.transform),
     body_qd: wp.array(dtype=wp.spatial_vector),
-    body_f: wp.array(dtype=wp.spatial_vector),  # world per-body wrench: force top, torque bottom
+    body_f: wp.array(dtype=wp.spatial_vector),
 ):
-    """Add per-episode wind force, disturbance torque, and scaled airframe drag to each base body."""
+    """Add per-episode wind force, disturbance torque, and optional configured base drag."""
     n = wp.tid()
     b = bases[n]
     s = airframe_drag_scale[n]
-    ds = s - 1.0
-    lin_c = ds * usd_linear_drag + s * cfg_linear_drag
-    area_c = ds * usd_drag_area + s * cfg_drag_area
+    lin_c, area_c = s * cfg_linear_drag, s * cfg_drag_area
     force_w = wind_force[n]
-    if (
-        lin_c[0] != 0.0
-        or lin_c[1] != 0.0
-        or lin_c[2] != 0.0
-        or area_c[0] != 0.0
-        or area_c[1] != 0.0
-        or area_c[2] != 0.0
-    ):
-        q = wp.transform_get_rotation(body_q[b])
-        vb = wp.quat_rotate_inv(q, wp.spatial_top(body_qd[b]))
-        hr = 0.5 * air_density
-        fb = wp.vec3(
-            -lin_c[0] * vb[0] - hr * area_c[0] * wp.abs(vb[0]) * vb[0],
-            -lin_c[1] * vb[1] - hr * area_c[1] * wp.abs(vb[1]) * vb[1],
-            -lin_c[2] * vb[2] - hr * area_c[2] * wp.abs(vb[2]) * vb[2],
+    if wp.length_sq(lin_c) > 0.0 or wp.length_sq(area_c) > 0.0:
+        force_w = force_w + _body_drag_world(
+            wp.transform_get_rotation(body_q[b]), wp.spatial_top(body_qd[b]), lin_c, area_c, air_density
         )
-        force_w = force_w + wp.quat_rotate(q, fb)
     wp.atomic_add(body_f, b, wp.spatial_vector(w=force_w, v=disturbance_torque[n]))
+
+
+@wp.kernel
+def _add_scaled_usd_drag(
+    bodies: wp.array(dtype=wp.int32),
+    airframe_drag_scale: wp.array(dtype=float),
+    linear_drag: wp.vec3,
+    drag_area: wp.vec3,
+    air_density: float,
+    body_q: wp.array(dtype=wp.transform),
+    body_qd: wp.array(dtype=wp.spatial_vector),
+    body_f: wp.array(dtype=wp.spatial_vector),
+):
+    """Apply ``(scale - 1)`` airframe drag delta to a declared ``NexusDragAPI`` rigid body."""
+    n = wp.tid()
+    ds = airframe_drag_scale[n] - 1.0
+    if ds == 0.0:
+        return
+    b = bodies[n]
+    f_w = ds * _body_drag_world(
+        wp.transform_get_rotation(body_q[b]), wp.spatial_top(body_qd[b]), linear_drag, drag_area, air_density
+    )
+    wp.atomic_add(body_f, b, wp.spatial_vector(w=f_w, v=wp.vec3(0.0, 0.0, 0.0)))
+
+
+def _resolve_drag_bodies_wp(model, base_indices: np.ndarray, base_path: str, prim_path: str, device: str) -> wp.array:
+    """Resolve per-environment rigid body indices for a declared ``NexusDragAPI`` element."""
+    if prim_path == base_path:
+        return wp.array(base_indices.astype(np.int32), dtype=wp.int32, device=device)
+    base_parts = tuple(p for p in base_path.split("/") if p)
+    prim_parts = tuple(p for p in prim_path.split("/") if p)
+    base_tail, prim_tail = base_parts[1:], prim_parts[1:]
+    labels = [str(label) for label in model.body_label]
+    world_count = max(int(getattr(model, "world_count", 1)), 1)
+    worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+    use_worlds = worlds is not None and world_count > 1
+    by_key: dict[tuple[int, str], int] = {}
+    for idx, label in enumerate(labels):
+        w = int(worlds[idx]) if use_worlds else 0
+        if not use_worlds or w >= 0:
+            by_key[(w, label)] = idx
+    out: list[int] = []
+    for base_idx in (int(b) for b in base_indices):
+        w = int(worlds[base_idx]) if use_worlds else 0
+        if prim_parts and base_parts and prim_parts[0] == base_parts[0]:
+            b_parts = tuple(p for p in labels[base_idx].split("/") if p)
+            copy_root = b_parts[: -len(base_tail)] if base_tail else b_parts
+            expected = "/" + "/".join((*copy_root, *prim_tail))
+        else:
+            expected = prim_path
+        out.append(by_key[(w, expected)])
+    return wp.array(np.asarray(out, dtype=np.int32), dtype=wp.int32, device=device)
 
 
 @configclass
@@ -155,9 +209,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         body_q = self._backend.state_0.body_q.numpy()
         base, bodies = int(self._chain.rotor_bases[0, 0]), self._chain.rotor_bodies[0]
         kappa = np.array([rotor.propeller["cd"] for rotor in declared])
-        _B, B_inv, _spins = build_allocation(
-            body_q[:, :3], body_q[:, 3:7], base, bodies, kappa, thrust_sign=float(cfg.thrust_sign)
-        )
+        _B, B_inv, _spins = build_allocation(body_q[:, :3], body_q[:, 3:7], base, bodies, kappa)
         self._B_inv = wp.array(B_inv.astype(np.float32), dtype=float, device=self.device)
         n = self.num_envs
         # The action the callback holds over a policy step, a persistent buffer the mixer reads through a view.
@@ -188,15 +240,21 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._nominal_body_mass = self._robot.data.body_mass.torch.clone()
         self._nominal_body_inertia = self._robot.data.body_inertia.torch.reshape(n, -1, 9).clone()
         base_prim = declared[0].parent
-        usd_lin, usd_area = np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32)
-        for drag in self._chain.drags:
-            if drag.path == base_prim:
-                usd_lin += np.asarray(drag.linear_drag, dtype=np.float32)
-                usd_area += np.asarray(drag.drag_area, dtype=np.float32)
-        self._usd_linear_drag = wp.vec3(*usd_lin.tolist())
-        self._usd_drag_area = wp.vec3(*usd_area.tolist())
+        base_ids_np = self._chain.rotor_bases[:, 0]
+        self._usd_drag_terms = tuple(
+            (
+                _resolve_drag_bodies_wp(model, base_ids_np, base_prim, drag.path, self.device),
+                wp.vec3(*(float(x) for x in drag.linear_drag)),
+                wp.vec3(*(float(x) for x in drag.drag_area)),
+                float(drag.air_density),
+            )
+            for drag in self._chain.drags
+        )
         self._cfg_linear_drag = wp.vec3(*(float(x) for x in self._dr.airframe_linear_drag))
         self._cfg_drag_area = wp.vec3(*(float(x) for x in self._dr.airframe_drag_area))
+        self._env_disturbance_scale = torch.full(
+            (n,), self._curriculum.disturbance_scale, dtype=torch.float32, device=self.device
+        )
         self._obs_hold = torch.zeros((n, OBS_DIM), dtype=torch.float32, device=self.device)
         self._obs_valid = torch.zeros(n, dtype=torch.bool, device=self.device)
         self._scale_views = tuple(wp.to_torch(b) for b in (self._chain.thrust_scale, self._chain.drag_scale, self._chain.torque_scale))  # fmt: skip
@@ -206,6 +264,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         pm.register_state_force_callback(self._step_rotors)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self._episode_steps += 1
         self._prev_actions.copy_(self._actions)
         self._actions = actions.clone().clamp(-1.0, 1.0)
         if self._action_ring is not None:
@@ -252,15 +311,13 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._chain.step(state, control, self._cmd, self._backend.solver_dt)
         if self._dr_enabled:
             wp.launch(
-                _add_disturbance_and_airframe_drag,
+                _add_disturbance_wrench,
                 dim=n,
                 inputs=(
                     self._chain.bases,
                     self._wind_force_wp,
                     self._disturbance_torque_wp,
                     self._airframe_drag_scale_wp,
-                    self._usd_linear_drag,
-                    self._usd_drag_area,
                     self._cfg_linear_drag,
                     self._cfg_drag_area,
                     self._chain.air_density,
@@ -269,6 +326,21 @@ class GoToEnv(QuadcopterNewtonEnv):
                 ),
                 outputs=(state.body_f,),
             )
+            for bodies_wp, lin_v, area_v, rho in self._usd_drag_terms:
+                wp.launch(
+                    _add_scaled_usd_drag,
+                    dim=n,
+                    inputs=(
+                        bodies_wp,
+                        self._airframe_drag_scale_wp,
+                        lin_v,
+                        area_v,
+                        rho,
+                        state.body_q,
+                        state.body_qd,
+                    ),
+                    outputs=(state.body_f,),
+                )
 
     def _get_observations(self) -> dict:
         d = self._robot.data
@@ -281,23 +353,25 @@ class GoToEnv(QuadcopterNewtonEnv):
             prev_action=self._actions if self.cfg.prev_action_obs else None,
         )
         dr = self._dr
-        dist_scale = self._curriculum.disturbance_scale
+        dist = self._env_disturbance_scale.unsqueeze(-1)
         noise = (
-            (0, 3, dr.obs_vel_noise_std * dist_scale),
-            (3, 6, dr.obs_ang_vel_noise_std * dist_scale),
-            (6, 9, dr.obs_gravity_noise_std * dist_scale),
-            (9, 12, dr.obs_pos_noise_std * dist_scale),
+            (0, 3, dr.obs_vel_noise_std),
+            (3, 6, dr.obs_ang_vel_noise_std),
+            (6, 9, dr.obs_gravity_noise_std),
+            (9, 12, dr.obs_pos_noise_std),
         )
-        drop_p = float(dr.obs_dropout_prob) * dist_scale
-        if self._dr_enabled and (any(std > 0.0 for _, _, std in noise) or drop_p > 0.0):
+        has_noise = any(std > 0.0 for _, _, std in noise)
+        has_drop = float(dr.obs_dropout_prob) > 0.0
+        if self._dr_enabled and (has_noise or has_drop):
             policy = clean.clone()
             for lo, hi, std in noise:
                 if std > 0.0:
-                    policy[:, lo:hi].add_(torch.randn_like(policy[:, lo:hi]) * std)
-            if dr.obs_gravity_noise_std * dist_scale > 0.0:
+                    policy[:, lo:hi].add_(torch.randn_like(policy[:, lo:hi]) * (std * dist))
+            if dr.obs_gravity_noise_std > 0.0:
                 g_norm = policy[:, 6:9].norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 policy[:, 6:9] = policy[:, 6:9] / g_norm
-            if drop_p > 0.0:
+            if has_drop:
+                drop_p = (float(dr.obs_dropout_prob) * self._env_disturbance_scale).clamp(0.0, 1.0 - 1e-6)
                 drop = (torch.rand(self.num_envs, device=self.device) < drop_p) & self._obs_valid
                 policy[:, :OBS_DIM] = torch.where(drop.unsqueeze(-1), self._obs_hold, policy[:, :OBS_DIM])
                 self._obs_hold.copy_(torch.where(drop.unsqueeze(-1), self._obs_hold, policy[:, :OBS_DIM]))
@@ -340,6 +414,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         if self._dr_enabled and idx.numel() > 0:
             m, dr = int(idx.numel()), self._dr
             dist_scale = self._curriculum.disturbance_scale
+            self._env_disturbance_scale[idx] = dist_scale
             t_s, d_s, m_s = (
                 torch.empty(m, device=self.device).uniform_(*r)
                 for r in (dr.thrust_scale_range, dr.drag_scale_range, dr.motor_scale_range)

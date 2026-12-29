@@ -228,6 +228,12 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
     def __post_init__(self):  # configclass runs this after field init
         self.domain_randomization.check()
         self.curriculum.check()
+        if (
+            self.domain_randomization.enabled
+            and self.curriculum.enabled
+            and self.domain_randomization.obs_dropout_prob * self.curriculum.disturbance_scale_range[1] >= 1.0
+        ):
+            raise ValueError("obs_dropout_prob * curriculum.disturbance_scale_range[1] must be < 1.0")
         priv = self.domain_randomization.privileged_extra_dim()
         self.state_space = int(self.observation_space) + priv if priv else 0
         self.sim.render_interval = self.decimation
@@ -245,10 +251,20 @@ class QuadcopterNewtonEnv(DirectRLEnv):
     def __init__(self, cfg: QuadcopterNewtonEnvCfg, render_mode: str | None = None, **kwargs):
         cfg.domain_randomization.check()
         cfg.curriculum.check()
+        if (
+            cfg.domain_randomization.enabled
+            and cfg.curriculum.enabled
+            and cfg.domain_randomization.obs_dropout_prob * cfg.curriculum.disturbance_scale_range[1] >= 1.0
+        ):
+            raise ValueError("obs_dropout_prob * curriculum.disturbance_scale_range[1] must be < 1.0")
         priv = cfg.domain_randomization.privileged_extra_dim()
         cfg.state_space = int(cfg.observation_space) + priv if priv else 0
         super().__init__(cfg, render_mode, **kwargs)
         self._curriculum = CurriculumManager(cfg.curriculum)
+        self._episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self._env_curriculum_level = torch.full(
+            (self.num_envs,), self._curriculum.level, dtype=torch.float32, device=self.device
+        )
         self._robot = self.scene["robot"]
         self._terrain = self.scene.terrain
         n, dev = self.num_envs, self.device
@@ -371,13 +387,17 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             }
         )
         if self._curriculum.enabled:
-            finished = self.episode_length_buf[env_ids] > 0
-            finished_count = int(torch.count_nonzero(finished).item())
-            if finished_count > 0:
-                fin_ids = env_ids[finished]
-                fin_rate = (self._success_step_count[fin_ids] >= success_step_threshold).float().mean().item()
-                self._curriculum.update(fin_rate, finished_count)
+            # Count only stepped episodes started at the active level so zero-step resets and stale finishes don't skew progression.
+            at_level = torch.abs(self._env_curriculum_level[env_ids] - self._curriculum.level) <= 1e-6
+            eligible = (self._episode_steps[env_ids] > 0) & at_level
+            eligible_count = int(torch.count_nonzero(eligible).item())
+            if eligible_count > 0:
+                elig_ids = env_ids[eligible]
+                elig_rate = (self._success_step_count[elig_ids] >= success_step_threshold).float().mean().item()
+                self._curriculum.update(elig_rate, eligible_count)
+            self._env_curriculum_level[env_ids] = self._curriculum.level
             self.extras["log"].update(self._curriculum.metrics())
+        self._episode_steps[env_ids] = 0
         self._success_step_count[env_ids] = 0
 
         self._robot.reset(env_ids)

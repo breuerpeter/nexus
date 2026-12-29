@@ -141,11 +141,14 @@ class ForestAvoidanceEnv(GoToEnv):
         self._full_centers = centers.clone()
         self._full_radii = radii.clone()
         self._full_heights = heights.clone()
-        self._active_trees = -1
+        self._env_active_trees = torch.full((n,), cfg.num_trees, dtype=torch.long, device=dev)
+        self._active_trees = cfg.num_trees
         self._depth_cam: WarpCameraSensor | None = None
         self._depth_torch: torch.Tensor | None = None
         self._render_tick = 0
-        self._apply_obstacle_curriculum()
+        self.set_forest_layout(centers, radii, heights)
+        if self._curriculum.enabled:
+            self._apply_obstacle_curriculum(torch.arange(n, dtype=torch.long, device=dev))
         self._prev_pos_local = self._local_pos().clone()
         self._last_clearance = torch.full((n,), float("inf"), device=dev)
         self._last_collision = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -188,33 +191,58 @@ class ForestAvoidanceEnv(GoToEnv):
         cam.out_depth.buffer = wp.zeros(cam.out_depth.shape, dtype=cam.out_depth.type, device=model.device)
         return cam, wp.to_torch(cam.out_depth.buffer)
 
-    def set_forest_layout(self, centers_xy: torch.Tensor, radii: torch.Tensor, heights: torch.Tensor) -> None:
-        """Update both :class:`ContactOracle` and Newton cylinder shapes to match a per-environment layout."""
-        self._oracle.update(centers_xy, radii, heights)
+    def _sync_forest_shapes(self, env_ids: torch.Tensor | None = None) -> None:
+        """Write Newton cylinder transforms and scales from ``_full_*`` respecting ``_oracle.active_mask``."""
         if self.cfg.num_trees == 0:
             return
         model, origins = self._backend.model, self.scene.env_origins.cpu().numpy()
-        c_np, r_np = self._oracle.centers_xy.cpu().numpy(), self._oracle.radii.cpu().numpy()
-        half_h, idx = 0.5 * self._oracle.heights.cpu().numpy(), self._tree_shape_indices.ravel()
+        active_np = self._oracle.active_mask.cpu().numpy()
+        c_np = self._full_centers.cpu().numpy().copy()
+        c_np[~active_np] = 1.0e4
+        r_np, half_h = self._full_radii.cpu().numpy(), 0.5 * self._full_heights.cpu().numpy()
         xfs, scs = model.shape_transform.numpy().copy(), model.shape_scale.numpy().copy()
-        xfs[idx, :3] = (origins[:, None, :] + np.concatenate([c_np, half_h[..., None]], axis=-1)).reshape(-1, 3)
-        xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
-        scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np.ravel(), half_h.ravel(), 0.0
+        if env_ids is None:
+            idx = self._tree_shape_indices.ravel()
+            xfs[idx, :3] = (origins[:, None, :] + np.concatenate([c_np, half_h[..., None]], axis=-1)).reshape(-1, 3)
+            xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
+            scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np.ravel(), half_h.ravel(), 0.0
+        else:
+            e_np = env_ids.detach().cpu().numpy().astype(np.int64)
+            idx = self._tree_shape_indices[e_np].ravel()
+            pos3 = origins[e_np, None, :] + np.concatenate([c_np[e_np], half_h[e_np, ..., None]], axis=-1)
+            xfs[idx, :3] = pos3.reshape(-1, 3)
+            xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
+            scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np[e_np].ravel(), half_h[e_np].ravel(), 0.0
         model.shape_transform.assign(xfs)
         model.shape_scale.assign(scs)
         if self._depth_cam is not None:
-            self._depth_cam.on_reset()
+            self._depth_cam.on_reset(env_ids)
 
-    def _apply_obstacle_curriculum(self) -> None:
-        """Activate the curriculum-selected subset of trees and park inactive trunks outside the corridor."""
+    def set_forest_layout(self, centers_xy: torch.Tensor, radii: torch.Tensor, heights: torch.Tensor) -> None:
+        """Update both :class:`ContactOracle` and Newton cylinder shapes to match a per-environment layout."""
+        self._oracle.update(centers_xy, radii, heights)
+        self._full_centers.copy_(self._oracle.centers_xy)
+        self._full_radii.copy_(self._oracle.radii)
+        self._full_heights.copy_(self._oracle.heights)
+        self._sync_forest_shapes(None)
+
+    def _apply_obstacle_curriculum(self, env_ids: torch.Tensor) -> None:
+        """Apply the curriculum active obstacle count only to environments starting new episodes."""
         k = self._curriculum.active_count(self.cfg.num_trees)
-        if k == self._active_trees:
-            return
         self._active_trees = k
-        centers = self._full_centers.clone()
-        if k < self.cfg.num_trees:
-            centers[:, k:, :] = 1.0e4
-        self.set_forest_layout(centers, self._full_radii, self._full_heights)
+        idx = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
+        if idx.numel() == 0:
+            return
+        changed = self._env_active_trees[idx] != k
+        if not bool(changed.any()):
+            return
+        upd = idx[changed]
+        self._env_active_trees[upd] = k
+        mask = self._oracle.active_mask.clone()
+        cols = torch.arange(self.cfg.num_trees, device=self.device)
+        mask[upd] = cols.unsqueeze(0) < k
+        self._oracle.set_active_mask(mask)
+        self._sync_forest_shapes(upd)
 
     def _local_pos(self) -> torch.Tensor:
         return self._robot.data.root_pos_w.torch - self._terrain.env_origins
@@ -278,8 +306,8 @@ class ForestAvoidanceEnv(GoToEnv):
         finite_clear = self._min_clearance[ids][torch.isfinite(self._min_clearance[ids])]
         super()._reset_idx(ids)
         if self._curriculum.enabled:
-            self._apply_obstacle_curriculum()
-            self.extras["log"]["Curriculum/active_trees"] = float(self._active_trees)
+            self._apply_obstacle_curriculum(ids)
+            self.extras["log"]["Curriculum/active_trees"] = float(self._env_active_trees.float().mean().item())
         self.extras["log"]["Episode_Termination/collision"] = coll_count
         if finite_clear.numel() > 0:
             self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.amin().item())
