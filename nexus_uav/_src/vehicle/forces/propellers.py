@@ -146,7 +146,7 @@ def _propeller_wrench(
     batched over ``(vehicles, nr)`` and added into each rotor body's wrench in ``body_f``.
     """
     v, i = wp.tid()
-    omega = joint_qd[rotor_vel_dofs[v, i]]  # rad/s, signed; |Ω| and Ω² terms are sign-independent
+    omega = joint_qd[rotor_vel_dofs[v, i]]  # rad/s, signed; thrust and H-force use |Ω|, drag opposes sign(Ω)
     bi = rotor_bodies[v, i]
     q_rot = wp.transform_get_rotation(body_q[bi])
     base_z_world = wp.quat_rotate(wp.transform_get_rotation(body_q[rotor_bases[v, i]]), wp.vec3(0.0, 0.0, 1.0))
@@ -169,7 +169,8 @@ def _propeller_wrench(
         air_density,
     )
     force_world = wp.quat_rotate(q_rot, wp.vec3(f_b[0], f_b[1], thrust_sign * f_b[2]))
-    drag_world = -f_b[2] * (cd[i] * drag_scale[v, i]) * rotor_z_world  # reaction drag torque opposes the spin
+    spin_sign = wp.where(omega > 0.0, 1.0, wp.where(omega < 0.0, -1.0, 0.0))
+    drag_world = -spin_sign * f_b[2] * (cd[i] * drag_scale[v, i]) * rotor_z_world  # reaction drag opposes actual spin
     # Both on the rotor body: force in the top slot, w, torque in the bottom slot, v. Added, never assigned:
     # another force element on the body keeps its wrench.
     wp.atomic_add(body_f, bi, wp.spatial_vector(w=force_world, v=drag_world))

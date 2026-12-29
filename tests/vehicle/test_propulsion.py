@@ -854,9 +854,31 @@ def test_rotor_speeds_and_rpm_max_respect_motor_current_limit_in_propulsion_and_
     assert omega_comp_exp == pytest.approx(omega_comp_lim, rel=1e-12)
     assert omega_comp_exp * RPM_PER_RADS == pytest.approx(8920.62, abs=0.5)
 
-    # Zero aerodynamic drag still yields the no-load speed (zero steady current), and invalid limits raise.
+    # Zero aerodynamic drag still yields the no-load speed (zero steady current), positive inf leaves speed uncapped,
+    # and invalid limits raise.
     assert loaded_speed(v_comp, ke, resistance, 0.0, ct, current_limit=current_limit) == pytest.approx(v_comp / ke)
-    for bad_limit in (0.0, -5.0, float("nan"), float("inf"), True):
+    assert loaded_speed(v_comp, ke, resistance, cd, ct, current_limit=float("inf")) == pytest.approx(
+        omega_comp_unclamped, rel=1e-12
+    )
+    inf_rotor = [
+        Rotor(
+            body="/Vehicle/rotor_0",
+            joint="/Vehicle/rotor_0_joint",
+            parent="/Vehicle/body",
+            channel=0,
+            esc={
+                "idle_duty": idle_duty,
+                "max_duty": max_duty,
+                "bus_voltage": bus_v,
+                "throttle_mode": "voltage_compensated",
+                "nominal_voltage": nom_v,
+            },
+            motor={"kv": kv, "resistance": resistance, "current_limit": float("inf")},
+            propeller={"ct": ct, "cd": cd, "aero_h": 0.0, "aero_hforce": 0.0},
+        )
+    ]
+    np.testing.assert_allclose(rotor_speeds(inf_rotor), omega_comp_unclamped * RPM_PER_RADS, rtol=1e-12)
+    for bad_limit in (0.0, -5.0, float("nan"), float("-inf"), True, False):
         with pytest.raises(ValueError, match="current_limit"):
             loaded_speed(v_comp, ke, resistance, cd, ct, current_limit=bad_limit)
 

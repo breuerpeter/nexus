@@ -472,8 +472,9 @@ def loaded_speed(
 ) -> float:
     """The speed [rad/s] a rotor settles at under the terminal voltage `voltage` [V]: the positive root of
     ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, capped by the motor's current-limited equilibrium
-    ``sqrt(Kt·current_limit / (cd·sigma·kf))`` when the caller supplies ``current_limit`` [A], where ``Kt = Ke``,
-    ``kd = Ke²/R``, ``kf = ct·RPM_PER_RADS²``, and ``sigma = air_density / STANDARD_AIR_DENSITY``.
+    ``sqrt(Kt·current_limit / (cd·sigma·kf))`` when the caller supplies a finite ``current_limit`` [A] and
+    uncapped for ``inf`` or ``None``, where ``Kt = Ke``, ``kd = Ke²/R``, ``kf = ct·RPM_PER_RADS²``, and
+    ``sigma = air_density / STANDARD_AIR_DENSITY``.
     """
     rho = _check_air_density("loaded_speed", air_density)
     i_lim: float | None = None
@@ -483,8 +484,10 @@ def loaded_speed(
         ):
             raise ValueError(f"loaded_speed: current_limit must be a number, got {current_limit!r}")
         i_lim = float(current_limit)
-        if not (math.isfinite(i_lim) and i_lim > 0.0):
-            raise ValueError(f"loaded_speed: current_limit must be finite and positive, got {i_lim:g}")
+        if math.isnan(i_lim) or i_lim <= 0.0:
+            raise ValueError(f"loaded_speed: current_limit must be positive, got {i_lim:g}")
+        if math.isinf(i_lim):
+            i_lim = None
     sigma = rho / STANDARD_AIR_DENSITY
     kd = ke * ke / resistance
     a, b, c = cd * sigma * ct * RPM_PER_RADS**2, kd, -kd * voltage / ke

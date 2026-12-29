@@ -501,23 +501,116 @@ def test_propellers_kernel_tape_gradients_through_body_twist_and_rotor_speed():
             state.body_qd.grad.numpy()[rotor, :3].copy(),
         )
 
-    # Check interior point against central finite differences.
-    om0, v0 = 240.0, (8.0, -5.0, 3.0)
-    _, grad_om, grad_v = _run_loss(om0, v0, record=True)
-    h_om = 5.0e-2
-    fd_om = (_run_loss(om0 + h_om, v0, False)[0] - _run_loss(om0 - h_om, v0, False)[0]) / (2.0 * h_om)
-    assert math.isclose(grad_om, fd_om, rel_tol=2e-3, abs_tol=1e-4)
-    h_v = 2.0e-2
-    for axis in range(3):
-        vp, vm = list(v0), list(v0)
-        vp[axis] += h_v
-        vm[axis] -= h_v
-        fd_v = (_run_loss(om0, tuple(vp), False)[0] - _run_loss(om0, tuple(vm), False)[0]) / (2.0 * h_v)
-        assert math.isclose(float(grad_v[axis]), fd_v, rel_tol=2e-3, abs_tol=1e-4)
+    # Check interior points for both positive and negative spin against central finite differences.
+    for om0, v0 in ((240.0, (8.0, -5.0, 3.0)), (-120.0, (8.0, -5.0, 3.0)), (-10.0, (20.0, 0.0, 0.0))):
+        _, grad_om, grad_v = _run_loss(om0, v0, record=True)
+        h_om = 5.0e-2
+        fd_om = (_run_loss(om0 + h_om, v0, False)[0] - _run_loss(om0 - h_om, v0, False)[0]) / (2.0 * h_om)
+        assert math.isclose(grad_om, fd_om, rel_tol=2e-3, abs_tol=1e-4)
+        h_v = 2.0e-2
+        for axis in range(3):
+            vp, vm = list(v0), list(v0)
+            vp[axis] += h_v
+            vm[axis] -= h_v
+            fd_v = (_run_loss(om0, tuple(vp), False)[0] - _run_loss(om0, tuple(vm), False)[0]) / (2.0 * h_v)
+            assert math.isclose(float(grad_v[axis]), fd_v, rel_tol=2e-3, abs_tol=1e-4)
 
-    # Check v_hor = 0 produces finite, non-NaN gradients.
-    _, grad_om_zero, grad_v_zero = _run_loss(om0, (0.0, 0.0, 2.0), record=True)
-    assert math.isfinite(grad_om_zero) and np.all(np.isfinite(grad_v_zero))
+    # Check v_hor = 0 and omega = 0 produce finite, non-NaN gradients.
+    for om_edge, v_edge in ((240.0, (0.0, 0.0, 2.0)), (0.0, (0.0, 0.0, 0.0)), (0.0, (20.0, 0.0, 2.0))):
+        _, grad_om_edge, grad_v_edge = _run_loss(om_edge, v_edge, record=True)
+        assert math.isfinite(grad_om_edge) and np.all(np.isfinite(grad_v_edge))
+
+
+def test_reverse_spin_drag_opposes_rotation_and_decelerates_unpowered_rotor(tmp_path):
+    """Aerodynamic reaction drag opposes reverse spin and decelerates an unpowered rotor toward zero."""
+    import newton
+
+    import nexus_uav as nx
+    from tests.usd import sensor_vehicle as sv
+    from tests.vehicle import quad
+
+    # 1. Direct Propellers check on unflipped and 180-degree flipped rotors at +10, -10, and 0 rad/s.
+    q_frd = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi)
+    q_flipped = wp.quat_identity()
+    builder = newton.ModelBuilder()
+    base = builder.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=2.0, inertia=wp.mat33(np.eye(3) * 0.02)
+    )
+    r0 = builder.add_link(
+        xform=wp.transform(wp.vec3(0.2, 0.2, 2.0), q_frd), mass=0.02, inertia=wp.mat33(np.eye(3) * 1e-4)
+    )
+    r1 = builder.add_link(
+        xform=wp.transform(wp.vec3(-0.2, 0.2, 2.0), q_flipped), mass=0.02, inertia=wp.mat33(np.eye(3) * 1e-4)
+    )
+    free = builder.add_joint_free(base)
+    j0 = builder.add_joint_revolute(base, r0, axis=(0.0, 0.0, 1.0))
+    j1 = builder.add_joint_revolute(base, r1, axis=(0.0, 0.0, 1.0))
+    builder.add_articulation([free, j0, j1])
+    model = builder.finalize()
+
+    starts = model.joint_qd_start.numpy()
+    dofs = [int(starts[j0]), int(starts[j1])]
+    ct, cd, k_tl = 8.0e-8, 0.05, 1.0e-3
+    kf = ct * RPM_PER_RADS**2
+    props = Propellers(
+        rotor_vel_dofs=wp.array([dofs], dtype=wp.int32),
+        rotor_bodies=wp.array([[r0, r1]], dtype=wp.int32),
+        rotor_bases=wp.array([[base, base]], dtype=wp.int32),
+        ct=[ct, ct],
+        cd=[cd, cd],
+        aero_h=[0.0, 0.0],
+        aero_hforce=[0.0, 0.0],
+        translational_lift=[k_tl, k_tl],
+        axial_inflow=[0.0, 0.0],
+    )
+    bq = np.array(
+        [
+            [0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+            [0.2, 0.2, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+            [-0.2, 0.2, 2.0, q_flipped[0], q_flipped[1], q_flipped[2], q_flipped[3]],
+        ],
+        dtype=np.float32,
+    )
+    bqd = np.tile(np.array([20.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1))
+    # r0 has rotor_z = (0, 0, -1), r1 has rotor_z = (0, 0, +1).
+    for omega_val, expected_sign in ((10.0, 1.0), (-10.0, -1.0), (0.0, 0.0)):
+        state = model.state()
+        jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+        jqd[dofs] = omega_val
+        state.body_q.assign(bq)
+        state.body_qd.assign(bqd)
+        state.joint_qd.assign(jqd)
+        state.clear_forces()
+        props.add(state)
+        bf = state.body_f.numpy()
+        exp_t = kf * omega_val * omega_val + k_tl * abs(omega_val) * 20.0
+        exp_drag_mag = cd * exp_t
+        # Drag opposes omega * rotor_z_world: r0 z is -Z so tau_z = +expected_sign * mag; r1 z is +Z so -expected_sign * mag.
+        np.testing.assert_allclose(bf[r0, 3:], [0.0, 0.0, expected_sign * exp_drag_mag], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(bf[r1, 3:], [0.0, 0.0, -expected_sign * exp_drag_mag], rtol=1e-5, atol=1e-6)
+
+    # 2. Unpowered rollout_open_loop at 20 m/s forward speed and omega = -10 rad/s decelerates monotonically toward 0.
+    pytest.importorskip("pxr")
+    usd = quad.author(
+        tmp_path / "quad_rev_spin.usda",
+        ct=ct,
+        esc={"nexus:idleDuty": 0.0, "nexus:maxDuty": 0.85, "nexus:busVoltage": 16.0},
+        motor_attrs={"nexus:kv": 900.0, "nexus:resistance": 0.15, "nexus:currentLimit": 30.0},
+        propeller_attrs={"nexus:cd": cd, "nexus:translationalLift": k_tl},
+    )
+    init = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 20.0]], dtype=np.float32),
+        orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        linear_velocity=np.array([[20.0, 0.0, 0.0]], dtype=np.float32),
+        angular_velocity=np.zeros((1, 3), dtype=np.float32),
+        rotor_speeds=np.full((1, 4), -10.0, dtype=np.float32),
+    )
+    cmds = np.full((1, 50, 4), np.nan, dtype=np.float32)  # disarmed -> 0 V motor terminal voltage
+    res = nx.rollout_open_loop(usd, init, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+    speeds = res.rotor_speeds[0]  # (51, 4)
+    # Every rotor decelerates from -10 rad/s monotonically toward 0 rather than accelerating backwards.
+    assert np.all(np.diff(speeds, axis=0) > 0.0)
+    assert np.all(speeds[-1] > -1.0) and np.all(speeds[-1] <= 0.0)
 
 
 def test_propeller_validation_rejects_invalid_aero_coefficients_and_air_density():
@@ -851,18 +944,19 @@ def test_cuda_propeller_tape_gradients_match_central_finite_differences():
                 state.body_qd.grad.numpy()[rotor, :3].copy(),
             )
 
-        om0, v0 = 240.0, (8.0, -5.0, 3.0)
-        _, grad_om, grad_v = _run_kernel(om0, v0, record=True)
-        h_om = 5.0e-2
-        fd_om = (_run_kernel(om0 + h_om, v0, False)[0] - _run_kernel(om0 - h_om, v0, False)[0]) / (2.0 * h_om)
-        assert math.isclose(grad_om, fd_om, rel_tol=2e-3, abs_tol=1e-4)
-        h_v = 2.0e-2
-        for axis in range(3):
-            vp, vm = list(v0), list(v0)
-            vp[axis] += h_v
-            vm[axis] -= h_v
-            fd_v = (_run_kernel(om0, tuple(vp), False)[0] - _run_kernel(om0, tuple(vm), False)[0]) / (2.0 * h_v)
-            assert math.isclose(float(grad_v[axis]), fd_v, rel_tol=2e-3, abs_tol=1e-4)
+        for om0, v0 in ((240.0, (8.0, -5.0, 3.0)), (-120.0, (8.0, -5.0, 3.0)), (-10.0, (20.0, 0.0, 0.0))):
+            _, grad_om, grad_v = _run_kernel(om0, v0, record=True)
+            h_om = 5.0e-2
+            fd_om = (_run_kernel(om0 + h_om, v0, False)[0] - _run_kernel(om0 - h_om, v0, False)[0]) / (2.0 * h_om)
+            assert math.isclose(grad_om, fd_om, rel_tol=2e-3, abs_tol=1e-4)
+            h_v = 2.0e-2
+            for axis in range(3):
+                vp, vm = list(v0), list(v0)
+                vp[axis] += h_v
+                vm[axis] -= h_v
+                fd_v = (_run_kernel(om0, tuple(vp), False)[0] - _run_kernel(om0, tuple(vm), False)[0]) / (2.0 * h_v)
+                assert math.isclose(float(grad_v[axis]), fd_v, rel_tol=2e-3, abs_tol=1e-4)
 
-        _, grad_om_zero, grad_v_zero = _run_kernel(om0, (0.0, 0.0, 2.0), record=True)
-        assert math.isfinite(grad_om_zero) and np.all(np.isfinite(grad_v_zero))
+        for om_edge, v_edge in ((240.0, (0.0, 0.0, 2.0)), (0.0, (0.0, 0.0, 0.0)), (0.0, (20.0, 0.0, 2.0))):
+            _, grad_om_edge, grad_v_edge = _run_kernel(om_edge, v_edge, record=True)
+            assert math.isfinite(grad_om_edge) and np.all(np.isfinite(grad_v_edge))
