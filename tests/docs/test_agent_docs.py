@@ -1,4 +1,4 @@
-"""Mechanical drift guards for agent docs, decision records, and justfile recipes."""
+"""Mechanical drift guards for agent docs, glossary, decision records, and justfile recipes."""
 
 from __future__ import annotations
 
@@ -15,9 +15,10 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 AGENTS_MD, CONTRIBUTING_MD, ARCHITECTURE_MD = REPO / "AGENTS.md", REPO / "CONTRIBUTING.md", REPO / "ARCHITECTURE.md"
-README_MD, DECISIONS_DIR, JUSTFILE, MKDOCS_YML = (
+GLOSSARY_MD, GLOSSARY_DOC = REPO / "GLOSSARY.md", REPO / "docs" / "design" / "glossary.md"
+README_MD, ADR_DIR, JUSTFILE, MKDOCS_YML = (
     REPO / "README.md",
-    REPO / "docs" / "decisions",
+    REPO / "docs" / "adr",
     REPO / "justfile",
     REPO / "mkdocs.yml",
 )
@@ -30,10 +31,11 @@ EXPECTED_AGENT_DOCS = (
     "scripts/assets/AGENTS.md",
 )
 REQUIRED_ADRS = (
-    "001-workspace-split.md",
-    "002-render-backends.md",
-    "003-cpu-first-ci.md",
-    "004-px4-bridge-strategy.md",
+    "0001-workspace-split.md",
+    "0002-render-backends.md",
+    "0003-cpu-first-ci.md",
+    "0004-px4-bridge-strategy.md",
+    "0005-extension-model-and-usd-boundary.md",
 )
 MAX_AGENTS_LINES, MAX_AGENTS_CHARS = 75, 7500
 MAX_NESTED_AGENTS_LINES, MAX_NESTED_AGENTS_CHARS = 50, 5000
@@ -67,6 +69,7 @@ _JUST_ALIAS = re.compile(r"^alias\s+([A-Za-z_][A-Za-z0-9_-]*)\s*:=\s*([A-Za-z_][
 _JUST_VAR = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*:=")
 _RECIPE_TOK = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _STATUS_LINE = re.compile(r"^Status:\s+(accepted|proposed|superseded|deprecated)\b", re.IGNORECASE)
+_ADR_FILENAME = re.compile(r"^\d{4}-[a-z0-9-]+\.md$")
 
 
 class _MkDocsLoader(yaml.SafeLoader):
@@ -384,15 +387,26 @@ def _check_just_commands(
     return sorted(referenced), errors
 
 
-def _mkdocs_decision_nav(text: str) -> list[str]:
-    def walk(node: Any) -> list[str]:
-        if isinstance(node, str):
-            return [node]
-        items = node.values() if isinstance(node, dict) else node if isinstance(node, list) else []
-        return [p for v in items for p in walk(v)]
+def _walk_nav(node: Any) -> list[str]:
+    if isinstance(node, str):
+        return [node]
+    items = node.values() if isinstance(node, dict) else node if isinstance(node, list) else []
+    return [p for v in items for p in _walk_nav(v)]
 
+
+def _mkdocs_nav_paths(text: str) -> list[str]:
     nav = (yaml.load(text, Loader=_MkDocsLoader) or {}).get("nav", [])
-    return sorted(p for p in walk(nav) if p.startswith("decisions/") and p.endswith(".md"))
+    return _walk_nav(nav)
+
+
+def _mkdocs_design_nav_paths(text: str) -> list[str]:
+    nav = (yaml.load(text, Loader=_MkDocsLoader) or {}).get("nav", [])
+    design_nodes = [entry["Design"] for entry in nav if isinstance(entry, dict) and "Design" in entry]
+    return _walk_nav(design_nodes)
+
+
+def _mkdocs_decision_nav(text: str) -> list[str]:
+    return [p for p in _mkdocs_design_nav_paths(text) if p.startswith("adr/") and p.endswith(".md")]
 
 
 def test_tracked_agent_docs_and_zero_claude_md() -> None:
@@ -404,6 +418,8 @@ def test_tracked_agent_docs_and_zero_claude_md() -> None:
     assert _tracked_files(REPO, "*CLAUDE.md") == []
     assert _tracked_files(REPO, "CONTRIBUTING.md") == ["CONTRIBUTING.md"]
     assert CONTRIBUTING_MD.is_symlink() and CONTRIBUTING_MD.resolve() == AGENTS_MD.resolve()
+    assert _tracked_files(REPO, "GLOSSARY.md") == ["GLOSSARY.md"]
+    assert GLOSSARY_MD.is_file() and not GLOSSARY_MD.is_symlink()
 
 
 def test_budgets_and_architecture_headings() -> None:
@@ -419,21 +435,41 @@ def test_budgets_and_architecture_headings() -> None:
 
 
 def test_decision_records_and_mkdocs_nav_parity() -> None:
-    adrs = sorted(DECISIONS_DIR.glob("*.md"))
+    assert not (REPO / "docs" / "decisions").exists()
+    adrs = sorted(ADR_DIR.glob("*.md"))
     assert set(REQUIRED_ADRS) <= {a.name for a in adrs}
     for adr in adrs:
+        assert _ADR_FILENAME.match(adr.name), adr.name
         text = adr.read_text(encoding="utf-8")
         assert _headings(text, 1) and len(_headings(text, 2)) >= 2
         assert any(_STATUS_LINE.match(line.strip()) for line in _split_fences(text)[0].splitlines())
         assert _budget_errors(adr.name, text, MAX_ADR_LINES, MAX_ADR_CHARS) == []
-    assert _mkdocs_decision_nav(MKDOCS_YML.read_text(encoding="utf-8")) == [f"decisions/{a.name}" for a in adrs]
+    mkdocs_text = MKDOCS_YML.read_text(encoding="utf-8")
+    expected_adrs = [f"adr/{a.name}" for a in adrs]
+    assert _mkdocs_decision_nav(mkdocs_text) == expected_adrs
+    assert [p for p in _mkdocs_nav_paths(mkdocs_text) if p.startswith("adr/") and p.endswith(".md")] == expected_adrs
+
+
+def test_glossary_and_mkdocs_nav_parity() -> None:
+    glossary = GLOSSARY_MD.read_text(encoding="utf-8")
+    assert _headings(glossary, 1) and "## Language" in _headings(glossary, 2)
+    assert GLOSSARY_DOC.is_file()
+    assert '--8<-- "GLOSSARY.md"' in GLOSSARY_DOC.read_text(encoding="utf-8")
+    assert "design/glossary.md" in _mkdocs_design_nav_paths(MKDOCS_YML.read_text(encoding="utf-8"))
 
 
 def test_markdown_links_resolve_across_all_docs() -> None:
     all_tracked = _tracked_files(REPO)
     tracked = set(all_tracked) if all_tracked is not None else None
     repo_url = _repo_web_url()
-    docs = [*(REPO / p for p in EXPECTED_AGENT_DOCS), ARCHITECTURE_MD, README_MD, *sorted(DECISIONS_DIR.glob("*.md"))]
+    docs = [
+        *(REPO / p for p in EXPECTED_AGENT_DOCS),
+        ARCHITECTURE_MD,
+        GLOSSARY_MD,
+        GLOSSARY_DOC,
+        README_MD,
+        *sorted(ADR_DIR.glob("*.md")),
+    ]
     for doc in docs:
         assert _missing_links(doc.read_text(encoding="utf-8"), doc.parent, REPO, tracked, repo_url) == [], str(doc)
 
@@ -442,9 +478,10 @@ def test_just_recipes_and_forbidden_terms() -> None:
     recipes, variables = _parse_justfile(JUSTFILE.read_text(encoding="utf-8"))
     referenced, errors = _check_just_commands(AGENTS_MD.read_text(encoding="utf-8"), recipes, variables)
     assert referenced and not errors, errors
-    for doc in [AGENTS_MD, ARCHITECTURE_MD, *sorted(DECISIONS_DIR.glob("*.md"))]:
+    for doc in [AGENTS_MD, ARCHITECTURE_MD, GLOSSARY_MD, GLOSSARY_DOC, *sorted(ADR_DIR.glob("*.md"))]:
         assert [t for t in FORBIDDEN_TERMS if t in doc.read_text(encoding="utf-8").lower()] == [], str(doc)
-    assert [t for t in PERSONAL_TERMS if t in AGENTS_MD.read_text(encoding="utf-8").lower()] == []
+    for doc in [AGENTS_MD, GLOSSARY_MD, GLOSSARY_DOC]:
+        assert [t for t in PERSONAL_TERMS if t in doc.read_text(encoding="utf-8").lower()] == [], str(doc)
 
 
 def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -453,10 +490,14 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     fenced = "````md\n```sh\n# hidden\n```\n## Holding today\n````\n  ```sh\n# also hidden\n  ```\n"
     assert _headings(fenced, 1) == [] and _headings(fenced, 2) == []
     assert _headings("## Holding today ##\n## Real # heading ###\n", 2) == ["## Holding today", "## Real # heading"]
-    assert not (set(REQUIRED_ADRS) <= {"001-workspace-split.md"})
-    assert _mkdocs_decision_nav("nav:\n  - Wrong: other/001.md\n  - Bad: decisions/sub/001.md\n") == [
-        "decisions/sub/001.md"
-    ]
+    assert not (set(REQUIRED_ADRS) <= {"0001-workspace-split.md"})
+    assert _ADR_FILENAME.match("0001-workspace-split.md") and not _ADR_FILENAME.match("001-workspace-split.md")
+    assert _mkdocs_decision_nav(
+        "nav:\n  - Reference:\n      - Stray: adr/0001.md\n  - Design:\n      - Wrong: other/0001.md\n      - Bad: adr/sub/0001.md\n"
+    ) == ["adr/sub/0001.md"]
+    assert "design/glossary.md" not in _mkdocs_design_nav_paths(
+        "nav:\n  - Reference:\n      - Glossary: design/glossary.md\n"
+    )
 
     # GitHub heading slug parity, literal underscores inside code spans, trailing hashes, and percent-encoded anchors.
     (tmp_path / "ok.md").write_text(
@@ -505,7 +546,7 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert ".importlinter" in _missing_links(
         AGENTS_MD.read_text(encoding="utf-8"), REPO, REPO, all_tracked - {".importlinter"}
     )
-    adr004 = DECISIONS_DIR / "004-px4-bridge-strategy.md"
+    adr004 = ADR_DIR / "0004-px4-bridge-strategy.md"
     xrce_rel = "nexus_uav/_src/peers/xrce_agent/runner.py"
     assert any(
         xrce_rel in m
@@ -549,7 +590,9 @@ def test_guards_catch_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     (utf8_repo / "AGENTS.md").write_text("# Root\n", encoding="utf-8")
     (utf8_repo / "docs" / "AGENTS.md").write_text("# Docs\n", encoding="utf-8")
     (utf8_repo / "docs" / "café.md").write_text("# Café\n", encoding="utf-8")
-    subprocess.run(["git", "add", "AGENTS.md", "docs/AGENTS.md", "docs/café.md"], cwd=utf8_repo, env=git_env, check=True)
+    subprocess.run(
+        ["git", "add", "AGENTS.md", "docs/AGENTS.md", "docs/café.md"], cwd=utf8_repo, env=git_env, check=True
+    )
     subprocess.run(["git", "commit", "-q", "-m", "utf8"], cwd=utf8_repo, env=git_env, check=True)
     utf8_tracked = _tracked_files(utf8_repo)
     assert utf8_tracked == ["AGENTS.md", "docs/AGENTS.md", "docs/café.md"]

@@ -1,0 +1,19 @@
+# Pure-plant OpenUSD boundary and two-tier extension model
+
+Status: accepted.
+Rollout: partial. Catalog local paths, top-level `layers:`, OpenUSD Payload References, **Run Preset**s, catalog vehicle metadata, `github://` assets, and `NexusPlugin` are live. Pure Plant Universal Scene Description (USD), explicit `Sim(components=..., peers=...)`, and `nexus gen-schema` remain planned.
+
+Catalogs now support relative `path:` overlays hashed at load time, top-level `layers:` with OpenUSD Payload References, **Run Preset**s, and catalog vehicle metadata. They also add `github://` Release assets and one typed `NexusPlugin` entry point under `nexus.plugins` replacing five earlier discovery hooks. Remaining work completes the **Pure Plant USD** boundary by dropping flight-stack, peer, and role schemas from vehicle USD. It also makes every peer run-configured and generates hardware schemas from typed Python classes.
+
+## Considered options
+
+- **Keep autopilot or peer `Scope` schemas in USD, or quietly launch `Px4Sitl` from USD:** rejected because those entries are runtime software settings, not physical 3D scene description. That covers PX4 Software In The Loop (SITL) airframes such as `none_*`, serial startup slots, `NexusAppContainerAPI`, Robot Operating System (ROS) 2 `NexusXrceAgentAPI`, `NexusSerialBridgeAPI`, `NexusOusterUdpAPI`, companion backends, and `overlayClock`. Removing them keeps `.usdz` vehicles flight-stack-agnostic and avoids re-hashing mechanical assets on firmware changes.
+- **Generic `multiApplyAPI` without typed schemas for downstream components:** rejected in favor of standard OpenUSD no-code applied API schemas in `plugInfo.json` and `generatedSchema.usda`. Generating them from typed Python classes lets physical assets keep `Usd.SchemaRegistry` fallbacks, validation, and OpenUSD authoring-tool introspection.
+- **Split a standalone `nexus-usd-schemas` repository now:** rejected per [0001-workspace-split.md](0001-workspace-split.md). Keeping schemas isolated inside the package avoids premature multi-repo version pinning until an external authoring tool needs its own release clock.
+- **Replace the public S3 and CloudFront bucket with GitHub Releases:** rejected because GitHub Releases can't serve public documentation embeds directly. Those embeds include Cross-Origin Resource Sharing (CORS) Rerun `.rrd` recordings, `<model-viewer>` `.glb` previews, and mutable benchmark JSON feeds.
+
+## Consequences
+
+- **Pure Plant USD, planned:** vehicle USD keeps only physical environment, geometry, physics, sensor, propulsion, power, and electromechanical actuator schemas. Autopilot, peer, and all seven empty `Nexus*RoleAPI` schemas drop from USD, and `Component.role` moves to Python. Non-USD metadata such as `px4_airframe` already lives in `nexus.catalog.yaml` outside `.usdz` files.
+- **Explicit peers and two-tier extension, planned:** in tier 1, callers pass `Component` and `Peer` instances directly to `Sim(components=..., peers=...)` with zero USD schemas. In tier 2, `nexus gen-schema` generates OpenUSD no-code schemas from Python classes for physical hardware. Once peer schemas drop from USD, every peer enters via `--preset`, `--peer`, or `Sim(peers=[...])`.
+- **Catalog and `NexusPlugin`, live:** `nexus.catalog.yaml` supports relative `.usda` paths hashed at load time, top-level `layers:`, OpenUSD References onto mount prims for shared payloads, **Run Preset**s, and private GitHub Release assets via `github://owner/repo/releases/<tag>/<filename>` using `NEXUS_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `gh auth token`, or `git credential fill`. One typed `NexusPlugin` entry point group `nexus.plugins` replaces five earlier discovery hooks in a clean pre-1.0 break. Precedence stays uniform across `bundled < plugin < project < CLI/Sim`, colliding plugin entries fail fast, and project-local `nexus.catalog.yaml` discovery stays intact.

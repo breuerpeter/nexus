@@ -16,7 +16,8 @@ to *use* it. The [Reference](../reference/index.md) documents the *surface*.
 
 <div class="grid cards" markdown>
 
--   **[Concepts](concepts.md)**: every term the framework uses, each defined once, in the words the code uses.
+-   **[Glossary](glossary.md)**: pure domain vocabulary for vehicles, scenes, layers, runs, components, roles, peers, and plugins.
+-   **[Concepts](concepts.md)**: live system contracts and code-level terms, each defined once in the words the code uses.
 -   **[Architecture](architecture.md)**: the data model, the typed component interfaces, the deterministic tick, the guidance, the recording, and the configuration.
 -   **[Execution &amp; determinism](execution.md)**: eager, CUDA-graph-captured, and differentiable rollouts, what makes runs bit-reproducible, and where they're only tolerance-bounded.
 -   **[Real system ↔ simulation](real-vs-sim.md)**: the six subsystem planes and the boundary where real drone code stops and the sim takes over.
