@@ -6,7 +6,7 @@ import newton
 import warp as wp
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.usd.reader import StageData
+from nexus_uav._src.usd.reader import StageData, open_stage
 
 
 class VehicleUsd:
@@ -47,7 +47,7 @@ class VehicleUsd:
         from pxr import Gf, Usd, UsdGeom
 
         try:
-            opened = stage if stage is not None else Usd.Stage.Open(str(usd_path))
+            opened = stage if stage is not None else open_stage(usd_path)
             root = opened.GetDefaultPrim() or opened.GetPseudoRoot()
             cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render"])
             rng = cache.ComputeWorldBound(root).ComputeAlignedRange()

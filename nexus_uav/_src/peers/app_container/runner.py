@@ -14,6 +14,7 @@ from typing import Any
 from nexus_uav._src.assets.resolver import default_cache
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
 from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.usd.snapshot import layer_real_path
 
 NAME, IMAGE, OUT_MOUNT, SUPPORTED_NETWORKS = "app_container", "nexus-app-container", "/nexus/out", ("host",)
 
@@ -83,8 +84,8 @@ def _authoring_dir(ctx: Any) -> Path | None:
         if attr and attr.IsValid():
             for spec in attr.GetPropertyStack():
                 if spec.HasDefaultValue():
-                    return _layer_dir(getattr(spec.layer, "realPath", ""), ctx)
-    root = _layer_dir(getattr(stage.GetRootLayer(), "realPath", ""), ctx) if stage is not None else None
+                    return _layer_dir(layer_real_path(spec.layer), ctx)
+    root = _layer_dir(layer_real_path(stage.GetRootLayer()), ctx) if stage is not None else None
     return root or _layer_dir(getattr(ctx, "vehicle_file", None), ctx)
 
 

@@ -172,7 +172,13 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
         )
 
     if not found:
-        root = stage.GetDefaultPrim().GetPath() if stage.GetDefaultPrim() else stage.GetRootLayer().identifier or source
+        from nexus_uav._src.usd.snapshot import layer_real_path
+
+        root = (
+            stage.GetDefaultPrim().GetPath()
+            if stage.GetDefaultPrim()
+            else layer_real_path(stage.GetRootLayer()) or stage.GetRootLayer().identifier or source
+        )
         raise NoRotor(
             f"{root}: the vehicle declares no rotor; apply {', '.join(ROTOR_SCHEMAS)} to each rotor's rigid body"
         )

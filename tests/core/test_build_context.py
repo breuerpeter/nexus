@@ -63,6 +63,7 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     import nexus_uav._src.vehicle.rotors as rotors_mod
     from nexus_uav._src.build.launch import build_from_launch
     from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.usd.snapshot import layer_real_path
     from tests.usd import sensor_vehicle as sv
 
     camera = sv.prim(
@@ -80,6 +81,8 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     def _spy_open(path, *args, **kwargs):
         if isinstance(path, str | Path):
             opened.append(Path(path).resolve())
+        elif real := layer_real_path(path):
+            opened.append(Path(real).resolve())
         return real_open(path, *args, **kwargs)
 
     stage_reads = 0

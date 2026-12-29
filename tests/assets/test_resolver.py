@@ -1093,3 +1093,293 @@ def test_resolve_mount_prim_rejects_inactive_mount_and_inactive_ancestor(tmp_pat
     for mount in ("/veh/InactiveArm/ChildMount", "InactiveArm/ChildMount", "InactiveMount", "ChildMount"):
         with pytest.raises(ValueError, match=r"not found|inactive"):
             stack_layers([StageLayer(path=pod, sha256=pod_sha, mount=mount)], veh, veh_sha, cache_dir=cache)
+
+
+def test_open_stage_and_build_from_launch_preserve_unsaved_open_sdf_layers(tmp_path, monkeypatch):
+    """``open_stage()`` and ``build_from_launch()`` read on-disk snapshots without clobbering dirty open ``Sdf.Layer`` objects."""
+    pytest.importorskip("pxr")
+    pytest.importorskip("newton")
+    from pathlib import Path
+
+    from pxr import Sdf
+
+    import nexus_uav._src.build.launch as launch_mod
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.usd.reader import open_stage
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    veh_dir = tmp_path / "veh"
+    veh_dir.mkdir()
+    mount_stub = '    def Xform "Mount"\n    {\n    }\n'
+    veh = Path(sv.vehicle(veh_dir, mount_stub, px4=False))
+    sub = tmp_path / "pod_sub.usda"
+    sub.write_text('#usda 1.0\ndef Xform "Pod"\n{\n    custom int sub_v = 1\n}\n')
+    pod = tmp_path / "pod.usda"
+    pod.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n    subLayers = [@./pod_sub.usda@]\n)\n'
+        'def Xform "Pod"\n{\n    custom int draft = 1\n}\n'
+    )
+
+    open_veh = Sdf.Layer.FindOrOpen(str(veh))
+    open_pod = Sdf.Layer.FindOrOpen(str(pod))
+    open_sub = Sdf.Layer.FindOrOpen(str(sub))
+    assert open_veh is not None and open_pod is not None and open_sub is not None
+    open_veh.comment = "unsaved-veh-comment"
+    open_pod.GetAttributeAtPath("/Pod.draft").default = 42
+    open_sub.GetAttributeAtPath("/Pod.sub_v").default = 99
+
+    composed = stack_layers(
+        [StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")],
+        veh,
+        sha256_file(veh),
+        cache_dir=tmp_path / "cache",
+    )
+    opened = open_stage(composed)
+    mounted_prim = opened.GetPrimAtPath("/vehicle/body/Mount/Pod")
+    assert mounted_prim.IsValid()
+    assert mounted_prim.GetAttribute("draft").Get() == 1
+    assert mounted_prim.GetAttribute("sub_v").Get() == 1
+    assert open_veh.comment == "unsaved-veh-comment"
+    assert open_pod.GetAttributeAtPath("/Pod.draft").default == 42
+    assert open_sub.GetAttributeAtPath("/Pod.sub_v").default == 99
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  v:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "layers:\n"
+        f"  pod:\n    usd: {{ path: {str(pod)!r} }}\n    mount: Mount\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+    monkeypatch.chdir(proj)
+    loop = launch_mod.build_from_launch(
+        LaunchConfig(vehicle="v", scene="flat", layers=["pod"], runtime={"device": "cpu"}),
+        components=sv.components(),
+        run_dir=tmp_path / "run_dirty",
+    )
+    loop.close()
+    assert open_veh.comment == "unsaved-veh-comment"
+    assert open_pod.GetAttributeAtPath("/Pod.draft").default == 42
+    assert open_sub.GetAttributeAtPath("/Pod.sub_v").default == 99
+
+
+def test_stacked_wrapper_preserves_source_search_paths_across_open_stage_and_run_files(tmp_path, monkeypatch):
+    """Stacked cache wrappers keep original source search roots in ``open_stage()``, ``run_files()``, and ``stage_hash()``."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers, stage_hash
+    from nexus_uav._src.peers.files import run_files
+    from nexus_uav._src.usd.reader import open_stage
+
+    vehicles_dir = tmp_path / "vehicles"
+    parts_dir = vehicles_dir / "parts"
+    layers_dir = tmp_path / "layers"
+    other_cwd = tmp_path / "other_cwd"
+    parts_dir.mkdir(parents=True)
+    layers_dir.mkdir()
+    other_cwd.mkdir()
+
+    shared = vehicles_dir / "shared.usda"
+    shared.write_text('#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int v = 7\n}\n')
+    body = parts_dir / "body.usda"
+    body.write_text(
+        '#usda 1.0\ndef Xform "veh"\n{\n    def Xform "Part" (\n        prepend references = @shared.usda@\n    )\n    {}\n}\n'
+    )
+    root = vehicles_dir / "root.usda"
+    root.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n    subLayers = [@./parts/body.usda@]\n)\n')
+    override = layers_dir / "override.usda"
+    override.write_text('#usda 1.0\nover "veh"\n{\n    custom int ov = 1\n}\n')
+
+    monkeypatch.chdir(other_cwd)
+    composed_a = stack_layers(
+        [StageLayer(path=override, sha256=sha256_file(override))],
+        root,
+        sha256_file(root),
+        cache_dir=tmp_path / "cache_a",
+    )
+    composed_b = stack_layers(
+        [StageLayer(path=override, sha256=sha256_file(override))],
+        root,
+        sha256_file(root),
+        cache_dir=tmp_path / "cache_b",
+    )
+
+    stage = open_stage(composed_a)
+    assert stage.GetPrimAtPath("/veh").GetAttribute("ov").Get() == 1
+    part = stage.GetPrimAtPath("/veh/Part")
+    assert part.IsValid()
+    assert part.GetAttribute("v").Get() == 7
+    assert str(shared.resolve()) in run_files(composed_a)
+    assert stage_hash(composed_a) == stage_hash(composed_b)
+
+
+def test_stack_layers_mount_probe_reads_disk_not_dirty_open_sdf_layers(tmp_path):
+    """Mount validation probes isolated disk snapshots, ignoring unsaved in-memory mount removals or additions."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    pod = tmp_path / "pod.usda"
+    pod.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" {}\n')
+    pod_sha = sha256_file(pod)
+
+    # Case A: Mount exists on disk, removed only in an open Sdf.Layer -> mount succeeds and edit stays intact.
+    veh_with = tmp_path / "veh_with_mount.usda"
+    veh_with.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    open_with = Sdf.Layer.FindOrOpen(str(veh_with))
+    assert open_with is not None
+    del open_with.GetPrimAtPath("/veh").nameChildren["Mount"]
+    assert open_with.GetPrimAtPath("/veh/Mount") is None
+
+    composed = stack_layers(
+        [StageLayer(path=pod, sha256=pod_sha, mount="Mount")],
+        veh_with,
+        sha256_file(veh_with),
+        cache_dir=tmp_path / "cache_with",
+    )
+    assert composed.is_file()
+    assert open_with.GetPrimAtPath("/veh/Mount") is None
+
+    # Case B: Mount missing on disk, added only in an open Sdf.Layer -> mount fails and edit stays intact.
+    veh_without = tmp_path / "veh_without_mount.usda"
+    veh_without.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh" {}\n')
+    open_without = Sdf.Layer.FindOrOpen(str(veh_without))
+    assert open_without is not None
+    Sdf.PrimSpec(open_without.GetPrimAtPath("/veh"), "Mount", Sdf.SpecifierDef, "Xform")
+    assert open_without.GetPrimAtPath("/veh/Mount") is not None
+
+    with pytest.raises(ValueError, match="not found"):
+        stack_layers(
+            [StageLayer(path=pod, sha256=pod_sha, mount="Mount")],
+            veh_without,
+            sha256_file(veh_without),
+            cache_dir=tmp_path / "cache_without",
+        )
+    assert open_without.GetPrimAtPath("/veh/Mount") is not None
+
+
+def test_payload_target_and_open_stage_resolve_relative_references_and_preserve_dirty_layers(tmp_path):
+    """Mounted payloads resolve relative reference and payload arcs cleanly while isolating dirty open layers."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+    from nexus_uav._src.usd.reader import open_stage
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+
+    payload_dir = tmp_path / "payload"
+    parts_dir = payload_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    parts_pod = parts_dir / "pod.usda"
+    parts_pod.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Parts"\n)\n'
+        'def Xform "Parts"\n{\n    def Xform "Sensor"\n    {\n        custom int ok = 1\n    }\n}\n'
+    )
+    payload_root = payload_dir / "root.usda"
+    payload_root.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\n'
+        'def Xform "Pod" (\n    prepend references = @./parts/pod.usda@\n)\n{}\n'
+    )
+
+    open_parts = Sdf.Layer.FindOrOpen(str(parts_pod))
+    assert open_parts is not None
+    open_parts.GetAttributeAtPath("/Parts/Sensor.ok").default = 999
+
+    composed = stack_layers(
+        [StageLayer(path=payload_root, sha256=sha256_file(payload_root), mount="Mount", prim="/Pod/Sensor")],
+        veh,
+        sha256_file(veh),
+        cache_dir=tmp_path / "cache",
+    )
+    stage = open_stage(composed)
+    sensor = stage.GetPrimAtPath("/veh/Mount/Sensor")
+    assert sensor.IsValid()
+    assert sensor.GetAttribute("ok").Get() == 1
+    assert open_parts.GetAttributeAtPath("/Parts/Sensor.ok").default == 999
+
+
+def test_resolve_payload_target_rejects_inactive_and_undefined_over_targets(tmp_path):
+    """Payload mounting rejects inactive defaultPrim targets, prims under inactive ancestors, and over-only prims."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    veh_sha = sha256_file(veh)
+    cache = tmp_path / "cache"
+
+    inactive_default = tmp_path / "inactive_default.usda"
+    inactive_default.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" (\n    active = false\n)\n{}\n'
+    )
+    with pytest.raises(ValueError, match="inactive"):
+        stack_layers(
+            [StageLayer(path=inactive_default, sha256=sha256_file(inactive_default), mount="Mount")],
+            veh,
+            veh_sha,
+            cache_dir=cache,
+        )
+
+    inactive_ancestor = tmp_path / "inactive_ancestor.usda"
+    inactive_ancestor.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\n'
+        'def Xform "Pod" (\n    active = false\n)\n{\n    def Xform "Sensor" {}\n}\n'
+    )
+    with pytest.raises(ValueError, match="inactive"):
+        stack_layers(
+            [
+                StageLayer(
+                    path=inactive_ancestor, sha256=sha256_file(inactive_ancestor), mount="Mount", prim="/Pod/Sensor"
+                )
+            ],
+            veh,
+            veh_sha,
+            cache_dir=cache,
+        )
+
+    inactive_child = tmp_path / "inactive_child.usda"
+    inactive_child.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\n'
+        'def Xform "Pod"\n{\n    def Xform "DeadSensor" (\n        active = false\n    )\n    {}\n}\n'
+    )
+    with pytest.raises(ValueError, match="inactive"):
+        stack_layers(
+            [
+                StageLayer(
+                    path=inactive_child, sha256=sha256_file(inactive_child), mount="Mount", prim="/Pod/DeadSensor"
+                )
+            ],
+            veh,
+            veh_sha,
+            cache_dir=cache,
+        )
+
+    over_default = tmp_path / "over_default.usda"
+    over_default.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\nover "Pod" {}\n')
+    with pytest.raises(ValueError, match="undefined"):
+        stack_layers(
+            [StageLayer(path=over_default, sha256=sha256_file(over_default), mount="Mount")],
+            veh,
+            veh_sha,
+            cache_dir=cache,
+        )
+
+    over_child = tmp_path / "over_child.usda"
+    over_child.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    over "Ghost" {}\n}\n')
+    with pytest.raises(ValueError, match="undefined"):
+        stack_layers(
+            [StageLayer(path=over_child, sha256=sha256_file(over_child), mount="Mount", prim="/Pod/Ghost")],
+            veh,
+            veh_sha,
+            cache_dir=cache,
+        )

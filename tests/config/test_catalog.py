@@ -700,7 +700,7 @@ def test_catalog_yaml_rejects_duplicate_mapping_keys_at_any_depth(tmp_path):
 
 
 def test_plugin_preset_spec_instances_are_deep_copied_per_load():
-    """Mutating a loaded catalog's plugin ``PresetSpec`` or inline layer refs leaves later loads untouched."""
+    """Mutating a loaded catalog's typed or dict-form plugin preset kwargs leaves later loads untouched."""
     from nexus_uav._src.config.catalog import CatalogSource, PresetPeer, PresetSpec, load_sources
     from nexus_uav._src.config.models import LayerRef
 
@@ -709,8 +709,13 @@ def test_plugin_preset_spec_instances_are_deep_copied_per_load():
         layers=[LayerRef(url="s3://example-bucket/cal.usda", sha256="a" * 64, filename="cal.usda")],
         peers={"px4_sitl": PresetPeer(kwargs={"airframe": "iris"})},
     )
+    dict_preset = {
+        "description": "DictOriginal",
+        "controllers": [{"name": "AxisCtrl", "kwargs": {"gains": {"kp": 1.0}}}],
+        "peers": {"px4_sitl": {"kwargs": {"nested": {"mode": "a"}}}},
+    }
     source = CatalogSource(kind="plugin", name="acme").with_runtime(
-        presets={"shared": shared_preset},
+        presets={"shared": shared_preset, "dict_shared": dict_preset},
         auth={"s3": lambda: {"AWS_ACCESS_KEY_ID": "k"}},
     )
 
@@ -721,6 +726,10 @@ def test_plugin_preset_spec_instances_are_deep_copied_per_load():
     peer1 = cat1.presets["shared"].peers["px4_sitl"]
     assert isinstance(peer1, PresetPeer)
     peer1.kwargs["airframe"] = "mutated"
+    cat1.presets["dict_shared"].controllers[0].kwargs["gains"]["kp"] = 999.0
+    dict_peer1 = cat1.presets["dict_shared"].peers["px4_sitl"]
+    assert isinstance(dict_peer1, PresetPeer)
+    dict_peer1.kwargs["nested"]["mode"] = "mutated"
 
     cat2 = load_sources([source])
     assert cat2.presets["shared"] is not cat1.presets["shared"]
@@ -731,7 +740,13 @@ def test_plugin_preset_spec_instances_are_deep_copied_per_load():
     peer2 = cat2.presets["shared"].peers["px4_sitl"]
     assert isinstance(peer2, PresetPeer)
     assert peer2.kwargs["airframe"] == "iris"
-    # Original plugin manifest instance remains unmutated and has no auth callback attached.
+    assert cat2.presets["dict_shared"].controllers[0].kwargs["gains"]["kp"] == 1.0
+    dict_peer2 = cat2.presets["dict_shared"].peers["px4_sitl"]
+    assert isinstance(dict_peer2, PresetPeer)
+    assert dict_peer2.kwargs["nested"]["mode"] == "a"
+    # Original plugin manifest instances remain unmutated and have no auth callback attached.
     assert shared_preset.description == "Original"
     assert isinstance(shared_preset.layers[0], LayerRef)
     assert shared_preset.layers[0].auth is None
+    assert dict_preset["controllers"][0]["kwargs"]["gains"]["kp"] == 1.0
+    assert dict_preset["peers"]["px4_sitl"]["kwargs"]["nested"]["mode"] == "a"

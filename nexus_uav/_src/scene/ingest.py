@@ -13,6 +13,8 @@ values, and a scene that authors no origin fails the build.
 import newton
 import warp as wp
 
+from nexus_uav._src.usd.reader import open_stage
+
 from . import world
 
 
@@ -34,7 +36,7 @@ def add_scene(builder: newton.ModelBuilder, cfg: dict) -> list[int]:
     world.declare(builder)  # the world's values the scene authors, declared before the importer reads them
     sx, sy, sz = cfg.get("scene_start") or (0.0, 0.0, 0.0)
     before = builder.shape_count
-    builder.add_usd(str(path), xform=wp.transform((-sx, -sy, -sz), wp.quat_identity()))
+    builder.add_usd(open_stage(path), xform=wp.transform((-sx, -sy, -sz), wp.quat_identity()))
     if world.origin(builder) is None:
         raise ValueError(world.missing_origin(path))
     return list(range(before, builder.shape_count))

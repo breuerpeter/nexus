@@ -239,12 +239,13 @@ def build_from_launch(
             for prim, schema, _kwargs in read_declarations(stage_data):
                 peer_entry = schema_peers.get(schema)
                 peer_name = peer_entry[0] if peer_entry is not None else None
-                if (
-                    isinstance(peer_name, str)
-                    and peer_name in requested_disabled
-                    and (schema in registry or (bool(peer_name) and peer_name in registry))
-                    and not schema_roles(schema)
-                ):
+                if not (isinstance(peer_name, str) and peer_name and peer_name in requested_disabled):
+                    continue
+                candidates = [schema, peer_name]
+                for alias_schema, (alias_peer, _) in schema_peers.items():
+                    if alias_peer == peer_name and alias_schema not in candidates:
+                        candidates.append(alias_schema)
+                if any(key in registry for key in candidates) and not schema_roles(schema):
                     skipped_prims[prim] = peer_name
                     skip_schemas.add(schema)
         specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
@@ -418,10 +419,7 @@ def build_from_launch(
         for _, req_spec in pure_required_specs:
             if req_spec.cls in declared_classes:
                 continue
-            if callable(getattr(req_spec.cls, "instance_free_for", None)) or callable(
-                getattr(req_spec.cls, "instance_free", None)
-            ):
-                probes.append(_instance_probe(req_spec))
+            probes.append(_instance_probe(req_spec))
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
         # The run numbers every address its peers use from one instance; with none, an autopilot started
@@ -449,7 +447,9 @@ def build_from_launch(
         )
         resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
         resolved.tested_config.disabled_peers = disabled_names
-        resolved.tested_config.declarations = [_declaration(spec) for spec in [*specs, *declared]]
+        resolved.tested_config.declarations = [
+            _declaration(spec) for spec in [*specs, *declared, *(req_spec for _, req_spec in pure_required_specs)]
+        ]
         started: list = []
         links: list = []
         try:

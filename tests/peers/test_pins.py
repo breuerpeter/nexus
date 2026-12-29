@@ -578,3 +578,36 @@ def test_catalog_pin_loader_rejects_duplicate_yaml_keys_in_nested_artifacts(tmp_
     )
     with pytest.raises(yaml.YAMLError, match="duplicate key 'mediamtx'"):
         resolve("companion", [CatalogSource(kind="project", name="project", path=cat)])
+
+
+def test_env_var_override_still_rejects_competing_plugin_pin_owners(monkeypatch):
+    """``NEXUS_<peer>_REF`` still fails when two installed plugins compete for the same peer pin."""
+    from nexus_uav import sdk
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers.pins import PeerPin, resolve
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", "example/px4@" + "9" * 40)
+    src_a = CatalogSource(kind="plugin", name="acme_drones").with_runtime(
+        pins={"px4_sitl": PeerPin(ref="example/px4@" + "a" * 40, source="plugin acme_drones")}
+    )
+    src_b = CatalogSource(kind="plugin", name="bravo_drones").with_runtime(
+        pins={"px4_sitl": PeerPin(ref="example/px4@" + "b" * 40, source="plugin bravo_drones")}
+    )
+
+    with pytest.raises(ValueError, match=r"acme_drones.*bravo_drones"):
+        sdk.resolve_pin("px4_sitl", [src_a, src_b])
+
+    with pytest.raises(ValueError, match=r"acme_drones.*bravo_drones"):
+        resolve(
+            "px4_sitl",
+            [src_a],
+            preset_pin=("example/px4@" + "a" * 40, "preset p (plugin bravo_drones)", "plugin", "bravo_drones"),
+        )
+
+    # Same plugin owning both pin and preset ref remains valid and yields the environment override.
+    resolved = resolve(
+        "px4_sitl",
+        [src_a],
+        preset_pin=("example/px4@" + "c" * 40, "preset p (plugin acme_drones)", "plugin", "acme_drones"),
+    )
+    assert resolved == PeerPin(ref="example/px4@" + "9" * 40, source="NEXUS_PX4_SITL_REF")

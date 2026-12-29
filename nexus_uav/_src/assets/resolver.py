@@ -35,6 +35,16 @@ from typing import Any
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import AssetError
 from nexus_uav._src.core.plugins import AuthConfig, resolve_auth_callable
+from nexus_uav._src.usd.snapshot import (
+    SEARCH_PATHS_KEY,
+    SOURCE_PATH_KEY,
+    USD_LAYER_EXTENSIONS,
+    clone_anonymous_layer_stack,
+    layer_search_paths,
+    open_isolated_stage,
+    resolve_local_usd_asset_parts,
+    resolver_context_for_asset,
+)
 
 # Hosted assets sit on a flat, content-addressed scheme under a catalog's base:
 # ``<base>/assets/<kind>/<name>-<sha256>.<ext>``, where ``<kind>`` is the whole folder under
@@ -471,71 +481,13 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
     return matches[0].GetPath()
 
 
-def _resolve_local_asset_ref(base_dir: Path, raw_ref: str) -> Path | None:
-    """Resolve a local asset path relative to *base_dir*, returning ``None`` for remote URLs or missing files."""
-    if not raw_ref or "://" in raw_ref:
-        return None
-    candidate = Path(raw_ref)
-    resolved = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
-    return resolved if resolved.is_file() else None
-
-
-def _resolve_local_usd_asset_parts(
-    layer: Any,
-    raw_ref: str,
-    *,
-    anchor_path: Path | None = None,
-) -> tuple[Path, str] | None:
-    """Resolve *raw_ref* anchored at *anchor_path* or *layer* into ``(outer_host_path, package_inner_path)``.
-
-    Returns ``None`` for remote URLs or missing host files. For regular files, ``package_inner_path``
-    is empty. For package-relative paths such as ``components.usdz[left.usda]``, ``outer_host_path``
-    is the resolved archive path and ``package_inner_path`` is ``"left.usda"``.
-    """
-    if not raw_ref or "://" in raw_ref:
-        return None
-    from pxr import Ar
-
-    resolver = Ar.GetResolver()
-    anchor = (
-        str(anchor_path)
-        if anchor_path is not None
-        else (getattr(layer, "realPath", "") or getattr(layer, "identifier", ""))
-    )
-    anchored = resolver.CreateIdentifier(raw_ref, Ar.ResolvedPath(anchor)) if anchor else raw_ref
-    resolved = str(resolver.Resolve(anchored))
-    if not resolved:
-        if anchor_path is not None:
-            raw_outer, raw_inner = (
-                Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
-            )
-            fallback = _resolve_local_asset_ref(anchor_path.resolve().parent, raw_outer)
-            return (fallback, raw_inner) if fallback is not None else None
-        abs_str = layer.ComputeAbsolutePath(raw_ref) if hasattr(layer, "ComputeAbsolutePath") else ""
-        if abs_str:
-            resolved = abs_str
-        elif getattr(layer, "realPath", ""):
-            raw_outer, raw_inner = (
-                Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
-            )
-            fallback = _resolve_local_asset_ref(Path(layer.realPath).resolve().parent, raw_outer)
-            return (fallback, raw_inner) if fallback is not None else None
-        else:
-            return None
-    inner = ""
-    if Ar.IsPackageRelativePath(resolved):
-        resolved, inner = Ar.SplitPackageRelativePathOuter(resolved)
-    candidate = Path(resolved)
-    return (candidate.resolve(), inner) if candidate.is_file() else None
-
-
 def resolve_local_usd_asset(layer: Any, raw_ref: str, *, anchor_path: Path | None = None) -> Path | None:
     """Resolve *raw_ref* authored in *layer* through OpenUSD's ``Ar.Resolver`` to an existing local host file.
 
     Package-relative paths such as ``archive.usdz[inner.usda]`` collapse to the outer local ``.usdz`` file,
     and remote URLs or missing files return ``None``.
     """
-    parts = _resolve_local_usd_asset_parts(layer, raw_ref, anchor_path=anchor_path)
+    parts = resolve_local_usd_asset_parts(layer, raw_ref, anchor_path=anchor_path)
     return parts[0] if parts is not None else None
 
 
@@ -557,76 +509,6 @@ def _collect_asset_paths(
                 out.append(item.path)
 
 
-def _resolver_context_for_asset(root_path: Path) -> Any:
-    """Build an ``Ar.ResolverContext`` combining any ambient bound search paths with *root_path*'s default context."""
-    from pxr import Ar
-
-    resolver = Ar.GetResolver()
-    current = resolver.GetCurrentContext()
-    asset_default = resolver.CreateDefaultContextForAsset(str(root_path))
-
-    search_paths: list[str] = []
-    other_contexts: list[Any] = []
-    for ctx in (current, asset_default):
-        for item in ctx.Get():
-            if isinstance(item, Ar.DefaultResolverContext):
-                for sp in item.GetSearchPath():
-                    if sp not in search_paths:
-                        search_paths.append(sp)
-            elif item not in other_contexts:
-                other_contexts.append(item)
-
-    merged_items: list[Any] = []
-    if search_paths:
-        merged_items.append(Ar.DefaultResolverContext(search_paths))
-    merged_items.extend(other_contexts)
-    if not merged_items:
-        return asset_default
-    if len(merged_items) == 1:
-        return Ar.ResolverContext(merged_items[0])
-    return Ar.ResolverContext(merged_items)
-
-
-def _clone_anonymous_layer_stack(
-    root_path: Path,
-    resolver_ctx: Any,
-) -> tuple[Any, dict[str, Path], list[Any]]:
-    """Open *root_path* and its local file sublayers via ``Sdf.Layer.OpenAsAnonymous`` without mutating global layers.
-
-    Returns ``(anon_root, origin_by_identifier, keep_alive_layers)`` so callers can open an isolated
-    stage on disk contents while resolving each layer's relative asset paths against its real path.
-    """
-    from pxr import Ar, Sdf
-
-    origin_by_id: dict[str, Path] = {}
-    keep_alive: list[Any] = []
-
-    def _clone(layer_path: Path, active_stack: frozenset[Path]) -> Any:
-        anon = Sdf.Layer.OpenAsAnonymous(str(layer_path))
-        if anon is None:
-            return None
-        origin_by_id[anon.identifier] = layer_path
-        keep_alive.append(anon)
-        next_stack = active_stack | {layer_path}
-        for idx in range(len(anon.subLayerPaths)):
-            raw_sub = anon.subLayerPaths[idx]
-            parts = _resolve_local_usd_asset_parts(anon, raw_sub, anchor_path=layer_path)
-            if parts is None:
-                continue
-            sub_path, inner = parts
-            if not inner and sub_path.suffix.lower() in {".usd", ".usda", ".usdc"} and sub_path not in next_stack:
-                child_anon = _clone(sub_path, next_stack)
-                if child_anon is not None:
-                    anon.subLayerPaths[idx] = child_anon.identifier
-            else:
-                anon.subLayerPaths[idx] = f"{sub_path}[{inner}]" if inner else str(sub_path)
-        return anon
-
-    with Ar.ResolverContextBinder(resolver_ctx):
-        root_anon = _clone(root_path.resolve(), frozenset())
-    return root_anon, origin_by_id, keep_alive
-
-
 def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
     """Recursively collect existing local host files reached by a USD file's sublayers, references, payloads,
     asset-valued attributes, and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
@@ -637,7 +519,7 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
     itself. Returns ``[]`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
     """
     root_path = Path(path).resolve()
-    if root_path.suffix.lower() not in {".usd", ".usda", ".usdc"} or not root_path.is_file():
+    if root_path.suffix.lower() not in USD_LAYER_EXTENSIONS or not root_path.is_file():
         return []
     # Fast path for plain-text .usda files without any @asset@ paths, avoiding a pxr import on simple overlays.
     if root_path.suffix.lower() == ".usda" and b"@" not in root_path.read_bytes():
@@ -698,10 +580,10 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
                 continue
             visited.add(dep_path)
             deps.append(dep_path)
-            if dep_path.suffix.lower() in {".usd", ".usda", ".usdc"}:
+            if dep_path.suffix.lower() in USD_LAYER_EXTENSIONS:
                 _walk(dep_path)
 
-    with Ar.ResolverContextBinder(_resolver_context_for_asset(root_path)):
+    with Ar.ResolverContextBinder(resolver_context_for_asset(root_path)):
         _walk(root_path)
     return deps
 
@@ -721,63 +603,68 @@ def local_usd_dependencies(path: str | Path) -> dict[str, str]:
     return dict(sorted(deps.items()))
 
 
+def _check_payload_prim(
+    ref_stage: Any,
+    target_path: Any,
+    payload_path: Path,
+    *,
+    target_desc: str,
+    missing_msg: str,
+) -> None:
+    """Check that *target_path* on *ref_stage* exists, defines a prim, and sits under active ancestors."""
+    prim = ref_stage.GetPrimAtPath(target_path)
+    if not prim or not prim.IsValid():
+        for prefix in target_path.GetPrefixes()[:-1]:
+            ancestor = ref_stage.GetPrimAtPath(prefix)
+            if ancestor and ancestor.IsValid() and not ancestor.IsActive():
+                raise ValueError(
+                    f"payload USD {payload_path} {target_desc} sits under inactive ancestor "
+                    f"{str(prefix)!r} and cannot mount"
+                )
+        raise ValueError(missing_msg)
+    if not prim.IsDefined():
+        raise ValueError(f"payload USD {payload_path} {target_desc} is undefined (over-only prim cannot mount)")
+    if not _is_prim_active_in_hierarchy(prim):
+        raise ValueError(f"payload USD {payload_path} {target_desc} is inactive and cannot mount")
+
+
 def _resolve_payload_target(payload_path: Path, prim_override: str | None) -> tuple[str, str | None]:
     """Return ``(child_prim_name, reference_prim_path_or_None)`` for a mounted physical payload USD."""
-    from pxr import Ar, Sdf, Usd
+    from pxr import Sdf, Usd
 
     resolved_payload = Path(payload_path).resolve()
     if prim_override is not None:
         target_path = Sdf.Path(prim_override)
         if not target_path.IsAbsolutePath() or not target_path.IsPrimPath():
             raise ValueError(f"invalid payload prim path {prim_override!r} for {payload_path}")
-        if resolved_payload.suffix.lower() == ".usdz":
-            ref_stage = Usd.Stage.Open(str(resolved_payload), Usd.Stage.LoadNone)
-            if not ref_stage.GetPrimAtPath(target_path).IsValid():
-                raise ValueError(f"payload USD {payload_path} defines no prim at {prim_override!r}")
-            return target_path.name, str(target_path)
-        ctx = _resolver_context_for_asset(resolved_payload)
-        anon_root, _origins, _keep_alive = _clone_anonymous_layer_stack(resolved_payload, ctx)
-        if anon_root is None:
+        ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll)
+        if ref_stage is None:
             raise ValueError(f"could not open payload USD {payload_path}")
-        with Ar.ResolverContextBinder(ctx):
-            ref_stage = Usd.Stage.Open(anon_root, ctx, Usd.Stage.LoadNone)
-            if not ref_stage.GetPrimAtPath(target_path).IsValid():
-                raise ValueError(f"payload USD {payload_path} defines no prim at {prim_override!r}")
+        _check_payload_prim(
+            ref_stage,
+            target_path,
+            payload_path,
+            target_desc=f"prim {prim_override!r}",
+            missing_msg=f"payload USD {payload_path} defines no prim at {prim_override!r}",
+        )
         return target_path.name, str(target_path)
 
-    if resolved_payload.suffix.lower() == ".usdz":
-        ref_layer = Sdf.Layer.OpenAsAnonymous(str(resolved_payload))
-        if ref_layer is None:
-            raise ValueError(f"could not open payload USD {payload_path}")
-        default_prim = ref_layer.defaultPrim
-        if not default_prim:
-            raise ValueError(
-                f"payload USD {payload_path} defines no defaultPrim; author defaultPrim or set `prim` on the layer entry"
-            )
-        ref_stage = Usd.Stage.Open(str(resolved_payload), Usd.Stage.LoadNone)
-        default_path = Sdf.Path(f"/{default_prim.lstrip('/')}")
-        if not ref_stage.GetPrimAtPath(default_path).IsValid():
-            raise ValueError(
-                f"payload USD {payload_path} declares defaultPrim {default_prim!r}, which doesn't exist on the stage"
-            )
-        return default_path.name, None
-
-    ctx = _resolver_context_for_asset(resolved_payload)
-    anon_root, _origins, _keep_alive = _clone_anonymous_layer_stack(resolved_payload, ctx)
-    if anon_root is None:
+    ref_stage = open_isolated_stage(resolved_payload, load_set=Usd.Stage.LoadAll)
+    if ref_stage is None:
         raise ValueError(f"could not open payload USD {payload_path}")
-    default_prim = anon_root.defaultPrim
+    default_prim = ref_stage.GetRootLayer().defaultPrim
     if not default_prim:
         raise ValueError(
             f"payload USD {payload_path} defines no defaultPrim; author defaultPrim or set `prim` on the layer entry"
         )
     default_path = Sdf.Path(f"/{default_prim.lstrip('/')}")
-    with Ar.ResolverContextBinder(ctx):
-        ref_stage = Usd.Stage.Open(anon_root, ctx, Usd.Stage.LoadNone)
-        if not ref_stage.GetPrimAtPath(default_path).IsValid():
-            raise ValueError(
-                f"payload USD {payload_path} declares defaultPrim {default_prim!r}, which doesn't exist on the stage"
-            )
+    _check_payload_prim(
+        ref_stage,
+        default_path,
+        payload_path,
+        target_desc=f"defaultPrim {default_prim!r}",
+        missing_msg=f"payload USD {payload_path} declares defaultPrim {default_prim!r}, which doesn't exist on the stage",
+    )
     return default_path.name, None
 
 
@@ -828,7 +715,7 @@ def stack_layers(
     Returns:
         The root file's path.
     """
-    from pxr import Sdf, Usd
+    from pxr import Ar, Sdf, Usd, Vt
 
     items = [_normalize_stage_layer(entry) for entry in layers]
     resolved_items: list[StageLayer] = []
@@ -856,40 +743,81 @@ def stack_layers(
     if source is None:
         raise ValueError(f"could not open USD asset {asset_resolved}")
 
+    search_paths: list[str] = []
+
+    def _add_search_dir(directory: str | Path) -> None:
+        text = str(Path(directory).resolve())
+        if text != str(out_dir) and text not in search_paths:
+            search_paths.append(text)
+
+    _add_search_dir(asset_resolved.parent)
+    for sp in layer_search_paths(asset_resolved):
+        _add_search_dir(sp)
+    for item in resolved_items:
+        _add_search_dir(item.path.parent)
+        for sp in layer_search_paths(item.path):
+            _add_search_dir(sp)
+
     sublayer_paths: list[str] = [str(item.path) for item in resolved_items]
     if has_mounts:
-        # Resolve mounts bottom-up (weakest to strongest) so a payload can mount onto a prim added by
-        # a weaker sublayer or payload, while preserving strongest-first subLayerPaths order on the root.
-        working_sublayers = [str(item.path) for item in resolved_items if item.mount is None] + [str(asset_resolved)]
+        # Resolve mounts bottom-up (weakest to strongest) from isolated on-disk snapshots so open in-memory
+        # Sdf.Layer edits never influence probing, while preserving strongest-first subLayerPaths order on root.
+        probe_ctx = resolver_context_for_asset(asset_resolved, extra_search_paths=search_paths)
+        probe_cache: dict[Path, Any] = {}
+        working_paths: list[Path] = [item.path for item in resolved_items if item.mount is None] + [asset_resolved]
         for idx in range(len(resolved_items) - 1, -1, -1):
             item = resolved_items[idx]
             if item.mount is None:
                 continue
+            probe_sublayers: list[str] = []
+            probe_keep_alive: list[Any] = []
+            for sub_path in working_paths:
+                if sub_path.suffix.lower() in USD_LAYER_EXTENSIONS:
+                    sub_anon, _origins, sub_keep = clone_anonymous_layer_stack(
+                        sub_path,
+                        probe_ctx,
+                        clone_references=True,
+                        cloned_cache=probe_cache,
+                        record_source_path=False,
+                    )
+                    if sub_anon is None:
+                        raise ValueError(f"could not open USD layer {sub_path}")
+                    probe_sublayers.append(sub_anon.identifier)
+                    probe_keep_alive.extend(sub_keep)
+                else:
+                    probe_sublayers.append(str(sub_path))
             probe_layer = Sdf.Layer.CreateAnonymous(".usda")
-            probe_layer.subLayerPaths = working_sublayers
+            probe_layer.subLayerPaths = probe_sublayers
             for info in source.pseudoRoot.ListInfoKeys():
                 if not info.startswith("subLayer"):
                     probe_layer.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))
-            probe_stage = Usd.Stage.Open(probe_layer, Usd.Stage.LoadAll)
-            mount_path = _resolve_mount_prim(probe_stage, item.mount, item.path)
-            child_name, ref_prim = _resolve_payload_target(item.path, item.prim)
-            target_child_path = mount_path.AppendChild(child_name)
-            existing_prim = probe_stage.GetPrimAtPath(target_child_path)
-            if existing_prim.IsValid() and existing_prim.IsDefined():
-                raise ValueError(
-                    f"mounted payload {item.path} targets {target_child_path}, which already exists on the stage; "
-                    "rename the payload's defaultPrim or mount onto a distinct mount prim"
-                )
+            with Ar.ResolverContextBinder(probe_ctx):
+                probe_stage = Usd.Stage.Open(probe_layer, probe_ctx, Usd.Stage.LoadAll)
+                mount_path = _resolve_mount_prim(probe_stage, item.mount, item.path)
+                child_name, ref_prim = _resolve_payload_target(item.path, item.prim)
+                target_child_path = mount_path.AppendChild(child_name)
+                existing_prim = probe_stage.GetPrimAtPath(target_child_path)
+                if existing_prim.IsValid() and existing_prim.IsDefined():
+                    raise ValueError(
+                        f"mounted payload {item.path} targets {target_child_path}, which already exists on the stage; "
+                        "rename the payload's defaultPrim or mount onto a distinct mount prim"
+                    )
             mount_file = (out_dir / f"mount_{idx}_{child_name}.usda").resolve()
             _write_mount_layer(mount_file, mount_path, child_name, item.path, ref_prim)
             sublayer_paths[idx] = str(mount_file)
-            working_sublayers = [str(mount_file), *working_sublayers]
+            working_paths = [mount_file, *working_paths]
 
     root = Sdf.Layer.CreateAnonymous(".usda")
     root.subLayerPaths = [*sublayer_paths, str(asset_resolved)]
     for info in source.pseudoRoot.ListInfoKeys():
         if not info.startswith("subLayer"):  # its own sublayers and their offsets stay the asset's
             root.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))
+    custom_data = dict(root.customLayerData) if root.customLayerData else {}
+    custom_data.pop(SOURCE_PATH_KEY, None)
+    if search_paths:
+        custom_data[SEARCH_PATHS_KEY] = Vt.StringArray(search_paths)
+    if custom_data:
+        root.customLayerData = custom_data
     root.Export(str(out))
     return out
 
@@ -901,18 +829,23 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
     resolved = path.resolve()
     if resolved in seen:
         return "cycle"
-    if resolved.suffix.lower() not in {".usd", ".usda", ".usdc"}:
+    if resolved.suffix.lower() not in USD_LAYER_EXTENSIONS:
         return sha256_file(resolved)
 
-    ctx = _resolver_context_for_asset(resolved)
-    anon_root, origin_by_id, _keep_alive = _clone_anonymous_layer_stack(resolved, ctx)
+    ctx = resolver_context_for_asset(resolved)
+    anon_root, origin_by_id, _keep_alive = clone_anonymous_layer_stack(
+        resolved,
+        ctx,
+        clone_references=False,
+        record_source_path=False,
+    )
     if anon_root is None:
         return sha256_file(resolved)
     next_seen = seen | {resolved}
 
     def _resolve_asset(source_layer: Any, asset_path: str) -> str:
         anchor = origin_by_id.get(source_layer.identifier)
-        resolved_parts = _resolve_local_usd_asset_parts(source_layer, asset_path, anchor_path=anchor)
+        resolved_parts = resolve_local_usd_asset_parts(source_layer, asset_path, anchor_path=anchor)
         if resolved_parts is None:
             return asset_path
         candidate, inner = resolved_parts
@@ -924,6 +857,14 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
         flat = UsdUtils.FlattenLayerStack(stage, resolveAssetPathFn=_resolve_asset)
     flat.comment = ""  # the flattener names the root file's path in both
     flat.documentation = ""
+    if flat.customLayerData:
+        cleaned = dict(flat.customLayerData)
+        cleaned.pop(SEARCH_PATHS_KEY, None)
+        cleaned.pop(SOURCE_PATH_KEY, None)
+        if cleaned:
+            flat.customLayerData = cleaned
+        else:
+            flat.pseudoRoot.ClearInfo("customLayerData")
     return hashlib.sha256(flat.ExportToString().encode()).hexdigest()
 
 

@@ -7,6 +7,7 @@ Collisions between installed plugins fail loudly across every namespace.
 
 from __future__ import annotations
 
+import copy
 import math
 import numbers
 import pathlib
@@ -174,9 +175,9 @@ def _expand_preset(
     local_paths: dict[str, pathlib.Path] | None = None,
 ) -> Any:
     """Complete inline layer entries inside a preset dict against *base* and *base_dir*."""
-    if not isinstance(data, dict):
+    if not isinstance(data, Mapping):
         return data
-    out = dict(data)
+    out = copy.deepcopy(dict(data))
     if isinstance(out.get("layers"), list):
         out["layers"] = [_expand_layer_item(layer, base, base_dir, local_paths) for layer in out["layers"]]
     return out

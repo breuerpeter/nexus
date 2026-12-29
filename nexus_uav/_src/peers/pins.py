@@ -172,9 +172,6 @@ def resolve(
     Raises:
         ValueError: Two installed plugins pin ``name``, or a pin entry fails parsing.
     """
-    if (value := os.environ.get(variable(name))) is not None:
-        return PeerPin(ref=value.strip(), source=variable(name))
-
     plugin_hits: list[tuple[str, PeerPin]] = []
     project_hit: PeerPin | None = None
     for source in sources:
@@ -203,6 +200,9 @@ def resolve(
                 f"peer {name!r}: installed plugins {other_owner} and {who} ({preset_source}) "
                 "each pin it, and no order between them means anything"
             )
+
+    if (value := os.environ.get(variable(name))) is not None:
+        return PeerPin(ref=value.strip(), source=variable(name))
 
     if preset_kind == "project" and preset_ref is not None and preset_source is not None:
         return PeerPin(ref=preset_ref.strip(), source=preset_source)

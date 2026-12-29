@@ -13,6 +13,7 @@ from typing import Any
 from nexus_uav._src.core.components import ComponentSpec, resolve_components
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.usd.reader import StageData, read_stage
+from nexus_uav._src.usd.snapshot import layer_real_path
 
 __all__ = ["SCOPE_ROLES", "ComponentSpec", "resolve_components", "scope_specs"]
 
@@ -44,7 +45,7 @@ def scope_specs(
     data = read_stage(source)
     stage = data.stage
     default = stage.GetDefaultPrim().GetPath()  # empty with no default prim
-    root = str(default) or stage.GetRootLayer().identifier or str(source)
+    root = str(default) or layer_real_path(stage.GetRootLayer()) or stage.GetRootLayer().identifier or str(source)
     all_specs = specs if specs is not None else resolve_components(data, registry)
     role_specs = [spec for spec in all_specs if spec.role == role]
     on: dict[str, str] = {}  # the schema of `role` each prim applies

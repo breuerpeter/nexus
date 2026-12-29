@@ -1504,6 +1504,71 @@ def test_purely_required_peer_claims_instance_and_receives_vehicle_metadata(tmp_
         assert _XrceFake.seen_instances == [1]
         assert _Px4MetaFake.seen == [(1, {"airframe": "iris"})]
         assert (tmp_path / "instances" / "1.lock").exists()
+        assert sim._orch is not None
+        decls = {entry["prim"]: entry for entry in sim._orch.settings["declarations"]}
+        assert "required:xrce_agent" in decls
+        assert decls["required:xrce_agent"]["class"] == f"{_XrceFake.__module__}:{_XrceFake.__qualname__}"
+        assert "required:px4_sitl" in decls
+        assert decls["required:px4_sitl"]["class"] == f"{_Px4MetaFake.__module__}:{_Px4MetaFake.__qualname__}"
+        assert decls["required:px4_sitl"]["values"] == {"airframe": "iris"}
+
+
+def test_purely_required_peer_without_instance_free_claims_distinct_instances(tmp_path, monkeypatch):
+    """Concurrent runs with a purely required peer defining no ``instance_free`` claim distinct instance locks."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _LockOnlyPeer(Peer):
+        name = "lock_only"
+        clock = "on_request"
+        seen_instances: ClassVar[list[int]] = []
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            cls.seen_instances.append(ctx.run_instance)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _LockOnlyController(_PresetTestController):
+        requires = ("lock_only",)
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  phys:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  lock_preset:\n"
+        "    controllers: [LockCtrlAPI]\n"
+    )
+    monkeypatch.chdir(proj)
+    _LockOnlyPeer.seen_instances = []
+    reg = Registry({"LockCtrlAPI": _LockOnlyController, "lock_only": _LockOnlyPeer})
+
+    with (
+        nx.Sim(
+            "phys", scene="flat", preset="lock_preset", device="cpu", registry=reg, run_dir=tmp_path / "r_lock_0"
+        ) as sim0,
+        nx.Sim(
+            "phys", scene="flat", preset="lock_preset", device="cpu", registry=reg, run_dir=tmp_path / "r_lock_1"
+        ) as sim1,
+    ):
+        sim0.start()
+        sim1.start()
+        assert _LockOnlyPeer.seen_instances == [0, 1]
+        assert (tmp_path / "instances" / "0.lock").exists()
+        assert (tmp_path / "instances" / "1.lock").exists()
 
 
 def test_preset_controllers_preserve_multiple_same_class_instances_and_reject_ambiguous_usd_override(
@@ -1531,11 +1596,15 @@ def test_preset_controllers_preserve_multiple_same_class_instances_and_reject_am
             return [Stage("act", "host", lambda tick: None, writes=(self.out,))]
 
     veh_phys = _pure_physical_vehicle(tmp_path, name="phys.usda")
-    veh_one_usd = sv.vehicle(tmp_path, px4=False)
+    one_dir = tmp_path / "one_ctrl"
+    one_dir.mkdir()
+    veh_one_usd = sv.vehicle(one_dir, px4=False)
+    two_dir = tmp_path / "two_ctrl"
+    two_dir.mkdir()
     extra_ctrl = (
         '    def Scope "SecondController" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
     )
-    veh_two_usd = sv.vehicle(tmp_path, root=extra_ctrl, px4=False)
+    veh_two_usd = sv.vehicle(two_dir, root=extra_ctrl, px4=False)
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "nexus.catalog.yaml").write_text(
@@ -1571,8 +1640,11 @@ def test_preset_controllers_preserve_multiple_same_class_instances_and_reject_am
     assert [axis for _, axis in _AxisController.built] == ["roll", "pitch"]
     assert len({prim for prim, _ in _AxisController.built}) == 2
 
-    # 2. Multi-entry preset against an existing USD controller of the same class raises loudly.
-    with pytest.raises(ValueError, match=r"ambiguous controller 'AxisController'.*2 entry/entries"):
+    # 2. Multi-entry preset against one existing USD controller of the same class raises loudly.
+    with pytest.raises(
+        ValueError,
+        match=r"ambiguous controller 'AxisController'.*2 entry/entries.*1 matching controller",
+    ):
         L.build_from_launch(
             LaunchConfig(vehicle="one_usd", scene="flat", preset="dual_axis", runtime={"device": "cpu"}),
             components=reg,
@@ -1580,7 +1652,10 @@ def test_preset_controllers_preserve_multiple_same_class_instances_and_reject_am
         )
 
     # 3. Single-entry preset against two existing USD controllers of the same class raises loudly.
-    with pytest.raises(ValueError, match=r"ambiguous controller 'AxisController'.*2 matching controller"):
+    with pytest.raises(
+        ValueError,
+        match=r"ambiguous controller 'AxisController'.*1 entry/entries.*2 matching controller",
+    ):
         L.build_from_launch(
             LaunchConfig(vehicle="two_usd", scene="flat", preset="single_axis", runtime={"device": "cpu"}),
             components=reg,

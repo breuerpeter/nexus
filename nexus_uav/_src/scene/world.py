@@ -85,9 +85,11 @@ def missing_origin(scene_usd: str | Path) -> str:
     """Why the scene at `scene_usd` gave the model no origin: it has no ``PhysicsScene`` prim, and the message
     names the file, or its ``PhysicsScene`` authors none, and the message names the prim.
     """
-    from pxr import Usd, UsdPhysics
+    from pxr import UsdPhysics
 
-    stage = Usd.Stage.Open(str(scene_usd), Usd.Stage.LoadAll)
+    from nexus_uav._src.usd.reader import open_stage
+
+    stage = open_stage(scene_usd)
     scenes = [str(prim.GetPath()) for prim in stage.Traverse() if prim.IsA(UsdPhysics.Scene)]
     if not scenes:
         return f"{scene_usd}: the scene holds no PhysicsScene prim; a scene authors one, with {SCENE_SCHEMA} and its {ORIGIN_ATTR}"
