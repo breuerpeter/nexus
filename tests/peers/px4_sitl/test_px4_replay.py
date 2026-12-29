@@ -918,3 +918,106 @@ def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(
     assert seen["preset"] == "recorded_cap"
     assert seen["fly_kw"] == {"capped": True}
     assert len(seen.get("recorded_peers", [])) == 1
+
+
+def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_preset_backend(tmp_path, monkeypatch):
+    """``replay(..., preset=...)`` resolves fork commits from preset pins at proper tier and blocks unapproved
+    native host builds when a preset sets ``backend='auto'`` on macOS, including inside ``Px4Sitl.start``.
+    """
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import sys
+
+    import nexus_uav._src.api.sim as api
+    import nexus_uav._src.build.launch as build_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.px4_sitl import native, runner
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj, px4=True)
+    commit = "a" * 40
+    ulog = ulog_file.write(tmp_path / "fork_flight.ulg", info={"ver_sw": commit})
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  fork_preset:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        ref: 'acme/px4-fork@1111111111111111111111111111111111111111'\n"
+        "  auto_backend:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { backend: 'auto' }\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+
+    # 1. Preset fork pin supplies the repository for log_pin; env var still beats it.
+    picked_pins: list[str] = []
+    fake_tree = tmp_path / "fake_px4"
+    fake_tree.mkdir()
+    (fake_tree / "Makefile").write_text("px4_sitl:\n")
+
+    class _StubSim:
+        def __init__(self, vehicle, **keywords):
+            self._launch = LaunchConfig(vehicle=vehicle, scene=keywords["scene"], peers=keywords.get("peers") or {})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _StubSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
+    monkeypatch.setattr(module, "tree", lambda pin: (picked_pins.append(pin.ref), fake_tree)[1])
+
+    replay(ulog, "px4_quad", scene="flat", preset="fork_preset")
+    assert picked_pins[-1] == f"acme/px4-fork@{commit}"
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(fake_tree))
+    replay(ulog, "px4_quad", scene="flat", preset="fork_preset")
+    assert picked_pins[-1] == str(fake_tree)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    # 2. On macOS with NEXUS_PX4_BACKEND=docker, a preset setting backend='auto' must refuse before tree().
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
+    with pytest.raises(ValueError, match=f"{commit}.*backend='auto'"):
+        replay(ulog, "px4_quad", scene="flat", preset="auto_backend")
+
+    # 3. Direct build_from_launch with preserved log-pin provenance enforces runner.py:500 on final backend.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    launch = LaunchConfig(
+        vehicle="px4_quad",
+        scene="flat",
+        preset="auto_backend",
+        peers={"px4_sitl": f"PX4/PX4-Autopilot@{commit}"},
+        runtime={"device": "cpu"},
+    )
+    launch.set_peer_pin_source("px4_sitl", f"{ulog}: ver_sw")
+    monkeypatch.setattr(native, "native_lock_free", lambda inst: True)
+    from nexus_uav._src.core.errors import RunError
+
+    with pytest.raises(RunError, match=f"{commit}.*backend='auto'") as run_exc:
+        build_launch.build_from_launch(
+            launch,
+            components=Registry({"NexusPx4SitlAPI": runner.Px4Sitl}),
+            run_dir=tmp_path / "r_log_native",
+        )
+    assert isinstance(run_exc.value.__cause__, ValueError)

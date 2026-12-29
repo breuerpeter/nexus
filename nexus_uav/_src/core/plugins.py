@@ -30,6 +30,7 @@ _CACHE_EPOCH = 0
 _CACHED_PATH_KEY: tuple[tuple[str, ...], int] | None = None
 _CACHED_PLUGINS: tuple[LoadedPlugin, ...] = ()
 _CACHED_REGISTRY: Mapping[str, Target] | None = None
+_CACHED_PLUGIN_KEYS: frozenset[str] | None = None
 _CACHED_SINKS: Mapping[str, Target] | None = None
 
 
@@ -283,12 +284,13 @@ def _module_dir(module_name: str) -> Path | None:
 
 def clear_plugin_cache() -> None:
     """Clear the memoized ``nexus.plugins`` discovery snapshot and merged lookup tables."""
-    global _CACHE_EPOCH, _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_SINKS
+    global _CACHE_EPOCH, _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_PLUGIN_KEYS, _CACHED_SINKS
     with _PLUGINS_LOCK:
         _CACHE_EPOCH += 1
         _CACHED_PATH_KEY = None
         _CACHED_PLUGINS = ()
         _CACHED_REGISTRY = None
+        _CACHED_PLUGIN_KEYS = None
         _CACHED_SINKS = None
 
 
@@ -303,7 +305,7 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
         TypeError: An entry point didn't return a :class:`NexusPlugin`.
         ValueError: Two installed entry points declare the same plugin ``name``.
     """
-    global _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_SINKS
+    global _CACHED_PATH_KEY, _CACHED_PLUGINS, _CACHED_REGISTRY, _CACHED_PLUGIN_KEYS, _CACHED_SINKS
     path_key = (tuple(sys.path), _CACHE_EPOCH)
     with _PLUGINS_LOCK:
         if _CACHED_PATH_KEY == path_key:
@@ -346,25 +348,59 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
             _CACHED_PATH_KEY = path_key
             _CACHED_PLUGINS = result
             _CACHED_REGISTRY = None
+            _CACHED_PLUGIN_KEYS = None
             _CACHED_SINKS = None
     return result
+
+
+def _peer_alias_map(plugins: tuple[LoadedPlugin, ...]) -> dict[str, str]:
+    """Return ``schemaIdentifier -> nexusPeer`` from bundled and plugin ``plugInfo.json`` files (plus live OpenUSD if loaded)."""
+    from nexus_uav._src.usd import peer_schema_map
+
+    extra_dirs = tuple(loaded.module_dir for loaded in plugins if loaded.module_dir is not None)
+    aliases = peer_schema_map(extra_dirs)
+    if "pxr" in sys.modules:
+        from nexus_uav._src.usd import peer_schemas
+
+        for schema, (peer_name, _) in peer_schemas().items():
+            aliases.setdefault(schema, peer_name)
+    return aliases
+
+
+def check_plugin_peer_aliases(schema_peers: Mapping[str, tuple[str, str]]) -> None:
+    """Reject two installed plugins registering conflicting aliases for the same canonical peer."""
+    aliases = {schema: peer_name for schema, (peer_name, _) in schema_peers.items()}
+    canonical_owners: dict[str, tuple[str, str]] = {}
+    for loaded in discover_plugins():
+        plugin = loaded.plugin
+        for key in plugin.peers:
+            canonical = aliases.get(key, key)
+            prev = canonical_owners.get(canonical)
+            if prev is not None and prev[0] != plugin.name:
+                raise ValueError(
+                    f"peer {canonical!r} is defined by two installed plugins, "
+                    f"{prev[0]} ({prev[1]!r}) and {plugin.name} ({key!r})"
+                )
+            canonical_owners[canonical] = (plugin.name, key)
 
 
 def merged_registry_entries() -> Mapping[str, Target]:
     """Return cached merged ``components`` and ``peers`` mappings with ``bundled < installed plugins``.
 
     Raises:
-        ValueError: Two installed plugins claim the same component or peer key.
+        ValueError: Two installed plugins claim the same component or peer key (including schema-to-peer aliases).
     """
-    global _CACHED_REGISTRY
+    global _CACHED_REGISTRY, _CACHED_PLUGIN_KEYS
     plugins = discover_plugins()
     path_key = (tuple(sys.path), _CACHE_EPOCH)
     with _PLUGINS_LOCK:
         if _CACHED_PATH_KEY == path_key and _CACHED_REGISTRY is not None:
             return _CACHED_REGISTRY
 
+    aliases = _peer_alias_map(plugins)
     table: dict[str, Target] = {**BUNDLED_PLUGIN.components, **BUNDLED_PLUGIN.peers}
     plugin_owners: dict[str, tuple[str, str]] = {}
+    canonical_peer_owners: dict[str, tuple[str, str]] = {}
     for loaded in plugins:
         plugin = loaded.plugin
         for namespace, entries in (("component", plugin.components), ("peer", plugin.peers)):
@@ -375,13 +411,31 @@ def merged_registry_entries() -> Mapping[str, Target]:
                         f"{namespace} {key!r} is defined by two installed plugins, "
                         f"{prev_plugin} ({prev_ns}) and {plugin.name} ({namespace})"
                     )
+                if namespace == "peer":
+                    canonical = aliases.get(key, key)
+                    prev_alias = canonical_peer_owners.get(canonical)
+                    if prev_alias is not None and prev_alias[0] != plugin.name:
+                        raise ValueError(
+                            f"peer {canonical!r} is defined by two installed plugins, "
+                            f"{prev_alias[0]} ({prev_alias[1]!r}) and {plugin.name} ({key!r})"
+                        )
+                    canonical_peer_owners[canonical] = (plugin.name, key)
                 plugin_owners[key] = (namespace, plugin.name)
                 table[key] = target
     frozen = MappingProxyType(table)
+    plugin_keys = frozenset(plugin_owners)
     with _PLUGINS_LOCK:
         if _CACHED_PATH_KEY == path_key:
             _CACHED_REGISTRY = frozen
+            _CACHED_PLUGIN_KEYS = plugin_keys
     return frozen
+
+
+def plugin_registry_keys() -> frozenset[str]:
+    """Return cached component and peer keys claimed by installed plugins (excluding bundled-only entries)."""
+    merged_registry_entries()
+    with _PLUGINS_LOCK:
+        return _CACHED_PLUGIN_KEYS if _CACHED_PLUGIN_KEYS is not None else frozenset()
 
 
 def merged_peer_names(schema_peers: Mapping[str, tuple[str, str]]) -> set[str]:
@@ -438,6 +492,7 @@ __all__ = [
     "PLUGIN_ENTRY_POINT_GROUP",
     "LoadedPlugin",
     "NexusPlugin",
+    "check_plugin_peer_aliases",
     "clear_plugin_cache",
     "discover_plugins",
     "load_import_target",
@@ -445,5 +500,6 @@ __all__ = [
     "merged_registry_entries",
     "merged_sinks",
     "normalize_auth",
+    "plugin_registry_keys",
     "resolve_auth_callable",
 ]

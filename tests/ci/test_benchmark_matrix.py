@@ -201,3 +201,66 @@ def test_device_fallback_is_rejected_in_cell_and_merge(monkeypatch, tmp_path):
     assert proc.returncode == 1
     assert "FAILED cells" in proc.stdout
     assert not out.exists()
+
+
+def test_benchmark_cell_inspection_mission_accepts_omitted_layer_and_rejects_explicit_layer(monkeypatch, tmp_path):
+    """``benchmark_cell.py --mission inspection`` succeeds with no ``--layer`` and rejects an explicit ``--layer``."""
+    import pytest
+
+    cell_spec = importlib.util.spec_from_file_location("benchmark_cell", ROOT / "scripts" / "ci" / "benchmark_cell.py")
+    benchmark_cell = importlib.util.module_from_spec(cell_spec)
+    cell_spec.loader.exec_module(benchmark_cell)
+
+    seen: dict = {}
+
+    class _FakeSim:
+        def __init__(self, args):
+            seen["layer"] = args.layer
+            self._orch = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self, timeout=None):
+            pass
+
+        def artifacts(self):
+            return {}
+
+        def results(self):
+            return {"rtf": 1.0, "full_rtf": 1.0, "control_steps": 10}
+
+    monkeypatch.setattr(benchmark_cell.nx.Sim, "from_args", classmethod(lambda cls, args, **kw: _FakeSim(args)))
+    monkeypatch.setattr(benchmark_cell, "_fly_inspection", lambda sim: True)
+    monkeypatch.setattr(benchmark_cell.nx, "save_run_artifacts", lambda sim, args, stats: seen.update(stats=stats))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["benchmark_cell.py", "--vehicle", "astro_max_base", "--scene", "empty", "--mission", "inspection"],
+    )
+
+    assert benchmark_cell.main() == 0
+    assert isinstance(seen["layer"], str) and seen["layer"].endswith(".usda")
+    assert seen["stats"]["mission_ok"] is True
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_cell.py",
+            "--vehicle",
+            "astro_max_base",
+            "--scene",
+            "empty",
+            "--mission",
+            "inspection",
+            "--layer",
+            str(tmp_path / "extra.usda"),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        benchmark_cell.main()
+    assert exc.value.code == 2

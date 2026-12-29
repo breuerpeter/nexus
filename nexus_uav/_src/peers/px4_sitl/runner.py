@@ -49,6 +49,7 @@ import threading
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import ClassVar
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
@@ -369,6 +370,7 @@ class Px4Sitl(ContainerPeer):
     static_ports = True
     stop_grace = STOP_GRACE_S
     recording_file_only = True
+    vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe"}
 
     @classmethod
     def from_usd(cls, ctx, attrs):

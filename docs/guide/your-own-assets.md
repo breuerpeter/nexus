@@ -25,7 +25,7 @@ A run loads its catalogs in order, each over the ones before it:
 Each catalog extends the ones before it, so it lists only what it adds, and a run can still fly every
 bundled vehicle and scene. A name that two catalogs define takes the later one's entry, and the load logs a
 warning with the name and both hashes. That's how you pin a bundled asset to another version on
-purpose, and how a stale copy of an entry shows up. Two installed packages that define one name fail
+purpose, and how a stale copy of an entry shows up. Two installed plugins that define one name fail
 the load, since no order between them means anything. A catalog
 holds no defaults: every run names its vehicle and its scene, `nexus run --vehicle my_quad --scene empty` or
 `Sim("my_quad", scene="empty")`, and a catalog that still carries a `defaults` block fails to load.
@@ -164,7 +164,7 @@ A plugin whose private bucket or GitHub host issues credentials through custom l
 from nexus_uav import NexusPlugin
 
 
-def s3_credentials() -> dict[str, str]:
+def aws_credentials() -> dict[str, str]:
     token = exchange_token()  # custom credential exchange
     return {
         "aws_access_key_id": token.key_id,
@@ -176,7 +176,7 @@ def s3_credentials() -> dict[str, str]:
 PLUGIN = NexusPlugin(
     name="my_drones",
     catalog="nexus.catalog.yaml",
-    auth={"s3": s3_credentials},
+    auth={"s3": aws_credentials},
 )
 ```
 

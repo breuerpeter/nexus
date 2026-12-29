@@ -164,7 +164,7 @@ def main() -> int:
     parser.add_argument("--mission", choices=("square", "inspection"), default="square", help="the flight to fly")
     args = parser.parse_args()
     if args.mission == "inspection":
-        if args.layer is not None:
+        if args.layer:
             parser.error("the inspection pins the scene's origin with a layer of its own; pass no --layer")
         args.layer = origin_layer(*INSPECTION_GEO)
     with nx.Sim.from_args(args) as sim:

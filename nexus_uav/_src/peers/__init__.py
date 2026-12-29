@@ -113,6 +113,9 @@ class Peer(Protocol):
     :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,
     ``vehicle_file``, ``scene_file``, ``scene_start``, ``cache_dir``, ``clean``, ``serial``, and
     ``inputs`` / ``input_names``, alongside the snake-case schema attributes in ``attrs``.
+    Optional ``vehicle_metadata_kwargs`` maps catalog vehicle metadata keys to fallback ``attrs``
+    keyword names used whenever the Universal Scene Description (USD) declaration or preset leaves
+    that keyword unset or empty.
     :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields as
     keyword arguments to ``__init__``.
 

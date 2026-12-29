@@ -152,13 +152,16 @@ def resolve(
         catalog = load_sources(sources)
         labels = [str(source.path) if source.path is not None else f"plugin:{source.name}" for source in sources]
         logger.info(f"catalogs: {', '.join(labels)}")
-        pin_sources = list(sources)
+        pin_sources = list(catalog.sources) if catalog.sources else list(sources)
     elif catalog.sources:
         pin_sources = list(catalog.sources)
     elif catalog.pins:
         pin_sources = [
-            CatalogSource(kind="project", name="catalog").with_runtime(
-                pins={name: spec.model_dump() for name, spec in catalog.pins.items()}
+            CatalogSource(kind="project", name="catalog").with_loaded_pins(
+                {
+                    name: (spec.model_dump(), catalog.pin_sources.get(name, "catalog"))
+                    for name, spec in catalog.pins.items()
+                }
             )
         ]
     else:
@@ -281,5 +284,6 @@ def resolve(
         preset_origin_kind=preset_origin_kind,
         preset_origin_name=preset_origin_name,
         preset_peer_pins=preset_peer_pins,
+        peer_pin_sources=launch.peer_pin_sources,
         pin_sources=pin_sources,
     )

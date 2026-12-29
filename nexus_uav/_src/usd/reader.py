@@ -49,6 +49,18 @@ def _keyword(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name.removeprefix(_NAMESPACE)).lower()
 
 
+def authored_keywords(stage: Any, prim_path: str) -> set[str]:
+    """Return snake-case keyword names of ``nexus:*`` attributes with an authored value opinion on ``prim_path``."""
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        return set()
+    out: set[str] = set()
+    for prop in prim.GetAuthoredPropertiesInNamespace(_NAMESPACE.rstrip(":")):
+        if hasattr(prop, "HasAuthoredValueOpinion") and prop.HasAuthoredValueOpinion():
+            out.add(_keyword(prop.GetName()))
+    return out
+
+
 def _value(prim, name: str):
     """The attribute's value; an asset path becomes the file it resolves to, against the layer that authored it."""
     from pxr import Sdf

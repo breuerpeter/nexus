@@ -565,7 +565,10 @@ class Catalog(_Base):
         resolved_path = (pathlib.Path(path) if path is not None else _DEFAULT_CATALOG).resolve()
         catalog = cls.from_dict(yaml.safe_load(resolved_path.read_text()), base_dir=resolved_path.parent)
         kind: Literal["bundled", "project"] = "bundled" if path is None else "project"
-        catalog._sources = (CatalogSource(kind=kind, name=kind, path=resolved_path),)
+        snap_source = CatalogSource(kind=kind, name=kind, path=resolved_path).with_loaded_pins(
+            {peer: (spec.model_dump(), str(resolved_path)) for peer, spec in catalog.pins.items()}
+        )
+        catalog._sources = (snap_source,)
         return catalog
 
     def resolve_layer(self, spec: str | LayerRef, *, owner: str | None = None) -> LayerRef:
@@ -748,6 +751,7 @@ class CatalogSource(_Base):
     _presets: Mapping[str, Any] = PrivateAttr(default_factory=dict)
     _pins: Mapping[str, Any] = PrivateAttr(default_factory=dict)
     _module_dir: pathlib.Path | None = PrivateAttr(default=None)
+    _loaded_pins: dict[str, tuple[dict[str, Any], str]] | None = PrivateAttr(default=None)
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -770,6 +774,15 @@ class CatalogSource(_Base):
         self._pins = pins if pins is not None else {}
         self._module_dir = module_dir
         return self
+
+    def with_loaded_pins(self, loaded_pins: Mapping[str, tuple[dict[str, Any], str]]) -> CatalogSource:
+        """Snapshot parsed pin dicts and source labels in memory so pin resolution never re-reads YAML from disk."""
+        self._loaded_pins = {peer: (dict(pin_data), label) for peer, (pin_data, label) in loaded_pins.items()}
+        return self
+
+    @property
+    def loaded_pins(self) -> Mapping[str, tuple[dict[str, Any], str]] | None:
+        return self._loaded_pins
 
     @property
     def auth(self) -> AuthConfig:
@@ -943,6 +956,17 @@ def load_sources(sources: list[CatalogSource]) -> Catalog:
             dangling or cyclic.
     """
     catalog, pin_sources = _load_source_catalog(sources[0])
+    loaded_sources: list[CatalogSource] = [
+        sources[0]
+        .model_copy()
+        .with_runtime(
+            auth=sources[0].auth,
+            presets=sources[0].presets,
+            pins=sources[0].pins,
+            module_dir=sources[0].module_dir,
+        )
+        .with_loaded_pins({peer: (spec.model_dump(), pin_sources[peer]) for peer, spec in catalog.pins.items()})
+    ]
     owners: dict[tuple[str, str], CatalogSource] = {}
     for kind, mapping in (
         ("vehicle", catalog.vehicles),
@@ -956,6 +980,16 @@ def load_sources(sources: list[CatalogSource]) -> Catalog:
 
     for source in sources[1:]:
         own, own_pin_sources = _load_source_catalog(source)
+        loaded_sources.append(
+            source.model_copy()
+            .with_runtime(
+                auth=source.auth,
+                presets=source.presets,
+                pins=source.pins,
+                module_dir=source.module_dir,
+            )
+            .with_loaded_pins({peer: (spec.model_dump(), own_pin_sources[peer]) for peer, spec in own.pins.items()})
+        )
         for kind, below, entries in (
             ("vehicle", catalog.vehicles, own.vehicles),
             ("layer", catalog.layers, own.layers),
@@ -991,7 +1025,7 @@ def load_sources(sources: list[CatalogSource]) -> Catalog:
         catalog = catalog.model_copy(
             update={"origins": {key: src.name for key, src in owners.items()}, "pin_sources": pin_sources}
         )
-    catalog._sources = tuple(sources)
+    catalog._sources = tuple(loaded_sources)
     catalog._origin_kinds = {key: src.kind for key, src in owners.items()}
 
     # Validate cross-catalog base chains and named layer references after all sources merge.

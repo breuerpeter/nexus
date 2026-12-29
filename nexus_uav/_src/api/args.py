@@ -18,14 +18,36 @@ if TYPE_CHECKING:
     from .sim import Sim
 
 
+TRACKED_SIM_DEFAULTS: dict[str, object] = {
+    "device": "auto",
+    "solver": None,
+    "max_steps": None,
+    "rtf": 0.0,
+    "exchange_timeout": 2.0,
+    "clean": False,
+    "log": False,
+    "view": False,
+    "debug": False,
+}
+
+
 class _TrackingArgumentParser(argparse.ArgumentParser):
     """``ArgumentParser`` subclass that seeds ``namespace._explicit_args`` on every parse."""
+
+    def set_defaults(self, **kwargs):
+        explicit_defaults = getattr(self, "_explicit_defaults", None)
+        if explicit_defaults is None:
+            explicit_defaults = set()
+            self._explicit_defaults = explicit_defaults
+        explicit_defaults.update(k for k in kwargs if k in TRACKED_SIM_DEFAULTS)
+        return super().set_defaults(**kwargs)
 
     def parse_known_args(self, args=None, namespace=None):
         if namespace is None:
             namespace = argparse.Namespace()
         if not hasattr(namespace, "_explicit_args"):
             namespace._explicit_args = set()
+        namespace._explicit_args.update(getattr(self, "_explicit_defaults", ()))
         return super().parse_known_args(args, namespace)
 
 
@@ -33,15 +55,23 @@ def _ensure_explicit_tracking(parser: argparse.ArgumentParser) -> None:
     """Ensure ``parser.parse_known_args`` seeds a fresh ``_explicit_args`` set on every parse."""
     if isinstance(parser, _TrackingArgumentParser) or getattr(parser, "_tracks_explicit_args", False):
         return
-    orig = parser.parse_known_args
+    orig_parse = parser.parse_known_args
+    orig_set_defaults = parser.set_defaults
+    explicit_defaults: set[str] = set()
+
+    def _tracked_set_defaults(**kwargs):
+        explicit_defaults.update(k for k in kwargs if k in TRACKED_SIM_DEFAULTS)
+        return orig_set_defaults(**kwargs)
 
     def _tracked_parse_known_args(args=None, namespace=None):
         if namespace is None:
             namespace = argparse.Namespace()
         if not hasattr(namespace, "_explicit_args"):
             namespace._explicit_args = set()
-        return orig(args, namespace)
+        namespace._explicit_args.update(explicit_defaults)
+        return orig_parse(args, namespace)
 
+    parser.set_defaults = _tracked_set_defaults  # type: ignore[method-assign]
     parser.parse_known_args = _tracked_parse_known_args  # type: ignore[method-assign]
     parser._tracks_explicit_args = True  # type: ignore[attr-defined]
 
@@ -134,7 +164,7 @@ def add_sim_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "(for debugger breakpoints)",
     )  # fmt: skip
     parser.add_argument(
-        "--layer", action="append", default=[], metavar="NAME_OR_PATH",
+        "--layer", action="append", default=None, metavar="NAME_OR_PATH",
         help="override layer or mountable payload (named layer or local USD path, repeatable, strongest first)",
     )  # fmt: skip
     parser.add_argument(

@@ -857,3 +857,44 @@ def test_historical_receipt_with_legacy_package_catalog_kind_deserializes_as_plu
     assert restored.catalogs[0].kind == "plugin"
     assert restored.catalogs[0].name == "legacy-drones"
     assert json.loads(restored.to_json())["catalogs"][0]["kind"] == "plugin"
+
+
+def test_sim_from_args_preserves_set_defaults_and_post_parse_mutations_over_preset(tmp_path, monkeypatch):
+    """``parser.set_defaults(...)`` and post-parse ``args`` mutations override preset values in ``Sim.from_args``."""
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  interactive:\n"
+        "    runtime: { rtf: 1.0, max_steps: 200, clean: true, exchange_timeout: 5.0 }\n"
+        "    output: { view: true }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # 1. parser.set_defaults overrides preset values, even when matching the stock default (rtf=0.0, clean=False).
+    parser = sim_argparser()
+    parser.set_defaults(rtf=0.0, clean=False)
+    args = parser.parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "interactive"])
+    sim_defaults = Sim.from_args(args)
+    rl_defaults = resolve(sim_defaults._launch, fetch=False)
+    assert rl_defaults.tested_config.runtime.rtf == 0.0
+    assert rl_defaults.tested_config.runtime.clean is False
+    # Untouched preset fields still apply.
+    assert rl_defaults.tested_config.runtime.max_steps == 200
+    assert rl_defaults.effective_output.view is True
+
+    # 2. Post-parse namespace mutations override preset values while untouched preset fields still apply.
+    args_mut = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "interactive"])
+    args_mut.max_steps = 500
+    args_mut.rtf = 2.5
+    args_mut.exchange_timeout = None
+    sim_mut = Sim.from_args(args_mut)
+    rl_mut = resolve(sim_mut._launch, fetch=False)
+    assert rl_mut.tested_config.runtime.max_steps == 500
+    assert rl_mut.tested_config.runtime.rtf == 2.5
+    assert rl_mut.tested_config.runtime.exchange_timeout is None
+    assert rl_mut.tested_config.runtime.clean is True
+    assert rl_mut.effective_output.view is True

@@ -95,4 +95,5 @@ class ResolvedLaunch(_Base):
     preset_origin_kind: Literal["bundled", "plugin", "project"] | None = Field(default=None, exclude=True, repr=False)
     preset_origin_name: str | None = Field(default=None, exclude=True, repr=False)
     preset_peer_pins: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
+    peer_pin_sources: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     pin_sources: list[CatalogSource] = Field(default_factory=list, exclude=True, repr=False)

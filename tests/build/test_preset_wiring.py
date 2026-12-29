@@ -70,6 +70,7 @@ class _PresetTestPeer(Peer):
     name = "px4_sitl"
     clock = "stepped"
     built: ClassVar[list[dict]] = []
+    vehicle_metadata_kwargs: ClassVar[dict[str, str]] = {"px4_airframe": "airframe"}
 
     def __init__(self, *, pin=None, **attrs):
         self.pin = pin
@@ -389,3 +390,398 @@ def test_custom_sink_conflicts_with_preset_output_unless_explicitly_overridden(t
         run_dir=tmp_path / "r2",
     ) as sim:
         assert sim.step() is True
+
+
+def test_preset_peer_deduplicates_against_component_required_peer_and_links_configured_instance(tmp_path, monkeypatch):
+    """A preset configuring a component-required peer (such as ``ovrtx``) builds and starts one shared instance
+    carrying the preset kwargs and links the requiring component to that exact instance.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _SharedOvrtxPeer(Peer):
+        name = "ovrtx"
+        clock = "on_request"
+        instances: ClassVar[list[_SharedOvrtxPeer]] = []
+
+        def __init__(self, **attrs):
+            self.attrs = dict(attrs)
+            self.started = 0
+            self._running = False
+            type(self).instances.append(self)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(**attrs)
+
+        def start(self) -> None:
+            self.started += 1
+            self._running = True
+
+        def stop(self) -> None:
+            self._running = False
+
+        def alive(self) -> bool:
+            return self._running
+
+    class _RequiringController(Component):
+        name = "req_ctrl"
+        requires: ClassVar[tuple[str, ...]] = ("ovrtx",)
+        linked_peers: ClassVar[list[object]] = []
+
+        def __init__(self, **kwargs):
+            self.controls = Signal("controls", wp.float32, shape=(1, 16))
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(**attrs)
+
+        def connect(self, links) -> None:
+            type(self).linked_peers.append(links["ovrtx"])
+
+        def stages(self):
+            return [Stage("act", "host", lambda tick: None, writes=(self.controls,))]
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  rtx_tuned:\n"
+        "    controllers: [ReqCtrlAPI]\n"
+        "    peers:\n"
+        "      ovrtx:\n"
+        "        kwargs: { custom_opt: 42 }\n"
+    )
+    monkeypatch.chdir(proj)
+    _SharedOvrtxPeer.instances = []
+    _RequiringController.linked_peers = []
+    reg = Registry({"ReqCtrlAPI": _RequiringController, "ovrtx": _SharedOvrtxPeer})
+
+    with nx.Sim(
+        "pure_quad", scene="flat", preset="rtx_tuned", device="cpu", registry=reg, run_dir=tmp_path / "run_dedup"
+    ) as sim:
+        assert sim.step() is True
+
+    assert len(_SharedOvrtxPeer.instances) == 1
+    only = _SharedOvrtxPeer.instances[0]
+    assert only.started == 1
+    assert only.attrs == {"custom_opt": 42}
+    assert _RequiringController.linked_peers == [only]
+
+
+def test_peer_owned_vehicle_metadata_applies_to_usd_declared_peer_without_overwriting_explicit_values(
+    tmp_path, monkeypatch
+):
+    """``Peer.vehicle_metadata_kwargs`` fills unset airframes on USD-declared peers while keeping explicit USD values."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    # USD declaring NexusPx4SitlAPI with NO nexus:airframe authored.
+    unset_veh = tmp_path / "unset_px4.usda"
+    unset_veh.write_text(
+        "#usda 1.0\n"
+        "(\n"
+        '    defaultPrim = "vehicle"\n'
+        "    metersPerUnit = 1\n"
+        '    upAxis = "Z"\n'
+        f"    subLayers = [@{sv.BASE.resolve()}@]\n"
+        ")\n\n"
+        'over "vehicle"\n'
+        "{\n"
+        '    def Scope "Px4" (\n'
+        '        prepend apiSchemas = ["NexusPx4SitlAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "    }\n"
+        "}\n"
+    )
+    explicit_dir = tmp_path / "explicit_veh"
+    explicit_dir.mkdir()
+    explicit_veh = sv.vehicle(explicit_dir, px4=True)  # authors nexus:airframe = "astro_max"
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  meta_unset:\n    usd: {{ path: {str(unset_veh)!r} }}\n    px4_airframe: quad_from_meta\n"
+        f"  meta_explicit:\n    usd: {{ path: {str(explicit_veh)!r} }}\n    px4_airframe: quad_from_meta\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _PresetTestPeer})
+
+    _PresetTestPeer.built = []
+    loop1 = L.build_from_launch(
+        LaunchConfig(vehicle="meta_unset", scene="flat", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_meta_unset",
+    )
+    loop1.close()
+    assert _PresetTestPeer.built[-1]["attrs"]["airframe"] == "quad_from_meta"
+
+    _PresetTestPeer.built = []
+    loop2 = L.build_from_launch(
+        LaunchConfig(vehicle="meta_explicit", scene="flat", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_meta_explicit",
+    )
+    loop2.close()
+    assert _PresetTestPeer.built[-1]["attrs"]["airframe"] == "astro_max"
+
+
+def test_installed_plugin_peer_name_override_beats_bundled_schema_in_preset_resolution(
+    tmp_path, monkeypatch, install_package
+):
+    """An installed plugin registering ``peers={'px4_sitl': CustomPeer}`` overrides bundled ``NexusPx4SitlAPI``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    install_package(
+        "custom_px4_pkg",
+        {
+            "impl.py": (
+                "from nexus_uav._src.peers import Peer\n"
+                "class CustomPx4Peer(Peer):\n"
+                "    name = 'px4_sitl'\n"
+                "    clock = 'stepped'\n"
+                "    built = []\n"
+                "    def __init__(self, *, pin=None, **attrs):\n"
+                "        self.pin = pin\n"
+                "        self.attrs = dict(attrs)\n"
+                "        self._running = False\n"
+                "        type(self).built.append(dict(attrs))\n"
+                "    @classmethod\n"
+                "    def check_pin(cls, pin):\n"
+                "        return pin\n"
+                "    @classmethod\n"
+                "    def from_usd(cls, ctx, attrs):\n"
+                "        return cls(pin=ctx.pin, **attrs)\n"
+                "    def start(self):\n"
+                "        self._running = True\n"
+                "    def stop(self):\n"
+                "        self._running = False\n"
+                "    def alive(self):\n"
+                "        return self._running\n"
+            ),
+        },
+        catalog=None,
+        peers={"px4_sitl": "custom_px4_pkg.impl:CustomPx4Peer"},
+    )
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  use_custom_px4:\n"
+        "    controllers: [PresetCtrlAPI]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { tag: from_plugin }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"PresetCtrlAPI": _PresetTestController})
+    loop = L.build_from_launch(
+        LaunchConfig(vehicle="pure_quad", scene="flat", preset="use_custom_px4", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_plugin_peer",
+    )
+    loop.close()
+
+    import custom_px4_pkg.impl as custom_mod
+
+    assert custom_mod.CustomPx4Peer.built == [{"tag": "from_plugin"}]
+
+
+def test_plugin_pin_collides_with_different_plugins_preset_peer_ref_while_same_plugin_allows_override(
+    tmp_path, monkeypatch, install_package
+):
+    """Plugin A's ``pins`` and Plugin B's selected preset ``ref`` collide at the plugin tier; same plugin succeeds."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+
+    veh_dir = tmp_path / "v_col"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)
+
+    install_package(
+        "plugin_a",
+        catalog=None,
+        pins={"px4_sitl": "acme/a@1111111111111111111111111111111111111111"},
+        presets={
+            "a_preset": {
+                "peers": {"px4_sitl": {"ref": "acme/a_preset@2222222222222222222222222222222222222222"}},
+            }
+        },
+    )
+    install_package(
+        "plugin_b",
+        catalog=None,
+        presets={
+            "b_preset": {
+                "peers": {"px4_sitl": {"ref": "acme/b_preset@3333333333333333333333333333333333333333"}},
+            }
+        },
+    )
+    reg = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _PresetTestPeer})
+
+    # Same plugin (plugin_a) overriding its own pin via its own preset succeeds.
+    _PresetTestPeer.built = []
+    loop_same = L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="a_preset", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_same_plugin",
+    )
+    loop_same.close()
+    assert _PresetTestPeer.built[-1]["pin"].ref == "acme/a_preset@2222222222222222222222222222222222222222"
+
+    # Cross-plugin collision (plugin_a pins.px4_sitl and plugin_b b_preset ref) fails loudly.
+    with pytest.raises(ValueError, match=r"peer 'px4_sitl'.*plugin_a.*plugin_b"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="b_preset", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_cross_plugin",
+        )
+
+
+def test_preloaded_catalog_pins_stay_in_memory_after_disk_yaml_mutates(tmp_path, monkeypatch):
+    """Overwriting a catalog YAML on disk after ``load_catalog(path)`` never changes pins of the loaded catalog."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+
+    veh_dir = tmp_path / "v_mem"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)
+    cat_file = tmp_path / "mem.catalog.yaml"
+    cat_file.write_text("pins:\n  px4_sitl: 'initial/px4@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n")
+
+    preloaded = load_catalog(cat_file)
+    # Mutate the YAML file on disk after loading.
+    cat_file.write_text("pins:\n  px4_sitl: 'mutated/px4@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n")
+
+    reg = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _PresetTestPeer})
+    _PresetTestPeer.built = []
+    loop = L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+        catalog=preloaded,
+        components=reg,
+        run_dir=tmp_path / "r_mem",
+    )
+    loop.close()
+    assert _PresetTestPeer.built[-1]["pin"].ref == "initial/px4@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+
+def test_preset_peer_kwargs_stay_below_authored_usd_layer_overrides(tmp_path, monkeypatch):
+    """Authored USD/override layer peer attributes win over preset ``kwargs``, while un-authored kwargs apply."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    veh_dir = tmp_path / "v_ov"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)
+    replay_override = tmp_path / "replay_override.usda"
+    replay_override.write_text(
+        '#usda 1.0\n\nover "vehicle"\n{\n    over "Px4Sitl"\n    {\n'
+        '        string[] nexus:params = ["UXRCE_DDS_SYNCT=0", "MPC_Z=1"]\n'
+        "    }\n}\n"
+    )
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  px4_with_kwargs:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { params: [], backend: 'auto' }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _PresetTestPeer})
+    _PresetTestPeer.built = []
+    loop = L.build_from_launch(
+        LaunchConfig(
+            vehicle="px4_quad",
+            scene="flat",
+            preset="px4_with_kwargs",
+            layer=str(replay_override),
+            runtime={"device": "cpu"},
+        ),
+        components=reg,
+        run_dir=tmp_path / "r_ov",
+    )
+    loop.close()
+    built_attrs = _PresetTestPeer.built[-1]["attrs"]
+    assert list(built_attrs["params"]) == ["UXRCE_DDS_SYNCT=0", "MPC_Z=1"]
+    assert built_attrs["backend"] == "auto"
+
+
+def test_nested_mapping_kwargs_serialize_recursively_into_receipt_declarations(tmp_path, monkeypatch):
+    """Nested dicts in preset component kwargs keep keys and values in ``TestedConfig.declarations``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  gains_v1:\n"
+        "    controllers:\n"
+        "      - name: PresetCtrlAPI\n"
+        "        kwargs: { gains: { kp: 1.0, kd: 2.0 } }\n"
+        "  gains_v2:\n"
+        "    controllers:\n"
+        "      - name: PresetCtrlAPI\n"
+        "        kwargs: { gains: { kp: 3.0, kd: 2.0 } }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"PresetCtrlAPI": _PresetTestController})
+
+    loop1 = L.build_from_launch(
+        LaunchConfig(vehicle="pure_quad", scene="flat", preset="gains_v1", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_g1",
+    )
+    decls1 = loop1.settings["declarations"]
+    loop1.close()
+
+    loop2 = L.build_from_launch(
+        LaunchConfig(vehicle="pure_quad", scene="flat", preset="gains_v2", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_g2",
+    )
+    decls2 = loop2.settings["declarations"]
+    loop2.close()
+
+    ctrl1 = next(d for d in decls1 if d["schema"] == "PresetCtrlAPI")
+    ctrl2 = next(d for d in decls2 if d["schema"] == "PresetCtrlAPI")
+    assert ctrl1["values"]["gains"] == {"kp": 1.0, "kd": 2.0}
+    assert ctrl2["values"]["gains"] == {"kp": 3.0, "kd": 2.0}
+    assert decls1 != decls2

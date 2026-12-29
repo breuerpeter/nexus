@@ -416,17 +416,22 @@ class RenderStage:
                 self._write(
                     [sensor.path], f"omni:sensor:Core:{attr}", token, semantic=ovstage.AttributeSemantic.TOKEN_ID
                 )
-            # Align ovrtx's camera-convention sensor frame with the prim's own Z-up axes while keeping the authored mount.
-            mount = np.asarray(sensor.mount, dtype=np.float64)
+            # Align ovrtx's camera-convention sensor frame with the prim's own Z-up axes while keeping its local xform.
+            prim = self.vehicle_stage.GetPrimAtPath(sensor.path) if self.vehicle_stage is not None else None
+            if prim and prim.IsValid():
+                from pxr import UsdGeom
+
+                local_xform = np.array(UsdGeom.Xformable(prim).GetLocalTransformation(), dtype=np.float64)
+            else:
+                local_xform = np.asarray(sensor.mount, dtype=np.float64)
             self._write(
                 [sensor.path],
                 "omni:xform",
-                self._matrices((_LIDAR_LOCAL_ALIGN @ mount)[None]),
+                self._matrices((_LIDAR_LOCAL_ALIGN @ local_xform)[None]),
                 semantic=ovstage.AttributeSemantic.MATRIX,
             )
             # Counter-rotate the first inheriting Xformable descendants (including through scopes/instances)
             # so child geometry keeps its authored world pose.
-            prim = self.vehicle_stage.GetPrimAtPath(sensor.path) if self.vehicle_stage is not None else None
             if prim and prim.IsValid():
                 for child_path, child_local in _inheriting_xform_descendants(prim):
                     self._write(

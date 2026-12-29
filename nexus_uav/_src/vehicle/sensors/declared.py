@@ -13,7 +13,7 @@ vehicle names it.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -44,15 +44,81 @@ def requires(spec: ComponentSpec, peer: str) -> bool:
     return peer in spec.cls.requires
 
 
-def _rigid_mount(prim, schema: str) -> None:
-    """Fail a sensor whose prim's transform scales, shears or mirrors it: a mount only moves and turns.
+def ancestor_paths(path: str) -> list[str]:
+    """Return strict ancestor prim paths of ``path`` from immediate parent up to top-level prim."""
+    ancestors: list[str] = []
+    cur = str(path).rstrip("/")
+    while "/" in cur:
+        cur = cur.rsplit("/", 1)[0]
+        if not cur:
+            break
+        ancestors.append(cur)
+    return ancestors
 
-    Raises:
-        ValueError: The prim's transform isn't rigid; the message names the prim.
+
+def resolve_enclosing_body(
+    path: str,
+    bodies: Sequence[str],
+    *,
+    world_count: int = 1,
+) -> tuple[str | None, list[int]]:
+    """Find the nearest rigid-body ancestor of ``path`` in ``bodies``.
+
+    Walks intervening non-rigid-body ``Xform`` or ``Scope`` prims (such as mounted payload reference
+    containers) until a rigid body label matches, returning ``(ancestor_path, matched_body_indices)``.
+    """
+    for ancestor in ancestor_paths(path):
+        matched = _match_labels(bodies, ancestor, world_count)
+        if matched:
+            exact = [i for i in matched if bodies[i] == ancestor]
+            if exact:
+                matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
+            return ancestor, matched
+    return None, []
+
+
+def relative_mount_transform(stage: Any, prim_path: str, body_path: str | None = None) -> Any:
+    """Return the composed row-vector ``Gf.Matrix4d`` transform of ``prim_path`` relative to ``body_path``.
+
+    Supports both direct children of a rigid body and sensors nested under intervening payload ``Xform``
+    prims, rejecting any intervening ``resetXformStack`` that breaks rigid attachment to the body.
     """
     from pxr import UsdGeom
 
-    m = np.array(UsdGeom.Xformable(prim).GetLocalTransformation())[:3, :3]
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        raise ValueError(f"{prim_path}: the vehicle's stage holds no prim at this path")
+    body_prim = stage.GetPrimAtPath(body_path) if body_path else None
+    if body_prim is None or not body_prim.IsValid():
+        xformable = UsdGeom.Xformable(prim)
+        if xformable.GetResetXformStack():
+            raise ValueError(f"{prim_path}: resets xform stack and does not inherit its rigid body's transform")
+        return xformable.GetLocalTransformation()
+    if prim.GetParent() == body_prim:
+        xformable = UsdGeom.Xformable(prim)
+        if xformable.GetResetXformStack():
+            raise ValueError(
+                f"{prim_path}: resets xform stack between sensor and rigid body {body_path}; "
+                "mounted sensors must inherit the body's transform"
+            )
+        return xformable.GetLocalTransformation()
+    mat, resets = UsdGeom.XformCache().ComputeRelativeTransform(prim, body_prim)
+    if resets:
+        raise ValueError(
+            f"{prim_path}: resets xform stack between sensor and rigid body {body_path}; "
+            "mounted sensors must inherit the body's transform"
+        )
+    return mat
+
+
+def _rigid_mount(prim, schema: str, *, body_path: str | None = None) -> None:
+    """Fail a sensor whose composed body-relative transform scales, shears or mirrors it: a mount only moves and turns.
+
+    Raises:
+        ValueError: The composed transform isn't rigid or resets the xform stack; the message names the prim.
+    """
+    rel = relative_mount_transform(prim.GetStage(), str(prim.GetPath()), body_path)
+    m = np.array(rel)[:3, :3]
     if not np.allclose(m @ m.T, np.eye(3), atol=1e-6) or np.linalg.det(m) < 0.0:
         raise ValueError(
             f"{prim.GetPath()}: {schema} declares a sensor, whose mount only moves and turns, and this prim's "
@@ -107,12 +173,7 @@ def build_sensors(
             if len(site_counts) == 1:
                 inferred_envs = next(iter(site_counts))
             elif not site_counts:
-                parent_counts = {
-                    len(bm)
-                    for spec in specs
-                    if (prim := opened.GetPrimAtPath(spec.prim))
-                    and (bm := _match_labels(bodies, str(prim.GetParent().GetPath())))
-                }
+                parent_counts = {len(bm) for spec in specs if (bm := resolve_enclosing_body(spec.prim, bodies)[1])}
                 if len(parent_counts) == 1:
                     inferred_envs = next(iter(parent_counts))
         base_ctx = BuildContext(stage=opened, model=target_model, run_instance=instance, num_envs=inferred_envs)
@@ -139,19 +200,22 @@ def build_sensors(
         prim = opened.GetPrimAtPath(spec.prim)
         parent = str(prim.GetParent().GetPath())
         site_matches = _match_labels(shape_labels, spec.prim)
+        body_path, matched_bodies = resolve_enclosing_body(spec.prim, bodies, world_count=world_count)
         if site_matches and shape_body is not None:
             valid_parent = all(
-                int(shape_body[idx]) >= 0 and bodies[int(shape_body[idx])] == shape_labels[idx].rsplit("/", 1)[0]
+                int(shape_body[idx]) >= 0 and shape_labels[idx].startswith(bodies[int(shape_body[idx])] + "/")
                 for idx in site_matches
             )
+            if body_path is None and valid_parent:
+                body_path = bodies[int(shape_body[site_matches[0]])]
         else:
-            valid_parent = bool(_match_labels(bodies, parent))
+            valid_parent = bool(matched_bodies)
         if not valid_parent:
             raise ValueError(
                 f"{spec.prim}: {spec.schema} declares a sensor, and its parent {parent} isn't a rigid body "
                 "of the vehicle; put the sensor's prim under the body it rides"
             )
-        _rigid_mount(prim, spec.schema)
+        _rigid_mount(prim, spec.schema, body_path=body_path)
         seed = seedtree.seed_for(spec.prim) if seedtree is not None else 0
         prim_ctx = base_ctx.for_prim(
             spec.prim,

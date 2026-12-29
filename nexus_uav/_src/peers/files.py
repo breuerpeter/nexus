@@ -8,11 +8,13 @@ from pathlib import Path
 
 
 def _collect_layer_deps(layer, seen: set[str], out: list[str]) -> None:
-    """Recursively collect absolute paths for sublayers and external prim references of *layer*."""
+    """Recursively collect absolute paths for sublayers, references, payloads, and variant specs of *layer*."""
     from pxr import Sdf
 
-    for sub in layer.subLayerPaths:
-        abs_path = layer.ComputeAbsolutePath(sub)
+    def _add_asset(raw_asset: str) -> None:
+        if not raw_asset or "://" in raw_asset:
+            return
+        abs_path = layer.ComputeAbsolutePath(raw_asset)
         if abs_path and abs_path not in seen:
             seen.add(abs_path)
             out.append(abs_path)
@@ -20,18 +22,24 @@ def _collect_layer_deps(layer, seen: set[str], out: list[str]) -> None:
             if child is not None:
                 _collect_layer_deps(child, seen, out)
 
+    for sub in layer.subLayerPaths:
+        _add_asset(sub)
+
     def _visit_prim(prim_spec) -> None:
-        for ref in prim_spec.referenceList.GetAddedOrExplicitItems():
-            if ref.assetPath:
-                abs_path = layer.ComputeAbsolutePath(ref.assetPath)
-                if abs_path and abs_path not in seen:
-                    seen.add(abs_path)
-                    out.append(abs_path)
-                    child = Sdf.Layer.FindOrOpen(abs_path)
-                    if child is not None:
-                        _collect_layer_deps(child, seen, out)
+        for list_op in (prim_spec.referenceList, prim_spec.payloadList):
+            for item in (
+                *list_op.explicitItems,
+                *list_op.prependedItems,
+                *list_op.appendedItems,
+                *list_op.addedItems,
+            ):
+                if item.assetPath:
+                    _add_asset(item.assetPath)
         for child_spec in prim_spec.nameChildren:
             _visit_prim(child_spec)
+        for variant_set in prim_spec.variantSets.values():
+            for variant in variant_set.variants.values():
+                _visit_prim(variant.primSpec)
 
     for root_prim in layer.rootPrims:
         _visit_prim(root_prim)

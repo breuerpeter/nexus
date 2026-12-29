@@ -1,7 +1,7 @@
 """How the PX4 peer reaches its PX4 tree.
 
-The peer's pin comes from :mod:`nexus_uav._src.peers.pins`: ``pin.ref`` beside this module, a
-package's or a project's ``nexus.px4_sitl.ref`` beside its catalog, or ``$NEXUS_PX4_SITL_REF``. In the shipped file,
+The peer's pin comes from :mod:`nexus_uav._src.peers.pins`: ``pin.ref`` beside this module, an
+installed plugin's ``NexusPlugin.pins`` or catalog ``pins:``, a project catalog's ``pins:``, or ``$NEXUS_PX4_SITL_REF``. In the shipped file,
 line one is ``repo@sha``, the PX4-Autopilot tree it flies, and line two the branch ``px4-bump.yml``
 tracks. A pin is ``owner/repo@<commit>``, or the absolute path of a checkout of your own, for work on
 PX4 itself. On first use the peer fetches a pinned commit into a folder it owns,
@@ -32,7 +32,7 @@ from nexus_uav._src.peers.pins import PeerPin
 if TYPE_CHECKING:
     from nexus_uav._src.config.catalog import CatalogSource
 
-NAME = "px4_sitl"  # the peer's folder name, which names its pin file and its variable
+NAME = "px4_sitl"  # the peer's folder name, which names its bundled pin folder and its variable
 _AIRFRAME = Path("ROMFS/px4fmu_common/init.d-posix/airframes/80000_none_astro_max")
 _MAG_PATCH = "param set-default EKF2_MAG_TYPE 6"
 _PIN = re.compile(r"[\w.-]+/[\w.-]+@[0-9a-f]{7,40}")

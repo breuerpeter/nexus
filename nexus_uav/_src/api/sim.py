@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.api.args import (  # noqa: F401  # re-export; defs are import-light
+    TRACKED_SIM_DEFAULTS,
     parse_peer_args,
     save_run_artifacts,
     sim_argparser,
@@ -306,27 +307,24 @@ class Sim:
             kw["preset"] = preset
         explicit = getattr(args, "_explicit_args", None)
         if explicit is not None:
-            for key in ("device", "solver", "max_steps", "rtf", "exchange_timeout", "log", "view", "debug"):
-                if key in explicit:
+            for key, default in TRACKED_SIM_DEFAULTS.items():
+                if key == "clean":
+                    if "clean" in explicit:
+                        kw["clean"] = bool(getattr(args, "clean", False))
+                    elif getattr(args, "clean", False):
+                        kw["clean"] = True
+                    continue
+                if key in explicit or (hasattr(args, key) and getattr(args, key) != default):
                     kw[key] = getattr(args, key)
-            if "clean" in explicit and getattr(args, "clean", False):
-                kw["clean"] = True
         else:
             # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute.
-            for key, default in (
-                ("device", "auto"),
-                ("solver", None),
-                ("log", False),
-                ("view", False),
-                ("debug", False),
-                ("max_steps", None),
-                ("rtf", 0.0),
-                ("exchange_timeout", 2.0),
-            ):
+            for key, default in TRACKED_SIM_DEFAULTS.items():
+                if key == "clean":
+                    if getattr(args, "clean", False):
+                        kw["clean"] = True
+                    continue
                 if hasattr(args, key):
                     kw[key] = getattr(args, key, default)
-            if getattr(args, "clean", False):
-                kw["clean"] = True
         raw_layer = getattr(args, "layer", None)
         if isinstance(raw_layer, str):
             kw["layer"] = raw_layer

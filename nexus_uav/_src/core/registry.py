@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 
-from .plugins import Target, load_import_target, merged_registry_entries
+from .plugins import Target, load_import_target, merged_registry_entries, plugin_registry_keys
 
 _CUSTOM_LOCK = threading.Lock()
 _CUSTOM_ENTRIES: dict[str, Target] = {}
@@ -41,6 +41,20 @@ class Registry:
             if name in _CUSTOM_ENTRIES:
                 return True
         return name in merged_registry_entries()
+
+    def source_tier(self, name: str) -> int:
+        """Return the resolution tier owning ``name``: ``3`` local registry, ``2`` process ``register()``,
+        ``1`` installed plugin, ``0`` bundled default, or ``-1`` if unregistered.
+        """
+        if name in self._entries:
+            return 3
+        with _CUSTOM_LOCK:
+            if name in _CUSTOM_ENTRIES:
+                return 2
+        merged = merged_registry_entries()
+        if name not in merged:
+            return -1
+        return 1 if name in plugin_registry_keys() else 0
 
     def resolve(self, name: str) -> type | None:
         """The class ``name`` maps to: this registry's row, else the install's, or ``None`` when neither claims it.

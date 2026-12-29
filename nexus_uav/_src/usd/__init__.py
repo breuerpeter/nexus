@@ -120,6 +120,30 @@ def peer_names() -> dict[str, str]:
     return {schema: peer for schema, (peer, _) in peer_schemas().items()}
 
 
+def peer_schema_map(extra_dirs: tuple[Path, ...] = ()) -> dict[str, str]:
+    """Read ``schemaIdentifier -> nexusPeer`` from bundled and plugin ``plugInfo.json`` files without importing ``pxr``."""
+    out: dict[str, str] = {}
+    seen: set[Path] = set()
+    for directory in (_PLUGIN, *extra_dirs):
+        plug_info = directory / "plugInfo.json"
+        if not plug_info.is_file():
+            continue
+        resolved = plug_info.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            data = json.loads(plug_info.read_text())
+        except (OSError, ValueError):
+            continue
+        for plugin in data.get("Plugins") or ():
+            types = (plugin.get("Info") or {}).get("Types") or {}
+            for info in types.values():
+                if isinstance(info, dict) and "nexusPeer" in info and "schemaIdentifier" in info:
+                    out[str(info["schemaIdentifier"])] = str(info["nexusPeer"])
+    return out
+
+
 def schema_names() -> tuple[str, ...]:
     """The identifiers of every applied API schema the nexus plugin defines, from its ``plugInfo.json``."""
     (plugin,) = json.loads((_PLUGIN / "plugInfo.json").read_text())["Plugins"]

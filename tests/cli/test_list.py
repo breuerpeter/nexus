@@ -556,6 +556,24 @@ def test_format_preset_surfaces_controllers_seed_dt_clean_exchange_timeout_and_d
     assert all(token in out for token in ("seed: 7", "dt: 0.002", "clean: True", "exchange_timeout: None", "debug"))
 
 
+def test_format_preset_distinguishes_off_peers_refs_kwargs_and_explicit_false_output():
+    """``nexus list`` formats off peers, peer refs, peer kwargs, and explicit false output flags distinctly."""
+    cat = Catalog.from_dict(
+        {
+            "presets": {
+                "peer_off": {"peers": {"px4_sitl": None}},
+                "peer_on": {"peers": {"px4_sitl": {"ref": "acme/px4@1111111", "kwargs": {"airframe": "quad"}}}},
+                "log_off": {"output": {"log": False}},
+            }
+        }
+    )
+    out = cli.format_catalog(cat)
+    assert "(empty)" not in out
+    assert "peers: px4_sitl=off" in out
+    assert "peers: px4_sitl=acme/px4@1111111(airframe='quad')" in out
+    assert "log=false" in out
+
+
 def test_run_exits_cleanly_without_traceback_on_missing_github_credentials(tmp_path, monkeypatch):
     """``nexus run`` catches missing GitHub credentials as ``RunError`` and exits with a ``nexus:`` diagnostic."""
     for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):

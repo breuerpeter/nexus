@@ -159,7 +159,13 @@ def replay(
     """
     from nexus_uav._src.api.sim import Sim
     from nexus_uav._src.config import LaunchConfig, resolve
-    from nexus_uav._src.config.catalog import _materialize_asset, catalog_sources
+    from nexus_uav._src.config.catalog import (
+        CatalogError,
+        PresetPeer,
+        _materialize_asset,
+        catalog_sources,
+        load_sources,
+    )
     from nexus_uav._src.peers.pins import PeerPin
     from nexus_uav._src.peers.px4_sitl import runner as _runner
 
@@ -183,12 +189,40 @@ def replay(
     launch.set_vehicle(vehicle)
     launch.set_scene(scene)
     launch.catalog = sim.get("catalog")
+    preset_name = sim.get("preset")
+    sources = catalog_sources(launch.catalog)
+    loaded_catalog = load_sources(sources)
+    preset_pin = None
+    preset_backend: str | None = None
+    if preset_name is not None:
+        if preset_name not in loaded_catalog.presets:
+            raise CatalogError(f"unknown preset {preset_name!r}; catalog presets: {list(loaded_catalog.presets)}")
+        preset_spec = loaded_catalog.presets[preset_name]
+        preset_peer = preset_spec.peers.get(_checkout.NAME)
+        preset_ref: str | None = None
+        if isinstance(preset_peer, str):
+            preset_ref = preset_peer
+        elif isinstance(preset_peer, PresetPeer):
+            preset_ref = preset_peer.ref
+            if "backend" in preset_peer.kwargs:
+                preset_backend = preset_peer.kwargs["backend"]
+        if preset_ref is not None:
+            origin_kind = loaded_catalog.origin_kinds.get(("preset", preset_name), "project")
+            origin_name = loaded_catalog.origins.get(("preset", preset_name), "catalog")
+            origin_label = f"plugin {origin_name}" if origin_kind == "plugin" else origin_kind
+            preset_pin = (preset_ref, f"preset {preset_name} ({origin_label})", origin_kind, origin_name)
     if px4 is not None:
         pin = _checkout.check(PeerPin(ref=px4.strip(), source=pin_source))
     else:
-        default = _checkout.check(_pins.resolve(_checkout.NAME, catalog_sources(launch.catalog)))
+        pin_sources = loaded_catalog.sources or sources
+        resolved_default = (
+            _pins.resolve(_checkout.NAME, pin_sources, preset_pin=preset_pin)
+            if preset_pin is not None
+            else _pins.resolve(_checkout.NAME, pin_sources)
+        )
+        default = _checkout.check(resolved_default)
         pin = _replay.log_pin(log, ulog, None, default)
-    _replay.check_backend_for_pin(pin)
+    _replay.check_backend_for_pin(pin, backend=preset_backend)
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
     under = sim.pop("layer", None)
     under_layers = sim.pop("layers", None)
@@ -201,8 +235,8 @@ def replay(
         caller_layers = [os.fspath(item) for item in under_layers]
     if caller_layers:
         launch.layers = caller_layers
-    if sim.get("preset") is not None:
-        launch.set_preset(sim["preset"])
+    if preset_name is not None:
+        launch.set_preset(preset_name)
     if "max_steps" in sim and sim["max_steps"] is not None:
         launch.runtime.max_steps = int(sim["max_steps"])
     if "log" in sim:
@@ -212,7 +246,7 @@ def replay(
     caller_peers[_checkout.NAME] = pin.ref
     cache_scope = _runner.isolate_build_cache(tree) if _replay.is_log_pin(pin) else nullcontext()
     with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder, cache_scope:
-        resolved = resolve(launch, cache_dir=sim.get("cache_dir"))
+        resolved = resolve(launch, catalog=loaded_catalog, cache_dir=sim.get("cache_dir"))
         single_sublayer_path: Path | None = None
         if under is not None and len(caller_layers) == 1 and resolved.tested_config.layers:
             first_ref = resolved.tested_config.layers[0]
@@ -233,6 +267,8 @@ def replay(
             bool(resolved.effective_output.log) if resolved.effective_output is not None else bool(sim.get("log"))
         )
         run = Sim(vehicle, scene=scene, peers=caller_peers, **layer_kw, **sim)
+        if _replay.is_log_pin(pin) and hasattr(run, "_launch"):
+            run._launch.set_peer_pin_source(_checkout.NAME, pin.source)
         try:
             with run:
                 run.start()

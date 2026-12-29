@@ -501,6 +501,9 @@ def local_usd_dependencies(path: str | Path) -> dict[str, str]:
                         referenced.append(item.assetPath)
             for child in prim_spec.nameChildren:
                 _collect_prim(child)
+            for variant_set in prim_spec.variantSets.values():
+                for variant in variant_set.variants.values():
+                    _collect_prim(variant.primSpec)
 
         for root_prim in layer.rootPrims:
             _collect_prim(root_prim)

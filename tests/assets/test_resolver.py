@@ -715,3 +715,47 @@ def test_mount_wrapper_cache_isolates_identical_entry_files_with_distinct_siblin
         '#usda 1.0\n(\n    defaultPrim = "Mesh"\n)\ndef Xform "Mesh"\n{\n    custom int v = 99\n}\n'
     )
     assert stage_hash(out_a) != h_a
+
+
+def test_variant_spec_dependencies_update_hashes_receipts_and_wrapper_cache_keys(tmp_path):
+    """Dependencies referenced inside a USD ``variantSet`` update ``local_usd_dependencies`` and cache keys."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, local_usd_dependencies, stack_layers
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    variant_payload = tmp_path / "var_payload.usda"
+    variant_payload.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    custom int rev = 1\n}\n'
+    )
+    pod = tmp_path / "pod.usda"
+    pod.write_text(
+        "#usda 1.0\n"
+        "(\n"
+        '    defaultPrim = "Pod"\n'
+        ")\n"
+        'def Xform "Pod" (\n'
+        '    variants = { string mode = "opt" }\n'
+        '    prepend variantSets = "mode"\n'
+        ")\n"
+        "{\n"
+        '    variantSet "mode" = {\n'
+        '        "opt" (\n'
+        "            prepend payload = @./var_payload.usda@\n"
+        "        ) {}\n"
+        "    }\n"
+        "}\n"
+    )
+    deps_before = local_usd_dependencies(pod)
+    assert "var_payload.usda" in deps_before
+    cache = tmp_path / "cache"
+    out1 = stack_layers([StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")], veh, sha256_file(veh), cache)
+
+    variant_payload.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    custom int rev = 2\n}\n'
+    )
+    deps_after = local_usd_dependencies(pod)
+    assert deps_after["var_payload.usda"] != deps_before["var_payload.usda"]
+    out2 = stack_layers([StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")], veh, sha256_file(veh), cache)
+    assert out2.parent != out1.parent

@@ -103,7 +103,11 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
 
 
 def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
-    """Read every peer pin contributed by one non-bundled :class:`CatalogSource` (YAML ``pins:`` + plugin ``pins``)."""
+    """Read every peer pin contributed by one non-bundled :class:`CatalogSource` (in-memory snapshot, else YAML + plugin)."""
+    loaded = getattr(source, "loaded_pins", None)
+    if loaded is not None:
+        return {str(peer_name).strip(): _coerce_pin(raw_val, label) for peer_name, (raw_val, label) in loaded.items()}
+
     out: dict[str, PeerPin] = {}
     src_path = getattr(source, "path", None)
     if src_path is not None and Path(src_path).is_file():
@@ -130,11 +134,23 @@ def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
     return out
 
 
+def _unpack_preset_pin(
+    preset_pin: tuple[str, str, str] | tuple[str, str, str, str | None] | None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    if preset_pin is None:
+        return None, None, None, None
+    if len(preset_pin) == 3:
+        ref, source_label, origin_kind = preset_pin
+        return ref, source_label, origin_kind, None
+    ref, source_label, origin_kind, origin_name = preset_pin
+    return ref, source_label, origin_kind, origin_name
+
+
 def resolve(
     name: str,
     sources: Sequence[CatalogSource] = (),
     *,
-    preset_pin: tuple[str, str, str] | None = None,
+    preset_pin: tuple[str, str, str] | tuple[str, str, str, str | None] | None = None,
 ) -> PeerPin | None:
     """Resolve peer ``name``'s pin and its source with uniform precedence.
 
@@ -145,7 +161,8 @@ def resolve(
     Args:
         name: The peer's name, such as ``px4_sitl``.
         sources: The catalog sources the run loaded, in load order; empty for a run handed its catalog.
-        preset_pin: Optional ``(ref, source_label, origin_kind)`` from a selected run preset, where
+        preset_pin: Optional ``(ref, source_label, origin_kind)`` or
+            ``(ref, source_label, origin_kind, origin_name)`` from a selected run preset, where
             ``origin_kind`` is ``"bundled"``, ``"plugin"``, or ``"project"``.
 
     Returns:
@@ -176,7 +193,17 @@ def resolve(
             f"peer {name!r}: installed plugins {names} each pin it, and no order between them means anything"
         )
 
-    preset_ref, preset_source, preset_kind = preset_pin if preset_pin is not None else (None, None, None)
+    preset_ref, preset_source, preset_kind, preset_owner = _unpack_preset_pin(preset_pin)
+    if preset_kind == "plugin" and preset_ref is not None and plugin_hits:
+        other_owner, other_pin = plugin_hits[0]
+        if preset_owner is None or other_owner != preset_owner:
+            if other_pin.ref != preset_ref.strip():
+                who = preset_owner or (preset_source or "preset")
+                raise ValueError(
+                    f"peer {name!r}: installed plugins {other_owner} and {who} ({preset_source}) "
+                    "each pin it, and no order between them means anything"
+                )
+
     if preset_kind == "project" and preset_ref is not None and preset_source is not None:
         return PeerPin(ref=preset_ref.strip(), source=preset_source)
     if project_hit is not None:
@@ -195,7 +222,14 @@ def resolve(
     return PeerPin(ref=ref, source=str(shipped_file), artifacts=artifacts)
 
 
-def check(sources: Sequence[CatalogSource], names: list[str]) -> None:
+def check(
+    sources: Sequence[CatalogSource],
+    names: list[str],
+    *,
+    preset_pins: Mapping[str, str] | None = None,
+    preset_origin_kind: str | None = None,
+    preset_origin_name: str | None = None,
+) -> None:
     """Fail on any plugin or project pin naming an unknown peer, or any collision between installed plugins.
 
     Raises:
@@ -203,7 +237,7 @@ def check(sources: Sequence[CatalogSource], names: list[str]) -> None:
     """
     known = set(names)
     accepted = ", ".join(sorted(known))
-    plugin_owners: dict[str, str] = {}
+    plugin_owners: dict[str, tuple[str, PeerPin]] = {}
     for source in sources:
         if source.kind == "bundled":
             continue
@@ -213,8 +247,19 @@ def check(sources: Sequence[CatalogSource], names: list[str]) -> None:
                 raise ValueError(f"{pin.source} pins unknown peer {peer_name!r}; known peers: {accepted}")
             if source.kind == "plugin":
                 if peer_name in plugin_owners:
+                    prev_owner, _ = plugin_owners[peer_name]
                     raise ValueError(
-                        f"peer {peer_name!r}: installed plugins {plugin_owners[peer_name]} and {source.name} "
+                        f"peer {peer_name!r}: installed plugins {prev_owner} and {source.name} "
                         "each pin it, and no order between them means anything"
                     )
-                plugin_owners[peer_name] = source.name
+                plugin_owners[peer_name] = (source.name, pin)
+    if preset_origin_kind == "plugin" and preset_pins:
+        for peer_name, raw_ref in sorted(preset_pins.items()):
+            if peer_name in plugin_owners:
+                prev_owner, prev_pin = plugin_owners[peer_name]
+                if (preset_origin_name is None or prev_owner != preset_origin_name) and prev_pin.ref != raw_ref.strip():
+                    who = preset_origin_name or "preset"
+                    raise ValueError(
+                        f"peer {peer_name!r}: installed plugins {prev_owner} and {who} (preset) "
+                        "each pin it, and no order between them means anything"
+                    )

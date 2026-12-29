@@ -258,6 +258,16 @@ class LaunchConfig(_Base):
 
     Defaults to an ``Output`` with no recording and no viewer.
     """
+    _peer_pin_sources: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @property
+    def peer_pin_sources(self) -> dict[str, str]:
+        """Optional provenance labels for explicit ``peers`` overrides (such as replay flight-log commits)."""
+        return dict(self._peer_pin_sources)
+
+    def set_peer_pin_source(self, peer: str, source: str) -> None:
+        """Record an explicit provenance label for ``peers[peer]`` (for example a log-selected replay commit)."""
+        self._peer_pin_sources[peer] = source
 
     @field_validator("preset")
     @classmethod

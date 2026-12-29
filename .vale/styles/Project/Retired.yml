@@ -67,3 +67,8 @@ tokens:
   - 'needs_instance'
   - 'needs_model'
   - 'run_keywords'
+  - 'nexus\.registry'
+  - 'nexus\.sinks'
+  - 's3_credentials'
+  - 'nexus\.<peer>\.ref'
+  - 'nexus\.px4_sitl\.ref'

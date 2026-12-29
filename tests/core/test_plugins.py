@@ -236,8 +236,8 @@ def test_component_vs_peer_collision_between_plugins_fails_loudly(install_packag
 
 
 def test_legacy_entry_point_groups_and_pin_files_are_completely_ignored(tmp_path, monkeypatch):
-    """Removed discovery hooks (``nexus.catalog``, ``nexus.registry``, ``nexus.sinks``, ``s3_credentials``,
-    ``nexus.<peer>.ref``) have no compatibility shims, and discovery ignores them.
+    """Removed legacy entry-point groups, credential hooks, and pin files have no compatibility shims,
+    and discovery ignores them.
     """
     site = tmp_path / "site"
     site.mkdir()
@@ -318,3 +318,11 @@ def test_plugin_discovery_and_merged_tables_cache_without_rescanning_entry_point
         assert calls == 2
     finally:
         clear_plugin_cache()
+
+
+def test_plugin_peer_alias_collision_between_peer_name_and_schema_fails_loudly(install_package):
+    """Two installed plugins registering aliases for the same canonical peer (name and schema) fail loudly."""
+    install_package("alpha_px4", catalog=None, peers={"px4_sitl": "json:JSONDecoder"})
+    install_package("beta_px4", catalog=None, peers={"NexusPx4SitlAPI": "json:JSONEncoder"})
+    with pytest.raises(ValueError, match=r"peer 'px4_sitl'.*alpha_px4.*beta_px4"):
+        merged_registry_entries()

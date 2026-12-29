@@ -24,9 +24,10 @@ from ._warp_bvh import (
     DEFAULT_OPTIX_EXTENT,
     checked_optix_extent,
     invalidate_model_bvh,
-    match_parent_bodies,
+    match_enclosing_bodies_with_path,
     sync_model_bvh,
 )
+from .declared import relative_mount_transform
 from .sensors import _reset_rate_state
 
 _BACKENDS = ("warp", "optix")
@@ -175,7 +176,7 @@ class WarpCameraSensor(Component):
         self.enable_textures = bool(enable_textures)
         packed_clear = _pack_rgba_u32(clear_color)
 
-        body_indices, world_indices = match_parent_bodies(model, self.path, num_envs=num_envs)
+        body_path, body_indices, world_indices = match_enclosing_bodies_with_path(model, self.path, num_envs=num_envs)
         self.num_envs = len(body_indices)
         self.body = int(body_indices[0])
         self.device_output = (self.num_envs > 1) if device_output is None else bool(device_output)
@@ -229,7 +230,7 @@ class WarpCameraSensor(Component):
             if prim:
                 from pxr import UsdGeom
 
-                self._local = UsdGeom.Xformable(prim).GetLocalTransformation()
+                self._local = relative_mount_transform(stage, self.path, body_path)
                 trans = self._local.ExtractTranslation()
                 quat = self._local.ExtractRotationQuat()
                 imag = quat.GetImaginary()

@@ -1,6 +1,6 @@
 """Public peer and artifact Software Development Kit (SDK) for external nexus packages.
 
-External projects build custom peers, fetch content-addressed artifacts, resolve multi-artifact pin files,
+External projects build custom peers, fetch content-addressed artifacts, resolve multi-artifact peer pins,
 claim machine-wide instances, inject link faults, discover recording sinks, and inspect run receipts using
 only ``nexus_uav`` and ``nexus_uav.sdk``, with zero imports from ``nexus_uav._src``.
 

@@ -130,25 +130,48 @@ def _format_layer(entry: LayerSpec) -> str:
     return "  ".join(parts)
 
 
+def _format_kwargs(kwargs: dict) -> str:
+    return ", ".join(f"{k}={v!r}" for k, v in sorted(kwargs.items()))
+
+
+def _format_preset_peer(name: str, val: object) -> str:
+    """Format one peer entry inside ``nexus list`` preset output, preserving off state, refs, and kwargs."""
+    if val is None:
+        return f"{name}=off"
+    if isinstance(val, str):
+        return f"{name}={val}"
+    ref = getattr(val, "ref", None)
+    kwargs = getattr(val, "kwargs", None) or {}
+    if ref is not None and kwargs:
+        return f"{name}={ref}({_format_kwargs(kwargs)})"
+    if ref is not None:
+        return f"{name}={ref}"
+    if kwargs:
+        return f"{name}({_format_kwargs(kwargs)})"
+    return name
+
+
 def _format_preset(entry: PresetSpec) -> str:
     """Format one catalog preset entry: its controllers, peers, layers, runtime and output overrides, and description."""
     parts: list[str] = []
     if entry.controllers:
-        parts.append(f"controllers: {', '.join(ctrl.name for ctrl in entry.controllers)}")
+        ctrls = [
+            f"{ctrl.name}({_format_kwargs(ctrl.kwargs)})" if ctrl.kwargs else ctrl.name for ctrl in entry.controllers
+        ]
+        parts.append(f"controllers: {', '.join(ctrls)}")
     if entry.peers:
-        parts.append(f"peers: {', '.join(sorted(entry.peers))}")
+        peers = [_format_preset_peer(name, val) for name, val in sorted(entry.peers.items())]
+        parts.append(f"peers: {', '.join(peers)}")
     if entry.layers:
         labels = [layer if isinstance(layer, str) else _asset_label(layer) for layer in entry.layers]
         parts.append(f"layers: {', '.join(labels)}")
     for field in ("device", "solver", "rtf", "max_steps", "seed", "dt", "clean", "exchange_timeout"):
         if field in entry.runtime.model_fields_set:
             parts.append(f"{field}: {getattr(entry.runtime, field)}")
-    if entry.output.log is True:
-        parts.append("log")
-    elif entry.output.view is True:
-        parts.append("view")
-    if entry.output.debug is True:
-        parts.append("debug")
+    for field in ("log", "view", "debug"):
+        if field in entry.output.model_fields_set:
+            val = getattr(entry.output, field)
+            parts.append(field if val is True else f"{field}=false")
     if entry.description:
         parts.append(entry.description)
     return "  ".join(parts) or "(empty)"
