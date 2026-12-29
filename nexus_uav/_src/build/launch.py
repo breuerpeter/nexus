@@ -399,13 +399,18 @@ def build_from_launch(
         normalized_preset_pins = {
             canonical_peer_name(peer_key, schema_peers): ref for peer_key, ref in resolved.preset_peer_pins.items()
         }
-        pins.check(
-            pin_layers,
-            known_peers,
-            preset_pins=normalized_preset_pins,
-            preset_origin_kind=resolved.preset_origin_kind,
-            preset_origin_name=resolved.preset_origin_name,
-        )
+        try:
+            pins.check(
+                pin_layers,
+                known_peers,
+                preset_pins=normalized_preset_pins,
+                preset_origin_kind=resolved.preset_origin_kind,
+                preset_origin_name=resolved.preset_origin_name,
+            )
+        except ValueError as exc:
+            if not isinstance(exc, CatalogValueError):
+                raise CatalogValueError(str(exc)) from exc
+            raise
         found: dict[str, tuple[list[type], Any]] = {}
         for peer_name, impls in classes_by_name.items():
             preset_pin = None
@@ -421,16 +426,19 @@ def build_from_launch(
                     resolved.preset_origin_kind,
                     resolved.preset_origin_name,
                 )
-            found[peer_name] = (
-                impls,
-                _resolve_peer_pin(
+            try:
+                resolved_pin = _resolve_peer_pin(
                     peer_name,
                     pin_layers,
                     peer_overrides,
                     preset_pin=preset_pin,
                     pin_sources_override=resolved.peer_pin_sources,
-                ),
-            )
+                )
+            except ValueError as exc:
+                if not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
+            found[peer_name] = (impls, resolved_pin)
         peer_pins: dict[str, Any] = {}
         peer_pins_by_cls: dict[type, Any] = {}
         for name, (impls, pin) in found.items():

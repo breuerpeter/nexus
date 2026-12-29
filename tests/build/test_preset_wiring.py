@@ -2413,6 +2413,7 @@ def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alia
     assert needed["app_container"] is needed["NexusAppContainerAPI"] is started[0]
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_preloaded_catalog_respects_in_memory_pin_mutations(tmp_path, monkeypatch):
     """In-memory edits to ``catalog.pins`` take effect when passing a loaded catalog without rereading YAML."""
     from nexus_uav._src.config import PinSpec, load_catalog, resolve
@@ -2544,3 +2545,28 @@ def test_deactivating_component_required_peer_via_active_false_fails_before_star
                 run_dir=tmp_path / f"r_{preset_name}",
             )
     assert built == []
+
+
+def test_sim_explicit_clean_none_overrides_preset_runtime_clean(tmp_path, monkeypatch):
+    """Passing ``Sim(..., clean=None)`` resolves ``$NEXUS_CLEAN`` explicitly and overrides preset ``runtime.clean``."""
+    from nexus_uav._src.config import resolve
+
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text("presets:\n  clean_on:\n    runtime: { clean: true }\n  clean_off:\n    runtime: { clean: false }\n")
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    sim_inherit = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="clean_on")
+    assert resolve(sim_inherit._launch, fetch=False).tested_config.runtime.clean is True
+
+    sim_none_unset = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="clean_on", clean=None)
+    assert "clean" in sim_none_unset._launch.runtime.model_fields_set
+    assert resolve(sim_none_unset._launch, fetch=False).tested_config.runtime.clean is False
+
+    monkeypatch.setenv("NEXUS_CLEAN", "0")
+    sim_none_zero = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="clean_on", clean=None)
+    assert resolve(sim_none_zero._launch, fetch=False).tested_config.runtime.clean is False
+
+    monkeypatch.setenv("NEXUS_CLEAN", "1")
+    sim_none_one = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="clean_off", clean=None)
+    assert resolve(sim_none_one._launch, fetch=False).tested_config.runtime.clean is True

@@ -229,8 +229,8 @@ class Sim:
             self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
         if exchange_timeout is not _UNSET:
             self._launch.runtime.exchange_timeout = exchange_timeout
-        if clean is not _UNSET and clean is not None:  # None keeps the launch's default, $NEXUS_CLEAN
-            self._launch.runtime.clean = clean
+        if clean is not _UNSET:
+            self._launch.runtime.clean = (os.environ.get("NEXUS_CLEAN") == "1") if clean is None else bool(clean)
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
         # builds no recording sink at all: no recording, no rerun import, max headless speed.
         eff_log = False if log is _UNSET else bool(log)

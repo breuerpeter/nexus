@@ -1109,3 +1109,66 @@ def test_scalar_layers_rejected_with_type_error_and_from_args_accepts_pathlike_l
     sim = Sim.from_args(ns)
     assert sim._launch.layer == str(cal.resolve())
     assert sim._launch.layers == []
+
+
+def test_resolve_fetch_false_returns_none_paths_when_any_requested_layer_is_remote(tmp_path):
+    """Offline ``resolve(..., fetch=False)`` returns ``None`` instead of an uncomposed base when a requested layer is remote."""
+    pytest.importorskip("pxr")
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = proj / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    scn = proj / "scene.usda"
+    scn.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cal = proj / "cal.usda"
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom int cal = 1\n}\n')
+
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  v:\n"
+        "    usd: { path: veh.usda }\n"
+        "scenes:\n"
+        "  s:\n"
+        "    usd: { path: scene.usda }\n"
+        "layers:\n"
+        "  cal:\n"
+        "    path: cal.usda\n"
+        "  hosted_payload:\n"
+        "    url: https://example.invalid/pod.usdz\n"
+        f"    sha256: {'a' * 64}\n"
+        "    mount: /veh/Mount\n"
+        "  hosted_sublayer:\n"
+        "    url: https://example.invalid/override.usda\n"
+        f"    sha256: {'b' * 64}\n"
+    )
+
+    # Local overlay + remote mounted payload: vehicle path is None offline, scene composes the local sublayer.
+    rl_payload = resolve(
+        LaunchConfig(vehicle="v", scene="s", catalog=str(cat), layers=["cal", "hosted_payload"]),
+        fetch=False,
+        cache_dir=tmp_path / "cache1",
+    )
+    assert len(rl_payload.tested_config.layers) == 2
+    assert rl_payload.vehicle_usd_path is None
+    assert rl_payload.scene_usd_path is not None
+
+    # Local overlay + remote ordinary sublayer: both vehicle and scene paths stay None offline.
+    rl_sub = resolve(
+        LaunchConfig(vehicle="v", scene="s", catalog=str(cat), layers=["cal", "hosted_sublayer"]),
+        fetch=False,
+        cache_dir=tmp_path / "cache2",
+    )
+    assert len(rl_sub.tested_config.layers) == 2
+    assert rl_sub.vehicle_usd_path is None
+    assert rl_sub.scene_usd_path is None
+
+    # Local-only overlay still composes both paths offline.
+    rl_local = resolve(
+        LaunchConfig(vehicle="v", scene="s", catalog=str(cat), layers=["cal"]),
+        fetch=False,
+        cache_dir=tmp_path / "cache3",
+    )
+    assert rl_local.vehicle_usd_path is not None
+    assert rl_local.scene_usd_path is not None

@@ -362,3 +362,64 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         msg = str(exc_info.value.code)
         assert msg.startswith("nexus: "), msg
         assert needle in msg, msg
+
+
+def test_cli_run_handles_plugin_pin_vs_plugin_preset_collision_without_traceback(monkeypatch, tmp_path):
+    """A plugin pin colliding with another plugin's preset ref exits cleanly with a ``nexus:`` message."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    veh = tmp_path / "vehicle.usda"
+    veh.write_text(PLAIN_USD)
+    fake_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_a",
+                pins={"px4_sitl": "acme/a@1111111111111111111111111111111111111111"},
+            ),
+            entry_name="plugin_a",
+            distribution="plugin-a",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_b",
+                presets={
+                    "b_preset": {
+                        "peers": {"px4_sitl": {"ref": "acme/b_preset@3333333333333333333333333333333333333333"}},
+                    }
+                },
+            ),
+            entry_name="plugin_b",
+            distribution="plugin-b",
+            module_dir=tmp_path,
+        ),
+    )
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: fake_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: fake_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: fake_plugins)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "b_preset",
+                "--device",
+                "cpu",
+            ]
+        )
+    msg = str(exc_info.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "plugin_a" in msg and "plugin_b" in msg, msg

@@ -2270,3 +2270,53 @@ def test_missing_bare_vehicle_ref_stays_isolated_from_scene_context(tmp_path, mo
     assert stage_hash(rl_cwd.vehicle_usd_path) == stage_hash(rl_a.vehicle_usd_path)
     cwd_stage = Usd.Stage.Open(str(rl_cwd.vehicle_usd_path), Usd.Stage.LoadAll)
     assert not cwd_stage.GetPrimAtPath("/veh/Part").HasAttribute("src")
+
+
+def test_pxr_ar_default_search_path_resolves_bare_refs_while_blocking_cwd(tmp_path, monkeypatch):
+    """``PXR_AR_DEFAULT_SEARCH_PATH`` resolves bare refs and hashes them while unrelated cwd files stay blocked."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.config import LaunchConfig, resolve
+
+    search_dir = tmp_path / "search_root"
+    cwd_dir = tmp_path / "cwd_dir"
+    veh_dir = tmp_path / "vehicles"
+    scene_dir = tmp_path / "scenes"
+    for d in (search_dir, cwd_dir, veh_dir, scene_dir):
+        d.mkdir()
+
+    search_shared = search_dir / "shared.usda"
+    search_shared.write_text('#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S"\n{\n    custom int src = 77\n}\n')
+    (cwd_dir / "shared.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S"\n{\n    custom int src = 99\n}\n'
+    )
+    (veh_dir / "root.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "Part" (\n        prepend references = @shared.usda@\n    ) {}\n'
+        "}\n"
+    )
+    (scene_dir / "world.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n  v:\n    usd: { path: vehicles/root.usda }\nscenes:\n  s:\n    usd: { path: scenes/world.usda }\n"
+    )
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("PXR_AR_DEFAULT_SEARCH_PATH", str(search_dir))
+    rl = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache_sp")
+    assert rl.vehicle_usd_path is not None
+    assert sha256_file(search_shared) in rl.tested_config.vehicle_usd.dependencies.values()
+
+    # Clear PXR_AR_DEFAULT_SEARCH_PATH: the materialized vehicle still resolves the search_root file, not cwd.
+    monkeypatch.delenv("PXR_AR_DEFAULT_SEARCH_PATH")
+    stage = Usd.Stage.Open(str(rl.vehicle_usd_path), Usd.Stage.LoadAll)
+    assert stage.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 77
+
+    # Without PXR_AR_DEFAULT_SEARCH_PATH, the colliding cwd/shared.usda stays excluded and uncomposed.
+    rl_no_sp = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache_nosp")
+    assert rl_no_sp.vehicle_usd_path is not None
+    assert not rl_no_sp.tested_config.vehicle_usd.dependencies
+    stage_no_sp = Usd.Stage.Open(str(rl_no_sp.vehicle_usd_path), Usd.Stage.LoadAll)
+    assert not stage_no_sp.GetPrimAtPath("/veh/Part").HasAttribute("src")

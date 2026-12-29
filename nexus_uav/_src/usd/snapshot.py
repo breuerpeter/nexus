@@ -229,6 +229,25 @@ def resolve_local_usd_asset_parts(
                         sp_cand = (Path(sp) / raw_outer).resolve()
                         if sp_cand.is_file():
                             return sp_cand, raw_inner
+            for sp in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep):
+                if not sp:
+                    continue
+                sp_cand = (Path(sp) / raw_outer).resolve()
+                if sp_cand.is_file():
+                    return sp_cand, raw_inner
+            # Fall back to configured Ar resolver default search paths (such as SetDefaultSearchPath) while
+            # blocking accidental resolution against an unrelated file in the current working directory.
+            cwd_cand = (Path.cwd() / raw_outer).resolve()
+            ar_resolved = str(resolver.Resolve(raw_ref))
+            if ar_resolved:
+                ar_outer, ar_inner = (
+                    Ar.SplitPackageRelativePathOuter(ar_resolved)
+                    if Ar.IsPackageRelativePath(ar_resolved)
+                    else (ar_resolved, "")
+                )
+                ar_path = Path(ar_outer).resolve()
+                if ar_path.is_file() and ar_path != cwd_cand:
+                    return ar_path, ar_inner or raw_inner
         return None
 
     anchored = resolver.CreateIdentifier(raw_ref, Ar.ResolvedPath(anchor)) if anchor else raw_ref

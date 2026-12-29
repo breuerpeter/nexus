@@ -315,25 +315,28 @@ def resolve(
 
     if veh_path is not None:
         all_vehicle_layers = [*override_layers, *vehicle_layers]
-        if all_vehicle_layers and (fetch or all(ref.local_path is not None for ref in all_vehicle_layers)):
-            stage_layers: list[StageLayer] = []
-            seen_sublayer_paths: set[pathlib.Path] = set()
-            for ref in all_vehicle_layers:
-                mat_path = _materialize_asset(ref, cache_dir)
-                if ref.mount is None:
-                    resolved_mat = mat_path.resolve()
-                    if resolved_mat in seen_sublayer_paths:
-                        continue
-                    seen_sublayer_paths.add(resolved_mat)
-                stage_layers.append(
-                    StageLayer(
-                        path=mat_path,
-                        sha256=ref.sha256,
-                        mount=ref.mount,
-                        prim=ref.prim,
+        if all_vehicle_layers:
+            if fetch or all(ref.local_path is not None for ref in all_vehicle_layers):
+                stage_layers: list[StageLayer] = []
+                seen_sublayer_paths: set[pathlib.Path] = set()
+                for ref in all_vehicle_layers:
+                    mat_path = _materialize_asset(ref, cache_dir)
+                    if ref.mount is None:
+                        resolved_mat = mat_path.resolve()
+                        if resolved_mat in seen_sublayer_paths:
+                            continue
+                        seen_sublayer_paths.add(resolved_mat)
+                    stage_layers.append(
+                        StageLayer(
+                            path=mat_path,
+                            sha256=ref.sha256,
+                            mount=ref.mount,
+                            prim=ref.prim,
+                        )
                     )
-                )
-            veh_path = stack_layers(stage_layers, pathlib.Path(veh_path), vehicle_usd.sha256, cache_dir)
+                veh_path = stack_layers(stage_layers, pathlib.Path(veh_path), vehicle_usd.sha256, cache_dir)
+            else:
+                veh_path = None
         elif fetch:
             veh_path = materialize_standalone_asset(pathlib.Path(veh_path), vehicle_usd.sha256, cache_dir)
 
@@ -347,23 +350,23 @@ def resolve(
 
     # Only sublayer overrides compose onto the scene; mounted payloads attach strictly to vehicle mount prims.
     scene_overrides = [ref for ref in override_layers if ref.mount is None]
-    if (
-        scene_overrides
-        and scn_path is not None
-        and (fetch or all(ref.local_path is not None for ref in scene_overrides))
-    ):
-        scene_stage_layers: list[StageLayer] = []
-        seen_scene_sublayers: set[pathlib.Path] = set()
-        for ref in scene_overrides:
-            mat_path = _materialize_asset(ref, cache_dir)
-            resolved_mat = mat_path.resolve()
-            if resolved_mat in seen_scene_sublayers:
-                continue
-            seen_scene_sublayers.add(resolved_mat)
-            scene_stage_layers.append(StageLayer(path=mat_path, sha256=ref.sha256))
-        scn_path = stack_layers(scene_stage_layers, pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
-    elif fetch and scn_path is not None:
-        scn_path = materialize_standalone_asset(pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
+    if scn_path is not None:
+        if scene_overrides:
+            if fetch or all(ref.local_path is not None for ref in scene_overrides):
+                scene_stage_layers: list[StageLayer] = []
+                seen_scene_sublayers: set[pathlib.Path] = set()
+                for ref in scene_overrides:
+                    mat_path = _materialize_asset(ref, cache_dir)
+                    resolved_mat = mat_path.resolve()
+                    if resolved_mat in seen_scene_sublayers:
+                        continue
+                    seen_scene_sublayers.add(resolved_mat)
+                    scene_stage_layers.append(StageLayer(path=mat_path, sha256=ref.sha256))
+                scn_path = stack_layers(scene_stage_layers, pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
+            else:
+                scn_path = None
+        elif fetch:
+            scn_path = materialize_standalone_asset(pathlib.Path(scn_path), scene.usd.sha256, cache_dir)
 
     single_layer: AssetRef | None = None
     if len(override_layers) == 1:
