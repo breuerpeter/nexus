@@ -1330,6 +1330,7 @@ def test_replay_rejects_preset_disabling_px4_sitl_and_preserves_explicit_max_ste
     assert seen["fly_kw"] == {"capped": False}
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypatch):
     """``replay()`` keeps ``NEXUS_PX4_SITL_REF`` as the recorded ``TestedConfig.peers['px4_sitl'].source``."""
     pytest.importorskip("newton")
@@ -1370,6 +1371,7 @@ def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypa
         veh_file,
         scene=sv.SCENE,
         device="cpu",
+        peers={"xrce_agent": None},
         registry=sv.components(NexusPx4SitlAPI=_PinAwarePx4Fake),
         run_dir=tmp_path / "run_env_pin",
     )
