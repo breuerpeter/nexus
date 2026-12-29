@@ -449,6 +449,10 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
         prim = stage.GetPrimAtPath(Sdf.Path(mount))
         if not prim or not prim.IsValid():
             raise ValueError(f"mount prim {mount!r} not found in vehicle stage for payload {payload_path.name!r}")
+        if not prim.IsDefined():
+            raise ValueError(
+                f"mount prim {mount!r} is undefined (over-only) in vehicle stage for payload {payload_path.name!r}"
+            )
         if not _is_prim_active_in_hierarchy(prim):
             raise ValueError(f"mount prim {mount!r} is inactive in vehicle stage for payload {payload_path.name!r}")
         if _is_instance_or_proxy(prim):
@@ -472,6 +476,11 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
                 f"mount prim {str(target)!r} (from {mount!r}) not found in vehicle stage "
                 f"for payload {payload_path.name!r}"
             )
+        if not prim.IsDefined():
+            raise ValueError(
+                f"mount prim {str(target)!r} (from {mount!r}) is undefined (over-only) in vehicle stage "
+                f"for payload {payload_path.name!r}"
+            )
         if not _is_prim_active_in_hierarchy(prim):
             raise ValueError(
                 f"mount prim {str(target)!r} (from {mount!r}) is inactive in vehicle stage "
@@ -485,7 +494,9 @@ def _resolve_mount_prim(stage: Any, mount: str, payload_path: Path):
         return prim.GetPath()
 
     root = default if (default and default.IsValid()) else stage.GetPseudoRoot()
-    matches = [p for p in Usd.PrimRange(root) if p.GetName() == mount and _is_prim_active_in_hierarchy(p)]
+    matches = [
+        p for p in Usd.PrimRange(root) if p.GetName() == mount and p.IsDefined() and _is_prim_active_in_hierarchy(p)
+    ]
     if not matches:
         proxy_matches = [
             p

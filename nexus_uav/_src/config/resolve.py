@@ -61,16 +61,39 @@ def _local_ref(path: pathlib.Path) -> AssetRef:
 
 
 def _resolve_launch_layer(spec: str, catalog: Catalog) -> LayerRef:
-    """Resolve one launch ``--layer`` value as either a named layer in the catalog or a local USD path.
+    """Resolve one launch ``--layer`` value as either a local USD path or a named layer in the catalog.
+
+    Path-like values (containing path separators, leading ``.``/``~``, or a USD extension) resolve strictly
+    against the local filesystem so catalog entries can never hijack explicit paths.
 
     Raises:
         FileNotFoundError: *spec* names a path with no file on disk.
         CatalogError: *spec* names no entry in ``catalog.layers`` and no existing local file.
     """
+    looks_like_path = (
+        spec.lower().endswith((".usd", ".usda", ".usdc", ".usdz"))
+        or "/" in spec
+        or "\\" in spec
+        or spec.startswith((".", "~"))
+    )
+    if looks_like_path:
+        local = pathlib.Path(spec).expanduser()
+        if not local.is_file():
+            raise FileNotFoundError(f"override layer not found: {local}")
+        resolved = local.resolve()
+        sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        ref = LayerRef(
+            url=resolved.as_uri(),
+            sha256=sha,
+            filename=resolved.name,
+            dependencies=local_usd_dependencies(resolved),
+        )
+        ref.local_path = resolved
+        return ref
+
     if spec in catalog.layers:
         return catalog.layers[spec].to_ref()
 
-    looks_like_path = spec.endswith((".usd", ".usda", ".usdc", ".usdz")) or "/" in spec or "\\" in spec
     local = pathlib.Path(spec).expanduser()
     if local.is_file():
         resolved = local.resolve()
@@ -83,8 +106,6 @@ def _resolve_launch_layer(spec: str, catalog: Catalog) -> LayerRef:
         )
         ref.local_path = resolved
         return ref
-    if looks_like_path:
-        raise FileNotFoundError(f"override layer not found: {local}")
     raise CatalogError(f"unknown layer {spec!r}; catalog layers: {list(catalog.layers)}")
 
 

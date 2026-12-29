@@ -1115,3 +1115,100 @@ def test_build_preflight_rejects_deferred_warmup_and_port_collisions_before_pass
         with pytest.raises(ValueError, match=match):
             launch_mod.build_from_launch(launch, components=reg, run_dir=tmp_path / app_cls.__name__)
     assert pass1_starts == []
+
+
+def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usdz_snapshots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``AppContainerPeer`` keeps local ``.usdz`` authoring dirs and falls back to cwd for cached ``.usdz`` archives."""
+    import zipfile
+
+    from nexus_uav._src.assets.resolver import StageLayer, sha256_file, stack_layers
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from nexus_uav._src.usd.reader import open_stage
+
+    def _write_usdz(dst: Path, image_ref: str) -> None:
+        with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "veh.usda",
+                '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+                'def Xform "vehicle"\n{\n'
+                '    def Scope "App" (\n'
+                '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+                "    )\n"
+                "    {\n"
+                f'        string nexus:image = "{image_ref}"\n'
+                "    }\n"
+                "}\n",
+            )
+
+    # 1. Local .usdz beside ./app/Dockerfile resolves relative to /proj even from another cwd, standalone and stacked.
+    proj = tmp_path / "proj"
+    local_app = proj / "app"
+    local_app.mkdir(parents=True)
+    (local_app / "Dockerfile").write_text("FROM scratch\n")
+    local_usdz = proj / "veh.usdz"
+    _write_usdz(local_usdz, "./app")
+
+    ov = tmp_path / "ov.usda"
+    ov.write_text('#usda 1.0\nover "vehicle"\n{\n    custom int flag = 1\n}\n')
+    cache = tmp_path / "run_cache"
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    standalone_stage = open_stage(local_usdz, cache_dir=cache)
+    ctx_standalone = BuildContext(
+        stage=standalone_stage,
+        prim_path="/vehicle/App",
+        run_instance=0,
+        run_dir=tmp_path / "run_local",
+        cache_dir=cache,
+        vehicle_file=str(local_usdz),
+    )
+    peer_standalone = AppContainerPeer.from_usd(ctx_standalone, {"image": "./app"})
+    assert peer_standalone._image_dir == local_app.resolve()
+
+    composed = stack_layers(
+        [StageLayer(path=ov, sha256=sha256_file(ov))],
+        local_usdz,
+        sha256_file(local_usdz),
+        cache_dir=cache,
+    )
+    stacked_stage = open_stage(composed, cache_dir=cache)
+    ctx_stacked = BuildContext(
+        stage=stacked_stage,
+        prim_path="/vehicle/App",
+        run_instance=0,
+        run_dir=tmp_path / "run_stacked",
+        cache_dir=cache,
+        vehicle_file=str(composed),
+    )
+    peer_stacked = AppContainerPeer.from_usd(ctx_stacked, {"image": "./app"})
+    assert peer_stacked._image_dir == local_app.resolve()
+
+    # 2. Catalog-cached .usdz inside asset cache resolves ./c_app relative to cwd, never the asset cache folder.
+    asset_cache = tmp_path / "asset_cache"
+    cached_dir = asset_cache / ("a" * 64)
+    cached_dir.mkdir(parents=True)
+    cached_usdz = cached_dir / "veh.usdz"
+    _write_usdz(cached_usdz, "./c_app")
+
+    cwd_dir = tmp_path / "work_cwd"
+    cwd_app = cwd_dir / "c_app"
+    cwd_app.mkdir(parents=True)
+    (cwd_app / "Dockerfile").write_text("FROM scratch\n")
+    monkeypatch.chdir(cwd_dir)
+
+    cached_stage = open_stage(cached_usdz, cache_dir=asset_cache)
+    ctx_cached = BuildContext(
+        stage=cached_stage,
+        prim_path="/vehicle/App",
+        run_instance=0,
+        run_dir=tmp_path / "run_cached",
+        cache_dir=asset_cache,
+        vehicle_file=str(cached_usdz),
+    )
+    peer_cached = AppContainerPeer.from_usd(ctx_cached, {"image": "./c_app"})
+    assert peer_cached._image_dir == cwd_app.resolve()

@@ -192,9 +192,14 @@ class Sim:
         if layer is not None and layers:
             raise ValueError("Sim(layer=, layers=): pass `layer` or `layers`, not both")
         if layer is not None:
-            self._launch.layer = os.fspath(layer)
+            self._launch.layer = (
+                os.path.abspath(os.path.expanduser(os.fspath(layer))) if isinstance(layer, os.PathLike) else layer
+            )
         elif layers is not None:
-            self._launch.layers = [os.fspath(item) for item in layers]
+            self._launch.layers = [
+                os.path.abspath(os.path.expanduser(os.fspath(item))) if isinstance(item, os.PathLike) else item
+                for item in layers
+            ]
         if preset is not None:
             self._launch.set_preset(preset)
         if peers is not None:

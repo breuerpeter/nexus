@@ -984,3 +984,47 @@ def test_resolve_deduplicates_identical_ordinary_sublayers_keeping_strongest_occ
     # Launch/preset occurrence of 'cal' stays strongest over 'strong_veh', so probe resolves to 10.
     stage = Usd.Stage.Open(resolved.vehicle_usd_path)
     assert stage.GetAttributeAtPath("/veh/body.probe").Get() == 10
+
+
+def test_explicit_path_layer_is_never_hijacked_by_catalog_layer_of_same_name(tmp_path, monkeypatch):
+    """Explicit ``Path`` layers and path-like strings resolve local files even when a named layer shares the basename."""
+    from pathlib import Path
+
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat_layer = proj / "catalog_layer.usda"
+    cat_layer.write_text(_probe_layer(1))
+    local_layer = proj / "local_name"
+    local_layer.write_text(_probe_layer(2))
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  local_name:\n    usd: { path: catalog_layer.usda }\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    local_sha = hashlib.sha256(local_layer.read_bytes()).hexdigest()
+    cat_sha = hashlib.sha256(cat_layer.read_bytes()).hexdigest()
+    assert local_sha != cat_sha
+
+    sim_plural_path = Sim("v", scene="s", layers=[Path("local_name")], catalog=str(cat_path))
+    rl_plural = resolve(sim_plural_path._launch, fetch=False)
+    assert rl_plural.tested_config.layers[0].sha256 == local_sha
+
+    sim_singular_path = Sim("v", scene="s", layer=Path("local_name"), catalog=str(cat_path))
+    rl_singular = resolve(sim_singular_path._launch, fetch=False)
+    assert rl_singular.tested_config.layers[0].sha256 == local_sha
+
+    rl_dot_slash = resolve(
+        LaunchConfig(vehicle="v", scene="s", layer="./local_name", catalog=str(cat_path)), fetch=False
+    )
+    assert rl_dot_slash.tested_config.layers[0].sha256 == local_sha
+
+    sim_catalog_name = Sim("v", scene="s", layer="local_name", catalog=str(cat_path))
+    rl_catalog = resolve(sim_catalog_name._launch, fetch=False)
+    assert rl_catalog.tested_config.layers[0].sha256 == cat_sha

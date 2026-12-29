@@ -1633,3 +1633,71 @@ def test_stack_layers_rejects_instance_and_instance_proxy_mount_targets(tmp_path
     for mount in ("/veh/body", "/veh/body/Mount", "body/Mount", "body", "Mount"):
         with pytest.raises(ValueError, match="instance"):
             stack_layers([StageLayer(path=pod, sha256=pod_sha, mount=mount)], veh, veh_sha, cache_dir=cache)
+
+
+def test_long_stem_usdz_snapshot_is_idempotent_bounded_and_stays_in_cache_dir(tmp_path, monkeypatch):
+    """Long-stem ``.usdz`` snapshots use bounded ``<sha256>.usdz`` names, avoid recopying, and stay inside ``cache_dir``."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+    from nexus_uav._src.usd.reader import open_stage
+
+    forbidden_default = tmp_path / "forbidden_default_cache"
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(forbidden_default))
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    long_pod = tmp_path / f"{'p' * 130}.usdz"
+    with zipfile.ZipFile(long_pod, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(
+            "pod.usda", '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int v = 5\n}\n'
+        )
+
+    pod_sha = sha256_file(long_pod)
+    cache = tmp_path / "run_cache"
+    composed = stack_layers(
+        [StageLayer(path=long_pod, sha256=pod_sha, mount="Mount")],
+        veh,
+        sha256_file(veh),
+        cache_dir=cache,
+    )
+    stage_with_cache = open_stage(composed, cache_dir=cache)
+    stage_no_cache = open_stage(composed)
+    assert stage_with_cache.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("v").Get() == 5
+    assert stage_no_cache.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("v").Get() == 5
+
+    snap_files = list((cache / "usdz_snapshots").glob("*.usdz"))
+    assert [f.name for f in snap_files] == [f"{pod_sha}.usdz"]
+    assert len(snap_files[0].name) == 69
+    assert not forbidden_default.exists()
+
+
+def test_stack_layers_rejects_undefined_over_only_mount_targets(tmp_path):
+    """Absolute and relative mount paths reject undefined ``over``-only mount prims."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "quad"\n)\ndef Xform "quad"\n{\n    def Xform "body" {}\n}\n')
+    cal = tmp_path / "cal.usda"
+    cal.write_text('#usda 1.0\nover "quad"\n{\n    over "body"\n    {\n        over "Mount" {}\n    }\n}\n')
+    pod = tmp_path / "pod.usda"
+    pod.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" {}\n')
+    veh_sha = sha256_file(veh)
+    cal_sha = sha256_file(cal)
+    pod_sha = sha256_file(pod)
+    cache = tmp_path / "cache"
+
+    for mount in ("body/Mount", "/quad/body/Mount"):
+        with pytest.raises(ValueError, match="undefined"):
+            stack_layers(
+                [
+                    StageLayer(path=pod, sha256=pod_sha, mount=mount),
+                    StageLayer(path=cal, sha256=cal_sha),
+                ],
+                veh,
+                veh_sha,
+                cache_dir=cache,
+            )

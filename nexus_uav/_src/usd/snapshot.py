@@ -14,6 +14,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,10 @@ from typing import Any
 SOURCE_PATH_KEY = "_nexusSourcePath"
 # Local file extensions that Sdf.Layer.OpenAsAnonymous clones cleanly.
 USD_LAYER_EXTENSIONS = frozenset({".usd", ".usda", ".usdc"})
+
+_USDZ_LOCK = threading.Lock()
+# Maps each content-addressed .usdz snapshot path back to its original non-snapshot source path.
+_USDZ_SNAPSHOT_SOURCES: dict[str, str] = {}
 
 _LIST_OP_FIELDS = (
     "explicitItems",
@@ -55,17 +60,42 @@ def _usdz_snapshot_dir(cache_dir: str | Path | None = None) -> Path:
     return base / "usdz_snapshots"
 
 
+def _unmap_usdz_snapshot(raw_path: str) -> str:
+    """Resolve a ``.usdz`` snapshot path (including ``archive.usdz[member]``) back to its original source path."""
+    if not raw_path:
+        return ""
+    outer, sep, rest = raw_path.partition("[")
+    key = str(Path(outer).resolve()) if Path(outer).exists() else outer
+    with _USDZ_LOCK:
+        mapped = _USDZ_SNAPSHOT_SOURCES.get(key) or _USDZ_SNAPSHOT_SOURCES.get(outer)
+    if mapped is None:
+        return raw_path
+    return f"{mapped}{sep}{rest}" if sep else mapped
+
+
 def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> Path:
-    """Return an immutable content-addressed copy of local ``.usdz`` archive *path* keyed by its on-disk sha256.
+    """Return an immutable content-addressed copy of local ``.usdz`` archive *path* named ``<sha256>.usdz``.
 
     Two different on-disk versions of the same local ``.usdz`` path receive distinct snapshot paths, so
     OpenUSD's global ``Sdf.Layer`` cache never serves stale bytes to a new build or mutates an open stage.
+    Re-snapshotting a verified snapshot reuses it idempotently without growing the filename or copying
+    outside *cache_dir*.
     """
     resolved = Path(path).resolve()
     digest = _sha256_file(resolved)
+    if cache_dir is None and resolved.parent.name == "usdz_snapshots" and resolved.name == f"{digest}.usdz":
+        return resolved
     snap_dir = _usdz_snapshot_dir(cache_dir)
-    dst = snap_dir / f"{digest}-{resolved.stem}.usdz"
-    if resolved == dst or (dst.is_file() and _sha256_file(dst) == digest):
+    dst = snap_dir / f"{digest}.usdz"
+    with _USDZ_LOCK:
+        orig = _USDZ_SNAPSHOT_SOURCES.get(str(resolved), str(resolved))
+    if resolved == dst:
+        with _USDZ_LOCK:
+            _USDZ_SNAPSHOT_SOURCES.setdefault(str(dst), orig)
+        return dst
+    if dst.is_file() and _sha256_file(dst) == digest:
+        with _USDZ_LOCK:
+            _USDZ_SNAPSHOT_SOURCES[str(dst)] = orig
         return dst
     snap_dir.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -84,20 +114,22 @@ def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> P
     finally:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+    with _USDZ_LOCK:
+        _USDZ_SNAPSHOT_SOURCES[str(dst)] = orig
     return dst
 
 
 def layer_real_path(layer: Any) -> str:
-    """Return the original host path backing *layer*, preferring the stamped source path over cache copies."""
+    """Return the original host path backing *layer*, preferring the stamped or unmapped source path."""
     if layer is None:
         return ""
     custom = getattr(layer, "customLayerData", None)
     if isinstance(custom, dict):
         stamped = custom.get(SOURCE_PATH_KEY)
         if isinstance(stamped, str) and stamped:
-            return stamped
+            return _unmap_usdz_snapshot(stamped)
     real = getattr(layer, "realPath", "")
-    return str(real) if real else ""
+    return _unmap_usdz_snapshot(str(real)) if real else ""
 
 
 def _resolve_local_asset_ref(base_dir: Path, raw_ref: str) -> Path | None:

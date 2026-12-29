@@ -212,8 +212,11 @@ def build_from_launch(
     _thread_scene(cfg, resolved)
     label = resolved.tested_config.vehicle or "vehicle"
     registry = components if components is not None else Registry()
+    resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
+    if cache_dir is not None:
+        cfg.setdefault("cache_dir", str(resolved_cache))
     usd = resolved.vehicle_usd_path
-    stage = open_stage(usd)
+    stage = open_stage(usd, cache_dir=resolved_cache)
     stage_data = read_stage(stage)
     vehicle_usd.stage = stage
     vehicle_usd.stage_data = stage_data
@@ -426,7 +429,6 @@ def build_from_launch(
         # elsewhere dials instance 0's.
         claim = instance.claim_instance(probes) if probes else None
         run_instance = claim.instance if claim is not None else 0
-        resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
         effective_device = _effective_device(cfg)
         if resolved.tested_config.runtime.device != effective_device:
             resolved.tested_config.runtime = resolved.tested_config.runtime.model_copy(
@@ -455,9 +457,23 @@ def build_from_launch(
         try:
             # Every serial link exists before any peer starts, so each end's path is a device when its peer opens it.
             links, ends = _serial_links(declared, read_serial_lines(stage_data))
-            connections = {
-                prim: inputs for prim, inputs in read_connections(stage_data).items() if prim not in disabled_prims
-            }
+            disabled_set = set(disabled_names)
+            disabled_schemas_by_prim: dict[str, set[str]] = {}
+            for spec in all_declared:
+                if spec.cls.name in disabled_set:
+                    disabled_schemas_by_prim.setdefault(spec.prim, set()).add(spec.schema)
+            for (prim, schema), name in skipped_prims.items():
+                if name in disabled_set:
+                    disabled_schemas_by_prim.setdefault(prim, set()).add(schema)
+            active_schemas_by_prim: dict[str, set[str]] = {}
+            for spec in (*specs, *declared):
+                active_schemas_by_prim.setdefault(spec.prim, set()).add(spec.schema)
+            connections = _filter_active_connections(
+                read_connections(stage_data),
+                disabled_prims=disabled_prims,
+                disabled_schemas_by_prim=disabled_schemas_by_prim,
+                active_schemas_by_prim=active_schemas_by_prim,
+            )
             # The build makes each peer before any starts, so a peer that fails its own check fails the run first.
             made = [
                 _make_peer(
@@ -770,6 +786,54 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
     sensors = build_sensors(specs, build_ctx=ctx, seedtree=SeedTree(cfg.get("seed", 42)))
     needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data)
     return sensors, needed, started
+
+
+def _schema_input_signals(schema_name: str, schema_reg: Any) -> set[str]:
+    """Return the signal names declared as ``nexus:inputs:<signal>`` relationships by *schema_name*."""
+    defn = schema_reg.FindAppliedAPIPrimDefinition(schema_name)
+    if defn is None:
+        return set()
+    return {
+        name.removeprefix("nexus:inputs:")
+        for name in defn.GetPropertyNames()
+        if name.startswith("nexus:inputs:") and defn.GetRelationshipDefinition(name) is not None
+    }
+
+
+def _filter_active_connections(
+    raw_connections: Mapping[str, dict[str, list[str]]],
+    *,
+    disabled_prims: set[str],
+    disabled_schemas_by_prim: Mapping[str, set[str]],
+    active_schemas_by_prim: Mapping[str, set[str]],
+) -> dict[str, dict[str, list[str]]]:
+    """Drop connections owned strictly by turned-off peer schemas, including on Scopes shared with active peers."""
+    if not raw_connections:
+        return {}
+    schema_reg = None
+    filtered: dict[str, dict[str, list[str]]] = {}
+    for prim, inputs in raw_connections.items():
+        if prim in disabled_prims:
+            continue
+        disabled_schemas = disabled_schemas_by_prim.get(prim)
+        if not disabled_schemas:
+            filtered[prim] = inputs
+            continue
+        if schema_reg is None:
+            from pxr import Usd
+
+            schema_reg = Usd.SchemaRegistry()
+        disabled_signals: set[str] = set()
+        for schema in disabled_schemas:
+            disabled_signals.update(_schema_input_signals(schema, schema_reg))
+        active_signals: set[str] = set()
+        for schema in active_schemas_by_prim.get(prim, ()):
+            active_signals.update(_schema_input_signals(schema, schema_reg))
+        dropped = disabled_signals - active_signals
+        kept = {sig: targets for sig, targets in inputs.items() if sig not in dropped}
+        if kept:
+            filtered[prim] = kept
+    return filtered
 
 
 def _apply_peer_overrides(

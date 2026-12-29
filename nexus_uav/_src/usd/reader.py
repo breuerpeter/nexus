@@ -144,14 +144,14 @@ class StageData:
     serial_targets: dict[str, dict[str, list[str]]]
 
 
-def open_stage(source: str | Path | StageData | Any):
+def open_stage(source: str | Path | StageData | Any, *, cache_dir: str | Path | None = None):
     """Return an open ``pxr.Usd.Stage`` for ``source``, opening paths from isolated disk snapshots with ``LoadAll``."""
     if isinstance(source, StageData):
         return source.stage
     if isinstance(source, str | Path):
         from .snapshot import open_isolated_stage
 
-        return open_isolated_stage(source)
+        return open_isolated_stage(source, cache_dir=cache_dir)
     return source
 
 

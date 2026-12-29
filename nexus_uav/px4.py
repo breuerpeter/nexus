@@ -243,9 +243,14 @@ def replay(
         raise ValueError("replay: pass `layer` or `layers`, not both")
     caller_layers: list[str] = []
     if under is not None:
-        caller_layers = [os.fspath(under)]
+        caller_layers = [
+            os.path.abspath(os.path.expanduser(os.fspath(under))) if isinstance(under, os.PathLike) else under
+        ]
     elif under_layers is not None:
-        caller_layers = [os.fspath(item) for item in under_layers]
+        caller_layers = [
+            os.path.abspath(os.path.expanduser(os.fspath(item))) if isinstance(item, os.PathLike) else item
+            for item in under_layers
+        ]
     if caller_layers:
         launch.layers = caller_layers
     if preset_name is not None:

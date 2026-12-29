@@ -1837,3 +1837,69 @@ def test_preset_peer_kwargs_apply_to_all_matching_declarations_regardless_of_ord
         {"RadioA": 9101, "RadioB": 9555},
         {"RadioA": 9101, "RadioB": 9555},
     ]
+
+
+def test_disabling_one_peer_on_shared_scope_drops_only_its_inputs_and_never_calls_take_on_sibling(
+    tmp_path, monkeypatch
+):
+    """Turning off one peer on a shared Scope drops its ``nexus:inputs:*`` signals instead of routing them to its sibling."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    seen_inputs: list[dict] = []
+
+    class _XrceNoTake(Peer):
+        name = "xrce_agent"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_inputs.append(dict(ctx.inputs))
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _LidarProducer(Component):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def __init__(self) -> None:
+            self.out = Signal("lidar", object, record=False)
+
+        def stages(self):
+            return [Stage("lidar_scan", "host", lambda tick: setattr(self.out, "value", "scan"), writes=(self.out,))]
+
+    lidar_prim = '    def OmniLidar "Lidar" (\n        prepend apiSchemas = ["NexusLidarAPI"]\n    )\n    {\n    }\n'
+    shared_scope = (
+        '    def Scope "Peers" (\n'
+        '        prepend apiSchemas = ["NexusOusterUdpAPI", "NexusXrceAgentAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        rel nexus:inputs:lidar = </vehicle/body/Lidar>\n"
+        "    }\n"
+    )
+    veh_dir = tmp_path / "veh"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, lidar_prim, root=shared_scope, px4=False)
+    reg = sv.components(NexusLidarAPI=_LidarProducer, NexusXrceAgentAPI=_XrceNoTake)
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        peers={"ouster_udp": None},
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_shared_disable_inputs",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert seen_inputs == [{}]

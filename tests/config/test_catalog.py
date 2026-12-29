@@ -750,3 +750,19 @@ def test_plugin_preset_spec_instances_are_deep_copied_per_load():
     assert shared_preset.layers[0].auth is None
     assert dict_preset["controllers"][0]["kwargs"]["gains"]["kp"] == 1.0
     assert dict_preset["peers"]["px4_sitl"]["kwargs"]["nested"]["mode"] == "a"
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["layers/calibration.usda", "cal.usda", "./local", "~cal", "a\\b", "nested.USDZ"],
+)
+def test_catalog_rejects_path_like_layer_keys(tmp_path, bad_name):
+    """Catalog ``layers:`` rejects path separators, leading ``.``/``~``, and USD extensions in layer names."""
+    from pydantic import ValidationError
+
+    layer_file = tmp_path / "ok.usda"
+    layer_file.write_text("#usda 1.0\n")
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(f"layers:\n  {bad_name!r}:\n    usd: {{ path: ok.usda }}\n")
+    with pytest.raises(ValidationError, match="bare identifier"):
+        Catalog.from_yaml(cat)

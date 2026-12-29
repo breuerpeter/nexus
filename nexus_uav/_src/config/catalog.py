@@ -492,6 +492,26 @@ class Catalog(_Base):
         """Precedence tier (``bundled``, ``plugin``, or ``project``) that supplied each ``(kind, name)`` entry."""
         return dict(self._origin_kinds)
 
+    @field_validator("layers")
+    @classmethod
+    def _check_layer_names(cls, value: dict[str, LayerSpec]) -> dict[str, LayerSpec]:
+        """Reject path-like layer keys in ``layers:`` so named entries never shadow explicit local paths."""
+        for name in value:
+            if (
+                not name
+                or name != name.strip()
+                or "\n" in name
+                or "\r" in name
+                or "/" in name
+                or "\\" in name
+                or name.startswith((".", "~"))
+                or name.lower().endswith((".usd", ".usda", ".usdc", ".usdz"))
+            ):
+                raise ValueError(
+                    f"layer name {name!r} in `layers:` must be a bare identifier without path separators or USD extensions"
+                )
+        return value
+
     @model_validator(mode="before")
     @classmethod
     def _expand_refs(cls, data: Any, info: ValidationInfo) -> Any:
