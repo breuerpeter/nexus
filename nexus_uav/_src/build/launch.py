@@ -1130,17 +1130,16 @@ def _check_preset_disabled_peers(
 
 
 def _deactivated_peer_schemas(stage: Any, schema_peers: Mapping[str, tuple[str, str]]) -> set[str]:
-    """Return peer API schema names on defined prims explicitly deactivated via ``active = false``."""
-    from pxr import Sdf, Usd
+    """Return peer API schema names on defined prims explicitly deactivated via ``active = false``.
 
-    def _collect_children(spec: Any, prefix: str, out: dict[str, list[Any]]) -> None:
-        for child in spec.nameChildren:
-            if child.specifier == Sdf.SpecifierClass:
-                continue
-            rel = f"{prefix}/{child.name}" if prefix else child.name
-            out.setdefault(rel, []).append(child)
-            _collect_children(child, rel, out)
+    When any defined non-abstract prim is inactive, reactivates it on an isolated anonymous probe
+    stage layered over ``stage``'s root layer (preserving its ``Ar.ResolverContext``) so OpenUSD
+    composes referenced, payloaded, variant, and nested descendants beneath inactive ancestors
+    without mutating ``stage``.
+    """
+    from pxr import Ar, Sdf, Usd
 
+    inactive_roots: list[Any] = []
     deactivated: set[str] = set()
     for prim in stage.Traverse(Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)):
         if prim.IsActive() or prim.IsAbstract() or not prim.IsDefined():
@@ -1148,22 +1147,58 @@ def _deactivated_peer_schemas(stage: Any, schema_peers: Mapping[str, tuple[str, 
         for schema in prim.GetAppliedSchemas():
             if schema in schema_peers:
                 deactivated.add(schema)
-        # An inactive ancestor stops OpenUSD from composing children; inspect its stacked PrimSpecs for
-        # defined descendant Scopes that carried a peer schema before their ancestor turned inactive.
-        descendants: dict[str, list[Any]] = {}
-        for prim_spec in prim.GetPrimStack():
-            _collect_children(prim_spec, "", descendants)
-        for specs_at_path in descendants.values():
-            if not any(s.specifier == Sdf.SpecifierDef for s in specs_at_path):
+        if not prim.IsInstanceProxy():
+            inactive_roots.append(prim.GetPath())
+    if not inactive_roots:
+        return deactivated
+
+    probe_layer = Sdf.Layer.CreateAnonymous(".usda")
+    session_layer = stage.GetSessionLayer()
+    if session_layer is not None and not session_layer.empty:
+        probe_layer.subLayerPaths.append(session_layer.identifier)
+    probe_layer.subLayerPaths.append(stage.GetRootLayer().identifier)
+
+    def _activate(prim_path: Any) -> None:
+        spec = Sdf.CreatePrimInLayer(probe_layer, prim_path)
+        spec.specifier = Sdf.SpecifierOver
+        spec.active = True
+
+    reactivated: set[Any] = set()
+    for path in inactive_roots:
+        if not path.IsAbsoluteRootPath():
+            _activate(path)
+            reactivated.add(path)
+
+    resolver_ctx = stage.GetPathResolverContext()
+    with Ar.ResolverContextBinder(resolver_ctx):
+        probe_stage = Usd.Stage.Open(probe_layer, resolver_ctx, Usd.Stage.LoadAll)
+        while True:
+            newly_found: list[Any] = []
+            for root_path in inactive_roots:
+                probe_root = probe_stage.GetPrimAtPath(root_path)
+                if not probe_root or not probe_root.IsValid():
+                    continue
+                for desc in Usd.PrimRange(probe_root, Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)):
+                    if not desc.IsActive() and not desc.IsAbstract() and desc.IsDefined():
+                        dpath = desc.GetPath()
+                        if dpath not in reactivated and not desc.IsInstanceProxy():
+                            newly_found.append(dpath)
+            if not newly_found:
+                break
+            for dpath in newly_found:
+                _activate(dpath)
+                reactivated.add(dpath)
+
+        for root_path in inactive_roots:
+            probe_root = probe_stage.GetPrimAtPath(root_path)
+            if not probe_root or not probe_root.IsValid():
                 continue
-            applied: list[str] = []
-            for spec in reversed(specs_at_path):
-                op = spec.GetInfo("apiSchemas")
-                if op:
-                    applied = list(op.ApplyOperations(applied))
-            for schema in applied:
-                if schema in schema_peers:
-                    deactivated.add(schema)
+            for desc in Usd.PrimRange(probe_root, Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)):
+                if desc.IsAbstract() or not desc.IsDefined():
+                    continue
+                for schema in desc.GetAppliedSchemas():
+                    if schema in schema_peers:
+                        deactivated.add(schema)
     return deactivated
 
 

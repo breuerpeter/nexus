@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
-from typing import Literal
+from typing import Any, Literal
 
 from nexus_uav._src.assets.resolver import (
     StageLayer,
@@ -27,6 +27,7 @@ from .catalog import (
     CatalogError,
     CatalogSource,
     NoMatchError,
+    PinSpec,
     PresetPeer,
     PresetSpec,
     Scene,
@@ -168,6 +169,59 @@ def _merge_preset(
     return effective_runtime, effective_output, launch_peers, preset_peer_pins, preset_layers
 
 
+def _pin_dump(spec: Any) -> dict[str, Any]:
+    """Serialize a live ``catalog.pins`` entry to a plain dict for pin source snapshots."""
+    return spec.model_dump() if isinstance(spec, PinSpec) else PinSpec.model_validate(spec).model_dump()
+
+
+def _reconcile_pin_sources(catalog: Catalog) -> list[CatalogSource]:
+    """Reconcile snapshotted ``catalog.sources`` pins with any in-memory ``catalog.pins`` edits without reading disk."""
+    live_pins = catalog.pins
+    winning_raw: dict[str, tuple[int, dict[str, Any], str]] = {}
+    for idx, src in enumerate(catalog.sources):
+        if src.kind == "bundled" or src.loaded_pins is None:
+            continue
+        for peer_name, (raw_val, label) in src.loaded_pins.items():
+            prev = winning_raw.get(peer_name)
+            if prev is None or src.kind == "project" or catalog.sources[prev[0]].kind != "project":
+                winning_raw[peer_name] = (idx, raw_val, label)
+
+    in_memory_overrides: dict[str, tuple[dict[str, Any], str]] = {}
+    mutated_keys: set[str] = set()
+    for peer_name, spec in live_pins.items():
+        live_dump = _pin_dump(spec)
+        win = winning_raw.get(peer_name)
+        if win is None:
+            in_memory_overrides[peer_name] = (live_dump, catalog.pin_sources.get(peer_name, "catalog"))
+        elif win[1] != live_dump:
+            mutated_keys.add(peer_name)
+            in_memory_overrides[peer_name] = (live_dump, catalog.pin_sources.get(peer_name, win[2]))
+
+    reconciled: list[CatalogSource] = []
+    for src in catalog.sources:
+        if src.loaded_pins is None:
+            reconciled.append(src)
+            continue
+        kept = {
+            k: v
+            for k, v in src.loaded_pins.items()
+            if k in live_pins and not (src.kind == "project" and k in mutated_keys)
+        }
+        reconciled.append(
+            src.model_copy()
+            .with_runtime(
+                auth=src.auth,
+                presets=src.presets,
+                pins=src.pins,
+                module_dir=src.module_dir,
+            )
+            .with_loaded_pins(kept)
+        )
+    if in_memory_overrides:
+        reconciled.append(CatalogSource(kind="project", name="catalog").with_loaded_pins(in_memory_overrides))
+    return reconciled
+
+
 def resolve(
     launch: LaunchConfig,
     catalog: Catalog | None = None,
@@ -189,12 +243,12 @@ def resolve(
         logger.info(f"catalogs: {', '.join(labels)}")
         pin_sources = list(catalog.sources) if catalog.sources else list(sources)
     elif catalog.sources:
-        pin_sources = list(catalog.sources)
+        pin_sources = _reconcile_pin_sources(catalog)
     elif catalog.pins:
         pin_sources = [
             CatalogSource(kind="project", name="catalog").with_loaded_pins(
                 {
-                    name: (spec.model_dump(), catalog.pin_sources.get(name, "catalog"))
+                    name: (_pin_dump(spec), catalog.pin_sources.get(name, "catalog"))
                     for name, spec in catalog.pins.items()
                 }
             )

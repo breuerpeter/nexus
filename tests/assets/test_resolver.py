@@ -2120,3 +2120,73 @@ def test_materialize_preserves_rewritten_usd_dependencies_reached_through_asset_
         assert target
         child_stage = Usd.Stage.Open(target, Usd.Stage.LoadAll)
         assert child_stage.GetPrimAtPath("/Cfg/Part").GetAttribute("mesh_tag").Get() == 42
+
+
+def test_open_isolated_stage_retains_unselected_variant_and_unloaded_payload_layers_until_stage_gc(tmp_path):
+    """``open_isolated_stage`` keeps unselected variant and unloaded payload clones alive until the stage frees them."""
+    pytest.importorskip("pxr")
+    import gc
+
+    from pxr import Sdf, Usd
+
+    from nexus_uav._src.usd.snapshot import open_isolated_stage
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    var_a = proj / "var_a.usda"
+    var_a.write_text('#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    custom int mode_id = 1\n}\n')
+    var_b = proj / "var_b.usda"
+    var_b.write_text('#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    custom int mode_id = 2\n}\n')
+    extra_pl = proj / "extra_payload.usda"
+    extra_pl.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Extra"\n)\ndef Xform "Extra"\n{\n    custom int extra_id = 99\n}\n'
+    )
+    veh = proj / "veh.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh" (\n'
+        "    variants = {\n"
+        '        string mode = "A"\n'
+        "    }\n"
+        '    prepend variantSets = "mode"\n'
+        ")\n"
+        "{\n"
+        '    def Xform "Deferred" (\n'
+        "        prepend payload = @./extra_payload.usda@\n"
+        "    ) {}\n"
+        '    variantSet "mode" = {\n'
+        '        "A" (\n'
+        "            prepend references = @./var_a.usda@\n"
+        "        ) {}\n"
+        '        "B" (\n'
+        "            prepend references = @./var_b.usda@\n"
+        "        ) {}\n"
+        "    }\n"
+        "}\n"
+    )
+
+    stage = open_isolated_stage(veh, load_set=Usd.Stage.LoadNone, cache_dir=tmp_path / "cache")
+    root_layer = stage.GetRootLayer()
+    veh_spec = root_layer.GetPrimAtPath("/veh")
+    var_b_id = veh_spec.variantSets["mode"].variants["B"].primSpec.referenceList.prependedItems[0].assetPath
+    extra_id = veh_spec.nameChildren["Deferred"].payloadList.prependedItems[0].assetPath
+    assert var_b_id.startswith("anon:")
+    assert extra_id.startswith("anon:")
+
+    # Release local references to prim specs and force GC, then mutate disk files to prove snapshots stay isolated.
+    del veh_spec, root_layer
+    gc.collect()
+    var_b.write_text('#usda 1.0\n(\n    defaultPrim = "Opt"\n)\ndef Xform "Opt"\n{\n    custom int mode_id = 999\n}\n')
+
+    # Switch to the unselected variant "B" and load the deferred payload on the returned stage.
+    assert stage.GetPrimAtPath("/veh").GetAttribute("mode_id").Get() == 1
+    stage.GetPrimAtPath("/veh").GetVariantSet("mode").SetVariantSelection("B")
+    assert stage.GetPrimAtPath("/veh").GetAttribute("mode_id").Get() == 2
+    stage.Load()
+    assert stage.GetPrimAtPath("/veh/Deferred").GetAttribute("extra_id").Get() == 99
+
+    # Once the stage drops, its retained anonymous layers free cleanly with no leak.
+    del stage
+    gc.collect()
+    assert Sdf.Layer.Find(var_b_id) is None
+    assert Sdf.Layer.Find(extra_id) is None

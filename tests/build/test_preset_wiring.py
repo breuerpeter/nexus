@@ -2314,6 +2314,51 @@ def test_preset_peer_respects_usd_active_false_override(tmp_path, monkeypatch):
     assert px4_started == []
     assert seen_instances == [0, 0]
 
+    # 3) Ancestor active = false hiding a referenced Rack file that introduces NexusPx4SitlAPI.
+    dir_ref = tmp_path / "referenced_ancestor"
+    dir_ref.mkdir()
+    rack_usda = dir_ref / "rack.usda"
+    rack_usda.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Rack"\n)\n'
+        'def Xform "Rack"\n{\n'
+        '    def Scope "Px4Sitl" (\n'
+        '        prepend apiSchemas = ["NexusPx4SitlAPI"]\n'
+        "    )\n"
+        "    {\n"
+        '        string nexus:airframe = "astro_max"\n'
+        "    }\n"
+        "}\n"
+    )
+    referenced_group = (
+        '    def Xform "Autopilot"\n'
+        "    {\n"
+        '        def Xform "Rack" (\n'
+        f"            prepend references = @{rack_usda}@\n"
+        "        ) {}\n"
+        "    }\n"
+    )
+    veh_ref = sv.vehicle(dir_ref, root=referenced_group, px4=False)
+    drop_ref = dir_ref / "drop_ref_group.usda"
+    drop_ref.write_text('#usda 1.0\nover "vehicle"\n{\n    over "Autopilot" (\n        active = false\n    ) {}\n}\n')
+
+    loop_ref = L.build_from_launch(
+        LaunchConfig(
+            vehicle=veh_ref,
+            scene=sv.SCENE,
+            layers=[str(drop_ref)],
+            preset="px4_sitl",
+            runtime={"device": "cpu"},
+        ),
+        components=reg,
+        run_dir=tmp_path / "r_drop_ref_ancestor",
+    )
+    try:
+        assert not any(isinstance(p, Px4Fake) for p in loop_ref.peers)
+    finally:
+        loop_ref.close()
+    assert px4_started == []
+    assert seen_instances == [0, 0, 0]
+
 
 def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alias(tmp_path):
     """``build.launch.required()`` constructs and starts one peer when sensors require its canonical name and schema alias."""
@@ -2366,3 +2411,65 @@ def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alia
     assert len(started) == 1
     assert set(needed) == {"app_container", "NexusAppContainerAPI"}
     assert needed["app_container"] is needed["NexusAppContainerAPI"] is started[0]
+
+
+def test_preloaded_catalog_respects_in_memory_pin_mutations(tmp_path, monkeypatch):
+    """In-memory edits to ``catalog.pins`` take effect when passing a loaded catalog without rereading YAML."""
+    from nexus_uav._src.config import PinSpec, load_catalog, resolve
+    from nexus_uav._src.peers import pins as pins_mod
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.delenv("NEXUS_XRCE_AGENT_REF", raising=False)
+
+    px4_a = tmp_path / "px4_a"
+    px4_b = tmp_path / "px4_b"
+    for d in (px4_a, px4_b):
+        d.mkdir()
+        (d / "Makefile").write_text("px4_sitl:\n")
+
+    cat_path = tmp_path / "nexus.catalog.yaml"
+    cat_path.write_text(f"pins:\n  px4_sitl: {px4_a}\n")
+    loaded = load_catalog(cat_path)
+    # Overwrite the YAML on disk so any disk re-read would fail loudly.
+    cat_path.write_text("not: [valid: yaml")
+
+    # 1) Mutate an existing pin ref in memory and confirm build_from_launch receives the mutated pin.
+    loaded.pins["px4_sitl"].ref = str(px4_b)
+    seen_pins: list[str | None] = []
+
+    class _PinCapturingPx4(Px4Fake):
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_pins.append(ctx.pin.ref if ctx.pin is not None else None)
+            return super().from_usd(ctx, attrs)
+
+    veh = sv.vehicle(tmp_path, px4=True)
+    loop = L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+        catalog=loaded,
+        components=sv.components(NexusPx4SitlAPI=_PinCapturingPx4),
+        run_dir=tmp_path / "r_mutated_pin",
+    )
+    loop.close()
+    assert seen_pins == [str(px4_b)]
+
+    # 2) Add a brand-new pin in memory and confirm resolve() exposes it in pin_sources.
+    loaded.pins["xrce_agent"] = PinSpec(ref="xrce@9.9")
+    rl_added = resolve(LaunchConfig(vehicle=veh, scene=sv.SCENE), catalog=loaded, fetch=False)
+    xrce_pin = pins_mod.resolve("xrce_agent", rl_added.pin_sources)
+    assert xrce_pin is not None and xrce_pin.ref == "xrce@9.9"
+
+    # 3) Remove px4_sitl from catalog.pins in memory and confirm resolution falls back to the bundled pin.
+    del loaded.pins["px4_sitl"]
+    rl_removed = resolve(LaunchConfig(vehicle=veh, scene=sv.SCENE), catalog=loaded, fetch=False)
+    px4_pin = pins_mod.resolve("px4_sitl", rl_removed.pin_sources)
+    assert px4_pin is not None
+    assert px4_pin.ref not in (str(px4_a), str(px4_b))
+    assert px4_pin.source.endswith("pin.ref")

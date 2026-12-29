@@ -16,6 +16,7 @@ import posixpath
 import shutil
 import tempfile
 import threading
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -837,7 +838,7 @@ def open_isolated_stage(
         with Ar.ResolverContextBinder(ctx):
             return Usd.Stage.Open(str(resolved), ctx, load)
 
-    anon_root, _origins, _keep_alive = clone_anonymous_layer_stack(
+    anon_root, _origins, keep_alive = clone_anonymous_layer_stack(
         resolved,
         ctx,
         clone_references=True,
@@ -847,4 +848,8 @@ def open_isolated_stage(
         with Ar.ResolverContextBinder(ctx):
             return Usd.Stage.Open(str(resolved), ctx, load)
     with Ar.ResolverContextBinder(ctx):
-        return Usd.Stage.Open(anon_root, ctx, load)
+        stage = Usd.Stage.Open(anon_root, ctx, load)
+    retained = [layer for layer in keep_alive if layer.identifier != anon_root.identifier]
+    if retained:
+        weakref.finalize(stage, retained.clear)
+    return stage
