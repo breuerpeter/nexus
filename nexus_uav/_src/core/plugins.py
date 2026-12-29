@@ -367,6 +367,17 @@ def _peer_alias_map(plugins: tuple[LoadedPlugin, ...]) -> dict[str, str]:
     return aliases
 
 
+def canonical_peer_name(
+    name: str,
+    extra_schema_peers: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    """Normalize a peer schema identifier (such as ``NexusPx4SitlAPI``) to its canonical peer name (``px4_sitl``)."""
+    if extra_schema_peers is not None and name in extra_schema_peers:
+        return extra_schema_peers[name][0]
+    aliases = _peer_alias_map(discover_plugins())
+    return aliases.get(name, name)
+
+
 def check_plugin_peer_aliases(schema_peers: Mapping[str, tuple[str, str]]) -> None:
     """Reject two installed plugins registering conflicting aliases for the same canonical peer."""
     aliases = {schema: peer_name for schema, (peer_name, _) in schema_peers.items()}
@@ -492,6 +503,7 @@ __all__ = [
     "PLUGIN_ENTRY_POINT_GROUP",
     "LoadedPlugin",
     "NexusPlugin",
+    "canonical_peer_name",
     "check_plugin_peer_aliases",
     "clear_plugin_cache",
     "discover_plugins",

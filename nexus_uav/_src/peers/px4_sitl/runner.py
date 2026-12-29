@@ -49,7 +49,7 @@ import threading
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
@@ -373,9 +373,22 @@ class Px4Sitl(ContainerPeer):
     vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe"}
 
     @classmethod
+    def instance_free_for(cls, attrs: Mapping[str, Any]):
+        """Return an instance-availability check honoring ``attrs['backend']`` so native presets avoid Docker."""
+        resolved = resolve_backend(attrs.get("backend"))
+        return lambda instance: _px4_instance_free(instance, backend=resolved)
+
+    @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the PX4 SITL peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return super().from_usd(ctx, {**attrs, "has_battery": has_declared_battery(ctx.stage)})
+        return super().from_usd(
+            ctx,
+            {
+                **attrs,
+                "has_battery": has_declared_battery(ctx.stage),
+                "_backend_from_preset": "backend" in getattr(ctx, "preset_kwargs", ()),
+            },
+        )
 
     def __init__(
         self,
@@ -391,6 +404,7 @@ class Px4Sitl(ContainerPeer):
         has_battery: bool = False,
         backend: str | None = None,
         ptrace: bool | None = None,
+        _backend_from_preset: bool = False,
         **run,
     ) -> None:
         if not airframe:
@@ -411,6 +425,7 @@ class Px4Sitl(ContainerPeer):
         super().__init__(instance=instance, log_dir=log_dir)
         self.pin = pin
         self._backend_mode = backend_mode
+        self._backend_from_preset = bool(_backend_from_preset)
         self.backend = resolved_backend
         self._ptrace = ptrace
         self.tree: Path | None = None  # resolved at start, which can fetch it
@@ -499,7 +514,11 @@ class Px4Sitl(ContainerPeer):
     def _start_native(self) -> None:
         if self._process is not None and self._process.alive():
             raise RuntimeError(f"{NAME} is already running")
-        replay.check_backend_for_pin(self.pin, backend=self._backend_mode)
+        replay.check_backend_for_pin(
+            self.pin,
+            backend=self._backend_mode,
+            allow_explicit_native=not self._backend_from_preset,
+        )
         self._ensure_native_lock_free()
         tree = checkout.tree(self.pin)
         if tree is None:

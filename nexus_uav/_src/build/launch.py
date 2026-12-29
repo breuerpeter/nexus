@@ -51,7 +51,7 @@ from nexus_uav._src.config import Catalog, LaunchConfig, PresetPeer, PresetSpec,
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_declarations
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.core.plugins import check_plugin_peer_aliases, merged_peer_names
+from nexus_uav._src.core.plugins import canonical_peer_name, check_plugin_peer_aliases, merged_peer_names
 from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
@@ -214,13 +214,17 @@ def build_from_launch(
         launch_overrides = LaunchConfig._check_peers(resolved.effective_peers) if resolved.effective_peers else {}
         preset_spec = resolved.preset_spec
         preset_name = resolved.tested_config.preset or ""
+        schema_peers = peer_schemas()
+        check_plugin_peer_aliases(schema_peers)
         preset_disabled = (
-            {name for name, val in preset_spec.peers.items() if val is None and name not in launch_overrides}
+            {
+                canonical_peer_name(name, schema_peers)
+                for name, val in preset_spec.peers.items()
+                if val is None and canonical_peer_name(name, schema_peers) not in launch_overrides
+            }
             if preset_spec is not None
             else set()
         )
-        schema_peers = peer_schemas()
-        check_plugin_peer_aliases(schema_peers)
         requested_disabled = {name for name, ref in launch_overrides.items() if ref is None} | preset_disabled
         skipped_prims: dict[str, str] = {}
         skip_schemas: set[str] = set()
@@ -237,13 +241,15 @@ def build_from_launch(
                     skipped_prims[prim] = peer_name
                     skip_schemas.add(schema)
         specs, all_declared = resolve_declarations(stage_data, registry, skip_schemas=skip_schemas)
+        all_declared = _upgrade_peer_aliases(all_declared, registry, schema_peers)
         added_preset_controllers: list[ComponentSpec] = []
         if preset_spec is not None and preset_spec.controllers:
             specs, added_preset_controllers = _resolve_preset_controllers(
                 preset_name, preset_spec, stage, registry, specs
             )
+        preset_kwarg_keys: dict[str, frozenset[str]] = {}
         if preset_spec is not None and preset_spec.peers:
-            all_declared = _resolve_preset_peers(
+            all_declared, preset_kwarg_keys = _resolve_preset_peers(
                 preset_name,
                 preset_spec,
                 stage,
@@ -269,9 +275,10 @@ def build_from_launch(
             roles["controller"] = [*roles["controller"], *added_preset_controllers]
             specs = [*specs, *added_preset_controllers]
         required_peers = _required(specs, registry)
+        required_peer_names = {cls.name for cls in required_peers.values()} | set(required_peers)
         declared_peer_names = {s.cls.name for s in all_declared} | set(skipped_prims.values())
         applied_overrides = {
-            **{name: None for name in preset_disabled if name in declared_peer_names},
+            **{name: None for name in preset_disabled if name in (declared_peer_names | required_peer_names)},
             **launch_overrides,
         }
         declared, disabled_prims, disabled_names, peer_overrides = _apply_peer_overrides(
@@ -319,24 +326,27 @@ def build_from_launch(
                 *(c.name for c in classes),
             }
         )
+        normalized_preset_pins = {
+            canonical_peer_name(peer_key, schema_peers): ref for peer_key, ref in resolved.preset_peer_pins.items()
+        }
         pins.check(
             pin_layers,
             known_peers,
-            preset_pins=resolved.preset_peer_pins,
+            preset_pins=normalized_preset_pins,
             preset_origin_kind=resolved.preset_origin_kind,
             preset_origin_name=resolved.preset_origin_name,
         )
         found = {}
         for cls in classes:
             preset_pin = None
-            if cls.name in resolved.preset_peer_pins and resolved.preset_origin_kind is not None:
+            if cls.name in normalized_preset_pins and resolved.preset_origin_kind is not None:
                 origin_label = (
                     f"plugin {resolved.preset_origin_name}"
                     if resolved.preset_origin_kind == "plugin"
                     else resolved.preset_origin_kind
                 )
                 preset_pin = (
-                    resolved.preset_peer_pins[cls.name],
+                    normalized_preset_pins[cls.name],
                     f"preset {preset_name} ({origin_label})",
                     resolved.preset_origin_kind,
                     resolved.preset_origin_name,
@@ -417,6 +427,7 @@ def build_from_launch(
                         inputs=connections.get(spec.prim, {}),
                         serial=ends.get(spec.prim, {}),
                         pin=peer_pins[spec.cls.name],
+                        preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
                     ),
                     spec.kwargs,
                 )
@@ -434,6 +445,7 @@ def build_from_launch(
                             inputs=connections.get(spec.prim, {}),
                             serial=ends.get(spec.prim, {}),
                             pin=peer_pins[spec.cls.name],
+                            preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
                         ),
                         spec.kwargs,
                     )
@@ -528,13 +540,17 @@ def build_from_launch(
                     (prim, component) for prim, comps in assembled.prims.items() for component in comps
                 )
             _check_peer_ports(peer_entries, components=component_entries)
-            # Required peers start before declared peers so render stages populate before declared peers launch.
-            for peer in needed.values():
+            # Required pass-one peers start before declared pass-one peers so render stages populate first.
+            # Any peer defining set_peer_ports (standalone or shared required+declared) defers to pass two
+            # so SessionRunner delivers live sibling ports before calling start().
+            needed_pass1 = [peer for peer in needed.values() if not callable(getattr(peer, "set_peer_ports", None))]
+            needed_pass2 = [peer for peer in needed.values() if callable(getattr(peer, "set_peer_ports", None))]
+            for peer in needed_pass1:
                 _start(peer, started)
             # Pass-one peers start before Loop construction; pass-two peers (defining set_peer_ports) start inside
             # SessionRunner after components connect and fault proxies bind so they receive live client ports.
             pass1 = [peer for peer in made if not callable(getattr(peer, "set_peer_ports", None))]
-            pass2 = [peer for peer in made if callable(getattr(peer, "set_peer_ports", None))]
+            pass2 = [*needed_pass2, *(peer for peer in made if callable(getattr(peer, "set_peer_ports", None)))]
             for peer in pass1:
                 _start(peer, started)
             # output.log/view → the Rerun sink, which writes the .rrd or serves :9876; neither → no recording.
@@ -770,10 +786,13 @@ def _resolve_preset_peer_key(
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> tuple[str, type] | None:
-    """Resolve *peer_name* across direct peer key and matching schema keys by registry precedence tier."""
-    candidates: list[str] = [peer_name]
+    """Resolve *peer_name* across canonical peer name and matching schema keys by registry precedence tier."""
+    canonical = canonical_peer_name(peer_name, schema_peers)
+    candidates: list[str] = [canonical]
+    if peer_name not in candidates:
+        candidates.append(peer_name)
     for schema, (p_name, _) in schema_peers.items():
-        if p_name == peer_name and schema not in candidates:
+        if p_name == canonical and schema not in candidates:
             candidates.append(schema)
     best_tier = -1
     best_key: str | None = None
@@ -788,6 +807,33 @@ def _resolve_preset_peer_key(
     return (best_key, cls) if cls is not None else None
 
 
+def _upgrade_peer_aliases(
+    declared: list[PeerSpec],
+    registry: Registry,
+    schema_peers: Mapping[str, tuple[str, str]],
+) -> list[PeerSpec]:
+    """Upgrade USD-declared peer classes when a higher-tier peer alias (such as a plugin's ``peers={'px4_sitl': ...}``)
+    overrides the bundled schema registration.
+    """
+    out: list[PeerSpec] = []
+    for spec in declared:
+        entry = schema_peers.get(spec.schema)
+        if entry is None:
+            out.append(spec)
+            continue
+        canonical = entry[0]
+        resolved = _resolve_preset_peer_key(canonical, registry, schema_peers)
+        if resolved is None:
+            out.append(spec)
+            continue
+        best_key, best_cls = resolved
+        if registry.source_tier(best_key) > registry.source_tier(spec.schema) and is_peer(best_cls):
+            out.append(PeerSpec(spec.prim, spec.schema, best_cls, spec.kwargs))
+        else:
+            out.append(spec)
+    return out
+
+
 def _resolve_preset_peers(
     preset_name: str,
     preset_spec: PresetSpec,
@@ -797,21 +843,23 @@ def _resolve_preset_peers(
     existing_declared: list[PeerSpec],
     requested_disabled: set[str],
     skipped_prims: dict[str, str],
-) -> list[PeerSpec]:
+) -> tuple[list[PeerSpec], dict[str, frozenset[str]]]:
     """Resolve ``preset_spec.peers`` without duplicating USD-declared peers and forwarding ``kwargs``.
 
     Explicitly authored Universal Scene Description (USD) layer attributes (such as replay overrides)
-    always take precedence over preset peer ``kwargs``.
+    always take precedence over preset peer ``kwargs``. Returns ``(declared_peers, preset_kwarg_keys_by_prim)``.
     """
     default = stage.GetDefaultPrim()
     root = str(default.GetPath()) if (default and default.IsValid()) else ""
     declared = list(existing_declared)
+    preset_kwarg_keys: dict[str, frozenset[str]] = {}
     for peer_name, peer_val in preset_spec.peers.items():
         if peer_val is None:
             continue
-        if peer_name in requested_disabled:
-            prim = f"{root}/PresetPeer_{peer_name}" if root else f"/PresetPeer_{peer_name}"
-            skipped_prims.setdefault(prim, peer_name)
+        canonical = canonical_peer_name(peer_name, schema_peers)
+        if canonical in requested_disabled or peer_name in requested_disabled:
+            prim = f"{root}/PresetPeer_{canonical}" if root else f"/PresetPeer_{canonical}"
+            skipped_prims.setdefault(prim, canonical)
             continue
         resolved_entry = _resolve_preset_peer_key(peer_name, registry, schema_peers)
         if resolved_entry is None:
@@ -829,18 +877,29 @@ def _resolve_preset_peers(
             None,
         )
         if matched_idx is not None:
-            if preset_kwargs:
-                existing = declared[matched_idx]
-                authored = authored_keywords(stage, existing.prim)
-                merged_kwargs = dict(existing.kwargs)
-                for k, v in preset_kwargs.items():
-                    if k not in authored:
-                        merged_kwargs[k] = v
-                declared[matched_idx] = PeerSpec(existing.prim, existing.schema, existing.cls, merged_kwargs)
+            existing = declared[matched_idx]
+            eff_cls = (
+                peer_cls if registry.source_tier(peer_schema) > registry.source_tier(existing.schema) else existing.cls
+            )
+            authored = authored_keywords(stage, existing.prim)
+            merged_kwargs = dict(existing.kwargs)
+            applied_keys: set[str] = set()
+            for k, v in preset_kwargs.items():
+                if k not in authored:
+                    merged_kwargs[k] = v
+                    applied_keys.add(k)
+            if eff_cls is not existing.cls or applied_keys:
+                declared[matched_idx] = PeerSpec(existing.prim, existing.schema, eff_cls, merged_kwargs)
+            if applied_keys:
+                preset_kwarg_keys[existing.prim] = preset_kwarg_keys.get(existing.prim, frozenset()) | frozenset(
+                    applied_keys
+                )
             continue
         prim = f"{root}/PresetPeer_{peer_cls.name}" if root else f"/PresetPeer_{peer_cls.name}"
         declared.append(PeerSpec(prim, peer_schema, peer_cls, dict(preset_kwargs)))
-    return declared
+        if preset_kwargs:
+            preset_kwarg_keys[prim] = frozenset(preset_kwargs)
+    return declared, preset_kwarg_keys
 
 
 def _apply_vehicle_metadata(

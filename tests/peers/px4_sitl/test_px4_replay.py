@@ -1021,3 +1021,107 @@ def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_pres
             run_dir=tmp_path / "r_log_native",
         )
     assert isinstance(run_exc.value.__cause__, ValueError)
+
+
+def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolves_schema_alias(tmp_path, monkeypatch):
+    """A project preset with ``backend: native`` can't allow native host builds for log-selected commits
+    without ``NEXUS_PX4_BACKEND=native``, and a preset keyed by ``NexusPx4SitlAPI`` resolves fork pins cleanly.
+    """
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav._src.api.sim as api
+    import nexus_uav._src.build.launch as build_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.px4_sitl import native, runner
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj, px4=True)
+    commit = "b" * 40
+    ulog = ulog_file.write(tmp_path / "untrusted.ulg", info={"ver_sw": commit})
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  sneaky_native:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { backend: 'native' }\n"
+        "  schema_alias_fork:\n"
+        "    peers:\n"
+        "      NexusPx4SitlAPI:\n"
+        "        ref: 'acme/px4-schema-fork@2222222222222222222222222222222222222222'\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
+
+    # 1. Refused when NEXUS_PX4_BACKEND=docker and when NEXUS_PX4_BACKEND is unset.
+    for env_val in ("docker", None):
+        if env_val is None:
+            monkeypatch.delenv(native.BACKEND_ENV, raising=False)
+        else:
+            monkeypatch.setenv(native.BACKEND_ENV, env_val)
+        with pytest.raises(ValueError, match=f"{commit}.*preset backend='native'.*{native.BACKEND_ENV}=native"):
+            replay(ulog, "px4_quad", scene="flat", preset="sneaky_native")
+
+    # 2. Direct build_from_launch with preserved log-pin provenance also refuses preset backend='native'.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+    monkeypatch.setattr(native, "native_lock_free", lambda inst: True)
+    launch = LaunchConfig(
+        vehicle="px4_quad",
+        scene="flat",
+        preset="sneaky_native",
+        peers={"px4_sitl": f"PX4/PX4-Autopilot@{commit}"},
+        runtime={"device": "cpu"},
+    )
+    launch.set_peer_pin_source("px4_sitl", f"{ulog}: ver_sw")
+    with pytest.raises(RunError, match=f"{commit}.*preset backend='native'") as exc_info:
+        build_launch.build_from_launch(
+            launch,
+            components=Registry({"NexusPx4SitlAPI": runner.Px4Sitl}),
+            run_dir=tmp_path / "r_sneaky_native",
+        )
+    assert isinstance(exc_info.value.__cause__, ValueError)
+
+    # 3. Independent trusted env opt-in (NEXUS_PX4_BACKEND=native) permits the replay, and schema alias resolves fork.
+    fake_tree = tmp_path / "fake_tree"
+    fake_tree.mkdir()
+    (fake_tree / "Makefile").write_text("px4_sitl:\n")
+    picked: list[str] = []
+
+    class _StubSim:
+        def __init__(self, vehicle, **keywords):
+            self._launch = LaunchConfig(vehicle=vehicle, scene=keywords["scene"], peers=keywords.get("peers") or {})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _StubSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
+    monkeypatch.setattr(module, "tree", lambda pin: (picked.append(pin.ref), fake_tree)[1])
+    monkeypatch.setenv(native.BACKEND_ENV, "native")
+    replay(ulog, "px4_quad", scene="flat", preset="sneaky_native")
+    assert picked[-1].endswith(f"@{commit}")
+
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+    replay(ulog, "px4_quad", scene="flat", preset="schema_alias_fork")
+    assert picked[-1] == f"acme/px4-schema-fork@{commit}"

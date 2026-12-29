@@ -55,6 +55,7 @@ class BuildContext:
         scene_file: Resolved root USD path for the scene, or ``None``.
         scene_start: Scene-frame origin offset ``(x, y, z)``, or ``None``.
         device: Runtime compute device chosen for this run (``"cpu"`` or ``"cuda"``), or ``None``.
+        preset_kwargs: Keyword argument names supplied by a run preset rather than authored USD or caller overrides.
     """
 
     stage: Any = None
@@ -76,6 +77,7 @@ class BuildContext:
     scene_file: str | None = None
     scene_start: tuple[float, float, float] | None = None
     device: str | None = None
+    preset_kwargs: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "num_envs", int(self.num_envs))
@@ -89,6 +91,7 @@ class BuildContext:
         object.__setattr__(self, "serial", MappingProxyType({str(k): str(v) for k, v in self.serial.items()}))
         object.__setattr__(self, "pins", MappingProxyType(dict(self.pins)))
         object.__setattr__(self, "files", tuple(str(p) for p in self.files))
+        object.__setattr__(self, "preset_kwargs", frozenset(str(k) for k in self.preset_kwargs))
         if self.scene_start is not None:
             object.__setattr__(self, "scene_start", tuple(float(v) for v in self.scene_start))
 
@@ -117,6 +120,7 @@ class BuildContext:
         inputs: Mapping[str, Sequence[str]] | None = None,
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
+        preset_kwargs: Sequence[str] | set[str] | frozenset[str] | None = None,
     ) -> BuildContext:
         """Derive a per-prim :class:`BuildContext` for one declared component or peer.
 
@@ -129,6 +133,7 @@ class BuildContext:
             inputs: Authored ``nexus:inputs:*`` target prim paths for this prim.
             serial: Serial link endpoints for this peer.
             pin: Resolved and validated pin for this peer, or ``None``.
+            preset_kwargs: Keyword argument names supplied by a run preset rather than authored USD or caller overrides.
 
         Returns:
             A frozen :class:`BuildContext` scoped to ``prim_path``.
@@ -148,6 +153,7 @@ class BuildContext:
             inputs=frozen_inputs,
             serial=dict(serial or {}),
             pin=pin,
+            preset_kwargs=frozenset(preset_kwargs) if preset_kwargs is not None else frozenset(),
         )
 
 

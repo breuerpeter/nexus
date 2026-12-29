@@ -195,14 +195,13 @@ def resolve(
 
     preset_ref, preset_source, preset_kind, preset_owner = _unpack_preset_pin(preset_pin)
     if preset_kind == "plugin" and preset_ref is not None and plugin_hits:
-        other_owner, other_pin = plugin_hits[0]
+        other_owner, _other_pin = plugin_hits[0]
         if preset_owner is None or other_owner != preset_owner:
-            if other_pin.ref != preset_ref.strip():
-                who = preset_owner or (preset_source or "preset")
-                raise ValueError(
-                    f"peer {name!r}: installed plugins {other_owner} and {who} ({preset_source}) "
-                    "each pin it, and no order between them means anything"
-                )
+            who = preset_owner or (preset_source or "preset")
+            raise ValueError(
+                f"peer {name!r}: installed plugins {other_owner} and {who} ({preset_source}) "
+                "each pin it, and no order between them means anything"
+            )
 
     if preset_kind == "project" and preset_ref is not None and preset_source is not None:
         return PeerPin(ref=preset_ref.strip(), source=preset_source)
@@ -254,10 +253,10 @@ def check(
                     )
                 plugin_owners[peer_name] = (source.name, pin)
     if preset_origin_kind == "plugin" and preset_pins:
-        for peer_name, raw_ref in sorted(preset_pins.items()):
+        for peer_name in sorted(preset_pins):
             if peer_name in plugin_owners:
-                prev_owner, prev_pin = plugin_owners[peer_name]
-                if (preset_origin_name is None or prev_owner != preset_origin_name) and prev_pin.ref != raw_ref.strip():
+                prev_owner, _prev_pin = plugin_owners[peer_name]
+                if preset_origin_name is None or prev_owner != preset_origin_name:
                     who = preset_origin_name or "preset"
                     raise ValueError(
                         f"peer {peer_name!r}: installed plugins {prev_owner} and {who} (preset) "

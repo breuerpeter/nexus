@@ -83,7 +83,7 @@ def resolve(sources: Sequence[CatalogSource] = ()) -> PeerPin:
         sources: The catalog sources the run loaded, in load order; none for a run handed its catalog.
 
     Raises:
-        ValueError: The pin isn't in the form :func:`parse` takes, or two installed packages pin it.
+        ValueError: The pin isn't in the form :func:`parse` takes, or two installed plugins pin it.
     """
     return check(pins.resolve(NAME, sources))
 

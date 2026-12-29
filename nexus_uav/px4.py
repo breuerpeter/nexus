@@ -166,6 +166,7 @@ def replay(
         catalog_sources,
         load_sources,
     )
+    from nexus_uav._src.core.plugins import canonical_peer_name
     from nexus_uav._src.peers.pins import PeerPin
     from nexus_uav._src.peers.px4_sitl import runner as _runner
 
@@ -198,7 +199,12 @@ def replay(
         if preset_name not in loaded_catalog.presets:
             raise CatalogError(f"unknown preset {preset_name!r}; catalog presets: {list(loaded_catalog.presets)}")
         preset_spec = loaded_catalog.presets[preset_name]
-        preset_peer = preset_spec.peers.get(_checkout.NAME)
+        matched_preset_peers = [
+            val for key, val in preset_spec.peers.items() if canonical_peer_name(key) == _checkout.NAME
+        ]
+        if len(matched_preset_peers) > 1:
+            raise CatalogError(f"preset {preset_name!r}: duplicate peer entries for {_checkout.NAME!r}")
+        preset_peer = matched_preset_peers[0] if matched_preset_peers else None
         preset_ref: str | None = None
         if isinstance(preset_peer, str):
             preset_ref = preset_peer
@@ -222,7 +228,10 @@ def replay(
         )
         default = _checkout.check(resolved_default)
         pin = _replay.log_pin(log, ulog, None, default)
-    _replay.check_backend_for_pin(pin, backend=preset_backend)
+    if preset_backend is not None:
+        _replay.check_backend_for_pin(pin, backend=preset_backend, allow_explicit_native=False)
+    else:
+        _replay.check_backend_for_pin(pin)
     tree = _replay.tree(pin)  # the fetch of the log's commit fails here, before any peer starts
     under = sim.pop("layer", None)
     under_layers = sim.pop("layers", None)

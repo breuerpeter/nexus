@@ -134,12 +134,19 @@ def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = No
             raise AssetError(
                 f"fetching {url} needs the credentials its catalog's plugin supplies, which failed: {exc}"
             ) from exc
-        if isinstance(provided, Mapping):
-            token_val = provided.get("token")
-            if isinstance(token_val, str) and token_val.strip():
-                return token_val.strip()
-        elif isinstance(provided, str) and provided.strip():
-            return provided.strip()
+        if provided is not None:
+            if isinstance(provided, Mapping):
+                token_val = provided.get("token")
+                if isinstance(token_val, str) and token_val.strip():
+                    return token_val.strip()
+            elif isinstance(provided, str) and provided.strip():
+                return provided.strip()
+            cb_name = getattr(auth_provider, "__qualname__", repr(auth_provider))
+            raise AssetError(
+                f"fetching {url}: plugin github auth callback {cb_name} returned an unusable value "
+                f"({type(provided).__name__}); expected a non-empty token string, a mapping with a non-empty "
+                "'token' string, or None to fall back to ambient credentials"
+            )
 
     for env_var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         value = os.environ.get(env_var, "").strip()
@@ -456,25 +463,54 @@ def _resolve_local_asset_ref(base_dir: Path, raw_ref: str) -> Path | None:
     return resolved if resolved.is_file() else None
 
 
-def local_usd_dependencies(path: str | Path) -> dict[str, str]:
-    """Recursively hash external local sublayers, references, and payloads of a local USD file.
+def resolve_local_usd_asset(layer: Any, raw_ref: str) -> Path | None:
+    """Resolve a local USD composition asset path through OpenUSD's ``Ar.Resolver``, returning an existing host file.
 
-    Returns a sorted mapping of relative slash-separated paths (relative to ``path.parent``) to sha256 hex digests.
-    Returns ``{}`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
+    Package-internal identifiers (such as ``archive.usdz[sub.usda]``) resolve to the outer archive path only,
+    and remote URLs or missing files return ``None``.
+    """
+    if not raw_ref or "://" in raw_ref:
+        return None
+    from pxr import Ar
+
+    resolver = Ar.GetResolver()
+    anchor = getattr(layer, "realPath", "") or getattr(layer, "identifier", "")
+    anchored = resolver.CreateIdentifier(raw_ref, Ar.ResolvedPath(anchor)) if anchor else raw_ref
+    resolved = str(resolver.Resolve(anchored))
+    if not resolved:
+        abs_str = layer.ComputeAbsolutePath(raw_ref) if hasattr(layer, "ComputeAbsolutePath") else ""
+        if abs_str:
+            resolved = abs_str
+        elif getattr(layer, "realPath", ""):
+            return _resolve_local_asset_ref(Path(layer.realPath).resolve().parent, raw_ref)
+        else:
+            return None
+    if Ar.IsPackageRelativePath(resolved):
+        outer, _inner = Ar.SplitPackageRelativePathOuter(resolved)
+        resolved = outer
+    candidate = Path(resolved)
+    return candidate.resolve() if candidate.is_file() else None
+
+
+def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
+    """Recursively collect existing local host files reached by a USD file's sublayers, references, payloads,
+    and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
+
+    Returns an ordered list of unique resolved :class:`Path` objects (excluding ``path`` itself). Returns ``[]``
+    for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
     """
     root_path = Path(path).resolve()
     if root_path.suffix.lower() not in {".usd", ".usda", ".usdc"} or not root_path.is_file():
-        return {}
+        return []
     # Fast path for plain-text .usda files without any @asset@ paths, avoiding a pxr import on simple overlays.
     if root_path.suffix.lower() == ".usda" and b"@" not in root_path.read_bytes():
-        return {}
+        return []
     try:
         from pxr import Sdf
     except ImportError:
-        return {}
+        return []
 
-    root_dir = root_path.parent
-    deps: dict[str, str] = {}
+    deps: list[Path] = []
     visited: set[Path] = {root_path}
 
     def _walk(layer_path: Path) -> None:
@@ -484,8 +520,8 @@ def local_usd_dependencies(path: str | Path) -> dict[str, str]:
             return
         if layer is None:
             return
-        layer.Reload()
-        base_dir = Path(layer.realPath).resolve().parent if layer.realPath else layer_path.parent
+        if layer.realPath:
+            layer.Reload()
 
         referenced: list[str] = list(layer.subLayerPaths)
 
@@ -509,16 +545,30 @@ def local_usd_dependencies(path: str | Path) -> dict[str, str]:
             _collect_prim(root_prim)
 
         for raw_ref in referenced:
-            dep_path = _resolve_local_asset_ref(base_dir, raw_ref)
+            dep_path = resolve_local_usd_asset(layer, raw_ref)
             if dep_path is None or dep_path in visited:
                 continue
             visited.add(dep_path)
-            rel_key = Path(os.path.relpath(dep_path, root_dir)).as_posix()
-            deps[rel_key] = sha256_file(dep_path)
+            deps.append(dep_path)
             if dep_path.suffix.lower() in {".usd", ".usda", ".usdc"}:
                 _walk(dep_path)
 
     _walk(root_path)
+    return deps
+
+
+def local_usd_dependencies(path: str | Path) -> dict[str, str]:
+    """Recursively hash external local sublayers, references, payloads, and ``variantSets`` of a local USD file.
+
+    Returns a sorted mapping of relative slash-separated paths (relative to ``path.parent``) to sha256 hex digests.
+    Returns ``{}`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
+    """
+    root_path = Path(path).resolve()
+    root_dir = root_path.parent
+    deps = {
+        Path(os.path.relpath(dep_path, root_dir)).as_posix(): sha256_file(dep_path)
+        for dep_path in collect_local_usd_dependencies(root_path)
+    }
     return dict(sorted(deps.items()))
 
 
@@ -666,13 +716,8 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
     next_seen = seen | {resolved}
 
     def _resolve_asset(source_layer: Any, asset_path: str) -> str:
-        if not asset_path or "://" in asset_path:
-            return asset_path
-        abs_str = source_layer.ComputeAbsolutePath(asset_path)
-        candidate = Path(abs_str) if abs_str else None
-        if (candidate is None or not candidate.is_file()) and source_layer.realPath:
-            candidate = _resolve_local_asset_ref(Path(source_layer.realPath).resolve().parent, asset_path)
-        if candidate is None or not candidate.is_file():
+        candidate = resolve_local_usd_asset(source_layer, asset_path)
+        if candidate is None:
             return asset_path
         return f"sha256:{_canonical_stage_hash(candidate, next_seen)}"
 

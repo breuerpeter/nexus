@@ -898,3 +898,46 @@ def test_sim_from_args_preserves_set_defaults_and_post_parse_mutations_over_pres
     assert rl_mut.tested_config.runtime.exchange_timeout is None
     assert rl_mut.tested_config.runtime.clean is True
     assert rl_mut.effective_output.view is True
+
+    # 3. Post-parse assignments equal to stock defaults (clean=False, view=False, rtf=0.0) still override presets.
+    args_eq = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "interactive"])
+    args_eq.clean = False
+    args_eq.view = False
+    args_eq.rtf = 0.0
+    sim_eq = Sim.from_args(args_eq)
+    rl_eq = resolve(sim_eq._launch, fetch=False)
+    assert rl_eq.tested_config.runtime.clean is False
+    assert rl_eq.effective_output.view is False
+    assert rl_eq.tested_config.runtime.rtf == 0.0
+    assert rl_eq.tested_config.runtime.max_steps == 200
+
+
+def test_materialize_detects_newly_created_local_usd_dependency_when_initial_map_was_empty(tmp_path):
+    """Creating an earlier-missing local USD dependency after ``load_catalog`` fails ``_materialize_asset``."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.config.catalog import load_catalog
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    overlay = proj / "overlay.usda"
+    overlay.write_text(
+        '#usda 1.0\n\nover "veh"\n{\n    def Scope "Cal" (prepend references = @./calibration.usda@) {}\n}\n'
+    )
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  cal:\n    path: overlay.usda\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+
+    loaded = load_catalog(cat_path)
+    assert loaded.layers["cal"].usd.dependencies == {}
+
+    # Create the missing referenced file on disk before materializing the loaded catalog.
+    (proj / "calibration.usda").write_text('#usda 1.0\n(\n    defaultPrim = "Cal"\n)\ndef Scope "Cal" {}\n')
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        resolve(
+            LaunchConfig(vehicle="v", scene="s", layers=["cal"]), catalog=loaded, fetch=True, cache_dir=tmp_path / "c"
+        )

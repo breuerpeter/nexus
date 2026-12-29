@@ -704,13 +704,11 @@ def _materialize_asset(ref: AssetRef, cache_dir: str | pathlib.Path | None = Non
         actual = sha256_file(ref.local_path)
         if actual != ref.sha256:
             raise ValueError(f"asset hash mismatch for {ref.local_path}: expected {ref.sha256}, got {actual}")
-        if ref.dependencies:
-            current_deps = local_usd_dependencies(ref.local_path)
-            if current_deps != ref.dependencies:
-                raise ValueError(
-                    f"asset dependency hash mismatch for {ref.local_path}: "
-                    f"expected {ref.dependencies}, got {current_deps}"
-                )
+        current_deps = local_usd_dependencies(ref.local_path)
+        if current_deps != ref.dependencies:
+            raise ValueError(
+                f"asset dependency hash mismatch for {ref.local_path}: expected {ref.dependencies}, got {current_deps}"
+            )
         return ref.local_path
     kw: dict[str, Any] = {"cache_dir": cache_dir} if (cache_dir is not None and cache_dir != "") else {}
     return fetch_asset(ref.model_dump(exclude_none=True), credentials=ref.credentials, auth=ref.auth, **kw)

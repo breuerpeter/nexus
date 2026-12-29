@@ -205,11 +205,32 @@ def is_log_pin(pin: PeerPin) -> bool:
     return pin.source.endswith(f": {_FROM_LOG}")
 
 
-def check_backend_for_pin(pin: PeerPin, *, backend: str | None = None) -> None:
-    """Refuse implicit native host builds for a PX4 commit read from an input flight log."""
+def check_backend_for_pin(
+    pin: PeerPin,
+    *,
+    backend: str | None = None,
+    allow_explicit_native: bool = True,
+) -> None:
+    """Refuse unapproved native host builds for a PX4 commit read from an input flight log.
+
+    When ``allow_explicit_native`` is ``False`` (for example a catalog or project preset supplying
+    ``kwargs.backend``), native execution requires an independent trusted environment opt-in
+    (``NEXUS_PX4_BACKEND=native``) or an explicit caller ``px4=`` pin.
+    """
     if not is_log_pin(pin):
         return
-    if native.backend_mode(backend) == "auto" and native.resolve_backend(backend) == "native":
+    if native.resolve_backend(backend) != "native":
+        return
+    if not allow_explicit_native:
+        if native.backend_mode(None) != "native":
+            raise ValueError(
+                f"refusing to build log-selected PX4 commit {pin.ref} natively via preset backend={backend!r}: "
+                f"commits from {pin.source} stay container-isolated unless {native.BACKEND_ENV}=native is set "
+                f"explicitly for trusted local logs, {native.BACKEND_ENV}=docker is used, or a trusted PX4 is "
+                "passed via px4="
+            )
+        return
+    if native.backend_mode(backend) == "auto":
         raise ValueError(
             f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
             f"commits from {pin.source} stay container-isolated; set {native.BACKEND_ENV}=docker to run in a "

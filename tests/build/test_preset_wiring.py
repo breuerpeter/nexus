@@ -785,3 +785,347 @@ def test_nested_mapping_kwargs_serialize_recursively_into_receipt_declarations(t
     assert ctrl1["values"]["gains"] == {"kp": 1.0, "kd": 2.0}
     assert ctrl2["values"]["gains"] == {"kp": 3.0, "kd": 2.0}
     assert decls1 != decls2
+
+
+def test_plugin_peer_override_upgrades_existing_usd_declared_peer_class(tmp_path, monkeypatch, install_package):
+    """An installed plugin registering ``peers={'px4_sitl': CustomPeer}`` replaces bundled ``Px4Sitl`` even when
+    the vehicle USD already declares ``NexusPx4SitlAPI`` (both with and without a preset).
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    install_package(
+        "usd_upgrade_px4",
+        {
+            "impl.py": (
+                "from nexus_uav._src.peers import Peer\n"
+                "class UpgradedPx4Peer(Peer):\n"
+                "    name = 'px4_sitl'\n"
+                "    clock = 'stepped'\n"
+                "    built = []\n"
+                "    def __init__(self, *, pin=None, prim=None, **attrs):\n"
+                "        self.pin = pin\n"
+                "        self._running = False\n"
+                "        type(self).built.append({'prim': prim, 'attrs': dict(attrs)})\n"
+                "    @classmethod\n"
+                "    def check_pin(cls, pin):\n"
+                "        return pin\n"
+                "    @classmethod\n"
+                "    def from_usd(cls, ctx, attrs):\n"
+                "        return cls(pin=ctx.pin, prim=ctx.prim_path, **attrs)\n"
+                "    def start(self):\n"
+                "        self._running = True\n"
+                "    def stop(self):\n"
+                "        self._running = False\n"
+                "    def alive(self):\n"
+                "        return self._running\n"
+            ),
+        },
+        catalog=None,
+        peers={"px4_sitl": "usd_upgrade_px4.impl:UpgradedPx4Peer"},
+    )
+
+    veh_dir = tmp_path / "v_usd"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)  # declares /vehicle/Px4Sitl with NexusPx4SitlAPI + airframe="astro_max"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  tuned:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { extra_flag: true }\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"NexusPx4API_1": _PresetTestController})
+
+    loop = L.build_from_launch(
+        LaunchConfig(vehicle="px4_quad", scene="flat", preset="tuned", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_usd_upgrade",
+    )
+    loop.close()
+
+    import usd_upgrade_px4.impl as up_mod
+
+    assert len(up_mod.UpgradedPx4Peer.built) == 1
+    assert up_mod.UpgradedPx4Peer.built[0]["prim"] == sv.PX4_PRIM
+    assert up_mod.UpgradedPx4Peer.built[0]["attrs"]["airframe"] == "astro_max"
+    assert up_mod.UpgradedPx4Peer.built[0]["attrs"]["extra_flag"] is True
+
+
+def test_competing_plugin_pin_and_preset_ref_collide_even_when_primary_ref_strings_match(
+    tmp_path, monkeypatch, install_package
+):
+    """Plugin A pinning a peer and Plugin B's preset specifying the same primary ref still fail as a collision."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+
+    veh_dir = tmp_path / "v_same_ref"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)
+    shared_ref = "acme/px4@1111111111111111111111111111111111111111"
+
+    install_package(
+        "pin_owner_a",
+        catalog=None,
+        pins={"px4_sitl": {"ref": shared_ref, "artifacts": {"extra": "https://example.invalid/a.tgz@abcd"}}},
+    )
+    install_package(
+        "preset_owner_b",
+        catalog=None,
+        presets={"shared_ref_preset": {"peers": {"px4_sitl": {"ref": shared_ref}}}},
+    )
+    reg = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _PresetTestPeer})
+
+    with pytest.raises(ValueError, match=r"peer 'px4_sitl'.*pin_owner_a.*preset_owner_b"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="shared_ref_preset", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_same_ref_collision",
+        )
+
+
+def test_preset_peer_schema_alias_normalizes_for_pin_resolution(tmp_path, monkeypatch):
+    """A preset declaring ``peers: {NexusPx4SitlAPI: {ref: ...}}`` normalizes to canonical ``px4_sitl``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    veh_dir = tmp_path / "v_alias"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, px4=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    expected_ref = "acme/px4-alias@7777777777777777777777777777777777777777"
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  schema_keyed:\n"
+        "    peers:\n"
+        "      NexusPx4SitlAPI:\n"
+        f"        ref: {expected_ref!r}\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"NexusPx4API_1": _PresetTestController, "NexusPx4SitlAPI": _PresetTestPeer})
+    _PresetTestPeer.built = []
+
+    loop = L.build_from_launch(
+        LaunchConfig(vehicle="px4_quad", scene="flat", preset="schema_keyed", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "r_alias",
+    )
+    loop.close()
+    assert _PresetTestPeer.built[-1]["pin"].ref == expected_ref
+
+
+def test_native_backend_preset_instance_probe_avoids_docker_client(tmp_path, monkeypatch):
+    """A preset with ``px4_sitl.kwargs.backend: native`` probes native ports via ``instance_free_for`` without Docker."""
+    from nexus_uav._src.peers import containers
+    from nexus_uav._src.peers.px4_sitl import native, runner
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv(native.BACKEND_ENV, raising=False)
+    monkeypatch.setattr(containers, "client", lambda: pytest.fail("native backend probe must not contact Docker"))
+    monkeypatch.setattr(native, "native_lock_free", lambda inst: True)
+
+    probe = L._instance_probe(
+        L.PeerSpec("/vehicle/Px4Sitl", "NexusPx4SitlAPI", runner.Px4Sitl, {"airframe": "quad", "backend": "native"})
+    )
+    assert callable(probe.instance_free)
+    assert isinstance(probe.instance_free(0), bool)
+
+
+def test_preset_cannot_turn_off_component_required_peer(tmp_path, monkeypatch):
+    """Setting ``peers: {ovrtx: null}`` in a preset fails loudly when a component requires ``ovrtx``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _DummyOvrtx(Peer):
+        name = "ovrtx"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _ReqOvrtxController(Component):
+        name = "req_ovrtx_ctrl"
+        requires: ClassVar[tuple[str, ...]] = ("ovrtx",)
+
+        def __init__(self, **kwargs):
+            self.controls = Signal("controls", wp.float32, shape=(1, 16))
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(**attrs)
+
+        def stages(self):
+            return [Stage("act", "host", lambda tick: None, writes=(self.controls,))]
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  no_rtx:\n"
+        "    controllers: [ReqOvrtxCtrlAPI]\n"
+        "    peers:\n"
+        "      ovrtx: null\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"ReqOvrtxCtrlAPI": _ReqOvrtxController, "ovrtx": _DummyOvrtx})
+
+    with pytest.raises(ValueError, match="cannot disable required peer 'ovrtx'"):
+        L.build_from_launch(
+            LaunchConfig(vehicle="pure_quad", scene="flat", preset="no_rtx", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_no_rtx",
+        )
+
+
+def test_shared_required_and_preset_peer_preserves_deferred_pass_two_startup(tmp_path, monkeypatch):
+    """A shared required and preset-configured peer with ``set_peer_ports`` defers startup to pass two and
+    receives live sibling ports before ``start()`` runs.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    events: list[tuple[str, object]] = []
+
+    class _SiblingPeer(Peer):
+        name = "sibling_srv"
+        clock = "on_request"
+        static_ports = True
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def ports(self) -> dict[str, dict[str, object]]:
+            return {"sibling_api": {"protocol": "tcp", "host": "127.0.0.1", "port": 19123}}
+
+        def start(self) -> None:
+            self._running = True
+
+        def stop(self) -> None:
+            self._running = False
+
+        def alive(self) -> bool:
+            return getattr(self, "_running", False)
+
+    class _DeferredRequiredPeer(Peer):
+        name = "deferred_req"
+        clock = "on_request"
+        instances: ClassVar[list[_DeferredRequiredPeer]] = []
+
+        def __init__(self, **attrs):
+            self.attrs = dict(attrs)
+            self.received_ports: dict | None = None
+            self._running = False
+            type(self).instances.append(self)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(**attrs)
+
+        def set_peer_ports(self, ports) -> None:
+            self.received_ports = dict(ports)
+            events.append(("set_peer_ports", dict(ports)))
+
+        def start(self) -> None:
+            events.append(("start", self.received_ports is not None))
+            self._running = True
+
+        def stop(self) -> None:
+            self._running = False
+
+        def alive(self) -> bool:
+            return self._running
+
+    class _ClientController(Component):
+        name = "client_ctrl"
+        requires: ClassVar[tuple[str, ...]] = ("deferred_req",)
+        linked: ClassVar[list[object]] = []
+
+        def __init__(self, **kwargs):
+            self.controls = Signal("controls", wp.float32, shape=(1, 16))
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(**attrs)
+
+        def connect(self, links) -> None:
+            type(self).linked.append(links["deferred_req"])
+
+        def stages(self):
+            return [Stage("act", "host", lambda tick: None, writes=(self.controls,))]
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  deferred_stack:\n"
+        "    controllers: [ClientCtrlAPI]\n"
+        "    peers:\n"
+        "      sibling_srv: {}\n"
+        "      deferred_req:\n"
+        "        kwargs: { mode: tuned }\n"
+    )
+    monkeypatch.chdir(proj)
+    _DeferredRequiredPeer.instances = []
+    _ClientController.linked = []
+    reg = Registry(
+        {
+            "ClientCtrlAPI": _ClientController,
+            "sibling_srv": _SiblingPeer,
+            "deferred_req": _DeferredRequiredPeer,
+        }
+    )
+
+    with nx.Sim(
+        "pure_quad", scene="flat", preset="deferred_stack", device="cpu", registry=reg, run_dir=tmp_path / "r_pass2"
+    ) as sim:
+        # Before start(), deferred pass-two peer must not have started yet.
+        assert len(_DeferredRequiredPeer.instances) == 1
+        peer = _DeferredRequiredPeer.instances[0]
+        assert peer.attrs == {"mode": "tuned"}
+        assert peer.alive() is False
+        sim.start()
+        assert sim.step() is True
+        assert peer.alive() is True
+        assert peer.received_ports is not None and "sibling_api" in peer.received_ports
+        assert [ev[0] for ev in events] == ["set_peer_ports", "start"]
+        assert events[1][1] is True
+        assert _ClientController.linked == [peer]

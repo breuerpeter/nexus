@@ -22,7 +22,7 @@ from . import AGENT_PORT
 if TYPE_CHECKING:
     from nexus_uav._src.config.catalog import CatalogSource
 
-NAME = "xrce_agent"  # the peer's folder name, which names its pin file, its variable and its container
+NAME = "xrce_agent"  # the peer's folder name, which names its bundled pin folder, its variable, and its container
 IMAGE = "nexus-xrce-agent"
 IMAGE_DIR = Path(__file__).with_name("image")
 TRANSPORTS = ("udp4", "udp6")
@@ -49,7 +49,7 @@ def resolve(sources: Sequence[CatalogSource] = ()) -> PeerPin:
         sources: The catalog sources the run loaded, in load order; none for a run handed its catalog.
 
     Raises:
-        ValueError: The pin isn't in the form :func:`check` takes, or two installed packages pin it.
+        ValueError: The pin isn't in the form :func:`check` takes, or two installed plugins pin it.
     """
     return check(pins.resolve(NAME, sources))
 

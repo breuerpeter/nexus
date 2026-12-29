@@ -106,6 +106,12 @@ entries under `layers:`. Entries without `mount` stack as OpenUSD sublayer overl
 across distinct airframes. Named entries under `presets:` bundle controllers, peers, layers, and runtime
 flags orthogonally to physical vehicles, selected with `--preset <name>` or `Sim(preset=...)`.
 
+Vehicle entries can also store optional non-Universal Scene Description (USD) metadata outside `.usdz`
+archives using `px4_airframe` and `metadata:`, inherited down `base:` chains with child entries overriding
+base entries. Explicitly authored USD attributes and preset keyword arguments always win. Catalog metadata
+fills unset or empty peer keywords automatically through each peer class's optional `vehicle_metadata_kwargs`
+map, such as mapping `px4_airframe` to `airframe` on PX4 Software In The Loop (SITL).
+
 A vehicle entry is flat or composed. A flat entry carries `usd`, the vehicle's file. A composed entry
 names its `base`, another vehicle entry by its key, and its `layers`, the first listed strongest. Each
 layer is a small Universal Scene Description (USD) file, hosted as any other asset is, that the run
@@ -181,8 +187,11 @@ PLUGIN = NexusPlugin(
 ```
 
 The framework calls the auth callback only on a cache-miss download of an asset from that plugin's
-catalog. It never runs at import, on a cache hit, or for another catalog's assets. An error it raises
-fails the fetch and names the asset URL. A plugin with no `auth` callback uses the standard credential
+catalog. It never runs at import, on a cache hit, or for another catalog's assets. For `s3://`, return a
+dict of AWS credential keyword arguments. For `github://`, return a non-empty token string, a mapping
+`{"token": "..."}`, or `None` to fall back to ambient credentials. Any other non-`None` return value fails
+loudly. An error it raises fails the fetch and names the asset URL. A plugin with no `auth` callback uses
+the standard credential
 chain.
 
 ## Hosting your own

@@ -350,10 +350,27 @@ def test_github_token_resolution_chain_and_plugin_auth(monkeypatch):
 
     url = "github://acme/assets/releases/v1.0/a.usdz"
 
-    # 1. Plugin auth callable beats environment variables (supports raw str or dict).
+    # 1. Plugin auth callable beats environment variables (supports raw str, {"token": str}, or None fallback).
     monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "env-nexus")
     assert _resolve_github_token(url, lambda: "plugin-str") == "plugin-str"
     assert _resolve_github_token(url, lambda: {"token": "plugin-dict"}) == "plugin-dict"
+    assert _resolve_github_token(url, lambda: None) == "env-nexus"
+
+    # Unusable non-None return values from plugin github auth fail loudly instead of falling through to env.
+    from nexus_uav._src.core.errors import AssetError
+
+    def _bad_empty():
+        return ""
+
+    def _bad_dict():
+        return {"access_token": "wrong-key"}
+
+    def _bad_int():
+        return 123
+
+    for bad_cb in (_bad_empty, _bad_dict, _bad_int):
+        with pytest.raises(AssetError, match=rf"{bad_cb.__qualname__}.*unusable"):
+            _resolve_github_token(url, bad_cb)
 
     # 2. NEXUS_GITHUB_TOKEN > GH_TOKEN > GITHUB_TOKEN.
     monkeypatch.setenv("GH_TOKEN", "env-gh")
@@ -759,3 +776,40 @@ def test_variant_spec_dependencies_update_hashes_receipts_and_wrapper_cache_keys
     assert deps_after["var_payload.usda"] != deps_before["var_payload.usda"]
     out2 = stack_layers([StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")], veh, sha256_file(veh), cache)
     assert out2.parent != out1.parent
+
+
+def test_ar_search_path_dependencies_captured_in_hashes_and_cache_keys(tmp_path):
+    """Bare references resolved through OpenUSD ``Ar`` search paths enter ``local_usd_dependencies`` and cache keys."""
+    pytest.importorskip("pxr")
+    from pxr import Ar
+
+    from nexus_uav._src.assets.resolver import StageLayer, local_usd_dependencies, stack_layers
+
+    search_dir = tmp_path / "search_root"
+    search_dir.mkdir()
+    shared = search_dir / "shared.usda"
+    shared.write_text('#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int rev = 1\n}\n')
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    pod = tmp_path / "pod.usda"
+    pod.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" (\n    prepend references = @shared.usda@\n)\n{}\n'
+    )
+
+    ctx = Ar.DefaultResolverContext([str(search_dir)])
+    cache = tmp_path / "cache"
+    with Ar.ResolverContextBinder(ctx):
+        deps1 = local_usd_dependencies(pod)
+        assert "search_root/shared.usda" in deps1
+        out1 = stack_layers(
+            [StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")], veh, sha256_file(veh), cache
+        )
+        shared.write_text(
+            '#usda 1.0\n(\n    defaultPrim = "Shared"\n)\ndef Xform "Shared"\n{\n    custom int rev = 2\n}\n'
+        )
+        deps2 = local_usd_dependencies(pod)
+        assert deps2["search_root/shared.usda"] != deps1["search_root/shared.usda"]
+        out2 = stack_layers(
+            [StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")], veh, sha256_file(veh), cache
+        )
+        assert out2.parent != out1.parent

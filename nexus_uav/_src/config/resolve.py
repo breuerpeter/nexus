@@ -15,6 +15,7 @@ from typing import Literal
 
 from nexus_uav._src.assets.resolver import StageLayer, local_usd_dependencies, stack_layers
 from nexus_uav._src.core import logger
+from nexus_uav._src.core.plugins import canonical_peer_name
 
 from .catalog import (
     Catalog,
@@ -122,11 +123,19 @@ def _merge_preset(
     effective_output = Output.model_validate(out_data)
 
     preset_peer_pins: dict[str, str] = {}
+    seen_canonical_peers: dict[str, str] = {}
     for peer_name, peer_val in preset.peers.items():
+        canonical = canonical_peer_name(peer_name)
+        if canonical in seen_canonical_peers:
+            raise CatalogError(
+                f"preset {launch.preset!r}: duplicate peer entries for {canonical!r} "
+                f"({seen_canonical_peers[canonical]!r} and {peer_name!r})"
+            )
+        seen_canonical_peers[canonical] = peer_name
         if isinstance(peer_val, str):
-            preset_peer_pins[peer_name] = peer_val
+            preset_peer_pins[canonical] = peer_val
         elif isinstance(peer_val, PresetPeer) and peer_val.ref is not None:
-            preset_peer_pins[peer_name] = peer_val.ref
+            preset_peer_pins[canonical] = peer_val.ref
     launch_peers = dict(launch.peers)
 
     preset_layers = [catalog.resolve_layer(item, owner=f"preset {launch.preset!r}") for item in preset.layers]
