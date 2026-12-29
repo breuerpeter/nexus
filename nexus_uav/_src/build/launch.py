@@ -47,7 +47,16 @@ from typing import Any
 import warp as wp
 
 from nexus_uav._src.assets.resolver import default_cache
-from nexus_uav._src.config import Catalog, LaunchConfig, PresetPeer, PresetSpec, ResolvedLaunch, Runtime, resolve
+from nexus_uav._src.config import (
+    Catalog,
+    CatalogValueError,
+    LaunchConfig,
+    PresetPeer,
+    PresetSpec,
+    ResolvedLaunch,
+    Runtime,
+    resolve,
+)
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_declarations
 from nexus_uav._src.core.errors import RunError
@@ -306,7 +315,11 @@ def build_from_launch(
             **launch_overrides,
         }
         declared, disabled_prims, disabled_names, peer_overrides = _apply_peer_overrides(
-            all_declared, required_peers, applied_overrides, skipped_prims=skipped_prims
+            all_declared,
+            required_peers,
+            applied_overrides,
+            skipped_prims=skipped_prims,
+            preset_only_overrides={name for name in preset_disabled if name not in launch_overrides},
         )
         # Merge declared peers that match component-required peers (such as preset-configured ovrtx or
         # USD-declared peers) so the build constructs, configures, starts, and links one shared instance.
@@ -402,7 +415,10 @@ def build_from_launch(
                 checked_list = []
                 for cls in impls:
                     if not callable(getattr(cls, "check_pin", None)):
-                        raise ValueError(
+                        err_cls: type[ValueError] = (
+                            CatalogValueError if getattr(pin, "source", "").startswith("preset ") else ValueError
+                        )
+                        raise err_cls(
                             f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
                         )
                     checked = cls.check_pin(pin)
@@ -814,13 +830,24 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
         device=_effective_device(cfg),
     )
     started: list = []
-    needed = {}
+    needed: dict[str, Any] = {}
+    started_by_cls: dict[type, Any] = {}
     try:
         for name, cls in _required(specs, registry).items():
-            pin = pins.resolve(cls.name, sources)
-            checked = cls.check_pin(pin) if pin is not None else None
-            needed[name] = _make_peer(cls, base_ctx.for_prim(None, instance_name=cls.name, pin=checked), {})
-            _start(needed[name], started)
+            if cls not in started_by_cls:
+                pin = pins.resolve(cls.name, sources)
+                if pin is not None:
+                    if not callable(getattr(cls, "check_pin", None)):
+                        raise ValueError(
+                            f"peer {cls.name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
+                        )
+                    checked = cls.check_pin(pin)
+                else:
+                    checked = None
+                peer = _make_peer(cls, base_ctx.for_prim(None, instance_name=cls.name, pin=checked), {})
+                _start(peer, started)
+                started_by_cls[cls] = peer
+            needed[name] = started_by_cls[cls]
     except BaseException:
         _stop_all(started)
         raise
@@ -917,12 +944,14 @@ def _apply_peer_overrides(
     overrides: dict[str, str | None],
     *,
     skipped_prims: dict[tuple[str, str], str] | None = None,
+    preset_only_overrides: set[str] | None = None,
 ) -> tuple[list[PeerSpec], set[str], list[str], dict[str, str | None]]:
     """Revalidate ``launch.peers`` overrides and drop declared peers turned off before launch."""
     if not overrides:
         return declared, set(), [], {}
     cleaned = LaunchConfig._check_peers(overrides)
     skipped = skipped_prims or {}
+    preset_only = preset_only_overrides or set()
     declared_names = {spec.cls.name for spec in declared} | set(skipped.values())
     required_names = {cls.name for cls in required_peers.values()}
     pinnable_names = {
@@ -933,15 +962,16 @@ def _apply_peer_overrides(
     available = sorted(declared_names | required_names)
     disabled_names: list[str] = []
     for name, ref in sorted(cleaned.items()):
+        err_cls: type[ValueError] = CatalogValueError if name in preset_only else ValueError
         if name not in declared_names and name not in required_names:
             known = ", ".join(available) if available else "none"
-            raise ValueError(f"unknown peer {name!r} in peers; this vehicle's peers are: {known}")
+            raise err_cls(f"unknown peer {name!r} in peers; this vehicle's peers are: {known}")
         if ref is None:
             if name in required_names or name not in declared_names:
-                raise ValueError(f"cannot disable required peer {name!r}; only declared peers can be disabled")
+                raise err_cls(f"cannot disable required peer {name!r}; only declared peers can be disabled")
             disabled_names.append(name)
         elif name not in pinnable_names:
-            raise ValueError(f"peer {name!r} does not accept pin overrides")
+            raise err_cls(f"peer {name!r} does not accept pin overrides")
     disabled_set = set(disabled_names)
     active = [spec for spec in declared if spec.cls.name not in disabled_set]
     active_prims = {spec.prim for spec in active}
@@ -970,18 +1000,18 @@ def _resolve_preset_controllers(
     for idx, ctrl in enumerate(preset_spec.controllers):
         cls = registry.resolve(ctrl.name)
         if cls is None:
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: unknown controller {ctrl.name!r}; "
                 "register it in Registry or NexusPlugin.components"
             )
         if is_peer(cls):
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: controller {ctrl.name!r} resolves to peer {cls.__name__}, "
                 "expected a controller component"
             )
         stated = schema_roles(ctrl.name)
         if stated and "controller" not in stated:
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: controller {ctrl.name!r} has role {stated[0]!r}, expected 'controller'"
             )
         resolved_entries.append((idx, ctrl, cls))
@@ -996,7 +1026,7 @@ def _resolve_preset_controllers(
         if matching_indices:
             if len(matching_indices) > 1 or class_counts[cls] > 1:
                 prims = ", ".join(updated[i].prim for i in matching_indices)
-                raise ValueError(
+                raise CatalogValueError(
                     f"preset {preset_name!r}: ambiguous controller {ctrl.name!r} ({cls.__name__}): "
                     f"preset lists {class_counts[cls]} entry/entries while vehicle already declares "
                     f"{len(matching_indices)} matching controller prim(s) ({prims})"
@@ -1084,17 +1114,83 @@ def _check_preset_disabled_peers(
         if raw_name in known_peer_keys or canonical in known_peer_keys:
             continue
         if schema_roles(raw_name):
-            raise ValueError(f"preset {preset_name!r}: peer {raw_name!r} is a component schema, expected a Peer class")
+            raise CatalogValueError(
+                f"preset {preset_name!r}: peer {raw_name!r} is a component schema, expected a Peer class"
+            )
         resolved_entry = _resolve_preset_peer_key(raw_name, registry, schema_peers)
         if resolved_entry is None:
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: unknown peer {raw_name!r}; register it in Registry or NexusPlugin.peers"
             )
         _, peer_cls = resolved_entry
         if not is_peer(peer_cls):
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: peer {raw_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
             )
+
+
+def _deactivated_peer_schemas(stage: Any, schema_peers: Mapping[str, tuple[str, str]]) -> set[str]:
+    """Return peer API schema names on defined prims explicitly deactivated via ``active = false``."""
+    from pxr import Sdf, Usd
+
+    def _collect_children(spec: Any, prefix: str, out: dict[str, list[Any]]) -> None:
+        for child in spec.nameChildren:
+            if child.specifier == Sdf.SpecifierClass:
+                continue
+            rel = f"{prefix}/{child.name}" if prefix else child.name
+            out.setdefault(rel, []).append(child)
+            _collect_children(child, rel, out)
+
+    deactivated: set[str] = set()
+    for prim in stage.Traverse(Usd.TraverseInstanceProxies(Usd.PrimAllPrimsPredicate)):
+        if prim.IsActive() or prim.IsAbstract() or not prim.IsDefined():
+            continue
+        for schema in prim.GetAppliedSchemas():
+            if schema in schema_peers:
+                deactivated.add(schema)
+        # An inactive ancestor stops OpenUSD from composing children; inspect its stacked PrimSpecs for
+        # defined descendant Scopes that carried a peer schema before their ancestor turned inactive.
+        descendants: dict[str, list[Any]] = {}
+        for prim_spec in prim.GetPrimStack():
+            _collect_children(prim_spec, "", descendants)
+        for specs_at_path in descendants.values():
+            if not any(s.specifier == Sdf.SpecifierDef for s in specs_at_path):
+                continue
+            applied: list[str] = []
+            for spec in reversed(specs_at_path):
+                op = spec.GetInfo("apiSchemas")
+                if op:
+                    applied = list(op.ApplyOperations(applied))
+            for schema in applied:
+                if schema in schema_peers:
+                    deactivated.add(schema)
+    return deactivated
+
+
+def _is_peer_deactivated(
+    peer_name: str,
+    canonical: str,
+    peer_schema: str,
+    peer_cls: type,
+    deactivated_schemas: set[str],
+    registry: Registry,
+    schema_peers: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Return whether a USD override deactivated a Scope matching this preset peer entry."""
+    if not deactivated_schemas:
+        return False
+    if peer_schema in deactivated_schemas:
+        return True
+    same_canonical = [s for s in deactivated_schemas if canonical_peer_name(s, schema_peers) == canonical]
+    if not same_canonical:
+        return False
+    if peer_name == canonical:
+        return True
+    for deact_schema in same_canonical:
+        resolved = _resolve_preset_peer_key(deact_schema, registry, schema_peers)
+        if resolved is not None and resolved[1] is peer_cls:
+            return True
+    return False
 
 
 def _resolve_preset_peers(
@@ -1111,12 +1207,15 @@ def _resolve_preset_peers(
 
     Explicitly authored Universal Scene Description (USD) layer attributes (such as replay overrides)
     always take precedence over preset peer ``kwargs``. Applies preset defaults to every matching
-    USD declaration independently of Scope order. Returns ``(declared_peers, preset_kwarg_keys)``.
+    USD declaration independently of Scope order, and skips synthesizing a peer whose Scope a
+    stronger USD layer explicitly turned off with ``active = false``. Returns
+    ``(declared_peers, preset_kwarg_keys)``.
     """
     default = stage.GetDefaultPrim()
     root = str(default.GetPath()) if (default and default.IsValid()) else ""
     declared = list(existing_declared)
     preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
+    deactivated_schemas = _deactivated_peer_schemas(stage, schema_peers)
     for peer_name, peer_val in preset_spec.peers.items():
         if peer_val is None:
             continue
@@ -1127,12 +1226,12 @@ def _resolve_preset_peers(
             continue
         resolved_entry = _resolve_preset_peer_key(peer_name, registry, schema_peers)
         if resolved_entry is None:
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: unknown peer {peer_name!r}; register it in Registry or NexusPlugin.peers"
             )
         peer_schema, peer_cls = resolved_entry
         if not is_peer(peer_cls):
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: peer {peer_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
             )
         _check_direct_peer_key(
@@ -1144,6 +1243,7 @@ def _resolve_preset_peers(
             require_canonical_match=(
                 isinstance(peer_val, str) or (isinstance(peer_val, PresetPeer) and peer_val.ref is not None)
             ),
+            error_cls=CatalogValueError,
         )
         preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
         matched_indices = [i for i, spec in enumerate(declared) if spec.cls is peer_cls or spec.schema == peer_schema]
@@ -1155,7 +1255,7 @@ def _resolve_preset_peers(
                 forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(eff_cls, "preset_forbidden_kwargs", ()))
                 blocked = sorted(forbidden & set(preset_kwargs))
                 if blocked:
-                    raise ValueError(
+                    raise CatalogValueError(
                         f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
                         f"{', '.join(repr(k) for k in blocked)}"
                     )
@@ -1175,10 +1275,14 @@ def _resolve_preset_peers(
         forbidden = _PRESET_FORBIDDEN_PEER_KWARGS | frozenset(getattr(peer_cls, "preset_forbidden_kwargs", ()))
         blocked = sorted(forbidden & set(preset_kwargs))
         if blocked:
-            raise ValueError(
+            raise CatalogValueError(
                 f"preset {preset_name!r}: peer {peer_name!r} can't set restricted keyword(s) "
                 f"{', '.join(repr(k) for k in blocked)}"
             )
+        if _is_peer_deactivated(
+            peer_name, canonical, peer_schema, peer_cls, deactivated_schemas, registry, schema_peers
+        ):
+            continue
         prim = f"{root}/PresetPeer_{peer_cls.name}" if root else f"/PresetPeer_{peer_cls.name}"
         declared.append(PeerSpec(prim, peer_schema, peer_cls, dict(preset_kwargs)))
         if preset_kwargs:
@@ -1370,6 +1474,7 @@ def _check_direct_peer_key(
     where: str,
     requested_canonical: str | None = None,
     require_canonical_match: bool = False,
+    error_cls: type[ValueError] = ValueError,
 ) -> None:
     """Reject a peer class whose ``name`` disagrees with its direct registry key or schema ``nexusPeer``."""
     class_name = getattr(peer_cls, "name", None)
@@ -1377,7 +1482,7 @@ def _check_direct_peer_key(
     if entry is not None:
         schema_peer, plugin = entry
         if class_name != schema_peer:
-            raise ValueError(
+            raise error_cls(
                 f"{where}: {resolved_key} in plugin {plugin!r} declares nexusPeer {schema_peer!r}, "
                 f"but {peer_cls.__name__}.name is {class_name!r}"
             )
@@ -1387,17 +1492,17 @@ def _check_direct_peer_key(
     is_usd_schema = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition(resolved_key) is not None
     if not is_usd_schema:
         if class_name != resolved_key:
-            raise ValueError(
+            raise error_cls(
                 f"{where}: registered peer key {resolved_key!r} resolves to {peer_cls.__name__} whose name is "
                 f"{class_name!r}; register it under {class_name!r} or a USD schema declaring nexusPeer={class_name!r}"
             )
         if requested_canonical is not None and class_name != requested_canonical:
-            raise ValueError(
+            raise error_cls(
                 f"{where}: requested peer {requested_canonical!r} resolves to {peer_cls.__name__} whose name is "
                 f"{class_name!r}"
             )
     elif require_canonical_match and requested_canonical is not None and class_name != requested_canonical:
-        raise ValueError(
+        raise error_cls(
             f"{where}: USD schema {resolved_key!r} declares no nexusPeer matching {peer_cls.__name__}.name "
             f"({class_name!r}); reference the peer by {class_name!r} or declare nexusPeer in plugInfo.json"
         )

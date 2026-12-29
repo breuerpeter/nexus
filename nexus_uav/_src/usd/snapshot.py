@@ -16,7 +16,7 @@ import posixpath
 import shutil
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -341,6 +341,7 @@ def _rewrite_asset_value(
     value_block_cls: type,
     cache_dir: str | Path | None = None,
     anchored_unresolved: dict[str, str] | None = None,
+    resolved_children: Mapping[Path, Path] | None = None,
 ) -> tuple[Any, bool]:
     """Rewrite resolvable ``Sdf.AssetPath`` entries and explicit relative paths to absolute paths."""
     if value is None or isinstance(value, value_block_cls):
@@ -357,7 +358,10 @@ def _rewrite_asset_value(
                 anchored_unresolved[anchored] = _canonical_unresolved_relative(value.path)
             return asset_path_cls(anchored), True
         target, inner = parts
-        rewritten = _format_target(target, inner, cache_dir=cache_dir)
+        if not inner and resolved_children is not None and target in resolved_children:
+            rewritten = str(resolved_children[target])
+        else:
+            rewritten = _format_target(target, inner, cache_dir=cache_dir)
         if rewritten == value.path:
             return value, False
         return asset_path_cls(rewritten), True
@@ -374,6 +378,7 @@ def _rewrite_asset_value(
                 value_block_cls=value_block_cls,
                 cache_dir=cache_dir,
                 anchored_unresolved=anchored_unresolved,
+                resolved_children=resolved_children,
             )
             out.append(new_item)
             changed = changed or item_changed
@@ -571,6 +576,7 @@ def materialize_self_contained_source(
                             value_block_cls=Sdf.ValueBlock,
                             cache_dir=cache_dir,
                             anchored_unresolved=anchored_unresolved,
+                            resolved_children=resolved_children,
                         )
                         if changed:
                             attr_spec.default = new_val
@@ -585,6 +591,7 @@ def materialize_self_contained_source(
                             value_block_cls=Sdf.ValueBlock,
                             cache_dir=cache_dir,
                             anchored_unresolved=anchored_unresolved,
+                            resolved_children=resolved_children,
                         )
                         if changed:
                             anon.SetTimeSample(attr_spec.path, sample_time, new_val)

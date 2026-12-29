@@ -2057,3 +2057,66 @@ def test_stage_hash_is_location_independent_for_rewritten_layers_with_unresolved
         tex = stage.GetAttributeAtPath("/veh/Mount/Pod.opt_tex").Get()
         assert tex.path == str((payload_a.parent / "missing_tex.png").resolve())
         assert tex.resolvedPath == ""
+
+
+def test_materialize_preserves_rewritten_usd_dependencies_reached_through_asset_attributes(tmp_path, monkeypatch):
+    """Materialization rewrites ``asset``, ``asset[]``, and time-sampled ``asset`` targets to their prepared USD copies."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.config import LaunchConfig, resolve
+    from nexus_uav._src.peers.files import run_files
+
+    proj = tmp_path / "proj"
+    sub = proj / "sub"
+    other_cwd = tmp_path / "other_cwd"
+    sub.mkdir(parents=True)
+    other_cwd.mkdir()
+
+    # mesh.usda lives only beside root.usda, not inside sub/.
+    mesh = proj / "mesh.usda"
+    mesh.write_text('#usda 1.0\n(\n    defaultPrim = "Mesh"\n)\ndef Xform "Mesh"\n{\n    custom int mesh_tag = 42\n}\n')
+    for cfg_name in ("config.usda", "config_arr.usda", "config_ts.usda"):
+        (sub / cfg_name).write_text(
+            '#usda 1.0\n(\n    defaultPrim = "Cfg"\n)\n'
+            'def Xform "Cfg"\n{\n'
+            '    def Xform "Part" (\n        prepend references = @mesh.usda@\n    ) {}\n'
+            "}\n"
+        )
+    root_usda = proj / "root.usda"
+    root_usda.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        "    asset cfg = @sub/config.usda@\n"
+        "    asset[] cfg_list = [@sub/config_arr.usda@]\n"
+        "    asset cfg_ts.timeSamples = {\n"
+        "        0: @sub/config_ts.usda@,\n"
+        "    }\n"
+        "}\n"
+    )
+    scene_usda = proj / "scene.usda"
+    scene_usda.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text("vehicles:\n  v:\n    usd: { path: root.usda }\nscenes:\n  s:\n    usd: { path: scene.usda }\n")
+
+    monkeypatch.chdir(other_cwd)
+    rl = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache")
+    assert rl.vehicle_usd_path is not None
+    assert rl.tested_config.vehicle_usd.dependencies["mesh.usda"] == sha256_file(mesh)
+
+    # From another cwd, run_files() on the materialized root reaches mesh.usda through prepared child configs.
+    files = run_files(rl.vehicle_usd_path)
+    assert str(mesh.resolve()) in files
+
+    # Plain Usd.Stage.Open() from another cwd resolves default, array, and time-sampled asset attributes to prepared copies.
+    root_stage = Usd.Stage.Open(str(rl.vehicle_usd_path), Usd.Stage.LoadAll)
+    veh_prim = root_stage.GetPrimAtPath("/veh")
+    targets = [
+        veh_prim.GetAttribute("cfg").Get().resolvedPath,
+        veh_prim.GetAttribute("cfg_list").Get()[0].resolvedPath,
+        veh_prim.GetAttribute("cfg_ts").Get(0).resolvedPath,
+    ]
+    for target in targets:
+        assert target
+        child_stage = Usd.Stage.Open(target, Usd.Stage.LoadAll)
+        assert child_stage.GetPrimAtPath("/Cfg/Part").GetAttribute("mesh_tag").Get() == 42

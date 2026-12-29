@@ -2185,3 +2185,184 @@ def test_instance_independent_required_service_stays_at_instance_zero(tmp_path, 
     finally:
         held.stop()
     assert seen_instances == [0, 0]
+
+
+def test_shipped_render_stage_fake_stays_at_instance_zero_with_external_px4(tmp_path, monkeypatch):
+    """The shipped ``RenderStageFake`` stays instance-independent so an RTX camera with external PX4 keeps instance 0."""
+    from nexus_uav._src.peers import instance as inst_mod
+    from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    assert RenderStageFake.uses_instance is False
+
+    seen_instances: list[int] = []
+
+    class _RecordingCtrl(sv.HostController):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_instances.append(ctx.run_instance)
+            return cls()
+
+    cam_prim = sv.prim(
+        "Cam",
+        "NexusCameraAPI",
+        "int nexus:width = 64\nint nexus:height = 48\nfloat nexus:rate = 25",
+        kind="Camera",
+    )
+    veh = sv.vehicle(tmp_path, body=cam_prim, px4=False)
+    reg = sv.components(NexusPx4API_1=_RecordingCtrl, ovrtx=RenderStageFake)
+
+    held = inst_mod.claim_instance([lambda _i: True])
+    assert held.instance == 0
+    try:
+        loop = L.build_from_launch(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_rtx_fake_ext",
+        )
+        try:
+            assert any(isinstance(p, RenderStageFake) for p in loop.peers)
+        finally:
+            loop.close()
+    finally:
+        held.stop()
+    assert seen_instances == [0]
+
+
+def test_preset_peer_respects_usd_active_false_override(tmp_path, monkeypatch):
+    """A preset doesn't synthesize a peer whose Scope a stronger USD override turned off with ``active = false``."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    px4_started: list[int] = []
+    seen_instances: list[int] = []
+
+    class _TrackedPx4(Px4Fake):
+        def start(self) -> None:
+            px4_started.append(self.instance)
+            super().start()
+
+    class _RecordingCtrl(sv.HostController):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_instances.append(ctx.run_instance)
+            return cls()
+
+    # 1) Direct active = false on the Px4Sitl Scope itself.
+    dir_direct = tmp_path / "direct"
+    dir_direct.mkdir()
+    veh_direct = sv.vehicle(dir_direct, px4=True)
+    drop_direct = dir_direct / "drop_px4.usda"
+    drop_direct.write_text('#usda 1.0\nover "vehicle"\n{\n    over "Px4Sitl" (\n        active = false\n    ) {}\n}\n')
+
+    reg = sv.components(NexusPx4API_1=_RecordingCtrl, NexusPx4SitlAPI=_TrackedPx4)
+    loop_direct = L.build_from_launch(
+        LaunchConfig(
+            vehicle=veh_direct,
+            scene=sv.SCENE,
+            layers=[str(drop_direct)],
+            preset="px4_sitl",
+            runtime={"device": "cpu"},
+        ),
+        components=reg,
+        run_dir=tmp_path / "r_drop_direct",
+    )
+    try:
+        assert not any(isinstance(p, Px4Fake) for p in loop_direct.peers)
+    finally:
+        loop_direct.close()
+    assert px4_started == []
+    assert seen_instances == [0]
+
+    # 2) Ancestor active = false hiding a nested Px4Sitl Scope.
+    dir_ancestor = tmp_path / "ancestor"
+    dir_ancestor.mkdir()
+    grouped_px4 = (
+        '    def Xform "Autopilot"\n'
+        "    {\n"
+        '        def Scope "Px4Sitl" (\n'
+        '            prepend apiSchemas = ["NexusPx4SitlAPI"]\n'
+        "        )\n"
+        "        {\n"
+        '            string nexus:airframe = "astro_max"\n'
+        "        }\n"
+        "    }\n"
+    )
+    veh_ancestor = sv.vehicle(dir_ancestor, root=grouped_px4, px4=False)
+    drop_ancestor = dir_ancestor / "drop_group.usda"
+    drop_ancestor.write_text(
+        '#usda 1.0\nover "vehicle"\n{\n    over "Autopilot" (\n        active = false\n    ) {}\n}\n'
+    )
+
+    loop_ancestor = L.build_from_launch(
+        LaunchConfig(
+            vehicle=veh_ancestor,
+            scene=sv.SCENE,
+            layers=[str(drop_ancestor)],
+            preset="px4_sitl",
+            runtime={"device": "cpu"},
+        ),
+        components=reg,
+        run_dir=tmp_path / "r_drop_ancestor",
+    )
+    try:
+        assert not any(isinstance(p, Px4Fake) for p in loop_ancestor.peers)
+    finally:
+        loop_ancestor.close()
+    assert px4_started == []
+    assert seen_instances == [0, 0]
+
+
+def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alias(tmp_path):
+    """``build.launch.required()`` constructs and starts one peer when sensors require its canonical name and schema alias."""
+    from nexus_uav._src.physics import VehicleUsd
+
+    created: list[object] = []
+    starts: list[object] = []
+
+    class _CountedAppContainer(Peer):
+        name = "app_container"
+        clock = "stepped"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            obj = cls()
+            created.append(obj)
+            return obj
+
+        def start(self) -> None:
+            starts.append(self)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _SensorCanonical(sv.StandInSensor):
+        requires = ("app_container",)
+
+    class _SensorSchema(sv.StandInSensor):
+        requires = ("NexusAppContainerAPI",)
+
+    body_prims = sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI")
+    veh_path = sv.vehicle(tmp_path, body=body_prims)
+    vehicle_usd = VehicleUsd({"usd_path": veh_path, "cache_dir": str(tmp_path / "cache")})
+    reg = sv.components(
+        NexusImuAPI=_SensorCanonical,
+        NexusBaroAPI=_SensorSchema,
+        NexusAppContainerAPI=_CountedAppContainer,
+    )
+
+    needed, started = L.required(
+        vehicle_usd,
+        {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "device": "cpu"},
+        components=reg,
+    )
+    assert len(created) == 1
+    assert len(starts) == 1
+    assert len(started) == 1
+    assert set(needed) == {"app_container", "NexusAppContainerAPI"}
+    assert needed["app_container"] is needed["NexusAppContainerAPI"] is started[0]

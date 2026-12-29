@@ -48,6 +48,10 @@ class CatalogError(Exception):
     """A malformed catalog: a dangling reference, an unknown scene, a plugin collision, and so on."""
 
 
+class CatalogValueError(CatalogError, ValueError):
+    """Catalog or preset validation failed; both a :class:`CatalogError` and a ``ValueError``."""
+
+
 class NoMatchError(CatalogError):
     """No vehicle variant carries the name the launch asks for."""
 

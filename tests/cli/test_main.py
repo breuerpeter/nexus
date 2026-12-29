@@ -296,3 +296,47 @@ def test_the_px4_flags_are_gone(monkeypatch, tmp_path, capsys):
     flags = (rejected("--px4", "external"), rejected("--px4-instance", "1"))
     kwargs = (refused(px4="external"), refused(px4_instance=1))
     assert (flags, kwargs) == ((True, True), (True, True))
+
+
+def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch, tmp_path):
+    """Preset controller and restricted peer keyword errors exit through ``SystemExit`` with a ``nexus:`` message."""
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    veh = tmp_path / "vehicle.usda"
+    veh.write_text(PLAIN_USD)
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  bad_ctrl:\n"
+        "    controllers: [UnknownControllerAPI]\n"
+        "  bad_kwarg:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          backend: native\n"
+    )
+
+    for preset_name, needle in (("bad_ctrl", "UnknownControllerAPI"), ("bad_kwarg", "backend")):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(cat),
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    preset_name,
+                    "--device",
+                    "cpu",
+                ]
+            )
+        msg = str(exc_info.value.code)
+        assert msg.startswith("nexus: "), msg
+        assert needle in msg, msg
