@@ -766,3 +766,38 @@ def test_catalog_rejects_path_like_layer_keys(tmp_path, bad_name):
     cat.write_text(f"layers:\n  {bad_name!r}:\n    usd: {{ path: ok.usda }}\n")
     with pytest.raises(ValidationError, match="bare identifier"):
         Catalog.from_yaml(cat)
+
+
+def test_preset_spec_serialization_round_trip_and_dict_plugin_loading():
+    """``PresetSpec`` round-trips through ``model_dump``/``model_dump_json`` and loads via dict-form plugin presets."""
+    from nexus_uav._src.config.catalog import CatalogSource, PresetOutput, PresetRuntime, PresetSpec, load_sources
+
+    empty = PresetSpec()
+    assert PresetRuntime.model_validate(PresetRuntime().model_dump()) == PresetRuntime()
+    assert PresetOutput.model_validate(PresetOutput().model_dump()) == PresetOutput()
+    assert PresetSpec.model_validate(empty.model_dump()) == empty
+    assert PresetSpec.model_validate_json(empty.model_dump_json()) == empty
+
+    configured = PresetSpec(
+        description="Interactive",
+        runtime=PresetRuntime(max_steps=None, rtf=1.0),
+        output=PresetOutput(view=True),
+    )
+    for restored in (
+        PresetSpec.model_validate(configured.model_dump()),
+        PresetSpec.model_validate_json(configured.model_dump_json()),
+    ):
+        assert restored == configured
+        assert "max_steps" in restored.runtime.model_fields_set
+        assert restored.runtime.max_steps is None
+        assert restored.runtime.rtf == 1.0
+        assert restored.output.view is True
+        assert "log" not in restored.output.model_fields_set
+
+    source = CatalogSource(kind="plugin", name="acme").with_runtime(
+        presets={"empty": empty.model_dump(), "configured": configured.model_dump()}
+    )
+    loaded = load_sources([source])
+    assert loaded.presets["empty"] == empty
+    assert loaded.presets["configured"] == configured
+    assert "max_steps" in loaded.presets["configured"].runtime.model_fields_set

@@ -388,9 +388,14 @@ def rollout_open_loop(
     if layer is not None and layers:
         raise ValueError("rollout_open_loop: pass `layer` or `layers`, not both")
     if layer is not None:
-        launch.layer = os.fspath(layer)
+        launch.layer = (
+            os.path.abspath(os.path.expanduser(os.fspath(layer))) if isinstance(layer, os.PathLike) else layer
+        )
     elif layers is not None:
-        launch.layers = [os.fspath(item) for item in layers]
+        launch.layers = [
+            os.path.abspath(os.path.expanduser(os.fspath(item))) if isinstance(item, os.PathLike) else item
+            for item in layers
+        ]
     launch.runtime.device = device
     launch.runtime.dt = float(dt)
     launch.runtime.solver = solver

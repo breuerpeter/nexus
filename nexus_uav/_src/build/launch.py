@@ -455,8 +455,6 @@ def build_from_launch(
         started: list = []
         links: list = []
         try:
-            # Every serial link exists before any peer starts, so each end's path is a device when its peer opens it.
-            links, ends = _serial_links(declared, read_serial_lines(stage_data))
             disabled_set = set(disabled_names)
             disabled_schemas_by_prim: dict[str, set[str]] = {}
             for spec in all_declared:
@@ -465,6 +463,12 @@ def build_from_launch(
             for (prim, schema), name in skipped_prims.items():
                 if name in disabled_set:
                     disabled_schemas_by_prim.setdefault(prim, set()).add(schema)
+            # Every serial link exists before any peer starts, so each end's path is a device when its peer opens it.
+            links, ends = _serial_links(
+                declared,
+                read_serial_lines(stage_data),
+                disabled_schemas_by_prim=disabled_schemas_by_prim,
+            )
             active_schemas_by_prim: dict[str, set[str]] = {}
             for spec in (*specs, *declared):
                 active_schemas_by_prim.setdefault(spec.prim, set()).add(spec.schema)
@@ -482,7 +486,7 @@ def build_from_launch(
                         spec.prim,
                         instance_name=spec.cls.name,
                         inputs=connections.get(spec.prim, {}),
-                        serial=ends.get(spec.prim, {}),
+                        serial=ends.get((spec.prim, spec.schema), {}),
                         pin=peer_pins[spec.cls.name],
                         preset_kwargs=preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                     ),
@@ -507,7 +511,7 @@ def build_from_launch(
                                 spec.prim,
                                 instance_name=spec.cls.name,
                                 inputs=connections.get(spec.prim, {}),
-                                serial=ends.get(spec.prim, {}),
+                                serial=ends.get(spec_key, {}),
                                 pin=peer_pins[spec.cls.name],
                                 preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                             ),
@@ -575,7 +579,7 @@ def build_from_launch(
                     for candidate in prim_specs:
                         defn = schema_reg.FindAppliedAPIPrimDefinition(candidate.schema)
                         if defn is not None and any(
-                            defn.GetRelationshipDefinition(f"nexus:inputs:{sig}") is not None
+                            bool(defn.GetRelationshipDefinition(f"nexus:inputs:{sig}"))
                             for sig in connections[prim_path]
                         ):
                             owners.append(candidate)
@@ -796,7 +800,7 @@ def _schema_input_signals(schema_name: str, schema_reg: Any) -> set[str]:
     return {
         name.removeprefix("nexus:inputs:")
         for name in defn.GetPropertyNames()
-        if name.startswith("nexus:inputs:") and defn.GetRelationshipDefinition(name) is not None
+        if name.startswith("nexus:inputs:") and bool(defn.GetRelationshipDefinition(name))
     }
 
 
@@ -1184,47 +1188,107 @@ def _required(
     return dict(sorted(required.items()))
 
 
+def _schema_claims_serial(schema_name: str, line: str, schema_reg: Any, open_serial: set[str]) -> bool:
+    """Return whether *schema_name* declares ``nexus:serial:<line>`` or accepts open serial relationships."""
+    if schema_name in open_serial:
+        return True
+    defn = schema_reg.FindAppliedAPIPrimDefinition(schema_name)
+    return defn is not None and bool(defn.GetRelationshipDefinition(f"nexus:serial:{line}"))
+
+
 def _serial_links(
-    declared: list[PeerSpec], lines: dict[str, dict[str, str]]
-) -> tuple[list[SerialLink], dict[str, dict[str, str]]]:
+    declared: list[PeerSpec],
+    lines: dict[str, dict[str, str]],
+    *,
+    disabled_schemas_by_prim: Mapping[str, set[str]] | None = None,
+) -> tuple[list[SerialLink], dict[tuple[str, str], dict[str, str]]]:
     """One serial link per line a declared peer's prim wires, `lines` by prim as :func:`read_serial_lines` reads
-    them, and each peer's ends by its prim: ``ends[prim][line]`` is the path of the end of the peer whose prim wires
-    `line`, and ``ends[target][name]`` the path of the other peer's end, by the name of the prim that wires it.
+    them, and each peer's ends by ``(prim, schema)``: ``ends[(prim, schema)][line]`` is the path of the end of
+    the peer whose schema owns `line`, and ``ends[(target, target_schema)][name]`` the path of the other peer's
+    end, by the name of the prim that wires it.
 
     Checks every line before it makes any link, so a line the build rejects leaks no device.
 
     Raises:
-        ValueError: A line targets a prim that declares no other peer this run starts, or two lines reach one peer
-            from prims of one name, which couldn't tell their ends apart; the message names the prim and the line.
+        ValueError: A line targets a prim that declares no other peer this run starts, two lines reach one peer
+            from prims of one name, or a serial line is ambiguous across two or more active peers on one Scope;
+            the message names the prim and the line.
     """
-    peers = {spec.prim for spec in declared}
-    wanted: list[tuple[str, str, str]] = []
-    taken: dict[tuple[str, str], str] = {}  # the line that named an end of `target` `name`
-    seen_prims: set[str] = set()
+    peers_by_prim: dict[str, list[PeerSpec]] = {}
     for spec in declared:
-        if spec.prim in seen_prims:
+        peers_by_prim.setdefault(spec.prim, []).append(spec)
+    schema_reg = None
+    open_serial: set[str] = set()
+    wanted: list[tuple[PeerSpec, str, PeerSpec]] = []
+    taken: dict[tuple[str, str], str] = {}  # the line that named an end of `target` `name`
+    disabled_map = disabled_schemas_by_prim or {}
+    for prim, prim_specs in peers_by_prim.items():
+        prim_lines = lines.get(prim)
+        if not prim_lines:
             continue
-        seen_prims.add(spec.prim)
-        for line, target in sorted(lines.get(spec.prim, {}).items()):
-            if target not in peers or target == spec.prim:
+        disabled_here = disabled_map.get(prim)
+        for line, target in sorted(prim_lines.items()):
+            if len(prim_specs) == 1 and not disabled_here:
+                owner = prim_specs[0]
+            else:
+                if schema_reg is None:
+                    from pxr import Plug, Usd
+
+                    schema_reg = Usd.SchemaRegistry()
+                    open_serial = {
+                        info["schemaIdentifier"]
+                        for plugin in Plug.Registry().GetAllPlugins()
+                        for info in (plugin.metadata.get("Types") or {}).values()
+                        if info.get("nexusOpenSerial")
+                    }
+                owners = [s for s in prim_specs if _schema_claims_serial(s.schema, line, schema_reg, open_serial)]
+                if len(owners) > 1:
+                    names = ", ".join(s.schema for s in owners)
+                    raise ValueError(
+                        f"{prim}: nexus:serial:{line} is ambiguous across multiple active peers ({names}) "
+                        "sharing one Scope; place serial peers on separate Scopes"
+                    )
+                if not owners:
+                    if disabled_here and any(
+                        _schema_claims_serial(s, line, schema_reg, open_serial) for s in disabled_here
+                    ):
+                        continue
+                    if len(prim_specs) == 1:
+                        owner = prim_specs[0]
+                    else:
+                        names = ", ".join(s.schema for s in prim_specs)
+                        raise ValueError(
+                            f"{prim}: nexus:serial:{line} is ambiguous across multiple active peers ({names}) "
+                            "sharing one Scope; place serial peers on separate Scopes"
+                        )
+                else:
+                    owner = owners[0]
+            if target not in peers_by_prim or target == prim:
                 raise ValueError(
-                    f"{spec.prim}: nexus:serial:{line} targets {target}, which declares no other peer this run starts"
+                    f"{prim}: nexus:serial:{line} targets {target}, which declares no other peer this run starts"
                 )
-            name = spec.prim.rsplit("/", 1)[-1]
+            target_specs = peers_by_prim[target]
+            if len(target_specs) > 1:
+                names = ", ".join(s.schema for s in target_specs)
+                raise ValueError(
+                    f"{prim}: nexus:serial:{line} targets {target}, which declares multiple active peers ({names}); "
+                    "place serial targets on a Scope of their own"
+                )
+            name = prim.rsplit("/", 1)[-1]
             if (target, name) in taken:
                 raise ValueError(
-                    f"{spec.prim}: nexus:serial:{line} and {taken[target, name]} both reach {target} from a prim "
+                    f"{prim}: nexus:serial:{line} and {taken[target, name]} both reach {target} from a prim "
                     f"named {name}, so {target} can't tell their ends apart"
                 )
-            taken[target, name] = f"{spec.prim}.nexus:serial:{line}"
-            wanted.append((spec.prim, line, target))
+            taken[target, name] = f"{prim}.nexus:serial:{line}"
+            wanted.append((owner, line, target_specs[0]))
     links: list[SerialLink] = []
-    ends: dict[str, dict[str, str]] = {}
-    for prim, line, target in wanted:
-        link = SerialLink(f"{prim}.nexus:serial:{line}", link_name=line)
+    ends: dict[tuple[str, str], dict[str, str]] = {}
+    for owner, line, target_owner in wanted:
+        link = SerialLink(f"{owner.prim}.nexus:serial:{line}", link_name=line)
         links.append(link)
-        ends.setdefault(prim, {})[line] = link.ends[0]
-        ends.setdefault(target, {})[prim.rsplit("/", 1)[-1]] = link.ends[1]
+        ends.setdefault((owner.prim, owner.schema), {})[line] = link.ends[0]
+        ends.setdefault((target_owner.prim, target_owner.schema), {})[owner.prim.rsplit("/", 1)[-1]] = link.ends[1]
     return links, ends
 
 

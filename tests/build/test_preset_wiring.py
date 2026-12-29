@@ -1903,3 +1903,92 @@ def test_disabling_one_peer_on_shared_scope_drops_only_its_inputs_and_never_call
         sim.start()
         assert sim.step() is True
         assert seen_inputs == [{}]
+
+
+def test_shared_scope_ambiguous_serial_endpoint_is_rejected_and_unique_owner_gets_pty(tmp_path, monkeypatch):
+    """Shared Scopes reject ambiguous ``nexus:serial:*`` ownership and hand unique serial endpoints only to the owner."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    seen_serial: dict[str, dict[str, str]] = {}
+
+    class _SerialPeerFake(Peer):
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_serial[cls.name] = dict(ctx.serial)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _CompanionFake(_SerialPeerFake):
+        name = "companion"
+
+    class _BridgeFake(_SerialPeerFake):
+        name = "serial_bridge"
+
+    class _XrceFake(_SerialPeerFake):
+        name = "xrce_agent"
+
+    class _Px4Fake(_SerialPeerFake):
+        name = "px4_sitl"
+        clock = "stepped"
+
+    # 1. Both Companion (declares nexus:serial:autopilot) and SerialBridge (nexusOpenSerial) on one Scope -> rejected.
+    ambig_dir = tmp_path / "ambig"
+    ambig_dir.mkdir()
+    ambig_scope = (
+        '    def Scope "Peers" (\n'
+        '        prepend apiSchemas = ["NexusCompanionAPI", "NexusSerialBridgeAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        rel nexus:serial:autopilot = </vehicle/Px4Sitl>\n"
+        "    }\n"
+    )
+    veh_ambig = sv.vehicle(ambig_dir, root=ambig_scope, px4=True)
+    reg = sv.components(
+        NexusCompanionAPI=_CompanionFake,
+        NexusSerialBridgeAPI=_BridgeFake,
+        NexusXrceAgentAPI=_XrceFake,
+        NexusPx4SitlAPI=_Px4Fake,
+    )
+    with pytest.raises(ValueError, match=r"nexus:serial:autopilot.*ambiguous"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=veh_ambig, scene=sv.SCENE, runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_ambig_serial",
+        )
+
+    # 2. Companion + XrceAgent on one Scope -> only Companion receives the pseudo-terminal endpoint; XrceAgent gets {}.
+    uniq_dir = tmp_path / "uniq"
+    uniq_dir.mkdir()
+    uniq_scope = (
+        '    def Scope "Peers" (\n'
+        '        prepend apiSchemas = ["NexusCompanionAPI", "NexusXrceAgentAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        rel nexus:serial:autopilot = </vehicle/Px4Sitl>\n"
+        "    }\n"
+    )
+    veh_uniq = sv.vehicle(uniq_dir, root=uniq_scope, px4=True)
+    seen_serial.clear()
+    with nx.Sim(
+        veh_uniq,
+        scene=sv.SCENE,
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_uniq_serial",
+    ) as sim:
+        sim.start()
+        assert "autopilot" in seen_serial["companion"]
+        assert seen_serial["xrce_agent"] == {}
+        assert "Peers" in seen_serial["px4_sitl"]

@@ -1212,3 +1212,71 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     )
     peer_cached = AppContainerPeer.from_usd(ctx_cached, {"image": "./c_app"})
     assert peer_cached._image_dir == cwd_app.resolve()
+
+
+def test_byte_identical_usdz_archives_in_different_dirs_preserve_distinct_authoring_dirs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Opening matching ``.usdz`` archives from separate folders in one shared cache keeps each folder's base dir."""
+    import zipfile
+
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from nexus_uav._src.usd.reader import open_stage
+
+    content = (
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+        'def Xform "vehicle"\n{\n'
+        '    def Scope "App" (\n'
+        '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+        "    )\n"
+        "    {\n"
+        '        string nexus:image = "./app"\n'
+        "    }\n"
+        "}\n"
+    )
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    (dir_a / "app").mkdir(parents=True)
+    (dir_b / "app").mkdir(parents=True)
+    (dir_a / "app" / "Dockerfile").write_text("FROM scratch\n")
+    (dir_b / "app" / "Dockerfile").write_text("FROM scratch\n")
+
+    usdz_a = dir_a / "vehicle.usdz"
+    usdz_b = dir_b / "vehicle.usdz"
+    with zipfile.ZipFile(usdz_a, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("veh.usda", content)
+    usdz_b.write_bytes(usdz_a.read_bytes())
+
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    shared_cache = tmp_path / "shared_cache"
+
+    stage_a = open_stage(usdz_a, cache_dir=shared_cache)
+    stage_b = open_stage(usdz_b, cache_dir=shared_cache)
+
+    peer_a = AppContainerPeer.from_usd(
+        BuildContext(
+            stage=stage_a,
+            prim_path="/vehicle/App",
+            run_instance=0,
+            run_dir=tmp_path / "run_a",
+            cache_dir=shared_cache,
+            vehicle_file=str(usdz_a),
+        ),
+        {"image": "./app"},
+    )
+    peer_b = AppContainerPeer.from_usd(
+        BuildContext(
+            stage=stage_b,
+            prim_path="/vehicle/App",
+            run_instance=0,
+            run_dir=tmp_path / "run_b",
+            cache_dir=shared_cache,
+            vehicle_file=str(usdz_b),
+        ),
+        {"image": "./app"},
+    )
+    assert peer_a._image_dir == (dir_a / "app").resolve()
+    assert peer_b._image_dir == (dir_b / "app").resolve()

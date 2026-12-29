@@ -39,6 +39,7 @@ from nexus_uav._src.usd.snapshot import (
     SOURCE_PATH_KEY,
     USD_LAYER_EXTENSIONS,
     clone_anonymous_layer_stack,
+    layer_real_path,
     materialize_self_contained_source,
     open_isolated_stage,
     resolve_local_usd_asset_parts,
@@ -812,7 +813,7 @@ def stack_layers(
         raise ValueError(f"could not open USD asset {asset_resolved}")
 
     sublayer_paths: list[str] = [str(p) for p in prepared_items]
-    expected_mounted: list[tuple[Any, Path]] = []
+    expected_mounted: list[tuple[Any, Path, Path]] = []
     if has_mounts:
         # Resolve mounts bottom-up (weakest to strongest) from isolated on-disk snapshots so open in-memory
         # Sdf.Layer edits never influence probing, while preserving strongest-first subLayerPaths order on root.
@@ -864,7 +865,7 @@ def stack_layers(
             _write_mount_layer(mount_file, mount_path, child_name, prepared_payload, ref_prim)
             sublayer_paths[idx] = str(mount_file)
             working_paths = [mount_file, *working_paths]
-            expected_mounted.append((target_child_path, item.path))
+            expected_mounted.append((target_child_path, item.path, mount_file))
 
     root = Sdf.Layer.CreateAnonymous(".usda")
     root.subLayerPaths = [*sublayer_paths, str(prepared_asset)]
@@ -881,8 +882,13 @@ def stack_layers(
     root.Export(str(out))
 
     if expected_mounted:
+        from pxr import Pcp
+
+        def _pcp_node_has_specs(node: Any) -> bool:
+            return bool(node.hasSpecs) or any(_pcp_node_has_specs(child) for child in node.children)
+
         verify_stage = open_isolated_stage(out, load_set=Usd.Stage.LoadAll, cache_dir=resolved_cache)
-        for mounted_path, orig_payload in expected_mounted:
+        for mounted_path, orig_payload, mount_file in expected_mounted:
             mounted_prim = verify_stage.GetPrimAtPath(mounted_path)
             if (
                 not mounted_prim
@@ -892,6 +898,21 @@ def stack_layers(
             ):
                 raise ValueError(
                     f"mounted payload {orig_payload} failed to compose an active defined prim at {mounted_path}"
+                )
+            has_payload_ref = False
+            for arc in Usd.PrimCompositionQuery(mounted_prim).GetCompositionArcs():
+                if arc.GetArcType() != Pcp.ArcTypeReference or not _pcp_node_has_specs(arc.GetTargetNode()):
+                    continue
+                intro = arc.GetIntroducingLayer()
+                if intro is not None:
+                    intro_path = layer_real_path(intro)
+                    if intro_path and Path(intro_path).resolve() == mount_file.resolve():
+                        has_payload_ref = True
+                        break
+            if not has_payload_ref:
+                raise ValueError(
+                    f"mounted payload {orig_payload} reference at {mounted_path} failed to contribute specs "
+                    "(a stronger layer blocked or cleared references)"
                 )
     return out
 

@@ -1028,3 +1028,48 @@ def test_explicit_path_layer_is_never_hijacked_by_catalog_layer_of_same_name(tmp
     sim_catalog_name = Sim("v", scene="s", layer="local_name", catalog=str(cat_path))
     rl_catalog = resolve(sim_catalog_name._launch, fetch=False)
     assert rl_catalog.tested_config.layers[0].sha256 == cat_sha
+
+
+def test_repeatable_cli_layer_flags_compose_in_order_and_record_all_hashes(tmp_path, monkeypatch):
+    """Repeatable ``--layer`` flags compose strongest-first through ``Sim.from_args`` and record every sha256."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    first = proj / "first.usda"
+    first.write_text(
+        '#usda 1.0\nover "veh"\n{\n    over "body"\n    {\n        custom int shared = 10\n        custom int only_first = 1\n    }\n}\n'
+    )
+    second = proj / "second.usda"
+    second.write_text(
+        '#usda 1.0\nover "veh"\n{\n    over "body"\n    {\n        custom int shared = 20\n        custom int only_second = 2\n    }\n}\n'
+    )
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n"
+        "  first:\n    usd: { path: first.usda }\n"
+        "  second:\n    usd: { path: second.usda }\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    args = sim_argparser().parse_args(["--vehicle", "v", "--scene", "s", "--layer", "first", "--layer", "second"])
+    assert args.layer == ["first", "second"]
+    sim = Sim.from_args(args)
+    rl = resolve(sim._launch, cache_dir=tmp_path / "cache")
+    assert [layer.sha256 for layer in rl.tested_config.layers] == [
+        hashlib.sha256(first.read_bytes()).hexdigest(),
+        hashlib.sha256(second.read_bytes()).hexdigest(),
+    ]
+    assert rl.vehicle_usd_path is not None
+    stage = Usd.Stage.Open(rl.vehicle_usd_path, Usd.Stage.LoadAll)
+    assert stage.GetAttributeAtPath("/veh/body.shared").Get() == 10
+    assert stage.GetAttributeAtPath("/veh/body.only_first").Get() == 1
+    assert stage.GetAttributeAtPath("/veh/body.only_second").Get() == 2

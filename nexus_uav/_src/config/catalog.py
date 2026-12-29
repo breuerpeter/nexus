@@ -14,7 +14,15 @@ import pathlib
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from nexus_uav._src.assets.resolver import (
     StageLayer,
@@ -300,6 +308,11 @@ class PresetRuntime(_Base):
                 raise ValueError(f"preset runtime.{field} cannot be null")
         return self
 
+    @model_serializer(mode="wrap")
+    def _serialize_set_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize only explicitly set override fields so round-trips never inject nulls."""
+        return {k: v for k, v in handler(self).items() if k in self.model_fields_set}
+
 
 class PresetOutput(_Base):
     """Optional recording output flags bundled in a :class:`PresetSpec`."""
@@ -316,6 +329,11 @@ class PresetOutput(_Base):
         if self.log is True and self.view is True:
             raise ValueError("preset output.log and output.view are mutually exclusive")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_set_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Serialize only explicitly set override fields so round-trips never inject nulls."""
+        return {k: v for k, v in handler(self).items() if k in self.model_fields_set}
 
 
 class PresetController(_Base):

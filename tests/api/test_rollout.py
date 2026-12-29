@@ -666,3 +666,51 @@ def test_rollout_open_loop_bus_voltage_override_and_validation(tmp_path) -> None
     )  # fmt: skip
     with pytest.raises(ValueError, match="aero_hforce"):
         _roll(bad_prop, init, cmds)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_pathlike_layer_prefers_local_file_over_named_catalog_entry(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` treats ``Path`` layer arguments as local files even when a named layer matches."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from pathlib import Path
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    _quad_usd(proj, "quad.usda")
+    cat_layer = proj / "cat_cal.usda"
+    cat_layer.write_text(
+        '#usda 1.0\nover "Vehicle"\n{\n    over "rotor_0"\n    {\n        float nexus:aeroHforce = -0.5\n    }\n}\n'
+    )
+    local_target = proj / "local_cal.usda"
+    local_target.write_text(
+        '#usda 1.0\nover "Vehicle"\n{\n    over "rotor_0"\n    {\n        float nexus:busVoltage = 30.0\n    }\n}\n'
+    )
+    local_cal = proj / "calibration"
+    local_cal.symlink_to(local_target)
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  q:\n    usd: { path: quad.usda }\n"
+        "layers:\n"
+        "  calibration:\n    usd: { path: cat_cal.usda }\n"
+        "scenes:\n"
+        f"  s:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+    monkeypatch.chdir(proj)
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.6, dtype=np.float32)
+
+    # Named entry 'calibration' authors invalid negative aeroHforce and fails; Path('calibration') uses local file.
+    with pytest.raises(ValueError, match="aero_hforce"):
+        nx.rollout_open_loop("q", init, cmds, scene="s", catalog=str(cat), layers=["calibration"], device="cpu")
+
+    res_base = nx.rollout_open_loop("q", init, cmds, scene="s", catalog=str(cat), device="cpu")
+    res_plural = nx.rollout_open_loop(
+        "q", init, cmds, scene="s", catalog=str(cat), layers=[Path("calibration")], device="cpu"
+    )
+    res_singular = nx.rollout_open_loop(
+        "q", init, cmds, scene="s", catalog=str(cat), layer=Path("calibration"), device="cpu"
+    )
+    np.testing.assert_array_equal(res_plural.rotor_speeds, res_singular.rotor_speeds)
+    assert float(res_plural.rotor_speeds[0, -1, 0]) > float(res_base.rotor_speeds[0, -1, 0]) + 5.0

@@ -1668,8 +1668,9 @@ def test_long_stem_usdz_snapshot_is_idempotent_bounded_and_stays_in_cache_dir(tm
     assert stage_no_cache.GetPrimAtPath("/veh/Mount/Pod").GetAttribute("v").Get() == 5
 
     snap_files = list((cache / "usdz_snapshots").glob("*.usdz"))
-    assert [f.name for f in snap_files] == [f"{pod_sha}.usdz"]
-    assert len(snap_files[0].name) == 69
+    assert len(snap_files) == 1
+    assert snap_files[0].name.startswith(f"{pod_sha[:32]}-")
+    assert len(snap_files[0].name) == 54
     assert not forbidden_default.exists()
 
 
@@ -1701,3 +1702,30 @@ def test_stack_layers_rejects_undefined_over_only_mount_targets(tmp_path):
                 veh_sha,
                 cache_dir=cache,
             )
+
+
+def test_stack_layers_fails_when_stronger_overlay_clears_mounted_payload_references(tmp_path):
+    """Stacking a stronger overlay that sets ``references = None`` on the mounted child fails loudly."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    pod = tmp_path / "pod.usda"
+    pod.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int v = 1\n}\n')
+    blocker = tmp_path / "blocker.usda"
+    blocker.write_text(
+        '#usda 1.0\nover "veh"\n{\n    over "Mount"\n    {\n        over "Pod" (\n'
+        "            references = None\n        )\n        {}\n    }\n}\n"
+    )
+    with pytest.raises(ValueError, match=r"failed to contribute specs|blocked or cleared references"):
+        stack_layers(
+            [
+                StageLayer(path=blocker, sha256=sha256_file(blocker)),
+                StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount"),
+            ],
+            veh,
+            sha256_file(veh),
+            cache_dir=tmp_path / "cache",
+        )

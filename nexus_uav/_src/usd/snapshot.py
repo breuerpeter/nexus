@@ -74,21 +74,35 @@ def _unmap_usdz_snapshot(raw_path: str) -> str:
 
 
 def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> Path:
-    """Return an immutable content-addressed copy of local ``.usdz`` archive *path* named ``<sha256>.usdz``.
+    """Return an immutable snapshot copy of local ``.usdz`` archive *path* named ``<sha32>-<src16>.usdz``.
 
-    Two different on-disk versions of the same local ``.usdz`` path receive distinct snapshot paths, so
-    OpenUSD's global ``Sdf.Layer`` cache never serves stale bytes to a new build or mutates an open stage.
-    Re-snapshotting a verified snapshot reuses it idempotently without growing the filename or copying
-    outside *cache_dir*.
+    Keying by both content digest and original source-path digest gives a fixed 54-character name that
+    isolates matching archives in separate folders (so each keeps its own authoring directory) while
+    giving replaced archives new paths so earlier open stages stay untouched. Re-snapshotting a verified
+    snapshot reuses it idempotently without growing the filename or copying outside *cache_dir*.
     """
     resolved = Path(path).resolve()
     digest = _sha256_file(resolved)
-    if cache_dir is None and resolved.parent.name == "usdz_snapshots" and resolved.name == f"{digest}.usdz":
-        return resolved
-    snap_dir = _usdz_snapshot_dir(cache_dir)
-    dst = snap_dir / f"{digest}.usdz"
     with _USDZ_LOCK:
         orig = _USDZ_SNAPSHOT_SOURCES.get(str(resolved), str(resolved))
+    source_tag = hashlib.sha256(orig.encode()).hexdigest()[:16]
+    snap_name = f"{digest[:32]}-{source_tag}.usdz"
+    already_snapshot = (
+        resolved.parent.name == "usdz_snapshots"
+        and len(resolved.name) == 54
+        and resolved.name.startswith(f"{digest[:32]}-")
+        and resolved.name.endswith(".usdz")
+    )
+    if cache_dir is None and already_snapshot:
+        with _USDZ_LOCK:
+            _USDZ_SNAPSHOT_SOURCES.setdefault(str(resolved), orig)
+        return resolved
+    snap_dir = _usdz_snapshot_dir(cache_dir)
+    if already_snapshot and resolved.parent == snap_dir:
+        with _USDZ_LOCK:
+            _USDZ_SNAPSHOT_SOURCES.setdefault(str(resolved), orig)
+        return resolved
+    dst = snap_dir / snap_name
     if resolved == dst:
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES.setdefault(str(dst), orig)
