@@ -216,6 +216,144 @@ def test_mag_known_attitude():
     np.testing.assert_allclose(sample.field, [-0.05, -0.21, -0.43], atol=1e-6)
 
 
+def test_mag_rotated_mount_known_cases():
+    """A magnetometer on a rotated mount reports the field in the mount's axes, hand-computed.
+
+    Given a level body and the default world field (0.21, -0.05, -0.43), when a 90-degree yaw about
+    +z or a 180-degree roll about +x rotates the magnetometer site, it reports (-0.05, -0.21, -0.43)
+    or (0.21, 0.05, 0.43), while an unrotated mount reports the world field unchanged.
+    """
+    s2 = math.sqrt(2.0) / 2.0
+    level = _WarpView((0, 0, 1), (0.0, 0.0, 0.0, 1.0), (0, 0, 0), (0, 0, 0))
+    for rotation, expected in (
+        ((0.0, 0.0, 0.0, 1.0), [0.21, -0.05, -0.43]),
+        ((0.0, 0.0, s2, s2), [-0.05, -0.21, -0.43]),
+        ((1.0, 0.0, 0.0, 0.0), [0.21, 0.05, 0.43]),
+    ):
+        sample = _sample(sv.wired(MagSensor(*_on(rotation=rotation), seed=_SEED, noise=(0.0, 0.0, 0.0))), level)
+        np.testing.assert_allclose(sample.field, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("body_q", "mount_q"),
+    [
+        (_Q, (0.0, 0.0, 0.0, 1.0)),
+        (_Q, (0.0, 0.0, math.sqrt(2.0) / 2.0, math.sqrt(2.0) / 2.0)),
+        (_Q, (1.0, 0.0, 0.0, 0.0)),
+        (
+            (0.0, math.sin(math.radians(20.0)), 0.0, math.cos(math.radians(20.0))),
+            tuple(
+                (np.array([-0.3, 0.5, -0.2, 0.8], dtype=np.float64) / np.linalg.norm([-0.3, 0.5, -0.2, 0.8])).tolist()
+            ),
+        ),
+    ],
+)
+def test_mag_rotated_mount_matches_sensor_from_body_from_world(body_q, mount_q):
+    """A magnetometer on any body attitude and mount rotation matches R_sensor_from_body @ R_body_from_world @ B_world."""
+    offset = (0.01, -0.02, 0.03)
+    view = _WarpView((0, 0, 1), body_q, (0, 0, 0), (0, 0, 0))
+    sensor = sv.wired(MagSensor(*_on(rotation=mount_q), seed=_SEED, offset=offset, noise=(0.0, 0.0, 0.0)))
+    sample = _sample(sensor, view)
+
+    b_world = transform.mag_ned_to_world(_MAG_NED)
+    b_body = transform.world_to_body(transform.quat_from_xyzw(body_q), b_world)
+    b_sensor = transform.world_to_body(transform.quat_from_xyzw(mount_q), b_body)
+    expected = [b_sensor[i] + offset[i] for i in range(3)]
+    np.testing.assert_allclose(sample.field, expected, atol=1e-5)
+
+
+def test_mag_rotated_mount_batched_across_envs_and_usd(tmp_path):
+    """Batched magnetometers honor each environment's Universal Scene Description (USD) mount rotation and body attitude."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from nexus_uav._src.core import TickEngine
+    from nexus_uav._src.core.clock import Clock
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
+    from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
+
+    num_envs = 3
+    mount_ops = (
+        "float3 nexus:noise = (0, 0, 0)\n"
+        "float xformOp:rotateZ = 90\n"
+        "float xformOp:rotateX = 180\n"
+        'uniform token[] xformOpOrder = ["xformOp:rotateZ", "xformOp:rotateX"]'
+    )
+    vehicle_path = sv.vehicle(tmp_path, sv.prim("mag", "NexusMagAPI", mount_ops))
+    cfg = {
+        "physics": {"dt": 0.004, "solver": "mujoco", "contacts": False, "spawn": {"pos": [0.0, 0.0, 5.0]}},
+        "scene_usd_path": sv.SCENE,
+    }
+    physics = NewtonPhysics(
+        vehicle_usd=VehicleUsd({"usd_path": vehicle_path}),
+        cfg=cfg,
+        num_envs=num_envs,
+        env_spacing=(5.0, 5.0, 0.0),
+    )
+    (mag,) = build_sensors(
+        sensor_specs(vehicle_path),
+        usd_path=vehicle_path,
+        build_ctx=BuildContext(model=physics.model, num_envs=num_envs),
+    )
+    assert isinstance(mag, MagSensor) and mag.num_envs == num_envs
+
+    # Give each environment a distinct body attitude and step once via TickEngine (with capture()).
+    body_quats = [
+        (0.0, 0.0, 0.0, 1.0),
+        (0.0, 0.0, math.sqrt(2.0) / 2.0, math.sqrt(2.0) / 2.0),
+        tuple(_Q),
+    ]
+    engine = TickEngine(clock=Clock(0.004), physics=physics, sensors=[mag], num_envs=num_envs)
+    engine.build()
+    engine.run_start()
+    engine.capture()
+
+    state = physics.current_state
+    bq = state.body_q.numpy().copy()
+    bodies = mag._bodies.numpy()
+    sites = mag._sites.numpy()
+    for e, q_xyzw in enumerate(body_quats):
+        bq[int(bodies[e]), 3:7] = q_xyzw
+    state.body_q.assign(bq)
+
+    mag.time.write([0.004])
+    mag.time_ns.write([4_000_000])
+    mag.sample_wp(state, SimTime(4_000_000, 1))
+    samples = mag.out.read()
+
+    shape_xforms = physics.model.shape_transform.numpy()
+    fields_w = physics.model.nexus.magnetic_field.numpy()
+    body_worlds = physics.model.body_world.numpy()
+    for e, q_xyzw in enumerate(body_quats):
+        world_idx = max(int(body_worlds[int(bodies[e])]), 0)
+        b_world = tuple(float(v) for v in fields_w[world_idx])
+        mount_q_xyzw = tuple(float(v) for v in shape_xforms[int(sites[e]), 3:7])
+        b_body = transform.world_to_body(transform.quat_from_xyzw(q_xyzw), b_world)
+        b_sensor = transform.world_to_body(transform.quat_from_xyzw(mount_q_xyzw), b_body)
+        np.testing.assert_allclose(samples[e].field, b_sensor, atol=1e-5)
+
+    # Also verify a live captured engine step produces matching rotated output for every env.
+    assert engine.step_once().answered is True
+    stepped = mag.out.read()
+    bq_after = physics.current_state.body_q.numpy()
+    for e in range(num_envs):
+        world_idx = max(int(body_worlds[int(bodies[e])]), 0)
+        b_world = tuple(float(v) for v in fields_w[world_idx])
+        body_q_after = tuple(float(v) for v in bq_after[int(bodies[e]), 3:7])
+        mount_q_xyzw = tuple(float(v) for v in shape_xforms[int(sites[e]), 3:7])
+        b_body = transform.world_to_body(transform.quat_from_xyzw(body_q_after), b_world)
+        b_sensor = transform.world_to_body(transform.quat_from_xyzw(mount_q_xyzw), b_body)
+        np.testing.assert_allclose(stepped[e].field, b_sensor, atol=1e-5)
+
+
+def test_mag_rotated_mount_with_nonzero_translation_still_fails():
+    """A magnetometer with a mount translation still fails the build even when rotated."""
+    s2 = math.sqrt(2.0) / 2.0
+    model, site = _on(mount=(0.1, 0.0, 0.0), rotation=(0.0, 0.0, s2, s2))
+    with pytest.raises(ValueError, match=site):
+        MagSensor(model, site)
+
+
 def test_seed_for_is_deterministic_and_named():
     a, b = SeedTree(42), SeedTree(42)
     assert a.seed_for("imu") == b.seed_for("imu")  # reproducible across runs
