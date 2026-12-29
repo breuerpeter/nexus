@@ -123,6 +123,33 @@ def propeller_force(
     return wp.vec3(drag * vx, drag * vy, thrust)
 
 
+@wp.func
+def _signed_propeller_thrust(
+    omega: float,
+    vx: float,
+    vy: float,
+    kf: float,
+    aero_h: float,
+    v_axial: float,
+    translational_lift: float,
+    axial_inflow: float,
+    air_density: float,
+) -> float:
+    """Spin-signed axial thrust scalar for reaction drag torque, preserving smooth ``omega = 0`` derivatives."""
+    sigma = air_density / STANDARD_AIR_DENSITY
+    abs_omega = wp.abs(omega)
+    vh2 = vx * vx + vy * vy
+    v_hor = wp.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
+    aero_lin = translational_lift * v_hor - axial_inflow * v_axial
+    aero_quad = aero_h * vh2
+    raw_thrust = sigma * (kf * omega * omega + aero_lin * abs_omega - aero_quad)
+    spin_sign = wp.where(omega > 0.0, 1.0, wp.where(omega < 0.0, -1.0, 0.0))
+    signed_thrust = sigma * (kf * omega * abs_omega + aero_lin * omega - spin_sign * aero_quad)
+    if raw_thrust > 0.0 or (omega == 0.0 and aero_quad == 0.0 and aero_lin > 0.0):
+        return signed_thrust
+    return 0.0
+
+
 @wp.kernel
 def _propeller_wrench(
     kf: wp.array(dtype=float),  # (nr,) ct·RPM_PER_RADS² of each propeller: static thrust = kf·Ω²
@@ -169,8 +196,19 @@ def _propeller_wrench(
         air_density,
     )
     force_world = wp.quat_rotate(q_rot, wp.vec3(f_b[0], f_b[1], thrust_sign * f_b[2]))
-    spin_sign = wp.where(omega > 0.0, 1.0, wp.where(omega < 0.0, -1.0, 0.0))
-    drag_world = -spin_sign * f_b[2] * (cd[i] * drag_scale[v, i]) * rotor_z_world  # reaction drag opposes actual spin
+    # Matches -f_b[2] * cd * drag_scale * rotor_z_world for omega >= 0; opposes reverse spin for omega < 0.
+    signed_t = _signed_propeller_thrust(
+        omega,
+        v_rot[0],
+        v_rot[1],
+        kf[i] * thrust_scale[v, i],
+        aero_h[i],
+        v_axial,
+        translational_lift[i],
+        axial_inflow[i],
+        air_density,
+    )
+    drag_world = -signed_t * (cd[i] * drag_scale[v, i]) * rotor_z_world  # reaction drag opposes actual spin
     # Both on the rotor body: force in the top slot, w, torque in the bottom slot, v. Added, never assigned:
     # another force element on the body keeps its wrench.
     wp.atomic_add(body_f, bi, wp.spatial_vector(w=force_world, v=drag_world))

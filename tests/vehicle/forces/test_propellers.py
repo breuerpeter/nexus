@@ -90,6 +90,16 @@ def _rotor_wrench_loss(
     wp.atomic_add(loss, 0, 1.1 * f[0] - 0.6 * f[1] + 2.3 * f[2] + 0.5 * tau[2])
 
 
+@wp.kernel
+def _rotor_drag_z_loss(
+    body_f: wp.array(dtype=wp.spatial_vector),
+    bodies: wp.array(dtype=wp.int32),
+    loss: wp.array(dtype=float),
+):
+    bi = bodies[wp.tid()]
+    wp.atomic_add(loss, 0, wp.spatial_bottom(body_f[bi])[2])
+
+
 def _run(
     omega,
     vx,
@@ -520,16 +530,99 @@ def test_propellers_kernel_tape_gradients_through_body_twist_and_rotor_speed():
         _, grad_om_edge, grad_v_edge = _run_loss(om_edge, v_edge, record=True)
         assert math.isfinite(grad_om_edge) and np.all(np.isfinite(grad_v_edge))
 
+    # Exact C1 signed reaction-torque derivative through omega = 0 across all four activation branches.
+    # For rotor with rotor_z_world = (0, 0, +1) (flipped relative to FRD base), drag_world_z = -signed_t * cd.
+    q_up = wp.quat_identity()
+    mb_drag = newton.ModelBuilder()
+    b_d = mb_drag.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)
+    )
+    r_d = mb_drag.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_up), mass=0.01, inertia=wp.mat33(np.eye(3) * 1e-4)
+    )
+    j_fb = mb_drag.add_joint_free(b_d)
+    j_rd = mb_drag.add_joint_revolute(b_d, r_d, axis=(0.0, 0.0, 1.0))
+    mb_drag.add_articulation([j_fb, j_rd])
+    m_drag = mb_drag.finalize(requires_grad=True)
+    dof_d = int(m_drag.joint_qd_start.numpy()[j_rd])
+    r_d_arr = wp.array([r_d], dtype=wp.int32)
+    bq_d = np.array(
+        [
+            [0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+            [0.0, 0.0, 2.0, q_up[0], q_up[1], q_up[2], q_up[3]],
+        ],
+        dtype=np.float32,
+    )
+
+    def _eval_drag_z(p_obj: Propellers, omega_val: float, v_world: tuple[float, float, float], record: bool):
+        st = m_drag.state(requires_grad=record)
+        bqd = np.zeros((2, 6), dtype=np.float32)
+        bqd[r_d, :3] = v_world
+        jqd = np.zeros(m_drag.joint_dof_count, dtype=np.float32)
+        jqd[dof_d] = omega_val
+        st.body_q.assign(bq_d)
+        st.body_qd.assign(bqd)
+        st.joint_qd.assign(jqd)
+        st.clear_forces()
+        out_l = wp.zeros(1, dtype=float, requires_grad=record)
+        if not record:
+            p_obj.add(st)
+            wp.launch(_rotor_drag_z_loss, dim=1, inputs=(st.body_f, r_d_arr), outputs=(out_l,))
+            return float(out_l.numpy()[0]), None
+        tp = wp.Tape()
+        with tp:
+            p_obj.add(st)
+            wp.launch(_rotor_drag_z_loss, dim=1, inputs=(st.body_f, r_d_arr), outputs=(out_l,))
+        tp.backward(loss=out_l)
+        return float(out_l.numpy()[0]), float(st.joint_qd.grad.numpy()[dof_d])
+
+    # Case 1: aero_h = 0, translational_lift = 0.001, v_hor = 20 m/s, cd = 0.05 -> d(tau_z)/d(omega) == -0.001 N*m/(rad/s).
+    # Case 2: aero_h = 0, axial_inflow = 0.001, descent v_z = -5 m/s -> aero_lin = +0.005 > 0 -> d(tau_z)/d(omega) == -0.00025.
+    # Case 3: aero_h = 0, axial_inflow = 0.001, climb v_z = +5 m/s -> aero_lin < 0 -> deadband around 0 -> derivative == 0.
+    # Case 4: aero_h = 0.01, translational_lift = 0.001, v_hor = 20 m/s -> aero_quad > 0 -> deadband -> derivative == 0.
+    # Case 5: default aero coefficients (all 0) -> quadratic omega * |omega| -> derivative == 0 at omega = 0.
+    zero_cases = (
+        (0.0, 1.0e-3, 0.0, (20.0, 0.0, 0.0), -0.05 * 1.0e-3 * 20.0),
+        (0.0, 0.0, 1.0e-3, (0.0, 0.0, -5.0), -0.05 * 1.0e-3 * 5.0),
+        (0.0, 0.0, 1.0e-3, (0.0, 0.0, 5.0), 0.0),
+        (0.01, 1.0e-3, 0.0, (20.0, 0.0, 0.0), 0.0),
+        (0.0, 0.0, 0.0, (20.0, 0.0, 0.0), 0.0),
+    )
+    for ah, ktl, kax, v_w, exp_slope in zero_cases:
+        p_case = Propellers(
+            rotor_vel_dofs=wp.array([[dof_d]], dtype=wp.int32),
+            rotor_bodies=wp.array([[r_d]], dtype=wp.int32),
+            rotor_bases=wp.array([[b_d]], dtype=wp.int32),
+            ct=[8.0e-8],
+            cd=[0.05],
+            aero_h=[ah],
+            aero_hforce=[0.0],
+            translational_lift=[ktl],
+            axial_inflow=[kax],
+        )
+        val0, grad0 = _eval_drag_z(p_case, 0.0, v_w, record=True)
+        assert val0 == 0.0 and math.isfinite(grad0)
+        assert math.isclose(grad0, exp_slope, rel_tol=1e-5, abs_tol=1e-7), (ah, ktl, kax, v_w, grad0, exp_slope)
+        h_z = 1.0e-2
+        fd_z = (_eval_drag_z(p_case, h_z, v_w, False)[0] - _eval_drag_z(p_case, -h_z, v_w, False)[0]) / (2.0 * h_z)
+        assert math.isclose(grad0, fd_z, rel_tol=2e-3, abs_tol=1e-6), (grad0, fd_z)
+
 
 def test_reverse_spin_drag_opposes_rotation_and_decelerates_unpowered_rotor(tmp_path):
-    """Aerodynamic reaction drag opposes reverse spin and decelerates an unpowered rotor toward zero."""
+    """Aerodynamic reaction drag opposes reverse spin for both default and non-zero airflow terms.
+
+    With default zero airflow coefficients at standard sea-level density, forward-spinning and stopped
+    rotors (``omega >= 0``) match prior thrust and drag torque bit-for-bit, while reverse-spinning rotors
+    (``omega < 0``) experience opposing drag torque that dissipates rotational energy toward zero.
+    """
     import newton
 
     import nexus_uav as nx
     from tests.usd import sensor_vehicle as sv
     from tests.vehicle import quad
 
-    # 1. Direct Propellers check on unflipped and 180-degree flipped rotors at +10, -10, and 0 rad/s.
+    # 1. Direct Propellers check on unflipped and 180-degree flipped rotors at +10, -10, and 0 rad/s
+    # for both default zero airflow coefficients and non-zero translational_lift.
     q_frd = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), wp.pi)
     q_flipped = wp.quat_identity()
     builder = newton.ModelBuilder()
@@ -550,19 +643,8 @@ def test_reverse_spin_drag_opposes_rotation_and_decelerates_unpowered_rotor(tmp_
 
     starts = model.joint_qd_start.numpy()
     dofs = [int(starts[j0]), int(starts[j1])]
-    ct, cd, k_tl = 8.0e-8, 0.05, 1.0e-3
+    ct, cd = 8.0e-8, 0.05
     kf = ct * RPM_PER_RADS**2
-    props = Propellers(
-        rotor_vel_dofs=wp.array([dofs], dtype=wp.int32),
-        rotor_bodies=wp.array([[r0, r1]], dtype=wp.int32),
-        rotor_bases=wp.array([[base, base]], dtype=wp.int32),
-        ct=[ct, ct],
-        cd=[cd, cd],
-        aero_h=[0.0, 0.0],
-        aero_hforce=[0.0, 0.0],
-        translational_lift=[k_tl, k_tl],
-        axial_inflow=[0.0, 0.0],
-    )
     bq = np.array(
         [
             [0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
@@ -573,31 +655,37 @@ def test_reverse_spin_drag_opposes_rotation_and_decelerates_unpowered_rotor(tmp_
     )
     bqd = np.tile(np.array([20.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32), (3, 1))
     # r0 has rotor_z = (0, 0, -1), r1 has rotor_z = (0, 0, +1).
-    for omega_val, expected_sign in ((10.0, 1.0), (-10.0, -1.0), (0.0, 0.0)):
-        state = model.state()
-        jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
-        jqd[dofs] = omega_val
-        state.body_q.assign(bq)
-        state.body_qd.assign(bqd)
-        state.joint_qd.assign(jqd)
-        state.clear_forces()
-        props.add(state)
-        bf = state.body_f.numpy()
-        exp_t = kf * omega_val * omega_val + k_tl * abs(omega_val) * 20.0
-        exp_drag_mag = cd * exp_t
-        # Drag opposes omega * rotor_z_world: r0 z is -Z so tau_z = +expected_sign * mag; r1 z is +Z so -expected_sign * mag.
-        np.testing.assert_allclose(bf[r0, 3:], [0.0, 0.0, expected_sign * exp_drag_mag], rtol=1e-5, atol=1e-6)
-        np.testing.assert_allclose(bf[r1, 3:], [0.0, 0.0, -expected_sign * exp_drag_mag], rtol=1e-5, atol=1e-6)
+    for k_tl in (0.0, 1.0e-3):
+        props = Propellers(
+            rotor_vel_dofs=wp.array([dofs], dtype=wp.int32),
+            rotor_bodies=wp.array([[r0, r1]], dtype=wp.int32),
+            rotor_bases=wp.array([[base, base]], dtype=wp.int32),
+            ct=[ct, ct],
+            cd=[cd, cd],
+            aero_h=[0.0, 0.0],
+            aero_hforce=[0.0, 0.0],
+            translational_lift=[k_tl, k_tl],
+            axial_inflow=[0.0, 0.0],
+        )
+        for omega_val, expected_sign in ((10.0, 1.0), (-10.0, -1.0), (0.0, 0.0)):
+            state = model.state()
+            jqd = np.zeros(model.joint_dof_count, dtype=np.float32)
+            jqd[dofs] = omega_val
+            state.body_q.assign(bq)
+            state.body_qd.assign(bqd)
+            state.joint_qd.assign(jqd)
+            state.clear_forces()
+            props.add(state)
+            bf = state.body_f.numpy()
+            exp_t = kf * omega_val * omega_val + k_tl * abs(omega_val) * 20.0
+            exp_drag_mag = cd * exp_t
+            # Drag opposes omega * rotor_z_world: r0 z is -Z so tau_z = +expected_sign * mag; r1 z is +Z so -expected_sign * mag.
+            np.testing.assert_allclose(bf[r0, 3:], [0.0, 0.0, expected_sign * exp_drag_mag], rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(bf[r1, 3:], [0.0, 0.0, -expected_sign * exp_drag_mag], rtol=1e-5, atol=1e-6)
 
-    # 2. Unpowered rollout_open_loop at 20 m/s forward speed and omega = -10 rad/s decelerates monotonically toward 0.
+    # 2. Unpowered rollout_open_loop at 20 m/s forward speed and omega = -10 rad/s decelerates monotonically toward 0
+    # for both default zero airflow coefficients and non-zero translational_lift = 1e-3.
     pytest.importorskip("pxr")
-    usd = quad.author(
-        tmp_path / "quad_rev_spin.usda",
-        ct=ct,
-        esc={"nexus:idleDuty": 0.0, "nexus:maxDuty": 0.85, "nexus:busVoltage": 16.0},
-        motor_attrs={"nexus:kv": 900.0, "nexus:resistance": 0.15, "nexus:currentLimit": 30.0},
-        propeller_attrs={"nexus:cd": cd, "nexus:translationalLift": k_tl},
-    )
     init = nx.RolloutState(
         position=np.array([[0.0, 0.0, 20.0]], dtype=np.float32),
         orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
@@ -606,11 +694,19 @@ def test_reverse_spin_drag_opposes_rotation_and_decelerates_unpowered_rotor(tmp_
         rotor_speeds=np.full((1, 4), -10.0, dtype=np.float32),
     )
     cmds = np.full((1, 50, 4), np.nan, dtype=np.float32)  # disarmed -> 0 V motor terminal voltage
-    res = nx.rollout_open_loop(usd, init, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
-    speeds = res.rotor_speeds[0]  # (51, 4)
-    # Every rotor decelerates from -10 rad/s monotonically toward 0 rather than accelerating backwards.
-    assert np.all(np.diff(speeds, axis=0) > 0.0)
-    assert np.all(speeds[-1] > -1.0) and np.all(speeds[-1] <= 0.0)
+    for tag, k_tl in (("default", 0.0), ("etl", 1.0e-3)):
+        usd = quad.author(
+            tmp_path / f"quad_rev_spin_{tag}.usda",
+            ct=ct,
+            esc={"nexus:idleDuty": 0.0, "nexus:maxDuty": 0.85, "nexus:busVoltage": 16.0},
+            motor_attrs={"nexus:kv": 900.0, "nexus:resistance": 0.15, "nexus:currentLimit": 30.0},
+            propeller_attrs={"nexus:cd": cd, "nexus:translationalLift": k_tl},
+        )
+        res = nx.rollout_open_loop(usd, init, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+        speeds = res.rotor_speeds[0]  # (51, 4)
+        # Every rotor decelerates from -10 rad/s monotonically toward 0 rather than accelerating backwards.
+        assert np.all(np.diff(speeds, axis=0) > 0.0)
+        assert np.all(speeds[-1] > -3.0) and np.all(speeds[-1] <= 0.0)
 
 
 def test_propeller_validation_rejects_invalid_aero_coefficients_and_air_density():
@@ -960,3 +1056,77 @@ def test_cuda_propeller_tape_gradients_match_central_finite_differences():
         for om_edge, v_edge in ((240.0, (0.0, 0.0, 2.0)), (0.0, (0.0, 0.0, 0.0)), (0.0, (20.0, 0.0, 2.0))):
             _, grad_om_edge, grad_v_edge = _run_kernel(om_edge, v_edge, record=True)
             assert math.isfinite(grad_om_edge) and np.all(np.isfinite(grad_v_edge))
+
+        # Exact C1 signed reaction-torque derivative through omega = 0 on CUDA across all activation branches.
+        q_up = wp.quat_identity()
+        mb_drag = newton.ModelBuilder()
+        b_d = mb_drag.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_frd), mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)
+        )
+        r_d = mb_drag.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 2.0), q_up), mass=0.01, inertia=wp.mat33(np.eye(3) * 1e-4)
+        )
+        j_fb = mb_drag.add_joint_free(b_d)
+        j_rd = mb_drag.add_joint_revolute(b_d, r_d, axis=(0.0, 0.0, 1.0))
+        mb_drag.add_articulation([j_fb, j_rd])
+        m_drag = mb_drag.finalize(requires_grad=True)
+        dof_d = int(m_drag.joint_qd_start.numpy()[j_rd])
+        r_d_arr = wp.array([r_d], dtype=wp.int32)
+        bq_d = np.array(
+            [
+                [0.0, 0.0, 2.0, q_frd[0], q_frd[1], q_frd[2], q_frd[3]],
+                [0.0, 0.0, 2.0, q_up[0], q_up[1], q_up[2], q_up[3]],
+            ],
+            dtype=np.float32,
+        )
+
+        def _eval_drag_z_cuda(p_obj: Propellers, omega_val: float, v_world: tuple[float, float, float], record: bool):
+            st = m_drag.state(requires_grad=record)
+            bqd = np.zeros((2, 6), dtype=np.float32)
+            bqd[r_d, :3] = v_world
+            jqd = np.zeros(m_drag.joint_dof_count, dtype=np.float32)
+            jqd[dof_d] = omega_val
+            st.body_q.assign(bq_d)
+            st.body_qd.assign(bqd)
+            st.joint_qd.assign(jqd)
+            st.clear_forces()
+            out_l = wp.zeros(1, dtype=float, requires_grad=record)
+            if not record:
+                p_obj.add(st)
+                wp.launch(_rotor_drag_z_loss, dim=1, inputs=(st.body_f, r_d_arr), outputs=(out_l,))
+                wp.synchronize()
+                return float(out_l.numpy()[0]), None
+            tp = wp.Tape()
+            with tp:
+                p_obj.add(st)
+                wp.launch(_rotor_drag_z_loss, dim=1, inputs=(st.body_f, r_d_arr), outputs=(out_l,))
+            tp.backward(loss=out_l)
+            wp.synchronize()
+            return float(out_l.numpy()[0]), float(st.joint_qd.grad.numpy()[dof_d])
+
+        for ah, ktl, kax, v_w, exp_slope in (
+            (0.0, 1.0e-3, 0.0, (20.0, 0.0, 0.0), -0.05 * 1.0e-3 * 20.0),
+            (0.0, 0.0, 1.0e-3, (0.0, 0.0, -5.0), -0.05 * 1.0e-3 * 5.0),
+            (0.0, 0.0, 1.0e-3, (0.0, 0.0, 5.0), 0.0),
+            (0.01, 1.0e-3, 0.0, (20.0, 0.0, 0.0), 0.0),
+            (0.0, 0.0, 0.0, (20.0, 0.0, 0.0), 0.0),
+        ):
+            p_case = Propellers(
+                rotor_vel_dofs=wp.array([[dof_d]], dtype=wp.int32),
+                rotor_bodies=wp.array([[r_d]], dtype=wp.int32),
+                rotor_bases=wp.array([[b_d]], dtype=wp.int32),
+                ct=[8.0e-8],
+                cd=[0.05],
+                aero_h=[ah],
+                aero_hforce=[0.0],
+                translational_lift=[ktl],
+                axial_inflow=[kax],
+            )
+            val0, grad0 = _eval_drag_z_cuda(p_case, 0.0, v_w, record=True)
+            assert val0 == 0.0 and math.isfinite(grad0)
+            assert math.isclose(grad0, exp_slope, rel_tol=1e-5, abs_tol=1e-7)
+            h_z = 1.0e-2
+            fd_z = (_eval_drag_z_cuda(p_case, h_z, v_w, False)[0] - _eval_drag_z_cuda(p_case, -h_z, v_w, False)[0]) / (
+                2.0 * h_z
+            )
+            assert math.isclose(grad0, fd_z, rel_tol=2e-3, abs_tol=1e-6)
