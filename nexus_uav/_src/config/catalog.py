@@ -283,7 +283,10 @@ class PinSpec(_Base):
                 raise ValueError(f"pin artifact key must be a non-empty single-line string, got {k!r}")
             if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
                 raise ValueError(f"pin artifact {k!r} must be a non-empty single-line string, got {v!r}")
-            cleaned[k.strip()] = v.strip()
+            norm_k = k.strip()
+            if norm_k in cleaned:
+                raise ValueError(f"duplicate pin artifact key {norm_k!r}")
+            cleaned[norm_k] = v.strip()
         return cleaned
 
 
@@ -533,6 +536,19 @@ class Catalog(_Base):
     def origin_kinds(self) -> dict[tuple[str, str], Literal["bundled", "plugin", "project"]]:
         """Precedence tier (``bundled``, ``plugin``, or ``project``) that supplied each ``(kind, name)`` entry."""
         return dict(self._origin_kinds)
+
+    @field_validator("pins")
+    @classmethod
+    def _check_pins(cls, value: dict[str, PinSpec]) -> dict[str, PinSpec]:
+        cleaned: dict[str, PinSpec] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not k.strip() or "\n" in k or "\r" in k:
+                raise ValueError(f"pin peer name must be a non-empty single-line string, got {k!r}")
+            norm_k = k.strip()
+            if norm_k in cleaned:
+                raise ValueError(f"duplicate peer pin {norm_k!r}")
+            cleaned[norm_k] = v
+        return cleaned
 
     @field_validator("layers")
     @classmethod
@@ -1008,13 +1024,22 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
 
     if source.pins:
         merged_pins = dict(own.pins)
+        seen_plugin_pins: set[str] = set()
         for peer_name, raw_pin in source.pins.items():
-            if peer_name in merged_pins:
-                raise CatalogError(
-                    f"plugin {source.name!r} defines pin {peer_name!r} in both its catalog file and NexusPlugin.pins"
+            if not isinstance(peer_name, str) or not peer_name.strip() or "\n" in peer_name or "\r" in peer_name:
+                raise ValueError(
+                    f"plugin {source.name!r}: pin peer name must be a non-empty single-line string, got {peer_name!r}"
                 )
-            merged_pins[peer_name] = PinSpec.model_validate(raw_pin)
-            pin_sources[peer_name] = f"plugin {source.name}"
+            norm_name = peer_name.strip()
+            if norm_name in seen_plugin_pins:
+                raise ValueError(f"plugin {source.name!r}: duplicate peer pin {norm_name!r}")
+            if norm_name in merged_pins:
+                raise CatalogError(
+                    f"plugin {source.name!r} defines pin {norm_name!r} in both its catalog file and NexusPlugin.pins"
+                )
+            seen_plugin_pins.add(norm_name)
+            merged_pins[norm_name] = PinSpec.model_validate(raw_pin)
+            pin_sources[norm_name] = f"plugin {source.name}"
         own = own.model_copy(update={"pins": merged_pins})
 
     _attach_auth(own, source.auth)

@@ -272,6 +272,7 @@ def build_from_launch(
                 preset_name, preset_spec, stage, registry, specs
             )
         deactivated_schemas = _deactivated_peer_schemas(stage, schema_peers)
+        pre_preset_peer_keys = {(s.prim, s.schema) for s in all_declared}
         preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
         if preset_spec is not None and preset_spec.peers:
             all_declared, preset_kwarg_keys = _resolve_preset_peers(
@@ -285,6 +286,12 @@ def build_from_launch(
                 skipped_prims,
                 deactivated_schemas=deactivated_schemas,
             )
+        preset_peer_keys = set(preset_kwarg_keys) | {
+            (s.prim, s.schema) for s in all_declared if (s.prim, s.schema) not in pre_preset_peer_keys
+        }
+        preset_controller_keys = set(controller_preset_kwarg_keys) | {
+            (s.prim, s.schema) for s in added_preset_controllers
+        }
         all_declared = _apply_vehicle_metadata(all_declared, resolved.tested_config.vehicle_metadata)
         _check_peer_names(all_declared, schema_peers)
         roles = {
@@ -507,7 +514,11 @@ def build_from_launch(
                 seen_pure_cls[req_cls] = enriched_spec
                 pure_required_specs.append((req_name, enriched_spec))
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
-        probes = [_instance_probe(spec) for spec in declared if getattr(spec.cls, "uses_instance", True)]
+        probes = [
+            _instance_probe(spec, from_preset=(spec.prim, spec.schema) in preset_peer_keys)
+            for spec in declared
+            if getattr(spec.cls, "uses_instance", True)
+        ]
         declared_classes = {spec.cls for spec in declared}
         for _, req_spec in pure_required_specs:
             if req_spec.cls in declared_classes or not getattr(req_spec.cls, "uses_instance", True):
@@ -581,6 +592,7 @@ def build_from_launch(
                         preset_kwargs=preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                     ),
                     spec.kwargs,
+                    from_preset=(spec.prim, spec.schema) in preset_peer_keys,
                 )
                 for spec in standalone_declared
             ]
@@ -606,6 +618,7 @@ def build_from_launch(
                                 preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                             ),
                             spec.kwargs,
+                            from_preset=spec_key in preset_peer_keys,
                         )
                     needed[name] = declared_peers[spec_key]
                 else:
@@ -641,7 +654,7 @@ def build_from_launch(
             role_ctx = base_ctx.with_model(physics.model) if physics is not None else base_ctx
             built = {
                 role: [
-                    build_component(
+                    _build_role_component(
                         spec,
                         role_ctx.for_prim(
                             spec.prim,
@@ -649,6 +662,7 @@ def build_from_launch(
                             inputs=connections.get(spec.prim, {}),
                             preset_kwargs=controller_preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                         ),
+                        from_preset=(spec.prim, spec.schema) in preset_controller_keys,
                     )
                     for spec in role_specs
                 ]
@@ -1702,14 +1716,18 @@ def _check_connection_targets(connections: dict, specs: list, declared: list, ph
                 )
 
 
-def _instance_probe(spec: PeerSpec) -> type:
+def _instance_probe(spec: PeerSpec, *, from_preset: bool = False) -> type:
     """Return a probe class for ``claim_instance`` honoring optional ``instance_free_for(attrs)``."""
     factory = getattr(spec.cls, "instance_free_for", None)
     if callable(factory):
         try:
             check = factory(spec.kwargs)
-        except ValueError as exc:
-            raise ValueError(f"{spec.prim}: {exc}") from exc
+        except (ValueError, TypeError) as exc:
+            if from_preset:
+                raise CatalogValueError(f"{spec.prim}: {exc}") from exc
+            if isinstance(exc, ValueError):
+                raise ValueError(f"{spec.prim}: {exc}") from exc
+            raise
         return type("_InstanceProbe", (), {"instance_free": staticmethod(check)})
     return spec.cls
 
@@ -1841,7 +1859,17 @@ def _check_unique_peers(declared: Sequence[PeerSpec], made: Sequence[object]) ->
         seen[name] = spec.prim
 
 
-def _make_peer(cls: type, ctx: BuildContext, attrs: dict):
+def _build_role_component(spec: ComponentSpec, ctx: BuildContext, *, from_preset: bool = False) -> Any:
+    """Build one scope-role component, translating preset-supplied validation errors into :class:`CatalogValueError`."""
+    try:
+        return build_component(spec, ctx)
+    except (ValueError, TypeError) as exc:
+        if from_preset or bool(getattr(ctx, "preset_kwargs", ())):
+            raise CatalogValueError(f"{spec.prim}: {exc}") from exc
+        raise
+
+
+def _make_peer(cls: type, ctx: BuildContext, attrs: dict, *, from_preset: bool = False):
     """Construct a peer uniformly via ``cls.from_usd(ctx, attrs)``.
 
     Raises:
@@ -1854,8 +1882,13 @@ def _make_peer(cls: type, ctx: BuildContext, attrs: dict):
         raise TypeError(f"{who}{cls.__name__} must define from_usd(ctx, attrs) per the Peer contract")
     try:
         return factory(ctx, attrs)
-    except ValueError as exc:
-        raise ValueError(f"{ctx.prim_path}: {exc}" if ctx.prim_path else str(exc)) from exc
+    except (ValueError, TypeError) as exc:
+        msg = f"{ctx.prim_path}: {exc}" if ctx.prim_path else str(exc)
+        if from_preset or bool(getattr(ctx, "preset_kwargs", ())):
+            raise CatalogValueError(msg) from exc
+        if isinstance(exc, ValueError):
+            raise ValueError(msg) from exc
+        raise
 
 
 def _declaration(spec: ComponentSpec | PeerSpec) -> dict:

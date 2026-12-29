@@ -321,12 +321,27 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         "  bad_pin:\n"
         "    peers:\n"
         "      px4_sitl: not-a-pin\n"
+        "  bad_bridge_port:\n"
+        "    peers:\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        "          port: 70000\n"
+        "  bad_app_net:\n"
+        "    runtime:\n"
+        "      rtf: 1.0\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        "          image: alpine:latest\n"
+        "          network: bridge\n"
     )
 
     for preset_name, needle in (
         ("bad_ctrl", "UnknownControllerAPI"),
         ("bad_kwarg", "backend"),
         ("bad_pin", "not-a-pin"),
+        ("bad_bridge_port", "70000"),
+        ("bad_app_net", "bridge"),
     ):
         with pytest.raises(SystemExit) as exc_info:
             cli.main(

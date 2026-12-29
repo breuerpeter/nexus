@@ -98,7 +98,10 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
                 raise ValueError(f"{source_label}: invalid artifact key {k!r}")
             if not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v:
                 raise ValueError(f"{source_label}: invalid artifact entry for {k!r}: {v!r}")
-            artifacts[k.strip()] = v.strip()
+            norm_k = k.strip()
+            if norm_k in artifacts:
+                raise ValueError(f"{source_label}: duplicate pin artifact key {norm_k!r}")
+            artifacts[norm_k] = v.strip()
         return PeerPin(ref=raw_ref.strip(), source=source_label, artifacts=artifacts)
     raise ValueError(f"{source_label}: invalid pin value {raw!r}; expected a string or {{ref, artifacts}} mapping")
 
@@ -107,7 +110,15 @@ def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
     """Read every peer pin contributed by one non-bundled :class:`CatalogSource` (in-memory snapshot, else YAML + plugin)."""
     loaded = getattr(source, "loaded_pins", None)
     if loaded is not None:
-        return {str(peer_name).strip(): _coerce_pin(raw_val, label) for peer_name, (raw_val, label) in loaded.items()}
+        out_loaded: dict[str, PeerPin] = {}
+        for peer_name, (raw_val, label) in loaded.items():
+            key = str(peer_name).strip()
+            if not key or "\n" in str(peer_name) or "\r" in str(peer_name):
+                raise ValueError(f"{label}: pin peer name must be a non-empty single-line string, got {peer_name!r}")
+            if key in out_loaded:
+                raise ValueError(f"{label}: duplicate peer pin {key!r}")
+            out_loaded[key] = _coerce_pin(raw_val, label)
+        return out_loaded
 
     out: dict[str, PeerPin] = {}
     src_path = getattr(source, "path", None)
@@ -118,19 +129,32 @@ def _source_pins(source: CatalogSource) -> dict[str, PeerPin]:
             if not isinstance(raw_pins, Mapping):
                 raise ValueError(f"{src_path}: `pins` must be a mapping")
             for peer_name, raw_val in raw_pins.items():
-                if not isinstance(peer_name, str) or not peer_name.strip():
-                    raise ValueError(f"{src_path}: pin peer name must be a non-empty string, got {peer_name!r}")
-                out[peer_name.strip()] = _coerce_pin(raw_val, str(src_path))
+                if not isinstance(peer_name, str) or not peer_name.strip() or "\n" in peer_name or "\r" in peer_name:
+                    raise ValueError(
+                        f"{src_path}: pin peer name must be a non-empty single-line string, got {peer_name!r}"
+                    )
+                key = peer_name.strip()
+                if key in out:
+                    raise ValueError(f"{src_path}: duplicate peer pin {key!r}")
+                out[key] = _coerce_pin(raw_val, str(src_path))
 
     plugin_pins = getattr(source, "pins", None) or {}
     if plugin_pins:
         plugin_label = f"plugin {source.name}"
+        seen_plugin: set[str] = set()
         for peer_name, raw_val in plugin_pins.items():
-            key = str(peer_name).strip()
+            if not isinstance(peer_name, str) or not peer_name.strip() or "\n" in peer_name or "\r" in peer_name:
+                raise ValueError(
+                    f"{plugin_label}: pin peer name must be a non-empty single-line string, got {peer_name!r}"
+                )
+            key = peer_name.strip()
+            if key in seen_plugin:
+                raise ValueError(f"{plugin_label}: duplicate peer pin {key!r}")
             if key in out:
                 raise ValueError(
                     f"plugin {source.name!r} pins peer {key!r} in both its catalog file and NexusPlugin.pins"
                 )
+            seen_plugin.add(key)
             out[key] = _coerce_pin(raw_val, plugin_label)
     return out
 

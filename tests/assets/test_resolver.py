@@ -2261,3 +2261,12 @@ def test_missing_bare_vehicle_ref_stays_isolated_from_scene_context(tmp_path, mo
         assert not part.HasAttribute("src")
         # Built-in bare Material Definition Language (MDL) identifiers stay untouched for renderer search paths.
         assert stage.GetPrimAtPath("/World/veh").GetAttribute("info:mdl:sourceAsset").Get().path == "OmniPBR.mdl"
+
+    # Running directly from scene_dir (where a colliding shared.usda sits in cwd) must never hijack @shared.usda@.
+    monkeypatch.chdir(scene_dir_a)
+    rl_cwd = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat_a)), cache_dir=tmp_path / "cache_cwd")
+    assert rl_cwd.vehicle_usd_path is not None
+    assert "shared.usda" not in rl_cwd.tested_config.vehicle_usd.dependencies
+    assert stage_hash(rl_cwd.vehicle_usd_path) == stage_hash(rl_a.vehicle_usd_path)
+    cwd_stage = Usd.Stage.Open(str(rl_cwd.vehicle_usd_path), Usd.Stage.LoadAll)
+    assert not cwd_stage.GetPrimAtPath("/veh/Part").HasAttribute("src")

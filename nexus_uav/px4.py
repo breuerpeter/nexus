@@ -286,7 +286,7 @@ def replay(
             bool(resolved.effective_output.log) if resolved.effective_output is not None else bool(sim.get("log"))
         )
         run = Sim(vehicle, scene=scene, peers=caller_peers, **layer_kw, **sim)
-        if _replay.is_log_pin(pin) and hasattr(run, "_launch"):
+        if pin.source and hasattr(run, "_launch"):
             run._launch.set_peer_pin_source(_checkout.NAME, pin.source)
         try:
             with run:

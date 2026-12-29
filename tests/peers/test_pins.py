@@ -611,3 +611,52 @@ def test_env_var_override_still_rejects_competing_plugin_pin_owners(monkeypatch)
         preset_pin=("example/px4@" + "c" * 40, "preset p (plugin acme_drones)", "plugin", "acme_drones"),
     )
     assert resolved == PeerPin(ref="example/px4@" + "9" * 40, source="NEXUS_PX4_SITL_REF")
+
+
+def test_pin_and_artifact_loaders_reject_trimmed_duplicate_keys(tmp_path):
+    """Trimmed-duplicate peer pin and artifact keys raise validation errors in ``Catalog``, ``PinSpec``, and ``pins.resolve``."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import Catalog, CatalogSource, PinSpec
+    from nexus_uav._src.peers.pins import resolve
+
+    with pytest.raises(ValidationError, match="duplicate peer pin 'px4_sitl'"):
+        Catalog.from_dict({"pins": {"px4_sitl": "first", " px4_sitl": "second"}})
+
+    with pytest.raises(ValidationError, match="duplicate pin artifact key 'mediamtx'"):
+        PinSpec.model_validate(
+            {
+                "ref": "https://example.invalid/main@1",
+                "artifacts": {"mediamtx": "https://example.invalid/a@1", "mediamtx ": "https://example.invalid/b@2"},
+            }
+        )
+
+    cat_pins = tmp_path / "dup_pins.yaml"
+    cat_pins.write_text("pins:\n  px4_sitl: first\n  ' px4_sitl': second\n")
+    with pytest.raises(ValueError, match="duplicate peer pin 'px4_sitl'"):
+        resolve("px4_sitl", [CatalogSource(kind="project", name="project", path=cat_pins)])
+
+    cat_arts = tmp_path / "dup_arts.yaml"
+    cat_arts.write_text(
+        "pins:\n"
+        "  companion:\n"
+        "    ref: https://example.invalid/main@1\n"
+        "    artifacts:\n"
+        "      mediamtx: https://example.invalid/a@1\n"
+        "      'mediamtx ': https://example.invalid/b@2\n"
+    )
+    with pytest.raises(ValueError, match="duplicate pin artifact key 'mediamtx'"):
+        resolve("companion", [CatalogSource(kind="project", name="project", path=cat_arts)])
+
+    # In-memory loaded_pins and plugin pins also reject trimmed duplicates.
+    src_loaded = CatalogSource(kind="project", name="project").with_loaded_pins(
+        {"px4_sitl": ({"ref": "first"}, "mem"), " px4_sitl": ({"ref": "second"}, "mem")}
+    )
+    with pytest.raises(ValueError, match="duplicate peer pin 'px4_sitl'"):
+        resolve("px4_sitl", [src_loaded])
+
+    src_plugin = CatalogSource(kind="plugin", name="acme").with_runtime(
+        pins={"px4_sitl": "first", " px4_sitl": "second"}
+    )
+    with pytest.raises(ValueError, match="duplicate peer pin 'px4_sitl'"):
+        resolve("px4_sitl", [src_plugin])

@@ -1328,3 +1328,49 @@ def test_replay_rejects_preset_disabling_px4_sitl_and_preserves_explicit_max_ste
     # Explicit caller override for px4_sitl still overrides a preset that turned off px4_sitl.
     replay(ulog, "px4_quad", scene="flat", peers={"px4_sitl": str(fake_tree)}, preset="no_px4")
     assert seen["fly_kw"] == {"capped": False}
+
+
+def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypatch):
+    """``replay()`` keeps ``NEXUS_PX4_SITL_REF`` as the recorded ``TestedConfig.peers['px4_sitl'].source``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.peers.px4_sitl import native
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+
+    env_tree = tmp_path / "env_px4"
+    env_tree.mkdir()
+    (env_tree / "Makefile").write_text("px4_sitl:\n")
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(env_tree))
+
+    veh_file = sv.vehicle(tmp_path, px4=True)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "d" * 40})
+
+    class _PinAwarePx4Fake(Px4Fake):
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+    recorded_sources: list[str] = []
+    monkeypatch.setattr(module, "tree", lambda pin: env_tree)
+    monkeypatch.setattr(
+        module,
+        "fly",
+        lambda run, log, tree, **kw: recorded_sources.append(run._orch.settings["peers"]["px4_sitl"]["source"]),
+    )
+
+    replay(
+        ulog,
+        veh_file,
+        scene=sv.SCENE,
+        device="cpu",
+        registry=sv.components(NexusPx4SitlAPI=_PinAwarePx4Fake),
+        run_dir=tmp_path / "run_env_pin",
+    )
+    assert recorded_sources == ["NEXUS_PX4_SITL_REF"]

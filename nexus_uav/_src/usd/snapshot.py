@@ -208,25 +208,28 @@ def resolve_local_usd_asset_parts(
         real_outer = Ar.SplitPackageRelativePathOuter(real)[0] if Ar.IsPackageRelativePath(real) else real
         anchor_file = Path(real_outer).resolve()
     anchor_dir = anchor_file.parent if anchor_file is not None else None
-    is_bare_relative = (
+    is_local_relative = (
         bool(raw_outer)
         and not Path(raw_outer).is_absolute()
-        and not raw_outer.startswith(("./", "../", ".\\", "..\\"))
-        and raw_outer not in (".", "..")
+        and not raw_outer.startswith(("/", "\\"))
+        and ":" not in raw_outer.split("/", 1)[0].split("\\", 1)[0]
     )
-    if is_bare_relative:
+    if is_local_relative:
+        is_explicit_relative = raw_outer.startswith(("./", "../", ".\\", "..\\")) or raw_outer in (".", "..")
         if anchor_dir is not None:
             local_cand = (anchor_dir / raw_outer).resolve()
             if local_cand.is_file():
                 return local_cand, raw_inner
-        for ctx_item in resolver.GetCurrentContext().Get():
-            if isinstance(ctx_item, Ar.DefaultResolverContext):
-                for sp in ctx_item.GetSearchPath():
-                    if not sp:
-                        continue
-                    sp_cand = (Path(sp) / raw_outer).resolve()
-                    if sp_cand.is_file():
-                        return sp_cand, raw_inner
+        if not is_explicit_relative:
+            for ctx_item in resolver.GetCurrentContext().Get():
+                if isinstance(ctx_item, Ar.DefaultResolverContext):
+                    for sp in ctx_item.GetSearchPath():
+                        if not sp:
+                            continue
+                        sp_cand = (Path(sp) / raw_outer).resolve()
+                        if sp_cand.is_file():
+                            return sp_cand, raw_inner
+        return None
 
     anchored = resolver.CreateIdentifier(raw_ref, Ar.ResolvedPath(anchor)) if anchor else raw_ref
     resolved = str(resolver.Resolve(anchored))
