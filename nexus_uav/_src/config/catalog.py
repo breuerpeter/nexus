@@ -292,6 +292,21 @@ class PresetRuntime(_Base):
     clean: bool | None = None
     exchange_timeout: float | None = None
 
+    @field_validator("dt", mode="before")
+    @classmethod
+    def _check_dt(cls, value: object) -> float | None:
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not math.isfinite(value)
+            or value <= 0
+            or round(float(value) * 1_000_000_000) <= 0
+        ):
+            raise ValueError(f"dt must be a finite positive timestep (>= 1 ns), got {value!r}")
+        return float(value)
+
     @field_validator("exchange_timeout", mode="before")
     @classmethod
     def _check_exchange_timeout(cls, value: object) -> float | None:
@@ -395,6 +410,8 @@ class PresetSpec(_Base):
             if not isinstance(raw_name, str) or not raw_name.strip() or "\n" in raw_name or "\r" in raw_name:
                 raise ValueError(f"preset peer name must be a non-empty single-line string, got {raw_name!r}")
             name = raw_name.strip()
+            if name in cleaned:
+                raise ValueError(f"duplicate preset peer {name!r}")
             if isinstance(raw_val, str):
                 if not raw_val.strip() or "\n" in raw_val or "\r" in raw_val:
                     raise ValueError(f"preset peer {name!r} ref must be a non-empty single line, got {raw_val!r}")

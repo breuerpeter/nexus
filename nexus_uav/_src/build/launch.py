@@ -218,8 +218,7 @@ def build_from_launch(
     label = resolved.tested_config.vehicle or "vehicle"
     registry = components if components is not None else Registry()
     resolved_cache = pathlib.Path(cache_dir) if cache_dir is not None else default_cache()
-    if cache_dir is not None:
-        cfg.setdefault("cache_dir", str(resolved_cache))
+    cfg.setdefault("cache_dir", str(resolved_cache))
     usd = resolved.vehicle_usd_path
     stage = open_stage(usd, cache_dir=resolved_cache)
     stage_data = read_stage(stage)

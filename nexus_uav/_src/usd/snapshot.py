@@ -51,6 +51,8 @@ def _usdz_snapshot_dir(cache_dir: str | Path | None = None) -> Path:
     """Return the content-addressed ``.usdz`` snapshot folder under *cache_dir* or the default cache root."""
     if cache_dir is not None:
         base = Path(cache_dir).expanduser().resolve()
+    elif asset_cache := os.environ.get("NEXUS_ASSET_CACHE"):
+        base = Path(asset_cache).expanduser().absolute()
     elif env_root := os.environ.get("NEXUS_CACHE_DIR"):
         base = Path(env_root).expanduser().absolute()
     elif xdg := os.environ.get("XDG_CACHE_HOME"):
@@ -83,6 +85,9 @@ def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> P
     """
     resolved = Path(path).resolve()
     digest = _sha256_file(resolved)
+    # Content-addressed cache entries (<cache>/<sha256>/<file>.usdz) are immutable once verified; reuse directly.
+    if len(resolved.parent.name) == 64 and resolved.parent.name == digest:
+        return resolved
     with _USDZ_LOCK:
         orig = _USDZ_SNAPSHOT_SOURCES.get(str(resolved), str(resolved))
     source_tag = hashlib.sha256(orig.encode()).hexdigest()[:16]
@@ -107,7 +112,7 @@ def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> P
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES.setdefault(str(dst), orig)
         return dst
-    if dst.is_file() and dst.stat().st_size == resolved.stat().st_size:
+    if dst.is_file() and _sha256_file(dst) == digest:
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES[str(dst)] = orig
         return dst
@@ -173,7 +178,22 @@ def resolve_local_usd_asset_parts(
 
     resolver = Ar.GetResolver()
     real = layer_real_path(layer)
-    anchor = str(anchor_path) if anchor_path is not None else (real or getattr(layer, "identifier", ""))
+    # Assets authored inside a .usdz package resolve internal members before any host sibling file beside the archive.
+    layer_id = getattr(layer, "identifier", "") or ""
+    layer_is_package = bool(
+        layer is not None
+        and not layer_id.startswith("anon:")
+        and (Ar.IsPackageRelativePath(layer_id) or Path(layer_id).suffix.lower() == ".usdz")
+    )
+    if layer_is_package and hasattr(layer, "ComputeAbsolutePath"):
+        pkg_abs = layer.ComputeAbsolutePath(raw_ref)
+        if pkg_abs and Ar.IsPackageRelativePath(pkg_abs):
+            pkg_outer, pkg_inner = Ar.SplitPackageRelativePathOuter(pkg_abs)
+            pkg_path = Path(pkg_outer)
+            if pkg_path.is_file():
+                return pkg_path.resolve(), pkg_inner
+
+    anchor = str(anchor_path) if anchor_path is not None else (real or layer_id)
     raw_outer, raw_inner = (
         Ar.SplitPackageRelativePathOuter(raw_ref) if Ar.IsPackageRelativePath(raw_ref) else (raw_ref, "")
     )

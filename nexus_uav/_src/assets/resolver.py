@@ -135,7 +135,24 @@ def _parse_github_url(url: str) -> tuple[str, str, str, str]:
     return owner, repo, tag, filename
 
 
-def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = None) -> str:
+def _github_host(api_base: str) -> tuple[str, str]:
+    """Return ``(scheme, hostname)`` for ``gh`` and ``git credential fill`` derived from *api_base*."""
+    parsed = urllib.parse.urlparse(api_base)
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").lower()
+    if not host or host == "api.github.com":
+        return scheme, "github.com"
+    if host.startswith("api."):
+        return scheme, host.removeprefix("api.")
+    return scheme, host
+
+
+def _resolve_github_token(
+    url: str,
+    auth_provider: Callable[[], Any] | None = None,
+    *,
+    api_base: str | None = None,
+) -> str:
     """Resolve a GitHub token through the plugin auth hook, env vars, ``gh auth token``, or ``git credential fill``."""
     if auth_provider is not None:
         try:
@@ -163,8 +180,19 @@ def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = No
         if value:
             return value
 
+    effective_api = (
+        api_base if api_base is not None else os.environ.get("NEXUS_GITHUB_API_URL", "https://api.github.com")
+    ).rstrip("/")
+    scheme, host = _github_host(effective_api)
+
     try:
-        proc = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5.0, check=False)
+        proc = subprocess.run(
+            ["gh", "auth", "token", "--hostname", host],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
         if proc.returncode == 0:
             lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
             if lines:
@@ -176,7 +204,7 @@ def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = No
         git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         proc = subprocess.run(
             ["git", "credential", "fill"],
-            input="protocol=https\nhost=github.com\n\n",
+            input=f"protocol={scheme}\nhost={host}\n\n",
             capture_output=True,
             text=True,
             env=git_env,
@@ -194,7 +222,7 @@ def _resolve_github_token(url: str, auth_provider: Callable[[], Any] | None = No
 
     raise AssetError(
         f"fetching {url} needs GitHub authentication: set NEXUS_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN, "
-        "sign in with `gh auth login`, or configure a git credential helper for github.com"
+        f"sign in with `gh auth login`, or configure a git credential helper for {host}"
     )
 
 
@@ -218,8 +246,8 @@ class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callable[[], Any] | None = None) -> None:
     """Download a private GitHub Release asset via the GitHub Releases API."""
     owner, repo, tag, filename = _parse_github_url(url)
-    token = _resolve_github_token(url, auth_provider)
     api_base = os.environ.get("NEXUS_GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    token = _resolve_github_token(url, auth_provider, api_base=api_base)
     quoted_tag = urllib.parse.quote(tag, safe="/")
     release_url = f"{api_base}/repos/{owner}/{repo}/releases/tags/{quoted_tag}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _NoAuthRedirectHandler())

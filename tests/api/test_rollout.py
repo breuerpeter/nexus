@@ -763,7 +763,11 @@ def test_usdz_cache_dir_propagation_stays_inside_explicit_cache_with_readonly_ho
         stage_data = read_stage(veh_usdz, cache_dir=explicit_cache)
         assert stage_data.declarations
 
-        # Repeat snapshot_usdz() hashes the archive only once per call even when the snapshot exists.
+        # A content-addressed cache archive (<cache>/<sha256>/<file>.usdz) hashes once and skips duplicate copies.
+        veh_sha = snap_mod._sha256_file(veh_usdz)
+        cached_usdz = explicit_cache / veh_sha / "quad.usdz"
+        cached_usdz.parent.mkdir(parents=True, exist_ok=True)
+        cached_usdz.write_bytes(veh_usdz.read_bytes())
         hash_calls = 0
         real_hash = snap_mod._sha256_file
 
@@ -773,8 +777,8 @@ def test_usdz_cache_dir_propagation_stays_inside_explicit_cache_with_readonly_ho
             return real_hash(path)
 
         monkeypatch.setattr(snap_mod, "_sha256_file", _count_hash)
-        snap = snap_mod.snapshot_usdz(veh_usdz, cache_dir=explicit_cache)
-        assert snap.parent == explicit_cache / "usdz_snapshots"
+        snap = snap_mod.snapshot_usdz(cached_usdz, cache_dir=explicit_cache)
+        assert snap == cached_usdz.resolve()
         assert hash_calls == 1
         monkeypatch.setattr(snap_mod, "_sha256_file", real_hash)
 

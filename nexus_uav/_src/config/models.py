@@ -129,6 +129,19 @@ class Runtime(_Base):
     # while an autopilot pauses at a debugger breakpoint, until stopped or a peer exits.
     exchange_timeout: float | None = 2.0
 
+    @field_validator("dt", mode="before")
+    @classmethod
+    def _check_dt(cls, value: object) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not math.isfinite(value)
+            or value <= 0
+            or round(float(value) * 1_000_000_000) <= 0
+        ):
+            raise ValueError(f"dt must be a finite positive timestep (>= 1 ns), got {value!r}")
+        return float(value)
+
     @field_validator("exchange_timeout", mode="before")
     @classmethod
     def _check_exchange_timeout(cls, value: object) -> float | None:

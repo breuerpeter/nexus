@@ -1750,3 +1750,140 @@ def test_stack_layers_fails_when_stronger_overlay_clears_mounted_payload_referen
             sha256_file(veh),
             cache_dir=tmp_path / "cache",
         )
+
+
+def test_github_credential_lookup_binds_target_api_host(monkeypatch):
+    """GitHub credential helpers bind ``--hostname`` and ``host=`` strictly to the target API host."""
+    import subprocess
+
+    from nexus_uav._src.assets.resolver import _resolve_github_token
+
+    for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "NEXUS_GITHUB_API_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+    url = "github://acme/assets/releases/v1/quad.usdz"
+
+    # 1. Default api.github.com binds github.com even when GH_HOST points at an enterprise server.
+    monkeypatch.setenv("GH_HOST", "ghe.example.com")
+    seen_cmds: list[list[str]] = []
+
+    def _gh_default(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="dotcom-tok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _gh_default)
+    assert _resolve_github_token(url) == "dotcom-tok"
+    assert seen_cmds == [["gh", "auth", "token", "--hostname", "github.com"]]
+
+    # 2. Custom enterprise NEXUS_GITHUB_API_URL passes ghe.example.com to both gh and git credential fill.
+    monkeypatch.setenv("NEXUS_GITHUB_API_URL", "https://ghe.example.com/api/v3")
+    seen_cmds.clear()
+    assert _resolve_github_token(url) == "dotcom-tok"
+    assert seen_cmds == [["gh", "auth", "token", "--hostname", "ghe.example.com"]]
+
+    git_inputs: list[str] = []
+
+    def _git_enterprise(cmd, **kw):
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no token")
+        if cmd[:3] == ["git", "credential", "fill"]:
+            git_inputs.append(kw.get("input", ""))
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="protocol=https\nhost=ghe.example.com\nusername=bot\npassword=ghe-tok\n\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _git_enterprise)
+    assert _resolve_github_token(url) == "ghe-tok"
+    assert git_inputs == ["protocol=https\nhost=ghe.example.com\n\n"]
+
+
+def test_usdz_snapshot_verifies_sha256_on_reuse_and_replaces_same_size_tampered_copy(tmp_path):
+    """``snapshot_usdz`` checks sha256 on reuse, replaces same-size tampered copies, and skips cache copies."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from nexus_uav._src.usd.snapshot import open_isolated_stage, snapshot_usdz
+
+    src = tmp_path / "veh.usdz"
+    tampered = tmp_path / "tampered.usdz"
+    good_usda = '#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    custom int tag = 1\n}\n'
+    bad_usda = '#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    custom int tag = 9\n}\n'
+    assert len(good_usda) == len(bad_usda)
+
+    with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("veh.usda", good_usda)
+    with zipfile.ZipFile(tampered, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("veh.usda", bad_usda)
+    assert src.stat().st_size == tampered.stat().st_size
+
+    cache = tmp_path / "cache"
+    snap = snapshot_usdz(src, cache_dir=cache)
+    assert snap.parent == cache / "usdz_snapshots"
+
+    # Overwrite the cached snapshot with a different valid .usdz of the exact same byte size.
+    snap.write_bytes(tampered.read_bytes())
+    assert snap.stat().st_size == src.stat().st_size
+    assert sha256_file(snap) != sha256_file(src)
+
+    repaired = snapshot_usdz(src, cache_dir=cache)
+    assert repaired == snap
+    assert sha256_file(repaired) == sha256_file(src)
+    stage = open_isolated_stage(src, cache_dir=cache)
+    assert stage.GetPrimAtPath("/veh").GetAttribute("tag").Get() == 1
+
+    # Content-addressed cache entries (<cache>/<sha256>/<file>.usdz) reuse directly with no duplicate copy.
+    src_sha = sha256_file(src)
+    cached_entry = cache / src_sha / "veh.usdz"
+    cached_entry.parent.mkdir(parents=True)
+    cached_entry.write_bytes(src.read_bytes())
+    assert snapshot_usdz(cached_entry, cache_dir=cache) == cached_entry.resolve()
+
+
+def test_stage_hash_prefers_packaged_usdz_assets_over_host_sibling_files(tmp_path):
+    """``stage_hash`` resolves embedded ``.usdz`` members before sibling files sitting beside the archive."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers, stage_hash
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_usdz = proj / "veh.usdz"
+    with zipfile.ZipFile(veh_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr(
+            "veh.usda",
+            '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+            'def Xform "veh"\n{\n'
+            "    asset tex_bare = @textures/albedo.png@\n"
+            "    asset tex_rel = @./textures/albedo.png@\n"
+            "}\n",
+        )
+        zf.writestr("textures/albedo.png", b"PACKAGED_TEXTURE_BYTES")
+
+    cal = proj / "cal.usda"
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom int cal = 1\n}\n')
+
+    wrapped_clean = stack_layers(
+        [StageLayer(path=cal, sha256=sha256_file(cal))],
+        veh_usdz,
+        sha256_file(veh_usdz),
+        cache_dir=tmp_path / "cache_clean",
+    )
+    hash_without_sibling = stage_hash(wrapped_clean)
+
+    # Place a different host sibling textures/albedo.png next to veh.usdz: stage_hash must not change.
+    host_tex = proj / "textures" / "albedo.png"
+    host_tex.parent.mkdir(parents=True)
+    host_tex.write_bytes(b"DIFFERENT_HOST_SIBLING_BYTES")
+
+    wrapped_with_sibling = stack_layers(
+        [StageLayer(path=cal, sha256=sha256_file(cal))],
+        veh_usdz,
+        sha256_file(veh_usdz),
+        cache_dir=tmp_path / "cache_sibling",
+    )
+    assert stage_hash(wrapped_with_sibling) == hash_without_sibling

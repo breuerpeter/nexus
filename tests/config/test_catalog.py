@@ -801,3 +801,27 @@ def test_preset_spec_serialization_round_trip_and_dict_plugin_loading():
     assert loaded.presets["empty"] == empty
     assert loaded.presets["configured"] == configured
     assert "max_steps" in loaded.presets["configured"].runtime.model_fields_set
+
+
+@pytest.mark.parametrize("bad_dt", [0, 0.0, -0.01, float("nan"), float("inf"), float("-inf"), 1e-12, True])
+def test_preset_runtime_and_runtime_reject_non_positive_non_finite_and_sub_nanosecond_dt(bad_dt):
+    """Both ``PresetRuntime.dt`` and ``Runtime.dt`` reject non-positive, non-finite, and sub-nanosecond timesteps."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import PresetRuntime
+    from nexus_uav._src.config.models import Runtime
+
+    with pytest.raises(ValidationError, match="dt"):
+        PresetRuntime(dt=bad_dt)
+    with pytest.raises(ValidationError, match="dt"):
+        Runtime(dt=bad_dt)
+
+
+def test_preset_spec_rejects_whitespace_normalized_duplicate_peer_keys():
+    """``PresetSpec`` rejects peer keys that collide after stripping surrounding whitespace."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import PresetSpec
+
+    with pytest.raises(ValidationError, match=r"duplicate preset peer 'px4_sitl'"):
+        PresetSpec.model_validate({"peers": {"px4_sitl": None, " px4_sitl": {}}})
