@@ -27,6 +27,7 @@ from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
 
+from nexus_rl.curriculum import CurriculumCfg, CurriculumManager
 from nexus_uav.examples._lib import CtbrParams  # CTBR params struct for the subclass's mixer
 from nexus_uav.examples._lib.observation import (  # shared single source for train+deploy
     OBS_DIM,
@@ -35,7 +36,8 @@ from nexus_uav.examples._lib.observation import (  # shared single source for tr
 
 PHYSICS_DT = 0.004  # [s] one physics step, one solver step: the core's tick
 DECIMATION = 5  # physics steps per policy step: the policy acts at 50 Hz, as the deploy controller does
-PRIVILEGED_OBS_EXTRA_DIM = 7  # thrust/drag/motor scale means (3) + wind force xyz (3) + normalized delay (1)
+PRIVILEGED_OBS_EXTRA_DIM = 7  # thrust, drag, motor scale means (3) + wind force xyz (3) + normalized delay (1)
+EXTENDED_PRIVILEGED_OBS_EXTRA_DIM = 6  # mass, inertia, airframe drag scales (3) + disturbance torque xyz (3)
 
 
 def _check_range(name: str, bounds: tuple[float, float], *, positive: bool) -> None:
@@ -49,6 +51,15 @@ def _check_range(name: str, bounds: tuple[float, float], *, positive: bool) -> N
         raise ValueError(f"{name} must satisfy {'0 < ' if positive else ''}low <= high, got {bounds!r}")
 
 
+def _check_nonneg_vec3(name: str, vec: tuple[float, float, float]) -> None:
+    """Check a 3-element finite non-negative vector."""
+    if not isinstance(vec, (tuple, list)) or len(vec) != 3:
+        raise ValueError(f"{name} must be a 3-element vector, got {vec!r}")
+    for v in vec:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v >= 0.0):
+            raise ValueError(f"{name} entries must be finite and non-negative, got {vec!r}")
+
+
 @configclass
 class DomainRandomizationCfg:
     """Per-episode domain randomization and asymmetric critic settings for multirotor tasks."""
@@ -57,25 +68,63 @@ class DomainRandomizationCfg:
     thrust_scale_range: tuple[float, float] = (0.85, 1.15)
     drag_scale_range: tuple[float, float] = (0.85, 1.15)
     motor_scale_range: tuple[float, float] = (0.90, 1.10)
+    mass_scale_range: tuple[float, float] = (1.0, 1.0)
+    inertia_scale_range: tuple[float, float] = (1.0, 1.0)
+    airframe_drag_scale_range: tuple[float, float] = (1.0, 1.0)
+    airframe_linear_drag: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    airframe_drag_area: tuple[float, float, float] = (0.0, 0.0, 0.0)
     wind_force_range: tuple[float, float] = (-0.5, 0.5)
+    wind_z_force_range: tuple[float, float] = (0.0, 0.0)
+    disturbance_torque_range: tuple[float, float] = (0.0, 0.0)
     obs_pos_noise_std: float = 0.0
     obs_vel_noise_std: float = 0.0
     obs_ang_vel_noise_std: float = 0.0
+    obs_gravity_noise_std: float = 0.0
+    obs_dropout_prob: float = 0.0
     max_action_delay_steps: int = 0
     privileged_critic: bool = False
 
     def __post_init__(self) -> None:
         self.check()
 
+    def has_extended_dynamics(self) -> bool:
+        """Whether the cfg enables mass, inertia, airframe drag, or disturbance torque randomization."""
+        return (
+            tuple(self.mass_scale_range) != (1.0, 1.0)
+            or tuple(self.inertia_scale_range) != (1.0, 1.0)
+            or tuple(self.airframe_drag_scale_range) != (1.0, 1.0)
+            or tuple(self.disturbance_torque_range) != (0.0, 0.0)
+        )
+
+    def privileged_extra_dim(self) -> int:
+        """Number of privileged scalars appended to the critic observation."""
+        if not self.privileged_critic:
+            return 0
+        extra = EXTENDED_PRIVILEGED_OBS_EXTRA_DIM if self.has_extended_dynamics() else 0
+        return PRIVILEGED_OBS_EXTRA_DIM + extra
+
     def check(self) -> None:
-        """Check all randomization ranges, noise standard deviations, and delay bounds."""
-        for k in ("thrust_scale_range", "drag_scale_range", "motor_scale_range"):
+        """Check all randomization ranges, noise standard deviations, dropout, and delay bounds."""
+        for k in (
+            "thrust_scale_range",
+            "drag_scale_range",
+            "motor_scale_range",
+            "mass_scale_range",
+            "inertia_scale_range",
+            "airframe_drag_scale_range",
+        ):
             _check_range(k, getattr(self, k), positive=True)
-        _check_range("wind_force_range", self.wind_force_range, positive=False)
-        for k in ("obs_pos_noise_std", "obs_vel_noise_std", "obs_ang_vel_noise_std"):
+        for k in ("wind_force_range", "wind_z_force_range", "disturbance_torque_range"):
+            _check_range(k, getattr(self, k), positive=False)
+        _check_nonneg_vec3("airframe_linear_drag", self.airframe_linear_drag)
+        _check_nonneg_vec3("airframe_drag_area", self.airframe_drag_area)
+        for k in ("obs_pos_noise_std", "obs_vel_noise_std", "obs_ang_vel_noise_std", "obs_gravity_noise_std"):
             v = getattr(self, k)
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v >= 0.0):
                 raise ValueError(f"{k} must be finite and non-negative, got {v!r}")
+        p = self.obs_dropout_prob
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not (math.isfinite(p) and 0.0 <= p < 1.0):
+            raise ValueError(f"obs_dropout_prob must be in [0.0, 1.0), got {p!r}")
         d = self.max_action_delay_steps
         if isinstance(d, bool) or not isinstance(d, int) or d < 0:
             raise ValueError(f"max_action_delay_steps must be a non-negative integer, got {d!r}")
@@ -167,6 +216,8 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
 
     # Per-episode physics and observation randomization plus optional asymmetric critic observations.
     domain_randomization: DomainRandomizationCfg = DomainRandomizationCfg()
+    # Optional success-driven difficulty curriculum across episodes.
+    curriculum: CurriculumCfg = CurriculumCfg()
 
     # Vehicle frame: supplied by the concrete vehicle config, config/<vehicle>.py, together with
     # scene.robot; the env reads the thrust map from its Universal Scene Description (USD) file.
@@ -176,9 +227,9 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
 
     def __post_init__(self):  # configclass runs this after field init
         self.domain_randomization.check()
-        self.state_space = (
-            int(self.observation_space) + PRIVILEGED_OBS_EXTRA_DIM if self.domain_randomization.privileged_critic else 0
-        )
+        self.curriculum.check()
+        priv = self.domain_randomization.privileged_extra_dim()
+        self.state_space = int(self.observation_space) + priv if priv else 0
         self.sim.render_interval = self.decimation
         self.sim.visualizer_cfgs = []  # headless: nothing for initialize_visualizers() to resolve
 
@@ -193,10 +244,11 @@ class QuadcopterNewtonEnv(DirectRLEnv):
 
     def __init__(self, cfg: QuadcopterNewtonEnvCfg, render_mode: str | None = None, **kwargs):
         cfg.domain_randomization.check()
-        cfg.state_space = (
-            int(cfg.observation_space) + PRIVILEGED_OBS_EXTRA_DIM if cfg.domain_randomization.privileged_critic else 0
-        )
+        cfg.curriculum.check()
+        priv = cfg.domain_randomization.privileged_extra_dim()
+        cfg.state_space = int(cfg.observation_space) + priv if priv else 0
         super().__init__(cfg, render_mode, **kwargs)
+        self._curriculum = CurriculumManager(cfg.curriculum)
         self._robot = self.scene["robot"]
         self._terrain = self.scene.terrain
         n, dev = self.num_envs, self.device
@@ -309,16 +361,23 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             self._episode_sums[key][env_ids] = 0.0
         self.extras["log"] = dict(extras)
         success_step_threshold = int(self.max_episode_length * self.cfg.success_step_ratio)
+        batch_success_rate = (self._success_step_count[env_ids] >= success_step_threshold).float().mean().item()
         self.extras["log"].update(
             {
                 "Episode_Termination/died": torch.count_nonzero(self.reset_terminated[env_ids]).item(),
                 "Episode_Termination/time_out": torch.count_nonzero(self.reset_time_outs[env_ids]).item(),
                 "Metrics/final_distance_to_goal": final_distance_to_goal.item(),
-                "Metrics/success_rate": (
-                    (self._success_step_count[env_ids] >= success_step_threshold).float().mean().item()
-                ),
+                "Metrics/success_rate": batch_success_rate,
             }
         )
+        if self._curriculum.enabled:
+            finished = self.episode_length_buf[env_ids] > 0
+            finished_count = int(torch.count_nonzero(finished).item())
+            if finished_count > 0:
+                fin_ids = env_ids[finished]
+                fin_rate = (self._success_step_count[fin_ids] >= success_step_threshold).float().mean().item()
+                self._curriculum.update(fin_rate, finished_count)
+            self.extras["log"].update(self._curriculum.metrics())
         self._success_step_count[env_ids] = 0
 
         self._robot.reset(env_ids)
@@ -329,8 +388,11 @@ class QuadcopterNewtonEnv(DirectRLEnv):
 
         self._actions[env_ids] = 0.0
         self._prev_actions[env_ids] = 0.0
-        # Sample new goals
-        self._desired_pos_w[env_ids, :2] = torch.zeros_like(self._desired_pos_w[env_ids, :2]).uniform_(-2.0, 2.0)
+        # Sample new goals, scaled by curriculum target distance when enabled.
+        goal_xy_lim = 2.0 * self._curriculum.target_distance_scale
+        self._desired_pos_w[env_ids, :2] = torch.zeros_like(self._desired_pos_w[env_ids, :2]).uniform_(
+            -goal_xy_lim, goal_xy_lim
+        )
         self._desired_pos_w[env_ids, :2] += self._terrain.env_origins[env_ids, :2]
         self._desired_pos_w[env_ids, 2] = torch.zeros_like(self._desired_pos_w[env_ids, 2]).uniform_(0.5, 1.5)
 

@@ -120,6 +120,7 @@ def test_rl_only_triggers_gpu_rl_only() -> None:
         gpu_examples=False,
     )
     assert ci_scope.plan_scope(["tests/examples/test_rl_forest_avoidance.py"]).gpu_rl is True
+    assert ci_scope.plan_scope(["tests/examples/test_rl_dr_curriculum_gpu.py"]).gpu_rl is True
 
 
 def test_guidance_pid_diagnostics_logging_and_fake_trigger_gpu_pytest() -> None:

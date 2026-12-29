@@ -15,7 +15,7 @@ from nexus_uav import SimTime, WarpCameraSensor
 from nexus_uav.examples._lib.observation import OBS_DIM, POLICY_OBS_DIM
 
 from ..goto.goto_env import GoToEnv, GoToEnvCfg
-from ..goto.quadcopter_newton import PRIVILEGED_OBS_EXTRA_DIM, QuadcopterSceneCfg
+from ..goto.quadcopter_newton import QuadcopterSceneCfg
 from .contact_oracle import ContactOracle, sample_forest_layout
 
 
@@ -88,7 +88,7 @@ class ForestAvoidanceEnvCfg(GoToEnvCfg):
             raise ValueError("depth_width, depth_height, and depth_max_range_m must be positive")
         self.scene.forest.spawn.num_trees = self.num_trees
         base_dim = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
-        dr_extra = PRIVILEGED_OBS_EXTRA_DIM if self.domain_randomization.privileged_critic else 0
+        dr_extra = self.domain_randomization.privileged_extra_dim()
         self.observation_space = base_dim + (self.depth_height * self.depth_width if self.use_depth_obs else 0)
         self.state_space = base_dim + dr_extra + 3 * self.privileged_nearest_k
 
@@ -138,10 +138,14 @@ class ForestAvoidanceEnv(GoToEnv):
             min_spacing=cfg.min_spacing, clear_zones=zones, generator=gen, device=dev,
         )  # fmt: skip
         self._oracle = ContactOracle(centers, radii, heights, cfg.airframe_radius, cfg.airframe_half_height)
+        self._full_centers = centers.clone()
+        self._full_radii = radii.clone()
+        self._full_heights = heights.clone()
+        self._active_trees = -1
         self._depth_cam: WarpCameraSensor | None = None
         self._depth_torch: torch.Tensor | None = None
         self._render_tick = 0
-        self.set_forest_layout(centers, radii, heights)
+        self._apply_obstacle_curriculum()
         self._prev_pos_local = self._local_pos().clone()
         self._last_clearance = torch.full((n,), float("inf"), device=dev)
         self._last_collision = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -200,6 +204,17 @@ class ForestAvoidanceEnv(GoToEnv):
         model.shape_scale.assign(scs)
         if self._depth_cam is not None:
             self._depth_cam.on_reset()
+
+    def _apply_obstacle_curriculum(self) -> None:
+        """Activate the curriculum-selected subset of trees and park inactive trunks outside the corridor."""
+        k = self._curriculum.active_count(self.cfg.num_trees)
+        if k == self._active_trees:
+            return
+        self._active_trees = k
+        centers = self._full_centers.clone()
+        if k < self.cfg.num_trees:
+            centers[:, k:, :] = 1.0e4
+        self.set_forest_layout(centers, self._full_radii, self._full_heights)
 
     def _local_pos(self) -> torch.Tensor:
         return self._robot.data.root_pos_w.torch - self._terrain.env_origins
@@ -262,6 +277,9 @@ class ForestAvoidanceEnv(GoToEnv):
         coll_count = int(torch.count_nonzero(self._last_collision[ids]).item())
         finite_clear = self._min_clearance[ids][torch.isfinite(self._min_clearance[ids])]
         super()._reset_idx(ids)
+        if self._curriculum.enabled:
+            self._apply_obstacle_curriculum()
+            self.extras["log"]["Curriculum/active_trees"] = float(self._active_trees)
         self.extras["log"]["Episode_Termination/collision"] = coll_count
         if finite_clear.numel() > 0:
             self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.amin().item())
