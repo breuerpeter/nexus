@@ -119,7 +119,13 @@ print(">", error)
 """
 
 
-def _install(site: Path, files: dict[str, str], *, pins: dict[str, str] | None = None) -> Path:
+def _install(
+    site: Path,
+    files: dict[str, str],
+    *,
+    pins: dict[str, str] | None = None,
+    peer_key: str = "AcmeRadioAPI",
+) -> Path:
     """Install `acme_radio` under `site`: its folder holds `files`, its peer module, its schema plugin,
     and a ``plugin.py`` exporting a ``NexusPlugin`` registered in ``nexus.plugins``.
     """
@@ -132,7 +138,7 @@ def _install(site: Path, files: dict[str, str], *, pins: dict[str, str] | None =
         "PLUGIN = NexusPlugin(\n"
         '    name="acme_radio",\n'
         '    catalog="nexus.catalog.yaml",\n'
-        '    peers={"AcmeRadioAPI": "acme_radio.peer:Radio"},\n'
+        f'    peers={{{peer_key!r}: "acme_radio.peer:Radio"}},\n'
         f"    pins={dict(pins or {})!r},\n"
         ")\n"
     )
@@ -154,12 +160,13 @@ def _build(
     root_prim: str = "",
     peers: dict[str, str | None] | None = None,
     px4: bool = False,
+    peer_key: str = "AcmeRadioAPI",
 ) -> str:
     """Install the package under `tmp_path`, build the run in a child process, and return the build's
     error message, empty when it raised none.
     """
     site = tmp_path / "site-packages"
-    _install(site, files or {}, pins=pins)
+    _install(site, files or {}, pins=pins, peer_key=peer_key)
     env = {k: v for k, v in os.environ.items() if not (k.startswith("NEXUS_") and k.endswith("_REF"))}
     env |= {
         "PYTHONPATH": os.pathsep.join([str(site), str(ROOT)]),
@@ -254,3 +261,24 @@ def test_a_pin_for_a_peer_only_an_unmapped_schema_names_still_fails(tmp_path):
     error = _build(tmp_path, pins={"radio": "radio@1.2", "old_radio": "radio@0.9"})
 
     assert "unknown peer 'old_radio'" in error, error
+
+
+def test_peer_registered_by_canonical_name_builds_and_disables_without_import(tmp_path):
+    """A plugin registering ``peers={"radio": ...}`` resolves ``AcmeRadioAPI`` declarations and skips imports when turned off."""
+    build_dir = tmp_path / "build_run"
+    build_dir.mkdir()
+    error = _build(build_dir, pins={"radio": "radio@2.0"}, root_prim=_RADIO_SCOPE, peer_key="radio")
+    assert error == ""
+    assert (build_dir / "site-packages" / "acme_radio" / "started").read_text() == "radio@2.0"
+
+    disable_dir = tmp_path / "disable_run"
+    disable_dir.mkdir()
+    disabled_error = _build(
+        disable_dir,
+        pins={"radio": "radio@2.0"},
+        root_prim=_RADIO_SCOPE,
+        peers={"radio": None},
+        peer_key="radio",
+    )
+    assert disabled_error == ""
+    assert not (disable_dir / "site-packages" / "acme_radio" / "imported").exists()

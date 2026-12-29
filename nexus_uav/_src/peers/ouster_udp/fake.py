@@ -49,7 +49,7 @@ class OusterUdpFake:
         lidar_prim = ctx.inputs["lidar"][0]
         _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
         if (imu_targets := ctx.inputs.get("imu", ())) and ctx.stage is not None:
-            _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0])
+            _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
         return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
 
     def __init__(

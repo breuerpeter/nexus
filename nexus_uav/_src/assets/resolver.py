@@ -463,11 +463,12 @@ def _resolve_local_asset_ref(base_dir: Path, raw_ref: str) -> Path | None:
     return resolved if resolved.is_file() else None
 
 
-def resolve_local_usd_asset(layer: Any, raw_ref: str) -> Path | None:
-    """Resolve a local USD composition asset path through OpenUSD's ``Ar.Resolver``, returning an existing host file.
+def _resolve_local_usd_asset_parts(layer: Any, raw_ref: str) -> tuple[Path, str] | None:
+    """Resolve *raw_ref* anchored at *layer* into ``(outer_host_path, package_inner_path)``.
 
-    Package-internal identifiers (such as ``archive.usdz[sub.usda]``) resolve to the outer archive path only,
-    and remote URLs or missing files return ``None``.
+    Returns ``None`` for remote URLs or missing host files. For regular files, ``package_inner_path``
+    is empty. For package-relative paths such as ``components.usdz[left.usda]``, ``outer_host_path``
+    is the resolved archive path and ``package_inner_path`` is ``"left.usda"``.
     """
     if not raw_ref or "://" in raw_ref:
         return None
@@ -482,21 +483,42 @@ def resolve_local_usd_asset(layer: Any, raw_ref: str) -> Path | None:
         if abs_str:
             resolved = abs_str
         elif getattr(layer, "realPath", ""):
-            return _resolve_local_asset_ref(Path(layer.realPath).resolve().parent, raw_ref)
+            fallback = _resolve_local_asset_ref(Path(layer.realPath).resolve().parent, raw_ref)
+            return (fallback, "") if fallback is not None else None
         else:
             return None
+    inner = ""
     if Ar.IsPackageRelativePath(resolved):
-        outer, _inner = Ar.SplitPackageRelativePathOuter(resolved)
-        resolved = outer
+        resolved, inner = Ar.SplitPackageRelativePathOuter(resolved)
     candidate = Path(resolved)
-    return candidate.resolve() if candidate.is_file() else None
+    return (candidate.resolve(), inner) if candidate.is_file() else None
+
+
+def resolve_local_usd_asset(layer: Any, raw_ref: str) -> Path | None:
+    """Resolve *raw_ref* authored in *layer* through OpenUSD's ``Ar.Resolver`` to an existing local host file.
+
+    Package-relative paths such as ``archive.usdz[inner.usda]`` collapse to the outer local ``.usdz`` file,
+    and remote URLs or missing files return ``None``.
+    """
+    parts = _resolve_local_usd_asset_parts(layer, raw_ref)
+    return parts[0] if parts is not None else None
+
+
+def _collect_asset_paths(value: Any, out: list[str], asset_path_cls: type) -> None:
+    if isinstance(value, asset_path_cls):
+        if value.path:
+            out.append(value.path)
+    elif value is not None:
+        for item in value:
+            if isinstance(item, asset_path_cls) and item.path:
+                out.append(item.path)
 
 
 def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
     """Recursively collect existing local host files reached by a USD file's sublayers, references, payloads,
-    and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
+    asset-valued attributes, and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
 
-    Returns an ordered list of unique resolved :class:`Path` objects (excluding ``path`` itself). Returns ``[]``
+    Returns an ordered list of unique resolved :class:`Path` objects, excluding ``path`` itself. Returns ``[]``
     for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
     """
     root_path = Path(path).resolve()
@@ -512,6 +534,7 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
 
     deps: list[Path] = []
     visited: set[Path] = {root_path}
+    asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
 
     def _walk(layer_path: Path) -> None:
         try:
@@ -535,6 +558,12 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
                 ):
                     if item.assetPath:
                         referenced.append(item.assetPath)
+            for attr_spec in prim_spec.attributes:
+                if attr_spec.typeName not in asset_types:
+                    continue
+                _collect_asset_paths(attr_spec.default, referenced, Sdf.AssetPath)
+                for sample_time in layer.ListTimeSamplesForPath(attr_spec.path):
+                    _collect_asset_paths(layer.QueryTimeSample(attr_spec.path, sample_time), referenced, Sdf.AssetPath)
             for child in prim_spec.nameChildren:
                 _collect_prim(child)
             for variant_set in prim_spec.variantSets.values():
@@ -615,15 +644,16 @@ def _write_mount_layer(
     """Write a wrapper USD layer that references *payload_path* onto *mount_path*/*child_name*."""
     from pxr import Sdf, Usd
 
+    resolved_payload = Path(payload_path).resolve()
     mount_stage = Usd.Stage.CreateInMemory(".usda")
     for prefix in mount_path.GetPrefixes():
         mount_stage.OverridePrim(prefix)
     child_prim = mount_stage.DefinePrim(mount_path.AppendChild(child_name))
     if ref_prim is not None:
-        child_prim.GetReferences().AddReference(str(payload_path), Sdf.Path(ref_prim))
+        child_prim.GetReferences().AddReference(str(resolved_payload), Sdf.Path(ref_prim))
     else:
-        child_prim.GetReferences().AddReference(str(payload_path))
-    mount_stage.GetRootLayer().Export(str(out_path))
+        child_prim.GetReferences().AddReference(str(resolved_payload))
+    mount_stage.GetRootLayer().Export(str(Path(out_path).resolve()))
 
 
 def stack_layers(
@@ -654,29 +684,32 @@ def stack_layers(
     from pxr import Sdf, Usd
 
     items = [_normalize_stage_layer(entry) for entry in layers]
-    has_mounts = any(item.mount is not None for item in items)
+    resolved_items = [
+        StageLayer(path=Path(item.path).resolve(), sha256=item.sha256, mount=item.mount, prim=item.prim)
+        for item in items
+    ]
+    has_mounts = any(item.mount is not None for item in resolved_items)
     asset_resolved = Path(asset).resolve()
     asset_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(asset_resolved).items())
     key_parts = [f"{asset_sha}|{asset_resolved}|{asset_deps}"]
-    for item in items:
-        item_resolved = Path(item.path).resolve()
-        item_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(item_resolved).items())
-        key_parts.append(f"{item.sha256}|{item_resolved}|{item.mount or ''}|{item.prim or ''}|{item_deps}")
+    for item in resolved_items:
+        item_deps = ",".join(f"{k}={v}" for k, v in local_usd_dependencies(item.path).items())
+        key_parts.append(f"{item.sha256}|{item.path}|{item.mount or ''}|{item.prim or ''}|{item_deps}")
     key = hashlib.sha256("\n".join(key_parts).encode()).hexdigest()
-    out_dir = Path(cache_dir or default_cache()) / "layered" / key
-    out = out_dir / f"{asset.stem}.usda"
+    out_dir = Path(cache_dir or default_cache()).expanduser().resolve() / "layered" / key
+    out = out_dir / f"{asset_resolved.stem}.usda"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    source = Sdf.Layer.FindOrOpen(str(asset))  # held, so its spec outlives the read
+    source = Sdf.Layer.FindOrOpen(str(asset_resolved))  # held, so its spec outlives the read
     source.Reload()  # refresh cached root metadata before copying it to the composed layer
 
-    sublayer_paths: list[str] = [str(item.path) for item in items]
+    sublayer_paths: list[str] = [str(item.path) for item in resolved_items]
     if has_mounts:
         # Resolve mounts bottom-up (weakest to strongest) so a payload can mount onto a prim added by
         # a weaker sublayer or payload, while preserving strongest-first subLayerPaths order on the root.
-        working_sublayers = [str(item.path) for item in items if item.mount is None] + [str(asset)]
-        for idx in range(len(items) - 1, -1, -1):
-            item = items[idx]
+        working_sublayers = [str(item.path) for item in resolved_items if item.mount is None] + [str(asset_resolved)]
+        for idx in range(len(resolved_items) - 1, -1, -1):
+            item = resolved_items[idx]
             if item.mount is None:
                 continue
             probe_layer = Sdf.Layer.CreateAnonymous(".usda")
@@ -687,13 +720,13 @@ def stack_layers(
             probe_stage = Usd.Stage.Open(probe_layer, Usd.Stage.LoadAll)
             mount_path = _resolve_mount_prim(probe_stage, item.mount, item.path)
             child_name, ref_prim = _resolve_payload_target(item.path, item.prim)
-            mount_file = out_dir / f"mount_{idx}_{child_name}.usda"
+            mount_file = (out_dir / f"mount_{idx}_{child_name}.usda").resolve()
             _write_mount_layer(mount_file, mount_path, child_name, item.path, ref_prim)
             sublayer_paths[idx] = str(mount_file)
             working_sublayers = [str(mount_file), *working_sublayers]
 
     root = Sdf.Layer.CreateAnonymous(".usda")
-    root.subLayerPaths = [*sublayer_paths, str(asset)]
+    root.subLayerPaths = [*sublayer_paths, str(asset_resolved)]
     for info in source.pseudoRoot.ListInfoKeys():
         if not info.startswith("subLayer"):  # its own sublayers and their offsets stay the asset's
             root.pseudoRoot.SetInfo(info, source.pseudoRoot.GetInfo(info))
@@ -716,10 +749,12 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
     next_seen = seen | {resolved}
 
     def _resolve_asset(source_layer: Any, asset_path: str) -> str:
-        candidate = resolve_local_usd_asset(source_layer, asset_path)
-        if candidate is None:
+        resolved_parts = _resolve_local_usd_asset_parts(source_layer, asset_path)
+        if resolved_parts is None:
             return asset_path
-        return f"sha256:{_canonical_stage_hash(candidate, next_seen)}"
+        candidate, inner = resolved_parts
+        digest = f"sha256:{_canonical_stage_hash(candidate, next_seen)}"
+        return f"{digest}[{inner}]" if inner else digest
 
     flat = UsdUtils.FlattenLayerStack(stage, resolveAssetPathFn=_resolve_asset)
     flat.comment = ""  # the flattener names the root file's path in both

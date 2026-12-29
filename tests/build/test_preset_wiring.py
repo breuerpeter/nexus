@@ -932,6 +932,7 @@ def test_preset_peer_schema_alias_normalizes_for_pin_resolution(tmp_path, monkey
     assert _PresetTestPeer.built[-1]["pin"].ref == expected_ref
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_native_backend_preset_instance_probe_avoids_docker_client(tmp_path, monkeypatch):
     """A preset with ``px4_sitl.kwargs.backend: native`` probes native ports via ``instance_free_for`` without Docker."""
     from nexus_uav._src.peers import containers
@@ -1129,3 +1130,69 @@ def test_shared_required_and_preset_peer_preserves_deferred_pass_two_startup(tmp
         assert [ev[0] for ev in events] == ["set_peer_ports", "start"]
         assert events[1][1] is True
         assert _ClientController.linked == [peer]
+
+
+def test_unknown_disabled_preset_peer_and_component_schema_fail_loudly(tmp_path, monkeypatch):
+    """Typos such as ``px4_silt: null`` or component schemas in ``preset.peers`` fail loudly instead of silently dropping."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  typo_disable:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      px4_silt: null\n"
+        "  component_disable:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      NexusImuAPI: null\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = Registry({"NexusPx4API_1": _PresetTestController})
+
+    with pytest.raises(ValueError, match="unknown peer 'px4_silt'"):
+        L.build_from_launch(
+            LaunchConfig(vehicle="pure_quad", scene="flat", preset="typo_disable", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_typo",
+        )
+    with pytest.raises(ValueError, match=r"NexusImuAPI.*component schema"):
+        L.build_from_launch(
+            LaunchConfig(vehicle="pure_quad", scene="flat", preset="component_disable", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "r_comp",
+        )
+
+
+def test_sim_explicit_max_steps_none_clears_preset_cap(tmp_path, monkeypatch):
+    """Passing ``max_steps=None`` explicitly to ``Sim(..., preset=...)`` removes the preset's ``max_steps`` cap."""
+    from nexus_uav._src.config.resolve import resolve
+
+    veh = _pure_physical_vehicle(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  pure_quad:\n    usd: {{ path: {str(veh)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  capped:\n"
+        "    runtime: { max_steps: 250 }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    sim_default = nx.Sim("pure_quad", scene="flat", preset="capped", device="cpu")
+    assert "max_steps" not in sim_default._launch.runtime.model_fields_set
+    assert resolve(sim_default._launch, fetch=False).tested_config.runtime.max_steps == 250
+
+    sim_uncapped = nx.Sim("pure_quad", scene="flat", preset="capped", device="cpu", max_steps=None)
+    assert "max_steps" in sim_uncapped._launch.runtime.model_fields_set
+    assert resolve(sim_uncapped._launch, fetch=False).tested_config.runtime.max_steps is None

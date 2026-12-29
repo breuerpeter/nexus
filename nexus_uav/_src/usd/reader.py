@@ -12,6 +12,7 @@ line's other end.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -271,3 +272,112 @@ def read_serial_lines(source: str | Path | StageData | Any) -> dict[str, dict[st
                 raise ValueError(f"{prim_path}: {_SERIAL}{line} targets {len(targets)} prims; a serial line names one")
             found.setdefault(prim_path, {})[line] = targets[0]
     return found
+
+
+def match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
+    """Return indices matching ``target`` or genuine environment clones across the model.
+
+    Tier 1 matches exact paths, prefixed clones, renamed-root clones, and prefixed renamed-root clones.
+    When Tier 1 finds no match and ``target`` has segments below its root prim, Tier 2 falls back to a
+    single unambiguous root-replaced multi-segment mount group while rejecting top-level siblings,
+    subpaths nested under the original root, and ambiguous multi-group fallbacks.
+    """
+    del world_count
+    target_parts = tuple(p for p in target.split("/") if p)
+    if not target_parts:
+        return [i for i, label in enumerate(labels) if label == target]
+    depth = len(target_parts)
+    root, rest = target_parts[0], target_parts[1:]
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    matched: list[int] = []
+    for i, label in enumerate(labels):
+        parts = tuple(p for p in label.split("/") if p)
+        root_pos = len(parts) - depth
+        if (
+            root_pos >= 0
+            and parts[root_pos + 1 :] == rest
+            and (parts[root_pos] == root or clone_root.match(parts[root_pos]))
+        ):
+            matched.append(i)
+    if matched or not rest:
+        return matched
+    tail_len = len(rest)
+    groups: dict[tuple[int, str], list[int]] = {}
+    for i, label in enumerate(labels):
+        parts = tuple(p for p in label.split("/") if p)
+        if len(parts) <= tail_len or parts[-tail_len:] != rest:
+            continue
+        prefix = parts[:-tail_len]
+        if len(prefix) < 2:
+            continue
+        if any(seg == root or clone_root.match(seg) for seg in prefix[:-1]):
+            continue
+        groups.setdefault((len(prefix), prefix[-1]), []).append(i)
+    return next(iter(groups.values())) if len(groups) == 1 else []
+
+
+def ancestor_paths(path: str) -> list[str]:
+    """Return strict ancestor prim paths of ``path`` from immediate parent up to top-level prim."""
+    ancestors: list[str] = []
+    cur = str(path).rstrip("/")
+    while "/" in cur:
+        cur = cur.rsplit("/", 1)[0]
+        if not cur:
+            break
+        ancestors.append(cur)
+    return ancestors
+
+
+def resolve_enclosing_body(
+    path: str,
+    bodies: Sequence[str],
+    *,
+    world_count: int = 1,
+) -> tuple[str | None, list[int]]:
+    """Find the nearest rigid-body ancestor of ``path`` in ``bodies``.
+
+    Walks intervening non-rigid-body ``Xform`` or ``Scope`` prims such as mounted payload containers
+    until a rigid body label matches, returning ``(ancestor_path, matched_body_indices)``.
+    """
+    for ancestor in ancestor_paths(path):
+        matched = match_labels(bodies, ancestor, world_count)
+        if matched:
+            exact = [i for i in matched if bodies[i] == ancestor]
+            if exact:
+                matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
+            return ancestor, matched
+    return None, []
+
+
+def relative_mount_transform(stage: Any, prim_path: str, body_path: str | None = None) -> Any:
+    """Return the composed row-vector ``Gf.Matrix4d`` transform of ``prim_path`` relative to ``body_path``.
+
+    Supports direct children of a rigid body and sensors nested under intervening payload ``Xform``
+    prims, rejecting any intervening ``resetXformStack`` that breaks rigid attachment to the body.
+    """
+    from pxr import UsdGeom
+
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        raise ValueError(f"{prim_path}: the vehicle's stage holds no prim at this path")
+    body_prim = stage.GetPrimAtPath(body_path) if body_path else None
+    if body_prim is None or not body_prim.IsValid():
+        xformable = UsdGeom.Xformable(prim)
+        if xformable.GetResetXformStack():
+            raise ValueError(f"{prim_path}: resets xform stack and does not inherit its rigid body's transform")
+        return xformable.GetLocalTransformation()
+    if prim.GetParent() == body_prim:
+        xformable = UsdGeom.Xformable(prim)
+        if xformable.GetResetXformStack():
+            raise ValueError(
+                f"{prim_path}: resets xform stack between sensor and rigid body {body_path}; "
+                "mounted sensors must inherit the body's transform"
+            )
+        return xformable.GetLocalTransformation()
+    mat, resets = UsdGeom.XformCache().ComputeRelativeTransform(prim, body_prim)
+    if resets:
+        raise ValueError(
+            f"{prim_path}: resets xform stack between sensor and rigid body {body_path}; "
+            "mounted sensors must inherit the body's transform"
+        )
+    return mat

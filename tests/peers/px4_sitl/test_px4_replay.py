@@ -920,6 +920,7 @@ def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(
     assert len(seen.get("recorded_peers", [])) == 1
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_preset_backend(tmp_path, monkeypatch):
     """``replay(..., preset=...)`` resolves fork commits from preset pins at proper tier and blocks unapproved
     native host builds when a preset sets ``backend='auto'`` on macOS, including inside ``Px4Sitl.start``.
@@ -1023,6 +1024,7 @@ def test_replay_resolves_preset_fork_pin_and_enforces_native_safety_against_pres
     assert isinstance(run_exc.value.__cause__, ValueError)
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolves_schema_alias(tmp_path, monkeypatch):
     """A project preset with ``backend: native`` can't allow native host builds for log-selected commits
     without ``NEXUS_PX4_BACKEND=native``, and a preset keyed by ``NexusPx4SitlAPI`` resolves fork pins cleanly.
@@ -1125,3 +1127,73 @@ def test_replay_refuses_project_preset_native_backend_for_log_commit_and_resolve
     monkeypatch.setenv(native.BACKEND_ENV, "docker")
     replay(ulog, "px4_quad", scene="flat", preset="schema_alias_fork")
     assert picked[-1] == f"acme/px4-schema-fork@{commit}"
+
+
+def test_replay_rejects_preset_disabling_px4_sitl_and_preserves_explicit_max_steps_none(tmp_path, monkeypatch):
+    """``replay()`` rejects presets that set ``px4_sitl: null`` and honors explicit ``max_steps=None`` over a preset."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.px4_sitl import native
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj, px4=True)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "c" * 40})
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  no_px4:\n"
+        "    peers:\n"
+        "      px4_sitl: null\n"
+        "  capped:\n"
+        "    runtime: { max_steps: 200 }\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+    monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must fail before fetching PX4 tree"))
+
+    with pytest.raises(ValueError, match=r"replay requires 'px4_sitl'.*cannot disable.*no_px4"):
+        replay(ulog, "px4_quad", scene="flat", preset="no_px4")
+
+    # Explicit max_steps=None removes the preset's step cap in both resolved replay flight and Sim kwargs.
+    fake_tree = tmp_path / "fake_px4"
+    fake_tree.mkdir()
+    (fake_tree / "Makefile").write_text("px4_sitl:\n")
+    seen: dict[str, object] = {}
+
+    class _StubSim:
+        def __init__(self, vehicle, **keywords):
+            seen["sim_max_steps"] = keywords.get("max_steps", "<omitted>")
+            self._launch = LaunchConfig(vehicle=vehicle, scene=keywords["scene"], peers=keywords.get("peers") or {})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _StubSim)
+    monkeypatch.setattr(module, "tree", lambda pin: fake_tree)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: seen.update(fly_kw=kw))
+
+    replay(ulog, "px4_quad", scene="flat", px4=str(fake_tree), preset="capped", max_steps=None)
+    assert seen["fly_kw"] == {"capped": False}
+    assert seen["sim_max_steps"] is None
+
+    # Explicit caller override for px4_sitl still overrides a preset that turned off px4_sitl.
+    replay(ulog, "px4_quad", scene="flat", peers={"px4_sitl": str(fake_tree)}, preset="no_px4")
+    assert seen["fly_kw"] == {"capped": False}

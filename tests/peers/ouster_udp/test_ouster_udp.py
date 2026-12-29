@@ -1453,3 +1453,101 @@ def test_optional_ouster_sdk_rolling_wall_acquisition_timestamps(tmp_path: Path,
             [r_exact_m * cos_el * np.cos(az_cw), r_exact_m * cos_el * np.sin(az_cw), r_exact_m * sin_el], axis=-1
         )
         assert float(np.max(np.linalg.norm(sdk_xyz[hits] - exp_xyz[hits], axis=-1))) <= 1e-3
+
+
+def test_ouster_peer_and_fake_compose_intervening_mount_xforms(tmp_path: Path, monkeypatch) -> None:
+    """``OusterUdpPeer`` and ``OusterUdpFake`` compose transforms across intervening mount ``Xform`` prims."""
+    pytest.importorskip("pxr")
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    from nexus_uav._src.core.context import BuildContext
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+
+    # 1. Shared 90-degree rotated mount Xform under one rigid body: IMU body-frame packet includes mount rotation.
+    stage_shared = Usd.Stage.CreateInMemory()
+    body = UsdGeom.Xform.Define(stage_shared, "/vehicle/body")
+    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+    mount = UsdGeom.Xform.Define(stage_shared, "/vehicle/body/PayloadMount")
+    mount.AddTranslateOp().Set(Gf.Vec3d(0.1, 0.0, -0.05))
+    mount.AddRotateZOp().Set(90.0)
+    l_prim = UsdGeom.Xform.Define(stage_shared, "/vehicle/body/PayloadMount/Lidar")
+    l_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, -0.05))
+    i_prim = UsdGeom.Xform.Define(stage_shared, "/vehicle/body/PayloadMount/Imu")
+    i_prim.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.05))
+
+    fake_model = SimpleNamespace(body_label=["/vehicle/body"], world_count=1)
+    ctx_shared = BuildContext(
+        stage=stage_shared,
+        model=fake_model,
+        inputs={"lidar": ("/vehicle/body/PayloadMount/Lidar",), "imu": ("/vehicle/body/PayloadMount/Imu",)},
+    )
+    OusterUdpFake.from_usd(ctx_shared, {"tcp_port": 0})
+
+    imu_rx, imu_port = _free_udp_socket()
+    lidar_rx, lidar_port = _free_udp_socket()
+    try:
+        with OusterUdpPeer.from_usd(
+            ctx_shared,
+            {"lidar_port": lidar_port, "imu_port": imu_port, "http_port": _free_tcp_port(), "tcp_port": 0},
+        ) as peer:
+            xform = np.array(
+                peer.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+            ).reshape(4, 4)
+            # Local lever arm in lidar's own frame is invariant to the shared mount rotation.
+            assert xform[:3, 3] == pytest.approx([50.0, 20.0, 0.0], abs=1e-3)
+            # Body forward (+1 g) + hover (0, 0, -1 g) reads (0, -g, -g) in the +90-deg-yawed IMU frame.
+            peer.take(
+                "imu",
+                "imu",
+                SimpleNamespace(time=0.5, accel=(0.0, -STANDARD_GRAVITY, -STANDARD_GRAVITY), gyro=(0.0, 0.0, 0.0)),
+            )
+            _s, _a, _g, la_x, la_y, la_z, _vx, _vy, _vz = struct.unpack("<QQQffffff", imu_rx.recv(1024))
+            assert (la_x, la_y, la_z) == pytest.approx((1.0, 0.0, 1.0), abs=1e-4)
+            # Transforming packed body FLU by imu_to_sensor_transform recovers lidar-frame (0, -1, -1).
+            assert (xform[:3, :3] @ np.array([la_x, la_y, la_z])) == pytest.approx([0.0, -1.0, -1.0], abs=1e-4)
+    finally:
+        imu_rx.close()
+        lidar_rx.close()
+
+    # 2. Lidar and IMU under separate mount Xforms on the same rigid body compose cleanly with exact lever arm.
+    stage_sep = Usd.Stage.CreateInMemory()
+    body_sep = UsdGeom.Xform.Define(stage_sep, "/vehicle/body")
+    UsdPhysics.RigidBodyAPI.Apply(body_sep.GetPrim())
+    m_lidar = UsdGeom.Xform.Define(stage_sep, "/vehicle/body/LidarMount")
+    m_lidar.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, -0.1))
+    UsdGeom.Xform.Define(stage_sep, "/vehicle/body/LidarMount/Lidar").AddRotateXOp().Set(180.0)
+    m_imu = UsdGeom.Xform.Define(stage_sep, "/vehicle/body/ImuMount")
+    m_imu.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.1))
+    m_imu.AddRotateZOp().Set(90.0)
+    UsdGeom.Xform.Define(stage_sep, "/vehicle/body/ImuMount/Imu")
+
+    ctx_sep = BuildContext(
+        stage=stage_sep,
+        inputs={"lidar": ("/vehicle/body/LidarMount/Lidar",), "imu": ("/vehicle/body/ImuMount/Imu",)},
+    )
+    OusterUdpFake.from_usd(ctx_sep, {"tcp_port": 0})
+    peer_sep = OusterUdpPeer.from_usd(ctx_sep, {"tcp_port": 0})
+    xform_sep = np.array(
+        peer_sep.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+    ).reshape(4, 4)
+    assert np.allclose(xform_sep[:3, :3], np.eye(3), atol=1e-6)
+    assert xform_sep[:3, 3] == pytest.approx([50.0, -20.0, 0.0], abs=1e-3)
+
+    # 3. Sensors under distinct rigid bodies still fail loudly in both peer and fake.
+    stage_two = Usd.Stage.CreateInMemory()
+    b1 = UsdGeom.Xform.Define(stage_two, "/vehicle/body_a")
+    UsdPhysics.RigidBodyAPI.Apply(b1.GetPrim())
+    b2 = UsdGeom.Xform.Define(stage_two, "/vehicle/body_b")
+    UsdPhysics.RigidBodyAPI.Apply(b2.GetPrim())
+    UsdGeom.Xform.Define(stage_two, "/vehicle/body_a/Mount/Lidar")
+    UsdGeom.Xform.Define(stage_two, "/vehicle/body_b/Mount/Imu")
+    ctx_two = BuildContext(
+        stage=stage_two,
+        model=SimpleNamespace(body_label=["/vehicle/body_a", "/vehicle/body_b"], world_count=1),
+        inputs={"lidar": ("/vehicle/body_a/Mount/Lidar",), "imu": ("/vehicle/body_b/Mount/Imu",)},
+    )
+    with pytest.raises(ValueError, match="same parent rigid body"):
+        OusterUdpPeer.from_usd(ctx_two, {})
+    with pytest.raises(ValueError, match="same parent rigid body"):
+        OusterUdpFake.from_usd(ctx_two, {})

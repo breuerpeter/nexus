@@ -51,7 +51,13 @@ from nexus_uav._src.config import Catalog, LaunchConfig, PresetPeer, PresetSpec,
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_declarations
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.core.plugins import canonical_peer_name, check_plugin_peer_aliases, merged_peer_names
+from nexus_uav._src.core.plugins import (
+    BUNDLED_PLUGIN,
+    canonical_peer_name,
+    check_plugin_peer_aliases,
+    discover_plugins,
+    merged_peer_names,
+)
 from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
@@ -235,7 +241,7 @@ def build_from_launch(
                 if (
                     isinstance(peer_name, str)
                     and peer_name in requested_disabled
-                    and schema in registry
+                    and (schema in registry or (bool(peer_name) and peer_name in registry))
                     and not schema_roles(schema)
                 ):
                     skipped_prims[prim] = peer_name
@@ -277,6 +283,15 @@ def build_from_launch(
         required_peers = _required(specs, registry)
         required_peer_names = {cls.name for cls in required_peers.values()} | set(required_peers)
         declared_peer_names = {s.cls.name for s in all_declared} | set(skipped_prims.values())
+        if preset_spec is not None and preset_spec.peers:
+            _check_preset_disabled_peers(
+                preset_name,
+                preset_spec,
+                registry,
+                schema_peers,
+                declared_peer_names,
+                required_peer_names,
+            )
         applied_overrides = {
             **{name: None for name in preset_disabled if name in (declared_peer_names | required_peer_names)},
             **launch_overrides,
@@ -315,7 +330,9 @@ def build_from_launch(
             classes_by_name.setdefault(eff_cls.name, eff_cls)
         classes = list(classes_by_name.values())
         registered = merged_peer_names(schema_peers) | {
-            peer for schema, (peer, _) in schema_peers.items() if schema in registry
+            peer
+            for schema, (peer, _) in schema_peers.items()
+            if schema in registry or (bool(peer) and peer in registry)
         }
         known_peers = sorted(
             {
@@ -827,11 +844,54 @@ def _upgrade_peer_aliases(
             out.append(spec)
             continue
         best_key, best_cls = resolved
-        if registry.source_tier(best_key) > registry.source_tier(spec.schema) and is_peer(best_cls):
+        existing_tier = max(registry.source_tier(spec.schema), registry.source_tier(canonical))
+        if registry.source_tier(best_key) > existing_tier and is_peer(best_cls):
             out.append(PeerSpec(spec.prim, spec.schema, best_cls, spec.kwargs))
         else:
             out.append(spec)
     return out
+
+
+def _check_preset_disabled_peers(
+    preset_name: str,
+    preset_spec: PresetSpec,
+    registry: Registry,
+    schema_peers: Mapping[str, tuple[str, str]],
+    declared_peer_names: set[str],
+    required_peer_names: set[str],
+) -> None:
+    """Check every turned-off peer key in ``preset_spec.peers`` without importing peer modules."""
+    known_peer_keys: set[str] = (
+        merged_peer_names(schema_peers)
+        | set(pins.shipped())
+        | set(BUNDLED_PLUGIN.peers)
+        | {key for loaded in discover_plugins() for key in loaded.plugin.peers}
+        | declared_peer_names
+        | required_peer_names
+    )
+    for schema, (p_name, _) in schema_peers.items():
+        if not schema_roles(schema) and (schema in registry or (bool(p_name) and p_name in registry)):
+            known_peer_keys.add(schema)
+            if p_name:
+                known_peer_keys.add(p_name)
+    for raw_name, peer_val in preset_spec.peers.items():
+        if peer_val is not None:
+            continue
+        canonical = canonical_peer_name(raw_name, schema_peers)
+        if raw_name in known_peer_keys or canonical in known_peer_keys:
+            continue
+        if schema_roles(raw_name):
+            raise ValueError(f"preset {preset_name!r}: peer {raw_name!r} is a component schema, expected a Peer class")
+        resolved_entry = _resolve_preset_peer_key(raw_name, registry, schema_peers)
+        if resolved_entry is None:
+            raise ValueError(
+                f"preset {preset_name!r}: unknown peer {raw_name!r}; register it in Registry or NexusPlugin.peers"
+            )
+        _, peer_cls = resolved_entry
+        if not is_peer(peer_cls):
+            raise ValueError(
+                f"preset {preset_name!r}: peer {raw_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
+            )
 
 
 def _resolve_preset_peers(
@@ -878,9 +938,8 @@ def _resolve_preset_peers(
         )
         if matched_idx is not None:
             existing = declared[matched_idx]
-            eff_cls = (
-                peer_cls if registry.source_tier(peer_schema) > registry.source_tier(existing.schema) else existing.cls
-            )
+            existing_tier = max(registry.source_tier(existing.schema), registry.source_tier(existing.cls.name))
+            eff_cls = peer_cls if registry.source_tier(peer_schema) > existing_tier else existing.cls
             authored = authored_keywords(stage, existing.prim)
             merged_kwargs = dict(existing.kwargs)
             applied_keys: set[str] = set()

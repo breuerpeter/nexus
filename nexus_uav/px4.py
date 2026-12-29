@@ -204,7 +204,12 @@ def replay(
         ]
         if len(matched_preset_peers) > 1:
             raise CatalogError(f"preset {preset_name!r}: duplicate peer entries for {_checkout.NAME!r}")
-        preset_peer = matched_preset_peers[0] if matched_preset_peers else None
+        if matched_preset_peers:
+            preset_peer = matched_preset_peers[0]
+            if preset_peer is None and _checkout.NAME not in caller_peers and px4 is None:
+                raise ValueError(f"replay requires {_checkout.NAME!r}; cannot disable it via preset {preset_name!r}")
+        else:
+            preset_peer = None
         preset_ref: str | None = None
         if isinstance(preset_peer, str):
             preset_ref = preset_peer
@@ -246,8 +251,8 @@ def replay(
         launch.layers = caller_layers
     if preset_name is not None:
         launch.set_preset(preset_name)
-    if "max_steps" in sim and sim["max_steps"] is not None:
-        launch.runtime.max_steps = int(sim["max_steps"])
+    if "max_steps" in sim:
+        launch.runtime.max_steps = None if sim["max_steps"] is None else int(sim["max_steps"])
     if "log" in sim:
         launch.output.log = bool(sim["log"])
     if "view" in sim:

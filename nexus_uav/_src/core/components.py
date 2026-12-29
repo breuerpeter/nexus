@@ -100,7 +100,7 @@ def resolve_declarations(
     """
     if registry is None:
         registry = Registry()
-    known_peer_schemas = peer_names() if only_roles is not None else {}
+    known_peer_schemas = peer_names()
     components, peers = [], []
     for prim, schema, kwargs in read_declarations(source):
         if skip_schemas and schema in skip_schemas:
@@ -112,7 +112,21 @@ def resolve_declarations(
                     continue
             elif schema in known_peer_schemas:
                 continue
-        cls = registry.resolve(schema)
+        resolve_key = schema
+        if schema in known_peer_schemas:
+            canonical = known_peer_schemas[schema]
+            if canonical:
+                candidates = [schema, canonical]
+                for alias_schema, alias_peer in known_peer_schemas.items():
+                    if alias_peer == canonical and alias_schema not in candidates:
+                        candidates.append(alias_schema)
+                best_tier = -1
+                for key in candidates:
+                    tier = registry.source_tier(key)
+                    if tier > best_tier:
+                        best_tier = tier
+                        resolve_key = key
+        cls = registry.resolve(resolve_key)
         if cls is None:
             raise ValueError(f"{prim}: no class claims {schema}; map it with register or a NexusPlugin entry point")
         if is_peer(cls):

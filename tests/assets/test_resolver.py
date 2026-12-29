@@ -813,3 +813,105 @@ def test_ar_search_path_dependencies_captured_in_hashes_and_cache_keys(tmp_path)
             [StageLayer(path=pod, sha256=sha256_file(pod), mount="Mount")], veh, sha256_file(veh), cache
         )
         assert out2.parent != out1.parent
+
+
+def test_asset_valued_usd_attributes_captured_in_dependencies_materialization_and_run_files(tmp_path):
+    """Local ``asset`` and ``asset[]`` attributes enter ``local_usd_dependencies``, receipts, and ``run_files``."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import local_usd_dependencies
+    from nexus_uav._src.config.catalog import _materialize_asset, load_catalog
+    from nexus_uav._src.peers.files import run_files
+
+    weights = tmp_path / "weights.pt"
+    weights.write_bytes(b"weights-v1")
+    table = tmp_path / "table.bin"
+    table.write_bytes(b"table-v1")
+    sample_asset = tmp_path / "anim.bin"
+    sample_asset.write_bytes(b"anim-v1")
+    overlay = tmp_path / "policy.usda"
+    overlay.write_text(
+        "#usda 1.0\n"
+        'def Xform "Root"\n'
+        "{\n"
+        "    asset nexus:weights = @./weights.pt@\n"
+        "    asset[] nexus:tables = [@./table.bin@]\n"
+        "    asset nexus:anim.timeSamples = {\n"
+        "        0: @./anim.bin@,\n"
+        "    }\n"
+        "}\n"
+    )
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text("layers:\n  policy:\n    usd: { path: policy.usda }\n")
+
+    deps_before = local_usd_dependencies(overlay)
+    assert set(deps_before) == {"weights.pt", "table.bin", "anim.bin"}
+
+    cat = load_catalog(cat_file)
+    ref = cat.layers["policy"].to_ref()
+    assert ref.dependencies == deps_before
+    assert _materialize_asset(ref) == overlay.resolve()
+
+    staged = run_files(overlay)
+    assert str(weights.resolve()) in staged
+    assert str(table.resolve()) in staged
+    assert str(sample_asset.resolve()) in staged
+
+    weights.write_bytes(b"weights-v2")
+    deps_after = local_usd_dependencies(overlay)
+    assert deps_after["weights.pt"] != deps_before["weights.pt"]
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        _materialize_asset(ref)
+
+
+def test_stack_layers_with_relative_cache_dir_loads_mounted_payload(tmp_path, monkeypatch):
+    """A relative ``cache_dir`` such as ``../cache`` writes absolute wrapper paths so mounted payloads load cleanly."""
+    pytest.importorskip("pxr")
+    from pathlib import Path
+
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import StageLayer, stack_layers
+
+    work = tmp_path / "workdir"
+    work.mkdir()
+    veh = work / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    pod = work / "pod.usda"
+    pod.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int loaded = 7\n}\n')
+    monkeypatch.chdir(work)
+    composed = stack_layers(
+        [StageLayer(path=Path("pod.usda"), sha256=sha256_file(pod), mount="Mount")],
+        Path("veh.usda"),
+        sha256_file(veh),
+        cache_dir="../rel_cache",
+    )
+    assert composed.is_absolute()
+    stage = Usd.Stage.Open(str(composed))
+    prim = stage.GetPrimAtPath("/veh/Mount/Pod")
+    assert prim.IsValid()
+    assert prim.GetAttribute("loaded").Get() == 7
+
+
+def test_stage_hash_preserves_usdz_package_member_selectors(tmp_path):
+    """Two payloads referencing distinct members of one ``.usdz`` archive produce distinct ``stage_hash`` values."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from nexus_uav._src.assets.resolver import stage_hash
+
+    usdz = tmp_path / "components.usdz"
+    with zipfile.ZipFile(usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("left.usda", '#usda 1.0\n(\n    defaultPrim = "Left"\n)\ndef Xform "Left" {}\n')
+        zf.writestr("right.usda", '#usda 1.0\n(\n    defaultPrim = "Right"\n)\ndef Xform "Right" {}\n')
+    left_ref = tmp_path / "mount_left.usda"
+    left_ref.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Root"\n)\ndef Xform "Root" (\n'
+        "    prepend references = @./components.usdz[left.usda]@\n)\n{}\n"
+    )
+    right_ref = tmp_path / "mount_right.usda"
+    right_ref.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Root"\n)\ndef Xform "Root" (\n'
+        "    prepend references = @./components.usdz[right.usda]@\n)\n{}\n"
+    )
+    assert stage_hash(left_ref) != stage_hash(right_ref)

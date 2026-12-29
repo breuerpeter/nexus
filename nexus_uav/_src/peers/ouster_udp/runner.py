@@ -29,6 +29,7 @@ from nexus_uav._src.core.locks import PushPortClaim, is_push_port_claimed, try_c
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
 from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.usd.reader import ancestor_paths, relative_mount_transform, resolve_enclosing_body
 
 from .protocol import (
     COLUMNS_PER_PACKET,
@@ -224,38 +225,69 @@ def _read_lidar_intrinsics_from_stage(stage: Any, prim_path: str) -> dict[str, A
     return out
 
 
-def _read_imu_mount_from_stage(stage: Any, lidar_prim_path: str, imu_prim_path: str) -> tuple[np.ndarray, list[float]]:
-    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from rigid lidar and IMU mounts on the same body.
+def _enclosing_rigid_body_on_stage(stage: Any, prim_path: str) -> str | None:
+    """Return the nearest ancestor prim path with an enabled ``UsdPhysics.RigidBodyAPI``, or ``None``."""
+    from pxr import UsdPhysics
 
-    Raw ``ImuSample`` vectors sit in the IMU prim's local axes. Multiplying by ``imu_rot_body``
-    rotates them into parent body FRD axes before :func:`pack_imu_packet` packs them in body FLU
-    axes. The returned 4x4 row-major ``imu_to_sensor_transform`` maps that packed body FLU frame
-    into the lidar prim's actual local frame ``L`` (``R = R_lidar^T @ diag(1, -1, -1)`` and
-    ``t = R_lidar^T @ (t_imu - t_lidar)`` in millimeters), staying self-consistent for identity,
-    180-degree X, and arbitrary rigid lidar mounts alike.
+    usd_physics = cast(Any, UsdPhysics)
+    for ancestor_path in ancestor_paths(prim_path):
+        ancestor = stage.GetPrimAtPath(ancestor_path)
+        if ancestor and ancestor.IsValid() and ancestor.HasAPI(usd_physics.RigidBodyAPI):
+            enabled = usd_physics.RigidBodyAPI(ancestor).GetRigidBodyEnabledAttr().Get()
+            if enabled is not False:
+                return ancestor_path
+    return None
+
+
+def _read_imu_mount_from_stage(
+    stage: Any,
+    lidar_prim_path: str,
+    imu_prim_path: str,
+    *,
+    model: Any = None,
+) -> tuple[np.ndarray, list[float]]:
+    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from rigid lidar and IMU mounts on one rigid body.
+
+    Resolves each sensor's enclosing rigid body across intervening mount ``Xform`` prims and composes
+    both transforms relative to that shared body. Raw ``ImuSample`` vectors sit in the IMU prim's local
+    axes, so multiplying by ``imu_rot_body`` rotates them into parent body FRD axes before
+    :func:`pack_imu_packet` packs them in body FLU axes. The returned 4x4 row-major
+    ``imu_to_sensor_transform`` maps that packed body FLU frame into the lidar prim's actual local
+    frame ``L``, staying self-consistent for identity, 180-degree X, and arbitrary rigid lidar mounts.
     """
-    from pxr import UsdGeom
-
     lidar_prim = stage.GetPrimAtPath(lidar_prim_path)
     imu_prim = stage.GetPrimAtPath(imu_prim_path)
     if not lidar_prim or not imu_prim:
         return np.eye(3, dtype=np.float64), list(np.eye(4, dtype=np.float64).reshape(-1))
-    if str(lidar_prim.GetParent().GetPath()) != str(imu_prim.GetParent().GetPath()):
+
+    bodies_attr = getattr(model, "body_label", None) if model is not None else None
+    if bodies_attr is not None:
+        bodies = [str(label) for label in bodies_attr]
+        world_count = max(int(getattr(model, "world_count", 1)), 1)
+        lidar_body, _ = resolve_enclosing_body(lidar_prim_path, bodies, world_count=world_count)
+        imu_body, _ = resolve_enclosing_body(imu_prim_path, bodies, world_count=world_count)
+    else:
+        lidar_body = _enclosing_rigid_body_on_stage(stage, lidar_prim_path)
+        imu_body = _enclosing_rigid_body_on_stage(stage, imu_prim_path)
+        if lidar_body is None and imu_body is None:
+            lidar_body = str(lidar_prim.GetParent().GetPath())
+            imu_body = str(imu_prim.GetParent().GetPath())
+
+    if lidar_body is None or imu_body is None or lidar_body != imu_body:
         raise ValueError(
             f"NexusOusterUdpAPI requires wired lidar ({lidar_prim_path}) and imu ({imu_prim_path}) "
             "prims to sit on the same parent rigid body"
         )
 
-    def _rot_trans(prim: Any) -> tuple[np.ndarray, np.ndarray]:
-        xform = cast(Any, UsdGeom).Xformable(prim).GetLocalTransformation()
+    def _rot_trans(prim_path: str) -> tuple[np.ndarray, np.ndarray]:
+        xform = relative_mount_transform(stage, prim_path, lidar_body)
         t = xform.ExtractTranslation()
-        rm = xform.ExtractRotationMatrix()
-        # Gf.Matrix3d uses row-vector convention; transpose for column-vector rotation.
-        rot = np.array([[float(rm[j][i]) for j in range(3)] for i in range(3)], dtype=np.float64)
+        # Transpose the row-vector 3x3 linear block for column-vector rotation while keeping scale/shear visible.
+        rot = np.array(xform, dtype=np.float64)[:3, :3].T
         return rot, np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64)
 
-    r_lidar, t_lidar = _rot_trans(lidar_prim)
-    r_imu, t_imu = _rot_trans(imu_prim)
+    r_lidar, t_lidar = _rot_trans(lidar_prim_path)
+    r_imu, t_imu = _rot_trans(imu_prim_path)
     for label, path, rot in (("lidar", lidar_prim_path, r_lidar), ("imu", imu_prim_path, r_imu)):
         if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or float(np.linalg.det(rot)) < 0.0:
             raise ValueError(
@@ -590,7 +622,7 @@ class OusterUdpPeer:
         imu_rot: np.ndarray | None = None
         imu_xform: list[float] | None = None
         if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
-            imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0])
+            imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
         return cls(
             **attrs,
             instance=ctx.run_instance,

@@ -213,8 +213,8 @@ class Sim:
                     logger.warning("device=gpu requested but no CUDA device found, falling back to CPU")
                 device = "cuda"
             self._launch.runtime.device = device
-        if max_steps is not _UNSET and max_steps is not None:
-            self._launch.runtime.max_steps = int(max_steps)
+        if max_steps is not _UNSET:
+            self._launch.runtime.max_steps = None if max_steps is None else int(max_steps)
         if rtf is not _UNSET:
             self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
         if exchange_timeout is not _UNSET:
