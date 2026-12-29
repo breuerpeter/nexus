@@ -145,17 +145,36 @@ def test_the_rotor_reader_returns_each_rotor_with_its_own_values_in_channel_orde
             joint=f"{ROOT}/rotor_{i}_joint",
             parent=f"{ROOT}/body",
             channel=3 - i,
-            esc={"idle_duty": 0.1, "max_duty": 1.0, "bus_voltage": 24.0, "efficiency": 1.0},
+            esc={
+                "idle_duty": 0.1,
+                "max_duty": 1.0,
+                "bus_voltage": 24.0,
+                "efficiency": 1.0,
+                "throttle_mode": "open_loop",
+                "nominal_voltage": 0.0,
+            },
             motor={"kv": 160.0, "resistance": 0.28, "current_limit": 130.0},
-            propeller={"ct": 2 * LIFT_CT if i == 2 else LIFT_CT, "cd": 0.05, "aero_h": 0.0, "aero_hforce": 0.0},
+            propeller={
+                "ct": 2 * LIFT_CT if i == 2 else LIFT_CT,
+                "cd": 0.05,
+                "aero_h": 0.0,
+                "aero_hforce": 0.0,
+                "translational_lift": 0.0,
+                "axial_inflow": 0.0,
+            },
         )
         for i in (3, 2, 1, 0)
     ]
     assert [(r.body, r.joint, r.parent, r.channel) for r in read] == [
         (r.body, r.joint, r.parent, r.channel) for r in expected
     ]
-    assert [(r.esc, r.motor, r.propeller) for r in read] == [
-        (pytest.approx(r.esc, rel=1e-5), pytest.approx(r.motor, rel=1e-5), pytest.approx(r.propeller, rel=1e-5))
+    assert [r.esc["throttle_mode"] for r in read] == [r.esc["throttle_mode"] for r in expected]
+    assert [({k: v for k, v in r.esc.items() if k != "throttle_mode"}, r.motor, r.propeller) for r in read] == [
+        (
+            pytest.approx({k: v for k, v in r.esc.items() if k != "throttle_mode"}, rel=1e-5),
+            pytest.approx(r.motor, rel=1e-5),
+            pytest.approx(r.propeller, rel=1e-5),
+        )
         for r in expected
     ]
 

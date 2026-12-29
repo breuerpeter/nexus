@@ -71,7 +71,8 @@ def _summed_wrench(
     force_w = wp.vec3(0.0, 0.0, 0.0)
     torque_w = wp.vec3(0.0, 0.0, 0.0)
     for i in range(nr):
-        omega_cmd = speed_of_command(wp.clamp(cmd[n, i], 0.0, 1.0), lines[i])  # u → the steady speed it holds
+        # Clamp commanded speed to the bus-voltage and current-limited ceiling before applying motor lag.
+        omega_cmd = wp.clamp(speed_of_command(wp.clamp(cmd[n, i], 0.0, 1.0), lines[i]), 0.0, omega_max_motor[i])
         om = lag_step(omega_prev[n, i], omega_cmd, alpha, omega_max_motor[i])  # the motor lag
         omega_next[n, i] = om
         r = offsets[i]

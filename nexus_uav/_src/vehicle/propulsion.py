@@ -27,7 +27,10 @@ from nexus_uav._src.usd.reader import read_stage
 from nexus_uav._src.vehicle.actuators import Motors
 from nexus_uav._src.vehicle.actuators.motor import check_constants
 from nexus_uav._src.vehicle.commands import Escs
-from nexus_uav._src.vehicle.forces import AirframeDrag, Propellers
+from nexus_uav._src.vehicle.commands.esc import check_esc_throttle_mode
+from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY, AirframeDrag, Propellers
+from nexus_uav._src.vehicle.forces.drag import _check_air_density
+from nexus_uav._src.vehicle.forces.propellers import check_propeller_coeffs
 from nexus_uav._src.vehicle.rotors import (
     RPM_PER_RADS,
     Rotor,
@@ -256,6 +259,8 @@ class RotorPropulsion(Component):
         requires_grad: Enable gradient buffers on the underlying Newton motor actuators and
             propulsion scratch arrays. Each instance owns single-step buffers, so multi-step
             ``wp.Tape`` differentiation allocates one ``RotorPropulsion`` per recorded step.
+        air_density: Ambient air density in kg/m³ shared by propellers and airframe drag.
+            Defaults to :data:`STANDARD_AIR_DENSITY`.
 
     Raises:
         ValueError: The model doesn't hold every declared rotor joint or drag body the same
@@ -273,7 +278,9 @@ class RotorPropulsion(Component):
         source: str | Path | Sequence[Rotor] | Any,
         *,
         requires_grad: bool = False,
+        air_density: float = STANDARD_AIR_DENSITY,
     ) -> None:
+        self.air_density = _check_air_density("RotorPropulsion", air_density)
         stage_data = None
         drag_decls: list[tuple[str, dict[str, Any]]] = []
         if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
@@ -310,6 +317,9 @@ class RotorPropulsion(Component):
                     )
 
         channels = [int(r.channel) for r in declared]
+        throttle_modes: list[str] = []
+        nominal_voltages: list[float] = []
+        prop_coeffs: list[tuple[float, float, float, float, float, float]] = []
         for r in declared:
             if int(r.channel) < 0:
                 raise ValueError(f"{r.body}: ESC channel must be >= 0, got {r.channel}")
@@ -328,10 +338,24 @@ class RotorPropulsion(Component):
                 )
             if not (math.isfinite(bus_v) and bus_v > 0.0):
                 raise ValueError(f"{r.body}: bus_voltage must be positive, got {r.esc['bus_voltage']}")
-            for coeff_name in ("ct", "cd", "aero_h", "aero_hforce"):
-                val = float(r.propeller[coeff_name])
-                if not (math.isfinite(val) and val >= 0.0):
-                    raise ValueError(f"{r.body}: propeller {coeff_name} must be finite and non-negative, got {val}")
+            mode, nom_v = check_esc_throttle_mode(
+                r.body,
+                r.esc["throttle_mode"],
+                r.esc["nominal_voltage"],
+            )
+            throttle_modes.append(mode)
+            nominal_voltages.append(nom_v)
+            prop_coeffs.append(
+                check_propeller_coeffs(
+                    r.body,
+                    ct=r.propeller["ct"],
+                    cd=r.propeller["cd"],
+                    aero_h=r.propeller["aero_h"],
+                    aero_hforce=r.propeller["aero_hforce"],
+                    translational_lift=r.propeller["translational_lift"],
+                    axial_inflow=r.propeller["axial_inflow"],
+                )
+            )
 
         dofs, bodies, bases = vehicle_rotors(model, [rotor.joint for rotor in declared])
         if len(set(dofs.ravel().tolist())) != dofs.size or len(set(bodies.ravel().tolist())) != bodies.size:
@@ -346,10 +370,13 @@ class RotorPropulsion(Component):
         self.rotor_bases: np.ndarray = bases
         self.bases: wp.array = wp.array(bases[:, 0], dtype=wp.int32, device=device)
 
-        self.kf: np.ndarray = np.array([r.propeller["ct"] for r in declared], dtype=np.float64) * RPM_PER_RADS**2
+        sigma = self.air_density / STANDARD_AIR_DENSITY
+        self.kf: np.ndarray = (
+            np.array([r.propeller["ct"] for r in declared], dtype=np.float64) * RPM_PER_RADS**2 * sigma
+        )
         self.cd: np.ndarray = np.array([r.propeller["cd"] for r in declared], dtype=np.float64)
-        self.rpm_max: np.ndarray = rotor_speeds(declared)
-        self.command_lines: np.ndarray = command_lines(declared)
+        self.rpm_max: np.ndarray = rotor_speeds(declared, air_density=self.air_density)
+        self.command_lines: np.ndarray = command_lines(declared, air_density=self.air_density)
 
         shape = (self.num_envs, self.num_rotors)
         self.thrust_scale, self.drag_scale, self.torque_scale = (
@@ -363,6 +390,8 @@ class RotorPropulsion(Component):
             channels=channels,
             idle_duty=[r.esc["idle_duty"] for r in declared],
             max_duty=[r.esc["max_duty"] for r in declared],
+            throttle_mode=throttle_modes,
+            nominal_voltage=nominal_voltages,
             device=device,
         )
         self.motors = Motors(
@@ -377,10 +406,13 @@ class RotorPropulsion(Component):
             rotor_vel_dofs=wp.array(dofs, dtype=wp.int32, device=device),
             rotor_bodies=wp.array(bodies, dtype=wp.int32, device=device),
             rotor_bases=wp.array(bases, dtype=wp.int32, device=device),
-            ct=[r.propeller["ct"] for r in declared],
-            cd=[r.propeller["cd"] for r in declared],
-            aero_h=[r.propeller["aero_h"] for r in declared],
-            aero_hforce=[r.propeller["aero_hforce"] for r in declared],
+            ct=[row[0] for row in prop_coeffs],
+            cd=[row[1] for row in prop_coeffs],
+            aero_h=[row[2] for row in prop_coeffs],
+            aero_hforce=[row[3] for row in prop_coeffs],
+            translational_lift=[row[4] for row in prop_coeffs],
+            axial_inflow=[row[5] for row in prop_coeffs],
+            air_density=self.air_density,
             thrust_scale=self.thrust_scale,
             drag_scale=self.drag_scale,
         )
@@ -392,7 +424,7 @@ class RotorPropulsion(Component):
                 ctx = base_ctx.for_prim(prim)
                 drag = AirframeDrag.from_usd(
                     ctx,
-                    kwargs,
+                    {**kwargs, "air_density": self.air_density},
                     resolve_bodies=lambda p=prim: _resolve_drag_bodies(model, p, declared[0].parent, bases[:, 0]),
                 )
                 drag.name = ctx.instance_name

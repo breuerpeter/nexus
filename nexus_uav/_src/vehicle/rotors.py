@@ -6,10 +6,10 @@ per-consumer copy.
 * :func:`rotor_of`: find one rotor in a finalized model by its rigid body's prim path: the Degrees Of
   Freedom (DOF) and coord index of its revolute joint, its body and the joint's parent body, so a declared
   ESC or propeller finds its rotor from its own prim, with no list of joints.
-* :func:`rotor_speeds`: each declared rotor's loaded speed at full command, where its motor's torque at the
-  voltage its ESC switches at command 1 meets its propeller's drag, and :func:`command_lines`, each rotor's
-  steady map from its speed to the command that holds it, ``u = a·Ω + b·Ω² − c``: the declaration is the one
-  source of both, and a model-based controller inverts the plant through them.
+* :func:`rotor_speeds`: each declared rotor's loaded speed at full command, where its motor's current-limited
+  torque at the voltage its ESC switches at command 1 meets its propeller's drag, and :func:`command_lines`,
+  each rotor's steady map from its speed to the command that holds it, ``u = a·Ω + b·Ω² − c``: the declaration
+  is the one source of both, and a model-based controller inverts the plant through them.
 * :func:`find_rotor_joints`: find the joints the vehicle declares its rotors on in a finalized model,
   returning the DOF and coord indices, the rotor child bodies and the shared airframe
   parent, so the rotor indexing comes from the declaration and the model rather than an assumption, and
@@ -32,6 +32,7 @@ import numpy as np
 from nexus_uav._src.core import logger
 from nexus_uav._src.usd.reader import StageData, read_declarations, read_stage, roles
 
+STANDARD_AIR_DENSITY = 1.225  # kg/m^3 at standard sea level
 RPM_PER_RADS = 60.0 / (2.0 * math.pi)  # rad/s → rpm; ct is N/min², so thrust = ct·rpm²
 PROPELLER_SCHEMA = "NexusPropellerAPI"  # the schema a rotor's rigid body applies to declare its propeller
 ESC_SCHEMA = "NexusEscAPI"  # the schema a rotor's rigid body applies to declare its ESC, beside its propeller
@@ -41,6 +42,10 @@ ROTOR_SCHEMAS = (ESC_SCHEMA, MOTOR_SCHEMA, PROPELLER_SCHEMA)  # the three parts 
 
 class NoRotor(ValueError):
     """The vehicle declares no rotor: no body applies the ESC's, the motor's or the propeller's schema."""
+
+
+_ESC_DEFAULTS: dict[str, Any] = {"throttle_mode": "open_loop", "nominal_voltage": 0.0}
+_PROPELLER_DEFAULTS: dict[str, Any] = {"translational_lift": 0.0, "axial_inflow": 0.0}
 
 
 @dataclass(frozen=True)
@@ -53,9 +58,13 @@ class Rotor:
         joint: The path of the revolute joint that has the body as its child.
         parent: The joint's parent body, the airframe.
         channel: The entry of the controls the ESC reads.
-        esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, and ``efficiency``.
+        esc: The ESC's values: ``idle_duty``, ``max_duty``, ``bus_voltage``, ``efficiency``,
+            ``throttle_mode``, and ``nominal_voltage`` (``throttle_mode`` defaults to ``"open_loop"``
+            and ``nominal_voltage`` defaults to ``0.0`` when omitted on hand-built instances).
         motor: The motor's values: ``kv``, ``resistance`` and ``current_limit``.
-        propeller: The propeller's values: ``ct``, ``cd``, ``aero_h`` and ``aero_hforce``.
+        propeller: The propeller's values: ``ct``, ``cd``, ``aero_h``, ``aero_hforce``,
+            ``translational_lift``, and ``axial_inflow`` (``translational_lift`` and ``axial_inflow``
+            default to ``0.0`` when omitted on hand-built instances).
         controller: Prim path of the controller supplying this ESC's controls via ``nexus:inputs:controls``,
             the vehicle's sole declared controller when unauthored, or ``None`` when no single controller resolves.
     """
@@ -68,6 +77,11 @@ class Rotor:
     motor: dict
     propeller: dict
     controller: str | None = None
+
+    def __post_init__(self) -> None:
+        # Copy and populate optional schema defaults so hand-built pre-extension dicts stay valid without mutating them.
+        object.__setattr__(self, "esc", {**_ESC_DEFAULTS, **self.esc})
+        object.__setattr__(self, "propeller", {**_PROPELLER_DEFAULTS, **self.propeller})
 
 
 def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
@@ -148,7 +162,9 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 joint=str(joint.GetPath()),
                 parent=str(parent),
                 channel=int(schemas[ESC_SCHEMA]["channel"]),
-                esc={k: float(v) for k, v in schemas[ESC_SCHEMA].items() if k != "channel"},
+                esc={
+                    k: v if isinstance(v, str) else float(v) for k, v in schemas[ESC_SCHEMA].items() if k != "channel"
+                },
                 motor={k: float(v) for k, v in schemas[MOTOR_SCHEMA].items()},
                 propeller={k: float(v) for k, v in schemas[PROPELLER_SCHEMA].items()},
                 controller=controller,
@@ -445,52 +461,117 @@ def vehicle_rotors(model, joints) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     )
 
 
-def loaded_speed(voltage: float, ke: float, resistance: float, cd: float, ct: float) -> float:
+def _check_air_density(path: str, air_density: Any) -> float:
+    """Check that ambient air density is finite and non-negative."""
+    if isinstance(air_density, (bool, np.bool_)) or not isinstance(air_density, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{path}: air_density must be a number, got {air_density!r}")
+    rho = float(air_density)
+    if not (math.isfinite(rho) and rho >= 0.0):
+        raise ValueError(f"{path}: air_density must be finite and non-negative, got {rho:g}")
+    return rho
+
+
+def loaded_speed(
+    voltage: float,
+    ke: float,
+    resistance: float,
+    cd: float,
+    ct: float,
+    *,
+    current_limit: float | None = None,
+    air_density: float = STANDARD_AIR_DENSITY,
+) -> float:
     """The speed [rad/s] a rotor settles at under the terminal voltage `voltage` [V]: the positive root of
-    ``kd·(V/Ke − Ω) = cd·kf·Ω²``, the motor's torque, ``kd = Ke²/R``, against the propeller's drag,
-    ``kf = ct·RPM_PER_RADS²``, with `ke` [V·s/rad] and `resistance` [Ω] the motor's and `cd` and `ct` the propeller's.
+    ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, capped by the motor's current-limited equilibrium
+    ``sqrt(Kt·current_limit / (cd·sigma·kf))`` when the caller supplies a finite ``current_limit`` [A] and
+    uncapped for ``inf`` or ``None``, where ``Kt = Ke``, ``kd = Ke²/R``, ``kf = ct·RPM_PER_RADS²``, and
+    ``sigma = air_density / STANDARD_AIR_DENSITY``.
     """
+    rho = _check_air_density("loaded_speed", air_density)
+    i_lim: float | None = None
+    if current_limit is not None:
+        if isinstance(current_limit, (bool, np.bool_)) or not isinstance(
+            current_limit, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"loaded_speed: current_limit must be a number, got {current_limit!r}")
+        i_lim = float(current_limit)
+        if math.isnan(i_lim) or i_lim <= 0.0:
+            raise ValueError(f"loaded_speed: current_limit must be positive, got {i_lim:g}")
+        if math.isinf(i_lim):
+            i_lim = None
+    sigma = rho / STANDARD_AIR_DENSITY
     kd = ke * ke / resistance
-    a, b, c = cd * ct * RPM_PER_RADS**2, kd, -kd * voltage / ke
+    a, b, c = cd * sigma * ct * RPM_PER_RADS**2, kd, -kd * voltage / ke
     if a == 0.0:
-        return voltage / ke  # no drag: the no-load speed
-    return (-b + math.sqrt(b * b - 4.0 * a * c)) / (2.0 * a)
+        return voltage / ke  # no drag: the no-load speed (steady current is zero)
+    omega = (-b + math.sqrt(b * b - 4.0 * a * c)) / (2.0 * a)
+    if i_lim is not None:
+        omega = min(omega, math.sqrt(ke * i_lim / a))
+    return omega
 
 
-def rotor_speeds(rotors) -> np.ndarray:
+def _esc_voltage_scale(rotor: Rotor) -> float:
+    """Reference voltage scaling the ESC duty map: ``nominal_voltage`` when compensated, else ``bus_voltage``."""
+    mode = rotor.esc["throttle_mode"]
+    if mode not in ("open_loop", "voltage_compensated"):
+        raise ValueError(f"{rotor.body}: nexus:throttleMode must be 'open_loop' or 'voltage_compensated', got {mode!r}")
+    if mode == "voltage_compensated":
+        nom = float(rotor.esc["nominal_voltage"])
+        if not (math.isfinite(nom) and nom > 0.0):
+            raise ValueError(
+                f"{rotor.body}: nexus:nominalVoltage must be positive when nexus:throttleMode is 'voltage_compensated'"
+            )
+        return nom
+    return float(rotor.esc["bus_voltage"])
+
+
+def rotor_speeds(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.ndarray:
     """Each rotor's loaded speed at full command [rpm], in the order of `rotors`, the rotors the vehicle declares,
-    each with its ESC's, its motor's and its propeller's values: the speed where the motor's torque at the voltage
-    the ESC switches at command 1 meets the propeller's drag, :func:`loaded_speed`.
+    each with its ESC's, its motor's and its propeller's values: the speed where the motor's current-limited
+    torque at the voltage the ESC switches at command 1 meets the propeller's density-scaled drag,
+    :func:`loaded_speed`.
     """
-    return np.array(
-        [
+    rho = _check_air_density("rotor_speeds", air_density)
+    speeds = []
+    for r in rotors:
+        v_full = r.esc["max_duty"] * _esc_voltage_scale(r)
+        if r.esc["throttle_mode"] == "voltage_compensated":
+            v_full = min(v_full, max(float(r.esc["bus_voltage"]), 0.0))
+        speeds.append(
             loaded_speed(
-                r.esc["max_duty"] * r.esc["bus_voltage"],
+                v_full,
                 RPM_PER_RADS / r.motor["kv"],
                 r.motor["resistance"],
                 r.propeller["cd"],
                 r.propeller["ct"],
+                current_limit=r.motor["current_limit"],
+                air_density=rho,
             )
             * RPM_PER_RADS
-            for r in rotors
-        ]
-    )
+        )
+    return np.array(speeds)
 
 
-def command_lines(rotors) -> np.ndarray:
+def command_lines(rotors, *, air_density: float = STANDARD_AIR_DENSITY) -> np.ndarray:
     """Each rotor's command line, ``(nr, 3)``: the ``a``, ``b`` and ``c`` of ``u = a·Ω + b·Ω² − c``, the command
-    that holds the rotor at the steady speed ``Ω`` [rad/s], in the order of `rotors`. From the motor's torque
-    against the propeller's drag, ``kd·(V/Ke − Ω) = cd·kf·Ω²``, and the ESC's duty map, ``V = (idle + (max −
-    idle)·u)·bus``: ``a = Ke / (bus·(max − idle))``, ``b = a·cd·kf/kd`` and ``c = idle / (max − idle)``. The
-    inverse, the steady speed a command holds, is the positive root of ``b·Ω² + a·Ω − (u + c) = 0``.
+    that holds the rotor at the steady speed ``Ω`` [rad/s] up to its reachable ceiling from :func:`rotor_speeds`,
+    in the order of `rotors`. From the motor's torque against the propeller's density-scaled drag,
+    ``kd·(V/Ke − Ω) = cd·sigma·kf·Ω²``, and the ESC's duty map, ``V = (idle + (max − idle)·u)·V_scale``:
+    ``a = Ke / (V_scale·(max − idle))``, ``b = a·cd·sigma·kf/kd`` and ``c = idle / (max − idle)``. The inverse,
+    the steady speed a command holds before bus-voltage or current-limit saturation, is the positive root of
+    ``b·Ω² + a·Ω − (u + c) = 0``.
     """
+    rho = _check_air_density("command_lines", air_density)
+    sigma = rho / STANDARD_AIR_DENSITY
     lines = []
     for r in rotors:
         ke = RPM_PER_RADS / r.motor["kv"]
         kd = ke * ke / r.motor["resistance"]
         span = r.esc["max_duty"] - r.esc["idle_duty"]
-        a = ke / (r.esc["bus_voltage"] * span)
-        lines.append((a, a * r.propeller["cd"] * r.propeller["ct"] * RPM_PER_RADS**2 / kd, r.esc["idle_duty"] / span))
+        a = ke / (_esc_voltage_scale(r) * span)
+        lines.append(
+            (a, a * r.propeller["cd"] * sigma * r.propeller["ct"] * RPM_PER_RADS**2 / kd, r.esc["idle_duty"] / span)
+        )
     return np.array(lines, dtype=np.float64)
 
 
