@@ -167,7 +167,7 @@ class "NexusPropellerAPI" (
 )
 {
     float nexus:ct = 0 (
-        doc = """Thrust coefficient: the static thrust is this value times the square of the rotor speed in revolutions per minute. At 0 the propeller makes no thrust.
+        doc = """Static thrust coefficient: hover thrust at sea level equals this value times the square of rotor speed in revolutions per minute. At 0 the quadratic hover thrust vanishes, though `nexus:translationalLift` and `nexus:axialInflow` can still contribute thrust in moving air.
 
         Range: [0, inf)
         Units: newtons per (revolution per minute) squared"""
@@ -179,13 +179,25 @@ class "NexusPropellerAPI" (
         Units: meters"""
     )
     float nexus:aeroH = 0 (
-        doc = """Thrust lost in forward flight: the thrust falls by this value times the square of the airflow speed in the rotor's plane. At 0 the thrust depends on the rotor speed alone.
+        doc = """Quadratic forward-flight thrust loss: thrust falls by this value times the square of in-plane airflow speed, scaled by ambient air density relative to standard sea-level density 1.225 kg/m³. At 0 this quadratic loss vanishes, though `nexus:translationalLift` and `nexus:axialInflow` can still modulate thrust in moving air.
 
         Range: [0, inf)
         Units: kilograms per meter"""
     )
     float nexus:aeroHforce = 0 (
-        doc = """In-plane drag of the rotor: a force against the airflow in the rotor's plane, of this value times the rotor speed times the airflow speed.
+        doc = """In-plane drag of the rotor: a force against the airflow in the rotor's plane, of this value times rotor angular speed and in-plane airflow speed, scaled by ambient air density relative to standard sea-level density 1.225 kg/m³.
+
+        Range: [0, inf)
+        Units: kilograms per radian"""
+    )
+    float nexus:translationalLift = 0 (
+        doc = """Effective translational lift coefficient: axial thrust increases by this value times rotor angular speed and in-plane airflow speed, scaled by ambient air density relative to standard sea-level density 1.225 kg/m³. At 0 translational lift is disabled.
+
+        Range: [0, inf)
+        Units: kilograms per radian"""
+    )
+    float nexus:axialInflow = 0 (
+        doc = """Axial inflow thrust coefficient: axial thrust decreases by this value times rotor angular speed and hub velocity along the thrust axis (reducing thrust in climb and increasing thrust in descent), scaled by ambient air density relative to standard sea-level density 1.225 kg/m³. At 0 axial inflow modulation is disabled.
 
         Range: [0, inf)
         Units: kilograms per radian"""
@@ -223,28 +235,40 @@ class "NexusEscAPI" (
         Units: none"""
     )
     float nexus:idleDuty = 0 (
-        doc = """The duty at command 0, the fraction of the bus the drive switches on at idle, what a flight controller calls the motor idle. At 0 the rotor stops at command 0.
+        doc = """Mapped duty at command 0, what a flight controller calls the motor idle. Scales live bus voltage in `open_loop` mode, or `nexus:nominalVoltage` clamped to live bus voltage in `voltage_compensated` mode. At 0 the rotor stops at command 0.
 
         Range: [0, 1]
         Units: none"""
     )
     float nexus:maxDuty = 1 (
-        doc = """The duty at command 1, the fraction of the bus the drive switches on at full command. Below 1 the drive holds back the top, the output limit.
+        doc = """Mapped duty at command 1, the output limit. Scales live bus voltage in `open_loop` mode, or `nexus:nominalVoltage` clamped to live bus voltage in `voltage_compensated` mode, where effective switching duty `V_term / V_bus` can still reach 1 under bus sag.
 
         Range: [0, 1]
         Units: none"""
     )
     float nexus:busVoltage = 0 (
-        doc = """The volts on the ESC's bus when no component writes the `bus_voltage` signal, the battery's in flight: the duty map's full scale. The build fails a value that is not positive.
+        doc = """Fallback DC bus voltage when no component writes the `bus_voltage` signal, the battery's in flight. Sets the duty map's full scale in `open_loop` mode and the terminal-voltage saturation ceiling in `voltage_compensated` mode. The build fails a value that is not positive.
 
         Range: (0, inf)
         Units: V"""
     )
     float nexus:efficiency = 1 (
-        doc = """Drive efficiency from DC bus power to motor terminal power when computing the reflected bus current `I_bus = duty * I_motor / efficiency`.
+        doc = """Drive efficiency from DC bus power to motor terminal power when reflecting bus current `I_bus = d_eff * max(I_motor, 0) / efficiency`, where `d_eff = V_term / V_bus` equals mapped duty in `open_loop` mode and `min(duty * nominalVoltage / V_bus, 1)` in `voltage_compensated` mode.
 
         Range: (0, 1]
         Units: none"""
+    )
+    string nexus:throttleMode = "open_loop" (
+        doc = """Throttle mapping mode: `open_loop` applies `duty * bus_voltage`, whereas `voltage_compensated` regulates terminal voltage to `min(duty * nominalVoltage, bus_voltage)` so commanded motor speed stays invariant across battery sag until bus-voltage saturation.
+
+        Range: open_loop, voltage_compensated
+        Units: none"""
+    )
+    float nexus:nominalVoltage = 0 (
+        doc = """Reference bus voltage for `voltage_compensated` throttle mode: commanded terminal voltage is `duty * nominalVoltage`, clamped to the live `bus_voltage`. Ignored in `open_loop` mode; the build fails a value that is not positive when `nexus:throttleMode` is `voltage_compensated`.
+
+        Range: [0, inf)
+        Units: V"""
     )
     rel nexus:inputs:bus_voltage (
         doc = "The prim whose battery writes the bus voltage this ESC switches. Unauthored, the vehicle's one battery, or the ESC's own `nexus:busVoltage` when no battery is declared; a vehicle with two or more batteries authors it on every ESC."

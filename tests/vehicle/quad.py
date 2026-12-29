@@ -67,6 +67,8 @@ def author(
     zero=None,
     motor_first=False,
     esc=None,
+    motor_attrs=None,
+    propeller_attrs=None,
     camera=False,
     prismatic=None,
     diagonal=False,
@@ -93,6 +95,8 @@ def author(
         zero: With `motor="nexus"`, `(index, attribute)`: the rotor whose ESC's or motor's attribute the fixture authors as 0.
         motor_first: Apply the motor's schema before the ESC's on each rotor body, the reverse of the usual order.
         esc: Values of the ESC's attributes that replace the fixture's on every rotor, by attribute name.
+        motor_attrs: Extra or replacement `NexusMotorAPI` attribute values on every rotor, by attribute name.
+        propeller_attrs: Extra or replacement `NexusPropellerAPI` attribute values on every rotor, by attribute name.
         camera: Add the camera gimbal under the airframe: two links and the camera's body on the three revolute
             joints of `CAMERA_JOINTS`. The camera weighs 0.1 kg, and its center of mass sits 2 cm off each joint's
             axis.
@@ -144,7 +148,7 @@ def author(
     def apply_propeller(prim, rotor_ct):
         prim.AddAppliedSchema("NexusPropellerAPI")
         prim.CreateAttribute("nexus:ct", Sdf.ValueTypeNames.Float).Set(rotor_ct)
-        for name, value in PROPELLER.items():
+        for name, value in {**PROPELLER, **(propeller_attrs or {})}.items():
             prim.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
 
     for i, (x, y) in enumerate([(ARM, ARM), (-ARM, -ARM), (ARM, -ARM), (-ARM, ARM)]):
@@ -176,11 +180,12 @@ def author(
             if i != no_motor_schema:
                 if not motor_first:
                     rotor.GetPrim().AddAppliedSchema("NexusMotorAPI")
-                values.update(MOTOR)
+                values.update({**MOTOR, **(motor_attrs or {})})
             if zero is not None and zero[0] == i:
                 values[zero[1]] = 0.0
             for name, value in values.items():
-                rotor.GetPrim().CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+                kind = Sdf.ValueTypeNames.String if isinstance(value, str) else Sdf.ValueTypeNames.Float
+                rotor.GetPrim().CreateAttribute(name, kind).Set(value)
     if gimbal or servo:
         offset = (0.0, 0.0, 0.12)
         mount = child_body("gimbal", offset)

@@ -25,9 +25,7 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.vehicle.rotors import _order_by_world
-
-STANDARD_AIR_DENSITY = 1.225  # kg/m^3 at standard sea level
+from nexus_uav._src.vehicle.rotors import STANDARD_AIR_DENSITY, _check_air_density, _order_by_world
 
 __all__ = ["STANDARD_AIR_DENSITY", "AirframeDrag", "airframe_drag_force"]
 
@@ -96,16 +94,6 @@ def _check_vec3_non_negative(path: str, attr: str, value: Any) -> tuple[float, f
             raise ValueError(f"{path}: {attr}.{axis} must be finite and non-negative, got {val:g}")
         out.append(val)
     return (out[0], out[1], out[2])
-
-
-def _check_air_density(path: str, air_density: Any) -> float:
-    """Check that ambient air density is finite and non-negative."""
-    if isinstance(air_density, (bool, np.bool_)) or not isinstance(air_density, (int, float, np.integer, np.floating)):
-        raise ValueError(f"{path}: air_density must be a number, got {air_density!r}")
-    rho = float(air_density)
-    if not (math.isfinite(rho) and rho >= 0.0):
-        raise ValueError(f"{path}: air_density must be finite and non-negative, got {rho:g}")
-    return rho
 
 
 _ENV_SEG = re.compile(r"^env_?\d+$")

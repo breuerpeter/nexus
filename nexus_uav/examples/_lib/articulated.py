@@ -65,12 +65,17 @@ class ArticulatedRollout:
         self.rotor_bodies = [body for _dof, _coord, body, _base in found]
         self.base = found[0][3]
         nr = len(rotors)
-        values = {key: [rotor.propeller[key] for rotor in rotors] for key in ("ct", "cd", "aero_h", "aero_hforce")}
+        values = {
+            key: [rotor.propeller[key] for rotor in rotors]
+            for key in ("ct", "cd", "aero_h", "aero_hforce", "translational_lift", "axial_inflow")
+        }
         self.rpm_max = rotor_speeds(rotors)  # each rotor's loaded speed at full command [rpm]
         self.command = Escs(
             channels=[rotor.channel for rotor in rotors],
             idle_duty=[rotor.esc["idle_duty"] for rotor in rotors],
             max_duty=[rotor.esc["max_duty"] for rotor in rotors],
+            throttle_mode=[rotor.esc["throttle_mode"] for rotor in rotors],
+            nominal_voltage=[rotor.esc["nominal_voltage"] for rotor in rotors],
         )
         self.bus = wp.array([[rotor.esc["bus_voltage"] for rotor in rotors]], dtype=float)  # (1, nr), no battery
         dofs = wp.array([self.rotor_dofs], dtype=wp.int32)

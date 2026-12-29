@@ -615,7 +615,18 @@ class _StandInPropeller(Component):
     def from_usd(cls, ctx, attrs):
         return cls(ctx.model, ctx.prim_path, **attrs)
 
-    def __init__(self, model, path, *, ct: float, cd: float, aero_h: float = 0.0, aero_hforce: float = 0.0):
+    def __init__(
+        self,
+        model,
+        path,
+        *,
+        ct: float,
+        cd: float,
+        aero_h: float = 0.0,
+        aero_hforce: float = 0.0,
+        translational_lift: float = 0.0,
+        axial_inflow: float = 0.0,
+    ):
         self.path = path
 
     def stages(self):

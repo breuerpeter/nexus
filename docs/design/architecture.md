@@ -162,10 +162,14 @@ class, and no part reads the attributes of another.
 
 - The rotor's Electronic Speed Controller (ESC) is a **[command element](concepts.md#role)** the
   `NexusEscAPI` [schema](concepts.md#schema) declares. It reads one entry of the `controls`, its
-  `nexus:channel`, and writes the terminal voltage its duty map switches onto the motor. The map runs
-  from `nexus:idleDuty` at command 0 to `nexus:maxDuty` at command 1, times the `bus_voltage` signal.
-  Until a battery writes that signal, the ESC's own `nexus:busVoltage` stands in. A `NaN` command is no
-  output, as PX4's controller writes until PX4 arms, and the ESC switches 0 V.
+  `nexus:channel`, and maps it through its duty curve from `nexus:idleDuty` at command 0 to
+  `nexus:maxDuty` at command 1. Under the default `open_loop` value of `nexus:throttleMode`, it
+  switches `duty * bus_voltage` onto the motor. Under `voltage_compensated`, it regulates terminal
+  voltage to `min(duty * nominalVoltage, bus_voltage)` against `nexus:nominalVoltage`. Motor speed
+  then stays steady across battery sag until bus-voltage saturation, and reflected bus current
+  scales by effective duty to preserve electrical power. Until a battery writes `bus_voltage`, the
+  ESC's own `nexus:busVoltage` stands in. A `NaN` command is no output, as PX4's controller writes
+  until PX4 arms, and the ESC switches 0 V.
 - The motor is an **actuator**, a [role](concepts.md#role) of its own between the command elements and the
   force elements, the `NexusMotorAPI` schema declares, from the sheet's constants,
   `nexus:kv`, `nexus:resistance` and `nexus:currentLimit`. It reads the `voltage` of the ESC on its own
@@ -175,9 +179,10 @@ class, and no part reads the attributes of another.
   physical lag, and it droops under load as a real drive's does. The motor emits the `current` it draws,
   for a battery to sum. A nexus actuator is the one way to drive a joint: the build fails a
   `NewtonActuator` prim.
-- The rotor's propeller, a **[force element](concepts.md#role)** the `NexusPropellerAPI` schema
-  declares, is the airflow-aware closed form that turns rotor speed and inflow into thrust and
-  in-plane force on the rotor body.
+- The rotor's propeller is a **[force element](concepts.md#role)** the `NexusPropellerAPI` schema
+  declares. Its airflow-aware model computes axial thrust, reaction drag torque, and in-plane
+  H-force from rotor speed and hub airflow, covering `nexus:aeroH`, `nexus:translationalLift`,
+  `nexus:axialInflow`, and `nexus:aeroHforce`.
 
 The propeller's parameters, `ct`, `cd` and the aero terms, come from each rotor's own `NexusPropellerAPI`,
 so a vehicle's rotors can differ, as two propeller sizes do. The speed at full command is where the
