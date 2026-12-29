@@ -1,0 +1,748 @@
+"""Vehicle-agnostic Universal Scene Description (USD) introspection and PX4 ULog metadata recovery."""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from nexus_uav._src.core.errors import MissingExtraError
+
+RHO_STD_KG_M3 = 1.225
+GRAVITY_M_S2 = 9.80665
+SYSID_LOG_BIT = 1 << 3
+HIGH_RATE_LOG_BIT = 1 << 4
+RPM_PER_RAD_S = 60.0 / (2.0 * math.pi)
+DEFAULT_PWM_PREFIXES: tuple[str, ...] = ("PWM_MAIN", "PWM_AUX")
+
+_RATE_TOPICS: tuple[str, ...] = (
+    "actuator_motors",
+    "actuator_outputs",
+    "esc_status",
+    "battery_status",
+    "vehicle_air_data",
+    "vehicle_local_position",
+    "vehicle_attitude",
+    "vehicle_angular_velocity",
+    "vehicle_acceleration",
+    "sensor_combined",
+    "hover_thrust_estimate",
+)
+
+
+@dataclass(frozen=True)
+class VehicleSpec:
+    """Generic physical, propulsion, aerodynamic, and wiring summary derived from a composed vehicle USD and Newton model.
+
+    Attributes:
+        vehicle: Catalog vehicle name or local Universal Scene Description (USD) path resolved for this spec.
+        default_prim: Stage ``defaultPrim`` name used when emitting overlay ``.usda`` layers.
+        body_path: Full USD prim path of the shared airframe base rigid body (for example ``/Vehicle/body``).
+        rotor_paths: Full USD prim paths of declared rotor rigid bodies in ascending channel order.
+        rotor_channels: Actuator channel index of each rotor in ascending order.
+        rotor_names: Leaf prim names corresponding to ``rotor_paths``.
+        rotor_xy_frd_m: Rotor hub coordinates ``(x, y)`` in meters in the base body Forward Right Down (FRD) frame.
+        rotor_cant_cos: Cosine of each rotor's thrust axis with the body ``-Z`` (upward) axis.
+        base_mass_kg: Total articulated vehicle mass in kilograms from the finalized Newton model.
+        base_body_mass_kg: Airframe base rigid-body mass in kilograms from the finalized Newton model.
+        rotor_masses_kg: Per-rotor rigid-body masses in kilograms from the finalized Newton model.
+        base_com_frd_m: Base rigid body center of mass ``(x, y, z)`` in meters in the body FRD frame.
+        non_base_mass_moment_xy_frd_kg_m: Combined ``(sum m_k x_k, sum m_k y_k)`` mass moment in kg*m of all
+            non-base articulated bodies relative to the base body origin in the body FRD frame.
+        base_inertia_kg_m2: Diagonal inertia moments ``(Ixx, Iyy, Izz)`` of the base rigid body in kg*m^2.
+        ct0: Mean static propeller thrust coefficient in N per rpm squared at standard sea-level density.
+        cd0: Mean propeller reaction-torque-to-thrust ratio in meters.
+        kv_rpm_per_v: Mean motor velocity constant in Revolutions Per Minute (RPM) per volt.
+        resistance_ohm: Mean line-to-line motor winding resistance in ohms.
+        current_limit_a: Mean continuous motor/ESC current limit in amperes.
+        idle_duty: Mean Electronic Speed Controller (ESC) duty fraction at normalized command 0.
+        max_duty: Mean ESC duty fraction at normalized command 1.
+        bus_voltage_v: Mean fallback DC bus voltage authored on ``NexusEscAPI`` in volts.
+        throttle_mode: ESC throttle mode (``"open_loop"`` or ``"voltage_compensated"``).
+        nominal_bus_voltage_v: Effective nominal DC bus voltage in volts (``nexus:nominalVoltage`` in
+            ``"voltage_compensated"`` mode, else ``bus_voltage_v``).
+        per_rotor_ct0: Per-rotor static thrust coefficients in N per rpm squared (defaults to repeating ``ct0``).
+        per_rotor_cd0: Per-rotor reaction-torque-to-thrust ratios in meters (defaults to repeating ``cd0``).
+        battery_rotor_groups: Zero-based rotor indices supplied by each ``NexusBatteryAPI`` pack in pack order.
+        linear_drag_n_s_m: Authored ``NexusDragAPI`` linear drag ``(x, y, z)`` in N*s/m on the base body.
+        drag_area_m2: Authored ``NexusDragAPI`` quadratic drag area ``(x, y, z)`` in m^2 at standard density.
+        aero_h_kg_m: Mean ``NexusPropellerAPI`` quadratic forward-flight thrust-loss coefficient in kg/m.
+        aero_hforce_kg_rad: Mean ``NexusPropellerAPI`` in-plane H-force drag coefficient in kg/rad.
+        translational_lift_kg_rad: Mean ``NexusPropellerAPI`` effective translational lift coefficient in kg/rad.
+        axial_inflow_kg_rad: Mean ``NexusPropellerAPI`` axial inflow thrust coefficient in kg/rad.
+    """
+
+    vehicle: str
+    default_prim: str
+    body_path: str
+    rotor_paths: tuple[str, ...]
+    rotor_channels: tuple[int, ...]
+    rotor_names: tuple[str, ...]
+    rotor_xy_frd_m: tuple[tuple[float, float], ...]
+    rotor_cant_cos: tuple[float, ...]
+    base_mass_kg: float
+    base_body_mass_kg: float
+    rotor_masses_kg: tuple[float, ...]
+    base_com_frd_m: tuple[float, float, float]
+    non_base_mass_moment_xy_frd_kg_m: tuple[float, float]
+    base_inertia_kg_m2: tuple[float, float, float]
+    ct0: float
+    cd0: float
+    kv_rpm_per_v: float
+    resistance_ohm: float
+    current_limit_a: float
+    idle_duty: float
+    max_duty: float
+    bus_voltage_v: float
+    throttle_mode: str
+    nominal_bus_voltage_v: float
+    per_rotor_ct0: tuple[float, ...] = ()
+    per_rotor_cd0: tuple[float, ...] = ()
+    battery_rotor_groups: tuple[tuple[int, ...], ...] = ()
+    linear_drag_n_s_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    drag_area_m2: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    aero_h_kg_m: float = 0.0
+    aero_hforce_kg_rad: float = 0.0
+    translational_lift_kg_rad: float = 0.0
+    axial_inflow_kg_rad: float = 0.0
+
+    def __post_init__(self) -> None:
+        k = len(self.rotor_paths)
+        if k < 1:
+            raise ValueError("VehicleSpec requires at least one rotor")
+        if not self.per_rotor_ct0:
+            object.__setattr__(self, "per_rotor_ct0", tuple(float(self.ct0) for _ in range(k)))
+        if not self.per_rotor_cd0:
+            object.__setattr__(self, "per_rotor_cd0", tuple(float(self.cd0) for _ in range(k)))
+        if len(self.rotor_names) != k or len(self.rotor_channels) != k or len(self.rotor_xy_frd_m) != k:
+            raise ValueError("VehicleSpec rotor tuples must all match len(rotor_paths)")
+        if len(self.rotor_cant_cos) != k or len(self.rotor_masses_kg) != k:
+            raise ValueError("VehicleSpec rotor_cant_cos and rotor_masses_kg must match len(rotor_paths)")
+        if len(self.per_rotor_ct0) != k or len(self.per_rotor_cd0) != k:
+            raise ValueError("VehicleSpec per_rotor_ct0 and per_rotor_cd0 must match len(rotor_paths)")
+
+    @property
+    def rotor_count(self) -> int:
+        """Number of declared rotors on this vehicle."""
+        return len(self.rotor_paths)
+
+    @property
+    def non_base_mass_kg(self) -> float:
+        """Total mass in kilograms of all articulated bodies other than the base airframe body."""
+        return max(float(self.base_mass_kg) - float(self.base_body_mass_kg), 0.0)
+
+    @property
+    def rotor_mass_kg(self) -> float:
+        """Mean single-rotor rigid-body mass in kilograms."""
+        return float(np.mean(self.rotor_masses_kg)) if self.rotor_masses_kg else 0.0
+
+    @property
+    def root_prim(self) -> str:
+        """Alias for ``default_prim``."""
+        return self.default_prim
+
+    @property
+    def body_prim(self) -> str:
+        """Leaf prim name of ``body_path``."""
+        return self.body_path.rsplit("/", 1)[-1]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this vehicle specification to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def _normalize_layers(
+    layer: str | os.PathLike[str] | None,
+    layers: Sequence[str | os.PathLike[str]] | None,
+) -> list[str]:
+    """Check and normalize mutually exclusive ``layer`` and ``layers`` arguments."""
+    if layer is not None and layers:
+        raise ValueError("pass `layer` or `layers`, not both")
+    if layer is not None:
+        return [os.fspath(layer)]
+    if layers is not None:
+        return [os.fspath(item) for item in layers]
+    return []
+
+
+def _resolve_vehicle_stage_path(
+    vehicle: str | os.PathLike[str],
+    *,
+    catalog: str | Any | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    layer: str | os.PathLike[str] | None = None,
+    layers: Sequence[str | os.PathLike[str]] | None = None,
+) -> Path:
+    """Resolve a catalog vehicle name or local USD path plus optional override layers without fetching a scene."""
+    from nexus_uav._src.assets.resolver import StageLayer, materialize_standalone_asset, stack_layers
+    from nexus_uav._src.config.catalog import Catalog, _materialize_asset, catalog_sources, load_sources
+    from nexus_uav._src.config.resolve import _local_ref, _local_usd, _resolve_launch_layer
+
+    vehicle_str = os.fspath(vehicle)
+    layer_specs = _normalize_layers(layer, layers)
+    resolved_cache = None if cache_dir is None else os.fspath(cache_dir)
+
+    local = _local_usd(vehicle_str, "vehicle")
+    loaded_catalog: Catalog | None = catalog if isinstance(catalog, Catalog) else None
+    needs_catalog = local is None or any(not Path(spec).expanduser().is_file() for spec in layer_specs)
+    if loaded_catalog is None and needs_catalog:
+        cat_arg = os.fspath(catalog) if catalog is not None else None
+        loaded_catalog = load_sources(catalog_sources(cat_arg))
+
+    if local is not None:
+        vehicle_ref, vehicle_layers = _local_ref(local), []
+        veh_path = local
+    else:
+        assert loaded_catalog is not None
+        vehicle_ref, vehicle_layers = loaded_catalog.stack(vehicle_str)
+        veh_path = _materialize_asset(vehicle_ref, resolved_cache)
+
+    override_refs = []
+    for spec in layer_specs:
+        if loaded_catalog is not None:
+            override_refs.append(_resolve_launch_layer(spec, loaded_catalog))
+        else:
+            local_layer = Path(spec).expanduser()
+            if not local_layer.is_file():
+                raise FileNotFoundError(f"override layer not found: {local_layer}")
+            ref = _local_ref(local_layer.resolve())
+            from nexus_uav._src.config.models import LayerRef
+
+            lr = LayerRef(
+                url=ref.url,
+                sha256=ref.sha256,
+                filename=ref.filename,
+                dependencies=dict(ref.dependencies),
+            )
+            lr.local_path = local_layer.resolve()
+            override_refs.append(lr)
+
+    all_layers = [*override_refs, *vehicle_layers]
+    if all_layers:
+        stage_layers: list[StageLayer] = []
+        seen_sublayers: set[Path] = set()
+        for ref in all_layers:
+            mat_path = _materialize_asset(ref, resolved_cache)
+            if ref.mount is None:
+                resolved_mat = mat_path.resolve()
+                if resolved_mat in seen_sublayers:
+                    continue
+                seen_sublayers.add(resolved_mat)
+            stage_layers.append(StageLayer(path=mat_path, sha256=ref.sha256, mount=ref.mount, prim=ref.prim))
+        veh_path = stack_layers(stage_layers, Path(veh_path), vehicle_ref.sha256, resolved_cache)
+    else:
+        veh_path = materialize_standalone_asset(Path(veh_path), vehicle_ref.sha256, resolved_cache)
+
+    return Path(veh_path)
+
+
+def _articulation_body_indices(model: Any, base_idx: int) -> list[int]:
+    """Return all rigid body indices connected to ``base_idx`` in the finalized Newton model's joint graph."""
+    j_parent = model.joint_parent.numpy().tolist()
+    j_child = model.joint_child.numpy().tolist()
+    neighbors: dict[int, list[int]] = {}
+    for p, c in zip(j_parent, j_child, strict=True):
+        if p >= 0 and c >= 0:
+            neighbors.setdefault(p, []).append(c)
+            neighbors.setdefault(c, []).append(p)
+    seen = {base_idx}
+    stack = [base_idx]
+    while stack:
+        cur = stack.pop()
+        for nxt in neighbors.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return sorted(seen)
+
+
+def load_vehicle_spec(
+    vehicle: str | os.PathLike[str],
+    *,
+    catalog: str | Any | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    layer: str | os.PathLike[str] | None = None,
+    layers: Sequence[str | os.PathLike[str]] | None = None,
+) -> VehicleSpec:
+    """Derive a generic :class:`VehicleSpec` directly from a composed Pure Plant vehicle USD and finalized Newton model.
+
+    Reads rotor geometry, masses, inertias, center of mass, rotor cant angles, drag coefficients,
+    ESC/motor/propeller parameters, and battery pack wiring directly from the composed stage and
+    finalized single-copy CPU Newton model with zero hardcoded airframe tables.
+
+    Args:
+        vehicle: Catalog vehicle name or local path to a vehicle USD file.
+        catalog: Optional :class:`~nexus_uav.Catalog` instance or catalog YAML path.
+        cache_dir: Optional asset cache directory.
+        layer: Optional override layer naming a catalog asset or local USD path.
+        layers: Optional ordered list of override layers, strongest first.
+
+    Returns:
+        Derived :class:`VehicleSpec` for the resolved vehicle configuration.
+
+    Raises:
+        ValueError: The stage declares no single-controller rotors, lacks a valid default prim or
+            floating base, or carries invalid propulsion parameters.
+    """
+    import newton
+    import warp as wp
+
+    from nexus_uav._src.physics.vehicle import VehicleUsd
+    from nexus_uav._src.usd.reader import read_stage
+    from nexus_uav._src.vehicle.commands.esc import check_esc_throttle_mode
+    from nexus_uav._src.vehicle.forces.propellers import check_propeller_coeffs
+    from nexus_uav._src.vehicle.rotors import base_body_index, quat_to_R, single_controller_rotors, vehicle_rotors
+
+    resolved_cache = None if cache_dir is None else os.fspath(cache_dir)
+    veh_path = _resolve_vehicle_stage_path(
+        vehicle, catalog=catalog, cache_dir=resolved_cache, layer=layer, layers=layers
+    )
+    stage_data = read_stage(veh_path, cache_dir=resolved_cache)
+    stage = stage_data.stage
+    declared = single_controller_rotors(stage_data, consumer="load_vehicle_spec")
+    body_path = declared[0].parent
+
+    default_prim_obj = stage.GetDefaultPrim()
+    if default_prim_obj and default_prim_obj.IsValid():
+        default_prim = str(default_prim_obj.GetName())
+    else:
+        default_prim = body_path.strip("/").split("/", 1)[0]
+
+    for r in declared:
+        check_esc_throttle_mode(r.body, r.esc["throttle_mode"], r.esc["nominal_voltage"])
+        check_propeller_coeffs(
+            r.body,
+            ct=r.propeller["ct"],
+            cd=r.propeller["cd"],
+            aero_h=r.propeller["aero_h"],
+            aero_hforce=r.propeller["aero_hforce"],
+            translational_lift=r.propeller["translational_lift"],
+            axial_inflow=r.propeller["axial_inflow"],
+        )
+
+    # Build a lightweight single-copy CPU Newton model to read authoritative masses, inertias, CoM, and hub frames.
+    with wp.ScopedDevice("cpu"):
+        builder = newton.ModelBuilder()
+        VehicleUsd(
+            {"usd_path": str(veh_path), "spawn_pos": (0.0, 0.0, 1.0), "cache_dir": resolved_cache},
+            stage_data=stage_data,
+        ).build(builder)
+        model = builder.finalize(device="cpu")
+        state0 = model.state()
+        assert state0.joint_q is not None and state0.joint_qd is not None and state0.body_q is not None
+        assert model.body_mass is not None and model.body_com is not None and model.body_inertia is not None
+        newton.eval_fk(model, state0.joint_q, state0.joint_qd, state0)
+
+        base_idx = base_body_index(model, declared)
+        _rotor_dofs, rotor_bodies_2d, _rotor_bases = vehicle_rotors(model, [r.joint for r in declared])
+        rotor_body_indices = [int(idx) for idx in rotor_bodies_2d[0]]
+
+        body_masses = model.body_mass.numpy()
+        body_com = model.body_com.numpy()
+        body_inertia = model.body_inertia.numpy()
+        body_q = state0.body_q.numpy()
+
+    art_indices = _articulation_body_indices(model, base_idx)
+    total_mass = float(sum(float(body_masses[b]) for b in art_indices))
+    base_body_mass = float(body_masses[base_idx])
+    rotor_masses = tuple(round(float(body_masses[bi]), 6) for bi in rotor_body_indices)
+
+    base_com_vec = body_com[base_idx]
+    base_com_frd = (
+        round(float(base_com_vec[0]), 6),
+        round(float(base_com_vec[1]), 6),
+        round(float(base_com_vec[2]), 6),
+    )
+    inertia_mat = np.asarray(body_inertia[base_idx], dtype=np.float64)
+    if inertia_mat.ndim == 2:
+        diag_inertia = (float(inertia_mat[0, 0]), float(inertia_mat[1, 1]), float(inertia_mat[2, 2]))
+    else:
+        diag_inertia = (float(inertia_mat[0]), float(inertia_mat[1]), float(inertia_mat[2]))
+
+    p_base = np.asarray(body_q[base_idx, :3], dtype=np.float64)
+    r_base = quat_to_R(body_q[base_idx, 3:7])
+    base_z_world = r_base @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    # Compute exact XY mass moment of all non-base articulated bodies in base FRD coordinates.
+    moment_xy = np.zeros(2, dtype=np.float64)
+    for b in art_indices:
+        if b == base_idx:
+            continue
+        p_b = np.asarray(body_q[b, :3], dtype=np.float64)
+        r_b = quat_to_R(body_q[b, 3:7])
+        p_b_com_world = p_b + r_b @ np.asarray(body_com[b], dtype=np.float64)
+        p_rel_frd = r_base.T @ (p_b_com_world - p_base)
+        moment_xy += float(body_masses[b]) * p_rel_frd[:2]
+
+    rotor_xy_list: list[tuple[float, float]] = []
+    rotor_cant_list: list[float] = []
+    for bi in rotor_body_indices:
+        p_rot = np.asarray(body_q[bi, :3], dtype=np.float64)
+        r_rot = quat_to_R(body_q[bi, 3:7])
+        p_rel_frd = r_base.T @ (p_rot - p_base)
+        rotor_xy_list.append((round(float(p_rel_frd[0]), 6), round(float(p_rel_frd[1]), 6)))
+        rotor_z_world = r_rot @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        thrust_sign = -1.0 if float(np.dot(rotor_z_world, base_z_world)) >= 0.0 else 1.0
+        thrust_dir_frd = r_base.T @ (thrust_sign * rotor_z_world)
+        cant_cos = float(np.clip(-thrust_dir_frd[2], 0.0, 1.0))
+        rotor_cant_list.append(round(cant_cos, 6))
+
+    # Extract NexusDragAPI on the base body (if authored).
+    linear_drag = (0.0, 0.0, 0.0)
+    drag_area = (0.0, 0.0, 0.0)
+    for prim_path, schema, kwargs in stage_data.declarations:
+        if schema == "NexusDragAPI" and prim_path == body_path:
+            ld = kwargs.get("linear_drag", (0.0, 0.0, 0.0))
+            da = kwargs.get("drag_area", (0.0, 0.0, 0.0))
+            linear_drag = (float(ld[0]), float(ld[1]), float(ld[2]))
+            drag_area = (float(da[0]), float(da[1]), float(da[2]))
+            break
+
+    # Extract battery pack -> rotor channel wiring from NexusBatteryAPI declarations and connections.
+    rotor_idx_by_path = {r.body: idx for idx, r in enumerate(declared)}
+    battery_prims = sorted(prim for prim, schema, _ in stage_data.declarations if schema == "NexusBatteryAPI")
+    bat_groups: list[tuple[int, ...]] = []
+    for b_prim in battery_prims:
+        targets = list(stage_data.connections.get(b_prim, {}).get("bus_current", ()))
+        if not targets:
+            # Also honor reverse wiring authored on ESC prims via nexus:inputs:bus_voltage.
+            targets = [
+                r.body for r in declared if b_prim in stage_data.connections.get(r.body, {}).get("bus_voltage", ())
+            ]
+        chs = tuple(sorted({rotor_idx_by_path[t] for t in targets if t in rotor_idx_by_path}))
+        if not chs and len(battery_prims) == 1:
+            chs = tuple(range(len(declared)))
+        if chs:
+            bat_groups.append(chs)
+
+    per_ct = tuple(float(r.propeller["ct"]) for r in declared)
+    per_cd = tuple(float(r.propeller["cd"]) for r in declared)
+    throttle_modes = {str(r.esc["throttle_mode"]) for r in declared}
+    throttle_mode = next(iter(throttle_modes)) if len(throttle_modes) == 1 else str(declared[0].esc["throttle_mode"])
+    bus_v = float(np.mean([float(r.esc["bus_voltage"]) for r in declared]))
+    nom_v_vals = [
+        float(r.esc["nominal_voltage"])
+        if str(r.esc["throttle_mode"]) == "voltage_compensated" and float(r.esc["nominal_voltage"]) > 0.0
+        else float(r.esc["bus_voltage"])
+        for r in declared
+    ]
+
+    return VehicleSpec(
+        vehicle=os.fspath(vehicle),
+        default_prim=default_prim,
+        body_path=body_path,
+        rotor_paths=tuple(r.body for r in declared),
+        rotor_channels=tuple(int(r.channel) for r in declared),
+        rotor_names=tuple(r.body.rsplit("/", 1)[-1] for r in declared),
+        rotor_xy_frd_m=tuple(rotor_xy_list),
+        rotor_cant_cos=tuple(rotor_cant_list),
+        base_mass_kg=round(total_mass, 6),
+        base_body_mass_kg=round(base_body_mass, 6),
+        rotor_masses_kg=rotor_masses,
+        base_com_frd_m=base_com_frd,
+        non_base_mass_moment_xy_frd_kg_m=(round(float(moment_xy[0]), 6), round(float(moment_xy[1]), 6)),
+        base_inertia_kg_m2=(round(diag_inertia[0], 8), round(diag_inertia[1], 8), round(diag_inertia[2], 8)),
+        ct0=float(np.mean(per_ct)),
+        cd0=float(np.mean(per_cd)),
+        kv_rpm_per_v=float(np.mean([float(r.motor["kv"]) for r in declared])),
+        resistance_ohm=float(np.mean([float(r.motor["resistance"]) for r in declared])),
+        current_limit_a=float(np.mean([float(r.motor["current_limit"]) for r in declared])),
+        idle_duty=float(np.mean([float(r.esc["idle_duty"]) for r in declared])),
+        max_duty=float(np.mean([float(r.esc["max_duty"]) for r in declared])),
+        bus_voltage_v=bus_v,
+        throttle_mode=throttle_mode,
+        nominal_bus_voltage_v=float(np.mean(nom_v_vals)),
+        per_rotor_ct0=per_ct,
+        per_rotor_cd0=per_cd,
+        battery_rotor_groups=tuple(bat_groups),
+        linear_drag_n_s_m=linear_drag,
+        drag_area_m2=drag_area,
+        aero_h_kg_m=float(np.mean([float(r.propeller["aero_h"]) for r in declared])),
+        aero_hforce_kg_rad=float(np.mean([float(r.propeller["aero_hforce"]) for r in declared])),
+        translational_lift_kg_rad=float(np.mean([float(r.propeller["translational_lift"]) for r in declared])),
+        axial_inflow_kg_rad=float(np.mean([float(r.propeller["axial_inflow"]) for r in declared])),
+    )
+
+
+@dataclass(frozen=True)
+class FlightConfig:
+    """Recovered actuator, battery, logging, and atmospheric metadata for one PX4 ULog."""
+
+    log_path: str
+    sys_autostart: int | None
+    ver_sw: str | None
+    ver_hw: str | None
+    sys_uuid: str | None
+    sdlog_profile: int | None
+    high_rate_logging: bool
+    rotor_count: int
+    pwm_min_us: tuple[float, ...]
+    pwm_max_us: tuple[float, ...]
+    pwm_source: str
+    thr_mdl_fac: float
+    mpc_thr_hover: float | None
+    battery_n_cells: tuple[int | None, ...]
+    battery_capacity_mah: tuple[float | None, ...]
+    battery_pack_summary: str
+    rho_kg_m3: float
+    rho_source: str
+    duration_s: float
+    topic_rates_hz: dict[str, float]
+    battery_pack_ids: tuple[int, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this flight configuration to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def load_ulog(path: str | Path) -> Any:
+    """Load a PX4 ULog binary using ``pyulog``.
+
+    Raises:
+        MissingExtraError: ``pyulog`` isn't installed; install ``nexus-uav[sim2real]``.
+        FileNotFoundError: The log path doesn't exist.
+    """
+    try:
+        from pyulog import ULog
+    except ImportError as exc:
+        raise MissingExtraError("Reading PX4 ULog files requires pyulog; install nexus-uav[sim2real]") from exc
+    resolved = Path(path)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"ULog file not found: {resolved}")
+    return ULog(str(resolved))
+
+
+def _ensure_ulog(ulog_or_path: Any, *, log_path: str | Path | None = None) -> tuple[Any, str]:
+    """Return ``(ulog, path_label)`` from either an open ``ULog`` instance or a path."""
+    if isinstance(ulog_or_path, (str, Path)):
+        path = Path(ulog_or_path)
+        return load_ulog(path), str(path if log_path is None else Path(log_path))
+    fallback = getattr(ulog_or_path, "file_name", "<in-memory>")
+    return ulog_or_path, str(fallback if log_path is None else Path(log_path))
+
+
+def _int_param(params: dict[str, Any], name: str) -> int | None:
+    val = params.get(name)
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _float_param(params: dict[str, Any], name: str) -> float | None:
+    val = params.get(name)
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
+
+def _infer_rotor_count(ulog: Any, params: dict[str, Any]) -> int:
+    """Recover rotor count from ``CA_ROTOR_COUNT`` or fall back to logged ESC telemetry channels."""
+    ca_count = _int_param(params, "CA_ROTOR_COUNT")
+    if ca_count is not None and ca_count > 0:
+        return ca_count
+    for topic in getattr(ulog, "data_list", ()):
+        if topic.name == "esc_status":
+            if "esc_count" in topic.data:
+                counts = np.asarray(topic.data["esc_count"], dtype=np.float64)
+                pos = counts[np.isfinite(counts) & (counts > 0)]
+                if pos.size > 0:
+                    return round(float(np.median(pos)))
+            idx = 0
+            while f"esc[{idx}].esc_rpm" in topic.data:
+                idx += 1
+            if idx > 0:
+                return idx
+    return 4
+
+
+def _recover_pwm_bounds(
+    params: dict[str, Any],
+    rotor_count: int,
+    *,
+    pwm_prefixes: Sequence[str] = DEFAULT_PWM_PREFIXES,
+) -> tuple[tuple[float, ...], tuple[float, ...], str]:
+    """Recover per-rotor Pulse Width Modulation (PWM) bounds from PX4 output parameters."""
+    for prefix in pwm_prefixes:
+        mins = [_float_param(params, f"{prefix}_MIN{i}") for i in range(1, rotor_count + 1)]
+        maxs = [_float_param(params, f"{prefix}_MAX{i}") for i in range(1, rotor_count + 1)]
+        if any(v is not None for v in maxs):
+            fallback_min = next((v for v in mins if v is not None), 1000.0)
+            fallback_max = next((v for v in maxs if v is not None), 2000.0)
+            out_min = tuple(fallback_min if v is None else v for v in mins)
+            out_max = tuple(fallback_max if v is None else v for v in maxs)
+            return out_min, out_max, prefix
+    return tuple([1000.0] * rotor_count), tuple([2000.0] * rotor_count), "default"
+
+
+def _recover_battery_metadata(
+    ulog: Any, params: dict[str, Any]
+) -> tuple[tuple[int, ...], tuple[int | None, ...], tuple[float | None, ...], str]:
+    """Recover pack-ID-aligned battery cell counts, capacities, and a generic pack summary."""
+    bat_topics = sorted(
+        (d for d in ulog.data_list if d.name == "battery_status"),
+        key=lambda d: d.multi_id,
+    )
+    bat_by_id = {bt.multi_id: bt for bt in bat_topics}
+    param_pack_ids = {
+        idx - 1
+        for idx in range(1, 5)
+        if _int_param(params, f"BAT{idx}_N_CELLS") is not None or _float_param(params, f"BAT{idx}_CAPACITY") is not None
+    }
+    pack_ids = tuple(sorted(set(bat_by_id) | param_pack_ids))
+
+    cells: list[int | None] = []
+    caps: list[float | None] = []
+    active_voltage = False
+    for pid in pack_ids:
+        pnum = pid + 1
+        topic = bat_by_id.get(pid)
+        if topic is not None:
+            v = np.asarray(topic.data.get("voltage_v", ()), dtype=np.float64)
+            if np.any(np.isfinite(v) & (v > 5.0)):
+                active_voltage = True
+
+        pack_cells = _int_param(params, f"BAT{pnum}_N_CELLS")
+        if pack_cells is not None and pack_cells <= 0:
+            pack_cells = None
+        if pack_cells is None and topic is not None and "cell_count" in topic.data:
+            cc = np.asarray(topic.data["cell_count"], dtype=np.float64)
+            cc_pos = cc[np.isfinite(cc) & (cc > 0)]
+            if cc_pos.size > 0:
+                pack_cells = round(float(np.median(cc_pos)))
+        cells.append(pack_cells)
+
+        pack_cap: float | None = None
+        if topic is not None and "capacity" in topic.data:
+            cap = np.asarray(topic.data["capacity"], dtype=np.float64)
+            cap_pos = cap[np.isfinite(cap) & (cap > 100.0)]
+            if cap_pos.size > 0:
+                pack_cap = float(np.median(cap_pos))
+        if pack_cap is None:
+            cap_p = _float_param(params, f"BAT{pnum}_CAPACITY")
+            if cap_p is not None and cap_p > 100.0:
+                pack_cap = cap_p
+        caps.append(None if pack_cap is None else round(pack_cap, 1))
+
+    known_cells = [c for c in cells if c is not None]
+    known_caps = [c for c in caps if c is not None]
+    n_cells = max(known_cells) if known_cells else None
+    cap_med = float(np.median(known_caps)) if known_caps else None
+    if bat_topics and not active_voltage:
+        summary = "bench_psu"
+    elif n_cells is not None and cap_med is not None:
+        summary = f"{n_cells}S-{round(cap_med)}mAh"
+    elif n_cells is not None:
+        summary = f"{n_cells}S"
+    elif cap_med is not None:
+        summary = f"{round(cap_med)}mAh"
+    else:
+        summary = "unknown"
+    return pack_ids, tuple(cells), tuple(caps), summary
+
+
+def _recover_rho(ulog: Any) -> tuple[float, str]:
+    """Recover median air density from ``vehicle_air_data.rho``, falling back to standard sea-level density."""
+    for topic in ulog.data_list:
+        if topic.name == "vehicle_air_data" and "rho" in topic.data:
+            vals = np.asarray(topic.data["rho"], dtype=np.float64)
+            valid = vals[np.isfinite(vals) & (vals > 0.2) & (vals < 2.5)]
+            if valid.size > 0:
+                return float(np.median(valid)), "vehicle_air_data"
+    return RHO_STD_KG_M3, "std_fallback"
+
+
+def _topic_rates_and_duration(ulog: Any) -> tuple[dict[str, float], float]:
+    """Compute representative logging rates for key topics and total log duration in seconds."""
+    rates: dict[str, float] = {}
+    t_min: float | None = None
+    t_max: float | None = None
+    for topic in ulog.data_list:
+        ts = np.asarray(topic.data.get("timestamp", ()), dtype=np.float64)
+        if ts.size == 0:
+            continue
+        first_s = float(ts[0]) * 1e-6
+        last_s = float(ts[-1]) * 1e-6
+        if last_s > first_s:
+            t_min = first_s if t_min is None else min(t_min, first_s)
+            t_max = last_s if t_max is None else max(t_max, last_s)
+        if topic.name in _RATE_TOPICS:
+            dur = last_s - first_s
+            hz = float((ts.size - 1) / dur) if (ts.size > 1 and dur > 0.0) else 0.0
+            prev = rates.get(topic.name)
+            if prev is None or hz > prev:
+                rates[topic.name] = round(hz, 2)
+    duration = max(0.0, (t_max - t_min)) if (t_min is not None and t_max is not None) else 0.0
+    return rates, round(duration, 2)
+
+
+def recover_flight_config(
+    ulog_or_path: Any,
+    *,
+    log_path: str | Path | None = None,
+    pwm_prefixes: Sequence[str] = DEFAULT_PWM_PREFIXES,
+) -> FlightConfig:
+    """Recover propulsion, battery, logging, and atmospheric metadata from a PX4 ULog.
+
+    Args:
+        ulog_or_path: Path to a ``.ulg`` file or an already-loaded ``pyulog.ULog`` instance.
+        log_path: Optional explicit path label recorded on :class:`FlightConfig`.
+        pwm_prefixes: Ordered PX4 parameter prefixes checked for ``<PREFIX>_MIN{i}`` / ``<PREFIX>_MAX{i}``.
+            Defaults to ``("PWM_MAIN", "PWM_AUX")``.
+
+    Returns:
+        Recovered :class:`FlightConfig`.
+    """
+    ulog, path_label = _ensure_ulog(ulog_or_path, log_path=log_path)
+    params: dict[str, Any] = dict(getattr(ulog, "initial_parameters", {}))
+    info: dict[str, Any] = dict(getattr(ulog, "msg_info_dict", {}))
+
+    sys_autostart = _int_param(params, "SYS_AUTOSTART")
+    sdlog_profile = _int_param(params, "SDLOG_PROFILE")
+    high_rate = bool(sdlog_profile is not None and (sdlog_profile & (SYSID_LOG_BIT | HIGH_RATE_LOG_BIT)))
+    rotor_count = _infer_rotor_count(ulog, params)
+    pwm_min, pwm_max, pwm_source = _recover_pwm_bounds(params, rotor_count, pwm_prefixes=pwm_prefixes)
+    thr_mdl_fac = _float_param(params, "THR_MDL_FAC") or 0.0
+    mpc_thr_hover = _float_param(params, "MPC_THR_HOVER")
+    pack_ids, n_cells, cap_mah, pack_summary = _recover_battery_metadata(ulog, params)
+    rho, rho_source = _recover_rho(ulog)
+    rates, duration_s = _topic_rates_and_duration(ulog)
+
+    def _str_info(key: str) -> str | None:
+        raw = info.get(key)
+        return None if raw is None else str(raw)
+
+    return FlightConfig(
+        log_path=path_label,
+        sys_autostart=sys_autostart,
+        ver_sw=_str_info("ver_sw"),
+        ver_hw=_str_info("ver_hw"),
+        sys_uuid=_str_info("sys_uuid"),
+        sdlog_profile=sdlog_profile,
+        high_rate_logging=high_rate,
+        rotor_count=rotor_count,
+        pwm_min_us=pwm_min,
+        pwm_max_us=pwm_max,
+        pwm_source=pwm_source,
+        thr_mdl_fac=thr_mdl_fac,
+        mpc_thr_hover=mpc_thr_hover,
+        battery_n_cells=n_cells,
+        battery_capacity_mah=cap_mah,
+        battery_pack_summary=pack_summary,
+        rho_kg_m3=rho,
+        rho_source=rho_source,
+        duration_s=duration_s,
+        topic_rates_hz=rates,
+        battery_pack_ids=pack_ids,
+    )

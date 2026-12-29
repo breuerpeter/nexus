@@ -363,3 +363,45 @@ def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
         subprocess.run([sys.executable, "-c", no_opt_ouster], check=True, capture_output=True, text=True).stdout.strip()
         == "ouster_udp ouster_udp"
     )
+
+    import nexus_uav.sim2real as sim2real_mod
+
+    assert not (set(sim2real_mod.__all__) & set(nx.__all__))
+    assert not (set(sim2real_mod.__all__) & set(sdk.__all__))
+    assert dir(sim2real_mod) == sorted(sim2real_mod.__all__)
+    with pytest.raises(AttributeError, match="no attribute 'Missing'"):
+        _ = sim2real_mod.Missing
+    sim2real_doc = (_API_REFERENCE / "sim2real.md").read_text()
+    for name in (
+        "VehicleSpec",
+        "FlightConfig",
+        "load_vehicle_spec",
+        "recover_flight_config",
+        "estimate_hover",
+        "slice_flying_windows",
+        "score_windows",
+        "evaluate_flight",
+        "build_nuisance_layer_usda",
+        "CalibrationParams",
+        "CalibrationBounds",
+        "CalibrationConfig",
+        "CalibrationResult",
+        "build_calibration_layer_usda",
+        "warm_start_analytical_params",
+        "fit_analytical_parameters",
+        "BenchmarkReport",
+        "build_benchmark_report",
+        "format_markdown_report",
+        "write_json_report",
+        "write_comparison_rrd",
+    ):
+        assert f"::: nexus_uav.sim2real.{name}" in sim2real_doc
+    no_opt_s2r = (
+        "import sys\n"
+        "for m in ('pyulog', 'scipy', 'rerun', 'docker', 'pymavlink'): sys.modules[m] = None\n"
+        "import nexus_uav.sim2real as s2r\n"
+        "print(len(s2r.__all__))\n"
+    )
+    assert int(
+        subprocess.run([sys.executable, "-c", no_opt_s2r], check=True, capture_output=True, text=True).stdout.strip()
+    ) == len(sim2real_mod.__all__)

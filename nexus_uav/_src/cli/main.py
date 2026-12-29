@@ -1,11 +1,12 @@
-"""Command-line entry point for the ``nexus`` tool: ``run``, ``list``, and ``gen-schema``.
+"""Command-line entry point for the ``nexus`` tool: ``run``, ``list``, ``gen-schema``, and ``sim2real``.
 
 ``run`` builds a :class:`~nexus_uav._src.api.sim.Sim` from the shared ``sim_argparser`` flags and
 drives it to completion. A vehicle whose Universal Scene Description (USD) file declares RTX sensors
 renders them in the run's own process, through its render stage. ``list`` prints the merged catalog's
 vehicles, layers, scenes, and presets without starting a simulation or fetching assets. ``gen-schema``
 renders and validates OpenUSD ``plugInfo.json`` and ``generatedSchema.usda`` files from typed Python
-:class:`~nexus_uav.sdk.Schema` classes.
+:class:`~nexus_uav.sdk.Schema` classes. ``sim2real`` scores open-loop PX4 ULog flight gaps and
+calibrates bounded aerodynamic parameters into reusable ``.usda`` overlay layers.
 """
 
 from __future__ import annotations
@@ -268,17 +269,46 @@ def _gen_schema(args: argparse.Namespace) -> None:
     print(f"{verb} {plug_path} and {usda_path}")
 
 
+def _sim2real(args: argparse.Namespace) -> None:
+    """Run ``nexus sim2real score`` or ``nexus sim2real calibrate`` with clean error exit handling."""
+    import yaml
+    from pydantic import ValidationError
+
+    from nexus_uav._src.cli.sim2real import dispatch_sim2real
+    from nexus_uav._src.config.catalog import CatalogError
+    from nexus_uav._src.core.errors import MissingExtraError, RunError
+    from nexus_uav._src.usd.snapshot import UsdAssetResolutionError
+
+    try:
+        rc = dispatch_sim2real(args)
+    except (
+        RunError,
+        MissingExtraError,
+        CatalogError,
+        UsdAssetResolutionError,
+        yaml.YAMLError,
+        ValidationError,
+        FileNotFoundError,
+        OSError,
+        ValueError,
+    ) as exc:
+        raise SystemExit(f"nexus: {exc}") from None
+    if rc != 0:
+        raise SystemExit(rc)
+
+
 def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
-    """Build the top-level ``nexus`` parser with its ``run``, ``list``, and ``gen-schema`` subcommands."""
+    """Build the top-level ``nexus`` parser with its ``run``, ``list``, ``gen-schema``, and ``sim2real`` subcommands."""
     from nexus_uav._src.api.args import _TrackingArgumentParser
+    from nexus_uav._src.cli.sim2real import add_sim2real_subparser
 
     parser = _TrackingArgumentParser(
         prog="nexus",
-        description="Fly vehicles, inspect the catalog, and generate OpenUSD schema plugins.",
+        description="Fly vehicles, inspect the catalog, generate OpenUSD schemas, and run sim2real scoring.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.allow_abbrev = False
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{run,list,gen-schema}")
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{run,list,gen-schema,sim2real}")
 
     run_parser = subparsers.add_parser(
         "run",
@@ -341,6 +371,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
         action="store_true",
         help="skip OpenUSD Plug.Registry and Usd.SchemaRegistry subprocess validation",
     )
+    add_sim2real_subparser(subparsers)
     return parser, run_parser
 
 
@@ -362,6 +393,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     if args.command == "gen-schema":
         _gen_schema(args)
+        return
+    if args.command == "sim2real":
+        _sim2real(args)
         return
 
     if args.log and args.view:  # serve or file, never both: a live server and a complete .rrd can't coexist in-process

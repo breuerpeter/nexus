@@ -55,6 +55,8 @@ acados   = ["nexus-uav[rerun]", "casadi>=3.6,<=3.8.1", "ruckig>=0.14", "matplotl
 # The replay of a flight's ULog into PX4, `nexus_uav.px4.replay`: pyulog reads the log, cyclonedds writes
 # each logged input to PX4's bridge, and the px4 extra provides MAVLink and Docker for PX4 SITL.
 replay   = ["nexus-uav[px4]", "pyulog>=1.2", "cyclonedds>=0.10.5"]
+# Open-loop PX4 ULog sim2real gap scoring and bounded aerodynamic calibration (`nexus_uav.sim2real`, `nexus sim2real`).
+sim2real = ["pyulog>=1.2", "scipy>=1.14"]
 # Fetches an asset whose catalog names it by `s3://` URL, through the standard AWS credential chain.
 # A package whose catalog lists such assets depends on `nexus-uav[s3]`. 1.28 is the first boto3 that
 # reads `AWS_ENDPOINT_URL`.
@@ -133,8 +135,8 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8",
-    # The test suite exercises PX4/MAVLink, companion, Rerun recording, s3:// resolution, and ULog replay.
-    "nexus-uav[px4,companion,rerun,s3,replay]",
+    # The test suite exercises PX4/MAVLink, companion, Rerun recording, s3:// resolution, ULog replay, and sim2real.
+    "nexus-uav[px4,companion,rerun,s3,replay,sim2real]",
 ]
 docs = [
     "mkdocs-awesome-pages-plugin>=2.10.1",

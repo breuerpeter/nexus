@@ -1,0 +1,1170 @@
+"""Vehicle-agnostic bounded analytical aerodynamic calibration over ``NexusDragAPI`` and ``NexusPropellerAPI``."""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import math
+import os
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from nexus_uav._src.core.errors import MissingExtraError
+from nexus_uav._src.sim2real.config import (
+    DEFAULT_PWM_PREFIXES,
+    RHO_STD_KG_M3,
+    RPM_PER_RAD_S,
+    FlightConfig,
+    VehicleSpec,
+    _ensure_ulog,
+    _normalize_layers,
+    load_vehicle_spec,
+    recover_flight_config,
+)
+from nexus_uav._src.sim2real.hover import (
+    DEFAULT_HOVER_GATE,
+    HoverEstimate,
+    HoverGateConfig,
+    _brackets_all_valid,
+    _compute_ground_z,
+    _dedup_sort,
+    _interp_cols,
+    _topic_by_name,
+    _topic_timestamps_us,
+    estimate_hover,
+)
+from nexus_uav._src.sim2real.scorer import (
+    RolloutEvaluation,
+    ScorerConfig,
+    WindowBatch,
+    _effective_body_mass,
+    _sample_zoh,
+    _unwrap_quaternions,
+    body_com_offset_frd_m,
+    build_nuisance_layer_usda,
+    flight_identifier,
+    ned_to_nwu_vec,
+    quat_ned_wxyz_to_nwu_xyzw,
+    quat_rotate_xyzw,
+    score_windows,
+    slice_flying_windows,
+    velocity_at_com,
+)
+from nexus_uav._src.sim2real.usda import PrimOverride, render_usda_overrides
+
+# Matches nexus_uav._src.vehicle.forces.propellers._VHOR_EPS for exact parity at rest.
+_VHOR_EPS = 1.0e-12
+_VHOR_SQRT_EPS = 1.0e-6
+
+
+@dataclass(frozen=True)
+class CalibrationParams:
+    """Physical airframe drag and propeller airflow parameters calibrated over Pure Plant Universal Scene Description (USD) schemas.
+
+    Maps directly onto ``NexusDragAPI`` (``nexus:linearDrag``, ``nexus:dragArea``) on the vehicle's
+    base rigid body and ``NexusPropellerAPI`` (``nexus:aeroH``, ``nexus:aeroHforce``,
+    ``nexus:translationalLift``, ``nexus:axialInflow``) on each rotor rigid body.
+
+    Attributes:
+        drag_area_xy: Effective horizontal quadratic drag area ``C_d * A`` in square meters at standard density.
+        drag_area_z: Effective vertical quadratic drag area ``C_d * A`` in square meters at standard density.
+        linear_drag_z: Body-frame vertical linear drag coefficient in N*s/m.
+        aero_hforce: Per-rotor in-plane H-force drag coefficient in kg/rad at standard density.
+        translational_lift: Per-rotor effective translational lift coefficient in kg/rad at standard density.
+        axial_inflow: Per-rotor axial inflow thrust coefficient in kg/rad at standard density.
+        aero_h: Per-rotor quadratic forward-flight thrust-loss coefficient in kg/m at standard density.
+        linear_drag_xy: Optional body-frame horizontal linear drag in N*s/m (defaults to ``0.0`` because
+            rotor ``aero_hforce`` carries speed-scaled horizontal linear drag).
+    """
+
+    drag_area_xy: float = 0.0
+    drag_area_z: float = 0.0
+    linear_drag_z: float = 0.0
+    aero_hforce: float = 0.0
+    translational_lift: float = 0.0
+    axial_inflow: float = 0.0
+    aero_h: float = 0.0
+    linear_drag_xy: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "drag_area_xy",
+            "drag_area_z",
+            "linear_drag_z",
+            "aero_hforce",
+            "translational_lift",
+            "axial_inflow",
+            "aero_h",
+            "linear_drag_xy",
+        ):
+            val = float(getattr(self, name))
+            if not (math.isfinite(val) and val >= 0.0):
+                raise ValueError(f"{name} must be finite and non-negative, got {val!r}")
+
+    @classmethod
+    def from_vehicle_spec(cls, spec: VehicleSpec) -> CalibrationParams:
+        """Read the aerodynamic parameters authored on ``spec``."""
+        return cls(
+            drag_area_xy=0.5 * (float(spec.drag_area_m2[0]) + float(spec.drag_area_m2[1])),
+            drag_area_z=float(spec.drag_area_m2[2]),
+            linear_drag_z=float(spec.linear_drag_n_s_m[2]),
+            aero_hforce=float(spec.aero_hforce_kg_rad),
+            translational_lift=float(spec.translational_lift_kg_rad),
+            axial_inflow=float(spec.axial_inflow_kg_rad),
+            aero_h=float(spec.aero_h_kg_m),
+            linear_drag_xy=0.5 * (float(spec.linear_drag_n_s_m[0]) + float(spec.linear_drag_n_s_m[1])),
+        )
+
+    @property
+    def linear_drag(self) -> tuple[float, float, float]:
+        """Body-frame linear drag vector ``(x, y, z)`` in N*s/m."""
+        return (float(self.linear_drag_xy), float(self.linear_drag_xy), float(self.linear_drag_z))
+
+    @property
+    def drag_area(self) -> tuple[float, float, float]:
+        """Body-frame effective quadratic drag area vector ``(x, y, z)`` in square meters."""
+        return (float(self.drag_area_xy), float(self.drag_area_xy), float(self.drag_area_z))
+
+    def to_dict(self) -> dict[str, float]:
+        """Serialize parameters to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class CalibrationBounds:
+    """Physical box constraints for bounded analytical calibration optimization."""
+
+    drag_area_xy: tuple[float, float] = (0.0, 0.50)
+    drag_area_z: tuple[float, float] = (0.0, 0.50)
+    linear_drag_z: tuple[float, float] = (0.0, 5.00)
+    aero_hforce: tuple[float, float] = (0.0, 0.01)
+    translational_lift: tuple[float, float] = (0.0, 0.01)
+    axial_inflow: tuple[float, float] = (0.0, 0.01)
+    aero_h: tuple[float, float] = (0.0, 0.05)
+
+    def __post_init__(self) -> None:
+        for name in (
+            "drag_area_xy",
+            "drag_area_z",
+            "linear_drag_z",
+            "aero_hforce",
+            "translational_lift",
+            "axial_inflow",
+            "aero_h",
+        ):
+            lo, hi = getattr(self, name)
+            lo_f, hi_f = float(lo), float(hi)
+            if not (math.isfinite(lo_f) and math.isfinite(hi_f) and 0.0 <= lo_f <= hi_f):
+                raise ValueError(f"{name} bounds must satisfy 0 <= lo <= hi, got {(lo, hi)!r}")
+
+
+DEFAULT_CALIBRATION_BOUNDS = CalibrationBounds()
+
+
+@dataclass(frozen=True)
+class CalibrationConfig:
+    """Configuration for bounded open-loop analytical calibration.
+
+    Optimization normalizes search coordinates to ``[0, 1]`` over :class:`CalibrationBounds` before invoking
+    ``Powell`` or ``Nelder-Mead``, so ``xtol`` acts uniformly across parameters spanning orders of scale.
+    """
+
+    scorer: ScorerConfig = field(default_factory=lambda: ScorerConfig(max_windows=64, batch_size=64, device="cpu"))
+    hover_gate: HoverGateConfig = DEFAULT_HOVER_GATE
+    bounds: CalibrationBounds = field(default_factory=CalibrationBounds)
+    initial: CalibrationParams = field(
+        default_factory=lambda: CalibrationParams(
+            drag_area_xy=0.04,
+            drag_area_z=0.15,
+            linear_drag_z=0.50,
+            aero_hforce=0.0005,
+            translational_lift=0.0002,
+            axial_inflow=0.0002,
+            aero_h=0.0,
+        )
+    )
+    optimize_translational_lift: bool = True
+    optimize_axial_inflow: bool = True
+    optimize_aero_h: bool = False
+    warm_start: bool = True
+    require_matching_rotor_count: bool = True
+    require_free_flight: bool = True
+    method: str = "Powell"
+    bus_voltage_mode: str = "nominal"
+    maxfev: int = 40
+    xtol: float = 2e-2
+    ftol: float = 2e-3
+    weigh_sf_01: float = 1.0
+    weigh_sf_025: float = 0.5
+    weigh_sf_05: float = 0.25
+    weigh_vel_01: float = 4.0
+    weigh_vel_025: float = 2.0
+    weigh_vel_05: float = 0.6
+    weigh_att_025: float = 0.03
+
+    def __post_init__(self) -> None:
+        if self.method not in ("Powell", "Nelder-Mead"):
+            raise ValueError(f"method must be 'Powell' or 'Nelder-Mead', got {self.method!r}")
+        if self.maxfev < 0:
+            raise ValueError(f"maxfev must be non-negative, got {self.maxfev!r}")
+        if self.bus_voltage_mode not in ("nominal", "battery", "measured"):
+            raise ValueError(f"unsupported bus_voltage_mode {self.bus_voltage_mode!r}")
+
+
+DEFAULT_CALIBRATION_CONFIG = CalibrationConfig()
+
+
+@dataclass(frozen=True)
+class CalibrationResult:
+    """Outcome of analytical parameter fitting across training and optional held-out flights."""
+
+    params: CalibrationParams
+    baseline_train_loss: float
+    fitted_train_loss: float
+    eval_count: int
+    train_before: dict[str, RolloutEvaluation]
+    train_after: dict[str, RolloutEvaluation]
+    held_out_before: dict[str, RolloutEvaluation]
+    held_out_after: dict[str, RolloutEvaluation]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize calibration results to a JSON-compatible dictionary."""
+        return {
+            "params": self.params.to_dict(),
+            "baseline_train_loss": round(float(self.baseline_train_loss), 6),
+            "fitted_train_loss": round(float(self.fitted_train_loss), 6),
+            "eval_count": int(self.eval_count),
+            "train_before": {k: v.to_dict() for k, v in self.train_before.items()},
+            "train_after": {k: v.to_dict() for k, v in self.train_after.items()},
+            "held_out_before": {k: v.to_dict() for k, v in self.held_out_before.items()},
+            "held_out_after": {k: v.to_dict() for k, v in self.held_out_after.items()},
+        }
+
+
+@dataclass(frozen=True)
+class InstantaneousAeroDataset:
+    """Airborne body-frame velocity, rotor speed sums, and measured specific force samples."""
+
+    log_name: str
+    mass_kg: float
+    rho_kg_m3: float
+    v_body_frd: np.ndarray
+    omega_sum_rad_s: np.ndarray
+    specific_force_frd: np.ndarray
+    static_thrust_n: np.ndarray
+    rotor_count: int = 4
+    weighted_omega_sum_rad_s: np.ndarray | None = None
+    weighted_omega_c2_sum_rad_s: np.ndarray | None = None
+    cant_cos_sum: float | None = None
+
+    @property
+    def count(self) -> int:
+        """Number of valid airborne aerodynamic samples."""
+        return int(self.v_body_frd.shape[0])
+
+    def _effective_weighted_omega(self) -> np.ndarray:
+        return self.omega_sum_rad_s if self.weighted_omega_sum_rad_s is None else self.weighted_omega_sum_rad_s
+
+    def _effective_weighted_omega_c2(self) -> np.ndarray:
+        return self.omega_sum_rad_s if self.weighted_omega_c2_sum_rad_s is None else self.weighted_omega_c2_sum_rad_s
+
+    def _effective_cant_sum(self) -> float:
+        return float(self.rotor_count) if self.cant_cos_sum is None else float(self.cant_cos_sum)
+
+
+def build_calibration_layer_usda(
+    params: CalibrationParams,
+    spec: VehicleSpec,
+    *,
+    total_mass_kg: float | None = None,
+    cg_offset_frd_m: tuple[float, float] | None = None,
+    rho_kg_m3: float | None = None,
+    ct_scale: float = 1.0,
+) -> str:
+    """Build a plain-text ``.usda`` override layer writing ``NexusDragAPI`` and ``NexusPropellerAPI`` parameters.
+
+    Targets the vehicle's actual ``default_prim``, ``body_path``, and ``rotor_paths`` directly, so
+    ``Sim(layer=...)``, ``rollout_open_loop(..., layer=...)``, ``nexus run --layer ... --preset ...``, or
+    ``nexus.catalog.yaml`` ``layers:`` can load the emitted file straight away.
+    """
+    _eff_total, body_mass = _effective_body_mass(spec, total_mass_kg)
+    density_ratio = 1.0 if rho_kg_m3 is None else float(rho_kg_m3) / RHO_STD_KG_M3
+
+    body_attrs: list[str] = []
+    if total_mass_kg is not None:
+        body_attrs.append(f"float physics:mass = {body_mass:.6f}")
+    body_com = body_com_offset_frd_m(spec, total_mass_kg=total_mass_kg, cg_offset_frd_m=cg_offset_frd_m)
+    if body_com is not None:
+        cz = float(spec.base_com_frd_m[2])
+        body_attrs.append(f"point3f physics:centerOfMass = ({body_com[0]:.6f}, {body_com[1]:.6f}, {cz:.6f})")
+    ld = params.linear_drag
+    da = tuple(float(v) * density_ratio for v in params.drag_area)
+    body_attrs.append(f"float3 nexus:linearDrag = ({ld[0]:.8g}, {ld[1]:.8g}, {ld[2]:.8g})")
+    body_attrs.append(f"float3 nexus:dragArea = ({da[0]:.8g}, {da[1]:.8g}, {da[2]:.8g})")
+
+    overrides: list[tuple[str, PrimOverride]] = [
+        (spec.body_path, PrimOverride(api_schemas=("NexusDragAPI",), attrs=tuple(body_attrs)))
+    ]
+
+    eff_ah = float(params.aero_h) * density_ratio
+    eff_ahf = float(params.aero_hforce) * density_ratio
+    eff_tl = float(params.translational_lift) * density_ratio
+    eff_ax = float(params.axial_inflow) * density_ratio
+    emit_ct = rho_kg_m3 is not None or ct_scale != 1.0
+    for idx, rotor_path in enumerate(spec.rotor_paths):
+        rattrs: list[str] = []
+        if emit_ct:
+            eff_ct = float(spec.per_rotor_ct0[idx]) * density_ratio * float(ct_scale)
+            rattrs.append(f"float nexus:ct = {eff_ct:.10g}")
+        rattrs.extend(
+            [
+                f"float nexus:aeroH = {eff_ah:.10g}",
+                f"float nexus:aeroHforce = {eff_ahf:.10g}",
+                f"float nexus:translationalLift = {eff_tl:.10g}",
+                f"float nexus:axialInflow = {eff_ax:.10g}",
+            ]
+        )
+        overrides.append((rotor_path, PrimOverride(attrs=tuple(rattrs))))
+
+    return render_usda_overrides(spec.default_prim, overrides)
+
+
+def _quat_rotate_inv(q_xyzw: np.ndarray, vec: np.ndarray) -> np.ndarray:
+    u = -q_xyzw[..., :3]
+    w = q_xyzw[..., 3:4]
+    t = 2.0 * np.cross(u, vec)
+    return vec + w * t + np.cross(u, t)
+
+
+def _file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _ulog_content_digest(ulog: Any) -> str:
+    """Compute a fast deterministic content fingerprint for an in-memory ``ULog`` object."""
+    h = hashlib.sha256()
+    info = getattr(ulog, "msg_info_dict", {}) or {}
+    for k in sorted(info):
+        h.update(f"info:{k}={info[k]}\n".encode("utf-8", errors="replace"))
+    params = getattr(ulog, "initial_parameters", {}) or {}
+    for k in sorted(params):
+        h.update(f"param:{k}={params[k]}\n".encode("utf-8", errors="replace"))
+    for topic in sorted(getattr(ulog, "data_list", ()), key=lambda d: (d.name, getattr(d, "multi_id", 0))):
+        h.update(f"topic:{topic.name}:{getattr(topic, 'multi_id', 0)}\n".encode())
+        for field_name in sorted(topic.data):
+            arr = np.ascontiguousarray(np.asarray(topic.data[field_name]))
+            h.update(f"{field_name}:{arr.shape}:{arr.dtype.str}:".encode())
+            h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _flight_identity(ulog_or_path: Any, in_memory_index: int) -> tuple[str, set[tuple[str, Any]]]:
+    """Return an unambiguous flight key and canonical identity tokens for duplicate and split-overlap checks."""
+    if isinstance(ulog_or_path, (str, Path)):
+        path_obj = Path(ulog_or_path)
+        fid = flight_identifier(path_obj)
+        tokens: set[tuple[str, Any]] = {("path", fid)}
+        digest = _file_sha256(path_obj)
+        if digest is not None:
+            tokens.add(("sha256", digest))
+        return fid, tokens
+    tokens = {("obj", id(ulog_or_path)), ("ulog_sha256", _ulog_content_digest(ulog_or_path))}
+    raw_name = getattr(ulog_or_path, "file_name", None)
+    if isinstance(raw_name, (str, Path)) and str(raw_name) not in ("", "<in-memory>"):
+        path_obj = Path(raw_name)
+        fid = flight_identifier(path_obj)
+        tokens.add(("path", fid))
+        digest = _file_sha256(path_obj)
+        if digest is not None:
+            tokens.add(("sha256", digest))
+        return fid, tokens
+    return f"<in-memory:{in_memory_index}>", tokens
+
+
+def _validate_disjoint_splits(
+    train_ulogs: Sequence[Any],
+    held_out_ulogs: Sequence[Any],
+) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]]]:
+    """Assign unambiguous flight keys and reject duplicate entries or train/held-out overlap."""
+    train_pairs: list[tuple[str, Any]] = []
+    held_pairs: list[tuple[str, Any]] = []
+    train_tokens: set[tuple[str, Any]] = set()
+    held_tokens: set[tuple[str, Any]] = set()
+    mem_idx = 0
+
+    for item in train_ulogs:
+        key, tokens = _flight_identity(item, mem_idx)
+        if key.startswith("<in-memory:"):
+            mem_idx += 1
+        if tokens & train_tokens:
+            raise ValueError(f"Duplicate flight in train_ulogs: {key}")
+        train_tokens |= tokens
+        train_pairs.append((key, item))
+
+    for item in held_out_ulogs:
+        key, tokens = _flight_identity(item, mem_idx)
+        if key.startswith("<in-memory:"):
+            mem_idx += 1
+        if tokens & train_tokens:
+            raise ValueError(f"Flight appears in both train_ulogs and held_out_ulogs: {key}")
+        if tokens & held_tokens:
+            raise ValueError(f"Duplicate flight in held_out_ulogs: {key}")
+        held_tokens |= tokens
+        held_pairs.append((key, item))
+
+    return train_pairs, held_pairs
+
+
+def _validate_matching_rotor_count(cfg: FlightConfig, spec: VehicleSpec, path_label: str) -> None:
+    """Reject flight logs whose rotor count doesn't match ``spec``."""
+    if cfg.rotor_count != spec.rotor_count:
+        raise ValueError(
+            f"{path_label}: flight rotor count {cfg.rotor_count} does not match "
+            f"{spec.vehicle!r} ({spec.rotor_count} rotors)"
+        )
+
+
+def _rollout_loss(ev: RolloutEvaluation, cfg: CalibrationConfig) -> float:
+    """Compute weighted multi-horizon rollout error for one flight evaluation."""
+    by_h = {round(h.horizon_s, 4): h for h in ev.horizons}
+    loss = 0.0
+    matched = False
+    if 0.1 in by_h:
+        matched = True
+        h = by_h[0.1]
+        loss += cfg.weigh_sf_01 * h.specific_force_rmse_m_s2 + cfg.weigh_vel_01 * h.velocity_rmse_m_s
+    if 0.25 in by_h:
+        matched = True
+        h = by_h[0.25]
+        loss += (
+            cfg.weigh_sf_025 * h.specific_force_rmse_m_s2
+            + cfg.weigh_vel_025 * h.velocity_rmse_m_s
+            + cfg.weigh_att_025 * h.attitude_rmse_deg
+        )
+    if 0.5 in by_h:
+        matched = True
+        h = by_h[0.5]
+        loss += cfg.weigh_sf_05 * h.specific_force_rmse_m_s2 + cfg.weigh_vel_05 * h.velocity_rmse_m_s
+    if not matched and ev.horizons:
+        h0 = ev.horizons[0]
+        loss = h0.specific_force_rmse_m_s2 + 4.0 * h0.velocity_rmse_m_s
+    return float(loss)
+
+
+def _import_scipy_optimize() -> tuple[Any, Any]:
+    try:
+        from scipy.optimize import lsq_linear, minimize
+    except ImportError as exc:
+        raise MissingExtraError("Calibration fitting requires scipy; install nexus-uav[sim2real]") from exc
+    return lsq_linear, minimize
+
+
+def _solve_bounded_lsq(
+    design: np.ndarray,
+    target: np.ndarray,
+    lo: Sequence[float],
+    hi: Sequence[float],
+) -> np.ndarray:
+    """Solve box-constrained least squares, eliminating pinned ``lo == hi`` columns before calling ``lsq_linear``."""
+    lo_arr = np.asarray(lo, dtype=np.float64)
+    hi_arr = np.asarray(hi, dtype=np.float64)
+    free_mask = hi_arr > lo_arr
+    out = lo_arr.copy()
+    if not np.any(free_mask):
+        return out
+    lsq_linear, _ = _import_scipy_optimize()
+    fixed_mask = ~free_mask
+    rhs = target - design[:, fixed_mask] @ lo_arr[fixed_mask] if np.any(fixed_mask) else target
+    sol = lsq_linear(design[:, free_mask], rhs, bounds=(lo_arr[free_mask], hi_arr[free_mask]))
+    out[free_mask] = sol.x
+    return out
+
+
+def analytical_body_force(
+    dataset: InstantaneousAeroDataset,
+    params: CalibrationParams,
+) -> np.ndarray:
+    """Compute the analytical body-frame Forward Right Down (FRD) force in newtons.
+
+    Matches :class:`~nexus_uav._src.vehicle.forces.AirframeDrag` and
+    :func:`~nexus_uav._src.vehicle.forces.propeller_force` including ``translational_lift``,
+    ``axial_inflow``, ``aero_h``, and ``aero_hforce``.
+    """
+    rho = dataset.rho_kg_m3
+    rho_ratio = rho / RHO_STD_KG_M3
+    lx, ly, lz = params.linear_drag
+    ax, ay, az = params.drag_area
+    ahf = params.aero_hforce * rho_ratio
+    tl = params.translational_lift * rho_ratio
+    ax_in = params.axial_inflow * rho_ratio
+    ah = params.aero_h * rho_ratio
+
+    vx = dataset.v_body_frd[:, 0]
+    vy = dataset.v_body_frd[:, 1]
+    vz = dataset.v_body_frd[:, 2]
+    ws = dataset.omega_sum_rad_s
+    ws_c = dataset._effective_weighted_omega()
+    ws_c2 = dataset._effective_weighted_omega_c2()
+    cant_sum = dataset._effective_cant_sum()
+    vh2 = vx * vx + vy * vy
+    v_hor = np.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
+
+    fx = -lx * vx - 0.5 * rho * ax * np.abs(vx) * vx - ahf * ws * vx
+    fy = -ly * vy - 0.5 * rho * ay * np.abs(vy) * vy - ahf * ws * vy
+    # In FRD, climb has vz < 0 (v_axial = -cant_cos * vz > 0), so axial_inflow adds +ax_in * ws_c2 * vz to raw thrust.
+    thrust_z = np.maximum(
+        dataset.static_thrust_n + tl * ws_c * v_hor + ax_in * ws_c2 * vz - ah * cant_sum * vh2,
+        0.0,
+    )
+    fz = -thrust_z - lz * vz - 0.5 * rho * az * np.abs(vz) * vz
+    return np.column_stack([fx, fy, fz])
+
+
+def warm_start_analytical_params(
+    datasets: Sequence[InstantaneousAeroDataset],
+    *,
+    bounds: CalibrationBounds = DEFAULT_CALIBRATION_BOUNDS,
+    optimize_translational_lift: bool = True,
+    optimize_axial_inflow: bool = True,
+    optimize_aero_h: bool = False,
+    fixed_translational_lift: float = 0.0,
+    fixed_axial_inflow: float = 0.0,
+    fixed_aero_h: float = 0.0,
+    linear_drag_xy: float = 0.0,
+) -> CalibrationParams:
+    """Solve convex box-constrained instantaneous force least squares to warm-start rollout optimization."""
+    if not datasets:
+        raise ValueError("datasets must contain at least one flight")
+
+    xy_a_rows, xy_b_rows = [], []
+    z_a_rows, z_b_rows = [], []
+    for ds in datasets:
+        rho = ds.rho_kg_m3
+        rho_ratio = rho / RHO_STD_KG_M3
+        vx = ds.v_body_frd[:, 0]
+        vy = ds.v_body_frd[:, 1]
+        vz = ds.v_body_frd[:, 2]
+        ws = ds.omega_sum_rad_s
+        ws_c = ds._effective_weighted_omega()
+        ws_c2 = ds._effective_weighted_omega_c2()
+        cant_sum = ds._effective_cant_sum()
+        vh2 = vx * vx + vy * vy
+        v_hor = np.sqrt(vh2 + _VHOR_EPS) - _VHOR_SQRT_EPS
+
+        fx_target = ds.mass_kg * ds.specific_force_frd[:, 0] + linear_drag_xy * vx
+        fy_target = ds.mass_kg * ds.specific_force_frd[:, 1] + linear_drag_xy * vy
+        xy_a_rows.append(np.column_stack([-0.5 * rho * np.abs(vx) * vx, -rho_ratio * ws * vx]))
+        xy_a_rows.append(np.column_stack([-0.5 * rho * np.abs(vy) * vy, -rho_ratio * ws * vy]))
+        xy_b_rows.extend([fx_target, fy_target])
+
+        fixed_thrust = ds.static_thrust_n.copy()
+        if not optimize_translational_lift:
+            fixed_thrust = fixed_thrust + rho_ratio * float(fixed_translational_lift) * ws_c * v_hor
+        if not optimize_axial_inflow:
+            fixed_thrust = fixed_thrust + rho_ratio * float(fixed_axial_inflow) * ws_c2 * vz
+        if not optimize_aero_h:
+            fixed_thrust = fixed_thrust - rho_ratio * float(fixed_aero_h) * cant_sum * vh2
+        if not (optimize_translational_lift or optimize_axial_inflow or optimize_aero_h):
+            fixed_thrust = np.maximum(fixed_thrust, 0.0)
+
+        fz_target = ds.mass_kg * ds.specific_force_frd[:, 2] + fixed_thrust
+        z_cols = [-0.5 * rho * np.abs(vz) * vz, -vz]
+        if optimize_translational_lift:
+            z_cols.append(-rho_ratio * ws_c * v_hor)
+        if optimize_axial_inflow:
+            z_cols.append(-rho_ratio * ws_c2 * vz)
+        if optimize_aero_h:
+            z_cols.append(rho_ratio * cant_sum * vh2)
+        z_a_rows.append(np.column_stack(z_cols))
+        z_b_rows.append(fz_target)
+
+    xy_x = _solve_bounded_lsq(
+        np.vstack(xy_a_rows),
+        np.concatenate(xy_b_rows),
+        [bounds.drag_area_xy[0], bounds.aero_hforce[0]],
+        [bounds.drag_area_xy[1], bounds.aero_hforce[1]],
+    )
+    z_lo = [bounds.drag_area_z[0], bounds.linear_drag_z[0]]
+    z_hi = [bounds.drag_area_z[1], bounds.linear_drag_z[1]]
+    if optimize_translational_lift:
+        z_lo.append(bounds.translational_lift[0])
+        z_hi.append(bounds.translational_lift[1])
+    if optimize_axial_inflow:
+        z_lo.append(bounds.axial_inflow[0])
+        z_hi.append(bounds.axial_inflow[1])
+    if optimize_aero_h:
+        z_lo.append(bounds.aero_h[0])
+        z_hi.append(bounds.aero_h[1])
+    z_x = _solve_bounded_lsq(np.vstack(z_a_rows), np.concatenate(z_b_rows), z_lo, z_hi)
+
+    cursor = 2
+    if optimize_translational_lift:
+        tl_val = float(z_x[cursor])
+        cursor += 1
+    else:
+        tl_val = float(fixed_translational_lift)
+    if optimize_axial_inflow:
+        ax_val = float(z_x[cursor])
+        cursor += 1
+    else:
+        ax_val = float(fixed_axial_inflow)
+    ah_val = float(z_x[cursor]) if optimize_aero_h else float(fixed_aero_h)
+
+    return CalibrationParams(
+        drag_area_xy=float(xy_x[0]),
+        drag_area_z=float(z_x[0]),
+        linear_drag_z=float(z_x[1]),
+        aero_hforce=float(xy_x[1]),
+        translational_lift=tl_val,
+        axial_inflow=ax_val,
+        aero_h=ah_val,
+        linear_drag_xy=float(linear_drag_xy),
+    )
+
+
+def _brackets_constant_counter(t_query_us: np.ndarray, t_src_us: np.ndarray, counter: np.ndarray) -> np.ndarray:
+    """Return True where both interpolation endpoints in ``t_src_us`` carry the same estimator reset counter."""
+    n_src = t_src_us.size
+    if n_src == 0:
+        return np.zeros(t_query_us.shape, dtype=bool)
+    idx_hi = np.clip(np.searchsorted(t_src_us, t_query_us, side="left"), 0, n_src - 1)
+    idx_lo = np.clip(np.searchsorted(t_src_us, t_query_us, side="right") - 1, 0, n_src - 1)
+    return counter[idx_lo] == counter[idx_hi]
+
+
+def extract_instantaneous_samples(
+    ulog_or_path: Any,
+    *,
+    spec: VehicleSpec,
+    hover_gate: HoverGateConfig = DEFAULT_HOVER_GATE,
+    min_rpm: float = 1200.0,
+    min_altitude_m: float = 1.0,
+    max_topic_gap_s: float = 1.0,
+    config: FlightConfig | None = None,
+    hover: HoverEstimate | None = None,
+    require_matching_rotor_count: bool = True,
+    require_free_flight: bool = True,
+    log_key: str | None = None,
+    pwm_prefixes: Sequence[str] = DEFAULT_PWM_PREFIXES,
+) -> InstantaneousAeroDataset:
+    """Extract airborne body-frame center-of-mass velocity, rotor speed sums, and measured specific force."""
+    ulog, path_label = _ensure_ulog(ulog_or_path)
+    cfg = recover_flight_config(ulog, log_path=path_label, pwm_prefixes=pwm_prefixes) if config is None else config
+    if require_matching_rotor_count:
+        _validate_matching_rotor_count(cfg, spec, path_label)
+    hov = estimate_hover(ulog, config=cfg, spec=spec, gate=hover_gate) if hover is None else hover
+    if require_free_flight and not hov.is_free_flight:
+        reasons = ",".join(hov.anomalies) or "not_free_flight"
+        raise ValueError(f"{path_label}: non-free-flight log rejected ({reasons})")
+    k = spec.rotor_count
+
+    va = _topic_by_name(ulog, "vehicle_acceleration")
+    lp = _topic_by_name(ulog, "vehicle_local_position")
+    att = _topic_by_name(ulog, "vehicle_attitude")
+    esc = _topic_by_name(ulog, "esc_status")
+    ld = _topic_by_name(ulog, "vehicle_land_detected")
+    vs = _topic_by_name(ulog, "vehicle_status")
+    av = _topic_by_name(ulog, "vehicle_angular_velocity")
+    sc = _topic_by_name(ulog, "sensor_combined")
+    if va is None or lp is None or att is None or esc is None:
+        raise ValueError(f"{path_label}: missing required topics for instantaneous aerodynamic extraction")
+    if (
+        not all(f"xyz[{i}]" in va.data for i in range(3))
+        or not all(f in lp.data for f in ("vx", "vy", "vz"))
+        or not all(f"q[{i}]" in att.data for i in range(4))
+        or not all(f"esc[{i}].esc_rpm" in esc.data for i in range(k))
+    ):
+        raise ValueError(f"{path_label}: missing required topic fields for instantaneous aerodynamic extraction")
+
+    t_va_us, sf = _dedup_sort(
+        _topic_timestamps_us(va),
+        np.stack([np.asarray(va.data[f"xyz[{i}]"], dtype=np.float64) for i in range(3)], axis=-1),
+    )
+    t_lp_raw = _topic_timestamps_us(lp)
+    t_lp_us, vel_ned = _dedup_sort(
+        t_lp_raw,
+        np.stack([np.asarray(lp.data[f], dtype=np.float64) for f in ("vx", "vy", "vz")], axis=-1),
+    )
+    lp_ok = np.all(np.isfinite(vel_ned), axis=-1)
+    for flag in ("v_xy_valid", "v_z_valid"):
+        if flag in lp.data:
+            _, f_arr = _dedup_sort(t_lp_raw, np.asarray(lp.data[flag], dtype=np.float64))
+            lp_ok &= f_arr > 0
+    if "z" in lp.data:
+        _, z_ned = _dedup_sort(t_lp_raw, np.asarray(lp.data["z"], dtype=np.float64))
+        z_ground = _compute_ground_z(lp, ld)
+        lp_ok &= np.isfinite(z_ned) & ((z_ground - z_ned) >= float(min_altitude_m))
+        if "z_valid" in lp.data:
+            _, zv_arr = _dedup_sort(t_lp_raw, np.asarray(lp.data["z_valid"], dtype=np.float64))
+            lp_ok &= zv_arr > 0
+
+    t_att_raw = _topic_timestamps_us(att)
+    t_att_us, q_ned = _dedup_sort(
+        t_att_raw,
+        np.stack([np.asarray(att.data[f"q[{i}]"], dtype=np.float64) for i in range(4)], axis=-1),
+    )
+    q_ok = np.all(np.isfinite(q_ned), axis=-1) & (np.linalg.norm(q_ned, axis=-1) > 1e-6)
+    q_ned_safe = np.where(q_ok[:, None], q_ned, np.array([1.0, 0.0, 0.0, 0.0]))
+    q_nwu_src = _unwrap_quaternions(quat_ned_wxyz_to_nwu_xyzw(q_ned_safe))
+
+    t_esc_us, rpm = _dedup_sort(
+        _topic_timestamps_us(esc),
+        np.stack([np.asarray(esc.data[f"esc[{i}].esc_rpm"], dtype=np.float64) for i in range(k)], axis=-1),
+    )
+    esc_ok = np.all(np.isfinite(rpm), axis=-1) & (np.min(rpm, axis=-1) >= float(min_rpm))
+
+    max_gap_us = round(float(max_topic_gap_s) * 1e6)
+    ok = (
+        np.all(np.isfinite(sf), axis=-1)
+        & _brackets_all_valid(t_va_us, t_lp_us, lp_ok, max_gap_us)
+        & _brackets_all_valid(t_va_us, t_att_us, q_ok, max_gap_us)
+        & _brackets_all_valid(t_va_us, t_esc_us, esc_ok, max_gap_us)
+    )
+    lp_reset_fields = ["vxy_reset_counter", "vz_reset_counter", "heading_reset_counter"]
+    if "z" in lp.data:
+        lp_reset_fields.append("z_reset_counter")
+    for reset_field in lp_reset_fields:
+        if reset_field in lp.data:
+            _, r_arr = _dedup_sort(t_lp_raw, np.asarray(lp.data[reset_field], dtype=np.int64))
+            ok &= _brackets_constant_counter(t_va_us, t_lp_us, r_arr)
+    if "quat_reset_counter" in att.data:
+        _, qr_arr = _dedup_sort(t_att_raw, np.asarray(att.data["quat_reset_counter"], dtype=np.int64))
+        ok &= _brackets_constant_counter(t_va_us, t_att_us, qr_arr)
+
+    if ld is not None and len(ld.data.get("timestamp", ())) >= 1:
+        t_ld_raw = np.asarray(ld.data["timestamp"], dtype=np.int64)
+        for ld_field in ("landed", "ground_contact"):
+            if ld_field in ld.data:
+                t_ld_us, flag_arr = _dedup_sort(t_ld_raw, np.asarray(ld.data[ld_field], dtype=np.float64))
+                ok &= _sample_zoh(t_va_us, t_ld_us, flag_arr, fill_before=1.0) < 0.5
+    if vs is not None and "arming_state" in vs.data and len(vs.data.get("timestamp", ())) >= 1:
+        t_vs_us, arm_arr = _dedup_sort(
+            np.asarray(vs.data["timestamp"], dtype=np.int64),
+            np.asarray(vs.data["arming_state"], dtype=np.float64),
+        )
+        ok &= np.abs(_sample_zoh(t_va_us, t_vs_us, arm_arr, fill_before=0.0) - 2.0) < 0.5
+
+    mass = spec.base_mass_kg if hov.mass_kg is None else hov.mass_kg
+    link_com_frd = body_com_offset_frd_m(spec, total_mass_kg=mass, cg_offset_frd_m=hov.cg_offset_frd_m)
+    needs_com_shift = link_com_frd is not None and (link_com_frd[0] != 0.0 or link_com_frd[1] != 0.0)
+
+    t_av_us: np.ndarray | None = None
+    w_frd: np.ndarray | None = None
+    if av is not None and all(f"xyz[{i}]" in av.data for i in range(3)):
+        t_av_us, w_frd = _dedup_sort(
+            _topic_timestamps_us(av),
+            np.stack([np.asarray(av.data[f"xyz[{i}]"], dtype=np.float64) for i in range(3)], axis=-1),
+        )
+    elif sc is not None and all(f"gyro_rad[{i}]" in sc.data for i in range(3)):
+        t_av_us, w_frd = _dedup_sort(
+            _topic_timestamps_us(sc),
+            np.stack([np.asarray(sc.data[f"gyro_rad[{i}]"], dtype=np.float64) for i in range(3)], axis=-1),
+        )
+    if needs_com_shift:
+        if t_av_us is None or w_frd is None:
+            raise ValueError(
+                f"{path_label}: non-zero CoM offset {link_com_frd} requires vehicle_angular_velocity "
+                "or sensor_combined gyro_rad for CoM velocity correction"
+            )
+        av_ok = np.all(np.isfinite(w_frd), axis=-1)
+        ok &= _brackets_all_valid(t_va_us, t_av_us, av_ok, max_gap_us)
+
+    rpm_va = _interp_cols(t_va_us, t_esc_us, rpm)
+    vel_nwu = ned_to_nwu_vec(_interp_cols(t_va_us, t_lp_us, vel_ned))
+    q_interp = _interp_cols(t_va_us, t_att_us, q_nwu_src)
+    q_norm = np.linalg.norm(q_interp, axis=-1, keepdims=True)
+    ok &= (q_norm[:, 0] > 1e-6) & (np.min(rpm_va, axis=-1) >= float(min_rpm))
+    q_unit = np.where(q_norm > 1e-6, q_interp / np.maximum(q_norm, 1e-12), np.array([0.0, 0.0, 0.0, 1.0]))
+    if needs_com_shift and t_av_us is not None and w_frd is not None:
+        w_body_va = _interp_cols(t_va_us, t_av_us, w_frd)
+        w_world_va = quat_rotate_xyzw(q_unit, w_body_va)
+        vel_nwu = velocity_at_com(vel_nwu, q_unit, w_world_va, link_com_frd)
+    v_body = _quat_rotate_inv(q_unit, vel_nwu)
+    ok &= np.all(np.isfinite(v_body), axis=-1)
+    if not np.any(ok):
+        raise ValueError(f"{path_label}: no valid airborne samples above {min_rpm:g} RPM")
+
+    rho = hov.rho_kg_m3
+    density_scale = rho / RHO_STD_KG_M3
+    ct_arr = np.asarray(spec.per_rotor_ct0, dtype=np.float64)[None, :]
+    cant_arr = np.asarray(spec.rotor_cant_cos, dtype=np.float64)[None, :]
+    rpm_ok = rpm_va[ok]
+    omega_abs = np.abs(rpm_ok) / RPM_PER_RAD_S
+    t_static = np.sum(density_scale * ct_arr * (rpm_ok**2) * cant_arr, axis=-1)
+    omega_sum = np.sum(omega_abs, axis=-1)
+    weighted_omega_sum = np.sum(omega_abs * cant_arr, axis=-1)
+    weighted_omega_c2_sum = np.sum(omega_abs * (cant_arr**2), axis=-1)
+    del ulog
+    gc.collect()
+    return InstantaneousAeroDataset(
+        log_name=flight_identifier(path_label) if log_key is None else log_key,
+        mass_kg=float(mass),
+        rho_kg_m3=float(rho),
+        v_body_frd=v_body[ok],
+        omega_sum_rad_s=omega_sum,
+        specific_force_frd=sf[ok],
+        static_thrust_n=t_static,
+        rotor_count=k,
+        weighted_omega_sum_rad_s=weighted_omega_sum,
+        weighted_omega_c2_sum_rad_s=weighted_omega_c2_sum,
+        cant_cos_sum=float(np.sum(spec.rotor_cant_cos)),
+    )
+
+
+def _load_flight_slice(
+    flight_key: str,
+    ulog_or_path: Any,
+    spec: VehicleSpec,
+    scorer: ScorerConfig,
+    hover_gate: HoverGateConfig,
+    *,
+    require_matching_rotor_count: bool = True,
+    require_free_flight: bool = True,
+    pwm_prefixes: Sequence[str] = DEFAULT_PWM_PREFIXES,
+) -> tuple[str, HoverEstimate, WindowBatch, InstantaneousAeroDataset | None]:
+    """Load one ULog, check rotor count, estimate hover nuisances, slice windows, and extract instantaneous samples."""
+    ulog, path_label = _ensure_ulog(ulog_or_path)
+    cfg = recover_flight_config(ulog, log_path=path_label, pwm_prefixes=pwm_prefixes)
+    if require_matching_rotor_count:
+        _validate_matching_rotor_count(cfg, spec, path_label)
+    hov = estimate_hover(ulog, config=cfg, spec=spec, gate=hover_gate)
+    if require_free_flight and not hov.is_free_flight:
+        reasons = ",".join(hov.anomalies) or "not_free_flight"
+        raise ValueError(f"{path_label}: non-free-flight log rejected ({reasons})")
+    windows = slice_flying_windows(ulog, spec=spec, config=cfg, scorer=scorer, pwm_prefixes=pwm_prefixes)
+    inst_ds: InstantaneousAeroDataset | None = None
+    try:
+        inst_ds = extract_instantaneous_samples(
+            ulog,
+            spec=spec,
+            hover_gate=hover_gate,
+            config=cfg,
+            hover=hov,
+            require_matching_rotor_count=require_matching_rotor_count,
+            require_free_flight=require_free_flight,
+            log_key=flight_key,
+            pwm_prefixes=pwm_prefixes,
+        )
+    except ValueError:
+        inst_ds = None
+    del ulog
+    gc.collect()
+    if windows is None or windows.count == 0:
+        raise ValueError(f"No valid flying windows found in {path_label}")
+    return flight_key, hov, windows, inst_ds
+
+
+def _evaluate_cached_flights(
+    cached: Sequence[tuple[str, HoverEstimate, WindowBatch, InstantaneousAeroDataset | None]],
+    params: CalibrationParams | None,
+    *,
+    vehicle: str,
+    spec: VehicleSpec,
+    scene: str | os.PathLike[str],
+    catalog: str | Any | None,
+    cache_dir: str | os.PathLike[str] | None,
+    base_layers: Sequence[str],
+    cfg: CalibrationConfig,
+    label: str,
+) -> dict[str, RolloutEvaluation]:
+    out: dict[str, RolloutEvaluation] = {}
+    base_com_xy = (
+        (spec.base_com_frd_m[0], spec.base_com_frd_m[1])
+        if (spec.base_com_frd_m[0] != 0.0 or spec.base_com_frd_m[1] != 0.0)
+        else None
+    )
+    for key, hov, windows, _ds in cached:
+        mass = spec.base_mass_kg if hov.mass_kg is None else hov.mass_kg
+        if params is None:
+            layer = build_nuisance_layer_usda(
+                spec,
+                total_mass_kg=mass,
+                cg_offset_frd_m=hov.cg_offset_frd_m,
+                rho_kg_m3=hov.rho_kg_m3,
+            )
+        else:
+            layer = build_calibration_layer_usda(
+                params,
+                spec,
+                total_mass_kg=mass,
+                cg_offset_frd_m=hov.cg_offset_frd_m,
+                rho_kg_m3=hov.rho_kg_m3,
+            )
+        link_com_frd = body_com_offset_frd_m(
+            spec,
+            total_mass_kg=mass,
+            cg_offset_frd_m=hov.cg_offset_frd_m,
+        )
+        if link_com_frd is None:
+            link_com_frd = base_com_xy
+        ev, _ = score_windows(
+            windows,
+            vehicle=vehicle,
+            spec=spec,
+            horizons_s=cfg.scorer.horizons_s,
+            substeps=cfg.scorer.substeps,
+            batch_size=cfg.scorer.batch_size,
+            device=cfg.scorer.device,
+            scene=scene,
+            catalog=catalog,
+            cache_dir=cache_dir,
+            layers=base_layers or None,
+            layer_usda=layer,
+            bus_voltage_mode=cfg.bus_voltage_mode,
+            label=label,
+            nuisance_adjusted=True,
+            rho_kg_m3=hov.rho_kg_m3,
+            com_offset_frd_m=link_com_frd,
+        )
+        out[key] = ev
+    return out
+
+
+def fit_analytical_parameters(
+    train_ulogs: Sequence[str | Path | Any],
+    *,
+    vehicle: str | os.PathLike[str],
+    held_out_ulogs: Sequence[str | Path | Any] = (),
+    spec: VehicleSpec | None = None,
+    scene: str | os.PathLike[str] = "empty",
+    catalog: str | Any | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    layer: str | os.PathLike[str] | None = None,
+    layers: Sequence[str | os.PathLike[str]] | None = None,
+    config: CalibrationConfig = DEFAULT_CALIBRATION_CONFIG,
+    pwm_prefixes: Sequence[str] = DEFAULT_PWM_PREFIXES,
+) -> CalibrationResult:
+    """Fit bounded airframe drag and propeller airflow parameters on training flights over ``rollout_open_loop``.
+
+    Processes ULog binaries one at a time and caps each rollout batch at ``config.scorer.batch_size``.
+    Stage 1 optionally solves a convex box-constrained instantaneous force problem to warm-start Stage 2,
+    which runs normalized ``[0, 1]`` bounded ``Powell`` or ``Nelder-Mead`` optimization directly through
+    ``rollout_open_loop``.
+
+    Args:
+        train_ulogs: Training PX4 ULog paths or open ``ULog`` instances.
+        vehicle: Catalog vehicle name or local vehicle USD path passed to ``rollout_open_loop``.
+        held_out_ulogs: Optional held-out flights evaluated before and after calibration.
+        spec: Optional :class:`VehicleSpec`; derived from ``vehicle`` when omitted.
+        scene: Scene name or local scene USD path passed to ``rollout_open_loop``.
+        catalog: Optional :class:`~nexus_uav.Catalog` instance or catalog YAML path.
+        cache_dir: Optional asset cache directory.
+        layer: Optional base override layer applied beneath calibration overrides.
+        layers: Optional ordered list of base override layers applied beneath calibration overrides.
+        config: Optimization bounds, scorer settings, and horizon loss weights.
+        pwm_prefixes: Ordered PX4 parameter prefixes checked for Pulse Width Modulation (PWM) bounds.
+
+    Returns:
+        :class:`CalibrationResult` containing fitted :class:`CalibrationParams` and before/after evaluations.
+    """
+    if not train_ulogs:
+        raise ValueError("train_ulogs must contain at least one flight")
+    if config.scorer.batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {config.scorer.batch_size}")
+
+    base_layers = _normalize_layers(layer, layers)
+    vehicle_str = os.fspath(vehicle)
+    train_pairs, held_pairs = _validate_disjoint_splits(train_ulogs, held_out_ulogs)
+
+    active_spec = (
+        load_vehicle_spec(vehicle_str, catalog=catalog, cache_dir=cache_dir, layers=base_layers or None)
+        if spec is None
+        else spec
+    )
+
+    train_cached = [
+        _load_flight_slice(
+            key,
+            u,
+            active_spec,
+            config.scorer,
+            config.hover_gate,
+            require_matching_rotor_count=config.require_matching_rotor_count,
+            require_free_flight=config.require_free_flight,
+            pwm_prefixes=pwm_prefixes,
+        )
+        for key, u in train_pairs
+    ]
+    held_cached = [
+        _load_flight_slice(
+            key,
+            u,
+            active_spec,
+            config.scorer,
+            config.hover_gate,
+            require_matching_rotor_count=config.require_matching_rotor_count,
+            require_free_flight=config.require_free_flight,
+            pwm_prefixes=pwm_prefixes,
+        )
+        for key, u in held_pairs
+    ]
+
+    b = config.bounds
+    train_inst = [ds for *_head, ds in train_cached if ds is not None]
+    missing_inst_keys = [key for key, _hov, _win, ds in train_cached if ds is None]
+    used_warm_start = bool(config.warm_start and train_inst)
+    if config.maxfev == 0 and (not config.warm_start or missing_inst_keys):
+        raise ValueError(
+            "Cannot fit parameters with maxfev == 0: every training flight must provide instantaneous ESC "
+            f"telemetry for Stage-1 warm start (missing: {missing_inst_keys or 'warm_start disabled'})"
+        )
+
+    train_before = _evaluate_cached_flights(
+        train_cached,
+        None,
+        vehicle=vehicle_str,
+        spec=active_spec,
+        scene=scene,
+        catalog=catalog,
+        cache_dir=cache_dir,
+        base_layers=base_layers,
+        cfg=config,
+        label="uncalibrated_aero",
+    )
+    baseline_loss = float(np.mean([_rollout_loss(ev, config) for ev in train_before.values()]))
+
+    start_params = (
+        warm_start_analytical_params(
+            train_inst,
+            bounds=b,
+            optimize_translational_lift=config.optimize_translational_lift,
+            optimize_axial_inflow=config.optimize_axial_inflow,
+            optimize_aero_h=config.optimize_aero_h,
+            fixed_translational_lift=config.initial.translational_lift,
+            fixed_axial_inflow=config.initial.axial_inflow,
+            fixed_aero_h=config.initial.aero_h,
+            linear_drag_xy=config.initial.linear_drag_xy,
+        )
+        if used_warm_start
+        else config.initial
+    )
+
+    active_names = ["drag_area_xy", "drag_area_z", "linear_drag_z", "aero_hforce"]
+    if config.optimize_translational_lift:
+        active_names.append("translational_lift")
+    if config.optimize_axial_inflow:
+        active_names.append("axial_inflow")
+    if config.optimize_aero_h:
+        active_names.append("aero_h")
+
+    bounds = [getattr(b, name) for name in active_names]
+    x0 = np.array([float(getattr(start_params, name)) for name in active_names], dtype=np.float64)
+
+    lo_vec = np.array([lo for lo, _ in bounds], dtype=np.float64)
+    hi_vec = np.array([hi for _, hi in bounds], dtype=np.float64)
+    span_vec = hi_vec - lo_vec
+    free_mask = span_vec > 0.0
+    free_idx = np.flatnonzero(free_mask)
+    safe_span = np.where(free_mask, span_vec, 1.0)
+    u0_full = np.where(free_mask, np.clip((x0 - lo_vec) / safe_span, 0.0, 1.0), 0.0)
+    u0_free = u0_full[free_idx]
+    unit_bounds = [(0.0, 1.0)] * int(free_idx.size)
+
+    def _free_unit_to_params(u_free: np.ndarray) -> CalibrationParams:
+        vec = lo_vec.copy()
+        if free_idx.size > 0:
+            vec[free_idx] = lo_vec[free_idx] + np.clip(u_free, 0.0, 1.0) * span_vec[free_idx]
+        values = start_params.to_dict()
+        for idx, name in enumerate(active_names):
+            values[name] = float(vec[idx])
+        return CalibrationParams(**values)
+
+    bounded_start = _free_unit_to_params(u0_free)
+    eval_count = [0]
+    best_loss = [float("inf")]
+    best_params = [bounded_start]
+
+    def _objective(u_free: np.ndarray) -> float:
+        arr = np.asarray(u_free, dtype=np.float64)
+        if not np.all(np.isfinite(arr)) or np.any(arr < -1e-9) or np.any(arr > 1.0 + 1e-9):
+            return 1e6
+        cand = _free_unit_to_params(arr)
+        evals = _evaluate_cached_flights(
+            train_cached,
+            cand,
+            vehicle=vehicle_str,
+            spec=active_spec,
+            scene=scene,
+            catalog=catalog,
+            cache_dir=cache_dir,
+            base_layers=base_layers,
+            cfg=config,
+            label="candidate",
+        )
+        eval_count[0] += 1
+        loss = float(np.mean([_rollout_loss(ev, config) for ev in evals.values()]))
+        if loss < best_loss[0]:
+            best_loss[0] = loss
+            best_params[0] = cand
+        return loss
+
+    if config.maxfev > 0 and free_idx.size > 0:
+        _, minimize = _import_scipy_optimize()
+        opt_opts: dict[str, Any] = {"maxfev": int(config.maxfev)}
+        if config.method == "Powell":
+            opt_opts["xtol"] = float(config.xtol)
+            opt_opts["ftol"] = float(config.ftol)
+        elif config.method == "Nelder-Mead":
+            opt_opts["xatol"] = float(config.xtol)
+            opt_opts["fatol"] = float(config.ftol)
+        opt = minimize(_objective, u0_free, method=config.method, bounds=unit_bounds, options=opt_opts)
+        opt_cand = _free_unit_to_params(np.clip(opt.x, 0.0, 1.0))
+        fitted = best_params[0] if best_loss[0] < float(opt.fun) else opt_cand
+    else:
+        fitted = bounded_start
+
+    train_after = _evaluate_cached_flights(
+        train_cached,
+        fitted,
+        vehicle=vehicle_str,
+        spec=active_spec,
+        scene=scene,
+        catalog=catalog,
+        cache_dir=cache_dir,
+        base_layers=base_layers,
+        cfg=config,
+        label="calibrated",
+    )
+    fitted_loss = float(np.mean([_rollout_loss(ev, config) for ev in train_after.values()]))
+    held_before = _evaluate_cached_flights(
+        held_cached,
+        None,
+        vehicle=vehicle_str,
+        spec=active_spec,
+        scene=scene,
+        catalog=catalog,
+        cache_dir=cache_dir,
+        base_layers=base_layers,
+        cfg=config,
+        label="uncalibrated_aero",
+    )
+    held_after = _evaluate_cached_flights(
+        held_cached,
+        fitted,
+        vehicle=vehicle_str,
+        spec=active_spec,
+        scene=scene,
+        catalog=catalog,
+        cache_dir=cache_dir,
+        base_layers=base_layers,
+        cfg=config,
+        label="calibrated",
+    )
+
+    return CalibrationResult(
+        params=fitted,
+        baseline_train_loss=baseline_loss,
+        fitted_train_loss=fitted_loss,
+        eval_count=eval_count[0],
+        train_before=train_before,
+        train_after=train_after,
+        held_out_before=held_before,
+        held_out_after=held_after,
+    )
