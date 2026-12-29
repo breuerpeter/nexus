@@ -52,6 +52,10 @@ class CatalogValueError(CatalogError, ValueError):
     """Catalog or preset validation failed; both a :class:`CatalogError` and a ``ValueError``."""
 
 
+class CatalogFileNotFoundError(CatalogError, FileNotFoundError):
+    """A requested local layer or catalog file is missing; both a :class:`CatalogError` and a ``FileNotFoundError``."""
+
+
 class NoMatchError(CatalogError):
     """No vehicle variant carries the name the launch asks for."""
 

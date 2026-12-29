@@ -26,7 +26,7 @@ offboard link's address in the run's port map, ``sim.ports``, for the script tha
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -116,7 +116,13 @@ def parse_params(authored: Sequence[str] = ()) -> dict[str, str]:
         ValueError: An entry isn't ``name=value``, or its name or value fails :func:`check_param`; the message names it.
     """
     params = {}
-    for entry in authored or ():
+    if not authored:
+        return params
+    if isinstance(authored, (str, bytes, Mapping)) or not isinstance(authored, Iterable):
+        raise ValueError(f"NexusPx4SitlAPI nexus:params must be a sequence of name=value strings, got {authored!r}")
+    for entry in authored:
+        if not isinstance(entry, str):
+            raise ValueError(f"NexusPx4SitlAPI authors the nexus:params entry {entry!r}, which isn't name=value")
         name, sep, value = entry.partition("=")
         if not (sep and name.strip() and value.strip()):
             raise ValueError(f"NexusPx4SitlAPI authors the nexus:params entry {entry!r}, which isn't name=value")
@@ -154,7 +160,16 @@ def bind_serial_slots(
     """
     slots_by_name: dict[str, tuple[int, bool]] = {}
     names_by_slot: dict[int, str] = {}
+    if serial_slots:
+        if isinstance(serial_slots, (str, bytes, Mapping)) or not isinstance(serial_slots, Iterable):
+            raise ValueError(
+                f"NexusPx4SitlAPI nexus:serialSlots must be a sequence of NAME=SLOT strings, got {serial_slots!r}"
+            )
     for entry in serial_slots or ():
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"NexusPx4SitlAPI authors the nexus:serialSlots entry {entry!r}, which isn't NAME=SLOT[:noforward]"
+            )
         name, sep, raw_spec = entry.partition("=")
         name, raw_spec = name.strip(), raw_spec.strip()
         if not (sep and name and raw_spec):

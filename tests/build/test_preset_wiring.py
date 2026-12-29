@@ -2570,3 +2570,14 @@ def test_sim_explicit_clean_none_overrides_preset_runtime_clean(tmp_path, monkey
     monkeypatch.setenv("NEXUS_CLEAN", "1")
     sim_none_one = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="clean_off", clean=None)
     assert resolve(sim_none_one._launch, fetch=False).tested_config.runtime.clean is True
+
+    # Hand-built argparse.Namespace without sim_argparser forwards explicit clean=False / clean=True over presets.
+    import argparse
+
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    ns_false = argparse.Namespace(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="clean_on", clean=False)
+    assert resolve(nx.Sim.from_args(ns_false)._launch, fetch=False).tested_config.runtime.clean is False
+    ns_omitted = argparse.Namespace(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="clean_on")
+    assert resolve(nx.Sim.from_args(ns_omitted)._launch, fetch=False).tested_config.runtime.clean is True
+    ns_true = argparse.Namespace(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="clean_off", clean=True)
+    assert resolve(nx.Sim.from_args(ns_true)._launch, fetch=False).tested_config.runtime.clean is True

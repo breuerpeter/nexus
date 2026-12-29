@@ -25,6 +25,7 @@ from nexus_uav._src.core.plugins import canonical_peer_name
 from .catalog import (
     Catalog,
     CatalogError,
+    CatalogFileNotFoundError,
     CatalogSource,
     NoMatchError,
     PinSpec,
@@ -85,7 +86,7 @@ def _resolve_launch_layer(spec: str, catalog: Catalog) -> LayerRef:
     if looks_like_path:
         local = pathlib.Path(spec).expanduser()
         if not local.is_file():
-            raise FileNotFoundError(f"override layer not found: {local}")
+            raise CatalogFileNotFoundError(f"override layer not found: {local}")
         resolved = local.resolve()
         sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
         ref = LayerRef(
@@ -309,7 +310,7 @@ def resolve(
     if local is not None:
         veh_path = local
     elif vehicle_usd.local_path is not None:
-        veh_path = _materialize_asset(vehicle_usd, cache_dir) if fetch else vehicle_usd.local_path
+        veh_path = _materialize_asset(vehicle_usd, cache_dir)
     else:
         veh_path = _materialize_asset(vehicle_usd, cache_dir) if fetch else None
 
@@ -344,7 +345,7 @@ def resolve(
     if local_scene is not None:
         scn_path = local_scene
     elif scene.usd.local_path is not None:
-        scn_path = _materialize_asset(scene.usd, cache_dir) if fetch else scene.usd.local_path
+        scn_path = _materialize_asset(scene.usd, cache_dir)
     else:
         scn_path = _materialize_asset(scene.usd, cache_dir) if fetch else None
 

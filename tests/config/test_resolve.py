@@ -1172,3 +1172,48 @@ def test_resolve_fetch_false_returns_none_paths_when_any_requested_layer_is_remo
     )
     assert rl_local.vehicle_usd_path is not None
     assert rl_local.scene_usd_path is not None
+
+
+def test_resolve_fetch_false_verifies_local_base_vehicle_and_scene_integrity(tmp_path):
+    """Offline ``resolve(..., fetch=False)`` still checks local base vehicle, referenced dependency, and scene hashes."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.config import load_catalog
+    from nexus_uav._src.core.errors import AssetValueError
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    part = proj / "part.usda"
+    part_orig = '#usda 1.0\n(\n    defaultPrim = "Part"\n)\ndef Xform "Part"\n{\n    custom int v = 1\n}\n'
+    part.write_text(part_orig)
+    veh = proj / "veh.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "Part" (\n        prepend references = @./part.usda@\n    ) {}\n'
+        "}\n"
+    )
+    scn = proj / "scene.usda"
+    scn_orig = '#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n'
+    scn.write_text(scn_orig)
+    cal = proj / "cal.usda"
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom int cal = 1\n}\n')
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+        "layers:\n  cal:\n    path: cal.usda\n"
+    )
+
+    loaded = load_catalog(cat)
+    launch = LaunchConfig(vehicle="v", scene="s", layers=["cal"])
+
+    # Editing a referenced dependency of the local base vehicle fails integrity checks even with fetch=False.
+    part.write_text(part_orig.replace("v = 1", "v = 2"))
+    with pytest.raises(AssetValueError, match="dependency"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache1")
+    part.write_text(part_orig)
+
+    # Editing the local base scene file fails integrity checks even with fetch=False.
+    scn.write_text(scn_orig.replace("World", "Tampered"))
+    with pytest.raises(AssetValueError, match="hash mismatch"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache2")

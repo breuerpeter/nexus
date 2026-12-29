@@ -32,3 +32,7 @@ class AssetError(RunError):
 
 class AssetValueError(AssetError, ValueError):
     """Asset digest or stage-composition check failed; both an :class:`AssetError` and a ``ValueError``."""
+
+
+class PluginError(RunError, ValueError):
+    """Plugin discovery or registration conflict; both a :class:`RunError` and a ``ValueError``."""

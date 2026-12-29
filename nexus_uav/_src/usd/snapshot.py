@@ -10,6 +10,7 @@ search-path dependencies independently.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import posixpath
@@ -31,6 +32,19 @@ USD_LAYER_EXTENSIONS = frozenset({".usd", ".usda", ".usdc"})
 _USDZ_LOCK = threading.Lock()
 # Maps each content-addressed .usdz snapshot path back to its original non-snapshot source path.
 _USDZ_SNAPSHOT_SOURCES: dict[str, str] = {}
+_CWD_RESOLVE_LOCK = threading.Lock()
+_EMPTY_RESOLVE_DIR: Path | None = None
+
+
+def _empty_resolve_dir() -> Path:
+    """Return a dedicated empty temp directory used to probe ``Ar.Resolve`` without ``cwd`` shadowing."""
+    global _EMPTY_RESOLVE_DIR
+    if _EMPTY_RESOLVE_DIR is None or not _EMPTY_RESOLVE_DIR.is_dir():
+        path = Path(tempfile.mkdtemp(prefix="nexus_ar_empty_"))
+        _EMPTY_RESOLVE_DIR = path
+        atexit.register(shutil.rmtree, path, True)
+    return _EMPTY_RESOLVE_DIR
+
 
 _LIST_OP_FIELDS = (
     "explicitItems",
@@ -238,7 +252,16 @@ def resolve_local_usd_asset_parts(
             # Fall back to configured Ar resolver default search paths (such as SetDefaultSearchPath) while
             # blocking accidental resolution against an unrelated file in the current working directory.
             cwd_cand = (Path.cwd() / raw_outer).resolve()
-            ar_resolved = str(resolver.Resolve(raw_ref))
+            if cwd_cand.is_file():
+                with _CWD_RESOLVE_LOCK:
+                    prev_cwd = os.getcwd()
+                    try:
+                        os.chdir(_empty_resolve_dir())
+                        ar_resolved = str(resolver.Resolve(raw_ref))
+                    finally:
+                        os.chdir(prev_cwd)
+            else:
+                ar_resolved = str(resolver.Resolve(raw_ref))
             if ar_resolved:
                 ar_outer, ar_inner = (
                     Ar.SplitPackageRelativePathOuter(ar_resolved)
@@ -246,7 +269,7 @@ def resolve_local_usd_asset_parts(
                     else (ar_resolved, "")
                 )
                 ar_path = Path(ar_outer).resolve()
-                if ar_path.is_file() and ar_path != cwd_cand:
+                if ar_path.is_file():
                     return ar_path, ar_inner or raw_inner
         return None
 

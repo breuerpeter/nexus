@@ -119,12 +119,6 @@ def match_enclosing_bodies_with_path(
     return matched_ancestor, body_arr, np.asarray(list(worlds), dtype=np.int32)
 
 
-def match_parent_bodies(model: Any, path: str, *, num_envs: int | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Match all environment copies of the nearest enclosing rigid body of ``path`` and their world indices."""
-    _ancestor, body_arr, world_arr = match_enclosing_bodies_with_path(model, path, num_envs=num_envs)
-    return body_arr, world_arr
-
-
 def _obj_ref(obj: Any) -> tuple[int, Any]:
     try:
         return (id(obj), weakref.ref(obj))

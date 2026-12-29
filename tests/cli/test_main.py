@@ -300,11 +300,14 @@ def test_the_px4_flags_are_gone(monkeypatch, tmp_path, capsys):
 
 def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch, tmp_path):
     """Preset controller and restricted peer keyword errors exit through ``SystemExit`` with a ``nexus:`` message."""
+    import nexus_uav._src.peers.containers as containers
     from tests.usd import sensor_vehicle as sv
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
+    monkeypatch.setattr(containers, "client", lambda: _Daemon())
 
     veh = tmp_path / "vehicle.usda"
     veh.write_text(PLAIN_USD)
@@ -334,6 +337,20 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         "        kwargs:\n"
         "          image: alpine:latest\n"
         "          network: bridge\n"
+        "  bad_px4_params:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          params:\n"
+        "            - { SYS_AUTOSTART: 4001 }\n"
+        "  bad_px4_slots:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          serial_slots:\n"
+        "            - 123\n"
     )
 
     for preset_name, needle in (
@@ -342,6 +359,8 @@ def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch,
         ("bad_pin", "not-a-pin"),
         ("bad_bridge_port", "70000"),
         ("bad_app_net", "bridge"),
+        ("bad_px4_params", "SYS_AUTOSTART"),
+        ("bad_px4_slots", "123"),
     ):
         with pytest.raises(SystemExit) as exc_info:
             cli.main(
@@ -423,3 +442,113 @@ def test_cli_run_handles_plugin_pin_vs_plugin_preset_collision_without_traceback
     msg = str(exc_info.value.code)
     assert msg.startswith("nexus: "), msg
     assert "plugin_a" in msg and "plugin_b" in msg, msg
+
+
+def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(monkeypatch, tmp_path):
+    """Plugin alias/name/registry collisions and missing ``--layer`` files exit cleanly with ``nexus:`` messages."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    veh = tmp_path / "vehicle.usda"
+    veh.write_text(PLAIN_USD)
+
+    # 1) Missing local --layer file exits via CatalogFileNotFoundError (no traceback).
+    with pytest.raises(SystemExit) as missing_exc:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--layer",
+                str(tmp_path / "missing.usda"),
+                "--device",
+                "cpu",
+            ]
+        )
+    missing_msg = str(missing_exc.value.code)
+    assert missing_msg.startswith("nexus: ") and "missing.usda" in missing_msg, missing_msg
+
+    # 2) Peer alias collision: plugin_a registers px4_sitl and plugin_b registers NexusPx4SitlAPI.
+    alias_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(name="plugin_a", peers={"px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}),
+            entry_name="plugin_a",
+            distribution="plugin-a",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_b", peers={"NexusPx4SitlAPI": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}
+            ),
+            entry_name="plugin_b",
+            distribution="plugin-b",
+            module_dir=tmp_path,
+        ),
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: alias_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: alias_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: alias_plugins)
+    with pytest.raises(SystemExit) as alias_exc:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "px4_sitl", "--device", "cpu"])
+    alias_msg = str(alias_exc.value.code)
+    assert alias_msg.startswith("nexus: ") and "plugin_a" in alias_msg and "plugin_b" in alias_msg, alias_msg
+
+    # 3) Merged plugin registry collision on a component key.
+    comp_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(name="comp_a", components={"NexusImuAPI": "nexus_uav._src.vehicle.sensors:ImuSensor"}),
+            entry_name="comp_a",
+            distribution="comp-a",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(name="comp_b", components={"NexusImuAPI": "nexus_uav._src.vehicle.sensors:ImuSensor"}),
+            entry_name="comp_b",
+            distribution="comp-b",
+            module_dir=tmp_path,
+        ),
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: comp_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: comp_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: comp_plugins)
+    with pytest.raises(SystemExit) as comp_exc:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+    comp_msg = str(comp_exc.value.code)
+    assert comp_msg.startswith("nexus: ") and "NexusImuAPI" in comp_msg, comp_msg
+
+    # 4) Duplicate plugin names during entry-point discovery.
+    class _FakeEP:
+        def __init__(self, name: str, dist: str) -> None:
+            self.name = name
+            self.value = f"{dist}:PLUGIN"
+            self.module = dist
+            self.dist = type("_Dist", (), {"name": dist})()
+
+        def load(self):
+            return NexusPlugin(name="dup_plugin")
+
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+    monkeypatch.setattr(
+        plugins_mod, "entry_points", lambda *, group: [_FakeEP("ep1", "pkg_a"), _FakeEP("ep2", "pkg_b")]
+    )
+    try:
+        with pytest.raises(SystemExit) as dup_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        dup_msg = str(dup_exc.value.code)
+        assert dup_msg.startswith("nexus: ") and "dup_plugin" in dup_msg, dup_msg
+    finally:
+        plugins_mod.clear_plugin_cache()

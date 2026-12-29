@@ -8,6 +8,7 @@ actually simulated. Dynamics such as faults and actors are control-API verbs, no
 from .catalog import (
     Catalog,
     CatalogError,
+    CatalogFileNotFoundError,
     CatalogSource,
     CatalogValueError,
     LayerSpec,
@@ -36,6 +37,7 @@ __all__ = [
     "AssetRef",
     "Catalog",
     "CatalogError",
+    "CatalogFileNotFoundError",
     "CatalogSource",
     "CatalogValueError",
     "LaunchConfig",

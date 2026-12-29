@@ -2320,3 +2320,16 @@ def test_pxr_ar_default_search_path_resolves_bare_refs_while_blocking_cwd(tmp_pa
     assert not rl_no_sp.tested_config.vehicle_usd.dependencies
     stage_no_sp = Usd.Stage.Open(str(rl_no_sp.vehicle_usd_path), Usd.Stage.LoadAll)
     assert not stage_no_sp.GetPrimAtPath("/veh/Part").HasAttribute("src")
+
+    # Ar.DefaultResolver.SetDefaultSearchPath also resolves search_root even when cwd holds a colliding shared.usda.
+    from pxr import Ar
+
+    Ar.DefaultResolver.SetDefaultSearchPath([str(search_dir)])
+    try:
+        rl_api = resolve(LaunchConfig(vehicle="v", scene="s", catalog=str(cat)), cache_dir=tmp_path / "cache_api")
+    finally:
+        Ar.DefaultResolver.SetDefaultSearchPath([])
+    assert rl_api.vehicle_usd_path is not None
+    assert sha256_file(search_shared) in rl_api.tested_config.vehicle_usd.dependencies.values()
+    stage_api = Usd.Stage.Open(str(rl_api.vehicle_usd_path), Usd.Stage.LoadAll)
+    assert stage_api.GetPrimAtPath("/veh/Part").GetAttribute("src").Get() == 77

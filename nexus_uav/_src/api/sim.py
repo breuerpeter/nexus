@@ -329,10 +329,6 @@ class Sim:
         else:
             # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute.
             for key, default in TRACKED_SIM_DEFAULTS.items():
-                if key == "clean":
-                    if getattr(args, "clean", False):
-                        kw["clean"] = True
-                    continue
                 if hasattr(args, key):
                     kw[key] = getattr(args, key, default)
         raw_layer = getattr(args, "layer", None)

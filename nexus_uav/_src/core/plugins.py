@@ -19,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from nexus_uav._src.core.errors import PluginError
 from nexus_uav._src.usd import PLUGIN_ENTRY_POINT_GROUP
 
 Target = type | str
@@ -221,7 +222,7 @@ class LoadedPlugin:
         if raw.is_absolute():
             return raw
         if self.module_dir is None:
-            raise ValueError(
+            raise PluginError(
                 f"plugin {self.plugin.name!r} declares relative catalog {self.plugin.catalog!r}, "
                 "but its defining module has no filesystem directory"
             )
@@ -331,7 +332,7 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
                 f"{type(obj).__name__}, expected NexusPlugin"
             )
         if obj.name in seen_names:
-            raise ValueError(f"duplicate plugin name {obj.name!r}: declared by {seen_names[obj.name]} and {dist_name}")
+            raise PluginError(f"duplicate plugin name {obj.name!r}: declared by {seen_names[obj.name]} and {dist_name}")
         seen_names[obj.name] = dist_name
         loaded.append(
             LoadedPlugin(
@@ -388,7 +389,7 @@ def check_plugin_peer_aliases(schema_peers: Mapping[str, tuple[str, str]]) -> No
             canonical = aliases.get(key, key)
             prev = canonical_owners.get(canonical)
             if prev is not None and prev[0] != plugin.name:
-                raise ValueError(
+                raise PluginError(
                     f"peer {canonical!r} is defined by two installed plugins, "
                     f"{prev[0]} ({prev[1]!r}) and {plugin.name} ({key!r})"
                 )
@@ -418,7 +419,7 @@ def merged_registry_entries() -> Mapping[str, Target]:
             for key, target in entries.items():
                 if key in plugin_owners:
                     prev_ns, prev_plugin = plugin_owners[key]
-                    raise ValueError(
+                    raise PluginError(
                         f"{namespace} {key!r} is defined by two installed plugins, "
                         f"{prev_plugin} ({prev_ns}) and {plugin.name} ({namespace})"
                     )
@@ -426,7 +427,7 @@ def merged_registry_entries() -> Mapping[str, Target]:
                     canonical = aliases.get(key, key)
                     prev_alias = canonical_peer_owners.get(canonical)
                     if prev_alias is not None and prev_alias[0] != plugin.name:
-                        raise ValueError(
+                        raise PluginError(
                             f"peer {canonical!r} is defined by two installed plugins, "
                             f"{prev_alias[0]} ({prev_alias[1]!r}) and {plugin.name} ({key!r})"
                         )
@@ -485,7 +486,7 @@ def merged_sinks() -> Mapping[str, Target]:
         plugin = loaded.plugin
         for key, target in plugin.sinks.items():
             if key in plugin_owners:
-                raise ValueError(
+                raise PluginError(
                     f"recording sink {key!r} is defined by two installed plugins, "
                     f"{plugin_owners[key]} and {plugin.name}"
                 )
