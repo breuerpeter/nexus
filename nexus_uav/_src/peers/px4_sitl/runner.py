@@ -54,7 +54,7 @@ from typing import Any, ClassVar
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.peers import LABEL, check_peer_attrs, containers
+from nexus_uav._src.peers import LABEL, check_peer_attrs, containers, pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_container
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
@@ -275,6 +275,13 @@ def build(tree: Path, *, backend: str | None = None, ccache: bool = True) -> Non
         print(out.decode(errors="replace"), flush=True)
 
 
+def _is_untrusted_pin(pin: PeerPin | None) -> bool:
+    """Return whether ``pin`` comes from a flight log or untrusted project source and stays off shared ``ccache``."""
+    if pin is None:
+        return False
+    return replay.is_log_pin(pin) or (pin.from_project and not pins.project_pins_trusted())
+
+
 def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
     """Resolve the PX4 tree and build it, the way a run's first use does, and return the tree.
 
@@ -286,7 +293,7 @@ def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
     tree = checkout.tree(pin)
     if tree is None:
         raise RuntimeError("PX4 pin resolved to no checkout directory")
-    build(tree, backend=backend, ccache=not (pin is not None and replay.is_log_pin(pin)))
+    build(tree, backend=backend, ccache=not _is_untrusted_pin(pin))
     return tree
 
 
@@ -457,7 +464,7 @@ class Px4Sitl(ContainerPeer):
         self.tree = checkout.tree(self.pin)
         if self.tree is None:
             raise RuntimeError("PX4 pin resolved to no checkout directory")
-        build(self.tree, backend="docker", ccache=not replay.is_log_pin(self.pin))
+        build(self.tree, backend="docker", ccache=not _is_untrusted_pin(self.pin))
         logger.info(
             f"launching PX4 SITL {self.container} (none_{self.airframe}, instance {self.instance}) -> {self.log_path}"
         )

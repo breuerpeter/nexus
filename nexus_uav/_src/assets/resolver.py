@@ -832,7 +832,7 @@ def stack_layers(
     Returns:
         The root file's path.
     """
-    from pxr import Ar, Sdf, Usd
+    from pxr import Ar, Sdf, Tf, Usd
 
     items = [_normalize_stage_layer(entry) for entry in layers]
     resolved_items: list[StageLayer] = []
@@ -881,9 +881,12 @@ def stack_layers(
     except UsdAssetResolutionError as exc:
         raise AssetError(str(exc)) from exc
 
-    source = Sdf.Layer.OpenAsAnonymous(str(prepared_asset))
+    try:
+        source = Sdf.Layer.OpenAsAnonymous(str(prepared_asset))
+    except Tf.ErrorException as exc:
+        raise AssetError(f"could not parse USD asset {asset_resolved}: {exc}") from exc
     if source is None:
-        raise ValueError(f"could not open USD asset {asset_resolved}")
+        raise AssetValueError(f"could not open USD asset {asset_resolved}")
 
     sublayer_paths: list[str] = [str(p) for p in prepared_items]
     expected_mounted: list[tuple[Any, Path, Path]] = []
@@ -904,16 +907,19 @@ def stack_layers(
             probe_keep_alive: list[Any] = []
             for sub_path in working_paths:
                 if sub_path.suffix.lower() in USD_LAYER_EXTENSIONS:
-                    sub_anon, _origins, sub_keep = clone_anonymous_layer_stack(
-                        sub_path,
-                        probe_ctx,
-                        clone_references=True,
-                        cloned_cache=probe_cache,
-                        record_source_path=False,
-                        cache_dir=resolved_cache,
-                    )
+                    try:
+                        sub_anon, _origins, sub_keep = clone_anonymous_layer_stack(
+                            sub_path,
+                            probe_ctx,
+                            clone_references=True,
+                            cloned_cache=probe_cache,
+                            record_source_path=False,
+                            cache_dir=resolved_cache,
+                        )
+                    except UsdAssetResolutionError as exc:
+                        raise AssetError(str(exc)) from exc
                     if sub_anon is None:
-                        raise ValueError(f"could not open USD layer {sub_path}")
+                        raise AssetValueError(f"could not open USD layer {sub_path}")
                     probe_sublayers.append(sub_anon.identifier)
                     probe_keep_alive.extend(sub_keep)
                 else:

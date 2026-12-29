@@ -579,6 +579,16 @@ def _context_search_paths(ctx: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _open_layer_anonymous(layer_path: Path) -> Any:
+    """Open *layer_path* through ``Sdf.Layer.OpenAsAnonymous``, wrapping OpenUSD parse errors."""
+    from pxr import Sdf, Tf
+
+    try:
+        return Sdf.Layer.OpenAsAnonymous(str(layer_path))
+    except Tf.ErrorException as exc:
+        raise UsdAssetResolutionError(f"could not parse USD layer {layer_path}: {exc}") from exc
+
+
 def materialize_self_contained_source(
     src_path: str | Path,
     *,
@@ -604,6 +614,7 @@ def materialize_self_contained_source(
 
     from pxr import Ar, Sdf
 
+    asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
     src_ctx = resolver_context_for_asset(resolved_src)
     search_paths = _context_search_paths(src_ctx)
     memo: dict[tuple[Path, tuple[str, ...]], tuple[Path, bool]] = {} if shared_memo is None else shared_memo
@@ -615,7 +626,7 @@ def materialize_self_contained_source(
             return memo[memo_key]
         if layer_path in visiting:
             return layer_path, False
-        anon = Sdf.Layer.OpenAsAnonymous(str(layer_path))
+        anon = _open_layer_anonymous(layer_path)
         if anon is None:
             memo[memo_key] = (layer_path, False)
             return layer_path, False
@@ -631,6 +642,8 @@ def materialize_self_contained_source(
                             if item.assetPath:
                                 raw_arcs.append((item.assetPath, False))
                 for attr_spec in prim_spec.attributes:
+                    if attr_spec.typeName not in asset_types:
+                        continue
                     if attr_spec.HasDefaultValue():
                         raw_arcs.extend(
                             (path_str, True)
@@ -748,6 +761,8 @@ def materialize_self_contained_source(
                             setattr(prim_spec.payloadList, field, new_payloads)
 
                 for attr_spec in prim_spec.attributes:
+                    if attr_spec.typeName not in asset_types:
+                        continue
                     if attr_spec.HasDefaultValue():
                         new_val, changed = _rewrite_asset_value(
                             attr_spec.default,
@@ -852,6 +867,7 @@ def clone_anonymous_layer_stack(
     """
     from pxr import Ar, Sdf
 
+    asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
     cache: dict[Path, Any] = {} if cloned_cache is None else cloned_cache
     origin_by_id: dict[str, Path] = {}
     keep_alive: list[Any] = []
@@ -867,7 +883,7 @@ def clone_anonymous_layer_stack(
     def _clone(layer_path: Path, active_stack: frozenset[Path]) -> Any:
         if layer_path in cache:
             return _track(layer_path, cache[layer_path])
-        anon = Sdf.Layer.OpenAsAnonymous(str(layer_path))
+        anon = _open_layer_anonymous(layer_path)
         if anon is None:
             return None
         cache[layer_path] = anon
@@ -953,6 +969,8 @@ def clone_anonymous_layer_stack(
                             setattr(prim_spec.payloadList, field, new_payloads)
 
                 for attr_spec in prim_spec.attributes:
+                    if attr_spec.typeName not in asset_types:
+                        continue
                     if attr_spec.HasDefaultValue():
                         new_val, changed = _rewrite_asset_value(
                             attr_spec.default,

@@ -217,7 +217,10 @@ the three overrides every peer has:
 
 - An installed plugin sets its pin in `NexusPlugin.pins` or its catalog's `pins:` map, and a project
   overrides both in `nexus.catalog.yaml` under `pins:` with `px4_sitl: owner/repo@<commit>`, see
-  [A plugin that adds a catalog](your-own-assets.md#a-plugin-that-adds-a-catalog).
+  [A plugin that adds a catalog](your-own-assets.md#a-plugin-that-adds-a-catalog). Project catalog and
+  project preset pins that run code on the host stay blocked until you opt in with
+  `NEXUS_TRUST_PROJECT_PINS=1`, select `NEXUS_PX4_BACKEND=docker` or `NEXUS_PX4_BACKEND=native`, or
+  override the pin with `NEXUS_<PEER>_REF` or `--peer`.
 - `NEXUS_PX4_SITL_REF` overrides every catalog pin and touches no tracked file. It takes a pin of the same form,
   or the absolute path of a checkout of your own, for work on PX4 itself. The run builds and flies
   that checkout and fetches nothing.
@@ -236,8 +239,8 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
 - On the `docker` backend, the first run builds the `px4-sitl` toolchain image from the Dockerfile the
   package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
   Container builds mount `px4_sitl/ccache/` from the [cache root](#the-cache-root) at `/ccache` to
-  reuse compiled objects across builds unless `NEXUS_PX4_CCACHE=0` turns it off or the commit comes
-  from a flight log. Set `NEXUS_PX4_PTRACE=1` to add `SYS_PTRACE` and `seccomp=unconfined` to the
+  reuse compiled objects across builds unless `NEXUS_PX4_CCACHE=0` turns it off, the commit comes
+  from a flight log, or an untrusted project catalog or preset pins it. Set `NEXUS_PX4_PTRACE=1` to add `SYS_PTRACE` and `seccomp=unconfined` to the
   runtime container when attaching a debugger such as `gdb` or `lldb`. Leave it unset for
   least-privilege defaults.
 - On the `native` backend, the peer configures and builds an out-of-tree `cmake` build under

@@ -682,5 +682,29 @@ def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(m
             )
         gh_msg = str(gh_exc.value.code)
         assert gh_msg.startswith("nexus: ") and "github://bad" in gh_msg, gh_msg
+
+        # 8) Malformed local .usda overlay exits cleanly through AssetError (no traceback).
+        bad_cal = tmp_path / "calibration.usda"
+        bad_cal.write_text('#usda 1.0\nover "veh" {\n')
+        bad_layer_cat = tmp_path / "bad_layer.catalog.yaml"
+        bad_layer_cat.write_text("layers:\n  bad_cal:\n    path: calibration.usda\n")
+        with pytest.raises(SystemExit) as parse_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(bad_layer_cat),
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--layer",
+                    "bad_cal",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        parse_msg = str(parse_exc.value.code)
+        assert parse_msg.startswith("nexus: ") and "calibration.usda" in parse_msg, parse_msg
     finally:
         plugins_mod.clear_plugin_cache()

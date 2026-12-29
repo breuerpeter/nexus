@@ -1659,6 +1659,81 @@ def test_public_replay_isolates_log_selected_commit_from_shared_ccache(daemon, t
     assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_build["mounts"]
 
 
+def test_project_px4_pin_disables_shared_ccache_in_prepare_and_start_until_trusted(daemon, tree, tmp_path, monkeypatch):
+    """Untrusted project catalog/preset PX4 pins skip shared host ``ccache`` in both ``prepare`` and ``start``."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.px4_sitl import checkout
+    from nexus_uav._src.peers.px4_sitl.runner import prepare
+
+    cache_dir = tmp_path / "proj_ccache_root"
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("NEXUS_PX4_CCACHE", raising=False)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(f"pins:\n  px4_sitl: {tree}\n")
+    project_src = CatalogSource(kind="project", name="project", path=cat_file)
+    cat_pin = checkout.check(pins.resolve(checkout.NAME, [project_src]))
+    preset_pin = checkout.check(
+        pins.resolve(
+            checkout.NAME,
+            [],
+            preset_pin=(str(tree), "preset custom (project)", "project", "project"),
+        )
+    )
+
+    def _has_ccache(kw: dict) -> bool:
+        return "CCACHE_DIR" in kw["environment"] or any(m["Target"] == "/ccache" for m in kw["mounts"])
+
+    for idx, pin in enumerate((cat_pin, preset_pin)):
+        assert pin.from_project is True
+
+        # Untrusted project pin omits /ccache in prepare() and creates no shared ccache directory.
+        daemon.clear()
+        prepare(pin, backend="docker")
+        prep_call = next(kw for kind, kw in daemon if kind == "create")
+        assert not _has_ccache(prep_call)
+        assert not (cache_dir / "px4_sitl/ccache").exists()
+
+        # Untrusted project pin also omits /ccache in Px4Sitl.start().
+        daemon.clear()
+        peer = Px4Sitl(
+            airframe="astro_max", pin=pin, instance=idx, log_dir=tmp_path / f"run_untrusted_{idx}", backend="docker"
+        )
+        peer.start()
+        try:
+            start_build = next(kw for kind, kw in daemon if kind == "create")
+            assert not _has_ccache(start_build)
+            assert not (cache_dir / "px4_sitl/ccache").exists()
+        finally:
+            peer.stop()
+
+    # Once explicitly trusted with NEXUS_TRUST_PROJECT_PINS=1, both prepare() and start() mount /ccache.
+    monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+    daemon.clear()
+    prepare(preset_pin, backend="docker")
+    trusted_prep = next(kw for kind, kw in daemon if kind == "create")
+    assert trusted_prep["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
+    assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_prep["mounts"]
+
+    daemon.clear()
+    trusted_peer = Px4Sitl(
+        airframe="astro_max", pin=cat_pin, instance=0, log_dir=tmp_path / "run_trusted", backend="docker"
+    )
+    trusted_peer.start()
+    try:
+        trusted_start = next(kw for kind, kw in daemon if kind == "create")
+        assert trusted_start["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
+        assert (
+            Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False)
+            in trusted_start["mounts"]
+        )
+    finally:
+        trusted_peer.stop()
+
+
 def test_ptrace_opt_in_adds_debug_caps_only_to_runtime_container(daemon, tree, tmp_path, monkeypatch):
     """``NEXUS_PX4_PTRACE`` and ``ptrace=True`` add ``SYS_PTRACE`` and ``seccomp=unconfined`` only on runtime containers."""
     for env_val, flag, want in (

@@ -2492,3 +2492,67 @@ def test_stack_layers_preserves_shared_reference_and_payload_deletion_across_lay
                 assert not slot.HasAttribute("pod_active"), f"{slot_path} retained pod_active via {overlay.name}"
                 assert not stage.GetPrimAtPath(f"{slot_path}/PodDevice").IsValid()
                 assert not stage.GetPrimAtPath(f"{slot_path}/Body").IsValid()
+
+
+def test_snapshot_and_materialization_skip_non_asset_attributes(tmp_path, monkeypatch):
+    """Materialization and anonymous cloning filter by ``Asset`` / ``AssetArray`` before reading attribute values."""
+    pytest.importorskip("pxr")
+    import pathlib
+
+    from pxr import Sdf, Usd
+
+    from nexus_uav._src.usd import snapshot as snapshot_mod
+    from nexus_uav._src.usd.reader import open_stage
+
+    proj = tmp_path / "proj"
+    sub = proj / "parts"
+    sub.mkdir(parents=True)
+    tex = proj / "tex.png"
+    tex.write_bytes(b"\x89PNG\r\n\x1a\n")
+    shared = proj / "shared.usda"
+    shared.write_text('#usda 1.0\n(\n    defaultPrim = "S"\n)\ndef Xform "S" {}\n')
+    part = sub / "mesh.usda"
+    part.write_text(
+        "#usda 1.0\n"
+        'def Mesh "AnimMesh" (\n'
+        "    prepend references = @shared.usda@\n"
+        ")\n"
+        "{\n"
+        "    point3f[] points.timeSamples = {\n"
+        "        0: [(0, 0, 0), (1, 0, 0)],\n"
+        "        1: [(0, 1, 0), (1, 1, 0)],\n"
+        "    }\n"
+        "    float3 customVec = (1, 2, 3)\n"
+        "    asset inputs:tex = @../tex.png@\n"
+        "    asset[] inputs:files.timeSamples = {\n"
+        "        0: [@../tex.png@],\n"
+        "    }\n"
+        "}\n"
+    )
+    root = proj / "root.usda"
+    root.write_text('#usda 1.0\n(\n    defaultPrim = "AnimMesh"\n    subLayers = [@./parts/mesh.usda@]\n)\n')
+
+    seen_types: list[type] = []
+    real_iter = snapshot_mod._iter_asset_strings
+    real_rewrite = snapshot_mod._rewrite_asset_value
+
+    def _spy_iter(value, asset_path_cls, asset_array_cls, value_block_cls):
+        seen_types.append(type(value))
+        return real_iter(value, asset_path_cls, asset_array_cls, value_block_cls)
+
+    def _spy_rewrite(value, **kwargs):
+        seen_types.append(type(value))
+        return real_rewrite(value, **kwargs)
+
+    monkeypatch.setattr(snapshot_mod, "_iter_asset_strings", _spy_iter)
+    monkeypatch.setattr(snapshot_mod, "_rewrite_asset_value", _spy_rewrite)
+
+    mat = snapshot_mod.materialize_self_contained_source(root, out_dir=tmp_path / "mat", cache_dir=tmp_path / "cache")
+    stage = open_stage(mat, cache_dir=tmp_path / "cache")
+
+    allowed = (Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock)
+    assert seen_types and all(issubclass(t, allowed) for t in seen_types), seen_types
+    mesh_prim = stage.GetPrimAtPath("/AnimMesh")
+    assert pathlib.Path(mesh_prim.GetAttribute("inputs:tex").Get().path).resolve() == tex.resolve()
+    assert [pathlib.Path(p.path).resolve() for p in mesh_prim.GetAttribute("inputs:files").Get(0)] == [tex.resolve()]
+    assert len(mesh_prim.GetAttribute("points").Get(Usd.TimeCode(1))) == 2
