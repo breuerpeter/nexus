@@ -130,6 +130,49 @@ def test_action_adapters_match_hand_calculated_physics_and_limits() -> None:
         f_row = (row / 1.0e-3) ** 2 * 2.0e-5
         assert np.all(f_row >= -1e-4) and np.all(f_row <= ceilings + 1e-4)
         assert float((B_asym @ f_row)[0]) == pytest.approx(20.0, abs=1e-3)
+    # Micro-quad torque limits stay unfloored below 1e-3 N*m, and zero hover authority rejects auto force_torque.
+    B_micro = np.array(
+        [[1.0, 1.0, 1.0, 1.0], [-0.05, 0.05, 0.05, -0.05], [0.05, -0.05, 0.05, -0.05], [0.005, 0.005, -0.005, -0.005]]
+    )
+    B_micro_inv = np.linalg.pinv(B_micro)
+    kf_m = np.full(4, 1.0e-6, dtype=np.float64)
+    lines_m = np.tile(np.array([1.0e-3, 0.0, 0.0], dtype=np.float64), (4, 1))
+    rpm_m = np.full(4, math.sqrt(0.12 / 1.0e-6) * 60.0 / (2.0 * math.pi), dtype=np.float64)
+    pm = CtbrParams()
+    pm.thrust_to_weight, pm.weight, pm.thrust_sign = 2.0, 0.4, -1.0
+    pm.omega_max, pm.rate_gain, pm.inertia, pm.gyro_ff = 6.0, 10.0, wp.vec3(1e-4, 1e-4, 2e-4), 0.0
+    ft_micro = ActionAdapter(
+        ActionModeCfg(mode="force_torque"),
+        num_envs=1,
+        num_rotors=4,
+        B_inv=wp.array(B_micro_inv.astype(np.float32), dtype=float, device="cpu"),
+        B_inv_host=B_micro_inv,
+        kf=wp.array(kf_m.astype(np.float32), dtype=float, device="cpu"),
+        lines=wp.array(lines_m.astype(np.float32), dtype=wp.vec3, device="cpu"),
+        kf_host=kf_m,
+        rpm_max_host=rpm_m,
+        ctbr_params=pm,
+        gravity=9.81,
+        device="cpu",
+    )
+    assert ft_micro.max_torque_z == pytest.approx(0.0002, rel=1e-5)
+    # Underpowered rotors (ceiling 0.08 N < 0.10 N hover) have zero symmetric margin -> force_torque raises ValueError.
+    rpm_low = np.full(4, math.sqrt(0.08 / 1.0e-6) * 60.0 / (2.0 * math.pi), dtype=np.float64)
+    with pytest.raises(ValueError, match="hover torque authority"):
+        ActionAdapter(
+            ActionModeCfg(mode="force_torque"),
+            num_envs=1,
+            num_rotors=4,
+            B_inv=wp.array(B_micro_inv.astype(np.float32), dtype=float, device="cpu"),
+            B_inv_host=B_micro_inv,
+            kf=wp.array(kf_m.astype(np.float32), dtype=float, device="cpu"),
+            lines=wp.array(lines_m.astype(np.float32), dtype=wp.vec3, device="cpu"),
+            kf_host=kf_m,
+            rpm_max_host=rpm_low,
+            ctbr_params=pm,
+            gravity=9.81,
+            device="cpu",
+        )
 
     # 3. Collective Thrust and Body Rates (CTBR) zero rates at rest matches collective hover thrust 20 N.
     ctbr, _ = _make_adapter("ctbr")
@@ -219,6 +262,9 @@ def test_action_adapters_match_hand_calculated_physics_and_limits() -> None:
         {"kf_host": np.zeros(4)},
         {"rpm_max_host": np.zeros(4)},
         {"B_inv_host": np.zeros((3, 4))},
+        {"B_inv": wp.zeros((3, 4), dtype=float, device="cpu")},
+        {"kf": wp.zeros(3, dtype=float, device="cpu")},
+        {"lines": wp.zeros(3, dtype=wp.vec3, device="cpu")},
     ):
         kw = {
             "num_envs": 1,
@@ -236,3 +282,23 @@ def test_action_adapters_match_hand_calculated_physics_and_limits() -> None:
         }
         with pytest.raises(ValueError):
             ActionAdapter(ActionModeCfg(mode="srt"), **kw)
+    # Device buffer shape mismatches raise ValueError before launching any Warp kernel.
+    q1 = wp.zeros(1, dtype=wp.quat, device="cpu")
+    v1 = wp.zeros(1, dtype=wp.vec3, device="cpu")
+    with pytest.raises(ValueError, match="action_2d"):
+        hex_srt.to_rotor_commands(
+            wp.zeros((1, 4), dtype=float, device="cpu"), None, q1, v1, v1, wp.zeros((1, 6), dtype=float, device="cpu")
+        )
+    with pytest.raises(ValueError, match="out_cmd"):
+        hex_srt.to_rotor_commands(
+            wp.zeros((1, 6), dtype=float, device="cpu"), None, q1, v1, v1, wp.zeros((1, 4), dtype=float, device="cpu")
+        )
+    with pytest.raises(ValueError, match="action_vec4"):
+        ctbr.to_rotor_commands(
+            wp.zeros((2, 4), dtype=float, device="cpu"),
+            None,
+            wp.zeros(2, dtype=wp.quat, device="cpu"),
+            wp.zeros(2, dtype=wp.vec3, device="cpu"),
+            wp.zeros(2, dtype=wp.vec3, device="cpu"),
+            wp.zeros((2, 4), dtype=float, device="cpu"),
+        )

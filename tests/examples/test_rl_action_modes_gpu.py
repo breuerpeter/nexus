@@ -97,6 +97,15 @@ def test_velocity_forward_flight_and_force_torque_roll_on_quad():
         with pytest.raises(ValueError, match="action_space"):
             gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=bad_cfg, render_mode=None)
 
+    # GoToEnv rejects non-Forward Right Down (FRD) thrust_sign=+1.0 because RotorPropulsion thrusts along -body_z.
+    flu_cfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
+    flu_cfg.init_randomize, flu_cfg.scene.num_envs, flu_cfg.sim.device = False, 1, "cuda:0"
+    flu_cfg.action_mode.mode, flu_cfg.thrust_sign = "velocity", 1.0
+    validate_launch(flu_cfg, LAUNCHER)
+    with launch_simulation(flu_cfg, LAUNCHER):
+        with pytest.raises(ValueError, match="thrust_sign"):
+            gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=flu_cfg, render_mode=None)
+
     fcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
     fcfg.init_randomize, fcfg.scene.num_envs, fcfg.sim.device, fcfg.action_delay_steps = False, 1, "cuda:0", 0
     fcfg.action_mode.mode = "force_torque"

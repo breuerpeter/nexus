@@ -192,14 +192,16 @@ class GoToEnv(QuadcopterNewtonEnv):
         # Each rotor's thrust = kf·Ω², with Ω in rad/s, and its command line, the command that holds a speed
         self._kf = wp.array(self._chain.kf.astype(np.float32), dtype=float, device=self.device)
         self._lines = wp.array(self._chain.command_lines.astype(np.float32), dtype=wp.vec3, device=self.device)
+        if float(cfg.thrust_sign) != -1.0:
+            raise ValueError(
+                f"GoToEnv requires thrust_sign=-1.0 (Forward Right Down) to match RotorPropulsion, got {cfg.thrust_sign!r}"
+            )
         # The mixer's B⁻¹, from the first env's rest-pose rotor geometry, through the one allocation builder the
         # deploy mixer builds from.
         body_q = self._backend.state_0.body_q.numpy()
         base, bodies = int(self._chain.rotor_bases[0, 0]), self._chain.rotor_bodies[0]
         kappa = np.array([rotor.propeller["cd"] for rotor in declared])
-        _B, B_inv, _spins = build_allocation(
-            body_q[:, :3], body_q[:, 3:7], base, bodies, kappa, thrust_sign=float(cfg.thrust_sign)
-        )
+        _B, B_inv, _spins = build_allocation(body_q[:, :3], body_q[:, 3:7], base, bodies, kappa, thrust_sign=-1.0)
         self._B_inv = wp.array(B_inv.astype(np.float32), dtype=float, device=self.device)
         self._action_adapter = ActionAdapter(
             self._action_mode,

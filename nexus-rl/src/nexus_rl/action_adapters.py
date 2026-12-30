@@ -212,10 +212,15 @@ def _default_torque_limits(B_inv: np.ndarray, max_thrust: np.ndarray, weight: fl
         sens = np.abs(B_inv[:, col])
         active = sens > 1e-12
         if not np.any(active):
-            return 1e-3
-        return max(0.5 * float(np.min(margin[active] / sens[active])), 1e-3)
+            return 0.0
+        return 0.5 * float(np.min(margin[active] / sens[active]))
 
     return min(_axis_limit(1), _axis_limit(2)), _axis_limit(3)
+
+
+def _check_wp_shape(name: str, arr: wp.array, expected: tuple[int, ...]) -> None:
+    if tuple(arr.shape) != expected:
+        raise ValueError(f"{name} must have shape {expected}, got {tuple(arr.shape)}")
 
 
 class ActionAdapter:
@@ -251,6 +256,9 @@ class ActionAdapter:
             raise ValueError(f"rpm_max_host must have shape ({num_rotors},) with finite positive entries")
         if B_inv_arr.shape != (num_rotors, 4) or not np.all(np.isfinite(B_inv_arr)):
             raise ValueError(f"B_inv_host must have shape ({num_rotors}, 4) with finite entries")
+        _check_wp_shape("B_inv", B_inv, (num_rotors, 4))
+        _check_wp_shape("kf", kf, (num_rotors,))
+        _check_wp_shape("lines", lines, (num_rotors,))
         self.mode = self._cfg.mode
         if self.mode != "srt":
             _check_positive("ctbr_params.weight", float(ctbr_params.weight))
@@ -280,6 +288,11 @@ class ActionAdapter:
         auto_xy, auto_z = _default_torque_limits(B_inv_arr, max_thrust_np, float(ctbr_params.weight))
         self.max_torque_xy = self._cfg.max_torque_xy if self._cfg.max_torque_xy is not None else auto_xy
         self.max_torque_z = self._cfg.max_torque_z if self._cfg.max_torque_z is not None else auto_z
+        if self.mode == "force_torque" and (self.max_torque_xy <= 0.0 or self.max_torque_z <= 0.0):
+            raise ValueError(
+                "force_torque mode needs positive symmetric hover torque authority along roll, pitch, and yaw; "
+                f"derived ({self.max_torque_xy!r}, {self.max_torque_z!r}) from B_inv and rotor ceilings"
+            )
         self._vel_params = _VelocityParams()
         self._vel_params.gravity = _check_positive("gravity", gravity)
         self._vel_params.max_vel_xy = self._cfg.max_vel_xy
@@ -303,8 +316,13 @@ class ActionAdapter:
         out_cmd: wp.array,
     ) -> None:
         """Launch the configured mode's Warp kernel to populate ``out_cmd`` of shape ``(num_envs, num_rotors)``."""
+        _check_wp_shape("out_cmd", out_cmd, (self.num_envs, self.num_rotors))
         if self.mode == "ctbr":
-            assert action_vec4 is not None
+            if action_vec4 is None:
+                raise ValueError("ctbr mode requires action_vec4 of shape (num_envs,)")
+            _check_wp_shape("action_vec4", action_vec4, (self.num_envs,))
+            _check_wp_shape("quat", quat, (self.num_envs,))
+            _check_wp_shape("omega_w", omega_w, (self.num_envs,))
             wp.launch(
                 ctbr_to_cmd_batched,
                 dim=self.num_envs,
@@ -322,6 +340,7 @@ class ActionAdapter:
                 device=self.device,
             )
         elif self.mode == "srt":
+            _check_wp_shape("action_2d", action_2d, (self.num_envs, self.action_dim))
             wp.launch(
                 _srt_to_cmd_batched,
                 dim=(self.num_envs, self.num_rotors),
@@ -330,6 +349,7 @@ class ActionAdapter:
                 device=self.device,
             )
         elif self.mode == "force_torque":
+            _check_wp_shape("action_2d", action_2d, (self.num_envs, self.action_dim))
             wp.launch(
                 _force_torque_to_cmd_batched,
                 dim=self.num_envs,
@@ -348,6 +368,10 @@ class ActionAdapter:
                 device=self.device,
             )
         else:
+            _check_wp_shape("action_2d", action_2d, (self.num_envs, self.action_dim))
+            _check_wp_shape("quat", quat, (self.num_envs,))
+            _check_wp_shape("lin_vel_w", lin_vel_w, (self.num_envs,))
+            _check_wp_shape("omega_w", omega_w, (self.num_envs,))
             wp.launch(
                 _velocity_to_cmd_batched,
                 dim=self.num_envs,
