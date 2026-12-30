@@ -17,6 +17,11 @@ Every scene asset ships as one self-contained ``.usdz`` whose root layer obeys:
 
 from __future__ import annotations
 
+import contextlib
+import shutil
+import tempfile
+from pathlib import Path
+
 # The plain lit sky, dome + sun: the values the runtime's _add_sky used to author per run.
 SKY_DOME_INTENSITY = 1200.0
 SKY_DOME_COLOR = (0.55, 0.68, 0.92)
@@ -111,3 +116,53 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
         author_sky(stage, root_path)
     layer.Save()
     return root_path
+
+
+@contextlib.contextmanager
+def authored_scene(out_path: str | Path):
+    """Create a fresh Stage-5 scene (Z-up, 1 m/unit, ``/World`` root, sky, origin) and save to ``out_path``."""
+    from pxr import Sdf, Usd, UsdGeom, UsdUtils
+
+    out = Path(out_path)
+    if out.suffix not in (".usdz", ".usda", ".usdc"):
+        raise ValueError(f"output path must end with .usdz, .usda, or .usdc, got {str(out)!r}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        stage_path = str(Path(tmp_dir) / (f"{out.stem}.usdc" if out.suffix == ".usdz" else out.name))
+        stage = Usd.Stage.CreateNew(stage_path)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
+        author_sky(stage, "/World")
+        author_origin(stage, WOODINVILLE)
+        yield stage
+        stage.GetRootLayer().Save()
+        if out.suffix == ".usdz":
+            if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(stage_path), str(out)):
+                raise RuntimeError(f"usdz packaging failed for {stage_path}")
+        else:
+            shutil.copyfile(stage_path, out)
+
+
+def add_box_collider(
+    stage,
+    path: str,
+    size: tuple[float, float, float],
+    pos: tuple[float, float, float],
+    color: tuple[float, float, float],
+    *,
+    rot_y: float = 0.0,
+):
+    """Define a scaled ``UsdGeom.Cube`` collision slab at ``path`` and return its prim."""
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    slab = UsdGeom.Cube.Define(stage, path)
+    slab.CreateSizeAttr(1.0)
+    slab.CreateDisplayColorAttr([Gf.Vec3f(*color)])
+    xf = UsdGeom.Xformable(slab.GetPrim())
+    xf.AddTranslateOp().Set(Gf.Vec3d(*pos))
+    if rot_y != 0.0:
+        xf.AddRotateYOp().Set(float(rot_y))
+    xf.AddScaleOp().Set(Gf.Vec3f(*size))
+    UsdPhysics.CollisionAPI.Apply(slab.GetPrim())
+    return slab.GetPrim()
