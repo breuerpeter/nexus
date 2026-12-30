@@ -1,13 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include "nexus_policy/safety_guard.hpp"
-
 namespace nexus_policy::mavlink2 {
-inline constexpr uint8_t kStxV2 = 0xFD, kCrcHb = 50, kCrcAttQ = 246, kCrcLocPos = 185, kCrcCmdLong = 152, kCrcSetAtt = 49;
+inline constexpr uint8_t kStxV2 = 0xFD, kCompAutopilot = 1, kCrcHb = 50, kCrcAttQ = 246, kCrcLocPos = 185, kCrcCmdLong = 152, kCrcSetAtt = 49;
 inline constexpr uint32_t kMsgHb = 0, kMsgAttQ = 31, kMsgLocPos = 32, kMsgCmdLong = 76, kMsgSetAtt = 82;
 inline void crc_accum(uint8_t b, uint16_t& crc) noexcept {
   uint8_t t = static_cast<uint8_t>(b ^ (crc & 0xFFu)); t ^= static_cast<uint8_t>(t << 4);
@@ -15,18 +15,29 @@ inline void crc_accum(uint8_t b, uint16_t& crc) noexcept {
 }
 template <typename T> inline void put_le(uint8_t* d, T v) noexcept { std::memcpy(d, &v, sizeof(T)); }
 template <typename T> inline T get_le(const uint8_t* s) noexcept { T v{}; std::memcpy(&v, s, sizeof(T)); return v; }
-
+inline bool px4_is_offboard(uint32_t cm) noexcept { return ((cm >> 16) & 0xFFu) == 6u; }
+inline bool px4_is_hold(uint32_t cm) noexcept { return ((cm >> 16) & 0xFFu) == 4u && ((cm >> 24) & 0xFFu) == 3u; }
+inline bool px4_is_recovery(uint32_t cm) noexcept { const uint32_t s = (cm >> 24) & 0xFFu; return ((cm >> 16) & 0xFFu) == 4u && (s == 5u || s == 6u); }
+struct StreamClock {
+  bool has = false; uint32_t last_ms = 0; double src_s = 0.0, offset_s = 0.0, sample_t = 0.0;
+  bool update(uint32_t boot_ms, double rx_s) noexcept {
+    if (!std::isfinite(rx_s)) return false;
+    if (!has) { has = true; last_ms = boot_ms; src_s = 0.0; offset_s = rx_s; sample_t = rx_s; return true; }
+    const int32_t dms = static_cast<int32_t>(boot_ms - last_ms);
+    if (dms <= 0) return false;
+    const double ds = static_cast<double>(dms) * 1e-3; last_ms = boot_ms; src_s += ds;
+    const double mo = rx_s - src_s; offset_s = mo < offset_s ? mo : std::min(mo, offset_s + 1e-3 * ds);
+    sample_t = offset_s + src_s; return true;
+  }
+};
 inline std::vector<uint8_t> encode_frame(uint32_t id, uint8_t extra, uint8_t seq, uint8_t sys, uint8_t comp, const uint8_t* payload, std::size_t plen) {
   while (plen > 1 && payload[plen - 1] == 0) { --plen; }
   std::vector<uint8_t> out(12 + plen, 0);
   out[0] = kStxV2; out[1] = static_cast<uint8_t>(plen); out[4] = seq; out[5] = sys; out[6] = comp;
   out[7] = static_cast<uint8_t>(id); out[8] = static_cast<uint8_t>(id >> 8); out[9] = static_cast<uint8_t>(id >> 16);
   if (plen > 0) std::memcpy(&out[10], payload, plen);
-  uint16_t crc = 0xFFFFu;
-  for (std::size_t i = 1; i < 10 + plen; ++i) { crc_accum(out[i], crc); }
-  crc_accum(extra, crc);
-  out[10 + plen] = static_cast<uint8_t>(crc); out[11 + plen] = static_cast<uint8_t>(crc >> 8);
-  return out;
+  uint16_t crc = 0xFFFFu; for (std::size_t i = 1; i < 10 + plen; ++i) { crc_accum(out[i], crc); }
+  crc_accum(extra, crc); out[10 + plen] = static_cast<uint8_t>(crc); out[11 + plen] = static_cast<uint8_t>(crc >> 8); return out;
 }
 inline std::vector<uint8_t> encode_gcs_heartbeat(uint8_t seq, uint8_t sys = 255, uint8_t comp = 240) {
   uint8_t p[9] = {}; p[4] = 6; p[5] = 8; p[8] = 3; return encode_frame(kMsgHb, kCrcHb, seq, sys, comp, p, sizeof(p));
@@ -42,31 +53,32 @@ inline std::vector<uint8_t> encode_hold_command(uint8_t seq, uint8_t ts, uint8_t
   put_le<uint16_t>(p + 28, 176); p[30] = ts; p[31] = tc; p[32] = conf; return encode_frame(kMsgCmdLong, kCrcCmdLong, seq, sys, comp, p, sizeof(p));
 }
 struct ParsedMessage {
-  uint32_t msgid = 0; uint8_t sysid = 0, compid = 0, mav_type = 0, autopilot = 0;
+  bool valid = false; uint32_t msgid = 0, time_boot_ms = 0, custom_mode = 0;
+  uint8_t sysid = 0, compid = 0, mav_type = 0, autopilot = 0, base_mode = 0;
   Vec3 pos_flu{}, vel_flu{}, ang_vel_flu{}; QuatXYZW quat_flu_frd{1, 0, 0, 0};
 };
 inline std::size_t parse_frame(const uint8_t* buf, std::size_t len, ParsedMessage& out) noexcept {
+  out = {};
   if (!buf || len < 12 || buf[0] != kStxV2 || (buf[2] & ~0x01u) != 0) return 0;
   const std::size_t plen = buf[1], total = 12 + plen + ((buf[2] & 0x01u) ? 13 : 0);
   if (len < total) return 0;
   const uint32_t id = static_cast<uint32_t>(buf[7]) | (static_cast<uint32_t>(buf[8]) << 8) | (static_cast<uint32_t>(buf[9]) << 16);
   uint8_t extra = 0; std::size_t max_p = 0;
-  if (id == kMsgHb) { extra = kCrcHb; max_p = 9; }
-  else if (id == kMsgLocPos) { extra = kCrcLocPos; max_p = 28; }
-  else if (id == kMsgAttQ) { extra = kCrcAttQ; max_p = 48; }
-  else return total;
+  if (id == kMsgHb) { extra = kCrcHb; max_p = 9; } else if (id == kMsgLocPos) { extra = kCrcLocPos; max_p = 28; }
+  else if (id == kMsgAttQ) { extra = kCrcAttQ; max_p = 48; } else return total;
   if (plen > max_p) return 0;
-  uint16_t crc = 0xFFFFu;
-  for (std::size_t i = 1; i < 10 + plen; ++i) { crc_accum(buf[i], crc); }
+  uint16_t crc = 0xFFFFu; for (std::size_t i = 1; i < 10 + plen; ++i) { crc_accum(buf[i], crc); }
   crc_accum(extra, crc);
   if (crc != (static_cast<uint16_t>(buf[10 + plen]) | (static_cast<uint16_t>(buf[11 + plen]) << 8))) return 0;
   uint8_t p[48] = {}; if (plen > 0) std::memcpy(p, buf + 10, plen);
-  out = {}; out.msgid = id; out.sysid = buf[5]; out.compid = buf[6];
-  if (id == kMsgHb) { out.mav_type = p[4]; out.autopilot = p[5]; }
+  out.valid = true; out.msgid = id; out.sysid = buf[5]; out.compid = buf[6];
+  if (id == kMsgHb) { out.custom_mode = get_le<uint32_t>(p); out.mav_type = p[4]; out.autopilot = p[5]; out.base_mode = p[6]; }
   else if (id == kMsgLocPos) {
+    out.time_boot_ms = get_le<uint32_t>(p);
     out.pos_flu = {get_le<float>(p + 4), -static_cast<double>(get_le<float>(p + 8)), -static_cast<double>(get_le<float>(p + 12))};
     out.vel_flu = {get_le<float>(p + 16), -static_cast<double>(get_le<float>(p + 20)), -static_cast<double>(get_le<float>(p + 24))};
   } else if (id == kMsgAttQ) {
+    out.time_boot_ms = get_le<uint32_t>(p);
     const double q1 = get_le<float>(p + 4), q2 = get_le<float>(p + 8), q3 = get_le<float>(p + 12), q4 = get_le<float>(p + 16);
     const double wx = get_le<float>(p + 20), wy = get_le<float>(p + 24), wz = get_le<float>(p + 28);
     out.quat_flu_frd = {q1, -q4, q3, -q2};
