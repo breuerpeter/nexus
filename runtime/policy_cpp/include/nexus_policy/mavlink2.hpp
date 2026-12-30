@@ -19,17 +19,15 @@ inline bool px4_is_offboard(uint32_t cm) noexcept { return ((cm >> 16) & 0xFFu) 
 inline bool px4_is_hold(uint32_t cm) noexcept { return ((cm >> 16) & 0xFFu) == 4u && ((cm >> 24) & 0xFFu) == 3u; }
 inline bool px4_is_recovery(uint32_t cm) noexcept { const uint32_t s = (cm >> 24) & 0xFFu; return ((cm >> 16) & 0xFFu) == 4u && (s == 5u || s == 6u); }
 struct StreamClock {
-  bool has = false; uint32_t last_ms = 0; double src_s = 0.0, offset_s = 0.0, sample_t = 0.0;
+  bool has = false, fresh = false; uint32_t last_ms = 0; double last_rx_s = 0.0, last_dms_s = 0.0;
   bool update(uint32_t boot_ms, double rx_s) noexcept {
     if (!std::isfinite(rx_s)) return false;
-    if (!has) { has = true; last_ms = boot_ms; src_s = 0.0; offset_s = rx_s; sample_t = rx_s; return true; }
-    const int32_t dms = static_cast<int32_t>(boot_ms - last_ms);
-    if (dms <= 0) return false;
-    const double ds = static_cast<double>(dms) * 1e-3; last_ms = boot_ms; src_s += ds;
-    const double mo = rx_s - src_s; offset_s = mo < offset_s ? mo : std::min(mo, offset_s + 1e-3 * ds);
-    sample_t = offset_s + src_s; return true;
+    if (!has) { has = fresh = true; last_ms = boot_ms; last_rx_s = rx_s; last_dms_s = 0.0; return true; }
+    const int32_t dms = static_cast<int32_t>(boot_ms - last_ms); if (dms <= 0) return false;
+    last_ms = boot_ms; last_rx_s = rx_s; last_dms_s = static_cast<double>(dms) * 1e-3; fresh = true; return true;
   }
 };
+inline double stream_skew_s(const StreamClock& a, const StreamClock& b) noexcept { return std::abs(static_cast<double>(static_cast<int32_t>(a.last_ms - b.last_ms))) * 1e-3; }
 inline std::vector<uint8_t> encode_frame(uint32_t id, uint8_t extra, uint8_t seq, uint8_t sys, uint8_t comp, const uint8_t* payload, std::size_t plen) {
   while (plen > 1 && payload[plen - 1] == 0) { --plen; }
   std::vector<uint8_t> out(12 + plen, 0);

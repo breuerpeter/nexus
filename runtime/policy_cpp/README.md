@@ -5,11 +5,11 @@ It targets `amd64` containers beside PX4 Software In The Loop (SITL) and `arm64`
 
 ## Safety envelope
 
-`PositionGuard` arms when PX4 reports Offboard mode and checks every estimate and action before any `SET_ATTITUDE_TARGET` frame leaves the process:
+`PositionGuard` pre-streams guarded `SET_ATTITUDE_TARGET` frames when PX4 hovers in Hold inside the fence so PX4 accepts Offboard entry, and latches faults once PX4 enters Offboard:
 
 - 3D box fence in world Forward Left Up (FLU) meters and vector stopping-path veto using `v^2 / (2 * a_max)`.
-- Tilt, speed, action-range, and optional rate and thrust slew limits, configurable via `--min-xyz`, `--max-xyz`, `--max-tilt`, `--max-speed`, and `--max-brake`.
-- Non-finite value, zero-norm quaternion, and 50 ms observation watchdog rejection including inference latency, with MAVLink `COMMAND_LONG` Hold fallback that preserves Return To Launch (RTL) and Land modes.
+- Tilt, speed, action-clip, scaling, and slew limits via `--min-xyz`, `--max-xyz`, `--max-tilt`, `--max-speed`, `--max-brake`, `--omega-max`, `--thrust-to-weight`, `--hover-thrust`, `--action-clip`, `--max-rate-slew`, and `--max-thrust-slew`.
+- Non-finite, zero-norm quaternion, cross-stream skew, and 50 ms watchdog checks cover inference latency. Fallback issues MAVLink `COMMAND_LONG` Hold while preserving Return To Launch (RTL), Land, and expired-heartbeat recovery.
 
 ## Build and test
 
@@ -28,4 +28,4 @@ docker build -t nexus-policy-cpp runtime/policy_cpp
 ```
 
 Set `NEXUS_PX4_OFFBOARD_URL` or `NEXUS_PORT_OFFBOARD` and pass `--policy /path/to/policy.onnx` to stream over PX4 offboard User Datagram Protocol (UDP).
-Pass `--sysid` to override the default derived from `NEXUS_INSTANCE`, and raise `--watchdog-s` when running sub-realtime lockstep simulations.
+Pass `--sysid` to override the default derived from `NEXUS_INSTANCE`, and raise `--watchdog-s` for sub-realtime lockstep simulations.

@@ -20,7 +20,6 @@ int g_fail = 0;
 void check(bool c, const char* m) { if (!c) { std::cerr << "FAIL: " << m << "\n"; ++g_fail; } }
 bool near(double a, double b, double tol = 1e-4) { return std::abs(a - b) <= tol; }
 StateEstimate hover(double t = 1.0) { return {{0, 0, 2.5}, {0, 0, 0}, {0, 0, 0}, {1, 0, 0, 0}, t}; }
-
 void test_parity() {
   StateEstimate s{{1.0, -2.0, 3.0}, {1.5, 0.5, -0.25}, {0.1, -0.2, 0.3}, {1, 0, 0, 0}, 1.0};
   const auto o12 = build_ctbr_observation(s, {4.0, 2.0, 5.0});
@@ -35,37 +34,35 @@ void test_parity() {
   check(near(c0.thrust, 0.0) && near(c1.roll_rate, 3.0) && near(c1.pitch_rate, -1.5) && near(c1.thrust, 0.475) &&
         near(c2.roll_rate, -6.0) && near(c2.yaw_rate, 6.0) && near(c2.thrust, 0.95), "ctbr scale & clamp");
 }
-
 void test_guard_envelope() {
   SafetyConfig cfg; cfg.min_xyz = {-10, -10, 0.5}; cfg.max_xyz = {10, 10, 15}; cfg.max_braking_accel_m_s2 = 4.0;
   cfg.max_tilt_deg = 30.0; cfg.max_speed_m_s = 6.0; cfg.max_rate_slew_rad_s2 = 20.0; cfg.max_thrust_slew_per_s = 2.0;
   PositionGuard g(cfg); check(g.filter_action({0, 0, 0, 0}, 1.0).reason == BreachReason::WatchdogTimeout, "filter requires state");
   g.reset(); auto s = hover(1.0); s.position = {9.0, 0.0, 2.5}; s.lin_vel_w = {2.0, 0.0, 0.0};
   check(g.evaluate(s, {0, 0, 0, 0}, 1.01).safe, "d_stop within margin");
-  s.time_s = 1.03; s.lin_vel_w = {-3.0, 0.0, 0.0}; auto v = g.evaluate(s, {1, 1, 0, 0}, 1.03);
-  check(v.safe && g.slew_clamps() == 1 && near(v.command.roll_rate, 0.4, 1e-6) && near(v.command.thrust, 0.515, 1e-6), "slew clamp");
-  check(g.check_watchdog(1.07).safe, "watchdog ok <50ms");
-  v = g.check_watchdog(1.085); check(!v.safe && v.fallback_hold && v.reason == BreachReason::WatchdogTimeout, "watchdog >50ms");
-  s.time_s = 1.09; check(!g.evaluate(s, {0, 0, 0, 0}, 1.09).safe, "breach latched");
+  auto v = g.filter_action({1, 1, 0, 0}, 1.01); check(v.safe && g.slew_clamps() == 1 && near(v.command.roll_rate, 0.0, 1e-6) && near(v.command.thrust, 0.475, 1e-6), "slew dt==0 holds");
+  s.time_s = 1.03; s.lin_vel_w = {-3.0, 0.0, 0.0}; v = g.evaluate(s, {1, 1, 0, 0}, 1.03);
+  check(v.safe && g.slew_clamps() == 2 && near(v.command.roll_rate, 0.4, 1e-6) && near(v.command.thrust, 0.515, 1e-6), "slew clamp");
+  check(g.check_watchdog(1.07).safe && g.filter_action({0, 0, 0, 0}, 1.05).reason == BreachReason::WatchdogTimeout, "backward clock after check_watchdog");
+  g.reset(); s = hover(1.0); check(g.evaluate(s, {0, 0, 0, 0}, 1.01).safe, "reset ok");
+  v = g.check_watchdog(1.065); check(!v.safe && v.fallback_hold && v.reason == BreachReason::WatchdogTimeout, "watchdog >50ms");
+  s.time_s = 1.07; check(!g.evaluate(s, {0, 0, 0, 0}, 1.07).safe, "breach latched");
   g.reset(); s = hover(2.0); check(g.check_state(s, 2.04).safe && g.filter_action({0, 0, 0, 0}, 2.06).reason == BreachReason::WatchdogTimeout, "post-infer stale");
   g.reset(); s = hover(2.5); s.position = {8.5, 0.0, 2.5}; s.lin_vel_w = {3.0, 4.0, 0.0};
   check(g.evaluate(s, {0, 0, 0, 0}, 2.51).reason == BreachReason::StoppingPathVeto, "diagonal stopping-path veto");
   g.reset(); s = hover(3.0); s.position[2] = 0.2; check(g.evaluate(s, {0, 0, 0, 0}, 3.01).reason == BreachReason::Geofence, "fence breach");
   g.reset(); s = hover(4.0); const double h = 45.0 * 3.14159265358979323846 / 360.0; s.quat_xyzw = {std::cos(h), 0, std::sin(h), 0};
   check(g.evaluate(s, {0, 0, 0, 0}, 4.01).reason == BreachReason::MaxTilt, "max tilt");
-  cfg.min_xyz = {-50, -50, 0.2}; cfg.max_xyz = {50, 50, 50}; PositionGuard g2(cfg);
-  s = hover(5.0); s.lin_vel_w = {5.0, 5.0, 0.0}; check(g2.evaluate(s, {0, 0, 0, 0}, 5.01).reason == BreachReason::MaxSpeed, "max speed");
+  cfg.min_xyz = {-50, -50, 0.2}; cfg.max_xyz = {50, 50, 50}; PositionGuard g2(cfg); s = hover(5.0); s.lin_vel_w = {5.0, 5.0, 0.0};
+  check(g2.evaluate(s, {0, 0, 0, 0}, 5.01).reason == BreachReason::MaxSpeed, "max speed");
   g2.reset(); s = hover(6.0); check(g2.evaluate(s, {std::numeric_limits<float>::quiet_NaN(), 0, 0, 0}, 6.01).reason == BreachReason::NonFinite, "NaN reject");
   g2.reset(); s = hover(7.0); s.quat_xyzw = {0, 0, 0, 0}; check(g2.evaluate(s, {0, 0, 0, 0}, 7.01).reason == BreachReason::InvalidAttitude, "zero quat");
 }
-
 void test_mavlink2() {
-  const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55});
-  const auto hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_gcs_heartbeat(0);
+  const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55}), hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_gcs_heartbeat(0);
   check(att.size() == 51 && att[49] == 0x99 && att[50] == 0x8F && hold.size() == 44 && hold[42] == 0xC5 && hold[43] == 0x64 && hb.size() == 21 && hb[19] == 0x3D && hb[20] == 0x89, "MAVLink2 golden CRCs");
   uint8_t lp[28] = {}, aq[32] = {}, unk[4] = {1, 2, 3, 4}, phb[9] = {}; mavlink2::ParsedMessage pm{};
-  const auto up = mavlink2::encode_frame(1, 124, 0, 1, 1, unk, sizeof(unk));
-  check(mavlink2::parse_frame(up.data(), up.size(), pm) == up.size() && !pm.valid, "unknown msg never spoofs HB");
+  const auto up = mavlink2::encode_frame(1, 124, 0, 1, 1, unk, sizeof(unk)); check(mavlink2::parse_frame(up.data(), up.size(), pm) == up.size() && !pm.valid, "unknown msg never spoofs HB");
   mavlink2::put_le<uint32_t>(phb, (6u << 16)); phb[4] = 2; phb[5] = 12; phb[6] = 1;
   const auto hbp = mavlink2::encode_frame(mavlink2::kMsgHb, mavlink2::kCrcHb, 0, 2, 1, phb, sizeof(phb));
   check(mavlink2::parse_frame(hbp.data(), hbp.size(), pm) == hbp.size() && pm.valid && mavlink2::px4_is_offboard(pm.custom_mode) && !mavlink2::px4_is_recovery(pm.custom_mode), "HB offboard");
@@ -77,11 +74,10 @@ void test_mavlink2() {
   mavlink2::put_le<uint32_t>(aq, 5678); mavlink2::put_le<float>(aq + 4, 1.0f); mavlink2::put_le<float>(aq + 20, 0.1f); mavlink2::put_le<float>(aq + 24, 0.2f); mavlink2::put_le<float>(aq + 28, -0.3f);
   const auto aqp = mavlink2::encode_frame(mavlink2::kMsgAttQ, mavlink2::kCrcAttQ, 0, 1, 1, aq, sizeof(aq));
   check(mavlink2::parse_frame(aqp.data(), aqp.size(), pm) == aqp.size() && pm.valid && pm.time_boot_ms == 5678 && near(pm.quat_flu_frd[0], 1.0) && near(pm.ang_vel_flu[1], -0.2) && near(pm.ang_vel_flu[2], 0.3), "ATTQ->FLU");
-  mavlink2::StreamClock sc{};
-  check(sc.update(0xFFFFFFF0u, 10.0) && !sc.update(0xFFFFFFF0u, 10.02) && sc.update(0x00000010u, 10.032) && near(sc.sample_t, 10.032, 1e-4) &&
-        sc.update(0x00000030u, 10.120) && (10.120 - sc.sample_t) > 0.05, "StreamClock dup+wrap+delayed");
+  mavlink2::StreamClock sc{}, sc2{}; check(sc.update(0xFFFFFFF0u, 10.0) && !sc.update(0xFFFFFFF0u, 10.02) && sc.update(0x00000010u, 10.032) && near(sc.last_dms_s, 0.032, 1e-6), "StreamClock dup+wrap");
+  for (uint32_t k = 1; k <= 100; ++k) { check(sc2.update(1000u + k * 33u, 10.0 + k * 0.040), "StreamClock sub-RTF no drift"); }
+  check(mavlink2::stream_skew_s(sc, sc2) > 0.05, "cross-stream skew detected");
 }
-
 #ifdef NEXUS_POLICY_WITH_ONNX
 using Bytes = std::vector<uint8_t>;
 void pvi(Bytes& b, uint64_t n) { while (n > 127) { b.push_back(static_cast<uint8_t>((n & 127) | 128)); n >>= 7; } b.push_back(static_cast<uint8_t>(n)); }

@@ -58,12 +58,9 @@ struct OnnxPolicy::Impl {
 OnnxPolicy::OnnxPolicy(const std::string& path) : impl_(std::make_unique<Impl>()) {
   const OrtApi* a = impl_->api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
   if (!a) throw std::runtime_error("failed to acquire ONNX Runtime C API");
-  chk(a, a->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "nexus_policy", &impl_->env), "CreateEnv");
-  chk(a, a->DisableTelemetryEvents(impl_->env), "DisableTelemetry");
-  chk(a, a->CreateSessionOptions(&impl_->opts), "CreateSessionOptions");
-  chk(a, a->SetIntraOpNumThreads(impl_->opts, 1), "SetThreads");
-  chk(a, a->SetSessionGraphOptimizationLevel(impl_->opts, ORT_ENABLE_ALL), "SetGraphOpt");
-  chk(a, a->CreateSession(impl_->env, path.c_str(), impl_->opts, &impl_->sess), "CreateSession");
+  chk(a, a->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "nexus_policy", &impl_->env), "CreateEnv"); chk(a, a->DisableTelemetryEvents(impl_->env), "DisableTelemetry");
+  chk(a, a->CreateSessionOptions(&impl_->opts), "CreateSessionOptions"); chk(a, a->SetIntraOpNumThreads(impl_->opts, 1), "SetThreads");
+  chk(a, a->SetSessionGraphOptimizationLevel(impl_->opts, ORT_ENABLE_ALL), "SetGraphOpt"); chk(a, a->CreateSession(impl_->env, path.c_str(), impl_->opts, &impl_->sess), "CreateSession");
   chk(a, a->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &impl_->mem), "CpuMemInfo");
   std::size_t ni = 0, no = 0; OrtAllocator* alloc = nullptr; char *ri = nullptr, *ro = nullptr; OrtTypeInfo *iti = nullptr, *oti = nullptr;
   chk(a, a->SessionGetInputCount(impl_->sess, &ni), "InCount"); chk(a, a->SessionGetOutputCount(impl_->sess, &no), "OutCount");
