@@ -28,6 +28,7 @@ import math
 import os
 import socket
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -48,6 +49,7 @@ try:
     from pymavlink import mavutil
 except ImportError as exc:
     raise MissingExtraError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
+from nexus_uav._src.core import schema as _sc
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import BaroSample, GpsSample, ImuSample, MagSample, PoseTwist
 from nexus_uav._src.core.signals import Signal
@@ -61,7 +63,7 @@ from nexus_uav._src.vehicle.sensors import rate as due_rule
 _NO_IMU = [(math.nan, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
 _NO_MAG = [(math.nan, (0.0, 0.0, 0.0))]
 _NO_BARO = [(math.nan, 1013.25, 0.0, 25.0)]
-_NO_GPS = [(math.nan, 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), 0.0, 0)]
+_NO_GPS = [(math.nan, 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), 0.0, 0, math.nan, 0)]
 
 # The bits of HIL_SENSOR's fields_updated that each sensor's sample fills, as MAVLink's HIL_SENSOR_UPDATED_FLAGS
 # number them: the IMU's accelerometer and gyroscope, the magnetometer, and the barometer's absolute pressure,
@@ -90,7 +92,9 @@ _UINT16_MAX = 65535
 _UINT16_KNOWN_MAX = _UINT16_MAX - 1
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
+_UINT32_MAX = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
+_OBSTACLE_BINS = 72
 
 # Sim-time cadence [Hz] and wire encoding bounds for MAVLink BATTERY_STATUS sent to PX4's onboard payload port.
 # PX4 sums voltages[0..cell_count-1] until the first UINT16_MAX (65535) sentinel, capping each slot at 65534 mV.
@@ -192,6 +196,23 @@ def _clamp_round_int(
     return lo if scaled < lo else (hi if scaled > hi else scaled)
 
 
+def _encode_gps_yaw(yaw_rad: float, *, owner: str = "Px4MavlinkController") -> int:
+    """Encode heading clockwise from North [rad] into ``HIL_GPS.yaw`` (``NaN -> 0``, North ``-> 36000``)."""
+    value = float(yaw_rad)
+    if math.isnan(value):
+        return 0
+    if not math.isfinite(value):
+        raise RunError(f"{owner}: non-finite wire value for gps.yaw")
+    cdeg = round(math.degrees(value % math.tau) * 100.0) % 36000
+    return 36000 if cdeg == 0 else cdeg
+
+
+def _is_unset_range(s) -> bool:
+    t = float(s.time)
+    rest = (float(s.distance), float(s.min_range), float(s.max_range), int(s.orientation))
+    return rest == (0.0, 0.0, 0.0, 0) and (t == 0.0 or math.isnan(t))
+
+
 def _encode_battery_voltages(
     voltage_v: float,
     *,
@@ -261,6 +282,9 @@ class Px4MavlinkController(Component):
         battery_rate: float = _BATTERY_RATE_HZ,
         battery_host: str | None = None,
         battery_port: int | None = None,
+        obstacle_distance: bool = False,
+        obstacle_host: str | None = None,
+        obstacle_port: int | None = None,
     ):
         """Configure the HIL link; nothing listens until ``connect``.
 
@@ -279,6 +303,12 @@ class Px4MavlinkController(Component):
                 ``None`` to derive the destination from the accepted HIL Transmission Control Protocol (TCP) peer
                 address (falling back to ``127.0.0.1`` when the link exposes no peer socket address).
             battery_port: Destination UDP port for ``BATTERY_STATUS`` datagrams; defaults to
+                ``PAYLOAD_PORT + instance``.
+            obstacle_distance: When ``True``, also read wired ``lidar`` :class:`PointCloud` signals and project
+                their structured scans to ``OBSTACLE_DISTANCE`` datagrams.
+            obstacle_host: Destination IPv4 address for ``OBSTACLE_DISTANCE`` UDP datagrams, or ``None`` to
+                derive the destination from the accepted HIL TCP peer address.
+            obstacle_port: Destination UDP port for ``OBSTACLE_DISTANCE`` datagrams; defaults to
                 ``PAYLOAD_PORT + instance``.
         """
         self.instance = instance
@@ -302,6 +332,17 @@ class Px4MavlinkController(Component):
         else:
             resolved_bat_port = battery_port
         self.battery_port = resolved_bat_port
+        if not isinstance(obstacle_distance, bool):
+            raise ValueError(f"Px4MavlinkController: obstacle_distance must be a bool, got {obstacle_distance!r}")
+        self.lidar_obstacle_distance = obstacle_distance
+        if obstacle_host is not None and (not isinstance(obstacle_host, str) or not obstacle_host.strip()):
+            raise ValueError(f"Px4MavlinkController: obstacle_host must be a non-empty string, got {obstacle_host!r}")
+        self.obstacle_host = None if obstacle_host is None else obstacle_host.strip()
+        if obstacle_port is not None and (
+            isinstance(obstacle_port, bool) or not isinstance(obstacle_port, int) or not (1 <= obstacle_port <= 65535)
+        ):
+            raise ValueError(f"Px4MavlinkController: obstacle_port must be an int in 1..65535, got {obstacle_port!r}")
+        self.obstacle_port = PAYLOAD_PORT + instance if obstacle_port is None else obstacle_port
         self.gps_fix_type = 3
         self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
         self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
@@ -319,12 +360,17 @@ class Px4MavlinkController(Component):
         self._bat_start: int | None = None
         self._bat_sent: int = 0
         self._bat_cells: dict[int, int] = {}
+        self._obs_sock: socket.socket | None = None
+        self._obs_mav = None
         # The sensors' samples the exchange serializes, each a signal that holds its default when the vehicle
         # declares no such sensor.
         self.imu = Signal("imu", ImuSample, shape=(1,), default=_NO_IMU)
         self.mag = Signal("mag", MagSample, shape=(1,), default=_NO_MAG)
         self.baro = Signal("baro", BaroSample, shape=(1,), default=_NO_BARO)
         self.gps = Signal("gps", GpsSample, shape=(1,), default=_NO_GPS)
+        self.rangefinder = Signal("rangefinder", list[_sc.RangeSample], shape=(1,), default=())
+        self.obstacle_distance = Signal("obstacle_distance", list[_sc.ObstacleDistance], default=())
+        self.lidar = Signal("lidar", list[_sc.PointCloud], default=()) if self.lidar_obstacle_distance else None
         # Optional battery pack telemetry signals: list inputs take every wired battery (or none on a battery-less
         # vehicle) without introducing unwritten defaulted inputs or failing on multi-battery vehicles.
         self.bus_voltage = Signal("bus_voltage", list[wp.float32], shape=(1,), default=())
@@ -340,6 +386,9 @@ class Px4MavlinkController(Component):
         self._cmd = np.zeros((1, 16), dtype=np.float32)
         # The time of the last sample of each sensor the exchange sent; a sample with another time is new.
         self._sent = dict.fromkeys(("imu", "mag", "baro", "gps"), math.nan)
+        self._range_sent: dict[int, float] = {}
+        self._range_pending: list[tuple[int, float, tuple[int, ...]]] = []
+        self._obs_sent: dict[tuple[str, int], float] = {}
 
     @property
     def attached(self) -> bool:
@@ -410,6 +459,19 @@ class Px4MavlinkController(Component):
             self._bat_mav = mavutil.mavlink.MAVLink(
                 None, srcSystem=self.target_system, srcComponent=mavutil.mavlink.MAV_COMP_ID_BATTERY
             )
+        if self._obs_sock is not None:
+            with suppress(Exception):
+                self._obs_sock.close()
+            self._obs_sock = self._obs_mav = None
+        if self.obstacle_distance.writers or (self.lidar is not None and self.lidar.writers):
+            self._obs_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._obs_mav = mavutil.mavlink.MAVLink(
+                None, srcSystem=self.target_system, srcComponent=mavutil.mavlink.MAV_COMP_ID_OBSTACLE_AVOIDANCE
+            )
+        self._range_pending.clear()
+        for buf in self.rangefinder.buffer or ():
+            if _is_unset_range(buf.list()[0]):
+                buf.assign(np.asarray([(math.nan, 0.0, 0.0, 0.0, 0)], dtype=_sc.RangeSample.numpy_dtype()))
         # mavlink_connection("tcpin:") binds and *listens* in the constructor, and the accept is lazy,
         # on the first recv. The peer started at build, so PX4 might already be dialing: it retries that
         # connect forever, so the only real constraint is that it comes up inside the sim's preroll window.
@@ -417,17 +479,20 @@ class Px4MavlinkController(Component):
     def stages(self):
         """The ``truth`` and ``exchange`` host stages: the MAVLink lockstep round-trip blocks on the peer, so
         it runs between graph replays. The ``truth`` stage reads the base body's pose, and the ``exchange``
-        stage reads the four sensors' samples and optional battery telemetry and writes the controls.
+        stage reads the sensor, optional avionics, and optional battery signals and writes the controls.
         """
         reads = (
             self.imu,
             self.mag,
             self.baro,
             self.gps,
+            self.rangefinder,
+            self.obstacle_distance,
             self.bus_voltage,
             self.pack_current,
             self.state_of_charge,
             self.discharged_mah,
+            *((self.lidar,) if self.lidar is not None else ()),
         )
         return [
             Stage("truth", "host", self._truth, reads=(self.pose,)),
@@ -446,13 +511,14 @@ class Px4MavlinkController(Component):
         return True
 
     def on_reset(self, env_ids: object = None) -> None:
-        """Clear finite-difference truth and battery telemetry decimation state when environment 0 resets."""
+        """Clear finite-difference truth, battery decimation, and pending rangefinder queue when env 0 resets."""
         if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
             self._prev_vel = None
             self._prev_t = None
             self._bat_start = None
             self._bat_sent = 0
             self._bat_cells.clear()
+            self._range_pending.clear()
 
     def _truth(self, tick) -> None:
         """Copy the base body's true pose, rates, velocity, and specific force to the host in PX4's frames
@@ -520,6 +586,117 @@ class Px4MavlinkController(Component):
         if self.battery_host is not None:
             return self.battery_host
         return self._hil_peer_host() or "127.0.0.1"
+
+    def _hil_ready(self) -> bool:
+        """Whether writes on the HIL link reach a connected peer (always true for portless test doubles)."""
+        return self.mav is not None and (not hasattr(self.mav, "port") or self.mav.port is not None)
+
+    def _last_range_time(self, idx: int) -> float | None:
+        for p_idx, st, _ in reversed(self._range_pending):
+            if p_idx == idx:
+                return st
+        return self._range_sent.get(idx)
+
+    def _flush_pending_ranges(self) -> None:
+        if self._range_pending and self._hil_ready():
+            for idx, st, args in self._range_pending:
+                self.proto.distance_sensor_send(*args)
+                self._range_sent[idx] = st
+            self._range_pending.clear()
+
+    def _rangefinder_messages(self, time_usec: int, owner: str) -> list[tuple[int, float, tuple[int, ...]]]:
+        """Build checked ``DISTANCE_SENSOR`` wire tuples for every fresh wired rangefinder sample."""
+        if not self.rangefinder.writers:
+            return []
+        t_ms = _clamp_int(time_usec // 1000, 0, _UINT32_MAX, field="time_boot_ms", owner=owner)
+        laser = mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER
+        items: list[tuple[int, float, tuple[int, ...]]] = []
+        for idx, s in enumerate(self.rangefinder.read()):
+            if _is_unset_range(s):
+                continue
+            st = float(s.time)
+            if not math.isfinite(st):
+                raise RunError(f"{owner}: non-finite wire value for rangefinder.time")
+            if st == self._last_range_time(idx):
+                continue
+            vals = (("min_range", s.min_range), ("max_range", s.max_range), ("distance", s.distance))
+            min_cm, max_cm, dist_cm = (
+                _clamp_round_int(float(v), 0, _UINT16_MAX, scale=100.0, field=f"rangefinder.{f}", owner=owner)
+                for f, v in vals
+            )
+            ori = _clamp_int(int(s.orientation), 0, _UINT8_MAX, field="rangefinder.orientation", owner=owner)
+            items.append((idx, st, (t_ms, min_cm, max_cm, dist_cm, laser, min(idx, _UINT8_MAX), ori, _UINT8_MAX)))
+        return items
+
+    def _obstacle_packets(self, time_usec: int, owner: str) -> tuple[list[bytes], dict, int] | None:
+        """Build checked ``OBSTACLE_DISTANCE`` UDP datagrams for fresh obstacle or lidar scan signals."""
+        if self._obs_sock is None or self._obs_mav is None:
+            return None
+        p, fresh = "obstacle_distance", []
+
+        def _take(key: tuple[str, int], raw_t: float) -> float | None:
+            st = float(raw_t)
+            if math.isnan(st) or st == self._obs_sent.get(key):
+                return None
+            if not math.isfinite(st):
+                raise RunError(f"{owner}: non-finite wire value for {p}.time")
+            return st
+
+        for i, obs in enumerate(self.obstacle_distance.read() if self.obstacle_distance.writers else ()):
+            if obs is not None and (st := _take(("obs", i), obs.time)) is not None:
+                fresh.append((("obs", i), st, obs))
+        for i, cloud in enumerate(self.lidar.read() if (self.lidar is not None and self.lidar.writers) else ()):
+            if cloud is None or cloud.scan is None or (ct := _take(("lidar", i), cloud.time)) is None:
+                continue
+            w, scan = self.lidar.writers[i], cloud.scan
+            if scan.mount_quat_xyzw is None or scan.max_range_m is None:
+                missing = "mount rotation" if scan.mount_quat_xyzw is None else "max range"
+                raise RunError(f"{owner}: lidar {w!r} scan lacks {missing} for {p}")
+            try:
+                proj = _sc.lidar_scan_to_obstacle_distance(
+                    scan, time=ct, min_distance_m=scan.min_range_m, max_distance_m=scan.max_range_m
+                )
+            except ValueError as exc:
+                raise RunError(f"{owner}: invalid lidar obstacle projection: {exc}") from exc
+            fresh.append((("lidar", i), ct, proj))
+        if not fresh:
+            return None
+        base_seq, packets, updated = self._obs_mav.seq, [], {}
+        try:
+            for offset, (key, st, obs) in enumerate(fresh):
+                raw = np.asarray(obs.distances_cm)
+                if raw.shape != (_OBSTACLE_BINS,):
+                    raise RunError(f"{owner}: {p}.distances_cm must have shape ({_OBSTACLE_BINS},), got {raw.shape}")
+                if raw.dtype == np.uint16:
+                    dists = raw.tolist()
+                else:
+                    if np.issubdtype(raw.dtype, np.floating) and not np.all(np.isfinite(raw)):
+                        raise RunError(f"{owner}: non-finite wire value for {p}.distances_cm")
+                    dists = [
+                        _clamp_round_int(float(d), 0, _UINT16_MAX, field=f"{p}.distances_cm", owner=owner) for d in raw
+                    ]
+                if isinstance(obs.increment_deg, bool) or not math.isfinite(float(obs.increment_deg)):
+                    raise RunError(f"{owner}: non-finite wire value for {p}.increment_deg")
+                inc_f = float(obs.increment_deg)
+                if not math.isclose(inc_f, 5.0, abs_tol=1e-4):
+                    raise RunError(f"{owner}: {p}.increment_deg must be 5.0 deg, got {obs.increment_deg!r}")
+                lo_cm, hi_cm = obs.min_distance_cm, obs.max_distance_cm
+                if any(isinstance(v, bool) or not isinstance(v, int) for v in (lo_cm, hi_cm)) or not (
+                    0 <= lo_cm < hi_cm <= _UINT16_KNOWN_MAX - 1
+                ):
+                    raise RunError(f"{owner}: invalid {p} bounds [{lo_cm!r}, {hi_cm!r}] cm")
+                off_f = _clamp_float(
+                    obs.angle_offset_deg, _FLOAT32_MIN, _FLOAT32_MAX, field=f"{p}.angle_offset_deg", owner=owner
+                )
+                if isinstance(obs.frame, bool) or not isinstance(obs.frame, int) or obs.frame != 12:
+                    raise RunError(f"{owner}: {p}.frame must be MAV_FRAME_BODY_FRD (12), got {obs.frame!r}")
+                msg = self._obs_mav.obstacle_distance_encode(time_usec, 0, dists, 5, lo_cm, hi_cm, inc_f, off_f, 12)
+                self._obs_mav.seq = (base_seq + offset) % 256
+                packets.append(msg.pack(self._obs_mav))
+                updated[key] = st
+        finally:
+            self._obs_mav.seq = base_seq
+        return packets, updated, (base_seq + len(packets)) % 256
 
     def _battery_packets(self, t, owner: str) -> tuple[list[bytes], dict[int, int]] | None:
         """Build MAVLink ``BATTERY_STATUS`` datagrams when wired and due at ``self.battery_rate``."""
@@ -634,6 +811,7 @@ class Px4MavlinkController(Component):
                 fields |= bits
 
         gps_args = None
+        gps_yaw = 0
         state_args = None
         gps_t = self._fresh("gps", gps)
         if gps_t is not None:
@@ -647,6 +825,7 @@ class Px4MavlinkController(Component):
             vel = _clamp_int(
                 float(gps.ground_speed), 0, _UINT16_KNOWN_MAX, scale=100.0, field="gps.ground_speed", owner=owner
             )
+            gps_yaw = _encode_gps_yaw(float(gps.yaw), owner=owner) if int(gps.yaw_valid) != 0 else 0
             fix_type, eph, epv, sats = int(gps.fix_type), 100, 100, 10
             if self.gps_fix_type < 2:
                 fix_type, eph, sats = 0, 9999, 0
@@ -696,8 +875,11 @@ class Px4MavlinkController(Component):
             )
             updated["gps"] = gps_t
 
+        range_items = self._rangefinder_messages(time_usec, owner)
+        obstacle_batch = self._obstacle_packets(time_usec, owner)
         battery_batch = self._battery_packets(t, owner)
         self._sent.update(updated)
+        self._range_pending.extend(range_items)
         # HIL_SENSOR every tick, which marks a sensor's fields updated only on a new sample of it, as PX4's Gazebo
         # Classic bridge does: PX4 publishes a sensor only on a message that marks its fields, so at its rate.
         self.proto.hil_sensor_send(
@@ -714,14 +896,16 @@ class Px4MavlinkController(Component):
         )
         # HIL_GPS, plus the ground-truth HIL_STATE_QUATERNION, with each new sample of the receiver, so at its rate.
         if gps_args is not None:
-            self.proto.hil_gps_send(*gps_args, id=0, yaw=0)
+            self.proto.hil_gps_send(*gps_args, id=0, yaw=gps_yaw)
             self.proto.hil_state_quaternion_send(*state_args)
+        self._flush_pending_ranges()
 
         # Block for actuator controls, the lockstep. None on timeout or stop -> run ends.
         msg = self._recv_controls(timeout, should_stop)
+        self._flush_pending_ranges()
         if msg is None:
             return None
-        # Send battery telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.
+        # Send UDP telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.
         if battery_batch is not None and self._bat_sock is not None:
             packets, updated_cells = battery_batch
             if self._bat_start is None:
@@ -731,6 +915,13 @@ class Px4MavlinkController(Component):
             dest = (self._resolve_battery_host(), self.battery_port)
             for packet in packets:
                 self._bat_sock.sendto(packet, dest)
+        if obstacle_batch is not None and self._obs_sock is not None and self._obs_mav is not None:
+            packets, updated_obs, next_seq = obstacle_batch
+            self._obs_sent.update(updated_obs)
+            self._obs_mav.seq = next_seq
+            dest = (self.obstacle_host or self._hil_peer_host() or "127.0.0.1", self.obstacle_port)
+            for packet in packets:
+                self._obs_sock.sendto(packet, dest)
         controls = np.asarray(msg.controls, dtype=np.float32)
         # PX4 sends 0 on every channel while disarmed and at its lowest armed output alike, and only the armed flag
         # of the mode differs. While disarmed, every channel reads NaN, no output, so no rotor turns.
@@ -754,3 +945,7 @@ class Px4MavlinkController(Component):
         finally:
             self._bat_sock = None
             self._bat_mav = None
+        if self._obs_sock is not None:
+            with suppress(Exception):
+                self._obs_sock.close()
+        self._obs_sock = self._obs_mav = None

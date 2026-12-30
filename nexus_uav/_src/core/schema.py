@@ -9,6 +9,7 @@ component boundaries on the host.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any
@@ -76,8 +77,8 @@ class ImuSample:
 
 @wp.struct
 class MagSample:
-    """A magnetometer's sample, in body Forward Right Down (FRD) axes. The signal ``mag`` carries it, of
-    shape ``(1,)``.
+    """A magnetometer's sample, in the axes of its mount: body Forward Right Down (FRD) on an unturned
+    mount. The signal ``mag`` carries it, of shape ``(1,)``.
     """
 
     time: wp.float64
@@ -120,6 +121,26 @@ class GpsSample:
     """The horizontal speed, m/s."""
     fix_type: wp.int32
     """The fix, as MAVLink's ``GPS_FIX_TYPE`` numbers it: 3 is a 3D fix."""
+    yaw: wp.float32
+    """The moving-baseline heading clockwise from North in NED, radians; valid only when ``yaw_valid`` is non-zero."""
+    yaw_valid: wp.int32
+    """Whether ``yaw`` holds a valid heading: 0 marks heading unavailable (including zero-initialized samples)."""
+
+
+@wp.struct
+class RangeSample:
+    """A range sensor's sample. The signal ``rangefinder`` carries it, of shape ``(1,)``."""
+
+    time: wp.float64
+    """The sim time of the sample, seconds."""
+    distance: wp.float32
+    """The measured range, meters."""
+    min_range: wp.float32
+    """The sensor's minimum valid range, meters."""
+    max_range: wp.float32
+    """The sensor's maximum valid range, meters."""
+    orientation: wp.int32
+    """The sensor orientation, a MAVLink ``MAV_SENSOR_ORIENTATION`` value (25 is downward)."""
 
 
 @cache
@@ -169,6 +190,14 @@ class LidarScan:
     """Optional return intensity or reflectivity grid, ``(H, W)`` float32 or uint16."""
     near_ir: np.ndarray | None = None
     """Optional near-infrared ambient grid, ``(H, W)`` uint16."""
+    min_range_m: float | None = None
+    """Optional minimum valid sensing range in meters."""
+    max_range_m: float | None = None
+    """Optional maximum valid sensing range in meters."""
+    mount_quat_xyzw: tuple[float, float, float, float] | None = None
+    """Optional rigid sensor-to-body Forward Right Down (FRD) rotation ``(x, y, z, w)``."""
+    clear_mask: np.ndarray | None = None
+    """Optional ``(H, W)`` boolean mask marking confirmed far-miss beams (distinct from below-min returns)."""
 
 
 @dataclass(slots=True)
@@ -181,6 +210,138 @@ class PointCloud:
     """The points, ``(n, 3)``, in the frame the render stage hands them: world axes."""
     scan: LidarScan | None = None
     """Optional structured sensor-frame range grid populated by ray-traced lidar backends."""
+
+
+_OBSTACLE_BINS = 72
+_OBSTACLE_INCREMENT_DEG = 5.0
+_OBSTACLE_MAX_DISTANCE_CM = 65533  # reserve max_distance_cm + 1 <= 65534 for clear sectors and 65535 for unknown
+_OBSTACLE_UNKNOWN_CM = 65535
+_MAV_FRAME_BODY_FRD = 12
+
+
+@dataclass(slots=True)
+class ObstacleDistance:
+    """Horizontal 360-degree obstacle distance array for MAVLink ``OBSTACLE_DISTANCE``."""
+
+    time: float
+    """The sim time of the scan, seconds."""
+    distances_cm: np.ndarray
+    """Per-sector obstacle distances, ``(72,)`` uint16 cm; ``max_distance_cm + 1`` is clear and ``65535`` unknown."""
+    min_distance_cm: int
+    """The minimum valid range, centimeters."""
+    max_distance_cm: int
+    """The maximum valid range, centimeters."""
+    increment_deg: float = _OBSTACLE_INCREMENT_DEG
+    """Angular width of each sector, degrees."""
+    angle_offset_deg: float = 0.0
+    """Bearing of sector 0 relative to the frame forward axis, degrees."""
+    frame: int = _MAV_FRAME_BODY_FRD
+    """Coordinate frame of the bearings, a MAVLink ``MAV_FRAME`` value (12 is body FRD)."""
+
+
+_FLU_TO_FRD_QUAT = (1.0, 0.0, 0.0, 0.0)
+
+
+def _quat_xyzw_to_rot(q: tuple[float, float, float, float]) -> np.ndarray:
+    arr = np.asarray(q, dtype=np.float64).reshape(-1)
+    if arr.shape != (4,) or not np.all(np.isfinite(arr)) or (norm := float(np.linalg.norm(arr))) <= 0.0:
+        raise ValueError(f"mount_quat_xyzw must be 4 finite non-zero floats, got {q!r}")
+    x, y, z, w = arr / norm
+    m = [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ]
+    return np.array(m, dtype=np.float64)
+
+
+def lidar_scan_to_obstacle_distance(
+    scan: LidarScan,
+    *,
+    time: float | None = None,
+    min_distance_m: float | None = None,
+    max_distance_m: float | None = None,
+    z_min_m: float = -1.0,
+    z_max_m: float = 1.0,
+    frame: int = _MAV_FRAME_BODY_FRD,
+    mount_quat_xyzw: tuple[float, float, float, float] | None = None,
+    clear_mask: np.ndarray | None = None,
+) -> ObstacleDistance:
+    """Project a sensor-frame :class:`LidarScan` onto 72 body Forward Right Down (FRD) ``OBSTACLE_DISTANCE`` bins."""
+    if isinstance(frame, bool) or frame != _MAV_FRAME_BODY_FRD:
+        raise ValueError(f"frame must be MAV_FRAME_BODY_FRD ({_MAV_FRAME_BODY_FRD}), got {frame!r}")
+    raw_min = min_distance_m if min_distance_m is not None else (0.2 if scan.min_range_m is None else scan.min_range_m)
+    raw_max = (
+        max_distance_m if max_distance_m is not None else (100.0 if scan.max_range_m is None else scan.max_range_m)
+    )
+    bounds = (("min_distance_m", raw_min), ("max_distance_m", raw_max), ("z_min_m", z_min_m), ("z_max_m", z_max_m))
+    for label, val in bounds:
+        if isinstance(val, bool) or not math.isfinite(float(val)):
+            raise ValueError(f"{label} must be finite, got {val!r}")
+    min_m, max_m, z_lo, z_hi = float(raw_min), float(raw_max), float(z_min_m), float(z_max_m)
+    if scan.max_range_m is not None and max_m > float(scan.max_range_m) + 1e-6:
+        raise ValueError(f"max_distance_m ({max_m}) exceeds scan.max_range_m ({scan.max_range_m})")
+    if not (0.0 <= min_m < max_m) or z_lo > z_hi:
+        raise ValueError(f"invalid bounds: range=[{min_m}, {max_m}], z=[{z_lo}, {z_hi}]")
+    min_cm, max_cm = round(min_m * 100.0), round(max_m * 100.0)
+    if not (0 <= min_cm < max_cm <= _OBSTACLE_MAX_DISTANCE_CM):
+        raise ValueError(f"centimeter bounds must satisfy 0 <= min < max <= {_OBSTACLE_MAX_DISTANCE_CM}")
+    q = mount_quat_xyzw if mount_quat_xyzw is not None else (scan.mount_quat_xyzw or _FLU_TO_FRD_QUAT)
+    rot = _quat_xyzw_to_rot(q)
+    ranges = np.asarray(scan.ranges_m, dtype=np.float64)
+    el_deg, az_deg = np.asarray(scan.elevation_deg, dtype=np.float64), np.asarray(scan.azimuth_deg, dtype=np.float64)
+    if ranges.ndim != 2 or el_deg.shape != (ranges.shape[0],) or az_deg.shape != (ranges.shape[1],):
+        raise ValueError(f"incompatible scan shapes: ranges={ranges.shape}, el={el_deg.shape}, az={az_deg.shape}")
+    az_off = None if scan.azimuth_offset_deg is None else np.asarray(scan.azimuth_offset_deg, dtype=np.float64)
+    if az_off is not None and az_off.shape != (ranges.shape[0],):
+        raise ValueError(f"scan.azimuth_offset_deg shape {az_off.shape} != ({ranges.shape[0]},)")
+    raw_cmask = scan.clear_mask if clear_mask is None else clear_mask
+    cmask = None if raw_cmask is None else np.asarray(raw_cmask)
+    if cmask is not None and (cmask.dtype != np.bool_ or cmask.shape != ranges.shape):
+        raise ValueError(f"clear_mask must be bool of shape {ranges.shape}, got {cmask.dtype} {cmask.shape}")
+    col_ts = np.asarray(scan.col_timestamps_ns, dtype=np.int64)
+    sample_time = float(time) if time is not None else (float(col_ts.max()) * 1e-9 if col_ts.size > 0 else 0.0)
+    distances_cm = np.full(_OBSTACLE_BINS, _OBSTACLE_UNKNOWN_CM, dtype=np.uint16)
+    if ranges.size > 0:
+        el_r = np.broadcast_to(np.deg2rad(el_deg)[:, None], ranges.shape)
+        az_r = np.deg2rad(np.broadcast_to(az_deg[None, :], ranges.shape) + (0.0 if az_off is None else az_off[:, None]))
+        ok = np.isfinite(ranges) & (ranges >= 0.0) & np.isfinite(el_r) & np.isfinite(az_r)
+        if np.any(ok):
+            r_ok, el_ok, az_ok = ranges[ok], el_r[ok], az_r[ok]
+            ce = np.cos(el_ok)
+            d_b = np.stack((ce * np.cos(az_ok), ce * np.sin(az_ok), np.sin(el_ok)), axis=-1) @ rot.T
+            h_dir = np.hypot(d_b[:, 0], d_b[:, 1])
+            has_az = h_dir > 1e-6
+            if np.any(has_az):
+                r_az, d_az, h_az = r_ok[has_az], d_b[has_az], h_dir[has_az]
+                u_az = -d_az[:, 2]
+                az_cw = np.rad2deg(np.arctan2(d_az[:, 1], d_az[:, 0])) % 360.0
+                bins = np.floor(((az_cw + 2.5) % 360.0) / 5.0).astype(np.intp) % _OBSTACLE_BINS
+                tol = 2e-6 * max(1.0, max_m)
+                s_min = 0.0 if scan.min_range_m is None else max(0.0, float(scan.min_range_m))
+                s_max = max_m if scan.max_range_m is None else float(scan.max_range_m)
+                s_lo, s_hi = (
+                    np.maximum(min_m / h_az, s_min),
+                    np.minimum(max_m / h_az, np.where(r_az > 0.0, r_az, s_max)),
+                )
+                z_a, z_b = s_lo * u_az, s_hi * u_az
+                in_band = (
+                    (s_lo <= s_hi + tol) & (np.maximum(z_a, z_b) >= z_lo - tol) & (np.minimum(z_a, z_b) <= z_hi + tol)
+                )
+                horiz, z_up = r_az * h_az, r_az * u_az
+                c_az = None if cmask is None else cmask[ok][has_az]
+                far_ok = (r_az > 0.0) & (horiz > max_m + tol)
+                clear = in_band & (far_ok | ((r_az == 0.0) & c_az if c_az is not None else False))
+                if np.any(clear):
+                    np.minimum.at(distances_cm, bins[clear], np.uint16(max_cm + 1))
+                if c_az is not None and np.any(near_occ := in_band & (r_az == 0.0) & (~c_az)):
+                    distances_cm[bins[near_occ]] = _OBSTACLE_UNKNOWN_CM
+                z_ok = (z_up >= z_lo - tol) & (z_up <= z_hi + tol)
+                keep = (r_az > 0.0) & z_ok & (horiz >= min_m - tol) & (horiz <= max_m + tol)
+                if np.any(keep):
+                    cm = np.clip(np.rint(horiz[keep] * 100.0).astype(np.int64), min_cm, max_cm).astype(np.uint16)
+                    np.minimum.at(distances_cm, bins[keep], cm)
+    return ObstacleDistance(sample_time, distances_cm, min_cm, max_cm, _OBSTACLE_INCREMENT_DEG, 0.0, frame)
 
 
 # --- Setpoint: the guidance→controller command vocabulary ----------------

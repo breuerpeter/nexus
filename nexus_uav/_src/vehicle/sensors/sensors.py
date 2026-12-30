@@ -30,6 +30,8 @@ draws none.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import warp as wp
 from newton import ShapeFlags
@@ -426,6 +428,9 @@ def gps_kernel(
     body_world: wp.array(dtype=int),
     bodies: wp.array(dtype=wp.int32),  # (N,) each env's body index
     fix_type: int,
+    seed: int,
+    report_heading: int,
+    heading_noise: float,
     time: wp.array(dtype=wp.float64),
     time_ns: wp.array(dtype=wp.int64),
     rate: wp.float64,
@@ -458,6 +463,18 @@ def gps_kernel(
     s.velocity = wp.vec3(v[0], -v[1], -v[2])  # north, east and down: world +y is west
     s.ground_speed = wp.sqrt(v[0] * v[0] + v[1] * v[1])
     s.fix_type = fix_type
+    if report_heading != 0:
+        # Rotate body +X (nose) to world (X north, Y west, Z up): North East Down (NED) yaw is atan2(-y, x).
+        q = wp.transform_get_rotation(body_q[body])
+        nose_w = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
+        yaw = wp.atan2(-nose_w[1], nose_w[0])
+        if heading_noise > 0.0:
+            yaw = yaw + _noise(_env_seed(seed, env), taken[env], 0, heading_noise)
+        s.yaw = yaw
+        s.yaw_valid = 1
+    else:
+        s.yaw = wp.nan
+        s.yaw_valid = 0
     sample[env] = s
 
 
@@ -703,19 +720,23 @@ class BaroSensor(DeviceSensor):
 
 class GpsSensor(DeviceSensor):
     """GPS receiver at the origin of the body it rides: the body's position and velocity from the model's
-    geodetic origin, where the world's origin sits on Earth.
+    geodetic origin, where the world's origin sits on Earth, plus optional moving-baseline heading.
 
     Args:
         model: Newton's model, which holds the site and the origin.
         site: The label of the sensor's site: the path of the prim that declares it.
-        seed: The sensor's noise seed, which the receiver doesn't draw on.
+        seed: The sensor's noise seed, drawn on when ``report_heading`` and ``heading_noise`` are active.
         fix_type: The fix the receiver reports, a MAVLink ``GPS_FIX_TYPE`` value: 3 is a 3D fix.
         rate: How often the sensor gives a new sample, hertz.
+        report_heading: Whether to report North East Down (NED) moving-baseline heading in ``GpsSample.yaw``.
+            When ``False``, ``yaw`` is ``NaN``.
+        heading_noise: Standard deviation of Gaussian white noise added to ``yaw``, radians.
         num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
 
     Raises:
-        ValueError: The model has no site of that label, the site sits off its body's origin, or the rate is
-            negative; the message names the site.
+        ValueError: The model has no site of that label, the site sits off its body's origin, ``rate`` is
+            negative, ``report_heading`` isn't a boolean, or ``heading_noise`` is negative or non-finite;
+            the message names the site.
     """
 
     name = "gps"
@@ -728,11 +749,25 @@ class GpsSensor(DeviceSensor):
         seed: int = 0,
         fix_type: int = 3,
         rate: float = 0.0,
+        report_heading: bool = False,
+        heading_noise: float = 0.0,
         num_envs: int | None = None,
     ):
         super().__init__("gps", GpsSample, model, site, rate, num_envs=num_envs)
         _at_body_origin(self, "GPS receiver")
+        if not isinstance(report_heading, bool):
+            raise ValueError(f"{site}: report_heading must be a bool, got {report_heading!r}")
+        if (
+            isinstance(heading_noise, bool)
+            or not isinstance(heading_noise, (int, float))
+            or not math.isfinite(float(heading_noise))
+            or float(heading_noise) < 0.0
+        ):
+            raise ValueError(f"{site}: heading_noise must be finite and non-negative, got {heading_noise!r}")
+        self.seed = int(seed)
         self.fix_type = int(fix_type)
+        self.report_heading = report_heading
+        self.heading_noise = float(heading_noise)
 
     def sample_wp(self, state, t) -> None:
         wp.launch(
@@ -745,6 +780,9 @@ class GpsSensor(DeviceSensor):
                 self.model.body_world,
                 self._bodies,
                 self.fix_type,
+                self.seed,
+                1 if self.report_heading else 0,
+                self.heading_noise,
                 self.time.buffer,
                 self.time_ns.buffer,
                 self.rate,
