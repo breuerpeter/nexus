@@ -56,18 +56,23 @@ class Registry:
             return -1
         return 1 if name in plugin_registry_keys() else 0
 
-    def resolve(self, name: str) -> type | None:
-        """The class ``name`` maps to: this registry's row, else the install's, or ``None`` when neither claims it.
-
-        An import path imports its module here, not before, so a class with heavy imports costs nothing
-        until a run declares its schema.
-        """
+    def peek_target(self, name: str) -> Target | None:
+        """Return the raw registered class or ``module:Class`` import path for ``name`` without importing it."""
         target = self._entries.get(name)
         if target is None:
             with _CUSTOM_LOCK:
                 target = _CUSTOM_ENTRIES.get(name)
         if target is None:
             target = merged_registry_entries().get(name)
+        return target
+
+    def resolve(self, name: str) -> type | None:
+        """The class ``name`` maps to: this registry's row, else the install's, or ``None`` when neither claims it.
+
+        An import path imports its module here, not before, so a class with heavy imports costs nothing
+        until a run declares its schema.
+        """
+        target = self.peek_target(name)
         if target is None:
             return None
         return load_import_target(target) if isinstance(target, str) else target

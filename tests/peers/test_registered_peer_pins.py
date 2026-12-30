@@ -718,3 +718,192 @@ L.build_from_launch(launch, components=sv.components(), run_dir=TMP / "run").clo
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"
+
+
+def test_inactive_sibling_peer_doesnt_suppress_or_break_distinct_implementation(tmp_path):
+    """Deactivating one sibling peer schema affects only its own implementation, not distinct classes sharing ``nexusPeer``."""
+    site = tmp_path / "site-packages"
+    dual_peers = (
+        _PEER
+        + """
+class FreeRadio(Radio):
+    clock = "free"
+
+    def start(self) -> None:
+        Path(__file__).with_name("free_started").write_text(self.pin.ref if self.pin else "none")
+"""
+    )
+    _install(
+        site,
+        {
+            **_sibling_plug_files(),
+            "peer.py": dual_peers,
+            "nexus.catalog.yaml": (
+                "vehicles: {}\nscenes: {}\npresets:\n  radio_preset:\n    peers:\n      radio: {}\n"
+            ),
+        },
+        pins={"radio": "radio@2.0"},
+        plugin_peers={
+            "radio": "acme_radio.peer:Radio",
+            "AcmeRadioAPI": "acme_radio.peer:Radio",
+            "AcmeRadioAPI_1": "acme_radio.peer:FreeRadio",
+        },
+    )
+    free_scope = '    def Scope "RadioFree" (\n        prepend apiSchemas = ["AcmeRadioAPI_1"]\n    )\n    {}\n'
+    code = f"""
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import CatalogValueError, LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+started = Path({str(site / "acme_radio" / "started")!r})
+free_started = Path({str(site / "acme_radio" / "free_started")!r})
+
+class NeedsRadio(sv.Controller):
+    requires = ("radio",)
+
+# 1) Deactivating FreeRadio (AcmeRadioAPI_1) leaves preset 'radio' (Radio) and controller requiring 'radio' working.
+dir_free = TMP / "free_inactive"
+dir_free.mkdir()
+veh_free = sv.vehicle(dir_free, root={free_scope!r})
+drop_free = dir_free / "drop_free.usda"
+drop_free.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "RadioFree" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+launch_preset = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh_free,
+        "scene": sv.SCENE,
+        "layers": [str(drop_free)],
+        "preset": "radio_preset",
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+L.build_from_launch(launch_preset, components=sv.components(), run_dir=TMP / "run_preset").close()
+assert started.read_text() == "radio@2.0"
+assert not free_started.exists()
+started.unlink()
+
+launch_req = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh_free,
+        "scene": sv.SCENE,
+        "layers": [str(drop_free)],
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+L.build_from_launch(
+    launch_req, components=sv.components(NexusPx4API_1=NeedsRadio), run_dir=TMP / "run_req"
+).close()
+assert started.read_text() == "radio@2.0"
+assert not free_started.exists()
+started.unlink()
+
+# 2) Deactivating Radio (AcmeRadioAPI) suppresses preset 'radio' and rejects controller requiring 'radio'.
+dir_step = TMP / "step_inactive"
+dir_step.mkdir()
+veh_step = sv.vehicle(dir_step, root={_RADIO_SCOPE!r})
+drop_step = dir_step / "drop_step.usda"
+drop_step.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "Radio" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+launch_suppressed = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh_step,
+        "scene": sv.SCENE,
+        "layers": [str(drop_step)],
+        "preset": "radio_preset",
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+L.build_from_launch(launch_suppressed, components=sv.components(), run_dir=TMP / "run_suppressed").close()
+assert not started.exists()
+
+launch_req_fail = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh_step,
+        "scene": sv.SCENE,
+        "layers": [str(drop_step)],
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+try:
+    L.build_from_launch(
+        launch_req_fail, components=sv.components(NexusPx4API_1=NeedsRadio), run_dir=TMP / "run_req_fail"
+    ).close()
+    raise AssertionError("expected CatalogValueError when required Radio is deactivated")
+except CatalogValueError as exc:
+    assert "cannot deactivate required peer 'radio'" in str(exc), str(exc)
+assert not started.exists()
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"
+
+
+def test_inactive_sibling_with_missing_optional_dep_never_imported(tmp_path):
+    """An inactive sibling schema pointing to a missing optional dependency stays unimported during preset and required lookup."""
+    site = tmp_path / "site-packages"
+    _install(
+        site,
+        {
+            **_sibling_plug_files(),
+            "broken_extra.py": 'raise ImportError("missing optional radio extra")\n',
+            "nexus.catalog.yaml": (
+                "vehicles: {}\nscenes: {}\npresets:\n  radio_v0:\n    peers:\n      AcmeRadioAPI: {}\n"
+            ),
+        },
+        pins={"radio": "radio@2.0"},
+        plugin_peers={
+            "radio": "acme_radio.peer:Radio",
+            "AcmeRadioAPI": "acme_radio.peer:Radio",
+            "AcmeRadioAPI_1": "acme_radio.broken_extra:BrokenRadio",
+        },
+    )
+    free_scope = '    def Scope "RadioFree" (\n        prepend apiSchemas = ["AcmeRadioAPI_1"]\n    )\n    {}\n'
+    code = f"""
+import sys
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+started = Path({str(site / "acme_radio" / "started")!r})
+veh = sv.vehicle(TMP, root={free_scope!r})
+drop = TMP / "drop_free.usda"
+drop.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "RadioFree" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+# 1) Preset requesting AcmeRadioAPI starts Radio without importing acme_radio.broken_extra.
+launch_preset = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh,
+        "scene": sv.SCENE,
+        "layers": [str(drop)],
+        "preset": "radio_v0",
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+L.build_from_launch(launch_preset, components=sv.components(), run_dir=TMP / "run_preset").close()
+assert started.read_text() == "radio@2.0"
+assert "acme_radio.broken_extra" not in sys.modules
+started.unlink()
+
+# 2) Controller requiring 'radio' starts Radio without importing acme_radio.broken_extra.
+class NeedsRadio(sv.Controller):
+    requires = ("radio",)
+
+launch_req = LaunchConfig.from_dict(
+    {{
+        "vehicle": veh,
+        "scene": sv.SCENE,
+        "layers": [str(drop)],
+        "runtime": {{"device": "cpu"}},
+    }}
+)
+L.build_from_launch(
+    launch_req, components=sv.components(NexusPx4API_1=NeedsRadio), run_dir=TMP / "run_req"
+).close()
+assert started.read_text() == "radio@2.0"
+assert "acme_radio.broken_extra" not in sys.modules
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"

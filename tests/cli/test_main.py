@@ -852,3 +852,82 @@ def test_cli_preset_port_conflicts_exit_cleanly_without_tracebacks(tmp_path, mon
             )
         msg = str(exc.value.code)
         assert msg.startswith("nexus: ") and "4560" in msg, msg
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_invalid_catalog_vehicle_metadata_exits_cleanly_without_tracebacks(tmp_path, monkeypatch):
+    """Invalid catalog ``px4_airframe`` metadata wraps into ``CatalogValueError`` and exits cleanly in the command-line tool."""
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import CatalogValueError, LaunchConfig
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances_meta"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "native")
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    # Vehicle with an existing NexusPx4SitlAPI Scope that omits airframe so catalog px4_airframe fills it.
+    no_airframe_veh = tmp_path / "px4_no_airframe.usda"
+    no_airframe_veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+        'def Xform "vehicle"\n{\n'
+        '    def Xform "body" (\n        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n    )\n'
+        "    {\n        float physics:mass = 1\n        float3 physics:diagonalInertia = (0.01, 0.01, 0.02)\n    }\n"
+        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    ) {}\n'
+        '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    ) {}\n'
+        "}\n"
+    )
+    cat = tmp_path / "bad_meta.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n  bad_meta_quad:\n    usd: { path: px4_no_airframe.usda }\n    px4_airframe: airframes/iris\n"
+    )
+
+    for extra_args, preset_val in (([], None), (["--preset", "px4_sitl"], "px4_sitl")):
+        with pytest.raises(CatalogValueError, match="airframe"):
+            L.build_from_launch(
+                LaunchConfig(
+                    vehicle="bad_meta_quad",
+                    scene=sv.SCENE,
+                    catalog=str(cat),
+                    preset=preset_val,
+                    runtime={"device": "cpu"},
+                ),
+                run_dir=tmp_path / f"run_{preset_val or 'direct'}",
+            )
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(cat),
+                    "--vehicle",
+                    "bad_meta_quad",
+                    "--scene",
+                    sv.SCENE,
+                    "--device",
+                    "cpu",
+                    *extra_args,
+                ]
+            )
+        msg = str(exc.value.code)
+        assert msg.startswith("nexus: ") and "airframe" in msg.lower(), msg
+
+    # Pure USD-authored invalid airframe without catalog metadata or preset still raises plain ValueError.
+    bad_usd_veh = tmp_path / "px4_bad_usd.usda"
+    bad_usd_veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+        'def Xform "vehicle"\n{\n'
+        '    def Xform "body" (\n        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n    )\n'
+        "    {\n        float physics:mass = 1\n        float3 physics:diagonalInertia = (0.01, 0.01, 0.02)\n    }\n"
+        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    ) {}\n'
+        '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
+        '    {\n        string nexus:airframe = "airframes/iris"\n    }\n'
+        "}\n"
+    )
+    with pytest.raises(ValueError, match="airframe") as usd_exc:
+        L.build_from_launch(
+            LaunchConfig(vehicle=str(bad_usd_veh), scene=sv.SCENE, runtime={"device": "cpu"}),
+            run_dir=tmp_path / "run_bad_usd",
+        )
+    assert not isinstance(usd_exc.value, CatalogValueError)

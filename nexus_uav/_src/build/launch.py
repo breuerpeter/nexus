@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -292,7 +293,10 @@ def build_from_launch(
         preset_controller_keys = set(controller_preset_kwarg_keys) | {
             (s.prim, s.schema) for s in added_preset_controllers
         }
-        all_declared = _apply_vehicle_metadata(all_declared, resolved.tested_config.vehicle_metadata)
+        all_declared, metadata_peer_keys = _apply_vehicle_metadata(
+            all_declared, resolved.tested_config.vehicle_metadata
+        )
+        catalog_peer_keys = preset_peer_keys | metadata_peer_keys
         _check_peer_names(all_declared, schema_peers)
         roles = {
             role: scope_specs(
@@ -523,7 +527,10 @@ def build_from_launch(
                 continue
             if req_cls not in seen_pure_cls:
                 raw_spec = PeerSpec(f"required:{req_name}", req_name, req_cls, {})
-                (enriched_spec,) = _apply_vehicle_metadata([raw_spec], resolved.tested_config.vehicle_metadata)
+                (enriched_spec,), req_meta_keys = _apply_vehicle_metadata(
+                    [raw_spec], resolved.tested_config.vehicle_metadata
+                )
+                catalog_peer_keys |= req_meta_keys
                 seen_pure_cls[req_cls] = enriched_spec
                 pure_required_specs.append((req_name, enriched_spec))
         # Check host-execution trust for every active peer pin before creating run folders, claiming instances,
@@ -533,7 +540,7 @@ def build_from_launch(
                 check_trust(peer_pins_by_cls.get(spec.cls), spec.kwargs)
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
         probes = [
-            _instance_probe(spec, from_preset=(spec.prim, spec.schema) in preset_peer_keys)
+            _instance_probe(spec, from_catalog=(spec.prim, spec.schema) in catalog_peer_keys)
             for spec in declared
             if getattr(spec.cls, "uses_instance", True)
         ]
@@ -541,7 +548,7 @@ def build_from_launch(
         for _, req_spec in pure_required_specs:
             if req_spec.cls in declared_classes or not getattr(req_spec.cls, "uses_instance", True):
                 continue
-            probes.append(_instance_probe(req_spec))
+            probes.append(_instance_probe(req_spec, from_catalog=(req_spec.prim, req_spec.schema) in catalog_peer_keys))
         # Every file the run writes lands in one folder: the recording and each peer's logs.
         logs = run_folder(run_dir)
         # The run numbers every address its peers use from one instance; with none, an autopilot started
@@ -615,7 +622,7 @@ def build_from_launch(
                         preset_kwargs=preset_kwarg_keys.get((spec.prim, spec.schema), frozenset()),
                     ),
                     spec.kwargs,
-                    from_preset=(spec.prim, spec.schema) in preset_peer_keys,
+                    from_catalog=(spec.prim, spec.schema) in catalog_peer_keys,
                 )
                 for spec in standalone_declared
             ]
@@ -641,7 +648,7 @@ def build_from_launch(
                                 preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                             ),
                             spec.kwargs,
-                            from_preset=spec_key in preset_peer_keys,
+                            from_catalog=spec_key in catalog_peer_keys,
                         )
                     needed[name] = declared_peers[spec_key]
                 else:
@@ -653,6 +660,7 @@ def build_from_launch(
                                 None, instance_name=req_spec.cls.name, pin=peer_pins_by_cls[req_spec.cls]
                             ),
                             dict(req_spec.kwargs),
+                            from_catalog=(req_spec.prim, req_spec.schema) in catalog_peer_keys,
                         )
                         pure_required_by_cls[cls] = peer
                         pure_required_entries.append((req_spec.prim, peer))
@@ -671,7 +679,7 @@ def build_from_launch(
                 _check_deferred_hooks(peer_entries)
                 _check_peer_ports(peer_entries)
             except ValueError as exc:
-                if preset_spec is not None and not isinstance(exc, CatalogValueError):
+                if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
                     raise CatalogValueError(str(exc)) from exc
                 raise
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
@@ -777,7 +785,7 @@ def build_from_launch(
             try:
                 _check_peer_ports(peer_entries, components=component_entries)
             except ValueError as exc:
-                if preset_spec is not None and not isinstance(exc, CatalogValueError):
+                if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
                     raise CatalogValueError(str(exc)) from exc
                 raise
             # Required pass-one peers start before standalone declared pass-one peers so render stages populate first.
@@ -1135,16 +1143,12 @@ def _resolve_preset_controllers(
     return updated, added, preset_kwarg_keys
 
 
-def _resolve_preset_peer_key(
+def _best_peer_registry_key(
     peer_name: str,
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
-) -> tuple[str, type] | None:
-    """Resolve *peer_name* across itself, its canonical peer name, and sibling schemas by precedence tier.
-
-    Prefer *peer_name* on ties (matching :func:`resolve_declarations`) so an explicitly named schema
-    implementation wins without importing a same-tier canonical alias.
-    """
+) -> str | None:
+    """Return the highest-tier registry key answering *peer_name* across itself, its canonical name, and sibling schemas."""
     canonical = canonical_peer_name(peer_name, schema_peers)
     candidates: list[str] = [peer_name]
     if canonical not in candidates:
@@ -1159,6 +1163,20 @@ def _resolve_preset_peer_key(
         if tier > best_tier:
             best_tier = tier
             best_key = key
+    return best_key
+
+
+def _resolve_preset_peer_key(
+    peer_name: str,
+    registry: Registry,
+    schema_peers: Mapping[str, tuple[str, str]],
+) -> tuple[str, type] | None:
+    """Resolve *peer_name* across itself, its canonical peer name, and sibling schemas by precedence tier.
+
+    Prefer *peer_name* on ties (matching :func:`resolve_declarations`) so an explicitly named schema
+    implementation wins without importing a same-tier canonical alias.
+    """
+    best_key = _best_peer_registry_key(peer_name, registry, schema_peers)
     if best_key is None:
         return None
     cls = registry.resolve(best_key)
@@ -1282,6 +1300,40 @@ def _deactivated_peer_schemas(stage: Any, schema_peers: Mapping[str, tuple[str, 
     return deactivated
 
 
+def _peek_loaded_target(target: object) -> type | None:
+    """Return the class object when *target* is already a class or lives in an already-imported module."""
+    if isinstance(target, type):
+        return target
+    if not isinstance(target, str) or ":" not in target:
+        return None
+    mod_name, attr_path = target.split(":", 1)
+    obj: Any = sys.modules.get(mod_name)
+    if obj is None:
+        return None
+    for part in attr_path.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return None
+    return obj if isinstance(obj, type) else None
+
+
+def _targets_match_without_import(target_a: object, target_b: object) -> bool:
+    """Return whether two registry targets name one class without importing unloaded modules."""
+    if target_a is None or target_b is None:
+        return False
+    if target_a is target_b or target_a == target_b:
+        return True
+    cls_a = _peek_loaded_target(target_a)
+    cls_b = _peek_loaded_target(target_b)
+    if cls_a is not None and cls_b is not None:
+        return cls_a is cls_b
+    if cls_a is not None and isinstance(target_b, str) and ":" in target_b:
+        return target_b == f"{cls_a.__module__}:{cls_a.__qualname__}"
+    if cls_b is not None and isinstance(target_a, str) and ":" in target_a:
+        return target_a == f"{cls_b.__module__}:{cls_b.__qualname__}"
+    return False
+
+
 def _is_peer_deactivated(
     peer_name: str,
     canonical: str,
@@ -1291,19 +1343,21 @@ def _is_peer_deactivated(
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> bool:
-    """Return whether a USD override deactivated a Scope matching this preset peer entry."""
+    """Return whether a USD override deactivated a Scope matching *peer_cls* without importing inactive siblings."""
     if not deactivated_schemas:
         return False
-    if peer_schema in deactivated_schemas:
+    if peer_schema in deactivated_schemas or peer_name in deactivated_schemas:
         return True
-    same_canonical = [s for s in deactivated_schemas if canonical_peer_name(s, schema_peers) == canonical]
-    if not same_canonical:
-        return False
-    if peer_name == canonical:
-        return True
-    for deact_schema in same_canonical:
-        resolved = _resolve_preset_peer_key(deact_schema, registry, schema_peers)
-        if resolved is not None and resolved[1] is peer_cls:
+    active_key = _best_peer_registry_key(peer_name, registry, schema_peers)
+    for deact_schema in deactivated_schemas:
+        if canonical_peer_name(deact_schema, schema_peers) != canonical:
+            continue
+        deact_key = _best_peer_registry_key(deact_schema, registry, schema_peers)
+        if deact_key is None:
+            continue
+        if deact_key == active_key or deact_key == peer_schema:
+            return True
+        if _targets_match_without_import(registry.peek_target(deact_key), peer_cls):
             return True
     return False
 
@@ -1313,6 +1367,7 @@ def _is_unambiguously_deactivated_before_import(
     canonical: str,
     deactivated_schemas: set[str],
     declared: Sequence[PeerSpec],
+    registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> bool:
     """Return whether *peer_name* matches a deactivated USD Scope without importing its peer module.
@@ -1331,9 +1386,19 @@ def _is_unambiguously_deactivated_before_import(
         return False
     if peer_name in deactivated_schemas:
         return True
-    return peer_name == canonical and any(
-        canonical_peer_name(deact_schema, schema_peers) == canonical for deact_schema in deactivated_schemas
-    )
+    active_key = _best_peer_registry_key(peer_name, registry, schema_peers)
+    if active_key is None:
+        return False
+    active_target = registry.peek_target(active_key)
+    for deact_schema in deactivated_schemas:
+        if canonical_peer_name(deact_schema, schema_peers) != canonical:
+            continue
+        deact_key = _best_peer_registry_key(deact_schema, registry, schema_peers)
+        if deact_key is None:
+            continue
+        if deact_key == active_key or _targets_match_without_import(registry.peek_target(deact_key), active_target):
+            return True
+    return False
 
 
 def _check_preset_peer_kwargs(
@@ -1403,7 +1468,9 @@ def _resolve_preset_peers(
             skipped_prims.setdefault((prim, canonical), canonical)
             continue
         preset_kwargs = dict(peer_val.kwargs) if isinstance(peer_val, PresetPeer) else {}
-        if _is_unambiguously_deactivated_before_import(peer_name, canonical, deactivated, declared, schema_peers):
+        if _is_unambiguously_deactivated_before_import(
+            peer_name, canonical, deactivated, declared, registry, schema_peers
+        ):
             blocked = sorted(_PRESET_FORBIDDEN_PEER_KWARGS & set(preset_kwargs))
             if blocked:
                 raise CatalogValueError(
@@ -1465,11 +1532,12 @@ def _resolve_preset_peers(
 def _apply_vehicle_metadata(
     declared: list[PeerSpec],
     vehicle_metadata: Mapping[str, Any],
-) -> list[PeerSpec]:
+) -> tuple[list[PeerSpec], set[tuple[str, str]]]:
     """Fill unset peer keyword arguments from catalog ``vehicle_metadata`` via each peer's ``vehicle_metadata_kwargs``."""
     if not vehicle_metadata:
-        return declared
+        return declared, set()
     out: list[PeerSpec] = []
+    changed_keys: set[tuple[str, str]] = set()
     for spec in declared:
         meta_map = getattr(spec.cls, "vehicle_metadata_kwargs", None)
         if not isinstance(meta_map, Mapping) or not meta_map:
@@ -1482,8 +1550,12 @@ def _apply_vehicle_metadata(
                 if kw_name not in kwargs or kwargs[kw_name] in (None, ""):
                     kwargs[kw_name] = vehicle_metadata[meta_key]
                     changed = True
-        out.append(PeerSpec(spec.prim, spec.schema, spec.cls, kwargs) if changed else spec)
-    return out
+        if changed:
+            changed_keys.add((spec.prim, spec.schema))
+            out.append(PeerSpec(spec.prim, spec.schema, spec.cls, kwargs))
+        else:
+            out.append(spec)
+    return out, changed_keys
 
 
 def _resolve_peer_pin(
@@ -1779,14 +1851,14 @@ def _check_connection_targets(connections: dict, specs: list, declared: list, ph
                 )
 
 
-def _instance_probe(spec: PeerSpec, *, from_preset: bool = False) -> type:
+def _instance_probe(spec: PeerSpec, *, from_catalog: bool = False) -> type:
     """Return a probe class for ``claim_instance`` honoring optional ``instance_free_for(attrs)``."""
     factory = getattr(spec.cls, "instance_free_for", None)
     if callable(factory):
         try:
             check = factory(spec.kwargs)
         except (ValueError, TypeError) as exc:
-            if from_preset:
+            if from_catalog:
                 raise CatalogValueError(f"{spec.prim}: {exc}") from exc
             if isinstance(exc, ValueError):
                 raise ValueError(f"{spec.prim}: {exc}") from exc
@@ -1932,7 +2004,7 @@ def _build_role_component(spec: ComponentSpec, ctx: BuildContext, *, from_preset
         raise
 
 
-def _make_peer(cls: type, ctx: BuildContext, attrs: dict, *, from_preset: bool = False):
+def _make_peer(cls: type, ctx: BuildContext, attrs: dict, *, from_catalog: bool = False):
     """Construct a peer uniformly via ``cls.from_usd(ctx, attrs)``.
 
     Raises:
@@ -1947,7 +2019,7 @@ def _make_peer(cls: type, ctx: BuildContext, attrs: dict, *, from_preset: bool =
         return factory(ctx, attrs)
     except (ValueError, TypeError) as exc:
         msg = f"{ctx.prim_path}: {exc}" if ctx.prim_path else str(exc)
-        if from_preset or bool(getattr(ctx, "preset_kwargs", ())):
+        if from_catalog or bool(getattr(ctx, "preset_kwargs", ())):
             raise CatalogValueError(msg) from exc
         if isinstance(exc, ValueError):
             raise ValueError(msg) from exc
