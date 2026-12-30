@@ -80,7 +80,9 @@ class CurriculumManager:
     def __init__(self, cfg: CurriculumCfg) -> None:
         cfg.check()
         self.cfg = cfg
-        self._level = float(cfg.initial_level) if cfg.enabled else 1.0
+        self._base_level = float(cfg.initial_level) if cfg.enabled else 1.0
+        self._steps_from_base = 0
+        self._level = self._base_level
         self._generation = 0
         self._success_ema: float | None = None
         self._episodes_at_level = 0
@@ -120,7 +122,7 @@ class CurriculumManager:
         if not self.cfg.enabled or total == 0:
             return total
         density = self.obstacle_density
-        return 0 if density <= 0.0 else max(1, min(total, math.ceil(density * total)))
+        return 0 if density <= _LEVEL_TOL else max(1, min(total, math.ceil(density * total - _LEVEL_TOL)))
 
     def update(self, success_rate: float, num_episodes: int) -> bool:
         """Record a completed batch from the current level and return whether the difficulty level changed."""
@@ -136,18 +138,22 @@ class CurriculumManager:
         if self._episodes_at_level < self.cfg.min_episodes:
             return False
         prev = self._level
-        next_level = prev
-        lo, hi = float(self.cfg.initial_level), float(self.cfg.max_level)
+        next_level, next_base, next_steps = prev, self._base_level, self._steps_from_base
+        lo, hi, step = float(self.cfg.initial_level), float(self.cfg.max_level), float(self.cfg.step_size)
         if self._success_ema >= self.cfg.promote_threshold and prev < hi - _LEVEL_TOL:
-            next_level = min(hi, prev + float(self.cfg.step_size))
-            if hi - next_level <= _LEVEL_TOL:
-                next_level = hi
+            cand = self._base_level + (self._steps_from_base + 1) * step
+            if cand >= hi - _LEVEL_TOL:
+                next_level, next_base, next_steps = hi, hi, 0
+            else:
+                next_level, next_steps = round(cand, 12), self._steps_from_base + 1
         elif self.cfg.demote_threshold > 0.0 and self._success_ema <= self.cfg.demote_threshold and prev > lo + _LEVEL_TOL:  # fmt: skip
-            next_level = max(lo, prev - float(self.cfg.step_size))
-            if next_level - lo <= _LEVEL_TOL:
-                next_level = lo
+            cand = self._base_level + (self._steps_from_base - 1) * step
+            if cand <= lo + _LEVEL_TOL:
+                next_level, next_base, next_steps = lo, lo, 0
+            else:
+                next_level, next_steps = round(cand, 12), self._steps_from_base - 1
         if abs(next_level - prev) > _LEVEL_TOL:
-            self._level = next_level
+            self._level, self._base_level, self._steps_from_base = next_level, next_base, next_steps
             self._generation += 1
             self._episodes_at_level, self._success_ema = 0, None
             return True

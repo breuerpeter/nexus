@@ -202,6 +202,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4)
         self._dr = cfg.domain_randomization
         self._dr_enabled, self._privileged_critic = bool(self._dr.enabled), bool(self._dr.privileged_critic)
+        self._extended_critic = bool(self._dr.has_extended_dynamics())
         self._delay_steps = int(cfg.action_delay_steps)
         if self._delay_steps < 0:
             raise ValueError(f"action_delay_steps must be non-negative, got {cfg.action_delay_steps!r}")
@@ -363,7 +364,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         )
         scales = [t.mean(dim=1, keepdim=True) for t in self._scale_views]
         parts = [clean, *scales, self._wind_force, delay]
-        if dr.has_extended_dynamics():
+        if self._extended_critic:
             parts.extend(
                 [
                     self._mass_scale,
@@ -402,12 +403,24 @@ class GoToEnv(QuadcopterNewtonEnv):
                 self._robot.set_masses_index(
                     masses=self._nominal_body_mass[idx] * ms.unsqueeze(-1), env_ids=idx.to(torch.int32)
                 )
+            elif bool((self._mass_scale[idx, 0] != 1.0).any()):
+                dirty = idx[self._mass_scale[idx, 0] != 1.0]
+                self._mass_scale[dirty, 0] = 1.0
+                self._robot.set_masses_index(masses=self._nominal_body_mass[dirty], env_ids=dirty.to(torch.int32))
             if tuple(dr.inertia_scale_range) != (1.0, 1.0):
                 ins = torch.empty(m, device=self.device).uniform_(*dr.inertia_scale_range)
                 self._inertia_scale[idx, 0] = ins
                 base_inertias = self._nominal_body_inertia[idx][:, self._body_id] * ins.view(m, 1, 1)
                 self._robot.set_inertias_index(
                     inertias=base_inertias, body_ids=self._body_id, env_ids=idx.to(torch.int32)
+                )
+            elif bool((self._inertia_scale[idx, 0] != 1.0).any()):
+                dirty = idx[self._inertia_scale[idx, 0] != 1.0]
+                self._inertia_scale[dirty, 0] = 1.0
+                self._robot.set_inertias_index(
+                    inertias=self._nominal_body_inertia[dirty][:, self._body_id],
+                    body_ids=self._body_id,
+                    env_ids=dirty.to(torch.int32),
                 )
             if tuple(dr.airframe_drag_scale_range) != (1.0, 1.0):
                 self._airframe_drag_scale[idx] = torch.empty(m, device=self.device).uniform_(

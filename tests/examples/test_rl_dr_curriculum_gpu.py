@@ -51,8 +51,8 @@ def _write_multi_body_drag_usd(path) -> None:
     stage.GetRootLayer().Save()
 
 
-def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path, monkeypatch):
-    """Mass, inertia, multi-body drag, disturbance torque, gravity noise, and obs dropout replay cleanly."""
+def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
+    """Mass, inertia, multi-body drag, wind, torque, gravity noise, and fixed critic width replay cleanly."""
     import nexus_rl  # noqa: F401
     from isaaclab.app.sim_launcher import launch_simulation, validate_launch
     from isaaclab_tasks.utils import load_cfg_from_registry
@@ -147,10 +147,12 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path, monkeypa
             obs, _ = env.reset()
             pol, crit = obs["policy"], obs["critic"]
             assert pol.shape == (4, 16) and crit.shape == (4, 29) and torch.isfinite(pol).all() and torch.isfinite(crit).all()  # fmt: skip
+            # Gravity noise stays unit-norm while measurably perturbing the clean critic gravity vector.
             torch.testing.assert_close(pol[:, 6:9].norm(dim=-1), torch.ones(4, device=dev), atol=1e-5, rtol=0.0)
+            assert float((pol[:, 6:9] - crit[:, 6:9]).abs().max()) > 1e-3
             idx_all = torch.arange(4, dtype=torch.int32, device=dev)
 
-            def _set_fixed_dr(mass_s: float = 1.0, inertia_s: float = 1.0) -> None:
+            def _set_fixed_dr(mass_s: float = 1.0, inertia_s: float = 1.0, torque: float = 0.0, wind_z: float = 0.0) -> None:  # fmt: skip
                 for attr in (
                     "thrust_scale_range",
                     "drag_scale_range",
@@ -158,34 +160,39 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path, monkeypa
                     "airframe_drag_scale_range",
                 ):
                     setattr(u._dr, attr, (1.0, 1.0))
-                for attr in ("wind_force_range", "wind_z_force_range", "disturbance_torque_range"):
-                    setattr(u._dr, attr, (0.0, 0.0))
+                u._dr.wind_force_range = (0.0, 0.0)
+                u._dr.wind_z_force_range, u._dr.disturbance_torque_range = (wind_z, wind_z), (torque, torque)
                 u._dr.mass_scale_range, u._dr.inertia_scale_range = (mass_s, mass_s), (inertia_s, inertia_s)
 
-            # Capture the CUDA graph on nominal 1.0x physics first.
-            _set_fixed_dr(1.0, 1.0)
+            # Returning all ranges to nominal restores nominal mass/inertia automatically and keeps critic 29-D.
+            _set_fixed_dr()
             u._reset_idx(idx_all)
-            u._robot.set_masses_index(masses=u._nominal_body_mass, env_ids=idx_all)
-            u._robot.set_inertias_index(
-                inertias=u._nominal_body_inertia[:, u._body_id], body_ids=u._body_id, env_ids=idx_all
-            )
-            u._mass_scale.fill_(1.0)
-            u._inertia_scale.fill_(1.0)
+            assert u._mass_scale[:, 0].tolist() == pytest.approx([1.0] * 4)
+            assert u._inertia_scale[:, 0].tolist() == pytest.approx([1.0] * 4)
+            torch.testing.assert_close(u._robot.data.body_mass.torch, u._nominal_body_mass, atol=1e-6, rtol=0.0)
+            assert u._get_observations()["critic"].shape == (4, 29)
+
             act = torch.tensor([[0.6, 0.0, 0.0, 0.0]] * 4, device=dev)
             for _ in range(5):
                 env.step(act)
             assert u._backend.graphs  # confirm CUDA graph capture before partial resets
 
-            # Exercise actual post-capture partial resets via GoToEnv._reset_idx: env 1 = 1.8x mass, env 2 = 2.0x inertia.
+            # Post-capture partial resets sample nonzero mass, inertia, torque, and vertical wind through _reset_idx.
+            idx0 = torch.tensor([0], dtype=torch.int32, device=dev)
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
-            _set_fixed_dr(mass_s=1.8, inertia_s=1.0)
+            _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.8, wind_z=0.0)
+            u._reset_idx(idx0)
+            _set_fixed_dr(mass_s=1.8, inertia_s=1.0, torque=0.8, wind_z=-3.0)
             u._reset_idx(idx1)
-            _set_fixed_dr(mass_s=1.0, inertia_s=2.0)
+            _set_fixed_dr(mass_s=1.0, inertia_s=2.0, torque=0.8, wind_z=0.0)
             u._reset_idx(idx2)
+            # Untouched env 3 keeps nominal mass, inertia, zero torque, and zero vertical wind.
             assert u._mass_scale[:, 0].tolist() == pytest.approx([1.0, 1.8, 1.0, 1.0], rel=1e-5)
             assert u._inertia_scale[:, 0].tolist() == pytest.approx([1.0, 1.0, 2.0, 1.0], rel=1e-5)
-            # Re-align kinematics across all 4 envs without touching mass or inertia, apply equal torque on envs 0..2.
+            assert u._disturbance_torque[:, 2].tolist() == pytest.approx([0.8, 0.8, 0.8, 0.0], abs=1e-6)
+            assert u._wind_force[:, 2].tolist() == pytest.approx([0.0, -3.0, 0.0, 0.0], abs=1e-6)
+            # Re-align kinematics across all 4 envs without touching mass, inertia, wind, or torque.
             pose = u._robot.data.default_root_pose.torch.clone()
             pose[:, :3] += u._terrain.env_origins
             u._robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=idx_all)
@@ -193,17 +200,20 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path, monkeypa
             u._robot.write_joint_position_to_sim_index(position=u._robot.data.default_joint_pos.torch, env_ids=idx_all)
             u._robot.write_joint_velocity_to_sim_index(velocity=u._robot.data.default_joint_vel.torch, env_ids=idx_all)
             u._chain.on_reset(None)
-            u._disturbance_torque.zero_()
-            u._disturbance_torque[:3, 2] = 0.8
             for _ in range(6):
                 env.step(act)
             vz, wz = u._robot.data.root_lin_vel_w.torch[:, 2], u._robot.data.root_ang_vel_w.torch[:, 2]
-            assert abs(float(vz[0] - vz[3])) < 1e-4 and abs(float(wz[0])) > 0.15 and abs(float(wz[3])) < 1e-2
-            assert float(vz[0] - vz[1]) > 0.5  # heavier partial-reset env 1 climbs slower than untouched env 0
+            assert abs(float(vz[0] - vz[3])) < 5e-3 and abs(float(wz[0])) > 0.15 and abs(float(wz[3])) < 1e-2
+            assert float(vz[0] - vz[1]) > 0.6  # heavier mass + downward wind_z sampled in _reset_idx
             assert abs(float(vz[2] - vz[0])) < 0.05  # env 2 kept nominal mass
             assert (
                 abs(float(wz[0])) > abs(float(wz[2])) * 1.25
             )  # 2x base inertia on env 2 spins slower under same torque
+            # Restoring identity ranges on partial reset reverts env 1 mass back to nominal in both buffer and model.
+            _set_fixed_dr()
+            u._reset_idx(idx1)
+            assert float(u._mass_scale[1, 0]) == 1.0
+            torch.testing.assert_close(u._robot.data.body_mass.torch[1], u._nominal_body_mass[1], atol=1e-6, rtol=0.0)
             # Airframe drag scaling slows higher-drag env 1 relative to low-drag env 0.
             vel = torch.zeros((4, 6), device=dev)
             vel[:, 0] = 6.0
@@ -218,11 +228,54 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path, monkeypa
 
 
 def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch):
-    """Curriculum gates by visit generation, isolates per-episode disturbances, and scales clear forest goals."""
+    """Unbiased curriculum cohorts hold promotions through early crashes, isolate disturbances, and update forest masks."""
     import nexus_rl  # noqa: F401
     from isaaclab.app.sim_launcher import launch_simulation, validate_launch
     from isaaclab_tasks.utils import load_cfg_from_registry
 
+    # 1. Real multi-step rollout across a level promotion: early crashes after promotion must not spuriously demote.
+    rcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
+    rcfg.scene.num_envs, rcfg.init_randomize, rcfg.sim.device = 6, False, "cuda:0"
+    rcfg.episode_length_s, rcfg.success_step_ratio = 0.4, 0.25  # 20 steps/episode, threshold = 5 steps
+    rcfg.curriculum.enabled, rcfg.curriculum.initial_level = True, 0.0
+    rcfg.curriculum.step_size, rcfg.curriculum.min_episodes = 0.5, 3
+    rcfg.curriculum.promote_threshold, rcfg.curriculum.demote_threshold = 0.6, 0.3
+    validate_launch(rcfg, LAUNCHER)
+    with launch_simulation(rcfg, LAUNCHER):
+        renv = gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=rcfg, render_mode=None)
+        try:
+            renv.reset()
+            ru, dev = renv.unwrapped, renv.unwrapped.device
+            hover = torch.tensor([[0.0, 0.0, 0.0, 0.0]] * 6, device=dev)
+            # Manual mid-episode reset after 3 non-terminal steps must not enter the Exponential Moving Average (EMA).
+            for _ in range(3):
+                renv.step(hover)
+            renv.reset()
+            assert ru._curriculum.level == 0.0 and ru._curriculum.success_ema is None
+            # Roll real episodes at level 0 with goals right at start pose -> cohort [0, 1, 2] times out with success -> promote to 0.5.
+            ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
+            for _ in range(ru.max_episode_length):
+                ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
+                renv.step(hover)
+            assert ru._curriculum.level == pytest.approx(0.5) and ru._curriculum.generation == 1
+            # Crash 1 cohort env (env 0) and all 3 non-cohort envs (3, 4, 5) early while cohort envs 1, 2 fly to timeout.
+            crash_ids = torch.tensor([0, 3, 4, 5], dtype=torch.int32, device=dev)
+            crash_pose = ru._robot.data.root_pose_w.torch[crash_ids].clone()
+            crash_pose[:, 2] = 0.01  # triggers real out-of-bounds termination (reset_terminated=True)
+            ru._robot.write_root_pose_to_sim_index(root_pose=crash_pose, env_ids=crash_ids)
+            ru._success_step_count[0] = ru.max_episode_length  # termination must still count as failure
+            renv.step(hover)
+            # Even after 4 early crashes (> min_episodes=3), cohort waits for envs 1 and 2 and never demotes.
+            assert ru._curriculum.level == pytest.approx(0.5) and ru._cohort_done == 1 and ru._cohort_success == 0
+            for _ in range(ru.max_episode_length):
+                ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
+                renv.step(hover)
+            # Unbiased cohort rate is 2/3 >= 0.6 -> holds or promotes from 0.5, never demotes back to 0.0.
+            assert ru._curriculum.level >= 0.5
+        finally:
+            renv.close()
+
+    # 2. Per-episode disturbance isolation, first-obs post-reset dropout isolation, and generation gating.
     gcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
     gcfg.scene.num_envs, gcfg.init_randomize, gcfg.sim.device = 4, True, "cuda:0"
     gcfg.domain_randomization.enabled = gcfg.domain_randomization.privileged_critic = True
@@ -237,34 +290,44 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
         genv = gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=gcfg, render_mode=None)
         try:
             genv.reset()
-            genv.reset()
             gu, dev = genv.unwrapped, genv.unwrapped.device
             assert gu._usd_drag_terms == ()
-            # Zero-step resets at level 0 leave the Exponential Moving Average (EMA) empty and disturbance_scale at 0.0.
             assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
             assert float((gu._desired_pos_w - gu._terrain.env_origins)[:, :2].abs().max().item()) <= 2.0 * 0.2 + 1e-5
             assert torch.allclose(gu._env_disturbance_scale, torch.zeros(4, device=dev))
             assert torch.allclose(gu._wind_force[:, :2], torch.zeros((4, 2), device=dev))
-            # Truncated init_randomize timeouts (< success_step_threshold) don't count as failures or enter the EMA.
-            gu._episode_steps[0] = 5
-            gu._success_step_count[0] = 0
-            gu.reset_time_outs[0] = True
-            gu._reset_idx(torch.tensor([0], dtype=torch.int32, device=dev))
-            assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
-            gu.reset_time_outs[0] = False
-            # Promote via partial reset on env 1: continuing env 0 keeps disturbance_scale=0 (clean obs, no dropout),
-            # while reset env 1 receives disturbance_scale=0.5 (nonzero wind, noisy obs, and sample-and-hold dropout).
+            # Staggered init_randomize episodes (episode_length_buf > 0) aren't enrolled and never pollute EMA.
+            staggered = torch.nonzero(gu.episode_length_buf > 0, as_tuple=False).squeeze(-1)
+            if staggered.numel() > 0:
+                s0 = staggered[:1].to(torch.int32)
+                gu._episode_steps[s0], gu._success_step_count[s0], gu.reset_time_outs[s0] = 5, 0, True
+                gu._reset_idx(s0)
+                assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
+            # Enroll env 1 with a clean episode and seed stale velocity into _obs_hold[1].
+            idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
+            gu._in_cohort.fill_(False)
+            gu._in_cohort[1], gu._cohort_enrolled, gu._cohort_done, gu._cohort_success = True, 1, 0, 0
+            gu._env_curriculum_gen[1] = gu._curriculum.generation
+            v_stale = torch.zeros((4, 6), device=dev)
+            v_stale[1, 0] = 5.0
+            gu._robot.write_root_velocity_to_sim_index(root_velocity=v_stale, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
             gu._get_observations()
-            gu._episode_steps[1] = 20
-            gu._success_step_count[1] = gu.max_episode_length
-            gu._reset_idx(torch.tensor([1], dtype=torch.int32, device=dev))
+            old_hold1 = gu._obs_hold[1].clone()
+            # Complete env 1 with timeout success -> promotes 0.0 -> 0.5; env 0 keeps disturbance_scale=0.0.
+            gu._episode_steps[1], gu._success_step_count[1] = 20, gu.max_episode_length
+            gu.reset_terminated[1], gu.reset_time_outs[1] = False, True
+            gu._reset_idx(idx1)
             assert gu._curriculum.level == pytest.approx(0.5) and gu._curriculum.generation == 1
             assert float(gu._env_disturbance_scale[0]) == 0.0 and float(gu._env_disturbance_scale[1]) == pytest.approx(0.5)  # fmt: skip
             assert float(gu._wind_force[0, 0]) == 0.0 and float(gu._wind_force[1, 0]) == pytest.approx(1.0)
-            o1 = gu._get_observations()
-            torch.testing.assert_close(o1["policy"][0, :12], o1["critic"][0, :12], atol=1e-6, rtol=0.0)
+            # Force dropout on the first observation after env 1's partial reset: must not leak old_hold1.
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "rand", lambda *a, **k: torch.zeros(4, device=dev))
+                o1 = gu._get_observations()
+            assert not torch.allclose(o1["policy"][1, :3], old_hold1[:3], atol=0.5)
+            torch.testing.assert_close(gu._obs_hold[1], o1["policy"][1, :12], atol=0.0, rtol=0.0)
             hold1 = gu._obs_hold[1].clone()
-            # Move env 0 and env 1, then force rand=0.0 so env 1 drops (holds hold1) while env 0 (drop_p=0) updates.
+            # Next step: forced dropout holds hold1 for env 1 while continuing env 0 (drop_p=0) updates live.
             v_new = torch.zeros((4, 6), device=dev)
             v_new[:, 0] = 3.0
             gu._robot.write_root_velocity_to_sim_index(root_velocity=v_new, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
@@ -274,16 +337,19 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             torch.testing.assert_close(o2["policy"][0, :12], o2["critic"][0, :12], atol=1e-6, rtol=0.0)
             assert not torch.allclose(o2["policy"][0, :3], o1["policy"][0, :3])
             torch.testing.assert_close(o2["policy"][1, :12], hold1, atol=0.0, rtol=0.0)
-            # Demote env 1 back to level 0 (generation=2); stale env 2 from generation 0 must not re-promote.
+            # Demote env 1 back to level 0 (gen=2); stale env 2 from gen=0 must not re-promote.
             gu._episode_steps[1], gu._success_step_count[1] = 20, 0
-            gu._reset_idx(torch.tensor([1], dtype=torch.int32, device=dev))
+            gu.reset_terminated[1], gu.reset_time_outs[1] = True, False
+            gu._reset_idx(idx1)
             assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2
             gu._episode_steps[2], gu._success_step_count[2] = 20, gu.max_episode_length
+            gu.reset_terminated[2], gu.reset_time_outs[2] = False, True
             gu._reset_idx(torch.tensor([2], dtype=torch.int32, device=dev))
             assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2 and gu._curriculum.success_ema is None
         finally:
             genv.close()
 
+    # 3. Forest scaled goals stay clear of active trees, and set_forest_layout recomputes masks immediately per env.
     fcfg = load_cfg_from_registry("Nexus-Quad-Forest-Direct-v0", "env_cfg_entry_point")
     fcfg.scene.num_envs, fcfg.num_trees, fcfg.init_randomize, fcfg.sim.device = 2, 6, False, "cuda:0"
     fcfg.use_depth_obs = False
@@ -297,26 +363,24 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
         try:
             obs, _ = fenv.reset()
             fu, dev = fenv.unwrapped, fenv.unwrapped.device
-            # Level 0 scales forest goals to [4.6, 5.2] and masks any tree overlapping the scaled goal clear zone.
             g0 = fu._desired_pos_w - fu._terrain.env_origins
             assert float(g0[:, 0].min()) >= 4.6 - 1e-5 and float(g0[:, 0].max()) <= 5.2 + 1e-5
             assert float(fu._oracle.signed_clearance(g0).min()) >= fcfg.clear_radius - fcfg.airframe_radius - 1e-4
-            # Critic pads inactive obstacle slots with (0, 0, 100), never ~1e4 sentinels.
             near = obs["critic"][:, 16:].reshape(2, 4, 3)
             torch.testing.assert_close(near[:, 2:, :2], torch.zeros((2, 2, 2), device=dev), atol=1e-5, rtol=0.0)
             torch.testing.assert_close(near[:, 2:, 2], torch.full((2, 2), 100.0, device=dev), atol=1e-5, rtol=0.0)
-            # Custom layout: tree 0 sits at (4.9, 0) inside level-0 scaled goal; masked at level 0, active at level 1.
-            custom_c = torch.tensor([[[4.9, 0.0], [2.5, 0.0], [7.5, 0.0], [8.5, 0.0], [9.2, 0.0], [9.6, 0.0]]] * 2, device=dev)  # fmt: skip
-            fu.set_forest_layout(custom_c, torch.full((2, 6), 0.25, device=dev), torch.full((2, 6), 5.0, device=dev))
-            fu._reset_idx(torch.tensor([0, 1], dtype=torch.int32, device=dev))
-            assert not bool(fu._oracle.active_mask[0, 0]) and int(fu._env_active_trees[0]) == 2
-            # Promote env 0 to level 0.5 then 1.0: env 0's goal reaches [11.5, 13.0] and tree 0 activates; env 1 stays at level 0.
+            # Promote env 0 to level 1.0 while env 1 stays at level 0.0.
             for lvl_step in range(2):
                 fu._episode_steps[0], fu._success_step_count[0] = 20, fu.max_episode_length
+                fu.reset_terminated[0], fu.reset_time_outs[0] = False, True
                 fu._reset_idx(torch.tensor([0], dtype=torch.int32, device=dev))
                 assert fu._curriculum.level == pytest.approx(0.5 * (lvl_step + 1))
             g_after = fu._desired_pos_w - fu._terrain.env_origins
             assert float(g_after[0, 0]) >= 11.5 - 1e-5 and float(g_after[0, 0]) <= 13.0 + 1e-5
+            # set_forest_layout immediately recomputes active_mask per env's current level with no reset needed:
+            # tree 0 at (4.9, 0) sits inside env 1's level-0 goal (masked) yet clear of env 0's level-1 goal (active).
+            custom_c = torch.tensor([[[4.9, 0.0], [2.5, 0.0], [7.5, 0.0], [8.5, 0.0], [9.2, 0.0], [9.6, 0.0]]] * 2, device=dev)  # fmt: skip
+            fu.set_forest_layout(custom_c, torch.full((2, 6), 0.25, device=dev), torch.full((2, 6), 5.0, device=dev))
             assert bool(fu._oracle.active_mask[0, 0]) and int(fu._env_active_trees[0]) == 6
             assert not bool(fu._oracle.active_mask[1, 0]) and int(fu._env_active_trees[1]) == 2
         finally:

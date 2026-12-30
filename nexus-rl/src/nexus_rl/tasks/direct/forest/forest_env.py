@@ -142,6 +142,7 @@ class ForestAvoidanceEnv(GoToEnv):
         self._full_radii = radii.clone()
         self._full_heights = heights.clone()
         self._env_active_trees = torch.full((n,), cfg.num_trees, dtype=torch.long, device=dev)
+        self._env_forest_level = torch.full((n,), self._curriculum.level, dtype=torch.float64, device=dev)
         self._active_trees = cfg.num_trees
         self._depth_cam: WarpCameraSensor | None = None
         self._depth_torch: torch.Tensor | None = None
@@ -218,12 +219,42 @@ class ForestAvoidanceEnv(GoToEnv):
         if self._depth_cam is not None:
             self._depth_cam.on_reset(env_ids)
 
+    def _compute_active_mask(self, idx: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
+        """Compute per-environment active obstacle masks from each environment's episode difficulty level."""
+        sx = float(self.cfg.scene.robot.init_state.pos[0])
+        lo_x, hi_x = self.cfg.goal_bounds[0]
+        gy_lo, gy_hi = self.cfg.goal_bounds[1]
+        ts0, ts1 = self.cfg.curriculum.target_distance_scale_range
+        od0, od1 = self.cfg.curriculum.obstacle_density_range
+        lvl = levels.to(torch.float64)
+        t_scale = float(ts0) + (float(ts1) - float(ts0)) * lvl
+        c, r = self._full_centers[idx], self._full_radii[idx]
+        gx_lo = (sx + (lo_x - sx) * t_scale).to(c.dtype).unsqueeze(-1)
+        gx_hi = (sx + (hi_x - sx) * t_scale).to(c.dtype).unsqueeze(-1)
+        dx = (gx_lo - c[..., 0]).clamp_min(0.0) + (c[..., 0] - gx_hi).clamp_min(0.0)
+        dy = (gy_lo - c[..., 1]).clamp_min(0.0) + (c[..., 1] - gy_hi).clamp_min(0.0)
+        clear_of_goal = torch.hypot(dx, dy) >= (r + float(self.cfg.clear_radius))
+        dens = float(od0) + (float(od1) - float(od0)) * lvl
+        m = self.cfg.num_trees
+        k_env = torch.where(
+            dens <= 1.0e-9,
+            torch.zeros_like(lvl, dtype=torch.long),
+            torch.ceil(dens * float(m) - 1.0e-9).to(torch.long).clamp(1, m),
+        )
+        rank = torch.cumsum(clear_of_goal.to(torch.long), dim=1)
+        return clear_of_goal & (rank <= k_env.unsqueeze(-1))
+
     def set_forest_layout(self, centers_xy: torch.Tensor, radii: torch.Tensor, heights: torch.Tensor) -> None:
         """Update both :class:`ContactOracle` and Newton cylinder shapes to match a per-environment layout."""
         self._oracle.update(centers_xy, radii, heights)
         self._full_centers.copy_(self._oracle.centers_xy)
         self._full_radii.copy_(self._oracle.radii)
         self._full_heights.copy_(self._oracle.heights)
+        if self._curriculum.enabled and self.cfg.num_trees > 0:
+            all_ids = torch.arange(self.num_envs, dtype=torch.long, device=self.device)
+            mask = self._compute_active_mask(all_ids, self._env_forest_level)
+            self._env_active_trees.copy_(mask.sum(dim=1))
+            self._oracle.set_active_mask(mask)
         self._sync_forest_shapes(None)
 
     def _scaled_goal_x_range(self) -> tuple[float, float]:
@@ -235,19 +266,12 @@ class ForestAvoidanceEnv(GoToEnv):
 
     def _apply_obstacle_curriculum(self, env_ids: torch.Tensor) -> None:
         """Apply the curriculum active obstacle mask to resetting environments while keeping the scaled goal clear."""
-        k = self._curriculum.active_count(self.cfg.num_trees)
-        self._active_trees = k
+        self._active_trees = self._curriculum.active_count(self.cfg.num_trees)
         idx = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
         if idx.numel() == 0 or self.cfg.num_trees == 0:
             return
-        gx_lo, gx_hi = self._scaled_goal_x_range()
-        gy_lo, gy_hi = self.cfg.goal_bounds[1]
-        c, r = self._full_centers[idx], self._full_radii[idx]
-        dx = (gx_lo - c[..., 0]).clamp_min(0.0) + (c[..., 0] - gx_hi).clamp_min(0.0)
-        dy = (gy_lo - c[..., 1]).clamp_min(0.0) + (c[..., 1] - gy_hi).clamp_min(0.0)
-        clear_of_goal = torch.hypot(dx, dy) >= (r + float(self.cfg.clear_radius))
-        rank = torch.cumsum(clear_of_goal.to(torch.long), dim=1)
-        new_mask = clear_of_goal & (rank <= k)
+        self._env_forest_level[idx] = self._curriculum.level
+        new_mask = self._compute_active_mask(idx, self._env_forest_level[idx])
         mask = self._oracle.active_mask.clone()
         changed = (new_mask != mask[idx]).any(dim=1)
         if not bool(changed.any()):

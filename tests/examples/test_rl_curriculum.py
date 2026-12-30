@@ -70,17 +70,21 @@ def test_curriculum_manager_promotes_resets_ema_and_weights_by_episodes() -> Non
         mgr.update(1.0, 10)
     assert mgr.level == pytest.approx(1.0) and mgr.active_count(10) == 10
     assert CurriculumManager(CurriculumCfg(enabled=True, obstacle_density_range=(0.0, 1.0))).active_count(10) == 0
-    # Default step_size=0.1 snaps cleanly to 0.0 and 1.0 with no float drift and tracks level generation.
+    # Default step_size=0.1 avoids intermediate and boundary float drift in level and active_count.
     snap = CurriculumManager(
         CurriculumCfg(enabled=True, step_size=0.1, min_episodes=1, obstacle_density_range=(0.0, 1.0))
     )
-    for _ in range(3):
+    for k in range(1, 4):
         assert snap.update(1.0, 1) is True
-    for _ in range(3):
+        assert snap.level == pytest.approx(0.1 * k, abs=1e-12) and snap.active_count(10) == k
+    assert snap.update(6 / 20, 20) is True  # exact float64 6/20 == 0.3 hits inclusive demote_threshold
+    assert snap.level == pytest.approx(0.2, abs=1e-12) and snap.active_count(10) == 2
+    for _ in range(2):
         assert snap.update(0.0, 1) is True
     assert snap.level == 0.0 and snap.generation == 6 and snap.active_count(10) == 0
-    for _ in range(10):
+    for k in range(1, 11):
         assert snap.update(1.0, 1) is True
+        assert snap.active_count(10) == k
     assert snap.level == 1.0 and snap.generation == 16
     assert snap.update(1.0, 1) is False and snap.generation == 16 and snap.success_ema == pytest.approx(1.0)
 
