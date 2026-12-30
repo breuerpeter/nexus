@@ -217,6 +217,32 @@ class LidarScan:
     """Optional rigid sensor-to-body Forward Right Down (FRD) rotation ``(x, y, z, w)``."""
     clear_mask: np.ndarray | None = None
     """Optional ``(H, W)`` boolean mask marking confirmed far-miss beams (distinct from below-min returns)."""
+    ranges2_m: np.ndarray | None = None
+    """Optional second-return ranges, ``(H, W)`` float32 in meters; ``0.0`` marks no second return."""
+    intensities2: np.ndarray | None = None
+    """Optional second-return reflectivity or intensity grid, ``(H, W)`` float32 or uint16."""
+    signals2: np.ndarray | None = None
+    """Optional second-return signal photon count grid, ``(H, W)`` float32 or uint16."""
+    ambient: np.ndarray | None = None
+    """Optional near-infrared ambient grid, ``(H, W)`` float32 or uint16."""
+
+    def __post_init__(self) -> None:
+        extras = (
+            ("ranges2_m", self.ranges2_m),
+            ("intensities2", self.intensities2),
+            ("signals2", self.signals2),
+            ("ambient", self.ambient),
+        )
+        if not any(val is not None for _, val in extras):
+            return
+        ranges = np.asarray(self.ranges_m)
+        if ranges.ndim != 2:
+            raise ValueError(
+                f"LidarScan.ranges_m must be 2-D (H, W) when dual-return fields are set, got {ranges.shape}"
+            )
+        for name, val in extras:
+            if val is not None and (shape := np.asarray(val).shape) != ranges.shape:
+                raise ValueError(f"LidarScan.{name} shape {shape} disagrees with ranges_m shape {ranges.shape}")
 
 
 @dataclass(slots=True)

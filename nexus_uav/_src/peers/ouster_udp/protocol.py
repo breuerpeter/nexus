@@ -1,10 +1,10 @@
 """Pure-Python Ouster OS1 Firmware 3.x User Datagram Protocol (UDP) packet and metadata builders.
 
-Encodes structured :class:`~nexus_uav.LidarScan` grids into ``RNG19_RFL8_SIG16_NIR16`` ``STANDARD``
-lidar packets, converts body Forward Right Down (FRD) :class:`~nexus_uav.ImuSample` readings into
-48-byte ``LEGACY`` Inertial Measurement Unit (IMU) packets in sensor Forward Left Up (FLU) axes,
-and constructs sensor metadata dictionaries compatible with Ouster clients using only the Python
-standard library and NumPy.
+Encodes structured :class:`~nexus_uav.LidarScan` grids into ``RNG19_RFL8_SIG16_NIR16`` or
+dual-return ``RNG19_RFL8_SIG16_NIR16_DUAL`` ``STANDARD`` lidar packets, converts body Forward Right
+Down (FRD) :class:`~nexus_uav.ImuSample` readings into 48-byte ``LEGACY`` Inertial Measurement
+Unit (IMU) packets in sensor Forward Left Up (FLU) axes, and constructs sensor metadata
+dictionaries compatible with Ouster clients using only the Python standard library and NumPy.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ COLUMN_HEADER_BYTES = 12
 """Length in bytes of each measurement block header (``timestamp``, ``measurement_id``, ``status``)."""
 CHANNEL_BLOCK_BYTES = 12
 """Length in bytes of one ``RNG19_RFL8_SIG16_NIR16`` pixel channel entry."""
+CHANNEL_BLOCK_BYTES_DUAL = 16
+"""Length in bytes of one ``RNG19_RFL8_SIG16_NIR16_DUAL`` dual-return pixel channel entry."""
 PACKET_FOOTER_BYTES = 32
 """Length in bytes of the Firmware 3.x ``STANDARD`` packet footer including the 64-bit trailer."""
 IMU_PACKET_BYTES = 48
@@ -37,6 +39,10 @@ STANDARD_GRAVITY = 9.80665
 """Standard gravity in m/s^2 used to express Ouster linear acceleration in g."""
 LIDAR_PROFILE = "RNG19_RFL8_SIG16_NIR16"
 """Ouster single-return lidar UDP packet profile identifier."""
+LIDAR_PROFILE_DUAL = "RNG19_RFL8_SIG16_NIR16_DUAL"
+"""Ouster dual-return lidar UDP packet profile identifier."""
+LIDAR_PROFILES: tuple[str, str] = (LIDAR_PROFILE, LIDAR_PROFILE_DUAL)
+"""Supported Ouster Firmware 3.x lidar UDP packet profile identifiers."""
 IMU_PROFILE = "LEGACY"
 """Ouster legacy 48-byte IMU UDP packet profile identifier."""
 FIRMWARE_REV = "v3.1.0"
@@ -87,17 +93,36 @@ _CHANNEL_DTYPE = np.dtype(
     ]
 )
 assert _CHANNEL_DTYPE.itemsize == CHANNEL_BLOCK_BYTES
+_CHANNEL_DTYPE_DUAL = np.dtype(
+    [
+        ("range_rfl1", "<u4"),
+        ("range_rfl2", "<u4"),
+        ("signal1", "<u2"),
+        ("signal2", "<u2"),
+        ("near_ir", "<u2"),
+        ("reserved", "<u2"),
+    ]
+)
+assert _CHANNEL_DTYPE_DUAL.itemsize == CHANNEL_BLOCK_BYTES_DUAL
 
 
-@functools.lru_cache(maxsize=16)
-def _column_dtype(pixels_per_column: int) -> np.dtype[Any]:
+def validate_lidar_profile(udp_profile_lidar: Any) -> str:
+    """Check and return a supported Ouster Firmware 3.x ``udp_profile_lidar`` string."""
+    if not isinstance(udp_profile_lidar, str) or udp_profile_lidar not in LIDAR_PROFILES:
+        raise ValueError(f"udp_profile_lidar must be one of {LIDAR_PROFILES}, got {udp_profile_lidar!r}")
+    return udp_profile_lidar
+
+
+@functools.lru_cache(maxsize=32)
+def _column_dtype(pixels_per_column: int, udp_profile_lidar: str = LIDAR_PROFILE) -> np.dtype[Any]:
     """Return the packed little-endian NumPy dtype for one column block of ``pixels_per_column`` channels."""
+    ch_dtype = _CHANNEL_DTYPE_DUAL if udp_profile_lidar == LIDAR_PROFILE_DUAL else _CHANNEL_DTYPE
     return np.dtype(
         [
             ("timestamp", "<u8"),
             ("measurement_id", "<u2"),
             ("status", "<u2"),
-            ("channels", _CHANNEL_DTYPE, (pixels_per_column,)),
+            ("channels", ch_dtype, (pixels_per_column,)),
         ]
     )
 
@@ -116,13 +141,20 @@ def parse_prod_sn(prod_sn: str) -> int:
     return value
 
 
-def lidar_packet_size(pixels_per_column: int, columns_per_packet: int = COLUMNS_PER_PACKET) -> int:
-    """Return the exact byte size of one ``RNG19_RFL8_SIG16_NIR16`` ``STANDARD`` lidar UDP packet."""
+def lidar_packet_size(
+    pixels_per_column: int,
+    columns_per_packet: int = COLUMNS_PER_PACKET,
+    *,
+    udp_profile_lidar: str = LIDAR_PROFILE,
+) -> int:
+    """Return the exact byte size of one Firmware 3.x ``STANDARD`` lidar UDP packet for ``udp_profile_lidar``."""
+    profile = validate_lidar_profile(udp_profile_lidar)
     if pixels_per_column < 1 or columns_per_packet < 1:
         raise ValueError(
             f"pixels_per_column and columns_per_packet must be positive, got {pixels_per_column}, {columns_per_packet}"
         )
-    col_size = COLUMN_HEADER_BYTES + pixels_per_column * CHANNEL_BLOCK_BYTES
+    ch_bytes = CHANNEL_BLOCK_BYTES_DUAL if profile == LIDAR_PROFILE_DUAL else CHANNEL_BLOCK_BYTES
+    col_size = COLUMN_HEADER_BYTES + pixels_per_column * ch_bytes
     return PACKET_HEADER_BYTES + columns_per_packet * col_size + PACKET_FOOTER_BYTES
 
 
@@ -150,6 +182,7 @@ def build_sensor_metadata(
     initialization_id: int = 1,
     columns_per_packet: int = COLUMNS_PER_PACKET,
     firmware_rev: str = FIRMWARE_REV,
+    udp_profile_lidar: str = LIDAR_PROFILE,
 ) -> dict[str, Any]:
     """Build a Firmware 3.x Ouster metadata dictionary with all seven top-level sections.
 
@@ -176,6 +209,8 @@ def build_sensor_metadata(
         initialization_id: Current 24-bit initialization identifier incremented on reinitialize.
         columns_per_packet: Measurement columns per UDP packet (default 16).
         firmware_rev: Firmware version tag (default ``v3.1.0``).
+        udp_profile_lidar: Lidar UDP profile name (``RNG19_RFL8_SIG16_NIR16`` or
+            ``RNG19_RFL8_SIG16_NIR16_DUAL``).
 
     Returns:
         A JSON-serializable metadata dictionary with all seven top-level sections.
@@ -214,6 +249,7 @@ def build_sensor_metadata(
             raise ValueError("imu_to_sensor_transform must contain 16 finite floats")
 
     init_id = int(initialization_id) & 0xFFFFFF
+    profile = validate_lidar_profile(udp_profile_lidar)
     lidar_mode = _lidar_mode_str(w, safe_fps)
     return {
         "sensor_info": {
@@ -229,7 +265,7 @@ def build_sensor_metadata(
             "build_date": "2024-01-01T00:00:00Z",
             "status": "RUNNING",
             "initialization_id": init_id,
-            "udp_profile_lidar": LIDAR_PROFILE,
+            "udp_profile_lidar": profile,
             "udp_profile_imu": IMU_PROFILE,
         },
         "calibration_status": {
@@ -240,7 +276,7 @@ def build_sensor_metadata(
             "udp_port_lidar": int(udp_port_lidar),
             "udp_port_imu": int(udp_port_imu),
             "lidar_mode": lidar_mode,
-            "udp_profile_lidar": LIDAR_PROFILE,
+            "udp_profile_lidar": profile,
             "udp_profile_imu": IMU_PROFILE,
             "columns_per_packet": cpp,
             "timestamp_mode": "TIME_FROM_INTERNAL_OSC",
@@ -253,7 +289,7 @@ def build_sensor_metadata(
             "columns_per_packet": cpp,
             "pixel_shift_by_row": [0] * h,
             "column_window": [0, w - 1],
-            "udp_profile_lidar": LIDAR_PROFILE,
+            "udp_profile_lidar": profile,
             "udp_profile_imu": IMU_PROFILE,
             "fps": safe_fps,
         },
@@ -335,10 +371,21 @@ def normalize_scan_to_cw(
             raise ValueError(f"LidarScan.intensity shape {intensity.shape} disagrees with {(h, w)}")
 
     near_ir: np.ndarray | None = None
-    if scan.near_ir is not None:
+    if scan.near_ir is not None and scan.ambient is not None:
+        nir_arr, amb_arr = np.asarray(scan.near_ir), np.asarray(scan.ambient)
+        if nir_arr.shape != (h, w) or amb_arr.shape != (h, w):
+            raise ValueError(f"LidarScan ambient/near_ir shape disagrees with {(h, w)}")
+        if not np.array_equal(nir_arr, amb_arr, equal_nan=True):
+            raise ValueError("LidarScan specifies both near_ir and ambient with differing values")
+        near_ir = nir_arr
+    elif scan.near_ir is not None:
         near_ir = np.asarray(scan.near_ir)
         if near_ir.shape != (h, w):
             raise ValueError(f"LidarScan.near_ir shape {near_ir.shape} disagrees with {(h, w)}")
+    elif scan.ambient is not None:
+        near_ir = np.asarray(scan.ambient)
+        if near_ir.shape != (h, w):
+            raise ValueError(f"LidarScan.ambient shape {near_ir.shape} disagrees with {(h, w)}")
 
     # Check that all column azimuths match a uniform 360-degree clockwise or counter-clockwise grid.
     step_deg = ((float(az[1]) - float(az[0]) + 180.0) % 360.0) - 180.0 if w >= 2 else -360.0
@@ -373,6 +420,31 @@ def normalize_scan_to_cw(
     return ranges, col_ts, intensity, near_ir, beam_alt, beam_az
 
 
+def _encode_return(
+    ranges_cw: np.ndarray,
+    intensity_cw: np.ndarray | None,
+    signals_cw: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Encode one return grid into ``(range_mm: uint32, reflectivity: uint8, signal: uint16)``."""
+    finite_pos = np.isfinite(ranges_cw) & (ranges_cw > 0.0)
+    mm_float = np.where(finite_pos, ranges_cw.astype(np.float64) * 1000.0, 0.0)
+    range_mm = np.clip(np.rint(mm_float), 0.0, float(MAX_RANGE_MM)).astype(np.uint32) & np.uint32(MAX_RANGE_MM)
+    has_hit = range_mm > 0
+    if intensity_cw is None:
+        reflectivity = np.where(has_hit, np.uint8(128), np.uint8(0))
+        default_sig = np.where(has_hit, np.uint16(1000), np.uint16(0))
+    else:
+        vals = np.where(has_hit & np.isfinite(intensity_cw), np.maximum(intensity_cw.astype(np.float64), 0.0), 0.0)
+        reflectivity = np.clip(np.rint(vals), 0.0, 255.0).astype(np.uint8)
+        default_sig = np.clip(np.rint(vals), 0.0, 65535.0).astype(np.uint16)
+    if signals_cw is None:
+        signal = default_sig
+    else:
+        svals = np.where(has_hit & np.isfinite(signals_cw), np.maximum(signals_cw.astype(np.float64), 0.0), 0.0)
+        signal = np.clip(np.rint(svals), 0.0, 65535.0).astype(np.uint16)
+    return range_mm, reflectivity, signal
+
+
 def _pack_normalized_lidar_packets(
     ranges_cw: np.ndarray,
     col_ts_cw: np.ndarray,
@@ -383,37 +455,39 @@ def _pack_normalized_lidar_packets(
     init_id: int,
     prod_sn: int,
     columns_per_packet: int = COLUMNS_PER_PACKET,
+    udp_profile_lidar: str = LIDAR_PROFILE,
+    ranges2_cw: np.ndarray | None = None,
+    intensities2_cw: np.ndarray | None = None,
+    signals2_cw: np.ndarray | None = None,
 ) -> list[bytes]:
     """Pack already-checked clockwise scan arrays into Firmware 3.x UDP packet payloads."""
+    profile = validate_lidar_profile(udp_profile_lidar)
     h, w = ranges_cw.shape
-    finite_pos = np.isfinite(ranges_cw) & (ranges_cw > 0.0)
-    mm_float = np.where(finite_pos, ranges_cw.astype(np.float64) * 1000.0, 0.0)
-    range_mm = np.clip(np.rint(mm_float), 0.0, float(MAX_RANGE_MM)).astype(np.uint32) & np.uint32(MAX_RANGE_MM)
-    has_hit = range_mm > 0
-
-    if intensity_cw is None:
-        reflectivity = np.where(has_hit, np.uint8(128), np.uint8(0))
-        signal = np.where(has_hit, np.uint16(1000), np.uint16(0))
-    else:
-        vals = np.where(has_hit & np.isfinite(intensity_cw), np.maximum(intensity_cw.astype(np.float64), 0.0), 0.0)
-        reflectivity = np.clip(np.rint(vals), 0.0, 255.0).astype(np.uint8)
-        signal = np.clip(np.rint(vals), 0.0, 65535.0).astype(np.uint16)
-
+    range_mm, reflectivity, signal = _encode_return(ranges_cw, intensity_cw)
     if near_ir_cw is None:
         near_ir = np.zeros((h, w), dtype=np.uint16)
     else:
         nir_vals = np.where(np.isfinite(near_ir_cw), np.maximum(near_ir_cw.astype(np.float64), 0.0), 0.0)
         near_ir = np.clip(np.rint(nir_vals), 0.0, 65535.0).astype(np.uint16)
 
-    cols = np.zeros(w, dtype=_column_dtype(h))
+    cols = np.zeros(w, dtype=_column_dtype(h, profile))
     cols["timestamp"] = np.maximum(col_ts_cw, 0).astype(np.uint64)
     cols["measurement_id"] = np.arange(w, dtype=np.uint16)
     cols["status"] = np.uint16(0x0001)
     ch = cols["channels"]
-    ch["range_mm"] = range_mm.T
-    ch["reflectivity"] = reflectivity.T
-    ch["signal"] = signal.T
-    ch["near_ir"] = near_ir.T
+    if profile == LIDAR_PROFILE_DUAL:
+        ch["range_rfl1"] = (range_mm | (reflectivity.astype(np.uint32) << np.uint32(24))).T
+        if ranges2_cw is not None:
+            r2_mm, rfl2, sig2 = _encode_return(ranges2_cw, intensities2_cw, signals2_cw)
+            ch["range_rfl2"] = (r2_mm | (rfl2.astype(np.uint32) << np.uint32(24))).T
+            ch["signal2"] = sig2.T
+        ch["signal1"] = signal.T
+        ch["near_ir"] = near_ir.T
+    else:
+        ch["range_mm"] = range_mm.T
+        ch["reflectivity"] = reflectivity.T
+        ch["signal"] = signal.T
+        ch["near_ir"] = near_ir.T
 
     header = bytearray(PACKET_HEADER_BYTES)
     struct.pack_into("<HH", header, 0, 1, int(frame_id) & 0xFFFF)
@@ -428,6 +502,29 @@ def _pack_normalized_lidar_packets(
     return packets
 
 
+def _normalize_dual_cw(
+    scan: LidarScan, h: int, w: int
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Check and orient optional second-return arrays to Ouster's clockwise column order."""
+    az = np.asarray(scan.azimuth_deg, dtype=np.float64).reshape(-1)
+    step_deg = ((float(az[1]) - float(az[0]) + 180.0) % 360.0) - 180.0 if w >= 2 else -360.0
+    idx = ((-np.arange(w, dtype=np.int64)) % w) if step_deg > 0.0 else None
+
+    def _orient(arr: np.ndarray | None, label: str, dtype: Any | None = None) -> np.ndarray | None:
+        if arr is None:
+            return None
+        out = np.asarray(arr, dtype=dtype) if dtype is not None else np.asarray(arr)
+        if out.shape != (h, w):
+            raise ValueError(f"LidarScan.{label} shape {out.shape} disagrees with {(h, w)}")
+        return out[:, idx] if idx is not None else out
+
+    return (
+        _orient(scan.ranges2_m, "ranges2_m", np.float32),
+        _orient(scan.intensities2, "intensities2"),
+        _orient(scan.signals2, "signals2"),
+    )
+
+
 def pack_lidar_packets(
     scan: LidarScan,
     *,
@@ -435,8 +532,9 @@ def pack_lidar_packets(
     init_id: int,
     prod_sn: int,
     columns_per_packet: int = COLUMNS_PER_PACKET,
+    udp_profile_lidar: str = LIDAR_PROFILE,
 ) -> list[bytes]:
-    """Pack one :class:`~nexus_uav.LidarScan` into Firmware 3.x ``RNG19_RFL8_SIG16_NIR16`` UDP packets.
+    """Pack one :class:`~nexus_uav.LidarScan` into Firmware 3.x single- or dual-return UDP packets.
 
     Args:
         scan: Structured sensor-frame lidar scan whose width is divisible by ``columns_per_packet``.
@@ -444,16 +542,21 @@ def pack_lidar_packets(
         init_id: 24-bit initialization identifier matching metadata ``sensor_info.initialization_id``.
         prod_sn: 40-bit integer serial number matching metadata ``sensor_info.prod_sn``.
         columns_per_packet: Columns packed per packet (default 16).
+        udp_profile_lidar: Ouster Firmware 3.x profile (``RNG19_RFL8_SIG16_NIR16`` or
+            ``RNG19_RFL8_SIG16_NIR16_DUAL``).
 
     Returns:
         List of ``W // columns_per_packet`` little-endian UDP payload byte strings.
 
     Raises:
-        ValueError: ``scan`` dimensions or shapes are invalid.
+        ValueError: ``scan`` dimensions/shapes or ``udp_profile_lidar`` are invalid.
     """
+    profile = validate_lidar_profile(udp_profile_lidar)
     ranges_cw, col_ts_cw, intensity_cw, near_ir_cw, _alt, _az = normalize_scan_to_cw(
         scan, columns_per_packet=columns_per_packet
     )
+    h, w = ranges_cw.shape
+    r2_cw, i2_cw, s2_cw = _normalize_dual_cw(scan, h, w) if profile == LIDAR_PROFILE_DUAL else (None, None, None)
     return _pack_normalized_lidar_packets(
         ranges_cw,
         col_ts_cw,
@@ -463,6 +566,10 @@ def pack_lidar_packets(
         init_id=init_id,
         prod_sn=prod_sn,
         columns_per_packet=columns_per_packet,
+        udp_profile_lidar=profile,
+        ranges2_cw=r2_cw,
+        intensities2_cw=i2_cw,
+        signals2_cw=s2_cw,
     )
 
 
@@ -496,6 +603,7 @@ def pack_imu_packet(
 
 __all__ = [
     "CHANNEL_BLOCK_BYTES",
+    "CHANNEL_BLOCK_BYTES_DUAL",
     "COLUMNS_PER_PACKET",
     "COLUMN_HEADER_BYTES",
     "DEFAULT_PROD_LINE",
@@ -504,6 +612,8 @@ __all__ = [
     "IMU_PACKET_BYTES",
     "IMU_PROFILE",
     "LIDAR_PROFILE",
+    "LIDAR_PROFILES",
+    "LIDAR_PROFILE_DUAL",
     "MAX_RANGE_MM",
     "PACKET_FOOTER_BYTES",
     "PACKET_HEADER_BYTES",
@@ -514,4 +624,5 @@ __all__ = [
     "pack_imu_packet",
     "pack_lidar_packets",
     "parse_prod_sn",
+    "validate_lidar_profile",
 ]
