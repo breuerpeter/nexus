@@ -13,7 +13,6 @@ extra dependencies:
 from __future__ import annotations
 
 import argparse
-import ast
 import importlib.metadata
 import os
 import platform
@@ -22,6 +21,12 @@ import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
+
+_VERSION_VARS = frozenset({"python_version", "python_full_version", "implementation_version"})
+_MARKER_TOKEN_RE = re.compile(
+    r"\s*(?:(\()|(\))|(===|==|!=|<=|>=|~=|<|>)|('[^']*'|\"[^\"]*\")|(not\s+in|in|and|or)\b|([A-Za-z_][A-Za-z0-9_]*))"
+)
+_PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*==\s*([^\s;]+)$")
 
 _STACK_PACKAGES: tuple[tuple[str, str], ...] = (
     ("isaaclab", "rl"),
@@ -63,52 +68,128 @@ def _marker_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _pad_ver(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+
+
+def _compare_marker(left: str, left_ver: bool, op: str, right: str, right_ver: bool) -> bool:
+    if op == "in":
+        return left in right
+    if op == "not in":
+        return left not in right
+    if op == "===":
+        return left == right
+    if op == "~=":
+        rv = _ver_key(right)
+        if len(rv) < 2:
+            raise ValueError(f"invalid ~= version: {right!r}")
+        la, ra = _pad_ver(_ver_key(left), rv)
+        return la >= ra and la[: len(rv) - 1] == rv[:-1]
+    if op in {"==", "!="}:
+        if left_ver or right_ver:
+            if right.endswith(".*"):
+                prefix = _ver_key(right[:-2])
+                la, _ = _pad_ver(_ver_key(left), prefix)
+                matched = la[: len(prefix)] == prefix
+            elif left.endswith(".*"):
+                prefix = _ver_key(left[:-2])
+                ra, _ = _pad_ver(_ver_key(right), prefix)
+                matched = ra[: len(prefix)] == prefix
+            else:
+                la, ra = _pad_ver(_ver_key(left), _ver_key(right))
+                matched = la == ra
+            return matched if op == "==" else not matched
+        return (left == right) if op == "==" else (left != right)
+    la, ra = _pad_ver(_ver_key(left), _ver_key(right))
+    if op == "<":
+        return la < ra
+    if op == "<=":
+        return la <= ra
+    if op == ">":
+        return la > ra
+    if op == ">=":
+        return la >= ra
+    raise ValueError(f"unsupported marker operator: {op!r}")
+
+
 def eval_marker(expr: str, env: Mapping[str, str] | None = None) -> bool:
-    """Check an environment marker string using standard-library syntax-tree parsing."""
+    """Check an environment marker string using standard version and wildcard rules."""
     values = _marker_env(env)
-    tree = ast.parse(expr.strip(), mode="eval")
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    src = expr.strip()
+    while pos < len(src):
+        m = _MARKER_TOKEN_RE.match(src, pos)
+        if not m:
+            raise ValueError(f"unsupported marker expression: {expr!r}")
+        pos = m.end()
+        if m.group(1):
+            tokens.append(("(", "("))
+        elif m.group(2):
+            tokens.append((")", ")"))
+        elif m.group(3):
+            tokens.append(("OP", m.group(3)))
+        elif m.group(4):
+            tokens.append(("STR", m.group(4)[1:-1]))
+        elif m.group(5):
+            kw = " ".join(m.group(5).split())
+            tokens.append(("OP" if kw in {"in", "not in"} else kw.upper(), kw))
+        else:
+            tokens.append(("ID", m.group(6)))
+    idx = 0
 
-    def _eval(node: ast.AST) -> object:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
-        if isinstance(node, ast.BoolOp):
-            if isinstance(node.op, ast.And):
-                return all(bool(_eval(v)) for v in node.values)
-            if isinstance(node.op, ast.Or):
-                return any(bool(_eval(v)) for v in node.values)
-        if isinstance(node, ast.Compare):
-            left = str(_eval(node.left))
-            for op, comp in zip(node.ops, node.comparators, strict=True):
-                right = str(_eval(comp))
-                if isinstance(op, ast.Eq):
-                    ok = left == right
-                elif isinstance(op, ast.NotEq):
-                    ok = left != right
-                elif isinstance(op, ast.In):
-                    ok = left in right
-                elif isinstance(op, ast.NotIn):
-                    ok = left not in right
-                elif isinstance(op, ast.Lt):
-                    ok = _ver_key(left) < _ver_key(right)
-                elif isinstance(op, ast.LtE):
-                    ok = _ver_key(left) <= _ver_key(right)
-                elif isinstance(op, ast.Gt):
-                    ok = _ver_key(left) > _ver_key(right)
-                elif isinstance(op, ast.GtE):
-                    ok = _ver_key(left) >= _ver_key(right)
-                else:
-                    raise ValueError(f"unsupported marker operator: {type(op).__name__}")
-                if not ok:
-                    return False
-                left = right
-            return True
-        if isinstance(node, ast.Name) and node.id in values:
-            return values[node.id]
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        raise ValueError(f"unsupported marker expression: {expr!r}")
+    def _val() -> tuple[str, bool]:
+        nonlocal idx
+        if idx >= len(tokens):
+            raise ValueError(f"unexpected end of marker: {expr!r}")
+        kind, tok = tokens[idx]
+        idx += 1
+        if kind == "STR":
+            return tok, False
+        if kind == "ID" and tok in values:
+            return values[tok], tok in _VERSION_VARS
+        raise ValueError(f"unsupported marker value: {tok!r}")
 
-    return bool(_eval(tree))
+    def _atom() -> bool:
+        nonlocal idx
+        if idx < len(tokens) and tokens[idx][0] == "(":
+            idx += 1
+            res = _or()
+            if idx >= len(tokens) or tokens[idx][0] != ")":
+                raise ValueError(f"unclosed '(' in marker: {expr!r}")
+            idx += 1
+            return res
+        lv, lver = _val()
+        if idx >= len(tokens) or tokens[idx][0] != "OP":
+            raise ValueError(f"expected operator in marker: {expr!r}")
+        op = tokens[idx][1]
+        idx += 1
+        rv, rver = _val()
+        return _compare_marker(lv, lver, op, rv, rver)
+
+    def _and() -> bool:
+        nonlocal idx
+        res = _atom()
+        while idx < len(tokens) and tokens[idx][0] == "AND":
+            idx += 1
+            rhs = _atom()
+            res = res and rhs
+        return res
+
+    def _or() -> bool:
+        nonlocal idx
+        res = _and()
+        while idx < len(tokens) and tokens[idx][0] == "OR":
+            idx += 1
+            rhs = _and()
+            res = res or rhs
+        return res
+
+    result = _or()
+    if idx != len(tokens):
+        raise ValueError(f"trailing tokens in marker: {expr!r}")
+    return result
 
 
 def parse_exported_closure(text: str, env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -116,18 +197,15 @@ def parse_exported_closure(text: str, env: Mapping[str, str] | None = None) -> d
     closure: dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#") or "==" not in line:
+        if not line or line.startswith("#"):
             continue
         spec, sep, marker = line.partition(";")
-        if "==" not in spec:
+        match = _PIN_RE.match(spec.strip())
+        if not match:
             continue
         if sep and not eval_marker(marker, env):
             continue
-        pkg, _, ver = spec.partition("==")
-        name = norm(pkg.split("[", 1)[0].strip())
-        version = ver.split()[0].strip()
-        if name and version:
-            closure[name] = version
+        closure[norm(match.group(1))] = match.group(2)
     return closure
 
 
@@ -263,6 +341,7 @@ def build_adr0001_report(
     cand_exit: int,
     cand_out_text: str,
     cand_err_text: str,
+    rl_exit: int = 0,
 ) -> tuple[str, int]:
     """Build the ADR 0001 Markdown report and return ``(markdown, exit_code)``."""
     updates = [
@@ -275,11 +354,16 @@ def build_adr0001_report(
         "incompatible": "FAILED (incompatible)",
         "error": "FAILED (operational/network error; no compatibility verdict)",
     }[state]
+    rl_line = (
+        f"- Pinned `nexus-rl` dry-run: {len(updates)} package change(s) vs `nexus-rl/uv.lock`."
+        if rl_exit == 0
+        else f"- Pinned `nexus-rl` dry-run: FAILED (exit {rl_exit}; independent candidate solve still ran)."
+    )
 
     lines = [
         "### nexus-rl (`--resolution highest` dry-run) & ADR 0001 candidate stack",
         "",
-        f"- Pinned `nexus-rl` dry-run: {len(updates)} package change(s) vs `nexus-rl/uv.lock`.",
+        rl_line,
         f"- Newest released `isaaclab` candidate: `{latest_isaaclab}`.",
         f"- Joint candidate solve (`isaaclab=={latest_isaaclab}` + non-physics `nexus-uav` ranges + `nexus-rl` extras): {verdict_label}.",
         "",
@@ -294,6 +378,8 @@ def build_adr0001_report(
         excerpt = " ".join(cand_err_text.strip().splitlines()[:4])[:300]
         lines += ["", f"Operational compile error: `{excerpt}`"]
     code = 0 if state == "compatible" else (1 if state == "incompatible" else 2)
+    if code == 0 and rl_exit != 0:
+        code = rl_exit
     return "\n".join(lines) + "\n", code
 
 
@@ -320,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
             "adr0001-report",
             (
                 ("--rl-diff", Path),
+                ("--rl-exit", int),
                 ("--root-lock", Path),
                 ("--rl-lock", Path),
                 ("--latest-isaaclab", str),
@@ -356,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     cand_err = args.cand_err.read_text(encoding="utf-8") if args.cand_err.exists() else ""
     report, code = build_adr0001_report(
         rl_diff_text=args.rl_diff.read_text(encoding="utf-8"),
+        rl_exit=args.rl_exit,
         root_lock=read_lock_versions(args.root_lock),
         rl_lock=read_lock_versions(args.rl_lock),
         latest_isaaclab=args.latest_isaaclab,

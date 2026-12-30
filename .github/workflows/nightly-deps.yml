@@ -189,7 +189,10 @@ jobs:
           CAND_ERR="$RUNNER_TEMP/adr0001-candidate.err"
 
           # 1. Metadata-only solve of pinned `nexus-rl/` without mutating locks or downloading CUDA wheels.
-          uv lock --project nexus-rl --dry-run --resolution highest --upgrade 2>&1 | tee "$RL_DIFF"
+          # Capture failure separately so the independent ADR 0001 candidate solve still reports upgrades.
+          RL_EXIT=0
+          uv lock --project nexus-rl --dry-run --resolution highest --upgrade >"$RL_DIFF" 2>&1 || RL_EXIT=$?
+          cat "$RL_DIFF"
           git diff --exit-code uv.lock nexus-rl/uv.lock
 
           # 2. Independently discover the newest released `isaaclab` alone with `--no-deps` so
@@ -211,6 +214,6 @@ jobs:
           fi
 
           python3 scripts/ci/nightly_deps.py adr0001-report \
-            --rl-diff "$RL_DIFF" --root-lock uv.lock --rl-lock nexus-rl/uv.lock \
+            --rl-diff "$RL_DIFF" --rl-exit "$RL_EXIT" --root-lock uv.lock --rl-lock nexus-rl/uv.lock \
             --latest-isaaclab "$LATEST_ISAACLAB" --cand-exit "$CAND_EXIT" \
             --cand-out "$CAND_OUT" --cand-err "$CAND_ERR"

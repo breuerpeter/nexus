@@ -27,13 +27,27 @@ def test_parse_exported_closure_filters_platform_markers() -> None:
             "nvidia-cudnn-cu13==9.10.2.21 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
             "pywin32==308 ; sys_platform == 'win32'",
             "pyyaml==6.0.3",
+            "cffi==2.0.0 ; python_full_version == '3.12.*'",
+            "attrs==26.1.0 ; python_full_version ~= '3.12.0'",
+            "oldpkg==1.0.0 ; python_full_version ~= '3.11.0'",
+            "urlpkg @ https://example.org/pkg-1.0-py3-none-any.whl?sig=YQ== ; sys_platform == 'linux'",
         ]
     )
-    linux = nightly_deps.parse_exported_closure(exported, {"platform_machine": "x86_64", "sys_platform": "linux"})
-    assert linux == {"numpy": "2.4.6", "nvidia-cudnn-cu13": "9.10.2.21", "pyyaml": "6.0.3"}
+    linux = nightly_deps.parse_exported_closure(
+        exported, {"platform_machine": "x86_64", "sys_platform": "linux", "python_full_version": "3.12.8"}
+    )
+    assert linux == {
+        "attrs": "26.1.0",
+        "cffi": "2.0.0",
+        "numpy": "2.4.6",
+        "nvidia-cudnn-cu13": "9.10.2.21",
+        "pyyaml": "6.0.3",
+    }
 
-    macos = nightly_deps.parse_exported_closure(exported, {"platform_machine": "arm64", "sys_platform": "darwin"})
-    assert macos == {"numpy": "2.4.6", "pyyaml": "6.0.3"}
+    macos = nightly_deps.parse_exported_closure(
+        exported, {"platform_machine": "arm64", "sys_platform": "darwin", "python_full_version": "3.11.9"}
+    )
+    assert macos == {"numpy": "2.4.6", "oldpkg": "1.0.0", "pyyaml": "6.0.3"}
 
 
 def test_diff_distributions_reports_removed_added_and_changed() -> None:
@@ -123,8 +137,12 @@ def test_workflow_shell_handoff_preserves_compile_exit_codes(tmp_path: Path) -> 
     fake_uv = bin_dir / "uv"
     fake_uv.write_text(
         "#!/usr/bin/env bash\n"
-        'if [ "$1" = "lock" ]; then echo "Update rerun-sdk v0.41.0 -> v0.42.0"; exit 0; fi\n'
+        'if [ "$1" = "lock" ]; then echo "Update rerun-sdk v0.41.0 -> v0.42.0"; exit "${FAKE_RL_EXIT:-0}"; fi\n'
         'if [[ "$*" == *"--no-deps"* ]]; then\n'
+        '  out=""; for a in "$@"; do [ "$p" = "--output-file" ] && out="$a"; p="$a"; done\n'
+        '  echo "isaaclab==3.2.0" > "$out"; exit 0\n'
+        "fi\n"
+        'if [ "${FAKE_UV_EXIT}" = "0" ]; then\n'
         '  out=""; for a in "$@"; do [ "$p" = "--output-file" ] && out="$a"; p="$a"; done\n'
         '  echo "isaaclab==3.2.0" > "$out"; exit 0\n'
         "fi\n"
@@ -135,11 +153,19 @@ def test_workflow_shell_handoff_preserves_compile_exit_codes(tmp_path: Path) -> 
     fake_git = bin_dir / "git"
     fake_git.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
-    for code, err_msg, expect_rc, needle in (
-        ("1", "× No solution found when resolving dependencies", 1, "FAILED (incompatible)"),
-        ("2", "error: Failed to fetch: timed out", 2, "operational/network error"),
+    for tag, rl_code, code, err_msg, expect_rc, needles in (
+        ("unsat", "0", "1", "× No solution found when resolving dependencies", 1, ("FAILED (incompatible)",)),
+        ("net", "0", "2", "error: Failed to fetch: timed out", 2, ("operational/network error",)),
+        (
+            "rlfail",
+            "1",
+            "0",
+            "",
+            1,
+            ("FAILED (exit 1; independent candidate solve still ran)", "upgrade available"),
+        ),
     ):
-        run_tmp = tmp_path / f"run-{code}"
+        run_tmp = tmp_path / f"run-{tag}"
         run_tmp.mkdir()
         summary = run_tmp / "summary.md"
         env = {
@@ -147,10 +173,12 @@ def test_workflow_shell_handoff_preserves_compile_exit_codes(tmp_path: Path) -> 
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "RUNNER_TEMP": str(run_tmp),
             "GITHUB_STEP_SUMMARY": str(summary),
+            "FAKE_RL_EXIT": rl_code,
             "FAKE_UV_EXIT": code,
             "FAKE_UV_ERR": err_msg,
         }
         res = subprocess.run(["bash", "-c", script], check=False, cwd=_REPO, env=env, capture_output=True, text=True)
         assert res.returncode == expect_rc, res.stdout + res.stderr
-        assert needle in res.stdout
-        assert needle in summary.read_text(encoding="utf-8")
+        for needle in needles:
+            assert needle in res.stdout
+            assert needle in summary.read_text(encoding="utf-8")
