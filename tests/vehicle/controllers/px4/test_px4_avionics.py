@@ -76,7 +76,9 @@ def _wire_ctrl(controller: ctrl.Px4MavlinkController, *producers, yaw_deg: float
     return clock, types.SimpleNamespace(body_q=bq, body_qd=bqd)
 
 
-def _run_wire(*producers, ticks: int, controller=None, yaw_deg: float = 0.0, kind=None, pre_attach=True, state=None):
+def _run_wire(
+    *producers, ticks: int, controller=None, yaw_deg: float = 0.0, kind=None, pre_attach=True, state=None, raw_out=None
+):
     c = _ctrl() if controller is None else controller
     clock, default_state = _wire_ctrl(c, *producers, yaw_deg=yaw_deg)
     sim_state = default_state if state is None else state
@@ -96,6 +98,8 @@ def _run_wire(*producers, ticks: int, controller=None, yaw_deg: float = 0.0, kin
                     continue
                 if not (data := sock.recv(65536)):
                     return
+                if raw_out is not None:
+                    raw_out.extend(data)
                 for msg in mav.parse_buffer(data) or ():
                     messages.append(msg)
                     if msg.get_type() == "HIL_SENSOR":

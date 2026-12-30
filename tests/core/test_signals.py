@@ -583,3 +583,23 @@ def test_writer_default_takes_precedence_over_reader_default_at_wiring():
     wire([Bound(s, c, "command") for c in (w_host_none, r_host_fallback) for s in c.stages()])
     assert r_host_fallback.sig.read() == "from_reader"
     assert r_host_fallback.sig.buffer.writes == 0
+
+    # List reader item_default: non-list error, narrowed shape, writer default, and ring-order precedence across names.
+    with pytest.raises(ValueError, match="item_default"):
+        Signal("bus", wp.float32, shape=(1,), item_default=[1.0])
+    w_w, f4 = _DefaultWriter(Signal("arr", wp.float32, shape=(4, 8))), np.full((4, 4), 7.0, np.float32)
+    r_n = _DefaultReader(Signal("arr", list[wp.float32], shape=(4, 4), default=[], item_default=f4))
+    w_s = _DefaultWriter(Signal("v", wp.float32, shape=(1,), default=[3.0]))
+    r_l = _DefaultReader(Signal("v", list[wp.float32], shape=(1,), default=[], item_default=[9.0]))
+    w_a, w_b = (
+        _DefaultWriter(Signal("v2", wp.float32, shape=(1,))),
+        _DefaultWriter(Signal("v2", wp.float32, shape=(1,))),
+    )
+    r_a = _DefaultReader(Signal("v2", wp.float32, shape=(1,)))
+    r_b = _DefaultReader(Signal("v2_b", wp.float32, shape=(1,), default=[5.0]))
+    r_m = _DefaultReader(Signal("v2", list[wp.float32], shape=(1,), default=[], item_default=[9.0]))
+    links = [(r_a, "v2", w_a, "v2"), (r_b, "v2_b", w_b, "v2")]
+    wire([Bound(s, c, "command") for c in (w_w, r_n, w_s, r_l, w_a, w_b, r_a, r_b, r_m) for s in c.stages()], links)
+    arr = w_w.sig.buffer.numpy()
+    assert np.all(arr[:, :4] == 7.0) and np.all(arr[:, 4:] == 0.0)
+    assert (float(w_s.sig.read()), float(w_a.sig.read()), float(w_b.sig.read())) == pytest.approx((3.0, 9.0, 5.0))
