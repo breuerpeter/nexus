@@ -9,6 +9,7 @@ component boundaries on the host.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any
@@ -76,8 +77,8 @@ class ImuSample:
 
 @wp.struct
 class MagSample:
-    """A magnetometer's sample, in body Forward Right Down (FRD) axes. The signal ``mag`` carries it, of
-    shape ``(1,)``.
+    """A magnetometer's sample, in the axes of its mount: body Forward Right Down (FRD) on an unturned
+    mount. The signal ``mag`` carries it, of shape ``(1,)``.
     """
 
     time: wp.float64
@@ -120,6 +121,24 @@ class GpsSample:
     """The horizontal speed, m/s."""
     fix_type: wp.int32
     """The fix, as MAVLink's ``GPS_FIX_TYPE`` numbers it: 3 is a 3D fix."""
+    yaw: wp.float32
+    """The moving-baseline heading clockwise from North in NED, radians; ``NaN`` when unavailable."""
+
+
+@wp.struct
+class RangeSample:
+    """A range sensor's sample. The signal ``rangefinder`` carries it, of shape ``(1,)``."""
+
+    time: wp.float64
+    """The sim time of the sample, seconds."""
+    distance: wp.float32
+    """The measured distance, meters."""
+    min_range: wp.float32
+    """The minimum measurable distance, meters."""
+    max_range: wp.float32
+    """The maximum measurable distance, meters."""
+    orientation: wp.int32
+    """The sensor orientation, as MAVLink's ``MAV_SENSOR_ORIENTATION`` numbers it: 25 points downward."""
 
 
 @cache
@@ -181,6 +200,109 @@ class PointCloud:
     """The points, ``(n, 3)``, in the frame the render stage hands them: world axes."""
     scan: LidarScan | None = None
     """Optional structured sensor-frame range grid populated by ray-traced lidar backends."""
+
+
+_OBSTACLE_BINS = 72
+_OBSTACLE_INCREMENT_DEG = 5.0
+_OBSTACLE_MAX_DISTANCE_CM = 65533  # reserve max_distance_cm + 1 <= 65534 for clear sectors and 65535 for unknown
+_MAV_FRAME_BODY_FRD = 12
+
+
+@dataclass(slots=True)
+class ObstacleDistance:
+    """Horizontal 360-degree obstacle distance array for MAVLink ``OBSTACLE_DISTANCE``."""
+
+    time: float
+    """The sim time of the scan, seconds."""
+    distances_cm: np.ndarray
+    """Per-sector obstacle distances, ``(72,)`` ``uint16`` in centimeters."""
+    min_distance_cm: int
+    """Minimum valid obstacle distance, centimeters."""
+    max_distance_cm: int
+    """Maximum valid obstacle distance, centimeters."""
+    increment_deg: float = _OBSTACLE_INCREMENT_DEG
+    """Angular width of each sector, degrees."""
+    angle_offset_deg: float = 0.0
+    """Azimuth of bin 0 relative to forward in ``frame``, degrees."""
+    frame: int = _MAV_FRAME_BODY_FRD
+    """Coordinate frame, as MAVLink's ``MAV_FRAME`` numbers it: 12 is ``MAV_FRAME_BODY_FRD``."""
+
+
+def lidar_scan_to_obstacle_distance(
+    scan: LidarScan,
+    *,
+    time: float | None = None,
+    min_distance_m: float = 0.2,
+    max_distance_m: float = 100.0,
+    z_min_m: float = -1.0,
+    z_max_m: float = 1.0,
+    frame: int = _MAV_FRAME_BODY_FRD,
+) -> ObstacleDistance:
+    """Project a sensor-frame :class:`LidarScan` onto a 72-bin MAVLink ``OBSTACLE_DISTANCE`` array.
+
+    Keeps the closest horizontal return in centimeters within ``[z_min_m, z_max_m]`` and
+    ``[min_distance_m, max_distance_m]`` for each 5-degree sector centered clockwise from forward
+    (``+X``). Ignores beams with ``0.0`` or non-finite ranges. Clear sectors carry
+    ``max_distance_cm + 1``.
+
+    Args:
+        scan: Structured sensor-frame lidar scan in Forward Left Up (FLU) axes.
+        time: Optional timestamp in seconds; defaults to the largest ``col_timestamps_ns`` entry.
+        min_distance_m: Shortest valid horizontal obstacle distance, meters.
+        max_distance_m: Longest valid horizontal obstacle distance, meters.
+        z_min_m: Lower sensor-frame elevation band limit (``+Z`` up), meters.
+        z_max_m: Upper sensor-frame elevation band limit (``+Z`` up), meters.
+        frame: MAVLink ``MAV_FRAME`` identifier; defaults to ``12`` (``MAV_FRAME_BODY_FRD``).
+
+    Returns:
+        An :class:`ObstacleDistance` with 72 ``uint16`` sectors in centimeters.
+
+    Raises:
+        ValueError: Range, elevation band, frame, or scan array shapes are invalid.
+    """
+    if isinstance(frame, bool) or not isinstance(frame, int) or not (0 <= frame <= 255):
+        raise ValueError(f"frame must be an integer in 0..255, got {frame!r}")
+    for label, val in (
+        ("min_distance_m", min_distance_m),
+        ("max_distance_m", max_distance_m),
+        ("z_min_m", z_min_m),
+        ("z_max_m", z_max_m),
+    ):
+        if isinstance(val, bool) or not math.isfinite(float(val)):
+            raise ValueError(f"{label} must be finite, got {val!r}")
+    min_m, max_m, z_lo, z_hi = float(min_distance_m), float(max_distance_m), float(z_min_m), float(z_max_m)
+    if not (0.0 <= min_m < max_m) or z_lo > z_hi:
+        raise ValueError(f"invalid bounds: range=[{min_m}, {max_m}], z=[{z_lo}, {z_hi}]")
+    min_cm, max_cm = round(min_m * 100.0), round(max_m * 100.0)
+    if not (0 <= min_cm < max_cm <= _OBSTACLE_MAX_DISTANCE_CM):
+        raise ValueError(f"centimeter bounds must satisfy 0 <= min < max <= {_OBSTACLE_MAX_DISTANCE_CM}")
+    ranges = np.asarray(scan.ranges_m, dtype=np.float64)
+    el_deg = np.asarray(scan.elevation_deg, dtype=np.float64)
+    az_deg = np.asarray(scan.azimuth_deg, dtype=np.float64)
+    if ranges.ndim != 2 or el_deg.shape != (ranges.shape[0],) or az_deg.shape != (ranges.shape[1],):
+        raise ValueError(f"incompatible scan shapes: ranges={ranges.shape}, el={el_deg.shape}, az={az_deg.shape}")
+    az_offset = None
+    if scan.azimuth_offset_deg is not None:
+        az_offset = np.asarray(scan.azimuth_offset_deg, dtype=np.float64)
+        if az_offset.shape != (ranges.shape[0],):
+            raise ValueError(f"scan.azimuth_offset_deg shape {az_offset.shape} != ({ranges.shape[0]},)")
+    col_ts = np.asarray(scan.col_timestamps_ns, dtype=np.int64)
+    sample_time = float(time) if time is not None else (float(col_ts.max()) * 1e-9 if col_ts.size > 0 else 0.0)
+    distances_cm = np.full(_OBSTACLE_BINS, max_cm + 1, dtype=np.uint16)
+    if ranges.size > 0:
+        el_rad = np.deg2rad(el_deg)[:, None]
+        z, horiz_m = ranges * np.sin(el_rad), ranges * np.cos(el_rad)
+        az_flu = np.broadcast_to(az_deg[None, :], ranges.shape)
+        if az_offset is not None:
+            az_flu = az_flu + az_offset[:, None]
+        valid = np.isfinite(ranges) & (ranges > 0.0) & np.isfinite(el_rad) & np.isfinite(az_flu)
+        valid &= (z >= z_lo) & (z <= z_hi) & (horiz_m >= min_m) & (horiz_m <= max_m)
+        if np.any(valid):
+            cm = np.clip(np.rint(horiz_m[valid] * 100.0).astype(np.int64), min_cm, max_cm).astype(np.uint16)
+            # Sensor FLU azimuth runs counter-clockwise toward +Y left; MAVLink FRD sectors run clockwise.
+            bins = np.floor((((-az_flu[valid]) % 360.0 + 2.5) % 360.0) / 5.0).astype(np.intp) % _OBSTACLE_BINS
+            np.minimum.at(distances_cm, bins, cm)
+    return ObstacleDistance(sample_time, distances_cm, min_cm, max_cm, _OBSTACLE_INCREMENT_DEG, 0.0, frame)
 
 
 # --- Setpoint: the guidance→controller command vocabulary ----------------
