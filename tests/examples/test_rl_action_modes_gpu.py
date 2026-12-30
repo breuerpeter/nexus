@@ -76,7 +76,19 @@ def test_velocity_forward_flight_and_force_torque_roll_on_quad():
         finally:
             env.close()
 
-    # Mismatched action_space for the selected mode fails loudly at construction.
+    # Mismatched action_space for the selected mode fails loudly at construction, and sync_derived updates 6-action spaces.
+    gcfg6 = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
+    gcfg6.action_mode.mode, gcfg6.action_space = "srt", 6
+    gcfg6.domain_randomization.enabled = gcfg6.domain_randomization.privileged_critic = True
+    gcfg6.sync_derived()
+    assert gcfg6.observation_space == 18 and gcfg6.state_space == 25
+    forest_cfg6 = load_cfg_from_registry("Nexus-Quad-Forest-Direct-v0", "env_cfg_entry_point")
+    forest_cfg6.action_mode.mode, forest_cfg6.action_space = "srt", 6
+    forest_cfg6.domain_randomization.enabled = forest_cfg6.domain_randomization.privileged_critic = True
+    forest_cfg6.sync_derived()
+    assert forest_cfg6.observation_space == 18 + forest_cfg6.depth_width * forest_cfg6.depth_height
+    assert forest_cfg6.state_space == 18 + 7 + 3 * forest_cfg6.privileged_nearest_k
+
     bad_cfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
     bad_cfg.init_randomize, bad_cfg.scene.num_envs, bad_cfg.sim.device = False, 1, "cuda:0"
     bad_cfg.action_mode.mode, bad_cfg.action_space = "ctbr", 6

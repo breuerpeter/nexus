@@ -197,7 +197,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         body_q = self._backend.state_0.body_q.numpy()
         base, bodies = int(self._chain.rotor_bases[0, 0]), self._chain.rotor_bodies[0]
         kappa = np.array([rotor.propeller["cd"] for rotor in declared])
-        B, B_inv, _spins = build_allocation(
+        _B, B_inv, _spins = build_allocation(
             body_q[:, :3], body_q[:, 3:7], base, bodies, kappa, thrust_sign=float(cfg.thrust_sign)
         )
         self._B_inv = wp.array(B_inv.astype(np.float32), dtype=float, device=self.device)
@@ -205,12 +205,12 @@ class GoToEnv(QuadcopterNewtonEnv):
             self._action_mode,
             num_envs=self.num_envs,
             num_rotors=self._nr,
-            B=B,
             B_inv=self._B_inv,
+            B_inv_host=B_inv,
             kf=self._kf,
             lines=self._lines,
             kf_host=self._chain.kf,
-            lines_host=self._chain.command_lines,
+            rpm_max_host=self._chain.rpm_max,
             ctbr_params=self._ctbr_params,
             gravity=float(self._gravity_magnitude),
             device=self.device,

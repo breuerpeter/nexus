@@ -197,26 +197,25 @@ def _velocity_to_cmd_batched(
     wrench_to_cmd(wp.vec4(thrust, tau[0], tau[1], tau[2]), B_inv, kf, lines, nr, n, out_cmd)
 
 
-def _max_rotor_thrust(kf: np.ndarray, lines: np.ndarray) -> np.ndarray:
-    """Compute each rotor's steady-state thrust at command ``u = 1.0`` from ``kf`` and ``command_lines``."""
-    a, b, c = lines[:, 0], lines[:, 1], lines[:, 2]
-    rhs = 1.0 + c
-    a_safe = np.where(a > 0.0, a, 1.0)
-    b_safe = np.where(b > 0.0, 2.0 * b, 1.0)
-    quad_w = (np.sqrt(np.maximum(a * a + 4.0 * b * rhs, 0.0)) - a) / b_safe
-    lin_w = np.where(a > 0.0, rhs / a_safe, 0.0)
-    omega = np.where(b > 0.0, quad_w, lin_w)
-    return (kf * np.square(np.maximum(omega, 0.0))).astype(np.float32)
+def _max_rotor_thrust(kf: np.ndarray, rpm_max: np.ndarray) -> np.ndarray:
+    """Compute each rotor's achievable thrust from ``kf`` and ``RotorPropulsion.rpm_max``."""
+    omega_max = rpm_max * (2.0 * math.pi / 60.0)
+    return (kf * np.square(omega_max)).astype(np.float32)
 
 
-def _default_torque_limits(B: np.ndarray, max_thrust: np.ndarray, weight: float) -> tuple[float, float]:
-    """Derive symmetric hover torque authority ``(max_torque_xy, max_torque_z)`` from allocation ``B``."""
-    f_hover = weight / float(len(max_thrust))
-    margin = np.minimum(f_hover, np.maximum(max_thrust - f_hover, 0.0))
-    tx = 0.5 * float(np.sum(np.abs(B[1, :]) * margin))
-    ty = 0.5 * float(np.sum(np.abs(B[2, :]) * margin))
-    tz = 0.5 * float(np.sum(np.abs(B[3, :]) * margin))
-    return max(min(tx, ty), 1e-3), max(tz, 1e-3)
+def _default_torque_limits(B_inv: np.ndarray, max_thrust: np.ndarray, weight: float) -> tuple[float, float]:
+    """Derive symmetric hover torque authority ``(max_torque_xy, max_torque_z)`` from ``B_inv`` and rotor ceilings."""
+    f_hover = B_inv[:, 0] * weight
+    margin = np.maximum(np.minimum(f_hover, max_thrust - f_hover), 0.0)
+
+    def _axis_limit(col: int) -> float:
+        sens = np.abs(B_inv[:, col])
+        active = sens > 1e-12
+        if not np.any(active):
+            return 1e-3
+        return max(0.5 * float(np.min(margin[active] / sens[active])), 1e-3)
+
+    return min(_axis_limit(1), _axis_limit(2)), _axis_limit(3)
 
 
 class ActionAdapter:
@@ -228,12 +227,12 @@ class ActionAdapter:
         *,
         num_envs: int,
         num_rotors: int,
-        B: np.ndarray,
         B_inv: wp.array,
+        B_inv_host: np.ndarray,
         kf: wp.array,
         lines: wp.array,
         kf_host: np.ndarray,
-        lines_host: np.ndarray,
+        rpm_max_host: np.ndarray,
         ctbr_params: CtbrParams,
         gravity: float = 9.81,
         device: str = "cuda:0",
@@ -244,15 +243,29 @@ class ActionAdapter:
         if isinstance(num_rotors, bool) or not isinstance(num_rotors, int) or num_rotors < 1:
             raise ValueError(f"num_rotors must be an integer >= 1, got {num_rotors!r}")
         kf_arr = np.asarray(kf_host, dtype=np.float64)
-        lines_arr = np.asarray(lines_host, dtype=np.float64)
-        B_arr = np.asarray(B, dtype=np.float64)
+        rpm_arr = np.asarray(rpm_max_host, dtype=np.float64)
+        B_inv_arr = np.asarray(B_inv_host, dtype=np.float64)
         if kf_arr.shape != (num_rotors,) or not (np.all(np.isfinite(kf_arr)) and np.all(kf_arr > 0.0)):
             raise ValueError(f"kf_host must have shape ({num_rotors},) with finite positive entries")
-        if lines_arr.shape != (num_rotors, 3) or not np.all(np.isfinite(lines_arr)):
-            raise ValueError(f"lines_host must have shape ({num_rotors}, 3) with finite entries")
-        if B_arr.shape != (4, num_rotors) or not np.all(np.isfinite(B_arr)):
-            raise ValueError(f"B must have shape (4, {num_rotors}) with finite entries")
+        if rpm_arr.shape != (num_rotors,) or not (np.all(np.isfinite(rpm_arr)) and np.all(rpm_arr > 0.0)):
+            raise ValueError(f"rpm_max_host must have shape ({num_rotors},) with finite positive entries")
+        if B_inv_arr.shape != (num_rotors, 4) or not np.all(np.isfinite(B_inv_arr)):
+            raise ValueError(f"B_inv_host must have shape ({num_rotors}, 4) with finite entries")
         self.mode = self._cfg.mode
+        if self.mode != "srt":
+            _check_positive("ctbr_params.weight", float(ctbr_params.weight))
+            _check_positive("ctbr_params.thrust_to_weight", float(ctbr_params.thrust_to_weight))
+        if self.mode in ("ctbr", "velocity"):
+            _check_positive("ctbr_params.rate_gain", float(ctbr_params.rate_gain))
+            _check_positive("ctbr_params.omega_max", float(ctbr_params.omega_max))
+            for axis, val in zip(
+                ("x", "y", "z"),
+                (ctbr_params.inertia[0], ctbr_params.inertia[1], ctbr_params.inertia[2]),
+                strict=True,
+            ):
+                _check_positive(f"ctbr_params.inertia.{axis}", float(val))
+        if self.mode == "velocity" and abs(float(ctbr_params.thrust_sign)) != 1.0:
+            raise ValueError(f"ctbr_params.thrust_sign must be -1.0 or +1.0, got {ctbr_params.thrust_sign!r}")
         self.num_envs = num_envs
         self.num_rotors = num_rotors
         self.action_dim = self.num_rotors if self.mode == "srt" else 4
@@ -261,12 +274,10 @@ class ActionAdapter:
         self._kf = kf
         self._lines = lines
         self._ctbr_params = ctbr_params
-        max_thrust_np = _max_rotor_thrust(kf_arr, lines_arr)
-        if not (np.all(np.isfinite(max_thrust_np)) and np.all(max_thrust_np > 0.0)):
-            raise ValueError("rotor command_lines and kf_host must yield finite positive thrust at u=1.0")
+        max_thrust_np = _max_rotor_thrust(kf_arr, rpm_arr)
         self.max_rotor_thrust_host = max_thrust_np
         self._max_rotor_thrust = wp.array(max_thrust_np, dtype=float, device=device)
-        auto_xy, auto_z = _default_torque_limits(B_arr, max_thrust_np, float(ctbr_params.weight))
+        auto_xy, auto_z = _default_torque_limits(B_inv_arr, max_thrust_np, float(ctbr_params.weight))
         self.max_torque_xy = self._cfg.max_torque_xy if self._cfg.max_torque_xy is not None else auto_xy
         self.max_torque_z = self._cfg.max_torque_z if self._cfg.max_torque_z is not None else auto_z
         self._vel_params = _VelocityParams()
