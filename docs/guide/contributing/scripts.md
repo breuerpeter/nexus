@@ -15,13 +15,16 @@ Every script the repo tracks lives under `scripts/`. None of them ships in the w
 
 ## Assets
 
-[Converting scenes](../convert-scenes.md) covers `spawn_site.py`, `author_scene_origin.py` and `prepare_asset_upload.py`. The scripts below build the assets the catalog ships. Each writes a file that `prepare_asset_upload.py` then hashes for upload, see [Bringing your own assets](../your-own-assets.md).
+[Converting scenes](../convert-scenes.md) covers `spawn_site.py`, `author_scene_origin.py` and `prepare_asset_upload.py`. The scripts below build catalog and local scene assets. Pass any generated `.usdz` file to `prepare_asset_upload.py` to hash it for upload, see [Bringing your own assets](../your-own-assets.md).
 
 | Script | What it does | Run |
 |---|---|---|
 | `scripts/assets/author_quad_vehicle.py` | Builds the Apache-2.0 `quad` generic quadrotor from Universal Scene Description (USD) geometric primitives. | `uv run python scripts/assets/author_quad_vehicle.py assets/local/quad.usdz` |
 | `scripts/assets/author_powerline_scene.py` | Builds the `powerline` scene from Poly Haven assets. | `uv run python scripts/assets/author_powerline_scene.py /tmp/powerline.usdz` |
 | `scripts/assets/author_slalom_scene.py` | Builds the `slalom` scene: three pillars the sampling Model Predictive Control (MPC) example steers around. | `uv run python scripts/assets/author_slalom_scene.py /tmp/slalom.usdz` |
+| `scripts/assets/author_forest_scene.py` | Builds a local seeded thin-branch forest scene with trunks, 2 to 8 cm collision branches, a clear takeoff zone, and a navigable canopy corridor. | `uv run python scripts/assets/author_forest_scene.py --out /tmp/forest.usdz --seed 42` |
+| `scripts/assets/author_terrain_scenes.py` | Builds local sloped landing pad and soft-ground compliant terrain scenes with bound physics material properties. | `uv run python scripts/assets/author_terrain_scenes.py --kind all --out /tmp/terrain_scenes` |
+| `scripts/assets/author_splat_scene.py` | Builds a local seeded 3D Gaussian Splatting scene with a `ParticleField3DGaussianSplat` prim and visual ground. | `uv run python scripts/assets/author_splat_scene.py --out /tmp/splat.usdz --seed 42` |
 | `scripts/assets/convert_urdf.py` | Converts the Astro Max Unified Robot Description Format (URDF) file to the Universal Scene Description (USD) file the RL example spawns. It needs the full Isaac Sim, so it runs inside an Isaac Lab image. | See below. |
 
 To run `convert_urdf.py`, set `URDF` to the input file and `OUT` to the output folder. `USD_NAME` sets the filename and defaults to the input's stem with `.usda`. The public Isaac Lab image needs no login:
