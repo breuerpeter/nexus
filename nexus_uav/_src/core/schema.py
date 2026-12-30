@@ -196,6 +196,8 @@ class LidarScan:
     """Optional maximum valid sensing range in meters."""
     mount_quat_xyzw: tuple[float, float, float, float] | None = None
     """Optional rigid sensor-to-body Forward Right Down (FRD) rotation ``(x, y, z, w)``."""
+    clear_mask: np.ndarray | None = None
+    """Optional ``(H, W)`` boolean mask marking confirmed far-miss beams (distinct from below-min returns)."""
 
 
 @dataclass(slots=True)
@@ -263,6 +265,7 @@ def lidar_scan_to_obstacle_distance(
     z_max_m: float = 1.0,
     frame: int = _MAV_FRAME_BODY_FRD,
     mount_quat_xyzw: tuple[float, float, float, float] | None = None,
+    clear_mask: np.ndarray | None = None,
 ) -> ObstacleDistance:
     """Project a sensor-frame :class:`LidarScan` onto 72 body Forward Right Down (FRD) ``OBSTACLE_DISTANCE`` bins."""
     if isinstance(frame, bool) or frame != _MAV_FRAME_BODY_FRD:
@@ -292,6 +295,10 @@ def lidar_scan_to_obstacle_distance(
     az_off = None if scan.azimuth_offset_deg is None else np.asarray(scan.azimuth_offset_deg, dtype=np.float64)
     if az_off is not None and az_off.shape != (ranges.shape[0],):
         raise ValueError(f"scan.azimuth_offset_deg shape {az_off.shape} != ({ranges.shape[0]},)")
+    raw_cmask = scan.clear_mask if clear_mask is None else clear_mask
+    cmask = None if raw_cmask is None else np.asarray(raw_cmask)
+    if cmask is not None and (cmask.dtype != np.bool_ or cmask.shape != ranges.shape):
+        raise ValueError(f"clear_mask must be bool of shape {ranges.shape}, got {cmask.dtype} {cmask.shape}")
     col_ts = np.asarray(scan.col_timestamps_ns, dtype=np.int64)
     sample_time = float(time) if time is not None else (float(col_ts.max()) * 1e-9 if col_ts.size > 0 else 0.0)
     distances_cm = np.full(_OBSTACLE_BINS, _OBSTACLE_UNKNOWN_CM, dtype=np.uint16)
@@ -310,14 +317,27 @@ def lidar_scan_to_obstacle_distance(
                 u_az = -d_az[:, 2]
                 az_cw = np.rad2deg(np.arctan2(d_az[:, 1], d_az[:, 0])) % 360.0
                 bins = np.floor(((az_cw + 2.5) % 360.0) / 5.0).astype(np.intp) % _OBSTACLE_BINS
-                slope = u_az / h_az
-                z_a, z_b = min_m * slope, max_m * slope
-                in_band = (np.maximum(z_a, z_b) >= z_lo) & (np.minimum(z_a, z_b) <= z_hi)
+                tol = 2e-6 * max(1.0, max_m)
+                s_min = 0.0 if scan.min_range_m is None else max(0.0, float(scan.min_range_m))
+                s_max = max_m if scan.max_range_m is None else float(scan.max_range_m)
+                s_lo, s_hi = (
+                    np.maximum(min_m / h_az, s_min),
+                    np.minimum(max_m / h_az, np.where(r_az > 0.0, r_az, s_max)),
+                )
+                z_a, z_b = s_lo * u_az, s_hi * u_az
+                in_band = (
+                    (s_lo <= s_hi + tol) & (np.maximum(z_a, z_b) >= z_lo - tol) & (np.minimum(z_a, z_b) <= z_hi + tol)
+                )
                 horiz, z_up = r_az * h_az, r_az * u_az
-                clear = in_band & ((r_az == 0.0) | (horiz > max_m))
+                c_az = None if cmask is None else cmask[ok][has_az]
+                far_ok = (r_az > 0.0) & (horiz > max_m + tol)
+                clear = in_band & (far_ok | ((r_az == 0.0) & c_az if c_az is not None else False))
                 if np.any(clear):
                     np.minimum.at(distances_cm, bins[clear], np.uint16(max_cm + 1))
-                keep = (r_az > 0.0) & (z_up >= z_lo) & (z_up <= z_hi) & (horiz >= min_m) & (horiz <= max_m)
+                if c_az is not None and np.any(near_occ := in_band & (r_az == 0.0) & (~c_az)):
+                    distances_cm[bins[near_occ]] = _OBSTACLE_UNKNOWN_CM
+                z_ok = (z_up >= z_lo - tol) & (z_up <= z_hi + tol)
+                keep = (r_az > 0.0) & z_ok & (horiz >= min_m - tol) & (horiz <= max_m + tol)
                 if np.any(keep):
                     cm = np.clip(np.rint(horiz[keep] * 100.0).astype(np.int64), min_cm, max_cm).astype(np.uint16)
                     np.minimum.at(distances_cm, bins[keep], cm)

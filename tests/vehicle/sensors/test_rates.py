@@ -118,8 +118,14 @@ def _sampled(held: list[dict], kind: str, window: int) -> list[int]:
 
 def _fields(tick: dict) -> list[float]:
     """Every field of every sample a tick held, as one flat list of floats, each sample's time first."""
-    records = [_record(sample) for sample in tick.values()]
-    return [float(x) for record in records for name in record.dtype.names for x in np.ravel(record[name])]
+    return [
+        float(x)
+        for kind, sample in tick.items()
+        for record in (_record(sample),)
+        for name in record.dtype.names
+        if not (kind == "gps" and name == "yaw" and int(record["yaw_valid"]) == 0)
+        for x in np.ravel(record[name])
+    ]
 
 
 def test_a_sensor_gives_a_new_sample_only_when_its_declared_rate_makes_one_due(tmp_path):
@@ -204,9 +210,13 @@ def test_a_captured_run_gives_the_same_samples_as_an_eager_run_at_declared_rates
     with wp.ScopedDevice("cuda:0"):
         captured = _held(tmp_path, 250, _rated(DECLARED), fall_from=FALL_FROM, device="cuda")
 
-    assert [_fields(tick) for tick in captured] == [
-        pytest.approx(_fields(tick), rel=1e-4, abs=1e-3, nan_ok=True) for tick in eager
-    ]
+    assert all(
+        int(c["gps"].yaw_valid) == 0 == int(e["gps"].yaw_valid)
+        and math.isnan(float(c["gps"].yaw))
+        and math.isnan(float(e["gps"].yaw))
+        for c, e in zip(captured, eager, strict=True)
+    )
+    assert [_fields(tick) for tick in captured] == [pytest.approx(_fields(tick), rel=1e-4, abs=1e-3) for tick in eager]
 
 
 def test_an_imu_slower_than_the_tick_reads_the_true_specific_force_from_the_first_sample_a_tick_takes(tmp_path):

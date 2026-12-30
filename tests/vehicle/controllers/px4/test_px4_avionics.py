@@ -172,13 +172,22 @@ def test_lidar_scan_projection_mounts_and_validation():
     """Project Forward Left Up (FLU) and rotated mounts onto 72 body Forward Right Down (FRD) bins."""
     proj = sc.lidar_scan_to_obstacle_distance
     empty = _scan(np.zeros((2, 72)), [-5.0, 5.0], np.linspace(0.0, 360.0, 72, endpoint=False), ts_ns=250_000_000)
-    out = proj(empty, min_distance_m=0.2, max_distance_m=50.0)
+    assert np.all(proj(empty, min_distance_m=0.2, max_distance_m=50.0).distances_cm == 65535)
+    out = proj(empty, min_distance_m=0.2, max_distance_m=50.0, clear_mask=np.ones((2, 72), bool))
     assert out.time == pytest.approx(0.25) and out.distances_cm.dtype == np.uint16 and np.all(out.distances_cm == 5001)
     assert (out.min_distance_cm, out.max_distance_cm, out.increment_deg, out.frame) == (20, 5000, 5.0, 12)
     assert np.all(proj(_scan(np.zeros((0, 0)), [], []), max_distance_m=20.0).distances_cm == 65535)
 
-    coarse = proj(_scan(np.zeros((1, 36)), [0.0], np.linspace(0.0, 360.0, 36, endpoint=False)), max_distance_m=50.0)
+    az36 = np.linspace(0.0, 360.0, 36, endpoint=False)
+    coarse = proj(_scan(np.zeros((1, 36)), [0.0], az36, clear_mask=np.ones((1, 36), bool)), max_distance_m=50.0)
     assert np.all(coarse.distances_cm[0::2] == 5001) and np.all(coarse.distances_cm[1::2] == 65535)
+    # Near-occlusion overrides clear, slant-range caps vertical reach, and float32 boundary hits stay valid.
+    occ = proj(_scan(np.zeros((2, 1)), [0.0, 5.0], [0.0], clear_mask=np.array([[False], [True]])), max_distance_m=50.0)
+    s_sl = _scan([[0.0]], [30.0], [0.0], max_range_m=4.0, clear_mask=np.array([[True]]))
+    assert occ.distances_cm[0] == 65535 and proj(s_sl, z_min_m=2.1, z_max_m=2.4).distances_cm[0] == 65535
+    assert proj(_scan([[10.1]], [0.0], [0.0], max_range_m=10.1), max_distance_m=10.1).distances_cm[0] == 1010
+    assert proj(_scan([[0.3]], [0.0], [0.0]), min_distance_m=0.3, max_distance_m=10.0).distances_cm[0] == 30
+    assert proj(_scan([[45.0]], [0.0], [0.0]), max_distance_m=40.0).distances_cm[0] == 4001
 
     r = np.zeros((3, 5), np.float32)
     r[0, 0], r[0, 4], r[0, 1], r[0, 2], r[0, 3] = 4.5, 2.0, 3.0, 6.0, 5.0
@@ -189,7 +198,8 @@ def test_lidar_scan_projection_mounts_and_validation():
     assert np.all(np.delete(obs.distances_cm, [0, 18, 36, 54]) == 65535)
     id_obs = proj(_scan([[3.0]], [0.0], [90.0], max_range_m=40.0), mount_quat_xyzw=(0.0, 0.0, 0.0, 1.0))
     assert id_obs.distances_cm[18] == 300 and id_obs.distances_cm[54] == 65535
-    bad_kw = (("max_distance_m", 700.0), ("z_min_m", 2.0), ("frame", 0), ("frame", 300), ("mount_quat_xyzw", (0,) * 4))
+    bad_kw = [("max_distance_m", 700.0), ("z_min_m", 2.0), ("frame", 0), ("frame", 300), ("mount_quat_xyzw", (0,) * 4)]
+    bad_kw += [("clear_mask", np.ones((1, 72), bool)), ("clear_mask", np.ones((2, 72), int))]
     for key, val in bad_kw:
         with pytest.raises(ValueError):
             proj(empty, **{key: val})
@@ -208,8 +218,10 @@ def test_obstacle_distance_udp_mounted_warp_lidar_and_seq_increment():
             if (pc := self.out.buffer.value) is not None and pc.scan is not None:
                 q = wp.transform_get_rotation(self._mount_xform)
                 q4 = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
-                s = replace(pc.scan, min_range_m=self.min_range, max_range_m=self.max_range, mount_quat_xyzw=q4)
-                self.out.write(sc.PointCloud(pc.time, pc.points, scan=s))
+                m = {"min_range_m": self.min_range, "max_range_m": self.max_range, "mount_quat_xyzw": q4}
+                self.out.write(
+                    sc.PointCloud(pc.time, pc.points, scan=replace(pc.scan, clear_mask=pc.scan.ranges_m == 0.0, **m))
+                )
 
     mb = newton.ModelBuilder()
     for label, pos, quat, mass, (hx, hy, hz) in (
@@ -270,11 +282,18 @@ def test_atomic_failures_missing_lidar_metadata_and_reset():
     c.mav, c.proto = ns, ns
     c._obs_sock, c._obs_mav = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ctrl.mavutil.mavlink.MAVLink(None)
     t0 = sc.SimTime(0, 0)
+    d72 = np.full(72, 65535, np.uint16)
     pc_nomax = sc.PointCloud(0.0, _PTS0, scan=_scan([[3.0]], [0.0], [0.0], mount_quat_xyzw=(1.0, 0.0, 0.0, 0.0)))
     try:
+        od = sc.ObstacleDistance
         steps = [
             (lambda: bad_r.sample_wp(None, t0), r"Px4MavlinkController.*rangefinder\.distance"),
-            (lambda: (bad_r.out.write([(math.nan, 1.0, 0.2, 50.0, 25)]), bad_o.sample_wp(None, t0)), r"distances_cm"),
+            (lambda: bad_r.out.write([(math.nan, 1.0, 0.2, 50.0, 25)]), r"rangefinder\.time"),
+            (lambda: (bad_r.out.write([(math.nan, 0.0, 0.0, 0.0, 0)]), bad_o.sample_wp(None, t0)), r"distances_cm"),
+            (lambda: bad_o.out.write(od(0.0, d72, 20, 4000, frame=0)), r"\.frame"),
+            (lambda: bad_o.out.write(od(0.0, d72, 20, 4000, increment_deg=-5.0)), r"increment_deg"),
+            (lambda: bad_o.out.write(od(0.0, d72, 20, 4000, increment_deg=10.0)), r"increment_deg"),
+            (lambda: bad_o.out.write(od(0.0, d72, 4000, 4000)), r"bounds"),
             (lambda: (bad_o.out.write(None), bad_l.sample_wp(None, t0)), r"lacks mount rotation"),
             (lambda: bad_l.out.write(pc_nomax), r"lacks max range"),
         ]
@@ -282,9 +301,7 @@ def test_atomic_failures_missing_lidar_metadata_and_reset():
             setup()
             with pytest.raises(RunError, match=pat):
                 c.exchange(t0, timeout=0.1)
-        assert (
-            sent == [] and c._range_sent == {} and c._range_pending == [] and c._obs_sent == {} and c._obs_mav.seq == 0
-        )
+        assert not (sent or c._range_sent or c._range_pending or c._obs_sent or c._obs_mav.seq)
         c._range_pending.append((0, 0.0, (0, 20, 5000, 310, 0, 0, 25, 255)))
         c._range_sent[0], c._obs_sent[("obs", 0)] = 3.2, 3.2
         c.on_reset([0])

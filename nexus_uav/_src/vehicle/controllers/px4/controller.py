@@ -208,7 +208,9 @@ def _encode_gps_yaw(yaw_rad: float, *, owner: str = "Px4MavlinkController") -> i
 
 
 def _is_unset_range(s) -> bool:
-    return (float(s.time), float(s.distance), float(s.min_range), float(s.max_range), int(s.orientation)) == (0,) * 5
+    t = float(s.time)
+    rest = (float(s.distance), float(s.min_range), float(s.max_range), int(s.orientation))
+    return rest == (0.0, 0.0, 0.0, 0) and (t == 0.0 or math.isnan(t))
 
 
 def _encode_battery_voltages(
@@ -509,7 +511,7 @@ class Px4MavlinkController(Component):
         return True
 
     def on_reset(self, env_ids: object = None) -> None:
-        """Clear finite-difference truth, battery decimation, and avionics freshness state when env 0 resets."""
+        """Clear finite-difference truth, battery decimation, and pending rangefinder queue when env 0 resets."""
         if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
             self._prev_vel = None
             self._prev_t = None
@@ -610,11 +612,13 @@ class Px4MavlinkController(Component):
         laser = mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER
         items: list[tuple[int, float, tuple[int, ...]]] = []
         for idx, s in enumerate(self.rangefinder.read()):
-            st = float(s.time)
-            if math.isnan(st) or _is_unset_range(s) or st == self._last_range_time(idx):
+            if _is_unset_range(s):
                 continue
+            st = float(s.time)
             if not math.isfinite(st):
                 raise RunError(f"{owner}: non-finite wire value for rangefinder.time")
+            if st == self._last_range_time(idx):
+                continue
             vals = (("min_range", s.min_range), ("max_range", s.max_range), ("distance", s.distance))
             min_cm, max_cm, dist_cm = (
                 _clamp_round_int(float(v), 0, _UINT16_MAX, scale=100.0, field=f"rangefinder.{f}", owner=owner)
@@ -671,17 +675,22 @@ class Px4MavlinkController(Component):
                     dists = [
                         _clamp_round_int(float(d), 0, _UINT16_MAX, field=f"{p}.distances_cm", owner=owner) for d in raw
                     ]
-                inc_f = _clamp_float(obs.increment_deg, 0.0, _FLOAT32_MAX, field=f"{p}.increment_deg", owner=owner)
-                inc_i = _clamp_round_int(obs.increment_deg, 0, _UINT8_MAX, field=f"{p}.increment_deg", owner=owner)
-                min_cm = _clamp_int(obs.min_distance_cm, 0, _UINT16_MAX, field=f"{p}.min_distance_cm", owner=owner)
-                max_cm = _clamp_int(obs.max_distance_cm, 0, _UINT16_MAX, field=f"{p}.max_distance_cm", owner=owner)
+                if isinstance(obs.increment_deg, bool) or not math.isfinite(float(obs.increment_deg)):
+                    raise RunError(f"{owner}: non-finite wire value for {p}.increment_deg")
+                inc_f = float(obs.increment_deg)
+                if not math.isclose(inc_f, 5.0, abs_tol=1e-4):
+                    raise RunError(f"{owner}: {p}.increment_deg must be 5.0 deg, got {obs.increment_deg!r}")
+                lo_cm, hi_cm = obs.min_distance_cm, obs.max_distance_cm
+                if any(isinstance(v, bool) or not isinstance(v, int) for v in (lo_cm, hi_cm)) or not (
+                    0 <= lo_cm < hi_cm <= _UINT16_KNOWN_MAX - 1
+                ):
+                    raise RunError(f"{owner}: invalid {p} bounds [{lo_cm!r}, {hi_cm!r}] cm")
                 off_f = _clamp_float(
                     obs.angle_offset_deg, _FLOAT32_MIN, _FLOAT32_MAX, field=f"{p}.angle_offset_deg", owner=owner
                 )
-                frame = _clamp_int(obs.frame, 0, _UINT8_MAX, field=f"{p}.frame", owner=owner)
-                msg = self._obs_mav.obstacle_distance_encode(
-                    time_usec, 0, dists, inc_i, min_cm, max_cm, inc_f, off_f, frame
-                )
+                if isinstance(obs.frame, bool) or not isinstance(obs.frame, int) or obs.frame != 12:
+                    raise RunError(f"{owner}: {p}.frame must be MAV_FRAME_BODY_FRD (12), got {obs.frame!r}")
+                msg = self._obs_mav.obstacle_distance_encode(time_usec, 0, dists, 5, lo_cm, hi_cm, inc_f, off_f, 12)
                 self._obs_mav.seq = (base_seq + offset) % 256
                 packets.append(msg.pack(self._obs_mav))
                 updated[key] = st
