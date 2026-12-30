@@ -376,7 +376,11 @@ def plan_scope(
         for p in code_paths
     )
     gpu_rl = any(
-        not p.startswith((_RTX_PREFIX, _PX4_CONTROLLER_PREFIX)) and _matches(p, _GPU_RL_PREFIXES, _GPU_RL_EXACT)
+        not p.startswith((_RTX_PREFIX, _PX4_CONTROLLER_PREFIX))
+        and (
+            _matches(p, _GPU_RL_PREFIXES, _GPU_RL_EXACT)
+            or (p.startswith("tests/examples/test_rl_") and _test_path_needs_gpu(p, repo_root, base_ref))
+        )
         for p in code_paths
     )
     gpu_examples = any(

@@ -25,6 +25,7 @@ nexus-rl/
 ├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab==3.1.0
 ├── config/extension.toml                  # Isaac Lab extension metadata
 ├── src/nexus_rl/
+│   ├── curriculum.py                      # pure-Python EMA difficulty curriculum manager
 │   ├── dagger.py                          # pure-PyTorch teacher-student DAgger and export
 │   └── tasks/direct/
 │       ├── goto/                          # GoTo hover task + DomainRandomizationCfg
@@ -146,9 +147,13 @@ uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.p
   `ContactOracle` exact 3D signed clearance and swept-volume collision termination, and batched
   `WarpCameraSensor` depth on `quad`. The `"policy"` view appends normalized depth to 16-D
   kinematics, while `"critic"` supplies nearest trunk offsets and clearances.
-- **`DomainRandomizationCfg`**: randomizes per-episode propulsion scale factors for thrust, drag,
-  and motor torque, plus world-frame wind, observation noise, and command delay on `GoToEnv` and
-  `ForestAvoidanceEnv`, with `privileged_critic=True` exposing true episode parameters.
+- **`DomainRandomizationCfg` and `CurriculumCfg`**: randomizes per-episode thrust, propeller drag,
+  motor torque, body mass, base-body inertia, airframe drag, 3D wind force, disturbance torque,
+  observation and gravity noise, observation dropout, and command delay on `GoToEnv` and
+  `ForestAvoidanceEnv`. Setting `privileged_critic=True` exposes the 7-D base privileged vector, or
+  13-D when mass, inertia, airframe drag, or disturbance torque randomization is active.
+  `CurriculumCfg` scales target distance, disturbance amplitude, and per-environment active obstacle
+  density from an Exponential Moving Average (EMA) of completed episode success at the current level.
 - **Teacher-student `DAgger` distillation**: `nexus_rl.dagger` implements pure PyTorch Dataset
   Aggregation and policy export without Isaac Lab. `scripts/rsl_rl/dagger.py` distills a trained
   `rsl_rl` teacher checkpoint from the same task into `exported/policy.pt` and Open Neural Network
