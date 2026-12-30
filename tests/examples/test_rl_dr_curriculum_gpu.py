@@ -263,10 +263,10 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
     from isaaclab.app.sim_launcher import launch_simulation, validate_launch
     from isaaclab_tasks.utils import load_cfg_from_registry
 
-    # 1. Real multi-step rollout across a level promotion: early crashes after promotion must not spuriously demote.
+    # 1. Real multi-step rollout across a level promotion: success_step_ratio=1.0 is attainable and early crashes don't demote.
     rcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
     rcfg.scene.num_envs, rcfg.init_randomize, rcfg.sim.device = 6, False, "cuda:0"
-    rcfg.episode_length_s, rcfg.success_step_ratio = 0.4, 0.25  # 20 steps/episode, threshold = 5 steps
+    rcfg.episode_length_s, rcfg.success_step_ratio = 0.4, 1.0  # 20 steps configured -> 19 attainable full-horizon steps
     rcfg.curriculum.enabled, rcfg.curriculum.initial_level = True, 0.0
     rcfg.curriculum.step_size, rcfg.curriculum.min_episodes = 0.5, 3
     rcfg.curriculum.promote_threshold, rcfg.curriculum.demote_threshold = 0.6, 0.3
@@ -282,9 +282,9 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 renv.step(hover)
             renv.reset()
             assert ru._curriculum.level == 0.0 and ru._curriculum.success_ema is None
-            # Roll real episodes at level 0 with goals right at start pose -> cohort [0, 1, 2] times out with success -> promote to 0.5.
+            # Roll real episodes at level 0 with goals right at start pose -> cohort [0, 1, 2] attains all 19/19 steps -> promote.
             ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
-            for _ in range(ru.max_episode_length):
+            for _ in range(ru.max_episode_length - 1):
                 ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
                 renv.step(hover)
             assert ru._curriculum.level == pytest.approx(0.5) and ru._curriculum.generation == 1
@@ -296,14 +296,21 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             crash_pose[:, 2] = 0.01  # triggers real out-of-bounds termination (reset_terminated=True)
             ru._robot.write_root_pose_to_sim_index(root_pose=crash_pose, env_ids=crash_ids)
             ru._success_step_count[3] = ru.max_episode_length  # termination must still count as failure
+            ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
             renv.step(hover)
             # Even after 4 early crashes (> min_episodes=3), cohort waits for envs 4 and 5 and never demotes.
             assert ru._curriculum.level == pytest.approx(0.5) and ru._cohort_done == 1 and ru._cohort_success == 0
-            for _ in range(ru.max_episode_length):
+            for _ in range(ru.max_episode_length - 1):
                 ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
                 renv.step(hover)
             # Unbiased cohort rate is 2/3 >= 0.6 -> holds or promotes from 0.5, never demotes back to 0.0.
             assert ru._curriculum.level >= 0.5
+            # Multi-env simultaneous automatic timeout with init_randomize=True never re-staggers episode_length_buf.
+            ru.cfg.init_randomize = True
+            ru._episode_steps[:] = ru.max_episode_length - 1
+            ru.reset_terminated[:], ru.reset_time_outs[:] = False, True
+            ru._reset_idx(torch.arange(6, dtype=torch.int32, device=dev))
+            assert torch.equal(ru.episode_length_buf, torch.zeros(6, dtype=ru.episode_length_buf.dtype, device=dev))
         finally:
             renv.close()
 
@@ -380,8 +387,8 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             gu._in_cohort.fill_(False)
             gu._cohort_members.fill_(False)
-            gu._cohort_seen.fill_(False)
-            gu._in_cohort[1] = gu._cohort_members[1] = gu._cohort_seen[1] = True
+            gu._cohort_completed_counts.zero_()
+            gu._in_cohort[1] = gu._cohort_members[1] = True
             gu._cohort_enrolled, gu._cohort_done, gu._cohort_success = 1, 0, 0
             v_stale = torch.zeros((4, 6), device=dev)
             v_stale[1, 0] = 5.0
@@ -427,7 +434,7 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu._cohort_target = 2
             gu._in_cohort.fill_(False)
             gu._cohort_members.fill_(False)
-            gu._cohort_seen[:] = torch.tensor([True, True, False, False], device=dev)
+            gu._cohort_completed_counts[:] = torch.tensor([1, 1, 0, 0], dtype=torch.long, device=dev)
             gu._cohort_enrolled = gu._cohort_done = gu._cohort_success = 0
             gu._episode_steps[:] = 0
             all4 = torch.arange(4, dtype=torch.int32, device=dev)
@@ -440,10 +447,11 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
         finally:
             genv.close()
 
-    # 4. Forest scaled goals stay clear of active trees, and set_forest_layout recomputes masks immediately per env.
+    # 4. Forest scaled goals stay clear of active trees, depth obs drops masked trunks, and rotation holds.
     fcfg = load_cfg_from_registry("Nexus-Quad-Forest-Direct-v0", "env_cfg_entry_point")
     fcfg.scene.num_envs, fcfg.num_trees, fcfg.init_randomize, fcfg.sim.device = 3, 6, False, "cuda:0"
-    fcfg.use_depth_obs = False
+    fcfg.use_depth_obs = True
+    fcfg.depth_width, fcfg.depth_height = 9, 9
     fcfg.curriculum.enabled, fcfg.curriculum.initial_level = True, 0.0
     fcfg.curriculum.step_size, fcfg.curriculum.min_episodes = 0.5, 1
     fcfg.curriculum.obstacle_density_range = (0.3, 1.0)
@@ -477,18 +485,25 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             fu._reset_idx(torch.tensor([0], dtype=torch.int32, device=dev))
             g_after = fu._desired_pos_w - fu._terrain.env_origins
             assert float(g_after[0, 0]) >= 11.5 - 1e-5 and float(g_after[0, 0]) <= 13.0 + 1e-5
-            # set_forest_layout immediately recomputes active_mask per env's current level with no reset needed:
-            # tree 0 at (4.9, 0) sits inside env 1's level-0 goal (masked) yet clear of env 0's level-1 goal (active).
-            custom_c = torch.tensor([[[4.9, 0.0], [2.5, 0.0], [7.5, 0.0], [8.5, 0.0], [9.2, 0.0], [9.6, 0.0]]] * 3, device=dev)  # fmt: skip
-            fu.set_forest_layout(custom_c, torch.full((3, 6), 0.25, device=dev), torch.full((3, 6), 5.0, device=dev))
+            # set_forest_layout immediately recomputes active_mask per env's current level and refreshes the depth view:
+            # tree 0 at (4.9, 0) sits inside env 1's level-0 goal (masked -> depth 1.0) yet active in env 0 (depth < 0.6).
+            custom_c = torch.tensor([[[4.9, 0.0], [2.5, 4.0], [7.5, 4.0], [8.5, 4.0], [9.2, 4.0], [9.6, 4.0]]] * 3, device=dev)  # fmt: skip
+            fu.set_forest_layout(custom_c, torch.full((3, 6), 0.35, device=dev), torch.full((3, 6), 5.0, device=dev))
             assert bool(fu._oracle.active_mask[0, 0]) and int(fu._env_active_trees[0]) == 6
             assert not bool(fu._oracle.active_mask[1, 0]) and int(fu._env_active_trees[1]) == 2
+            depth_obs = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
+            assert float(depth_obs[0, 4, 4]) < 0.5 and float(depth_obs[1, 4, 4]) > 0.99
+            # Partial reset of env 1 at level 1.0 activates tree 0 via _sync_forest_shapes(upd) and refits depth view.
+            fu._episode_steps[1] = 0
+            fu._reset_idx(torch.tensor([1], dtype=torch.int32, device=dev))
+            depth_after = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
+            assert bool(fu._oracle.active_mask[1, 0]) and float(depth_after[1, 4, 4]) < 0.5
             # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts,
-            # and asynchronous crash across a wrap boundary can't count env 2 twice in one cohort.
+            # manual reset across a wrap keeps env 2 queued, and async crash can't count env 2 twice in one cohort.
             fu._cohort_target = 2
             fu._in_cohort.fill_(False)
             fu._cohort_members.fill_(False)
-            fu._cohort_seen.fill_(False)
+            fu._cohort_completed_counts.zero_()
             fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
             fu._episode_steps[:] = 0
             all3 = torch.arange(3, dtype=torch.int32, device=dev)
@@ -504,10 +519,22 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 fu.reset_terminated[:], fu.reset_time_outs[:] = False, True
                 fu._reset_idx(all3)
             assert counts == [2, 2, 2]
+            # Wrap + manual full reset: after [0, 1] finishes (counts=[1, 1, 0]), [2, 0] enrolls; interrupting keeps [2, 0].
+            fu._in_cohort.fill_(False)
+            fu._cohort_members.fill_(False)
+            fu._cohort_completed_counts[:] = torch.tensor([1, 1, 0], dtype=torch.long, device=dev)
+            fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
+            fu._episode_steps[:] = 0
+            fu._reset_idx(all3)
+            assert fu._in_cohort.tolist() == [True, False, True]
+            fu._episode_steps[:] = 1
+            fu.reset_terminated[:], fu.reset_time_outs[:] = False, False
+            fu._reset_idx(all3)
+            assert fu._in_cohort.tolist() == [True, False, True]
             # Async wrap check: after [0, 1] finishes, env 2 resets alone and crashes twice; must not double-count.
             fu._in_cohort.fill_(False)
             fu._cohort_members.fill_(False)
-            fu._cohort_seen[:] = torch.tensor([True, True, False], device=dev)
+            fu._cohort_completed_counts[:] = torch.tensor([1, 1, 0], dtype=torch.long, device=dev)
             fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
             idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
             fu._episode_steps[2] = 0
