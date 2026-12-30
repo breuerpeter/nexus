@@ -33,9 +33,20 @@ component records itself: the Recorder taps the plant's state and each recorded 
 quantities the signal's type declares. Those are the fields of a struct, or one quantity named after
 a value-typed signal. The active `RecordingSink` receives them in blocks through `write_block`. Each time the Recorder's
 staging buffers drain, every 4096 ticks, `RerunRecordingSink` appends that block of every history to
-the file as columns. A block holds each quantity's series, the base body's pose, the scene's poses,
-and the flown path. The last block goes out at teardown. `RerunRecordingSink` logs the scene's
-meshes once, at construction. A viewer that follows a live run shows each block as it lands.
+the file as columns. A block holds each quantity's series, the base body's pose, non-base dynamic
+shape poses, and the flown path. The last block goes out at
+teardown. `RerunRecordingSink` logs each mesh once at construction and logs trajectory color once
+statically. In single-world recordings, all-base shape batches and leaf all-base color sub-entities
+attach statically to `sim/vehicle/body` so they add zero per-tick pose traffic. When a color-split
+batch mixes base and non-base bodies, group 0 keeps world-frame poses so child color sub-entities on
+other bodies don't inherit the base transform. A viewer that follows a live run shows each block as
+it lands.
+
+With default 4096-row drains at 250 Hz and analytic scalar sensors across about 60 series with zero
+dropped rows, `RerunRecordingSink` targets a steady-state on-disk growth budget of
+`RECORDING_BYTES_PER_SECOND_BOUND`. That bound is `480_000` bytes per second and regression tests
+verify it. It excludes one-time static meshes, live camera or lidar `log_frame` streams, and
+post-close peer ULog appends.
 
 The loop forwards host `Image` and `PointCloud` signals to the sink through `log_frame`, so cameras
 and lidar sensors stay decoupled from any recording backend. For live overlays, a component can use the
@@ -97,7 +108,7 @@ path.
 | `sim/vehicle/controllers/<name>/<row>` | A controller's own rows, such as its `horizon` |
 | `sim/vehicle/trajectory` | The flown path |
 | `sim/guidance/<name>/waypoints/wp_<i>`, `sim/guidance/<name>/reference` | A guidance's mission: its waypoints and its tracked reference |
-| `sim/model/shapes/…` | The scene: each shape's mesh once, posed from the bodies' histories |
+| `sim/model/shapes/…` | Each shape's mesh once. All-base batches and leaf base color groups attach statically to `sim/vehicle/body`. Other dynamic shapes take world poses from body histories |
 | `<peer>/logs` | A peer's own rows, under the name of its folder. PX4's flight log, which the peer appends at teardown: `px4_sitl/logs/vehicle` and the rest of what [ulog-rrd](https://github.com/breuerpeter/ulog-rrd) draws in 3D, its text log at `px4_sitl/logs/log`, and each topic as a series under `px4_sitl/logs/timeseries` |
 | `px4_sitl/comparison/*` | World-frame PX4 comparison series extracted at teardown: `estimate_position`, `setpoint_position`, and `flight_mode` |
 | `real/logs` | Source flight ULog appended by `nexus_uav.px4.replay` beside `px4_sitl/logs` when `log=True` on the replay timeline and vehicle origin |
