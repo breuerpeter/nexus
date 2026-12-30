@@ -10,6 +10,7 @@ component boundaries on the host.
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any
@@ -143,6 +144,31 @@ class RangeSample:
     """The sensor orientation, a MAVLink ``MAV_SENSOR_ORIENTATION`` value (25 is downward)."""
 
 
+@wp.struct
+class EscSample:
+    """Telemetry sample for one Electronic Speed Controller (ESC).
+
+    The signal ``esc`` (or indexed ``esc0``..``esc7``) carries it, of shape ``(1,)`` per ESC.
+    """
+
+    time: wp.float64
+    """The sim time of the sample, seconds."""
+    rpm: wp.float32
+    """Reported motor speed in revolutions per minute (negative for reverse rotation)."""
+    voltage: wp.float32
+    """Measured ESC supply voltage, volts."""
+    current: wp.float32
+    """Measured ESC current draw, amperes."""
+    temperature: wp.float32
+    """Measured ESC temperature, degrees Celsius; ``NaN`` when unavailable or offline."""
+    online: wp.int32
+    """Whether the ESC is online: non-zero is online, 0 is offline."""
+    failure_flags: wp.int32
+    """Bitmask of MAVLink ``ESC_FAILURE_FLAGS`` fault bits (0 is healthy)."""
+    error_count: wp.int32
+    """Cumulative error count reported by the ESC since boot."""
+
+
 @cache
 def joint_struct(nq: int, nqd: int) -> Any:
     """The Warp struct of a joint with ``nq`` coordinates and ``nqd`` velocities, what the plant writes per joint
@@ -268,8 +294,13 @@ def lidar_scan_to_obstacle_distance(
     clear_mask: np.ndarray | None = None,
 ) -> ObstacleDistance:
     """Project a sensor-frame :class:`LidarScan` onto 72 body Forward Right Down (FRD) ``OBSTACLE_DISTANCE`` bins."""
-    if isinstance(frame, bool) or frame != _MAV_FRAME_BODY_FRD:
+    if (
+        isinstance(frame, (bool, np.bool_))
+        or not isinstance(frame, numbers.Integral)
+        or int(frame) != _MAV_FRAME_BODY_FRD
+    ):
         raise ValueError(f"frame must be MAV_FRAME_BODY_FRD ({_MAV_FRAME_BODY_FRD}), got {frame!r}")
+    frame = int(frame)
     raw_min = min_distance_m if min_distance_m is not None else (0.2 if scan.min_range_m is None else scan.min_range_m)
     raw_max = (
         max_distance_m if max_distance_m is not None else (100.0 if scan.max_range_m is None else scan.max_range_m)
@@ -334,9 +365,11 @@ def lidar_scan_to_obstacle_distance(
                 clear = in_band & (far_ok | ((r_az == 0.0) & c_az if c_az is not None else False))
                 if np.any(clear):
                     np.minimum.at(distances_cm, bins[clear], np.uint16(max_cm + 1))
-                if c_az is not None and np.any(near_occ := in_band & (r_az == 0.0) & (~c_az)):
-                    distances_cm[bins[near_occ]] = _OBSTACLE_UNKNOWN_CM
                 z_ok = (z_up >= z_lo - tol) & (z_up <= z_hi + tol)
+                ambig_zero = in_band & (r_az == 0.0) & ((~c_az) if c_az is not None else True)
+                sub_min = (r_az > 0.0) & z_ok & (horiz < min_m - tol)
+                if np.any(suppress := ambig_zero | sub_min):
+                    distances_cm[bins[suppress]] = _OBSTACLE_UNKNOWN_CM
                 keep = (r_az > 0.0) & z_ok & (horiz >= min_m - tol) & (horiz <= max_m + tol)
                 if np.any(keep):
                     cm = np.clip(np.rint(horiz[keep] * 100.0).astype(np.int64), min_cm, max_cm).astype(np.uint16)
