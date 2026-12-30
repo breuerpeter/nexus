@@ -70,6 +70,19 @@ def test_curriculum_manager_promotes_resets_ema_and_weights_by_episodes() -> Non
         mgr.update(1.0, 10)
     assert mgr.level == pytest.approx(1.0) and mgr.active_count(10) == 10
     assert CurriculumManager(CurriculumCfg(enabled=True, obstacle_density_range=(0.0, 1.0))).active_count(10) == 0
+    # Default step_size=0.1 snaps cleanly to 0.0 and 1.0 with no float drift and tracks level generation.
+    snap = CurriculumManager(
+        CurriculumCfg(enabled=True, step_size=0.1, min_episodes=1, obstacle_density_range=(0.0, 1.0))
+    )
+    for _ in range(3):
+        assert snap.update(1.0, 1) is True
+    for _ in range(3):
+        assert snap.update(0.0, 1) is True
+    assert snap.level == 0.0 and snap.generation == 6 and snap.active_count(10) == 0
+    for _ in range(10):
+        assert snap.update(1.0, 1) is True
+    assert snap.level == 1.0 and snap.generation == 16
+    assert snap.update(1.0, 1) is False and snap.generation == 16 and snap.success_ema == pytest.approx(1.0)
 
 
 def test_contact_oracle_active_mask_excludes_inactive_trunks_and_pads_nearest() -> None:

@@ -226,21 +226,35 @@ class ForestAvoidanceEnv(GoToEnv):
         self._full_heights.copy_(self._oracle.heights)
         self._sync_forest_shapes(None)
 
+    def _scaled_goal_x_range(self) -> tuple[float, float]:
+        """Goal X bounds scaled from the start X position by the active curriculum target distance scale."""
+        sx = float(self.cfg.scene.robot.init_state.pos[0])
+        lo, hi = self.cfg.goal_bounds[0]
+        scale = self._curriculum.target_distance_scale if self._curriculum.enabled else 1.0
+        return (sx + (lo - sx) * scale, sx + (hi - sx) * scale)
+
     def _apply_obstacle_curriculum(self, env_ids: torch.Tensor) -> None:
-        """Apply the curriculum active obstacle count only to environments starting new episodes."""
+        """Apply the curriculum active obstacle mask to resetting environments while keeping the scaled goal clear."""
         k = self._curriculum.active_count(self.cfg.num_trees)
         self._active_trees = k
         idx = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
-        if idx.numel() == 0:
+        if idx.numel() == 0 or self.cfg.num_trees == 0:
             return
-        changed = self._env_active_trees[idx] != k
+        gx_lo, gx_hi = self._scaled_goal_x_range()
+        gy_lo, gy_hi = self.cfg.goal_bounds[1]
+        c, r = self._full_centers[idx], self._full_radii[idx]
+        dx = (gx_lo - c[..., 0]).clamp_min(0.0) + (c[..., 0] - gx_hi).clamp_min(0.0)
+        dy = (gy_lo - c[..., 1]).clamp_min(0.0) + (c[..., 1] - gy_hi).clamp_min(0.0)
+        clear_of_goal = torch.hypot(dx, dy) >= (r + float(self.cfg.clear_radius))
+        rank = torch.cumsum(clear_of_goal.to(torch.long), dim=1)
+        new_mask = clear_of_goal & (rank <= k)
+        mask = self._oracle.active_mask.clone()
+        changed = (new_mask != mask[idx]).any(dim=1)
         if not bool(changed.any()):
             return
         upd = idx[changed]
-        self._env_active_trees[upd] = k
-        mask = self._oracle.active_mask.clone()
-        cols = torch.arange(self.cfg.num_trees, device=self.device)
-        mask[upd] = cols.unsqueeze(0) < k
+        mask[upd] = new_mask[changed]
+        self._env_active_trees[upd] = mask[upd].sum(dim=1)
         self._oracle.set_active_mask(mask)
         self._sync_forest_shapes(upd)
 
@@ -311,9 +325,11 @@ class ForestAvoidanceEnv(GoToEnv):
         self.extras["log"]["Episode_Termination/collision"] = coll_count
         if finite_clear.numel() > 0:
             self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.amin().item())
+        gx_lo, gx_hi = self._scaled_goal_x_range()
         goal = torch.empty((len(ids), 3), device=self.device)
-        for ax, rng in enumerate(self.cfg.goal_bounds):
-            goal[:, ax].uniform_(*rng)
+        goal[:, 0].uniform_(gx_lo, gx_hi)
+        goal[:, 1].uniform_(*self.cfg.goal_bounds[1])
+        goal[:, 2].uniform_(*self.cfg.goal_bounds[2])
         self._desired_pos_w[ids] = goal + self._terrain.env_origins[ids]
         self._prev_pos_local[ids] = self._local_pos()[ids]
         self._last_collision[ids] = False

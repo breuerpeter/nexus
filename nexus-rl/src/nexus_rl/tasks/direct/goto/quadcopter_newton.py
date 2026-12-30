@@ -88,8 +88,8 @@ class DomainRandomizationCfg:
         self.check()
 
     def has_extended_dynamics(self) -> bool:
-        """Whether the cfg enables mass, inertia, airframe drag, or disturbance torque randomization."""
-        return (
+        """Whether active randomization uses mass, inertia, airframe drag, or disturbance torque."""
+        return self.enabled and (
             tuple(self.mass_scale_range) != (1.0, 1.0)
             or tuple(self.inertia_scale_range) != (1.0, 1.0)
             or tuple(self.airframe_drag_scale_range) != (1.0, 1.0)
@@ -262,8 +262,8 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         super().__init__(cfg, render_mode, **kwargs)
         self._curriculum = CurriculumManager(cfg.curriculum)
         self._episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        self._env_curriculum_level = torch.full(
-            (self.num_envs,), self._curriculum.level, dtype=torch.float32, device=self.device
+        self._env_curriculum_gen = torch.full(
+            (self.num_envs,), self._curriculum.generation, dtype=torch.long, device=self.device
         )
         self._robot = self.scene["robot"]
         self._terrain = self.scene.terrain
@@ -387,15 +387,16 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             }
         )
         if self._curriculum.enabled:
-            # Count only stepped episodes started at the active level so zero-step resets and stale finishes don't skew progression.
-            at_level = torch.abs(self._env_curriculum_level[env_ids] - self._curriculum.level) <= 1e-6
-            eligible = (self._episode_steps[env_ids] > 0) & at_level
+            # Count only stepped episodes from the active curriculum visit, skipping init_randomize truncated timeouts.
+            same_visit = self._env_curriculum_gen[env_ids] == self._curriculum.generation
+            not_truncated = (~self.reset_time_outs[env_ids]) | (self._episode_steps[env_ids] >= success_step_threshold)
+            eligible = (self._episode_steps[env_ids] > 0) & same_visit & not_truncated
             eligible_count = int(torch.count_nonzero(eligible).item())
             if eligible_count > 0:
                 elig_ids = env_ids[eligible]
                 elig_rate = (self._success_step_count[elig_ids] >= success_step_threshold).float().mean().item()
                 self._curriculum.update(elig_rate, eligible_count)
-            self._env_curriculum_level[env_ids] = self._curriculum.level
+            self._env_curriculum_gen[env_ids] = self._curriculum.generation
             self.extras["log"].update(self._curriculum.metrics())
         self._episode_steps[env_ids] = 0
         self._success_step_count[env_ids] = 0

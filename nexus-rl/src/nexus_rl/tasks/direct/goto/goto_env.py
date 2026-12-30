@@ -127,33 +127,18 @@ def _add_scaled_usd_drag(
     wp.atomic_add(body_f, b, wp.spatial_vector(w=f_w, v=wp.vec3(0.0, 0.0, 0.0)))
 
 
-def _resolve_drag_bodies_wp(model, base_indices: np.ndarray, base_path: str, prim_path: str, device: str) -> wp.array:
-    """Resolve per-environment rigid body indices for a declared ``NexusDragAPI`` element."""
-    if prim_path == base_path:
-        return wp.array(base_indices.astype(np.int32), dtype=wp.int32, device=device)
-    base_parts = tuple(p for p in base_path.split("/") if p)
-    prim_parts = tuple(p for p in prim_path.split("/") if p)
-    base_tail, prim_tail = base_parts[1:], prim_parts[1:]
-    labels = [str(label) for label in model.body_label]
-    world_count = max(int(getattr(model, "world_count", 1)), 1)
-    worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
-    use_worlds = worlds is not None and world_count > 1
-    by_key: dict[tuple[int, str], int] = {}
-    for idx, label in enumerate(labels):
-        w = int(worlds[idx]) if use_worlds else 0
-        if not use_worlds or w >= 0:
-            by_key[(w, label)] = idx
-    out: list[int] = []
-    for base_idx in (int(b) for b in base_indices):
-        w = int(worlds[base_idx]) if use_worlds else 0
-        if prim_parts and base_parts and prim_parts[0] == base_parts[0]:
-            b_parts = tuple(p for p in labels[base_idx].split("/") if p)
-            copy_root = b_parts[: -len(base_tail)] if base_tail else b_parts
-            expected = "/" + "/".join((*copy_root, *prim_tail))
-        else:
-            expected = prim_path
-        out.append(by_key[(w, expected)])
-    return wp.array(np.asarray(out, dtype=np.int32), dtype=wp.int32, device=device)
+def _usd_drag_terms_from_chain(chain: RotorPropulsion) -> tuple[tuple[wp.array, wp.vec3, wp.vec3, float], ...]:
+    """Build scaled-drag kernel inputs reusing ``RotorPropulsion``'s resolved per-environment body indices."""
+    # Reuse AirframeDrag._bodies so scaling targets the exact rigid bodies RotorPropulsion steps.
+    return tuple(
+        (
+            drag._bodies,
+            wp.vec3(*(float(x) for x in drag.linear_drag)),
+            wp.vec3(*(float(x) for x in drag.drag_area)),
+            float(drag.air_density),
+        )
+        for drag in chain.drags
+    )
 
 
 @configclass
@@ -239,17 +224,8 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._airframe_drag_scale_wp = wp.from_torch(self._airframe_drag_scale, dtype=wp.float32)
         self._nominal_body_mass = self._robot.data.body_mass.torch.clone()
         self._nominal_body_inertia = self._robot.data.body_inertia.torch.reshape(n, -1, 9).clone()
-        base_prim = declared[0].parent
-        base_ids_np = self._chain.rotor_bases[:, 0]
-        self._usd_drag_terms = tuple(
-            (
-                _resolve_drag_bodies_wp(model, base_ids_np, base_prim, drag.path, self.device),
-                wp.vec3(*(float(x) for x in drag.linear_drag)),
-                wp.vec3(*(float(x) for x in drag.drag_area)),
-                float(drag.air_density),
-            )
-            for drag in self._chain.drags
-        )
+        scale_usd_drag = self._dr_enabled and tuple(self._dr.airframe_drag_scale_range) != (1.0, 1.0)
+        self._usd_drag_terms = _usd_drag_terms_from_chain(self._chain) if scale_usd_drag else ()
         self._cfg_linear_drag = wp.vec3(*(float(x) for x in self._dr.airframe_linear_drag))
         self._cfg_drag_area = wp.vec3(*(float(x) for x in self._dr.airframe_drag_area))
         self._env_disturbance_scale = torch.full(

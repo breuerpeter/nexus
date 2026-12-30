@@ -29,6 +29,9 @@ def _check_pair(name: str, bounds: tuple[float, float], *, lo: float = 0.0, hi: 
         raise ValueError(f"{name} must satisfy low <= high, got {bounds!r}")
 
 
+_LEVEL_TOL = 1.0e-9
+
+
 def _lerp(bounds: tuple[float, float], level: float) -> float:
     return float(bounds[0]) + (float(bounds[1]) - float(bounds[0])) * level
 
@@ -78,6 +81,7 @@ class CurriculumManager:
         cfg.check()
         self.cfg = cfg
         self._level = float(cfg.initial_level) if cfg.enabled else 1.0
+        self._generation = 0
         self._success_ema: float | None = None
         self._episodes_at_level = 0
 
@@ -88,6 +92,10 @@ class CurriculumManager:
     @property
     def level(self) -> float:
         return self._level
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     @property
     def success_ema(self) -> float | None:
@@ -128,11 +136,19 @@ class CurriculumManager:
         if self._episodes_at_level < self.cfg.min_episodes:
             return False
         prev = self._level
-        if self._success_ema >= self.cfg.promote_threshold and self._level < self.cfg.max_level:
-            self._level = min(float(self.cfg.max_level), self._level + float(self.cfg.step_size))
-        elif self.cfg.demote_threshold > 0.0 and self._success_ema <= self.cfg.demote_threshold and self._level > self.cfg.initial_level:  # fmt: skip
-            self._level = max(float(self.cfg.initial_level), self._level - float(self.cfg.step_size))
-        if self._level != prev:
+        next_level = prev
+        lo, hi = float(self.cfg.initial_level), float(self.cfg.max_level)
+        if self._success_ema >= self.cfg.promote_threshold and prev < hi - _LEVEL_TOL:
+            next_level = min(hi, prev + float(self.cfg.step_size))
+            if hi - next_level <= _LEVEL_TOL:
+                next_level = hi
+        elif self.cfg.demote_threshold > 0.0 and self._success_ema <= self.cfg.demote_threshold and prev > lo + _LEVEL_TOL:  # fmt: skip
+            next_level = max(lo, prev - float(self.cfg.step_size))
+            if next_level - lo <= _LEVEL_TOL:
+                next_level = lo
+        if abs(next_level - prev) > _LEVEL_TOL:
+            self._level = next_level
+            self._generation += 1
             self._episodes_at_level, self._success_ema = 0, None
             return True
         return False
