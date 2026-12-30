@@ -408,6 +408,9 @@ class GoToEnv(QuadcopterNewtonEnv):
         ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
         idx = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         if self._dr_enabled and idx.numel() > 0:
+            self._dr.check()
+            if self._curriculum.enabled:
+                self._curriculum.cfg.check()
             max_dist = self._curriculum.cfg.disturbance_scale_range[1] if self._curriculum.enabled else 1.0
             _validate_obs_dropout(self._dr.obs_dropout_prob, max(self._curriculum.disturbance_scale, max_dist))
         super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization

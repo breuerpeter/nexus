@@ -609,16 +609,29 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 depth_e1_drop = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
             assert bool(fu._last_obs_drop[e0]) and bool(fu._last_obs_drop[e1])
             torch.testing.assert_close(depth_e1_drop[e1], depth_e1_second[e1], atol=1e-6, rtol=0.0)
-            # Mutating obs_dropout_prob to breach the combined bound fails before changing reset state.
+            # Mutating obs_dropout_prob or dynamics ranges to invalid bounds fails before changing reset state.
             saved_probs = fu._env_obs_dropout_prob.clone()
             saved_valid = fu._obs_valid.clone()
+            saved_drag = fu._airframe_drag_scale.clone()
+            saved_inertia = fu._inertia_scale.clone()
             fu._curriculum.cfg.disturbance_scale_range = (2.0, 2.0)
             fu._dr.obs_dropout_prob = 0.5
             with pytest.raises(ValueError, match="obs_dropout_prob"):
                 fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
-            torch.testing.assert_close(fu._env_obs_dropout_prob, saved_probs)
-            assert torch.equal(fu._obs_valid, saved_valid)
             fu._curriculum.cfg.disturbance_scale_range = (1.0, 1.0)
+            fu._dr.obs_dropout_prob = 0.1
+            fu._dr.airframe_drag_scale_range = (-0.2, -0.2)
+            with pytest.raises(ValueError, match="airframe_drag_scale_range"):
+                fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
+            fu._dr.airframe_drag_scale_range = (1.0, 1.0)
+            fu._dr.inertia_scale_range = (1.5, 0.5)
+            with pytest.raises(ValueError, match="inertia_scale_range"):
+                fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
+            fu._dr.inertia_scale_range = (1.0, 1.0)
+            torch.testing.assert_close(fu._env_obs_dropout_prob, saved_probs)
+            torch.testing.assert_close(fu._airframe_drag_scale, saved_drag)
+            torch.testing.assert_close(fu._inertia_scale, saved_inertia)
+            assert torch.equal(fu._obs_valid, saved_valid)
             # Disabling dropout for e1 keeps e1 live even on draw 0.0 while untouched e0 keeps holding its dropped frame.
             fu._dr.obs_dropout_prob = 0.0
             fu._episode_steps[e1] = 0
