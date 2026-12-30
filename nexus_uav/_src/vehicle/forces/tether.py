@@ -4,8 +4,8 @@ Design choice: Newton 1.9.0 provides ``ModelBuilder.add_rod`` (constructing rod 
 ``add_flex`` builder, and ``SolverMuJoCo`` raises ``NotImplementedError`` on rod joints under both
 native CPU MuJoCo (``use_mujoco_cpu=True``) and ``mujoco-warp``. :class:`TetherForce` models a
 ground-anchored cable as a batched Warp force component adding unilateral spring-damper tension
-and half-catenary suspended cable weight into ``state.body_f`` at the body's center of mass, plus
-the resulting attachment lever-arm torque.
+and smooth half-catenary suspended cable weight into ``state.body_f`` at the body's center of
+mass, plus the resulting attachment lever-arm torque.
 """
 
 from __future__ import annotations
@@ -44,22 +44,31 @@ def _parse_anchors(path: str, anchor_world: Any, num_envs: int, env_origins: Any
     return np.ascontiguousarray(anchors, dtype=np.float32)
 
 
-@wp.struct
-class _TetherParams:
-    attach_body: wp.vec3
-    rest_length: float
-    stiffness: float
-    damping: float
-    linear_density: float
-    gravity: float
-
-
 @wp.func
 def tether_tension_magnitude(
     length: float, radial_vel: float, rest_length: float, stiffness: float, damping: float
 ) -> float:
     """Unilateral scalar cable tension in newtons (zero when slack or retracting faster than spring pull)."""
     return 0.0 if length <= rest_length else wp.max(0.0, stiffness * (length - rest_length) + damping * radial_vel)
+
+
+@wp.func
+def _eval_tether(p_attach: wp.vec3, v_attach: wp.vec3, anchor: wp.vec3, cfg: wp.vec4, gravity: float) -> wp.vec4:
+    """Compute ``(fx, fy, fz, tension)`` where ``cfg = (rest_length, stiffness, damping, linear_density)``."""
+    d = p_attach - anchor
+    d_sq = wp.dot(d, d)
+    length = wp.sqrt(d_sq)
+    t_mag = 0.0
+    force = wp.vec3(0.0, 0.0, 0.0)
+    if length > cfg[0]:
+        u = d / length
+        t_mag = tether_tension_magnitude(length, wp.dot(v_attach, u), cfg[0], cfg[1], cfg[2])
+        force = -t_mag * u
+    if d[2] > 0.0 and cfg[3] > 0.0 and gravity > 0.0:
+        l_reg = wp.sqrt(d_sq + _LEN_EPS_SQ)
+        l_eff = wp.min(l_reg - _LEN_EPS, cfg[0])
+        force = force + wp.vec3(0.0, 0.0, -0.5 * cfg[3] * l_eff * (d[2] / l_reg) * gravity)
+    return wp.vec4(force[0], force[1], force[2], t_mag)
 
 
 @wp.func
@@ -74,24 +83,17 @@ def tether_force_world(
     gravity: float,
 ) -> wp.vec3:
     """World-frame tether force at ``p_attach``: unilateral tension plus smooth half-catenary weight."""
-    d = p_attach - anchor
-    d_sq = wp.dot(d, d)
-    length = wp.sqrt(d_sq)
-    force = wp.vec3(0.0, 0.0, 0.0)
-    if length > rest_length:
-        u = d / length
-        force = -tether_tension_magnitude(length, wp.dot(v_attach, u), rest_length, stiffness, damping) * u
-    if d[2] > 0.0 and linear_density > 0.0 and gravity > 0.0:
-        l_smooth = wp.sqrt(d_sq + _LEN_EPS_SQ) - _LEN_EPS
-        force = force + wp.vec3(0.0, 0.0, -0.5 * linear_density * wp.min(l_smooth, rest_length) * gravity)
-    return force
+    res = _eval_tether(p_attach, v_attach, anchor, wp.vec4(rest_length, stiffness, damping, linear_density), gravity)
+    return wp.vec3(res[0], res[1], res[2])
 
 
 @wp.kernel
 def _tether_wrench_kernel(
     bodies: wp.array(dtype=wp.int32),
     anchors: wp.array(dtype=wp.vec3),
-    p: _TetherParams,
+    attach_body: wp.vec3,
+    cfg: wp.vec4,
+    gravity: float,
     body_com: wp.array(dtype=wp.vec3),
     body_q: wp.array(dtype=wp.transform),
     body_qd: wp.array(dtype=wp.spatial_vector),
@@ -102,25 +104,13 @@ def _tether_wrench_kernel(
     bi = bodies[env]
     tf = body_q[bi]
     q = wp.transform_get_rotation(tf)
-    p_attach = wp.transform_get_translation(tf) + wp.quat_rotate(q, p.attach_body)
-    r_com = wp.quat_rotate(q, p.attach_body - body_com[bi])
+    p_attach = wp.transform_get_translation(tf) + wp.quat_rotate(q, attach_body)
+    r_com = wp.quat_rotate(q, attach_body - body_com[bi])
     qd = body_qd[bi]
     v_attach = wp.spatial_top(qd) + wp.cross(wp.spatial_bottom(qd), r_com)
-    d = p_attach - anchors[env]
-    d_sq = wp.dot(d, d)
-    length = wp.sqrt(d_sq)
-    t_mag = 0.0
-    force_world = wp.vec3(0.0, 0.0, 0.0)
-    if length > p.rest_length:
-        u = d / length
-        t_mag = tether_tension_magnitude(length, wp.dot(v_attach, u), p.rest_length, p.stiffness, p.damping)
-        force_world = -t_mag * u
-    if d[2] > 0.0 and p.linear_density > 0.0 and p.gravity > 0.0:
-        l_smooth = wp.sqrt(d_sq + _LEN_EPS_SQ) - _LEN_EPS
-        force_world = force_world + wp.vec3(
-            0.0, 0.0, -0.5 * p.linear_density * wp.min(l_smooth, p.rest_length) * p.gravity
-        )
-    tension_out[env] = t_mag
+    res = _eval_tether(p_attach, v_attach, anchors[env], cfg, gravity)
+    force_world = wp.vec3(res[0], res[1], res[2])
+    tension_out[env] = res[3]
     wp.atomic_add(body_f, bi, wp.spatial_vector(w=force_world, v=wp.cross(r_com, force_world)))
 
 
@@ -132,9 +122,11 @@ def _reset_tension(env_ids: wp.array(dtype=wp.int32), tension_out: wp.array(dtyp
 class TetherForce(Component):
     """Batched unilateral tether force and attachment torque component.
 
-    Models a cable anchored at ``anchor_world`` and attached to a rigid body at ``attach_body`` in
-    body axes. Publishes scalar axial tension on the ``tension`` signal and adds the world-frame
-    tether force and center-of-mass torque into ``state.body_f``.
+    Models a cable anchored at ``anchor_world`` plus optional ``env_origins`` (m) and attached at
+    ``attach_body`` (m, body axes) with ``rest_length`` (m), ``stiffness`` (N/m), ``damping``
+    (N·s/m), ``linear_density`` (kg/m), and ``gravity`` (m/s²). Publishes axial tension (N) on
+    ``tension`` and adds force and center-of-mass torque into ``state.body_f``. Raises
+    ``ValueError`` on malformed, negative, or non-finite parameters.
     """
 
     name: str | None = "tether"
@@ -163,29 +155,31 @@ class TetherForce(Component):
         self.linear_density = _check_scalar(self.path, "linear_density", linear_density, non_negative=True)
         self.gravity = _check_scalar(self.path, "gravity", gravity, non_negative=True)
 
-        bodies = _resolve_body_indices(model, self.path, num_envs=num_envs, body_indices=body_indices)
-        self.num_envs = len(bodies)
-        device = getattr(model, "device", None)
-        self._bodies = wp.array(bodies, dtype=wp.int32, device=device)
-        anchors_np = _parse_anchors(self.path, anchor_world, self.num_envs, env_origins)
-        self.anchors = wp.array(anchors_np, dtype=wp.vec3, device=device)
-        body_com = getattr(model, "body_com", None)
-        self._body_com = (
-            body_com if body_com is not None else wp.zeros(len(model.body_label), dtype=wp.vec3, device=device)
+        bodies = _resolve_body_indices(
+            model, self.path, owner="TetherForce", num_envs=num_envs, body_indices=body_indices
         )
-        p = _TetherParams()
-        p.attach_body = wp.vec3(*self.attach_body)
-        p.rest_length, p.stiffness, p.damping = float(self.rest_length), float(self.stiffness), float(self.damping)
-        p.linear_density, p.gravity = float(self.linear_density), float(self.gravity)
-        self._params = p
+        self.num_envs, dev = len(bodies), getattr(model, "device", None)
+        self._bodies = wp.array(bodies, dtype=wp.int32, device=dev)
+        pts = _parse_anchors(self.path, anchor_world, self.num_envs, env_origins)
+        self.anchors = wp.array(pts, dtype=wp.vec3, device=dev)
+        bcom = getattr(model, "body_com", None)
+        self._body_com = bcom if bcom is not None else wp.zeros(len(model.body_label), dtype=wp.vec3, device=dev)
+        self._attach_wp = wp.vec3(*self.attach_body)
+        self._cfg_wp = wp.vec4(self.rest_length, self.stiffness, self.damping, self.linear_density)
         self.tension = Signal("tension", wp.float32, shape=(self.num_envs,))
-        self.tension.buffer = wp.zeros(self.num_envs, dtype=wp.float32, device=device)
+        self.tension.buffer = wp.zeros(self.num_envs, dtype=wp.float32, device=dev)
 
     def add(self, state: Any) -> None:
         """Compute tether force and attachment torque across environments and add into ``state.body_f``."""
-        args = (self._bodies, self.anchors, self._params, self._body_com, state.body_q, state.body_qd)
+        ins = (self._bodies, self.anchors, self._attach_wp, self._cfg_wp, float(self.gravity), self._body_com)
         outs = (self.tension.buffer, state.body_f)
-        wp.launch(_tether_wrench_kernel, dim=self.num_envs, inputs=args, outputs=outs, device=self._bodies.device)
+        wp.launch(
+            _tether_wrench_kernel,
+            dim=self.num_envs,
+            inputs=(*ins, state.body_q, state.body_qd),
+            outputs=outs,
+            device=self._bodies.device,
+        )
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Reset live tether tension output for indexed environments."""
