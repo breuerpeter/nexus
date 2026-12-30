@@ -40,12 +40,13 @@ stages populate before declared peers launch.
 from __future__ import annotations
 
 import ast
+import inspect
 import logging
 import os
 import pathlib
 import sys
 from collections.abc import Mapping, Sequence
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Any
 
 import warp as wp
@@ -1644,7 +1645,7 @@ def _deactivated_peer_schemas(stage: Any, schema_peers: Mapping[str, tuple[str, 
 
 
 def _peek_loaded_target(target: object) -> type | None:
-    """Return the class object when *target* is already a class or lives in an already-imported module."""
+    """Return the class object when *target* is already a class or lives in an already-imported module's static dict."""
     if isinstance(target, type):
         return target
     if not isinstance(target, str) or ":" not in target:
@@ -1654,7 +1655,13 @@ def _peek_loaded_target(target: object) -> type | None:
     if obj is None:
         return None
     for part in attr_path.split("."):
-        obj = getattr(obj, part, None)
+        if isinstance(obj, ModuleType):
+            obj = obj.__dict__.get(part)
+        else:
+            try:
+                obj = inspect.getattr_static(obj, part)
+            except AttributeError:
+                return None
         if obj is None:
             return None
     return obj if isinstance(obj, type) else None
@@ -1670,7 +1677,7 @@ def _locate_module_source(mod_name: str) -> tuple[pathlib.Path, bool] | None:
     for depth in range(len(parts) - 1, 0, -1):
         parent_name = ".".join(parts[:depth])
         parent_mod = sys.modules.get(parent_name)
-        parent_paths = getattr(parent_mod, "__path__", None) if parent_mod is not None else None
+        parent_paths = parent_mod.__dict__.get("__path__") if isinstance(parent_mod, ModuleType) else None
         if parent_paths is not None:
             search_roots = [pathlib.Path(entry) for entry in parent_paths if isinstance(entry, (str, os.PathLike))]
             remaining = parts[depth:]

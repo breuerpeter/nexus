@@ -1145,3 +1145,91 @@ assert not boom_marker.exists()
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"
+
+
+def test_loaded_package_pep562_getattr_not_invoked_for_inactive_sibling(tmp_path):
+    """Target inspection uses static module dict lookup and never triggers Python Enhancement Proposal (PEP) 562
+    ``__getattr__`` on loaded packages.
+    """
+    site = tmp_path / "site-packages"
+    pep562_init = (
+        "from pathlib import Path\n\n"
+        "def __getattr__(name: str):\n"
+        "    Path(__file__).with_name('getattr_called').write_text(name)\n"
+        "    raise RuntimeError(f'PEP 562 __getattr__ must never run for {name}')\n"
+    )
+    _install(
+        site,
+        {
+            **_sibling_plug_files(),
+            "__init__.py": pep562_init,
+            "impl.py": _PEER,
+            "nexus.catalog.yaml": (
+                "vehicles: {}\nscenes: {}\npresets:\n  radio_canonical:\n    peers:\n      radio: {}\n"
+            ),
+        },
+        pins={"radio": "radio@5.0"},
+        plugin_peers={
+            "radio": "acme_radio.impl:Radio",
+            "AcmeRadioAPI": "acme_radio.impl:Radio",
+            "AcmeRadioAPI_1": "acme_radio:OptionalRadio",
+        },
+    )
+    opt_scope = '    def Scope "RadioOpt" (\n        prepend apiSchemas = ["AcmeRadioAPI_1"]\n    )\n    {}\n'
+    code = f"""
+import sys
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+started = Path({str(site / "acme_radio" / "started")!r})
+getattr_marker = Path({str(site / "acme_radio" / "getattr_called")!r})
+
+d = TMP / "pep562"
+d.mkdir()
+veh = sv.vehicle(d, root={opt_scope!r}, body=sv.prim("S1", "NexusImuAPI"))
+drop = d / "drop_opt.usda"
+drop.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "RadioOpt" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+# 1) Preset requesting 'radio' imports acme_radio.impl (loading parent package acme_radio with PEP 562 __getattr__),
+#    then checks deactivated AcmeRadioAPI_1 ('acme_radio:OptionalRadio') without invoking acme_radio.__getattr__.
+launch_preset = LaunchConfig.from_dict(
+    {{"vehicle": veh, "scene": sv.SCENE, "layers": [str(drop)], "preset": "radio_canonical", "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(launch_preset, components=sv.components(), run_dir=TMP / "run_preset").close()
+assert "acme_radio" in sys.modules
+assert started.read_text() == "radio@5.0"
+assert not getattr_marker.exists()
+started.unlink()
+
+# 2) Controller requiring 'radio' also ignores deactivated 'acme_radio:OptionalRadio' without invoking __getattr__.
+class NeedsRadio(sv.Controller):
+    requires = ("radio",)
+
+launch_req = LaunchConfig.from_dict(
+    {{"vehicle": veh, "scene": sv.SCENE, "layers": [str(drop)], "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(
+    launch_req, components=sv.components(NexusPx4API_1=NeedsRadio), run_dir=TMP / "run_req"
+).close()
+assert started.read_text() == "radio@5.0"
+assert not getattr_marker.exists()
+started.unlink()
+
+# 3) Sensor requiring 'radio' via required() also avoids triggering acme_radio.__getattr__.
+class NeedsRadioSensor(sv.StandInSensor):
+    requires = ("radio",)
+
+vusd, _, cfg = L.resolve_scenario(launch_req)
+_, peers_started = L.required(vusd, cfg, components=sv.components(NexusImuAPI=NeedsRadioSensor))
+try:
+    assert started.read_text() == "radio@5.0"
+    assert not getattr_marker.exists()
+finally:
+    for item in peers_started:
+        item.stop()
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"

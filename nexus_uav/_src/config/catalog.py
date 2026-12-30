@@ -37,7 +37,12 @@ from nexus_uav._src.assets.resolver import resolve as fetch_asset
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.errors import AssetValueError
 from nexus_uav._src.core.plugins import AuthConfig, discover_plugins, resolve_auth_callable
-from nexus_uav._src.core.yaml_loader import load_yaml_unique
+from nexus_uav._src.core.yaml_loader import (
+    MAX_YAML_DEPTH,
+    MAX_YAML_EXPANDED_NODES,
+    YamlGraphError,
+    load_yaml_unique,
+)
 
 from .models import AssetRef, LayerRef, _Base, _file_uri_to_path
 
@@ -128,34 +133,113 @@ def _complete_ref(
     return ref
 
 
+def _check_container_graph(
+    root: Any,
+    *,
+    max_depth: int = MAX_YAML_DEPTH,
+    max_nodes: int = MAX_YAML_EXPANDED_NODES,
+) -> None:
+    """Check nested Python containers in ``O(V + E)`` time for cycles, excessive depth, and excessive expansion."""
+    visiting: set[int] = set()
+    sizes: dict[int, int] = {}
+    sub_depths: dict[int, int] = {}
+
+    def _children(obj: Any) -> list[Any] | None:
+        if isinstance(obj, Mapping):
+            out: list[Any] = []
+            for k, v in obj.items():
+                out.append(k)
+                out.append(v)
+            return out
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            return list(obj)
+        if isinstance(obj, _Base):
+            return [getattr(obj, field) for field in type(obj).model_fields]
+        return None
+
+    def _walk(obj: Any, depth: int) -> int:
+        children = _children(obj)
+        if children is None:
+            return 1
+        obj_id = id(obj)
+        if obj_id in visiting:
+            raise CatalogValueError("cyclic reference in catalog or preset data")
+        if obj_id in sizes:
+            if depth + sub_depths[obj_id] > max_depth:
+                raise CatalogValueError(f"catalog or preset nesting depth exceeds limit ({max_depth})")
+            return sizes[obj_id]
+        if depth > max_depth:
+            raise CatalogValueError(f"catalog or preset nesting depth exceeds limit ({max_depth})")
+        visiting.add(obj_id)
+        total = 1
+        max_sub = 0
+        for child in children:
+            child_size = _walk(child, depth + 1)
+            total += child_size
+            child_sub = sub_depths.get(id(child), 0)
+            max_sub = max(max_sub, 1 + child_sub)
+            if total > max_nodes:
+                raise CatalogValueError(f"catalog or preset expanded size exceeds limit ({max_nodes} nodes)")
+        visiting.remove(obj_id)
+        sizes[obj_id] = total
+        sub_depths[obj_id] = max_sub
+        return total
+
+    _walk(root, 0)
+
+
 def _clone_owned(value: Any) -> Any:
-    """Return an owned copy of *value*, normalizing read-only mappings into mutable ``dict``s without ``deepcopy``
-    failing on ``MappingProxyType`` views or closures.
+    """Return an owned copy of *value*, rejecting cycles or excessive expansion and normalizing read-only mappings
+    into mutable ``dict``s with memoized sharing and without ``deepcopy`` failing on proxies or closures.
     """
-    if isinstance(value, Mapping):
-        return {k: _clone_owned(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_clone_owned(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_clone_owned(item) for item in value)
-    if isinstance(value, set):
-        return {_clone_owned(item) for item in value}
-    if isinstance(value, frozenset):
-        return frozenset(_clone_owned(item) for item in value)
-    if isinstance(value, _Base):
-        updates = {field: _clone_owned(getattr(value, field)) for field in type(value).model_fields}
-        copied = value.model_copy(update=updates)
-        object.__setattr__(copied, "__pydantic_fields_set__", set(value.model_fields_set))
-        if isinstance(value, AssetRef):
-            copied.credentials = value.credentials
-            copied.auth = value.auth
-            copied.local_path = value.local_path
-        return copied
-    if isinstance(value, (str, bytes, int, float, bool, type(None), pathlib.Path)):
-        return value
-    if callable(value):
-        return value
-    return copy.deepcopy(value)
+    _check_container_graph(value)
+    memo: dict[int, Any] = {}
+
+    def _copy(obj: Any) -> Any:
+        if isinstance(obj, (str, bytes, int, float, bool, type(None), pathlib.Path)) or callable(obj):
+            return obj
+        obj_id = id(obj)
+        if obj_id in memo:
+            return memo[obj_id]
+        if isinstance(obj, Mapping):
+            out_dict: dict[Any, Any] = {}
+            memo[obj_id] = out_dict
+            for k, v in obj.items():
+                out_dict[_copy(k)] = _copy(v)
+            return out_dict
+        if isinstance(obj, list):
+            out_list: list[Any] = []
+            memo[obj_id] = out_list
+            for item in obj:
+                out_list.append(_copy(item))
+            return out_list
+        if isinstance(obj, tuple):
+            out_tuple = tuple(_copy(item) for item in obj)
+            memo[obj_id] = out_tuple
+            return out_tuple
+        if isinstance(obj, set):
+            out_set = {_copy(item) for item in obj}
+            memo[obj_id] = out_set
+            return out_set
+        if isinstance(obj, frozenset):
+            out_fset = frozenset(_copy(item) for item in obj)
+            memo[obj_id] = out_fset
+            return out_fset
+        if isinstance(obj, _Base):
+            updates = {field: _copy(getattr(obj, field)) for field in type(obj).model_fields}
+            copied = obj.model_copy(update=updates)
+            object.__setattr__(copied, "__pydantic_fields_set__", set(obj.model_fields_set))
+            if isinstance(obj, AssetRef):
+                copied.credentials = obj.credentials
+                copied.auth = obj.auth
+                copied.local_path = obj.local_path
+            memo[obj_id] = copied
+            return copied
+        out_other = copy.deepcopy(obj)
+        memo[obj_id] = out_other
+        return out_other
+
+    return _copy(value)
 
 
 def _expand_layer_item(
@@ -630,6 +714,7 @@ class Catalog(_Base):
         """Complete compact ``{name, sha256}`` and local ``{path}`` refs and attach resolved ``local_path``."""
         if not isinstance(data, dict):
             return handler(data)
+        _check_container_graph(data)
         if "defaults" in data:
             raise ValueError(
                 "the catalog's `defaults` block was removed: a run names its vehicle and scene, "
@@ -677,6 +762,8 @@ class Catalog(_Base):
             CatalogError: If a compact ``{name, sha256}`` entry has no ``assets.base`` or a ``path:``
                 entry is missing or can't resolve.
         """
+        if data is not None:
+            _check_container_graph(data)
         local_paths: dict[str, pathlib.Path] = {}
         context: dict[str, Any] = {"local_paths": local_paths}
         if base_dir is not None:
@@ -701,7 +788,11 @@ class Catalog(_Base):
             CatalogError: If a compact ref has no ``assets.base`` or a relative ``path:`` is missing.
         """
         resolved_path = (pathlib.Path(path) if path is not None else _DEFAULT_CATALOG).resolve()
-        catalog = cls.from_dict(load_yaml_unique(resolved_path.read_text()), base_dir=resolved_path.parent)
+        try:
+            raw = load_yaml_unique(resolved_path.read_text())
+        except YamlGraphError as exc:
+            raise CatalogValueError(str(exc)) from exc
+        catalog = cls.from_dict(raw, base_dir=resolved_path.parent)
         kind: Literal["bundled", "project"] = "bundled" if path is None else "project"
         snap_source = CatalogSource(kind=kind, name=kind, path=resolved_path).with_loaded_pins(
             {peer: (spec.model_dump(), str(resolved_path)) for peer, spec in catalog.pins.items()}

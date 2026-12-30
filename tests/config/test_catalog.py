@@ -1088,3 +1088,103 @@ def test_plugin_preset_with_mapping_proxy_type_loads_cleanly_as_owned_copies(tmp
     assert d1.layers[0].local_path == layer_file.resolve()
     d1.controllers[0].kwargs["gains"]["kp"] = 42.0
     assert d2.controllers[0].kwargs["gains"]["kp"] == 2.0
+
+
+def test_catalog_rejects_yaml_cycles_and_alias_bombs_while_allowing_small_anchors(tmp_path, monkeypatch):
+    """Catalog loading and command-line listing reject YAML alias bombs and cycles cleanly while keeping small anchors."""
+    import time
+
+    from nexus_uav._src.cli import main as cli_main
+    from nexus_uav._src.config.catalog import CatalogSource, CatalogValueError, load_sources
+
+    # 1) 30-level YAML alias bomb inside an unused preset fails fast with CatalogValueError and a clean command-line exit.
+    bomb_lines = [
+        "presets:",
+        "  unused_bomb:",
+        "    peers:",
+        "      px4_sitl:",
+        "        kwargs:",
+        "          a: &a [x, x]",
+    ]
+    prev = "a"
+    for idx in range(30):
+        name = f"n{idx}"
+        bomb_lines.append(f"          {name}: &{name} [*{prev}, *{prev}]")
+        prev = name
+    bomb_dir = tmp_path / "bomb"
+    bomb_dir.mkdir()
+    bomb_cat = bomb_dir / "nexus.catalog.yaml"
+    bomb_cat.write_text("\n".join(bomb_lines) + "\n")
+
+    t0 = time.monotonic()
+    with pytest.raises(CatalogValueError, match="expansion exceeds limit"):
+        Catalog.from_yaml(bomb_cat)
+    assert time.monotonic() - t0 < 0.5
+
+    monkeypatch.chdir(bomb_dir)
+    with pytest.raises(SystemExit) as exc_bomb:
+        cli_main(["list"])
+    assert "expansion exceeds limit" in str(exc_bomb.value)
+    assert exc_bomb.value.__cause__ is None
+
+    # 2) Cyclic YAML sequence and mapping aliases fail with CatalogValueError (never RecursionError) and a clean exit.
+    for label, body in (
+        ("seq_cycle", "presets:\n  cyc:\n    peers:\n      px4_sitl:\n        kwargs:\n          a: &a [*a]\n"),
+        (
+            "map_cycle",
+            "presets:\n  cyc:\n    peers:\n      px4_sitl:\n        kwargs:\n          a: &a\n            self: *a\n",
+        ),
+    ):
+        cyc_dir = tmp_path / label
+        cyc_dir.mkdir()
+        cyc_cat = cyc_dir / "nexus.catalog.yaml"
+        cyc_cat.write_text(body)
+        with pytest.raises(CatalogValueError, match="cyclic"):
+            Catalog.from_yaml(cyc_cat)
+        monkeypatch.chdir(cyc_dir)
+        with pytest.raises(SystemExit) as exc_cyc:
+            cli_main(["list"])
+        assert "cyclic" in str(exc_cyc.value)
+        assert exc_cyc.value.__cause__ is None
+
+    # 3) In-memory cyclic Python containers and exponential shared-list graphs fail in Catalog.from_dict and plugin presets.
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict["self"] = cyclic_dict
+    with pytest.raises(CatalogValueError, match="cyclic"):
+        Catalog.from_dict({"presets": {"p": {"peers": {"px4_sitl": {"kwargs": cyclic_dict}}}}})
+    with pytest.raises(CatalogValueError, match="cyclic"):
+        load_sources(
+            [
+                CatalogSource(kind="plugin", name="acme").with_runtime(
+                    presets={"p": {"peers": {"px4_sitl": {"kwargs": cyclic_dict}}}}
+                )
+            ]
+        )
+
+    exp_list: list[object] = ["x", "x"]
+    for _ in range(30):
+        exp_list = [exp_list, exp_list]
+    t1 = time.monotonic()
+    with pytest.raises(CatalogValueError, match="expanded size exceeds limit"):
+        Catalog.from_dict({"presets": {"p": {"peers": {"px4_sitl": {"kwargs": {"blob": exp_list}}}}}})
+    assert time.monotonic() - t1 < 0.5
+
+    # 4) Normal small shared YAML anchors still load cleanly.
+    ok_dir = tmp_path / "ok_anchor"
+    ok_dir.mkdir()
+    ok_cat = ok_dir / "nexus.catalog.yaml"
+    ok_cat.write_text(
+        "presets:\n"
+        "  shared:\n"
+        "    controllers:\n"
+        "      - name: pid_a\n"
+        "        kwargs:\n"
+        "          cfg: &base\n"
+        "            rate: 10\n"
+        "      - name: pid_b\n"
+        "        kwargs:\n"
+        "          cfg: *base\n"
+    )
+    loaded_ok = Catalog.from_yaml(ok_cat)
+    assert loaded_ok.presets["shared"].controllers[0].kwargs["cfg"] == {"rate": 10}
+    assert loaded_ok.presets["shared"].controllers[1].kwargs["cfg"] == {"rate": 10}

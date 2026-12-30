@@ -1,4 +1,4 @@
-"""Safe YAML loader that rejects duplicate mapping keys at every nesting depth."""
+"""Safe YAML loader that rejects duplicate mapping keys, alias cycles, and excessive alias expansion."""
 
 from __future__ import annotations
 
@@ -7,6 +7,85 @@ from typing import Any
 
 import yaml
 from yaml.constructor import ConstructorError
+
+MAX_YAML_DEPTH = 64
+MAX_YAML_EXPANDED_NODES = 20_000
+
+
+class YamlGraphError(ConstructorError):
+    """YAML document has a cyclic alias, excessive nesting depth, or excessive alias expansion."""
+
+
+def _check_yaml_graph(
+    root: yaml.Node,
+    *,
+    max_depth: int = MAX_YAML_DEPTH,
+    max_nodes: int = MAX_YAML_EXPANDED_NODES,
+) -> None:
+    """Check a composed YAML node graph in ``O(V + E)`` time for cycles, depth, and expanded node count."""
+    visiting: set[int] = set()
+    sizes: dict[int, int] = {}
+    sub_depths: dict[int, int] = {}
+
+    def _walk(node: yaml.Node, depth: int) -> int:
+        node_id = id(node)
+        if node_id in visiting:
+            raise YamlGraphError(
+                "while constructing YAML data",
+                root.start_mark,
+                "found cyclic YAML alias",
+                node.start_mark,
+            )
+        if node_id in sizes:
+            if depth + sub_depths[node_id] > max_depth:
+                raise YamlGraphError(
+                    "while constructing YAML data",
+                    root.start_mark,
+                    f"YAML nesting depth exceeds limit ({max_depth})",
+                    node.start_mark,
+                )
+            return sizes[node_id]
+        if depth > max_depth:
+            raise YamlGraphError(
+                "while constructing YAML data",
+                root.start_mark,
+                f"YAML nesting depth exceeds limit ({max_depth})",
+                node.start_mark,
+            )
+        visiting.add(node_id)
+        total = 1
+        max_sub = 0
+        if isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                child_size = _walk(child, depth + 1)
+                total += child_size
+                max_sub = max(max_sub, 1 + sub_depths[id(child)])
+                if total > max_nodes:
+                    raise YamlGraphError(
+                        "while constructing YAML data",
+                        root.start_mark,
+                        f"YAML alias expansion exceeds limit ({max_nodes} nodes)",
+                        child.start_mark,
+                    )
+        elif isinstance(node, yaml.MappingNode):
+            for key_node, value_node in node.value:
+                for child in (key_node, value_node):
+                    child_size = _walk(child, depth + 1)
+                    total += child_size
+                    max_sub = max(max_sub, 1 + sub_depths[id(child)])
+                    if total > max_nodes:
+                        raise YamlGraphError(
+                            "while constructing YAML data",
+                            root.start_mark,
+                            f"YAML alias expansion exceeds limit ({max_nodes} nodes)",
+                            child.start_mark,
+                        )
+        visiting.remove(node_id)
+        sizes[node_id] = total
+        sub_depths[node_id] = max_sub
+        return total
+
+    _walk(root, 0)
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -57,11 +136,18 @@ class UniqueKeyLoader(yaml.SafeLoader):
                 )
             seen.add(key)
 
+    def get_single_data(self) -> Any:
+        node = self.get_single_node()
+        if node is not None:
+            _check_yaml_graph(node)
+            return self.construct_document(node)
+        return None
+
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         self._check_mapping_keys(node, deep=deep)
         return super().construct_mapping(node, deep=deep)
 
 
 def load_yaml_unique(text: str) -> Any:
-    """Parse YAML *text* safely, raising ``yaml.YAMLError`` when any mapping repeats a key."""
+    """Parse YAML *text* safely, raising ``yaml.YAMLError`` on duplicate keys, alias cycles, or excessive expansion."""
     return yaml.load(text, Loader=UniqueKeyLoader)
