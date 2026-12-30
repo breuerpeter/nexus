@@ -20,6 +20,8 @@ kernels on the same plant; ``tests/examples/test_rl_plant_parity.py`` gates that
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 import warp as wp
@@ -141,6 +143,23 @@ def _usd_drag_terms_from_chain(chain: RotorPropulsion) -> tuple[tuple[wp.array, 
     )
 
 
+def _validate_obs_dropout(prob: float, dist_scale: float) -> float:
+    """Check observation dropout probability and its combined disturbance-scaled bound."""
+    if (
+        isinstance(prob, bool)
+        or not isinstance(prob, (int, float))
+        or not math.isfinite(prob)
+        or not (0.0 <= float(prob) < 1.0)
+    ):
+        raise ValueError(f"obs_dropout_prob must lie in [0, 1), got {prob!r}")
+    eff = float(prob) * float(dist_scale)
+    if not math.isfinite(eff) or eff < 0.0 or eff >= 1.0:
+        raise ValueError(
+            f"obs_dropout_prob * disturbance_scale must lie in [0, 1), got {prob!r} * {dist_scale!r} = {eff!r}"
+        )
+    return eff
+
+
 @configclass
 class GoToEnvCfg(QuadcopterNewtonEnvCfg):
     """Generic GoTo task cfg, vehicle-agnostic. A concrete vehicle config, ``config/<vehicle>.py``, fills in
@@ -232,7 +251,7 @@ class GoToEnv(QuadcopterNewtonEnv):
             (n,), self._curriculum.disturbance_scale, dtype=torch.float32, device=self.device
         )
         init_drop_p = (
-            min(max(float(self._dr.obs_dropout_prob) * self._curriculum.disturbance_scale, 0.0), 1.0 - 1e-6)
+            _validate_obs_dropout(self._dr.obs_dropout_prob, self._curriculum.disturbance_scale)
             if self._dr_enabled
             else 0.0
         )
@@ -386,9 +405,12 @@ class GoToEnv(QuadcopterNewtonEnv):
         return {"policy": policy, "critic": torch.cat(parts, dim=-1)}
 
     def _reset_idx(self, env_ids) -> None:
-        super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
         ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
         idx = torch.as_tensor(ids, dtype=torch.long, device=self.device)
+        if self._dr_enabled and idx.numel() > 0:
+            max_dist = self._curriculum.cfg.disturbance_scale_range[1] if self._curriculum.enabled else 1.0
+            _validate_obs_dropout(self._dr.obs_dropout_prob, max(self._curriculum.disturbance_scale, max_dist))
+        super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
         self._held_action[idx] = 0.0
         self._obs_valid[idx] = False
         self._obs_hold[idx] = 0.0
@@ -403,7 +425,7 @@ class GoToEnv(QuadcopterNewtonEnv):
             m, dr = int(idx.numel()), self._dr
             dist_scale = self._curriculum.disturbance_scale
             self._env_disturbance_scale[idx] = dist_scale
-            self._env_obs_dropout_prob[idx] = min(max(float(dr.obs_dropout_prob) * dist_scale, 0.0), 1.0 - 1e-6)
+            self._env_obs_dropout_prob[idx] = _validate_obs_dropout(dr.obs_dropout_prob, dist_scale)
             self._any_obs_dropout = bool((self._env_obs_dropout_prob > 0.0).any())
             t_s, d_s, m_s = (
                 torch.empty(m, device=self.device).uniform_(*r)

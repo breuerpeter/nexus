@@ -593,6 +593,32 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
             assert bool(fu._oracle.active_mask[e1, 0]) and float(depth_after[e1, 4, 4]) < 0.5
             torch.testing.assert_close(depth_after[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
+            # Second observation after e1's reset exercises e1's stored 0.1 dropout probability: draw 0.5 stays live while 0.05 drops.
+            pose_e1 = fu._robot.data.root_pose_w.torch[e1 : e1 + 1].clone()
+            pose_e1[0, 0] += 1.0
+            fu._robot.write_root_pose_to_sim_index(root_pose=pose_e1, env_ids=torch.tensor([e1], dtype=torch.int32, device=dev))  # fmt: skip
+            fu.sim.forward()
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "rand", lambda *a, **k: torch.full((3,), 0.5, device=dev))
+                depth_e1_second = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
+            assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
+            assert float(depth_e1_second[e1, 4, 4]) < float(depth_after[e1, 4, 4]) - 0.05
+            torch.testing.assert_close(depth_e1_second[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "rand", lambda *a, **k: torch.full((3,), 0.05, device=dev))
+                depth_e1_drop = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
+            assert bool(fu._last_obs_drop[e0]) and bool(fu._last_obs_drop[e1])
+            torch.testing.assert_close(depth_e1_drop[e1], depth_e1_second[e1], atol=1e-6, rtol=0.0)
+            # Mutating obs_dropout_prob to breach the combined bound fails before changing reset state.
+            saved_probs = fu._env_obs_dropout_prob.clone()
+            saved_valid = fu._obs_valid.clone()
+            fu._curriculum.cfg.disturbance_scale_range = (2.0, 2.0)
+            fu._dr.obs_dropout_prob = 0.5
+            with pytest.raises(ValueError, match="obs_dropout_prob"):
+                fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
+            torch.testing.assert_close(fu._env_obs_dropout_prob, saved_probs)
+            assert torch.equal(fu._obs_valid, saved_valid)
+            fu._curriculum.cfg.disturbance_scale_range = (1.0, 1.0)
             # Disabling dropout for e1 keeps e1 live even on draw 0.0 while untouched e0 keeps holding its dropped frame.
             fu._dr.obs_dropout_prob = 0.0
             fu._episode_steps[e1] = 0

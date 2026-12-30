@@ -96,6 +96,12 @@ def test_curriculum_manager_promotes_resets_ema_and_weights_by_episodes() -> Non
     assert bnd.update(1.0, 1) is False and bnd.update(1.0, 1) is True and bnd.level == pytest.approx(0.5)
     assert bnd.update(1.0, 1) is False and bnd.update(0.0, 1) is True and bnd.level == 0.0
     assert bnd.update(0.0, 1) is False and bnd.update(1.0, 1) is True and bnd.level == pytest.approx(0.5)
+    # Inclusive zero demote_threshold still demotes on a zero-success cohort.
+    zero_dem = CurriculumManager(
+        CurriculumCfg(enabled=True, min_episodes=1, step_size=0.5, promote_threshold=0.8, demote_threshold=0.0)
+    )
+    assert zero_dem.update(1.0, 1) is True and zero_dem.level == pytest.approx(0.5)
+    assert zero_dem.update(0.0, 1) is True and zero_dem.level == 0.0
 
 
 def test_contact_oracle_active_mask_excludes_inactive_trunks_and_pads_nearest() -> None:
