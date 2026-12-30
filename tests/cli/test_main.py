@@ -1165,3 +1165,37 @@ def test_cli_preset_component_missing_input_target_exits_cleanly_without_traceba
     assert msg.startswith("nexus: "), msg
     assert "MissingImu" in msg
     assert exc.value.__cause__ is None
+
+
+def test_cli_direct_peer_app_container_without_image_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """Passing ``--peer app_container`` with no image pin exits cleanly with no traceback."""
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_APP_CONTAINER_REF", raising=False)
+    veh = sv.vehicle(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "sitl",
+                "--no-peer",
+                "px4_sitl",
+                "--rtf",
+                "1",
+                "--peer",
+                "app_container",
+                "--device",
+                "cpu",
+            ]
+        )
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "app_container" in msg.lower() or "image" in msg.lower()
+    assert exc.value.__cause__ is None

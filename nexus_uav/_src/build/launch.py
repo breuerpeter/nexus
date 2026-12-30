@@ -395,21 +395,35 @@ def _plan_extra_replacements(
     Returns ``(effective_specs, replaced_prims_by_comp_id)`` omitting replaced specs from
     ``effective_specs`` so their ``requires`` (such as ``ovrtx`` on a replaced RTX camera) never trigger.
     """
-    replaced_indices: set[int] = set()
+    seen_explicit: dict[tuple[str, str], str] = {}
+    for comp, role, _key_name in validated_extra:
+        explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+        if isinstance(explicit_prim, str) and explicit_prim:
+            key = (role, explicit_prim)
+            label = comp.name or type(comp).__name__
+            if key in seen_explicit:
+                raise ValueError(
+                    f"conflicting Python components for role {role!r} at {explicit_prim!r}: "
+                    f"{seen_explicit[key]!r} and {label!r}"
+                )
+            seen_explicit[key] = label
+
+    replaced_by_idx: dict[int, str] = {}
     replaced_prims: dict[int, str] = {}
     for comp, role, _key_name in validated_extra:
         explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+        comp_label = comp.name or type(comp).__name__
         matched_idx: int | None = None
         if isinstance(explicit_prim, str) and explicit_prim:
             for idx, spec in enumerate(specs):
-                if idx not in replaced_indices and spec.role == role and spec.prim == explicit_prim:
+                if spec.role == role and spec.prim == explicit_prim:
                     matched_idx = idx
                     break
         if matched_idx is None and comp.name is not None:
             want = comp.name.lower()
             matches: list[int] = []
             for idx, spec in enumerate(specs):
-                if idx in replaced_indices or spec.role != role:
+                if spec.role != role:
                     continue
                 leaf = spec.prim.rsplit("/", 1)[-1].lower()
                 kw_name = str(spec.kwargs.get("name", "") or "").lower()
@@ -425,9 +439,14 @@ def _plan_extra_replacements(
             if len(matches) == 1:
                 matched_idx = matches[0]
         if matched_idx is not None:
-            replaced_indices.add(matched_idx)
+            if matched_idx in replaced_by_idx:
+                raise ValueError(
+                    f"conflicting Python components replacing {role!r} at {specs[matched_idx].prim!r}: "
+                    f"{replaced_by_idx[matched_idx]!r} and {comp_label!r}"
+                )
+            replaced_by_idx[matched_idx] = comp_label
             replaced_prims[id(comp)] = specs[matched_idx].prim
-    effective_specs = [spec for idx, spec in enumerate(specs) if idx not in replaced_indices]
+    effective_specs = [spec for idx, spec in enumerate(specs) if idx not in replaced_by_idx]
     return effective_specs, replaced_prims
 
 
@@ -442,13 +461,13 @@ def _apply_extra_components(
     replaced_prims: Mapping[int, str] | None = None,
     seedtree: SeedTree | None = None,
     usd_connections: Mapping[str, Mapping[str, list[str]]] | None = None,
-) -> tuple[dict[str, list[Any]], dict[str, Any], list[tuple[str, str, Component]], set[str]]:
+) -> tuple[dict[str, list[Any]], dict[str, list[Any]], list[tuple[str, str, Component]], set[str]]:
     """Bind Python-supplied components via ``bind(ctx)`` and merge them into role buckets (replace or add)."""
     by_prim: dict[str, list[Any]] = {prim: list(comps) for prim, comps in assembled.prims.items()}
-    scope_prims: dict[str, Any] = {}
+    scope_prims: dict[str, list[Any]] = {}
     for role in SCOPE_ROLES:
         for prim, comp in zip(prims_by_role[role], role_buckets[role], strict=True):
-            scope_prims[prim] = comp
+            scope_prims.setdefault(prim, []).append(comp)
             by_prim.setdefault(prim, []).append(comp)
 
     role_lists: dict[str, list[Any]] = {
@@ -462,6 +481,7 @@ def _apply_extra_components(
     }
     placed_extra: list[tuple[str, str, Component]] = []
     replaced_prim_set: set[str] = set()
+    seen_role_prims: dict[tuple[str, str], str] = {}
 
     for comp, role, key_name in extra:
         planned_prim = (replaced_prims or {}).get(id(comp))
@@ -506,6 +526,14 @@ def _apply_extra_components(
                 else f"/Python/{role}/{comp.name or key_name}"
             )
         )
+        role_prim_key = (role, effective_prim)
+        comp_label = comp.name or type(comp).__name__
+        if role_prim_key in seen_role_prims:
+            raise ValueError(
+                f"conflicting Python components for role {role!r} at {effective_prim!r}: "
+                f"{seen_role_prims[role_prim_key]!r} and {comp_label!r}"
+            )
+        seen_role_prims[role_prim_key] = comp_label
         ctx_prim = (
             planned_prim
             or replaced_prim
@@ -530,8 +558,8 @@ def _apply_extra_components(
                 by_prim[replaced_prim] = [comp if c is old_comp else c for c in by_prim[replaced_prim]]
                 if replaced_prim in assembled.prims:
                     assembled.prims[replaced_prim] = list(by_prim[replaced_prim])
-                if replaced_prim in scope_prims and scope_prims[replaced_prim] is old_comp:
-                    scope_prims[replaced_prim] = comp
+                if replaced_prim in scope_prims:
+                    scope_prims[replaced_prim] = [comp if c is old_comp else c for c in scope_prims[replaced_prim]]
             placed_extra.append((final_prim, role, comp))
         else:
             if role == "controller" and usd_controller_prims:
@@ -550,7 +578,7 @@ def _apply_extra_components(
                 replaced_prim_set.add(planned_prim)
             by_prim.setdefault(effective_prim, []).append(comp)
             if role in SCOPE_ROLES:
-                scope_prims[effective_prim] = comp
+                scope_prims.setdefault(effective_prim, []).append(comp)
             else:
                 assembled.prims.setdefault(effective_prim, []).append(comp)
             placed_extra.append((effective_prim, role, comp))
@@ -703,7 +731,8 @@ def build_from_launch(
 
         raw_vehicle_metadata = resolved.raw_vehicle_metadata or resolved.tested_config.vehicle_metadata
         configured_peers, metadata_peer_keys = _apply_vehicle_metadata(configured_peers, raw_vehicle_metadata)
-        catalog_peer_keys = preset_peer_keys | metadata_peer_keys
+        launch_peer_keys = {s.prim for s in configured_peers if s.prim.startswith("launch:")}
+        catalog_peer_keys = preset_peer_keys | metadata_peer_keys | launch_peer_keys
 
         required_peers = _required(
             specs,
@@ -777,70 +806,42 @@ def build_from_launch(
                     f"attach it explicitly via --preset, --peer {req_cls.name}, or Sim(peers=[...])"
                 )
 
+        pure_required_specs: list[tuple[str, PeerSpec]] = []
+        seen_pure_cls: dict[type, PeerSpec] = {}
+        for req_name, req_cls in required_peers.items():
+            if req_name in required_declared:
+                continue
+            if req_cls not in seen_pure_cls:
+                raw_spec = PeerSpec(f"required:{req_name}", req_cls.name, req_cls, {})
+                (enriched_spec,), req_meta_keys = _apply_vehicle_metadata([raw_spec], raw_vehicle_metadata)
+                catalog_peer_keys |= req_meta_keys
+                seen_pure_cls[req_cls] = enriched_spec
+                pure_required_specs.append((req_name, enriched_spec))
+
         pin_layers = resolved.pin_sources or resolved.tested_config.catalogs
+        all_pin_specs: list[PeerSpec] = [*active_peers, *(req_spec for _, req_spec in pure_required_specs)]
         all_classes: list[type] = []
         seen_classes: set[type] = set()
-        instance_by_name: dict[str, Any] = {}
-        classes_by_name: dict[str, list[type]] = {}
-        for spec in standalone_peers:
+        specs_by_name: dict[str, list[PeerSpec]] = {}
+        for spec in all_pin_specs:
             if spec.cls not in seen_classes:
                 seen_classes.add(spec.cls)
                 all_classes.append(spec.cls)
-            if spec.cls not in classes_by_name.setdefault(spec.name, []):
-                classes_by_name[spec.name].append(spec.cls)
-            if spec.instance is not None:
-                instance_by_name.setdefault(spec.name, spec.instance)
-        for req_name, req_cls in required_peers.items():
-            if req_name in required_declared:
-                eff = required_declared[req_name]
-                peer_key, eff_cls = eff.name, eff.cls
-                if eff.instance is not None:
-                    instance_by_name.setdefault(eff.name, eff.instance)
-            else:
-                peer_key, eff_cls = getattr(req_cls, "name", None) or req_name, req_cls
-            if eff_cls not in seen_classes:
-                seen_classes.add(eff_cls)
-                all_classes.append(eff_cls)
-            if eff_cls not in classes_by_name.setdefault(peer_key, []):
-                classes_by_name[peer_key].append(eff_cls)
+            specs_by_name.setdefault(spec.name, []).append(spec)
         normalized_preset_pins = _check_catalog_pins(
             pin_layers,
             extra_known=(
                 *(s.name for s in configured_peers),
                 *skipped_peer_names,
-                *classes_by_name,
+                *specs_by_name,
             ),
             preset_pins=resolved.preset_peer_pins,
             preset_origin_kind=resolved.preset_origin_kind,
             preset_origin_name=resolved.preset_origin_name,
         )
         peer_pins: dict[str, PeerPin | None] = {}
-        peer_pins_by_key: dict[tuple[str, type], PeerPin | None] = {}
-        for name, impls in classes_by_name.items():
-            inst = instance_by_name.get(name)
-            inst_pin = _constructor_pin(inst)
-            if inst_pin is not None:
-                checked_inst_list: list[PeerPin] = []
-                for cls in impls:
-                    if callable(check_fn := getattr(cls, "check_pin", None)):
-                        checked_inst = check_fn(inst_pin)
-                    else:
-                        checked_inst = inst_pin
-                    if (
-                        getattr(inst_pin, "from_project", False)
-                        and hasattr(checked_inst, "with_project_origin")
-                        and not checked_inst.from_project
-                    ):
-                        checked_inst = checked_inst.with_project_origin(True)
-                    peer_pins_by_key[(name, cls)] = checked_inst
-                    checked_inst_list.append(checked_inst)
-                peer_pins[name] = _merge_checked_pins(name, checked_inst_list)
-                continue
-            if inst is not None and _instance_has_explicit_image(inst):
-                peer_pins[name] = None
-                for cls in impls:
-                    peer_pins_by_key[(name, cls)] = None
-                continue
+        peer_pins_by_prim: dict[str, PeerPin | None] = {}
+        for name, name_specs in specs_by_name.items():
             preset_pin = None
             if name in normalized_preset_pins and resolved.preset_origin_kind is not None:
                 origin_label = (
@@ -854,40 +855,65 @@ def build_from_launch(
                     resolved.preset_origin_kind,
                     resolved.preset_origin_name,
                 )
-            try:
-                pin = _resolve_peer_pin(
-                    name,
-                    pin_layers,
-                    peer_overrides,
-                    preset_pin=preset_pin,
-                    pin_sources_override=resolved.peer_pin_sources,
-                )
-            except ValueError as exc:
-                if not isinstance(exc, CatalogValueError):
-                    raise CatalogValueError(str(exc)) from exc
-                raise
-            if pin is None:
-                peer_pins[name] = None
-                for cls in impls:
-                    peer_pins_by_key[(name, cls)] = None
-            else:
-                checked_list: list[PeerPin] = []
-                for cls in impls:
-                    if not callable(getattr(cls, "check_pin", None)):
+            resolved_for_name: list[PeerPin | None] = []
+            for spec in name_specs:
+                inst = spec.instance
+                inst_pin = _constructor_pin(inst)
+                if inst_pin is not None:
+                    if callable(check_fn := getattr(spec.cls, "check_pin", None)):
+                        checked_inst = check_fn(inst_pin)
+                    else:
+                        checked_inst = inst_pin
+                    if (
+                        getattr(inst_pin, "from_project", False)
+                        and hasattr(checked_inst, "with_project_origin")
+                        and not checked_inst.from_project
+                    ):
+                        checked_inst = checked_inst.with_project_origin(True)
+                    peer_pins_by_prim[spec.prim] = checked_inst
+                    resolved_for_name.append(checked_inst)
+                    continue
+                if inst is not None and _instance_has_explicit_image(inst):
+                    peer_pins_by_prim[spec.prim] = None
+                    resolved_for_name.append(None)
+                    continue
+                try:
+                    pin = _resolve_peer_pin(
+                        name,
+                        pin_layers,
+                        peer_overrides,
+                        preset_pin=preset_pin,
+                        pin_sources_override=resolved.peer_pin_sources,
+                    )
+                except ValueError as exc:
+                    if not isinstance(exc, CatalogValueError):
+                        raise CatalogValueError(str(exc)) from exc
+                    raise
+                if pin is None:
+                    peer_pins_by_prim[spec.prim] = None
+                    resolved_for_name.append(None)
+                else:
+                    if not callable(getattr(spec.cls, "check_pin", None)):
                         raise CatalogValueError(
                             f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
                         )
                     try:
-                        checked = cls.check_pin(pin)
+                        checked = spec.cls.check_pin(pin)
                     except ValueError as exc:
                         if not isinstance(exc, CatalogValueError):
                             raise CatalogValueError(str(exc)) from exc
                         raise
                     if pin.from_project and hasattr(checked, "with_project_origin") and not checked.from_project:
                         checked = checked.with_project_origin(True)
-                    peer_pins_by_key[(name, cls)] = checked
-                    checked_list.append(checked)
-                peer_pins[name] = _merge_checked_pins(name, checked_list)
+                    peer_pins_by_prim[spec.prim] = checked
+                    resolved_for_name.append(checked)
+            non_none_pins = [p for p in resolved_for_name if p is not None]
+            if non_none_pins and len(non_none_pins) != len(resolved_for_name):
+                raise ValueError(
+                    f"peer {name!r}: conflicting pins across multiple instances "
+                    f"(pinned to {non_none_pins[0].ref!r} and unpinned)"
+                )
+            peer_pins[name] = _merge_checked_pins(name, non_none_pins) if non_none_pins else None
         try:
             _check_clocks(all_classes, effective_runtime.rtf)
         except ValueError as exc:
@@ -904,27 +930,46 @@ def build_from_launch(
                 if callable(check := getattr(cls, "check_recording", None)):
                     check(log=effective_output.log, view=effective_output.view)
 
-        pure_required_specs: list[tuple[str, PeerSpec]] = []
-        seen_pure_cls: dict[type, PeerSpec] = {}
-        for req_name, req_cls in required_peers.items():
-            if req_name in required_declared:
-                continue
-            if req_cls not in seen_pure_cls:
-                raw_spec = PeerSpec(f"required:{req_name}", req_cls.name, req_cls, {})
-                (enriched_spec,), req_meta_keys = _apply_vehicle_metadata([raw_spec], raw_vehicle_metadata)
-                catalog_peer_keys |= req_meta_keys
-                seen_pure_cls[req_cls] = enriched_spec
-                pure_required_specs.append((req_name, enriched_spec))
         # Check host-execution trust for every active peer pin before creating run folders, claiming instances,
         # or starting any peer (so clean=True never wipes an earlier peer's store before aborting).
-        for spec in (*active_peers, *(req_spec for _, req_spec in pure_required_specs)):
+        for spec in all_pin_specs:
             if callable(check_trust := getattr(spec.cls, "check_launch_trust", None)):
                 trust_attrs = dict(spec.kwargs)
                 if spec.instance is not None and "backend" not in trust_attrs:
                     inst_backend = getattr(spec.instance, "_raw_backend", None)
                     if inst_backend is not None:
                         trust_attrs["backend"] = inst_backend
-                check_trust(peer_pins_by_key.get((spec.name, spec.cls)), trust_attrs)
+                check_trust(peer_pins_by_prim.get(spec.prim), trust_attrs)
+
+        # Coordinate an explicitly requested controller instance (such as Px4MavlinkController(instance=1))
+        # before claiming locks so managed peers share that exact instance or fail fast if busy.
+        explicit_ctrl_instances: set[int] = {
+            int(comp.instance)
+            for comp, role, _ in validated_extra
+            if role == "controller" and getattr(comp, "_explicit_instance", False)
+        }
+        for spec in effective_preset_controllers:
+            if (inst_val := spec.kwargs.get("instance")) is not None:
+                if isinstance(inst_val, bool) or not isinstance(inst_val, int):
+                    raise CatalogValueError(f"{spec.prim}: controller instance must be an integer, got {inst_val!r}")
+                explicit_ctrl_instances.add(inst_val)
+        if len(explicit_ctrl_instances) > 1:
+            raise ValueError(f"conflicting explicit controller instances: {sorted(explicit_ctrl_instances)}")
+        requested_instance: int | None = next(iter(explicit_ctrl_instances), None)
+
+        # Check stage rotor declarations, device selection, and run file paths BEFORE claiming an instance
+        # lock or creating run folders so invalid vehicles fail fast without leaking locks.
+        from nexus_uav._src.vehicle.rotors import NoRotor
+        from nexus_uav._src.vehicle.rotors import rotors as read_rotors
+
+        try:
+            stage_rotors: tuple[Any, ...] = tuple(read_rotors(stage_data))
+        except NoRotor:
+            stage_rotors = ()
+        vehicle_usd.rotors = stage_rotors
+        effective_device = _effective_device(cfg)
+        stage_run_files = tuple(run_files(usd, resolved.scene_usd_path))
+
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
         probes = [
             _instance_probe(spec, from_catalog=spec.prim in catalog_peer_keys)
@@ -937,45 +982,35 @@ def build_from_launch(
                 continue
             probes.append(_instance_probe(req_spec, from_catalog=req_spec.prim in catalog_peer_keys))
         logs = run_folder(run_dir)
-        claim = instance.claim_instance(probes) if probes else None
-        run_instance = claim.instance if claim is not None else 0
-        effective_device = _effective_device(cfg)
-        if resolved.tested_config.runtime.device != effective_device:
-            resolved.tested_config.runtime = resolved.tested_config.runtime.model_copy(
-                update={"device": effective_device}
-            )
-        from nexus_uav._src.vehicle.rotors import NoRotor
-        from nexus_uav._src.vehicle.rotors import rotors as read_rotors
-
-        try:
-            stage_rotors: tuple[Any, ...] = tuple(read_rotors(stage_data))
-        except NoRotor:
-            stage_rotors = ()
-        vehicle_usd.rotors = stage_rotors
-        active_peer_names_tuple = tuple(sorted(classes_by_name))
-        base_ctx = BuildContext(
-            stage=stage,
-            run_instance=run_instance,
-            run_dir=logs,
-            cache_dir=resolved_cache,
-            clean=effective_runtime.clean,
-            pins=dict(peer_pins),
-            files=tuple(run_files(usd, resolved.scene_usd_path)),
-            vehicle_file=usd,
-            scene_file=resolved.scene_usd_path,
-            scene_start=resolved.tested_config.scene_start,
-            device=effective_device,
-            dt=float(effective_runtime.dt),
-            vehicle_metadata=raw_vehicle_metadata,
-            peers=active_peer_names_tuple,
-            rotors=stage_rotors,
-        )
-        resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
-        resolved.tested_config.disabled_peers = disabled_names
-
+        claim = instance.claim_instance(probes, instance=requested_instance) if probes else None
         started: list = []
         links: list = []
         try:
+            run_instance = claim.instance if claim is not None else (requested_instance or 0)
+            if resolved.tested_config.runtime.device != effective_device:
+                resolved.tested_config.runtime = resolved.tested_config.runtime.model_copy(
+                    update={"device": effective_device}
+                )
+            active_peer_names_tuple = tuple(sorted(specs_by_name))
+            base_ctx = BuildContext(
+                stage=stage,
+                run_instance=run_instance,
+                run_dir=logs,
+                cache_dir=resolved_cache,
+                clean=effective_runtime.clean,
+                pins=dict(peer_pins),
+                files=stage_run_files,
+                vehicle_file=usd,
+                scene_file=resolved.scene_usd_path,
+                scene_start=resolved.tested_config.scene_start,
+                device=effective_device,
+                dt=float(effective_runtime.dt),
+                vehicle_metadata=raw_vehicle_metadata,
+                peers=active_peer_names_tuple,
+                rotors=stage_rotors,
+            )
+            resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
+            resolved.tested_config.disabled_peers = disabled_names
             # 1. Build physics and all USD + preset + Python components before constructing or starting any peer.
             physics = build_physics(label, cfg, vehicle_usd)
             seedtree = SeedTree(cfg.get("seed", 42))
@@ -1080,6 +1115,11 @@ def build_from_launch(
                 all_connections.setdefault(prim, {}).update(sigs)
 
             # 3. Construct / bind all active and required peers with full stage + model + serial + sensor inputs.
+            effective_has_battery: bool | None = (
+                any(_output(comp, "bus_voltage") is not None for comps in by_prim.values() for comp in comps)
+                if physics is not None
+                else None
+            )
             peer_input_names = _resolve_peer_input_names(peer_connections, by_prim)
             peers_by_key: dict[str, Any] = {}
             for spec in standalone_peers:
@@ -1090,8 +1130,9 @@ def build_from_launch(
                     inputs=peer_connections.get(spec.prim, {}),
                     input_names=peer_input_names.get(spec.prim, {}),
                     serial=serial_ends.get(spec.prim, {}),
-                    pin=peer_pins_by_key[(spec.name, spec.cls)],
+                    pin=peer_pins_by_prim[spec.prim],
                     preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
+                    has_battery=effective_has_battery,
                 )
                 peers_by_key[spec.prim] = _make_or_bind_peer(
                     spec, peer_ctx, from_catalog=spec.prim in catalog_peer_keys
@@ -1111,8 +1152,9 @@ def build_from_launch(
                             inputs=peer_connections.get(spec.prim, {}),
                             input_names=peer_input_names.get(spec.prim, {}),
                             serial=serial_ends.get(spec.prim, {}),
-                            pin=peer_pins_by_key[(spec.name, spec.cls)],
+                            pin=peer_pins_by_prim[spec.prim],
                             preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
+                            has_battery=effective_has_battery,
                         )
                         peers_by_key[spec.prim] = _make_or_bind_peer(
                             spec, peer_ctx, from_catalog=spec.prim in catalog_peer_keys
@@ -1122,12 +1164,26 @@ def build_from_launch(
                     if cls not in pure_required_by_cls:
                         req_spec = seen_pure_cls[cls]
                         req_ctx = role_ctx.for_prim(
-                            None, instance_name=req_spec.name, pin=peer_pins_by_key[(req_spec.name, req_spec.cls)]
+                            None,
+                            instance_name=req_spec.name,
+                            pin=peer_pins_by_prim[req_spec.prim],
+                            has_battery=effective_has_battery,
                         )
                         peer = _make_or_bind_peer(req_spec, req_ctx, from_catalog=req_spec.prim in catalog_peer_keys)
                         pure_required_by_cls[cls] = peer
                         pure_required_entries.append((req_spec.prim, peer))
                     needed[name] = pure_required_by_cls[cls]
+
+            px4_peers = [p for p in peers_by_key.values() if getattr(p, "name", None) == "px4_sitl"]
+            for ctrl in built["controller"]:
+                if hasattr(ctrl, "instance") and hasattr(ctrl, "target_system"):
+                    for px4_peer in px4_peers:
+                        peer_inst = getattr(px4_peer, "instance", None)
+                        if peer_inst is not None and int(ctrl.instance) != int(peer_inst):
+                            raise ValueError(
+                                f"{type(ctrl).__name__} instance {ctrl.instance} does not match managed "
+                                f"px4_sitl peer instance {peer_inst}"
+                            )
 
             resolved.tested_config.declarations = [
                 *(_declaration(spec) for spec in specs),

@@ -359,3 +359,56 @@ def test_schema_gen_rejects_incompatible_and_lossy_typed_defaults():
 
             class _BadSchema(Schema):
                 val = Attr(bad_default, usd_type=usd_type, doc="Bad default.")
+
+
+def test_generate_schema_files_validates_identifiers_and_preserves_existing_files_on_failure(tmp_path: Path):
+    """Invalid identifiers fail up front and failed OpenUSD validation leaves pre-existing outputs untouched."""
+    from nexus_uav._src.usd.schema_gen import NO_DEFAULT, AttrSpec, SchemaSpec
+    from nexus_uav.sdk import Attr, Schema
+
+    # 1) Invalid attribute name and schema_id fail at class definition.
+    with pytest.raises(ValueError, match="invalid OpenUSD property name"):
+
+        class _BadAttrAPI(Schema):
+            val = Attr(1.0, name="bad-name", doc="Bad.")
+
+    with pytest.raises(ValueError, match="invalid OpenUSD schema_id"):
+
+        class _BadIdAPI(Schema):
+            schema_id = "bad-schema"
+
+    # 2) Valid initial generation writes outputs; a later failing generation keeps them byte-for-byte intact.
+    class _GoodAPI(Schema):
+        """Valid schema."""
+
+        schema_id = "GoodAtomicAPI"
+        applies_to = ("Gprim",)
+        gain: float = Attr(1.0, doc="Gain.")
+
+    out_dir = tmp_path / "atomic_plugin"
+    plug_path, usda_path = generate_schema_files([_GoodAPI], out_dir, plugin_name="atomic_plug", validate=True)
+    orig_plug = plug_path.read_bytes()
+    orig_usda = usda_path.read_bytes()
+
+    bad_no_default = SchemaSpec(
+        schema_id="BadTypeAtomicAPI",
+        type_name="BadTypeAtomicAPI",
+        doc="Bad Universal Scene Description type.",
+        applies_to=("Gprim",),
+        builtin_schemas=(),
+        schema_kind="singleApplyAPI",
+        properties=(
+            AttrSpec(
+                name="nexus:bogus",
+                usd_type="notAUsdType",
+                default=NO_DEFAULT,
+                doc="Bogus.",
+                value_range="",
+                units="",
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="OpenUSD schema validation failed"):
+        generate_schema_files([bad_no_default], out_dir, plugin_name="atomic_plug", validate=True)
+    assert plug_path.read_bytes() == orig_plug
+    assert usda_path.read_bytes() == orig_usda

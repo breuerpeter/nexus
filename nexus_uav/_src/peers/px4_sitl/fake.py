@@ -79,13 +79,14 @@ class Px4Fake:
     def from_usd(cls, ctx, attrs):
         """Construct the fake PX4 peer from its :class:`~nexus_uav.BuildContext` and attributes."""
         check_peer_attrs(cls, attrs)
+        has_bat = ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
         extra: dict[str, object] = {
             "pin": ctx.pin,
             "instance": ctx.run_instance,
             "log_dir": ctx.run_dir,
             "cache_dir": ctx.cache_dir,
             "clean": ctx.clean,
-            "has_battery": has_declared_battery(ctx.stage),
+            "has_battery": has_bat,
         }
         if ctx.serial:
             extra["serial"] = dict(ctx.serial)
@@ -94,7 +95,9 @@ class Px4Fake:
     def bind_run(self, ctx: Any) -> Px4Fake:
         """Bind a Python-constructed :class:`Px4Fake` to the run's instance, serial links, and vehicle metadata."""
         self.instance = int(ctx.run_instance)
-        self.has_battery = has_declared_battery(ctx.stage)
+        self.has_battery = (
+            ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
+        )
         raw_params = self._init_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
         self.params = parse_params(raw_params)
         raw_serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)

@@ -11,14 +11,18 @@ import-light and free of OpenUSD until validation runs.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
 import inspect
 import json
 import math
+import os
 import pathlib
+import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -65,6 +69,26 @@ _VECTOR_TYPES: dict[str, tuple[str, int]] = {
     "quatd": ("double", 4),
     "quath": ("half", 4),
 }
+
+
+_USD_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_USD_PROP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def _check_usd_identifier(value: str, *, kind: str, owner: str = "") -> str:
+    """Validate an OpenUSD schema or type identifier."""
+    prefix = f"{owner}: " if owner else ""
+    if not isinstance(value, str) or not _USD_IDENT_RE.fullmatch(value):
+        raise ValueError(f"{prefix}invalid OpenUSD {kind} {value!r}; expected [A-Za-z_][A-Za-z0-9_]*")
+    return value
+
+
+def _check_usd_property_name(value: str, *, owner: str = "") -> str:
+    """Validate a colon-namespaced OpenUSD attribute or relationship identifier."""
+    prefix = f"{owner}: " if owner else ""
+    if not isinstance(value, str) or not _USD_PROP_RE.fullmatch(value):
+        raise ValueError(f"{prefix}invalid OpenUSD property name {value!r}; expected colon-separated identifiers")
+    return value
 
 
 def _validate_default_value(usd_type: str, value: Any, *, owner: str = "") -> None:
@@ -243,10 +267,12 @@ class Schema:
         super().__init_subclass__(**kwargs)
         if cls is Schema:
             return
-        schema_id = cls.__dict__.get("schema_id") or cls.__name__
-        if not isinstance(schema_id, str) or not schema_id.strip():
-            raise ValueError(f"{cls.__name__}: schema_id must be a non-empty string")
-        type_name = cls.__dict__.get("type_name") or schema_id
+        schema_id = _check_usd_identifier(
+            cls.__dict__.get("schema_id") or cls.__name__, kind="schema_id", owner=cls.__name__
+        )
+        type_name = _check_usd_identifier(
+            cls.__dict__.get("type_name") or schema_id, kind="type_name", owner=cls.__name__
+        )
         schema_kind = cls.__dict__.get("schema_kind", cls.schema_kind)
         if schema_kind not in ("singleApplyAPI", "multipleApplyAPI"):
             raise ValueError(
@@ -274,7 +300,9 @@ class Schema:
                 continue
             if isinstance(value, Attr):
                 raw_name = value.name if value.name is not None else _snake_to_camel(field_name)
-                prop_name = _qualify_name(raw_name, namespace)
+                prop_name = _check_usd_property_name(
+                    _qualify_name(raw_name, namespace), owner=f"{cls.__name__}.{field_name}"
+                )
                 if prop_name in seen_names:
                     raise ValueError(f"{cls.__name__}: duplicate property {prop_name!r}")
                 seen_names.add(prop_name)
@@ -298,7 +326,9 @@ class Schema:
                 )
             elif isinstance(value, Rel):
                 raw_name = value.name if value.name is not None else _snake_to_camel(field_name)
-                prop_name = _qualify_name(raw_name, namespace)
+                prop_name = _check_usd_property_name(
+                    _qualify_name(raw_name, namespace), owner=f"{cls.__name__}.{field_name}"
+                )
                 if prop_name in seen_names:
                     raise ValueError(f"{cls.__name__}: duplicate property {prop_name!r}")
                 seen_names.add(prop_name)
@@ -406,6 +436,12 @@ def _to_specs(schemas: Sequence[type[Schema] | SchemaSpec]) -> list[SchemaSpec]:
             spec = item.schema_spec()
         else:
             raise TypeError(f"expected a Schema subclass or SchemaSpec, got {item!r}")
+        _check_usd_identifier(spec.schema_id, kind="schema_id")
+        _check_usd_identifier(spec.type_name, kind="type_name", owner=spec.schema_id)
+        for prop in spec.properties:
+            _check_usd_property_name(prop.name, owner=spec.schema_id)
+            if isinstance(prop, AttrSpec) and prop.default is not NO_DEFAULT:
+                _validate_default_value(prop.usd_type, prop.default, owner=f"{spec.schema_id}.{prop.name}")
         if spec.schema_id in seen_ids:
             raise ValueError(f"duplicate schema_id {spec.schema_id!r}")
         if spec.type_name in seen_types:
@@ -861,12 +897,27 @@ def generate_schema_files(
             raise ValueError(
                 f"generated OpenUSD schema files are out of date ({', '.join(drift)}); run `nexus gen-schema`"
             )
+        if validate:
+            validate_schema_dir(target_dir, schemas=specs)
     else:
+        plug_bytes = plug_text.encode("utf-8")
+        usda_bytes = usda_text.encode("utf-8")
+        if validate:
+            with tempfile.TemporaryDirectory(prefix="nexus-gen-schema-") as stage_tmp:
+                staging_dir = pathlib.Path(stage_tmp)
+                (staging_dir / "plugInfo.json").write_bytes(plug_bytes)
+                (staging_dir / "generatedSchema.usda").write_bytes(usda_bytes)
+                validate_schema_dir(staging_dir, schemas=specs)
         target_dir.mkdir(parents=True, exist_ok=True)
-        plug_path.write_bytes(plug_text.encode("utf-8"))
-        usda_path.write_bytes(usda_text.encode("utf-8"))
-
-    if validate:
-        validate_schema_dir(target_dir, schemas=specs)
+        for dest, data in ((plug_path, plug_bytes), (usda_path, usda_bytes)):
+            fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{dest.name}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp_name, dest)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
 
     return plug_path, usda_path

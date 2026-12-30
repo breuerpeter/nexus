@@ -259,8 +259,9 @@ class Radio(ContainerPeer):
         return {"image": ensure_image(IMAGE_DIR, "radio"), "command": ["radio", "--serve"]}
 ```
 
-Every peer's files live under a folder named for it in the run directory, with its console log at
-`<name>/console.log`.
+Pass `Radio()` directly in `Sim(..., peers=[Radio()])`: `ContainerPeer.bind_run(ctx)` binds the run's claimed
+instance and `<run_dir>/radio/console.log` before `start()`. Every peer's files live under a folder named for it
+in the run directory, with its console log at `<name>/console.log`.
 
 ## What an integration exports
 

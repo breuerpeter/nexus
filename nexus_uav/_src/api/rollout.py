@@ -38,6 +38,29 @@ from nexus_uav._src.vehicle.rotors import Rotor, base_body_index, single_control
 
 _SUPPORTED_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI", "NexusDragAPI", "NexusBatteryAPI"})
 _PROPULSION_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI"})
+_ROTOR_SIGNALS = frozenset({"voltage", "bus_current", "esc", "torque", "current", "thrust", "rpm", "omega"})
+
+
+def _needs_modular_rotors(extra_components: Sequence[tuple[Component, str, str]], declared: Sequence[Rotor]) -> bool:
+    """Return whether any attached Python component reads or targets per-rotor signals hidden by fused propulsion."""
+    if not extra_components:
+        return False
+    rotor_prims = {r.body for r in declared}
+    rotor_leaves = {r.body.rsplit("/", 1)[-1].lower() for r in declared}
+    for comp, _, _ in extra_components:
+        for sig in _ROTOR_SIGNALS:
+            if assembly._reads(comp, sig):
+                return True
+        fn = getattr(comp, "component_inputs", None)
+        if callable(fn) and (reqs := fn()):
+            for sig, targets in reqs.items():
+                if str(sig) in _ROTOR_SIGNALS:
+                    return True
+                for tgt in targets:
+                    target = str(tgt)
+                    if target == "*" or target in rotor_prims or target.rsplit("/", 1)[-1].lower() in rotor_leaves:
+                        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -354,10 +377,17 @@ def _build_rollout_elements(
             )
             bound_extra_prims[id(comp)] = effective_prim
 
+    bypassed_extra_ids = {
+        id(comp)
+        for comp, role, _ in extra_components
+        if has_bus_override and role == "command" and assembly._output(comp, "bus_voltage") is not None
+    }
+    active_extra = [item for item in extra_components if id(item[0]) not in bypassed_extra_ids]
     python_supplies_bus_voltage = not has_bus_override and any(
-        assembly._output(comp, "bus_voltage") is not None for comp, _, _ in extra_components
+        assembly._output(comp, "bus_voltage") is not None for comp, _, _ in active_extra
     )
-    use_modular = use_battery or propulsion_replaced or python_supplies_bus_voltage
+    python_requests_rotor_signal = _needs_modular_rotors(active_extra, declared)
+    use_modular = use_battery or propulsion_replaced or python_supplies_bus_voltage or python_requests_rotor_signal
 
     def _merge_extra(
         cmd_els: list[Component],
@@ -366,7 +396,7 @@ def _build_rollout_elements(
         by_prim: dict[str, list[Any]],
     ) -> set[str]:
         replaced_prim_set: set[str] = set()
-        if not extra_components or rollout_ctx is None:
+        if not active_extra or rollout_ctx is None:
             return replaced_prim_set
         buckets: dict[str, list[Component]] = {
             "sensor": extra_sensors,
@@ -376,7 +406,8 @@ def _build_rollout_elements(
             "actuator": act_els,
             "force": force_els,
         }
-        for comp, role, key_name in extra_components:
+        seen_role_prims: dict[tuple[str, str], str] = {}
+        for comp, role, key_name in active_extra:
             planned_prim = (replaced_prims or {}).get(id(comp))
             explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
             bucket = buckets[role]
@@ -412,6 +443,15 @@ def _build_rollout_elements(
                 id(comp),
                 planned_prim or matched_prim or f"/Python/{role}/{comp.name or key_name}",
             )
+            final_prim = planned_prim or matched_prim or effective_prim
+            role_prim_key = (role, final_prim)
+            comp_label = comp.name or type(comp).__name__
+            if role_prim_key in seen_role_prims:
+                raise ValueError(
+                    f"conflicting Python components for role {role!r} at {final_prim!r}: "
+                    f"{seen_role_prims[role_prim_key]!r} and {comp_label!r}"
+                )
+            seen_role_prims[role_prim_key] = comp_label
             if planned_prim is not None:
                 bucket.append(comp)
                 by_prim.setdefault(planned_prim, []).append(comp)
@@ -799,6 +839,13 @@ def rollout_open_loop(
                     and int(comp.channel) in channel_to_idx
                 ]
                 links = [*links, *bus_links]
+            elif bus_v is not None:
+                fused_links = [
+                    (comp, "bus_voltage", controller, "bus_voltage")
+                    for comp in act_els
+                    if assembly._reads(comp, "bus_voltage")
+                ]
+                links = [*links, *fused_links]
             recorder = Recorder(staging=min(steps + 1, 1024))
             engine = TickEngine(
                 clock=Clock(float(dt)),

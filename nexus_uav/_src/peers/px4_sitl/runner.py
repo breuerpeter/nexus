@@ -400,7 +400,8 @@ class Px4Sitl(ContainerPeer):
     def from_usd(cls, ctx, attrs):
         """Construct the PX4 SITL peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
         check_peer_attrs(cls, attrs)
-        return super().from_usd(ctx, {**attrs, "has_battery": has_declared_battery(ctx.stage)})
+        has_bat = ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
+        return super().from_usd(ctx, {**attrs, "has_battery": has_bat})
 
     def bind_run(self, ctx: Any) -> Px4Sitl:
         """Bind a Python-constructed :class:`Px4Sitl` to the run's pin, instance, log dir, serial links, and metadata."""
@@ -421,6 +422,7 @@ class Px4Sitl(ContainerPeer):
             raise ValueError("px4_sitl peer has no resolved pin")
         clean = self._init_clean if self._init_clean is not None else bool(ctx.clean)
         serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
+        has_bat = ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
         self.__init__(
             airframe=airframe,
             pin=pin,
@@ -430,7 +432,7 @@ class Px4Sitl(ContainerPeer):
             serial_slots=self._init_serial_slots,
             clean=clean,
             params=params,
-            has_battery=has_declared_battery(ctx.stage),
+            has_battery=has_bat,
             backend=self._init_backend,
             ptrace=self._init_ptrace,
         )

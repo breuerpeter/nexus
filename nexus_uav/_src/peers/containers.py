@@ -739,15 +739,30 @@ class ContainerPeer(Peer):
             extra["inputs"] = ctx.input_names
         return cls(**attrs, **extra)
 
-    def __init__(self, *, instance: int, log_dir: str | os.PathLike) -> None:
-        self.instance = instance
-        self.dir = Path(log_dir) / self.name
-        self.log_path = self.dir / "console.log"
-        self.container = f"nexus-{self.name}-{os.getpid()}-{instance}"
+    def __init__(self, *, instance: int = 0, log_dir: str | os.PathLike | None = None) -> None:
+        self.instance = int(instance)
+        self._explicit_log_dir = log_dir is not None
+        self.dir: Path | None = None
+        self.log_path: Path | None = None
+        if log_dir is not None:
+            self._set_log_dir(log_dir)
+        self.container = f"nexus-{self.name}-{os.getpid()}-{self.instance}"
         self._container: Container | None = None
         self._watcher: _ContainerWatch | None = None
         self._lost_reason: str | None = None
         self._stopped = False
+
+    def _set_log_dir(self, log_dir: str | os.PathLike) -> None:
+        self.dir = Path(log_dir) / self.name
+        self.log_path = self.dir / "console.log"
+
+    def bind_run(self, ctx: Any) -> Any:
+        """Bind the run's instance index and log directory when passed directly to ``Sim(peers=[...])``."""
+        self.instance = int(ctx.run_instance)
+        self.container = f"nexus-{self.name}-{os.getpid()}-{self.instance}"
+        if not self._explicit_log_dir and ctx.run_dir is not None:
+            self._set_log_dir(ctx.run_dir)
+        return self
 
     @property
     def lost_reason(self) -> str | None:
@@ -929,6 +944,8 @@ class ContainerPeer(Peer):
             RuntimeError: The daemon is unreachable; see :func:`client`.
             docker.errors.DockerException: The daemon refused the run.
         """
+        if self.dir is None or self.log_path is None:
+            raise RuntimeError(f"{type(self).__name__} has no run directory; bind_run() was not called")
         self.dir.mkdir(parents=True, exist_ok=True)
         self._lost_reason = None
         self._stopped = False

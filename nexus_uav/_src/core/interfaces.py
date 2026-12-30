@@ -112,6 +112,7 @@ class Component:
     """
 
     role: ClassVar[Role | None] = None
+    auto_wire_controls: ClassVar[bool] = True
     name: str | None = None
     requires: tuple[str, ...] = ()
     attached: bool = True

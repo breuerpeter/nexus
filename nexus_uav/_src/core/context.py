@@ -61,6 +61,8 @@ class BuildContext:
         vehicle_metadata: Read-only non-USD vehicle metadata from the catalog (such as ``px4_airframe``).
         peers: Names of active peers configured for this run.
         rotors: Physical rotor definitions read from the vehicle USD stage, in ascending channel order.
+        has_battery: Effective battery presence across surviving USD and Python components (``None`` when
+            unknown outside full assembly).
     """
 
     stage: Any = None
@@ -89,6 +91,7 @@ class BuildContext:
     vehicle_metadata: Mapping[str, Any] = field(default_factory=dict)
     peers: tuple[str, ...] = ()
     rotors: tuple[Any, ...] = ()
+    has_battery: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "num_envs", int(self.num_envs))
@@ -148,6 +151,7 @@ class BuildContext:
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
         preset_kwargs: Sequence[str] | set[str] | frozenset[str] | None = None,
+        has_battery: Any = _UNSET,
     ) -> BuildContext:
         """Derive a per-prim :class:`BuildContext` for one declared component or peer.
 
@@ -162,6 +166,7 @@ class BuildContext:
             serial: Serial link endpoints for this peer.
             pin: Resolved and validated pin for this peer, or ``None``.
             preset_kwargs: Keyword argument names supplied by a run preset rather than authored USD or caller overrides.
+            has_battery: Optional override for effective battery presence across surviving components.
 
         Returns:
             A frozen :class:`BuildContext` scoped to ``prim_path``.
@@ -184,6 +189,7 @@ class BuildContext:
             serial=dict(serial or {}),
             pin=pin,
             preset_kwargs=frozenset(preset_kwargs) if preset_kwargs is not None else frozenset(),
+            has_battery=self.has_battery if has_battery is _UNSET else has_battery,
         )
 
 

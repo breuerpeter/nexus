@@ -426,6 +426,7 @@ class GimbalController(Component):
     """
 
     role = "controller"
+    auto_wire_controls = False
 
     @classmethod
     def from_usd(cls, ctx, attrs):

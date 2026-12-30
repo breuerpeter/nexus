@@ -455,34 +455,37 @@ def resolve_wiring(
     physics: Any = None,
 ) -> tuple[dict, list[tuple]]:
     """Resolve peer input ends, same-prim links, authored ``nexus:inputs:*`` connections, and flight-controller defaults."""
-    by_prim = {**assembly.prims, **{prim: [component] for prim, component in (prims or {}).items()}}
+    by_prim: dict[str, list[Any]] = {prim: list(comps) for prim, comps in assembly.prims.items()}
+    for prim, entry in (prims or {}).items():
+        bucket = by_prim.setdefault(prim, [])
+        items = entry if isinstance(entry, list | tuple) else (entry,)
+        for component in items:
+            if component not in bucket:
+                bucket.append(component)
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
-    by_prim.update({prim: [end] for prim, end in ends.items()})
+    for prim, end in ends.items():
+        bucket = by_prim.setdefault(prim, [])
+        if end not in bucket:
+            bucket.append(end)
     links = same_prim_links(by_prim, connections)
     links.extend(_resolve_authored_links(by_prim, connections, physics))
     # Auto-bind unwired command elements reading ``controls`` (such as Pure Plant rotor ESCs with no
-    # authored ``nexus:inputs:controls``) to the run's attached flight controller, excluding controllers
-    # already targeted by explicit command/actuator links (such as a camera gimbal controller driving
-    # torque motors) while allowing passive monitors or sensors to observe the flight controller's controls.
+    # authored ``nexus:inputs:controls``) to the run's flight controller, skipping auxiliary controllers
+    # that opt out with ``auto_wire_controls = False`` (such as GimbalController).
     wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
     unwired_cmds = [cmd for cmd in assembly.commands if _reads(cmd, "controls") and id(cmd) not in wired_controls]
     if unwired_cmds and assembly.controllers:
-        actuator_consumer_ids = {id(c) for c in (*assembly.commands, *assembly.actuators)}
-        targeted_ctrl_ids = {
-            id(writer)
-            for reader, signal, writer, _ws in links
-            if signal == "controls" and id(reader) in actuator_consumer_ids
-        }
         controls_writers = [c for c in assembly.controllers if _output(c, "controls") is not None]
-        flight_ctrls = [c for c in controls_writers if id(c) not in targeted_ctrl_ids]
+        flight_ctrls = [c for c in controls_writers if getattr(c, "auto_wire_controls", True)]
         if len(flight_ctrls) == 1:
             target_ctrl = flight_ctrls[0]
             for cmd in unwired_cmds:
                 links.append((cmd, "controls", target_ctrl, "controls"))
-        elif len(flight_ctrls) == 0 and targeted_ctrl_ids:
+        elif len(flight_ctrls) == 0 and controls_writers:
             raise ValueError(
-                "unwired rotor ESCs have no flight controller (only explicitly targeted controllers such as a gimbal "
-                "are present); pass --preset sitl or Sim(..., components=[...])"
+                "unwired rotor ESCs have no flight controller (only auxiliary controllers with "
+                "auto_wire_controls=False, such as a gimbal, are present); pass --preset sitl or "
+                "Sim(..., components=[...])"
             )
     return ends, links
 

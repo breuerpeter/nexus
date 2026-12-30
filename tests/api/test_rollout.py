@@ -1210,3 +1210,90 @@ def test_rollout_open_loop_rejects_initial_soc_for_replaced_battery(tmp_path) ->
     # Targeting only the surviving pack succeeds cleanly.
     res = _roll(dual_usd, init, cmds, initial_soc={right_path: 0.4}, components=[_ReplBattery(prim_path=left_path)])
     assert res.position.shape == (1, 7, 3)
+
+
+def test_rollout_open_loop_exposes_per_rotor_signals_when_component_requests_them(tmp_path) -> None:
+    """A Python sensor requesting ``voltage`` from ``rotor_0`` switches a battery-free quad to modular propulsion."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd_no_bat = _quad_usd(tmp_path, "rotor_sig_probe.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((6, 4), 0.5, dtype=np.float32)
+    seen_voltages: list[float] = []
+
+    class _VoltageProbe(Component):
+        role = "sensor"
+        name = "volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def _sense(self, _tick) -> None:
+            seen_voltages.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
+
+    res = _roll(usd_no_bat, init, cmds, components=[_VoltageProbe()])
+    assert res.position.shape == (1, 7, 3)
+    assert len(seen_voltages) == 6
+    assert all(v > 1.0 for v in seen_voltages)
+
+
+def test_rollout_open_loop_explicit_bus_voltage_overrides_python_battery_without_ambiguity(tmp_path) -> None:
+    """Passing explicit ``bus_voltage=`` overrides a Python battery cleanly just as it bypasses authored packs."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd_no_bat = _quad_usd(tmp_path, "bus_override_py_bat.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((25, 4), 0.65, dtype=np.float32)
+
+    class _FixedBusVoltage(Component):
+        role = "command"
+        name = "py_battery"
+
+        def __init__(self, volts: float) -> None:
+            self._volts = float(volts)
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    ref = _roll(usd_no_bat, init, cmds, bus_voltage=22.0)
+    with_py = _roll(usd_no_bat, init, cmds, bus_voltage=22.0, components=[_FixedBusVoltage(10.0)])
+    np.testing.assert_allclose(with_py.rotor_speeds, ref.rotor_speeds, atol=1e-4)
+    np.testing.assert_allclose(with_py.position, ref.position, atol=1e-5)
+
+
+def test_rollout_open_loop_rejects_conflicting_python_components_targeting_same_role_and_prim(tmp_path) -> None:
+    """Two differently named Python components targeting the same ``(role, prim_path)`` raise ``ValueError``."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "dup_target_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+    rotor0 = f"{quad.ROOT}/rotor_0"
+
+    class _ForceComp(Component):
+        role = "force"
+
+        def __init__(self, label: str, prim_path: str) -> None:
+            self.name = label
+            self.prim_path = prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda _t: None)]
+
+    with pytest.raises(ValueError, match=r"conflicting Python components.*force.*rotor_0"):
+        _roll(usd, init, cmds, components=[_ForceComp("force_a", rotor0), _ForceComp("force_b", rotor0)])

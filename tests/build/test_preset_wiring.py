@@ -4918,9 +4918,10 @@ def test_passive_monitor_reading_controls_preserves_esc_autowiring_while_gimbal_
         esc_links = [(r, sig, w) for r, sig, w, _ in sim._orch.engine.connections if sig == "controls" and r is not mon]
         assert len(esc_links) == 4
 
-    # A controller targeted only by an actuator-role consumer still triggers the missing flight-controller error.
+    # An auxiliary controller opting out of auto-wiring still triggers the missing flight-controller error.
     class _GimbalOnlyCtrl(Component):
         role = "controller"
+        auto_wire_controls = False
         name = "gimbal_ctrl"
 
         def __init__(self) -> None:
@@ -5636,3 +5637,377 @@ def test_px4_controller_receipt_config_and_bind_geodetic_origin_reuse(tmp_path, 
     pinned_origin.bind(BuildContext(model=model_a))
     pinned_origin.bind(BuildContext(model=model_b))
     assert pinned_origin._geodetic_origin == (10.0, 20.0, 30.0)
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_px4_peer_has_battery_reflects_effective_python_and_replaced_batteries(tmp_path, monkeypatch):
+    """``Px4Sitl`` and ``Px4Fake`` derive ``has_battery`` from effective post-replacement components."""
+    from pxr import Gf, Usd, UsdGeom
+
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    no_bat_veh = str(quad_author.author(tmp_path / "no_bat_quad.usda"))
+
+    class _PyBattery(Component):
+        role = "command"
+        name = "py_battery"
+
+        def __init__(self) -> None:
+            self._buf: object = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            import warp as wp
+
+            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    # 1) Adding a Python battery to a battery-free quad sets has_battery=True on Px4Fake and Px4Sitl.
+    fake_peer = Px4Fake()
+    with nx.Sim(
+        no_bat_veh,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        components=[_PyBattery()],
+        peers=[fake_peer],
+        run_dir=tmp_path / "r_py_bat_fake",
+    ):
+        assert fake_peer.has_battery is True
+
+    sitl_peer = Px4Sitl(airframe="iris")
+    monkeypatch.setattr(sitl_peer, "start", lambda: None)
+    monkeypatch.setattr(sitl_peer, "stop", lambda: None)
+    monkeypatch.setattr(sitl_peer, "alive", lambda: True)
+    with nx.Sim(
+        no_bat_veh,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        components=[_PyBattery()],
+        peers=[sitl_peer],
+        run_dir=tmp_path / "r_py_bat_sitl",
+    ):
+        assert sitl_peer.has_battery is True
+
+    # 2) Replacing a USD battery with a non-battery command component resets has_battery=False.
+    bat_veh = quad_author.author(tmp_path / "with_bat_quad.usda")
+    st = Usd.Stage.Open(str(bat_veh))
+    bp = f"{quad_author.ROOT}/Battery"
+    prim = UsdGeom.Scope.Define(st, bp).GetPrim()
+    prim.ApplyAPI("NexusBatteryAPI")
+    prim.GetAttribute("nexus:capacity").Set(0.5)
+    prim.GetAttribute("nexus:internalResistance").Set(0.08)
+    prim.GetAttribute("nexus:initialCharge").Set(0.8)
+    prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
+    st.GetRootLayer().Save()
+
+    class _NoVoltageReplacement(Component):
+        role = "command"
+        name = "Battery"
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda _t: None)]
+
+    fake_no_bat = Px4Fake()
+    with nx.Sim(
+        str(bat_veh),
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        components=[_NoVoltageReplacement()],
+        peers=[fake_no_bat],
+        run_dir=tmp_path / "r_removed_bat",
+    ):
+        assert fake_no_bat.has_battery is False
+
+
+def test_flight_controller_driving_custom_servo_still_auto_wires_rotor_escs_while_gimbal_only_fails(
+    tmp_path, monkeypatch
+):
+    """A flight controller targeted by a custom servo actuator still auto-wires rotor ESCs; gimbal-only still fails."""
+    import warp as wp
+
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.controllers.gimbal import GimbalController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "servo_quad.usda"))
+
+    seen_controls: list[int] = []
+
+    class _ServoActuator(Component):
+        role = "actuator"
+        name = "aux_servo"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"controls": ("controller",)}
+
+        def _act(self, _tick) -> None:
+            seen_controls.append(int(self.controls.read().shape[-1]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("servo", "host", self._act, reads=(self.controls,))]
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), _ServoActuator()],
+        run_dir=tmp_path / "r_servo_ok",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+    assert seen_controls
+
+    # Auxiliary controller opting out with auto_wire_controls = False can't auto-wire rotor ESCs.
+    assert GimbalController.auto_wire_controls is False
+
+    class _AuxGimbalOnly(sv.Controller):
+        name = "gimbal_only"
+        auto_wire_controls = False
+
+    with pytest.raises(ValueError, match=r"unwired rotor ESCs have no flight controller"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_AuxGimbalOnly()],
+            run_dir=tmp_path / "r_gimbal_only",
+        ):
+            pass
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_explicit_px4_controller_instance_coordinates_with_managed_px4_peer(tmp_path, monkeypatch):
+    """``Px4MavlinkController(instance=1)`` claims instance 1 for managed ``Px4Fake`` and fails fast when busy."""
+    from nexus_uav._src.peers import instance as peer_instance
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "inst1_quad.usda"))
+
+    ctrl = Px4MavlinkController(instance=1)
+    fake = Px4Fake()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[ctrl],
+        peers=[fake],
+        run_dir=tmp_path / "r_inst1_ok",
+    ) as sim:
+        assert ctrl.instance == 1 and fake.instance == 1 and ctrl.port == 4561
+        sim.start()
+        assert sim.step() is True
+
+    # Holding instance 1 causes the coordinated claim to fail fast before starting any peer.
+    held = peer_instance.claim_instance(instance=1)
+    try:
+        with pytest.raises(RuntimeError, match=r"requested run instance 1 is already in use"):
+            with nx.Sim(
+                veh,
+                scene=sv.SCENE,
+                device="cpu",
+                components=[Px4MavlinkController(instance=1)],
+                peers=[Px4Fake()],
+                run_dir=tmp_path / "r_inst1_busy",
+            ):
+                pass
+    finally:
+        held.stop()
+
+
+def test_non_unique_same_name_process_peers_validate_and_reject_conflicting_pins(tmp_path, monkeypatch):
+    """Two non-unique ``ProcessPeer`` instances sharing a name check every pin and reject conflicts."""
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.process import ProcessPeer
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    class _WorkerPeer(ProcessPeer):
+        name = "worker"
+        clock = "on_request"
+        uses_instance = False
+
+        def command(self) -> list[str]:
+            return ["true"]
+
+    p_a = _WorkerPeer(pin=PeerPin(ref="worker@v1", source="test-a"))
+    p_b = _WorkerPeer(pin=PeerPin(ref="worker@v2", source="test-b"))
+    with pytest.raises(ValueError, match=r"worker.*disagree on pin ref"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller()],
+            peers=[p_a, p_b],
+            run_dir=tmp_path / "r_pin_conflict",
+        ):
+            pass
+
+    # Second instance carrying an untrusted project pin fails trust preflight even when the first carries a trusted pin.
+    p_trusted = _WorkerPeer(pin=PeerPin(ref="worker@v1", source="bundled"))
+    p_untrusted = _WorkerPeer(pin=PeerPin(ref="worker@v1", source="project").with_project_origin(True))
+    with pytest.raises(RunError, match=r"project-selected"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller()],
+            peers=[p_trusted, p_untrusted],
+            run_dir=tmp_path / "r_pin_trust_second",
+        ):
+            pass
+
+
+def test_sim_rejects_conflicting_python_components_targeting_same_role_and_prim(tmp_path, monkeypatch):
+    """Two differently named Python components replacing the same ``(role, prim_path)`` raise ``ValueError``."""
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "dup_target_quad.usda"))
+    rotor0 = f"{quad_author.BODY_PATH}/rotor_0"
+
+    class _ForceComp(Component):
+        role = "force"
+
+        def __init__(self, label: str, prim_path: str) -> None:
+            self.name = label
+            self.prim_path = prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda _t: None)]
+
+    with pytest.raises(ValueError, match=r"conflicting Python components.*force.*rotor_0"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller(), _ForceComp("force_a", rotor0), _ForceComp("force_b", rotor0)],
+            run_dir=tmp_path / "r_dup_target",
+        ):
+            pass
+
+
+def test_resolve_wiring_preserves_rotor_elements_when_estimator_shares_rotor_prim(tmp_path, monkeypatch):
+    """Attaching a Python estimator at ``/quad/Geometry/body_frd/rotor_0`` keeps the rotor's ESC/motor/propeller."""
+    from nexus_uav._src.core.schema import PoseTwist
+    from nexus_uav._src.core.signals import Signal
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "est_rotor_quad.usda"))
+    rotor0 = f"{quad_author.BODY_PATH}/rotor_0"
+
+    class _RotorEstimator(Component):
+        role = "estimator"
+        name = "rotor_est"
+
+        def __init__(self, prim_path: str) -> None:
+            self.prim_path = prim_path
+            self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("est", "host", lambda _t: None, writes=(self.estimate,))]
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), _RotorEstimator(rotor0)],
+        run_dir=tmp_path / "r_est_rotor",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert sim._orch is not None
+        assert len(sim._orch.engine.commands) == 4
+        assert len(sim._orch.engine.actuators) == 4
+        assert len(sim._orch.engine.forces) >= 4
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_invalid_duplicate_esc_channels_releases_instance_lock_immediately(tmp_path, monkeypatch):
+    """Duplicate ESC channels fail before claiming (or release immediately), leaving instance 0 unlocked."""
+    from pxr import Usd
+
+    from nexus_uav._src.peers import instance as peer_instance
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = quad_author.author(tmp_path / "dup_chan_quad.usda")
+    st = Usd.Stage.Open(str(veh))
+    # Give rotor_1 the same ESC channel 0 as rotor_0.
+    st.GetPrimAtPath(f"{quad_author.BODY_PATH}/rotor_1").GetAttribute("nexus:channel").Set(0)
+    st.GetRootLayer().Save()
+
+    caught: ValueError | None = None
+    try:
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller()],
+            peers=[Px4Fake()],
+            run_dir=tmp_path / "r_dup_chan",
+        ):
+            pass
+    except ValueError as exc:
+        caught = exc
+
+    assert caught is not None and "channel" in str(caught).lower()
+    # While the exception remains in scope, instance 0 must already be free to claim.
+    claim = peer_instance.claim_instance(instance=0)
+    try:
+        assert claim.instance == 0
+    finally:
+        claim.stop()
+
+
+def test_radio_container_peer_doc_snippet_constructs_and_binds_cleanly(tmp_path):
+    """The documented ``Radio(ContainerPeer)`` snippet constructs with no args and binds via ``bind_run(ctx)``."""
+    from nexus_uav import ContainerPeer
+    from nexus_uav._src.core.context import BuildContext
+
+    class Radio(ContainerPeer):
+        name = "radio"
+        clock = "free"
+
+        def __init__(self, *, instance=0, log_dir=None, **run):
+            super().__init__(instance=instance, log_dir=log_dir)
+
+        def run_options(self):
+            return {"image": "radio:latest", "command": ["radio", "--serve"]}
+
+    peer = Radio()
+    assert peer.dir is None and peer.instance == 0
+    peer.bind_run(BuildContext(run_instance=2, run_dir=tmp_path / "run_radio"))
+    assert peer.instance == 2
+    assert peer.dir == tmp_path / "run_radio" / "radio"
+    assert peer.log_path == tmp_path / "run_radio" / "radio" / "console.log"
+    assert peer.container.endswith("-2")
