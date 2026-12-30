@@ -10,6 +10,8 @@ import math
 import numbers
 import os
 import pathlib
+import urllib.parse
+import urllib.request
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -26,6 +28,14 @@ from pydantic import (
 
 from nexus_uav._src.core.plugins import AuthConfig
 from nexus_uav._src.core.yaml_loader import load_yaml_unique
+
+
+def _file_uri_to_path(url: str) -> pathlib.Path | None:
+    """Convert a local ``file://`` URI to a resolved filesystem path, or ``None`` for other schemes."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost") or not parsed.path:
+        return None
+    return pathlib.Path(urllib.request.url2pathname(parsed.path)).resolve()
 
 
 class _Base(BaseModel):
@@ -78,6 +88,14 @@ class AssetRef(_Base):
     @local_path.setter
     def local_path(self, value: pathlib.Path | None) -> None:
         self._local_path = value
+
+    @model_validator(mode="after")
+    def _recover_local_path_for_dependencies(self) -> AssetRef:
+        if self._local_path is None and self.dependencies:
+            uri_path = _file_uri_to_path(self.url)
+            if uri_path is not None:
+                self._local_path = uri_path
+        return self
 
 
 class LayerRef(AssetRef):

@@ -170,7 +170,8 @@ def _inspect_scene_stage(
     from pxr import Usd
 
     scene_stage = open_isolated_stage(scene_file, load_set=Usd.Stage.LoadNone, cache_dir=cache_dir)
-    scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetChildren()}
+    top_predicate = Usd.PrimIsActive & Usd.PrimIsDefined & ~Usd.PrimIsAbstract
+    scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetFilteredChildren(top_predicate)}
     scene_default = scene_stage.GetDefaultPrim()
     scene_root = str(scene_default.GetPath()) if scene_default and scene_default.IsValid() else None
     scene_mount = None
@@ -277,11 +278,16 @@ class RenderStage:
                     f"{prim.GetPath()}: the lidar's prim lacks {SCAN_SCHEMA}, which the renderer needs to scan it; "
                     "apply it on the prim"
                 )
+        from pxr import Usd
+
         vehicle_default = self.vehicle_stage.GetDefaultPrim()
         if not vehicle_default or not vehicle_default.IsValid():
             raise ValueError(f"{self.vehicle_file}: the vehicle's stage holds no defaultPrim")
         vehicle_root = str(vehicle_default.GetPath())
-        vehicle_top = {str(prim.GetPath()) for prim in self.vehicle_stage.GetPseudoRoot().GetChildren()}
+        top_predicate = Usd.PrimIsActive & Usd.PrimIsDefined & ~Usd.PrimIsAbstract
+        vehicle_top = {
+            str(prim.GetPath()) for prim in self.vehicle_stage.GetPseudoRoot().GetFilteredChildren(top_predicate)
+        }
         scene_root, scene_mount = (
             _inspect_scene_stage(self.scene_file, vehicle_root, vehicle_top, cache_dir=self._cache_dir)
             if self.scene_file

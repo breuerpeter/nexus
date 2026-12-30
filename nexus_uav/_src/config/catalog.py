@@ -39,7 +39,7 @@ from nexus_uav._src.core.errors import AssetValueError
 from nexus_uav._src.core.plugins import AuthConfig, discover_plugins, resolve_auth_callable
 from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
-from .models import AssetRef, LayerRef, _Base
+from .models import AssetRef, LayerRef, _Base, _file_uri_to_path
 
 _ASSET_REF_KEYS = frozenset({"path", "url", "name", "sha256", "filename"})
 
@@ -1024,15 +1024,20 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
                     f"plugin {source.name!r} defines preset {name!r} in both its catalog file and NexusPlugin.presets"
                 )
             if isinstance(raw_preset, PresetSpec):
-                merged_presets[name] = raw_preset.model_copy(deep=True)
+                preset_spec = raw_preset.model_copy(deep=True)
             else:
                 expanded = _expand_preset(raw_preset, own.assets.base, base_dir, local_paths)
                 preset_spec = PresetSpec.model_validate(expanded)
-                if local_paths:
-                    for layer in preset_spec.layers:
-                        if isinstance(layer, AssetRef) and layer.url in local_paths:
-                            layer.local_path = local_paths[layer.url]
-                merged_presets[name] = preset_spec
+            for layer in preset_spec.layers:
+                if not isinstance(layer, AssetRef):
+                    continue
+                if local_paths and layer.url in local_paths:
+                    layer.local_path = local_paths[layer.url]
+                elif layer.local_path is None:
+                    uri_path = _file_uri_to_path(layer.url)
+                    if uri_path is not None and (layer.dependencies or uri_path.is_file()):
+                        layer.local_path = uri_path
+            merged_presets[name] = preset_spec
         own = own.model_copy(update={"presets": merged_presets})
 
     if source.pins:

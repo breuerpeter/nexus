@@ -2360,10 +2360,12 @@ def test_preset_peer_respects_usd_active_false_override(tmp_path, monkeypatch):
     assert seen_instances == [0, 0, 0]
 
 
-def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alias(tmp_path):
+def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alias(tmp_path, monkeypatch):
     """``build.launch.required()`` constructs and starts one peer when sensors require its canonical name and schema alias."""
+    from nexus_uav._src.peers.instance import InstanceClaim
     from nexus_uav._src.physics import VehicleUsd
 
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     created: list[object] = []
     starts: list[object] = []
 
@@ -2406,11 +2408,19 @@ def test_required_helper_deduplicates_peer_across_canonical_name_and_schema_alia
         {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "device": "cpu"},
         components=reg,
     )
-    assert len(created) == 1
-    assert len(starts) == 1
-    assert len(started) == 1
-    assert set(needed) == {"app_container", "NexusAppContainerAPI"}
-    assert needed["app_container"] is needed["NexusAppContainerAPI"] is started[0]
+    try:
+        started_peers = [item for item in started if not isinstance(item, InstanceClaim)]
+        claims = [item for item in started if isinstance(item, InstanceClaim)]
+        assert len(created) == 1
+        assert len(starts) == 1
+        assert len(started_peers) == 1
+        assert len(claims) == 1
+        assert isinstance(started[-1], InstanceClaim)
+        assert set(needed) == {"app_container", "NexusAppContainerAPI"}
+        assert needed["app_container"] is needed["NexusAppContainerAPI"] is started_peers[0]
+    finally:
+        for item in started:
+            item.stop()
 
 
 @pytest.mark.xdist_group("px4_ports")
@@ -3693,3 +3703,246 @@ def test_preset_controller_rejects_usd_schema_with_duplicate_roles(tmp_path, mon
     ok_preset = PresetSpec(controllers=[PresetController(name="PurePythonCtrl")])
     _, added, _ = L._resolve_preset_controllers("ok_roles", ok_preset, stage, reg, [])
     assert len(added) == 1 and added[0].cls is _PresetTestController
+
+
+def test_required_claims_free_instance_and_runs_two_pass_deferred_peer_lifecycle(tmp_path, monkeypatch):
+    """``required()`` and ``required_sensors()`` claim free instances, enforce clock/port/deferred checks,
+    deliver frozen pass-one ports to pass-two peers before start, and release instance locks on teardown.
+    """
+    from types import MappingProxyType
+
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.peers import instance as instance_mod
+    from nexus_uav._src.peers.instance import InstanceClaim
+    from nexus_uav._src.physics import VehicleUsd
+    from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    events: list[tuple[str, object]] = []
+    seen_snapshots: list[object] = []
+    seen_instances: list[int] = []
+
+    class _ProviderPeer(Peer):
+        name = "provider"
+        clock = "stepped"
+        static_ports = True
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_instances.append(ctx.run_instance)
+            return cls(ctx.run_instance)
+
+        def __init__(self, inst: int) -> None:
+            self.instance = inst
+            self._live_port: int | None = None
+
+        def ports(self):
+            return {"telemetry": {"protocol": "udp", "port": 24000 + self.instance, "host": "127.0.0.1"}}
+
+        def reserved_ports(self):
+            return {"aux": {"protocol": "tcp", "port": 25000 + self.instance, "host": "127.0.0.1"}}
+
+        def start(self) -> None:
+            self._live_port = 24000 + self.instance
+            events.append(("provider_start", self.instance))
+
+        def stop(self) -> None:
+            events.append(("provider_stop", self.instance))
+
+        def alive(self) -> bool:
+            return True
+
+    class _DeferredPeer(Peer):
+        name = "consumer"
+        clock = "free"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(ctx.run_instance)
+
+        def __init__(self, inst: int) -> None:
+            self.instance = inst
+
+        def set_peer_ports(self, ports) -> None:
+            seen_snapshots.append(ports)
+            events.append(("consumer_set_ports", dict(ports.get("telemetry", {}))))
+
+        def start(self) -> None:
+            events.append(("consumer_start", self.instance))
+
+        def stop(self) -> None:
+            events.append(("consumer_stop", self.instance))
+
+        def alive(self) -> bool:
+            return True
+
+    class _WarmupDeferredPeer(_DeferredPeer):
+        name = "consumer"
+        clock = "stepped"
+
+        def warm_up(self, state) -> None:
+            del state
+
+    class _CollidingPeer(_ProviderPeer):
+        name = "collider"
+
+        def ports(self):
+            return {"other": {"protocol": "udp", "port": 24000 + self.instance, "host": "127.0.0.1"}}
+
+        def reserved_ports(self):
+            return {}
+
+    class _FailingDeferredPeer(_DeferredPeer):
+        name = "consumer"
+        clock = "stepped"
+
+        def start(self) -> None:
+            raise RuntimeError("boom during pass-two start")
+
+    class _SensorProvider(sv.StandInSensor):
+        requires = ("provider",)
+
+    class _SensorConsumer(sv.StandInSensor):
+        requires = ("consumer",)
+
+    class _SensorCollider(sv.StandInSensor):
+        requires = ("collider",)
+
+    class _SensorRender(sv.StandInSensor):
+        requires = ("ovrtx",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    body_both = sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI")
+    veh_both = sv.vehicle(both_dir, body=body_both)
+    vusd_both = VehicleUsd({"usd_path": veh_both, "cache_dir": str(tmp_path / "cache")})
+    reg_both = sv.components(
+        NexusImuAPI=_SensorProvider,
+        NexusBaroAPI=_SensorConsumer,
+        provider=_ProviderPeer,
+        consumer=_DeferredPeer,
+    )
+
+    # 1) Free-clock required peer fails at rtf=0.0 before claiming an instance or starting pass-one peer.
+    with pytest.raises(RunError, match="runs free on its own clock"):
+        L.required(
+            vusd_both,
+            {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "physics": {"rtf": 0.0}},
+            components=reg_both,
+        )
+    assert events == []
+
+    # 2) Deferred peer defining warm_up fails before starting pass-one peer.
+    reg_warmup = sv.components(
+        NexusImuAPI=_SensorProvider,
+        NexusBaroAPI=_SensorConsumer,
+        provider=_ProviderPeer,
+        consumer=_WarmupDeferredPeer,
+    )
+    with pytest.raises(ValueError, match="cannot define both set_peer_ports and warm_up"):
+        L.required(
+            vusd_both,
+            {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "physics": {"rtf": 1.0}},
+            components=reg_warmup,
+        )
+    assert events == []
+
+    # 3) Overlapping peer ports fail before any peer starts.
+    reg_overlap = sv.components(
+        NexusImuAPI=_SensorProvider,
+        NexusBaroAPI=_SensorCollider,
+        provider=_ProviderPeer,
+        collider=_CollidingPeer,
+    )
+    with pytest.raises(ValueError, match="conflicts with"):
+        L.required(
+            vusd_both,
+            {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "physics": {"rtf": 1.0}},
+            components=reg_overlap,
+        )
+    assert events == []
+
+    # 4) Holding instance 0 forces required_sensors() onto instance 1, delivers frozen pass-one ports to pass-two,
+    #    holds instance 1 locked while running, and stops pass-two -> pass-one -> claim on teardown.
+    with instance_mod.claim_instance() as held0:
+        assert held0.instance == 0
+        seen_instances.clear()
+        sensors, needed, started = L.required_sensors(
+            _FakePhysics(),
+            vusd_both,
+            {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "physics": {"rtf": 1.0}},
+            components=reg_both,
+        )
+        try:
+            assert len(sensors) == 2
+            assert needed["provider"].instance == 1
+            assert needed["consumer"].instance == 1
+            assert seen_instances == [1]
+            # Instance 1 stays locked while required peers run, so a concurrent claim advances to instance 2.
+            with instance_mod.claim_instance() as held2:
+                assert held2.instance == 2
+            assert isinstance(seen_snapshots[-1], MappingProxyType)
+            assert seen_snapshots[-1]["telemetry"]["port"] == 24001
+            assert seen_snapshots[-1]["aux"]["port"] == 25001
+            assert events == [
+                ("provider_start", 1),
+                ("consumer_set_ports", {"protocol": "udp", "port": 24001, "host": "127.0.0.1"}),
+                ("consumer_start", 1),
+            ]
+            assert isinstance(started[-1], InstanceClaim)
+            assert started[-1].instance == 1
+            # Stopping in forward order stops consumer first, provider second, then frees instance 1 last.
+            for item in started:
+                item.stop()
+            assert events[-2:] == [("consumer_stop", 1), ("provider_stop", 1)]
+            with instance_mod.claim_instance() as reclaimed1:
+                assert reclaimed1.instance == 1
+        finally:
+            for item in started:
+                item.stop()
+
+        # 5) Instance-independent peers (uses_instance=False, such as RenderStageFake) stay at instance 0 with no claim.
+        render_dir = tmp_path / "render"
+        render_dir.mkdir()
+        veh_render = sv.vehicle(render_dir, body=sv.prim("S1", "NexusImuAPI"))
+        vusd_render = VehicleUsd({"usd_path": veh_render, "cache_dir": str(tmp_path / "cache")})
+        reg_render = sv.components(NexusImuAPI=_SensorRender, ovrtx=RenderStageFake)
+        _, render_started = L.required(
+            vusd_render,
+            {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache")},
+            components=reg_render,
+        )
+        try:
+            assert not any(isinstance(item, InstanceClaim) for item in render_started)
+        finally:
+            for item in render_started:
+                item.stop()
+
+        # 6) Failure during pass-two start stops both pass-two and pass-one peers and releases the instance claim.
+        events.clear()
+        reg_fail = sv.components(
+            NexusImuAPI=_SensorProvider,
+            NexusBaroAPI=_SensorConsumer,
+            provider=_ProviderPeer,
+            consumer=_FailingDeferredPeer,
+        )
+        with pytest.raises(RunError, match="boom during pass-two start"):
+            L.required(
+                vusd_both,
+                {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "physics": {"rtf": 1.0}},
+                components=reg_fail,
+            )
+        assert ("consumer_stop", 1) in events
+        assert ("provider_stop", 1) in events
+        with instance_mod.claim_instance() as freed1:
+            assert freed1.instance == 1

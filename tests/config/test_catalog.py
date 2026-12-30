@@ -930,3 +930,77 @@ def test_vehicle_px4_airframe_and_metadata_single_source_of_truth():
                 }
             }
         )
+
+
+def test_plugin_preset_model_dump_preserves_local_usd_anchoring_and_dependency_verification(tmp_path, monkeypatch):
+    """Dumping a ``PresetSpec`` with local relative USD layers keeps sibling anchoring and dependency hash checks."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.config import LaunchConfig, resolve
+    from nexus_uav._src.config.catalog import CatalogSource, PresetSpec, load_sources
+    from nexus_uav._src.core.errors import AssetValueError
+
+    src_dir = tmp_path / "src_proj"
+    layers_dir = src_dir / "layers"
+    layers_dir.mkdir(parents=True)
+    vehicle = src_dir / "veh.usda"
+    vehicle.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh" {}\n')
+    scene = src_dir / "scene.usda"
+    scene.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    coeffs = layers_dir / "coefficients.usda"
+    coeffs.write_text('#usda 1.0\nover "veh"\n{\n    custom float dragScale = 1.5\n}\n')
+    cal = layers_dir / "calibration.usda"
+    cal.write_text("#usda 1.0\n(\n    subLayers = [@./coefficients.usda@]\n)\n")
+
+    src_cat_path = src_dir / "nexus.catalog.yaml"
+    src_cat_path.write_text(
+        "vehicles:\n"
+        "  v:\n"
+        "    usd: { path: veh.usda }\n"
+        "scenes:\n"
+        "  s:\n"
+        "    usd: { path: scene.usda }\n"
+        "presets:\n"
+        "  cal:\n"
+        "    layers:\n"
+        "      - { path: layers/calibration.usda }\n"
+    )
+    src_cat = Catalog.from_yaml(src_cat_path)
+    dumped = src_cat.presets["cal"].model_dump()
+    dumped_json = src_cat.presets["cal"].model_dump_json()
+
+    # Direct PresetSpec round-trips recover local_path for file:// layers carrying local dependencies.
+    assert PresetSpec.model_validate(dumped).layers[0].local_path == cal.resolve()
+    assert PresetSpec.model_validate_json(dumped_json).layers[0].local_path == cal.resolve()
+
+    # Loading dumped preset through a plugin catalog source preserves local_path, anchoring, and offline resolution.
+    plugin_src = CatalogSource(kind="plugin", name="acme").with_runtime(presets={"cal": dumped})
+    base_src = CatalogSource(kind="project", name="project", path=tmp_path / "base_cat.yaml")
+    (tmp_path / "base_cat.yaml").write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {vehicle} }}\nscenes:\n  s:\n    usd: {{ path: {scene} }}\n"
+    )
+    merged = load_sources([base_src, plugin_src])
+    assert merged.presets["cal"].layers[0].local_path == cal.resolve()
+
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    cache = tmp_path / "cache"
+    launch = LaunchConfig(vehicle="v", scene="s", preset="cal", runtime={"device": "cpu"})
+
+    # Works both with fetch=True and fetch=False, anchoring ./coefficients.usda from another working directory.
+    res_offline = resolve(launch, catalog=merged, cache_dir=cache, fetch=False)
+    stage_offline = Usd.Stage.Open(res_offline.vehicle_usd_path)
+    assert stage_offline.GetPrimAtPath("/veh").GetAttribute("dragScale").Get() == pytest.approx(1.5)
+
+    res_online = resolve(launch, catalog=merged, cache_dir=cache, fetch=True)
+    stage_online = Usd.Stage.Open(res_online.vehicle_usd_path)
+    assert stage_online.GetPrimAtPath("/veh").GetAttribute("dragScale").Get() == pytest.approx(1.5)
+
+    # Tampering with ./coefficients.usda fails dependency hash verification instead of silently reading modified bytes.
+    coeffs.write_text('#usda 1.0\nover "veh"\n{\n    custom float dragScale = 9.9\n}\n')
+    with pytest.raises(AssetValueError, match="dependency hash mismatch"):
+        resolve(launch, catalog=merged, cache_dir=cache, fetch=True)
+    with pytest.raises(AssetValueError, match="dependency hash mismatch"):
+        resolve(launch, catalog=merged, cache_dir=cache, fetch=False)

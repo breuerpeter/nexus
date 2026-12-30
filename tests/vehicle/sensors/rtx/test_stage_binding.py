@@ -242,6 +242,39 @@ def test_render_stage_rejects_colliding_scene_without_default_prim(tmp_path, mon
         stage.start()
 
 
+def test_render_stage_isolates_payload_backed_colliding_scene_root(tmp_path, monkeypatch):
+    """A scene whose colliding top-level ``/World`` carries an unloaded payload still mounts under ``/NexusScene``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    events = _fake_rtx_stack(monkeypatch, tmp_path)
+    payload = tmp_path / "scene_payload.usda"
+    payload.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\n\ndef Xform "World" {}\n')
+    scene = tmp_path / "scene.usda"
+    scene.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "World"\n)\n\n'
+        'def Xform "World" (\n    prepend payload = @./scene_payload.usda@\n)\n{}\n'
+    )
+    vehicle = _write_usda(tmp_path / "vehicle.usda", "World")
+
+    stage = RenderStage(vehicle_file=vehicle, scene_file=str(scene), scene_start=(3.0, -4.0, 0.0))
+    stage.start()
+    try:
+        assert ("open_usd_with_desc", vehicle, 1) in events
+        assert ("add_usd_reference", str(scene), "/NexusScene") in events
+        assert ("write_attribute", ("/NexusScene",), "omni:resetXformStack", 2) in [e[:4] for e in events]
+        assert ("write_attribute", ("/NexusScene",), "omni:xform", 2) in [e[:4] for e in events]
+    finally:
+        stage.stop()
+
+    # A colliding payload-backed scene lacking defaultPrim fails loudly too.
+    scene_no_default = tmp_path / "scene_no_default.usda"
+    scene_no_default.write_text(
+        '#usda 1.0\n\ndef Xform "World" (\n    prepend payload = @./scene_payload.usda@\n)\n{}\n'
+    )
+    bad_stage = RenderStage(vehicle_file=vehicle, scene_file=str(scene_no_default))
+    with pytest.raises(ValueError, match="no defaultPrim to reference"):
+        bad_stage.start()
+
+
 def test_render_stage_aligns_lidar_local_xform_to_z_up_and_leaves_cameras_alone(tmp_path, monkeypatch):
     """`RenderStage.add` writes the Z-up camera-inverse alignment onto a lidar prim's `omni:xform`, preserving
     its authored translation, and writes no `omni:xform` for a camera prim.

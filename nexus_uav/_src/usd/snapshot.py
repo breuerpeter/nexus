@@ -220,7 +220,7 @@ def snapshot_usdz(path: str | Path, *, cache_dir: str | Path | None = None) -> P
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES.setdefault(str(dst), orig)
         return dst
-    if dst.is_file() and _sha256_file(dst) == digest:
+    if dst.is_file() and dst.stat().st_size == resolved.stat().st_size and _sha256_file(dst) == digest:
         with _USDZ_LOCK:
             _USDZ_SNAPSHOT_SOURCES[str(dst)] = orig
         return dst

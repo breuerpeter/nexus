@@ -39,10 +39,12 @@ stages populate before declared peers launch.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import pathlib
 import sys
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
 import warp as wp
@@ -66,6 +68,7 @@ from nexus_uav._src.core.plugins import (
     canonical_peer_name,
     check_plugin_peer_aliases,
     discover_plugins,
+    load_import_target,
     merged_peer_names,
 )
 from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
@@ -841,39 +844,68 @@ def build_from_launch(
         vehicle_usd.stage_data = None
 
 
-def required(
+def _freeze_port_value(value: Any) -> Any:
+    """Return a deeply immutable view of port-map metadata matching ``SessionRunner``."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_port_value(v) for k, v in value.items()})
+    return tuple(_freeze_port_value(v) for v in value) if isinstance(value, (list, tuple)) else value
+
+
+def _freeze_sibling_ports(
+    started_peers: Sequence[object],
+    *,
+    components: Sequence[object] = (),
+) -> Mapping[str, Mapping[str, Any]]:
+    """Collect a frozen snapshot of live and non-suppressed reserved ports for a pass-two peer."""
+    comp_live: dict[str, dict[str, Any]] = {}
+    for comp in components:
+        ports_fn = getattr(comp, "ports", None)
+        if callable(ports_fn) and isinstance(mapping := ports_fn(), Mapping):
+            for key, entry in mapping.items():
+                if isinstance(entry, Mapping):
+                    comp_live[key] = dict(entry)
+    peer_live: dict[str, dict[str, Any]] = {}
+    suppressed: set[str] = set()
+    for peer in started_peers:
+        ports_fn = getattr(peer, "ports", None)
+        if callable(ports_fn) and isinstance(mapping := ports_fn(), Mapping):
+            suppressed.update(getattr(mapping, "_missing", ()))
+            for key, entry in mapping.items():
+                if isinstance(entry, Mapping):
+                    peer_live[key] = dict(entry)
+    merged: dict[str, dict[str, Any]] = {k: v for k, v in comp_live.items() if k not in suppressed}
+    merged.update(peer_live)
+    reserved: dict[str, dict[str, Any]] = {}
+    for source in (*components, *started_peers):
+        res_fn = getattr(source, "reserved_ports", None)
+        if callable(res_fn) and isinstance(res := res_fn(), Mapping):
+            for key, entry in res.items():
+                if isinstance(entry, Mapping):
+                    reserved[key] = dict(entry)
+    for key, entry in reserved.items():
+        if key not in merged and key not in suppressed:
+            merged[key] = entry
+    return _freeze_port_value(merged)
+
+
+def _run_required(
     vehicle_usd,
     cfg: dict,
     *,
     components: Registry | None = None,
     stage_data=None,
     resolved: ResolvedLaunch | None = None,
-) -> tuple[dict, list]:
-    """What the vehicle's sensors require by name, made and started once as :func:`build_from_launch` does, such
-    as the render stage the RTX sensors require, for an assembly that builds its own loop.
+    physics=None,
+    build_sensors_flag: bool = False,
+) -> tuple[list, dict, list]:
+    """Shared implementation for :func:`required` and :func:`required_sensors`.
 
-    The assembly hands the loop the first value as its ``links`` and the second among its ``peers``, which the
-    loop stops when the run ends. The examples build through the one builder once #35 lands, and this goes.
-
-    Args:
-        vehicle_usd: The vehicle's ``VehicleUsd``, whose file declares the sensors.
-        cfg: The scenario config, carrying the resolved scene and its start.
-        components: The registry that resolves the vehicle's schemas and the names a class requires; ``None`` takes
-            the install's.
-        stage_data: Optional pre-parsed :class:`~nexus_uav._src.usd.reader.StageData` for single-pass reuse.
-        resolved: Optional :class:`~nexus_uav._src.config.ResolvedLaunch` supplying loaded catalog pin sources,
-            selected preset peer pins, launch overrides, and vehicle metadata; defaults to
-            ``getattr(vehicle_usd, "resolved", None)``.
-
-    Returns:
-        What the sensors require, by name, and what the run started, to stop with it; both empty for a vehicle
-        whose sensors require nothing.
-
-    Raises:
-        RunError: What a class requires couldn't start; the message names it and its error.
+    Enforces the same peer disables, Universal Scene Description (USD) deactivation, pin checks,
+    launch-trust preflight, clock checks, instance probing and locking, unique/deferred/port checks,
+    and two-pass deferred startup lifecycle as :func:`build_from_launch`.
     """
     from nexus_uav._src.config.catalog import catalog_sources
-    from nexus_uav._src.vehicle.sensors.declared import sensor_specs
+    from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
 
     registry = components if components is not None else Registry()
     usd = vehicle_usd.cfg["usd_path"]
@@ -888,7 +920,7 @@ def required(
     )
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
-        return {}, []
+        return [], {}, []
     resolved_launch = resolved if resolved is not None else getattr(vehicle_usd, "resolved", None)
     schema_peers = peer_schemas()
     check_plugin_peer_aliases(schema_peers)
@@ -947,7 +979,7 @@ def required(
         if best_key is None:
             continue
         raw_target = registry.peek_target(best_key)
-        matched_req_cls = next((c for c in req_classes if _targets_match_without_import(raw_target, c)), None)
+        matched_req_cls = next((c for c in req_classes if _targets_match(raw_target, c, allow_import=True)), None)
         if matched_req_cls is None:
             continue
         spec = PeerSpec(prim, schema, matched_req_cls, kwargs)
@@ -1061,7 +1093,7 @@ def required(
                 if canonical_peer_name(peer_name, schema_peers) not in req_canonicals:
                     continue
                 best_key = _best_peer_registry_key(peer_name, registry, schema_peers)
-                if best_key is None or not _targets_match_without_import(registry.peek_target(best_key), cls):
+                if best_key is None or not _targets_match(registry.peek_target(best_key), cls, allow_import=True):
                     continue
                 _check_preset_peer_kwargs(preset_name, peer_name, cls, peer_val.kwargs)
                 applied_keys: set[str] = set()
@@ -1081,24 +1113,51 @@ def required(
         resolved_pins[cls] = checked
         req_specs_by_cls[cls] = enriched_spec
         req_has_usd_prim[cls] = has_usd_prim
-    base_ctx = BuildContext(
-        stage=data.stage,
-        run_instance=0,
-        run_dir=run_folder(),
-        cache_dir=pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache(),
-        clean=clean,
-        files=tuple(run_files(usd, cfg.get("scene_usd_path"))),
-        vehicle_file=usd,
-        scene_file=cfg.get("scene_usd_path"),
-        scene_start=cfg.get("scene_start"),
-        device=_effective_device(cfg),
+
+    effective_rtf = float(
+        cfg.get("physics", {}).get(
+            "rtf",
+            resolved_launch.tested_config.runtime.rtf if resolved_launch is not None else cfg.get("rtf", 0.0),
+        )
     )
+    try:
+        _check_clocks(list(req_specs_by_cls), effective_rtf)
+    except ValueError as exc:
+        if preset_spec is not None and not isinstance(exc, CatalogValueError):
+            raise CatalogValueError(str(exc)) from exc
+        raise
+
+    probes = [
+        _instance_probe(spec, from_catalog=(spec.prim, spec.schema) in catalog_peer_keys)
+        for spec in req_specs_by_cls.values()
+        if getattr(spec.cls, "uses_instance", True)
+    ]
+    claim = instance.claim_instance(probes) if probes else None
+    run_instance = claim.instance if claim is not None else 0
     started: list = []
     needed: dict[str, Any] = {}
-    started_by_cls: dict[type, Any] = {}
+    built_sensors: list = []
     try:
+        effective_cache = pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache()
+        effective_device = _effective_device(cfg)
+        base_ctx = BuildContext(
+            stage=data.stage,
+            run_instance=run_instance,
+            run_dir=run_folder(),
+            cache_dir=effective_cache,
+            clean=clean,
+            files=tuple(run_files(usd, cfg.get("scene_usd_path"))),
+            vehicle_file=usd,
+            scene_file=cfg.get("scene_usd_path"),
+            scene_start=cfg.get("scene_start"),
+            device=effective_device,
+        )
+        made_by_cls: dict[type, Any] = {}
+        made_specs: list[PeerSpec] = []
+        made_peers: list[Any] = []
+        peer_entries: list[tuple[str, Any]] = []
         for name, cls in req_peers.items():
-            if cls not in started_by_cls:
+            if cls not in made_by_cls:
                 req_spec = req_specs_by_cls[cls]
                 spec_key = (req_spec.prim, req_spec.schema)
                 prim_arg = req_spec.prim if req_has_usd_prim[cls] else None
@@ -1113,12 +1172,107 @@ def required(
                     dict(req_spec.kwargs),
                     from_catalog=spec_key in catalog_peer_keys,
                 )
-                _start(peer, started)
-                started_by_cls[cls] = peer
-            needed[name] = started_by_cls[cls]
+                made_by_cls[cls] = peer
+                made_specs.append(req_spec)
+                made_peers.append(peer)
+                peer_entries.append((req_spec.prim, peer))
+            needed[name] = made_by_cls[cls]
+
+        component_entries: list[tuple[str, object]] = []
+        if build_sensors_flag:
+            sensor_ctx = BuildContext(
+                stage=data.stage,
+                model=physics.model,
+                run_instance=run_instance,
+                cache_dir=effective_cache,
+                vehicle_file=usd,
+                device=effective_device,
+            )
+            built_sensors = build_sensors(specs, build_ctx=sensor_ctx, seedtree=SeedTree(cfg.get("seed", 42)))
+            component_entries = [(spec.prim, sensor) for spec, sensor in zip(specs, built_sensors, strict=True)]
+
+        try:
+            _check_unique_peers(made_specs, made_peers)
+            _check_deferred_hooks(peer_entries)
+            _check_peer_ports(peer_entries, components=component_entries)
+        except ValueError as exc:
+            if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
+                raise CatalogValueError(str(exc)) from exc
+            raise
+
+        pass1 = [peer for peer in made_peers if not callable(getattr(peer, "set_peer_ports", None))]
+        pass2 = [peer for peer in made_peers if callable(getattr(peer, "set_peer_ports", None))]
+        for peer in pass1:
+            _start(peer, started)
+        for peer in pass2:
+            snapshot = _freeze_sibling_ports(started, components=built_sensors)
+            # Track peer before set_peer_ports so failure stops resources acquired before start() and stops pass-two first.
+            started.insert(0, peer)
+            peer.set_peer_ports(snapshot)
+            try:
+                _check_peer_ports(
+                    peer_entries,
+                    components=component_entries,
+                    live_ids={id(p) for p in started},
+                )
+            except ValueError as exc:
+                if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
+            try:
+                peer.start()
+            except RunError:
+                raise
+            except Exception as exc:
+                peer_label = getattr(peer, "name", None) or type(peer).__name__
+                raise RunError(f"the {peer_label} peer couldn't start: {exc}") from exc
     except BaseException:
-        _stop_all(started)
+        _stop_all([*started, *([claim] if claim is not None else [])])
         raise
+    if claim is not None:
+        # Append the instance claim last so forward teardown stops every peer before releasing the lock.
+        started.append(claim)
+    return built_sensors, needed, started
+
+
+def required(
+    vehicle_usd,
+    cfg: dict,
+    *,
+    components: Registry | None = None,
+    stage_data=None,
+    resolved: ResolvedLaunch | None = None,
+) -> tuple[dict, list]:
+    """What the vehicle's sensors require by name, made and started once as :func:`build_from_launch` does, such
+    as the render stage the RTX sensors require, for an assembly that builds its own loop.
+
+    The assembly hands the loop the first value as its ``links`` and the second among its ``peers``, which the
+    loop stops when the run ends. The examples build through the one builder once #35 lands, and this goes.
+
+    Args:
+        vehicle_usd: The vehicle's ``VehicleUsd``, whose file declares the sensors.
+        cfg: The scenario config, carrying the resolved scene and its start.
+        components: The registry that resolves the vehicle's schemas and the names a class requires; ``None`` takes
+            the install's.
+        stage_data: Optional pre-parsed :class:`~nexus_uav._src.usd.reader.StageData` for single-pass reuse.
+        resolved: Optional :class:`~nexus_uav._src.config.ResolvedLaunch` supplying loaded catalog pin sources,
+            selected preset peer pins, launch overrides, and vehicle metadata; defaults to
+            ``getattr(vehicle_usd, "resolved", None)``.
+
+    Returns:
+        What the sensors require, by name, and what the run started, to stop with it; both empty for a vehicle
+        whose sensors require nothing.
+
+    Raises:
+        RunError: What a class requires couldn't start; the message names it and its error.
+    """
+    _, needed, started = _run_required(
+        vehicle_usd,
+        cfg,
+        components=components,
+        stage_data=stage_data,
+        resolved=resolved,
+    )
     return needed, started
 
 
@@ -1139,30 +1293,14 @@ def required_sensors(
     Raises:
         RunError: What a class requires couldn't start; the message names it and its error.
     """
-    from nexus_uav._src.core import SeedTree
-    from nexus_uav._src.vehicle.sensors.declared import build_sensors, sensor_specs
-
-    registry = components if components is not None else Registry()
-    usd = vehicle_usd.cfg["usd_path"]
-    cfg_cache = cfg.get("cache_dir") or vehicle_usd.cfg.get("cache_dir")
-    data = read_stage(
-        getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd,
-        cache_dir=cfg_cache,
+    return _run_required(
+        vehicle_usd,
+        cfg,
+        components=components,
+        resolved=resolved,
+        physics=physics,
+        build_sensors_flag=True,
     )
-    specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
-    if not specs:
-        return [], {}, []
-    ctx = BuildContext(
-        stage=data.stage,
-        model=physics.model,
-        run_instance=0,
-        cache_dir=pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache(),
-        vehicle_file=usd,
-        device=_effective_device(cfg),
-    )
-    sensors = build_sensors(specs, build_ctx=ctx, seedtree=SeedTree(cfg.get("seed", 42)))
-    needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data, resolved=resolved)
-    return sensors, needed, started
 
 
 def _schema_input_signals(schema_name: str, schema_reg: Any) -> set[str]:
@@ -1509,8 +1647,25 @@ def _peek_loaded_target(target: object) -> type | None:
     return obj if isinstance(obj, type) else None
 
 
-def _targets_match_without_import(target_a: object, target_b: object) -> bool:
-    """Return whether two registry targets name one class without importing unloaded modules."""
+def _try_load_target(target: str) -> type | None:
+    """Import a ``module:Symbol`` target safely, returning ``None`` on missing or failing imports."""
+    if ":" not in target:
+        return None
+    mod_name = target.split(":", 1)[0]
+    try:
+        if importlib.util.find_spec(mod_name) is None:
+            return None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return None
+    try:
+        loaded = load_import_target(target)
+    except (ImportError, ModuleNotFoundError, AttributeError, ValueError, OSError):
+        return None
+    return loaded if isinstance(loaded, type) else None
+
+
+def _targets_match(target_a: object, target_b: object, *, allow_import: bool = False) -> bool:
+    """Return whether two registry targets resolve to one class, optionally resolving re-export shims safely."""
     if target_a is None or target_b is None:
         return False
     if target_a is target_b or target_a == target_b:
@@ -1520,9 +1675,23 @@ def _targets_match_without_import(target_a: object, target_b: object) -> bool:
     if cls_a is not None and cls_b is not None:
         return cls_a is cls_b
     if cls_a is not None and isinstance(target_b, str) and ":" in target_b:
-        return target_b == f"{cls_a.__module__}:{cls_a.__qualname__}"
+        if target_b == f"{cls_a.__module__}:{cls_a.__qualname__}":
+            return True
+        if allow_import:
+            loaded_b = _try_load_target(target_b)
+            return loaded_b is cls_a
+        return False
     if cls_b is not None and isinstance(target_a, str) and ":" in target_a:
-        return target_a == f"{cls_b.__module__}:{cls_b.__qualname__}"
+        if target_a == f"{cls_b.__module__}:{cls_b.__qualname__}":
+            return True
+        if allow_import:
+            loaded_a = _try_load_target(target_a)
+            return loaded_a is cls_b
+        return False
+    if allow_import and isinstance(target_a, str) and isinstance(target_b, str):
+        loaded_a = _try_load_target(target_a)
+        loaded_b = _try_load_target(target_b)
+        return loaded_a is not None and loaded_a is loaded_b
     return False
 
 
@@ -1535,7 +1704,7 @@ def _is_peer_deactivated(
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> bool:
-    """Return whether a USD override deactivated a Scope matching *peer_cls* without importing inactive siblings."""
+    """Return whether a USD override deactivated a Scope matching *peer_cls*, ignoring failing inactive imports."""
     if not deactivated_schemas:
         return False
     if peer_schema in deactivated_schemas or peer_name in deactivated_schemas:
@@ -1549,7 +1718,7 @@ def _is_peer_deactivated(
             continue
         if deact_key == active_key or deact_key == peer_schema:
             return True
-        if _targets_match_without_import(registry.peek_target(deact_key), peer_cls):
+        if _targets_match(registry.peek_target(deact_key), peer_cls, allow_import=True):
             return True
     return False
 
@@ -1588,7 +1757,7 @@ def _is_unambiguously_deactivated_before_import(
         deact_key = _best_peer_registry_key(deact_schema, registry, schema_peers)
         if deact_key is None:
             continue
-        if deact_key == active_key or _targets_match_without_import(registry.peek_target(deact_key), active_target):
+        if deact_key == active_key or _targets_match(registry.peek_target(deact_key), active_target):
             return True
     return False
 
@@ -2094,17 +2263,19 @@ def _instance_probe(spec: PeerSpec, *, from_catalog: bool = False) -> type:
 
 def _static_port_entries(
     obj: object,
+    *,
+    live_ready: bool = False,
 ) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], set[str]]:
     """Return ``(live_entries, reserved_entries, missing_keys)`` from ``ports()`` and optional ``reserved_ports()``.
 
-    ``ports()`` runs only when ``static_ports`` is truthy on ``obj``. ``reserved_ports()`` deduplicates against
-    ``ports()`` by ``(key, port_endpoint(entry))`` so a dual-stack peer publishing one key on IPv6 and reserving
-    the same key on IPv4 keeps both endpoints.
+    ``ports()`` runs when ``live_ready`` or ``static_ports`` is truthy on ``obj``. ``reserved_ports()``
+    deduplicates against ``ports()`` by ``(key, port_endpoint(entry))`` so a dual-stack peer publishing one
+    key on IPv6 and reserving the same key on IPv4 keeps both endpoints.
     """
     live: list[tuple[str, Any]] = []
     reserved: list[tuple[str, Any]] = []
     missing: set[str] = set()
-    if getattr(obj, "static_ports", False):
+    if live_ready or getattr(obj, "static_ports", False):
         ports_fn = getattr(obj, "ports", None)
         if callable(ports_fn):
             mapping = ports_fn()
@@ -2126,17 +2297,19 @@ def _check_peer_ports(
     peers: Sequence[tuple[str, object]],
     *,
     components: Sequence[tuple[str, object]] = (),
+    live_ids: set[int] | frozenset[int] = frozenset(),
 ) -> None:
     """Reject duplicate port names or overlapping listener endpoints across components and peers before start.
 
     Both components and peers (declared and required) contribute live ``ports()`` when ``static_ports`` is true
-    plus optional ``reserved_ports()``. Peer ``PortMap._missing`` suppressions and live peer overrides remove
-    matching component live ``ports()`` keys before overlap checks while never erasing sibling peer entries or
-    ``reserved_ports()``. Keys must be unique within each group, while a peer sharing one key name with a
-    component represents the paired end of the same link. Any overlapping ``(protocol, port, host)`` endpoints
-    across distinct same-group owners or distinct keys fail before any peer starts.
+    or their object id sits in *live_ids*, plus optional ``reserved_ports()``. Peer ``PortMap._missing``
+    suppressions and live peer overrides remove matching component live ``ports()`` keys before overlap checks
+    while never erasing sibling peer entries or ``reserved_ports()``. Keys must be unique within each group,
+    while a peer sharing one key name with a component represents the paired end of the same link. Any
+    overlapping ``(protocol, port, host)`` endpoints across distinct same-group owners or distinct keys fail
+    before any peer starts.
     """
-    peer_data = [(label, obj, *_static_port_entries(obj)) for label, obj in peers]
+    peer_data = [(label, obj, *_static_port_entries(obj, live_ready=id(obj) in live_ids)) for label, obj in peers]
     suppressed_comp_live: set[str] = set()
     for _, obj, p_live, _, p_missing in peer_data:
         if callable(getattr(obj, "set_peer_ports", None)):

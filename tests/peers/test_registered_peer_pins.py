@@ -907,3 +907,143 @@ assert "acme_radio.broken_extra" not in sys.modules
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"
+
+
+def test_unloaded_reexport_shim_matches_canonical_deactivation_and_required_kwargs(tmp_path):
+    """An unloaded re-export shim matches its canonical peer class for Universal Scene Description (USD) deactivation
+    and ``required()`` kwargs.
+    """
+    site = tmp_path / "site-packages"
+    impl_src = """from pathlib import Path
+from nexus_uav.sdk import Peer
+
+class Radio(Peer):
+    name = "radio"
+    clock = "stepped"
+    allowed_attrs = frozenset({"channel", "mode"})
+
+    @staticmethod
+    def check_pin(pin):
+        return pin
+
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        return cls(pin=ctx.pin, channel=int(attrs.get("channel", 0)), mode=str(attrs.get("mode", "default")))
+
+    def __init__(self, *, pin=None, channel=0, mode="default"):
+        self.pin = pin
+        self.channel = channel
+        self.mode = mode
+
+    def start(self) -> None:
+        ref = self.pin.ref if self.pin else "none"
+        Path(__file__).with_name("started").write_text(f"{ref}:{self.channel}:{self.mode}")
+
+    def stop(self) -> None:
+        pass
+
+    def alive(self) -> bool:
+        return True
+"""
+    schema_with_attrs = """#usda 1.0
+(
+    "Test peer schema with channel attribute"
+)
+class "AcmeRadioAPI" (
+    inherits = </APISchemaBase>
+)
+{
+    int nexus:channel = 0
+}
+"""
+    _install(
+        site,
+        {
+            "impl.py": impl_src,
+            "api.py": "from acme_radio.impl import Radio\n",
+            "generatedSchema.usda": schema_with_attrs,
+            "nexus.catalog.yaml": (
+                "vehicles: {}\n"
+                "scenes: {}\n"
+                "presets:\n"
+                "  radio_canonical:\n"
+                "    peers:\n"
+                "      radio: {}\n"
+                "  radio_with_mode:\n"
+                "    peers:\n"
+                "      AcmeRadioAPI:\n"
+                "        kwargs:\n"
+                "          mode: turbo\n"
+            ),
+        },
+        pins={"radio": "radio@3.0"},
+        plugin_peers={
+            "radio": "acme_radio.impl:Radio",
+            "AcmeRadioAPI": "acme_radio.api:Radio",
+        },
+    )
+    radio_scope = (
+        '    def Scope "Radio" (\n'
+        '        prepend apiSchemas = ["AcmeRadioAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        int nexus:channel = 7\n"
+        "    }\n"
+    )
+    code = f"""
+import sys
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import CatalogValueError, LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+started = Path({str(site / "acme_radio" / "started")!r})
+assert "acme_radio.api" not in sys.modules
+
+class NeedsRadioSensor(sv.StandInSensor):
+    requires = ("radio",)
+
+# 1) Deactivating AcmeRadioAPI (unloaded re-export shim) suppresses canonical preset 'radio' and rejects required 'radio'.
+d1 = TMP / "deact"
+d1.mkdir()
+veh1 = sv.vehicle(d1, root={radio_scope!r}, body=sv.prim("S1", "NexusImuAPI"))
+drop = d1 / "drop.usda"
+drop.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "Radio" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+launch_preset = LaunchConfig.from_dict(
+    {{"vehicle": veh1, "scene": sv.SCENE, "layers": [str(drop)], "preset": "radio_canonical", "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(launch_preset, components=sv.components(), run_dir=TMP / "run_deact").close()
+assert not started.exists()
+
+vusd_deact, _, cfg_deact = L.resolve_scenario(
+    LaunchConfig.from_dict({{"vehicle": veh1, "scene": sv.SCENE, "layers": [str(drop)], "runtime": {{"device": "cpu"}}}})
+)
+try:
+    L.required(vusd_deact, cfg_deact, components=sv.components(NexusImuAPI=NeedsRadioSensor))
+    raise AssertionError("expected CatalogValueError on deactivated required re-export shim")
+except CatalogValueError as exc:
+    assert "cannot deactivate required peer 'radio'" in str(exc), str(exc)
+
+# 2) Clear acme_radio.api from sys.modules so shim starts unloaded again, then verify required() preserves
+#    both authored USD attrs (channel=7) and preset kwargs (mode="turbo") via AcmeRadioAPI shim.
+sys.modules.pop("acme_radio.api", None)
+assert "acme_radio.api" not in sys.modules
+d2 = TMP / "active"
+d2.mkdir()
+veh2 = sv.vehicle(d2, root={radio_scope!r}, body=sv.prim("S1", "NexusImuAPI"))
+vusd_ok, _, cfg_ok = L.resolve_scenario(
+    LaunchConfig.from_dict({{"vehicle": veh2, "scene": sv.SCENE, "preset": "radio_with_mode", "runtime": {{"device": "cpu"}}}})
+)
+needed, peers_started = L.required(vusd_ok, cfg_ok, components=sv.components(NexusImuAPI=NeedsRadioSensor))
+try:
+    assert started.read_text() == "radio@3.0:7:turbo", started.read_text()
+    assert needed["radio"].channel == 7
+    assert needed["radio"].mode == "turbo"
+finally:
+    for item in peers_started:
+        item.stop()
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"
