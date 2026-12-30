@@ -23,12 +23,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Literal, cast
 
 from nexus_uav._src.core.logging import logger
+from nexus_uav._src.core.loop import NotPausedError
 
 LOOPBACK_HOST, MAX_BODY_BYTES, SOCKET_TIMEOUT_S, INJECT_TIMEOUT_S = "127.0.0.1", 65536, 10.0, 10.0
 _MAX_PENDING, _JSON_CTYPE = 64, "application/json; charset=utf-8"
 _INJECT_KWARGS = frozenset({"bias", "rate", "value", "delay_ms", "loss", "rate_kbps"})
 _INJECT_KEYS = frozenset({"path", "mode"}) | _INJECT_KWARGS
-_ROUTES: dict[str, str] = {"/status": "GET", "/ports": "GET", "/inject": "POST", "/stop": "POST"}
+_INTERACTIVE = {"/pause": "pause", "/resume": "resume", "/step": "step", "/rtf": "set_rtf", "/reset_state": "reset_state", "/wrench": "apply_wrench"}  # fmt: skip
+_ALLOWED_KEYS = {"/pause": set(), "/resume": set(), "/step": {"steps"}, "/rtf": {"rtf"}, "/reset_state": {"position", "orientation", "linear_velocity", "angular_velocity", "env_id"}, "/wrench": {"force", "torque", "duration_s", "env_id"}}  # fmt: skip
+_BODY_REQUIRED = frozenset({"/inject", "/rtf", "/reset_state", "/wrench"})
+_ROUTES: dict[str, str] = {"/status": "GET", "/ports": "GET", "/inject": "POST", "/stop": "POST", **dict.fromkeys(_INTERACTIVE, "POST")}  # fmt: skip
 _State = Literal["starting", "running", "stopping"]
 
 
@@ -206,7 +210,7 @@ class _ControlHTTPServer(ThreadingHTTPServer):
 class ControlServer:
     """Loopback HTTP server exposing run status, ports, fault injection, and graceful stop."""
 
-    def __init__(self, port: int = 0, *, inject_timeout: float = INJECT_TIMEOUT_S) -> None:
+    def __init__(self, port: int = 0, *, inject_timeout: float = INJECT_TIMEOUT_S, loop_controls: Any | None = None) -> None:  # fmt: skip
         if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
             raise ValueError(f"control port must be between 0 and 65535, got {port!r}")
         self._lock = threading.Lock()
@@ -217,10 +221,16 @@ class ControlServer:
         self._next_seq = 0
         self._in_flight: _PendingInject | None = None
         self._stop_callback: Callable[[], None] | None = None
+        self._loop_controls: Any | None = loop_controls
         self._inject_timeout, self._closed = float(inject_timeout), False
         self._thread: threading.Thread | None = None
         self._server = _ControlHTTPServer((LOOPBACK_HOST, port), self)
         self.port: int = int(self._server.server_address[1])
+
+    def set_loop_controls(self, controls: Any | None) -> None:
+        """Register or clear interactive loop-control callbacks (object or mapping)."""
+        with self._lock:
+            self._loop_controls = controls
 
     @property
     def url(self) -> str:
@@ -358,24 +368,31 @@ class ControlServer:
                     return HTTPStatus.OK, self._ports_body, None
                 msg = "simulation is not ready yet" if self._state == "starting" else "simulation is stopping"
             return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": msg})
-        ctypes = headers.get_all("Content-Type") or []
+        ctypes, req_body = headers.get_all("Content-Type") or [], path in _BODY_REQUIRED
         if len(ctypes) > 1 or (
-            (path == "/inject" and (not ctypes or headers.get_content_type().lower() != "application/json"))
-            or (path == "/stop" and ctypes and headers.get_content_type().lower() != "application/json")
+            (req_body and (not ctypes or headers.get_content_type().lower() != "application/json"))
+            or (not req_body and ctypes and headers.get_content_type().lower() != "application/json")
         ):
             return _reply(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"})
-        raw, err_status, err_msg = _read_body(headers, rfile, required=(path == "/inject"))
+        raw, err_status, err_msg = _read_body(headers, rfile, required=req_body)
         if err_status is not None or raw is None:
             return _reply(err_status or HTTPStatus.BAD_REQUEST, {"error": err_msg or "invalid request"})
+        if raw and not ctypes and path in _INTERACTIVE:
+            return _reply(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Content-Type must be application/json"})
         if path == "/stop":
             self.mark_stopping(requested=True)
             return _reply(HTTPStatus.OK, {"ok": True})
-        try:
-            payload = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-            return _reply(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON body: {exc}"})
+        if not raw and path in _INTERACTIVE:
+            payload: Any = {}
+        else:
+            try:
+                payload = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+                return _reply(HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON body: {exc}"})
         if not isinstance(payload, dict):
             return _reply(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"})
+        if path in _INTERACTIVE:
+            return self._handle_interactive(path, payload)
         if unknown := sorted(set(payload) - _INJECT_KEYS):
             return _reply(HTTPStatus.BAD_REQUEST, {"error": f"unknown field(s): {', '.join(unknown)}"})
         fpath, mode = payload.get("path"), payload.get("mode")
@@ -408,6 +425,79 @@ class ControlServer:
             if in_flight:
                 req.done.wait()
         return _reply(req.status, req.body)
+
+    def _handle_interactive(self, path: str, payload: dict[str, Any]) -> tuple[HTTPStatus, bytes, str | None]:
+        with self._lock:
+            controls = self._loop_controls
+        name = _INTERACTIVE[path]
+        hook = (controls.get(name) if isinstance(controls, Mapping) else getattr(controls, name, None)) if controls is not None else None  # fmt: skip
+        if not callable(hook):
+            return _reply(HTTPStatus.NOT_IMPLEMENTED, {"error": f"{path} is not enabled for this run"})
+
+        def _vec(key: str, n: int, default: tuple[float, ...] | None = None) -> tuple[float, ...] | None:
+            if key not in payload or (default is None and payload[key] is None):
+                return default
+            if not isinstance(val := payload[key], list) or len(val) != n or not all(_is_finite_number(x) for x in val):  # fmt: skip
+                raise ValueError(f"'{key}' must be a {n}-element list of finite numbers")
+            return tuple(float(x) for x in val)
+
+        try:
+            if unknown := sorted(set(payload) - _ALLOWED_KEYS[path]):
+                raise ValueError(f"unknown field(s): {', '.join(unknown)}")
+            ok_body: dict[str, Any] = {"ok": True}
+            if path in ("/pause", "/resume"):
+                call, ok_body = hook, {"ok": True, "paused": path == "/pause"}
+            elif path == "/step":
+                if isinstance(steps := payload.get("steps", 1), bool) or not isinstance(steps, int) or steps < 1:
+                    raise ValueError("'steps' must be a positive integer")
+                call, ok_body = (lambda: hook(steps)), {"ok": True, "steps": steps}
+            elif path == "/rtf":
+                raw_rtf = payload.get("rtf", _ROUTES)
+                if raw_rtf is _ROUTES or (raw_rtf is not None and (not _is_finite_number(raw_rtf) or float(raw_rtf) <= 0.0)):  # fmt: skip
+                    raise ValueError("'rtf' must be a finite positive number or null")
+                rtf_val = None if raw_rtf is None else float(raw_rtf)
+                call, ok_body = (lambda: hook(rtf_val)), {"ok": True, "rtf": rtf_val}
+            else:
+                env_kw = {}
+                if "env_id" in payload:
+                    if isinstance(raw_env := payload["env_id"], bool) or not isinstance(raw_env, int) or raw_env < 0:
+                        raise ValueError("'env_id' must be a non-negative integer")
+                    env_kw["env_id"] = raw_env
+                if path == "/reset_state":
+                    if (pos := _vec("position", 3)) is None:
+                        raise ValueError("missing 'position'")
+                    if (ori := _vec("orientation", 4)) is not None and sum(c * c for c in ori) == 0.0:
+                        raise ValueError("'orientation' must have non-zero norm")
+                    lin, ang = _vec("linear_velocity", 3, (0.0, 0.0, 0.0)), _vec("angular_velocity", 3, (0.0, 0.0, 0.0))
+                    call = lambda: hook(pos, ori, lin, ang, **env_kw)  # noqa: E731
+                else:
+                    if (force := _vec("force", 3)) is None:
+                        raise ValueError("missing 'force'")
+                    torque, raw_dur = _vec("torque", 3, (0.0, 0.0, 0.0)), payload.get("duration_s", 0.05)
+                    if not _is_finite_number(raw_dur) or float(raw_dur) <= 0.0:
+                        raise ValueError("'duration_s' must be a finite positive number")
+                    call = lambda: hook(force, torque, duration_s=float(raw_dur), **env_kw)  # noqa: E731
+            with self._lock:
+                if self._state != "running":
+                    return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"simulation is {self._state}"})
+            if call() is False and path == "/step":
+                with self._lock:
+                    code = HTTPStatus.SERVICE_UNAVAILABLE if self._state != "running" else HTTPStatus.CONFLICT
+                return _reply(code, {"error": "step did not complete all requested ticks"})
+        except (ValueError, TypeError) as exc:
+            return _reply(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except NotImplementedError as exc:
+            return _reply(HTTPStatus.NOT_IMPLEMENTED, {"error": str(exc)})
+        except RuntimeError as exc:
+            with self._lock:
+                stopping = self._state != "running"
+            is_pause_err = isinstance(exc, NotPausedError) or (path == "/step" and "paused" in str(exc).lower())
+            code = HTTPStatus.CONFLICT if is_pause_err else (HTTPStatus.SERVICE_UNAVAILABLE if (stopping or "ended" in str(exc).lower()) else HTTPStatus.CONFLICT)  # fmt: skip
+            return _reply(code, {"error": str(exc)})
+        except Exception as exc:
+            logger.warning(f"control POST {path} failed: {exc}")
+            return _reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+        return _reply(HTTPStatus.OK, ok_body)
 
 
 __all__ = ["INJECT_TIMEOUT_S", "LOOPBACK_HOST", "MAX_BODY_BYTES", "SOCKET_TIMEOUT_S", "ControlServer"]
