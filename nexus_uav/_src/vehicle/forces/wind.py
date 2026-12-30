@@ -35,20 +35,16 @@ def _check_scalar(owner: str, attr: str, value: Any, *, non_negative: bool = Fal
 
 
 def _check_vec3_finite(owner: str, attr: str, value: Any) -> tuple[float, float, float]:
-    if isinstance(value, (str, bytes)):
-        raise ValueError(f"{owner}: {attr} must be a 3-element numeric vector, got {value!r}")
     try:
-        items = list(value)
+        items = [] if isinstance(value, (str, bytes)) else list(value)
     except TypeError as exc:
         raise ValueError(f"{owner}: {attr} must be a 3-element numeric vector, got {value!r}") from exc
     if len(items) != 3:
-        raise ValueError(f"{owner}: {attr} must have 3 elements, got {len(items)}")
+        raise ValueError(f"{owner}: {attr} must be a 3-element numeric vector, got {value!r}")
     return tuple(_check_scalar(owner, f"{attr}.{ax}", v) for ax, v in zip(("x", "y", "z"), items, strict=True))  # type: ignore[return-value]
 
 
-def _resolve_body_indices(
-    model: Any, path: str, *, owner: str, num_envs: int | None = None, body_indices: Any = None
-) -> np.ndarray:
+def _resolve_body_indices(model: Any, path: str, *, owner: str, num_envs: int | None = None, body_indices: Any = None):
     if body_indices is None:
         try:
             return _body_indices(model, path, num_envs=num_envs)
@@ -67,10 +63,14 @@ def _resolve_body_indices(
     raw = items if isinstance(items, np.ndarray) else np.asarray(items)
     if raw.ndim != 1 or raw.size == 0 or not np.issubdtype(raw.dtype, np.integer):
         raise ValueError(f"{path}: body_indices must be a non-empty 1-D integer sequence")
+    n_bodies = len(model.body_label)
+    if int(raw.min()) < 0 or int(raw.max()) >= n_bodies:
+        raise ValueError(f"{path}: body_indices out of range for model with {n_bodies} bodies")
     bodies = raw.astype(np.int32, copy=True)
-    bad_range = int(raw.min()) < 0 or int(raw.max()) >= len(model.body_label)
-    if bad_range or len(set(bodies.tolist())) != len(bodies) or (num_envs is not None and len(bodies) != num_envs):
-        raise ValueError(f"{path}: invalid body_indices for num_envs={num_envs}")
+    if len(set(bodies.tolist())) != len(bodies):
+        raise ValueError(f"{path}: body_indices must not contain duplicates")
+    if num_envs is not None and len(bodies) != num_envs:
+        raise ValueError(f"{path}: got {len(bodies)} body_indices for num_envs={num_envs}")
     return bodies
 
 
@@ -78,7 +78,9 @@ def _resolve_body_indices(
 class _WindParams:
     steady: wp.vec3
     gust_vel: wp.vec3
-    gust_timing: wp.vec3d
+    gust_start_ns: wp.int64
+    gust_duration_ns: wp.int64
+    gust_ramp_ns: wp.int64
     turb_sigma: wp.vec3
     turb_tau: float
     seed: int
@@ -88,35 +90,37 @@ class _WindParams:
 
 
 @wp.func
-def _env_seed(seed: int, env: int) -> int:
-    return wp.int32(wp.uint32(seed) ^ (wp.uint32(env) * wp.uint32(2654435761)))
+def _gust_envelope_ns(t_ns: wp.int64, start_ns: wp.int64, duration_ns: wp.int64, ramp_ns: wp.int64) -> float:
+    """Raised-cosine gust envelope in ``[0, 1]`` using exact integer nanosecond boundaries."""
+    u_ns = t_ns - start_ns
+    if duration_ns <= wp.int64(0) or u_ns < wp.int64(0) or u_ns >= duration_ns:
+        return 0.0
+    if ramp_ns <= wp.int64(0):
+        return 1.0
+    r_ns = wp.min(ramp_ns, duration_ns // wp.int64(2))
+    edge = wp.min(u_ns, duration_ns - u_ns)
+    if r_ns <= wp.int64(0) or edge >= r_ns:
+        return 1.0
+    return 0.5 * (1.0 - wp.cos(wp.pi * wp.float32(wp.float64(edge) / wp.float64(r_ns))))
 
 
 @wp.func
 def gust_envelope(t: wp.float64, start_s: wp.float64, duration_s: wp.float64, ramp_s: wp.float64) -> float:
     """Smooth raised-cosine gust envelope in ``[0, 1]`` at simulation time ``t``."""
-    if duration_s <= wp.float64(0.0):
-        return 0.0
-    u = t - start_s
-    if ramp_s <= wp.float64(0.0):
-        return 1.0 if (u >= wp.float64(0.0) and u < duration_s) else 0.0
-    if u <= wp.float64(0.0) or u >= duration_s:
-        return 0.0
-    r = wp.min(ramp_s, wp.float64(0.5) * duration_s)
-    if u < r:
-        return 0.5 * (1.0 - wp.cos(wp.pi * wp.float32(u / r)))
-    rem = duration_s - u
-    return 0.5 * (1.0 - wp.cos(wp.pi * wp.float32(rem / r))) if rem < r else 1.0
+    ns = wp.float64(1.0e9)
+    t_ns, s_ns = wp.int64(wp.round(t * ns)), wp.int64(wp.round(start_s * ns))
+    return _gust_envelope_ns(t_ns, s_ns, wp.int64(wp.round(duration_s * ns)), wp.int64(wp.round(ramp_s * ns)))
 
 
 @wp.kernel
 def _wind_step_kernel(
     bodies: wp.array(dtype=wp.int32),
     p: _WindParams,
-    dt_ns: wp.int64,
+    period_ns: wp.int64,
+    substeps: int,
     dt_f: float,
     use_explicit_t: int,
-    explicit_t: wp.float64,
+    explicit_t_ns: wp.int64,
     body_q: wp.array(dtype=wp.transform),
     body_qd: wp.array(dtype=wp.spatial_vector),
     elapsed_ns: wp.array(dtype=wp.int64),
@@ -126,15 +130,16 @@ def _wind_step_kernel(
     body_f: wp.array(dtype=wp.spatial_vector),
 ):
     env = wp.tid()
-    next_ns = elapsed_ns[env] + dt_ns
-    t_now = explicit_t if use_explicit_t != 0 else wp.float64(next_ns) / wp.float64(1.0e9)
+    k = step_count[env]
+    s, sub = wp.int64(k % substeps), wp.int64(substeps)
+    next_ns = elapsed_ns[env] + (((s + wp.int64(1)) * period_ns) // sub - (s * period_ns) // sub)
+    t_ns = explicit_t_ns if use_explicit_t != 0 else next_ns
     turb = turb_state[env]
     if dt_f > 0.0:
-        k = step_count[env]
-        if p.turb_sigma[0] > 0.0 or p.turb_sigma[1] > 0.0 or p.turb_sigma[2] > 0.0:
+        if wp.dot(p.turb_sigma, p.turb_sigma) > 0.0:
             phi = wp.exp(-dt_f / p.turb_tau)
             gain = wp.sqrt(wp.max(1.0 - phi * phi, 0.0))
-            es = _env_seed(p.seed, env)
+            es = wp.int32(wp.uint32(p.seed) ^ (wp.uint32(env) * wp.uint32(2654435761)))
             turb = wp.vec3(
                 phi * turb[0] + gain * p.turb_sigma[0] * wp.randn(wp.rand_init(es, k * 4 + 0)),
                 phi * turb[1] + gain * p.turb_sigma[1] * wp.randn(wp.rand_init(es, k * 4 + 1)),
@@ -144,7 +149,8 @@ def _wind_step_kernel(
         step_count[env] = k + 1
         if use_explicit_t == 0:
             elapsed_ns[env] = next_ns
-    v_wind = p.steady + p.gust_vel * gust_envelope(t_now, p.gust_timing[0], p.gust_timing[1], p.gust_timing[2]) + turb
+    alpha = _gust_envelope_ns(t_ns, p.gust_start_ns, p.gust_duration_ns, p.gust_ramp_ns)
+    v_wind = p.steady + p.gust_vel * alpha + turb
     wind_out[env] = v_wind
     bi = bodies[env]
     q = wp.transform_get_rotation(body_q[bi])
@@ -206,12 +212,9 @@ class WindField(Component):
         self.gust_start_s = _check_scalar(self.path, "gust_start_s", gust_start_s, non_negative=True)
         self.gust_duration_s = _check_scalar(self.path, "gust_duration_s", gust_duration_s, non_negative=True)
         self.gust_ramp_s = _check_scalar(self.path, "gust_ramp_s", gust_ramp_s, non_negative=True)
-        if isinstance(turbulence_sigma, (int, float, np.integer, np.floating)) and not isinstance(
-            turbulence_sigma, (bool, np.bool_)
-        ):
-            self.turbulence_sigma = (
-                _check_scalar(self.path, "turbulence_sigma", turbulence_sigma, non_negative=True),
-            ) * 3
+        if isinstance(turbulence_sigma, (int, float, np.integer, np.floating)):
+            s = _check_scalar(self.path, "turbulence_sigma", turbulence_sigma, non_negative=True)
+            self.turbulence_sigma = (s, s, s)
         else:
             self.turbulence_sigma = _check_vec3_non_negative(self.path, "turbulence_sigma", turbulence_sigma)
         self.turbulence_tau = _check_scalar(self.path, "turbulence_tau", turbulence_tau, positive=True)
@@ -222,54 +225,61 @@ class WindField(Component):
         self.drag_area = _check_vec3_non_negative(self.path, "drag_area", drag_area)
         self.air_density = _check_air_density(self.path, air_density)
 
-        bodies = _resolve_body_indices(
-            model, self.path, owner="WindField", num_envs=num_envs, body_indices=body_indices
-        )
-        self.num_envs, dev = len(bodies), getattr(model, "device", None)
+        b_kw = {"owner": "WindField", "num_envs": num_envs, "body_indices": body_indices}
+        bodies = _resolve_body_indices(model, self.path, **b_kw)
+        n, dev = len(bodies), getattr(model, "device", None)
+        self.num_envs = n
         self._bodies = wp.array(bodies, dtype=wp.int32, device=dev)
-        self._elapsed_ns = wp.zeros(self.num_envs, dtype=wp.int64, device=dev)
-        self._turb = wp.zeros(self.num_envs, dtype=wp.vec3, device=dev)
-        self._step = wp.zeros(self.num_envs, dtype=wp.int32, device=dev)
-        g0 = 1.0 if (self.gust_duration_s > 0.0 and self.gust_ramp_s == 0.0 and self.gust_start_s == 0.0) else 0.0
+        self._elapsed_ns = wp.zeros(n, dtype=wp.int64, device=dev)
+        self._turb, self._step = wp.zeros(n, dtype=wp.vec3, device=dev), wp.zeros(n, dtype=wp.int32, device=dev)
+        s_ns, d_ns = round(self.gust_start_s * 1e9), round(self.gust_duration_s * 1e9)
+        r_ns = round(self.gust_ramp_s * 1e9)
+        g0 = 1.0 if (d_ns > 0 and r_ns == 0 and s_ns == 0) else 0.0
         v0 = tuple(self.steady[i] + g0 * self.gust_velocity[i] for i in range(3))
         self._init_wind = wp.vec3(*v0)
-        init_arr = np.tile(np.array([v0], dtype=np.float32), (self.num_envs, 1))
-        self.wind = Signal("wind", wp.vec3, shape=(self.num_envs,), default=init_arr)
+        init_arr = np.tile(np.array([v0], dtype=np.float32), (n, 1))
+        self.wind = Signal("wind", wp.vec3, shape=(n,), default=init_arr)
         self.wind.buffer = wp.array(init_arr, dtype=wp.vec3, device=dev)
         p = _WindParams()
         p.steady, p.gust_vel = wp.vec3(*self.steady), wp.vec3(*self.gust_velocity)
-        p.gust_timing = wp.vec3d(self.gust_start_s, self.gust_duration_s, self.gust_ramp_s)
+        p.gust_start_ns, p.gust_duration_ns, p.gust_ramp_ns = wp.int64(s_ns), wp.int64(d_ns), wp.int64(r_ns)
         p.turb_sigma, p.turb_tau, p.seed = wp.vec3(*self.turbulence_sigma), float(self.turbulence_tau), self.seed
         p.linear_drag, p.drag_area = wp.vec3(*self.linear_drag), wp.vec3(*self.drag_area)
         p.air_density = float(self.air_density)
         self._params = p
 
-    def add(self, state: Any, dt: float, *, t: float | None = None) -> None:
+    def add(self, state: Any, dt: float, *, t: float | None = None, period: float | None = None) -> None:
         """Advance wind state by ``dt``, update ``self.wind``, and add drag force into ``state.body_f``."""
         step_dt = _check_scalar(self.path, "dt", dt, non_negative=True)
-        exp_t = wp.float64(0.0 if t is None else _check_scalar(self.path, "t", t))
-        dt_ns, flag = wp.int64(round(step_dt * 1.0e9)), int(t is not None)
-        ins = (self._bodies, self._params, dt_ns, float(step_dt), flag, exp_t, state.body_q, state.body_qd)
+        substeps, p_ns = 1, wp.int64(round(step_dt * 1.0e9))
+        if period is not None:
+            p_s = _check_scalar(self.path, "period", period, positive=True)
+            if step_dt > 0.0:
+                substeps = round(p_s / step_dt)
+                if substeps < 1 or not math.isclose(p_s, substeps * step_dt, rel_tol=1e-5, abs_tol=1e-9):
+                    raise ValueError(f"{self.path}: period={p_s:g} must be a positive multiple of dt={step_dt:g}")
+                p_ns = wp.int64(round(p_s * 1.0e9))
+        exp_ns = wp.int64(0 if t is None else round(_check_scalar(self.path, "t", t) * 1.0e9))
+        ins = (self._bodies, self._params, p_ns, substeps, float(step_dt), int(t is not None), exp_ns)
         outs = (self._elapsed_ns, self._turb, self._step, self.wind.buffer, state.body_f)
-        wp.launch(_wind_step_kernel, dim=self.num_envs, inputs=ins, outputs=outs, device=self._bodies.device)
+        dev = self._bodies.device
+        wp.launch(_wind_step_kernel, self.num_envs, (*ins, state.body_q, state.body_qd), outs, device=dev)
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Reset elapsed time, OU turbulence state, step counters, and initial wind for indexed environments."""
-        ids = as_env_ids(env_ids, device=self._bodies.device, num_envs=self.num_envs)
-        wind_buf = self.wind.buffer if self.wind.buffer is not None else self._turb
+        dev = self._bodies.device
+        ids = as_env_ids(env_ids, device=dev, num_envs=self.num_envs)
         if ids is None:
-            self._elapsed_ns.zero_()
-            self._turb.zero_()
-            self._step.zero_()
-            wind_buf.fill_(self._init_wind)
+            for arr in (self._elapsed_ns, self._turb, self._step):
+                arr.zero_()
+            self.wind.buffer.fill_(self._init_wind)
         elif len(ids) > 0:
-            ins, outs = (ids, self._init_wind), (self._elapsed_ns, self._turb, self._step, wind_buf)
-            wp.launch(_reset_wind_state, dim=len(ids), inputs=ins, outputs=outs, device=self._bodies.device)
+            outs = (self._elapsed_ns, self._turb, self._step, self.wind.buffer)
+            wp.launch(_reset_wind_state, len(ids), (ids, self._init_wind), outs, device=dev)
 
-    def reset(self, env_ids: Any = None) -> None:
-        """Alias for :meth:`on_reset`."""
-        self.on_reset(env_ids)
+    reset = on_reset
 
     def stages(self) -> list[Stage]:
         """One device stage, ``wind_field``, updating ``wind`` and adding drag to ``state.body_f``."""
-        return [Stage("wind_field", "device", lambda tick: self.add(tick.state, tick.dt), writes=(self.wind,))]
+        run = lambda tick: self.add(tick.state, tick.dt, period=tick.period if tick.period > 0.0 else None)  # noqa: E731
+        return [Stage("wind_field", "device", run, writes=(self.wind,))]

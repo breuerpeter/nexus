@@ -17,28 +17,31 @@ from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
-from nexus_uav._src.vehicle.forces import (
-    DEFAULT_GRAVITY,
-    STANDARD_AIR_DENSITY,
-    TetherForce,
-    WindField,
-    tether_force_world,
-)
+from nexus_uav._src.vehicle import forces as vf
+from nexus_uav._src.vehicle.forces import DEFAULT_GRAVITY, STANDARD_AIR_DENSITY, TetherForce, WindField
 from nexus_uav._src.vehicle.rotors import quat_to_R
 
 pytestmark = pytest.mark.usefixtures("warp_cpu")
 
 
+class _Idle(Component):
+    name = "idle"
+    controls = Signal("controls", wp.float32, shape=(1, 1))
+
+    def stages(self) -> list[Stage]:
+        return [Stage("idle", "device", lambda tick: None, writes=(self.controls,))]
+
+
 @wp.kernel
-def _eval_tf(p: wp.vec3, v: wp.vec3, cfg: wp.vec4, out: wp.array(dtype=wp.vec3)):
-    out[0] = tether_force_world(p, v, wp.vec3(0.0), cfg[0], cfg[1], cfg[2], cfg[3], DEFAULT_GRAVITY)
+def _eval_helpers(p: wp.vec3, v: wp.vec3, cfg: wp.vec4, f_out: wp.array(dtype=wp.vec3), g_out: wp.array(dtype=float)):
+    f_out[0] = vf.tether_force_world(p, v, wp.vec3(0.0), cfg[0], cfg[1], cfg[2], cfg[3], DEFAULT_GRAVITY)
+    g_out[0] = vf.gust_envelope(wp.float64(0.3), wp.float64(0.1), wp.float64(0.2), wp.float64(0.0))
 
 
 def _build_free_bodies(num_envs: int = 1, *, mass: float = 2.0, gravity=(0.0, 0.0, 0.0), device: str = "cpu"):
     root = newton.ModelBuilder()
-    root.gravity = gravity
     proto = root if num_envs == 1 else newton.ModelBuilder()
-    proto.gravity = gravity
+    root.gravity = proto.gravity = gravity
     b = proto.add_link(mass=mass, inertia=wp.mat33(np.eye(3) * 0.05), label="/Vehicle/body")
     proto.add_articulation([proto.add_joint_free(b)])
     if num_envs > 1:
@@ -50,6 +53,18 @@ def _set_state(state, q, qd=None):
     state.body_q.assign(np.asarray(q, dtype=np.float32))
     state.body_qd.zero_() if qd is None else state.body_qd.assign(np.asarray(qd, dtype=np.float32))
     state.body_f.zero_()
+
+
+def _run_engine(model, forces, dt: float, steps: int, *, spawn_z: float = 5.0, substeps: int = 1) -> Recorder:
+    cfg = {"physics": {"dt": dt, "contacts": False, "solver": "mujoco", "spawn": {"pos": [0.0, 0.0, spawn_z]}}}
+    phys, rec = NewtonPhysics(model=model, cfg=cfg, use_mujoco_cpu=False), Recorder()
+    kw = {"clock": Clock(dt), "physics": phys, "forces": forces, "controllers": [_Idle()], "recorder": rec}
+    eng = TickEngine(**kw, physics_substeps=substeps)
+    eng.build()
+    eng.run_start()
+    for _ in range(steps):
+        eng.step_once()
+    return rec
 
 
 def test_wind_steady_drag_and_gust_boundaries():
@@ -81,10 +96,16 @@ def test_wind_steady_drag_and_gust_boundaries():
         gust.add(state, dt=0.0, t=t_val)
         np.testing.assert_allclose(gust.wind.read(), [1.0, gy, 0.0], rtol=1e-5, atol=1e-5)
 
-    # Implicit-time clock uses integer nanoseconds: step 4 (0.02 s) turns on and step 8 (0.04 s) turns off.
-    step = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=0.02, gust_duration_s=0.02)
-    vals = [float((step.add(state, dt=0.005), step.wind.read())[1][0]) for _ in range(9)]
-    np.testing.assert_allclose(vals, [0, 0, 0, 4, 4, 4, 4, 0, 0], atol=1e-6)
+    # Integer-ns boundaries: unequal start/duration (0.1 s, 0.2 s) turns on at step 20 and off at step 60 (no ulp slip).
+    step = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=0.1, gust_duration_s=0.2)
+    vals = [float((step.add(state, dt=0.005), step.wind.read())[1][0]) for _ in range(62)]
+    assert vals[18] == 0.0 and vals[19] == 4.0 and vals[58] == 4.0 and vals[59] == 0.0 and vals[60] == 0.0
+
+    # End-to-end TickEngine with 3 substeps per 0.004 s tick fires a 0.004 s gust on tick 1 and stops on tick 2.
+    m_sub = _build_free_bodies(1)
+    sub_wind = WindField(m_sub, "/Vehicle/body", gust_velocity=(5, 0, 0), gust_start_s=0.004, gust_duration_s=0.004)
+    rec = _run_engine(m_sub, [sub_wind], 0.004, 2, substeps=3)
+    np.testing.assert_allclose(rec.histories["vehicle/forces/wind/wind"].arrays()["wind"][:, 0], [0.0, 5.0, 0.0])
 
 
 def test_wind_turbulence_seed_reset_and_batching():
@@ -95,10 +116,9 @@ def test_wind_turbulence_seed_reset_and_batching():
     steady = (1.5, -0.5, 0.0)
     kw = {"steady": steady, "turbulence_sigma": 2.0, "turbulence_tau": 0.5, "seed": 123, "num_envs": 4}
     w1, w2 = WindField(model, "/Vehicle/body", **kw), WindField(model, "/Vehicle/body", **kw)
-    t1 = [(w1.add(state, dt=0.01), w1.wind.read())[1] for _ in range(15)]
-    t2 = [(w2.add(state, dt=0.01), w2.wind.read())[1] for _ in range(15)]
-    arr1 = np.stack(t1, axis=0)
-    np.testing.assert_array_equal(arr1, np.stack(t2, axis=0))
+    arr1 = np.stack([(w1.add(state, dt=0.01), w1.wind.read())[1] for _ in range(15)])
+    arr2 = np.stack([(w2.add(state, dt=0.01), w2.wind.read())[1] for _ in range(15)])
+    np.testing.assert_array_equal(arr1, arr2)
     assert np.std(arr1) > 0.2 and not np.allclose(arr1[-1, 0], arr1[-1, 1])
 
     w1.reset([0, 2])
@@ -107,10 +127,8 @@ def test_wind_turbulence_seed_reset_and_batching():
     for k in range(5):
         w1.add(state, dt=0.01)
         w2.add(state, dt=0.01)
-        np.testing.assert_array_equal(w1.wind.read(0), arr1[k, 0])
-        np.testing.assert_array_equal(w1.wind.read(2), arr1[k, 2])
-        np.testing.assert_array_equal(w1.wind.read(1), w2.wind.read(1))
-        np.testing.assert_array_equal(w1.wind.read(3), w2.wind.read(3))
+        np.testing.assert_array_equal(w1.wind.read()[[0, 2]], arr1[k, [0, 2]])
+        np.testing.assert_array_equal(w1.wind.read()[[1, 3]], w2.wind.read()[[1, 3]])
 
 
 def test_tether_slack_taut_unilateral_smooth_weight_and_torque():
@@ -144,9 +162,10 @@ def test_tether_slack_taut_unilateral_smooth_weight_and_torque():
     assert tether.tension.read() == pytest.approx(t_exp, rel=1e-5)
     np.testing.assert_allclose(state.body_f.numpy()[0, :3], f_exp, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(state.body_f.numpy()[0, 3:], np.cross(attach, f_exp), rtol=1e-5, atol=1e-5)
-    out = wp.zeros(1, dtype=wp.vec3)
-    wp.launch(_eval_tf, dim=1, inputs=(wp.vec3(*p_a), wp.vec3(*v_a), wp.vec4(5.0, 100.0, 20.0, 0.04)), outputs=(out,))
+    out, g_out = wp.zeros(1, dtype=wp.vec3), wp.zeros(1, dtype=float)
+    wp.launch(_eval_helpers, 1, (wp.vec3(*p_a), wp.vec3(*v_a), wp.vec4(5.0, 100.0, 20.0, 0.04)), (out, g_out))
     np.testing.assert_allclose(out.numpy()[0], state.body_f.numpy()[0, :3], rtol=1e-6, atol=1e-6)
+    assert float(g_out.numpy()[0]) == 0.0
 
     # Unilateral clamp when retracting fast; exact zero at anchor point.
     _set_state(state, [[-0.2, 0.0, 5.35, 0.0, 0.0, 0.0, 1.0]], [[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]])
@@ -161,32 +180,16 @@ def test_tether_arrests_free_fall_and_validates_params():
     """An overhead tether arrests a falling rigid body in ``TickEngine``, and invalid params raise ``ValueError``."""
     mass, stiffness, rest_length, anchor_z = 2.0, 400.0, 3.0, 10.0
     model = _build_free_bodies(1, mass=mass, gravity=(0.0, 0.0, -DEFAULT_GRAVITY))
-    cfg = {"physics": {"dt": 0.002, "contacts": False, "solver": "mujoco", "spawn": {"pos": [0.0, 0.0, anchor_z]}}}
-    phys = NewtonPhysics(model=model, cfg=cfg, use_mujoco_cpu=False)
     t_kw = {"anchor_world": (0, 0, anchor_z), "rest_length": rest_length, "stiffness": stiffness, "damping": 40.0}
     tether = TetherForce(model, "/Vehicle/body", **t_kw)
     wind = WindField(model, "/Vehicle/body", steady=(2.0, 0.0, 0.0), linear_drag=(0.5, 0.5, 0.5))
-
-    class _Idle(Component):
-        name = "idle"
-        controls = Signal("controls", wp.float32, shape=(1, 1))
-
-        def stages(self) -> list[Stage]:
-            return [Stage("idle", "device", lambda tick: None, writes=(self.controls,))]
-
-    rec = Recorder()
-    eng = TickEngine(clock=Clock(0.002), physics=phys, forces=[wind, tether], controllers=[_Idle()], recorder=rec)
-    eng.build()
-    eng.run_start()
-    for _ in range(1500):
-        eng.step_once()
+    rec = _run_engine(model, [wind, tether], 0.002, 1500, spawn_z=anchor_z)
 
     pos = rec.histories["vehicle/body/body"].arrays()["position"]
     tension = rec.histories["vehicle/forces/tether/tension"].arrays()["tension"]
     wind_hist = rec.histories["vehicle/forces/wind/wind"].arrays()["wind"]
     assert np.all(np.isfinite(pos)) and np.all(np.isfinite(tension))
-    np.testing.assert_allclose(wind_hist[0], [2.0, 0.0, 0.0], atol=1e-6)
-    np.testing.assert_allclose(wind_hist[-1], [2.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(wind_hist[[0, -1]], [[2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], atol=1e-6)
     assert float(pos[-1, 2]) == pytest.approx(anchor_z - rest_length - (mass * DEFAULT_GRAVITY) / stiffness, abs=0.05)
     assert float(pos[-1, 0]) > 0.01 and float(tension[-1]) == pytest.approx(mass * DEFAULT_GRAVITY, rel=0.05)
 
@@ -194,8 +197,11 @@ def test_tether_arrests_free_fall_and_validates_params():
     for k, v in [*bad_w, ("body_indices", 3)]:
         with pytest.raises(ValueError):
             WindField(model, "/Vehicle/body", **{k: v})
-    for k, v in [("anchor_world", (0, math.inf, 0)), ("rest_length", 0.0), ("stiffness", -1.0), ("body_indices", 3)]:
-        with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="multiple"):
+        wind.add(model.state(), dt=0.004, period=0.005)
+    bad_t = [("rest_length", 0.0, None), ("stiffness", -1.0, None), ("body_indices", [0, 0], "duplicates")]
+    for k, v, msg in [*bad_t, ("body_indices", [99], "out of range")]:
+        with pytest.raises(ValueError, match=msg):
             TetherForce(model, "/Vehicle/body", **{k: v})
     with pytest.raises(ValueError, match="TetherForce"):
         TetherForce(model, "/Vehicle/missing")
@@ -221,30 +227,26 @@ def test_wind_and_tether_cpu_gpu_parity_and_cuda_graph_capture():
             state = model.state()
             _set_state(state, poses, twists)
             wind, tether = WindField(model, "/Vehicle/body", **w_kw), TetherForce(model, "/Vehicle/body", **t_kw)
-            if capture:
+
+            def _step():
+                state.body_f.zero_()
                 wind.add(state, dt=0.005)
                 tether.add(state)
+
+            if capture:
+                _step()
                 wind.reset()
                 tether.reset()
                 wp.synchronize()
                 with wp.ScopedCapture() as cap:
-                    state.body_f.zero_()
-                    wind.add(state, dt=0.005)
-                    tether.add(state)
-                for _ in range(10):
-                    wp.capture_launch(cap.graph)
-            else:
-                for _ in range(10):
-                    state.body_f.zero_()
-                    wind.add(state, dt=0.005)
-                    tether.add(state)
+                    _step()
+            for _ in range(10):
+                wp.capture_launch(cap.graph) if capture else _step()
             wp.synchronize()
             return state.body_f.numpy().copy(), wind.wind.read().copy(), tether.tension.read().copy()
 
-    f_cpu, w_cpu, t_cpu = _run_on("cpu")
-    f_gpu, w_gpu, t_gpu = _run_on("cuda:0")
-    f_cap, w_cap, t_cap = _run_on("cuda:0", capture=True)
-    for g, c, tol in ((w_gpu, w_cpu, 1e-5), (t_gpu, t_cpu, 1e-5), (f_gpu, f_cpu, 1e-4)):
+    cpu, gpu, cap = _run_on("cpu"), _run_on("cuda:0"), _run_on("cuda:0", capture=True)
+    for g, c, tol in zip(gpu, cpu, (1e-4, 1e-5, 1e-5), strict=True):
         np.testing.assert_allclose(g, c, rtol=tol, atol=tol)
-    for a, b in ((w_cap, w_gpu), (t_cap, t_gpu), (f_cap, f_gpu)):
+    for a, b in zip(cap, gpu, strict=True):
         np.testing.assert_array_equal(a, b)

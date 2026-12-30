@@ -56,18 +56,15 @@ def tether_tension_magnitude(
 def _eval_tether(p_attach: wp.vec3, v_attach: wp.vec3, anchor: wp.vec3, cfg: wp.vec4, gravity: float) -> wp.vec4:
     """Compute ``(fx, fy, fz, tension)`` where ``cfg = (rest_length, stiffness, damping, linear_density)``."""
     d = p_attach - anchor
-    d_sq = wp.dot(d, d)
+    d_sq, t_mag, force = wp.dot(d, d), 0.0, wp.vec3(0.0, 0.0, 0.0)
     length = wp.sqrt(d_sq)
-    t_mag = 0.0
-    force = wp.vec3(0.0, 0.0, 0.0)
     if length > cfg[0]:
         u = d / length
         t_mag = tether_tension_magnitude(length, wp.dot(v_attach, u), cfg[0], cfg[1], cfg[2])
         force = -t_mag * u
     if d[2] > 0.0 and cfg[3] > 0.0 and gravity > 0.0:
         l_reg = wp.sqrt(d_sq + _LEN_EPS_SQ)
-        l_eff = wp.min(l_reg - _LEN_EPS, cfg[0])
-        force = force + wp.vec3(0.0, 0.0, -0.5 * cfg[3] * l_eff * (d[2] / l_reg) * gravity)
+        force = force + wp.vec3(0.0, 0.0, -0.5 * cfg[3] * wp.min(l_reg - _LEN_EPS, cfg[0]) * (d[2] / l_reg) * gravity)
     return wp.vec4(force[0], force[1], force[2], t_mag)
 
 
@@ -155,46 +152,35 @@ class TetherForce(Component):
         self.linear_density = _check_scalar(self.path, "linear_density", linear_density, non_negative=True)
         self.gravity = _check_scalar(self.path, "gravity", gravity, non_negative=True)
 
-        bodies = _resolve_body_indices(
-            model, self.path, owner="TetherForce", num_envs=num_envs, body_indices=body_indices
-        )
-        self.num_envs, dev = len(bodies), getattr(model, "device", None)
+        b_kw = {"owner": "TetherForce", "num_envs": num_envs, "body_indices": body_indices}
+        bodies = _resolve_body_indices(model, self.path, **b_kw)
+        n, dev = len(bodies), getattr(model, "device", None)
+        self.num_envs = n
         self._bodies = wp.array(bodies, dtype=wp.int32, device=dev)
-        pts = _parse_anchors(self.path, anchor_world, self.num_envs, env_origins)
+        pts = _parse_anchors(self.path, anchor_world, n, env_origins)
         self.anchors = wp.array(pts, dtype=wp.vec3, device=dev)
         bcom = getattr(model, "body_com", None)
         self._body_com = bcom if bcom is not None else wp.zeros(len(model.body_label), dtype=wp.vec3, device=dev)
         self._attach_wp = wp.vec3(*self.attach_body)
         self._cfg_wp = wp.vec4(self.rest_length, self.stiffness, self.damping, self.linear_density)
-        self.tension = Signal("tension", wp.float32, shape=(self.num_envs,))
-        self.tension.buffer = wp.zeros(self.num_envs, dtype=wp.float32, device=dev)
+        self.tension = Signal("tension", wp.float32, shape=(n,))
+        self.tension.buffer = wp.zeros(n, dtype=wp.float32, device=dev)
 
     def add(self, state: Any) -> None:
         """Compute tether force and attachment torque across environments and add into ``state.body_f``."""
         ins = (self._bodies, self.anchors, self._attach_wp, self._cfg_wp, float(self.gravity), self._body_com)
-        outs = (self.tension.buffer, state.body_f)
-        wp.launch(
-            _tether_wrench_kernel,
-            dim=self.num_envs,
-            inputs=(*ins, state.body_q, state.body_qd),
-            outputs=outs,
-            device=self._bodies.device,
-        )
+        outs, dev = (self.tension.buffer, state.body_f), self._bodies.device
+        wp.launch(_tether_wrench_kernel, self.num_envs, (*ins, state.body_q, state.body_qd), outs, device=dev)
 
     def on_reset(self, env_ids: Any = None) -> None:
         """Reset live tether tension output for indexed environments."""
         ids = as_env_ids(env_ids, device=self._bodies.device, num_envs=self.num_envs)
-        if self.tension.buffer is None:
-            return
         if ids is None:
             self.tension.buffer.zero_()
         elif len(ids) > 0:
-            outs = (self.tension.buffer,)
-            wp.launch(_reset_tension, dim=len(ids), inputs=(ids,), outputs=outs, device=self._bodies.device)
+            wp.launch(_reset_tension, len(ids), (ids,), (self.tension.buffer,), device=ids.device)
 
-    def reset(self, env_ids: Any = None) -> None:
-        """Alias for :meth:`on_reset`."""
-        self.on_reset(env_ids)
+    reset = on_reset
 
     def stages(self) -> list[Stage]:
         """One device stage, ``tether_force``, writing ``tension`` and adding wrenches to ``state.body_f``."""
