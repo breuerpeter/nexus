@@ -1,0 +1,225 @@
+name: nightly-deps
+
+# Nightly dependency-bounds check (issue #130, ADR 0001):
+#   - Resolves `nexus-uav` from `pyproject.toml` without `uv.lock` or `[tool.uv.sources]` under
+#     both `--resolution highest` (newest versions allowed by ranges) and `--resolution lowest-direct`
+#     (floor of every direct dependency that ships a Python 3.12 binary wheel).
+#   - Verifies a base-only install imports cleanly with zero optional extras leaked, prints every
+#     distribution that differs from `uv.lock` so regressions name their suspects, and runs the
+#     CPU unit suite (`tests/core/`, `tests/docs/`, `tests/suite/`) inside isolated temp venvs so
+#     neither `uv.lock` nor `nexus-rl/uv.lock` is mutated.
+#   - Checks `nexus-rl/` highest resolution via `uv lock --dry-run` and reports ADR 0001 upgrade
+#     signals (`isaaclab`, `newton`, `warp-lang`, `mujoco-warp`) without downloading CUDA wheels.
+
+on:
+  schedule:
+    - cron: "37 4 * * *" # Daily 04:37 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-deps-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deps-bounds:
+    name: deps-${{ matrix.resolution }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: [highest, lowest-direct]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Verify base-only install (${{ matrix.resolution }})
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+        run: |
+          set -euo pipefail
+          BASE_VENV="$RUNNER_TEMP/base-$RESOLUTION"
+          uv venv --python 3.12 "$BASE_VENV"
+          # `--only-binary :all:` prevents `--resolution lowest-direct` from falling back to
+          # pre-Python-3.12 source distributions (for example unpinned `numpy` or `pydantic-core` sdists).
+          uv pip install --python "$BASE_VENV/bin/python" \
+            --resolution "$RESOLUTION" --no-sources --only-binary :all: -r pyproject.toml
+          uv pip install --python "$BASE_VENV/bin/python" --no-deps --no-sources .
+          "$BASE_VENV/bin/python" - <<'PY'
+          import importlib.metadata, re
+          import nexus_uav, nexus_uav.sdk
+
+          def norm(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          forbidden_dists = {
+              "pymavlink", "docker", "rerun-sdk", "ulog-rrd", "boto3",
+              "ovnewton", "ovrtx", "ovstage", "torch", "warp-optix",
+          }
+          installed = {norm(d.metadata["Name"]) for d in importlib.metadata.distributions()}
+          leaked = sorted(forbidden_dists & installed)
+          assert not leaked, f"optional extras leaked into base install: {leaked}"
+          for name in nexus_uav.__all__:
+              getattr(nexus_uav, name)
+          for name in nexus_uav.sdk.__all__:
+              getattr(nexus_uav.sdk, name)
+          assert "rerun" in nexus_uav.sdk.list_sinks()
+          print("base-only import check passed")
+          PY
+
+      - name: Resolve CPU test environment and diff against uv.lock (${{ matrix.resolution }})
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+        run: |
+          set -euo pipefail
+          TEST_VENV="$RUNNER_TEMP/test-$RESOLUTION"
+          CONSTRAINTS="$RUNNER_TEMP/resolved-$RESOLUTION.txt"
+          DEV_TOOLS="$RUNNER_TEMP/dev-tools-$RESOLUTION.txt"
+
+          uv venv --python 3.12 "$TEST_VENV"
+          # Resolve core + CPU-testable extras matching `[dependency-groups].dev`.
+          uv pip install --python "$TEST_VENV/bin/python" \
+            --resolution "$RESOLUTION" --no-sources --only-binary :all: \
+            -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay
+          uv pip freeze --python "$TEST_VENV/bin/python" > "$CONSTRAINTS"
+          uv pip install --python "$TEST_VENV/bin/python" --no-deps --no-sources -e .
+
+          # Install non-project dev tools constrained to the resolved dependency set so test
+          # tooling never silently upgrades a lowest-direct package.
+          DEV_TOOLS="$DEV_TOOLS" python3 - <<'PY'
+          import os, pathlib, tomllib
+
+          dev = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]["dev"]
+          reqs = [r for r in dev if not r.lower().startswith("nexus-uav")]
+          pathlib.Path(os.environ["DEV_TOOLS"]).write_text("\n".join(reqs) + "\n", encoding="utf-8")
+          PY
+          uv pip install --python "$TEST_VENV/bin/python" \
+            --resolution "$RESOLUTION" --only-binary :all: -c "$CONSTRAINTS" -r "$DEV_TOOLS"
+
+          "$TEST_VENV/bin/python" - <<'PY'
+          import importlib.metadata, os, pathlib, re, tomllib
+
+          def norm(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          lock_data = tomllib.loads(pathlib.Path("uv.lock").read_text(encoding="utf-8"))
+          locked = {
+              norm(p["name"]): p["version"]
+              for p in lock_data.get("package", [])
+              if "version" in p
+          }
+          installed = {
+              norm(d.metadata["Name"]): d.version
+              for d in importlib.metadata.distributions()
+          }
+          diffs = [
+              (pkg, locked.get(pkg, "<absent>"), installed[pkg])
+              for pkg in sorted(installed)
+              if pkg != "nexus-uav" and locked.get(pkg) != installed[pkg]
+          ]
+          res = os.environ["RESOLUTION"]
+          lines = [
+              f"### nexus-uav (`--resolution {res}`) vs `uv.lock`",
+              "",
+              f"{len(diffs)} distribution(s) differ from `uv.lock`.",
+              "",
+          ]
+          if diffs:
+              lines += ["| Package | `uv.lock` | Resolved |", "|---|---|---|"]
+              lines += [f"| `{pkg}` | `{lo}` | `{hi}` |" for pkg, lo, hi in diffs]
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PY
+          git diff --exit-code uv.lock nexus-rl/uv.lock
+
+      - name: Run CPU unit suite (${{ matrix.resolution }})
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/test-$RESOLUTION/bin/pytest" \
+            tests/core/ tests/docs/ tests/suite/ \
+            -m "not gpu and not px4_sitl" -n 0 -rfEp
+
+  nexus-rl-highest:
+    name: nexus-rl-highest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Dry-run nexus-rl highest resolution and check ADR 0001 upgrade signal
+        run: |
+          set -euo pipefail
+          RL_DIFF="$RUNNER_TEMP/nexus-rl-highest.log"
+          # Metadata-only solve: honors `nexus-rl/pyproject.toml` excludes and sources without
+          # mutating `nexus-rl/uv.lock` or downloading GPU wheels on a CPU runner.
+          uv lock --project nexus-rl --dry-run --resolution highest --upgrade 2>&1 | tee "$RL_DIFF"
+          git diff --exit-code uv.lock nexus-rl/uv.lock
+
+          RL_DIFF="$RL_DIFF" python3 - <<'PY'
+          import json, os, pathlib, re, tomllib, urllib.request
+
+          def norm(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          def read_lock(path: str) -> dict[str, str]:
+              data = tomllib.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+              return {norm(p["name"]): p["version"] for p in data.get("package", []) if "version" in p}
+
+          root_lock = read_lock("uv.lock")
+          rl_lock = read_lock("nexus-rl/uv.lock")
+          updates = [
+              line.strip()
+              for line in pathlib.Path(os.environ["RL_DIFF"]).read_text(encoding="utf-8").splitlines()
+              if line.lstrip().startswith(("Add ", "Update ", "Remove "))
+          ]
+
+          lines = [
+              "### nexus-rl (`--resolution highest` dry-run) & ADR 0001 upgrade signal",
+              "",
+              f"{len(updates)} package change(s) vs `nexus-rl/uv.lock`.",
+              "",
+              "| Stack package | Locked | Latest on PyPI | Status |",
+              "|---|---|---|---|",
+          ]
+          for pkg, lock_map in (
+              ("isaaclab", rl_lock),
+              ("newton", root_lock),
+              ("warp-lang", root_lock),
+              ("mujoco-warp", root_lock),
+          ):
+              locked = lock_map.get(pkg, "<absent>")
+              try:
+                  with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg}/json", timeout=10) as resp:
+                      latest = json.load(resp)["info"]["version"]
+                  status = "upgrade available" if latest != locked else "current"
+              except Exception as exc:
+                  latest = "unavailable"
+                  status = f"lookup failed ({type(exc).__name__})"
+              lines.append(f"| `{pkg}` | `{locked}` | `{latest}` | {status} |")
+
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PY
