@@ -18,30 +18,32 @@ from tests.vehicle.controllers.px4.test_px4_avionics import _run_wire
 
 
 def _scene(pos=(0.0, 0.0, 5.0), **opt):
-    mb = newton.ModelBuilder()
+    mb, q0 = newton.ModelBuilder(), wp.quat_identity()
     if opt.get("ground", True):
         mb.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(is_visible=opt.get("vis", True)))
     if opt.get("decoy"):
-        d_body = mb.add_body(xform=wp.transform(wp.vec3(0, 0, 9), wp.quat_identity()), mass=1.0, label="/v_1/body")
-        mb.add_site(body=d_body, xform=wp.transform(wp.vec3(0, 0, -0.5), wp.quat_identity()), label="/v_1/body/Rf")
+        d_body = mb.add_body(xform=wp.transform(wp.vec3(0, 0, 9), q0), mass=1.0, label="/v_1/body")
+        mb.add_site(body=d_body, xform=wp.transform(wp.vec3(0, 0, -0.5), q0), label="/v_1/body/Rf")
     pfx, quat = opt.get("prefix", ""), opt.get("quat", (0, 0, 0, 1))
     dr = mb.add_body(xform=wp.transform(wp.vec3(*pos), wp.quat(*quat)), mass=1.0, label=f"{pfx}/v/body")
+    if (sb := opt.get("self_box")) is not None:
+        mb.add_shape_box(body=dr, xform=wp.transform(wp.vec3(*sb[0]), q0), hx=sb[1], hy=0.2, hz=0.2)
     for k in range(opt.get("self_boxes", 1)):
-        xf = wp.transform(wp.vec3(0, 0, -0.05 * k), wp.quat_identity())
-        mb.add_shape_box(body=dr, xform=xf, hx=0.2, hy=0.2, hz=0.01)
+        mb.add_shape_box(body=dr, xform=wp.transform(wp.vec3(0, 0, -0.05 * k), q0), hx=0.2, hy=0.2, hz=0.01)
     if opt.get("self_plane"):
-        mb.add_shape_plane(body=dr, xform=wp.transform(wp.vec3(0, 0, -0.3), wp.quat_identity()), width=1.0, length=1.0)
+        mb.add_shape_plane(body=dr, xform=wp.transform(wp.vec3(0, 0, -0.3), q0), width=1.0, length=1.0)
     if (site := opt.get("site")) is not None:
         mb.add_site(body=dr, xform=wp.transform(wp.vec3(*site[0]), wp.quat(*site[1])), label=f"{pfx}/v/body/Rf")
     if (box := opt.get("box")) is not None:
-        obs = mb.add_body(xform=wp.transform(wp.vec3(*box[0]), wp.quat_identity()), mass=0.0, label="/w/box")
+        obs = mb.add_body(xform=wp.transform(wp.vec3(*box[0]), q0), mass=0.0, label="/w/box")
         mb.add_shape_box(body=obs, hx=box[1][0], hy=box[1][1], hz=box[1][2])
+    cx, cy, cz, tri = float(pos[0]), float(pos[1]), float(pos[2]), np.array([0, 1, 2, 0, 2, 3], np.int32)
     if (mz := opt.get("mesh_z")) is not None:
-        cx, cy = float(pos[0]), float(pos[1])
-        v = np.array(
-            [[cx - 2, cy - 2, mz], [cx + 2, cy - 2, mz], [cx + 2, cy + 2, mz], [cx - 2, cy + 2, mz]], np.float32
-        )
-        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(v, np.array([0, 1, 2, 0, 2, 3], np.int32)))
+        v = np.array([[cx - 2, cy - 2, mz], [cx + 2, cy - 2, mz], [cx + 2, cy + 2, mz], [cx - 2, cy + 2, mz]], np.float32)  # fmt: skip
+        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(v, tri))
+    if (mx := opt.get("mesh_x")) is not None:
+        v = np.array([[mx, cy - 2, cz - 2], [mx, cy - 2, cz + 2], [mx, cy + 2, cz + 2], [mx, cy + 2, cz - 2]], np.float32)  # fmt: skip
+        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(v, tri))
     m = mb.finalize(device=opt.get("dev", "cpu"))
     s = m.state()
     newton.eval_fk(m, m.joint_q, m.joint_qd, s)
@@ -51,18 +53,14 @@ def _scene(pos=(0.0, 0.0, 5.0), **opt):
 @pytest.mark.usefixtures("warp_cpu")
 def test_rangefinder_ground_box_mesh_mounts_bounds_rate_and_noise() -> None:
     """Covers self-body skip, planes, tilt, boxes, meshes, mounts, bounds, 50 Hz rate, noise, and validation."""
-    q30 = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.radians(30.0))
-    q30t = tuple(float(q30[i]) for i in range(4))
-    cases = (
-        (_scene((0, 0, 5), vis=True), 5.0),
-        (_scene((0, 0, 4.2), vis=False), 4.2),
-        (_scene((0, 0, 3), quat=q30t), 3.0 / math.cos(math.radians(30.0))),
-        (_scene((0, 0, 5), box=((0, 0, 2), (1, 1, 0.5))), 2.5),
-        (_scene((0, 0, 5), mesh_z=3.2), 1.8),
-    )
-    for (m, s), want in cases:
+    q30 = tuple(float(v) for v in wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), math.radians(30.0)))
+    m0, s0 = _scene((0, 0, 5), vis=True)
+    for (m, s), want in (
+        ((m0, s0), 5.0), (_scene((0, 0, 4.2), vis=False), 4.2),
+        (_scene((0, 0, 3), quat=q30), 3.0 / math.cos(math.radians(30.0))),
+        (_scene((0, 0, 5), box=((0, 0, 2), (1, 1, 0.5))), 2.5), (_scene((0, 0, 5), mesh_z=3.2), 1.8),
+    ):  # fmt: skip
         assert RangefinderSensor(m, "/v/body/Rf").measure(s) == pytest.approx(want, abs=2e-3)
-    # Rotated Universal Scene Description (USD) forward mount + inclusive bounds and out-of-range encoding.
     m_w, s_w, st = *_scene((0, 0, 2), box=((3, 0, 2), (0.1, 2, 2))), Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(st, "/v/body")
     p = UsdGeom.Xform.Define(st, "/v/body/Fwd")
@@ -72,38 +70,39 @@ def test_rangefinder_ground_box_mesh_mounts_bounds_rate_and_noise() -> None:
     assert rf_f.orientation == 0 and rf_f.measure(s_w) == pytest.approx(2.7, abs=2e-3)
     bkw = {"min_range": 0.7, "max_range": 10.1}
     for z, skw, rkw, want in (
-        (0.1, {}, {"min_range": 0.2}, 0.0),
-        (0.7, {"vis": False}, bkw, 0.7),
-        (0.69, {"vis": False}, bkw, 0.0),
-        (10.1, {"vis": False}, bkw, 10.1),
-        (10.11, {"vis": False}, bkw, 11.1),
+        (0.1, {}, {"min_range": 0.2}, 0.0), (0.7, {"vis": False}, bkw, 0.7), (0.69, {"vis": False}, bkw, 0.0),
+        (10.1, {"vis": False}, bkw, 10.1), (10.11, {"vis": False}, bkw, 11.1),
         (50.0000114440918, {"vis": False}, {"max_range": 50.0}, 51.0),
-        (60.0, {}, {"max_range": 50.0}, 51.0),
-        (5.0, {"ground": False}, {"max_range": 25.0}, 26.0),
-    ):
+        (60.0, {}, {"max_range": 50.0}, 51.0), (5.0, {"ground": False}, {"max_range": 25.0}, 26.0),
+    ):  # fmt: skip
         m_b, s_b = _scene((0, 0, z), self_boxes=0, **skw)
         assert RangefinderSensor(m_b, "/v/body/Rf", **rkw).measure(s_b) == pytest.approx(want)
-    # Stacked parent shapes, parent plane, sibling decoy site, rotated clone site, and 1 mm pad at X=4096 m.
-    m_st, s_st = _scene((0, 0, 5), vis=False, box=((0, 0, 2), (1, 1, 0.5)), self_boxes=6, self_plane=True, decoy=True)
-    m_cl, s_cl = _scene((0, 0, 4), vis=False, self_boxes=0, self_plane=True, prefix="/env_0", site=((0, 0, -0.5), q30t))
-    m_p, s_p = _scene((4096, 0, 5), vis=False, mesh_z=4.989, self_boxes=1)
-    assert RangefinderSensor(m_st, "/v/body/Rf").measure(s_st) == pytest.approx(2.5, abs=2e-3)
-    w_cl = 3.5 / math.cos(math.radians(30))
-    assert RangefinderSensor(m_cl, "/v/body/Rf").measure(s_cl) == pytest.approx(w_cl, abs=2e-3)
-    assert RangefinderSensor(m_p, "/v/body/Rf", min_range=0.005).measure(s_p) == pytest.approx(0.011, abs=1e-4)
-    rf = RangefinderSensor(cases[0][0][0], "/v/body/Rf", rate=50.0, noise=0.05, seed=7)
+    # Stacked parent shapes, parent plane, decoy site, clone site, and large-coord +/-X & Z float32 stepping.
+    x_1u = float(np.nextafter(np.float32(8192.25), np.float32(np.inf)))
+    for skw, rkw, want, tol in (
+        ({"pos": (0, 0, 5), "vis": False, "box": ((0, 0, 2), (1, 1, 0.5)), "self_boxes": 6, "self_plane": True, "decoy": True}, {}, 2.5, 2e-3),
+        ({"pos": (0, 0, 4), "vis": False, "self_boxes": 0, "self_plane": True, "prefix": "/env_0", "site": ((0, 0, -0.5), q30)}, {}, 3.5 / math.cos(math.radians(30)), 2e-3),
+        ({"pos": (4096, 0, 5), "vis": False, "mesh_z": 4.989}, {"min_range": 0.005}, 0.011, 1e-4),
+        ({"pos": (8192, 0, 5), "ground": False, "self_boxes": 0, "self_box": ((0, 0, 0), 0.25), "mesh_x": x_1u}, {"bore_axis": (1, 0, 0)}, 0.251, 1e-3),
+        ({"pos": (-4097.1, 0, 5), "ground": False, "self_boxes": 0, "self_box": ((-0.1999, 0, 0), 0.2), "mesh_x": -4095.0}, {"bore_axis": (1, 0, 0)}, 2.1, 2e-3),
+    ):  # fmt: skip
+        m_e, s_e = _scene(**skw)
+        assert RangefinderSensor(m_e, "/v/body/Rf", **rkw).measure(s_e) == pytest.approx(want, abs=tol)
+    rf = RangefinderSensor(m0, "/v/body/Rf", rate=50.0, noise=0.05, seed=7)
     wire([Bound(s, rf, "sensor") for s in rf.stages()])
-    rows = [(rf.sample(cases[0][0][1], SimTime(k * 4_000_000, k)), rf.out.read()) for k in range(11)]
+    rows = [(rf.sample(s0, SimTime(k * 4_000_000, k)), rf.out.read()) for k in range(11)]
     d0 = float(rows[0][1].distance)
     assert [float(r.time) for _, r in rows] == [0.0] * 5 + [0.02] * 5 + [0.04] and d0 != float(rows[5][1].distance)
     assert all(0.2 <= float(r.distance) <= 50.0 for _, r in rows)
     rf.on_reset()
-    rf.sample(cases[0][0][1], SimTime(0, 0))
+    rf.sample(s0, SimTime(0, 0))
     assert float(rf.out.read().distance) == pytest.approx(d0, abs=1e-7)
-    bad = ({"min_range": 5, "max_range": 5}, {"min_range": -0.1}, {"noise": -0.01}, {"rate": -1})
-    for kw in (*bad, {"orientation": 256}, {"orientation": True}, {"bore_axis": (0, 0, 0)}, {"quat": (0, 0, 0, 0)}):
+    for kw in (
+        {"min_range": 5, "max_range": 5}, {"min_range": -0.1}, {"noise": -0.01}, {"rate": -1},
+        {"orientation": 256}, {"orientation": True}, {"bore_axis": (0, 0, 0)}, {"quat": (0, 0, 0, 0)},
+    ):  # fmt: skip
         with pytest.raises(ValueError):
-            RangefinderSensor(cases[0][0][0], "/v/body/Rf", **kw)
+            RangefinderSensor(m0, "/v/body/Rf", **kw)
 
 
 @pytest.mark.usefixtures("warp_cpu")

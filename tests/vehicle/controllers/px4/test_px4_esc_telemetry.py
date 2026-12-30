@@ -44,18 +44,17 @@ def _decode_esc(buf: bytes) -> list[tuple]:
             continue
         if i + 10 > len(buf) or (end := i + 12 + buf[i + 1] + (13 if buf[i + 2] & 1 else 0)) > len(buf):
             break
-        fr = buf[i:end]
-        plen, msgid = fr[1], fr[7] | (fr[8] << 8) | (fr[9] << 16)
+        fr, plen, msgid = buf[i:end], buf[i + 1], buf[i + 7] | (buf[i + 8] << 8) | (buf[i + 9] << 16)
         if msgid in (290, 291):
             crc = ctrl.mavutil.mavlink.x25crc(fr[1 : 10 + plen])
             crc.accumulate(bytes([_spec_crc_extra(msgid)]))
             assert struct.unpack_from("<H", fr, 10 + plen)[0] == crc.crc
             st = _INFO_S if msgid == 290 else _STAT_S
             u = st.unpack(fr[10 : 10 + plen].ljust(st.size, b"\x00"))
-            if msgid == 290:
-                out.append(("I", u[14], u[15], u[16], u[17], u[5], list(u[6:10]), list(u[1:5]), list(u[10:14])))
-            else:
-                out.append(("S", u[13], list(u[1:5]), list(u[5:9]), list(u[9:13])))
+            out.append(
+                ("I", u[14], u[15], u[16], u[17], u[5], list(u[6:10]), list(u[1:5]), list(u[10:14])) if msgid == 290
+                else ("S", u[13], list(u[1:5]), list(u[5:9]), list(u[9:13]))
+            )  # fmt: skip
         i = end
     return out
 
@@ -105,11 +104,11 @@ def test_esc_failures_wiring_checks_and_obstacle_round4_polish() -> None:
     ns.recv_match = lambda **kw: (_ for _ in ()).throw(AssertionError("must fail before recv"))
     bad_e, c, t0 = _ep("esc", [], "e0"), ctrl.Px4MavlinkController(), sc.SimTime(0, 0)
     _wire_ctrl(c, bad_e)
-    c.mav = c.proto = ns
-    base = ([0] * 8, [0, 5000, 24, 5, 30, 1, 0, 0])
-    checks = [(c_i, math.nan, on, p) for on in (1, 0) for c_i, p in ((1, "rpm"), (2, "voltage"), (3, "current"))]
-    checks += [(2, math.inf, 1, "voltage"), (4, math.inf, 1, "temperature"), (0, math.inf, 1, "time")]
-    for col, val, on, pat in checks:
+    c.mav, c.proto, base = ns, ns, ([0] * 8, [0, 5000, 24, 5, 30, 1, 0, 0])
+    for col, val, on, pat in (
+        *((c_i, math.nan, on, p) for on in (1, 0) for c_i, p in ((1, "rpm"), (2, "voltage"), (3, "current"))),
+        (2, math.inf, 1, "voltage"), (4, math.inf, 1, "temperature"), (0, math.inf, 1, "time"),
+    ):  # fmt: skip
         row = list(base[on])
         row[col] = val
         bad_e.out.write([tuple(row)])
@@ -128,15 +127,11 @@ def test_esc_failures_wiring_checks_and_obstacle_round4_polish() -> None:
     cz.mav = cz.proto = types.SimpleNamespace(
         hil_sensor_send=lambda *a: None, send=lambda m: raw_z.extend(m.pack(mv)), recv_match=lambda **kw: armed
     )
-    for _ in range(2):
-        cz.exchange(t0, timeout=0.1)
+    cz.exchange(t0, timeout=0.1)
+    cz.exchange(t0, timeout=0.1)
     zf = _decode_esc(bytes(raw_z))
     assert len(zf) == 2 and (zf[0][2], zf[0][4], zf[0][8], zf[1][2]) == (2, 0, [32767] * 4, [0] * 4)
-    w_bad = [
-        ([_ep("esc", [], "a"), _ep("esc0", [], "b")], "not both"),
-        ([_ep("esc", [], f"e{k}") for k in range(9)], "at most 8"),
-    ]
-    for prods, pat in w_bad:
+    for prods, pat in (([_ep("esc", [], "a"), _ep("esc0", [], "b")], "not both"), ([_ep("esc", [], f"e{k}") for k in range(9)], "at most 8")):  # fmt: skip
         cx = ctrl.Px4MavlinkController()
         _wire_ctrl(cx, *prods)
         cx.mav = cx.proto = ns
@@ -145,21 +140,18 @@ def test_esc_failures_wiring_checks_and_obstacle_round4_polish() -> None:
     proj, ts, az0 = sc.lidar_scan_to_obstacle_distance, np.zeros(1, np.int64), np.array([0.0], np.float32)
     zkw = {"min_distance_m": 0.3, "max_distance_m": 40.0, "z_min_m": -0.1, "z_max_m": 0.1}
     for rng, el, kw, want in (
-        ([[45], [0]], [0, 5], {"max_distance_m": 40.0}, 65535),
-        ([[45], [0.15]], [0, 0], {"min_distance_m": 0.3, "max_distance_m": 40.0}, 65535),
-        ([[45], [0.2]], [0, 60], zkw, 4001),
-    ):
+        ([[45], [0]], [0, 5], {"max_distance_m": 40.0}, 65535), ([[45], [0.15]], [0, 0], {"min_distance_m": 0.3, "max_distance_m": 40.0}, 65535), ([[45], [0.2]], [0, 60], zkw, 4001),
+    ):  # fmt: skip
         scan = sc.LidarScan(np.array(rng, np.float32), np.array(el, np.float32), az0, ts)
         assert proj(scan, **kw).distances_cm[0] == want
     assert proj(scan, min_distance_m=0.3, max_distance_m=40.0, frame=np.int32(12)).frame == 12
     o = sc.ObstacleDistance(0.0, np.full(72, 65535, np.uint16), np.int64(20), np.uint16(4000), frame=np.int32(12))
     ps = [_Producer("obstacle_distance", sc.ObstacleDistance, [o], name=f"o{k}") for k in (1, 2)]
-    c_obs = ctrl.Px4MavlinkController()
+    c_obs, calls = ctrl.Px4MavlinkController(), []
     _wire_ctrl(c_obs, *ps)
-    for pr in ps:
-        pr.sample_wp(None, t0)
+    [pr.sample_wp(None, t0) for pr in ps]
     c_obs.mav = c_obs.proto = types.SimpleNamespace(hil_sensor_send=lambda *a: None, recv_match=lambda **kw: armed)
-    c_obs._obs_mav, calls = ctrl.mavutil.mavlink.MAVLink(None), []
+    c_obs._obs_mav = ctrl.mavutil.mavlink.MAVLink(None)
     c_obs._obs_sock = types.SimpleNamespace(
         sendto=lambda pkt, _d: (_ for _ in ()).throw(OSError("boom")) if len(calls) == 1 else calls.append(pkt)
     )

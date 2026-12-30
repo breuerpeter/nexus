@@ -1,14 +1,13 @@
 """Single-beam raycast rangefinder backed by Newton's shape Bounding Volume Hierarchy (BVH).
 
 Casts one ray along the mount bore axis (default ``-Z`` in body Forward Left Up (FLU) axes, MAVLink
-``MAV_SENSOR_ROTATION_PITCH_270 = 25``) via Newton 1.9's ``SensorCamera`` (Warp backend), stepping
-past parent-body shapes until an external hit or range limit. External planes are also intersected
-directly since ``SensorCamera`` traces visible shapes only; non-plane invisible shapes aren't traced.
-Out-of-range encoding maps ``< min_range`` to ``0.0`` m and misses/``> max_range`` to ``max_range + 1.0`` m.
+``MAV_SENSOR_ROTATION_PITCH_270 = 25``) via Newton 1.9's ``SensorCamera`` (Warp backend), stepping past
+parent shapes. Intersects external planes directly; maps ``< min_range`` to ``0.0`` and misses to ``max_range + 1.0``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
 import numbers
 from typing import Any
@@ -62,21 +61,10 @@ class RangefinderSensor(Component):
         return cls(ctx.model, ctx.prim_path, stage=ctx.stage, seed=ctx.seed, **attrs)
 
     def __init__(
-        self,
-        model: Any,
-        path: str,
-        *,
-        stage: Any = None,
-        offset: Any = None,
-        quat: Any = None,
-        bore_axis: tuple[float, float, float] = (0.0, 0.0, -1.0),
-        rate: float = 50.0,
-        min_range: float = 0.2,
-        max_range: float = 50.0,
-        noise: float = 0.0,
-        seed: int = 0,
-        orientation: int = 25,
-    ) -> None:
+        self, model: Any, path: str, *, stage: Any = None, offset: Any = None, quat: Any = None,
+        bore_axis: tuple[float, float, float] = (0.0, 0.0, -1.0), rate: float = 50.0, min_range: float = 0.2,
+        max_range: float = 50.0, noise: float = 0.0, seed: int = 0, orientation: int = 25,
+    ) -> None:  # fmt: skip
         from newton.sensors import SensorCamera
 
         if model is None:
@@ -110,8 +98,8 @@ class RangefinderSensor(Component):
         self._render_max = max(self.max_range, float(self._hi_f32)) + max(1e-6, 4.0 * float(np.spacing(self._hi_f32)))
         clr = SensorCamera.ClearData(clear_depth=-1.0)
         self._renderer = r = SensorCamera(model, load_textures=False, backend="warp", default_clear_data=clr)
-        order = r.default_render_config.render_order
-        self._render_config = SensorCamera.RenderConfig(max_distance=self._render_max, render_order=order)
+        ro = r.default_render_config.render_order
+        self._render_config = SensorCamera.RenderConfig(max_distance=self._render_max, render_order=ro)
         self._depth, self._shape_idx = r.allocate_image_depth(1, 1, 1), r.allocate_image_shape_index(1, 1, 1)
         self._start_ns, self._taken, self._rng = None, 0, np.random.default_rng(self.seed)
 
@@ -146,15 +134,16 @@ class RangefinderSensor(Component):
             mt = (float(tr[0]), float(tr[1]), float(tr[2]))
             mq = _check_vec((*rq.GetImaginary(), rq.GetReal()), 4, "quat", self.path, norm=True)
         elif getattr(model, "shape_label", None) is not None:
-            try:
+            with contextlib.suppress(ValueError):
                 idx = site_index(model, self.path)
                 sb = int(model.shape_body.numpy()[idx])
                 if str(model.shape_label[idx]) == self.path or len(exact) != 1 or sb == exact[0]:
                     xf = model.shape_transform.numpy()[idx]
-                    mt, mq = tuple(float(v) for v in xf[:3]), _check_vec(xf[3:7], 4, "quat", self.path, norm=True)
-                    body_idx = sb
-            except ValueError:
-                pass
+                    mt, mq, body_idx = (
+                        tuple(float(v) for v in xf[:3]),
+                        _check_vec(xf[3:7], 4, "quat", self.path, norm=True),
+                        sb,
+                    )
         mt = _check_vec(offset, 3, "offset", self.path) if offset is not None else mt
         mq = _check_vec(quat, 4, "quat", self.path, norm=True) if quat is not None else mq
         if body_idx is None:
@@ -174,7 +163,7 @@ class RangefinderSensor(Component):
         best = math.inf
         if len(self._shape_body):
             sync_model_bvh(self.model, state, backend="warp", time_ns=time_ns)
-            cur, t_acc, last_sid, stuck_scale = orig, 0.0, -1, 1.0
+            cur, t_acc, last_sid, scale = orig, 0.0, -1, 1.0
             axes = [a for a in range(3) if abs(float(direction[a])) >= 0.5]
             rkw = {"depth_image": self._depth, "shape_index_image": self._shape_idx, "world_indices": self._world_wp}
             while t_acc <= self._render_max:
@@ -185,10 +174,17 @@ class RangefinderSensor(Component):
                 if 0 <= sid < len(self._shape_body) and int(self._shape_body[sid]) == self.body:
                     hit = cur + d * direction
                     ax = min(axes, key=lambda a: abs(float(hit[a])))
-                    eps = max(_SELF_STEP_EPS, 2.0 * float(np.spacing(np.float32(hit[ax]))) / abs(float(direction[ax])))
-                    stuck_scale, last_sid = (stuck_scale * 2.0 if sid == last_sid and d <= eps else 1.0), sid
-                    nxt = np.asarray(hit + (eps * stuck_scale) * direction, dtype=np.float32)
-                    cur, t_acc = nxt.astype(np.float64), float(np.dot(nxt.astype(np.float64) - orig, direction))
+                    h32 = np.float32(hit[ax])
+                    ulp = abs(float(np.nextafter(h32, np.float32(math.copysign(math.inf, direction[ax])))) - float(h32))
+                    eps = max(_SELF_STEP_EPS, ulp / abs(float(direction[ax])))
+                    scale, last_sid = (scale * 2.0 if sid == last_sid and d <= eps else 1.0), sid
+                    while True:
+                        nxt = np.asarray(hit + (eps * scale) * direction, dtype=np.float32)
+                        t_next = float(np.dot(nxt.astype(np.float64) - orig, direction))
+                        if not math.isfinite(t_next) or t_next > t_acc + d:
+                            break
+                        scale *= 2.0
+                    cur, t_acc = nxt.astype(np.float64), t_next
                     self._xform_wp.assign(np.array([[*nxt, *xf[3:7]]], dtype=np.float32))
                     continue
                 best = t_acc + d

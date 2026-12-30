@@ -376,7 +376,7 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str
             a reader needs more of a trailing axis than its writer's buffer holds, or an input has neither
             a writer nor a default. The message names both ends, or the stage or the reader and the signal.
     """
-    writes, reads = _declared(ring)
+    writes, _ = _declared(ring)
     defaulted: set[int] = set()  # the outputs a writer's or reader's default already fills
     for written in writes.values():
         for _, output in written:
@@ -384,9 +384,13 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str
             if output.default is not None:
                 _seed_default(output, output.default)
                 defaulted.add(id(output))
-    links = list(connections or ())
-    for name, readers in reads.items():
-        for bound, signal in readers:
+    links, seen = list(connections or ()), set()
+    for bound in ring:
+        if id(bound) in seen:
+            continue
+        seen.add(id(bound))
+        for signal in bound.stage.reads:
+            name = signal.name
             named = [link for link in links if link[0] is bound.component and link[1] == name]
             if typing.get_origin(signal.type) is list:
                 _take_all(bound, signal, writes, named, defaulted)
