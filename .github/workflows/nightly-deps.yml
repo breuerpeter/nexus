@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Verify isolated base-only install (${{ matrix.resolution }})
         env:
@@ -140,7 +140,6 @@ jobs:
     uses: ./.github/workflows/gpu-runner.yml
     with:
       attach-instance-profile: false
-      cache-scope: nightly-deps-highest
       command: >-
         set -euo pipefail;
         V="$RUNNER_TEMP/gpu-highest";
@@ -177,7 +176,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Dry-run nexus-rl highest resolution and resolve ADR 0001 candidate stack
         run: |

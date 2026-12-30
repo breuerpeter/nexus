@@ -132,18 +132,25 @@ def test_workflow_shell_handoff_preserves_compile_exit_codes(tmp_path: Path) -> 
         encoding="utf-8",
     )
     fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+    fake_git = bin_dir / "git"
+    fake_git.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
     for code, err_msg, expect_rc, needle in (
         ("1", "× No solution found when resolving dependencies", 1, "FAILED (incompatible)"),
         ("2", "error: Failed to fetch: timed out", 2, "operational/network error"),
     ):
+        run_tmp = tmp_path / f"run-{code}"
+        run_tmp.mkdir()
+        summary = run_tmp / "summary.md"
         env = {
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
-            "RUNNER_TEMP": str(tmp_path / f"run-{code}"),
+            "RUNNER_TEMP": str(run_tmp),
+            "GITHUB_STEP_SUMMARY": str(summary),
             "FAKE_UV_EXIT": code,
             "FAKE_UV_ERR": err_msg,
         }
-        Path(env["RUNNER_TEMP"]).mkdir()
         res = subprocess.run(["bash", "-c", script], check=False, cwd=_REPO, env=env, capture_output=True, text=True)
         assert res.returncode == expect_rc, res.stdout + res.stderr
         assert needle in res.stdout
+        assert needle in summary.read_text(encoding="utf-8")

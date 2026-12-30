@@ -41,14 +41,22 @@ def norm(name: str) -> str:
 
 
 def _marker_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    impl_v = sys.implementation.version
+    impl_ver = f"{impl_v.major}.{impl_v.minor}.{impl_v.micro}"
+    if impl_v.releaselevel != "final":
+        impl_ver += f"{impl_v.releaselevel[0]}{impl_v.serial}"
     env = {
         "os_name": os.name,
         "sys_platform": sys.platform,
         "platform_machine": platform.machine(),
+        "platform_python_implementation": platform.python_implementation(),
+        "platform_release": platform.release(),
         "platform_system": platform.system(),
+        "platform_version": platform.version(),
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
         "python_full_version": platform.python_version(),
         "implementation_name": sys.implementation.name,
+        "implementation_version": impl_ver,
     }
     if overrides:
         env.update(overrides)
@@ -111,6 +119,8 @@ def parse_exported_closure(text: str, env: Mapping[str, str] | None = None) -> d
         if not line or line.startswith("#") or "==" not in line:
             continue
         spec, sep, marker = line.partition(";")
+        if "==" not in spec:
+            continue
         if sep and not eval_marker(marker, env):
             continue
         pkg, _, ver = spec.partition("==")
