@@ -18,7 +18,7 @@ Every scene asset ships as one self-contained ``.usdz`` whose root layer obeys:
 from __future__ import annotations
 
 import contextlib
-import shutil
+import os
 import tempfile
 from pathlib import Path
 
@@ -120,15 +120,16 @@ def finalize_scene_layer(usd_path: str, *, root_name: str = "World", sky: bool =
 
 @contextlib.contextmanager
 def authored_scene(out_path: str | Path):
-    """Create a fresh Stage-5 scene (Z-up, 1 m/unit, ``/World`` root, sky, origin) and save to ``out_path``."""
+    """Create a fresh Stage-5 scene (Z-up, 1 m/unit, ``/World`` root, sky, origin) and atomically write ``out_path``."""
     from pxr import Sdf, Usd, UsdGeom, UsdUtils
 
     out = Path(out_path)
     if out.suffix not in (".usdz", ".usda", ".usdc"):
         raise ValueError(f"output path must end with .usdz, .usda, or .usdc, got {str(out)!r}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        stage_path = str(Path(tmp_dir) / (f"{out.stem}.usdc" if out.suffix == ".usdz" else out.name))
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        stage_path = str(tmp_root / (f"{out.stem}.usdc" if out.suffix == ".usdz" else out.name))
         stage = Usd.Stage.CreateNew(stage_path)
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -136,12 +137,15 @@ def authored_scene(out_path: str | Path):
         author_sky(stage, "/World")
         author_origin(stage, WOODINVILLE)
         yield stage
-        stage.GetRootLayer().Save()
+        if not stage.GetRootLayer().Save():
+            raise RuntimeError(f"saving USD layer failed for {stage_path}")
         if out.suffix == ".usdz":
-            if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(stage_path), str(out)):
+            staged_out = tmp_root / out.name
+            if not UsdUtils.CreateNewUsdzPackage(Sdf.AssetPath(stage_path), str(staged_out)):
                 raise RuntimeError(f"usdz packaging failed for {stage_path}")
+            os.replace(staged_out, out)
         else:
-            shutil.copyfile(stage_path, out)
+            os.replace(stage_path, out)
 
 
 def add_box_collider(

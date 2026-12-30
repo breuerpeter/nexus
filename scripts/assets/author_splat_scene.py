@@ -13,21 +13,11 @@ from __future__ import annotations
 import argparse
 import math
 import random
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 GROUND_SIZE = 20.0
 GROUND_THICKNESS = 0.2
-
-
-def _scene_root():
-    here = str(Path(__file__).resolve().parent)
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    import scene_root
-
-    return scene_root
 
 
 def _check_center(center: Sequence[float]) -> tuple[float, float, float]:
@@ -53,6 +43,7 @@ def author(
 ) -> str:
     """Author a deterministic 3DGS scene to ``out_path`` (``.usdz``, ``.usda``, or ``.usdc``)."""
     from pxr import Gf, UsdGeom, UsdVol, Vt
+    from scene_root import add_box_collider, authored_scene
 
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
@@ -62,11 +53,11 @@ def author(
     if bad_r or not math.isfinite(cloud_radius) or cloud_radius <= 0.0:
         raise ValueError(f"cloud_radius must be a finite positive number, got {cloud_radius!r}")
     cx, cy, cz = _check_center(center)
-    sr, rng = _scene_root(), random.Random(seed)
+    rng = random.Random(seed)
 
-    with sr.authored_scene(out_path) as stage:
+    with authored_scene(out_path) as stage:
         g_sz = (GROUND_SIZE, GROUND_SIZE, GROUND_THICKNESS)
-        sr.add_box_collider(stage, "/World/Ground", g_sz, (0.0, 0.0, -0.5 * GROUND_THICKNESS), (0.25, 0.25, 0.25))
+        add_box_collider(stage, "/World/Ground", g_sz, (0.0, 0.0, -0.5 * GROUND_THICKNESS), (0.25, 0.25, 0.25))
         positions, orientations, scales, opacities, sh0 = [], [], [], [], []
         max_scale = 0.0
         for idx in range(count):

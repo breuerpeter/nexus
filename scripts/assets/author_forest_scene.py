@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import math
 import random
-import sys
 from pathlib import Path
 
 BRANCH_RADIUS_RANGE = (0.02, 0.08)
@@ -22,15 +21,6 @@ TRUNK_RADIUS_RANGE = (0.14, 0.28)
 FOREST_RADIUS = 18.0
 GROUND_SIZE = 44.0
 GROUND_THICKNESS = 0.2
-
-
-def _scene_root():
-    here = str(Path(__file__).resolve().parent)
-    if here not in sys.path:
-        sys.path.insert(0, here)
-    import scene_root
-
-    return scene_root
 
 
 def _add_capsule(stage, path: str, radius: float, height: float, color, pos, orient=None) -> None:
@@ -96,20 +86,24 @@ def _place_trees(rng: random.Random, trees: int, clearing_r: float, corridor_hal
     if r_min >= FOREST_RADIUS:
         raise ValueError(f"clearing_radius={clearing_r:g} leaves no room inside forest radius {FOREST_RADIUS:g}")
     positions: list[tuple[float, float]] = []
-    near_target = min(trees, max(6, trees // 3))
-    for _ in range(trees * 40):
-        if len(positions) >= trees:
-            break
-        r_hi = min(FOREST_RADIUS, r_min + 4.5) if len(positions) < near_target else FOREST_RADIUS
-        r, ang = math.sqrt(rng.uniform(r_min * r_min, r_hi * r_hi)), rng.uniform(0.0, 2.0 * math.pi)
-        tx, ty = r * math.cos(ang), r * math.sin(ang)
-        if corridor_half > 0.0 and tx > -0.5 and abs(ty) < corridor_half + 1.4:
-            continue
-        if any(math.hypot(tx - px, ty - py) < 2.2 for px, py in positions):
-            continue
-        positions.append((tx, ty))
-    if not positions:
-        raise ValueError("no tree positions fit outside clearing_radius and corridor_width")
+    near_target = min(trees, max(6, min(trees // 3, 12)))
+    near_hi = min(FOREST_RADIUS, r_min + 4.5)
+    for target, r_hi, budget in ((near_target, near_hi, near_target * 25), (trees, FOREST_RADIUS, trees * 60)):
+        for _ in range(budget):
+            if len(positions) >= target:
+                break
+            r, ang = math.sqrt(rng.uniform(r_min * r_min, r_hi * r_hi)), rng.uniform(0.0, 2.0 * math.pi)
+            tx, ty = r * math.cos(ang), r * math.sin(ang)
+            if corridor_half > 0.0 and tx > -0.5 and abs(ty) < corridor_half + 1.4:
+                continue
+            if any(math.hypot(tx - px, ty - py) < 2.2 for px, py in positions):
+                continue
+            positions.append((tx, ty))
+    if len(positions) < trees:
+        raise ValueError(
+            f"only placed {len(positions)} of {trees} trees outside clearing_radius={clearing_r:g} "
+            f"and corridor_width={2.0 * corridor_half:g}"
+        )
     return positions
 
 
@@ -124,6 +118,7 @@ def author(
 ) -> str:
     """Author a deterministic thin-branch forest scene to ``out_path`` (``.usdz``, ``.usda``, or ``.usdc``)."""
     from pxr import UsdGeom
+    from scene_root import add_box_collider, authored_scene
 
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
@@ -134,12 +129,12 @@ def author(
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
             raise ValueError(f"{name} must be a finite number >= 0, got {val!r}")
     clearing_radius, corridor_half = float(clearing_radius), 0.5 * float(corridor_width)
-    sr, rng = _scene_root(), random.Random(seed)
+    rng = random.Random(seed)
     trunks = _place_trees(rng, trees, clearing_radius, corridor_half)
 
-    with sr.authored_scene(out_path) as stage:
+    with authored_scene(out_path) as stage:
         g_sz = (GROUND_SIZE, GROUND_SIZE, GROUND_THICKNESS)
-        sr.add_box_collider(stage, "/World/Ground", g_sz, (0.0, 0.0, -0.5 * GROUND_THICKNESS), (0.22, 0.28, 0.18))
+        add_box_collider(stage, "/World/Ground", g_sz, (0.0, 0.0, -0.5 * GROUND_THICKNESS), (0.22, 0.28, 0.18))
         UsdGeom.Xform.Define(stage, "/World/Trees")
         for i, (tx, ty) in enumerate(trunks):
             t_path = f"/World/Trees/tree_{i:02d}"
