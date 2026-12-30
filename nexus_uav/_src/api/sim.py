@@ -332,10 +332,13 @@ class Sim:
                 if key in explicit or (hasattr(args, key) and getattr(args, key) != default):
                     kw[key] = getattr(args, key, default)
         else:
-            # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute.
+            # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute,
+            # mapping stock False on ``clean`` to ``None`` so ``$NEXUS_CLEAN=1`` still applies when
+            # set while unset ``$NEXUS_CLEAN`` explicitly overrides presets with ``clean=False``.
             for key, default in TRACKED_SIM_DEFAULTS.items():
                 if hasattr(args, key):
-                    kw[key] = getattr(args, key, default)
+                    val = getattr(args, key, default)
+                    kw[key] = None if (key == "clean" and val is False) else val
         raw_layer = getattr(args, "layer", None)
         if isinstance(raw_layer, str | os.PathLike):
             kw["layer"] = raw_layer

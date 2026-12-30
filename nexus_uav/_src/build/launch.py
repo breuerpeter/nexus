@@ -386,35 +386,19 @@ def build_from_launch(
         classes_by_name: dict[str, list[type]] = {}
         for cls in all_classes:
             classes_by_name.setdefault(cls.name, []).append(cls)
-        registered = merged_peer_names(schema_peers) | {
-            peer
-            for schema, (peer, _) in schema_peers.items()
-            if schema in registry or (bool(peer) and peer in registry)
-        }
-        known_peers = sorted(
-            {
-                *pins.shipped(),
-                *registered,
+        normalized_preset_pins = _check_catalog_pins(
+            pin_layers,
+            schema_peers,
+            registry,
+            extra_known=(
                 *(s.cls.name for s in all_declared),
                 *skipped_prims.values(),
                 *classes_by_name,
-            }
+            ),
+            preset_pins=resolved.preset_peer_pins,
+            preset_origin_kind=resolved.preset_origin_kind,
+            preset_origin_name=resolved.preset_origin_name,
         )
-        normalized_preset_pins = {
-            canonical_peer_name(peer_key, schema_peers): ref for peer_key, ref in resolved.preset_peer_pins.items()
-        }
-        try:
-            pins.check(
-                pin_layers,
-                known_peers,
-                preset_pins=normalized_preset_pins,
-                preset_origin_kind=resolved.preset_origin_kind,
-                preset_origin_name=resolved.preset_origin_name,
-            )
-        except ValueError as exc:
-            if not isinstance(exc, CatalogValueError):
-                raise CatalogValueError(str(exc)) from exc
-            raise
         found: dict[str, tuple[list[type], Any]] = {}
         for peer_name, impls in classes_by_name.items():
             preset_pin = None
@@ -907,13 +891,15 @@ def required(
         return {}, []
     resolved_launch = resolved if resolved is not None else getattr(vehicle_usd, "resolved", None)
     schema_peers = peer_schemas()
+    check_plugin_peer_aliases(schema_peers)
     req_peers = _required(specs, registry, schema_peers)
     launch_overrides: dict[str, str | None] = {}
-    normalized_preset_pins: dict[str, str] = {}
+    preset_spec: PresetSpec | None = None
     pin_layers: Sequence[Any]
     preset_name = ""
     preset_origin_kind: str | None = None
     preset_origin_name: str | None = None
+    preset_peer_pins: Mapping[str, str] = {}
     pin_sources_override: Mapping[str, str] | None = None
     vehicle_metadata: Mapping[str, Any] = {}
     clean = False
@@ -921,11 +907,9 @@ def required(
         launch_overrides = (
             LaunchConfig._check_peers(resolved_launch.effective_peers) if resolved_launch.effective_peers else {}
         )
+        preset_spec = resolved_launch.preset_spec
         pin_layers = resolved_launch.pin_sources or resolved_launch.tested_config.catalogs
-        normalized_preset_pins = {
-            canonical_peer_name(peer_key, schema_peers): ref
-            for peer_key, ref in resolved_launch.preset_peer_pins.items()
-        }
+        preset_peer_pins = resolved_launch.preset_peer_pins
         preset_name = resolved_launch.tested_config.preset or ""
         preset_origin_kind = resolved_launch.preset_origin_kind
         preset_origin_name = resolved_launch.preset_origin_name
@@ -935,15 +919,95 @@ def required(
     else:
         pin_layers = catalog_sources()
 
-    # Resolve, check, and trust-gate every required peer's pin before creating run folders or starting any peer.
+    preset_disabled = (
+        {
+            canonical_peer_name(name, schema_peers)
+            for name, val in preset_spec.peers.items()
+            if val is None and canonical_peer_name(name, schema_peers) not in launch_overrides
+        }
+        if preset_spec is not None
+        else set()
+    )
+    requested_disabled = {name for name, ref in launch_overrides.items() if ref is None} | preset_disabled
+
+    # Match active USD peer declarations for required peers without importing unrelated declared peers.
+    req_classes = set(req_peers.values())
+    req_canonicals = {cls.name for cls in req_classes} | {canonical_peer_name(k, schema_peers) for k in req_peers}
+    required_declared: dict[str, PeerSpec] = {}
+    usd_declared_peer_names: set[str] = set()
+    for prim, schema, kwargs in read_declarations(data):
+        if schema_roles(schema):
+            continue
+        canonical = canonical_peer_name(schema, schema_peers)
+        if canonical != schema:
+            usd_declared_peer_names.add(canonical)
+        if canonical not in req_canonicals or canonical in requested_disabled:
+            continue
+        best_key = _best_peer_registry_key(schema, registry, schema_peers)
+        if best_key is None:
+            continue
+        raw_target = registry.peek_target(best_key)
+        matched_req_cls = next((c for c in req_classes if _targets_match_without_import(raw_target, c)), None)
+        if matched_req_cls is None:
+            continue
+        spec = PeerSpec(prim, schema, matched_req_cls, kwargs)
+        for req_key, req_cls in req_peers.items():
+            if req_cls is matched_req_cls:
+                if req_key in required_declared:
+                    raise ValueError(
+                        f"{prim}: duplicate {req_key!r} peer declaration, "
+                        f"already declared by {required_declared[req_key].prim}"
+                    )
+                required_declared[req_key] = spec
+
+    # Reject explicit or preset disables and USD active = false overrides on required peers before startup.
+    for req_cls in req_peers.values():
+        if req_cls.name in launch_overrides and launch_overrides[req_cls.name] is None:
+            raise ValueError(f"cannot turn off required peer {req_cls.name!r}; a component in this run requires it")
+        if req_cls.name in preset_disabled:
+            raise CatalogValueError(
+                f"cannot turn off required peer {req_cls.name!r}; a component in this run requires it"
+            )
+    deactivated_schemas = _deactivated_peer_schemas(data.stage, schema_peers)
+    if deactivated_schemas:
+        for req_key, req_cls in req_peers.items():
+            if req_key in required_declared:
+                continue
+            req_canonical = canonical_peer_name(req_key, schema_peers)
+            if _is_peer_deactivated(
+                req_key,
+                req_canonical,
+                req_key,
+                req_cls,
+                deactivated_schemas,
+                registry,
+                schema_peers,
+            ):
+                raise CatalogValueError(
+                    f"cannot deactivate required peer {req_cls.name!r} via active = false; "
+                    "a component in this run requires it"
+                )
+
+    # Run catalog & plugin pin checks (including mixed plugin pins and preset ref collisions) before overrides.
+    normalized_preset_pins = _check_catalog_pins(
+        pin_layers,
+        schema_peers,
+        registry,
+        extra_known=(*(cls.name for cls in req_classes), *usd_declared_peer_names),
+        preset_pins=preset_peer_pins,
+        preset_origin_kind=preset_origin_kind,
+        preset_origin_name=preset_origin_name,
+    )
+
+    # Resolve pins, merge preset kwargs and vehicle metadata, and run launch-trust preflight before creating run_folder.
     resolved_pins: dict[type, Any] = {}
     req_specs_by_cls: dict[type, PeerSpec] = {}
-    metadata_peer_keys: set[tuple[str, str]] = set()
+    req_has_usd_prim: dict[type, bool] = {}
+    preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
+    catalog_peer_keys: set[tuple[str, str]] = set()
     for name, cls in req_peers.items():
         if cls in resolved_pins:
             continue
-        if cls.name in launch_overrides and launch_overrides[cls.name] is None:
-            raise ValueError(f"cannot turn off required peer {cls.name!r}; a sensor in this run requires it")
         preset_pin: tuple[str, str, str, str | None] | None = None
         if cls.name in normalized_preset_pins and preset_origin_kind is not None:
             origin_label = f"plugin {preset_origin_name}" if preset_origin_kind == "plugin" else preset_origin_kind
@@ -979,13 +1043,44 @@ def required(
                 checked = checked.with_project_origin(True)
         else:
             checked = None
-        raw_spec = PeerSpec(f"required:{name}", name, cls, {})
-        (enriched_spec,), meta_keys = _apply_vehicle_metadata([raw_spec], vehicle_metadata)
-        metadata_peer_keys |= meta_keys
+
+        if name in required_declared:
+            base_spec = required_declared[name]
+            has_usd_prim = True
+        else:
+            base_spec = PeerSpec(f"required:{name}", name, cls, {})
+            has_usd_prim = False
+
+        merged_kwargs = dict(base_spec.kwargs)
+        spec_key = (base_spec.prim, base_spec.schema)
+        if preset_spec is not None and preset_spec.peers:
+            authored = authored_keywords(data.stage, base_spec.prim) if has_usd_prim else frozenset()
+            for peer_name, peer_val in preset_spec.peers.items():
+                if peer_val is None or not isinstance(peer_val, PresetPeer) or not peer_val.kwargs:
+                    continue
+                if canonical_peer_name(peer_name, schema_peers) not in req_canonicals:
+                    continue
+                best_key = _best_peer_registry_key(peer_name, registry, schema_peers)
+                if best_key is None or not _targets_match_without_import(registry.peek_target(best_key), cls):
+                    continue
+                _check_preset_peer_kwargs(preset_name, peer_name, cls, peer_val.kwargs)
+                applied_keys: set[str] = set()
+                for k, v in peer_val.kwargs.items():
+                    if k not in authored:
+                        merged_kwargs[k] = v
+                        applied_keys.add(k)
+                if applied_keys:
+                    preset_kwarg_keys[spec_key] = preset_kwarg_keys.get(spec_key, frozenset()) | frozenset(applied_keys)
+                    catalog_peer_keys.add(spec_key)
+
+        spec_with_preset = PeerSpec(base_spec.prim, base_spec.schema, cls, merged_kwargs)
+        (enriched_spec,), meta_keys = _apply_vehicle_metadata([spec_with_preset], vehicle_metadata)
+        catalog_peer_keys |= meta_keys
         if callable(check_trust := getattr(cls, "check_launch_trust", None)):
             check_trust(checked, enriched_spec.kwargs)
         resolved_pins[cls] = checked
         req_specs_by_cls[cls] = enriched_spec
+        req_has_usd_prim[cls] = has_usd_prim
     base_ctx = BuildContext(
         stage=data.stage,
         run_instance=0,
@@ -1005,11 +1100,18 @@ def required(
         for name, cls in req_peers.items():
             if cls not in started_by_cls:
                 req_spec = req_specs_by_cls[cls]
+                spec_key = (req_spec.prim, req_spec.schema)
+                prim_arg = req_spec.prim if req_has_usd_prim[cls] else None
                 peer = _make_peer(
                     cls,
-                    base_ctx.for_prim(None, instance_name=cls.name, pin=resolved_pins[cls]),
+                    base_ctx.for_prim(
+                        prim_arg,
+                        instance_name=cls.name,
+                        pin=resolved_pins[cls],
+                        preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
+                    ),
                     dict(req_spec.kwargs),
-                    from_catalog=(req_spec.prim, req_spec.schema) in metadata_peer_keys,
+                    from_catalog=spec_key in catalog_peer_keys,
                 )
                 _start(peer, started)
                 started_by_cls[cls] = peer
@@ -1183,7 +1285,12 @@ def _resolve_preset_controllers(
                 "expected a controller component"
             )
         stated = schema_roles(ctrl.name)
-        if stated and "controller" not in stated:
+        if len(stated) > 1:
+            raise CatalogValueError(
+                f"preset {preset_name!r}: controller {ctrl.name!r} states {len(stated)} roles, "
+                f"{' and '.join(stated)}; a component schema states one"
+            )
+        if stated and stated[0] != "controller":
             raise CatalogValueError(
                 f"preset {preset_name!r}: controller {ctrl.name!r} has role {stated[0]!r}, expected 'controller'"
             )
@@ -1641,6 +1748,39 @@ def _apply_vehicle_metadata(
         else:
             out.append(spec)
     return out, changed_keys
+
+
+def _check_catalog_pins(
+    pin_layers: Sequence[Any],
+    schema_peers: Mapping[str, tuple[str, str]],
+    registry: Registry,
+    *,
+    extra_known: Sequence[str] | set[str] | tuple[str, ...] = (),
+    preset_pins: Mapping[str, str] | None = None,
+    preset_origin_kind: str | None = None,
+    preset_origin_name: str | None = None,
+) -> dict[str, str]:
+    """Check catalog and preset peer pin entries and return canonicalized ``preset_pins``."""
+    registered = merged_peer_names(schema_peers) | {
+        peer for schema, (peer, _) in schema_peers.items() if schema in registry or (bool(peer) and peer in registry)
+    }
+    known_peers = sorted({*pins.shipped(), *registered, *extra_known})
+    normalized_preset_pins = {
+        canonical_peer_name(peer_key, schema_peers): ref for peer_key, ref in (preset_pins or {}).items()
+    }
+    try:
+        pins.check(
+            pin_layers,
+            known_peers,
+            preset_pins=normalized_preset_pins,
+            preset_origin_kind=preset_origin_kind,
+            preset_origin_name=preset_origin_name,
+        )
+    except ValueError as exc:
+        if not isinstance(exc, CatalogValueError):
+            raise CatalogValueError(str(exc)) from exc
+        raise
+    return normalized_preset_pins
 
 
 def _resolve_peer_pin(

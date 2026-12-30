@@ -2583,6 +2583,15 @@ def test_sim_explicit_clean_none_overrides_preset_runtime_clean(tmp_path, monkey
     ns_true = argparse.Namespace(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="clean_off", clean=True)
     assert resolve(nx.Sim.from_args(ns_true)._launch, fetch=False).tested_config.runtime.clean is True
 
+    # Untracked Namespace(clean=False) respects $NEXUS_CLEAN=1 (matching stock argparse store_true default),
+    # whereas a tracked sim_argparser namespace with explicit args.clean = False still overrides $NEXUS_CLEAN=1.
+    monkeypatch.setenv("NEXUS_CLEAN", "1")
+    ns_env_false = argparse.Namespace(vehicle=veh, scene=sv.SCENE, clean=False)
+    assert resolve(nx.Sim.from_args(ns_env_false)._launch, fetch=False).tested_config.runtime.clean is True
+    tracked_args = nx.sim_argparser().parse_args(["--vehicle", veh, "--scene", sv.SCENE])
+    tracked_args.clean = False
+    assert resolve(nx.Sim.from_args(tracked_args)._launch, fetch=False).tested_config.runtime.clean is False
+
 
 def test_preset_and_from_usd_reject_unknown_peer_kwargs_and_non_bool_flags(tmp_path, monkeypatch):
     """Unsupported peer keywords and stringified booleans fail loudly with ``CatalogValueError`` or ``ValueError``."""
@@ -3443,3 +3452,244 @@ def test_required_and_required_sensors_honor_preset_peer_refs_and_preloaded_cata
                 peer.stop()
     finally:
         plugins_mod.clear_plugin_cache()
+
+
+def test_required_and_required_sensors_enforce_preset_disables_usd_deactivation_kwargs_and_pin_collisions(
+    tmp_path, monkeypatch
+):
+    """``required()`` and ``required_sensors()`` match ``build_from_launch()`` on preset disables, USD deactivation,
+    preset peer kwargs, and plugin pin collisions even when ``launch.peers`` overrides the peer.
+    """
+    import numpy as np
+
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.config import CatalogValueError
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable("worker"), raising=False)
+
+    early_starts: list[bool] = []
+
+    class _EarlyPeer(Peer):
+        name = "early"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            early_starts.append(True)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _FakeAppPeer(Peer):
+        name = "app_container"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _FakeWorkerPeer(Peer):
+        name = "worker"
+        clock = "stepped"
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _SensorEarly(sv.StandInSensor):
+        requires = ("early",)
+
+    class _SensorOvrtx(sv.StandInSensor):
+        requires = ("ovrtx",)
+
+    class _SensorApp(sv.StandInSensor):
+        requires = ("app_container",)
+
+    class _SensorWorker(sv.StandInSensor):
+        requires = ("worker",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  no_ovrtx:\n"
+        "    peers:\n"
+        "      ovrtx: null\n"
+        "  with_points:\n"
+        "    peers:\n"
+        "      ovrtx:\n"
+        "        kwargs:\n"
+        "          points: [[1.0, 2.0, 3.0]]\n"
+        "  bad_ovrtx_kw:\n"
+        "    peers:\n"
+        "      ovrtx:\n"
+        "        kwargs:\n"
+        "          bogus: 1\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # 1) Preset disabling a required peer (ovrtx: null) raises CatalogValueError before any required peer starts.
+    veh_ovrtx = sv.vehicle(proj, body=sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI"))
+    reg_ovrtx = sv.components(
+        NexusImuAPI=_SensorEarly,
+        NexusBaroAPI=_SensorOvrtx,
+        early=_EarlyPeer,
+        ovrtx=RenderStageFake,
+    )
+    vusd_disabled, _, cfg_disabled = L.resolve_scenario(
+        LaunchConfig(vehicle=veh_ovrtx, scene=sv.SCENE, preset="no_ovrtx", runtime={"device": "cpu"})
+    )
+    with pytest.raises(CatalogValueError, match=r"cannot turn off required peer 'ovrtx'"):
+        L.required(vusd_disabled, cfg_disabled, components=reg_ovrtx)
+    with pytest.raises(CatalogValueError, match=r"cannot turn off required peer 'ovrtx'"):
+        L.required_sensors(_FakePhysics(), vusd_disabled, cfg_disabled, components=reg_ovrtx)
+    assert early_starts == []
+
+    # 2) Preset peer kwargs reach RenderStageFake through required() and required_sensors(), and unknown kwargs fail.
+    vusd_pts, _, cfg_pts = L.resolve_scenario(
+        LaunchConfig(vehicle=veh_ovrtx, scene=sv.SCENE, preset="with_points", runtime={"device": "cpu"})
+    )
+    _, needed_pts, started_pts = L.required_sensors(_FakePhysics(), vusd_pts, cfg_pts, components=reg_ovrtx)
+    try:
+        np.testing.assert_allclose(needed_pts["ovrtx"].points, [[1.0, 2.0, 3.0]])
+    finally:
+        for peer in started_pts:
+            peer.stop()
+
+    vusd_bad_kw, _, cfg_bad_kw = L.resolve_scenario(
+        LaunchConfig(vehicle=veh_ovrtx, scene=sv.SCENE, preset="bad_ovrtx_kw", runtime={"device": "cpu"})
+    )
+    with pytest.raises(CatalogValueError, match="bogus"):
+        L.required(vusd_bad_kw, cfg_bad_kw, components=reg_ovrtx)
+
+    # 3) Deactivating a required peer Scope via USD active = false raises CatalogValueError in required() and required_sensors().
+    app_scope = (
+        '    def Scope "App" (\n'
+        '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+        "    )\n"
+        "    {\n"
+        '        string nexus:image = "alpine:latest"\n'
+        "    }\n"
+    )
+    veh_app = sv.vehicle(proj, root=app_scope, body=sv.prim("S1", "NexusImuAPI"), px4=False)
+    drop_app = proj / "drop_app.usda"
+    drop_app.write_text('#usda 1.0\nover "vehicle"\n{\n    over "App" (\n        active = false\n    ) {}\n}\n')
+    reg_app = sv.components(NexusImuAPI=_SensorApp, NexusAppContainerAPI=_FakeAppPeer)
+    vusd_app, _, cfg_app = L.resolve_scenario(
+        LaunchConfig(vehicle=veh_app, scene=sv.SCENE, layers=[str(drop_app)], runtime={"device": "cpu"})
+    )
+    with pytest.raises(CatalogValueError, match=r"cannot deactivate required peer 'app_container'"):
+        L.required(vusd_app, cfg_app, components=reg_app)
+    with pytest.raises(CatalogValueError, match=r"cannot deactivate required peer 'app_container'"):
+        L.required_sensors(_FakePhysics(), vusd_app, cfg_app, components=reg_app)
+
+    # 4) Competing plugin pin and plugin preset ref fail in required() even when launch.peers supplies an override.
+    plugin_a = LoadedPlugin(
+        plugin=NexusPlugin(name="plugin_a", peers={"worker": _FakeWorkerPeer}, pins={"worker": "worker@1.0"}),
+        entry_name="plugin_a",
+        distribution="plugin-a",
+        module_dir=tmp_path,
+    )
+    plugin_b = LoadedPlugin(
+        plugin=NexusPlugin(
+            name="plugin_b",
+            presets={"b_worker": {"peers": {"worker": {"ref": "worker@2.0"}}}},
+        ),
+        entry_name="plugin_b",
+        distribution="plugin-b",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (plugin_a, plugin_b))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (plugin_a, plugin_b))
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: (plugin_a, plugin_b))
+    try:
+        veh_worker = sv.vehicle(proj, body=sv.prim("S1", "NexusImuAPI"))
+        reg_worker = sv.components(NexusImuAPI=_SensorWorker)
+        vusd_col, _, cfg_col = L.resolve_scenario(
+            LaunchConfig(
+                vehicle=veh_worker,
+                scene=sv.SCENE,
+                preset="b_worker",
+                peers={"worker": "worker@override"},
+                runtime={"device": "cpu"},
+            )
+        )
+        with pytest.raises(CatalogValueError, match=r"plugin_a.*plugin_b|plugin_b.*plugin_a"):
+            L.required(vusd_col, cfg_col, components=reg_worker)
+        with pytest.raises(CatalogValueError, match=r"plugin_a.*plugin_b|plugin_b.*plugin_a"):
+            L.required_sensors(_FakePhysics(), vusd_col, cfg_col, components=reg_worker)
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+def test_preset_controller_rejects_usd_schema_with_duplicate_roles(tmp_path, monkeypatch):
+    """``_resolve_preset_controllers()`` rejects Universal Scene Description (USD) schemas stating duplicate roles."""
+    from pxr import Usd
+
+    from nexus_uav._src.config import CatalogValueError, PresetController, PresetSpec
+
+    stage = Usd.Stage.CreateInMemory()
+    stage.DefinePrim("/vehicle", "Xform")
+    stage.SetDefaultPrim(stage.GetPrimAtPath("/vehicle"))
+
+    reg = sv.components(DualRoleAPI=_PresetTestController, PurePythonCtrl=_PresetTestController)
+    orig_schema_roles = L.schema_roles
+
+    def _fake_roles(name: str):
+        if name == "DualRoleAPI":
+            return ["controller", "estimator"]
+        return orig_schema_roles(name)
+
+    monkeypatch.setattr(L, "schema_roles", _fake_roles)
+
+    bad_preset = PresetSpec(controllers=[PresetController(name="DualRoleAPI")])
+    with pytest.raises(CatalogValueError, match=r"states 2 roles, controller and estimator"):
+        L._resolve_preset_controllers("bad_roles", bad_preset, stage, reg, [])
+
+    # Pure-Python controllers with no USD schema continue to resolve cleanly.
+    ok_preset = PresetSpec(controllers=[PresetController(name="PurePythonCtrl")])
+    _, added, _ = L._resolve_preset_controllers("ok_roles", ok_preset, stage, reg, [])
+    assert len(added) == 1 and added[0].cls is _PresetTestController
