@@ -3946,3 +3946,289 @@ def test_required_claims_free_instance_and_runs_two_pass_deferred_peer_lifecycle
         assert ("provider_stop", 1) in events
         with instance_mod.claim_instance() as freed1:
             assert freed1.instance == 1
+
+
+def test_required_deferred_dynamic_ports_checked_only_after_start_and_cleaned_up_on_conflict(tmp_path, monkeypatch):
+    """``required()`` never calls ``ports()`` on unstarted dynamic deferred peers, checks dynamic ports after ``start()``,
+    and tears down all started peers plus the instance claim when a post-start port conflicts.
+    """
+    from nexus_uav._src.peers import instance as instance_mod
+    from nexus_uav._src.physics import VehicleUsd
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    events: list[str] = []
+
+    class _Pass1Peer(Peer):
+        name = "pass1"
+        clock = "stepped"
+        static_ports = False
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(ctx.run_instance)
+
+        def __init__(self, inst: int) -> None:
+            self.instance = inst
+            self._port: int | None = None
+
+        def ports(self):
+            if self._port is None:
+                raise RuntimeError("pass1 ports() called before start()")
+            return {"svc": {"protocol": "udp", "port": self._port, "host": "127.0.0.1"}}
+
+        def start(self) -> None:
+            self._port = 26000 + self.instance
+            events.append("pass1_start")
+
+        def stop(self) -> None:
+            events.append("pass1_stop")
+
+        def alive(self) -> bool:
+            return True
+
+    class _DynamicDeferredOk(Peer):
+        name = "dyn_ok"
+        clock = "stepped"
+        static_ports = False
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(ctx.run_instance)
+
+        def __init__(self, inst: int) -> None:
+            self.instance = inst
+            self._port: int | None = None
+            self.seen_ports: dict[str, object] = {}
+
+        def set_peer_ports(self, ports) -> None:
+            self.seen_ports = {k: dict(v) for k, v in ports.items()}
+            events.append("dyn_ok_set_ports")
+
+        def ports(self):
+            if self._port is None:
+                raise RuntimeError("dyn_ok ports() called before start()")
+            return {"client": {"protocol": "udp", "port": self._port, "host": "127.0.0.1"}}
+
+        def start(self) -> None:
+            self._port = 27000 + self.instance
+            events.append("dyn_ok_start")
+
+        def stop(self) -> None:
+            events.append("dyn_ok_stop")
+
+        def alive(self) -> bool:
+            return True
+
+    class _DynamicDeferredConflict(Peer):
+        name = "dyn_conflict"
+        clock = "stepped"
+        static_ports = False
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(ctx.run_instance)
+
+        def __init__(self, inst: int) -> None:
+            self.instance = inst
+            self._port: int | None = None
+
+        def set_peer_ports(self, ports) -> None:
+            del ports
+            events.append("dyn_conflict_set_ports")
+
+        def ports(self):
+            if self._port is None:
+                return {}
+            return {"clash": {"protocol": "udp", "port": self._port, "host": "127.0.0.1"}}
+
+        def start(self) -> None:
+            self._port = 26000 + self.instance  # collides with pass1's dynamic live port
+            events.append("dyn_conflict_start")
+
+        def stop(self) -> None:
+            events.append("dyn_conflict_stop")
+
+        def alive(self) -> bool:
+            return True
+
+    class _S1(sv.StandInSensor):
+        requires = ("pass1",)
+
+    class _S2Ok(sv.StandInSensor):
+        requires = ("dyn_ok",)
+
+    class _S2Conflict(sv.StandInSensor):
+        requires = ("dyn_conflict",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    veh_dir = tmp_path / "veh"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir, body=sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI"))
+    vusd = VehicleUsd({"usd_path": veh, "cache_dir": str(tmp_path / "cache")})
+    cfg = {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "physics": {"rtf": 1.0}}
+
+    # 1) Deferred peer without static_ports whose ports() raises before start() succeeds through required_sensors().
+    reg_ok = sv.components(NexusImuAPI=_S1, NexusBaroAPI=_S2Ok, pass1=_Pass1Peer, dyn_ok=_DynamicDeferredOk)
+    sensors, needed, started = L.required_sensors(_FakePhysics(), vusd, cfg, components=reg_ok)
+    try:
+        assert len(sensors) == 2
+        assert needed["dyn_ok"].seen_ports["svc"]["port"] == 26000
+        assert events == ["pass1_start", "dyn_ok_set_ports", "dyn_ok_start"]
+    finally:
+        for item in started:
+            item.stop()
+
+    # 2) Deferred peer publishing a conflicting dynamic port in start() fails after start() and stops everything + claim.
+    events.clear()
+    reg_conflict = sv.components(
+        NexusImuAPI=_S1,
+        NexusBaroAPI=_S2Conflict,
+        pass1=_Pass1Peer,
+        dyn_conflict=_DynamicDeferredConflict,
+    )
+    with pytest.raises(ValueError, match="conflicts with"):
+        L.required(vusd, cfg, components=reg_conflict)
+    assert events == [
+        "pass1_start",
+        "dyn_conflict_set_ports",
+        "dyn_conflict_start",
+        "dyn_conflict_stop",
+        "pass1_stop",
+    ]
+    with instance_mod.claim_instance() as reclaimed:
+        assert reclaimed.instance == 0
+
+
+def test_required_preserves_usd_declaration_order_for_declared_required_peers(tmp_path, monkeypatch):
+    """``required()`` and ``required_sensors()`` start Universal Scene Description (USD)-declared required peers in
+    USD declaration order rather than alphabetical order, followed by pure required peers.
+    """
+    from nexus_uav._src.physics import VehicleUsd
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    start_order: list[str] = []
+
+    class _ZServicePeer(Peer):
+        name = "companion"
+        clock = "stepped"
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx, attrs
+            return cls()
+
+        def start(self) -> None:
+            start_order.append("z_companion")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _AClientPeer(Peer):
+        name = "app_container"
+        clock = "stepped"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx, attrs
+            return cls()
+
+        def start(self) -> None:
+            start_order.append("a_app_container")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _PureRequiredPeer(Peer):
+        name = "aaa_pure"
+        clock = "stepped"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx, attrs
+            return cls()
+
+        def start(self) -> None:
+            start_order.append("aaa_pure")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _SensorA(sv.StandInSensor):
+        requires = ("app_container",)
+
+    class _SensorZ(sv.StandInSensor):
+        requires = ("companion",)
+
+    class _SensorPure(sv.StandInSensor):
+        requires = ("aaa_pure",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    # Declare companion first and app_container second in USD (reverse of alphabetical order).
+    scopes = (
+        '    def Scope "ZCompanion" (\n'
+        '        prepend apiSchemas = ["NexusCompanionAPI"]\n'
+        "    ) {}\n"
+        '    def Scope "AApp" (\n'
+        '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+        "    ) {}\n"
+    )
+    veh_dir = tmp_path / "order_veh"
+    veh_dir.mkdir()
+    body = sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI") + sv.prim("S3", "NexusMagAPI")
+    veh = sv.vehicle(veh_dir, root=scopes, body=body, px4=False)
+    vusd = VehicleUsd({"usd_path": veh, "cache_dir": str(tmp_path / "cache")})
+    cfg = {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache")}
+    reg = sv.components(
+        NexusImuAPI=_SensorA,
+        NexusBaroAPI=_SensorZ,
+        NexusMagAPI=_SensorPure,
+        NexusCompanionAPI=_ZServicePeer,
+        NexusAppContainerAPI=_AClientPeer,
+        aaa_pure=_PureRequiredPeer,
+    )
+
+    _, started = L.required(vusd, cfg, components=reg)
+    try:
+        assert start_order == ["z_companion", "a_app_container", "aaa_pure"]
+    finally:
+        for item in started:
+            item.stop()
+
+    start_order.clear()
+    _, _, started2 = L.required_sensors(_FakePhysics(), vusd, cfg, components=reg)
+    try:
+        assert start_order == ["z_companion", "a_app_container", "aaa_pure"]
+    finally:
+        for item in started2:
+            item.stop()

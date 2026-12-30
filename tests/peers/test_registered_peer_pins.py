@@ -1041,9 +1041,107 @@ try:
     assert started.read_text() == "radio@3.0:7:turbo", started.read_text()
     assert needed["radio"].channel == 7
     assert needed["radio"].mode == "turbo"
+    assert "acme_radio.api" not in sys.modules
 finally:
     for item in peers_started:
         item.stop()
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"
+
+
+def test_inactive_sibling_module_never_executed_and_reexport_shim_matches_without_import(tmp_path):
+    """Target matching resolves re-export shims statically without executing inactive sibling modules."""
+    site = tmp_path / "site-packages"
+    boom_src = (
+        "from pathlib import Path\n"
+        "Path(__file__).with_name('boom_executed').write_text('ran')\n"
+        "raise RuntimeError('inactive sibling module must never execute')\n"
+    )
+    _install(
+        site,
+        {
+            **_sibling_plug_files(),
+            "impl.py": _PEER,
+            "api.py": "from .impl import Radio\n",
+            "side_effect_boom.py": boom_src,
+            "nexus.catalog.yaml": (
+                "vehicles: {}\n"
+                "scenes: {}\n"
+                "presets:\n"
+                "  radio_api:\n"
+                "    peers:\n"
+                "      AcmeRadioAPI: {}\n"
+                "  radio_canonical:\n"
+                "    peers:\n"
+                "      radio: {}\n"
+            ),
+        },
+        pins={"radio": "radio@4.0"},
+        plugin_peers={
+            "radio": "acme_radio.impl:Radio",
+            "AcmeRadioAPI": "acme_radio.api:Radio",
+            "AcmeRadioAPI_1": "acme_radio.side_effect_boom:BoomRadio",
+        },
+    )
+    boom_scope = '    def Scope "RadioBoom" (\n        prepend apiSchemas = ["AcmeRadioAPI_1"]\n    )\n    {}\n'
+    code = f"""
+import sys
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+started = Path({str(site / "acme_radio" / "started")!r})
+boom_marker = Path({str(site / "acme_radio" / "boom_executed")!r})
+
+# 1) Inactive AcmeRadioAPI_1 raising RuntimeError + writing a sentinel is NEVER executed while radio starts.
+d1 = TMP / "boom_inactive"
+d1.mkdir()
+veh1 = sv.vehicle(d1, root={boom_scope!r})
+drop1 = d1 / "drop_boom.usda"
+drop1.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "RadioBoom" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+launch_preset = LaunchConfig.from_dict(
+    {{"vehicle": veh1, "scene": sv.SCENE, "layers": [str(drop1)], "preset": "radio_canonical", "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(launch_preset, components=sv.components(), run_dir=TMP / "run_preset").close()
+assert started.read_text() == "radio@4.0"
+assert not boom_marker.exists()
+assert "acme_radio.side_effect_boom" not in sys.modules
+started.unlink()
+
+class NeedsRadio(sv.Controller):
+    requires = ("radio",)
+
+launch_req = LaunchConfig.from_dict(
+    {{"vehicle": veh1, "scene": sv.SCENE, "layers": [str(drop1)], "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(
+    launch_req, components=sv.components(NexusPx4API_1=NeedsRadio), run_dir=TMP / "run_req"
+).close()
+assert started.read_text() == "radio@4.0"
+assert not boom_marker.exists()
+assert "acme_radio.side_effect_boom" not in sys.modules
+started.unlink()
+
+# 2) Deactivating AcmeRadioAPI (unloaded relative re-export shim) suppresses canonical preset 'radio'
+#    WITHOUT importing acme_radio.api!
+assert "acme_radio.api" not in sys.modules
+d2 = TMP / "shim_inactive"
+d2.mkdir()
+veh2 = sv.vehicle(d2, root={_RADIO_SCOPE!r})
+drop2 = d2 / "drop_shim.usda"
+drop2.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "Radio" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+launch_deact = LaunchConfig.from_dict(
+    {{"vehicle": veh2, "scene": sv.SCENE, "layers": [str(drop2)], "preset": "radio_canonical", "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(launch_deact, components=sv.components(), run_dir=TMP / "run_deact").close()
+assert not started.exists()
+assert "acme_radio.api" not in sys.modules
+assert not boom_marker.exists()
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"

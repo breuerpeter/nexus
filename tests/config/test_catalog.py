@@ -1004,3 +1004,87 @@ def test_plugin_preset_model_dump_preserves_local_usd_anchoring_and_dependency_v
         resolve(launch, catalog=merged, cache_dir=cache, fetch=True)
     with pytest.raises(AssetValueError, match="dependency hash mismatch"):
         resolve(launch, catalog=merged, cache_dir=cache, fetch=False)
+
+
+def test_plugin_preset_with_mapping_proxy_type_loads_cleanly_as_owned_copies(tmp_path):
+    """Typed and dict plugin presets containing nested ``MappingProxyType`` views load cleanly into independent
+    owned ``dict``s while preserving ``PresetRuntime.model_fields_set``, ``local_path``, and ``auth`` callbacks.
+    """
+    from types import MappingProxyType
+
+    from nexus_uav._src.config.catalog import (
+        CatalogSource,
+        PresetController,
+        PresetPeer,
+        PresetRuntime,
+        PresetSpec,
+        load_sources,
+    )
+    from nexus_uav._src.config.models import LayerRef
+
+    layer_file = tmp_path / "cal.usda"
+    layer_file.write_text('#usda 1.0\nover "veh" {}\n')
+    layer_sha = "a" * 64
+
+    def _s3_creds():
+        return {"AWS_ACCESS_KEY_ID": "test"}
+
+    auth_map = MappingProxyType({"s3": _s3_creds})
+    inline_layer = LayerRef(url=layer_file.resolve().as_uri(), sha256=layer_sha, filename="cal.usda")
+    inline_layer.local_path = layer_file.resolve()
+    inline_layer.auth = auth_map
+
+    typed_preset = PresetSpec(
+        description="Read-only nested kwargs",
+        runtime=PresetRuntime(max_steps=None, rtf=1.0),
+        layers=[inline_layer],
+        controllers=[PresetController(name="pid", kwargs={"gains": MappingProxyType({"kp": 1.0})})],
+        peers={"px4_sitl": PresetPeer(kwargs={"nested": MappingProxyType({"mode": "a"})})},
+    )
+    dict_preset = MappingProxyType(
+        {
+            "layers": (MappingProxyType({"path": "cal.usda"}),),
+            "controllers": [
+                MappingProxyType({"name": "pid", "kwargs": MappingProxyType({"gains": MappingProxyType({"kp": 2.0})})})
+            ],
+            "peers": MappingProxyType(
+                {
+                    "px4_sitl": MappingProxyType(
+                        {"kwargs": MappingProxyType({"nested": MappingProxyType({"mode": "b"})})}
+                    )
+                }
+            ),
+        }
+    )
+
+    plugin_src = CatalogSource(kind="plugin", name="acme").with_runtime(
+        auth=auth_map,
+        presets=MappingProxyType({"typed": typed_preset, "dict_ro": dict_preset}),
+        module_dir=tmp_path,
+    )
+    cat1 = load_sources([plugin_src])
+    cat2 = load_sources([plugin_src])
+
+    p1 = cat1.presets["typed"]
+    p2 = cat2.presets["typed"]
+    assert type(p1.controllers[0].kwargs["gains"]) is dict
+    assert type(p1.peers["px4_sitl"].kwargs["nested"]) is dict
+    assert p1.runtime.model_fields_set == {"max_steps", "rtf"}
+    assert p1.runtime.max_steps is None
+    assert p1.layers[0].local_path == layer_file.resolve()
+    assert p1.layers[0].auth == auth_map
+    assert p1.layers[0].credentials is _s3_creds
+
+    # Mutating load 1 must not leak into load 2 or the plugin's original PresetSpec.
+    p1.controllers[0].kwargs["gains"]["kp"] = 99.0
+    p1.peers["px4_sitl"].kwargs["nested"]["mode"] = "mutated"
+    assert p2.controllers[0].kwargs["gains"]["kp"] == 1.0
+    assert p2.peers["px4_sitl"].kwargs["nested"]["mode"] == "a"
+    assert typed_preset.controllers[0].kwargs["gains"]["kp"] == 1.0
+
+    d1 = cat1.presets["dict_ro"]
+    d2 = cat2.presets["dict_ro"]
+    assert type(d1.controllers[0].kwargs["gains"]) is dict
+    assert d1.layers[0].local_path == layer_file.resolve()
+    d1.controllers[0].kwargs["gains"]["kp"] = 42.0
+    assert d2.controllers[0].kwargs["gains"]["kp"] == 2.0

@@ -128,6 +128,36 @@ def _complete_ref(
     return ref
 
 
+def _clone_owned(value: Any) -> Any:
+    """Return an owned copy of *value*, normalizing read-only mappings into mutable ``dict``s without ``deepcopy``
+    failing on ``MappingProxyType`` views or closures.
+    """
+    if isinstance(value, Mapping):
+        return {k: _clone_owned(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_owned(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_owned(item) for item in value)
+    if isinstance(value, set):
+        return {_clone_owned(item) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(_clone_owned(item) for item in value)
+    if isinstance(value, _Base):
+        updates = {field: _clone_owned(getattr(value, field)) for field in type(value).model_fields}
+        copied = value.model_copy(update=updates)
+        object.__setattr__(copied, "__pydantic_fields_set__", set(value.model_fields_set))
+        if isinstance(value, AssetRef):
+            copied.credentials = value.credentials
+            copied.auth = value.auth
+            copied.local_path = value.local_path
+        return copied
+    if isinstance(value, (str, bytes, int, float, bool, type(None), pathlib.Path)):
+        return value
+    if callable(value):
+        return value
+    return copy.deepcopy(value)
+
+
 def _expand_layer_item(
     item: Any,
     base: str | None,
@@ -135,15 +165,18 @@ def _expand_layer_item(
     local_paths: dict[str, pathlib.Path] | None = None,
 ) -> Any:
     """Normalize one layer entry in ``vehicles.<k>.layers`` or ``presets.<k>.layers``."""
-    if isinstance(item, str) or isinstance(item, LayerRef):
+    if isinstance(item, str):
         return item
-    if isinstance(item, dict):
-        if "usd" in item and isinstance(item["usd"], dict):
-            expanded_usd = _complete_ref(item["usd"], "usd/layers", base, "layer", base_dir, local_paths)
-            merged = {k: v for k, v in item.items() if k != "usd"}
+    if isinstance(item, LayerRef):
+        return _clone_owned(item)
+    if isinstance(item, Mapping):
+        item_dict = _clone_owned(item)
+        if "usd" in item_dict and isinstance(item_dict["usd"], dict):
+            expanded_usd = _complete_ref(item_dict["usd"], "usd/layers", base, "layer", base_dir, local_paths)
+            merged = {k: v for k, v in item_dict.items() if k != "usd"}
             merged.update(expanded_usd)
             return merged
-        return _complete_ref(item, "usd/layers", base, "layer", base_dir, local_paths)
+        return _complete_ref(item_dict, "usd/layers", base, "layer", base_dir, local_paths)
     return item
 
 
@@ -196,8 +229,8 @@ def _expand_preset(
     """Complete inline layer entries inside a preset dict against *base* and *base_dir*."""
     if not isinstance(data, Mapping):
         return data
-    out = copy.deepcopy(dict(data))
-    if isinstance(out.get("layers"), list):
+    out = _clone_owned(data)
+    if isinstance(out.get("layers"), (list, tuple)):
         out["layers"] = [_expand_layer_item(layer, base, base_dir, local_paths) for layer in out["layers"]]
     return out
 
@@ -1024,7 +1057,7 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
                     f"plugin {source.name!r} defines preset {name!r} in both its catalog file and NexusPlugin.presets"
                 )
             if isinstance(raw_preset, PresetSpec):
-                preset_spec = raw_preset.model_copy(deep=True)
+                preset_spec = _clone_owned(raw_preset)
             else:
                 expanded = _expand_preset(raw_preset, own.assets.base, base_dir, local_paths)
                 preset_spec = PresetSpec.model_validate(expanded)
@@ -1056,7 +1089,7 @@ def _load_source_catalog(source: CatalogSource) -> tuple[Catalog, dict[str, str]
                     f"plugin {source.name!r} defines pin {norm_name!r} in both its catalog file and NexusPlugin.pins"
                 )
             seen_plugin_pins.add(norm_name)
-            merged_pins[norm_name] = PinSpec.model_validate(raw_pin)
+            merged_pins[norm_name] = PinSpec.model_validate(_clone_owned(raw_pin))
             pin_sources[norm_name] = f"plugin {source.name}"
         own = own.model_copy(update={"pins": merged_pins})
 

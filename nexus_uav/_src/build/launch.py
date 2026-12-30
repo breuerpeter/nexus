@@ -39,8 +39,9 @@ stages populate before declared peers launch.
 
 from __future__ import annotations
 
-import importlib.util
+import ast
 import logging
+import os
 import pathlib
 import sys
 from collections.abc import Mapping, Sequence
@@ -68,7 +69,6 @@ from nexus_uav._src.core.plugins import (
     canonical_peer_name,
     check_plugin_peer_aliases,
     discover_plugins,
-    load_import_target,
     merged_peer_names,
 )
 from nexus_uav._src.core.ports import hosts_overlap, port_endpoint
@@ -966,6 +966,7 @@ def _run_required(
     req_classes = set(req_peers.values())
     req_canonicals = {cls.name for cls in req_classes} | {canonical_peer_name(k, schema_peers) for k in req_peers}
     required_declared: dict[str, PeerSpec] = {}
+    usd_declared_order: list[type] = []
     usd_declared_peer_names: set[str] = set()
     for prim, schema, kwargs in read_declarations(data):
         if schema_roles(schema):
@@ -979,7 +980,7 @@ def _run_required(
         if best_key is None:
             continue
         raw_target = registry.peek_target(best_key)
-        matched_req_cls = next((c for c in req_classes if _targets_match(raw_target, c, allow_import=True)), None)
+        matched_req_cls = next((c for c in req_classes if _targets_match(raw_target, c)), None)
         if matched_req_cls is None:
             continue
         spec = PeerSpec(prim, schema, matched_req_cls, kwargs)
@@ -991,6 +992,8 @@ def _run_required(
                         f"already declared by {required_declared[req_key].prim}"
                     )
                 required_declared[req_key] = spec
+        if matched_req_cls not in usd_declared_order:
+            usd_declared_order.append(matched_req_cls)
 
     # Reject explicit or preset disables and USD active = false overrides on required peers before startup.
     for req_cls in req_peers.values():
@@ -1093,7 +1096,7 @@ def _run_required(
                 if canonical_peer_name(peer_name, schema_peers) not in req_canonicals:
                     continue
                 best_key = _best_peer_registry_key(peer_name, registry, schema_peers)
-                if best_key is None or not _targets_match(registry.peek_target(best_key), cls, allow_import=True):
+                if best_key is None or not _targets_match(registry.peek_target(best_key), cls):
                     continue
                 _check_preset_peer_kwargs(preset_name, peer_name, cls, peer_val.kwargs)
                 applied_keys: set[str] = set()
@@ -1152,30 +1155,34 @@ def _run_required(
             scene_start=cfg.get("scene_start"),
             device=effective_device,
         )
+        ordered_classes: list[type] = list(usd_declared_order)
+        for cls in req_peers.values():
+            if cls not in ordered_classes:
+                ordered_classes.append(cls)
         made_by_cls: dict[type, Any] = {}
         made_specs: list[PeerSpec] = []
         made_peers: list[Any] = []
         peer_entries: list[tuple[str, Any]] = []
+        for cls in ordered_classes:
+            req_spec = req_specs_by_cls[cls]
+            spec_key = (req_spec.prim, req_spec.schema)
+            prim_arg = req_spec.prim if req_has_usd_prim[cls] else None
+            peer = _make_peer(
+                cls,
+                base_ctx.for_prim(
+                    prim_arg,
+                    instance_name=cls.name,
+                    pin=resolved_pins[cls],
+                    preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
+                ),
+                dict(req_spec.kwargs),
+                from_catalog=spec_key in catalog_peer_keys,
+            )
+            made_by_cls[cls] = peer
+            made_specs.append(req_spec)
+            made_peers.append(peer)
+            peer_entries.append((req_spec.prim, peer))
         for name, cls in req_peers.items():
-            if cls not in made_by_cls:
-                req_spec = req_specs_by_cls[cls]
-                spec_key = (req_spec.prim, req_spec.schema)
-                prim_arg = req_spec.prim if req_has_usd_prim[cls] else None
-                peer = _make_peer(
-                    cls,
-                    base_ctx.for_prim(
-                        prim_arg,
-                        instance_name=cls.name,
-                        pin=resolved_pins[cls],
-                        preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
-                    ),
-                    dict(req_spec.kwargs),
-                    from_catalog=spec_key in catalog_peer_keys,
-                )
-                made_by_cls[cls] = peer
-                made_specs.append(req_spec)
-                made_peers.append(peer)
-                peer_entries.append((req_spec.prim, peer))
             needed[name] = made_by_cls[cls]
 
         component_entries: list[tuple[str, object]] = []
@@ -1191,34 +1198,38 @@ def _run_required(
             built_sensors = build_sensors(specs, build_ctx=sensor_ctx, seedtree=SeedTree(cfg.get("seed", 42)))
             component_entries = [(spec.prim, sensor) for spec, sensor in zip(specs, built_sensors, strict=True)]
 
-        try:
-            _check_unique_peers(made_specs, made_peers)
-            _check_deferred_hooks(peer_entries)
-            _check_peer_ports(peer_entries, components=component_entries)
-        except ValueError as exc:
-            if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
-                raise CatalogValueError(str(exc)) from exc
-            raise
-
-        pass1 = [peer for peer in made_peers if not callable(getattr(peer, "set_peer_ports", None))]
-        pass2 = [peer for peer in made_peers if callable(getattr(peer, "set_peer_ports", None))]
-        for peer in pass1:
-            _start(peer, started)
-        for peer in pass2:
-            snapshot = _freeze_sibling_ports(started, components=built_sensors)
-            # Track peer before set_peer_ports so failure stops resources acquired before start() and stops pass-two first.
-            started.insert(0, peer)
-            peer.set_peer_ports(snapshot)
+        def _check_ports_checked(live: set[int] | frozenset[int] = frozenset()) -> None:
             try:
-                _check_peer_ports(
-                    peer_entries,
-                    components=component_entries,
-                    live_ids={id(p) for p in started},
-                )
+                _check_peer_ports(peer_entries, components=component_entries, live_ids=live)
             except ValueError as exc:
                 if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
                     raise CatalogValueError(str(exc)) from exc
                 raise
+
+        try:
+            _check_unique_peers(made_specs, made_peers)
+            _check_deferred_hooks(peer_entries)
+        except ValueError as exc:
+            if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
+                raise CatalogValueError(str(exc)) from exc
+            raise
+        _check_ports_checked()
+
+        pass1 = [peer for peer in made_peers if not callable(getattr(peer, "set_peer_ports", None))]
+        pass2 = [peer for peer in made_peers if callable(getattr(peer, "set_peer_ports", None))]
+        live_ids: set[int] = set()
+        for peer in pass1:
+            _start(peer, started)
+            live_ids.add(id(peer))
+            _check_ports_checked(live_ids)
+        for peer in pass2:
+            live_peers = [p for p in started if id(p) in live_ids]
+            snapshot = _freeze_sibling_ports(live_peers, components=built_sensors)
+            # Track peer before set_peer_ports so failure stops resources acquired before start() and stops pass-two first.
+            started.insert(0, peer)
+            peer.set_peer_ports(snapshot)
+            # Check static/reserved ports plus already-started peers only; never call ports() on unstarted dynamic peers.
+            _check_ports_checked(live_ids)
             try:
                 peer.start()
             except RunError:
@@ -1226,6 +1237,8 @@ def _run_required(
             except Exception as exc:
                 peer_label = getattr(peer, "name", None) or type(peer).__name__
                 raise RunError(f"the {peer_label} peer couldn't start: {exc}") from exc
+            live_ids.add(id(peer))
+            _check_ports_checked(live_ids)
     except BaseException:
         _stop_all([*started, *([claim] if claim is not None else [])])
         raise
@@ -1647,25 +1660,184 @@ def _peek_loaded_target(target: object) -> type | None:
     return obj if isinstance(obj, type) else None
 
 
-def _try_load_target(target: str) -> type | None:
-    """Import a ``module:Symbol`` target safely, returning ``None`` on missing or failing imports."""
-    if ":" not in target:
+def _locate_module_source(mod_name: str) -> tuple[pathlib.Path, bool] | None:
+    """Locate *mod_name*'s Python source file on disk without importing *mod_name* or any unloaded parent package."""
+    parts = [part for part in mod_name.split(".") if part]
+    if not parts:
         return None
-    mod_name = target.split(":", 1)[0]
-    try:
-        if importlib.util.find_spec(mod_name) is None:
-            return None
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return None
-    try:
-        loaded = load_import_target(target)
-    except (ImportError, ModuleNotFoundError, AttributeError, ValueError, OSError):
-        return None
-    return loaded if isinstance(loaded, type) else None
+    search_roots: list[pathlib.Path] | None = None
+    remaining: list[str] = parts
+    for depth in range(len(parts) - 1, 0, -1):
+        parent_name = ".".join(parts[:depth])
+        parent_mod = sys.modules.get(parent_name)
+        parent_paths = getattr(parent_mod, "__path__", None) if parent_mod is not None else None
+        if parent_paths is not None:
+            search_roots = [pathlib.Path(entry) for entry in parent_paths if isinstance(entry, (str, os.PathLike))]
+            remaining = parts[depth:]
+            break
+    if search_roots is None:
+        search_roots = [pathlib.Path(entry or ".") for entry in sys.path if isinstance(entry, (str, os.PathLike))]
+    for root in search_roots:
+        parent_dir = root.joinpath(*remaining[:-1]) if len(remaining) > 1 else root
+        if not parent_dir.is_dir():
+            continue
+        pkg_init = parent_dir / remaining[-1] / "__init__.py"
+        if pkg_init.is_file():
+            return pkg_init, True
+        mod_file = parent_dir / f"{remaining[-1]}.py"
+        if mod_file.is_file():
+            return mod_file, False
+    return None
 
 
-def _targets_match(target_a: object, target_b: object, *, allow_import: bool = False) -> bool:
-    """Return whether two registry targets resolve to one class, optionally resolving re-export shims safely."""
+def _resolve_relative_module(current_mod: str, is_package: bool, level: int, target_mod: str | None) -> str | None:
+    """Resolve a Python ``from ... import`` module path statically against *current_mod*."""
+    if level == 0:
+        return target_mod
+    pkg_parts = current_mod.split(".") if is_package else current_mod.split(".")[:-1]
+    if level > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[: len(pkg_parts) - (level - 1)]
+    tail_parts = target_mod.split(".") if target_mod else []
+    combined = [*base_parts, *tail_parts]
+    return ".".join(combined) if combined else None
+
+
+def _ast_dotted_name(node: ast.AST) -> list[str] | None:
+    """Return dotted identifier segments for a simple ``Name`` or nested ``Attribute`` expression."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    parts.reverse()
+    return parts
+
+
+def _ast_reexport_step(
+    source_path: pathlib.Path,
+    current_mod: str,
+    is_package: bool,
+    attr_path: str,
+) -> tuple[str, str] | None:
+    """Follow one top-level static re-export hop for *attr_path* in *source_path* without executing code."""
+    try:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return None
+    sym_bindings: dict[str, tuple[str, str] | None] = {}
+    mod_bindings: dict[str, str] = {}
+    local_classes: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            local_classes.add(node.name)
+            sym_bindings[node.name] = None
+            mod_bindings.pop(node.name, None)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_classes.discard(node.name)
+            sym_bindings[node.name] = None
+            mod_bindings.pop(node.name, None)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    mod_bindings[alias.asname] = alias.name
+                    sym_bindings.pop(alias.asname, None)
+                    local_classes.discard(alias.asname)
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    mod_bindings[top] = top
+                    sym_bindings.pop(top, None)
+                    local_classes.discard(top)
+        elif isinstance(node, ast.ImportFrom):
+            src_mod = _resolve_relative_module(current_mod, is_package, node.level, node.module)
+            if not src_mod:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                local_classes.discard(bound)
+                sub_mod = f"{src_mod}.{alias.name}"
+                if sub_mod in sys.modules or _locate_module_source(sub_mod) is not None:
+                    mod_bindings[bound] = sub_mod
+                else:
+                    mod_bindings.pop(bound, None)
+                sym_bindings[bound] = (src_mod, alias.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            rhs: tuple[str, str] | None = None
+            if node.value is not None and (parts := _ast_dotted_name(node.value)) is not None:
+                root = parts[0]
+                if len(parts) == 1:
+                    if root in sym_bindings and sym_bindings[root] is not None:
+                        rhs = sym_bindings[root]
+                    elif root in local_classes:
+                        rhs = (current_mod, root)
+                elif root in mod_bindings:
+                    # Walk longest module prefix so both `import a.b; X = a.b.C` and `import a.b as b; X = b.C` resolve.
+                    mod_prefix = mod_bindings[root]
+                    idx = 1
+                    while idx < len(parts) - 1:
+                        cand_mod = f"{mod_prefix}.{parts[idx]}"
+                        if cand_mod in sys.modules or _locate_module_source(cand_mod) is not None:
+                            mod_prefix = cand_mod
+                            idx += 1
+                        else:
+                            break
+                    rhs = (mod_prefix, ".".join(parts[idx:]))
+                elif root in sym_bindings and sym_bindings[root] is not None:
+                    t_mod, t_attr = sym_bindings[root]
+                    rhs = (t_mod, f"{t_attr}.{'.'.join(parts[1:])}")
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for tgt in targets:
+                if isinstance(tgt, ast.Name):
+                    local_classes.discard(tgt.id)
+                    mod_bindings.pop(tgt.id, None)
+                    sym_bindings[tgt.id] = rhs
+
+    head, dot, tail = attr_path.partition(".")
+    if dot:
+        if head in mod_bindings:
+            return (mod_bindings[head], tail)
+        resolved_head = sym_bindings.get(head)
+        if resolved_head is not None:
+            return (resolved_head[0], f"{resolved_head[1]}.{tail}")
+        return None
+    return sym_bindings.get(head)
+
+
+def _canonical_target_coords(target: object) -> tuple[str, str] | None:
+    """Return ``(module, qualname)`` for a class or lazy ``module:Symbol`` target without executing unloaded modules."""
+    if isinstance(target, type):
+        return (target.__module__, target.__qualname__)
+    if not isinstance(target, str) or ":" not in target:
+        return None
+    mod_name, attr_path = target.split(":", 1)
+    seen: set[tuple[str, str]] = set()
+    for _ in range(8):
+        if (mod_name, attr_path) in seen:
+            break
+        seen.add((mod_name, attr_path))
+        loaded = _peek_loaded_target(f"{mod_name}:{attr_path}")
+        if loaded is not None:
+            return (loaded.__module__, loaded.__qualname__)
+        if mod_name in sys.modules:
+            break
+        found = _locate_module_source(mod_name)
+        if found is None:
+            break
+        source_path, is_pkg = found
+        step = _ast_reexport_step(source_path, mod_name, is_pkg, attr_path)
+        if step is None:
+            break
+        mod_name, attr_path = step
+    return (mod_name, attr_path)
+
+
+def _targets_match(target_a: object, target_b: object) -> bool:
+    """Return whether two registry targets resolve to one class without executing unloaded modules."""
     if target_a is None or target_b is None:
         return False
     if target_a is target_b or target_a == target_b:
@@ -1674,25 +1846,9 @@ def _targets_match(target_a: object, target_b: object, *, allow_import: bool = F
     cls_b = _peek_loaded_target(target_b)
     if cls_a is not None and cls_b is not None:
         return cls_a is cls_b
-    if cls_a is not None and isinstance(target_b, str) and ":" in target_b:
-        if target_b == f"{cls_a.__module__}:{cls_a.__qualname__}":
-            return True
-        if allow_import:
-            loaded_b = _try_load_target(target_b)
-            return loaded_b is cls_a
-        return False
-    if cls_b is not None and isinstance(target_a, str) and ":" in target_a:
-        if target_a == f"{cls_b.__module__}:{cls_b.__qualname__}":
-            return True
-        if allow_import:
-            loaded_a = _try_load_target(target_a)
-            return loaded_a is cls_b
-        return False
-    if allow_import and isinstance(target_a, str) and isinstance(target_b, str):
-        loaded_a = _try_load_target(target_a)
-        loaded_b = _try_load_target(target_b)
-        return loaded_a is not None and loaded_a is loaded_b
-    return False
+    coords_a = _canonical_target_coords(target_a)
+    coords_b = _canonical_target_coords(target_b)
+    return coords_a is not None and coords_a == coords_b
 
 
 def _is_peer_deactivated(
@@ -1704,7 +1860,7 @@ def _is_peer_deactivated(
     registry: Registry,
     schema_peers: Mapping[str, tuple[str, str]],
 ) -> bool:
-    """Return whether a USD override deactivated a Scope matching *peer_cls*, ignoring failing inactive imports."""
+    """Return whether a USD override deactivated a Scope matching *peer_cls* without importing inactive siblings."""
     if not deactivated_schemas:
         return False
     if peer_schema in deactivated_schemas or peer_name in deactivated_schemas:
@@ -1718,7 +1874,7 @@ def _is_peer_deactivated(
             continue
         if deact_key == active_key or deact_key == peer_schema:
             return True
-        if _targets_match(registry.peek_target(deact_key), peer_cls, allow_import=True):
+        if _targets_match(registry.peek_target(deact_key), peer_cls):
             return True
     return False
 
