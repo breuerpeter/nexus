@@ -64,7 +64,7 @@ from nexus_uav._src.config import (
 )
 from nexus_uav._src.core import BuildContext, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_declarations
-from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.core.errors import PluginImportError, RunError
 from nexus_uav._src.core.plugins import (
     BUNDLED_PLUGIN,
     canonical_peer_name,
@@ -1008,6 +1008,13 @@ def _run_required(
         raw_target = registry.peek_target(best_key)
         matched_req_cls = next((c for c in req_classes if _targets_match(raw_target, c)), None)
         if matched_req_cls is None:
+            try:
+                resolved_active = registry.resolve(best_key)
+            except PluginImportError:
+                resolved_active = None
+            if resolved_active in req_classes:
+                matched_req_cls = resolved_active
+        if matched_req_cls is None:
             other_peer_schemas_by_prim.setdefault(prim, set()).add(schema)
             continue
         spec = PeerSpec(prim, schema, matched_req_cls, kwargs)
@@ -1123,7 +1130,9 @@ def _run_required(
                 if canonical_peer_name(peer_name, schema_peers) not in req_canonicals:
                     continue
                 best_key = _best_peer_registry_key(peer_name, registry, schema_peers)
-                if best_key is None or not _targets_match(registry.peek_target(best_key), cls):
+                if best_key is None:
+                    continue
+                if not _targets_match(registry.peek_target(best_key), cls) and registry.resolve(best_key) is not cls:
                     continue
                 _check_preset_peer_kwargs(preset_name, peer_name, cls, peer_val.kwargs)
                 applied_keys: set[str] = set()
@@ -1771,6 +1780,54 @@ def _ast_dotted_name(node: ast.AST) -> list[str] | None:
     return parts
 
 
+_LAZY_EXPORT_DICT_NAMES = ("_LAZY_EXPORTS", "_LAZY", "_EXPORTS", "EXPORTS")
+
+
+def _parse_lazy_export_entry(key: str, raw: object) -> tuple[str, str] | None:
+    """Decode one static lazy-export mapping entry (``(mod, attr)``, ``"mod:attr"``, or ``"mod"``)."""
+    if isinstance(raw, tuple) and len(raw) == 2 and all(isinstance(part, str) and part for part in raw):
+        return (raw[0], raw[1])
+    if isinstance(raw, str) and raw:
+        if ":" in raw:
+            mod, attr = raw.split(":", 1)
+            return (mod, attr) if (mod and attr) else None
+        return (raw, key)
+    return None
+
+
+def _lookup_loaded_lazy_export(mod: ModuleType, attr_path: str) -> tuple[str, str] | None:
+    """Inspect static lazy-export dicts directly in *mod*'s ``__dict__`` without invoking Python Enhancement Proposal (PEP) 562 ``__getattr__``."""
+    head, dot, tail = attr_path.partition(".")
+    mod_dict = mod.__dict__
+    for dict_name in _LAZY_EXPORT_DICT_NAMES:
+        table = mod_dict.get(dict_name)
+        if not isinstance(table, Mapping) or head not in table:
+            continue
+        parsed = _parse_lazy_export_entry(head, table[head])
+        if parsed is not None:
+            t_mod, t_attr = parsed
+            return (t_mod, f"{t_attr}.{tail}" if dot else t_attr)
+    return None
+
+
+def _ast_lazy_exports(dict_node: ast.Dict) -> dict[str, tuple[str, str]]:
+    """Extract static string-literal lazy export mappings from a top-level ``ast.Dict`` without executing code."""
+    entries: dict[str, tuple[str, str]] = {}
+    for key_node, val_node in zip(dict_node.keys, dict_node.values, strict=True):
+        if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str) and key_node.value):
+            continue
+        key = key_node.value
+        parsed: tuple[str, str] | None = None
+        if isinstance(val_node, ast.Tuple) and len(val_node.elts) == 2:
+            if all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value for elt in val_node.elts):
+                parsed = (val_node.elts[0].value, val_node.elts[1].value)  # type: ignore[union-attr]
+        elif isinstance(val_node, ast.Constant) and isinstance(val_node.value, str) and val_node.value:
+            parsed = _parse_lazy_export_entry(key, val_node.value)
+        if parsed is not None:
+            entries[key] = parsed
+    return entries
+
+
 def _ast_reexport_step(
     source_path: pathlib.Path,
     current_mod: str,
@@ -1784,6 +1841,7 @@ def _ast_reexport_step(
         return None
     sym_bindings: dict[str, tuple[str, str] | None] = {}
     mod_bindings: dict[str, str] = {}
+    lazy_exports: dict[str, tuple[str, str]] = {}
     local_classes: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -1821,6 +1879,11 @@ def _ast_reexport_step(
                     mod_bindings.pop(bound, None)
                 sym_bindings[bound] = (src_mod, alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if isinstance(node.value, ast.Dict) and any(
+                isinstance(tgt, ast.Name) and tgt.id in _LAZY_EXPORT_DICT_NAMES for tgt in targets
+            ):
+                lazy_exports.update(_ast_lazy_exports(node.value))
             rhs: tuple[str, str] | None = None
             if node.value is not None and (parts := _ast_dotted_name(node.value)) is not None:
                 root = parts[0]
@@ -1844,7 +1907,6 @@ def _ast_reexport_step(
                 elif root in sym_bindings and sym_bindings[root] is not None:
                     t_mod, t_attr = sym_bindings[root]
                     rhs = (t_mod, f"{t_attr}.{'.'.join(parts[1:])}")
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for tgt in targets:
                 if isinstance(tgt, ast.Name):
                     local_classes.discard(tgt.id)
@@ -1855,11 +1917,13 @@ def _ast_reexport_step(
     if dot:
         if head in mod_bindings:
             return (mod_bindings[head], tail)
-        resolved_head = sym_bindings.get(head)
+        resolved_head = sym_bindings.get(head) or lazy_exports.get(head)
         if resolved_head is not None:
             return (resolved_head[0], f"{resolved_head[1]}.{tail}")
         return None
-    return sym_bindings.get(head)
+    if head in sym_bindings:
+        return sym_bindings[head]
+    return lazy_exports.get(head)
 
 
 def _canonical_target_coords(target: object) -> tuple[str, str] | None:
@@ -1877,8 +1941,13 @@ def _canonical_target_coords(target: object) -> tuple[str, str] | None:
         loaded = _peek_loaded_target(f"{mod_name}:{attr_path}")
         if loaded is not None:
             return (loaded.__module__, loaded.__qualname__)
-        if mod_name in sys.modules:
-            break
+        loaded_mod = sys.modules.get(mod_name)
+        if loaded_mod is not None:
+            step = _lookup_loaded_lazy_export(loaded_mod, attr_path) if isinstance(loaded_mod, ModuleType) else None
+            if step is None:
+                break
+            mod_name, attr_path = step
+            continue
         found = _locate_module_source(mod_name)
         if found is None:
             break

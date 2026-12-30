@@ -4530,3 +4530,158 @@ def test_required_forwards_usd_inputs_and_serial_links_to_declared_required_peer
     finally:
         for item in started2:
             item.stop()
+
+
+def test_caller_supplied_namespace_tracks_post_parse_clean_false_override(tmp_path, monkeypatch):
+    """Passing a caller-owned ``argparse.Namespace()`` into ``sim_argparser().parse_args(..., namespace=ns)``
+    preserves identity and records post-parse mutations such as ``ns.clean = False`` over a plugin preset.
+    """
+    import argparse
+
+    from nexus_uav import NexusPlugin, Sim, sim_argparser
+    from nexus_uav._src.config import resolve
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    veh = sv.vehicle(tmp_path, px4=False)
+    plugin = LoadedPlugin(
+        plugin=NexusPlugin(
+            name="clean_plugin",
+            presets={"clean_run": {"runtime": {"clean": True, "rtf": 1.0}}},
+        ),
+        entry_name="clean_plugin",
+        distribution="clean-plugin",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (plugin,))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (plugin,))
+    try:
+        parser = sim_argparser()
+        argv = ["--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "clean_run", "--device", "cpu"]
+
+        # 1) Unmutated caller-supplied Namespace inherits runtime.clean=True from trusted plugin preset.
+        ns_preset = argparse.Namespace()
+        parsed_preset = parser.parse_args(argv, namespace=ns_preset)
+        assert parsed_preset is ns_preset
+        sim_preset = Sim.from_args(parsed_preset)
+        res_preset = resolve(sim_preset._launch, fetch=False)
+        assert res_preset.tested_config.runtime.clean is True
+        assert res_preset.tested_config.runtime.rtf == 1.0
+
+        # 2) Post-parse ns.clean = False (equal to stock default) overrides plugin preset runtime.clean=True.
+        ns_override = argparse.Namespace()
+        parsed_override = parser.parse_args(argv, namespace=ns_override)
+        assert parsed_override is ns_override
+        parsed_override.clean = False
+        parsed_override.rtf = 0.0
+        sim_override = Sim.from_args(parsed_override)
+        res_override = resolve(sim_override._launch, fetch=False)
+        assert res_override.tested_config.runtime.clean is False
+        assert res_override.tested_config.runtime.rtf == 0.0
+
+        # 3) Custom Namespace subclass also detects post-parse value changes cleanly.
+        class _CustomNamespace(argparse.Namespace):
+            pass
+
+        ns_custom = _CustomNamespace()
+        parsed_custom = parser.parse_args(argv, namespace=ns_custom)
+        assert parsed_custom is ns_custom
+        parsed_custom.max_steps = 75
+        sim_custom = Sim.from_args(parsed_custom)
+        res_custom = resolve(sim_custom._launch, fetch=False)
+        assert res_custom.tested_config.runtime.max_steps == 75
+        assert res_custom.tested_config.runtime.clean is True
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+def test_required_preserves_usd_and_preset_kwargs_for_pep562_lazy_export_target(tmp_path, monkeypatch):
+    """``_targets_match()`` and ``required()``/``required_sensors()`` preserve Universal Scene Description (USD)
+    declarations and preset kwargs when a peer registers a Python Enhancement Proposal (PEP) 562 lazy export string.
+    """
+    import sys
+
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    # Check static matching both before and after nexus_uav.app_container enters sys.modules.
+    saved_mod = sys.modules.pop("nexus_uav.app_container", None)
+    try:
+        assert "nexus_uav.app_container" not in sys.modules
+        assert L._targets_match("nexus_uav.app_container:AppContainerFake", AppContainerFake) is True
+        assert "nexus_uav.app_container" not in sys.modules
+        import nexus_uav.app_container  # noqa: F401
+
+        assert "AppContainerFake" not in sys.modules["nexus_uav.app_container"].__dict__
+        assert L._targets_match("nexus_uav.app_container:AppContainerFake", AppContainerFake) is True
+    finally:
+        if saved_mod is not None:
+            sys.modules["nexus_uav.app_container"] = saved_mod
+
+    class _NeedsAppSensor(sv.StandInSensor):
+        requires = ("app_container",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    app_scope = (
+        '    def Scope "App" (\n'
+        '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+        "    )\n"
+        "    {\n"
+        '        string nexus:image = "alpine:3.19"\n'
+        "    }\n"
+    )
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = sv.vehicle(proj, root=app_scope, body=sv.prim("S1", "NexusImuAPI"), px4=False)
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  app_cfg:\n"
+        "    runtime:\n"
+        "      rtf: 1.0\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        '          command: ["echo", "hello"]\n'
+        '          env: ["MODE=sim"]\n'
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(
+        NexusImuAPI=_NeedsAppSensor,
+        app_container="nexus_uav.app_container:AppContainerFake",
+        NexusAppContainerAPI="nexus_uav.app_container:AppContainerFake",
+    )
+    vusd, _, cfg = L.resolve_scenario(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="app_cfg", runtime={"device": "cpu"})
+    )
+    needed, started = L.required(vusd, cfg, components=reg)
+    try:
+        peer = needed["app_container"]
+        assert isinstance(peer, AppContainerFake)
+        assert peer.image == "alpine:3.19"
+        assert peer.command == ("echo", "hello")
+        assert peer.env == {"MODE": "sim"}
+    finally:
+        for item in started:
+            item.stop()
+
+    _, needed2, started2 = L.required_sensors(_FakePhysics(), vusd, cfg, components=reg)
+    try:
+        peer2 = needed2["app_container"]
+        assert isinstance(peer2, AppContainerFake)
+        assert peer2.image == "alpine:3.19"
+        assert peer2.command == ("echo", "hello")
+        assert peer2.env == {"MODE": "sim"}
+    finally:
+        for item in started2:
+            item.stop()

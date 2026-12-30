@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import posixpath
@@ -285,7 +286,7 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
                 "(HTTP 404; verify repository, tag, and token access)"
             ) from exc
         raise AssetError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, OSError) as exc:
         raise AssetError(f"fetching {url} failed: {exc}") from exc
 
     assets = release.get("assets") if isinstance(release, dict) else None
@@ -320,7 +321,7 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
         if exc.code == 404:
             raise AssetError(f"fetching {url} failed: release asset {filename!r} returned HTTP 404") from exc
         raise AssetError(f"fetching {url} failed: asset download returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         raise AssetError(f"fetching {url} failed: {exc}") from exc
 
 

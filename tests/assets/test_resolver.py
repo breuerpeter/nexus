@@ -2556,3 +2556,73 @@ def test_snapshot_and_materialization_skip_non_asset_attributes(tmp_path, monkey
     assert pathlib.Path(mesh_prim.GetAttribute("inputs:tex").Get().path).resolve() == tex.resolve()
     assert [pathlib.Path(p.path).resolve() for p in mesh_prim.GetAttribute("inputs:files").Get(0)] == [tex.resolve()]
     assert len(mesh_prim.GetAttribute("points").Get(Usd.TimeCode(1))) == 2
+
+
+def test_github_fetch_wraps_http_incomplete_read_as_asset_error(tmp_path, monkeypatch):
+    """GitHub release metadata and asset body reads wrap ``http.client.IncompleteRead`` in ``AssetError``."""
+    import http.client
+    import json
+    import re
+    import urllib.request
+
+    from nexus_uav._src.core.errors import AssetError
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")
+    url = "github://acme/drones/releases/v1.0.0/quad.usdz"
+
+    class _FailingMetaResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            raise http.client.IncompleteRead(b"partial-meta", 64)
+
+    class _MetaOpener:
+        def open(self, req, timeout=None):
+            del req, timeout
+            return _FailingMetaResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _MetaOpener())
+    with pytest.raises(AssetError, match=re.escape(f"fetching {url} failed")):
+        fetch(url, "a" * 64, cache_dir=tmp_path / "cache_meta")
+
+    class _GoodMetaResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {"assets": [{"name": "quad.usdz", "url": "https://api.github.com/repos/acme/drones/releases/assets/7"}]}
+            ).encode()
+
+    class _FailingBodyResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size=-1):
+            del size
+            raise http.client.IncompleteRead(b"partial-body", 100)
+
+    class _BodyOpener:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def open(self, req, timeout=None):
+            del req, timeout
+            self.calls += 1
+            return _GoodMetaResp() if self.calls == 1 else _FailingBodyResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _BodyOpener())
+    cache_body = tmp_path / "cache_body"
+    with pytest.raises(AssetError, match=re.escape(f"fetching {url} failed")):
+        fetch(url, "a" * 64, cache_dir=cache_body)
+    assert not list(cache_body.rglob("*.tmp"))

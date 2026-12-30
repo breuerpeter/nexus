@@ -328,8 +328,14 @@ class Sim:
             kw["preset"] = preset
         explicit = getattr(args, "_explicit_args", None)
         if explicit is not None:
+            post_parse = getattr(args, "_tracked_post_parse", None)
             for key, default in TRACKED_SIM_DEFAULTS.items():
-                if key in explicit or (hasattr(args, key) and getattr(args, key) != default):
+                changed_post_parse = (
+                    isinstance(post_parse, dict)
+                    and hasattr(args, key)
+                    and (key not in post_parse or getattr(args, key) != post_parse[key])
+                )
+                if key in explicit or changed_post_parse or (hasattr(args, key) and getattr(args, key) != default):
                     kw[key] = getattr(args, key, default)
         else:
             # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute,

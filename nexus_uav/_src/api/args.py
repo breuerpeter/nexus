@@ -66,6 +66,8 @@ def _enter_tracked_parse(
 ) -> tuple[argparse.Namespace, set[str], dict[str, object], set[str]]:
     if namespace is None:
         namespace = _TrackingNamespace()
+    elif type(namespace) is argparse.Namespace:
+        namespace.__class__ = _TrackingNamespace
     depths = _active_parse_depths()
     key = id(namespace)
     depth = depths.get(key, 0)
@@ -113,6 +115,12 @@ def _leave_tracked_parse(
         depths.pop(key, None)
     if not depths and hasattr(namespace, "_parsed_cli_args"):
         delattr(namespace, "_parsed_cli_args")
+    if remaining <= 0 and not isinstance(namespace, _TrackingNamespace):
+        object.__setattr__(
+            namespace,
+            "_tracked_post_parse",
+            {name: getattr(namespace, name) for name in TRACKED_SIM_DEFAULTS if hasattr(namespace, name)},
+        )
 
 
 class _TrackingArgumentParser(argparse.ArgumentParser):
