@@ -392,31 +392,32 @@ class OusterConfigState:
                 return False
             new_fps = self._fps if fps is None else max(1, int(fps))
             new_cpp = self._active_cpp if columns_per_packet is None else _validate_cpp(columns_per_packet)
+            if not self._allow_cpp_reconfig and new_cpp != self._active_cpp:
+                raise ValueError(f"columns_per_packet reconfiguration is not supported (fixed at {self._active_cpp})")
             h, w = int(pixels_per_column), int(columns_per_frame)
             _check_packet_fit(h, w, new_cpp, self._active_profile)
             if (
-                self._pixels_per_column == pixels_per_column
-                and self._columns_per_frame == columns_per_frame
+                self._pixels_per_column == h
+                and self._columns_per_frame == w
                 and self._active_cpp == new_cpp
                 and self._fps == new_fps
                 and self._beam_altitude_angles == alt
                 and self._beam_azimuth_angles == az
             ):
                 return True
+            if self._staged_cpp != self._active_cpp and w % self._staged_cpp != 0:
+                raise ValueError(
+                    f"columns_per_frame ({w}) conflicts with staged columns_per_packet ({self._staged_cpp})"
+                )
+            if self._staged_cpp == self._active_cpp:
+                self._staged_cpp = new_cpp
             self._pixels_per_column = h
             self._columns_per_frame = w
             self._active_cpp = new_cpp
-            if (
-                w % self._staged_cpp != 0
-                or lidar_packet_size(h, self._staged_cpp, udp_profile_lidar=self._staged_profile)
-                > _MAX_UDP_PAYLOAD_BYTES
-            ):
-                self._staged_cpp = new_cpp
-            if lidar_packet_size(h, self._staged_cpp, udp_profile_lidar=self._staged_profile) > _MAX_UDP_PAYLOAD_BYTES:
-                self._staged_profile = self._active_profile
             self._fps = new_fps
             self._beam_altitude_angles = alt
             self._beam_azimuth_angles = az
+            self._config_rev += 1
             return True
 
     def _parse_transport_updates_locked(
@@ -510,6 +511,7 @@ class OusterConfigState:
                     raise RuntimeError("ouster_udp peer is stopped")
                 if self._config_rev != rev:
                     continue
+                _check_packet_fit(self._pixels_per_column, self._columns_per_frame, cpp, profile)
                 next_gen = self._transport_gen + 1
                 if self._commit_transport is not None:
                     self._commit_transport(prepared, dest, lidar_port, imu_port, next_gen)
@@ -1154,7 +1156,7 @@ class OusterUdpServer:
         pixels_per_column: int = 64, columns_per_frame: int = 1024, columns_per_packet: int = COLUMNS_PER_PACKET,
         fps: int = 10, prod_line: str = DEFAULT_PROD_LINE, prod_sn: str = DEFAULT_PROD_SN,
     ) -> None:  # fmt: skip
-        self._tx_lock, self._target, self._tx_gen = threading.Lock(), None, 0
+        self._scan_lock, self._tx_lock, self._target, self._tx_gen = threading.Lock(), threading.Lock(), None, 0
         self._sock: socket.socket | None = None
         self._sock_family: int | None = None
         self._frame_id = 0
@@ -1238,38 +1240,42 @@ class OusterUdpServer:
         """Pack ``scan`` under the active profile/grouping and send datagrams if the config generation still matches."""
         if not self.alive():
             raise RuntimeError("OusterUdpServer is not started")
-        _, _, _, init_id, prod_sn_int, profile, active_cpp, gen = self._state.send_snapshot()
-        eff_cpp = active_cpp if columns_per_packet is None else _validate_cpp(columns_per_packet)
-        ranges_cw, col_ts_cw, intensity_cw, near_ir_cw, beam_alt, beam_az = normalize_scan_to_cw(
-            scan, columns_per_packet=eff_cpp
-        )
-        h, w = ranges_cw.shape
-        _check_packet_fit(h, w, eff_cpp, profile)
-        r2_cw, i2_cw, s2_cw = _normalize_dual_cw(scan, h, w) if profile == LIDAR_PROFILE_DUAL else (None, None, None)
-        next_frame_id = (self._frame_id + 1) & 0xFFFF
-        packets = _pack_normalized_lidar_packets(
-            ranges_cw, col_ts_cw, intensity_cw, near_ir_cw, frame_id=next_frame_id, init_id=init_id,
-            prod_sn=prod_sn_int, columns_per_packet=eff_cpp, udp_profile_lidar=profile,
-            ranges2_cw=r2_cw, intensities2_cw=i2_cw, signals2_cw=s2_cw,
-        )  # fmt: skip
-        if not self._state.update_geometry(
-            pixels_per_column=h, columns_per_frame=w, beam_altitude_angles=beam_alt, beam_azimuth_angles=beam_az,
-            columns_per_packet=eff_cpp, expected_generation=gen,
-        ):  # fmt: skip
-            return []
-        with self._tx_lock:
-            if self._sock is None or self._target is None or self._tx_gen != gen:
+        with self._scan_lock:
+            _, _, _, init_id, prod_sn_int, profile, active_cpp, gen = self._state.send_snapshot()
+            eff_cpp = active_cpp if columns_per_packet is None else _validate_cpp(columns_per_packet)
+            ranges_cw, col_ts_cw, intensity_cw, near_ir_cw, beam_alt, beam_az = normalize_scan_to_cw(
+                scan, columns_per_packet=eff_cpp
+            )
+            h, w = ranges_cw.shape
+            _check_packet_fit(h, w, eff_cpp, profile)
+            r2_cw, i2_cw, s2_cw = (
+                _normalize_dual_cw(scan, h, w) if profile == LIDAR_PROFILE_DUAL else (None, None, None)
+            )
+            next_frame_id = (self._frame_id + 1) & 0xFFFF
+            packets = _pack_normalized_lidar_packets(
+                ranges_cw, col_ts_cw, intensity_cw, near_ir_cw, frame_id=next_frame_id, init_id=init_id,
+                prod_sn=prod_sn_int, columns_per_packet=eff_cpp, udp_profile_lidar=profile,
+                ranges2_cw=r2_cw, intensities2_cw=i2_cw, signals2_cw=s2_cw,
+            )  # fmt: skip
+            if not self._state.update_geometry(
+                pixels_per_column=h, columns_per_frame=w, beam_altitude_angles=beam_alt, beam_azimuth_angles=beam_az,
+                columns_per_packet=eff_cpp, expected_generation=gen,
+            ):  # fmt: skip
                 return []
-            family, sockaddr = self._target
-            if self._sock_family != family:
-                new_sock = socket.socket(family, socket.SOCK_DGRAM)
-                old_sock, self._sock, self._sock_family = self._sock, new_sock, family
-                with contextlib.suppress(OSError):
-                    old_sock.close()
-            for pkt in packets:
-                self._sock.sendto(pkt, sockaddr)
-            self._frame_id = next_frame_id
-        return packets
+            with self._tx_lock:
+                if self._sock is None or self._target is None or self._tx_gen != gen:
+                    return []
+                family, sockaddr = self._target
+                if self._sock_family != family:
+                    new_sock = socket.socket(family, socket.SOCK_DGRAM)
+                    old_sock, self._sock, self._sock_family = self._sock, new_sock, family
+                    with contextlib.suppress(OSError):
+                        old_sock.close()
+                for idx, pkt in enumerate(packets):
+                    self._sock.sendto(pkt, sockaddr)
+                    if idx == 0:
+                        self._frame_id = next_frame_id
+            return packets
 
     def __enter__(self) -> OusterUdpServer:
         self.start()

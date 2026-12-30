@@ -49,12 +49,7 @@ def _dual_scan(
 
 def _unpack_dual_channel(pkt: bytes, col_in_pkt: int, ch: int, pixels_per_col: int) -> tuple[int, ...]:
     stride = proto.COLUMN_HEADER_BYTES + pixels_per_col * proto.CHANNEL_BLOCK_BYTES_DUAL
-    off = (
-        proto.PACKET_HEADER_BYTES
-        + col_in_pkt * stride
-        + proto.COLUMN_HEADER_BYTES
-        + ch * proto.CHANNEL_BLOCK_BYTES_DUAL
-    )
+    off = proto.PACKET_HEADER_BYTES + col_in_pkt * stride + proto.COLUMN_HEADER_BYTES + ch * proto.CHANNEL_BLOCK_BYTES_DUAL  # fmt: skip
     w0, w1, sig1, sig2, nir, res = struct.unpack_from("<IIHHHH", pkt, off)
     return (w0 & 0x7FFFF, (w0 >> 19) & 0x1F, (w0 >> 24) & 0xFF, w1 & 0x7FFFF, (w1 >> 19) & 0x1F, (w1 >> 24) & 0xFF, sig1, sig2, nir, res)  # fmt: skip
 
@@ -100,20 +95,16 @@ def test_dual_fallback_when_ranges2_none_and_validation() -> None:
     assert len(pkt) == proto.lidar_packet_size(16, udp_profile_lidar=proto.LIDAR_PROFILE_DUAL)
     assert _unpack_dual_channel(pkt, 0, 0, 16) == (5123, 0, 180, 0, 0, 0, 180, 0, 1234, 0)
 
-    r, r2 = np.zeros((16, 16), np.float32), np.zeros((16, 16), np.float32)
+    r, r2, az16 = np.zeros((16, 16), np.float32), np.zeros((16, 16), np.float32), -np.linspace(0, 360, 16, endpoint=False, dtype=np.float32)  # fmt: skip
     r[0, 0], r2[0, 0] = 3.0, 6.0
-    az16 = -np.linspace(0, 360, 16, endpoint=False, dtype=np.float32)
     bare = LidarScan(r, np.linspace(-10, 10, 16, dtype=np.float32), az16, np.arange(16, dtype=np.int64), ranges2_m=r2)
     (bpkt,) = proto.pack_lidar_packets(bare, frame_id=1, init_id=1, prod_sn=1, udp_profile_lidar=proto.LIDAR_PROFILE_DUAL)  # fmt: skip
     assert _unpack_dual_channel(bpkt, 0, 0, 16) == (3000, 0, 128, 6000, 0, 128, 1000, 1000, 0, 0)
-
     el, ts = np.zeros(4, np.float32), np.zeros(16, np.int64)
     for field in ("ranges2_m", "intensities2", "signals2", "ambient"):
         with pytest.raises(ValueError, match=field):
             LidarScan(np.zeros((4, 16), np.float32), el, az16, ts, **{field: np.zeros((2, 16), np.float32)})
-    conflict = LidarScan(
-        np.zeros((4, 16), np.float32), el, az16, ts, near_ir=np.ones((4, 16), np.uint16), ambient=np.zeros((4, 16), np.uint16)
-    )  # fmt: skip
+    conflict = LidarScan(np.zeros((4, 16), np.float32), el, az16, ts, near_ir=np.ones((4, 16), np.uint16), ambient=np.zeros((4, 16), np.uint16))  # fmt: skip
     with pytest.raises(ValueError, match="differing values"):
         proto.pack_lidar_packets(conflict, frame_id=1, init_id=1, prod_sn=1, udp_profile_lidar=proto.LIDAR_PROFILE_DUAL)
 
@@ -121,32 +112,20 @@ def test_dual_fallback_when_ranges2_none_and_validation() -> None:
 def test_metadata_config_reconfig_and_live_loopback_udp_http_server() -> None:
     """Propagates profile/grouping across metadata, HTTP/TCP reconfig, payload limits, and live ``OusterUdpServer``."""
     meta = proto.build_sensor_metadata(pixels_per_column=64, columns_per_frame=1024, udp_profile_lidar=proto.LIDAR_PROFILE_DUAL)  # fmt: skip
-    assert (
-        meta["sensor_info"]["udp_profile_lidar"],
-        meta["config_params"]["udp_profile_lidar"],
-        meta["lidar_data_format"]["udp_profile_lidar"],
-    ) == (proto.LIDAR_PROFILE_DUAL,) * 3
-
-    # Default OusterConfigState (used by single-return OusterUdpPeer) rejects unsupported profile/grouping reconfig.
+    assert [meta[k]["udp_profile_lidar"] for k in ("sensor_info", "config_params", "lidar_data_format")] == [proto.LIDAR_PROFILE_DUAL] * 3  # fmt: skip
     st_default = OusterConfigState(udp_profile_lidar=proto.LIDAR_PROFILE)
     assert handle_tcp_command(f"set_config_param udp_profile_lidar {proto.LIDAR_PROFILE_DUAL}", st_default, "127.0.0.1").startswith("error:")  # fmt: skip
     assert handle_tcp_command("set_config_param columns_per_packet 8", st_default, "127.0.0.1").startswith("error:")
+    with pytest.raises(ValueError, match="columns_per_packet"):
+        st_default.update_geometry(pixels_per_column=64, columns_per_frame=1024, beam_altitude_angles=[0.0] * 64, beam_azimuth_angles=[0.0] * 64, columns_per_packet=8)  # fmt: skip
     assert st_default.udp_profile_lidar == proto.LIDAR_PROFILE
-
-    # Dual-capable OusterConfigState stages and promotes both udp_profile_lidar and columns_per_packet.
-    st = OusterConfigState(
-        udp_profile_lidar=proto.LIDAR_PROFILE,
-        supported_profiles=proto.LIDAR_PROFILES,
-        allow_columns_per_packet_reconfig=True,
-    )
+    st = OusterConfigState(udp_profile_lidar=proto.LIDAR_PROFILE, supported_profiles=proto.LIDAR_PROFILES, allow_columns_per_packet_reconfig=True)  # fmt: skip
     assert handle_tcp_command(f"set_config_param udp_profile_lidar {proto.LIDAR_PROFILE_DUAL}", st, "127.0.0.1") == "set_config_param"  # fmt: skip
     assert handle_tcp_command("set_config_param columns_per_packet 8", st, "127.0.0.1") == "set_config_param"
     assert st.active_config()["columns_per_packet"] == 16 and st.staged_config()["columns_per_packet"] == 8
     assert st.udp_profile_lidar == proto.LIDAR_PROFILE and st.staged_config()["udp_profile_lidar"] == proto.LIDAR_PROFILE_DUAL  # fmt: skip
     assert handle_tcp_command("reinitialize", st, "127.0.0.1") == "reinitialize"
     assert st.udp_profile_lidar == proto.LIDAR_PROFILE_DUAL and st.active_config()["columns_per_packet"] == 8
-
-    # Live loopback UDP + HTTP round-trip with custom columns_per_packet=8 and width=24.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx2:  # fmt: skip
         rx.bind(("127.0.0.1", 0))
         rx2.bind(("127.0.0.1", 0))
@@ -159,41 +138,28 @@ def test_metadata_config_reconfig_and_live_loopback_udp_http_server() -> None:
             udp_profile_lidar=proto.LIDAR_PROFILE_DUAL, pixels_per_column=16, columns_per_frame=24, columns_per_packet=8,
         ) as srv:  # fmt: skip
             code, m = _http_json(srv.bound_http_port, "/api/v1/sensor/metadata")
-            assert code == 200 and m["lidar_data_format"]["udp_profile_lidar"] == proto.LIDAR_PROFILE_DUAL
-            assert m["config_params"]["columns_per_packet"] == 8
+            assert code == 200 and m["lidar_data_format"]["udp_profile_lidar"] == proto.LIDAR_PROFILE_DUAL and m["config_params"]["columns_per_packet"] == 8  # fmt: skip
             assert _http_json(srv.bound_http_port, "/api/v1/sensor/config", method="POST", payload={"udp_profile_lidar": "BAD"})[0] == 400  # fmt: skip
-
             scan24 = _dual_scan(channels=16, width=24)
-            sent = srv.send_scan(scan24)
-            received = [rx.recvfrom(65535)[0] for _ in range(len(sent))]
+            received = [rx.recvfrom(65535)[0] for _ in range(len(srv.send_scan(scan24)))]
             assert len(received) == 3 and all(len(p) == proto.lidar_packet_size(16, 8, udp_profile_lidar=proto.LIDAR_PROFILE_DUAL) for p in received)  # fmt: skip
             assert _unpack_dual_channel(received[0], 0, 0, 16) == (5123, 0, 180, 14789, 0, 64, 180, 2345, 1234, 0)
             assert _unpack_dual_channel(received[0], 6, 2, 16) == (12500, 0, 95, 28000, 0, 210, 95, 4321, 5678, 0)
-
-            # Live HTTP switch to single-return + columns_per_packet=12 shrinks channel width and packet count.
-            c2, cfg2 = _http_json(
-                srv.bound_http_port, "/api/v1/sensor/config", method="POST",
-                payload={"udp_profile_lidar": proto.LIDAR_PROFILE, "columns_per_packet": 12},
-            )  # fmt: skip
+            c2, cfg2 = _http_json(srv.bound_http_port, "/api/v1/sensor/config", method="POST", payload={"udp_profile_lidar": proto.LIDAR_PROFILE, "columns_per_packet": 12})  # fmt: skip
             assert c2 == 200 and cfg2["udp_profile_lidar"] == proto.LIDAR_PROFILE and cfg2["columns_per_packet"] == 12
-            sent_s = srv.send_scan(scan24)
-            rx_s = [rx.recvfrom(65535)[0] for _ in range(len(sent_s))]
+            rx_s = [rx.recvfrom(65535)[0] for _ in range(len(srv.send_scan(scan24)))]
             assert len(rx_s) == 2 and all(len(p) == proto.lidar_packet_size(16, 12) for p in rx_s)
+            import nexus_uav._src.peers.ouster_udp.server as srv_mod
 
-            # Mid-pack concurrent reconfiguration drops stale frame without sending to old port or clobbering target.
-            orig_pack, prev_fid = proto._pack_normalized_lidar_packets, srv._frame_id
-            reconfigured = False
+            orig_pack, prev_fid, reconfigured = proto._pack_normalized_lidar_packets, srv._frame_id, False
 
             def _pack_then_reconfig(*a, **kw):
                 nonlocal reconfigured
                 out = orig_pack(*a, **kw)
                 if not reconfigured:
                     reconfigured = True
-                    code_r, _ = _http_json(srv.bound_http_port, "/api/v1/sensor/config", method="POST", payload={"udp_port_lidar": p2})  # fmt: skip
-                    assert code_r == 200
+                    assert _http_json(srv.bound_http_port, "/api/v1/sensor/config", method="POST", payload={"udp_port_lidar": p2})[0] == 200  # fmt: skip
                 return out
-
-            import nexus_uav._src.peers.ouster_udp.server as srv_mod
 
             srv_mod._pack_normalized_lidar_packets = _pack_then_reconfig
             try:
@@ -203,16 +169,47 @@ def test_metadata_config_reconfig_and_live_loopback_udp_http_server() -> None:
             with pytest.raises(socket.timeout):
                 rx.recvfrom(65535)
             assert len([rx2.recvfrom(65535)[0] for _ in range(len(srv.send_scan(scan24)))]) == 2
-
-        # UDP payload limit (65,507 B): 128ch x 32col fits single-return (49,600 B) but rejects dual-return (65,984 B).
         with OusterUdpServer(
             udp_dest="127.0.0.1", udp_port_lidar=p1, udp_port_imu=imu_p, http_host="127.0.0.1", http_port=0,
-            udp_profile_lidar=proto.LIDAR_PROFILE, pixels_per_column=128, columns_per_frame=32, columns_per_packet=32,
+            udp_profile_lidar=proto.LIDAR_PROFILE, pixels_per_column=64, columns_per_frame=32, columns_per_packet=32,
         ) as srv_big:  # fmt: skip
-            assert _http_json(srv_big.bound_http_port, "/api/v1/sensor/config", method="POST", payload={"udp_profile_lidar": proto.LIDAR_PROFILE_DUAL})[0] == 400  # fmt: skip
+            assert _http_json(srv_big.bound_http_port, "/api/v1/sensor/config?staging=true", method="POST", payload={"udp_profile_lidar": proto.LIDAR_PROFILE_DUAL})[0] == 200  # fmt: skip
+            srv_big.send_scan(_dual_scan(channels=128, width=32))
+            assert srv_big.state.staged_config()["udp_profile_lidar"] == proto.LIDAR_PROFILE_DUAL
+            assert _http_json(srv_big.bound_http_port, "/api/v1/sensor/cmd/reinitialize", method="POST")[0] == 400
             assert srv_big.udp_profile_lidar == proto.LIDAR_PROFILE
             assert _http_json(srv_big.bound_http_port, "/api/v1/sensor/config", method="POST", payload={"udp_profile_lidar": proto.LIDAR_PROFILE_DUAL, "columns_per_packet": 16})[0] == 200  # fmt: skip
             fid_before = srv_big._frame_id
             with pytest.raises(ValueError, match="UDP payload limit"):
                 srv_big.send_scan(_dual_scan(channels=128, width=32), columns_per_packet=32)
             assert srv_big._frame_id == fid_before and srv_big.state.active_config()["columns_per_packet"] == 16
+            orig_sock, calls = srv_big._sock, [0]
+
+            def _flaky_sendto(pkt, addr):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("partial")
+                return orig_sock.sendto(pkt, addr)
+
+            srv_big._sock = type("_S", (), {"sendto": staticmethod(_flaky_sendto)})()  # type: ignore[assignment]
+            try:
+                with pytest.raises(OSError, match="partial"):
+                    srv_big.send_scan(_dual_scan(channels=16, width=32))
+                assert srv_big._frame_id == fid_before + 1
+            finally:
+                srv_big._sock = orig_sock
+        bumped = [False]
+
+        def _prep_then_grow(dest, lp, ip):
+            if not bumped[0]:
+                bumped[0] = True
+                st_race.update_geometry(pixels_per_column=128, columns_per_frame=32, beam_altitude_angles=[0.0] * 128, beam_azimuth_angles=[0.0] * 128)  # fmt: skip
+            return (dest, lp)
+
+        st_race = OusterConfigState(
+            udp_port_lidar=p1, udp_port_imu=imu_p, pixels_per_column=64, columns_per_frame=32, columns_per_packet=32,
+            supported_profiles=proto.LIDAR_PROFILES, allow_columns_per_packet_reconfig=True, prepare_transport=_prep_then_grow,
+        )  # fmt: skip
+        with pytest.raises(ValueError, match="UDP payload limit"):
+            st_race.update_config({"udp_port_lidar": p2, "udp_profile_lidar": proto.LIDAR_PROFILE_DUAL})
+        assert st_race.udp_profile_lidar == proto.LIDAR_PROFILE and st_race.transport()[1] == p1
