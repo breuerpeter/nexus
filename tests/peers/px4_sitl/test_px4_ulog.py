@@ -16,6 +16,7 @@ pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
 import nexus_uav as nx
+from nexus_uav.px4 import Px4MavlinkController, Px4Sitl
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
@@ -28,7 +29,12 @@ def two_runs(px4_vehicle):
     runs = []
     for _ in range(2):
         began = time.time()
-        with nx.Sim(px4_vehicle, scene=sv.SCENE) as sim:
+        with nx.Sim(
+            px4_vehicle,
+            scene=sv.SCENE,
+            components=[Px4MavlinkController()],
+            peers=[Px4Sitl(airframe="astro_max")],
+        ) as sim:
             sim.start(timeout=120.0)
             sim.sleep(1.0)
         runs.append((began, time.time(), sim.artifacts()))
@@ -74,7 +80,14 @@ def test_a_px4_run_with_run_dir_leaves_its_recording_console_and_ulog_there_and_
     `sim.artifacts()` names each in `d`.
     """
     d = tmp_path / "run"
-    with nx.Sim(px4_vehicle, scene=sv.SCENE, log=True, run_dir=d) as sim:
+    with nx.Sim(
+        px4_vehicle,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="astro_max")],
+        log=True,
+        run_dir=d,
+    ) as sim:
         sim.start(timeout=120.0)
         sim.sleep(1.0)
     artifacts = sim.artifacts()
@@ -105,7 +118,9 @@ def test_a_real_px4_flight_recording_carries_the_px4_layout_and_comparison_serie
     )
     from nexus_uav.px4 import OffboardClient
 
-    with nx.Sim("astro_max_base", scene="empty", device="cpu", log=True, run_dir=tmp_path / "flight") as sim:
+    with nx.Sim(
+        "astro_max_base", scene="empty", preset="sitl", device="cpu", log=True, run_dir=tmp_path / "flight"
+    ) as sim:
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 60.0) as op:
             op.takeoff(2.0)

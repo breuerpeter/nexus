@@ -1000,6 +1000,7 @@ def test_recording_bytes_per_second_stays_bounded_with_zero_dropped_rows(tmp_pat
     from tests.usd import sensor_vehicle as sv
 
     class _AirborneController(Component):
+        role = "controller"
         name = "fly"
 
         def __init__(self, **_kwargs) -> None:
@@ -1051,12 +1052,7 @@ def test_recording_bytes_per_second_stays_bounded_with_zero_dropped_rows(tmp_pat
         )
         ctrl.cmd = np.clip(mix, 0.05, 0.99)[None, :]
 
-    controllers: list[_AirborneController] = []
-
-    class _TrackedController(_AirborneController):
-        def __init__(self, **kwargs) -> None:
-            super().__init__(**kwargs)
-            controllers.append(self)
+    ctrl = _AirborneController()
 
     # Realistic multi-part airframe (six base-body shape batches with frame, arms, motor pods, fins,
     # battery, and landing legs matching real quadrotors) plus four spinning rotor discs and sensors.
@@ -1099,12 +1095,11 @@ def test_recording_bytes_per_second_stays_bounded_with_zero_dropped_rows(tmp_pat
         vehicle_path,
         scene=sv.SCENE,
         device="cpu",
-        registry=sv.components(NexusPx4API_1=_TrackedController),
+        components=[ctrl],
         log=True,
         run_dir=tmp_path / "run",
     ) as sim:
         rrd = str(sim.artifacts()["rrd"])
-        ctrl = controllers[0]
         for step in range(ticks):
             st = sim._orch.physics.state0
             _update_flight_cmd(ctrl, st.body_q.numpy()[0], st.body_qd.numpy()[0], step * 0.004)

@@ -60,15 +60,16 @@ def _end(companion: type):
 
 
 def _spy_px4_peer():
-    """Return a thin :class:`Px4Sitl` subclass that records the raw ``serial`` links passed to it."""
+    """Return a thin :class:`Px4Sitl` subclass that records the raw ``serial`` links bound during run setup."""
 
     class _SpyPx4Sitl(Px4Sitl):
         seen: ClassVar[list[tuple[Px4Sitl, dict[str, str]]]] = []
 
-        def __init__(self, **kwargs):
-            raw_serial = dict(kwargs.get("serial") or {})
-            super().__init__(**kwargs)
-            self.seen.append((self, raw_serial))
+        def bind_run(self, ctx):
+            raw_serial = dict(ctx.serial)
+            bound = super().bind_run(ctx)
+            self.seen.append((bound, raw_serial))
+            return bound
 
     return _SpyPx4Sitl
 

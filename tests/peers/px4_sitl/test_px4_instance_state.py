@@ -30,7 +30,7 @@ import nexus_uav as nx
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav.examples._lib.origin import origin_layer
 from nexus_uav.examples.controllers.px4.mission import PLAN
-from nexus_uav.px4 import OffboardClient, read_plan
+from nexus_uav.px4 import OffboardClient, Px4MavlinkController, Px4Sitl, read_plan
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
@@ -108,12 +108,19 @@ class _Gcs:
         ).count
 
 
-def _boot(vehicle, *, clean, then=None):
+def _boot(vehicle, *, clean, airframe: str = "astro_max", then=None):
     """Fly a run of `vehicle` until PX4 answers, asked to start clean or to keep its store, and close it. Returns the
     run's instance, `COM_DISARM_PRFLT` and the mission's item count as PX4 reports them at boot, and what `then`,
     called with the ground station, returned.
     """
-    with nx.Sim(vehicle, scene=sv.SCENE, layer=_LAYER, clean=clean) as sim:
+    with nx.Sim(
+        vehicle,
+        scene=sv.SCENE,
+        layer=_LAYER,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe=airframe)],
+        clean=clean,
+    ) as sim:
         sim.start(timeout=120.0)
         gcs = _Gcs(sim)
         try:
@@ -123,22 +130,22 @@ def _boot(vehicle, *, clean, then=None):
     return seen
 
 
-def _upload_box(vehicle, *, clean):
+def _upload_box(vehicle, *, clean, airframe: str = "astro_max"):
     """Fly a run of `vehicle` that uploads the box mission until PX4 accepts it, and close it. Returns its instance."""
-    with nx.Sim(vehicle, scene=sv.SCENE, layer=_LAYER, clean=clean) as sim:
+    with nx.Sim(
+        vehicle,
+        scene=sv.SCENE,
+        layer=_LAYER,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe=airframe)],
+        clean=clean,
+    ) as sim:
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 30.0) as op:
             op.upload_mission(PLAN)
             sim.wait_until(op.mission_uploaded, sim_timeout=60.0)
             sim.sleep(2.0)  # PX4 stores the mission a moment after it accepts it
         return sim.ports["offboard"]["system_id"] - 1
-
-
-def _on_airframe(vehicle: str, airframe: str) -> str:
-    """The fixture vehicle at `vehicle` with PX4 on `airframe` instead, written beside it."""
-    path = Path(vehicle).with_name(f"{airframe}.usda")
-    path.write_text(Path(vehicle).read_text().replace('nexus:airframe = "astro_max"', f'nexus:airframe = "{airframe}"'))
-    return str(path)
 
 
 def _written_since(folder: Path, since: float) -> list[str]:
@@ -183,7 +190,7 @@ def test_a_run_on_another_airframe_neither_reads_nor_wipes_a_store(px4_vehicle):
     """
     first, *_ = _boot(px4_vehicle, clean=False, then=lambda gcs: gcs.set_param(_PARAM, 0.0))
 
-    iris, on_iris, _, _ = _boot(_on_airframe(px4_vehicle, "iris"), clean=False)
+    iris, on_iris, _, _ = _boot(px4_vehicle, clean=False, airframe="iris")
     again, on_astro_max, _, _ = _boot(px4_vehicle, clean=False)
 
     assert (iris, on_iris, again, on_astro_max) == (first, 10.0, first, 0.0)

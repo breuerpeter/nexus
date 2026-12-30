@@ -1881,7 +1881,9 @@ def test_px4_command_runs_real_applets_and_stops_timed_out_exec(tmp_path, monkey
     if (prepared := checkout.tree(fetch_missing=False)) is not None:
         monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(prepared))
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
-    with nx.Sim("astro_max_base", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+    with nx.Sim(
+        "astro_max_base", scene="empty", preset="sitl", device="cpu", clean=True, run_dir=tmp_path / "run"
+    ) as sim:
         sim.start()
         assert "HW arch" in px4_command(sim, "ver all")
         assert "SYS_AUTOSTART" in px4_command(sim, ["param", "show", "SYS_AUTOSTART"])

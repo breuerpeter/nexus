@@ -28,6 +28,7 @@ os.environ.setdefault("MAVLINK_DIALECT", "common")
 from pymavlink import mavutil
 
 import nexus_uav as nx
+from nexus_uav.px4 import Px4MavlinkController, Px4Sitl
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
@@ -140,7 +141,14 @@ def run_with_no_gcs(px4_vehicle):
     without sticks, and waits until PX4 reports it could arm and has been up past the datalink timeout. Then
     it makes a GCS required, ``NAV_DLL_ACT`` 2, and asks PX4 to arm. No later run boots with the parameter.
     """
-    with nx.Sim(px4_vehicle, scene=sv.SCENE, log=True, rtf=1.0) as sim:
+    with nx.Sim(
+        px4_vehicle,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="astro_max")],
+        log=True,
+        rtf=1.0,
+    ) as sim:
         sim.start(timeout=120.0)
         link = _Peer(f"udpin:0.0.0.0:{sim.ports['offboard']['port']}", heartbeat=False)
         try:
@@ -166,7 +174,14 @@ def run_where_the_gcs_leaves(px4_vehicle):
     request that names no mode, which PX4 answers with a status message. Then it goes quiet for longer than
     the datalink timeout, the way a GCS device does when it drops off the network.
     """
-    with nx.Sim(px4_vehicle, scene=sv.SCENE, log=True, rtf=1.0) as sim:
+    with nx.Sim(
+        px4_vehicle,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="astro_max")],
+        log=True,
+        rtf=1.0,
+    ) as sim:
         sim.start(timeout=120.0)
         gcs = _Peer(_GCS_LINK, heartbeat=True)
         try:
