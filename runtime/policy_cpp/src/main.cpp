@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
       else throw std::invalid_argument("unknown argument: " + a);
     }
     if (policy_path.empty() || hb_timeout_s <= 0.0) throw std::invalid_argument("--policy and positive --hb-timeout-s required");
-    OnnxPolicy policy(policy_path); PositionGuard guard(cfg), pre_guard(cfg);
+    OnnxPolicy policy(policy_path); PositionGuard guard(cfg);
     if (smoke) {
       StateEstimate est{{0, 0, 2.5}, {0, 0, 0}, {0, 0, 0}, {1, 0, 0, 0}, 1.0}; Action4 prev{0, 0, 0, 0}, act{};
       const auto obs = build_ctbr_observation(est, goal_w, policy.include_prev_action() ? &prev : nullptr);
@@ -77,85 +78,152 @@ int main(int argc, char** argv) {
     std::string host; uint16_t port = 0; if (!parse_ep(bind_spec, host, port)) throw std::invalid_argument("invalid --bind: " + bind_spec);
     const int fd = ::socket(AF_INET, SOCK_DGRAM, 0); if (fd < 0) throw std::runtime_error("socket() failed");
     int reuse = 1; ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_TIMESTAMPNS
+    int ts_on = 1; ::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &ts_on, sizeof(ts_on));
+#endif
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(port);
     if (host.empty() || host == "0.0.0.0" || host == "*") addr.sin_addr.s_addr = INADDR_ANY;
     else if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) { ::close(fd); throw std::invalid_argument("bad bind IP"); }
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) { ::close(fd); throw std::runtime_error("bind() failed"); }
     std::signal(SIGINT, on_signal); std::signal(SIGTERM, on_signal);
-    sockaddr_in peer{}; bool has_peer = false, in_offb = false, in_hold = false; uint8_t seq = 0, hold_conf = 0;
+    sockaddr_in peer{}; bool has_peer = false, has_hb = false, in_offb = false, in_hold = false, armed_guard = false;
+    uint8_t seq = 0, hold_conf = 0;
     StateEstimate est{}; Action4 prev{0, 0, 0, 0}; mavlink2::StreamClock pos_clk{}, att_clk{};
-    double hb_rx = 0, hb_tx = 0, step_t = 0, hold_tx = 0, offb_t = 0; const double t0 = mono_s();
+    double hb_rx = 0, hb_tx = 0, step_t = 0, hold_tx = 0, offb_t = 0, breach_t = 0; const double t0 = mono_s();
     auto same_peer = [&](const sockaddr_in& s) { return has_peer && s.sin_addr.s_addr == peer.sin_addr.s_addr && s.sin_port == peer.sin_port; };
-    auto mode_offb_fresh = [&](double t) { return has_peer && in_offb && (t - hb_rx) <= hb_timeout_s; };
-    auto tx = [&](const std::vector<uint8_t>& p) { if (has_peer) ::sendto(fd, p.data(), p.size(), 0, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)); };
-    auto check_tel = [&](mavlink2::StreamClock& clk, uint32_t bms, double rx_t, const char* msg) -> bool {
-      const bool po = in_offb && clk.fresh;
-      if (po && rx_t - clk.last_rx_s > cfg.watchdog_timeout_s + 1e-9) guard.latch_fault(BreachReason::WatchdogTimeout, msg);
-      if (!clk.update(bms, rx_t)) return false;
-      if (po && clk.last_dms_s > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, msg); } return true;
+    auto mark_breach = [&](double t) { if (guard.breached() && breach_t == 0.0) breach_t = t; };
+    auto mode_allow_hold = [&](double t) {
+      return has_peer && has_hb && (t - hb_rx) <= hb_timeout_s && (in_offb || (in_hold && armed_guard && hb_rx <= breach_t));
     };
-    auto check_offb_sample = [&](double rx_t) {
-      if (!in_offb || !pos_clk.fresh || !att_clk.fresh) return;
-      if (mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, "cross-stream timestamp skew"); return; }
-      est.time_s = std::min(pos_clk.last_rx_s, att_clk.last_rx_s); guard.check_state(est, rx_t);
+    auto tx = [&](const std::vector<uint8_t>& p) -> bool {
+      return has_peer && ::sendto(fd, p.data(), p.size(), 0, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == static_cast<ssize_t>(p.size());
     };
-    auto drain_rx = [&]() {
-      for (int pkts = 0; pkts < 64; ++pkts) {
-        uint8_t buf[1024]; sockaddr_in src{}; socklen_t slen = sizeof(src);
-        const ssize_t n = ::recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&src), &slen); if (n <= 0) break;
-        const double rx_t = mono_s();
+    auto check_tel = [&](mavlink2::StreamClock& clk, uint32_t bms, double rx_t, double now_m, const char* msg) -> bool {
+      const double crx = (clk.has && rx_t < clk.last_rx_s) ? clk.last_rx_s : rx_t;
+      const bool act = armed_guard && clk.fresh;
+      if (act && crx - clk.last_rx_s > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, msg); mark_breach(now_m); }
+      if (!clk.update(bms, crx, !armed_guard && !in_offb)) return false;
+      if (act && clk.last_dms_s > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, msg); mark_breach(now_m); }
+      return true;
+    };
+    auto check_active_sample = [&](double now_m) {
+      if (!armed_guard || !pos_clk.fresh || !att_clk.fresh) return;
+      if (mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) {
+        guard.latch_fault(BreachReason::WatchdogTimeout, "cross-stream timestamp skew"); mark_breach(now_m); return;
+      }
+      est.time_s = std::min(pos_clk.last_rx_s, att_clk.last_rx_s); guard.check_state(est, now_m); mark_breach(now_m);
+    };
+    auto drain_rx = [&]() -> bool {
+      for (int pkts = 0; pkts < 512; ++pkts) {
+        uint8_t buf[4096]; alignas(cmsghdr) char cbuf[128]; sockaddr_in src{};
+        iovec iov{buf, sizeof(buf)}; msghdr msg{};
+        msg.msg_name = &src; msg.msg_namelen = sizeof(src); msg.msg_iov = &iov; msg.msg_iovlen = 1;
+        msg.msg_control = cbuf; msg.msg_controllen = sizeof(cbuf);
+        const ssize_t n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+        if (n < 0) { if (errno == EINTR) continue; return errno == EAGAIN || errno == EWOULDBLOCK; }
+        if (n == 0 || (msg.msg_flags & MSG_TRUNC)) continue;
+        timespec rt{}; clock_gettime(CLOCK_REALTIME, &rt);
+        const double now_m = mono_s(); double rx_t = now_m;
+#ifdef SCM_TIMESTAMPNS
+        for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+          if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS && c->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+            timespec pts{}; std::memcpy(&pts, CMSG_DATA(c), sizeof(pts));
+            const double age = (rt.tv_sec - pts.tv_sec) + (rt.tv_nsec - pts.tv_nsec) * 1e-9;
+            if (std::isfinite(age) && age > 0.0 && age < 3600.0) rx_t = now_m - age;
+          }
+        }
+#endif
         for (std::size_t off = 0; off < static_cast<std::size_t>(n);) {
           mavlink2::ParsedMessage m{}; const std::size_t used = mavlink2::parse_frame(buf + off, static_cast<std::size_t>(n) - off, m);
           if (used == 0) { ++off; continue; } off += used;
           if (!m.valid || m.sysid != exp_sys || m.compid != mavlink2::kCompAutopilot) continue;
           if (m.msgid == mavlink2::kMsgHb && m.mav_type != 6 && m.autopilot != 8) {
             if (!has_peer) { peer = src; has_peer = true; } if (!same_peer(src)) continue;
-            hb_rx = rx_t; const bool was_offb = in_offb, was_hold = in_hold;
+            hb_rx = has_hb ? std::max(hb_rx, rx_t) : rx_t; has_hb = true;
+            const bool was_offb = in_offb;
             in_offb = mavlink2::px4_is_offboard(m.custom_mode); in_hold = mavlink2::px4_is_hold(m.custom_mode);
             if (!was_offb && in_offb) {
-              guard.reset(); if (!was_hold) { prev = {0, 0, 0, 0}; } offb_t = rx_t; hold_tx = 0.0;
-              pos_clk.fresh = pos_clk.has && (rx_t - pos_clk.last_rx_s <= cfg.watchdog_timeout_s + 1e-9);
-              att_clk.fresh = att_clk.has && (rx_t - att_clk.last_rx_s <= cfg.watchdog_timeout_s + 1e-9); check_offb_sample(rx_t);
-            } else if (!in_hold) pre_guard.reset();
-          } else if (same_peer(src) && m.msgid == mavlink2::kMsgLocPos && check_tel(pos_clk, m.time_boot_ms, rx_t, "position telemetry gap")) { est.position = m.pos_flu; est.lin_vel_w = m.vel_flu; check_offb_sample(rx_t); }
-          else if (same_peer(src) && m.msgid == mavlink2::kMsgAttQ && check_tel(att_clk, m.time_boot_ms, rx_t, "attitude telemetry gap")) { est.quat_xyzw = m.quat_flu_frd; est.ang_vel_w = m.ang_vel_flu; check_offb_sample(rx_t); }
+              if (!armed_guard) { guard.reset(); breach_t = 0.0; armed_guard = true; }
+              prev = {0, 0, 0, 0}; offb_t = now_m; hold_tx = 0.0; step_t = 0.0;
+              pos_clk.fresh = pos_clk.has && (now_m - pos_clk.last_rx_s <= cfg.watchdog_timeout_s + 1e-9);
+              att_clk.fresh = att_clk.has && (now_m - att_clk.last_rx_s <= cfg.watchdog_timeout_s + 1e-9);
+              if (pos_clk.fresh) { guard.check_position(est.position, est.lin_vel_w); mark_breach(now_m); }
+              if (att_clk.fresh) { guard.check_attitude(est.quat_xyzw, est.ang_vel_w); mark_breach(now_m); }
+              check_active_sample(now_m);
+            } else if (!in_offb && !in_hold) { armed_guard = false; guard.reset(); breach_t = 0.0; prev = {0, 0, 0, 0}; }
+          } else if (same_peer(src) && m.msgid == mavlink2::kMsgLocPos && check_tel(pos_clk, m.time_boot_ms, rx_t, now_m, "position telemetry gap")) {
+            est.position = m.pos_flu; est.lin_vel_w = m.vel_flu;
+            if (armed_guard) { guard.check_position(est.position, est.lin_vel_w); mark_breach(now_m); check_active_sample(now_m); }
+          } else if (same_peer(src) && m.msgid == mavlink2::kMsgAttQ && check_tel(att_clk, m.time_boot_ms, rx_t, now_m, "attitude telemetry gap")) {
+            est.quat_xyzw = m.quat_flu_frd; est.ang_vel_w = m.ang_vel_flu;
+            if (armed_guard) { guard.check_attitude(est.quat_xyzw, est.ang_vel_w); mark_breach(now_m); check_active_sample(now_m); }
+          }
         }
       }
+      pollfd pf{fd, POLLIN, 0}; return ::poll(&pf, 1, 0) <= 0;
     };
     auto hold = [&](const char* r) {
-      drain_rx(); const double t = mono_s();
-      if (mode_offb_fresh(t) && t - hold_tx >= 0.5) { std::cerr << "[nexus_policy] HOLD: " << r << "\n"; tx(mavlink2::encode_hold_command(seq++, exp_sys, mavlink2::kCompAutopilot, hold_conf++)); hold_tx = t; }
+      if (!drain_rx()) return;
+      const double t = mono_s();
+      if (mode_allow_hold(t) && t - hold_tx >= 0.5) {
+        std::cerr << "[nexus_policy] HOLD: " << r << "\n";
+        if (tx(mavlink2::encode_hold_command(seq++, exp_sys, mavlink2::kCompAutopilot, hold_conf++))) hold_tx = t;
+      }
     };
-    auto emit_step = [&](PositionGuard& g, bool offb, double now, double oldest_t) {
-      auto fail = [&](const char* r) { if (offb) { hold(r); } else { g.reset(); } };
-      step_t = now; est.time_s = oldest_t; if (const auto sv = g.check_state(est, now); !sv.safe) { fail(sv.detail.c_str()); return; }
+    auto latch_hold = [&](BreachReason r, const char* d, double t) { guard.latch_fault(r, d); mark_breach(t); hold(guard.breach_detail().c_str()); };
+    auto emit_step = [&](double now, double oldest_t) {
+      const bool was_offb = in_offb; step_t = now; est.time_s = oldest_t;
+      if (const auto sv = guard.check_state(est, now); !sv.safe) { mark_breach(now); hold(sv.detail.c_str()); return; }
       Action4 act{}; const auto obs = build_ctbr_observation(est, goal_w, policy.include_prev_action() ? &prev : nullptr);
-      if (!policy.infer(obs.data(), obs.size(), act)) { fail(g.latch_fault(BreachReason::PolicyFailure, "onnx_error").detail.c_str()); return; }
-      drain_rx(); if (g_stop) return; const double np = mono_s();
-      if (offb ? !in_offb : (!in_hold || np - hb_rx > hb_timeout_s)) return;
-      if (offb && g.breached()) { hold(g.breach_detail().c_str()); return; }
-      if (np - oldest_t > cfg.watchdog_timeout_s + 1e-9) { fail(g.latch_fault(BreachReason::WatchdogTimeout, "inference exceeded watchdog").detail.c_str()); return; }
-      const auto v = g.filter_action(act, np); if (!v.safe || v.fallback_hold) { fail(v.detail.c_str()); return; }
-      prev = v.applied_action; tx(mavlink2::encode_set_attitude_target(seq++, static_cast<uint32_t>(std::fmod((np - t0) * 1000.0, 4294967296.0)), exp_sys, mavlink2::kCompAutopilot, v.command));
+      if (!policy.infer(obs.data(), obs.size(), act)) { latch_hold(BreachReason::PolicyFailure, "onnx_error", now); return; }
+      const bool drained = drain_rx(); if (g_stop) return; const double np = mono_s();
+      if (!in_offb && !(in_hold && armed_guard)) return;
+      if (!has_hb || np - hb_rx > hb_timeout_s) { guard.latch_fault(BreachReason::WatchdogTimeout, "heartbeat_timeout"); mark_breach(np); return; }
+      if (!drained || (!was_offb && in_offb)) return;
+      if (guard.breached()) { mark_breach(np); hold(guard.breach_detail().c_str()); return; }
+      if (!pos_clk.fresh || !att_clk.fresh || mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) {
+        latch_hold(BreachReason::WatchdogTimeout, "telemetry lost or skewed during inference", np); return;
+      }
+      const double cur_oldest = std::min(pos_clk.last_rx_s, att_clk.last_rx_s); est.time_s = cur_oldest;
+      if (const auto sv2 = guard.check_state(est, np); !sv2.safe) { mark_breach(np); hold(sv2.detail.c_str()); return; }
+      if (np - oldest_t > cfg.watchdog_timeout_s + 1e-9) { latch_hold(BreachReason::WatchdogTimeout, "inference exceeded watchdog", np); return; }
+      const auto v = guard.filter_action(act, np); if (!v.safe || v.fallback_hold) { mark_breach(np); hold(v.detail.c_str()); return; }
+      if (!tx(mavlink2::encode_set_attitude_target(seq++, static_cast<uint32_t>(std::fmod((np - t0) * 1000.0, 4294967296.0)), exp_sys, mavlink2::kCompAutopilot, v.command))) {
+        latch_hold(BreachReason::PolicyFailure, "udp send failed", np); return;
+      }
+      prev = v.applied_action;
     };
     while (!g_stop) {
       pollfd pfd{fd, POLLIN, 0}; if (::poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN)) drain_rx();
       const double now = mono_s(); if (has_peer && now - hb_tx >= 1.0) { tx(mavlink2::encode_gcs_heartbeat(seq++)); hb_tx = now; }
       if (!has_peer) continue;
-      if (in_offb) {
-        if (now - hb_rx > hb_timeout_s) guard.latch_fault(BreachReason::WatchdogTimeout, "heartbeat_timeout");
-        if (!pos_clk.fresh || !att_clk.fresh) { if (now - offb_t > cfg.watchdog_timeout_s + 1e-9) guard.latch_fault(BreachReason::WatchdogTimeout, "missing telemetry in offboard"); if (guard.breached()) { hold(guard.breach_detail().c_str()); } continue; }
+      if (in_offb || (in_hold && armed_guard)) {
+        if (!has_hb || now - hb_rx > hb_timeout_s) { guard.latch_fault(BreachReason::WatchdogTimeout, "heartbeat_timeout"); mark_breach(now); }
+        if (!pos_clk.fresh || !att_clk.fresh) {
+          if ((in_offb ? (now - offb_t) : cfg.watchdog_timeout_s + 1.0) > cfg.watchdog_timeout_s + 1e-9 || guard.check_watchdog(now).fallback_hold) {
+            guard.latch_fault(BreachReason::WatchdogTimeout, "missing telemetry"); mark_breach(now);
+          }
+          if (guard.breached()) { hold(guard.breach_detail().c_str()); } continue;
+        }
         const double oldest_t = std::min(pos_clk.last_rx_s, att_clk.last_rx_s);
-        if (now - oldest_t > cfg.watchdog_timeout_s + 1e-9) guard.latch_fault(BreachReason::WatchdogTimeout, "observation watchdog exceeded");
-        if (mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) guard.latch_fault(BreachReason::WatchdogTimeout, "cross-stream timestamp skew");
+        if (now - oldest_t > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, "observation watchdog exceeded"); mark_breach(now); }
+        if (mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, "cross-stream timestamp skew"); mark_breach(now); }
         if (guard.breached()) { hold(guard.breach_detail().c_str()); continue; }
-        if (now - step_t >= 0.02) emit_step(guard, true, now, oldest_t);
-      } else if (in_hold && now - hb_rx <= hb_timeout_s && pos_clk.has && att_clk.has && now - step_t >= 0.02) {
-        if (mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) { pre_guard.reset(); continue; }
-        emit_step(pre_guard, false, now, std::min(pos_clk.last_rx_s, att_clk.last_rx_s));
+        if (now - step_t >= 0.02) emit_step(now, oldest_t);
+      } else if (in_hold && !armed_guard && has_hb && now - hb_rx <= hb_timeout_s && pos_clk.has && att_clk.has && now - step_t >= 0.02) {
+        const double oldest_t = std::min(pos_clk.last_rx_s, att_clk.last_rx_s);
+        if (now - oldest_t <= cfg.watchdog_timeout_s + 1e-9 && mavlink2::stream_skew_s(pos_clk, att_clk) <= cfg.watchdog_timeout_s + 1e-9) {
+          PositionGuard probe(cfg); StateEstimate pe = est; pe.time_s = oldest_t;
+          if (probe.check_state(pe, now).safe) { guard.reset(); breach_t = 0.0; armed_guard = true; pos_clk.fresh = att_clk.fresh = true; emit_step(now, oldest_t); }
+        }
       }
     }
-    drain_rx(); if (mode_offb_fresh(mono_s())) tx(mavlink2::encode_hold_command(seq++, exp_sys, mavlink2::kCompAutopilot, hold_conf++));
+    if (drain_rx()) {
+      const double t = mono_s();
+      if (has_peer && has_hb && (t - hb_rx) <= hb_timeout_s && (in_offb || (in_hold && armed_guard))) {
+        tx(mavlink2::encode_hold_command(seq++, exp_sys, mavlink2::kCompAutopilot, hold_conf++));
+      }
+    }
     ::close(fd); return 0;
   } catch (const std::exception& e) { std::cerr << "[nexus_policy] error: " << e.what() << "\n"; return 2; }
 }

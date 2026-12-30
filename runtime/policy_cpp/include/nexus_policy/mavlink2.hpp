@@ -20,10 +20,14 @@ inline bool px4_is_hold(uint32_t cm) noexcept { return ((cm >> 16) & 0xFFu) == 4
 inline bool px4_is_recovery(uint32_t cm) noexcept { const uint32_t s = (cm >> 24) & 0xFFu; return ((cm >> 16) & 0xFFu) == 4u && (s == 5u || s == 6u); }
 struct StreamClock {
   bool has = false, fresh = false; uint32_t last_ms = 0; double last_rx_s = 0.0, last_dms_s = 0.0;
-  bool update(uint32_t boot_ms, double rx_s) noexcept {
+  bool update(uint32_t boot_ms, double rx_s, bool allow_reboot = false) noexcept {
     if (!std::isfinite(rx_s)) return false;
     if (!has) { has = fresh = true; last_ms = boot_ms; last_rx_s = rx_s; last_dms_s = 0.0; return true; }
-    const int32_t dms = static_cast<int32_t>(boot_ms - last_ms); if (dms <= 0) return false;
+    const int32_t dms = static_cast<int32_t>(boot_ms - last_ms);
+    if (dms <= 0) {
+      if (allow_reboot && dms < -5000) { last_ms = boot_ms; last_rx_s = rx_s; last_dms_s = 0.0; fresh = true; return true; }
+      return false;
+    }
     last_ms = boot_ms; last_rx_s = rx_s; last_dms_s = static_cast<double>(dms) * 1e-3; fresh = true; return true;
   }
 };

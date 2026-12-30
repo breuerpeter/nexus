@@ -65,11 +65,32 @@ SafetyVerdict PositionGuard::check_watchdog(double now_s) {
     return latch_fault(BreachReason::WatchdogTimeout, "observation watchdog exceeded");
   has_now_ = true; last_now_ = now_s; return {true, false, BreachReason::None, {}, {}, ""};
 }
+SafetyVerdict PositionGuard::check_position(const Vec3& pos, const Vec3& vel) {
+  if (breached_) return latched();
+  if (!finite_all(pos) || !finite_all(vel)) return latch_fault(BreachReason::NonFinite, "non-finite position or velocity");
+  const double spd = std::hypot(vel[0], vel[1], vel[2]), sc = spd / (2.0 * cfg_.max_braking_accel_m_s2);
+  for (std::size_t i = 0; i < 3; ++i) {
+    if (pos[i] < cfg_.min_xyz[i] || pos[i] > cfg_.max_xyz[i]) return latch_fault(BreachReason::Geofence, "position outside fence");
+    const double sp = pos[i] + vel[i] * sc;
+    if (spd > kEps && (sp < cfg_.min_xyz[i] || sp > cfg_.max_xyz[i])) return latch_fault(BreachReason::StoppingPathVeto, "stopping path breaches fence");
+  }
+  return spd > cfg_.max_speed_m_s ? latch_fault(BreachReason::MaxSpeed, "speed exceeded limit") : SafetyVerdict{true, false, BreachReason::None, {}, {}, ""};
+}
+SafetyVerdict PositionGuard::check_attitude(const QuatXYZW& q, const Vec3& ang_vel) {
+  if (breached_) return latched();
+  if (!finite_all(q) || !finite_all(ang_vel)) return latch_fault(BreachReason::NonFinite, "non-finite attitude");
+  const double qn = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  if (qn <= 1e-6) return latch_fault(BreachReason::InvalidAttitude, "zero-norm quaternion");
+  const double qx = q[0] / qn, qy = q[1] / qn;
+  return std::acos(std::clamp(2.0 * (qx * qx + qy * qy) - 1.0, -1.0, 1.0)) * kRadToDeg > cfg_.max_tilt_deg
+             ? latch_fault(BreachReason::MaxTilt, "tilt exceeded limit")
+             : SafetyVerdict{true, false, BreachReason::None, {}, {}, ""};
+}
 SafetyVerdict PositionGuard::check_state(const StateEstimate& e, double now_s) {
   if (breached_) return latched();
   if (!std::isfinite(now_s) || !std::isfinite(e.time_s) || !finite_all(e.position) || !finite_all(e.quat_xyzw) || !finite_all(e.lin_vel_w) || !finite_all(e.ang_vel_w))
     return latch_fault(BreachReason::NonFinite, "non-finite state or clock");
-  if (has_now_ && now_s + kEps < last_now_) return latch_fault(BreachReason::WatchdogTimeout, "clock moved backwards");
+  if (const auto wd = check_watchdog(now_s); !wd.safe) return wd;
   const double qn = std::sqrt(e.quat_xyzw[0] * e.quat_xyzw[0] + e.quat_xyzw[1] * e.quat_xyzw[1] + e.quat_xyzw[2] * e.quat_xyzw[2] + e.quat_xyzw[3] * e.quat_xyzw[3]);
   if (qn <= 1e-6) return latch_fault(BreachReason::InvalidAttitude, "zero-norm quaternion");
   if (std::abs(now_s - e.time_s) > cfg_.watchdog_timeout_s + kEps) return latch_fault(BreachReason::WatchdogTimeout, "stale or future estimate");
@@ -83,10 +104,8 @@ SafetyVerdict PositionGuard::check_state(const StateEstimate& e, double now_s) {
     const double sp = e.position[i] + e.lin_vel_w[i] * sc;
     if (spd > kEps && (sp < cfg_.min_xyz[i] || sp > cfg_.max_xyz[i])) return latch_fault(BreachReason::StoppingPathVeto, "stopping path breaches fence");
   }
-  const double qx = e.quat_xyzw[0] / qn, qy = e.quat_xyzw[1] / qn;
-  if (std::acos(std::clamp(2.0 * (qx * qx + qy * qy) - 1.0, -1.0, 1.0)) * kRadToDeg > cfg_.max_tilt_deg) return latch_fault(BreachReason::MaxTilt, "tilt exceeded limit");
-  if (spd > cfg_.max_speed_m_s) return latch_fault(BreachReason::MaxSpeed, "speed exceeded limit");
-  return {true, false, BreachReason::None, {}, {}, ""};
+  if (const auto av = check_attitude(e.quat_xyzw, e.ang_vel_w); !av.safe) return av;
+  return spd > cfg_.max_speed_m_s ? latch_fault(BreachReason::MaxSpeed, "speed exceeded limit") : SafetyVerdict{true, false, BreachReason::None, {}, {}, ""};
 }
 SafetyVerdict PositionGuard::filter_action(const Action4& raw, double now_s) {
   if (breached_) return latched();

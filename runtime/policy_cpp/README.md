@@ -5,16 +5,17 @@ It targets `amd64` containers beside PX4 Software In The Loop (SITL) and `arm64`
 
 ## Safety envelope
 
-`PositionGuard` pre-streams guarded `SET_ATTITUDE_TARGET` frames when PX4 hovers in Hold inside the fence so PX4 accepts Offboard entry, and latches faults once PX4 enters Offboard:
+One unified `PositionGuard` arms once PX4 hovers in Hold inside the fence and latches faults from pre-stream onward.
+Pre-streamed `SET_ATTITUDE_TARGET` frames carry slew continuity into Offboard while resetting 16-D prior actions on entry:
 
 - 3D box fence in world Forward Left Up (FLU) meters and vector stopping-path veto using `v^2 / (2 * a_max)`.
 - Tilt, speed, action-clip, scaling, and slew limits via `--min-xyz`, `--max-xyz`, `--max-tilt`, `--max-speed`, `--max-brake`, `--omega-max`, `--thrust-to-weight`, `--hover-thrust`, `--action-clip`, `--max-rate-slew`, and `--max-thrust-slew`.
-- Non-finite, zero-norm quaternion, cross-stream skew, and 50 ms watchdog checks cover inference latency. Fallback issues MAVLink `COMMAND_LONG` Hold while preserving Return To Launch (RTL), Land, and expired-heartbeat recovery.
+- Single-stream position and attitude checks, non-finite and zero-norm quaternion rejection, kernel receive timestamps, cross-stream skew, and 50 ms watchdog checks cover inference latency. Fallback issues MAVLink `COMMAND_LONG` Hold while preserving Return To Launch (RTL), Land, and expired-heartbeat recovery.
 
 ## Build and test
 
 ```bash
-cmake -S runtime/policy_cpp -B /tmp/build-policy-cpp && cmake --build /tmp/build-policy-cpp && ctest --test-dir /tmp/build-policy-cpp --output-on-failure
+cmake -S runtime/policy_cpp -B /tmp/build-policy-cpp && cmake --build /tmp/build-policy-cpp && (cd /tmp/build-policy-cpp && ctest --output-on-failure)
 ```
 
 Pass `-DONNXRUNTIME_ROOT=/path/to/onnxruntime` to also compile `nexus_policy_runner` and run ONNX Runtime C API tests.

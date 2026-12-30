@@ -22,7 +22,7 @@ COPY include ./include
 COPY src ./src
 COPY tests ./tests
 RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=/opt/onnxruntime \
-    && cmake --build /build -j"$(nproc)" && ctest --test-dir /build --output-on-failure
+    && cmake --build /build -j"$(nproc)" && (cd /build && ctest --output-on-failure)
 FROM debian:bookworm-slim AS runtime
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin nexus
 COPY --from=builder /opt/onnxruntime/lib/libonnxruntime.so.1.* /usr/local/lib/

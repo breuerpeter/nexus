@@ -37,6 +37,8 @@ class PositionGuard {
   const SafetyConfig& config() const noexcept { return cfg_; }
   SafetyVerdict latch_fault(BreachReason reason, std::string detail);
   SafetyVerdict check_watchdog(double now_s);
+  SafetyVerdict check_position(const Vec3& pos, const Vec3& vel);
+  SafetyVerdict check_attitude(const QuatXYZW& quat, const Vec3& ang_vel = {0, 0, 0});
   SafetyVerdict check_state(const StateEstimate& est, double now_s);
   SafetyVerdict filter_action(const Action4& raw_action, double now_s);
   SafetyVerdict evaluate(const StateEstimate& est, const Action4& raw_action, double now_s);

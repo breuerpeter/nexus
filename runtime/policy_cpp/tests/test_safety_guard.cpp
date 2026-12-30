@@ -57,6 +57,9 @@ void test_guard_envelope() {
   check(g2.evaluate(s, {0, 0, 0, 0}, 5.01).reason == BreachReason::MaxSpeed, "max speed");
   g2.reset(); s = hover(6.0); check(g2.evaluate(s, {std::numeric_limits<float>::quiet_NaN(), 0, 0, 0}, 6.01).reason == BreachReason::NonFinite, "NaN reject");
   g2.reset(); s = hover(7.0); s.quat_xyzw = {0, 0, 0, 0}; check(g2.evaluate(s, {0, 0, 0, 0}, 7.01).reason == BreachReason::InvalidAttitude, "zero quat");
+  g2.reset(); check(g2.evaluate(hover(1.0), {0, 0, 0, 0}, 1.0).safe && g2.evaluate(hover(1.1), {0, 0, 0, 0}, 1.1).reason == BreachReason::WatchdogTimeout, "100ms gap between fresh estimates");
+  g2.reset(); check(g2.check_attitude({0, 0, 0, 0}).reason == BreachReason::InvalidAttitude && g2.breached(), "single-stream zero quat");
+  g2.reset(); check(g2.check_position({55.0, 0.0, 2.5}, {0, 0, 0}).reason == BreachReason::Geofence && g2.breached(), "single-stream fence");
 }
 void test_mavlink2() {
   const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55}), hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_gcs_heartbeat(0);
@@ -75,7 +78,8 @@ void test_mavlink2() {
   const auto aqp = mavlink2::encode_frame(mavlink2::kMsgAttQ, mavlink2::kCrcAttQ, 0, 1, 1, aq, sizeof(aq));
   check(mavlink2::parse_frame(aqp.data(), aqp.size(), pm) == aqp.size() && pm.valid && pm.time_boot_ms == 5678 && near(pm.quat_flu_frd[0], 1.0) && near(pm.ang_vel_flu[1], -0.2) && near(pm.ang_vel_flu[2], 0.3), "ATTQ->FLU");
   mavlink2::StreamClock sc{}, sc2{}; check(sc.update(0xFFFFFFF0u, 10.0) && !sc.update(0xFFFFFFF0u, 10.02) && sc.update(0x00000010u, 10.032) && near(sc.last_dms_s, 0.032, 1e-6), "StreamClock dup+wrap");
-  for (uint32_t k = 1; k <= 100; ++k) { check(sc2.update(1000u + k * 33u, 10.0 + k * 0.040), "StreamClock sub-RTF no drift"); }
+  for (uint32_t k = 1; k <= 100; ++k) { check(sc2.update(10000u + k * 33u, 10.0 + k * 0.040), "StreamClock sub-RTF no drift"); }
+  check(!sc2.update(500u, 15.0, false) && sc2.update(500u, 15.0, true) && sc2.last_ms == 500u, "StreamClock reboot re-seed only when allowed");
   check(mavlink2::stream_skew_s(sc, sc2) > 0.05, "cross-stream skew detected");
 }
 #ifdef NEXUS_POLICY_WITH_ONNX
