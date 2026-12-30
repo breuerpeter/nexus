@@ -148,7 +148,7 @@ def authored_scene(out_path: str | Path):
             os.replace(stage_path, out)
 
 
-def add_box_collider(
+def add_box_slab(
     stage,
     path: str,
     size: tuple[float, float, float],
@@ -156,8 +156,9 @@ def add_box_collider(
     color: tuple[float, float, float],
     *,
     rot_y: float = 0.0,
+    collide: bool = True,
 ):
-    """Define a scaled ``UsdGeom.Cube`` collision slab at ``path`` and return its prim."""
+    """Define a scaled ``UsdGeom.Cube`` slab at ``path`` with optional ``UsdPhysics.CollisionAPI``."""
     from pxr import Gf, UsdGeom, UsdPhysics
 
     slab = UsdGeom.Cube.Define(stage, path)
@@ -168,5 +169,6 @@ def add_box_collider(
     if rot_y != 0.0:
         xf.AddRotateYOp().Set(float(rot_y))
     xf.AddScaleOp().Set(Gf.Vec3f(*size))
-    UsdPhysics.CollisionAPI.Apply(slab.GetPrim())
+    if collide:
+        UsdPhysics.CollisionAPI.Apply(slab.GetPrim())
     return slab.GetPrim()

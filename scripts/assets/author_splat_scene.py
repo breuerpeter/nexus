@@ -1,9 +1,10 @@
 """Author a deterministic 3D Gaussian Splatting (3DGS) scene as a Universal Scene Description (USD) asset.
 
-Generates a self-contained USD or ``.usdz`` scene holding a neutral ground collision slab, a
+Generates a self-contained USD or ``.usdz`` scene holding a neutral visual ground slab, a
 preview camera, Stage-5 sky and geodetic origin, and a ``UsdVol.ParticleField3DGaussianSplat``
 prim with seeded positions, unit-quaternion orientations, scales, opacities, degree-0 spherical
-harmonics radiance coefficients, and authored bounding extent.
+harmonics radiance coefficients, and authored bounding extent. Newton's built-in ``z = 0``
+ground plane supplies floor contact without a duplicate scene collider.
 
     uv run python scripts/assets/author_splat_scene.py --out /tmp/splat.usdz --seed 42
 """
@@ -16,19 +17,16 @@ import random
 from collections.abc import Sequence
 from pathlib import Path
 
-GROUND_SIZE = 20.0
-GROUND_THICKNESS = 0.2
+GROUND_SIZE, GROUND_THICKNESS = 20.0, 0.2
 
 
 def _check_center(center: Sequence[float]) -> tuple[float, float, float]:
-    if isinstance(center, (str, bytes)):
-        raise ValueError(f"center must have 3 finite coordinates, got {center!r}")
-    try:
-        vals = list(center)
-    except TypeError as exc:
-        raise ValueError(f"center must have 3 finite coordinates, got {center!r}") from exc
-    bad = any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals)
-    if len(vals) != 3 or bad:
+    vals = None if isinstance(center, (str, bytes)) else (list(center) if isinstance(center, Sequence) else None)
+    if (
+        vals is None
+        or len(vals) != 3
+        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals)
+    ):
         raise ValueError(f"center must have 3 finite coordinates, got {center!r}")
     return (float(vals[0]), float(vals[1]), float(vals[2]))
 
@@ -43,7 +41,7 @@ def author(
 ) -> str:
     """Author a deterministic 3DGS scene to ``out_path`` (``.usdz``, ``.usda``, or ``.usdc``)."""
     from pxr import Gf, UsdGeom, UsdVol, Vt
-    from scene_root import add_box_collider, authored_scene
+    from scene_root import add_box_slab, authored_scene
 
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
@@ -56,8 +54,8 @@ def author(
     rng = random.Random(seed)
 
     with authored_scene(out_path) as stage:
-        g_sz = (GROUND_SIZE, GROUND_SIZE, GROUND_THICKNESS)
-        add_box_collider(stage, "/World/Ground", g_sz, (0.0, 0.0, -0.5 * GROUND_THICKNESS), (0.25, 0.25, 0.25))
+        g_sz, g_pos = (GROUND_SIZE, GROUND_SIZE, GROUND_THICKNESS), (0.0, 0.0, -0.5 * GROUND_THICKNESS)
+        add_box_slab(stage, "/World/Ground", g_sz, g_pos, (0.25, 0.25, 0.25), collide=False)
         positions, orientations, scales, opacities, sh0 = [], [], [], [], []
         max_scale = 0.0
         for idx in range(count):
@@ -89,7 +87,6 @@ def author(
         lo = Gf.Vec3f(*(min(p[i] for p in positions) - pad for i in range(3)))
         hi = Gf.Vec3f(*(max(p[i] for p in positions) + pad for i in range(3)))
         splat.CreateExtentAttr(Vt.Vec3fArray([lo, hi]))
-
         cam = UsdGeom.Camera.Define(stage, "/World/PreviewCamera")
         cam.CreateFocalLengthAttr(24.0)
         cam_x = UsdGeom.Xformable(cam.GetPrim())

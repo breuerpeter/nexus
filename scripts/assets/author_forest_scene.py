@@ -1,10 +1,11 @@
 """Author a procedural thin-branch forest scene as a Universal Scene Description (USD) asset.
 
-Generates a deterministic, seeded forest scene with a flat ground collider, tree trunks, thin
+Generates a deterministic, seeded forest scene with a flat visual ground slab, tree trunks, thin
 canopy branches (2 to 8 cm radius capsules at varied pitches and azimuths), a clear takeoff zone
-around the world origin, and a navigable canopy corridor along ``+X``. Ground, trunk, and branch
-prims apply ``UsdPhysics.CollisionAPI`` so Newton contacts and ray-cast lidar sensors intersect
-the thin branches.
+around the world origin, and a navigable canopy corridor along ``+X``. Trunk and branch prims
+apply ``UsdPhysics.CollisionAPI`` so Newton contacts and ray-cast lidar sensors intersect the
+thin branches, while Newton's built-in ``z = 0`` ground plane provides floor contact without
+duplication.
 
     uv run python scripts/assets/author_forest_scene.py --out /tmp/forest.usdz --seed 42
 """
@@ -16,11 +17,8 @@ import math
 import random
 from pathlib import Path
 
-BRANCH_RADIUS_RANGE = (0.02, 0.08)
-TRUNK_RADIUS_RANGE = (0.14, 0.28)
-FOREST_RADIUS = 18.0
-GROUND_SIZE = 44.0
-GROUND_THICKNESS = 0.2
+BRANCH_RADIUS_RANGE, TRUNK_RADIUS_RANGE = (0.02, 0.08), (0.14, 0.28)
+FOREST_RADIUS, GROUND_SIZE, GROUND_THICKNESS = 18.0, 44.0, 0.2
 
 
 def _add_capsule(stage, path: str, radius: float, height: float, color, pos, orient=None) -> None:
@@ -59,7 +57,7 @@ def _segment_clears_zones(
     clearing_radius: float,
     corridor_half_width: float,
 ) -> bool:
-    """Return whether the capsule segment ``[start, end]`` clears the takeoff disk and ``+X`` corridor."""
+    """Return whether ``[start, end]`` clears the takeoff disk and ``+X`` corridor."""
     dx, dy = end[0] - start[0], end[1] - start[1]
     seg_sq = dx * dx + dy * dy
     t_near = 0.0 if seg_sq <= 1.0e-12 else max(0.0, min(1.0, -(start[0] * dx + start[1] * dy) / seg_sq))
@@ -67,18 +65,12 @@ def _segment_clears_zones(
         return False
     if corridor_half_width <= 0.0:
         return True
-    # Exact slab check against convex corridor {x > -radius, |y| < corridor_half_width + radius}.
-    limit = corridor_half_width + radius
-    t_lo, t_hi = 0.0, 1.0
+    limit, t_lo, t_hi = corridor_half_width + radius, 0.0, 1.0
     if abs(dy) <= 1.0e-12:
-        if abs(start[1]) >= limit:
-            return True
-    else:
-        ta, tb = (-limit - start[1]) / dy, (limit - start[1]) / dy
-        t_lo, t_hi = max(t_lo, min(ta, tb)), min(t_hi, max(ta, tb))
-    if t_lo > t_hi:
-        return True
-    return max(start[0] + t_lo * dx, start[0] + t_hi * dx) <= -radius
+        return abs(start[1]) >= limit or max(start[0], end[0]) <= -radius
+    ta, tb = (-limit - start[1]) / dy, (limit - start[1]) / dy
+    t_lo, t_hi = max(t_lo, min(ta, tb)), min(t_hi, max(ta, tb))
+    return t_lo > t_hi or max(start[0] + t_lo * dx, start[0] + t_hi * dx) <= -radius
 
 
 def _place_trees(rng: random.Random, trees: int, clearing_r: float, corridor_half: float) -> list[tuple[float, float]]:
@@ -86,8 +78,7 @@ def _place_trees(rng: random.Random, trees: int, clearing_r: float, corridor_hal
     if r_min >= FOREST_RADIUS:
         raise ValueError(f"clearing_radius={clearing_r:g} leaves no room inside forest radius {FOREST_RADIUS:g}")
     positions: list[tuple[float, float]] = []
-    near_target = min(trees, max(6, min(trees // 3, 12)))
-    near_hi = min(FOREST_RADIUS, r_min + 4.5)
+    near_target, near_hi = min(trees, max(6, min(trees // 3, 12))), min(FOREST_RADIUS, r_min + 4.5)
     for target, r_hi, budget in ((near_target, near_hi, near_target * 25), (trees, FOREST_RADIUS, trees * 60)):
         for _ in range(budget):
             if len(positions) >= target:
@@ -100,10 +91,7 @@ def _place_trees(rng: random.Random, trees: int, clearing_r: float, corridor_hal
                 continue
             positions.append((tx, ty))
     if len(positions) < trees:
-        raise ValueError(
-            f"only placed {len(positions)} of {trees} trees outside clearing_radius={clearing_r:g} "
-            f"and corridor_width={2.0 * corridor_half:g}"
-        )
+        raise ValueError(f"only placed {len(positions)} of {trees} trees outside clearing and corridor")
     return positions
 
 
@@ -118,7 +106,7 @@ def author(
 ) -> str:
     """Author a deterministic thin-branch forest scene to ``out_path`` (``.usdz``, ``.usda``, or ``.usdc``)."""
     from pxr import UsdGeom
-    from scene_root import add_box_collider, authored_scene
+    from scene_root import add_box_slab, authored_scene
 
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
@@ -133,8 +121,8 @@ def author(
     trunks = _place_trees(rng, trees, clearing_radius, corridor_half)
 
     with authored_scene(out_path) as stage:
-        g_sz = (GROUND_SIZE, GROUND_SIZE, GROUND_THICKNESS)
-        add_box_collider(stage, "/World/Ground", g_sz, (0.0, 0.0, -0.5 * GROUND_THICKNESS), (0.22, 0.28, 0.18))
+        g_sz, g_pos = (GROUND_SIZE, GROUND_SIZE, GROUND_THICKNESS), (0.0, 0.0, -0.5 * GROUND_THICKNESS)
+        add_box_slab(stage, "/World/Ground", g_sz, g_pos, (0.22, 0.28, 0.18), collide=False)
         UsdGeom.Xform.Define(stage, "/World/Trees")
         for i, (tx, ty) in enumerate(trunks):
             t_path = f"/World/Trees/tree_{i:02d}"
@@ -154,11 +142,12 @@ def author(
                     if _segment_clears_zones(s, e, br_r, clearing_radius, corridor_half):
                         chosen = (d, s, e)
                         break
-                if chosen is None:
-                    continue
-                d, s, e = chosen
-                mid = tuple(0.5 * (s[k] + e[k]) for k in range(3))
-                _add_capsule(stage, f"{t_path}/branch_{j:02d}", br_r, br_len, (0.18, 0.34, 0.14), mid, _quat_from_z(d))
+                if chosen is not None:
+                    d, s, e = chosen
+                    mid = tuple(0.5 * (s[k] + e[k]) for k in range(3))
+                    _add_capsule(
+                        stage, f"{t_path}/branch_{j:02d}", br_r, br_len, (0.18, 0.34, 0.14), mid, _quat_from_z(d)
+                    )
     return str(out_path)
 
 
