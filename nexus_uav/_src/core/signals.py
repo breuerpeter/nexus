@@ -499,7 +499,9 @@ def _take_all(bound: Bound, signal: Signal, writes: dict, named: list, defaulted
         _check(writer, output, bound, signal, element)
         if signal.item_default is not None and id(output) not in defaulted:
             defaulted.add(id(output))
-            _seed_default(output, signal.item_default)
+            view = Signal(signal.name, element, shape=signal.shape)
+            view.buffer = output.buffer
+            _seed_default(view, signal.item_default)
     signal.buffer = [output.buffer for _, output in written]
     signal.writers = tuple(_owner(writer) for writer, _ in written)
 

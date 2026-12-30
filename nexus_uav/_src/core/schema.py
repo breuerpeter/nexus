@@ -146,27 +146,20 @@ class RangeSample:
 
 @wp.struct
 class EscSample:
-    """Telemetry sample for one Electronic Speed Controller (ESC).
+    """Telemetry sample for one Electronic Speed Controller (ESC) on ``esc`` or ``esc0``..``esc7`` (shape ``(1,)``).
 
-    The signal ``esc`` (or indexed ``esc0``..``esc7``) carries it, of shape ``(1,)`` per ESC.
+    Fields: sim ``time`` [s], motor ``rpm`` (signed), ``voltage`` [V], ``current`` [A], ``temperature`` [degC]
+    (``NaN`` when unavailable or offline), ``online`` (non-zero = online), ``failure_flags``, and ``error_count``.
     """
 
     time: wp.float64
-    """The sim time of the sample, seconds."""
     rpm: wp.float32
-    """Reported motor speed in revolutions per minute (negative for reverse rotation)."""
     voltage: wp.float32
-    """Measured ESC supply voltage, volts."""
     current: wp.float32
-    """Measured ESC current draw, amperes."""
     temperature: wp.float32
-    """Measured ESC temperature, degrees Celsius; ``NaN`` when unavailable or offline."""
     online: wp.int32
-    """Whether the ESC is online: non-zero is online, 0 is offline."""
     failure_flags: wp.int32
-    """Bitmask of MAVLink ``ESC_FAILURE_FLAGS`` fault bits (0 is healthy)."""
     error_count: wp.int32
-    """Cumulative error count reported by the ESC since boot."""
 
 
 @cache

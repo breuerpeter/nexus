@@ -17,20 +17,17 @@ from tests.vehicle.controllers.px4.test_px4_avionics import _Producer, _run_wire
 pytestmark = [pytest.mark.usefixtures("warp_cpu"), pytest.mark.xdist_group("px4_ports")]
 _INFO_S, _STAT_S = struct.Struct("<Q4IH4H4hBBBB"), struct.Struct("<Q4i4f4fB")
 _MAV_SPEC = {
-    290: (
-        "ESC_INFO",
-        "uint64_t time_usec;uint32_t error_count:4;uint16_t counter;uint16_t failure_flags:4;int16_t temperature:4;uint8_t index;uint8_t count;uint8_t connection_type;uint8_t info",
-    ),
-    291: ("ESC_STATUS", "uint64_t time_usec;int32_t rpm:4;float voltage:4;float current:4;uint8_t index"),
+    290: "ESC_INFO ;uint64_t time_usec;uint32_t error_count:4;uint16_t counter;uint16_t failure_flags:4;int16_t temperature:4;uint8_t index;uint8_t count;uint8_t connection_type;uint8_t info",
+    291: "ESC_STATUS ;uint64_t time_usec;int32_t rpm:4;float voltage:4;float current:4;uint8_t index",
 }
 
 
 def _spec_crc_extra(msgid: int) -> int:
-    name, spec = _MAV_SPEC[msgid]
-    c = ctrl.mavutil.mavlink.x25crc(f"{name} ".encode())
-    for item in spec.split(";"):
-        head, _, arr = item.partition(":")
-        c.accumulate(f"{head} ".encode() + (bytes([int(arr)]) if arr else b""))
+    head, *fields = _MAV_SPEC[msgid].split(";")
+    c = ctrl.mavutil.mavlink.x25crc(head.encode())
+    for item in fields:
+        f, _, arr = item.partition(":")
+        c.accumulate(f"{f} ".encode() + (bytes([int(arr)]) if arr else b""))
     return (c.crc & 0xFF) ^ (c.crc >> 8)
 
 
@@ -110,20 +107,15 @@ def test_esc_failures_wiring_checks_and_obstacle_round4_polish() -> None:
     _wire_ctrl(c, bad_e)
     c.mav = c.proto = ns
     base = ([0] * 8, [0, 5000, 24, 5, 30, 1, 0, 0])
-    checks = [(col, math.nan, on, pat) for on in (1, 0) for col, pat in ((1, "rpm"), (2, "voltage"), (3, "current"))]
-    for col, val, on, pat in (
-        *checks,
-        (2, math.inf, 1, "voltage"),
-        (4, math.inf, 1, "temperature"),
-        (0, math.inf, 1, "time"),
-    ):
+    checks = [(c_i, math.nan, on, p) for on in (1, 0) for c_i, p in ((1, "rpm"), (2, "voltage"), (3, "current"))]
+    checks += [(2, math.inf, 1, "voltage"), (4, math.inf, 1, "temperature"), (0, math.inf, 1, "time")]
+    for col, val, on, pat in checks:
         row = list(base[on])
         row[col] = val
         bad_e.out.write([tuple(row)])
         with pytest.raises(RunError, match=rf"esc\.{pat}"):
             c.exchange(t0, timeout=0.1)
     assert not (sent or c._esc_sent or c._esc_pending or c._esc_counter)
-
     # Start-pass all-zero time=0.0 offline sample survives connect(); unwritten slot sends nothing.
     zp, up, cz = _ep("esc", [], "z0"), _ep("esc", [], "u0"), ctrl.Px4MavlinkController(ip="127.0.0.1")
     cz.port = 0
@@ -136,21 +128,20 @@ def test_esc_failures_wiring_checks_and_obstacle_round4_polish() -> None:
     cz.mav = cz.proto = types.SimpleNamespace(
         hil_sensor_send=lambda *a: None, send=lambda m: raw_z.extend(m.pack(mv)), recv_match=lambda **kw: armed
     )
-    cz.exchange(t0, timeout=0.1)
-    cz.exchange(t0, timeout=0.1)
+    for _ in range(2):
+        cz.exchange(t0, timeout=0.1)
     zf = _decode_esc(bytes(raw_z))
     assert len(zf) == 2 and (zf[0][2], zf[0][4], zf[0][8], zf[1][2]) == (2, 0, [32767] * 4, [0] * 4)
-    wire_bad = (
+    w_bad = [
         ([_ep("esc", [], "a"), _ep("esc0", [], "b")], "not both"),
         ([_ep("esc", [], f"e{k}") for k in range(9)], "at most 8"),
-    )
-    for prods, pat in wire_bad:
+    ]
+    for prods, pat in w_bad:
         cx = ctrl.Px4MavlinkController()
         _wire_ctrl(cx, *prods)
         cx.mav = cx.proto = ns
         with pytest.raises(RunError, match=pat):
             cx.exchange(t0, timeout=0.1)
-
     proj, ts, az0 = sc.lidar_scan_to_obstacle_distance, np.zeros(1, np.int64), np.array([0.0], np.float32)
     zkw = {"min_distance_m": 0.3, "max_distance_m": 40.0, "z_min_m": -0.1, "z_max_m": 0.1}
     for rng, el, kw, want in (

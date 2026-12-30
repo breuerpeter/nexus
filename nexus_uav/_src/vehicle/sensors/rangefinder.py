@@ -18,7 +18,6 @@ import warp as wp
 from newton import GeoType, ShapeFlags
 from scipy.spatial.transform import Rotation
 
-from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import RangeSample
 from nexus_uav._src.core.signals import Signal, as_env_ids
@@ -27,11 +26,7 @@ from . import rate as due_rule
 from ._warp_bvh import invalidate_model_bvh, match_parent_bodies, sync_model_bvh
 from .sensors import site_index
 
-_SELF_STEP_EPS, _PLANE_TOL = 1.0e-4, 1.0e-6
-
-
-def _f32_tol(v: float) -> float:
-    return max(1.0e-6, 4.0 * float(np.spacing(np.float32(max(v, 1.0e-3)))))
+_SELF_STEP_EPS, _PLANE_TOL = 1.0e-5, 1.0e-6
 
 
 def _check_vec(value: Any, n: int, name: str, where: str, *, norm: bool = False) -> tuple[float, ...]:
@@ -111,15 +106,14 @@ class RangefinderSensor(Component):
         rays = np.array([[[[(0.0, 0.0, 0.0), self.bore_axis]]]], dtype=np.float32)
         self._rays, self._xform_wp = wp.array(rays, wp.vec3f, device=dev), wp.zeros(1, wp.transformf, device=dev)
         self._world_wp = wp.array([self._world], dtype=wp.int32, device=dev)
-        self._lo_bound = min(self.min_range, float(np.float32(self.min_range))) - _f32_tol(self.min_range)
-        self._hi_bound = max(self.max_range, float(np.float32(self.max_range))) + _f32_tol(self.max_range)
+        self._lo_f32, self._hi_f32 = np.float32(self.min_range), np.float32(self.max_range)
+        self._render_max = max(self.max_range, float(self._hi_f32)) + max(1e-6, 4.0 * float(np.spacing(self._hi_f32)))
         clr = SensorCamera.ClearData(clear_depth=-1.0)
         self._renderer = r = SensorCamera(model, load_textures=False, backend="warp", default_clear_data=clr)
         order = r.default_render_config.render_order
-        self._render_config = SensorCamera.RenderConfig(max_distance=self._hi_bound, render_order=order)
+        self._render_config = SensorCamera.RenderConfig(max_distance=self._render_max, render_order=order)
         self._depth, self._shape_idx = r.allocate_image_depth(1, 1, 1), r.allocate_image_shape_index(1, 1, 1)
         self._start_ns, self._taken, self._rng = None, 0, np.random.default_rng(self.seed)
-        logger.info(f"RangefinderSensor: {self.path} [{self.min_range:g}, {self.max_range:g}] m @{self.rate:g}Hz")
 
     def _collect_planes(self, model: Any, sc: int):
         if sc <= 0:
@@ -129,17 +123,19 @@ class RangefinderSensor(Component):
         sw = model.shape_world.numpy() if getattr(model, "shape_world", None) is not None else None
         out = []
         for i in range(sc):
-            if (sf[i] & ShapeFlags.SITE) or int(st[i]) != int(GeoType.PLANE) or int(self._shape_body[i]) == self.body:
+            sb = int(self._shape_body[i])
+            if (sf[i] & ShapeFlags.SITE) or int(st[i]) != int(GeoType.PLANE) or sb == self.body:
                 continue
             if sw is not None and 0 <= int(sw[i]) != self._world:
                 continue
             xf, ext = sx[i], (float(ss[i][0]) * 0.5, float(ss[i][1]) * 0.5)
-            p, r = np.asarray(xf[:3], np.float64), Rotation.from_quat(xf[3:7]).as_matrix()
-            out.append((int(self._shape_body[i]), p, r, ext))
+            out.append((sb, np.asarray(xf[:3], np.float64), Rotation.from_quat(xf[3:7]).as_matrix(), ext))
         return out
 
     def _resolve_mount(self, model: Any, stage: Any, offset: Any, quat: Any):
         mt, mq, body_idx = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), None
+        par = (self.path.rsplit("/", 1)[0] if "/" in self.path else "") or ("/" if self.path.startswith("/") else "")
+        exact = [i for i, b in enumerate(model.body_label) if str(b) == par]
         if stage is not None:
             if not (prim := stage.GetPrimAtPath(self.path)):
                 raise ValueError(f"{self.path}: prim not found on stage")
@@ -152,17 +148,17 @@ class RangefinderSensor(Component):
         elif getattr(model, "shape_label", None) is not None:
             try:
                 idx = site_index(model, self.path)
-                xf = model.shape_transform.numpy()[idx]
-                mt, mq = tuple(float(v) for v in xf[:3]), _check_vec(xf[3:7], 4, "quat", self.path, norm=True)
-                body_idx = int(model.shape_body.numpy()[idx])
+                sb = int(model.shape_body.numpy()[idx])
+                if str(model.shape_label[idx]) == self.path or len(exact) != 1 or sb == exact[0]:
+                    xf = model.shape_transform.numpy()[idx]
+                    mt, mq = tuple(float(v) for v in xf[:3]), _check_vec(xf[3:7], 4, "quat", self.path, norm=True)
+                    body_idx = sb
             except ValueError:
                 pass
         mt = _check_vec(offset, 3, "offset", self.path) if offset is not None else mt
         mq = _check_vec(quat, 4, "quat", self.path, norm=True) if quat is not None else mq
         if body_idx is None:
-            par = self.path.rsplit("/", 1)[0] if "/" in self.path else ""
-            exact = [i for i, b in enumerate(model.body_label) if str(b) == (par or self.path[:1])]
-            if len(exact) != 1 or not (par or self.path.startswith("/")):
+            if len(exact) != 1:
                 bodies, worlds = match_parent_bodies(model, self.path)
                 return mt, mq, int(bodies[0]), int(worlds[0])
             body_idx = exact[0]
@@ -178,16 +174,20 @@ class RangefinderSensor(Component):
         best = math.inf
         if len(self._shape_body):
             sync_model_bvh(self.model, state, backend="warp", time_ns=time_ns)
-            cur, t_acc = orig, 0.0
+            cur, t_acc, last_sid, stuck_scale = orig, 0.0, -1, 1.0
+            axes = [a for a in range(3) if abs(float(direction[a])) >= 0.5]
             rkw = {"depth_image": self._depth, "shape_index_image": self._shape_idx, "world_indices": self._world_wp}
-            while t_acc <= self._hi_bound:
+            while t_acc <= self._render_max:
                 self._renderer.update(state, self._xform_wp, self._rays, render_config=self._render_config, **rkw)
                 d, sid = float(self._depth.numpy()[0, 0, 0]), int(self._shape_idx.numpy()[0, 0, 0])
                 if d < 0.0:
                     break
                 if 0 <= sid < len(self._shape_body) and int(self._shape_body[sid]) == self.body:
-                    eps = max(_SELF_STEP_EPS, _f32_tol(max(1.0, float(np.max(np.abs(cur))))))
-                    nxt = np.asarray(cur + (d + eps) * direction, dtype=np.float32)
+                    hit = cur + d * direction
+                    ax = min(axes, key=lambda a: abs(float(hit[a])))
+                    eps = max(_SELF_STEP_EPS, 2.0 * float(np.spacing(np.float32(hit[ax]))) / abs(float(direction[ax])))
+                    stuck_scale, last_sid = (stuck_scale * 2.0 if sid == last_sid and d <= eps else 1.0), sid
+                    nxt = np.asarray(hit + (eps * stuck_scale) * direction, dtype=np.float32)
                     cur, t_acc = nxt.astype(np.float64), float(np.dot(nxt.astype(np.float64) - orig, direction))
                     self._xform_wp.assign(np.array([[*nxt, *xf[3:7]]], dtype=np.float32))
                     continue
@@ -204,8 +204,10 @@ class RangefinderSensor(Component):
                 ok_w = hw <= 0 or abs(float(ol[0] + tp * dl[0])) <= hw
                 if ok_w and (hl <= 0 or abs(float(ol[1] + tp * dl[1])) <= hl):
                     best = tp
-        if best > self._hi_bound or best < self._lo_bound:
-            return self.max_range + 1.0 if best > self._hi_bound else 0.0
+        if best > self._render_max or np.float32(best) > self._hi_f32:
+            return self.max_range + 1.0
+        if np.float32(best) < self._lo_f32:
+            return 0.0
         if apply_noise and self.noise > 0.0:
             best += float(self._rng.normal(0.0, self.noise))
         return float(np.clip(best, self.min_range, self.max_range))
@@ -222,8 +224,7 @@ class RangefinderSensor(Component):
         now_ns = int(t.time_ns)
         if not due_rule.is_due(0 if self._start_ns is None else now_ns - self._start_ns, self._taken, self.rate):
             return
-        self._start_ns = now_ns if self._start_ns is None else self._start_ns
-        self._taken += 1
+        self._start_ns, self._taken = (now_ns if self._start_ns is None else self._start_ns), self._taken + 1
         if self.out.buffer is not None:
             d = self._trace(state, time_ns=now_ns)
             self.out.write([(float(t.sim_time), d, self.min_range, self.max_range, self.orientation)])
