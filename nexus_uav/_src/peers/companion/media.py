@@ -1,23 +1,48 @@
-"""Pure-Python media and telemetry helpers for the companion peer: clock overlay, still capture, and ``.tlog`` files.
+"""Media and telemetry helpers for the companion peer: clock overlay, still capture, and ``.tlog`` files.
 
-All helpers rely only on the Python standard library and NumPy so camera timestamp overlays, Portable Network
-Graphics (PNG) still captures, and MAVLink telemetry logs work identically across minimal host ``ffmpeg`` builds
-without extra image libraries.
+Clock overlays, Portable Network Graphics (PNG) still captures, and unfiltered MAVLink telemetry logs rely
+only on the Python standard library and NumPy so they work across minimal host ``ffmpeg`` builds without
+extra image libraries. :func:`decode_mavlink_frame_at` and :class:`TlogWriter` with ``exclude_sysids``
+verify frame checksums using ``pymavlink`` from the ``companion`` extra.
 """
 
 from __future__ import annotations
 
+import contextlib
+import gzip
 import os
 import struct
+import threading
 import time
 import zlib
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import numpy as np
 
 from nexus_uav._src.core import logger
+from nexus_uav._src.core.errors import MissingExtraError
+
+MAVLINK_V1_STX = 0xFE
+MAVLINK_V2_STX = 0xFD
+_MAVLINK_V2_IFLAG_SIGNED = 0x01
+_MAVLINK_DIALECT: Any = None
+
+
+def _mavlink_dialect() -> Any:
+    global _MAVLINK_DIALECT
+    if _MAVLINK_DIALECT is None:
+        try:
+            from pymavlink.dialects.v20 import common as mavlink
+        except ImportError as exc:
+            raise MissingExtraError(
+                "Companion peer requires the companion extra; install nexus-uav[companion]"
+            ) from exc
+        _MAVLINK_DIALECT = mavlink
+    return _MAVLINK_DIALECT
+
 
 # 5x7 monochrome bitmap glyphs for Coordinated Universal Time (UTC) timestamps with millisecond precision.
 _FONT_5X7: dict[str, tuple[int, ...]] = {
@@ -98,37 +123,107 @@ def write_png(path: Path, pixels: np.ndarray) -> None:
         raise
 
 
-class TlogWriter:
-    """Append-only writer for QGroundControl ``.tlog`` MAVLink telemetry recordings."""
+def parse_mavlink_frame_at(buf: bytes | bytearray | memoryview, offset: int = 0) -> tuple[int, int, int] | None:
+    """Return ``(frame_len, src_sys, msg_id)`` for one complete MAVLink v1 or v2 frame at ``offset``, or ``None``."""
+    rem = len(buf) - offset
+    if rem >= 8 and buf[offset] == MAVLINK_V1_STX:
+        flen = 8 + buf[offset + 1]
+        return (flen, buf[offset + 3], buf[offset + 5]) if rem >= flen else None
+    if rem >= 12 and buf[offset] == MAVLINK_V2_STX:
+        if buf[offset + 2] & ~_MAVLINK_V2_IFLAG_SIGNED:
+            return None
+        flen = 12 + buf[offset + 1] + (13 if buf[offset + 2] & _MAVLINK_V2_IFLAG_SIGNED else 0)
+        return (flen, buf[offset + 5], buf[offset + 7] | (buf[offset + 8] << 8) | (buf[offset + 9] << 16)) if rem >= flen else None  # fmt: skip
+    return None
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+
+def decode_mavlink_frame_at(buf: bytes | bytearray | memoryview, offset: int = 0) -> tuple[int, int, int] | None:
+    """Return ``(frame_len, src_sys, msg_id)`` for one checksum-verified MAVLink v1 or v2 frame, or ``None``."""
+    parsed = parse_mavlink_frame_at(buf, offset)
+    if parsed is None:
+        return None
+    flen, src_sys, msg_id = parsed
+    mavlink = _mavlink_dialect()
+    try:
+        msg = mavlink.MAVLink(None).decode(bytearray(buf[offset : offset + flen]))
+    except Exception:
+        return None
+    if msg.get_type() == "BAD_DATA" or msg.get_msgId() == mavlink.MAVLINK_MSG_ID_UNKNOWN:
+        return None
+    return flen, src_sys, msg_id
+
+
+class TlogWriter:
+    """Append-only writer for QGroundControl ``.tlog`` and gzip-compressed ``.tlog.gz`` MAVLink recordings."""
+
+    def __init__(self, path: Path, *, compress: bool = False, exclude_sysids: Iterable[int] = frozenset()) -> None:
+        if not isinstance(compress, bool):
+            raise ValueError(f"compress must be a bool, got {compress!r}")
+        excluded = tuple(exclude_sysids)
+        for sid in excluded:
+            if isinstance(sid, bool) or not isinstance(sid, int) or not 0 <= sid <= 255:
+                raise ValueError(f"exclude_sysids entries must be in 0..255, got {sid!r}")
+        self.path, self.compress, self.exclude_sysids = path, compress, frozenset(excluded)
+        if self.exclude_sysids:
+            _mavlink_dialect()
+        self._lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._file: BinaryIO | None = open(path, "wb")
+        self._file: BinaryIO | gzip.GzipFile | None = gzip.open(path, "wb") if compress else open(path, "wb")
+
+    def _filtered_frames(self, packet: bytes) -> list[bytes]:
+        offset, total, kept = 0, len(packet), []
+        if not self.exclude_sysids:
+            while offset < total:
+                if (parsed := parse_mavlink_frame_at(packet, offset)) is None:
+                    kept.append(packet[offset:])
+                    break
+                kept.append(packet[offset : offset + parsed[0]])
+                offset += parsed[0]
+            return kept
+        while offset < total:
+            if (parsed := decode_mavlink_frame_at(packet, offset)) is None:
+                offset += 1
+                continue
+            if parsed[1] not in self.exclude_sysids:
+                kept.append(packet[offset : offset + parsed[0]])
+            offset += parsed[0]
+        return kept
 
     def write(self, packet: bytes, *, timestamp_us: int | None = None) -> None:
-        """Append one complete MAVLink packet prefixed with its big-endian 64-bit microsecond Unix timestamp."""
-        if self._file is None or not packet:
+        """Append MAVLink frames with a 64-bit microsecond Unix timestamp; ``exclude_sysids`` validates ``common`` dialect checksums and drops excluded, unknown, or invalid bytes."""
+        if not packet or not (frames := self._filtered_frames(packet)):
             return
-        stamp = int(time.time() * 1e6) if timestamp_us is None else timestamp_us
-        try:
-            self._file.write(struct.pack(">Q", stamp) + packet)
-        except OSError as exc:
-            logger.warning(f"companion: telemetry log write failed ({exc}); disabling {self.path}")
-            fh, self._file = self._file, None
+        header = struct.pack(">Q", int(time.time() * 1e6) if timestamp_us is None else timestamp_us)
+        payload = b"".join(header + frame for frame in frames)
+        with self._lock:
+            if self._file is None:
+                return
             try:
-                fh.close()
-            except OSError:
-                pass
+                self._file.write(payload)
+            except OSError as exc:
+                logger.warning(f"companion: telemetry log write failed ({exc}); disabling {self.path}")
+                fh, self._file = self._file, None
+                with contextlib.suppress(OSError):
+                    fh.close()
 
     def close(self) -> None:
-        """Flush and close the recording file. Idempotent."""
-        if self._file is not None:
+        """Flush and close the recording file synchronously. Idempotent."""
+        with self._lock:
             fh, self._file = self._file, None
-            try:
-                fh.flush()
-            finally:
-                fh.close()
+            if fh is not None:
+                try:
+                    fh.flush()
+                finally:
+                    fh.close()
+
+    def __enter__(self) -> TlogWriter:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
-__all__ = ["TlogWriter", "burn_clock", "format_utc_timestamp", "write_png"]
+__all__ = [
+    "MAVLINK_V1_STX", "MAVLINK_V2_STX", "TlogWriter", "burn_clock",
+    "decode_mavlink_frame_at", "format_utc_timestamp", "parse_mavlink_frame_at", "write_png",
+]  # fmt: skip

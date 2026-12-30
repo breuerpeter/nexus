@@ -5,10 +5,12 @@
 Protocol (UDP) port 14550 on the host. :mod:`.camera` runs ``mediamtx`` and ``ffmpeg`` to expose wired cameras as
 Real Time Streaming Protocol (RTSP) streams and advertise them on the MAVLink camera protocol. :mod:`.http_server`
 serves MAVLink Camera Definition Extensible Markup Language (XML) files, companion metadata, and captured still
-images over Hypertext Transfer Protocol (HTTP). :mod:`.media` holds pure-Python clock overlays, Portable Network
-Graphics (PNG) capture writing, and ``.tlog`` telemetry recording. :mod:`.fake` ships :class:`CompanionFake`, the
-in-process stand-in for tests without external binaries. Each served port counts upward from the run's instance
-using the base ports below.
+images over Hypertext Transfer Protocol (HTTP) alongside optional custom read-only routes. :mod:`.media` holds
+pure-Python clock overlays, Portable Network Graphics (PNG) capture writing, MAVLink v1 and v2 frame parsing,
+and plain or gzip-compressed ``.tlog`` telemetry recording. :mod:`.remote_id` provides
+:class:`~nexus_uav._src.peers.companion.remote_id.RemoteIdResponder` for MAVLink Open Drone ID heartbeats and
+operator-system intake. :mod:`.fake` ships :class:`CompanionFake`, the in-process stand-in for tests without
+external binaries. Each served port counts upward from the run's instance using the base ports below.
 """
 
 from __future__ import annotations

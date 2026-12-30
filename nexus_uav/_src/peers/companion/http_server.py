@@ -21,12 +21,14 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from nexus_uav._src.core import logger
 
 PARAM_TYPE_UINT8, PARAM_TYPE_REAL32, PARAM_VALUE_BYTES = 1, 9, 128
 MAX_MODEL_NAME_BYTES = 32
@@ -36,6 +38,46 @@ _SAFE_CAPTURE_NAME = re.compile(r"^[A-Za-z0-9_~:-][A-Za-z0-9_.~:-]*\.png$")
 _CAMERA_DEF_PATH = re.compile(r"^/cameras/([0-9]+)/definition\.xml$")
 _PLAIN, _XML, _JSON = "text/plain; charset=utf-8", "application/xml; charset=utf-8", "application/json"
 _IPV6_UNSUPPORTED = {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENOPROTOOPT}
+_RESERVED_ROUTES = frozenset({"/camera_definition.xml", "/captures", "/info"})
+_NO_BODY_STATUSES = frozenset({204, 205, 304})
+_EXTRA_ROUTE_PATH = re.compile(r"^/(?:[A-Za-z0-9._~:@!$&'()*+,;=-]+(?:/[A-Za-z0-9._~:@!$&'()*+,;=-]+)*)?$")
+_TCHAR = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]"
+_MEDIA_PARAM = (
+    rf'[ \t]*;[ \t]*(?:{_TCHAR}+=(?:{_TCHAR}+|"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"))?'
+)
+_MEDIA_TYPE = re.compile(rf"^{_TCHAR}+/{_TCHAR}+(?:{_MEDIA_PARAM})*$")
+_RouteHandler = Callable[[], tuple[int, str, bytes]]
+
+
+def _validate_extra_routes(
+    extra_routes: Mapping[str, _RouteHandler | dict[str, Any]] | None,
+) -> dict[str, bytes | _RouteHandler]:
+    """Check and normalize custom read-only GET routes for :class:`CameraHttpServer`."""
+    if extra_routes is None:
+        return {}
+    if not isinstance(extra_routes, Mapping):
+        raise ValueError("extra_routes must be a mapping or None")
+    routes: dict[str, bytes | _RouteHandler] = {}
+    for path, handler in extra_routes.items():
+        if (
+            not isinstance(path, str)
+            or _EXTRA_ROUTE_PATH.fullmatch(path) is None
+            or any(seg in (".", "..") for seg in path.split("/"))
+            or _has_unsafe_path_tokens(path)
+        ):
+            raise ValueError(f"invalid extra route path: {path!r}")
+        if path in _RESERVED_ROUTES or path.startswith("/captures/") or _CAMERA_DEF_PATH.fullmatch(path) is not None:
+            raise ValueError(f"extra route {path!r} collides with a built-in route")
+        if isinstance(handler, dict):
+            try:
+                routes[path] = json.dumps(handler, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"extra route {path!r} dict is not JSON-serializable") from exc
+        elif callable(handler):
+            routes[path] = handler
+        else:
+            raise ValueError(f"extra route {path!r} handler must be a dict or callable")
+    return routes
 
 
 @dataclass(frozen=True)
@@ -246,6 +288,9 @@ class CameraHttpServer:
         camera_info: Optional callable turning a camera entry into a JavaScript Object Notation (JSON)
             dictionary for ``GET /info``.
         dual_stack: When true and ``host == "0.0.0.0"``, bind dual-stack ``"::"`` (IPv4 and IPv6) when supported.
+        extra_routes: Optional mapping of custom ``GET`` paths (starting with ``"/"``) to static JSON dictionaries
+            or zero-argument callables returning ``(status, content_type, body)``. Paths colliding with built-in
+            routes raise ``ValueError``.
     """
 
     def __init__(
@@ -257,7 +302,9 @@ class CameraHttpServer:
         captures_dir: Path | None = None,
         camera_info: Callable[[Any, str | None], dict[str, Any]] | None = None,
         dual_stack: bool = False,
+        extra_routes: Mapping[str, _RouteHandler | dict[str, Any]] | None = None,
     ) -> None:
+        self._extra_routes = _validate_extra_routes(extra_routes)
         self._cameras, self._captures_dir, self._camera_info = cameras, captures_dir, camera_info
         owner = self
 
@@ -276,11 +323,14 @@ class CameraHttpServer:
                 with contextlib.suppress(OSError):
                     self.request.settimeout(owner._server.write_timeout)
                 try:
-                    self.send_response(int(status))
+                    code = int(status)
+                    self.send_response(code)
                     self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
+                    if code not in _NO_BODY_STATUSES:
+                        self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    if code not in _NO_BODY_STATUSES and body:
+                        self.wfile.write(body)
                 finally:
                     with contextlib.suppress(OSError):
                         self.request.settimeout(owner._server.request_timeout)
@@ -304,7 +354,7 @@ class CameraHttpServer:
                     raise
         return _CompanionHTTPServer((host, port), handler_cls, family=socket.AF_INET)
 
-    def _dispatch(self, target: str, *, local_host: str | None = None) -> tuple[HTTPStatus, str, bytes]:
+    def _dispatch(self, target: str, *, local_host: str | None = None) -> tuple[int | HTTPStatus, str, bytes]:
         try:
             raw_path = urllib.parse.urlsplit(target).path
         except ValueError:
@@ -330,6 +380,25 @@ class CameraHttpServer:
             ]
             body = {"cameras": entries, "endpoints": {"definition": "/camera_definition.xml", "captures": "/captures", "info": "/info"}}  # fmt: skip
             return HTTPStatus.OK, _JSON, json.dumps(body).encode("utf-8")
+        if (extra := self._extra_routes.get(raw_path)) is not None:
+            if isinstance(extra, bytes):
+                return HTTPStatus.OK, _JSON, extra
+            try:
+                status, ctype, payload = extra()
+                if isinstance(status, bool) or not isinstance(status, int) or not 200 <= status <= 599:
+                    raise ValueError(f"invalid status {status!r}")
+                if not isinstance(ctype, str) or _MEDIA_TYPE.fullmatch(ctype) is None:
+                    raise ValueError(f"invalid media type {ctype!r}")
+                ctype.encode("latin-1")
+                if not isinstance(payload, (bytes, bytearray, memoryview)):
+                    raise TypeError("body must be bytes")
+                body = bytes(payload)
+                if status in _NO_BODY_STATUSES and body:
+                    raise ValueError(f"status {status} forbids a response body")
+                return status, ctype, body
+            except Exception:
+                logger.warning("companion: extra HTTP route %r raised an error", raw_path, exc_info=True)
+                return HTTPStatus.INTERNAL_SERVER_ERROR, _PLAIN, b"internal server error"
         return HTTPStatus.NOT_FOUND, _PLAIN, b"not found"
 
     def _list_captures(self) -> list[str]:
