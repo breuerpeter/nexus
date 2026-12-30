@@ -106,6 +106,12 @@ TRAIL_COLOR = (40, 160, 255)
 BODY_ENTITY = f"{ROOT}/vehicle/body"
 BODY_FRAME = f"tf#/{BODY_ENTITY}"  # Rerun's name for the transform frame of BODY_ENTITY
 SENSORS_ENTITY = f"{ROOT}/vehicle/sensors"  # a sensor's rows sit at <SENSORS_ENTITY>/<name>
+# Lossless steady-state on-disk budget per simulated second for RerunRecordingSink at 250 Hz with
+# default 4096-row Recorder staging drains on a quadrotor carrying ~60 analytic/scalar series (zero
+# dropped rows), rigid airframe shapes, spinning rotors, and trajectory; excludes one-time static
+# meshes, live camera/lidar log_frame feeds, and post-close peer ULog appends. Enforced by
+# regression tests in tests/logging/test_rerun_logger.py.
+RECORDING_BYTES_PER_SECOND_BOUND = 480_000
 # Debug coordinate-axis triads: the base body, index 0, gets a longer triad so it stands out; the other
 # bodies, the actuator links, get a shorter one. Shaft radius is the rerun default, the same for every body.
 DEBUG_BASE_AXIS_LENGTH = 0.3  # m: base-body triad length
@@ -421,6 +427,12 @@ def _quat_conj(q: np.ndarray) -> np.ndarray:
     return q * np.array([-1.0, -1.0, -1.0, 1.0], dtype=q.dtype)
 
 
+def _time_column(t: np.ndarray) -> Any:
+    """Build a duration-typed ``time`` column with exact rounded integer nanoseconds."""
+    ns = np.rint(np.asarray(t, dtype=np.float64) * 1e9).astype(np.int64).view("timedelta64[ns]")
+    return rr.TimeColumn(TIMELINE, duration=ns)
+
+
 class _RerunHandler(logging.Handler):
     """Route the stdlib ``newton`` logger into the recording: each record lands at
     ``sim/logs/<module>``, the module that emitted it, and its text is the bare message.
@@ -549,10 +561,20 @@ class RerunRecordingSink:
             tuple(int(w) for w in visible_worlds) if visible_worlds is not None else None
         )
         self._base = int(base)
+        self._raw_base = (
+            self._per_world_bodies[0][self._base]
+            if self._body_slot is not None
+            and 0 in self._per_world_bodies
+            and 0 <= self._base < len(self._per_world_bodies[0])
+            else self._base
+        )
+        self._body_parented = self._visible_worlds is None and 0 <= self._base < len(self._body_labels)
         self._written: dict[str, bool] = {}  # the histories whose legend went out, by key
         self._axes_static_done = False
+        self._trail_static_done = False
         self._trail_end: np.ndarray | None = None  # the last position written: where the next segment starts
         self._origin: np.ndarray | None = None  # the first position written: where the vehicle started
+        self._static_base_entities: set[str] = set()
         self._dynamic: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []  # batches posed per block
         self._state_dynamic: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []  # raw model-body batches
         # The blocks wait here for the writer thread, which encodes and sends them: a block's send takes
@@ -687,12 +709,20 @@ class RerunRecordingSink:
     def _log_scene(self) -> None:
         """Log each extracted shape batch's mesh once, static, under the sim's root, and each
         static batch's poses once. A batch whose instances carry distinct colors splits into one
-        sub-entity per RGB color so Rerun preserves every color. A batch on bodies keeps its
-        instances' local transforms, and :meth:`write` poses it from the bodies' rows with each block.
+        sub-entity per RGB color so Rerun preserves every color. In single-world recordings,
+        base-body batches (and leaf all-base color sub-entities) attach statically to
+        ``BODY_FRAME`` with one static ``InstancePoses3D``; non-base dynamic batches keep their
+        local transforms and :meth:`write_block` poses them in world frame.
         """
         for batch, raw_batch in zip(self._batches, self._raw_batches, strict=True):
             base_entity = _under_root(batch.name)
             mesh = batch.mesh
+            batch_all_base = (
+                not batch.static
+                and self._body_parented
+                and len(batch.parents) > 0
+                and bool(np.all(batch.parents == self._base))
+            )
             for group_idx, (color_rgb, keep) in enumerate(_color_groups(batch.colors)):
                 entity = base_entity if group_idx == 0 else f"{base_entity}/color_{group_idx}"
                 idx = np.asarray(keep, dtype=np.int32)
@@ -718,14 +748,41 @@ class RerunRecordingSink:
                         static=True,
                     )
                 else:
-                    rr.log(entity, rr.InstancePoses3D(scales=batch.scales[idx]), static=True)
-                    self._dynamic.append((entity, batch.parents[idx].astype(int), batch.xforms[idx], batch.scales[idx]))
+                    parents = batch.parents[idx].astype(int)
+                    xforms = batch.xforms[idx]
+                    scales = batch.scales[idx]
+                    # Group 0 is the parent entity of any /color_k sub-entities, so attach BODY_FRAME
+                    # to group 0 only when the whole batch belongs to the base body; a leaf /color_k
+                    # sub-entity can ride BODY_FRAME whenever its own parents are all the base body.
+                    if (
+                        self._body_parented
+                        and len(parents) > 0
+                        and bool(np.all(parents == self._base))
+                        and (group_idx > 0 or batch_all_base)
+                    ):
+                        rr.log(entity, rr.Transform3D(parent_frame=BODY_FRAME), static=True)
+                        rr.log(
+                            entity,
+                            rr.InstancePoses3D(
+                                translations=xforms[:, :3],
+                                quaternions=xforms[:, 3:7],
+                                scales=scales,
+                            ),
+                            static=True,
+                        )
+                        self._static_base_entities.add(entity)
+                    else:
+                        rr.log(entity, rr.InstancePoses3D(scales=scales), static=True)
+                    self._dynamic.append((entity, parents, xforms, scales))
                     self._state_dynamic.append(
                         (entity, raw_batch.parents[idx].astype(int), raw_batch.xforms[idx], raw_batch.scales[idx])
                     )
 
     def log_state(self, sim_time: float, state: Any) -> None:
-        """Log all dynamic shape batches for one frame directly from ``state.body_q`` at ``sim_time``.
+        """Log dynamic scene poses for one frame directly from ``state.body_q`` at ``sim_time``.
+
+        In single-world recordings, updates ``BODY_ENTITY`` (which drives static base-body shape
+        batches) and logs world-frame ``InstancePoses3D`` for non-base dynamic batches.
 
         Args:
             sim_time: Frame timestamp on the ``time`` duration timeline, in seconds.
@@ -737,8 +794,16 @@ class RerunRecordingSink:
         if len(body_q) == 0:
             return
         rr.set_time(TIMELINE, duration=float(sim_time))
+        if self._body_parented and 0 <= self._raw_base < len(body_q):
+            rr.log(
+                BODY_ENTITY,
+                rr.Transform3D(
+                    translation=body_q[self._raw_base, :3].astype(np.float32),
+                    quaternion=body_q[self._raw_base, 3:7].astype(np.float32),
+                ),
+            )
         for entity, parents, xforms, _scales in self._state_dynamic:
-            if len(parents) == 0:
+            if len(parents) == 0 or entity in self._static_base_entities:
                 continue
             bp = body_q[parents, :3].astype(np.float64)
             bq = body_q[parents, 3:7].astype(np.float64)
@@ -1282,13 +1347,14 @@ class RerunRecordingSink:
         bodies_by_world: dict[int, dict[str, dict[str, np.ndarray]]] = {}
         for key, _path, _source, fields, arrays, per_world_arrays in block:
             t = np.asarray(arrays["t"], dtype=np.float64)
+            time_col = _time_column(t)
             for name, width in fields:
                 entity = f"{ROOT}/{key}/{name}"
                 if width > 1 and not self._written.get(key):  # one series per column, named once for the legend
                     rr.log(entity, rr.SeriesLines(names=_series_names(name, width)), static=True)
                 rr.send_columns(
                     entity,
-                    indexes=[rr.TimeColumn("time", duration=t)],
+                    indexes=[time_col],
                     columns=rr.Scalars.columns(scalars=arrays[name]),
                 )
             self._written[key] = True
@@ -1318,9 +1384,9 @@ class RerunRecordingSink:
         bodies_by_world: dict[int, dict[str, dict[str, np.ndarray]]] | None = None,
     ) -> None:
         """Pose the scene from the bodies' rows: the base body's ``Transform3D`` columns at
-        ``sim/vehicle/body``, which the cameras' static transforms name as their parent, each batch
-        on bodies as ``InstancePoses3D`` columns, in debug mode each body's frame instead, and the
-        flown path's segments.
+        ``sim/vehicle/body``, which cameras and single-world static base-body shapes reference via
+        ``BODY_FRAME``, non-base dynamic batches as world-frame ``InstancePoses3D`` columns, in
+        debug mode each body's frame instead, and the flown path's segments.
         """
         primary_bodies = (
             bodies_by_world.get(self._visible_worlds[0], bodies)
@@ -1339,16 +1405,21 @@ class RerunRecordingSink:
                 self._origin = hint["position"][0].astype(np.float32)
             return
         t = base["t"]
+        if len(t) == 0:
+            return
+        time_col = _time_column(t)
         pos, quat = base["position"].astype(np.float32), base["orientation"].astype(np.float32)
         rr.send_columns(
             BODY_ENTITY,
-            indexes=[rr.TimeColumn("time", duration=t)],
+            indexes=[time_col],
             columns=rr.Transform3D.columns(translation=pos, quaternion=quat),
         )
         if self._debug:
-            self._write_axes(rows, base)
+            self._write_axes(rows, base, time_col)
         for entity, parents, xforms, _scales in self._dynamic:
             n = len(parents)
+            if n == 0 or entity in self._static_base_entities:
+                continue
             tr = np.zeros((len(t) * n, 3), dtype=np.float32)
             qu = np.zeros((len(t) * n, 4), dtype=np.float32)
             qu[:, 3] = 1.0
@@ -1364,20 +1435,23 @@ class RerunRecordingSink:
                 if body is None:
                     continue
                 bp, bq = body["position"].astype(np.float64), body["orientation"].astype(np.float64)
-                sp, sq = (
-                    np.tile(xf[:3].astype(np.float64), (len(t), 1)),
-                    np.tile(xf[3:7].astype(np.float64), (len(t), 1)),
-                )
+                sp = np.broadcast_to(xf[:3].astype(np.float64), (len(t), 3))
+                sq = np.broadcast_to(xf[3:7].astype(np.float64), (len(t), 4))
                 tr[k::n] = bp + _quat_rotate(bq, sp)
                 qu[k::n] = _quat_mul(bq, sq)
             rr.send_columns(
                 entity,
-                indexes=[rr.TimeColumn("time", duration=t)],
+                indexes=[time_col],
                 columns=rr.InstancePoses3D.columns(translations=tr, quaternions=qu).partition([n] * len(t)),
             )
         self._write_trail(t, pos)
 
-    def _write_axes(self, rows: list, base: dict[str, np.ndarray]) -> None:
+    def _write_axes(
+        self,
+        rows: list,
+        base: dict[str, np.ndarray],
+        time_col: Any = None,
+    ) -> None:
         """Debug scene: one fixed-length RGB coordinate frame per body, at ``sim/vehicle/body/<label>``.
 
         The frame visual, the dedicated axes archetype + an origin dot with the body's label, logs once,
@@ -1406,17 +1480,18 @@ class RerunRecordingSink:
                 )
         bp, bq = base["position"].astype(np.float64), base["orientation"].astype(np.float64)
         inv = _quat_conj(bq)
+        if time_col is None:
+            time_col = _time_column(base["t"])
         for i, path in enumerate(paths):
             if i == self._base or rows[i] is None:
                 continue
             p, q = rows[i]["position"].astype(np.float64), rows[i]["orientation"].astype(np.float64)
+            rel_tr = _quat_rotate(inv, p - bp).astype(np.float32)
+            rel_qu = _quat_mul(inv, q).astype(np.float32)
             rr.send_columns(
                 path,
-                indexes=[rr.TimeColumn("time", duration=base["t"])],
-                columns=rr.Transform3D.columns(
-                    translation=_quat_rotate(inv, p - bp).astype(np.float32),
-                    quaternion=_quat_mul(inv, q).astype(np.float32),
-                ),
+                indexes=[time_col],
+                columns=rr.Transform3D.columns(translation=rel_tr, quaternion=rel_qu),
             )
 
     def _write_trail(self, t: np.ndarray, pos: np.ndarray) -> None:
@@ -1425,23 +1500,26 @@ class RerunRecordingSink:
         with the vehicle, and the data grows linearly with the run. The first row of a run starts the
         path and draws no segment.
         """
-        starts = pos if self._trail_end is None else np.vstack([self._trail_end, pos])
-        if self._trail_end is None:
-            if self._origin is None and len(pos):
-                self._origin = pos[0]
-            starts, t, pos = pos[:-1], t[1:], pos[1:]
-        else:
-            starts = starts[:-1]
-        self._trail_end = pos[-1] if len(pos) else self._trail_end
         if not len(pos):
             return
+        if self._trail_end is None:
+            if self._origin is None:
+                self._origin = pos[0]
+            self._trail_end = pos[-1]
+            starts, t, pos = pos[:-1], t[1:], pos[1:]
+        else:
+            starts = np.vstack([self._trail_end, pos[:-1]])
+            self._trail_end = pos[-1]
+        if not len(pos):
+            return
+        if not self._trail_static_done:
+            self._trail_static_done = True
+            rr.log(TRAJECTORY_ENTITY, rr.LineStrips3D.from_fields(colors=[list(TRAIL_COLOR)]), static=True)
         n = len(pos)
         rr.send_columns(
             TRAJECTORY_ENTITY,
-            indexes=[rr.TimeColumn("time", duration=t)],
-            columns=rr.LineStrips3D.columns(
-                strips=[np.stack([a, b]) for a, b in zip(starts, pos, strict=True)], colors=[list(TRAIL_COLOR)] * n
-            ).partition([1] * n),
+            indexes=[_time_column(t)],
+            columns=rr.LineStrips3D.columns(strips=np.stack([starts, pos], axis=1)).partition([1] * n),
         )
 
     def log_image(self, entity: str, rgb, *, sim_time: float | None = None) -> None:
@@ -1607,7 +1685,7 @@ class RerunRecordingSink:
                     if mode_attr := _INTERPOLATION_MODES.get(str(entry.get("interpolation") or "").lower()):
                         style["interpolation_mode"] = getattr(rr.components.InterpolationMode, mode_attr)
                     cols = rr.Scalars.columns(scalars=values)
-                    idx = [rr.TimeColumn(TIMELINE, duration=times)]
+                    idx = [_time_column(times)]
                     if style:
                         stream.log(entity, rr.SeriesLines(**style), static=True)
                     stream.send_columns(entity, indexes=idx, columns=cols)
