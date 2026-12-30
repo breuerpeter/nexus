@@ -51,6 +51,8 @@ class Signal:
         default: Initial value for an output buffer at wiring, or the value a reader takes until a
             component writes the signal (and for good when no component writes it). A writer's
             default takes precedence over a reader's default. ``None`` gives no default.
+        item_default: Initial value for each writer's buffer when a list reader wires to writers that
+            state no default of their own. ``None`` leaves writer buffers zero-initialized.
         record: Whether :class:`~nexus_uav._src.recording.recorder.Recorder` taps this device
             signal automatically. Set ``False`` on high-bandwidth buffers such as batched images.
         time_signal: Optional companion device timestamp signal (``wp.float32`` or ``wp.float64``)
@@ -73,9 +75,12 @@ class Signal:
         *,
         shape: tuple[int, ...] | None = None,
         default: Any = None,
+        item_default: Any = None,
         record: bool = True,
         time_signal: Signal | None = None,
     ):
+        if item_default is not None and typing.get_origin(type) is not list:
+            raise ValueError(f"signal {name!r}: item_default is only supported on list signals")
         if time_signal is not None:
             if not isinstance(time_signal, Signal):
                 raise TypeError(f"time_signal must be a Signal or None, got {time_signal.__class__.__name__}")
@@ -90,6 +95,7 @@ class Signal:
         self.type = type
         self.shape = None if shape is None else tuple(int(n) for n in shape)
         self.default = default
+        self.item_default = item_default
         self.record = bool(record)
         self.time_signal: Signal | None = time_signal
         self.buffer = None
@@ -370,7 +376,7 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str
             a reader needs more of a trailing axis than its writer's buffer holds, or an input has neither
             a writer nor a default. The message names both ends, or the stage or the reader and the signal.
     """
-    writes, reads = _declared(ring)
+    writes, _ = _declared(ring)
     defaulted: set[int] = set()  # the outputs a writer's or reader's default already fills
     for written in writes.values():
         for _, output in written:
@@ -378,12 +384,16 @@ def wire(ring: list[Bound], connections: Iterable[tuple[object, str, object, str
             if output.default is not None:
                 _seed_default(output, output.default)
                 defaulted.add(id(output))
-    links = list(connections or ())
-    for name, readers in reads.items():
-        for bound, signal in readers:
+    links, seen = list(connections or ()), set()
+    for bound in ring:
+        if id(bound) in seen:
+            continue
+        seen.add(id(bound))
+        for signal in bound.stage.reads:
+            name = signal.name
             named = [link for link in links if link[0] is bound.component and link[1] == name]
             if typing.get_origin(signal.type) is list:
-                _take_all(bound, signal, writes, named)
+                _take_all(bound, signal, writes, named, defaulted)
             elif len(named) > 1:
                 raise ValueError(
                     f"{_owner(bound)} connects {name!r} to {' and '.join(_name(link[2]) for link in named)}: a "
@@ -468,7 +478,7 @@ def _take_one(
         _seed_default(signal, signal.default)
 
 
-def _take_all(bound: Bound, signal: Signal, writes: dict, named: list) -> None:
+def _take_all(bound: Bound, signal: Signal, writes: dict, named: list, defaulted: set[int]) -> None:
     """Hand a list input every writer's buffer, in ring order, or the buffers of the writers its connections
     ``named`` name, in ring order too, or none when no component writes it, and each writer's name beside it.
     """
@@ -491,6 +501,11 @@ def _take_all(bound: Bound, signal: Signal, writes: dict, named: list) -> None:
     (element,) = typing.get_args(signal.type)
     for writer, output in written:
         _check(writer, output, bound, signal, element)
+        if signal.item_default is not None and id(output) not in defaulted:
+            defaulted.add(id(output))
+            view = Signal(signal.name, element, shape=signal.shape)
+            view.buffer = output.buffer
+            _seed_default(view, signal.item_default)
     signal.buffer = [output.buffer for _, output in written]
     signal.writers = tuple(_owner(writer) for writer, _ in written)
 

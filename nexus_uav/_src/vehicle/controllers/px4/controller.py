@@ -25,8 +25,10 @@ from __future__ import annotations
 import errno
 import glob
 import math
+import numbers
 import os
 import socket
+import struct
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING
@@ -95,6 +97,10 @@ _INT32_MAX = (1 << 31) - 1
 _UINT32_MAX = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
 _OBSTACLE_BINS = 72
+_MAVLINK_MSG_ID_ESC_INFO, _MAVLINK_MSG_ID_ESC_INFO_CRC = 290, 251
+_MAVLINK_MSG_ID_ESC_STATUS, _MAVLINK_MSG_ID_ESC_STATUS_CRC = 291, 10
+_ESC_INFO_STRUCT, _ESC_STATUS_STRUCT = struct.Struct("<Q4IH4H4hBBBB"), struct.Struct("<Q4i4f4fB")
+_ESC_MAX_COUNT, _ESC_CHUNK, _ESC_CONNECTION_TYPE_CAN = 8, 4, 4
 
 # Sim-time cadence [Hz] and wire encoding bounds for MAVLink BATTERY_STATUS sent to PX4's onboard payload port.
 # PX4 sums voltages[0..cell_count-1] until the first UINT16_MAX (65535) sentinel, capping each slot at 65534 mV.
@@ -213,6 +219,22 @@ def _is_unset_range(s) -> bool:
     return rest == (0.0, 0.0, 0.0, 0) and (t == 0.0 or math.isnan(t))
 
 
+def _is_unset_esc(s) -> bool:
+    vals = (s.rpm, s.voltage, s.current, s.temperature, s.online, s.failure_flags, s.error_count)
+    return math.isnan(float(s.time)) and all(float(v) == 0.0 for v in vals)
+
+
+class _RawMavMessage(mavutil.mavlink.MAVLink_message):
+    """Pre-packed MAVLink v2 message for common-dialect definitions missing from pymavlink."""
+
+    def __init__(self, msg_id: int, msgname: str, crc_extra: int, payload: bytes) -> None:
+        super().__init__(msg_id, msgname)
+        self._crc_extra, self._raw_payload = crc_extra, payload
+
+    def pack(self, mav, force_mavlink1: bool = False) -> bytes:
+        return self._pack(mav, self._crc_extra, self._raw_payload, force_mavlink1=force_mavlink1)
+
+
 def _encode_battery_voltages(
     voltage_v: float,
     *,
@@ -285,6 +307,7 @@ class Px4MavlinkController(Component):
         obstacle_distance: bool = False,
         obstacle_host: str | None = None,
         obstacle_port: int | None = None,
+        esc_connection_type: int = _ESC_CONNECTION_TYPE_CAN,
     ):
         """Configure the HIL link; nothing listens until ``connect``.
 
@@ -310,6 +333,8 @@ class Px4MavlinkController(Component):
                 derive the destination from the accepted HIL TCP peer address.
             obstacle_port: Destination UDP port for ``OBSTACLE_DISTANCE`` datagrams; defaults to
                 ``PAYLOAD_PORT + instance``.
+            esc_connection_type: MAVLink ``ESC_CONNECTION_TYPE`` byte sent in ``ESC_INFO`` when
+                a vehicle wires ESC telemetry signals (default ``4``, Controller Area Network (CAN)).
         """
         self.instance = instance
         self.ip = ip
@@ -343,6 +368,14 @@ class Px4MavlinkController(Component):
         ):
             raise ValueError(f"Px4MavlinkController: obstacle_port must be an int in 1..65535, got {obstacle_port!r}")
         self.obstacle_port = PAYLOAD_PORT + instance if obstacle_port is None else obstacle_port
+        conn_bad = isinstance(esc_connection_type, (bool, np.bool_)) or not isinstance(
+            esc_connection_type, numbers.Integral
+        )
+        if conn_bad or not (0 <= int(esc_connection_type) <= _UINT8_MAX):
+            raise ValueError(
+                f"Px4MavlinkController: esc_connection_type must be an int in 0..255, got {esc_connection_type!r}"
+            )
+        self.esc_connection_type = int(esc_connection_type)
         self.gps_fix_type = 3
         self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
         self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
@@ -369,6 +402,12 @@ class Px4MavlinkController(Component):
         self.baro = Signal("baro", BaroSample, shape=(1,), default=_NO_BARO)
         self.gps = Signal("gps", GpsSample, shape=(1,), default=_NO_GPS)
         self.rangefinder = Signal("rangefinder", list[_sc.RangeSample], shape=(1,), default=())
+        esc_unset = np.asarray([(math.nan, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)], dtype=_sc.EscSample.numpy_dtype())
+        self.esc = Signal("esc", list[_sc.EscSample], shape=(1,), default=(), item_default=esc_unset)
+        self.esc_slots = tuple(
+            Signal(f"esc{i}", list[_sc.EscSample], shape=(1,), default=(), item_default=esc_unset)
+            for i in range(_ESC_MAX_COUNT)
+        )
         self.obstacle_distance = Signal("obstacle_distance", list[_sc.ObstacleDistance], default=())
         self.lidar = Signal("lidar", list[_sc.PointCloud], default=()) if self.lidar_obstacle_distance else None
         # Optional battery pack telemetry signals: list inputs take every wired battery (or none on a battery-less
@@ -388,6 +427,9 @@ class Px4MavlinkController(Component):
         self._sent = dict.fromkeys(("imu", "mag", "baro", "gps"), math.nan)
         self._range_sent: dict[int, float] = {}
         self._range_pending: list[tuple[int, float, tuple[int, ...]]] = []
+        self._esc_sent: dict[int, float] = {}
+        self._esc_pending: list[tuple[dict[int, float], tuple[_RawMavMessage, _RawMavMessage], int]] = []
+        self._esc_counter: int = 0
         self._obs_sent: dict[tuple[str, int], float] = {}
 
     @property
@@ -472,6 +514,7 @@ class Px4MavlinkController(Component):
         for buf in self.rangefinder.buffer or ():
             if _is_unset_range(buf.list()[0]):
                 buf.assign(np.asarray([(math.nan, 0.0, 0.0, 0.0, 0)], dtype=_sc.RangeSample.numpy_dtype()))
+        self._esc_pending.clear()
         # mavlink_connection("tcpin:") binds and *listens* in the constructor, and the accept is lazy,
         # on the first recv. The peer started at build, so PX4 might already be dialing: it retries that
         # connect forever, so the only real constraint is that it comes up inside the sim's preroll window.
@@ -487,6 +530,8 @@ class Px4MavlinkController(Component):
             self.baro,
             self.gps,
             self.rangefinder,
+            self.esc,
+            *self.esc_slots,
             self.obstacle_distance,
             self.bus_voltage,
             self.pack_current,
@@ -511,7 +556,7 @@ class Px4MavlinkController(Component):
         return True
 
     def on_reset(self, env_ids: object = None) -> None:
-        """Clear finite-difference truth, battery decimation, and pending rangefinder queue when env 0 resets."""
+        """Clear finite-difference truth, battery decimation, and pending rangefinder or ESC queues when env 0 resets."""
         if env_ids is None or 0 in np.asarray(env_ids, dtype=int).reshape(-1):
             self._prev_vel = None
             self._prev_t = None
@@ -519,6 +564,7 @@ class Px4MavlinkController(Component):
             self._bat_sent = 0
             self._bat_cells.clear()
             self._range_pending.clear()
+            self._esc_pending.clear()
 
     def _truth(self, tick) -> None:
         """Copy the base body's true pose, rates, velocity, and specific force to the host in PX4's frames
@@ -604,6 +650,86 @@ class Px4MavlinkController(Component):
                 self._range_sent[idx] = st
             self._range_pending.clear()
 
+    def _last_esc_time(self, idx: int) -> float | None:
+        for fresh_times, _, _ in reversed(self._esc_pending):
+            if idx in fresh_times:
+                return fresh_times[idx]
+        return self._esc_sent.get(idx)
+
+    def _flush_pending_escs(self) -> None:
+        while self._esc_pending and self._hil_ready():
+            fresh_times, msgs, counter = self._esc_pending[0]
+            for msg in msgs:
+                self.proto.send(msg)
+            self._esc_sent.update(fresh_times)
+            self._esc_counter = counter
+            self._esc_pending.pop(0)
+
+    def _read_esc_slots(self, owner: str) -> list[object] | None:
+        """Return ordered ESC samples (up to 8, ``None`` for sparse gaps), or ``None`` when no ESC connects."""
+        counts = [len(sig.writers) for sig in self.esc_slots]
+        has_idx, has_list = any(counts), bool(self.esc.writers)
+        if not has_list and not has_idx:
+            return None
+        if has_list and has_idx:
+            raise RunError(f"{owner}: wire either 'esc' or indexed 'esc0'..'esc7' signals, not both")
+        if has_list:
+            if len(self.esc.writers) > _ESC_MAX_COUNT:
+                raise RunError(f"{owner}: at most {_ESC_MAX_COUNT} ESC signals supported, got {len(self.esc.writers)}")
+            return list(self.esc.read())
+        if bad := next(((i, c) for i, c in enumerate(counts) if c > 1), None):
+            raise RunError(f"{owner}: indexed signal 'esc{bad[0]}' accepts at most 1 writer, got {bad[1]}")
+        last = max(i for i, c in enumerate(counts) if c)
+        return [self.esc_slots[i].read()[0] if counts[i] else None for i in range(last + 1)]
+
+    def _esc_messages(self, time_usec: int, owner: str) -> list[tuple]:
+        """Build checked ``ESC_INFO`` and ``ESC_STATUS`` message pairs in 4-ESC chunks for fresh wired ESCs."""
+        if (slots := self._read_esc_slots(owner)) is None:
+            return []
+        count, pad, parsed = len(slots), (False, math.nan, 0, 0, 0.0, 0.0, _INT16_MAX, 0, 0), []
+        ci, cr, cf = _clamp_int, _clamp_round_int, _clamp_float
+        for idx, s in enumerate(slots):
+            if s is None or _is_unset_esc(s):
+                parsed.append(pad)
+                continue
+            if not math.isfinite(st := float(s.time)):
+                raise RunError(f"{owner}: non-finite wire value for esc.time")
+            on, tf = int(s.online) != 0, float(s.temperature)
+            if not math.isfinite(tf) and not math.isnan(tf):
+                raise RunError(f"{owner}: non-finite wire value for esc.temperature")
+            t_cd = (
+                cr(tf, _INT16_MIN, _INT16_MAX - 1, scale=100.0, field="esc.temperature", owner=owner)
+                if on and not math.isnan(tf)
+                else _INT16_MAX
+            )
+            rpm = cr(float(s.rpm), _INT32_MIN, _INT32_MAX, field="esc.rpm", owner=owner)
+            vol = cf(float(s.voltage), _FLOAT32_MIN, _FLOAT32_MAX, field="esc.voltage", owner=owner)
+            cur = cf(float(s.current), _FLOAT32_MIN, _FLOAT32_MAX, field="esc.current", owner=owner)
+            fl = ci(int(s.failure_flags), 0, _UINT16_MAX, field="esc.failure_flags", owner=owner)
+            ec = ci(int(s.error_count), 0, _UINT32_MAX, field="esc.error_count", owner=owner)
+            parsed.append((st != self._last_esc_time(idx), st, int(on), rpm, vol, cur, t_cd, fl, ec))
+        if not any(r[0] for r in parsed):
+            return []
+        info_mask = sum((1 << i) for i, r in enumerate(parsed) if r[2])
+        counter, items = self._esc_pending[-1][2] if self._esc_pending else self._esc_counter, []
+        for start in range(0, count, _ESC_CHUNK):
+            chunk = parsed[start : start + _ESC_CHUNK]
+            if not any(r[0] for r in chunk):
+                continue
+            counter, p4 = (counter % _UINT16_MAX) + 1, chunk + [pad] * (_ESC_CHUNK - len(chunk))
+            fresh = {start + off: r[1] for off, r in enumerate(chunk) if r[0]}
+            ip = _ESC_INFO_STRUCT.pack(
+                time_usec, *(r[8] for r in p4), counter, *(r[7] for r in p4), *(r[6] for r in p4),
+                start, count, self.esc_connection_type, info_mask,
+            )  # fmt: skip
+            sp = _ESC_STATUS_STRUCT.pack(
+                time_usec, *(r[3] for r in p4), *(r[4] for r in p4), *(r[5] for r in p4), start
+            )
+            mi = _RawMavMessage(_MAVLINK_MSG_ID_ESC_INFO, "ESC_INFO", _MAVLINK_MSG_ID_ESC_INFO_CRC, ip)
+            ms = _RawMavMessage(_MAVLINK_MSG_ID_ESC_STATUS, "ESC_STATUS", _MAVLINK_MSG_ID_ESC_STATUS_CRC, sp)
+            items.append((fresh, (mi, ms), counter))
+        return items
+
     def _rangefinder_messages(self, time_usec: int, owner: str) -> list[tuple[int, float, tuple[int, ...]]]:
         """Build checked ``DISTANCE_SENSOR`` wire tuples for every fresh wired rangefinder sample."""
         if not self.rangefinder.writers:
@@ -628,7 +754,7 @@ class Px4MavlinkController(Component):
             items.append((idx, st, (t_ms, min_cm, max_cm, dist_cm, laser, min(idx, _UINT8_MAX), ori, _UINT8_MAX)))
         return items
 
-    def _obstacle_packets(self, time_usec: int, owner: str) -> tuple[list[bytes], dict, int] | None:
+    def _obstacle_packets(self, time_usec: int, owner: str) -> list[tuple[tuple[str, int], float, bytes, int]] | None:
         """Build checked ``OBSTACLE_DISTANCE`` UDP datagrams for fresh obstacle or lidar scan signals."""
         if self._obs_sock is None or self._obs_mav is None:
             return None
@@ -661,7 +787,7 @@ class Px4MavlinkController(Component):
             fresh.append((("lidar", i), ct, proj))
         if not fresh:
             return None
-        base_seq, packets, updated = self._obs_mav.seq, [], {}
+        base_seq, items = self._obs_mav.seq, []
         try:
             for offset, (key, st, obs) in enumerate(fresh):
                 raw = np.asarray(obs.distances_cm)
@@ -681,22 +807,23 @@ class Px4MavlinkController(Component):
                 if not math.isclose(inc_f, 5.0, abs_tol=1e-4):
                     raise RunError(f"{owner}: {p}.increment_deg must be 5.0 deg, got {obs.increment_deg!r}")
                 lo_cm, hi_cm = obs.min_distance_cm, obs.max_distance_cm
-                if any(isinstance(v, bool) or not isinstance(v, int) for v in (lo_cm, hi_cm)) or not (
-                    0 <= lo_cm < hi_cm <= _UINT16_KNOWN_MAX - 1
-                ):
+                if any(
+                    isinstance(v, (bool, np.bool_)) or not isinstance(v, numbers.Integral) for v in (lo_cm, hi_cm)
+                ) or not (0 <= int(lo_cm) < int(hi_cm) <= _UINT16_KNOWN_MAX - 1):
                     raise RunError(f"{owner}: invalid {p} bounds [{lo_cm!r}, {hi_cm!r}] cm")
+                lo_i, hi_i = int(lo_cm), int(hi_cm)
                 off_f = _clamp_float(
                     obs.angle_offset_deg, _FLOAT32_MIN, _FLOAT32_MAX, field=f"{p}.angle_offset_deg", owner=owner
                 )
-                if isinstance(obs.frame, bool) or not isinstance(obs.frame, int) or obs.frame != 12:
+                f_bad = isinstance(obs.frame, (bool, np.bool_)) or not isinstance(obs.frame, numbers.Integral)
+                if f_bad or int(obs.frame) != 12:
                     raise RunError(f"{owner}: {p}.frame must be MAV_FRAME_BODY_FRD (12), got {obs.frame!r}")
-                msg = self._obs_mav.obstacle_distance_encode(time_usec, 0, dists, 5, lo_cm, hi_cm, inc_f, off_f, 12)
+                msg = self._obs_mav.obstacle_distance_encode(time_usec, 0, dists, 5, lo_i, hi_i, inc_f, off_f, 12)
                 self._obs_mav.seq = (base_seq + offset) % 256
-                packets.append(msg.pack(self._obs_mav))
-                updated[key] = st
+                items.append((key, st, msg.pack(self._obs_mav), (base_seq + offset + 1) % 256))
         finally:
             self._obs_mav.seq = base_seq
-        return packets, updated, (base_seq + len(packets)) % 256
+        return items
 
     def _battery_packets(self, t, owner: str) -> tuple[list[bytes], dict[int, int]] | None:
         """Build MAVLink ``BATTERY_STATUS`` datagrams when wired and due at ``self.battery_rate``."""
@@ -876,10 +1003,12 @@ class Px4MavlinkController(Component):
             updated["gps"] = gps_t
 
         range_items = self._rangefinder_messages(time_usec, owner)
+        esc_items = self._esc_messages(time_usec, owner)
         obstacle_batch = self._obstacle_packets(time_usec, owner)
         battery_batch = self._battery_packets(t, owner)
         self._sent.update(updated)
         self._range_pending.extend(range_items)
+        self._esc_pending.extend(esc_items)
         # HIL_SENSOR every tick, which marks a sensor's fields updated only on a new sample of it, as PX4's Gazebo
         # Classic bridge does: PX4 publishes a sensor only on a message that marks its fields, so at its rate.
         self.proto.hil_sensor_send(
@@ -899,10 +1028,12 @@ class Px4MavlinkController(Component):
             self.proto.hil_gps_send(*gps_args, id=0, yaw=gps_yaw)
             self.proto.hil_state_quaternion_send(*state_args)
         self._flush_pending_ranges()
+        self._flush_pending_escs()
 
         # Block for actuator controls, the lockstep. None on timeout or stop -> run ends.
         msg = self._recv_controls(timeout, should_stop)
         self._flush_pending_ranges()
+        self._flush_pending_escs()
         if msg is None:
             return None
         # Send UDP telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.
@@ -916,12 +1047,11 @@ class Px4MavlinkController(Component):
             for packet in packets:
                 self._bat_sock.sendto(packet, dest)
         if obstacle_batch is not None and self._obs_sock is not None and self._obs_mav is not None:
-            packets, updated_obs, next_seq = obstacle_batch
-            self._obs_sent.update(updated_obs)
-            self._obs_mav.seq = next_seq
             dest = (self.obstacle_host or self._hil_peer_host() or "127.0.0.1", self.obstacle_port)
-            for packet in packets:
+            for key, st, packet, next_seq in obstacle_batch:
                 self._obs_sock.sendto(packet, dest)
+                self._obs_sent[key] = st
+                self._obs_mav.seq = next_seq
         controls = np.asarray(msg.controls, dtype=np.float32)
         # PX4 sends 0 on every channel while disarmed and at its lowest armed output alike, and only the armed flag
         # of the mode differs. While disarmed, every channel reads NaN, no output, so no rotor turns.
