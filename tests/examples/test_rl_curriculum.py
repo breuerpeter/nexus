@@ -87,6 +87,15 @@ def test_curriculum_manager_promotes_resets_ema_and_weights_by_episodes() -> Non
         assert snap.active_count(10) == k
     assert snap.level == 1.0 and snap.generation == 16
     assert snap.update(1.0, 1) is False and snap.generation == 16 and snap.success_ema == pytest.approx(1.0)
+    # Smoothed EMA rounding boundary: ema_alpha=0.7 yields (1 - 0.7) * 1.0 == 0.30000000000000004, which still demotes at 0.3.
+    bnd = CurriculumManager(
+        CurriculumCfg(
+            enabled=True, min_episodes=2, step_size=0.5, ema_alpha=0.7, promote_threshold=0.7, demote_threshold=0.3
+        )
+    )
+    assert bnd.update(1.0, 1) is False and bnd.update(1.0, 1) is True and bnd.level == pytest.approx(0.5)
+    assert bnd.update(1.0, 1) is False and bnd.update(0.0, 1) is True and bnd.level == 0.0
+    assert bnd.update(0.0, 1) is False and bnd.update(1.0, 1) is True and bnd.level == pytest.approx(0.5)
 
 
 def test_contact_oracle_active_mask_excludes_inactive_trunks_and_pads_nearest() -> None:

@@ -231,6 +231,13 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._env_disturbance_scale = torch.full(
             (n,), self._curriculum.disturbance_scale, dtype=torch.float32, device=self.device
         )
+        init_drop_p = (
+            min(max(float(self._dr.obs_dropout_prob) * self._curriculum.disturbance_scale, 0.0), 1.0 - 1e-6)
+            if self._dr_enabled
+            else 0.0
+        )
+        self._env_obs_dropout_prob = torch.full((n,), init_drop_p, dtype=torch.float32, device=self.device)
+        self._any_obs_dropout = init_drop_p > 0.0
         self._obs_hold = torch.zeros((n, OBS_DIM), dtype=torch.float32, device=self.device)
         self._obs_valid = torch.zeros(n, dtype=torch.bool, device=self.device)
         self._last_obs_drop = torch.zeros(n, dtype=torch.bool, device=self.device)
@@ -338,7 +345,7 @@ class GoToEnv(QuadcopterNewtonEnv):
             (9, 12, dr.obs_pos_noise_std),
         )
         has_noise = any(std > 0.0 for _, _, std in noise)
-        has_drop = float(dr.obs_dropout_prob) > 0.0
+        has_drop = self._any_obs_dropout
         if self._dr_enabled and (has_noise or has_drop):
             policy = clean.clone()
             for lo, hi, std in noise:
@@ -348,8 +355,7 @@ class GoToEnv(QuadcopterNewtonEnv):
                 g_norm = policy[:, 6:9].norm(dim=-1, keepdim=True).clamp_min(1e-6)
                 policy[:, 6:9] = policy[:, 6:9] / g_norm
             if has_drop:
-                drop_p = (float(dr.obs_dropout_prob) * self._env_disturbance_scale).clamp(0.0, 1.0 - 1e-6)
-                drop = (torch.rand(self.num_envs, device=self.device) < drop_p) & self._obs_valid
+                drop = (torch.rand(self.num_envs, device=self.device) < self._env_obs_dropout_prob) & self._obs_valid
                 self._last_obs_drop.copy_(drop)
                 policy[:, :OBS_DIM] = torch.where(drop.unsqueeze(-1), self._obs_hold, policy[:, :OBS_DIM])
                 self._obs_hold.copy_(torch.where(drop.unsqueeze(-1), self._obs_hold, policy[:, :OBS_DIM]))
@@ -397,6 +403,8 @@ class GoToEnv(QuadcopterNewtonEnv):
             m, dr = int(idx.numel()), self._dr
             dist_scale = self._curriculum.disturbance_scale
             self._env_disturbance_scale[idx] = dist_scale
+            self._env_obs_dropout_prob[idx] = min(max(float(dr.obs_dropout_prob) * dist_scale, 0.0), 1.0 - 1e-6)
+            self._any_obs_dropout = bool((self._env_obs_dropout_prob > 0.0).any())
             t_s, d_s, m_s = (
                 torch.empty(m, device=self.device).uniform_(*r)
                 for r in (dr.thrust_scale_range, dr.drag_scale_range, dr.motor_scale_range)

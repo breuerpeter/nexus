@@ -387,14 +387,23 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             assert float((gu._desired_pos_w - gu._terrain.env_origins)[:, :2].abs().max().item()) <= 2.0 * 0.2 + 1e-5
             assert torch.allclose(gu._env_disturbance_scale, torch.zeros(4, device=dev))
             assert torch.allclose(gu._wind_force[:, :2], torch.zeros((4, 2), device=dev))
-            # Staggered init_randomize episodes (episode_length_buf > 0) aren't enrolled and never pollute EMA.
-            staggered = torch.nonzero(gu.episode_length_buf > 0, as_tuple=False).squeeze(-1)
-            if staggered.numel() > 0:
-                s0 = staggered[:1].to(torch.int32)
-                gu._episode_steps[s0], gu._success_step_count[s0], gu.reset_time_outs[s0] = 5, 0, True
-                gu._reset_idx(s0)
-                assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
-            # Enroll env 1 with a clean episode and seed stale velocity into _obs_hold[1].
+            # Staggered init_randomize starts aren't enrolled even when reserved, and enroll on their next full-horizon reset.
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "randperm", lambda n, device=None, **k: torch.arange(n, dtype=torch.long, device=device))  # fmt: skip
+                mp.setattr(torch, "randint_like", lambda t, **k: torch.full_like(t, 5))
+                gu._cohort_completed_counts.zero_()
+                gu._reserve_cohort()
+                gu._episode_steps[:] = 0
+                gu.reset_terminated[:], gu.reset_time_outs[:] = False, False
+                gu._reset_idx(torch.arange(4, dtype=torch.int32, device=dev))
+            assert bool(gu._cohort_reserved[0]) and not bool(gu._in_cohort[0]) and int(gu.episode_length_buf[0]) == 5
+            idx0 = torch.tensor([0], dtype=torch.int32, device=dev)
+            gu._episode_steps[0], gu._success_step_count[0] = 5, 0
+            gu.reset_terminated[0], gu.reset_time_outs[0] = False, True
+            gu._reset_idx(idx0)
+            assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
+            assert bool(gu._in_cohort[0]) and int(gu.episode_length_buf[0]) == 0
+            # Complete env 1 with timeout success -> promotes 0.0 -> 0.5; env 0 keeps disturbance_scale=0.0.
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             gu._cohort_reserved.fill_(False)
             gu._in_cohort.fill_(False)
@@ -402,12 +411,6 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu._cohort_completed_counts.zero_()
             gu._cohort_reserved[1] = gu._in_cohort[1] = True
             gu._cohort_done = gu._cohort_success = 0
-            v_stale = torch.zeros((4, 6), device=dev)
-            v_stale[1, 0] = 5.0
-            gu._robot.write_root_velocity_to_sim_index(root_velocity=v_stale, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
-            gu._get_observations()
-            old_hold1 = gu._obs_hold[1].clone()
-            # Complete env 1 with timeout success -> promotes 0.0 -> 0.5; env 0 keeps disturbance_scale=0.0.
             gu._episode_steps[1], gu._success_step_count[1] = 20, gu.max_episode_length
             gu.reset_terminated[1], gu.reset_time_outs[1] = False, True
             gu._reset_idx(idx1)
@@ -415,14 +418,16 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             assert not bool(gu._in_cohort[1]) and not bool(gu._cohort_reserved[1])
             assert float(gu._env_disturbance_scale[0]) == 0.0 and float(gu._env_disturbance_scale[1]) == pytest.approx(0.5)  # fmt: skip
             assert float(gu._wind_force[0, 0]) == 0.0 and float(gu._wind_force[1, 0]) == pytest.approx(1.0)
-            # Force dropout on the first observation after env 1's partial reset: must not leak old_hold1.
+            # Populate env 1's active dropout hold with v=5.0, then verify forced dropout holds it while env 0 (drop_p=0) updates live.
+            v_stale = torch.zeros((4, 6), device=dev)
+            v_stale[1, 0] = 5.0
+            gu._robot.write_root_velocity_to_sim_index(root_velocity=v_stale, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
             with monkeypatch.context() as mp:
                 mp.setattr(torch, "rand", lambda *a, **k: torch.zeros(4, device=dev))
                 o1 = gu._get_observations()
-            assert not torch.allclose(o1["policy"][1, :3], old_hold1[:3], atol=0.5)
-            torch.testing.assert_close(gu._obs_hold[1], o1["policy"][1, :12], atol=0.0, rtol=0.0)
-            hold1 = gu._obs_hold[1].clone()
-            # Next step: forced dropout holds hold1 for env 1 while continuing env 0 (drop_p=0) updates live.
+            old_hold1 = gu._obs_hold[1].clone()
+            torch.testing.assert_close(old_hold1, o1["policy"][1, :12], atol=0.0, rtol=0.0)
+            assert float(old_hold1[:3].norm()) > 3.0
             v_new = torch.zeros((4, 6), device=dev)
             v_new[:, 0] = 3.0
             gu._robot.write_root_velocity_to_sim_index(root_velocity=v_new, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
@@ -431,7 +436,16 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 o2 = gu._get_observations()
             torch.testing.assert_close(o2["policy"][0, :12], o2["critic"][0, :12], atol=1e-6, rtol=0.0)
             assert not torch.allclose(o2["policy"][0, :3], o1["policy"][0, :3])
-            torch.testing.assert_close(o2["policy"][1, :12], hold1, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(o2["policy"][1, :12], old_hold1, atol=0.0, rtol=0.0)
+            # Partial reset of env 1 must clear old_hold1 so even a forced dropout on the first obs delivers live post-reset state.
+            gu._episode_steps[1] = 0
+            gu.reset_terminated[1], gu.reset_time_outs[1] = False, False
+            gu._reset_idx(idx1)
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "rand", lambda *a, **k: torch.zeros(4, device=dev))
+                o3 = gu._get_observations()
+            assert not torch.allclose(o3["policy"][1, :3], old_hold1[:3], atol=0.5)
+            torch.testing.assert_close(gu._obs_hold[1], o3["policy"][1, :12], atol=0.0, rtol=0.0)
             # Resetting the pre-reserved unseen env enrolls it; crashing it demotes 0.5 -> 0.0.
             nxt = int(torch.nonzero(gu._cohort_reserved, as_tuple=False).item())
             assert nxt != 1
@@ -569,13 +583,27 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 depth_drop = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
             torch.testing.assert_close(depth_drop[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
             # Partial reset of e1 activates tree 0 and releases e1's held frame while e0 still holds its dropped frame.
+            # Lowering obs_dropout_prob before resetting e1 applies only to e1; untouched e0 keeps its 0.9 dropout probability.
+            fu._dr.obs_dropout_prob = 0.1
+            fu._episode_steps[e1] = 0
+            fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "rand", lambda *a, **k: torch.full((3,), 0.5, device=dev))
+                depth_after = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
+            assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
+            assert bool(fu._oracle.active_mask[e1, 0]) and float(depth_after[e1, 4, 4]) < 0.5
+            torch.testing.assert_close(depth_after[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
+            # Disabling dropout for e1 keeps e1 live even on draw 0.0 while untouched e0 keeps holding its dropped frame.
+            fu._dr.obs_dropout_prob = 0.0
             fu._episode_steps[e1] = 0
             fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
             with monkeypatch.context() as mp:
                 mp.setattr(torch, "rand", lambda *a, **k: torch.zeros(3, device=dev))
-                depth_after = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
-            assert bool(fu._oracle.active_mask[e1, 0]) and float(depth_after[e1, 4, 4]) < 0.5
-            torch.testing.assert_close(depth_after[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
+                obs_zero = fu._get_observations()["policy"]
+            assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
+            assert float(obs_zero[e1, 16:].reshape(9, 9)[4, 4]) < 0.5
+            torch.testing.assert_close(obs_zero[e0, 16:].reshape(9, 9), depth_obs[e0], atol=1e-6, rtol=0.0)
+            fu._dr.obs_dropout_prob = 0.9
             # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts,
             # manual reset across a wrap keeps env 2 queued, and async crash can't count env 2 twice in one cohort.
             fu._cohort_target = 2

@@ -148,13 +148,18 @@ class CurriculumManager:
         prev = self._level
         next_level, next_base, next_steps = prev, self._base_level, self._steps_from_base
         lo, hi, step = float(self.cfg.initial_level), float(self.cfg.max_level), float(self.cfg.step_size)
-        if self._success_ema >= self.cfg.promote_threshold and prev < hi - _LEVEL_TOL:
+        thr_tol = (
+            min(_LEVEL_TOL, 0.25 * (self.cfg.promote_threshold - self.cfg.demote_threshold))
+            if self.cfg.demote_threshold > 0.0
+            else _LEVEL_TOL
+        )
+        if self._success_ema >= self.cfg.promote_threshold - thr_tol and prev < hi - _LEVEL_TOL:
             cand = self._base_level + (self._steps_from_base + 1) * step
             if cand >= hi - _LEVEL_TOL:
                 next_level, next_base, next_steps = hi, hi, 0
             else:
                 next_level, next_steps = round(cand, 12), self._steps_from_base + 1
-        elif self.cfg.demote_threshold > 0.0 and self._success_ema <= self.cfg.demote_threshold and prev > lo + _LEVEL_TOL:  # fmt: skip
+        elif self.cfg.demote_threshold > 0.0 and self._success_ema <= self.cfg.demote_threshold + thr_tol and prev > lo + _LEVEL_TOL:  # fmt: skip
             cand = self._base_level + (self._steps_from_base - 1) * step
             if cand <= lo + _LEVEL_TOL:
                 next_level, next_base, next_steps = lo, lo, 0
