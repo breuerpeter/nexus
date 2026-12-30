@@ -2667,3 +2667,75 @@ def test_preset_and_from_usd_reject_unknown_peer_kwargs_and_non_bool_flags(tmp_p
         resolve_overlay_clock("false")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="heartbeat"):
         CompanionFake(heartbeat="false")  # type: ignore[arg-type]
+
+
+def test_untrusted_project_companion_pin_fails_preflight_before_earlier_px4_starts_or_cleans(tmp_path, monkeypatch):
+    """Untrusted project companion pins fail during preflight before an earlier PX4 peer starts or wipes its store."""
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.companion.runner import Companion
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable("companion"), raising=False)
+
+    px4_store = tmp_path / "px4_store" / "parameters.bson"
+    px4_store.parent.mkdir(parents=True)
+    px4_store.write_bytes(b"precious-params")
+    px4_started: list[bool] = []
+
+    class _SpyPx4(Px4Fake):
+        def start(self) -> None:
+            px4_started.append(True)
+            if self._clean:
+                px4_store.unlink(missing_ok=True)
+            super().start()
+
+        def __init__(self, *, clean: bool = False, **kw):
+            self._clean = clean
+            super().__init__(**kw)
+
+    px4_and_comp = (
+        '    def Scope "Px4Sitl" (\n'
+        '        prepend apiSchemas = ["NexusPx4SitlAPI"]\n'
+        "    )\n"
+        "    {\n"
+        '        string nexus:airframe = "quad"\n'
+        "    }\n"
+        '    def Scope "Companion" (\n'
+        '        prepend apiSchemas = ["NexusCompanionAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        rel nexus:serial:autopilot = </vehicle/Px4Sitl>\n"
+        "    }\n"
+    )
+    veh = sv.vehicle(tmp_path, root=px4_and_comp, px4=False)
+    sha = "a" * 64
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        f"pins:\n  companion: https://example.invalid/mavp2p_v1.tar.gz@{sha}\n"
+        "presets:\n  clean_fly:\n    controllers: [NexusPx4API_1]\n    runtime: { rtf: 1.0, clean: true }\n"
+    )
+    reg = sv.components(
+        NexusPx4API_1=_PresetTestController,
+        NexusPx4SitlAPI=_SpyPx4,
+        NexusCompanionAPI=Companion,
+    )
+
+    with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+        L.build_from_launch(
+            LaunchConfig(
+                vehicle=veh,
+                scene=sv.SCENE,
+                catalog=str(cat),
+                preset="clean_fly",
+                runtime={"device": "cpu"},
+            ),
+            components=reg,
+            run_dir=tmp_path / "run_preflight",
+        )
+    assert px4_started == []
+    assert px4_store.read_bytes() == b"precious-params"
+    assert not (tmp_path / "run_preflight").exists()

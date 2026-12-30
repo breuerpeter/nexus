@@ -494,3 +494,42 @@ def test_render_stage_warm_up_syncs_state_and_runs_once_before_first_tick(tmp_pa
         ]
     finally:
         stage.stop()
+
+
+def test_render_stage_reads_isolated_scene_metadata_when_open_scene_clears_default_prim(tmp_path, monkeypatch):
+    """``RenderStage.start`` reads on-disk scene ``defaultPrim`` despite unsaved edits on an open ``Usd.Stage``."""
+    import numpy as np
+    from pxr import Usd
+
+    from nexus_uav._src.usd.reader import open_stage
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    events = _fake_rtx_stack(monkeypatch, tmp_path)
+    scene = _write_usda(tmp_path / "scene.usda", "World")
+    vehicle = _write_usda(tmp_path / "vehicle.usda", "astro_max")
+
+    # Open the scene in the shared Universal Scene Description (USD) layer registry and clear its defaultPrim.
+    dirty_scene = Usd.Stage.Open(scene)
+    dirty_scene.ClearDefaultPrim()
+    assert not dirty_scene.GetDefaultPrim().IsValid()
+
+    # Physics (via open_stage) and RenderStage both see the on-disk /World defaultPrim and apply scene_start.
+    assert str(open_stage(scene, cache_dir=tmp_path / "cache").GetDefaultPrim().GetPath()) == "/World"
+    stage = RenderStage(
+        vehicle_file=vehicle,
+        scene_file=scene,
+        scene_start=(10.0, -5.0, 2.0),
+        cache_dir=tmp_path / "cache",
+    )
+    stage.start()
+    try:
+        xform_writes = [ev for ev in events if ev[0] == "write_attribute" and ev[2] == "omni:xform"]
+        reset_writes = [ev for ev in events if ev[0] == "write_attribute" and ev[2] == "omni:resetXformStack"]
+        assert reset_writes and reset_writes[0][1] == ("/World",)
+        assert xform_writes and xform_writes[0][1] == ("/World",)
+        matrix = np.from_dlpack(xform_writes[0][4]).reshape(4, 4)
+        assert np.allclose(matrix[3, :3], [-10.0, 5.0, -2.0])
+        # Unsaved edit on the caller's open stage remains untouched.
+        assert not dirty_scene.GetDefaultPrim().IsValid()
+    finally:
+        stage.stop()

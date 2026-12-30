@@ -15,6 +15,7 @@ from typing import ClassVar
 import numpy as np
 
 from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.usd.snapshot import open_isolated_stage
 
 from .stage import NAME
 
@@ -51,11 +52,18 @@ class RenderStageFake:
     def from_usd(cls, ctx, attrs):
         """Construct the fake render stage from its :class:`~nexus_uav.BuildContext` and schema attributes."""
         check_peer_attrs(cls, attrs)
-        return cls(list(ctx.files), vehicle_file=ctx.vehicle_file, stage=ctx.stage, **attrs)
+        return cls(
+            list(ctx.files),
+            vehicle_file=ctx.vehicle_file,
+            cache_dir=ctx.cache_dir,
+            stage=ctx.stage,
+            **attrs,
+        )
 
-    def __init__(self, files: list = (), *, vehicle_file: str, points=(), stage=None, **run) -> None:
+    def __init__(self, files: list = (), *, vehicle_file: str, points=(), cache_dir=None, stage=None, **run) -> None:
         self.vehicle_file = str(vehicle_file)
         self.points = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+        self._cache_dir = cache_dir
         self._stage_hint = stage
         self.vehicle_stage = None
         self.sensors: list = []
@@ -75,11 +83,11 @@ class RenderStageFake:
         return Configured
 
     def start(self) -> None:
-        from pxr import Usd
-
         hint = self._stage_hint
         self._stage_hint = None
-        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
+        self.vehicle_stage = (
+            hint if hint is not None else open_isolated_stage(self.vehicle_file, cache_dir=self._cache_dir)
+        )
         self._up = True
 
     def alive(self) -> bool:

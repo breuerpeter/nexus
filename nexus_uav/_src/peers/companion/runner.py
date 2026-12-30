@@ -495,6 +495,17 @@ class Companion:
             out["companion_captures"] = str(captures_dir)
         return out
 
+    @classmethod
+    def check_launch_trust(cls, pin: PeerPin | None, attrs: Mapping[str, Any] | None = None) -> None:
+        """Refuse untrusted project-selected companion binaries before any peer starts."""
+        del attrs
+        if pin is not None and pin.from_project and not pins.project_pins_trusted():
+            raise RunError(
+                f"refusing to run project-selected companion binaries from {pin.source}: "
+                f"set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly for trusted projects, or override via "
+                f"{pins.variable(NAME)} or --peer {NAME}=..."
+            )
+
     def start(self) -> None:
         """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, the HTTP server on
         ``HTTP_PORT + instance``, and ``mavp2p``, and wait until ready.
@@ -503,12 +514,7 @@ class Companion:
             RunError: Project-selected host binaries aren't explicitly trusted, fetching or verifying a binary failed,
                 a process exited early, or a server timed out.
         """
-        if self.pin.from_project and not pins.project_pins_trusted():
-            raise RunError(
-                f"refusing to run project-selected companion binaries from {self.pin.source}: "
-                f"set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly for trusted projects, or override via "
-                f"{pins.variable(NAME)} or --peer {NAME}=..."
-            )
+        self.check_launch_trust(self.pin)
         router, rtsp = binary(self.pin), mediamtx_binary(self.pin)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._encoder_logs = {}

@@ -382,6 +382,17 @@ class Px4Sitl(ContainerPeer):
     allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
 
     @classmethod
+    def check_launch_trust(cls, pin: PeerPin | None, attrs: Mapping[str, Any] | None = None) -> None:
+        """Refuse unapproved log-selected or project-selected native PX4 builds before any peer starts."""
+        if pin is None:
+            return
+        backend = (attrs or {}).get("backend")
+        try:
+            replay.check_backend_for_pin(pin, backend=backend)
+        except ValueError as exc:
+            raise RunError(str(exc)) from exc
+
+    @classmethod
     def instance_free_for(cls, attrs: Mapping[str, Any]):
         """Return an instance-availability check honoring ``attrs['backend']`` so native presets avoid Docker."""
         resolved = resolve_backend(attrs.get("backend"))

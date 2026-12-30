@@ -706,5 +706,71 @@ def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(m
             )
         parse_msg = str(parse_exc.value.code)
         assert parse_msg.startswith("nexus: ") and "calibration.usda" in parse_msg, parse_msg
+
+        # 9) Preset disabling a peer targeted by an enabled companion's serial link exits cleanly (no traceback).
+        wired_veh = tmp_path / "wired_vehicle.usda"
+        wired_veh.write_text(
+            '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+            'def Xform "vehicle"\n{\n'
+            '    def Xform "body" (\n        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n    )\n'
+            "    {\n        float physics:mass = 1\n        float3 physics:diagonalInertia = (0.01, 0.01, 0.02)\n    }\n"
+            '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    ) {}\n'
+            '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
+            '    {\n        string nexus:airframe = "quad"\n    }\n'
+            '    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n'
+            "    {\n        rel nexus:serial:autopilot = </vehicle/Px4Sitl>\n    }\n"
+            "}\n"
+        )
+        drop_px4_cat = tmp_path / "drop_px4.catalog.yaml"
+        drop_px4_cat.write_text(
+            "presets:\n"
+            "  drop_px4:\n"
+            "    runtime: { rtf: 1.0 }\n"
+            "    peers:\n"
+            "      px4_sitl: null\n"
+            "  bad_rtf:\n"
+            "    runtime: { rtf: 0.0 }\n"
+            "    peers:\n"
+            "      px4_sitl: null\n"
+        )
+        monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances_serial"))
+        with pytest.raises(SystemExit) as serial_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(drop_px4_cat),
+                    "--vehicle",
+                    str(wired_veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "drop_px4",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        serial_msg = str(serial_exc.value.code)
+        assert serial_msg.startswith("nexus: ") and "Px4Sitl" in serial_msg, serial_msg
+
+        # 10) Preset forcing rtf=0.0 with a free-clock peer exits cleanly via CatalogValueError (no traceback).
+        with pytest.raises(SystemExit) as rtf_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(drop_px4_cat),
+                    "--vehicle",
+                    str(wired_veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "bad_rtf",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        rtf_msg = str(rtf_exc.value.code)
+        assert rtf_msg.startswith("nexus: ") and "rtf" in rtf_msg.lower(), rtf_msg
     finally:
         plugins_mod.clear_plugin_cache()

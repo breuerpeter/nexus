@@ -26,6 +26,7 @@ import numpy as np
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.usd.snapshot import open_isolated_stage
 
 NAME = "ovrtx"
 RENDER_MODE = "RealTimePathTracing"
@@ -158,6 +159,30 @@ def Scope "{scope}"
 """
 
 
+def _inspect_scene_stage(
+    scene_file: str,
+    vehicle_root: str,
+    vehicle_top: set[str],
+    *,
+    cache_dir: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Read *scene_file* from an isolated on-disk snapshot and return ``(scene_root, scene_mount)``."""
+    from pxr import Usd
+
+    scene_stage = open_isolated_stage(scene_file, load_set=Usd.Stage.LoadNone, cache_dir=cache_dir)
+    scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetChildren()}
+    scene_default = scene_stage.GetDefaultPrim()
+    scene_root = str(scene_default.GetPath()) if scene_default and scene_default.IsValid() else None
+    scene_mount = None
+    if vehicle_root in scene_top:
+        if scene_root is None:
+            raise ValueError(
+                f"{scene_file}: collides with vehicle defaultPrim {vehicle_root} and holds no defaultPrim to reference"
+            )
+        scene_mount = _unique_root(vehicle_top)
+    return scene_root, scene_mount
+
+
 class RenderStage:
     """One run's render stage: the stage the RTX sensors render on and the renderer that draws it.
 
@@ -194,6 +219,7 @@ class RenderStage:
             scene_file=ctx.scene_file,
             scene_start=ctx.scene_start,
             log_dir=ctx.run_dir,
+            cache_dir=ctx.cache_dir,
             stage=ctx.stage,
             **attrs,
         )
@@ -206,6 +232,7 @@ class RenderStage:
         scene_file: str | None = None,
         scene_start=None,
         log_dir=None,
+        cache_dir=None,
         stage=None,
         **run,
     ) -> None:
@@ -213,6 +240,7 @@ class RenderStage:
         self.log_path = Path(log_dir) / NAME / "console.log" if log_dir is not None else None
         self.scene_file = str(scene_file) if scene_file else None
         self.scene_start = tuple(float(v) for v in (scene_start or (0.0, 0.0, 0.0)))
+        self._cache_dir = cache_dir
         self._stage_hint = stage
         self.vehicle_stage = None  # the vehicle's own stage, which a sensor reads its prim from at connect
         self._ovnewton = self._ovrtx = self._ovstage = None
@@ -237,11 +265,11 @@ class RenderStage:
                 or file.
             ImportError: ovnewton, ovrtx or ovstage doesn't import; the message names the extra that brings them.
         """
-        from pxr import Usd
-
         hint = self._stage_hint
         self._stage_hint = None
-        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
+        self.vehicle_stage = (
+            hint if hint is not None else open_isolated_stage(self.vehicle_file, cache_dir=self._cache_dir)
+        )
         for prim in self.vehicle_stage.Traverse():
             names = applied(prim)
             if LIDAR_SCHEMA in names and SCAN_SCHEMA not in names:
@@ -254,21 +282,11 @@ class RenderStage:
             raise ValueError(f"{self.vehicle_file}: the vehicle's stage holds no defaultPrim")
         vehicle_root = str(vehicle_default.GetPath())
         vehicle_top = {str(prim.GetPath()) for prim in self.vehicle_stage.GetPseudoRoot().GetChildren()}
-        scene_root = None
-        scene_mount = None
-        if self.scene_file:
-            scene_stage = Usd.Stage.Open(self.scene_file)
-            scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetChildren()}
-            scene_default = scene_stage.GetDefaultPrim()
-            if scene_default and scene_default.IsValid():
-                scene_root = str(scene_default.GetPath())
-            if vehicle_root in scene_top:
-                if scene_root is None:
-                    raise ValueError(
-                        f"{self.scene_file}: collides with vehicle defaultPrim {vehicle_root} and holds no "
-                        "defaultPrim to reference"
-                    )
-                scene_mount = _unique_root(vehicle_top)
+        scene_root, scene_mount = (
+            _inspect_scene_stage(self.scene_file, vehicle_root, vehicle_top, cache_dir=self._cache_dir)
+            if self.scene_file
+            else (None, None)
+        )
         os.environ.setdefault("OVRTX_SKIP_USD_CHECK", "1")  # ovrtx links its own USD, and this process holds usd-core
         try:
             import ovnewton

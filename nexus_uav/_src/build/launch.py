@@ -497,7 +497,12 @@ def build_from_launch(
                         peer_pins[name] = first_checked.model_copy(update=updates) if updates else first_checked
                     else:
                         peer_pins[name] = first_checked
-        _check_clocks(all_classes, effective_runtime.rtf)
+        try:
+            _check_clocks(all_classes, effective_runtime.rtf)
+        except ValueError as exc:
+            if preset_spec is not None and not isinstance(exc, CatalogValueError):
+                raise CatalogValueError(str(exc)) from exc
+            raise
         # Fail missing optional recording extras before creating run dirs, claiming instances, or starting peers
         # (so ``clean=True`` never wipes a peer's stored parameters or mission before aborting).
         if sink is None and (effective_output.log or effective_output.view):
@@ -519,6 +524,11 @@ def build_from_launch(
                 (enriched_spec,) = _apply_vehicle_metadata([raw_spec], resolved.tested_config.vehicle_metadata)
                 seen_pure_cls[req_cls] = enriched_spec
                 pure_required_specs.append((req_name, enriched_spec))
+        # Check host-execution trust for every active peer pin before creating run folders, claiming instances,
+        # or starting any peer (so clean=True never wipes an earlier peer's store before aborting).
+        for spec in (*declared, *(req_spec for _, req_spec in pure_required_specs)):
+            if callable(check_trust := getattr(spec.cls, "check_launch_trust", None)):
+                check_trust(peer_pins_by_cls.get(spec.cls), spec.kwargs)
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
         probes = [
             _instance_probe(spec, from_preset=(spec.prim, spec.schema) in preset_peer_keys)
@@ -571,11 +581,16 @@ def build_from_launch(
                 if name in disabled_set:
                     disabled_schemas_by_prim.setdefault(prim, set()).add(schema)
             # Every serial link exists before any peer starts, so each end's path is a device when its peer opens it.
-            links, ends = _serial_links(
-                declared,
-                read_serial_lines(stage_data),
-                disabled_schemas_by_prim=disabled_schemas_by_prim,
-            )
+            try:
+                links, ends = _serial_links(
+                    declared,
+                    read_serial_lines(stage_data),
+                    disabled_schemas_by_prim=disabled_schemas_by_prim,
+                )
+            except ValueError as exc:
+                if (preset_disabled or preset_peer_keys) and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             active_schemas_by_prim: dict[str, set[str]] = {}
             for spec in (*specs, *declared):
                 active_schemas_by_prim.setdefault(spec.prim, set()).add(spec.schema)

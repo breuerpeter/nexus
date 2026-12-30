@@ -94,7 +94,10 @@ class Peer(Protocol):
     agree only while the run paces at a real-time factor of 1, so the build fails a run that declares one
     at any other factor, before any peer starts, and the loop warns when the live factor falls below 0.95.
 
-    Optional ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
+    Optional ``check_launch_trust(pin, attrs)`` checks whether a resolved peer pin has explicit trust
+    for host execution during build preflight, before any run folder creation, instance claim, or
+    peer startup (so ``clean=True`` never wipes another peer's store before aborting). Optional
+    ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
     schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Setting
     ``uses_instance = False`` marks an instance-independent service (such as the in-process render stage)
     so it doesn't claim a numbered run instance on its own. Setting
