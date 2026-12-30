@@ -873,6 +873,7 @@ def test_sim_from_args_preserves_set_defaults_and_post_parse_mutations_over_pres
         "    output: { view: true }\n"
     )
     monkeypatch.chdir(proj)
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
 
     # 1. parser.set_defaults overrides preset values, even when matching the stock default (rtf=0.0, clean=False).
     parser = sim_argparser()

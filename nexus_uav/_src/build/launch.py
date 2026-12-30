@@ -91,7 +91,7 @@ from .assembly import assemble, build_component, build_loop, build_physics, buil
 from .components import SCOPE_ROLES, scope_specs
 
 logger = logging.getLogger("nexus")
-_PRESET_FORBIDDEN_PEER_KWARGS = frozenset({"serial"})
+_PRESET_FORBIDDEN_PEER_KWARGS = frozenset({"serial", "clean"})
 
 
 def _stop_all(items) -> None:
@@ -124,7 +124,7 @@ def resolve_vehicle_usd(
     vehicle_cfg: dict[str, Any] = {"usd_path": resolved.vehicle_usd_path}
     if cache_dir is not None:
         vehicle_cfg["cache_dir"] = str(pathlib.Path(cache_dir))
-    vehicle_usd = VehicleUsd(vehicle_cfg)
+    vehicle_usd = VehicleUsd(vehicle_cfg, resolved=resolved)
     return vehicle_usd, resolved
 
 
@@ -857,7 +857,14 @@ def build_from_launch(
         vehicle_usd.stage_data = None
 
 
-def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stage_data=None) -> tuple[dict, list]:
+def required(
+    vehicle_usd,
+    cfg: dict,
+    *,
+    components: Registry | None = None,
+    stage_data=None,
+    resolved: ResolvedLaunch | None = None,
+) -> tuple[dict, list]:
     """What the vehicle's sensors require by name, made and started once as :func:`build_from_launch` does, such
     as the render stage the RTX sensors require, for an assembly that builds its own loop.
 
@@ -870,6 +877,9 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
         components: The registry that resolves the vehicle's schemas and the names a class requires; ``None`` takes
             the install's.
         stage_data: Optional pre-parsed :class:`~nexus_uav._src.usd.reader.StageData` for single-pass reuse.
+        resolved: Optional :class:`~nexus_uav._src.config.ResolvedLaunch` supplying loaded catalog pin sources,
+            selected preset peer pins, launch overrides, and vehicle metadata; defaults to
+            ``getattr(vehicle_usd, "resolved", None)``.
 
     Returns:
         What the sensors require, by name, and what the run started, to stop with it; both empty for a vehicle
@@ -895,31 +905,93 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
     specs = [spec for spec in sensor_specs(data, registry) if spec.cls.requires]
     if not specs:
         return {}, []
-    sources = catalog_sources()
-    req_peers = _required(specs, registry)
+    resolved_launch = resolved if resolved is not None else getattr(vehicle_usd, "resolved", None)
+    schema_peers = peer_schemas()
+    req_peers = _required(specs, registry, schema_peers)
+    launch_overrides: dict[str, str | None] = {}
+    normalized_preset_pins: dict[str, str] = {}
+    pin_layers: Sequence[Any]
+    preset_name = ""
+    preset_origin_kind: str | None = None
+    preset_origin_name: str | None = None
+    pin_sources_override: Mapping[str, str] | None = None
+    vehicle_metadata: Mapping[str, Any] = {}
+    clean = False
+    if resolved_launch is not None:
+        launch_overrides = (
+            LaunchConfig._check_peers(resolved_launch.effective_peers) if resolved_launch.effective_peers else {}
+        )
+        pin_layers = resolved_launch.pin_sources or resolved_launch.tested_config.catalogs
+        normalized_preset_pins = {
+            canonical_peer_name(peer_key, schema_peers): ref
+            for peer_key, ref in resolved_launch.preset_peer_pins.items()
+        }
+        preset_name = resolved_launch.tested_config.preset or ""
+        preset_origin_kind = resolved_launch.preset_origin_kind
+        preset_origin_name = resolved_launch.preset_origin_name
+        pin_sources_override = resolved_launch.peer_pin_sources
+        vehicle_metadata = resolved_launch.tested_config.vehicle_metadata
+        clean = resolved_launch.tested_config.runtime.clean
+    else:
+        pin_layers = catalog_sources()
+
     # Resolve, check, and trust-gate every required peer's pin before creating run folders or starting any peer.
     resolved_pins: dict[type, Any] = {}
-    for cls in req_peers.values():
+    req_specs_by_cls: dict[type, PeerSpec] = {}
+    metadata_peer_keys: set[tuple[str, str]] = set()
+    for name, cls in req_peers.items():
         if cls in resolved_pins:
             continue
-        pin = pins.resolve(cls.name, sources)
+        if cls.name in launch_overrides and launch_overrides[cls.name] is None:
+            raise ValueError(f"cannot turn off required peer {cls.name!r}; a sensor in this run requires it")
+        preset_pin: tuple[str, str, str, str | None] | None = None
+        if cls.name in normalized_preset_pins and preset_origin_kind is not None:
+            origin_label = f"plugin {preset_origin_name}" if preset_origin_kind == "plugin" else preset_origin_kind
+            preset_pin = (
+                normalized_preset_pins[cls.name],
+                f"preset {preset_name} ({origin_label})",
+                preset_origin_kind,
+                preset_origin_name,
+            )
+        try:
+            pin = _resolve_peer_pin(
+                cls.name,
+                pin_layers,
+                launch_overrides,
+                preset_pin=preset_pin,
+                pin_sources_override=pin_sources_override,
+            )
+        except ValueError as exc:
+            if resolved_launch is not None and not isinstance(exc, CatalogValueError):
+                raise CatalogValueError(str(exc)) from exc
+            raise
         if pin is not None:
             if not callable(getattr(cls, "check_pin", None)):
-                raise ValueError(f"peer {cls.name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
-            checked = cls.check_pin(pin)
+                err_cls = CatalogValueError if resolved_launch is not None else ValueError
+                raise err_cls(f"peer {cls.name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
+            try:
+                checked = cls.check_pin(pin)
+            except ValueError as exc:
+                if resolved_launch is not None and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             if pin.from_project and hasattr(checked, "with_project_origin") and not checked.from_project:
                 checked = checked.with_project_origin(True)
         else:
             checked = None
+        raw_spec = PeerSpec(f"required:{name}", name, cls, {})
+        (enriched_spec,), meta_keys = _apply_vehicle_metadata([raw_spec], vehicle_metadata)
+        metadata_peer_keys |= meta_keys
         if callable(check_trust := getattr(cls, "check_launch_trust", None)):
-            check_trust(checked, {})
+            check_trust(checked, enriched_spec.kwargs)
         resolved_pins[cls] = checked
+        req_specs_by_cls[cls] = enriched_spec
     base_ctx = BuildContext(
         stage=data.stage,
         run_instance=0,
         run_dir=run_folder(),
         cache_dir=pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache(),
-        clean=False,
+        clean=clean,
         files=tuple(run_files(usd, cfg.get("scene_usd_path"))),
         vehicle_file=usd,
         scene_file=cfg.get("scene_usd_path"),
@@ -932,7 +1004,13 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
     try:
         for name, cls in req_peers.items():
             if cls not in started_by_cls:
-                peer = _make_peer(cls, base_ctx.for_prim(None, instance_name=cls.name, pin=resolved_pins[cls]), {})
+                req_spec = req_specs_by_cls[cls]
+                peer = _make_peer(
+                    cls,
+                    base_ctx.for_prim(None, instance_name=cls.name, pin=resolved_pins[cls]),
+                    dict(req_spec.kwargs),
+                    from_catalog=(req_spec.prim, req_spec.schema) in metadata_peer_keys,
+                )
                 _start(peer, started)
                 started_by_cls[cls] = peer
             needed[name] = started_by_cls[cls]
@@ -942,7 +1020,14 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
     return needed, started
 
 
-def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | None = None) -> tuple[list, dict, list]:
+def required_sensors(
+    physics,
+    vehicle_usd,
+    cfg: dict,
+    *,
+    components: Registry | None = None,
+    resolved: ResolvedLaunch | None = None,
+) -> tuple[list, dict, list]:
     """The sensors the vehicle declares whose class requires something by name, built over `physics`'s model, and
     what they require, made and started by :func:`required`, for an example assembly that builds its own sensors.
 
@@ -974,7 +1059,7 @@ def required_sensors(physics, vehicle_usd, cfg: dict, *, components: Registry | 
         device=_effective_device(cfg),
     )
     sensors = build_sensors(specs, build_ctx=ctx, seedtree=SeedTree(cfg.get("seed", 42)))
-    needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data)
+    needed, started = required(vehicle_usd, cfg, components=registry, stage_data=data, resolved=resolved)
     return sensors, needed, started
 
 

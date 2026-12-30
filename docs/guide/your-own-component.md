@@ -207,10 +207,10 @@ a stand-in component.
 Peers with external binaries, checkouts, or images pin what they run in `pin.ref` in their own
 folder, with the pin on line one, while pure-Python in-process peers need none. A plugin overrides a
 pin in `NexusPlugin.pins` or its catalog `pins:` map, a project overrides both in `nexus.catalog.yaml`
-under `pins:`, `NEXUS_<PEER>_REF` overrides catalogs, and `--peer` overrides everything. Project catalog
-and project preset pins that run code on the host require `NEXUS_TRUST_PROJECT_PINS=1`,
+under `pins:`, `NEXUS_<PEER>_REF` overrides catalogs, and `--peer` overrides everything. Project catalog and project preset pins that run code on the host require `NEXUS_TRUST_PROJECT_PINS=1`,
 `NEXUS_PX4_BACKEND=docker` or `NEXUS_PX4_BACKEND=native`, or an override via `NEXUS_<PEER>_REF` or
-`--peer`. The run
+`--peer`. Project presets that enable `runtime.clean: true` also require `--clean`, `NEXUS_CLEAN=1`,
+or `NEXUS_TRUST_PROJECT_PINS=1`. The run
 receipt records each pin and its source. A peer that no source pins runs with none. Every run fails on
 a pin entry that names no peer the install knows, so a typo fails before launch. The install knows a
 peer by its schema type `"nexusPeer"` in `plugInfo.json` paired with a `NexusPlugin.peers` mapping, or

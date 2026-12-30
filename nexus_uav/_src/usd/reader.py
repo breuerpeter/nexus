@@ -283,33 +283,36 @@ def read_serial_lines(
     return found
 
 
-def match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
-    """Return indices matching ``target`` or genuine environment clones across the model.
-
-    Tier 1 matches exact paths, prefixed clones, renamed-root clones, and prefixed renamed-root clones.
-    When Tier 1 finds no match and ``target`` has segments below its root prim, Tier 2 falls back to a
-    single unambiguous root-replaced multi-segment mount group while rejecting top-level siblings,
-    subpaths nested under the original root, and ambiguous multi-group fallbacks.
-    """
-    del world_count
+def _match_labels_tier1(labels: Sequence[str], target: str) -> tuple[list[int], list[int]]:
+    """Return ``(exact_root_prefixed, clone_root_prefixed)`` Tier 1 match indices for ``target``."""
     target_parts = tuple(p for p in target.split("/") if p)
     if not target_parts:
-        return [i for i, label in enumerate(labels) if label == target]
+        exact = [i for i, label in enumerate(labels) if label == target]
+        return exact, []
     depth = len(target_parts)
     root, rest = target_parts[0], target_parts[1:]
     clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
-    matched: list[int] = []
+    exact_root: list[int] = []
+    cloned: list[int] = []
     for i, label in enumerate(labels):
         parts = tuple(p for p in label.split("/") if p)
         root_pos = len(parts) - depth
-        if (
-            root_pos >= 0
-            and parts[root_pos + 1 :] == rest
-            and (parts[root_pos] == root or clone_root.match(parts[root_pos]))
-        ):
-            matched.append(i)
-    if matched or not rest:
-        return matched
+        if root_pos < 0 or parts[root_pos + 1 :] != rest:
+            continue
+        if parts[root_pos] == root:
+            exact_root.append(i)
+        elif clone_root.match(parts[root_pos]):
+            cloned.append(i)
+    return exact_root, cloned
+
+
+def _match_labels_tier2(labels: Sequence[str], target: str) -> list[int]:
+    """Return Tier 2 unambiguous root-replaced multi-segment mount-group matches for ``target``."""
+    target_parts = tuple(p for p in target.split("/") if p)
+    if len(target_parts) < 2:
+        return []
+    root, rest = target_parts[0], target_parts[1:]
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
     tail_len = len(rest)
     groups: dict[tuple[int, str], list[int]] = {}
     for i, label in enumerate(labels):
@@ -323,6 +326,26 @@ def match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> li
             continue
         groups.setdefault((len(prefix), prefix[-1]), []).append(i)
     return next(iter(groups.values())) if len(groups) == 1 else []
+
+
+def match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
+    """Return indices matching ``target`` or genuine environment clones across the model.
+
+    Tier 1 matches exact paths, prefixed clones, renamed-root clones, and prefixed renamed-root clones.
+    When Tier 1 finds no match and ``target`` has segments below its root prim, Tier 2 falls back to a
+    single unambiguous root-replaced multi-segment mount group while rejecting top-level siblings,
+    subpaths nested under the original root, and ambiguous multi-group fallbacks.
+    """
+    del world_count
+    exact_root, cloned = _match_labels_tier1(labels, target)
+    if exact_root or cloned:
+        if not cloned:
+            return exact_root
+        if not exact_root:
+            return cloned
+        merged = sorted((*exact_root, *cloned))
+        return merged
+    return _match_labels_tier2(labels, target)
 
 
 def ancestor_paths(path: str) -> list[str]:
@@ -346,24 +369,38 @@ def resolve_enclosing_body(
     """Find the nearest rigid-body ancestor of ``path`` in ``bodies``.
 
     Walks intervening non-rigid-body ``Xform`` or ``Scope`` prims such as mounted payload containers
-    until a rigid body label matches, returning ``(ancestor_path, matched_body_indices)``. Exact
-    ancestor matches anywhere in ``path``'s hierarchy take precedence over clone or suffix matches.
+    until a rigid body label matches, returning ``(ancestor_path, matched_body_indices)``. Searches
+    ancestors in strict specificity tiers across the full hierarchy: exact matches, then exact-root
+    prefixed clone matches, then renamed-root clone matches, and only last root-replaced suffix matches.
     """
+    del world_count
     ancestors = ancestor_paths(path)
     exact_map: dict[str, list[int]] = {}
     for i, label in enumerate(bodies):
         exact_map.setdefault(label, []).append(i)
+    # Pass 1: exact ancestor matches across the full hierarchy.
     for ancestor in ancestors:
         if ancestor in exact_map:
-            matched = match_labels(bodies, ancestor, world_count)
-            if matched:
-                exact = [i for i in matched if bodies[i] == ancestor]
-                if exact:
-                    matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
-                return ancestor, matched
-            return ancestor, exact_map[ancestor]
+            exact_root, cloned = _match_labels_tier1(bodies, ancestor)
+            matched = sorted((*exact_root, *cloned)) if (exact_root or cloned) else exact_map[ancestor]
+            exact = [i for i in matched if bodies[i] == ancestor]
+            if exact:
+                matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
+            return ancestor, matched
+    # Pass 2: genuine exact-root prefixed clone matches (for example /World/env_0/quad/body for /quad/body).
     for ancestor in ancestors:
-        matched = match_labels(bodies, ancestor, world_count)
+        exact_root, cloned = _match_labels_tier1(bodies, ancestor)
+        if exact_root:
+            matched = [*exact_root, *cloned] if cloned else exact_root
+            return ancestor, matched
+    # Pass 3: renamed-root clone matches (for example /quad_1/body or /World/env_0/quad_1/body).
+    for ancestor in ancestors:
+        _, cloned = _match_labels_tier1(bodies, ancestor)
+        if cloned:
+            return ancestor, cloned
+    # Pass 4: unambiguous root-replaced multi-segment suffix fallback.
+    for ancestor in ancestors:
+        matched = _match_labels_tier2(bodies, ancestor)
         if matched:
             return ancestor, matched
     return None, []

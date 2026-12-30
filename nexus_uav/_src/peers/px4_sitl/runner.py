@@ -378,7 +378,7 @@ class Px4Sitl(ContainerPeer):
     stop_grace = STOP_GRACE_S
     recording_file_only = True
     vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe"}
-    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial"})
+    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial", "clean"})
     allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
 
     @classmethod

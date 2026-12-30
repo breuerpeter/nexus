@@ -10,9 +10,9 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
+from nexus_uav._src.vehicle.rotors import _order_by_world
 
-from .declared import ancestor_paths
+from .declared import resolve_enclosing_body
 
 DEFAULT_OPTIX_EXTENT = 500.0
 _SYNC_STAMPS: weakref.WeakKeyDictionary[Any, dict[str, tuple[int, Any, int, int]]] = weakref.WeakKeyDictionary()
@@ -82,26 +82,14 @@ def match_enclosing_bodies_with_path(
     bodies = [str(label) for label in model.body_label]
     world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
-    ancestors = ancestor_paths(path)
-    matched_ancestor: str | None = None
-    matched: list[int] = []
-    # Check exact ancestor matches across the full hierarchy before falling back to clone/suffix matches.
-    for ancestor in ancestors:
-        exact = [i for i, label in enumerate(bodies) if label == ancestor]
-        if not exact:
-            continue
-        if world_count == 1 and num_envs == 1 and len(exact) == 1:
-            matched_ancestor, matched = ancestor, exact
+    matched_ancestor, matched = resolve_enclosing_body(path, bodies, world_count=world_count)
+    if matched_ancestor is not None and world_count == 1:
+        if num_envs == 1:
+            exact = [i for i in matched if bodies[i] == matched_ancestor]
+            if len(exact) == 1:
+                matched = exact
         else:
-            cand = _match_labels(bodies, ancestor, world_count)
-            matched_ancestor, matched = ancestor, (cand or exact)
-        break
-    if matched_ancestor is None:
-        for ancestor in ancestors:
-            cand = _match_labels(bodies, ancestor, world_count)
-            if cand:
-                matched_ancestor, matched = ancestor, cand
-                break
+            matched = sorted(matched)
     if matched_ancestor is None or not matched:
         parent = (path.rsplit("/", 1)[0] if "/" in path else "") or ("/" if path.startswith("/") else "")
         raise ValueError(

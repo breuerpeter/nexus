@@ -1051,3 +1051,40 @@ def test_enclosing_body_prefers_exact_ancestor_over_cloned_child_body() -> None:
     cam = WarpCameraSensor(model, "/quad/body/Pod/Cam", stage=stage, width=16, height=12)
     assert cam.body == 1
     np.testing.assert_allclose(np.array(cam._mount_xform.p), [0.3, 0.1, 0.2], atol=1e-6)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_enclosing_body_prefers_prefixed_clone_over_root_replaced_child_and_preserves_mount_transform() -> None:
+    """Prefixed clone matches on a higher ancestor beat root-replaced suffix matches on a lower ancestor."""
+    from pxr import Gf, Usd, UsdGeom
+
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+    from nexus_uav._src.vehicle.sensors._warp_bvh import match_enclosing_bodies_with_path
+    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
+
+    mb = newton.ModelBuilder()
+    mb.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/World/env_0/Other/body/Pod")
+    mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/World/env_0/quad/body")
+    model = mb.finalize()
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/quad")
+    UsdGeom.Xform.Define(stage, "/quad/body")
+    pod = UsdGeom.Xform.Define(stage, "/quad/body/Pod")
+    pod.AddTranslateOp().Set(Gf.Vec3d(0.3, 0.0, 0.2))
+    mount = UsdGeom.Xform.Define(stage, "/quad/body/Pod/Mount")
+    mount.AddTranslateOp().Set(Gf.Vec3d(0.1, -0.2, 0.05))
+    cam_prim = UsdGeom.Camera.Define(stage, "/quad/body/Pod/Mount/Camera")
+    cam_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.1, 0.0))
+
+    bodies = [str(label) for label in model.body_label]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", bodies) == ("/quad/body", [1])
+    body_path, body_arr, _worlds = match_enclosing_bodies_with_path(model, "/quad/body/Pod/Mount/Camera", num_envs=1)
+    assert body_path == "/quad/body"
+    assert body_arr.tolist() == [1]
+
+    cam = WarpCameraSensor(model, "/quad/body/Pod/Mount/Camera", stage=stage, width=16, height=12)
+    assert cam.body == 1
+    np.testing.assert_allclose(np.array(cam._mount_xform.p), [0.4, -0.1, 0.25], atol=1e-6)

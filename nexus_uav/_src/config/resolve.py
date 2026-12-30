@@ -21,12 +21,14 @@ from nexus_uav._src.assets.resolver import (
 )
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.plugins import canonical_peer_name
+from nexus_uav._src.peers import pins
 
 from .catalog import (
     Catalog,
     CatalogError,
     CatalogFileNotFoundError,
     CatalogSource,
+    CatalogValueError,
     NoMatchError,
     PinSpec,
     PresetPeer,
@@ -120,16 +122,32 @@ def _merge_preset(
     launch: LaunchConfig,
     preset: PresetSpec | None,
     catalog: Catalog,
+    *,
+    preset_origin_kind: Literal["bundled", "plugin", "project"] | None = None,
 ) -> tuple[Runtime, Output, dict[str, str | None], dict[str, str], list[LayerRef]]:
     """Merge *preset* under explicit *launch* settings with strict ``preset < command-line or Sim`` precedence.
 
     Preset peer ``ref`` values stay separate from ``launch.peers`` so they keep the preset's own
     precedence tier (``bundled``, ``plugin``, or ``project``) below environment variables and launch flags.
+    Untrusted project presets can't enable destructive ``runtime.clean`` unless explicitly opted in.
     """
     if preset is None:
         return launch.runtime, launch.output, dict(launch.peers), {}, []
 
     explicit_rt = set(launch.runtime.model_fields_set)
+    if (
+        preset_origin_kind == "project"
+        and "clean" in preset.runtime.model_fields_set
+        and preset.runtime.clean is True
+        and "clean" not in explicit_rt
+        and not launch.runtime.clean
+        and not pins.project_pins_trusted()
+    ):
+        raise CatalogValueError(
+            f"preset {launch.preset!r}: refusing destructive runtime.clean=true from untrusted project catalog; "
+            f"pass --clean or clean=True, set NEXUS_CLEAN=1, or set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly "
+            "for trusted projects"
+        )
     rt_data = launch.runtime.model_dump()
     for field in preset.runtime.model_fields_set:
         if field not in explicit_rt:
@@ -162,8 +180,14 @@ def _merge_preset(
         seen_canonical_peers[canonical] = peer_name
         if isinstance(peer_val, str):
             preset_peer_pins[canonical] = peer_val
-        elif isinstance(peer_val, PresetPeer) and peer_val.ref is not None:
-            preset_peer_pins[canonical] = peer_val.ref
+        elif isinstance(peer_val, PresetPeer):
+            if "clean" in peer_val.kwargs:
+                raise CatalogValueError(
+                    f"preset {launch.preset!r}: peer {peer_name!r} can't set restricted keyword 'clean'; "
+                    "use runtime.clean or --clean"
+                )
+            if peer_val.ref is not None:
+                preset_peer_pins[canonical] = peer_val.ref
     launch_peers = dict(launch.peers)
 
     preset_layers = [catalog.resolve_layer(item, owner=f"preset {launch.preset!r}") for item in preset.layers]
@@ -268,7 +292,7 @@ def resolve(
         preset_origin_name = catalog.origins.get(("preset", launch.preset), "catalog")
 
     effective_runtime, effective_output, launch_peers, preset_peer_pins, preset_layers = _merge_preset(
-        launch, preset_spec, catalog
+        launch, preset_spec, catalog, preset_origin_kind=preset_origin_kind
     )
 
     if launch.vehicle is None:

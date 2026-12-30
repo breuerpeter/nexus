@@ -206,8 +206,9 @@ under `fs/` logs a warning and leaves them untouched.
 
 To start from the values of the airframe alone, ask the run to start clean: `--clean`, or
 `Sim(clean=True)`. Every peer that keeps a store empties it first. `NEXUS_CLEAN=1` makes clean the
-default for every run in the shell. The test suite sets it, and the examples start clean, so no test
-or example flies on what an earlier run stored.
+default for every run in the shell, and project presets setting `runtime.clean: true` also require
+`--clean`, `NEXUS_CLEAN=1`, or `NEXUS_TRUST_PROJECT_PINS=1`. The test suite sets `NEXUS_CLEAN=1`,
+and the examples start clean, so no test or example flies on what an earlier run stored.
 
 **The PX4 tree.** The PX4 SITL peer pins the PX4-Autopilot commit it flies, in
 `nexus_uav/_src/peers/px4_sitl/pin.ref`, which ships in the package. The first managed run on

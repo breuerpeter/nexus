@@ -2556,6 +2556,7 @@ def test_sim_explicit_clean_none_overrides_preset_runtime_clean(tmp_path, monkey
     veh = str(_pure_physical_vehicle(tmp_path))
 
     monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
     sim_inherit = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="clean_on")
     assert resolve(sim_inherit._launch, fetch=False).tested_config.runtime.clean is True
 
@@ -2716,7 +2717,7 @@ def test_untrusted_project_companion_pin_fails_preflight_before_earlier_px4_star
     cat = tmp_path / "nexus.catalog.yaml"
     cat.write_text(
         f"pins:\n  companion: https://example.invalid/mavp2p_v1.tar.gz@{sha}\n"
-        "presets:\n  clean_fly:\n    controllers: [NexusPx4API_1]\n    runtime: { rtf: 1.0, clean: true }\n"
+        "presets:\n  clean_fly:\n    controllers: [NexusPx4API_1]\n    runtime: { rtf: 1.0 }\n"
     )
     reg = sv.components(
         NexusPx4API_1=_PresetTestController,
@@ -2731,7 +2732,7 @@ def test_untrusted_project_companion_pin_fails_preflight_before_earlier_px4_star
                 scene=sv.SCENE,
                 catalog=str(cat),
                 preset="clean_fly",
-                runtime={"device": "cpu"},
+                runtime={"device": "cpu", "clean": True},
             ),
             components=reg,
             run_dir=tmp_path / "run_preflight",
@@ -2741,6 +2742,7 @@ def test_untrusted_project_companion_pin_fails_preflight_before_earlier_px4_star
     assert not (tmp_path / "run_preflight").exists()
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_plugin_process_peer_project_preset_pin_refused_before_any_peer_starts(tmp_path, monkeypatch):
     """SDK ``ProcessPeer`` subclasses refuse untrusted project preset pins during preflight and direct ``start()``."""
     import sys
@@ -2839,7 +2841,6 @@ def test_plugin_process_peer_project_preset_pin_refused_before_any_peer_starts(t
         "presets:\n"
         "  project_worker:\n"
         "    controllers: [NexusPx4API_1]\n"
-        "    runtime: { clean: true }\n"
         "    peers:\n"
         f"      worker: {{ ref: {project_script} }}\n"
         "  plugin_worker:\n"
@@ -2857,7 +2858,7 @@ def test_plugin_process_peer_project_preset_pin_refused_before_any_peer_starts(t
                     scene=sv.SCENE,
                     catalog=str(cat),
                     preset="project_worker",
-                    runtime={"device": "cpu"},
+                    runtime={"device": "cpu", "clean": True},
                 ),
                 components=reg,
                 run_dir=tmp_path / "run_blocked",
@@ -2926,6 +2927,7 @@ def test_sim_and_from_args_preserve_pydantic_bool_validation_for_clean_and_outpu
     )
     veh = str(_pure_physical_vehicle(tmp_path))
     monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
 
     sim_zero = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="bench", clean="0")  # type: ignore[arg-type]
     assert resolve(sim_zero._launch, fetch=False).tested_config.runtime.clean is False
@@ -3005,6 +3007,7 @@ def test_parse_args_preserves_prepopulated_namespace_defaults_over_preset(tmp_pa
     )
     veh = str(_pure_physical_vehicle(tmp_path))
     monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
     argv = ["--vehicle", veh, "--scene", sv.SCENE, "--catalog", str(cat), "--preset", "bench"]
 
     # 1) sim_argparser() with prepopulated Namespace(clean=False, view=False) overrides preset while inheriting rtf.
@@ -3205,3 +3208,238 @@ def test_required_and_required_sensors_enforce_project_pin_trust_across_fresh_ch
     finally:
         for peer in started2:
             peer.stop()
+
+
+def test_untrusted_project_preset_refuses_destructive_clean_until_opted_in(tmp_path, monkeypatch):
+    """Untrusted project presets can't enable destructive ``clean: true`` without explicit opt-in, while plugin presets can."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.cli import main as cli_main
+    from nexus_uav._src.config import CatalogValueError, resolve
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from nexus_uav._src.peers import pins
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = str(_pure_physical_vehicle(proj))
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  px4_sitl:\n"
+        "    runtime: { clean: true }\n"
+        "  peer_clean:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          clean: true\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # 1) Untrusted project preset redefining px4_sitl with runtime.clean: true fails resolution and exits cleanly in the command-line tool.
+    sim_default = nx.Sim(veh, scene=sv.SCENE, preset="px4_sitl", device="cpu")
+    with pytest.raises(CatalogValueError, match=pins.TRUST_PROJECT_PINS_ENV):
+        resolve(sim_default._launch, fetch=False)
+
+    with pytest.raises(SystemExit) as cli_exc:
+        cli_main(["run", "--vehicle", veh, "--scene", sv.SCENE, "--preset", "px4_sitl", "--device", "cpu"])
+    cli_msg = str(cli_exc.value.code)
+    assert cli_msg.startswith("nexus: ") and pins.TRUST_PROJECT_PINS_ENV in cli_msg, cli_msg
+
+    # 2) Peer kwargs can't smuggle clean: true even with project trust enabled.
+    with pytest.raises(CatalogValueError, match="clean"):
+        resolve(nx.Sim(veh, scene=sv.SCENE, preset="peer_clean", device="cpu")._launch, fetch=False)
+
+    # 3) Explicit caller clean=False / clean=True, NEXUS_CLEAN=1, and NEXUS_TRUST_PROJECT_PINS=1 each work cleanly.
+    assert (
+        resolve(
+            nx.Sim(veh, scene=sv.SCENE, preset="px4_sitl", clean=False)._launch, fetch=False
+        ).tested_config.runtime.clean
+        is False
+    )
+    assert (
+        resolve(
+            nx.Sim(veh, scene=sv.SCENE, preset="px4_sitl", clean=True)._launch, fetch=False
+        ).tested_config.runtime.clean
+        is True
+    )
+
+    monkeypatch.setenv("NEXUS_CLEAN", "1")
+    assert (
+        resolve(nx.Sim(veh, scene=sv.SCENE, preset="px4_sitl")._launch, fetch=False).tested_config.runtime.clean is True
+    )
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+
+    monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+    assert (
+        resolve(nx.Sim(veh, scene=sv.SCENE, preset="px4_sitl")._launch, fetch=False).tested_config.runtime.clean is True
+    )
+    with pytest.raises(CatalogValueError, match="clean"):
+        resolve(nx.Sim(veh, scene=sv.SCENE, preset="peer_clean")._launch, fetch=False)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+
+    # 4) Installed plugin presets can enable runtime.clean: true without NEXUS_TRUST_PROJECT_PINS=1 or NEXUS_CLEAN=1.
+    plugin_clean = LoadedPlugin(
+        plugin=NexusPlugin(name="clean_plugin", presets={"plugin_clean": {"runtime": {"clean": True}}}),
+        entry_name="clean_plugin",
+        distribution="clean-plugin",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (plugin_clean,))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (plugin_clean,))
+    try:
+        assert (
+            resolve(nx.Sim(veh, scene=sv.SCENE, preset="plugin_clean")._launch, fetch=False).tested_config.runtime.clean
+            is True
+        )
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+def test_required_and_required_sensors_honor_preset_peer_refs_and_preloaded_catalog(tmp_path, monkeypatch):
+    """``resolve_scenario()`` threads preset peer pins and loaded catalogs into ``required()`` and ``required_sensors()``."""
+    import sys
+
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.config import Catalog
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.process import ProcessPeer
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable("worker"), raising=False)
+
+    default_marker = tmp_path / "default.ran"
+    preset_marker = tmp_path / "preset.ran"
+    catalog_marker = tmp_path / "catalog.ran"
+    project_marker = tmp_path / "project.ran"
+
+    def _write_worker(name: str, marker_path) -> str:
+        script = tmp_path / f"{name}_worker.py"
+        script.write_text(
+            f"import pathlib, time; pathlib.Path({str(marker_path)!r}).write_text('ok'); time.sleep(30)\n"
+        )
+        return str(script)
+
+    default_script = _write_worker("default", default_marker)
+    preset_script = _write_worker("preset", preset_marker)
+    catalog_script = _write_worker("catalog", catalog_marker)
+    project_script = _write_worker("project", project_marker)
+    marker_by_ref = {
+        default_script: default_marker,
+        preset_script: preset_marker,
+        catalog_script: catalog_marker,
+        project_script: project_marker,
+    }
+
+    class _PresetAwareWorker(ProcessPeer):
+        name = "worker"
+        clock = "stepped"
+
+        def __init__(self, *, pin: PeerPin | None = None, instance: int = 0, log_dir, **run) -> None:
+            del run
+            super().__init__(instance=instance, log_dir=log_dir, pin=pin)
+            self.ready_poll_interval = 0.02
+
+        def command(self) -> list[str]:
+            assert self.pin is not None
+            return [sys.executable, "-u", self.pin.ref]
+
+        def ready(self) -> bool:
+            assert self.pin is not None
+            return marker_by_ref[self.pin.ref].exists()
+
+    class _SensorNeedingWorker(sv.StandInSensor):
+        requires = ("worker",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    loaded_plugin = LoadedPlugin(
+        plugin=NexusPlugin(
+            name="worker_plugin",
+            peers={"worker": _PresetAwareWorker},
+            pins={"worker": default_script},
+            presets={"alt_worker": {"peers": {"worker": {"ref": preset_script}}}},
+        ),
+        entry_name="worker_plugin",
+        distribution="worker-plugin",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: (loaded_plugin,))
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        f"presets:\n  project_alt:\n    peers:\n      worker: {{ ref: {project_script} }}\n"
+    )
+    veh = sv.vehicle(proj, body=sv.prim("S1", "NexusImuAPI"))
+    reg = sv.components(NexusImuAPI=_SensorNeedingWorker)
+    monkeypatch.chdir(proj)
+
+    try:
+        # 1) Plugin preset pinning worker to preset_script wins over ordinary plugin pin via resolve_scenario + required_sensors.
+        vusd_preset, _, cfg_preset = L.resolve_scenario(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="alt_worker", runtime={"device": "cpu"})
+        )
+        sensors, needed, started = L.required_sensors(_FakePhysics(), vusd_preset, cfg_preset, components=reg)
+        try:
+            assert len(sensors) == 1
+            assert preset_marker.exists()
+            assert not default_marker.exists()
+            assert needed["worker"].pin.ref == preset_script
+        finally:
+            for peer in started:
+                peer.stop()
+
+        # 2) A loaded Catalog passed to resolve_scenario takes precedence over cwd's nexus.catalog.yaml.
+        preloaded = Catalog.from_dict({"pins": {"worker": catalog_script}})
+        monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+        vusd_cat, _, cfg_cat = L.resolve_scenario(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+            catalog=preloaded,
+        )
+        needed_cat, started_cat = L.required(vusd_cat, cfg_cat, components=reg)
+        try:
+            assert catalog_marker.exists()
+            assert needed_cat["worker"].pin.ref == catalog_script
+        finally:
+            for peer in started_cat:
+                peer.stop()
+        monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+
+        # 3) Project preset pin still requires NEXUS_TRUST_PROJECT_PINS=1 through resolve_scenario + required_sensors.
+        vusd_proj, _, cfg_proj = L.resolve_scenario(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="project_alt", runtime={"device": "cpu"})
+        )
+        with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+            L.required_sensors(_FakePhysics(), vusd_proj, cfg_proj, components=reg)
+        assert not project_marker.exists()
+
+        monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+        _, needed_proj, started_proj = L.required_sensors(_FakePhysics(), vusd_proj, cfg_proj, components=reg)
+        try:
+            assert project_marker.exists()
+            assert needed_proj["worker"].pin.ref == project_script
+            assert needed_proj["worker"].pin.from_project is True
+        finally:
+            for peer in started_proj:
+                peer.stop()
+    finally:
+        plugins_mod.clear_plugin_cache()

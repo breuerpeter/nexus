@@ -24,10 +24,18 @@ class VehicleUsd:
     an asset uses another body frame.
     """
 
-    def __init__(self, cfg: dict, *, stage: Any = None, stage_data: StageData | None = None):
+    def __init__(
+        self,
+        cfg: dict,
+        *,
+        stage: Any = None,
+        stage_data: StageData | None = None,
+        resolved: Any = None,
+    ):
         self.cfg = cfg
         self.stage = stage_data.stage if (stage is None and stage_data is not None) else stage
         self.stage_data = stage_data
+        self.resolved = resolved
 
     def stage_source(self) -> StageData | Any:
         """Return the strongest already-open USD source for single-pass readers, falling back to ``usd_path``."""

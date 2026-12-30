@@ -65,7 +65,7 @@ class Px4Fake:
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
     static_ports = True
-    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial"})
+    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial", "clean"})
     allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
 
     @staticmethod

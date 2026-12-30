@@ -262,3 +262,26 @@ def test_open_serial_schema_accepts_custom_serial_relationship_and_still_rejects
     comp_stage.GetRootLayer().Save()
     with pytest.raises(ValueError, match="nexus:serial:radio"):
         read_declarations(comp_path)
+
+
+def test_resolve_enclosing_body_prefers_prefixed_clone_ancestor_over_root_replaced_child():
+    """Prefixed clone matches on a higher ancestor beat root-replaced suffix matches on a lower ancestor."""
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+
+    bodies = ["/World/env_0/Other/body/Pod", "/World/env_0/quad/body"]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", bodies) == ("/quad/body", [1])
+
+    multi_env = [
+        "/World/env_0/Other/body/Pod",
+        "/World/env_1/Other/body/Pod",
+        "/World/env_0/quad/body",
+        "/World/env_1/quad/body",
+    ]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", multi_env, world_count=2) == ("/quad/body", [2, 3])
+
+    cloned_root = ["/World/env_0/Other/body/Pod", "/World/env_0/quad_1/body"]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", cloned_root) == ("/quad/body", [1])
+
+    # Root-replaced fallback still works when no exact, prefixed, or clone match exists anywhere in the hierarchy.
+    root_replaced_only = ["/World/env_0/Other/body"]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", root_replaced_only) == ("/quad/body", [0])
