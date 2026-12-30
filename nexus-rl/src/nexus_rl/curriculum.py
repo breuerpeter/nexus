@@ -36,6 +36,23 @@ def _lerp(bounds: tuple[float, float], level: float) -> float:
     return float(bounds[0]) + (float(bounds[1]) - float(bounds[0])) * level
 
 
+@dataclass(frozen=True)
+class _FrozenCurriculumCfg:
+    """Immutable runtime snapshot of :class:`CurriculumCfg` captured at :class:`CurriculumManager` construction."""
+
+    enabled: bool
+    initial_level: float
+    max_level: float
+    step_size: float
+    promote_threshold: float
+    demote_threshold: float
+    ema_alpha: float
+    min_episodes: int
+    target_distance_scale_range: tuple[float, float]
+    disturbance_scale_range: tuple[float, float]
+    obstacle_density_range: tuple[float, float]
+
+
 @dataclass
 class CurriculumCfg:
     """Configuration for success-driven difficulty scaling across episodes."""
@@ -73,14 +90,33 @@ class CurriculumCfg:
         _check_pair("disturbance_scale_range", self.disturbance_scale_range, lo=0.0)
         _check_pair("obstacle_density_range", self.obstacle_density_range, lo=0.0, hi=1.0)
 
+    def freeze(self) -> _FrozenCurriculumCfg:
+        """Check bounds and return an immutable snapshot for runtime use."""
+        self.check()
+        return _FrozenCurriculumCfg(
+            enabled=bool(self.enabled),
+            initial_level=float(self.initial_level),
+            max_level=float(self.max_level),
+            step_size=float(self.step_size),
+            promote_threshold=float(self.promote_threshold),
+            demote_threshold=float(self.demote_threshold),
+            ema_alpha=float(self.ema_alpha),
+            min_episodes=int(self.min_episodes),
+            target_distance_scale_range=(
+                float(self.target_distance_scale_range[0]),
+                float(self.target_distance_scale_range[1]),
+            ),
+            disturbance_scale_range=(float(self.disturbance_scale_range[0]), float(self.disturbance_scale_range[1])),
+            obstacle_density_range=(float(self.obstacle_density_range[0]), float(self.obstacle_density_range[1])),
+        )
+
 
 class CurriculumManager:
     """Track an Exponential Moving Average (EMA) of episode success and adjust difficulty level."""
 
     def __init__(self, cfg: CurriculumCfg) -> None:
-        cfg.check()
-        self.cfg = cfg
-        self._base_level = float(cfg.initial_level) if cfg.enabled else 1.0
+        self._cfg = cfg.freeze()
+        self._base_level = self._cfg.initial_level if self._cfg.enabled else 1.0
         self._steps_from_base = 0
         self._level = self._base_level
         self._generation = 0
@@ -88,8 +124,12 @@ class CurriculumManager:
         self._episodes_at_level = 0
 
     @property
+    def cfg(self) -> _FrozenCurriculumCfg:
+        return self._cfg
+
+    @property
     def enabled(self) -> bool:
-        return bool(self.cfg.enabled)
+        return self._cfg.enabled
 
     @property
     def level(self) -> float:

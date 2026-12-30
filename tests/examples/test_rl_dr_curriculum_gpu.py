@@ -51,7 +51,7 @@ def _write_multi_body_drag_usd(path) -> None:
     stage.GetRootLayer().Save()
 
 
-def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
+def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path, monkeypatch):
     """Mass, inertia, multi-body drag, wind, torque, gravity noise, and fixed critic width replay cleanly."""
     import nexus_rl  # noqa: F401
     from isaaclab.app.sim_launcher import launch_simulation, validate_launch
@@ -131,15 +131,23 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
     cfg.init_randomize, cfg.scene.num_envs, cfg.sim.device = False, 4, "cuda:0"
     dr = cfg.domain_randomization
     dr.enabled = dr.privileged_critic = True
-    dr.mass_scale_range, dr.inertia_scale_range = (0.75, 1.25), (0.80, 1.20)
-    dr.airframe_drag_scale_range = (0.5, 2.0)
-    dr.wind_z_force_range, dr.disturbance_torque_range = (-0.5, 0.5), (-0.2, 0.2)
+    dr.thrust_scale_range = dr.drag_scale_range = dr.motor_scale_range = (1.0, 1.0)
+    dr.wind_force_range = (0.0, 0.0)
+    dr.mass_scale_range, dr.inertia_scale_range = (1.0, 1.8), (1.0, 2.0)
+    dr.airframe_drag_scale_range = (0.2, 3.0)
+    dr.wind_z_force_range, dr.disturbance_torque_range = (-8.0, 0.0), (0.0, 0.8)
     dr.obs_gravity_noise_std, dr.obs_dropout_prob = 0.05, 0.5
     validate_launch(cfg, LAUNCHER)
     with launch_simulation(cfg, LAUNCHER):
         env = gym.make("Nexus-AstroMax-GoTo-Direct-v0", cfg=cfg, render_mode=None)
         try:
             u, dev = env.unwrapped, env.unwrapped.device
+            # Mutating cfg after construction has no effect, and the runtime DR snapshot rejects mutation.
+            cfg.domain_randomization.obs_gravity_noise_std = 0.9
+            cfg.domain_randomization.airframe_drag_scale_range = (-0.2, -0.2)
+            assert u._dr.obs_gravity_noise_std == pytest.approx(0.05) and u._dr.airframe_drag_scale_range == (0.2, 3.0)
+            with pytest.raises(AttributeError):
+                u._dr.obs_dropout_prob = 0.1  # type: ignore[misc]
             assert u.single_observation_space["policy"].shape == (16,)
             assert u.single_observation_space["critic"].shape == (29,)
             assert len(u._usd_drag_terms) == len(u._chain.drags) >= 1
@@ -151,22 +159,35 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
             torch.testing.assert_close(pol[:, 6:9].norm(dim=-1), torch.ones(4, device=dev), atol=1e-5, rtol=0.0)
             assert float((pol[:, 6:9] - crit[:, 6:9]).abs().max()) > 1e-3
             idx_all = torch.arange(4, dtype=torch.int32, device=dev)
+            orig_uniform = torch.Tensor.uniform_
 
-            def _set_fixed_dr(mass_s: float = 1.0, inertia_s: float = 1.0, torque: float = 0.0, wind_z: float = 0.0) -> None:  # fmt: skip
-                for attr in (
-                    "thrust_scale_range",
-                    "drag_scale_range",
-                    "motor_scale_range",
-                    "airframe_drag_scale_range",
-                ):
-                    setattr(u._dr, attr, (1.0, 1.0))
-                u._dr.wind_force_range = (0.0, 0.0)
-                u._dr.wind_z_force_range, u._dr.disturbance_torque_range = (wind_z, wind_z), (torque, torque)
-                u._dr.mass_scale_range, u._dr.inertia_scale_range = (mass_s, mass_s), (inertia_s, inertia_s)
+            def _reset_with(
+                ids: torch.Tensor,
+                *,
+                mass_s: float = 1.0,
+                inertia_s: float = 1.0,
+                drag_s: float = 1.0,
+                torque: float = 0.0,
+                wind_z: float = 0.0,
+            ) -> None:
+                picks = {
+                    (1.0, 1.8): mass_s,
+                    (1.0, 2.0): inertia_s,
+                    (0.2, 3.0): drag_s,
+                    (-8.0, 0.0): wind_z,
+                    (0.0, 0.8): torque,
+                }
 
-            # Returning all ranges to nominal restores nominal mass/inertia automatically and keeps critic 29-D.
-            _set_fixed_dr()
-            u._reset_idx(idx_all)
+                def _patched_uniform(self, a: float = 0.0, b: float = 1.0, *args, **kwargs):
+                    val = picks.get((float(a), float(b)))
+                    return self.fill_(val) if val is not None else orig_uniform(self, a, b, *args, **kwargs)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(torch.Tensor, "uniform_", _patched_uniform)
+                    u._reset_idx(ids)
+
+            # Sampling nominal endpoints restores nominal mass/inertia automatically and keeps critic 29-D.
+            _reset_with(idx_all)
             assert u._mass_scale[:, 0].tolist() == pytest.approx([1.0] * 4)
             assert u._inertia_scale[:, 0].tolist() == pytest.approx([1.0] * 4)
             torch.testing.assert_close(u._robot.data.body_mass.torch, u._nominal_body_mass, atol=1e-6, rtol=0.0)
@@ -182,12 +203,9 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
             idx3 = torch.tensor([3], dtype=torch.int32, device=dev)
-            _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.8, wind_z=0.0)
-            u._reset_idx(idx0)
-            _set_fixed_dr(mass_s=1.8, inertia_s=1.0, torque=0.8, wind_z=0.0)
-            u._reset_idx(idx1)
-            _set_fixed_dr(mass_s=1.0, inertia_s=2.0, torque=0.8, wind_z=0.0)
-            u._reset_idx(idx2)
+            _reset_with(idx0, mass_s=1.0, inertia_s=1.0, torque=0.8, wind_z=0.0)
+            _reset_with(idx1, mass_s=1.8, inertia_s=1.0, torque=0.8, wind_z=0.0)
+            _reset_with(idx2, mass_s=1.0, inertia_s=2.0, torque=0.8, wind_z=0.0)
             # Untouched env 3 keeps nominal mass, inertia, zero torque, and zero vertical wind.
             assert u._mass_scale[:, 0].tolist() == pytest.approx([1.0, 1.8, 1.0, 1.0], rel=1e-5)
             assert u._inertia_scale[:, 0].tolist() == pytest.approx([1.0, 1.0, 2.0, 1.0], rel=1e-5)
@@ -220,32 +238,25 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
                 abs(float(wz[0])) > abs(float(wz[2])) * 1.25
             )  # isolated 2x base inertia spins slower under same torque
             # Isolate vertical wind_z: partial-reset env 3 with nominal mass and -8 N vertical wind compared to env 0.
-            _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.0, wind_z=-8.0)
-            u._reset_idx(idx3)
-            _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.0, wind_z=0.0)
-            u._reset_idx(idx0)
+            _reset_with(idx3, mass_s=1.0, inertia_s=1.0, torque=0.0, wind_z=-8.0)
+            _reset_with(idx0, mass_s=1.0, inertia_s=1.0, torque=0.0, wind_z=0.0)
             _sync_kinematics()
             for _ in range(6):
                 env.step(act)
             vz_w = u._robot.data.root_lin_vel_w.torch[:, 2]
             assert float(vz_w[0] - vz_w[3]) > 0.15  # pure downward wind_z slowdown at nominal mass
-            # Identity-range partial reset restores mass and base inertia in the model while leaving env 3 intact.
-            _set_fixed_dr(mass_s=1.0, inertia_s=1.5)
-            u._reset_idx(idx3)
-            _set_fixed_dr()
-            u._reset_idx(idx1)
-            u._reset_idx(idx2)
+            # Nominal-endpoint partial reset restores mass and base inertia in the model while leaving env 3 intact.
+            _reset_with(idx3, mass_s=1.0, inertia_s=1.5)
+            _reset_with(idx1)
+            _reset_with(idx2)
             assert float(u._mass_scale[1, 0]) == 1.0 and float(u._inertia_scale[2, 0]) == 1.0
             torch.testing.assert_close(u._robot.data.body_mass.torch[1], u._nominal_body_mass[1], atol=1e-6, rtol=0.0)
             bi = u._robot.data.body_inertia.torch.reshape(4, -1, 9)[:, u._body_id]
             torch.testing.assert_close(bi[2], u._nominal_body_inertia[2, u._body_id], atol=1e-6, rtol=0.0)
             torch.testing.assert_close(bi[3], u._nominal_body_inertia[3, u._body_id] * 1.5, atol=1e-5, rtol=1e-5)
             # Airframe drag scaling sampled through _reset_idx slows higher-drag env 1 relative to low-drag env 0.
-            _set_fixed_dr()
-            u._dr.airframe_drag_scale_range = (0.2, 0.2)
-            u._reset_idx(idx0)
-            u._dr.airframe_drag_scale_range = (3.0, 3.0)
-            u._reset_idx(idx1)
+            _reset_with(idx0, drag_s=0.2)
+            _reset_with(idx1, drag_s=3.0)
             _sync_kinematics()
             vel = torch.zeros((4, 6), device=dev)
             vel[:, 0] = 6.0
@@ -331,6 +342,11 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
     scfg.episode_length_s = 0.1
     scfg.curriculum.enabled, scfg.curriculum.min_episodes = True, 1
     scfg.domain_randomization.enabled = True
+    scfg.domain_randomization.thrust_scale_range = (1.0, 1.0)
+    scfg.domain_randomization.drag_scale_range = (1.0, 1.0)
+    scfg.domain_randomization.motor_scale_range = (1.0, 1.0)
+    scfg.domain_randomization.wind_force_range = (0.0, 0.0)
+    scfg.domain_randomization.airframe_drag_scale_range = (0.2, 3.0)
     scfg.domain_randomization.airframe_linear_drag = (3.0, 0.0, 0.0)
     validate_launch(scfg, LAUNCHER)
     with launch_simulation(scfg, LAUNCHER):
@@ -344,14 +360,19 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 _, _, _, trunc, _ = senv.step(torch.zeros((1, 4), device=dev))
             assert bool(trunc[0]) and int(su.episode_length_buf[0]) == 0 and bool(su._in_cohort[0])
             # Configured base linear drag sampled through _reset_idx scales cleanly on quad (no USD drag).
-            for attr in ("thrust_scale_range", "drag_scale_range", "motor_scale_range"):
-                setattr(su._dr, attr, (1.0, 1.0))
-            su._dr.wind_force_range = (0.0, 0.0)
+            orig_u = torch.Tensor.uniform_
             vels = []
             idx0 = torch.tensor([0], dtype=torch.int32, device=dev)
             for scale in (0.2, 3.0):
-                su._dr.airframe_drag_scale_range = (scale, scale)
-                senv.reset()
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        torch.Tensor,
+                        "uniform_",
+                        lambda self, a=0.0, b=1.0, *args, _s=scale, **kwargs: self.fill_(_s)
+                        if (float(a), float(b)) == (0.2, 3.0)
+                        else orig_u(self, a, b, *args, **kwargs),
+                    )
+                    senv.reset()
                 assert float(su._airframe_drag_scale[0]) == pytest.approx(scale)
                 pose0 = su._robot.data.default_root_pose.torch.clone()
                 pose0[:, :3] += su._terrain.env_origins
@@ -529,7 +550,7 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
     fcfg.curriculum.step_size, fcfg.curriculum.min_episodes = 0.5, 1
     fcfg.curriculum.obstacle_density_range = (0.3, 1.0)
     fcfg.curriculum.target_distance_scale_range = (0.4, 1.0)
-    fcfg.curriculum.disturbance_scale_range = (1.0, 1.0)
+    fcfg.curriculum.disturbance_scale_range = (0.0, 1.0)
     validate_launch(fcfg, LAUNCHER)
     with launch_simulation(fcfg, LAUNCHER):
         fenv = gym.make("Nexus-Quad-Forest-Direct-v0", cfg=fcfg, render_mode=None)
@@ -582,67 +603,36 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 mp.setattr(torch, "rand", lambda *a, **k: torch.zeros(3, device=dev))  # force dropout
                 depth_drop = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
             torch.testing.assert_close(depth_drop[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
-            # Partial reset of e1 activates tree 0 and releases e1's held frame while e0 still holds its dropped frame.
-            # Lowering obs_dropout_prob before resetting e1 applies only to e1; untouched e0 keeps its 0.9 dropout probability.
-            fu._dr.obs_dropout_prob = 0.1
+            # Partial reset of e1 activates tree 0, releases e1's held frame, and promotes e1's dropout probability from 0.0 to 0.9.
+            # Mutating fcfg after construction has no effect, and both runtime config snapshots reject mutation.
+            fcfg.domain_randomization.obs_dropout_prob = 0.0
+            fcfg.curriculum.target_distance_scale_range = (1.0, 1.0)
+            fcfg.curriculum.enabled = False
+            assert fu._dr.obs_dropout_prob == pytest.approx(0.9) and fu._curriculum.enabled is True
+            with pytest.raises(AttributeError):
+                fu._curriculum.cfg.step_size = 0.1  # type: ignore[misc]
+            assert float(fu._env_obs_dropout_prob[e0]) == pytest.approx(0.9) and float(fu._env_obs_dropout_prob[e1]) == 0.0  # fmt: skip
+            assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
             fu._episode_steps[e1] = 0
             fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
+            assert float(fu._env_obs_dropout_prob[e1]) == pytest.approx(0.9)
             with monkeypatch.context() as mp:
                 mp.setattr(torch, "rand", lambda *a, **k: torch.full((3,), 0.5, device=dev))
                 depth_after = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
             assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
             assert bool(fu._oracle.active_mask[e1, 0]) and float(depth_after[e1, 4, 4]) < 0.5
             torch.testing.assert_close(depth_after[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
-            # Second observation after e1's reset exercises e1's stored 0.1 dropout probability: draw 0.5 stays live while 0.05 drops.
+            # Second observation after e1's reset exercises e1's promoted 0.9 dropout probability synchronously across kinematics and depth.
             pose_e1 = fu._robot.data.root_pose_w.torch[e1 : e1 + 1].clone()
             pose_e1[0, 0] += 1.0
             fu._robot.write_root_pose_to_sim_index(root_pose=pose_e1, env_ids=torch.tensor([e1], dtype=torch.int32, device=dev))  # fmt: skip
             fu.sim.forward()
             with monkeypatch.context() as mp:
                 mp.setattr(torch, "rand", lambda *a, **k: torch.full((3,), 0.5, device=dev))
-                depth_e1_second = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
-            assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
-            assert float(depth_e1_second[e1, 4, 4]) < float(depth_after[e1, 4, 4]) - 0.05
-            torch.testing.assert_close(depth_e1_second[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
-            with monkeypatch.context() as mp:
-                mp.setattr(torch, "rand", lambda *a, **k: torch.full((3,), 0.05, device=dev))
                 depth_e1_drop = fu._get_observations()["policy"][:, 16:].reshape(3, 9, 9)
             assert bool(fu._last_obs_drop[e0]) and bool(fu._last_obs_drop[e1])
-            torch.testing.assert_close(depth_e1_drop[e1], depth_e1_second[e1], atol=1e-6, rtol=0.0)
-            # Mutating obs_dropout_prob or dynamics ranges to invalid bounds fails before changing reset state.
-            saved_probs = fu._env_obs_dropout_prob.clone()
-            saved_valid = fu._obs_valid.clone()
-            saved_drag = fu._airframe_drag_scale.clone()
-            saved_inertia = fu._inertia_scale.clone()
-            fu._curriculum.cfg.disturbance_scale_range = (2.0, 2.0)
-            fu._dr.obs_dropout_prob = 0.5
-            with pytest.raises(ValueError, match="obs_dropout_prob"):
-                fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
-            fu._curriculum.cfg.disturbance_scale_range = (1.0, 1.0)
-            fu._dr.obs_dropout_prob = 0.1
-            fu._dr.airframe_drag_scale_range = (-0.2, -0.2)
-            with pytest.raises(ValueError, match="airframe_drag_scale_range"):
-                fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
-            fu._dr.airframe_drag_scale_range = (1.0, 1.0)
-            fu._dr.inertia_scale_range = (1.5, 0.5)
-            with pytest.raises(ValueError, match="inertia_scale_range"):
-                fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
-            fu._dr.inertia_scale_range = (1.0, 1.0)
-            torch.testing.assert_close(fu._env_obs_dropout_prob, saved_probs)
-            torch.testing.assert_close(fu._airframe_drag_scale, saved_drag)
-            torch.testing.assert_close(fu._inertia_scale, saved_inertia)
-            assert torch.equal(fu._obs_valid, saved_valid)
-            # Disabling dropout for e1 keeps e1 live even on draw 0.0 while untouched e0 keeps holding its dropped frame.
-            fu._dr.obs_dropout_prob = 0.0
-            fu._episode_steps[e1] = 0
-            fu._reset_idx(torch.tensor([e1], dtype=torch.int32, device=dev))
-            with monkeypatch.context() as mp:
-                mp.setattr(torch, "rand", lambda *a, **k: torch.zeros(3, device=dev))
-                obs_zero = fu._get_observations()["policy"]
-            assert bool(fu._last_obs_drop[e0]) and not bool(fu._last_obs_drop[e1])
-            assert float(obs_zero[e1, 16:].reshape(9, 9)[4, 4]) < 0.5
-            torch.testing.assert_close(obs_zero[e0, 16:].reshape(9, 9), depth_obs[e0], atol=1e-6, rtol=0.0)
-            fu._dr.obs_dropout_prob = 0.9
+            torch.testing.assert_close(depth_e1_drop[e1], depth_after[e1], atol=1e-6, rtol=0.0)
+            torch.testing.assert_close(depth_e1_drop[e0], depth_obs[e0], atol=1e-6, rtol=0.0)
             # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts,
             # manual reset across a wrap keeps env 2 queued, and async crash can't count env 2 twice in one cohort.
             fu._cohort_target = 2

@@ -102,6 +102,17 @@ def test_curriculum_manager_promotes_resets_ema_and_weights_by_episodes() -> Non
     )
     assert zero_dem.update(1.0, 1) is True and zero_dem.level == pytest.approx(0.5)
     assert zero_dem.update(0.0, 1) is True and zero_dem.level == 0.0
+    # Mutating the input cfg after construction doesn't affect CurriculumManager, and mgr.cfg rejects mutation.
+    src_cfg = CurriculumCfg(enabled=True, min_episodes=1, step_size=0.3)
+    imm = CurriculumManager(src_cfg)
+    src_cfg.step_size = 0.1
+    src_cfg.enabled = False
+    src_cfg.target_distance_scale_range = (1.0, 1.0)
+    assert imm.enabled is True and imm.cfg.step_size == pytest.approx(0.3)
+    assert imm.update(1.0, 1) is True and imm.level == pytest.approx(0.3)
+    assert imm.update(1.0, 1) is True and imm.level == pytest.approx(0.6)
+    with pytest.raises(AttributeError):
+        imm.cfg.step_size = 0.1  # type: ignore[misc]
 
 
 def test_contact_oracle_active_mask_excludes_inactive_trunks_and_pads_nearest() -> None:

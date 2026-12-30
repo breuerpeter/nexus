@@ -12,7 +12,7 @@ the **actuation**, ``_pre_physics_step`` and ``_apply_action``. It's **vehicle-a
 from __future__ import annotations
 
 import math
-from dataclasses import MISSING
+from dataclasses import MISSING, dataclass
 
 import gymnasium as gym
 import isaaclab.sim as sim_utils
@@ -58,6 +58,40 @@ def _check_nonneg_vec3(name: str, vec: tuple[float, float, float]) -> None:
     for v in vec:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v >= 0.0):
             raise ValueError(f"{name} entries must be finite and non-negative, got {vec!r}")
+
+
+@dataclass(frozen=True)
+class _FrozenDomainRandomizationCfg:
+    """Immutable runtime snapshot of :class:`DomainRandomizationCfg` captured at environment construction."""
+
+    enabled: bool
+    thrust_scale_range: tuple[float, float]
+    drag_scale_range: tuple[float, float]
+    motor_scale_range: tuple[float, float]
+    mass_scale_range: tuple[float, float]
+    inertia_scale_range: tuple[float, float]
+    airframe_drag_scale_range: tuple[float, float]
+    airframe_linear_drag: tuple[float, float, float]
+    airframe_drag_area: tuple[float, float, float]
+    wind_force_range: tuple[float, float]
+    wind_z_force_range: tuple[float, float]
+    disturbance_torque_range: tuple[float, float]
+    obs_pos_noise_std: float
+    obs_vel_noise_std: float
+    obs_ang_vel_noise_std: float
+    obs_gravity_noise_std: float
+    obs_dropout_prob: float
+    max_action_delay_steps: int
+    privileged_critic: bool
+
+    def has_extended_dynamics(self) -> bool:
+        """Whether active randomization uses mass, inertia, airframe drag, or disturbance torque."""
+        return self.enabled and (
+            self.mass_scale_range != (1.0, 1.0)
+            or self.inertia_scale_range != (1.0, 1.0)
+            or self.airframe_drag_scale_range != (1.0, 1.0)
+            or self.disturbance_torque_range != (0.0, 0.0)
+        )
 
 
 @configclass
@@ -128,6 +162,38 @@ class DomainRandomizationCfg:
         d = self.max_action_delay_steps
         if isinstance(d, bool) or not isinstance(d, int) or d < 0:
             raise ValueError(f"max_action_delay_steps must be a non-negative integer, got {d!r}")
+
+    def freeze(self) -> _FrozenDomainRandomizationCfg:
+        """Check bounds and return an immutable snapshot for runtime use."""
+        self.check()
+
+        def _p(pair: tuple[float, float]) -> tuple[float, float]:
+            return (float(pair[0]), float(pair[1]))
+
+        def _v3(vec: tuple[float, float, float]) -> tuple[float, float, float]:
+            return (float(vec[0]), float(vec[1]), float(vec[2]))
+
+        return _FrozenDomainRandomizationCfg(
+            enabled=bool(self.enabled),
+            thrust_scale_range=_p(self.thrust_scale_range),
+            drag_scale_range=_p(self.drag_scale_range),
+            motor_scale_range=_p(self.motor_scale_range),
+            mass_scale_range=_p(self.mass_scale_range),
+            inertia_scale_range=_p(self.inertia_scale_range),
+            airframe_drag_scale_range=_p(self.airframe_drag_scale_range),
+            airframe_linear_drag=_v3(self.airframe_linear_drag),
+            airframe_drag_area=_v3(self.airframe_drag_area),
+            wind_force_range=_p(self.wind_force_range),
+            wind_z_force_range=_p(self.wind_z_force_range),
+            disturbance_torque_range=_p(self.disturbance_torque_range),
+            obs_pos_noise_std=float(self.obs_pos_noise_std),
+            obs_vel_noise_std=float(self.obs_vel_noise_std),
+            obs_ang_vel_noise_std=float(self.obs_ang_vel_noise_std),
+            obs_gravity_noise_std=float(self.obs_gravity_noise_std),
+            obs_dropout_prob=float(self.obs_dropout_prob),
+            max_action_delay_steps=int(self.max_action_delay_steps),
+            privileged_critic=bool(self.privileged_critic),
+        )
 
 
 @configclass

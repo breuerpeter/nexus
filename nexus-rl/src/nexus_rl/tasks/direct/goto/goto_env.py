@@ -20,8 +20,6 @@ kernels on the same plant; ``tests/examples/test_rl_plant_parity.py`` gates that
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import torch
 import warp as wp
@@ -143,23 +141,6 @@ def _usd_drag_terms_from_chain(chain: RotorPropulsion) -> tuple[tuple[wp.array, 
     )
 
 
-def _validate_obs_dropout(prob: float, dist_scale: float) -> float:
-    """Check observation dropout probability and its combined disturbance-scaled bound."""
-    if (
-        isinstance(prob, bool)
-        or not isinstance(prob, (int, float))
-        or not math.isfinite(prob)
-        or not (0.0 <= float(prob) < 1.0)
-    ):
-        raise ValueError(f"obs_dropout_prob must lie in [0, 1), got {prob!r}")
-    eff = float(prob) * float(dist_scale)
-    if not math.isfinite(eff) or eff < 0.0 or eff >= 1.0:
-        raise ValueError(
-            f"obs_dropout_prob * disturbance_scale must lie in [0, 1), got {prob!r} * {dist_scale!r} = {eff!r}"
-        )
-    return eff
-
-
 @configclass
 class GoToEnvCfg(QuadcopterNewtonEnvCfg):
     """Generic GoTo task cfg, vehicle-agnostic. A concrete vehicle config, ``config/<vehicle>.py``, fills in
@@ -219,9 +200,9 @@ class GoToEnv(QuadcopterNewtonEnv):
         # The action the callback holds over a policy step, a persistent buffer the mixer reads through a view.
         self._held_action = torch.zeros((n, 4), device=self.device)
         self._held_action_wp = wp.from_torch(self._held_action, dtype=wp.vec4)
-        self._dr = cfg.domain_randomization
-        self._dr_enabled, self._privileged_critic = bool(self._dr.enabled), bool(self._dr.privileged_critic)
-        self._extended_critic = bool(self._dr.has_extended_dynamics())
+        self._dr = cfg.domain_randomization.freeze()
+        self._dr_enabled, self._privileged_critic = self._dr.enabled, self._dr.privileged_critic
+        self._extended_critic = self._dr.has_extended_dynamics()
         self._delay_steps = int(cfg.action_delay_steps)
         if self._delay_steps < 0:
             raise ValueError(f"action_delay_steps must be non-negative, got {cfg.action_delay_steps!r}")
@@ -250,11 +231,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._env_disturbance_scale = torch.full(
             (n,), self._curriculum.disturbance_scale, dtype=torch.float32, device=self.device
         )
-        init_drop_p = (
-            _validate_obs_dropout(self._dr.obs_dropout_prob, self._curriculum.disturbance_scale)
-            if self._dr_enabled
-            else 0.0
-        )
+        init_drop_p = self._dr.obs_dropout_prob * self._curriculum.disturbance_scale if self._dr_enabled else 0.0
         self._env_obs_dropout_prob = torch.full((n,), init_drop_p, dtype=torch.float32, device=self.device)
         self._any_obs_dropout = init_drop_p > 0.0
         self._obs_hold = torch.zeros((n, OBS_DIM), dtype=torch.float32, device=self.device)
@@ -405,15 +382,9 @@ class GoToEnv(QuadcopterNewtonEnv):
         return {"policy": policy, "critic": torch.cat(parts, dim=-1)}
 
     def _reset_idx(self, env_ids) -> None:
+        super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
         ids = wp.to_torch(self._robot._ALL_INDICES) if env_ids is None else env_ids
         idx = torch.as_tensor(ids, dtype=torch.long, device=self.device)
-        if self._dr_enabled and idx.numel() > 0:
-            self._dr.check()
-            if self._curriculum.enabled:
-                self._curriculum.cfg.check()
-            max_dist = self._curriculum.cfg.disturbance_scale_range[1] if self._curriculum.enabled else 1.0
-            _validate_obs_dropout(self._dr.obs_dropout_prob, max(self._curriculum.disturbance_scale, max_dist))
-        super()._reset_idx(env_ids)  # base: stock reset, rotors at rest, + start-state randomization
         self._held_action[idx] = 0.0
         self._obs_valid[idx] = False
         self._obs_hold[idx] = 0.0
@@ -428,44 +399,30 @@ class GoToEnv(QuadcopterNewtonEnv):
             m, dr = int(idx.numel()), self._dr
             dist_scale = self._curriculum.disturbance_scale
             self._env_disturbance_scale[idx] = dist_scale
-            self._env_obs_dropout_prob[idx] = _validate_obs_dropout(dr.obs_dropout_prob, dist_scale)
+            self._env_obs_dropout_prob[idx] = dr.obs_dropout_prob * dist_scale
             self._any_obs_dropout = bool((self._env_obs_dropout_prob > 0.0).any())
             t_s, d_s, m_s = (
                 torch.empty(m, device=self.device).uniform_(*r)
                 for r in (dr.thrust_scale_range, dr.drag_scale_range, dr.motor_scale_range)
             )
             self._chain.set_env_scales(idx, thrust_scale=t_s, drag_scale=d_s, torque_scale=m_s)
-            if tuple(dr.mass_scale_range) != (1.0, 1.0):
+            if dr.mass_scale_range != (1.0, 1.0):
                 ms = torch.empty(m, device=self.device).uniform_(*dr.mass_scale_range)
                 self._mass_scale[idx, 0] = ms
                 self._robot.set_masses_index(
                     masses=self._nominal_body_mass[idx] * ms.unsqueeze(-1), env_ids=idx.to(torch.int32)
                 )
-            elif bool((self._mass_scale[idx, 0] != 1.0).any()):
-                dirty = idx[self._mass_scale[idx, 0] != 1.0]
-                self._mass_scale[dirty, 0] = 1.0
-                self._robot.set_masses_index(masses=self._nominal_body_mass[dirty], env_ids=dirty.to(torch.int32))
-            if tuple(dr.inertia_scale_range) != (1.0, 1.0):
+            if dr.inertia_scale_range != (1.0, 1.0):
                 ins = torch.empty(m, device=self.device).uniform_(*dr.inertia_scale_range)
                 self._inertia_scale[idx, 0] = ins
                 base_inertias = self._nominal_body_inertia[idx][:, self._body_id] * ins.view(m, 1, 1)
                 self._robot.set_inertias_index(
                     inertias=base_inertias, body_ids=self._body_id, env_ids=idx.to(torch.int32)
                 )
-            elif bool((self._inertia_scale[idx, 0] != 1.0).any()):
-                dirty = idx[self._inertia_scale[idx, 0] != 1.0]
-                self._inertia_scale[dirty, 0] = 1.0
-                self._robot.set_inertias_index(
-                    inertias=self._nominal_body_inertia[dirty][:, self._body_id],
-                    body_ids=self._body_id,
-                    env_ids=dirty.to(torch.int32),
-                )
-            if tuple(dr.airframe_drag_scale_range) != (1.0, 1.0):
+            if dr.airframe_drag_scale_range != (1.0, 1.0):
                 self._airframe_drag_scale[idx] = torch.empty(m, device=self.device).uniform_(
                     *dr.airframe_drag_scale_range
                 )
-            else:
-                self._airframe_drag_scale[idx] = 1.0
             w_lo, w_hi = dr.wind_force_range[0] * dist_scale, dr.wind_force_range[1] * dist_scale
             self._wind_force[idx, :2] = torch.empty((m, 2), device=self.device).uniform_(w_lo, w_hi)
             wz_lo, wz_hi = dr.wind_z_force_range[0] * dist_scale, dr.wind_z_force_range[1] * dist_scale
