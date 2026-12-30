@@ -38,12 +38,12 @@ def _scene(pos=(0.0, 0.0, 5.0), **opt):
         obs = mb.add_body(xform=wp.transform(wp.vec3(*box[0]), q0), mass=0.0, label="/w/box")
         mb.add_shape_box(body=obs, hx=box[1][0], hy=box[1][1], hz=box[1][2])
     cx, cy, cz, tri = float(pos[0]), float(pos[1]), float(pos[2]), np.array([0, 1, 2, 0, 2, 3], np.int32)
+    if (smz := opt.get("self_mesh_z")) is not None:
+        mb.add_shape_mesh(body=dr, mesh=newton.Mesh(np.array([[-2, -2, smz], [2, -2, smz], [2, 2, smz], [-2, 2, smz]], np.float32), tri))  # fmt: skip
     if (mz := opt.get("mesh_z")) is not None:
-        v = np.array([[cx - 2, cy - 2, mz], [cx + 2, cy - 2, mz], [cx + 2, cy + 2, mz], [cx - 2, cy + 2, mz]], np.float32)  # fmt: skip
-        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(v, tri))
+        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(np.array([[cx - 2, cy - 2, mz], [cx + 2, cy - 2, mz], [cx + 2, cy + 2, mz], [cx - 2, cy + 2, mz]], np.float32), tri))  # fmt: skip
     if (mx := opt.get("mesh_x")) is not None:
-        v = np.array([[mx, cy - 2, cz - 2], [mx, cy - 2, cz + 2], [mx, cy + 2, cz + 2], [mx, cy + 2, cz - 2]], np.float32)  # fmt: skip
-        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(v, tri))
+        mb.add_shape_mesh(body=-1, mesh=newton.Mesh(np.array([[mx, cy - 2, cz - 4], [mx, cy - 2, cz + 2], [mx, cy + 2, cz + 2], [mx, cy + 2, cz - 4]], np.float32), tri))  # fmt: skip
     m = mb.finalize(device=opt.get("dev", "cpu"))
     s = m.state()
     newton.eval_fk(m, m.joint_q, m.joint_qd, s)
@@ -85,6 +85,9 @@ def test_rangefinder_ground_box_mesh_mounts_bounds_rate_and_noise() -> None:
         ({"pos": (4096, 0, 5), "vis": False, "mesh_z": 4.989}, {"min_range": 0.005}, 0.011, 1e-4),
         ({"pos": (8192, 0, 5), "ground": False, "self_boxes": 0, "self_box": ((0, 0, 0), 0.25), "mesh_x": x_1u}, {"bore_axis": (1, 0, 0)}, 0.251, 1e-3),
         ({"pos": (-4097.1, 0, 5), "ground": False, "self_boxes": 0, "self_box": ((-0.1999, 0, 0), 0.2), "mesh_x": -4095.0}, {"bore_axis": (1, 0, 0)}, 2.1, 2e-3),
+        ({"pos": (8192, 0, 5), "ground": False, "self_boxes": 0, "self_mesh_z": -0.125, "mesh_z": 4.8746}, {"bore_axis": (1, 0, -0.5)}, 0.2804, 1e-4),
+        ({"pos": (8192, 0, 5), "ground": False, "self_boxes": 0, "self_mesh_z": -0.15, "box": ((8196, 0, 1), (4, 4, 1))}, {"bore_axis": (0.8, 0, -0.6), "max_range": 5.0}, 5.0, 1e-4),
+        ({"pos": (8192, 0, 5), "ground": False, "self_boxes": 0, "self_mesh_z": -0.2, "mesh_x": 8196.0}, {"bore_axis": (0.8, 0, -0.6), "max_range": 5.0}, 5.0, 1e-4),
     ):  # fmt: skip
         m_e, s_e = _scene(**skw)
         assert RangefinderSensor(m_e, "/v/body/Rf", **rkw).measure(s_e) == pytest.approx(want, abs=tol)

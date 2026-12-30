@@ -100,14 +100,15 @@ class RangefinderSensor(Component):
         self._renderer = r = SensorCamera(model, load_textures=False, backend="warp", default_clear_data=clr)
         ro = r.default_render_config.render_order
         self._render_config = SensorCamera.RenderConfig(max_distance=self._render_max, render_order=ro)
-        self._depth, self._shape_idx = r.allocate_image_depth(1, 1, 1), r.allocate_image_shape_index(1, 1, 1)
+        self._depth, self._shape_idx, self._norm = (
+            r.allocate_image_depth(1, 1, 1), r.allocate_image_shape_index(1, 1, 1), r.allocate_image_normal(1, 1, 1),
+        )  # fmt: skip
         self._start_ns, self._taken, self._rng = None, 0, np.random.default_rng(self.seed)
 
     def _collect_planes(self, model: Any, sc: int):
         if sc <= 0:
             return []
-        st, sf = model.shape_type.numpy(), model.shape_flags.numpy()
-        sx, ss = model.shape_transform.numpy(), model.shape_scale.numpy()
+        st, sf, sx, ss = model.shape_type.numpy(), model.shape_flags.numpy(), model.shape_transform.numpy(), model.shape_scale.numpy()  # fmt: skip
         sw = model.shape_world.numpy() if getattr(model, "shape_world", None) is not None else None
         out = []
         for i in range(sc):
@@ -131,19 +132,14 @@ class RangefinderSensor(Component):
 
             loc = UsdGeom.Xformable(prim).GetLocalTransformation()
             tr, rq = loc.ExtractTranslation(), loc.ExtractRotationQuat()
-            mt = (float(tr[0]), float(tr[1]), float(tr[2]))
-            mq = _check_vec((*rq.GetImaginary(), rq.GetReal()), 4, "quat", self.path, norm=True)
+            mt, mq = (float(tr[0]), float(tr[1]), float(tr[2])), _check_vec((*rq.GetImaginary(), rq.GetReal()), 4, "quat", self.path, norm=True)  # fmt: skip
         elif getattr(model, "shape_label", None) is not None:
             with contextlib.suppress(ValueError):
                 idx = site_index(model, self.path)
                 sb = int(model.shape_body.numpy()[idx])
                 if str(model.shape_label[idx]) == self.path or len(exact) != 1 or sb == exact[0]:
                     xf = model.shape_transform.numpy()[idx]
-                    mt, mq, body_idx = (
-                        tuple(float(v) for v in xf[:3]),
-                        _check_vec(xf[3:7], 4, "quat", self.path, norm=True),
-                        sb,
-                    )
+                    mt, mq, body_idx = tuple(float(v) for v in xf[:3]), _check_vec(xf[3:7], 4, "quat", self.path, norm=True), sb  # fmt: skip
         mt = _check_vec(offset, 3, "offset", self.path) if offset is not None else mt
         mq = _check_vec(quat, 4, "quat", self.path, norm=True) if quat is not None else mq
         if body_idx is None:
@@ -163,31 +159,32 @@ class RangefinderSensor(Component):
         best = math.inf
         if len(self._shape_body):
             sync_model_bvh(self.model, state, backend="warp", time_ns=time_ns)
-            cur, t_acc, last_sid, scale = orig, 0.0, -1, 1.0
-            axes = [a for a in range(3) if abs(float(direction[a])) >= 0.5]
-            rkw = {"depth_image": self._depth, "shape_index_image": self._shape_idx, "world_indices": self._world_wp}
+            cur_f32, t_acc, last_sid, scale = np.asarray(xf[:3], np.float32), 0.0, -1, 1.0
+            axes = [a for a in range(3) if abs(float(direction[a])) > 1e-6]
+            rkw = {"depth_image": self._depth, "shape_index_image": self._shape_idx, "normal_image": self._norm, "world_indices": self._world_wp}  # fmt: skip
             while t_acc <= self._render_max:
                 self._renderer.update(state, self._xform_wp, self._rays, render_config=self._render_config, **rkw)
                 d, sid = float(self._depth.numpy()[0, 0, 0]), int(self._shape_idx.numpy()[0, 0, 0])
                 if d < 0.0:
                     break
+                nrm, err = np.asarray(self._norm.numpy()[0, 0, 0], np.float64), cur_f32.astype(np.float64) - (orig + t_acc * direction)  # fmt: skip
+                dn = float(np.dot(direction, nrm))
+                d_corr = d + (float(np.dot(err, nrm)) / dn if abs(dn) > 1e-3 else 0.0)
                 if 0 <= sid < len(self._shape_body) and int(self._shape_body[sid]) == self.body:
-                    hit = cur + d * direction
-                    ax = min(axes, key=lambda a: abs(float(hit[a])))
-                    h32 = np.float32(hit[ax])
-                    ulp = abs(float(np.nextafter(h32, np.float32(math.copysign(math.inf, direction[ax])))) - float(h32))
-                    eps = max(_SELF_STEP_EPS, ulp / abs(float(direction[ax])))
-                    scale, last_sid = (scale * 2.0 if sid == last_sid and d <= eps else 1.0), sid
+                    t_hit = max(t_acc, t_acc + d_corr)
+                    hit = orig + t_hit * direction
+                    eps = max(_SELF_STEP_EPS, min(abs(float(np.nextafter(np.float32(hit[a]), np.float32(math.copysign(math.inf, direction[a])))) - float(np.float32(hit[a]))) / abs(float(direction[a])) for a in axes))  # fmt: skip
+                    scale, last_sid = (scale * 2.0 if sid == last_sid and d_corr <= eps else 1.0), sid
                     while True:
-                        nxt = np.asarray(hit + (eps * scale) * direction, dtype=np.float32)
-                        t_next = float(np.dot(nxt.astype(np.float64) - orig, direction))
-                        if not math.isfinite(t_next) or t_next > t_acc + d:
+                        t_next = t_hit + eps * scale
+                        nxt = np.asarray(orig + t_next * direction, dtype=np.float32)
+                        if not math.isfinite(t_next) or not np.array_equal(nxt, cur_f32):
                             break
                         scale *= 2.0
-                    cur, t_acc = nxt.astype(np.float64), t_next
+                    cur_f32, t_acc = nxt, t_next
                     self._xform_wp.assign(np.array([[*nxt, *xf[3:7]]], dtype=np.float32))
                     continue
-                best = t_acc + d
+                best = max(0.0, t_acc + d_corr)
                 break
         for sb, p_pos, p_rot, (hw, hl) in self._planes:
             pos, rot = p_pos, p_rot
