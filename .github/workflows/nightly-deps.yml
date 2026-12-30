@@ -1,0 +1,219 @@
+name: nightly-deps
+
+# Nightly dependency-bounds check (issue #130, ADR 0001):
+#   - Tests isolated base wheel and full CPU suite under `--resolution highest` and `lowest-direct`
+#     in temp venvs without mutating `uv.lock` or `nexus-rl/uv.lock`.
+#   - Flies one GPU trajectory (`gpu-highest`) via `gpu-runner.yml` with `attach-instance-profile: false`.
+#   - Dry-runs `nexus-rl/` highest resolution and runs the ADR 0001 joint candidate solve.
+
+on:
+  schedule:
+    - cron: "37 4 * * *" # Daily 04:37 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-deps-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deps-bounds:
+    name: deps-${{ matrix.resolution }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: [highest, lowest-direct]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Verify isolated base-only install (${{ matrix.resolution }})
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+        run: |
+          set -euo pipefail
+          BASE_VENV="$RUNNER_TEMP/base-$RESOLUTION"
+          BASE_LOCKED="$RUNNER_TEMP/base-locked-$RESOLUTION.txt"
+          trap 'rm -rf "$BASE_VENV"' EXIT
+          uv export --frozen --no-hashes --no-dev --no-emit-project --no-annotate -o "$BASE_LOCKED"
+          uv venv --python 3.12 "$BASE_VENV"
+          # `--only-binary :all:` prevents `--resolution lowest-direct` from falling back to
+          # pre-Python-3.12 source distributions (for example unpinned `numpy` or `pydantic-core` sdists).
+          uv pip install --python "$BASE_VENV/bin/python" \
+            --resolution "$RESOLUTION" --no-sources --only-binary :all: -r pyproject.toml
+          uv pip install --python "$BASE_VENV/bin/python" --no-deps --no-sources .
+
+          "$BASE_VENV/bin/python" scripts/ci/nightly_deps.py diff-lock \
+            --label "base ($RESOLUTION)" --exported "$BASE_LOCKED"
+
+          # Run with `-I` from outside the checkout so Python imports the installed wheel, not the source tree.
+          (
+            cd "$RUNNER_TEMP"
+            BASE_VENV="$BASE_VENV" "$BASE_VENV/bin/python" -I - <<'PY'
+          import importlib.metadata, os, pathlib, re
+          import nexus_uav, nexus_uav.sdk
+
+          def norm(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          venv_root = pathlib.Path(os.environ["BASE_VENV"]).resolve()
+          pkg_file = pathlib.Path(nexus_uav.__file__).resolve()
+          assert pkg_file.is_relative_to(venv_root), f"imported source tree instead of wheel: {pkg_file}"
+
+          forbidden_dists = {
+              "pymavlink", "docker", "rerun-sdk", "ulog-rrd", "torch",
+              "ruckig", "casadi", "matplotlib", "deprecated",
+              "pyulog", "cyclonedds", "boto3",
+              "ovnewton", "ovstage", "ovrtx", "warp-optix", "evo",
+          }
+          installed = {norm(d.metadata["Name"]) for d in importlib.metadata.distributions()}
+          leaked = sorted(forbidden_dists & installed)
+          assert not leaked, f"optional extras leaked into base install: {leaked}"
+          for name in nexus_uav.__all__:
+              getattr(nexus_uav, name)
+          for name in nexus_uav.sdk.__all__:
+              getattr(nexus_uav.sdk, name)
+          assert "rerun" in nexus_uav.sdk.list_sinks()
+          print(f"isolated base-only wheel import check passed ({pkg_file})")
+          PY
+          )
+
+      - name: Resolve full CPU test environment and diff against uv.lock (${{ matrix.resolution }})
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+        run: |
+          set -euo pipefail
+          TEST_VENV="$RUNNER_TEMP/test-$RESOLUTION"
+          LOCKED_CPU="$RUNNER_TEMP/cpu-locked-$RESOLUTION.txt"
+          LOCKED_DEV="$RUNNER_TEMP/dev-locked-$RESOLUTION.txt"
+          CONSTRAINTS="$RUNNER_TEMP/resolved-$RESOLUTION.txt"
+          DEV_TOOLS="$RUNNER_TEMP/dev-tools-$RESOLUTION.txt"
+          DEV_CONSTRAINTS="$RUNNER_TEMP/dev-constraints-$RESOLUTION.txt"
+
+          uv export --frozen --no-hashes --no-dev --no-emit-project --no-annotate \
+            --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy \
+            -o "$LOCKED_CPU"
+          uv export --frozen --no-hashes --only-group dev --no-emit-project --no-annotate -o "$LOCKED_DEV"
+
+          uv venv --python 3.12 "$TEST_VENV"
+          uv pip install --python "$TEST_VENV/bin/python" \
+            --resolution "$RESOLUTION" --no-sources --only-binary :all: \
+            -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy
+          uv pip freeze --python "$TEST_VENV/bin/python" > "$CONSTRAINTS"
+
+          "$TEST_VENV/bin/python" scripts/ci/nightly_deps.py diff-lock \
+            --label "cpu-suite ($RESOLUTION)" --exported "$LOCKED_CPU"
+
+          uv pip install --python "$TEST_VENV/bin/python" --no-deps --no-sources -e .
+
+          "$TEST_VENV/bin/python" scripts/ci/nightly_deps.py dev-reqs \
+            --pyproject pyproject.toml --exported-dev "$LOCKED_DEV" --constraints "$CONSTRAINTS" \
+            --out-reqs "$DEV_TOOLS" --out-constraints "$DEV_CONSTRAINTS"
+          uv pip install --python "$TEST_VENV/bin/python" \
+            --only-binary :all: -c "$DEV_CONSTRAINTS" -r "$DEV_TOOLS"
+          git diff --exit-code uv.lock nexus-rl/uv.lock
+
+      - name: Run full CPU suite (${{ matrix.resolution }})
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          set -euo pipefail
+          TEST_VENV="$RUNNER_TEMP/test-$RESOLUTION"
+          export VIRTUAL_ENV="$TEST_VENV"
+          export PATH="$TEST_VENV/bin:$PATH"
+          pytest -m "not gpu and not px4_sitl" -rfEp --durations=25
+
+  gpu-highest:
+    name: gpu-highest
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/gpu-runner.yml
+    with:
+      attach-instance-profile: false
+      command: >-
+        set -euo pipefail;
+        V="$RUNNER_TEMP/gpu-highest";
+        L="$RUNNER_TEMP/gpu-locked.txt";
+        LD="$RUNNER_TEMP/gpu-dev-locked.txt";
+        C="$RUNNER_TEMP/gpu-highest-constraints.txt";
+        D="$RUNNER_TEMP/gpu-highest-dev.txt";
+        DC="$RUNNER_TEMP/gpu-highest-dev-constraints.txt";
+        uv export --frozen --no-hashes --no-dev --no-emit-project --no-annotate
+        --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy -o "$L";
+        uv export --frozen --no-hashes --only-group dev --no-emit-project --no-annotate -o "$LD";
+        uv venv --python 3.12 "$V";
+        uv pip install --python "$V/bin/python" --resolution highest --no-sources --only-binary :all:
+        -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy;
+        uv pip freeze --python "$V/bin/python" > "$C";
+        "$V/bin/python" scripts/ci/nightly_deps.py diff-lock --label "gpu-highest" --exported "$L";
+        uv pip install --python "$V/bin/python" --no-deps --no-sources -e .;
+        "$V/bin/python" scripts/ci/nightly_deps.py dev-reqs
+        --pyproject pyproject.toml --exported-dev "$LD" --constraints "$C" --out-reqs "$D" --out-constraints "$DC";
+        uv pip install --python "$V/bin/python" --only-binary :all: -c "$DC" -r "$D";
+        git diff --exit-code uv.lock nexus-rl/uv.lock;
+        export VIRTUAL_ENV="$V";
+        export PATH="$V/bin:$PATH";
+        pytest tests/build/test_stages.py -m gpu --require gpu -n 0 -rfEp
+    secrets: inherit
+
+  nexus-rl-highest:
+    name: nexus-rl-highest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+
+      - name: Dry-run nexus-rl highest resolution and resolve ADR 0001 candidate stack
+        run: |
+          set -euo pipefail
+          RL_DIFF="$RUNNER_TEMP/nexus-rl-highest.log"
+          LATEST_IN="$RUNNER_TEMP/adr0001-latest-isaaclab.in"
+          LATEST_OUT="$RUNNER_TEMP/adr0001-latest-isaaclab.txt"
+          CAND_IN="$RUNNER_TEMP/adr0001-candidate.in"
+          CAND_OUT="$RUNNER_TEMP/adr0001-candidate.txt"
+          CAND_ERR="$RUNNER_TEMP/adr0001-candidate.err"
+
+          # 1. Metadata-only solve of pinned `nexus-rl/` without mutating locks or downloading CUDA wheels.
+          # Capture failure separately so the independent ADR 0001 candidate solve still reports upgrades.
+          RL_EXIT=0
+          uv lock --project nexus-rl --dry-run --resolution highest --upgrade >"$RL_DIFF" 2>&1 || RL_EXIT=$?
+          cat "$RL_DIFF"
+          git diff --exit-code uv.lock nexus-rl/uv.lock
+
+          # 2. Independently discover the newest released `isaaclab` alone with `--no-deps` so
+          # existing `nexus-rl` pins (for example Hydra/OmegaConf) cannot force `uv` to backtrack.
+          printf 'isaaclab\n' > "$LATEST_IN"
+          uv pip compile --python-version 3.12 --resolution highest --no-deps "$LATEST_IN" --output-file "$LATEST_OUT"
+          LATEST_ISAACLAB=$(awk -F'==' '$1 == "isaaclab" {print $2; exit}' "$LATEST_OUT")
+          test -n "$LATEST_ISAACLAB"
+
+          python3 scripts/ci/nightly_deps.py adr0001-reqs \
+            --pyproject pyproject.toml --rl-pyproject nexus-rl/pyproject.toml \
+            --isaaclab-version "$LATEST_ISAACLAB" --out "$CAND_IN"
+
+          CAND_EXIT=0
+          uv pip compile --python-version 3.12 --resolution highest "$CAND_IN" \
+            --output-file "$CAND_OUT" 2>"$CAND_ERR" || CAND_EXIT=$?
+          if [ "$CAND_EXIT" -ne 0 ]; then
+            cat "$CAND_ERR" >&2
+          fi
+
+          python3 scripts/ci/nightly_deps.py adr0001-report \
+            --rl-diff "$RL_DIFF" --rl-exit "$RL_EXIT" --root-lock uv.lock --rl-lock nexus-rl/uv.lock \
+            --latest-isaaclab "$LATEST_ISAACLAB" --cand-exit "$CAND_EXIT" \
+            --cand-out "$CAND_OUT" --cand-err "$CAND_ERR"
