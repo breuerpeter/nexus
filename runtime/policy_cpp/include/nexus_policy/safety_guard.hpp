@@ -48,6 +48,6 @@ class PositionGuard {
   SafetyConfig cfg_;
   bool breached_ = false, has_est_ = false, has_now_ = false, has_cmd_ = false;
   BreachReason breach_reason_ = BreachReason::None; std::string detail_; std::size_t slew_clamps_ = 0;
-  double last_est_t_ = 0.0, last_adv_t_ = 0.0, last_now_ = 0.0, last_cmd_t_ = 0.0; CtbrCommand last_cmd_{};
+  double last_est_t_ = 0.0, last_adv_t_ = 0.0, first_now_ = 0.0, last_now_ = 0.0, last_cmd_t_ = 0.0; CtbrCommand last_cmd_{};
 };
 }  // namespace nexus_policy

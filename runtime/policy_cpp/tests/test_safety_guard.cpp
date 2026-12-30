@@ -66,7 +66,11 @@ void test_guard_envelope() {
   auto pv2 = g2.filter_action({1, 1, 0, 0}, 1.02, false);
   check(pv2.safe && g2.slew_clamps() == 0 && near(pv2.command.roll_rate, 0.4, 1e-6), "uncommitted retry uses original baseline");
   g2.commit_command(pv2.command, 1.02, pv2.slew_clamped); check(g2.slew_clamps() == 1, "commit records slew");
-  bool bad_w = false; try { (void)ctbr_to_px4_rates({0, 0, 0, 0}, 1e40); } catch (...) { bad_w = true; } check(bad_w, "reject float32 overflow omega_max");
+  g2.reset(); check(g2.check_watchdog(1.0).safe && g2.check_watchdog(1.1).reason == BreachReason::WatchdogTimeout && g2.evaluate(hover(1.1), {0, 0, 0, 0}, 1.1).reason == BreachReason::WatchdogTimeout, "startup watchdog timeout before first estimate");
+  bool bad_hi = false, bad_lo = false;
+  try { (void)ctbr_to_px4_rates({0, 0, 0, 0}, 1e40); } catch (...) { bad_hi = true; }
+  try { (void)ctbr_to_px4_rates({0, 0, 0, 0}, 1e-50); } catch (...) { bad_lo = true; }
+  check(bad_hi && bad_lo, "reject float32 overflow/underflow omega_max");
 }
 void test_mavlink2() {
   const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55}), hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_gcs_heartbeat(0);

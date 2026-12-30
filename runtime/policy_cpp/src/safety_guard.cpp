@@ -1,12 +1,17 @@
 #include "nexus_policy/safety_guard.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 namespace nexus_policy {
 namespace {
 constexpr double kEps = 1e-9, kRadToDeg = 180.0 / 3.14159265358979323846;
 template <typename A> bool finite_all(const A& a) noexcept { for (auto v : a) { if (!std::isfinite(v)) return false; } return true; }
-void check_rates(double w, double ttw, double h) { if (!std::isfinite(w) || w <= 0.0 || !std::isfinite(static_cast<float>(w)) || !std::isfinite(ttw) || ttw <= 1.0 || !std::isfinite(h) || h <= 0.0 || h >= 1.0) throw std::invalid_argument("invalid CTBR rate scaling parameters"); }
+void check_rates(double w, double ttw, double h) {
+  const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+  if (!std::isfinite(w) || w <= 0.0 || w > fmax || static_cast<float>(w) <= 0.0f || !std::isfinite(ttw) || ttw <= 1.0 || !std::isfinite(h) || h <= 0.0 || h >= 1.0)
+    throw std::invalid_argument("invalid CTBR rate scaling parameters");
+}
 void check_cfg(const SafetyConfig& c) {
   if (!finite_all(c.min_xyz) || !finite_all(c.max_xyz)) throw std::invalid_argument("non-finite fence");
   for (std::size_t i = 0; i < 3; ++i) { if (c.min_xyz[i] >= c.max_xyz[i]) throw std::invalid_argument("min_xyz >= max_xyz"); }
@@ -52,7 +57,7 @@ CtbrCommand ctbr_to_px4_rates(const Action4& a, double omega_max, double ttw, do
 PositionGuard::PositionGuard(const SafetyConfig& cfg) : cfg_(cfg) { check_cfg(cfg_); }
 void PositionGuard::reset() noexcept {
   breached_ = has_est_ = has_now_ = has_cmd_ = false; breach_reason_ = BreachReason::None;
-  detail_.clear(); slew_clamps_ = 0; last_est_t_ = last_adv_t_ = last_now_ = last_cmd_t_ = 0.0; last_cmd_ = {};
+  detail_.clear(); slew_clamps_ = 0; last_est_t_ = last_adv_t_ = first_now_ = last_now_ = last_cmd_t_ = 0.0; last_cmd_ = {};
 }
 SafetyVerdict PositionGuard::latch_fault(BreachReason r, std::string d) {
   if (!breached_) { breached_ = true; breach_reason_ = r; detail_ = std::move(d); } return latched();
@@ -61,8 +66,11 @@ SafetyVerdict PositionGuard::check_watchdog(double now_s) {
   if (breached_) return latched();
   if (!std::isfinite(now_s)) return latch_fault(BreachReason::NonFinite, "non-finite clock");
   if (has_now_ && now_s + kEps < last_now_) return latch_fault(BreachReason::WatchdogTimeout, "clock moved backwards");
+  if (!has_est_ && has_now_ && now_s - first_now_ > cfg_.watchdog_timeout_s + kEps)
+    return latch_fault(BreachReason::WatchdogTimeout, "startup observation watchdog exceeded");
   if (has_est_ && std::max(now_s - last_est_t_, now_s - last_adv_t_) > cfg_.watchdog_timeout_s + kEps)
     return latch_fault(BreachReason::WatchdogTimeout, "observation watchdog exceeded");
+  if (!has_now_) first_now_ = now_s;
   has_now_ = true; last_now_ = now_s; return {true, false, false, BreachReason::None, {}, {}, ""};
 }
 SafetyVerdict PositionGuard::check_position(const Vec3& pos, const Vec3& vel) {
