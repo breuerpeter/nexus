@@ -77,6 +77,18 @@ def _mk_loop(
     return clk, loop
 
 
+def _park_on_first_tick(loop: Loop) -> threading.Event:
+    ready = threading.Event()
+
+    def _hook(_s, _t, _n: int) -> None:
+        if not ready.is_set():
+            loop.pause()
+            ready.set()
+
+    loop.on_tick = _hook
+    return ready
+
+
 def _capture_err(fn):
     try:
         fn()
@@ -85,8 +97,8 @@ def _capture_err(fn):
     return None
 
 
-def test_stop_signals_persist_between_main_steps_and_survive_worker_handoff(warp_cpu) -> None:
-    """Main-thread SIGTERM stays active between step() calls and worker exhaustion restores safely."""
+def test_stop_signals_persist_between_main_steps_and_survive_both_handoffs(warp_cpu) -> None:
+    """Main-thread SIGTERM stays active between step() calls and survives main->worker and worker->main handoffs."""
     prev_term = signal.getsignal(signal.SIGTERM)
     _, sig_loop = _mk_loop(max_steps=5)
     try:
@@ -109,39 +121,101 @@ def test_stop_signals_persist_between_main_steps_and_survive_worker_handoff(warp
     h_loop.close()
     assert signal.getsignal(signal.SIGTERM) == prev_term
 
+    # Worker-thread tick 1 followed by main-thread tick 2 installs SIGTERM/SIGHUP on main takeover.
+    w_clk, w_loop = _mk_loop(max_steps=5)
+    w_loop.pause()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(w_loop.step, 1).result() is True
+        assert w_clk.now().step_index == 1
+        assert w_loop.step(1) is True
+        assert signal.getsignal(signal.SIGTERM) is signal.default_int_handler
+    finally:
+        w_loop.close()
+    assert signal.getsignal(signal.SIGTERM) == prev_term
 
-def test_cancelled_standalone_step_during_setup_does_not_hang(warp_cpu) -> None:
-    """Calling resume() then pause() during standalone step(1) setup cancels cleanly instead of hanging."""
-    entered = threading.Event()
-    release = threading.Event()
 
-    class _GateCtrl(Component):
+def test_cancelled_standalone_step_during_setup_and_preroll_and_close_exclusion(warp_cpu) -> None:
+    """Cancelled setup steps (including preroll) exit cleanly, and close() excludes concurrent controls."""
+    for preroll in (False, True):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _GateCtrl(Component):
+            name = "ctrl"
+
+            def __init__(
+                self,
+                *,
+                late: bool = preroll,
+                on_enter: threading.Event = entered,
+                on_release: threading.Event = release,
+            ) -> None:
+                self._late = late
+                self._on_enter = on_enter
+                self._on_release = on_release
+                self._polls = 0
+
+            @property
+            def attached(self) -> bool:
+                return (not self._late) or self._polls >= 2
+
+            def connect(self, links) -> None:
+                self._on_enter.set()
+                assert self._on_release.wait(timeout=5.0)
+
+            def stages(self) -> list[Stage]:
+                def _ex(_t) -> bool:
+                    self._polls += 1
+                    return self.attached
+
+                return [Stage("exchange", "host", _ex)]
+
+        clk, loop = _mk_loop(ctrl=_GateCtrl(), max_steps=5)
+        loop.pause()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut = pool.submit(loop.step, 1)
+            assert entered.wait(timeout=5.0)
+            loop.resume()
+            pause_fut = pool.submit(loop.pause)
+            deadline = time.monotonic() + 5.0
+            while not loop.paused and time.monotonic() < deadline:
+                time.sleep(0.005)
+            release.set()
+            pause_fut.result(timeout=5.0)
+            assert fut.result(timeout=5.0) is False
+        assert clk.now().step_index == 0
+        assert loop.step(1) is True
+        assert clk.now().step_index == 1
+        loop.close()
+
+    # Concurrent reset_state() and step(1) fail cleanly while close() blocks in component teardown.
+    in_close = threading.Event()
+    release_close = threading.Event()
+
+    class _SlowCloseCtrl(Component):
         name = "ctrl"
 
-        def connect(self, links) -> None:
-            entered.set()
-            assert release.wait(timeout=5.0)
+        def close(self) -> None:
+            in_close.set()
+            assert release_close.wait(timeout=5.0)
 
         def stages(self) -> list[Stage]:
             return [Stage("ctrl", "device", lambda _t: None)]
 
-    clk, loop = _mk_loop(ctrl=_GateCtrl(), max_steps=5)
-    loop.pause()
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut = pool.submit(loop.step, 1)
-        assert entered.wait(timeout=5.0)
-        loop.resume()
-        pause_fut = pool.submit(loop.pause)
-        deadline = time.monotonic() + 5.0
-        while not loop.paused and time.monotonic() < deadline:
-            time.sleep(0.005)
-        release.set()
-        pause_fut.result(timeout=5.0)
-        assert fut.result(timeout=5.0) is False
-    assert clk.now().step_index == 0
-    assert loop.step(1) is True
-    assert clk.now().step_index == 1
-    loop.close()
+    _, cloop = _mk_loop(ctrl=_SlowCloseCtrl(), max_steps=10)
+    cloop.pause()
+    assert cloop.step(1) is True
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        close_fut = pool.submit(cloop.close)
+        assert in_close.wait(timeout=5.0)
+        with pytest.raises(RuntimeError):
+            cloop.reset_state((1.0, 0.0, 3.0))
+        with pytest.raises(RuntimeError):
+            cloop.step(1)
+        assert cloop.step() is False
+        release_close.set()
+        close_fut.result(timeout=5.0)
 
 
 def test_pause_step_resume_rtf_and_thread_safety(warp_cpu) -> None:
@@ -280,9 +354,8 @@ def test_pause_step_resume_rtf_and_thread_safety(warp_cpu) -> None:
 
     d_peer = _TrackedPeer()
     err_box: list[BaseException | None] = []
-    d_ready = threading.Event()
     _, lp_dead = _mk_loop(peers=[d_peer], max_steps=100)
-    lp_dead.on_tick = lambda _s, _t, _n: d_ready.set()
+    d_ready = _park_on_first_tick(lp_dead)
     dt_t = threading.Thread(target=lambda: err_box.append(_capture_err(lp_dead.run)), daemon=True)
     dt_t.start()
     assert d_ready.wait(timeout=5.0)
@@ -308,7 +381,7 @@ def test_wrench_substep_exact_period_and_semi_implicit_preserves_other_envs(warp
     assert float(lp3.signals[sig].read().linear_velocity[0]) == pytest.approx(vx1, abs=1e-6)
     lp3.close()
 
-    # Replicated two-env SemiImplicit model: resetting env 0 must not revert fallen env 1.
+    # Replicated two-env SemiImplicit model: resetting env 0 preserves env 1 bodies and stored joint slices.
     vb = newton.ModelBuilder()
     vb.add_shape_box(vb.add_body(xform=(0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0)), hx=0.1, hy=0.1, hz=0.1)
     vb.gravity = (0.0, 0.0, -9.81)
@@ -326,10 +399,14 @@ def test_wrench_substep_exact_period_and_semi_implicit_preserves_other_envs(warp
         phys.step(phys.state0, 0.01)
     env1_q = phys.state0.body_q.numpy()[1].copy()
     env1_qd = phys.state0.body_qd.numpy()[1].copy()
+    env1_jq = phys.state0.joint_q.numpy()[7:14].copy()
+    env1_jqd = phys.state0.joint_qd.numpy()[6:12].copy()
     assert env1_q[2] < 1.98
     phys.set_base_pose_twist((5.0, 0.0, 4.0), linear_velocity=(1.0, 0.0, 0.0), env_id=0)
     np.testing.assert_allclose(phys.state0.body_q.numpy()[1], env1_q, atol=1e-6)
     np.testing.assert_allclose(phys.state0.body_qd.numpy()[1], env1_qd, atol=1e-6)
+    np.testing.assert_allclose(phys.state0.joint_q.numpy()[7:14], env1_jq, atol=1e-6)
+    np.testing.assert_allclose(phys.state0.joint_qd.numpy()[6:12], env1_jqd, atol=1e-6)
     np.testing.assert_allclose(phys.state0.body_q.numpy()[0, :3], (5.0, 0.0, 4.0), atol=1e-5)
 
 
@@ -337,11 +414,10 @@ def test_wrench_substep_exact_period_and_semi_implicit_preserves_other_envs(warp
 def test_reset_state_and_apply_wrench_cpu_and_cuda(device: str, tmp_path) -> None:
     """reset_state persists across steps (including offset + CoM bodies) and wrench delivers exact world impulse."""
     dt = 0.004
-    ready = threading.Event()
     with wp.ScopedDevice(device):
         phys = _free_box_physics(device, dt=dt)
         loop = Loop(clock=Clock(dt), physics=phys, sensors=[], controllers=[_NoopCtrl()], max_steps=200)
-        loop.on_tick = lambda _s, _t, _n: ready.set()
+        ready = _park_on_first_tick(loop)
         t = threading.Thread(target=loop.run, daemon=True)
         t.start()
         try:
@@ -402,9 +478,8 @@ def test_reset_state_and_apply_wrench_cpu_and_cuda(device: str, tmp_path) -> Non
         }
         pend = NewtonPhysics(vehicle_usd=VehicleUsd(pcfg["vehicle"]), cfg=pcfg, initial_joint_qd={6: 3.0})
         pend.set_base_index(1)
-        p_ready = threading.Event()
         ploop = Loop(clock=Clock(dt), physics=pend, sensors=[], controllers=[_NoopCtrl()], max_steps=100)
-        ploop.on_tick = lambda _s, _t, _n: p_ready.set()
+        p_ready = _park_on_first_tick(ploop)
         pt = threading.Thread(target=ploop.run, daemon=True)
         pt.start()
         try:
@@ -433,9 +508,8 @@ def test_reset_state_and_apply_wrench_cpu_and_cuda(device: str, tmp_path) -> Non
         }
         qphys = NewtonPhysics(vehicle_usd=VehicleUsd(qcfg["vehicle"]), cfg=qcfg)
         qphys.set_base_index(qphys._body_keys.index("camera"))
-        q_ready = threading.Event()
         qloop = Loop(clock=Clock(dt), physics=qphys, sensors=[], controllers=[_NoopCtrl()], max_steps=100)
-        qloop.on_tick = lambda _s, _t, _n: q_ready.set()
+        q_ready = _park_on_first_tick(qloop)
         qt = threading.Thread(target=qloop.run, daemon=True)
         qt.start()
         try:

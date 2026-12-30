@@ -386,23 +386,25 @@ class NewtonPhysics:
             wp.synchronize_device(dev)
         return int(env_id), dev
 
-    def _articulation_bodies(self, root_b: int) -> set[int]:
+    def _articulation_members(self, root_j: int, root_b: int) -> tuple[set[int], set[int]]:
         parents = self.model.joint_parent.numpy()
         children = self.model.joint_child.numpy()
-        adj: dict[int, list[int]] = {}
+        adj: dict[int, list[tuple[int, int]]] = {}
         for j in range(len(parents)):
             p = int(parents[j])
             if p >= 0:
-                adj.setdefault(p, []).append(int(children[j]))
+                adj.setdefault(p, []).append((j, int(children[j])))
         bodies: set[int] = {root_b}
+        joints: set[int] = {root_j}
         stack = [root_b]
         while stack:
             cur = stack.pop()
-            for child in adj.get(cur, ()):
+            for j, child in adj.get(cur, ()):
+                joints.add(j)
                 if child not in bodies:
                     bodies.add(child)
                     stack.append(child)
-        return bodies
+        return bodies, joints
 
     def set_base_pose_twist(
         self,
@@ -432,16 +434,31 @@ class NewtonPhysics:
             if root_j is not None and getattr(self.state0, "joint_q", None) is not None:
                 orig_bq = self.state0.body_q.numpy().copy()
                 orig_bqd = self.state0.body_qd.numpy().copy()
-                if isinstance(self.solver, newton.solvers.SolverSemiImplicit):
+                orig_jq = self.state0.joint_q.numpy().copy()
+                orig_jqd = self.state0.joint_qd.numpy().copy()
+                q_starts = self.model.joint_q_start.numpy()
+                qd_starts = self.model.joint_qd_start.numpy()
+                q0 = int(q_starts[root_j])
+                qd0 = int(qd_starts[root_j])
+                root_b = int(self.model.joint_child.numpy()[root_j])
+                art_bodies, art_joints = self._articulation_members(root_j, root_b)
+                semi_implicit = isinstance(self.solver, newton.solvers.SolverSemiImplicit)
+                if semi_implicit:
                     newton.eval_ik(self.model, self.state0, self.state0.joint_q, self.state0.joint_qd)
                 jq = self.state0.joint_q.numpy().copy()
                 jqd = self.state0.joint_qd.numpy().copy()
-                q0 = int(self.model.joint_q_start.numpy()[root_j])
-                qd0 = int(self.model.joint_qd_start.numpy()[root_j])
-                root_b = int(self.model.joint_child.numpy()[root_j])
+                if semi_implicit and len(art_joints) < int(self.model.joint_count):
+                    for j in range(int(self.model.joint_count)):
+                        if j not in art_joints:
+                            jq[int(q_starts[j]) : int(q_starts[j + 1])] = orig_jq[
+                                int(q_starts[j]) : int(q_starts[j + 1])
+                            ]
+                            jqd[int(qd_starts[j]) : int(qd_starts[j + 1])] = orig_jqd[
+                                int(qd_starts[j]) : int(qd_starts[j + 1])
+                            ]
                 bf[root_b] = 0.0
                 if root_b != base_b:
-                    if not isinstance(self.solver, newton.solvers.SolverSemiImplicit):
+                    if not semi_implicit:
                         newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
                     bq = self.state0.body_q.numpy()
                     t_wr = wp.transform(bq[root_b, :3], wp.quat(*bq[root_b, 3:7]))
@@ -477,7 +494,6 @@ class NewtonPhysics:
                     self.state0.joint_q.assign(jq)
                 self.state0.joint_qd.assign(jqd)
                 newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
-                art_bodies = self._articulation_bodies(root_b)
                 if len(art_bodies) < int(self.model.body_count):
                     new_bq = self.state0.body_q.numpy().copy()
                     new_bqd = self.state0.body_qd.numpy().copy()

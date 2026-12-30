@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-import contextlib
 import sys
 import time
 from typing import TextIO
 
 from . import OFFBOARD_PORT
-from .offboard import _SERIAL_CONTROL_MAX_BYTES, OffboardClient, _check_timeout, mavutil
+from .offboard import OffboardClient, _check_timeout
 
 
 class Px4ShellSession:
-    """Thin single-command and interactive ``pxh>`` MAVLink shell session over :class:`OffboardClient`."""
+    """Thin single-command and interactive ``pxh>`` MAVLink shell session over :class:`OffboardClient`.
+
+    When ``owns_client=True`` (the default from :meth:`connect`), :meth:`close` closes the
+    underlying :class:`OffboardClient` and releases its remote shell. When ``owns_client=False``,
+    the session delegates commands to the caller-owned client without modifying its connection or
+    shell lifecycle on :meth:`close`.
+    """
 
     def __init__(
         self,
@@ -29,7 +34,6 @@ class Px4ShellSession:
         self._command_timeout = _check_timeout(command_timeout, "command_timeout")
         self._echo = bool(echo)
         self._closed = False
-        self._acquired_session_id: int | None = None
 
     @classmethod
     def connect(
@@ -66,11 +70,7 @@ class Px4ShellSession:
         if self._closed:
             raise RuntimeError("Px4ShellSession is closed")
         t = self._command_timeout if timeout is None else _check_timeout(timeout, "timeout")
-        reply = self._client.shell_command(command, timeout=t, echo=self._echo)
-        with self._client._lock:
-            if self._client._shell_used:
-                self._acquired_session_id = self._client._session_id
-        return reply
+        return self._client.shell_command(command, timeout=t, echo=self._echo)
 
     def interactive(
         self,
@@ -118,34 +118,12 @@ class Px4ShellSession:
             self.close()
 
     def close(self) -> None:
+        """Mark the session closed, closing the underlying client when ``owns_client=True``."""
         if self._closed:
             return
         self._closed = True
-        sid = self._acquired_session_id
-        self._acquired_session_id = None
         if self._owns_client:
             self._client.close()
-        elif sid is not None:
-            with self._client._lock:
-                if (
-                    self._client._session_id == sid
-                    and self._client._shell_owner is None
-                    and self._client._shell_used
-                    and self._client._mav is not None
-                    and self._client._sysid is not None
-                    and mavutil.mavlink is not None
-                ):
-                    with contextlib.suppress(Exception):
-                        self._client._mav.mav.serial_control_send(
-                            mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL,
-                            0,
-                            0,
-                            0,
-                            0,
-                            [0] * _SERIAL_CONTROL_MAX_BYTES,
-                        )
-                    self._client._shell_synced = False
-                    self._client._shell_used = False
 
     def __enter__(self) -> Px4ShellSession:
         return self

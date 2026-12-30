@@ -29,7 +29,7 @@ def _wait_release(ap: _FakeMavlinkAutopilot, prev_count: int) -> None:
 
 
 def test_shell_single_command_and_interactive_repl() -> None:
-    """Single-command mode, piped input, terminal prompts, borrowed client release, Ctrl-D, and exit work cleanly."""
+    """Single-command mode, piped input, terminal prompts, borrowed client lifecycle, Ctrl-D, and exit work cleanly."""
     port = _free_udp_port()
     with _FakeMavlinkAutopilot(port) as ap:
         ap.shell_handler = lambda cmd: f"ok:{cmd}\n"
@@ -48,37 +48,19 @@ def test_shell_single_command_and_interactive_repl() -> None:
         assert not sh2.connected
         _wait_release(ap, n0)
 
-        # Borrowed client (owns_client=False) releases remote exclusive shell only when this session owns it.
+        # Borrowed client (owns_client=False) delegates without closing or releasing the caller-owned client.
         with OffboardClient(f"udpin:127.0.0.1:{port}").open() as borrowed:
             deadline = time.monotonic() + 3.0
             while not borrowed.connected and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert borrowed.connected
-            n1 = len(ap.shell_packets_seen)
             with Px4ShellSession(borrowed, owns_client=False, command_timeout=2.0) as bsh:
                 assert bsh.run_command("ver") == "ok:ver"
-            _wait_release(ap, n1)
+            assert not bsh.connected
             assert borrowed.connected
-
-            # A borrowed session that times out waiting for _shell_owner must not release another caller's shell.
-            n2 = len(ap.shell_packets_seen)
-            sentinel = object()
-            with borrowed._lock:
-                borrowed._shell_owner = sentinel
-                borrowed._shell_synced = True
-                borrowed._shell_used = True
-            try:
-                with Px4ShellSession(borrowed, owns_client=False, command_timeout=0.05) as busy_sh:
-                    with pytest.raises(TimeoutError, match="busy"):
-                        busy_sh.run_command("ver")
-                time.sleep(0.05)
-                assert len(ap.shell_packets_seen) == n2
-                assert borrowed._shell_synced is True and borrowed._shell_used is True
-            finally:
-                with borrowed._lock:
-                    borrowed._shell_owner = None
-                    borrowed._shell_synced = False
-                    borrowed._shell_used = False
+            assert borrowed.shell_command("ver2", timeout=2.0) == "ok:ver2"
+            n1 = len(ap.shell_packets_seen)
+        _wait_release(ap, n1)
 
         for stream, expected in (
             (_TtyIO("first\nexit\nignored\n"), "pxh> ok:first\npxh> "),
