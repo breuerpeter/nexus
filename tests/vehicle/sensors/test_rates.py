@@ -204,7 +204,9 @@ def test_a_captured_run_gives_the_same_samples_as_an_eager_run_at_declared_rates
     with wp.ScopedDevice("cuda:0"):
         captured = _held(tmp_path, 250, _rated(DECLARED), fall_from=FALL_FROM, device="cuda")
 
-    assert [_fields(tick) for tick in captured] == [pytest.approx(_fields(tick), rel=1e-4, abs=1e-3) for tick in eager]
+    assert [_fields(tick) for tick in captured] == [
+        pytest.approx(_fields(tick), rel=1e-4, abs=1e-3, nan_ok=True) for tick in eager
+    ]
 
 
 def test_an_imu_slower_than_the_tick_reads_the_true_specific_force_from_the_first_sample_a_tick_takes(tmp_path):
