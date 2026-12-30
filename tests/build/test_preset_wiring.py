@@ -2739,3 +2739,298 @@ def test_untrusted_project_companion_pin_fails_preflight_before_earlier_px4_star
     assert px4_started == []
     assert px4_store.read_bytes() == b"precious-params"
     assert not (tmp_path / "run_preflight").exists()
+
+
+def test_plugin_process_peer_project_preset_pin_refused_before_any_peer_starts(tmp_path, monkeypatch):
+    """SDK ``ProcessPeer`` subclasses refuse untrusted project preset pins during preflight and direct ``start()``."""
+    import sys
+
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.process import ProcessPeer
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable("worker"), raising=False)
+
+    trusted_marker = tmp_path / "trusted.ran"
+    project_marker = tmp_path / "project.ran"
+    trusted_script = tmp_path / "trusted_worker.py"
+    project_script = tmp_path / "project_worker.py"
+    trusted_script.write_text(
+        f"import pathlib, time; pathlib.Path({str(trusted_marker)!r}).write_text('ok'); time.sleep(30)\n"
+    )
+    project_script.write_text(
+        f"import pathlib, time; pathlib.Path({str(project_marker)!r}).write_text('ok'); time.sleep(30)\n"
+    )
+
+    px4_store = tmp_path / "px4_store" / "parameters.bson"
+    px4_store.parent.mkdir(parents=True)
+    px4_store.write_bytes(b"precious-params")
+    px4_started: list[bool] = []
+
+    class _SpyPx4(Px4Fake):
+        def __init__(self, *, clean: bool = False, **kw):
+            self._clean = clean
+            super().__init__(**kw)
+
+        def start(self) -> None:
+            px4_started.append(True)
+            if self._clean:
+                px4_store.unlink(missing_ok=True)
+            super().start()
+
+    class _PluginWorkerPeer(ProcessPeer):
+        name = "worker"
+        clock = "stepped"
+
+        def __init__(self, *, pin: PeerPin | None = None, instance: int = 0, log_dir, **run) -> None:
+            del run
+            super().__init__(instance=instance, log_dir=log_dir, pin=pin)
+            self.ready_poll_interval = 0.02
+
+        def command(self) -> list[str]:
+            assert self.pin is not None
+            return [sys.executable, "-u", self.pin.ref]
+
+        def ready(self) -> bool:
+            assert self.pin is not None
+            marker = trusted_marker if self.pin.ref == str(trusted_script) else project_marker
+            return marker.exists()
+
+    class _NoPinInitWorker(ProcessPeer):
+        """Subclass whose ``__init__`` omits forwarding ``pin`` to ``super().__init__``."""
+
+        name = "worker"
+        clock = "stepped"
+
+        def __init__(self, *, instance: int = 0, log_dir, **run) -> None:
+            del run
+            super().__init__(instance=instance, log_dir=log_dir)
+
+        def command(self) -> list[str]:
+            raise AssertionError("command() must not run for an untrusted project pin")
+
+    loaded_plugin = LoadedPlugin(
+        plugin=NexusPlugin(
+            name="worker_plugin",
+            peers={"worker": _PluginWorkerPeer},
+            pins={"worker": str(trusted_script)},
+        ),
+        entry_name="worker_plugin",
+        distribution="worker-plugin",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: (loaded_plugin,))
+
+    veh = sv.vehicle(tmp_path, px4=True)
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  project_worker:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    runtime: { clean: true }\n"
+        "    peers:\n"
+        f"      worker: {{ ref: {project_script} }}\n"
+        "  plugin_worker:\n"
+        "    controllers: [NexusPx4API_1]\n"
+        "    peers:\n"
+        "      worker: {}\n"
+    )
+    reg = sv.components(NexusPx4API_1=_PresetTestController, NexusPx4SitlAPI=_SpyPx4)
+    try:
+        # 1) Untrusted project preset pin fails preflight before any earlier peer starts or cleans.
+        with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+            L.build_from_launch(
+                LaunchConfig(
+                    vehicle=veh,
+                    scene=sv.SCENE,
+                    catalog=str(cat),
+                    preset="project_worker",
+                    runtime={"device": "cpu"},
+                ),
+                components=reg,
+                run_dir=tmp_path / "run_blocked",
+            )
+        assert px4_started == []
+        assert px4_store.read_bytes() == b"precious-params"
+        assert not project_marker.exists()
+        assert not (tmp_path / "run_blocked").exists()
+
+        # 2) Direct ProcessPeer.start() also refuses an untrusted project pin even if __init__ ignores pin.
+        direct_pin = PeerPin(ref=str(project_script), source="preset project_worker").with_project_origin(True)
+        direct_peer = _NoPinInitWorker.from_usd(BuildContext(run_dir=tmp_path / "direct", pin=direct_pin), {})
+        with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+            direct_peer.start()
+        assert not project_marker.exists()
+
+        # 3) Installed plugin's own trusted pin succeeds without NEXUS_TRUST_PROJECT_PINS=1.
+        loop_trusted = L.build_from_launch(
+            LaunchConfig(
+                vehicle=veh,
+                scene=sv.SCENE,
+                catalog=str(cat),
+                preset="plugin_worker",
+                runtime={"device": "cpu"},
+            ),
+            components=reg,
+            run_dir=tmp_path / "run_trusted_plugin",
+        )
+        try:
+            assert trusted_marker.exists()
+        finally:
+            loop_trusted.close()
+
+        # 4) Explicitly trusting project pins allows the project preset pin to run.
+        monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+        loop_allowed = L.build_from_launch(
+            LaunchConfig(
+                vehicle=veh,
+                scene=sv.SCENE,
+                catalog=str(cat),
+                preset="project_worker",
+                runtime={"device": "cpu"},
+            ),
+            components=reg,
+            run_dir=tmp_path / "run_trusted_project",
+        )
+        try:
+            assert project_marker.exists()
+        finally:
+            loop_allowed.close()
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+def test_sim_and_from_args_preserve_pydantic_bool_validation_for_clean_and_output_flags(tmp_path, monkeypatch):
+    """String boolean values on ``Sim`` and ``Sim.from_args`` use Pydantic parsing instead of raw ``bool()``."""
+    import argparse
+
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config import resolve
+
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n  bench:\n    runtime: { clean: true, rtf: 1.0 }\n    output: { view: true, debug: true }\n"
+    )
+    veh = str(_pure_physical_vehicle(tmp_path))
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+
+    sim_zero = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="bench", clean="0")  # type: ignore[arg-type]
+    assert resolve(sim_zero._launch, fetch=False).tested_config.runtime.clean is False
+
+    sim_false = nx.Sim(veh, scene=sv.SCENE, catalog=str(cat), preset="bench", clean="false")  # type: ignore[arg-type]
+    assert resolve(sim_false._launch, fetch=False).tested_config.runtime.clean is False
+
+    sim_out = nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        catalog=str(cat),
+        preset="bench",
+        log="0",  # type: ignore[arg-type]
+        view="0",  # type: ignore[arg-type]
+        debug="0",  # type: ignore[arg-type]
+    )
+    res_out = resolve(sim_out._launch, fetch=False).effective_output
+    assert (res_out.log, res_out.view, res_out.debug) == (False, False, False)
+
+    # String "0" on the opposite flag doesn't falsely trip mutual-exclusion checks.
+    sim_log_only = nx.Sim(veh, scene=sv.SCENE, log="1", view="0")  # type: ignore[arg-type]
+    assert (sim_log_only._launch.output.log, sim_log_only._launch.output.view) == (True, False)
+    sim_view_only = nx.Sim(veh, scene=sv.SCENE, log="0", view="1")  # type: ignore[arg-type]
+    assert (sim_view_only._launch.output.log, sim_view_only._launch.output.view) == (False, True)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        nx.Sim(veh, scene=sv.SCENE, log="1", view="1")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        nx.Sim(veh, scene=sv.SCENE, clean="not-a-bool")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        nx.Sim(veh, scene=sv.SCENE, view="not-a-bool")  # type: ignore[arg-type]
+
+    # Sim.from_args preserves string-boolean validation across hand-built, mutated, and set_defaults namespaces.
+    hand_ns = argparse.Namespace(
+        vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="bench", clean="0", view="0", debug="false"
+    )
+    hand_res = resolve(nx.Sim.from_args(hand_ns)._launch, fetch=False)
+    assert (hand_res.tested_config.runtime.clean, hand_res.effective_output.view, hand_res.effective_output.debug) == (
+        False,
+        False,
+        False,
+    )
+
+    parser = nx.sim_argparser()
+    parsed = parser.parse_args(["--vehicle", veh, "--scene", sv.SCENE, "--catalog", str(cat), "--preset", "bench"])
+    parsed.clean = "0"
+    parsed.view = "false"
+    mutated_res = resolve(nx.Sim.from_args(parsed)._launch, fetch=False)
+    assert (mutated_res.tested_config.runtime.clean, mutated_res.effective_output.view) == (False, False)
+
+    defaults_parser = nx.sim_argparser()
+    defaults_parser.set_defaults(clean="0", view="false")
+    defaulted = defaults_parser.parse_args(
+        ["--vehicle", veh, "--scene", sv.SCENE, "--catalog", str(cat), "--preset", "bench"]
+    )
+    defaulted_res = resolve(nx.Sim.from_args(defaulted)._launch, fetch=False)
+    assert (defaulted_res.tested_config.runtime.clean, defaulted_res.effective_output.view) == (False, False)
+
+
+def test_parse_args_preserves_prepopulated_namespace_defaults_over_preset(tmp_path, monkeypatch):
+    """Prepopulated tracked fields on a caller-supplied ``Namespace`` override preset defaults."""
+    import argparse
+
+    from nexus_uav._src.api.args import add_sim_args
+    from nexus_uav._src.cli.main import _build_parser
+    from nexus_uav._src.config import resolve
+
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text("presets:\n  bench:\n    runtime: { clean: true, rtf: 1.0 }\n    output: { view: true }\n")
+    veh = str(_pure_physical_vehicle(tmp_path))
+    monkeypatch.delenv("NEXUS_CLEAN", raising=False)
+    argv = ["--vehicle", veh, "--scene", sv.SCENE, "--catalog", str(cat), "--preset", "bench"]
+
+    # 1) sim_argparser() with prepopulated Namespace(clean=False, view=False) overrides preset while inheriting rtf.
+    args = nx.sim_argparser().parse_args(argv, namespace=argparse.Namespace(clean=False, view=False))
+    res = resolve(nx.Sim.from_args(args)._launch, fetch=False)
+    assert res.tested_config.runtime.clean is False
+    assert res.effective_output.view is False
+    assert res.tested_config.runtime.rtf == 1.0
+
+    # 2) Plain argparse.ArgumentParser augmented with add_sim_args preserves the same behavior.
+    plain_parser = argparse.ArgumentParser()
+    add_sim_args(plain_parser)
+    plain_args = plain_parser.parse_args(argv, namespace=argparse.Namespace(clean=False, view=False))
+    plain_res = resolve(nx.Sim.from_args(plain_args)._launch, fetch=False)
+    assert (
+        plain_res.tested_config.runtime.clean,
+        plain_res.effective_output.view,
+        plain_res.tested_config.runtime.rtf,
+    ) == (False, False, 1.0)
+
+    # 3) Top-level command-line tool subparser inherits preset defaults with namespace=None and honors prepopulated values.
+    top_parser, _ = _build_parser()
+    cli_default = top_parser.parse_args(["run", *argv])
+    cli_default_res = resolve(nx.Sim.from_args(cli_default)._launch, fetch=False)
+    assert (
+        cli_default_res.tested_config.runtime.clean,
+        cli_default_res.effective_output.view,
+        cli_default_res.tested_config.runtime.rtf,
+    ) == (True, True, 1.0)
+
+    cli_prepop = top_parser.parse_args(["run", *argv], namespace=argparse.Namespace(clean=False, view=False))
+    cli_prepop_res = resolve(nx.Sim.from_args(cli_prepop)._launch, fetch=False)
+    assert (
+        cli_prepop_res.tested_config.runtime.clean,
+        cli_prepop_res.effective_output.view,
+        cli_prepop_res.tested_config.runtime.rtf,
+    ) == (False, False, 1.0)

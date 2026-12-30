@@ -459,6 +459,8 @@ def build_from_launch(
                         if not isinstance(exc, CatalogValueError):
                             raise CatalogValueError(str(exc)) from exc
                         raise
+                    if pin.from_project and hasattr(checked, "with_project_origin") and not checked.from_project:
+                        checked = checked.with_project_origin(True)
                     peer_pins_by_cls[cls] = checked
                     checked_list.append(checked)
                 if len(checked_list) == 1:
@@ -664,9 +666,14 @@ def build_from_launch(
                 *(declared_peers[(spec.prim, spec.schema)] for spec in declared),
                 *(peer for _, peer in pure_required_entries),
             ]
-            _check_unique_peers(all_peer_specs, all_peer_objs)
-            _check_deferred_hooks(peer_entries)
-            _check_peer_ports(peer_entries)
+            try:
+                _check_unique_peers(all_peer_specs, all_peer_objs)
+                _check_deferred_hooks(peer_entries)
+                _check_peer_ports(peer_entries)
+            except ValueError as exc:
+                if preset_spec is not None and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             # Build physics and construct all components (scope roles plus sensors and elements) before starting
             # any peer so invalid vehicles, attributes, authored targets, or component-to-peer port conflicts
             # fail before any peer starts or clean=True wipes a peer's store.
@@ -767,7 +774,12 @@ def build_from_launch(
                 component_entries.extend(
                     (prim, component) for prim, comps in assembled.prims.items() for component in comps
                 )
-            _check_peer_ports(peer_entries, components=component_entries)
+            try:
+                _check_peer_ports(peer_entries, components=component_entries)
+            except ValueError as exc:
+                if preset_spec is not None and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             # Required pass-one peers start before standalone declared pass-one peers so render stages populate first.
             # Pass-two peers keep their original USD declaration order, followed by purely required pass-two peers,
             # so SessionRunner delivers live sibling ports sequentially before calling start().

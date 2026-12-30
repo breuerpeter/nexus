@@ -52,26 +52,36 @@ class _TrackingNamespace(argparse.Namespace):
                 explicit.add(name)
 
 
-def _enter_tracked_parse(namespace: argparse.Namespace | None, explicit_defaults: set[str]) -> argparse.Namespace:
+def _enter_tracked_parse(
+    namespace: argparse.Namespace | None, explicit_defaults: set[str]
+) -> tuple[argparse.Namespace, set[str]]:
+    prepopulated: set[str] = set()
     if namespace is None:
         namespace = _TrackingNamespace()
-    if isinstance(namespace, _TrackingNamespace):
-        key = id(namespace)
-        _ACTIVE_PARSE_DEPTH[key] = _ACTIVE_PARSE_DEPTH.get(key, 0) + 1
+    key = id(namespace)
+    depth = _ACTIVE_PARSE_DEPTH.get(key, 0)
+    if depth == 0 and not hasattr(namespace, "_explicit_args"):
+        prepopulated = {name for name in TRACKED_SIM_DEFAULTS if hasattr(namespace, name)}
+    _ACTIVE_PARSE_DEPTH[key] = depth + 1
     if not hasattr(namespace, "_explicit_args"):
         object.__setattr__(namespace, "_explicit_args", set())
     namespace._explicit_args.update(explicit_defaults)
-    return namespace
+    namespace._explicit_args.update(prepopulated)
+    return namespace, set(namespace._explicit_args)
 
 
-def _leave_tracked_parse(namespace: argparse.Namespace) -> None:
-    if isinstance(namespace, _TrackingNamespace):
-        key = id(namespace)
-        remaining = _ACTIVE_PARSE_DEPTH.get(key, 1) - 1
-        if remaining > 0:
-            _ACTIVE_PARSE_DEPTH[key] = remaining
-        else:
-            _ACTIVE_PARSE_DEPTH.pop(key, None)
+def _leave_tracked_parse(namespace: argparse.Namespace, preserved_explicit: set[str]) -> None:
+    explicit = getattr(namespace, "_explicit_args", None)
+    if isinstance(explicit, set):
+        explicit.update(preserved_explicit)
+    else:
+        object.__setattr__(namespace, "_explicit_args", set(preserved_explicit))
+    key = id(namespace)
+    remaining = _ACTIVE_PARSE_DEPTH.get(key, 1) - 1
+    if remaining > 0:
+        _ACTIVE_PARSE_DEPTH[key] = remaining
+    else:
+        _ACTIVE_PARSE_DEPTH.pop(key, None)
 
 
 class _TrackingArgumentParser(argparse.ArgumentParser):
@@ -86,11 +96,11 @@ class _TrackingArgumentParser(argparse.ArgumentParser):
         return super().set_defaults(**kwargs)
 
     def parse_known_args(self, args=None, namespace=None):
-        tracked = _enter_tracked_parse(namespace, getattr(self, "_explicit_defaults", set()))
+        tracked, preserved = _enter_tracked_parse(namespace, getattr(self, "_explicit_defaults", set()))
         try:
             ns, extras = super().parse_known_args(args, tracked)
         finally:
-            _leave_tracked_parse(tracked)
+            _leave_tracked_parse(tracked, preserved)
         return ns, extras
 
 
@@ -107,11 +117,11 @@ def _ensure_explicit_tracking(parser: argparse.ArgumentParser) -> None:
         return orig_set_defaults(**kwargs)
 
     def _tracked_parse_known_args(args=None, namespace=None):
-        tracked = _enter_tracked_parse(namespace, explicit_defaults)
+        tracked, preserved = _enter_tracked_parse(namespace, explicit_defaults)
         try:
             ns, extras = orig_parse(args, tracked)
         finally:
-            _leave_tracked_parse(tracked)
+            _leave_tracked_parse(tracked, preserved)
         return ns, extras
 
     parser.set_defaults = _tracked_set_defaults  # type: ignore[method-assign]

@@ -774,3 +774,81 @@ def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(m
         assert rtf_msg.startswith("nexus: ") and "rtf" in rtf_msg.lower(), rtf_msg
     finally:
         plugins_mod.clear_plugin_cache()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_preset_port_conflicts_exit_cleanly_without_tracebacks(tmp_path, monkeypatch):
+    """Preset-induced peer-to-peer and component-to-peer port conflicts exit cleanly with ``nexus: ...``."""
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances_ports"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "native")
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    # 1) Peer-to-peer conflict: Px4Sitl and a wired SerialBridge both reserve 4560 + instance.
+    peer_conflict_veh = tmp_path / "peer_port_conflict.usda"
+    peer_conflict_veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+        'def Xform "vehicle"\n{\n'
+        '    def Xform "body" (\n        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n    )\n'
+        "    {\n        float physics:mass = 1\n        float3 physics:diagonalInertia = (0.01, 0.01, 0.02)\n    }\n"
+        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    ) {}\n'
+        '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
+        '    {\n        string nexus:airframe = "quad"\n    }\n'
+        '    def Scope "SerialBridge" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n'
+        "    {\n        rel nexus:serial:device = </vehicle/Px4Sitl>\n    }\n"
+        "}\n"
+    )
+    # 2) Component-to-peer conflict: NexusPx4API_1 controller and a Companion-wired SerialBridge both reserve 4560.
+    comp_conflict_veh = tmp_path / "comp_port_conflict.usda"
+    comp_conflict_veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
+        'def Xform "vehicle"\n{\n'
+        '    def Xform "body" (\n        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n    )\n'
+        "    {\n        float physics:mass = 1\n        float3 physics:diagonalInertia = (0.01, 0.01, 0.02)\n    }\n"
+        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    ) {}\n'
+        '    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n'
+        "    {\n        rel nexus:serial:autopilot = </vehicle/SerialBridge>\n    }\n"
+        '    def Scope "SerialBridge" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    ) {}\n'
+        "}\n"
+    )
+    cat = tmp_path / "ports.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  collide_peer:\n"
+        "    peers:\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        "          port: 4560\n"
+        "  collide_comp:\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        "          port: 4560\n"
+    )
+
+    for veh_path, preset_name in (
+        (peer_conflict_veh, "collide_peer"),
+        (comp_conflict_veh, "collide_comp"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(cat),
+                    "--vehicle",
+                    str(veh_path),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    preset_name,
+                    "--device",
+                    "cpu",
+                ]
+            )
+        msg = str(exc.value.code)
+        assert msg.startswith("nexus: ") and "4560" in msg, msg

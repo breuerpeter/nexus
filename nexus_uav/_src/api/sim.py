@@ -24,7 +24,7 @@ from nexus_uav._src.api.args import (  # noqa: F401  # re-export; defs are impor
     sim_argparser,
 )
 from nexus_uav._src.build.launch import build_from_launch
-from nexus_uav._src.config import LaunchConfig
+from nexus_uav._src.config import LaunchConfig, Output
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.outcome import log_run_exception, register_active_sim, unregister_active_sim
 from nexus_uav._src.recording import History, Recorder
@@ -230,21 +230,19 @@ class Sim:
         if exchange_timeout is not _UNSET:
             self._launch.runtime.exchange_timeout = exchange_timeout
         if clean is not _UNSET:
-            self._launch.runtime.clean = (os.environ.get("NEXUS_CLEAN") == "1") if clean is None else bool(clean)
+            self._launch.runtime.clean = (os.environ.get("NEXUS_CLEAN") == "1") if clean is None else clean
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
         # builds no recording sink at all: no recording, no rerun import, max headless speed.
-        eff_log = False if log is _UNSET else bool(log)
-        eff_view = False if view is _UNSET else bool(view)
-        if sink is not None and (eff_log or eff_view):
-            raise ValueError("Sim(sink=, log=, view=): pass a custom sink or log/view, not both")
-        if eff_log and eff_view:
-            raise ValueError("Sim(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
         if log is not _UNSET:
-            self._launch.output.log = bool(log)
+            self._launch.output.log = log
         if view is not _UNSET:
-            self._launch.output.view = bool(view)
+            if self._launch.output.log and Output.model_validate({"view": view}).view:
+                raise ValueError("Sim(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
+            self._launch.output.view = view
         if debug is not _UNSET:
-            self._launch.output.debug = bool(debug)  # axes-only scene: coordinate triads, no meshes → a small .rrd
+            self._launch.output.debug = debug  # axes-only scene: coordinate triads, no meshes → a small .rrd
+        if sink is not None and (self._launch.output.log or self._launch.output.view):
+            raise ValueError("Sim(sink=, log=, view=): pass a custom sink or log/view, not both")
         self._cache_dir = cache_dir
         # Absolute now, so a relative folder is the working folder's at construction, and a container's mount
         # gets the absolute path docker requires.
@@ -318,14 +316,8 @@ class Sim:
         explicit = getattr(args, "_explicit_args", None)
         if explicit is not None:
             for key, default in TRACKED_SIM_DEFAULTS.items():
-                if key == "clean":
-                    if "clean" in explicit:
-                        kw["clean"] = bool(getattr(args, "clean", False))
-                    elif getattr(args, "clean", False):
-                        kw["clean"] = True
-                    continue
                 if key in explicit or (hasattr(args, key) and getattr(args, key) != default):
-                    kw[key] = getattr(args, key)
+                    kw[key] = getattr(args, key, default)
         else:
             # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute.
             for key, default in TRACKED_SIM_DEFAULTS.items():
