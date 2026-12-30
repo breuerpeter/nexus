@@ -237,7 +237,8 @@ class ForestAvoidanceEnv(GoToEnv):
         gx_hi = (sx + (hi_x - sx) * t_scales).unsqueeze(-1)
         dx = (gx_lo - c[..., 0]).clamp_min(0.0) + (c[..., 0] - gx_hi).clamp_min(0.0)
         dy = (gy_lo - c[..., 1]).clamp_min(0.0) + (c[..., 1] - gy_hi).clamp_min(0.0)
-        clear_of_goal = torch.hypot(dx, dy) >= (r + float(self.cfg.clear_radius))
+        min_clear = max(float(self.cfg.clear_radius), float(self.cfg.airframe_radius) + 1.0e-3)
+        clear_of_goal = torch.hypot(dx, dy) >= (r + min_clear)
         rank = torch.cumsum(clear_of_goal.to(torch.long), dim=1)
         return clear_of_goal & (rank <= k_env.unsqueeze(-1))
 

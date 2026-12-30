@@ -240,12 +240,16 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
             bi = u._robot.data.body_inertia.torch.reshape(4, -1, 9)[:, u._body_id]
             torch.testing.assert_close(bi[2], u._nominal_body_inertia[2, u._body_id], atol=1e-6, rtol=0.0)
             torch.testing.assert_close(bi[3], u._nominal_body_inertia[3, u._body_id] * 1.5, atol=1e-5, rtol=1e-5)
-            # Airframe drag scaling slows higher-drag env 1 relative to low-drag env 0.
+            # Airframe drag scaling sampled through _reset_idx slows higher-drag env 1 relative to low-drag env 0.
+            _set_fixed_dr()
+            u._dr.airframe_drag_scale_range = (0.2, 0.2)
+            u._reset_idx(idx0)
+            u._dr.airframe_drag_scale_range = (3.0, 3.0)
+            u._reset_idx(idx1)
+            _sync_kinematics()
             vel = torch.zeros((4, 6), device=dev)
             vel[:, 0] = 6.0
             u._robot.write_root_velocity_to_sim_index(root_velocity=vel, env_ids=idx_all)
-            u._disturbance_torque.zero_()
-            u._airframe_drag_scale[:] = torch.tensor([0.2, 3.0, 1.0, 1.0], device=dev)
             for _ in range(8):
                 env.step(act)
             assert float(u._robot.data.root_lin_vel_w.torch[0, 0] - u._robot.data.root_lin_vel_w.torch[1, 0]) > 0.05
@@ -321,14 +325,16 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             for _ in range(su.max_episode_length - 1):
                 _, _, _, trunc, _ = senv.step(torch.zeros((1, 4), device=dev))
             assert bool(trunc[0]) and int(su.episode_length_buf[0]) == 0 and bool(su._in_cohort[0])
-            # Configured base linear drag opposes forward velocity and scales with airframe_drag_scale on quad.
-            # Each rollout starts from a fresh reset with equal initial state and never terminates or truncates.
+            # Configured base linear drag sampled through _reset_idx scales cleanly on quad (no USD drag).
+            for attr in ("thrust_scale_range", "drag_scale_range", "motor_scale_range"):
+                setattr(su._dr, attr, (1.0, 1.0))
+            su._dr.wind_force_range = (0.0, 0.0)
             vels = []
             idx0 = torch.tensor([0], dtype=torch.int32, device=dev)
             for scale in (0.2, 3.0):
+                su._dr.airframe_drag_scale_range = (scale, scale)
                 senv.reset()
-                su._airframe_drag_scale.fill_(scale)
-                su._wind_force.zero_()
+                assert float(su._airframe_drag_scale[0]) == pytest.approx(scale)
                 pose0 = su._robot.data.default_root_pose.torch.clone()
                 pose0[:, :3] += su._terrain.env_origins
                 su._robot.write_root_pose_to_sim_index(root_pose=pose0, env_ids=idx0)
@@ -373,8 +379,9 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             # Enroll env 1 with a clean episode and seed stale velocity into _obs_hold[1].
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             gu._in_cohort.fill_(False)
+            gu._cohort_members.fill_(False)
             gu._cohort_seen.fill_(False)
-            gu._in_cohort[1], gu._cohort_seen[1] = True, True
+            gu._in_cohort[1] = gu._cohort_members[1] = gu._cohort_seen[1] = True
             gu._cohort_enrolled, gu._cohort_done, gu._cohort_success = 1, 0, 0
             v_stale = torch.zeros((4, 6), device=dev)
             v_stale[1, 0] = 5.0
@@ -415,6 +422,21 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu.reset_terminated[2], gu.reset_time_outs[2] = True, False
             gu._reset_idx(idx2)
             assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2
+            # Manual full reset preserves completed rotation history so [2, 3] enroll instead of repeating [0, 1].
+            gu.cfg.init_randomize = False
+            gu._cohort_target = 2
+            gu._in_cohort.fill_(False)
+            gu._cohort_members.fill_(False)
+            gu._cohort_seen[:] = torch.tensor([True, True, False, False], device=dev)
+            gu._cohort_enrolled = gu._cohort_done = gu._cohort_success = 0
+            gu._episode_steps[:] = 0
+            all4 = torch.arange(4, dtype=torch.int32, device=dev)
+            gu._reset_idx(all4)
+            assert gu._in_cohort.tolist() == [False, False, True, True]
+            gu._episode_steps[:] = 1
+            gu.reset_terminated[:], gu.reset_time_outs[:] = False, False
+            gu._reset_idx(all4)
+            assert gu._in_cohort.tolist() == [False, False, True, True]
         finally:
             genv.close()
 
@@ -461,9 +483,11 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             fu.set_forest_layout(custom_c, torch.full((3, 6), 0.25, device=dev), torch.full((3, 6), 5.0, device=dev))
             assert bool(fu._oracle.active_mask[0, 0]) and int(fu._env_active_trees[0]) == 6
             assert not bool(fu._oracle.active_mask[1, 0]) and int(fu._env_active_trees[1]) == 2
-            # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts.
+            # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts,
+            # and asynchronous crash across a wrap boundary can't count env 2 twice in one cohort.
             fu._cohort_target = 2
             fu._in_cohort.fill_(False)
+            fu._cohort_members.fill_(False)
             fu._cohort_seen.fill_(False)
             fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
             fu._episode_steps[:] = 0
@@ -480,5 +504,26 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 fu.reset_terminated[:], fu.reset_time_outs[:] = False, True
                 fu._reset_idx(all3)
             assert counts == [2, 2, 2]
+            # Async wrap check: after [0, 1] finishes, env 2 resets alone and crashes twice; must not double-count.
+            fu._in_cohort.fill_(False)
+            fu._cohort_members.fill_(False)
+            fu._cohort_seen[:] = torch.tensor([True, True, False], device=dev)
+            fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
+            idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
+            fu._episode_steps[2] = 0
+            fu._reset_idx(idx2)
+            assert fu._cohort_enrolled == 1 and bool(fu._in_cohort[2])
+            for _ in range(2):
+                fu._episode_steps[2], fu._success_step_count[2] = 10, 0
+                fu.reset_terminated[2], fu.reset_time_outs[2] = True, False
+                fu._reset_idx(idx2)
+            assert fu._cohort_enrolled == 1 and fu._cohort_done == 1 and not bool(fu._in_cohort[2])
+            # Mask enforces positive airframe clearance even when clear_radius < airframe_radius.
+            fu.cfg.clear_radius = 0.2
+            fu._env_forest_level[1] = 0.0
+            near_c = custom_c.clone()
+            near_c[1, 0] = torch.tensor([5.7, 0.0], device=dev)  # 0.5 m from level-0 goal edge 5.2 (r+airframe=0.65)
+            fu.set_forest_layout(near_c, torch.full((3, 6), 0.25, device=dev), torch.full((3, 6), 5.0, device=dev))
+            assert not bool(fu._oracle.active_mask[1, 0])
         finally:
             fenv.close()

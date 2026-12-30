@@ -265,6 +265,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         # Unbiased per-generation cohort tracking: enrolls full-horizon envs in round-robin cycles.
         self._cohort_target = min(self.num_envs, self._curriculum.cfg.min_episodes) if self._curriculum.enabled else 0
         self._in_cohort = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._cohort_members = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._cohort_seen = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._cohort_enrolled = 0
         self._cohort_done = 0
@@ -396,18 +397,21 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         if self._curriculum.enabled:
             # Score only completed full-horizon episodes enrolled in the active generation's unbiased cohort.
             if len(env_ids) == self.num_envs and not bool(completed.any()):
+                # Release only the interrupted cohort's slots, preserving completed rotation history.
+                self._cohort_seen[self._cohort_members] = False
                 self._in_cohort.fill_(False)
-                self._cohort_seen.fill_(False)
+                self._cohort_members.fill_(False)
                 self._cohort_enrolled = self._cohort_done = self._cohort_success = 0
             else:
                 in_c = self._in_cohort[env_ids]
                 if bool(in_c.any()):
                     c_ids = env_ids[in_c]
                     c_comp = completed[in_c]
-                    dropped = int(torch.count_nonzero(~c_comp).item())
-                    if dropped > 0:
-                        self._cohort_enrolled = max(self._cohort_done, self._cohort_enrolled - dropped)
-                        self._cohort_seen[c_ids[~c_comp]] = False
+                    dropped_ids = c_ids[~c_comp]
+                    if int(dropped_ids.numel()) > 0:
+                        self._cohort_enrolled = max(self._cohort_done, self._cohort_enrolled - int(dropped_ids.numel()))
+                        self._cohort_members[dropped_ids] = False
+                        self._cohort_seen[dropped_ids] = False
                     if bool(c_comp.any()):
                         s_ids = c_ids[c_comp]
                         # Termination takes precedence: crashed episodes count as failures regardless of step count.
@@ -420,6 +424,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
                 if self._cohort_target > 0 and self._cohort_enrolled == self._cohort_target and self._cohort_done == self._cohort_target:  # fmt: skip
                     self._curriculum.update(self._cohort_success / self._cohort_done, self._cohort_done)
                     self._in_cohort.fill_(False)
+                    self._cohort_members.fill_(False)
                     self._cohort_enrolled = self._cohort_done = self._cohort_success = 0
             self.extras["log"].update(self._curriculum.metrics())
         self._episode_steps[env_ids] = 0
@@ -431,13 +436,13 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             # Spread out initial resets across many environments; automatic episode resets start at step 0.
             self.episode_length_buf = torch.randint_like(self.episode_length_buf, high=int(self.max_episode_length))
         if self._curriculum.enabled and self._cohort_enrolled < self._cohort_target:
-            # Enroll unseen full-horizon episodes in rotation so no subset of environments dominates progression.
+            # Enroll unseen full-horizon episodes in rotation; _cohort_members prevents counting any env twice in one cohort.
             for _ in range(2):
                 if bool(self._cohort_seen.all()):
                     self._cohort_seen.fill_(False)
                 fresh = env_ids[
                     (self.episode_length_buf[env_ids] == 0)
-                    & (~self._in_cohort[env_ids])
+                    & (~self._cohort_members[env_ids])
                     & (~self._cohort_seen[env_ids])
                 ]
                 slots = self._cohort_target - self._cohort_enrolled
@@ -445,6 +450,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
                     break
                 chosen = fresh[:slots]
                 self._in_cohort[chosen] = True
+                self._cohort_members[chosen] = True
                 self._cohort_seen[chosen] = True
                 self._cohort_enrolled += int(chosen.numel())
                 if self._cohort_enrolled >= self._cohort_target:
