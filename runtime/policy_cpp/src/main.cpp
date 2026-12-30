@@ -93,9 +93,9 @@ int main(int argc, char** argv) {
     sockaddr_in peer{}; bool has_peer = false, has_hb = false, armed = false, in_offb = false, in_hold = false, armed_guard = false, has_landed = false, offb_wait_init = false;
     uint8_t seq = 0, hold_conf = 0, landed_state = 0;
     StateEstimate est{}; Action4 prev{0, 0, 0, 0}; mavlink2::StreamClock pos_clk{}, att_clk{};
-    double hb_rx = 0, hb_tx = 0, step_t = 0, hold_tx = 0, offb_t = 0, breach_t = 0; const double t0 = mono_s();
+    double hb_rx = 0, hb_tx = 0, step_t = 0, hold_tx = 0, offb_t = 0, breach_t = 0, landed_rx = 0; const double t0 = mono_s();
     auto same_peer = [&](const sockaddr_in& s) { return has_peer && s.sin_addr.s_addr == peer.sin_addr.s_addr && s.sin_port == peer.sin_port; };
-    auto in_air = [&]() { return has_landed && landed_state == 2u; };
+    auto in_air = [&](double t) { return has_landed && landed_state == 2u && (t - landed_rx) <= hb_timeout_s; };
     auto mark_breach = [&](double t) { if (guard.breached() && breach_t == 0.0) breach_t = t; };
     auto mode_allow_hold = [&](double t) {
       return has_peer && has_hb && armed && (t - hb_rx) <= hb_timeout_s && (in_offb || (in_hold && armed_guard && hb_rx <= breach_t));
@@ -131,8 +131,9 @@ int main(int argc, char** argv) {
         const ssize_t n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
         if (n < 0) { if (errno == EINTR) continue; return errno == EAGAIN || errno == EWOULDBLOCK; }
         if (n == 0 || (msg.msg_flags & MSG_TRUNC)) continue;
+        const double now_m = mono_s();
         timespec rt{}; clock_gettime(CLOCK_REALTIME, &rt);
-        const double now_m = mono_s(); bool have_ts = false; double rx_t = 0.0;
+        bool have_ts = false; double rx_t = 0.0;
         for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
           if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMP && c->cmsg_len >= CMSG_LEN(sizeof(timeval))) {
             timeval ptv{}; std::memcpy(&ptv, CMSG_DATA(c), sizeof(ptv));
@@ -145,14 +146,14 @@ int main(int argc, char** argv) {
           mavlink2::ParsedMessage m{}; const std::size_t used = mavlink2::parse_frame(buf + off, static_cast<std::size_t>(n) - off, m, origin_w);
           if (used == 0) { ++off; continue; } off += used;
           if (!m.valid || m.sysid != exp_sys || m.compid != mavlink2::kCompAutopilot) continue;
-          if (m.msgid == mavlink2::kMsgHb && m.mav_type != 6 && m.autopilot != 8) {
+          if (m.msgid == mavlink2::kMsgHb && m.mav_type != 6 && m.mav_type != 18 && m.autopilot != 8) {
             if (!has_peer) { peer = src; has_peer = true; } if (!same_peer(src)) continue;
             hb_rx = has_hb ? std::max(hb_rx, rx_t) : rx_t; has_hb = true;
             const bool was_armed_offb = armed && in_offb;
             armed = mavlink2::px4_is_armed(m.base_mode);
             in_offb = armed && mavlink2::px4_is_offboard(m.custom_mode);
             in_hold = armed && mavlink2::px4_is_hold(m.custom_mode);
-            if (!armed) { armed_guard = offb_wait_init = has_landed = false; landed_state = 0; guard.reset(); breach_t = 0.0; prev = {0, 0, 0, 0}; }
+            if (!armed) { armed_guard = offb_wait_init = has_landed = false; landed_state = 0; landed_rx = 0.0; guard.reset(); breach_t = 0.0; prev = {0, 0, 0, 0}; }
             else if (!was_armed_offb && in_offb) {
               if (!armed_guard) { guard.reset(); breach_t = 0.0; armed_guard = true; }
               prev = {0, 0, 0, 0}; offb_t = rx_t; hold_tx = 0.0; step_t = 0.0;
@@ -163,11 +164,8 @@ int main(int argc, char** argv) {
               if (pos_clk.fresh) { guard.check_position(est.position, est.lin_vel_w); mark_breach(now_m); }
               if (att_clk.fresh) { guard.check_attitude(est.quat_xyzw, est.ang_vel_w); mark_breach(now_m); }
               check_active_sample(now_m);
-            } else if (!in_offb && !in_hold) {
-              offb_wait_init = false;
-              if (!guard.breached()) { armed_guard = false; guard.reset(); breach_t = 0.0; prev = {0, 0, 0, 0}; }
-            }
-          } else if (same_peer(src) && m.msgid == mavlink2::kMsgExtSys) { has_landed = true; landed_state = m.landed_state; }
+            } else if (!in_offb && !in_hold) { offb_wait_init = false; }
+          } else if (same_peer(src) && m.msgid == mavlink2::kMsgExtSys) { has_landed = true; landed_state = m.landed_state; landed_rx = std::max(landed_rx, rx_t); }
           else if (same_peer(src) && m.msgid == mavlink2::kMsgLocPos && check_tel(pos_clk, m.time_boot_ms, rx_t, now_m, "position telemetry gap")) {
             est.position = m.pos_flu; est.lin_vel_w = m.vel_flu;
             if (armed_guard) { guard.check_position(est.position, est.lin_vel_w); mark_breach(now_m); check_active_sample(now_m); }
@@ -194,7 +192,7 @@ int main(int argc, char** argv) {
       Action4 act{}; const auto obs = build_ctbr_observation(est, goal_w, policy.include_prev_action() ? &prev : nullptr);
       if (!policy.infer(obs.data(), obs.size(), act)) { latch_hold(BreachReason::PolicyFailure, "onnx_error", mono_s()); return; }
       const bool drained = drain_rx(); if (g_stop) return; const double np = mono_s();
-      if (!armed || !armed_guard || (!in_offb && (!in_hold || !in_air()))) return;
+      if (!armed || !armed_guard || (!in_offb && (!in_hold || !in_air(np)))) return;
       if (!has_hb || np - hb_rx > hb_timeout_s) { guard.latch_fault(BreachReason::WatchdogTimeout, "heartbeat_timeout"); mark_breach(np); return; }
       if (!drained || (!was_offb && in_offb)) return;
       if (guard.breached()) { mark_breach(np); hold(guard.breach_detail()); return; }
@@ -212,7 +210,7 @@ int main(int argc, char** argv) {
     };
     while (!g_stop) {
       pollfd pfd{fd, POLLIN, 0}; if (::poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN)) drain_rx();
-      const double now = mono_s(); if (has_peer && now - hb_tx >= 1.0) { tx(mavlink2::encode_gcs_heartbeat(seq++)); hb_tx = now; }
+      const double now = mono_s(); if (has_peer && now - hb_tx >= 1.0) { tx(mavlink2::encode_onboard_heartbeat(seq++)); hb_tx = now; }
       if (!has_peer || !armed) continue;
       if (armed_guard && (in_offb || in_hold)) {
         if (!has_hb || now - hb_rx > hb_timeout_s) { guard.latch_fault(BreachReason::WatchdogTimeout, "heartbeat_timeout"); mark_breach(now); }
@@ -227,9 +225,9 @@ int main(int argc, char** argv) {
         if (now - oldest_t > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, "observation watchdog exceeded"); mark_breach(now); }
         if (mavlink2::stream_skew_s(pos_clk, att_clk) > cfg.watchdog_timeout_s + 1e-9) { guard.latch_fault(BreachReason::WatchdogTimeout, "cross-stream timestamp skew"); mark_breach(now); }
         if (guard.breached()) { hold(guard.breach_detail()); continue; }
-        if (!in_offb && !in_air()) continue;
+        if (!in_offb && !in_air(now)) continue;
         if (now - step_t >= 0.02) emit_step(now, oldest_t);
-      } else if (in_hold && !armed_guard && in_air() && has_hb && now - hb_rx <= hb_timeout_s && pos_clk.has && att_clk.has && now - step_t >= 0.02) {
+      } else if (in_hold && !armed_guard && in_air(now) && has_hb && now - hb_rx <= hb_timeout_s && pos_clk.has && att_clk.has && now - step_t >= 0.02) {
         const double oldest_t = std::min(pos_clk.last_rx_s, att_clk.last_rx_s);
         if (now - oldest_t <= cfg.watchdog_timeout_s + 1e-9 && mavlink2::stream_skew_s(pos_clk, att_clk) <= cfg.watchdog_timeout_s + 1e-9) {
           PositionGuard probe(cfg); StateEstimate pe = est; pe.time_s = oldest_t;

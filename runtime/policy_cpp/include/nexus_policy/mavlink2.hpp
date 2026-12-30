@@ -42,8 +42,8 @@ inline std::vector<uint8_t> encode_frame(uint32_t id, uint8_t extra, uint8_t seq
   uint16_t crc = 0xFFFFu; for (std::size_t i = 1; i < 10 + plen; ++i) { crc_accum(out[i], crc); }
   crc_accum(extra, crc); out[10 + plen] = static_cast<uint8_t>(crc); out[11 + plen] = static_cast<uint8_t>(crc >> 8); return out;
 }
-inline std::vector<uint8_t> encode_gcs_heartbeat(uint8_t seq, uint8_t sys = 255, uint8_t comp = 240) {
-  uint8_t p[9] = {}; p[4] = 6; p[5] = 8; p[8] = 3; return encode_frame(kMsgHb, kCrcHb, seq, sys, comp, p, sizeof(p));
+inline std::vector<uint8_t> encode_onboard_heartbeat(uint8_t seq, uint8_t sys = 255, uint8_t comp = 240) {
+  uint8_t p[9] = {}; p[4] = 18; p[5] = 8; p[8] = 3; return encode_frame(kMsgHb, kCrcHb, seq, sys, comp, p, sizeof(p));
 }
 inline std::vector<uint8_t> encode_set_attitude_target(uint8_t seq, uint32_t boot_ms, uint8_t ts, uint8_t tc, const CtbrCommand& c, uint8_t sys = 255, uint8_t comp = 240) {
   uint8_t p[39] = {}; put_le<uint32_t>(p, boot_ms); put_le<float>(p + 4, 1.0f);

@@ -73,8 +73,8 @@ void test_guard_envelope() {
   check(bad_hi && bad_lo, "reject float32 overflow/underflow omega_max");
 }
 void test_mavlink2() {
-  const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55}), hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_gcs_heartbeat(0);
-  check(att.size() == 51 && att[49] == 0x99 && att[50] == 0x8F && hold.size() == 44 && hold[42] == 0xC5 && hold[43] == 0x64 && hb.size() == 21 && hb[19] == 0x3D && hb[20] == 0x89, "MAVLink2 golden CRCs");
+  const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55}), hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_onboard_heartbeat(0);
+  check(att.size() == 51 && att[49] == 0x99 && att[50] == 0x8F && hold.size() == 44 && hold[42] == 0xC5 && hold[43] == 0x64 && hb.size() == 21 && hb[19] == 0x21 && hb[20] == 0xDB, "MAVLink2 golden CRCs");
   uint8_t lp[28] = {}, aq[32] = {}, unk[4] = {1, 2, 3, 4}, phb[9] = {}; mavlink2::ParsedMessage pm{};
   const auto up = mavlink2::encode_frame(1, 124, 0, 1, 1, unk, sizeof(unk)); check(mavlink2::parse_frame(up.data(), up.size(), pm) == up.size() && !pm.valid, "unknown msg never spoofs HB");
   mavlink2::put_le<uint32_t>(phb, (6u << 16)); phb[4] = 2; phb[5] = 12; phb[6] = 1;
