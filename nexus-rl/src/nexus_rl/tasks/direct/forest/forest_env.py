@@ -145,6 +145,10 @@ class ForestAvoidanceEnv(GoToEnv):
         self._env_forest_level = torch.full((n,), self._curriculum.level, dtype=torch.float64, device=dev)
         self._depth_cam: WarpCameraSensor | None = None
         self._depth_torch: torch.Tensor | None = None
+        self._depth_hold = (
+            torch.ones((n, cfg.depth_height * cfg.depth_width), device=dev) if cfg.use_depth_obs else None
+        )
+        self._depth_valid = torch.zeros(n, dtype=torch.bool, device=dev)
         self._render_tick = 0
         self.set_forest_layout(centers, radii, heights)
         if self._curriculum.enabled:
@@ -327,7 +331,13 @@ class ForestAvoidanceEnv(GoToEnv):
             raw = self._depth_torch
             norm = (raw / self.cfg.depth_max_range_m).clamp(0.0, 1.0)
             depth = torch.where(torch.isfinite(raw) & (raw > 0.0), norm, torch.ones_like(raw))
-            policy = torch.cat([base, depth.reshape(self.num_envs, -1)], dim=-1)
+            flat_depth = depth.reshape(self.num_envs, -1)
+            if self._depth_hold is not None:
+                drop_d = self._last_obs_drop & self._depth_valid
+                flat_depth = torch.where(drop_d.unsqueeze(-1), self._depth_hold, flat_depth)
+                self._depth_hold.copy_(flat_depth)
+                self._depth_valid.fill_(True)
+            policy = torch.cat([base, flat_depth], dim=-1)
         if self.cfg.privileged_nearest_k > 0:
             near = self._oracle.nearest_obstacles(self._local_pos(), self.cfg.privileged_nearest_k)
             critic = torch.cat([critic_base, near.reshape(self.num_envs, -1)], dim=-1)
@@ -356,5 +366,8 @@ class ForestAvoidanceEnv(GoToEnv):
         self._last_collision[ids] = False
         self._last_clearance[ids] = float("inf")
         self._min_clearance[ids] = float("inf")
+        self._depth_valid[ids] = False
+        if self._depth_hold is not None:
+            self._depth_hold[ids] = 1.0
         if self._depth_cam is not None:
             self._depth_cam.on_reset(ids)

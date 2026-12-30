@@ -395,8 +395,11 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             self.reset_terminated[env_ids] | self.reset_time_outs[env_ids]
         )
         if self._curriculum.enabled:
-            # Timeouts trigger at max_episode_length - 1, so cap the curriculum threshold at the attainable horizon.
-            curriculum_threshold = int(max(1, int(self.max_episode_length) - 1) * self.cfg.success_step_ratio)
+            # Timeouts trigger at max_episode_length - 1; require at least 1 goal step for any positive ratio.
+            attainable = max(1, int(self.max_episode_length) - 1)
+            curriculum_threshold = (
+                max(1, int(attainable * self.cfg.success_step_ratio)) if self.cfg.success_step_ratio > 0.0 else 0
+            )
             # Score only completed full-horizon episodes enrolled in the active generation's unbiased cohort.
             if len(env_ids) == self.num_envs and not bool(completed.any()):
                 # Discard only the interrupted cohort; _cohort_completed_counts preserves prior rotation history.
@@ -451,7 +454,8 @@ class QuadcopterNewtonEnv(DirectRLEnv):
                 slots = self._cohort_target - self._cohort_enrolled
                 if int(fresh.numel()) == 0 or slots <= 0:
                     break
-                chosen = fresh[:slots]
+                perm = torch.randperm(int(fresh.numel()), device=self.device)
+                chosen = fresh[perm[:slots]]
                 self._in_cohort[chosen] = True
                 self._cohort_members[chosen] = True
                 self._cohort_enrolled += int(chosen.numel())

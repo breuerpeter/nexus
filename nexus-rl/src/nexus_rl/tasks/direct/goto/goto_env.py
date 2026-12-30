@@ -233,6 +233,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         )
         self._obs_hold = torch.zeros((n, OBS_DIM), dtype=torch.float32, device=self.device)
         self._obs_valid = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self._last_obs_drop = torch.zeros(n, dtype=torch.bool, device=self.device)
         self._scale_views = tuple(wp.to_torch(b) for b in (self._chain.thrust_scale, self._chain.drag_scale, self._chain.torque_scale))  # fmt: skip
         self._quat = wp.zeros(n, dtype=wp.quat, device=self.device)
         self._omega_w = wp.zeros(n, dtype=wp.vec3, device=self.device)
@@ -349,10 +350,14 @@ class GoToEnv(QuadcopterNewtonEnv):
             if has_drop:
                 drop_p = (float(dr.obs_dropout_prob) * self._env_disturbance_scale).clamp(0.0, 1.0 - 1e-6)
                 drop = (torch.rand(self.num_envs, device=self.device) < drop_p) & self._obs_valid
+                self._last_obs_drop.copy_(drop)
                 policy[:, :OBS_DIM] = torch.where(drop.unsqueeze(-1), self._obs_hold, policy[:, :OBS_DIM])
                 self._obs_hold.copy_(torch.where(drop.unsqueeze(-1), self._obs_hold, policy[:, :OBS_DIM]))
                 self._obs_valid.fill_(True)
+            else:
+                self._last_obs_drop.fill_(False)
         else:
+            self._last_obs_drop.fill_(False)
             policy = clean
         if not self._privileged_critic:
             return {"policy": policy}
@@ -381,6 +386,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._held_action[idx] = 0.0
         self._obs_valid[idx] = False
         self._obs_hold[idx] = 0.0
+        self._last_obs_drop[idx] = False
         if self._action_ring is not None:
             self._action_ring[idx] = 0.0
             self._ring_ptr[idx] = 0
