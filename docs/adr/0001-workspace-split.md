@@ -1,7 +1,7 @@
 # Package boundaries and optional extras
 
 Status: accepted.
-Rollout: live on `main` across all optional extras, `.importlinter` contracts, the base-only CI install-and-import job, separate-lock `nexus-rl/` with zero `override-dependencies`, and the nightly dependency-bounds workflow in `.github/workflows/nightly-deps.yml` per `#130`.
+Rollout: live on `main` across all optional extras, `.importlinter` contracts, the base-only CI install-and-import job, separate-lock `nexus-rl/` with zero `override-dependencies`, and the nightly dependency-bounds workflow in `.github/workflows/nightly-deps.yml` and `scripts/ci/nightly_deps.py` per `#130`.
 
 ## Context
 
