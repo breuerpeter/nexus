@@ -6,7 +6,7 @@ namespace nexus_policy {
 namespace {
 constexpr double kEps = 1e-9, kRadToDeg = 180.0 / 3.14159265358979323846;
 template <typename A> bool finite_all(const A& a) noexcept { for (auto v : a) { if (!std::isfinite(v)) return false; } return true; }
-void check_rates(double w, double ttw, double h) { if (!std::isfinite(w) || w <= 0.0 || !std::isfinite(ttw) || ttw <= 1.0 || !std::isfinite(h) || h <= 0.0 || h >= 1.0) throw std::invalid_argument("invalid CTBR rate scaling parameters"); }
+void check_rates(double w, double ttw, double h) { if (!std::isfinite(w) || w <= 0.0 || !std::isfinite(static_cast<float>(w)) || !std::isfinite(ttw) || ttw <= 1.0 || !std::isfinite(h) || h <= 0.0 || h >= 1.0) throw std::invalid_argument("invalid CTBR rate scaling parameters"); }
 void check_cfg(const SafetyConfig& c) {
   if (!finite_all(c.min_xyz) || !finite_all(c.max_xyz)) throw std::invalid_argument("non-finite fence");
   for (std::size_t i = 0; i < 3; ++i) { if (c.min_xyz[i] >= c.max_xyz[i]) throw std::invalid_argument("min_xyz >= max_xyz"); }
@@ -63,7 +63,7 @@ SafetyVerdict PositionGuard::check_watchdog(double now_s) {
   if (has_now_ && now_s + kEps < last_now_) return latch_fault(BreachReason::WatchdogTimeout, "clock moved backwards");
   if (has_est_ && std::max(now_s - last_est_t_, now_s - last_adv_t_) > cfg_.watchdog_timeout_s + kEps)
     return latch_fault(BreachReason::WatchdogTimeout, "observation watchdog exceeded");
-  has_now_ = true; last_now_ = now_s; return {true, false, BreachReason::None, {}, {}, ""};
+  has_now_ = true; last_now_ = now_s; return {true, false, false, BreachReason::None, {}, {}, ""};
 }
 SafetyVerdict PositionGuard::check_position(const Vec3& pos, const Vec3& vel) {
   if (breached_) return latched();
@@ -74,7 +74,7 @@ SafetyVerdict PositionGuard::check_position(const Vec3& pos, const Vec3& vel) {
     const double sp = pos[i] + vel[i] * sc;
     if (spd > kEps && (sp < cfg_.min_xyz[i] || sp > cfg_.max_xyz[i])) return latch_fault(BreachReason::StoppingPathVeto, "stopping path breaches fence");
   }
-  return spd > cfg_.max_speed_m_s ? latch_fault(BreachReason::MaxSpeed, "speed exceeded limit") : SafetyVerdict{true, false, BreachReason::None, {}, {}, ""};
+  return spd > cfg_.max_speed_m_s ? latch_fault(BreachReason::MaxSpeed, "speed exceeded limit") : SafetyVerdict{true, false, false, BreachReason::None, {}, {}, ""};
 }
 SafetyVerdict PositionGuard::check_attitude(const QuatXYZW& q, const Vec3& ang_vel) {
   if (breached_) return latched();
@@ -84,7 +84,7 @@ SafetyVerdict PositionGuard::check_attitude(const QuatXYZW& q, const Vec3& ang_v
   const double qx = q[0] / qn, qy = q[1] / qn;
   return std::acos(std::clamp(2.0 * (qx * qx + qy * qy) - 1.0, -1.0, 1.0)) * kRadToDeg > cfg_.max_tilt_deg
              ? latch_fault(BreachReason::MaxTilt, "tilt exceeded limit")
-             : SafetyVerdict{true, false, BreachReason::None, {}, {}, ""};
+             : SafetyVerdict{true, false, false, BreachReason::None, {}, {}, ""};
 }
 SafetyVerdict PositionGuard::check_state(const StateEstimate& e, double now_s) {
   if (breached_) return latched();
@@ -105,9 +105,12 @@ SafetyVerdict PositionGuard::check_state(const StateEstimate& e, double now_s) {
     if (spd > kEps && (sp < cfg_.min_xyz[i] || sp > cfg_.max_xyz[i])) return latch_fault(BreachReason::StoppingPathVeto, "stopping path breaches fence");
   }
   if (const auto av = check_attitude(e.quat_xyzw, e.ang_vel_w); !av.safe) return av;
-  return spd > cfg_.max_speed_m_s ? latch_fault(BreachReason::MaxSpeed, "speed exceeded limit") : SafetyVerdict{true, false, BreachReason::None, {}, {}, ""};
+  return spd > cfg_.max_speed_m_s ? latch_fault(BreachReason::MaxSpeed, "speed exceeded limit") : SafetyVerdict{true, false, false, BreachReason::None, {}, {}, ""};
 }
-SafetyVerdict PositionGuard::filter_action(const Action4& raw, double now_s) {
+void PositionGuard::commit_command(const CtbrCommand& cmd, double now_s, bool slew_clamped) noexcept {
+  has_cmd_ = true; last_cmd_ = cmd; last_cmd_t_ = now_s; if (slew_clamped) ++slew_clamps_;
+}
+SafetyVerdict PositionGuard::filter_action(const Action4& raw, double now_s, bool commit) {
   if (breached_) return latched();
   if (!std::isfinite(now_s) || !finite_all(raw)) return latch_fault(BreachReason::NonFinite, "non-finite action");
   if (!has_est_) return latch_fault(BreachReason::WatchdogTimeout, "no validated estimate");
@@ -115,6 +118,7 @@ SafetyVerdict PositionGuard::filter_action(const Action4& raw, double now_s) {
   has_now_ = true; last_now_ = now_s; Action4 clipped{};
   for (std::size_t i = 0; i < kActionDim; ++i) { clipped[i] = static_cast<float>(std::clamp(static_cast<double>(raw[i]), -cfg_.action_clip, cfg_.action_clip)); }
   const CtbrCommand prop = ctbr_to_px4_rates(clipped, cfg_.omega_max, cfg_.thrust_to_weight, cfg_.hover_thrust); CtbrCommand safe = prop;
+  bool clamped = false;
   if (has_cmd_) {
     const double dt = std::max(0.0, now_s - last_cmd_t_), rl = cfg_.max_rate_slew_rad_s2 * dt, tl = cfg_.max_thrust_slew_per_s * dt;
     auto cl = [](double v, double p, double l, bool en) { return en ? std::clamp(v, p - l, p + l) : v; };
@@ -122,14 +126,15 @@ SafetyVerdict PositionGuard::filter_action(const Action4& raw, double now_s) {
     safe = {cl(safe.roll_rate, last_cmd_.roll_rate, rl, er), cl(safe.pitch_rate, last_cmd_.pitch_rate, rl, er),
             cl(safe.yaw_rate, last_cmd_.yaw_rate, rl, er), std::clamp(cl(safe.thrust, last_cmd_.thrust, tl, et), 0.0, 1.0)};
     if (safe.roll_rate != prop.roll_rate || safe.pitch_rate != prop.pitch_rate || safe.yaw_rate != prop.yaw_rate || safe.thrust != prop.thrust) {
-      ++slew_clamps_; auto ca = [c = cfg_.action_clip](double v) { return static_cast<float>(std::clamp(v, -c, c)); };
+      clamped = true; auto ca = [c = cfg_.action_clip](double v) { return static_cast<float>(std::clamp(v, -c, c)); };
       if (safe.thrust != prop.thrust) { clipped[0] = ca(2.0 * safe.thrust / (cfg_.thrust_to_weight * cfg_.hover_thrust) - 1.0); }
       if (safe.roll_rate != prop.roll_rate) { clipped[1] = ca(safe.roll_rate / cfg_.omega_max); }
       if (safe.pitch_rate != prop.pitch_rate) { clipped[2] = ca(safe.pitch_rate / cfg_.omega_max); }
       if (safe.yaw_rate != prop.yaw_rate) { clipped[3] = ca(safe.yaw_rate / cfg_.omega_max); }
     }
   }
-  has_cmd_ = true; last_cmd_ = safe; last_cmd_t_ = now_s; return {true, false, BreachReason::None, safe, clipped, ""};
+  if (commit) commit_command(safe, now_s, clamped);
+  return {true, false, clamped, BreachReason::None, safe, clipped, ""};
 }
 SafetyVerdict PositionGuard::evaluate(const StateEstimate& e, const Action4& raw, double now_s) { const auto sv = check_state(e, now_s); return sv.safe ? filter_action(raw, now_s) : sv; }
 }  // namespace nexus_policy

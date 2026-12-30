@@ -19,7 +19,7 @@ struct SafetyConfig {
 };
 enum class BreachReason { None, NonFinite, InvalidAttitude, WatchdogTimeout, Geofence, StoppingPathVeto, MaxTilt, MaxSpeed, PolicyFailure };
 struct SafetyVerdict {
-  bool safe = false, fallback_hold = true; BreachReason reason = BreachReason::None;
+  bool safe = false, fallback_hold = true, slew_clamped = false; BreachReason reason = BreachReason::None;
   CtbrCommand command{}; Action4 applied_action{0, 0, 0, 0}; std::string detail;
 };
 const char* breach_reason_name(BreachReason reason) noexcept;
@@ -40,10 +40,11 @@ class PositionGuard {
   SafetyVerdict check_position(const Vec3& pos, const Vec3& vel);
   SafetyVerdict check_attitude(const QuatXYZW& quat, const Vec3& ang_vel = {0, 0, 0});
   SafetyVerdict check_state(const StateEstimate& est, double now_s);
-  SafetyVerdict filter_action(const Action4& raw_action, double now_s);
+  SafetyVerdict filter_action(const Action4& raw_action, double now_s, bool commit = true);
+  void commit_command(const CtbrCommand& cmd, double now_s, bool slew_clamped = false) noexcept;
   SafetyVerdict evaluate(const StateEstimate& est, const Action4& raw_action, double now_s);
  private:
-  SafetyVerdict latched() const { return {false, true, breach_reason_, {}, {0, 0, 0, 0}, detail_}; }
+  SafetyVerdict latched() const { return {false, true, false, breach_reason_, {}, {0, 0, 0, 0}, detail_}; }
   SafetyConfig cfg_;
   bool breached_ = false, has_est_ = false, has_now_ = false, has_cmd_ = false;
   BreachReason breach_reason_ = BreachReason::None; std::string detail_; std::size_t slew_clamps_ = 0;

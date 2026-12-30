@@ -60,6 +60,13 @@ void test_guard_envelope() {
   g2.reset(); check(g2.evaluate(hover(1.0), {0, 0, 0, 0}, 1.0).safe && g2.evaluate(hover(1.1), {0, 0, 0, 0}, 1.1).reason == BreachReason::WatchdogTimeout, "100ms gap between fresh estimates");
   g2.reset(); check(g2.check_attitude({0, 0, 0, 0}).reason == BreachReason::InvalidAttitude && g2.breached(), "single-stream zero quat");
   g2.reset(); check(g2.check_position({55.0, 0.0, 2.5}, {0, 0, 0}).reason == BreachReason::Geofence && g2.breached(), "single-stream fence");
+  g2.reset(); check(g2.evaluate(hover(1.0), {0, 0, 0, 0}, 1.0).safe, "preview base");
+  auto pv = g2.filter_action({1, 1, 0, 0}, 1.02, false);
+  check(pv.safe && pv.slew_clamped && g2.slew_clamps() == 0 && near(pv.command.roll_rate, 0.4, 1e-6), "preview leaves slew uncommitted");
+  auto pv2 = g2.filter_action({1, 1, 0, 0}, 1.02, false);
+  check(pv2.safe && g2.slew_clamps() == 0 && near(pv2.command.roll_rate, 0.4, 1e-6), "uncommitted retry uses original baseline");
+  g2.commit_command(pv2.command, 1.02, pv2.slew_clamped); check(g2.slew_clamps() == 1, "commit records slew");
+  bool bad_w = false; try { (void)ctbr_to_px4_rates({0, 0, 0, 0}, 1e40); } catch (...) { bad_w = true; } check(bad_w, "reject float32 overflow omega_max");
 }
 void test_mavlink2() {
   const auto att = mavlink2::encode_set_attitude_target(0, 1234, 1, 1, {0.1, -0.2, 0.3, 0.55}), hold = mavlink2::encode_hold_command(0, 1, 1, 0), hb = mavlink2::encode_gcs_heartbeat(0);
@@ -68,12 +75,14 @@ void test_mavlink2() {
   const auto up = mavlink2::encode_frame(1, 124, 0, 1, 1, unk, sizeof(unk)); check(mavlink2::parse_frame(up.data(), up.size(), pm) == up.size() && !pm.valid, "unknown msg never spoofs HB");
   mavlink2::put_le<uint32_t>(phb, (6u << 16)); phb[4] = 2; phb[5] = 12; phb[6] = 1;
   const auto hbp = mavlink2::encode_frame(mavlink2::kMsgHb, mavlink2::kCrcHb, 0, 2, 1, phb, sizeof(phb));
-  check(mavlink2::parse_frame(hbp.data(), hbp.size(), pm) == hbp.size() && pm.valid && mavlink2::px4_is_offboard(pm.custom_mode) && !mavlink2::px4_is_recovery(pm.custom_mode), "HB offboard");
-  check(mavlink2::px4_is_hold((4u << 16) | (3u << 24)) && mavlink2::px4_is_recovery((4u << 16) | (5u << 24)) && mavlink2::px4_is_recovery((4u << 16) | (6u << 24)), "PX4 modes");
+  check(mavlink2::parse_frame(hbp.data(), hbp.size(), pm) == hbp.size() && pm.valid && mavlink2::px4_is_offboard(pm.custom_mode) && !mavlink2::px4_is_armed(pm.base_mode) && !mavlink2::px4_is_recovery(pm.custom_mode), "HB offboard");
+  check(mavlink2::px4_is_armed(0x81u) && mavlink2::px4_is_hold((4u << 16) | (3u << 24)) && mavlink2::px4_is_recovery((4u << 16) | (5u << 24)) && mavlink2::px4_is_recovery((4u << 16) | (6u << 24)), "PX4 modes");
+  uint8_t es[2] = {0, 1}; const auto esp = mavlink2::encode_frame(mavlink2::kMsgExtSys, mavlink2::kCrcExtSys, 0, 1, 1, es, sizeof(es));
+  check(mavlink2::parse_frame(esp.data(), esp.size(), pm) == esp.size() && pm.valid && pm.msgid == mavlink2::kMsgExtSys && pm.landed_state == 1u, "EXTENDED_SYS_STATE");
   mavlink2::put_le<uint32_t>(lp, 1234); mavlink2::put_le<float>(lp + 4, 1.0f); mavlink2::put_le<float>(lp + 8, 2.0f); mavlink2::put_le<float>(lp + 12, -3.0f);
   mavlink2::put_le<float>(lp + 16, 0.5f); mavlink2::put_le<float>(lp + 20, -0.5f); mavlink2::put_le<float>(lp + 24, -0.25f);
   const auto lpp = mavlink2::encode_frame(mavlink2::kMsgLocPos, mavlink2::kCrcLocPos, 0, 1, 1, lp, sizeof(lp));
-  check(mavlink2::parse_frame(lpp.data(), lpp.size(), pm) == lpp.size() && pm.valid && pm.time_boot_ms == 1234 && near(pm.pos_flu[1], -2.0) && near(pm.pos_flu[2], 3.0), "NED->FLU");
+  check(mavlink2::parse_frame(lpp.data(), lpp.size(), pm, {0.5, -1.0, 0.25}) == lpp.size() && pm.valid && pm.time_boot_ms == 1234 && near(pm.pos_flu[0], 1.5) && near(pm.pos_flu[1], -3.0) && near(pm.pos_flu[2], 3.25), "NED->FLU + origin");
   mavlink2::put_le<uint32_t>(aq, 5678); mavlink2::put_le<float>(aq + 4, 1.0f); mavlink2::put_le<float>(aq + 20, 0.1f); mavlink2::put_le<float>(aq + 24, 0.2f); mavlink2::put_le<float>(aq + 28, -0.3f);
   const auto aqp = mavlink2::encode_frame(mavlink2::kMsgAttQ, mavlink2::kCrcAttQ, 0, 1, 1, aq, sizeof(aq));
   check(mavlink2::parse_frame(aqp.data(), aqp.size(), pm) == aqp.size() && pm.valid && pm.time_boot_ms == 5678 && near(pm.quat_flu_frd[0], 1.0) && near(pm.ang_vel_flu[1], -0.2) && near(pm.ang_vel_flu[2], 0.3), "ATTQ->FLU");

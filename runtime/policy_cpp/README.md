@@ -5,12 +5,12 @@ It targets `amd64` containers beside PX4 Software In The Loop (SITL) and `arm64`
 
 ## Safety envelope
 
-One unified `PositionGuard` arms once PX4 hovers in Hold inside the fence and latches faults from pre-stream onward.
+One unified `PositionGuard` arms once an armed airborne vehicle hovers in Hold inside the fence and stays latched until disarm.
 Pre-streamed `SET_ATTITUDE_TARGET` frames carry slew continuity into Offboard while resetting 16-D prior actions on entry:
 
-- 3D box fence in world Forward Left Up (FLU) meters and vector stopping-path veto using `v^2 / (2 * a_max)`.
-- Tilt, speed, action-clip, scaling, and slew limits via `--min-xyz`, `--max-xyz`, `--max-tilt`, `--max-speed`, `--max-brake`, `--omega-max`, `--thrust-to-weight`, `--hover-thrust`, `--action-clip`, `--max-rate-slew`, and `--max-thrust-slew`.
-- Single-stream position and attitude checks, non-finite and zero-norm quaternion rejection, kernel receive timestamps, cross-stream skew, and 50 ms watchdog checks cover inference latency. Fallback issues MAVLink `COMMAND_LONG` Hold while preserving Return To Launch (RTL), Land, and expired-heartbeat recovery.
+- 3D box fence in world Forward Left Up (FLU) meters using `--origin-xyz` from the local origin, plus vector stopping-path veto using `v^2 / (2 * a_max)`.
+- Tilt, speed, action-clip, scaling, and slew limits via `--min-xyz`, `--max-xyz`, `--origin-xyz`, `--max-tilt`, `--max-speed`, `--max-brake`, `--omega-max`, `--thrust-to-weight`, `--hover-thrust`, `--action-clip`, `--max-rate-slew`, and `--max-thrust-slew`.
+- Single-stream position and attitude checks, non-finite and zero-norm quaternion rejection, required `SO_TIMESTAMP` receive timestamps, cross-stream skew, and 50 ms watchdog checks cover startup and inference latency. Fallback issues MAVLink `COMMAND_LONG` Hold while preserving Return To Launch (RTL), Land, and expired-heartbeat recovery.
 
 ## Build and test
 
