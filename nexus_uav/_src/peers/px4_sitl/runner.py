@@ -521,6 +521,28 @@ class Px4Sitl(ContainerPeer):
         self._native_build_dir: Path | None = None
         self._native_work_dir: Path | None = None
 
+    @property
+    def ptrace(self) -> bool | None:
+        """Whether the container launches with ptrace enabled for gdb debugging."""
+        return self._ptrace
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive PX4 launch settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "airframe": self.airframe,
+            "params": dict(self.params),
+            "clean": self.clean,
+            "backend": self.backend,
+            "has_battery": self.has_battery,
+        }
+        if self._ptrace is not None:
+            out["ptrace"] = self._ptrace
+        if self.serial_slots:
+            out["serial_slots"] = {
+                str(slot): {"name": b.name, "forward": bool(b.forward)} for slot, b in self.serial_slots.items()
+            }
+        return out
+
     def reserved_ports(self) -> dict[str, dict[str, object]]:
         """Return the internal HIL Transmission Control Protocol (TCP) port reserved for this instance."""
         return {"hil": {"protocol": "tcp", "host": "127.0.0.1", "port": HIL_PORT + self.instance}}

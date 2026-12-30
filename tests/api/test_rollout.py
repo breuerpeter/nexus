@@ -922,86 +922,24 @@ def test_rollout_open_loop_replaces_battery_before_wiring_esc_bus_voltage(tmp_pa
     assert float(high_v.position[0, -1, 2]) > float(low_v.position[0, -1, 2]) + 0.15
 
 
-def test_rollout_open_loop_peers_lifecycle_binding_link_delivery_and_error_cleanup(tmp_path, monkeypatch) -> None:
-    """``rollout_open_loop(peers=[...])`` binds peers via ``bind_run``, delivers links, and stops peers on normal and error exits."""
+def test_rollout_open_loop_rejects_components_requiring_peers(tmp_path) -> None:
+    """``rollout_open_loop`` starts no peers and rejects components declaring ``requires`` with a pointer to ``Sim``."""
     from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.peers import Peer
 
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    usd = _quad_usd(tmp_path, "peer_rollout.usda")
+    usd = _quad_usd(tmp_path, "peer_req_rollout.usda")
     init = _state([[0, 0, 10]])
-    cmds = np.full((6, 4), 0.5, dtype=np.float32)
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
 
-    class _RolloutPeer(Peer):
-        name = "telemetry_peer"
-        clock = "on_request"
-        uses_instance = False
-
-        def __init__(self) -> None:
-            self.events: list[str] = []
-            self.bound_instances: list[int] = []
-            self.received_ticks: list[int] = []
-            self._alive = False
-
-        def bind_run(self, ctx):
-            self.bound_instances.append(ctx.run_instance)
-            self.events.append("bind_run")
-            return self
-
-        def start(self) -> None:
-            self._alive = True
-            self.events.append("start")
-
-        def stop(self) -> None:
-            self._alive = False
-            self.events.append("stop")
-
-        def alive(self) -> bool:
-            return self._alive
-
-    class _ConsumingSensor(Component):
+    class _PeerBackedSensor(Component):
         role = "sensor"
-        name = "peer_probe"
-        requires = ("telemetry_peer",)
-
-        def __init__(self, *, fail_on_step: int | None = None) -> None:
-            self._peer: _RolloutPeer | None = None
-            self._fail_on_step = fail_on_step
-            self._count = 0
-
-        def connect(self, links) -> None:
-            self._peer = links["telemetry_peer"]
-
-        def _sense(self, _tick) -> None:
-            assert self._peer is not None and self._peer.alive()
-            self._count += 1
-            self._peer.received_ticks.append(self._count)
-            if self._fail_on_step is not None and self._count >= self._fail_on_step:
-                raise RuntimeError("injected rollout failure")
+        name = "rtx_cam"
+        requires = ("ovrtx",)
 
         def stages(self) -> list[Stage]:
-            return [Stage("sense", "host", self._sense)]
+            return [Stage("sense", "host", lambda _tick: None)]
 
-    # 1) Normal rollout binds, starts before stepping, delivers link to component, and stops cleanly.
-    peer_ok = _RolloutPeer()
-    res = _roll(usd, init, cmds, components=[_ConsumingSensor()], peers=[peer_ok])
-    assert res.position.shape == (1, 7, 3)
-    assert peer_ok.events == ["bind_run", "start", "stop"]
-    assert peer_ok.bound_instances == [0]
-    assert len(peer_ok.received_ticks) == 6
-    assert peer_ok.alive() is False
-
-    # 2) Mid-rollout exception still runs stop() in finally.
-    peer_err = _RolloutPeer()
-    with pytest.raises(RuntimeError, match="injected rollout failure"):
-        _roll(usd, init, cmds, components=[_ConsumingSensor(fail_on_step=2)], peers=[peer_err])
-    assert peer_err.events == ["bind_run", "start", "stop"]
-    assert peer_err.alive() is False
-
-    # 3) Missing required external peer fails fast without quiet startup.
-    with pytest.raises(ValueError, match="requires the peer 'telemetry_peer'"):
-        _roll(usd, init, cmds, components=[_ConsumingSensor()])
+    with pytest.raises(ValueError, match=r"starts no peers.*'ovrtx'.*Sim"):
+        _roll(usd, init, cmds, components=[_PeerBackedSensor()])
 
 
 def test_rollout_open_loop_replaces_propeller_on_both_battery_and_bus_voltage_paths(tmp_path) -> None:
@@ -1050,71 +988,6 @@ def test_rollout_open_loop_replaces_propeller_on_both_battery_and_bus_voltage_pa
     assert repl_bv_comp.bound_prim == f"{quad.ROOT}/rotor_0"
     assert float(cut_bv.position[0, -1, 2]) < float(base_bv.position[0, -1, 2]) - 0.1
     assert float(np.linalg.norm(cut_bv.angular_velocity[0, -1, :2])) > 0.5
-
-
-def test_rollout_open_loop_wires_named_peer_sensor_inputs_via_engine_connections(tmp_path, monkeypatch) -> None:
-    """Named peer sensor inputs in ``rollout_open_loop`` connect only the requested sensor when two share a signal."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-    from nexus_uav._src.peers import Peer
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    usd = _quad_usd(tmp_path, "peer_inputs.usda")
-    init = _state([[0, 0, 10]])
-    cmds = np.full((5, 4), 0.5, dtype=np.float32)
-
-    class _NamedSensor(Component):
-        role = "sensor"
-
-        def __init__(self, sensor_name: str, value: float) -> None:
-            self.name = sensor_name
-            self._value = value
-            self._sig = Signal("sample", dict)
-
-        def _sense(self, _tick) -> None:
-            self._sig.write({"v": self._value})
-
-        def stages(self) -> list[Stage]:
-            return [Stage("sense", "host", self._sense, writes=(self._sig,))]
-
-    class _LeftOnlyPeer(Peer):
-        name = "left_sink"
-        clock = "on_request"
-        uses_instance = False
-
-        def __init__(self) -> None:
-            self.received: list[tuple[str, str, float]] = []
-
-        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
-            return {"sample": ("left_sensor",)}
-
-        def bind_run(self, ctx):
-            del ctx
-            return self
-
-        def take(self, signal: str, writer: str, value: dict[str, float]) -> None:
-            self.received.append((signal, writer, float(value["v"])))
-
-        def start(self) -> None:
-            pass
-
-        def stop(self) -> None:
-            pass
-
-        def alive(self) -> bool:
-            return True
-
-    peer = _LeftOnlyPeer()
-    _roll(
-        usd,
-        init,
-        cmds,
-        components=[_NamedSensor("left_sensor", 11.0), _NamedSensor("right_sensor", 99.0)],
-        peers=[peer],
-    )
-    assert len(peer.received) >= 5
-    assert all(sig == "sample" and writer == "left_sensor" and val == 11.0 for sig, writer, val in peer.received)
 
 
 def test_rollout_open_loop_calls_component_close_and_populates_seed_and_inputs(tmp_path) -> None:
@@ -1189,3 +1062,61 @@ def test_rollout_open_loop_calls_component_close_and_populates_seed_and_inputs(t
     with pytest.raises(RuntimeError, match="injected close test error"):
         _roll(usd, init, cmds, components=[_SeedProbe("ok_probe"), _SeedProbe("boom_probe", fail_on_step=2)])
     assert set(closed) == {"ok_probe", "boom_probe"}
+
+
+def test_rollout_open_loop_raises_when_host_stage_returns_false(tmp_path) -> None:
+    """A host stage returning ``False`` causes ``rollout_open_loop`` to raise ``RuntimeError`` instead of truncating."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "uncommitted.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.5, dtype=np.float32)
+
+    class _DroppingSensor(Component):
+        role = "sensor"
+        name = "dropper"
+
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def _sense(self, _tick):
+            self._calls += 1
+            return False if self._calls == 3 else None
+
+        def stages(self) -> list[Stage]:
+            return [Stage("drop_sense", "host", self._sense)]
+
+    with pytest.raises(RuntimeError, match=r"did not commit.*dropper"):
+        _roll(usd, init, cmds, components=[_DroppingSensor()])
+
+
+def test_rollout_open_loop_adds_python_battery_to_battery_free_vehicle(tmp_path) -> None:
+    """Adding a Python component writing ``(N,)`` ``bus_voltage`` to a battery-free vehicle drives modular ESCs cleanly."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd_no_bat = _quad_usd(tmp_path, "no_bat_add_py.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((60, 4), 0.7, dtype=np.float32)
+
+    class _FixedBusVoltage(Component):
+        role = "command"
+        name = "py_battery"
+
+        def __init__(self, volts: float) -> None:
+            self._volts = float(volts)
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    low_v = _roll(usd_no_bat, init, cmds, components=[_FixedBusVoltage(12.0)])
+    high_v = _roll(usd_no_bat, init, cmds, components=[_FixedBusVoltage(30.0)])
+    assert float(high_v.rotor_speeds[0, -1].mean()) > float(low_v.rotor_speeds[0, -1].mean()) + 150.0
+    assert float(high_v.position[0, -1, 2]) > float(low_v.position[0, -1, 2]) + 0.15

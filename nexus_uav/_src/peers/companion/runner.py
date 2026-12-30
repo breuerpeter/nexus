@@ -505,6 +505,42 @@ class Companion:
         self.dir = Path(log_dir) / NAME
         self.log_path = self.dir / "console.log"
 
+    @property
+    def codec(self) -> str | None:
+        """Preferred or resolved H.264 encoder codec."""
+        return self._resolved_codec or self._preferred_codec
+
+    @property
+    def advertise_host(self) -> str:
+        """Resolved host address advertised in camera stream URIs."""
+        return self._advertise_host
+
+    @property
+    def overlay_clock(self) -> bool:
+        """Whether the sim-time clock overlay runs on encoded video frames."""
+        return self._overlay_clock
+
+    @property
+    def max_captures(self) -> int:
+        """Limit on still captures kept in the companion run directory."""
+        return self._max_captures
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive companion settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "cameras": list(self.cameras),
+            "advertise_host": self.advertise_host,
+            "overlay_clock": self.overlay_clock,
+            "max_captures": self.max_captures,
+        }
+        if self.autopilot is not None:
+            out["autopilot"] = self.autopilot
+        if self.label is not None:
+            out["label"] = self.label
+        if self.codec is not None:
+            out["codec"] = self.codec
+        return out
+
     @staticmethod
     def instance_free(instance: int) -> bool:
         """Return whether the GCS, RTSP, and HTTP ports for ``instance`` are free."""

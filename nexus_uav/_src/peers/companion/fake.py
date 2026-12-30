@@ -172,6 +172,19 @@ class CompanionFake:
         reason = "this run flies CompanionFake, which starts no MAVLink router, RTSP server, or HTTP server"
         return PortMap(missing={"gcs": reason, "rtsp": reason, "http": reason})
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive fake companion settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "cameras": list(self.cameras),
+            "overlay_clock": self._overlay_clock,
+            "heartbeat": self._heartbeat,
+        }
+        if self.autopilot is not None:
+            out["autopilot"] = self.autopilot
+        if self.label is not None:
+            out["label"] = self.label
+        return out
+
     def start(self) -> None:
         """Mark the fake running and optionally start the serial MAVLink heartbeat responder. Idempotent."""
         if self._up:

@@ -124,7 +124,10 @@ class Peer(Protocol):
     presets can't supply for this peer, such as host-isolation or debugging controls. Optional
     ``allowed_attrs`` lists the configuration keyword names accepted by :meth:`from_usd`, letting the
     builder and :func:`check_peer_attrs` reject misspelled or unsupported preset keywords before
-    startup. :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields
+    startup. :meth:`receipt_config` returns explicit non-sensitive configuration fields for
+    ``TestedConfig`` receipts when a caller passes a peer instance directly to ``Sim(peers=[...])`` (returning
+    ``{}`` by default; omit secrets and environment values such as ``env``). :class:`~nexus_uav.ContainerPeer`
+    implements :meth:`from_usd` by forwarding those fields
     as keyword arguments to ``__init__``.
 
     A peer's schema can declare a serial line, a relationship ``nexus:serial:<line>`` whose target is the prim of
@@ -155,6 +158,10 @@ class Peer(Protocol):
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def alive(self) -> bool: ...
+
+    def receipt_config(self) -> Mapping[str, Any]:
+        """Return explicit non-sensitive configuration fields for ``TestedConfig`` receipts."""
+        return {}
 
 
 def peer_allowed_attrs(cls: type) -> frozenset[str] | None:

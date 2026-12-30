@@ -445,20 +445,28 @@ def render_generated_schema(
     return "\n".join(lines) + "\n"
 
 
-def _load_module_from_source(source: str | pathlib.Path | ModuleType) -> tuple[ModuleType, pathlib.Path | None]:
+def _load_module_from_source(
+    source: str | pathlib.Path | ModuleType,
+) -> tuple[ModuleType, pathlib.Path | None, str | None]:
     if isinstance(source, ModuleType):
         mod_file = getattr(source, "__file__", None)
-        return source, pathlib.Path(mod_file).resolve().parent if mod_file else None
+        return source, pathlib.Path(mod_file).resolve().parent if mod_file else None, None
     text = str(source)
     candidate = pathlib.Path(text)
     if candidate.is_file() and candidate.suffix == ".py":
         resolved = candidate.resolve()
-        spec = importlib.util.spec_from_file_location(f"_nexus_schema_src_{resolved.stem}", resolved)
+        mod_name = f"_nexus_schema_src_{resolved.stem}_{abs(hash(str(resolved)))}"
+        spec = importlib.util.spec_from_file_location(mod_name, resolved)
         if spec is None or spec.loader is None:
             raise ValueError(f"cannot load Python schema module from {resolved}")
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod, resolved.parent
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(mod_name, None)
+            raise
+        return mod, resolved.parent, mod_name
     mod_name, _, attr = text.partition(":")
     mod = importlib.import_module(mod_name)
     mod_file = getattr(mod, "__file__", None)
@@ -466,11 +474,11 @@ def _load_module_from_source(source: str | pathlib.Path | ModuleType) -> tuple[M
     if attr:
         val = getattr(mod, attr)
         if isinstance(val, ModuleType):
-            return val, mod_dir
+            return val, mod_dir, None
         wrapper = ModuleType(f"{mod_name}.{attr}")
         wrapper.SCHEMAS = val  # type: ignore[attr-defined]
-        return wrapper, mod_dir
-    return mod, mod_dir
+        return wrapper, mod_dir, None
+    return mod, mod_dir, None
 
 
 def discover_schemas(
@@ -483,32 +491,36 @@ def discover_schemas(
     """
     if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
         return _to_specs(source), {}
-    mod, mod_dir = _load_module_from_source(source)  # type: ignore[arg-type]
-    meta: dict[str, Any] = {}
-    if mod_dir is not None:
-        meta["module_dir"] = mod_dir
-    for key, attr in (
-        ("plugin_name", "PLUGIN_NAME"),
-        ("layer_doc", "LAYER_DOC"),
-        ("retired_schemas", "RETIRED_SCHEMAS"),
-    ):
-        if hasattr(mod, attr):
-            meta[key] = getattr(mod, attr)
+    mod, mod_dir, temp_mod_name = _load_module_from_source(source)  # type: ignore[arg-type]
+    try:
+        meta: dict[str, Any] = {}
+        if mod_dir is not None:
+            meta["module_dir"] = mod_dir
+        for key, attr in (
+            ("plugin_name", "PLUGIN_NAME"),
+            ("layer_doc", "LAYER_DOC"),
+            ("retired_schemas", "RETIRED_SCHEMAS"),
+        ):
+            if hasattr(mod, attr):
+                meta[key] = getattr(mod, attr)
 
-    if hasattr(mod, "SCHEMAS"):
-        raw = list(mod.SCHEMAS)
-    else:
-        raw = [
-            obj
-            for obj in vars(mod).values()
-            if isinstance(obj, type)
-            and issubclass(obj, Schema)
-            and obj is not Schema
-            and obj.__module__ == mod.__name__
-        ]
-    if not raw:
-        raise ValueError(f"no Schema subclasses found in {source!r}")
-    return _to_specs(raw), meta
+        if hasattr(mod, "SCHEMAS"):
+            raw = list(mod.SCHEMAS)
+        else:
+            raw = [
+                obj
+                for obj in vars(mod).values()
+                if isinstance(obj, type)
+                and issubclass(obj, Schema)
+                and obj is not Schema
+                and obj.__module__ == mod.__name__
+            ]
+        if not raw:
+            raise ValueError(f"no Schema subclasses found in {source!r}")
+        return _to_specs(raw), meta
+    finally:
+        if temp_mod_name is not None:
+            sys.modules.pop(temp_mod_name, None)
 
 
 def validate_schema_dir(

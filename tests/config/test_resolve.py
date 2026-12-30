@@ -846,17 +846,21 @@ def test_editing_sibling_usd_dependency_changes_recorded_receipt_digest(tmp_path
     assert second.tested_config.to_json() != first.tested_config.to_json()
 
 
-def test_historical_receipt_with_legacy_package_catalog_kind_deserializes_as_plugin():
-    """Historical ``TestedConfig`` JSON receipts using ``kind: 'package'`` still deserialize cleanly."""
+def test_catalog_source_rejects_legacy_package_kind():
+    """``CatalogSource`` rejects legacy ``kind: 'package'`` without compatibility coercion."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import CatalogSource
+
+    with pytest.raises(ValidationError):
+        CatalogSource.model_validate({"kind": "package", "name": "acme"})
+
     reg = _reg({"url": "https://x/astro.usdz", "sha256": "deadbeef"})
     rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
     raw = json.loads(rl.tested_config.to_json())
     raw["catalogs"] = [{"kind": "package", "name": "legacy-drones", "path": "/tmp/nexus.catalog.yaml"}]
-
-    restored = TestedConfig.model_validate_json(json.dumps(raw))
-    assert restored.catalogs[0].kind == "plugin"
-    assert restored.catalogs[0].name == "legacy-drones"
-    assert json.loads(restored.to_json())["catalogs"][0]["kind"] == "plugin"
+    with pytest.raises(ValidationError):
+        TestedConfig.model_validate_json(json.dumps(raw))
 
 
 def test_sim_from_args_preserves_set_defaults_and_post_parse_mutations_over_preset(tmp_path, monkeypatch):

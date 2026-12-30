@@ -170,6 +170,24 @@ class SerialBridge:
         self._thread: threading.Thread | None = None
         self._error: str | None = None
 
+    @property
+    def line(self) -> str:
+        """Resolved serial line name bridged to the TCP listener."""
+        return self.line_name
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive serial bridge settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "port": self.base_port,
+            "port_name": self.port_name,
+            "line": self.line_name,
+        }
+        if self.target is not None:
+            out["target"] = self.target
+        if self.label is not None:
+            out["label"] = self.label
+        return out
+
     def ports(self) -> dict[str, dict[str, Any]]:
         """Return the bridge's served TCP port under :attr:`port_name`, faultable by default."""
         return {self.port_name: {"protocol": "tcp", "host": HOST, "port": self.port}}

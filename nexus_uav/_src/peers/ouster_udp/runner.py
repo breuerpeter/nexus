@@ -949,6 +949,24 @@ class OusterUdpPeer:
         """Thread-safe configuration and metadata state backing the HTTP and TCP servers."""
         return self._state
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive Ouster UDP streaming settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "udp_dest": self.udp_dest,
+            "lidar_port": self.base_lidar_port,
+            "imu_port": self.base_imu_port,
+            "http_port": self.base_http_port,
+            "tcp_port": self.base_tcp_port,
+            "prod_line": self.prod_line,
+            "prod_sn": self.prod_sn,
+            "bind_host": self.bind_host,
+        }
+        if self.lidar is not None:
+            out["lidar"] = self.lidar
+        if self.imu is not None:
+            out["imu"] = self.imu
+        return out
+
     def ports(self) -> PortMap:
         """Return published endpoints for HTTP metadata, lidar UDP, wired IMU UDP, and optional TCP."""
         dest, lidar_p, imu_p = self._state.transport()

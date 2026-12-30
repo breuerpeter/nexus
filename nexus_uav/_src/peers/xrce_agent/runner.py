@@ -131,6 +131,10 @@ class XrceAgent(ContainerPeer):
         host = "::" if self.transport == "udp6" else "0.0.0.0"
         return {"xrce": {"protocol": "udp", "host": host, "port": AGENT_PORT + self.instance}}
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive Micro XRCE-DDS agent settings for ``TestedConfig`` receipts."""
+        return {"transport": self.transport}
+
     def run_options(self) -> dict:
         """The agent on its instance's port, on host networking."""
         return {

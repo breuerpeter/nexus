@@ -142,6 +142,10 @@ class Component:
         default.
         """
 
+    def receipt_config(self) -> Mapping[str, Any]:
+        """Return explicit non-sensitive configuration fields for ``TestedConfig`` receipts."""
+        return {}
+
     def stages(self) -> list[Stage]:
         """The component's per-tick work, in ring order: one or more stages, each declaring what it reads and
         writes. A device stage joins the captured graph; a host stage runs between replays. None by default,

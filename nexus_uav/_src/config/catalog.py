@@ -984,13 +984,6 @@ class CatalogSource(_Base):
     _module_dir: pathlib.Path | None = PrivateAttr(default=None)
     _loaded_pins: dict[str, tuple[dict[str, Any], str]] | None = PrivateAttr(default=None)
 
-    @field_validator("kind", mode="before")
-    @classmethod
-    def _coerce_legacy_kind(cls, value: Any) -> Any:
-        if value == "package":
-            return "plugin"
-        return value
-
     def with_runtime(
         self,
         *,

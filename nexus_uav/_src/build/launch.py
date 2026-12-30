@@ -33,6 +33,7 @@ from nexus_uav._src.config import (
     Runtime,
     resolve,
 )
+from nexus_uav._src.config.receipt import is_sensitive_key, sanitize_receipt_value
 from nexus_uav._src.core import BuildContext, Clock, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_components
 from nexus_uav._src.core.errors import MissingExtraError, PluginImportError, RunError
@@ -69,49 +70,6 @@ from .components import SCOPE_ROLES, scope_specs
 logger = logging.getLogger("nexus")
 _PRESET_FORBIDDEN_PEER_KWARGS = frozenset({"serial", "clean"})
 _SERIAL_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-# Explicit allow-list of non-sensitive configuration attributes recorded in TestedConfig receipts
-# for Python-constructed peers (credentials and environment variables such as AppContainerPeer.env
-# are intentionally excluded).
-_PEER_RECEIPT_ATTRS_BY_NAME: dict[str, frozenset[str]] = {
-    "px4_sitl": frozenset({"airframe", "params", "serial_slots", "clean", "backend", "ptrace", "port", "heartbeat"}),
-    "xrce_agent": frozenset({"port", "transport"}),
-    "serial_bridge": frozenset({"port", "port_name", "target", "line", "label"}),
-    "companion": frozenset({"autopilot", "cameras", "codec", "advertise_host", "overlay_clock", "max_captures"}),
-    "ouster_udp": frozenset(
-        {
-            "udp_dest",
-            "lidar_port",
-            "imu_port",
-            "http_port",
-            "tcp_port",
-            "prod_line",
-            "prod_sn",
-            "lidar",
-            "imu",
-            "bind_host",
-        }
-    ),
-    "app_container": frozenset({"image", "command", "platform", "network", "mount_run_dir"}),
-    "ovrtx": frozenset({"points"}),
-}
-_RECEIPT_SENSITIVE_KEYS: frozenset[str] = frozenset(
-    {"env", "token", "secret", "auth", "password", "passwd", "api_key", "apikey", "credential", "credentials"}
-)
-_RECEIPT_SENSITIVE_SUBSTRINGS: tuple[str, ...] = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "credential",
-)
-
-
-def _is_sensitive_receipt_key(key: str) -> bool:
-    """Return whether a configuration key can carry credentials or environment secrets."""
-    lower = key.lower()
-    return lower in _RECEIPT_SENSITIVE_KEYS or any(part in lower for part in _RECEIPT_SENSITIVE_SUBSTRINGS)
 
 
 def _constructor_pin(inst: Any) -> Any:
@@ -355,6 +313,28 @@ def _resolve_peer_sensor_inputs(
     return resolved
 
 
+def _resolve_peer_input_names(
+    peer_connections: Mapping[str, Mapping[str, Sequence[str]]],
+    by_prim: Mapping[str, Sequence[Any]],
+) -> dict[str, dict[str, tuple[str, ...]]]:
+    """Resolve exact writer instance names matching ``signals._owner`` for each wired peer input."""
+    out: dict[str, dict[str, tuple[str, ...]]] = {}
+    for peer_prim, sig_map in peer_connections.items():
+        resolved_sigs: dict[str, tuple[str, ...]] = {}
+        for signal, targets in sig_map.items():
+            names: list[str] = []
+            for target in targets:
+                writer = next((c for c in by_prim.get(target, ()) if _output(c, signal) is not None), None)
+                if writer is not None:
+                    names.append(str(getattr(writer, "name", None) or type(writer).__name__))
+                else:
+                    names.append(target.rsplit("/", 1)[-1].lower())
+            resolved_sigs[signal] = tuple(names)
+        if resolved_sigs:
+            out[peer_prim] = resolved_sigs
+    return out
+
+
 def _resolve_component_inputs(by_prim: Mapping[str, list[Any]]) -> dict[str, dict[str, list[str]]]:
     """Resolve Python-configured ``component_inputs()`` mappings against built components in ``by_prim``."""
     resolved: dict[str, dict[str, list[str]]] = {}
@@ -486,7 +466,11 @@ def _apply_extra_components(
         effective_prim = (
             planned_prim
             or replaced_prim
-            or (explicit_prim if isinstance(explicit_prim, str) and explicit_prim else f"/Python/{role}/{key_name}")
+            or (
+                explicit_prim
+                if isinstance(explicit_prim, str) and explicit_prim
+                else f"/Python/{role}/{comp.name or key_name}"
+            )
         )
         ctx_prim = (
             planned_prim
@@ -1057,6 +1041,7 @@ def build_from_launch(
                 all_connections.setdefault(prim, {}).update(sigs)
 
             # 3. Construct / bind all active and required peers with full stage + model + serial + sensor inputs.
+            peer_input_names = _resolve_peer_input_names(peer_connections, by_prim)
             peers_by_key: dict[str, Any] = {}
             for spec in standalone_peers:
                 peer_ctx = role_ctx.for_prim(
@@ -1064,6 +1049,7 @@ def build_from_launch(
                     instance_name=spec.name,
                     seed=seedtree.seed_for(spec.prim),
                     inputs=peer_connections.get(spec.prim, {}),
+                    input_names=peer_input_names.get(spec.prim, {}),
                     serial=serial_ends.get(spec.prim, {}),
                     pin=peer_pins_by_cls[spec.cls],
                     preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
@@ -1084,6 +1070,7 @@ def build_from_launch(
                             instance_name=spec.name,
                             seed=seedtree.seed_for(spec.prim),
                             inputs=peer_connections.get(spec.prim, {}),
+                            input_names=peer_input_names.get(spec.prim, {}),
                             serial=serial_ends.get(spec.prim, {}),
                             pin=peer_pins_by_cls[spec.cls],
                             preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
@@ -1707,9 +1694,9 @@ def _apply_peer_overrides(
     """Re-check ``launch.peers`` overrides and drop turned-off peers before launch."""
     if not overrides:
         return configured, [], {}
+    del preset_only_overrides
     cleaned = LaunchConfig._check_peers(overrides)
     skipped = skipped_names or set()
-    preset_only = preset_only_overrides or set()
     configured_names = {spec.name for spec in configured} | skipped
     required_names = {cls.name for cls in required_peers.values()} | set(required_peers)
     known_registered = merged_peer_names() | configured_names | required_names
@@ -1718,17 +1705,16 @@ def _apply_peer_overrides(
     }
     disabled_names: list[str] = []
     for name, ref in sorted(cleaned.items()):
-        err_cls: type[ValueError] = CatalogValueError if name in preset_only else ValueError
         if name not in known_registered:
             known = ", ".join(sorted(known_registered)) if known_registered else "none"
-            raise err_cls(f"unknown peer {name!r} in peers; known peers are: {known}")
+            raise CatalogValueError(f"unknown peer {name!r} in peers; known peers are: {known}")
         if ref is None:
             if name in required_names:
-                raise err_cls(f"cannot disable required peer {name!r}; only configured peers can be disabled")
+                raise CatalogValueError(f"cannot disable required peer {name!r}; only configured peers can be disabled")
             if name in configured_names:
                 disabled_names.append(name)
         elif isinstance(ref, str) and name not in pinnable_names:
-            raise err_cls(f"peer {name!r} does not accept pin overrides")
+            raise CatalogValueError(f"peer {name!r} does not accept pin overrides")
     disabled_set = set(disabled_names)
     active = [spec for spec in configured if spec.name not in disabled_set]
     return active, disabled_names, cleaned
@@ -1769,7 +1755,9 @@ def _resolve_preset_controllers(
         resolved_entries.append((idx, ctrl, cls))
         class_counts[cls] = class_counts.get(cls, 0) + 1
 
-    for idx, ctrl, cls in resolved_entries:
+    used_prims = {spec.prim for spec in updated}
+    used_names = {spec.prim.rsplit("/", 1)[-1].lower() for spec in updated}
+    for _idx, ctrl, cls in resolved_entries:
         matching_indices = [
             i
             for i, spec in enumerate(updated)
@@ -1800,8 +1788,16 @@ def _resolve_preset_controllers(
                     key = (existing.prim, existing.schema)
                     preset_kwarg_keys[key] = preset_kwarg_keys.get(key, frozenset()) | frozenset(applied_keys)
             continue
-        prim_name = "Controller" if idx == 0 else f"Controller_{idx}"
-        prim = f"{root}/{prim_name}" if root else f"/{prim_name}"
+        suffix = 0
+        while True:
+            prim_name = "Controller" if suffix == 0 else f"Controller_{suffix}"
+            prim = f"{root}/{prim_name}" if root else f"/{prim_name}"
+            stage_taken = stage is not None and bool(stage.GetPrimAtPath(prim) and stage.GetPrimAtPath(prim).IsValid())
+            if prim not in used_prims and prim_name.lower() not in used_names and not stage_taken:
+                used_prims.add(prim)
+                used_names.add(prim_name.lower())
+                break
+            suffix += 1
         added.append(ComponentSpec(prim, ctrl.name, cls, dict(ctrl.kwargs), "controller"))
         if ctrl.kwargs:
             preset_kwarg_keys[(prim, ctrl.name)] = frozenset(ctrl.kwargs)
@@ -2414,14 +2410,14 @@ def _make_or_bind_peer(spec: PeerSpec, ctx: BuildContext, *, from_catalog: bool 
 
 
 def _declaration(spec: ComponentSpec | PeerSpec) -> dict:
-    """The receipt's record of one declaration: its prim, its schema/name, its class and its attributes' values."""
+    """The receipt's record of one declaration: its prim, its schema/name, its class, and sanitized values."""
     cls = spec.cls
     schema_or_name = spec.schema if isinstance(spec, ComponentSpec) else spec.name
     return {
         "prim": spec.prim,
         "schema": schema_or_name,
         "class": f"{cls.__module__}:{cls.__qualname__}",
-        "values": {name: _plain(value) for name, value in spec.kwargs.items()},
+        "values": sanitize_receipt_value(spec.kwargs),
     }
 
 
@@ -2452,7 +2448,7 @@ def _extra_component_declaration(prim: str, role: str, comp: Component) -> dict:
         if isinstance(raw, Mapping):
             for attr, val in sorted(raw.items()):
                 key = str(attr)
-                if key in values or _is_sensitive_receipt_key(key):
+                if key in values or is_sensitive_key(key):
                     continue
                 if _is_plain_receipt_value(val):
                     values[key] = _plain(val)
@@ -2465,56 +2461,24 @@ def _extra_component_declaration(prim: str, role: str, comp: Component) -> dict:
 
 
 def _peer_declaration(spec: PeerSpec, bound_peer: Any = None) -> dict:
-    """Build the receipt record for an active or required peer using only allow-listed non-sensitive fields."""
+    """Build the receipt record for an active or required peer from preset kwargs or ``receipt_config()``."""
     record = _declaration(spec)
-    values = {k: v for k, v in record["values"].items() if not _is_sensitive_receipt_key(k)}
-    if bound_peer is not None:
+    values = dict(record["values"])
+    if bound_peer is not None and spec.instance is not None:
         cfg_fn = getattr(bound_peer, "receipt_config", None)
         if callable(cfg_fn):
             raw = cfg_fn()
             if isinstance(raw, Mapping):
                 for attr, val in sorted(raw.items()):
                     key = str(attr)
-                    if key in values or _is_sensitive_receipt_key(key):
+                    if key in values or val is None or is_sensitive_key(key):
                         continue
                     if _is_plain_receipt_value(val):
                         values[key] = _plain(val)
-        if spec.instance is not None:
-            allow = set(_PEER_RECEIPT_ATTRS_BY_NAME.get(spec.name, frozenset()))
-            extra_allow = getattr(spec.cls, "receipt_attrs", None)
-            if isinstance(extra_allow, (tuple, list, set, frozenset)):
-                allow.update(str(k) for k in extra_allow)
-            for attr in sorted(allow):
-                if attr in values or _is_sensitive_receipt_key(attr) or not hasattr(bound_peer, attr):
-                    continue
-                val = getattr(bound_peer, attr)
-                if callable(val) or val is None:
-                    continue
-                if attr == "serial_slots" and isinstance(val, Mapping):
-                    if val:
-                        values[attr] = {
-                            str(slot): {
-                                "name": getattr(b, "name", str(b)),
-                                "forward": bool(getattr(b, "forward", True)),
-                            }
-                            for slot, b in val.items()
-                        }
-                    continue
-                if _is_plain_receipt_value(val):
-                    values[attr] = _plain(val)
     record["values"] = values
     return record
 
 
 def _plain(value):
-    """`value` as plain data the receipt holds: a number, a string, a bool, or a list/dict of them."""
-    if value is None or isinstance(value, bool | int | float | str):
-        return value
-    if isinstance(value, pathlib.Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(k): _plain(v) for k, v in value.items()}
-    try:
-        return [_plain(v) for v in value]
-    except TypeError:
-        return str(value)
+    """`value` as sanitized plain receipt data with sensitive keys omitted recursively at every depth."""
+    return sanitize_receipt_value(value)

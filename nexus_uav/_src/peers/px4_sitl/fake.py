@@ -134,6 +134,18 @@ class Px4Fake:
         """No offboard link: the fake answers the HIL link alone, so a lookup of the offboard link says why."""
         return PortMap(missing={"offboard": "this run flies the fake PX4, which answers only the HIL link"})
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive fake PX4 settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "params": dict(self.params),
+            "has_battery": self.has_battery,
+        }
+        if self.serial_slots:
+            out["serial_slots"] = {
+                str(slot): {"name": b.name, "forward": bool(b.forward)} for slot, b in self.serial_slots.items()
+            }
+        return out
+
     def reserved_ports(self) -> dict[str, dict[str, object]]:
         """Return the internal HIL Transmission Control Protocol (TCP) port reserved for this instance."""
         return {"hil": {"protocol": "tcp", "host": "127.0.0.1", "port": HIL_PORT + self.instance}}

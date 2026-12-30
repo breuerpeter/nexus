@@ -133,7 +133,15 @@ def _format_layer(entry: LayerSpec) -> str:
 
 
 def _format_kwargs(kwargs: dict) -> str:
-    return ", ".join(f"{k}={v!r}" for k, v in sorted(kwargs.items()))
+    from nexus_uav._src.config.receipt import is_sensitive_key, redact_sensitive_value
+
+    parts: list[str] = []
+    for k, v in sorted(kwargs.items()):
+        if is_sensitive_key(str(k)):
+            parts.append(f"{k}=<redacted>")
+        else:
+            parts.append(f"{k}={redact_sensitive_value(v)!r}")
+    return ", ".join(parts)
 
 
 def _format_preset_peer(name: str, val: object) -> str:

@@ -298,3 +298,39 @@ def test_validate_schema_dir_rejects_missing_declared_default_and_mismatched_usd
     )
     with pytest.raises(ValueError, match=r"registered type 'float' != expected 'double'"):
         validate_schema_dir(out_dir, schemas=[PrecisionGeoAPI])
+
+
+def test_generate_schema_files_resolves_postponed_type_aliases_from_file_and_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Loading a ``.py`` file with ``from __future__ import annotations`` and local aliases matches module import."""
+    import sys
+
+    src_dir = tmp_path / "alias_pkg"
+    src_dir.mkdir()
+    src_file = src_dir / "alias_schemas.py"
+    src_file.write_text(
+        "from __future__ import annotations\n"
+        "from nexus_uav.sdk import Attr, Schema\n\n"
+        "Vec3 = tuple[float, float, float]\n\n"
+        "class AliasSensorAPI(Schema):\n"
+        '    """Sensor using postponed module-local type aliases."""\n'
+        '    applies_to = ("Gprim",)\n'
+        '    axis: Vec3 = Attr((0.0, 0.0, 1.0), doc="Axis.", value_range="[-1, 1]", units="none")\n',
+        encoding="utf-8",
+    )
+    out_from_file = tmp_path / "out_file"
+    out_from_mod = tmp_path / "out_mod"
+    plug_file, usda_file = generate_schema_files(src_file, out_from_file, plugin_name="alias_plug", validate=True)
+
+    monkeypatch.syspath_prepend(str(src_dir))
+    try:
+        plug_mod, usda_mod = generate_schema_files(
+            "alias_schemas", out_from_mod, plugin_name="alias_plug", validate=True
+        )
+    finally:
+        sys.modules.pop("alias_schemas", None)
+
+    assert plug_file.read_bytes() == plug_mod.read_bytes()
+    assert usda_file.read_bytes() == usda_mod.read_bytes()
+    assert "float3 nexus:axis = (0, 0, 1)" in usda_file.read_text(encoding="utf-8")

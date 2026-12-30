@@ -784,3 +784,37 @@ def test_list_exits_cleanly_without_traceback_on_asset_error(tmp_path, monkeypat
     finally:
         with snapshot_mod._SEARCH_PATH_LOCK:
             snapshot_mod._RECORDED_DEFAULT_SEARCH_PATHS = saved_recorded
+
+
+def test_list_redacts_sensitive_preset_env_and_nested_credentials(tmp_path, monkeypatch, capsys):
+    """``nexus list`` redacts sensitive preset peer and controller fields recursively before printing."""
+    work = _empty_dir(tmp_path, monkeypatch)
+    (work / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  secret_preset:\n"
+        "    controllers:\n"
+        "      - name: custom_ctrl\n"
+        "        kwargs:\n"
+        "          gain: 2.0\n"
+        "          token: ctrl_tok_secret\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        '          image: "alpine:3.19"\n'
+        '          env: ["API_KEY=private_val"]\n'
+        "      custom_peer:\n"
+        "        kwargs:\n"
+        "          options:\n"
+        "            token: tok_secret\n"
+        "            mode: fast\n"
+    )
+    monkeypatch.setattr("sys.argv", ["nexus", "list"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "secret_preset" in out
+    assert "alpine:3.19" in out
+    assert "mode" in out and "fast" in out
+    assert "gain=2.0" in out
+    assert "<redacted>" in out
+    for secret in ("private_val", "API_KEY", "tok_secret", "ctrl_tok_secret"):
+        assert secret not in out

@@ -9,6 +9,7 @@ run's ``.rrd`` or ``.ulg``. The *where* is the runtime's call; this module owns 
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Mapping
 from importlib import metadata as _metadata
 from typing import Any, Literal
 
@@ -20,6 +21,80 @@ from .catalog import CatalogSource, PresetSpec
 from .models import AssetRef, LayerRef, Output, Runtime, _Base
 
 _RECEIPT_PACKAGES = ("mujoco-warp", "newton", "nexus-uav", "warp-lang")
+_SENSITIVE_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "env",
+        "token",
+        "secret",
+        "auth",
+        "authorization",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "credential",
+        "credentials",
+        "private_key",
+        "access_key",
+        "cookie",
+        "cookies",
+        "bearer",
+    }
+)
+_SENSITIVE_KEY_PARTS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "credential",
+    "private_key",
+    "access_key",
+    "cookie",
+    "bearer",
+    "authorization",
+)
+_SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = ("_key", "_auth")
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Return whether a configuration key can carry credentials, tokens, or environment secrets."""
+    lower = key.strip().lower().replace("-", "_")
+    return (
+        lower in _SENSITIVE_KEY_EXACT
+        or any(part in lower for part in _SENSITIVE_KEY_PARTS)
+        or lower.endswith(_SENSITIVE_KEY_SUFFIXES)
+        or lower.startswith("auth_")
+    )
+
+
+def sanitize_receipt_value(value: Any) -> Any:
+    """Convert ``value`` to plain receipt data while recursively omitting sensitive keys at every depth."""
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if isinstance(value, pathlib.Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): sanitize_receipt_value(v) for k, v in value.items() if not is_sensitive_key(str(k))}
+    try:
+        return [sanitize_receipt_value(v) for v in value]
+    except TypeError:
+        return str(value)
+
+
+def redact_sensitive_value(value: Any) -> Any:
+    """Return a copy of ``value`` with sensitive mapping entries replaced recursively by ``'<redacted>'``."""
+    if isinstance(value, Mapping):
+        return {
+            k: "<redacted>" if is_sensitive_key(str(k)) else redact_sensitive_value(v)
+            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+        }
+    if isinstance(value, tuple):
+        return tuple(redact_sensitive_value(v) for v in value)
+    if isinstance(value, list):
+        return [redact_sensitive_value(v) for v in value]
+    return value
 
 
 def installed_packages() -> dict[str, str]:

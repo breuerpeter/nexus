@@ -80,6 +80,19 @@ class SerialBridgeFake:
         """Return no live Transmission Control Protocol (TCP) listener."""
         return PortMap(missing={self.port_name: "this run flies SerialBridgeFake, which starts no TCP serial bridge"})
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive fake serial bridge settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "port": self.base_port,
+            "port_name": self.port_name,
+            "line": self.line_name,
+        }
+        if self.target is not None:
+            out["target"] = self.target
+        if self.label is not None:
+            out["label"] = self.label
+        return out
+
     def reserved_ports(self) -> dict[str, dict[str, Any]]:
         """Return the static TCP listener port reserved for pre-start conflict validation."""
         return {self.port_name: {"protocol": "tcp", "host": HOST, "port": self.port}}

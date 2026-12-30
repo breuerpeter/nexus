@@ -4578,12 +4578,14 @@ def test_receipt_excludes_credentials_and_env_while_distinguishing_safe_config(t
         name = "custom_auth_peer"
         clock = "on_request"
         uses_instance = False
-        receipt_attrs = ("endpoint",)
 
         def __init__(self, endpoint: str) -> None:
             self.endpoint = endpoint
             self.token = "peer-secret-token"
             self.secret = "peer-raw-secret"
+
+        def receipt_config(self) -> dict[str, str]:
+            return {"endpoint": self.endpoint}
 
         def start(self) -> None:
             pass
@@ -5001,3 +5003,301 @@ def test_python_components_receive_distinct_seedtree_seeds_and_spawn_recorded_in
     assert settings_a["spawn"] == {"pos": [0.0, 0.0, 1.0]}
     assert settings_b["spawn"] == {"pos": [0.0, 0.0, 10.0]}
     assert settings_a != settings_b
+
+
+def test_receipt_recursively_omits_nested_secrets_from_preset_peers_and_controllers(tmp_path, monkeypatch):
+    """Preset peers and controllers recursively strip sensitive keys from ``TestedConfig.declarations``."""
+    import json
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_nested_sec"
+    proj.mkdir()
+    veh = _pure_physical_vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  nested_sec:\n"
+        "    controllers:\n"
+        "      - name: sec_ctrl\n"
+        "        kwargs:\n"
+        "          gain: 2.0\n"
+        "          token: ctrl_private\n"
+        "    peers:\n"
+        "      sec_peer:\n"
+        "        kwargs:\n"
+        "          options:\n"
+        "            token: peer_private\n"
+        "            nested:\n"
+        "              api_key: deep_secret\n"
+        "            mode: fast\n"
+    )
+    monkeypatch.chdir(proj)
+
+    class _SecCtrl(sv.Controller):
+        def __init__(self, *, gain: float = 1.0, token: str = "") -> None:
+            super().__init__()
+            self.gain = gain
+            self._token = token
+
+    class _SecPeer(Peer):
+        name = "sec_peer"
+        clock = "on_request"
+        uses_instance = False
+        allowed_attrs = frozenset({"options"})
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx, attrs
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    reg = sv.components(sec_ctrl=_SecCtrl, sec_peer=_SecPeer)
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        preset="nested_sec",
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_nested_sec",
+    ) as sim:
+        assert sim._orch is not None
+        dump = json.dumps(sim._orch.settings)
+        decls = sim._orch.settings["declarations"]
+
+    for secret in ("ctrl_private", "peer_private", "deep_secret"):
+        assert secret not in dump
+    ctrl_decl = next(d for d in decls if d["schema"] == "sec_ctrl")
+    assert ctrl_decl["values"] == {"gain": 2.0}
+    peer_decl = next(d for d in decls if d["schema"] == "sec_peer")
+    assert peer_decl["values"] == {"options": {"nested": {}, "mode": "fast"}}
+
+
+def test_sim_preserves_mixed_case_python_sensor_writer_name_for_peer_inputs(tmp_path, monkeypatch):
+    """``Sim`` preserves exact mixed-case Python sensor names such as ``RearCam`` across ``ctx.input_names`` and ``take()``."""
+    from nexus_uav._src.core.signals import Signal
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    class _MixedCam(Component):
+        role = "sensor"
+
+        def __init__(self, label: str, cid: int) -> None:
+            self.name = label
+            self._cid = cid
+            self._sig = Signal("frame", dict)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("cam", "host", lambda _t: self._sig.write({"id": self._cid}), writes=(self._sig,))]
+
+    class _CompanionLikePeer(Peer):
+        name = "cam_peer"
+        clock = "on_request"
+        uses_instance = False
+
+        def __init__(self, cameras: tuple[str, ...]) -> None:
+            self.cameras = cameras
+            self.components: dict[str, int] = {}
+            self.delivered: list[tuple[str, int]] = []
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"frame": self.cameras}
+
+        def bind_run(self, ctx):
+            names = ctx.input_names.get("frame", ())
+            self.components = {name: 100 + i for i, name in enumerate(names)}
+            return self
+
+        def take(self, signal: str, writer: str, value: dict[str, int]) -> None:
+            del signal, value
+            assert writer in self.components, f"writer {writer!r} not in {self.components!r}"
+            self.delivered.append((writer, self.components[writer]))
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    peer = _CompanionLikePeer(cameras=("front", "RearCam"))
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), _MixedCam("front", 1), _MixedCam("RearCam", 2)],
+        peers=[peer],
+        run_dir=tmp_path / "r_mixed_cam",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+    assert peer.components == {"front": 100, "RearCam": 101}
+    assert {w for w, _ in peer.delivered} == {"front", "RearCam"}
+
+
+def test_preset_controller_avoids_colliding_with_existing_usd_controller_prim_and_name(tmp_path, monkeypatch):
+    """A synthetic preset controller reserves existing controller prim paths and names such as ``/quad/Controller``."""
+    from pxr import Usd, UsdGeom
+
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_ctrl_col"
+    proj.mkdir()
+    veh = quad_author.author(proj / "gimbal_quad.usda")
+    st = Usd.Stage.Open(str(veh))
+    # Author a USD Scope named Controller applying NexusGimbalControllerAPI so /quad/Controller already exists.
+    g_prim = UsdGeom.Scope.Define(st, f"{quad_author.ROOT}/Controller").GetPrim()
+    g_prim.ApplyAPI("NexusGimbalControllerAPI")
+    g_prim.GetAttribute("nexus:attitudeGain").Set(2.0)
+    g_prim.GetAttribute("nexus:rateLimit").Set(3.0)
+    st.GetRootLayer().Save()
+
+    (proj / "nexus.catalog.yaml").write_text("presets:\n  with_flight:\n    controllers: [flight_ctrl]\n")
+    monkeypatch.chdir(proj)
+
+    class _StubGimbal(Component):
+        role = "controller"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx, attrs
+            return cls()
+
+        def stages(self) -> list[Stage]:
+            return [Stage("gimbal_stub", "host", lambda _t: None)]
+
+    reg = sv.components(NexusGimbalControllerAPI=_StubGimbal, flight_ctrl=sv.Controller)
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        preset="with_flight",
+        device="cpu",
+        registry=reg,
+        run_dir=tmp_path / "r_ctrl_col",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert sim._orch is not None
+        ctrl_names = [c.name for c in sim._orch.engine.controllers]
+        assert len(ctrl_names) == 2 and len({str(n).lower() for n in ctrl_names}) == 2
+        decls = sim._orch.settings["declarations"]
+        flight_decl = next(d for d in decls if d["schema"] == "flight_ctrl")
+        assert flight_decl["prim"] == f"{quad_author.ROOT}/Controller_1"
+
+
+def test_real_app_container_peer_records_image_and_excludes_env_and_all_peers_implement_receipt_config(
+    tmp_path, monkeypatch
+):
+    """Real ``AppContainerPeer`` records ``image`` without ``env``, and built-in peers define ``receipt_config()``."""
+    import json
+
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+    from nexus_uav._src.peers.app_container.runner import AppContainerPeer
+    from nexus_uav._src.peers.companion.fake import CompanionFake
+    from nexus_uav._src.peers.companion.runner import Companion
+    from nexus_uav._src.peers.ouster_udp.runner import OusterUdpPeer
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.peers.serial_bridge.fake import SerialBridgeFake
+    from nexus_uav._src.peers.serial_bridge.runner import SerialBridge
+    from nexus_uav._src.peers.xrce_agent.runner import XrceAgent
+    from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+    from nexus_uav._src.vehicle.sensors.rtx.stage import RenderStage
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    # 1) Verify every built-in peer and fake implements receipt_config() with non-sensitive plain config.
+    expected_keys = {
+        Px4Sitl(airframe="iris"): {"airframe", "params", "clean", "backend", "has_battery"},
+        Px4Fake(): {"params", "has_battery"},
+        XrceAgent(): {"transport"},
+        SerialBridge(port=5890, target="px4_sitl"): {"port", "port_name", "line", "target"},
+        SerialBridgeFake(port=5890, target="px4_sitl"): {"port", "port_name", "line", "target"},
+        Companion(cameras=("FpvCam",)): {"cameras", "advertise_host", "overlay_clock", "max_captures", "autopilot"},
+        CompanionFake(cameras=("FpvCam",)): {"cameras", "overlay_clock", "heartbeat"},
+        OusterUdpPeer(): {
+            "udp_dest",
+            "lidar_port",
+            "imu_port",
+            "http_port",
+            "tcp_port",
+            "prod_line",
+            "prod_sn",
+            "bind_host",
+        },
+        AppContainerPeer(image="alpine:3.19", env=["SECRET=x"]): {
+            "image",
+            "command",
+            "platform",
+            "network",
+            "mount_run_dir",
+        },
+        AppContainerFake(image="alpine:3.19", env=["SECRET=x"]): {
+            "image",
+            "command",
+            "platform",
+            "network",
+            "mount_run_dir",
+        },
+        RenderStage(vehicle_file=veh): set(),
+        RenderStageFake(vehicle_file=veh, points=[[1.0, 2.0, 3.0]]): {"points"},
+    }
+    for peer_obj, want_keys in expected_keys.items():
+        cfg = peer_obj.receipt_config()
+        assert want_keys.issubset(cfg), f"{type(peer_obj).__name__}.receipt_config() missing {want_keys - set(cfg)}"
+        assert "env" not in cfg and "SECRET" not in json.dumps(cfg)
+
+    # 2) Two real AppContainerPeer instances differing by image produce distinct receipts with env excluded.
+    p_a = AppContainerPeer(image="alpine:3.19", env=["SECRET=x"])
+    p_b = AppContainerPeer(image="alpine:3.20", env=["SECRET=y"])
+    for p in (p_a, p_b):
+        monkeypatch.setattr(p, "start", lambda: None)
+        monkeypatch.setattr(p, "stop", lambda: None)
+        monkeypatch.setattr(p, "alive", lambda: True)
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers=[p_a],
+        run_dir=tmp_path / "r_real_app_a",
+    ) as sim_a:
+        assert sim_a._orch is not None
+        dump_a = json.dumps(sim_a._orch.settings)
+        decl_a = next(d for d in sim_a._orch.settings["declarations"] if d["schema"] == "app_container")
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers=[p_b],
+        run_dir=tmp_path / "r_real_app_b",
+    ) as sim_b:
+        assert sim_b._orch is not None
+        dump_b = json.dumps(sim_b._orch.settings)
+        decl_b = next(d for d in sim_b._orch.settings["declarations"] if d["schema"] == "app_container")
+
+    assert decl_a["values"]["image"] == "alpine:3.19"
+    assert decl_b["values"]["image"] == "alpine:3.20"
+    assert decl_a != decl_b
+    assert "env" not in decl_a["values"] and "env" not in decl_b["values"]
+    assert "SECRET" not in dump_a and "SECRET" not in dump_b

@@ -72,6 +72,16 @@ class AppContainerFake:
     def set_peer_ports(self, ports: Mapping[str, Mapping[str, Any]]) -> None:
         self._peer_ports = _freeze(ports)
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive container settings for ``TestedConfig`` receipts, omitting ``env``."""
+        return {
+            "image": self.image,
+            "command": list(self.command),
+            "platform": self.platform,
+            "network": self.network,
+            "mount_run_dir": self.mount_run_dir,
+        }
+
     def ports(self) -> dict[str, dict[str, Any]]:
         return {}
 

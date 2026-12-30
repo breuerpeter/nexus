@@ -1078,3 +1078,29 @@ def test_cli_missing_controller_exits_cleanly_without_traceback(tmp_path, monkey
     assert msg.startswith("nexus: "), msg
     assert "no controller is attached" in msg and "--preset sitl" in msg, msg
     assert exc.value.__cause__ is None
+
+
+def test_cli_unknown_no_peer_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """Passing an unknown peer name to ``--no-peer`` exits cleanly with no traceback."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                "quad",
+                "--scene",
+                "empty",
+                "--preset",
+                "sitl",
+                "--no-peer",
+                "px4_sitl_typo",
+                "--device",
+                "cpu",
+            ]
+        )
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "px4_sitl_typo" in msg
+    assert exc.value.__cause__ is None

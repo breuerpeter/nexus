@@ -351,6 +351,21 @@ class AppContainerPeer(ContainerPeer):
             self._log_file = None
 
     @property
+    def image(self) -> str:
+        """Resolved container image reference or Dockerfile directory."""
+        return self._image_ref or self._raw_image
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive container settings for ``TestedConfig`` receipts, omitting ``env``."""
+        return {
+            "image": self.image,
+            "command": list(self.command),
+            "platform": self.platform,
+            "network": self.network,
+            "mount_run_dir": self.mount_run_dir,
+        }
+
+    @property
     def peer_ports(self) -> Mapping[str, Mapping[str, Any]]:
         """Frozen snapshot of sibling ports delivered by :meth:`set_peer_ports`."""
         return self._peer_ports

@@ -391,6 +391,10 @@ class RenderStage:
         """Whether the renderer is up: from the start until the stop."""
         return self._renderer is not None
 
+    def receipt_config(self) -> dict[str, object]:
+        """Return non-sensitive render stage settings for ``TestedConfig`` receipts."""
+        return {}
+
     def artifacts(self) -> dict:
         """The renderer's console, under ``ovrtx_log``, once the run has one."""
         return {"ovrtx_log": str(self.log_path)} if self.log_path is not None else {}

@@ -94,6 +94,10 @@ class RenderStageFake:
     def alive(self) -> bool:
         return self._up
 
+    def receipt_config(self) -> dict[str, object]:
+        """Return non-sensitive fake render stage settings for ``TestedConfig`` receipts."""
+        return {"points": self.points.tolist()} if self.points.size else {}
+
     def stop(self) -> None:
         self._up = False
         self._stage_hint = None
