@@ -112,6 +112,10 @@ on:
         description: "Repos under the caller's owner (comma-separated) the command reads with $REPO_READ_TOKEN"
         type: string
         default: ""
+      attach-instance-profile:
+        description: "Attach AWS_GPU_INSTANCE_PROFILE and expose NEXUS_BUCKET on push, schedule, and dispatch; set false for unlocked test-only callers"
+        type: boolean
+        default: true
     secrets:
       AWS_GPU_ROLE_ARN: { required: false }
       AWS_GPU_PR_ROLE_ARN: { required: false }
@@ -215,7 +219,9 @@ jobs:
           # there is a fork's code. The conditions are negated on purpose — in an Actions
           # expression `cond && '' || 'x'` yields 'x' for both truth values, so an unset profile
           # falls through to the next branch, which must then yield ''.
-          iam-role-name: ${{ (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') && secrets.AWS_GPU_INSTANCE_PROFILE || (github.event_name == 'pull_request' && secrets.AWS_GPU_PR_INSTANCE_PROFILE || '') }}
+          # A caller may pass attach-instance-profile: false (for example an unlocked nightly test
+          # run) to launch with no EC2 instance profile and no publishing bucket on any event.
+          iam-role-name: ${{ inputs.attach-instance-profile && (((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') && secrets.AWS_GPU_INSTANCE_PROFILE) || (github.event_name == 'pull_request' && secrets.AWS_GPU_PR_INSTANCE_PROFILE)) || '' }}
           # The DL AMI's default root is 35 GB — the OS+CUDA stack alone nearly fills it, leaving
           # little headroom for the PX4 build, container layers and caches. 100 GB gp3 costs cents per
           # ephemeral run, and 1000 MiB/s throughput / 16000 IOPS keeps disk I/O out of the critical path.
@@ -268,8 +274,12 @@ jobs:
           persist-credentials: false
       # cache-local-path is explicit because the ephemeral runner starts with no $HOME —
       # setup-uv would otherwise compute a literal "undefined/.cache/uv" cache dir.
+      # Skip Actions caches when attach-instance-profile is false so an unlocked job never populates
+      # a cache prefix restored by privileged jobs.
       - uses: astral-sh/setup-uv@v6
-        with: { enable-cache: true, cache-local-path: /tmp/setup-uv-cache }
+        with:
+          enable-cache: ${{ inputs.attach-instance-profile }}
+          cache-local-path: /tmp/setup-uv-cache
       # The kernel cache is keyed on the versions that shape the kernels, read from uv.lock, on the
       # caller's cache-scope and on the run's id, as cpu-pytest's is. An entry is written once, so
       # the run's id gives each run its own entry: it saves what it restored plus what it compiled,
@@ -282,11 +292,13 @@ jobs:
       # so the cache evicts them first, before the entries every run reads. A key over every nexus
       # module missed on any Python edit.
       - name: Compute the Warp cache key
+        if: inputs.attach-instance-profile
         id: warp-key
         run: |
           v() { awk -v n="$1" '$0 == "name = \"" n "\"" { f = 1 } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' uv.lock; }
           echo "versions=warp-$(v warp-lang)-newton-$(v newton)-mujoco-warp-$(v mujoco-warp)" >> "$GITHUB_OUTPUT"
       - name: Restore Warp kernel cache
+        if: inputs.attach-instance-profile
         uses: actions/cache@v4
         with:
           path: ~/.cache/warp
@@ -347,9 +359,9 @@ jobs:
           key: ${{ inputs.second-cache-name }}-${{ steps.cache-key.outputs.second-hash }}
           restore-keys: ${{ inputs.second-cache-name }}-
       - name: Fail early when a main-push run has no instance profile
-        # Only push, schedule and dispatch attach one, and only they upload; a PR run passes an empty
-        # name on purpose. A step's `if:` cannot read a secret, so the check reads it from env.
-        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+        # Only push, schedule and dispatch attach one (when attach-instance-profile is true), and
+        # only they upload; a PR run or no-profile run passes an empty name on purpose.
+        if: inputs.attach-instance-profile && github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
         env:
           AWS_GPU_INSTANCE_PROFILE: ${{ secrets.AWS_GPU_INSTANCE_PROFILE }}
         run: |
@@ -370,31 +382,43 @@ jobs:
       - name: Run
         env:
           REPO_READ_TOKEN: ${{ steps.read-token.outputs.token }}
-          # The artifacts bucket an --upload run writes to: exposed only on trusted upload events.
-          NEXUS_BUCKET: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && secrets.NEXUS_BUCKET || '' }}
+          ATTACH_INSTANCE_PROFILE: ${{ inputs.attach-instance-profile }}
+          # The artifacts bucket an --upload run writes to: exposed only on trusted upload events
+          # when attach-instance-profile is true.
+          NEXUS_BUCKET: ${{ inputs.attach-instance-profile && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && secrets.NEXUS_BUCKET || '' }}
           # The one profile a PR run may carry: the caller's read-only one, on pull_request alone.
-          PR_INSTANCE_PROFILE: ${{ github.event_name == 'pull_request' && secrets.AWS_GPU_PR_INSTANCE_PROFILE || '' }}
-        # A PR run, same-repo or fork, must reach the command with no
-        # instance profile on the box but the caller's read-only one on a same-repo run. The guard
-        # fails the run otherwise, so a change that brings the push profile to a PR run, or any
-        # profile to a fork's, is caught on its first PR run. IMDS answers 404 for iam/info when no
-        # profile is attached, and 200 with the profile's InstanceProfileArn when one is.
+          PR_INSTANCE_PROFILE: ${{ inputs.attach-instance-profile && github.event_name == 'pull_request' && secrets.AWS_GPU_PR_INSTANCE_PROFILE || '' }}
+        # A PR run, same-repo or fork, must reach the command with no instance profile on the box
+        # except the caller's read-only one on a same-repo run, and an attach-instance-profile=false
+        # run must carry no profile on any event. IMDS answers 404 for iam/info when no profile is
+        # attached, and 200 with the profile's InstanceProfileArn when one is.
         run: |
-          case "$GITHUB_EVENT_NAME" in pull_request|pull_request_target)
+          if [ "$ATTACH_INSTANCE_PROFILE" != "true" ]; then
+            unset NEXUS_BUCKET PR_INSTANCE_PROFILE
             imds=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
             iam=$(curl -s -o "$RUNNER_TEMP/iam-info" -w '%{http_code}' -H "X-aws-ec2-metadata-token: $imds" http://169.254.169.254/latest/meta-data/iam/info || true)
-            profile=$(sed -n 's/.*"InstanceProfileArn" *: *"[^"]*\/\([^"/]*\)".*/\1/p' "$RUNNER_TEMP/iam-info" 2>/dev/null || true)
-            echo "PR run: iam/info returned $iam, profile '$profile'"
-            if [ -n "$PR_INSTANCE_PROFILE" ]; then
-              [ "$iam" = 200 ] && [ "$profile" = "$PR_INSTANCE_PROFILE" ] && ok=1 || ok=
-            else
-              [ "$iam" = 404 ] && ok=1 || ok=
-            fi
-            if [ -z "$ok" ]; then
-              echo "::error::a PR run must carry no instance profile but the caller's read-only one on a same-repo run"
+            echo "no-profile run: iam/info returned $iam"
+            if [ "$iam" != 404 ]; then
+              echo "::error::attach-instance-profile=false run must carry no EC2 instance profile (iam/info=$iam)"
               exit 1
-            fi ;;
-          esac
+            fi
+          else
+            case "$GITHUB_EVENT_NAME" in pull_request|pull_request_target)
+              imds=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
+              iam=$(curl -s -o "$RUNNER_TEMP/iam-info" -w '%{http_code}' -H "X-aws-ec2-metadata-token: $imds" http://169.254.169.254/latest/meta-data/iam/info || true)
+              profile=$(sed -n 's/.*"InstanceProfileArn" *: *"[^"]*\/\([^"/]*\)".*/\1/p' "$RUNNER_TEMP/iam-info" 2>/dev/null || true)
+              echo "PR run: iam/info returned $iam, profile '$profile'"
+              if [ -n "$PR_INSTANCE_PROFILE" ]; then
+                [ "$iam" = 200 ] && [ "$profile" = "$PR_INSTANCE_PROFILE" ] && ok=1 || ok=
+              else
+                [ "$iam" = 404 ] && ok=1 || ok=
+              fi
+              if [ -z "$ok" ]; then
+                echo "::error::a PR run must carry no instance profile but the caller's read-only one on a same-repo run"
+                exit 1
+              fi ;;
+            esac
+          fi
           ${{ inputs.command }}
       - name: Upload coverage to Codecov
         if: ${{ inputs.coverage-flags != '' }}
