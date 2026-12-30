@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import stat
+import subprocess
 import sys
 from pathlib import Path
+
+import yaml
 
 _REPO = Path(__file__).resolve().parents[2]
 _SPEC = importlib.util.spec_from_file_location("nightly_deps", _REPO / "scripts" / "ci" / "nightly_deps.py")
@@ -108,3 +113,37 @@ def test_adr0001_report_separates_operational_error_from_incompatibility() -> No
     assert ok_rc == 0
     assert "| `isaaclab` | `3.1.0` | `3.2.0` | upgrade available |" in ok_md
     assert "| `warp-lang` | `1.20.1` | `1.20.1` | current |" in ok_md
+
+
+def test_workflow_shell_handoff_preserves_compile_exit_codes(tmp_path: Path) -> None:
+    wf = yaml.safe_load((_REPO / ".github/workflows/nightly-deps.yml").read_text(encoding="utf-8"))
+    script = wf["jobs"]["nexus-rl-highest"]["steps"][-1]["run"]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "lock" ]; then echo "Update rerun-sdk v0.41.0 -> v0.42.0"; exit 0; fi\n'
+        'if [[ "$*" == *"--no-deps"* ]]; then\n'
+        '  out=""; for a in "$@"; do [ "$p" = "--output-file" ] && out="$a"; p="$a"; done\n'
+        '  echo "isaaclab==3.2.0" > "$out"; exit 0\n'
+        "fi\n"
+        'echo "$FAKE_UV_ERR" >&2; exit "$FAKE_UV_EXIT"\n',
+        encoding="utf-8",
+    )
+    fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+    for code, err_msg, expect_rc, needle in (
+        ("1", "× No solution found when resolving dependencies", 1, "FAILED (incompatible)"),
+        ("2", "error: Failed to fetch: timed out", 2, "operational/network error"),
+    ):
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path / f"run-{code}"),
+            "FAKE_UV_EXIT": code,
+            "FAKE_UV_ERR": err_msg,
+        }
+        Path(env["RUNNER_TEMP"]).mkdir()
+        res = subprocess.run(["bash", "-c", script], check=False, cwd=_REPO, env=env, capture_output=True, text=True)
+        assert res.returncode == expect_rc, res.stdout + res.stderr
+        assert needle in res.stdout

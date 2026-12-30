@@ -274,8 +274,12 @@ jobs:
           persist-credentials: false
       # cache-local-path is explicit because the ephemeral runner starts with no $HOME —
       # setup-uv would otherwise compute a literal "undefined/.cache/uv" cache dir.
+      # Skip Actions caches when attach-instance-profile is false so an unlocked job never populates
+      # a cache prefix restored by privileged jobs.
       - uses: astral-sh/setup-uv@v6
-        with: { enable-cache: true, cache-local-path: /tmp/setup-uv-cache }
+        with:
+          enable-cache: ${{ inputs.attach-instance-profile }}
+          cache-local-path: /tmp/setup-uv-cache
       # The kernel cache is keyed on the versions that shape the kernels, read from uv.lock, on the
       # caller's cache-scope and on the run's id, as cpu-pytest's is. An entry is written once, so
       # the run's id gives each run its own entry: it saves what it restored plus what it compiled,
@@ -288,11 +292,13 @@ jobs:
       # so the cache evicts them first, before the entries every run reads. A key over every nexus
       # module missed on any Python edit.
       - name: Compute the Warp cache key
+        if: inputs.attach-instance-profile
         id: warp-key
         run: |
           v() { awk -v n="$1" '$0 == "name = \"" n "\"" { f = 1 } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' uv.lock; }
           echo "versions=warp-$(v warp-lang)-newton-$(v newton)-mujoco-warp-$(v mujoco-warp)" >> "$GITHUB_OUTPUT"
       - name: Restore Warp kernel cache
+        if: inputs.attach-instance-profile
         uses: actions/cache@v4
         with:
           path: ~/.cache/warp
@@ -388,6 +394,7 @@ jobs:
         # attached, and 200 with the profile's InstanceProfileArn when one is.
         run: |
           if [ "$ATTACH_INSTANCE_PROFILE" != "true" ]; then
+            unset NEXUS_BUCKET PR_INSTANCE_PROFILE
             imds=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
             iam=$(curl -s -o "$RUNNER_TEMP/iam-info" -w '%{http_code}' -H "X-aws-ec2-metadata-token: $imds" http://169.254.169.254/latest/meta-data/iam/info || true)
             echo "no-profile run: iam/info returned $iam"

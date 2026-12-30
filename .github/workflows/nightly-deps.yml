@@ -1,20 +1,10 @@
 name: nightly-deps
 
 # Nightly dependency-bounds check (issue #130, ADR 0001):
-#   - Resolves `nexus-uav` from `pyproject.toml` without `uv.lock` or `[tool.uv.sources]` under
-#     both `--resolution highest` (newest versions allowed by ranges) and `--resolution lowest-direct`
-#     (floor of every direct dependency that ships a Python 3.12 binary wheel).
-#   - Verifies an isolated base-only wheel install imports cleanly with zero optional extras leaked,
-#     prints bidirectional lock diffs (added, changed, and removed transitive distributions) via
-#     `scripts/ci/nightly_deps.py` BEFORE running checks, pins dev test tools to `uv.lock` versions
-#     constrained to the resolved consumer set, and runs the full CPU test suite inside isolated temp
-#     venvs without mutating `uv.lock` or `nexus-rl/uv.lock`.
-#   - Flies one GPU vehicle trajectory (`tests/build/test_stages.py -m gpu --require gpu`) under
-#     `--resolution highest` on an ephemeral GPU runner launched with `attach-instance-profile: false`
-#     (no EC2 instance profile and no `NEXUS_BUCKET`).
-#   - Dry-runs `nexus-rl/` highest resolution, independently discovers the newest released `isaaclab`
-#     with `--no-deps`, and runs the ADR 0001 joint candidate solve while separating solver conflicts
-#     from operational/network errors.
+#   - Tests isolated base wheel and full CPU suite under `--resolution highest` and `lowest-direct`
+#     in temp venvs without mutating `uv.lock` or `nexus-rl/uv.lock`.
+#   - Flies one GPU trajectory (`gpu-highest`) via `gpu-runner.yml` with `attach-instance-profile: false`.
+#   - Dry-runs `nexus-rl/` highest resolution and runs the ADR 0001 joint candidate solve.
 
 on:
   schedule:
@@ -215,8 +205,9 @@ jobs:
             --isaaclab-version "$LATEST_ISAACLAB" --out "$CAND_IN"
 
           CAND_EXIT=0
-          if ! uv pip compile --python-version 3.12 --resolution highest "$CAND_IN" --output-file "$CAND_OUT" 2>"$CAND_ERR"; then
-            CAND_EXIT=$?
+          uv pip compile --python-version 3.12 --resolution highest "$CAND_IN" \
+            --output-file "$CAND_OUT" 2>"$CAND_ERR" || CAND_EXIT=$?
+          if [ "$CAND_EXIT" -ne 0 ]; then
             cat "$CAND_ERR" >&2
           fi
 

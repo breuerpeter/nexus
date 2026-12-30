@@ -290,32 +290,38 @@ def build_adr0001_report(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Nightly dependency-bounds helper.")
     sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_diff = sub.add_parser("diff-lock")
-    p_diff.add_argument("--label", required=True)
-    p_diff.add_argument("--exported", type=Path, required=True)
-
-    p_dev = sub.add_parser("dev-reqs")
-    p_dev.add_argument("--pyproject", type=Path, required=True)
-    p_dev.add_argument("--exported-dev", type=Path, required=True)
-    p_dev.add_argument("--constraints", type=Path, required=True)
-    p_dev.add_argument("--out-reqs", type=Path, required=True)
-    p_dev.add_argument("--out-constraints", type=Path, required=True)
-
-    p_req = sub.add_parser("adr0001-reqs")
-    p_req.add_argument("--pyproject", type=Path, required=True)
-    p_req.add_argument("--rl-pyproject", type=Path, required=True)
-    p_req.add_argument("--isaaclab-version", required=True)
-    p_req.add_argument("--out", type=Path, required=True)
-
-    p_rep = sub.add_parser("adr0001-report")
-    p_rep.add_argument("--rl-diff", type=Path, required=True)
-    p_rep.add_argument("--root-lock", type=Path, required=True)
-    p_rep.add_argument("--rl-lock", type=Path, required=True)
-    p_rep.add_argument("--latest-isaaclab", required=True)
-    p_rep.add_argument("--cand-exit", type=int, required=True)
-    p_rep.add_argument("--cand-out", type=Path, required=True)
-    p_rep.add_argument("--cand-err", type=Path, required=True)
+    for name, flags in (
+        ("diff-lock", (("--label", str), ("--exported", Path))),
+        (
+            "dev-reqs",
+            (
+                ("--pyproject", Path),
+                ("--exported-dev", Path),
+                ("--constraints", Path),
+                ("--out-reqs", Path),
+                ("--out-constraints", Path),
+            ),
+        ),
+        (
+            "adr0001-reqs",
+            (("--pyproject", Path), ("--rl-pyproject", Path), ("--isaaclab-version", str), ("--out", Path)),
+        ),
+        (
+            "adr0001-report",
+            (
+                ("--rl-diff", Path),
+                ("--root-lock", Path),
+                ("--rl-lock", Path),
+                ("--latest-isaaclab", str),
+                ("--cand-exit", int),
+                ("--cand-out", Path),
+                ("--cand-err", Path),
+            ),
+        ),
+    ):
+        p = sub.add_parser(name)
+        for flag, typ in flags:
+            p.add_argument(flag, type=typ, required=True)
 
     args = parser.parse_args(argv)
     if args.cmd == "diff-lock":
