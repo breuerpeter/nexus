@@ -4685,3 +4685,75 @@ def test_required_preserves_usd_and_preset_kwargs_for_pep562_lazy_export_target(
     finally:
         for item in started2:
             item.stop()
+
+
+def test_required_matches_active_peers_by_runtime_class_identity_not_static_ast(tmp_path, monkeypatch):
+    """Active peer matching in ``required()`` uses resolved class identity when a shim rebinds a symbol at runtime."""
+    import sys
+
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    pkg_root = tmp_path / "rebind_pkg"
+    pkg_root.mkdir()
+    # Top-level syntax inspection finds `from ... import AppContainerFake`, while runtime `if True:` rebinds it to OtherApp.
+    (pkg_root / "app_shim.py").write_text(
+        "from nexus_uav._src.peers.app_container.fake import AppContainerFake\n"
+        "class OtherApp(AppContainerFake):\n"
+        "    pass\n"
+        "if True:\n"
+        "    AppContainerFake = OtherApp\n"
+    )
+    monkeypatch.syspath_prepend(str(pkg_root))
+    sys.modules.pop("app_shim", None)
+
+    try:
+
+        class _NeedsAppSensor(sv.StandInSensor):
+            requires = ("app_container",)
+
+        app_scope = (
+            '    def Scope "App" (\n'
+            '        prepend apiSchemas = ["NexusAppContainerAPI"]\n'
+            "    )\n"
+            "    {\n"
+            '        string nexus:image = "wrong:from-other-peer"\n'
+            "    }\n"
+        )
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        veh = sv.vehicle(proj, root=app_scope, body=sv.prim("S1", "NexusImuAPI"), px4=False)
+        (proj / "nexus.catalog.yaml").write_text(
+            "presets:\n"
+            "  rebind_cfg:\n"
+            "    runtime:\n"
+            "      rtf: 1.0\n"
+            "    peers:\n"
+            "      NexusAppContainerAPI:\n"
+            "        kwargs:\n"
+            '          command: ["wrong", "cmd"]\n'
+        )
+        monkeypatch.chdir(proj)
+        # app_container resolves to AppContainerFake; NexusAppContainerAPI resolves at runtime to app_shim.OtherApp.
+        reg = sv.components(
+            NexusImuAPI=_NeedsAppSensor,
+            app_container="nexus_uav._src.peers.app_container.fake:AppContainerFake",
+            NexusAppContainerAPI="app_shim:AppContainerFake",
+        )
+        vusd, _, cfg = L.resolve_scenario(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="rebind_cfg", runtime={"device": "cpu"})
+        )
+        needed, started = L.required(vusd, cfg, components=reg)
+        try:
+            peer = needed["app_container"]
+            assert type(peer) is AppContainerFake
+            # Neither OtherApp's USD image nor its preset command should leak onto AppContainerFake.
+            assert peer.image == ""
+            assert peer.command == ()
+        finally:
+            for item in started:
+                item.stop()
+    finally:
+        sys.modules.pop("app_shim", None)

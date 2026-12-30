@@ -283,6 +283,9 @@ def read_serial_lines(
     return found
 
 
+_ENV_SEGMENT = re.compile(r"^env_?\d+$")
+
+
 def _match_labels_tier1(labels: Sequence[str], target: str) -> tuple[list[int], list[int]]:
     """Return ``(exact_root_prefixed, clone_root_prefixed)`` Tier 1 match indices for ``target``."""
     target_parts = tuple(p for p in target.split("/") if p)
@@ -291,7 +294,7 @@ def _match_labels_tier1(labels: Sequence[str], target: str) -> tuple[list[int], 
         return exact, []
     depth = len(target_parts)
     root, rest = target_parts[0], target_parts[1:]
-    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\d+|\d+)$")
     exact_root: list[int] = []
     cloned: list[int] = []
     for i, label in enumerate(labels):
@@ -302,7 +305,8 @@ def _match_labels_tier1(labels: Sequence[str], target: str) -> tuple[list[int], 
         if parts[root_pos] == root:
             exact_root.append(i)
         elif clone_root.match(parts[root_pos]):
-            cloned.append(i)
+            if rest or root_pos == 0 or _ENV_SEGMENT.match(parts[root_pos - 1]):
+                cloned.append(i)
     return exact_root, cloned
 
 
@@ -312,7 +316,7 @@ def _match_labels_tier2(labels: Sequence[str], target: str) -> list[int]:
     if len(target_parts) < 2:
         return []
     root, rest = target_parts[0], target_parts[1:]
-    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
+    clone_root = re.compile(rf"^{re.escape(root)}(?:_\d+|\d+)$")
     tail_len = len(rest)
     groups: dict[tuple[int, str], list[int]] = {}
     for i, label in enumerate(labels):
@@ -393,16 +397,25 @@ def resolve_enclosing_body(
         if exact_root:
             matched = [*exact_root, *cloned] if cloned else exact_root
             return ancestor, matched
-    # Pass 3: renamed-root clone matches (for example /quad_1/body or /World/env_0/quad_1/body).
+    # Pass 3: multi-segment numeric renamed-root clone matches (for example /quad_1/body or /World/env_0/quad_1/body).
     for ancestor in ancestors:
+        if len([p for p in ancestor.split("/") if p]) < 2:
+            continue
         _, cloned = _match_labels_tier1(bodies, ancestor)
         if cloned:
             return ancestor, cloned
-    # Pass 4: unambiguous root-replaced multi-segment suffix fallback.
+    # Pass 4: unambiguous root-replaced multi-segment suffix fallback (for example /World/env_0/Robot/body for /quad/body).
     for ancestor in ancestors:
         matched = _match_labels_tier2(bodies, ancestor)
         if matched:
             return ancestor, matched
+    # Pass 5: single-segment numeric renamed-root clone matches (for example /quad_0 or /env_0/quad_1 for /quad).
+    for ancestor in ancestors:
+        if len([p for p in ancestor.split("/") if p]) != 1:
+            continue
+        _, cloned = _match_labels_tier1(bodies, ancestor)
+        if cloned:
+            return ancestor, cloned
     return None, []
 
 

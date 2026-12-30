@@ -664,7 +664,10 @@ assert json.loads((pkg / "radio_a.json").read_text()) == {{"v0": "url_a"}}
 assert json.loads((pkg / "radio_b.json").read_text()) == {{"v1": "url_b"}}
 assert receipt_artifacts == {{"v0": "url_a", "v1": "url_b"}}, receipt_artifacts
 
-# Conflicting checked artifact values for the same key fail before startup.
+# Conflicting checked artifact values for the same key fail with CatalogValueError before startup.
+from nexus_uav._src.config import CatalogValueError
+from nexus_uav._src.cli import main as cli_main
+
 (pkg / "radio_a.json").unlink()
 try:
     L.build_from_launch(
@@ -673,9 +676,47 @@ try:
         run_dir=TMP / "run_conflict",
     ).close()
     raise AssertionError("expected conflicting pin artifact error")
-except ValueError as exc:
+except CatalogValueError as exc:
     assert "v0" in str(exc), str(exc)
 assert not (pkg / "radio_a.json").exists()
+
+# Same conflict through required() also raises CatalogValueError before startup.
+class NeedsRadioA(sv.StandInSensor):
+    requires = ("AcmeRadioAPI", "AcmeRadioAPI_1")
+
+d_req = TMP / "req_conflict"
+d_req.mkdir()
+veh_req = sv.vehicle(d_req, root={both_scopes!r}, body=sv.prim("S1", "NexusImuAPI"), px4=False)
+vusd_req, _, cfg_req = L.resolve_scenario(
+    LaunchConfig.from_dict({{"vehicle": veh_req, "scene": sv.SCENE, "runtime": {{"device": "cpu"}}}})
+)
+try:
+    L.required(
+        vusd_req,
+        cfg_req,
+        components=sv.components(NexusImuAPI=NeedsRadioA, AcmeRadioAPI=RadioA, AcmeRadioAPI_1=ConflictRadio),
+    )
+    raise AssertionError("expected conflicting pin artifact error in required()")
+except CatalogValueError as exc:
+    assert "v0" in str(exc), str(exc)
+assert not (pkg / "radio_a.json").exists()
+
+# Same conflict through cli.main exits cleanly with a user-facing error and no traceback.
+from nexus_uav._src.core.registry import register as register_peer
+
+d_cli = TMP / "cli_conflict"
+d_cli.mkdir()
+veh_cli = sv.vehicle(d_cli, root={both_scopes!r}, px4=False)
+register_peer("AcmeRadioAPI", RadioA)
+register_peer("AcmeRadioAPI_1", ConflictRadio)
+try:
+    cli_main(["run", "--vehicle", veh_cli, "--scene", sv.SCENE, "--device", "cpu"])
+    raise AssertionError("expected clean SystemExit from cli.main")
+except SystemExit as exc:
+    msg = str(exc)
+    assert msg.startswith("nexus: "), msg
+    assert "v0" in msg, msg
+    assert exc.__cause__ is None
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"
@@ -1025,11 +1066,9 @@ try:
     raise AssertionError("expected CatalogValueError on deactivated required re-export shim")
 except CatalogValueError as exc:
     assert "cannot deactivate required peer 'radio'" in str(exc), str(exc)
-
-# 2) Clear acme_radio.api from sys.modules so shim starts unloaded again, then verify required() preserves
-#    both authored USD attrs (channel=7) and preset kwargs (mode="turbo") via AcmeRadioAPI shim.
-sys.modules.pop("acme_radio.api", None)
 assert "acme_radio.api" not in sys.modules
+
+# 2) Active USD declaration + preset kwargs on AcmeRadioAPI resolve to the same Radio class and preserve both.
 d2 = TMP / "active"
 d2.mkdir()
 veh2 = sv.vehicle(d2, root={radio_scope!r}, body=sv.prim("S1", "NexusImuAPI"))
@@ -1041,7 +1080,6 @@ try:
     assert started.read_text() == "radio@3.0:7:turbo", started.read_text()
     assert needed["radio"].channel == 7
     assert needed["radio"].mode == "turbo"
-    assert "acme_radio.api" not in sys.modules
 finally:
     for item in peers_started:
         item.stop()
@@ -1230,6 +1268,110 @@ try:
 finally:
     for item in peers_started:
         item.stop()
+print("> ok")
+"""
+    assert _run_child(tmp_path, site, code) == "ok"
+
+
+@pytest.mark.parametrize("style", ["conditional", "custom_table"])
+def test_inactive_pep562_reexport_suppresses_preset_and_required_without_executing_getattr(tmp_path, style):
+    """Deactivating a peer targeting a conditional or custom-table ``__getattr__`` re-export matches without running it."""
+    site = tmp_path / "site-packages"
+    if style == "conditional":
+        pep562_init = (
+            "from pathlib import Path\n\n"
+            "def __getattr__(name: str):\n"
+            "    Path(__file__).with_name('getattr_called').write_text(name)\n"
+            "    if name == 'Radio':\n"
+            "        from .impl import Radio\n"
+            "        return Radio\n"
+            "    raise AttributeError(name)\n"
+        )
+    else:
+        pep562_init = (
+            "import importlib\n"
+            "from pathlib import Path\n\n"
+            "ROUTING_TABLE = {'Radio': ('.impl', 'Radio')}\n\n"
+            "def __getattr__(name: str):\n"
+            "    Path(__file__).with_name('getattr_called').write_text(name)\n"
+            "    if name in ROUTING_TABLE:\n"
+            "        mod_name, attr_name = ROUTING_TABLE[name]\n"
+            "        mod = importlib.import_module(mod_name, __name__)\n"
+            "        return getattr(mod, attr_name)\n"
+            "    raise AttributeError(name)\n"
+        )
+    _install(
+        site,
+        {
+            **_sibling_plug_files(),
+            "__init__.py": pep562_init,
+            "impl.py": _PEER,
+            "nexus.catalog.yaml": (
+                "vehicles: {}\nscenes: {}\npresets:\n  radio_canonical:\n    peers:\n      radio: {}\n"
+            ),
+        },
+        pins={"radio": "radio@6.0"},
+        plugin_peers={
+            "radio": "acme_radio.impl:Radio",
+            "AcmeRadioAPI": "acme_radio:Radio",
+        },
+    )
+    code = f"""
+import sys
+from pathlib import Path
+import nexus_uav._src.build.launch as L
+from nexus_uav._src.config import CatalogValueError, LaunchConfig
+from tests.usd import sensor_vehicle as sv
+
+TMP = Path({str(tmp_path)!r})
+started = Path({str(site / "acme_radio" / "started")!r})
+getattr_marker = Path({str(site / "acme_radio" / "getattr_called")!r})
+
+d = TMP / "pep562_deact"
+d.mkdir()
+veh = sv.vehicle(d, root={_RADIO_SCOPE!r}, body=sv.prim("S1", "NexusImuAPI"))
+drop = d / "drop_radio.usda"
+drop.write_text('#usda 1.0\\nover "vehicle"\\n{{\\n    over "Radio" (\\n        active = false\\n    ) {{}}\\n}}\\n')
+
+# 1) Preset requesting 'radio' sees deactivated AcmeRadioAPI ('acme_radio:Radio') as the same class,
+#    suppresses preset synthesis, and never executes acme_radio.__getattr__.
+launch_preset = LaunchConfig.from_dict(
+    {{"vehicle": veh, "scene": sv.SCENE, "layers": [str(drop)], "preset": "radio_canonical", "runtime": {{"device": "cpu"}}}}
+)
+L.build_from_launch(launch_preset, components=sv.components(), run_dir=TMP / "run_preset").close()
+assert not started.exists()
+assert not getattr_marker.exists()
+
+# 2) Controller requiring 'radio' sees the same deactivated target and raises CatalogValueError without running __getattr__.
+class NeedsRadio(sv.Controller):
+    requires = ("radio",)
+
+launch_req = LaunchConfig.from_dict(
+    {{"vehicle": veh, "scene": sv.SCENE, "layers": [str(drop)], "runtime": {{"device": "cpu"}}}}
+)
+try:
+    L.build_from_launch(
+        launch_req, components=sv.components(NexusPx4API_1=NeedsRadio), run_dir=TMP / "run_req"
+    ).close()
+    raise AssertionError("expected CatalogValueError when deactivating required radio")
+except CatalogValueError as exc:
+    assert "radio" in str(exc), str(exc)
+assert not started.exists()
+assert not getattr_marker.exists()
+
+# 3) Sensor requiring 'radio' via required() also rejects the deactivated re-export without running __getattr__.
+class NeedsRadioSensor(sv.StandInSensor):
+    requires = ("radio",)
+
+vusd, _, cfg = L.resolve_scenario(launch_req)
+try:
+    L.required(vusd, cfg, components=sv.components(NexusImuAPI=NeedsRadioSensor))
+    raise AssertionError("expected CatalogValueError from required() when radio is deactivated")
+except CatalogValueError as exc:
+    assert "radio" in str(exc), str(exc)
+assert "acme_radio" in sys.modules
+assert not started.exists()
+assert not getattr_marker.exists()
 print("> ok")
 """
     assert _run_child(tmp_path, site, code) == "ok"

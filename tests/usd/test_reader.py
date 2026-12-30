@@ -285,3 +285,22 @@ def test_resolve_enclosing_body_prefers_prefixed_clone_ancestor_over_root_replac
     # Root-replaced fallback still works when no exact, prefixed, or clone match exists anywhere in the hierarchy.
     root_replaced_only = ["/World/env_0/Other/body"]
     assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", root_replaced_only) == ("/quad/body", [0])
+
+
+def test_resolve_enclosing_body_ignores_unrelated_descendant_matching_root_prefix():
+    """Unrelated descendants beneath another parent never masquerade as single-segment root clones."""
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+
+    # Non-numeric suffix beneath a sibling robot can't steal /quad/body from the root-replaced /Robot/body match.
+    bodies_word = ["/World/env_0/Robot/body", "/World/env_0/Robot/quad_motor"]
+    assert resolve_enclosing_body("/quad/body/Pod/Camera", bodies_word) == ("/quad/body", [0])
+
+    # Numeric suffix beneath an unrelated non-env parent also can't steal /quad/body from /Robot/body.
+    bodies_num = ["/World/env_0/Robot/body", "/World/env_0/Robot/quad_1"]
+    assert resolve_enclosing_body("/quad/body/Pod/Camera", bodies_num) == ("/quad/body", [0])
+
+    # Genuine single-segment numeric clones at root or direct env_N level still match single-body vehicles.
+    assert resolve_enclosing_body("/quad/Imu", ["/quad_0", "/quad_1"]) == ("/quad", [0, 1])
+    assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/quad_1", "/World/env_1/quad_1"]) == ("/quad", [0, 1])
+    # Non-env parent with numeric single-segment child never matches /quad.
+    assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/Robot/quad_1"]) == (None, [])

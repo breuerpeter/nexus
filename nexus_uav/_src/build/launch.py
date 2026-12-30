@@ -468,42 +468,7 @@ def build_from_launch(
                         checked = checked.with_project_origin(True)
                     peer_pins_by_cls[cls] = checked
                     checked_list.append(checked)
-                if len(checked_list) == 1:
-                    peer_pins[name] = checked_list[0]
-                else:
-                    first_checked = checked_list[0]
-                    first_ref = getattr(first_checked, "ref", None)
-                    merged_commit = getattr(first_checked, "commit", None)
-                    merged_artifacts: dict[str, str] = {}
-                    for checked in checked_list:
-                        if getattr(checked, "ref", None) != first_ref:
-                            raise ValueError(
-                                f"peer {name!r}: distinct implementations disagree on pin ref "
-                                f"({first_ref!r} vs {getattr(checked, 'ref', None)!r})"
-                            )
-                        checked_commit = getattr(checked, "commit", None)
-                        if checked_commit is not None:
-                            if merged_commit is not None and merged_commit != checked_commit:
-                                raise ValueError(
-                                    f"peer {name!r}: distinct implementations disagree on pin commit "
-                                    f"({merged_commit!r} vs {checked_commit!r})"
-                                )
-                            merged_commit = checked_commit
-                        for art_key, art_val in (getattr(checked, "artifacts", None) or {}).items():
-                            if art_key in merged_artifacts and merged_artifacts[art_key] != art_val:
-                                raise ValueError(
-                                    f"peer {name!r}: distinct implementations disagree on pin artifact {art_key!r}"
-                                )
-                            merged_artifacts[art_key] = art_val
-                    if hasattr(first_checked, "model_copy"):
-                        updates: dict[str, Any] = {}
-                        if merged_artifacts:
-                            updates["artifacts"] = merged_artifacts
-                        if merged_commit != getattr(first_checked, "commit", None):
-                            updates["commit"] = merged_commit
-                        peer_pins[name] = first_checked.model_copy(update=updates) if updates else first_checked
-                    else:
-                        peer_pins[name] = first_checked
+                peer_pins[name] = _merge_checked_pins(name, checked_list)
         try:
             _check_clocks(all_classes, effective_runtime.rtf)
         except ValueError as exc:
@@ -1005,15 +970,12 @@ def _run_required(
         if best_key is None:
             other_peer_schemas_by_prim.setdefault(prim, set()).add(schema)
             continue
-        raw_target = registry.peek_target(best_key)
-        matched_req_cls = next((c for c in req_classes if _targets_match(raw_target, c)), None)
-        if matched_req_cls is None:
-            try:
-                resolved_active = registry.resolve(best_key)
-            except PluginImportError:
-                resolved_active = None
-            if resolved_active in req_classes:
-                matched_req_cls = resolved_active
+        # Resolve active USD declarations by actual class identity so runtime rebinding never misclassifies a sibling.
+        try:
+            resolved_active = registry.resolve(best_key)
+        except PluginImportError:
+            resolved_active = None
+        matched_req_cls = resolved_active if resolved_active in req_classes else None
         if matched_req_cls is None:
             other_peer_schemas_by_prim.setdefault(prim, set()).add(schema)
             continue
@@ -1132,7 +1094,11 @@ def _run_required(
                 best_key = _best_peer_registry_key(peer_name, registry, schema_peers)
                 if best_key is None:
                     continue
-                if not _targets_match(registry.peek_target(best_key), cls) and registry.resolve(best_key) is not cls:
+                try:
+                    resolved_preset_cls = registry.resolve(best_key)
+                except PluginImportError:
+                    resolved_preset_cls = None
+                if resolved_preset_cls is not cls:
                     continue
                 _check_preset_peer_kwargs(preset_name, peer_name, cls, peer_val.kwargs)
                 applied_keys: set[str] = set()
@@ -1152,6 +1118,15 @@ def _run_required(
         resolved_pins[cls] = checked
         req_specs_by_cls[cls] = enriched_spec
         req_has_usd_prim[cls] = has_usd_prim
+
+    # Reject distinct required peer implementations sharing one canonical name when checked pins disagree.
+    checked_by_peer_name: dict[str, list[Any]] = {}
+    for cls, checked in resolved_pins.items():
+        if checked is not None:
+            checked_by_peer_name.setdefault(cls.name, []).append(checked)
+    for peer_name, checked_list in checked_by_peer_name.items():
+        if len(checked_list) > 1:
+            _merge_checked_pins(peer_name, checked_list)
 
     effective_rtf = float(
         cfg.get("physics", {}).get(
@@ -1780,38 +1755,102 @@ def _ast_dotted_name(node: ast.AST) -> list[str] | None:
     return parts
 
 
-_LAZY_EXPORT_DICT_NAMES = ("_LAZY_EXPORTS", "_LAZY", "_EXPORTS", "EXPORTS")
+def _merge_checked_pins(name: str, checked_list: list[Any]) -> Any:
+    """Merge checked pins across implementations sharing canonical peer *name*, rejecting disagreements."""
+    if len(checked_list) == 1:
+        return checked_list[0]
+    first_checked = checked_list[0]
+    first_ref = getattr(first_checked, "ref", None)
+    merged_commit = getattr(first_checked, "commit", None)
+    merged_artifacts: dict[str, str] = {}
+    for checked in checked_list:
+        if getattr(checked, "ref", None) != first_ref:
+            raise CatalogValueError(
+                f"peer {name!r}: distinct implementations disagree on pin ref "
+                f"({first_ref!r} and {getattr(checked, 'ref', None)!r})"
+            )
+        checked_commit = getattr(checked, "commit", None)
+        if checked_commit is not None:
+            if merged_commit is not None and merged_commit != checked_commit:
+                raise CatalogValueError(
+                    f"peer {name!r}: distinct implementations disagree on pin commit "
+                    f"({merged_commit!r} and {checked_commit!r})"
+                )
+            merged_commit = checked_commit
+        for art_key, art_val in (getattr(checked, "artifacts", None) or {}).items():
+            if art_key in merged_artifacts and merged_artifacts[art_key] != art_val:
+                raise CatalogValueError(f"peer {name!r}: distinct implementations disagree on pin artifact {art_key!r}")
+            merged_artifacts[art_key] = art_val
+    if hasattr(first_checked, "model_copy"):
+        updates: dict[str, Any] = {}
+        if merged_artifacts:
+            updates["artifacts"] = merged_artifacts
+        if merged_commit != getattr(first_checked, "commit", None):
+            updates["commit"] = merged_commit
+        return first_checked.model_copy(update=updates) if updates else first_checked
+    return first_checked
 
 
-def _parse_lazy_export_entry(key: str, raw: object) -> tuple[str, str] | None:
+def _resolve_maybe_relative_module(
+    raw_mod: str,
+    *,
+    current_mod: str | None = None,
+    is_package: bool = False,
+) -> str | None:
+    """Resolve an absolute or leading-dot relative module string statically against *current_mod*."""
+    if not raw_mod:
+        return None
+    if not raw_mod.startswith("."):
+        return raw_mod
+    if not current_mod:
+        return None
+    stripped = raw_mod.lstrip(".")
+    level = len(raw_mod) - len(stripped)
+    return _resolve_relative_module(current_mod, is_package, level, stripped or None)
+
+
+def _is_valid_dotted_ident(text: str) -> bool:
+    """Return whether *text* is a non-empty dot-separated sequence of Python identifiers."""
+    return bool(text) and all(part.isidentifier() for part in text.split("."))
+
+
+def _parse_lazy_export_entry(
+    key: str,
+    raw: object,
+    *,
+    current_mod: str | None = None,
+    is_package: bool = False,
+) -> tuple[str, str] | None:
     """Decode one static lazy-export mapping entry (``(mod, attr)``, ``"mod:attr"``, or ``"mod"``)."""
     if isinstance(raw, tuple) and len(raw) == 2 and all(isinstance(part, str) and part for part in raw):
-        return (raw[0], raw[1])
+        mod = _resolve_maybe_relative_module(raw[0], current_mod=current_mod, is_package=is_package)
+        if mod and _is_valid_dotted_ident(mod) and _is_valid_dotted_ident(raw[1]):
+            return (mod, raw[1])
+        return None
     if isinstance(raw, str) and raw:
         if ":" in raw:
-            mod, attr = raw.split(":", 1)
-            return (mod, attr) if (mod and attr) else None
-        return (raw, key)
+            raw_mod, attr = raw.split(":", 1)
+            mod = _resolve_maybe_relative_module(raw_mod, current_mod=current_mod, is_package=is_package)
+            if mod and _is_valid_dotted_ident(mod) and _is_valid_dotted_ident(attr):
+                return (mod, attr)
+            return None
+        mod = _resolve_maybe_relative_module(raw, current_mod=current_mod, is_package=is_package)
+        if (
+            mod
+            and _is_valid_dotted_ident(mod)
+            and (raw.startswith(".") or "." in raw or mod in sys.modules or _locate_module_source(mod) is not None)
+        ):
+            return (mod, key)
     return None
 
 
-def _lookup_loaded_lazy_export(mod: ModuleType, attr_path: str) -> tuple[str, str] | None:
-    """Inspect static lazy-export dicts directly in *mod*'s ``__dict__`` without invoking Python Enhancement Proposal (PEP) 562 ``__getattr__``."""
-    head, dot, tail = attr_path.partition(".")
-    mod_dict = mod.__dict__
-    for dict_name in _LAZY_EXPORT_DICT_NAMES:
-        table = mod_dict.get(dict_name)
-        if not isinstance(table, Mapping) or head not in table:
-            continue
-        parsed = _parse_lazy_export_entry(head, table[head])
-        if parsed is not None:
-            t_mod, t_attr = parsed
-            return (t_mod, f"{t_attr}.{tail}" if dot else t_attr)
-    return None
-
-
-def _ast_lazy_exports(dict_node: ast.Dict) -> dict[str, tuple[str, str]]:
-    """Extract static string-literal lazy export mappings from a top-level ``ast.Dict`` without executing code."""
+def _ast_lazy_exports(
+    dict_node: ast.Dict,
+    *,
+    current_mod: str | None = None,
+    is_package: bool = False,
+) -> dict[str, tuple[str, str]]:
+    """Extract static string-literal lazy export mappings from an ``ast.Dict`` without executing code."""
     entries: dict[str, tuple[str, str]] = {}
     for key_node, val_node in zip(dict_node.keys, dict_node.values, strict=True):
         if not (isinstance(key_node, ast.Constant) and isinstance(key_node.value, str) and key_node.value):
@@ -1820,12 +1859,374 @@ def _ast_lazy_exports(dict_node: ast.Dict) -> dict[str, tuple[str, str]]:
         parsed: tuple[str, str] | None = None
         if isinstance(val_node, ast.Tuple) and len(val_node.elts) == 2:
             if all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value for elt in val_node.elts):
-                parsed = (val_node.elts[0].value, val_node.elts[1].value)  # type: ignore[union-attr]
+                parsed = _parse_lazy_export_entry(
+                    key,
+                    (val_node.elts[0].value, val_node.elts[1].value),  # type: ignore[union-attr]
+                    current_mod=current_mod,
+                    is_package=is_package,
+                )
         elif isinstance(val_node, ast.Constant) and isinstance(val_node.value, str) and val_node.value:
-            parsed = _parse_lazy_export_entry(key, val_node.value)
+            parsed = _parse_lazy_export_entry(key, val_node.value, current_mod=current_mod, is_package=is_package)
         if parsed is not None:
             entries[key] = parsed
     return entries
+
+
+def _ast_referenced_mapping_names(fn: ast.FunctionDef, param_name: str) -> list[str]:
+    """Return module-level mapping variable names indexed or queried with *param_name* inside *fn*."""
+    found: list[str] = []
+    for node in ast.walk(fn):
+        candidate: str | None = None
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Name)
+            and node.slice.id == param_name
+        ):
+            candidate = node.value.id
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == param_name
+        ):
+            candidate = node.func.value.id
+        elif (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == param_name
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.In, ast.NotIn))
+            and isinstance(node.comparators[0], ast.Name)
+        ):
+            candidate = node.comparators[0].id
+        if candidate is not None and candidate not in found:
+            found.append(candidate)
+    return found
+
+
+def _ast_match_param_condition(test: ast.expr, param_name: str, attr_name: str) -> bool | None:
+    """Check a simple ``name == 'X'`` / ``name != 'X'`` / ``name in (...)`` condition statically."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _ast_match_param_condition(test.operand, param_name, attr_name)
+        return None if inner is None else (not inner)
+    if isinstance(test, ast.BoolOp):
+        vals = [_ast_match_param_condition(v, param_name, attr_name) for v in test.values]
+        if isinstance(test.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            return False if all(v is False for v in vals) else None
+        if isinstance(test.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            return True if all(v is True for v in vals) else None
+        return None
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return None
+    op = test.ops[0]
+    left, right = test.left, test.comparators[0]
+    if isinstance(op, (ast.Eq, ast.NotEq)):
+        const_val: str | None = None
+        if (
+            isinstance(left, ast.Name)
+            and left.id == param_name
+            and isinstance(right, ast.Constant)
+            and isinstance(right.value, str)
+        ):
+            const_val = right.value
+        elif (
+            isinstance(right, ast.Name)
+            and right.id == param_name
+            and isinstance(left, ast.Constant)
+            and isinstance(left.value, str)
+        ):
+            const_val = left.value
+        if const_val is None:
+            return None
+        eq = attr_name == const_val
+        return eq if isinstance(op, ast.Eq) else (not eq)
+    if isinstance(op, (ast.In, ast.NotIn)) and isinstance(left, ast.Name) and left.id == param_name:
+        if isinstance(right, (ast.Tuple, ast.List, ast.Set)) and all(
+            isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in right.elts
+        ):
+            present = attr_name in {elt.value for elt in right.elts}  # type: ignore[union-attr]
+            return present if isinstance(op, ast.In) else (not present)
+    return None
+
+
+def _ast_import_module_call(
+    call: ast.Call,
+    *,
+    current_mod: str,
+    is_package: bool,
+) -> str | None:
+    """Resolve ``importlib.import_module('mod')`` or ``import_module('.sub', __package__)`` statically."""
+    func = call.func
+    is_imp = (isinstance(func, ast.Name) and func.id == "import_module") or (
+        isinstance(func, ast.Attribute) and func.attr == "import_module"
+    )
+    if not is_imp or not call.args:
+        return None
+    first = call.args[0]
+    if not (isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value):
+        return None
+    return _resolve_maybe_relative_module(first.value, current_mod=current_mod, is_package=is_package)
+
+
+def _ast_resolve_expr(
+    expr: ast.expr | None,
+    *,
+    param_name: str,
+    attr_name: str,
+    current_mod: str,
+    is_package: bool,
+    sym_bindings: Mapping[str, tuple[str, str] | None],
+    mod_bindings: Mapping[str, str],
+) -> tuple[str, str] | None:
+    """Resolve a simple returned or assigned expression inside ``def __getattr__`` statically."""
+    if expr is None:
+        return None
+    if isinstance(expr, ast.Name):
+        return sym_bindings.get(expr.id)
+    if isinstance(expr, ast.Call):
+        # Match getattr(mod_expr, "Attr") or getattr(mod_expr, param_name).
+        if isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and len(expr.args) >= 2:
+            target_obj, attr_arg = expr.args[0], expr.args[1]
+            resolved_attr: str | None = None
+            if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str) and attr_arg.value:
+                resolved_attr = attr_arg.value
+            elif isinstance(attr_arg, ast.Name) and attr_arg.id == param_name:
+                resolved_attr = attr_name
+            if resolved_attr is not None:
+                mod: str | None = None
+                if isinstance(target_obj, ast.Call):
+                    mod = _ast_import_module_call(target_obj, current_mod=current_mod, is_package=is_package)
+                elif isinstance(target_obj, ast.Name):
+                    mod = mod_bindings.get(target_obj.id)
+                if mod is not None:
+                    return (mod, resolved_attr)
+        return None
+    if isinstance(expr, ast.Attribute):
+        # Match importlib.import_module("...").Attr directly.
+        if isinstance(expr.value, ast.Call):
+            mod = _ast_import_module_call(expr.value, current_mod=current_mod, is_package=is_package)
+            if mod is not None:
+                return (mod, expr.attr)
+        parts = _ast_dotted_name(expr)
+        if parts is not None:
+            root = parts[0]
+            if root in mod_bindings:
+                mod_prefix = mod_bindings[root]
+                idx = 1
+                while idx < len(parts) - 1:
+                    cand_mod = f"{mod_prefix}.{parts[idx]}"
+                    if cand_mod in sys.modules or _locate_module_source(cand_mod) is not None:
+                        mod_prefix = cand_mod
+                        idx += 1
+                    else:
+                        break
+                return (mod_prefix, ".".join(parts[idx:]))
+            if root in sym_bindings and sym_bindings[root] is not None:
+                t_mod, t_attr = sym_bindings[root]
+                return (t_mod, f"{t_attr}.{'.'.join(parts[1:])}")
+    return None
+
+
+def _ast_eval_getattr_body(
+    stmts: Sequence[ast.stmt],
+    *,
+    param_name: str,
+    attr_name: str,
+    current_mod: str,
+    is_package: bool,
+    sym_bindings: dict[str, tuple[str, str] | None],
+    mod_bindings: dict[str, str],
+) -> tuple[bool, tuple[str, str] | None]:
+    """Trace statements inside ``def __getattr__`` for *attr_name*, returning ``(terminated, resolved_target)``."""
+    for node in stmts:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    mod_bindings[alias.asname] = alias.name
+                    sym_bindings.pop(alias.asname, None)
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    mod_bindings[top] = top
+                    sym_bindings.pop(top, None)
+        elif isinstance(node, ast.ImportFrom):
+            src_mod = _resolve_relative_module(current_mod, is_package, node.level, node.module)
+            if not src_mod:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                sub_mod = f"{src_mod}.{alias.name}"
+                if sub_mod in sys.modules or _locate_module_source(sub_mod) is not None:
+                    mod_bindings[bound] = sub_mod
+                else:
+                    mod_bindings.pop(bound, None)
+                sym_bindings[bound] = (src_mod, alias.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            imp_mod = (
+                _ast_import_module_call(node.value, current_mod=current_mod, is_package=is_package)
+                if isinstance(node.value, ast.Call)
+                else None
+            )
+            rhs = (
+                None
+                if imp_mod is not None
+                else _ast_resolve_expr(
+                    node.value,
+                    param_name=param_name,
+                    attr_name=attr_name,
+                    current_mod=current_mod,
+                    is_package=is_package,
+                    sym_bindings=sym_bindings,
+                    mod_bindings=mod_bindings,
+                )
+            )
+            for tgt in targets:
+                if isinstance(tgt, ast.Name):
+                    if imp_mod is not None:
+                        mod_bindings[tgt.id] = imp_mod
+                        sym_bindings.pop(tgt.id, None)
+                    else:
+                        mod_bindings.pop(tgt.id, None)
+                        sym_bindings[tgt.id] = rhs
+        elif isinstance(node, ast.If):
+            cond = _ast_match_param_condition(node.test, param_name, attr_name)
+            if cond is True:
+                terminated, found = _ast_eval_getattr_body(
+                    node.body,
+                    param_name=param_name,
+                    attr_name=attr_name,
+                    current_mod=current_mod,
+                    is_package=is_package,
+                    sym_bindings=sym_bindings,
+                    mod_bindings=mod_bindings,
+                )
+                if terminated:
+                    return True, found
+            elif cond is False and node.orelse:
+                terminated, found = _ast_eval_getattr_body(
+                    node.orelse,
+                    param_name=param_name,
+                    attr_name=attr_name,
+                    current_mod=current_mod,
+                    is_package=is_package,
+                    sym_bindings=sym_bindings,
+                    mod_bindings=mod_bindings,
+                )
+                if terminated:
+                    return True, found
+        elif isinstance(node, ast.Match) and isinstance(node.subject, ast.Name) and node.subject.id == param_name:
+            for case in node.cases:
+                if case.guard is None and _ast_match_case_matches(case.pattern, attr_name):
+                    terminated, found = _ast_eval_getattr_body(
+                        case.body,
+                        param_name=param_name,
+                        attr_name=attr_name,
+                        current_mod=current_mod,
+                        is_package=is_package,
+                        sym_bindings=sym_bindings,
+                        mod_bindings=mod_bindings,
+                    )
+                    if terminated:
+                        return True, found
+                    break
+        elif isinstance(node, ast.Return):
+            return True, _ast_resolve_expr(
+                node.value,
+                param_name=param_name,
+                attr_name=attr_name,
+                current_mod=current_mod,
+                is_package=is_package,
+                sym_bindings=sym_bindings,
+                mod_bindings=mod_bindings,
+            )
+        elif isinstance(node, ast.Raise):
+            return True, None
+    return False, None
+
+
+def _ast_match_case_matches(pattern: ast.pattern, attr_name: str) -> bool:
+    """Return whether a ``match name:`` case pattern matches string literal *attr_name*."""
+    if isinstance(pattern, ast.MatchValue):
+        return isinstance(pattern.value, ast.Constant) and pattern.value.value == attr_name
+    if isinstance(pattern, ast.MatchOr):
+        return any(_ast_match_case_matches(sub, attr_name) for sub in pattern.patterns)
+    return False
+
+
+def _ast_extract_dict_literal(
+    value: ast.expr | None,
+    *,
+    current_mod: str,
+    is_package: bool,
+) -> dict[str, tuple[str, str]]:
+    """Extract lazy-export entries from an ``ast.Dict`` or single-dict wrapper call such as ``MappingProxyType({...})``."""
+    dict_node: ast.Dict | None = None
+    if isinstance(value, ast.Dict):
+        dict_node = value
+    elif isinstance(value, ast.Call) and len(value.args) == 1 and isinstance(value.args[0], ast.Dict):
+        dict_node = value.args[0]
+    if dict_node is None:
+        return {}
+    return _ast_lazy_exports(dict_node, current_mod=current_mod, is_package=is_package)
+
+
+def _ast_getattr_reexport(
+    fn: ast.FunctionDef,
+    attr_name: str,
+    *,
+    current_mod: str,
+    is_package: bool,
+    top_dicts: Mapping[str, Mapping[str, tuple[str, str]]],
+    sym_bindings: Mapping[str, tuple[str, str] | None],
+    mod_bindings: Mapping[str, str],
+    loaded_mod: ModuleType | None = None,
+) -> tuple[str, str] | None:
+    """Inspect a module's Python Enhancement Proposal (PEP) 562 ``def __getattr__(name)`` statically without running code."""
+    if not fn.args.args:
+        return None
+    param_name = fn.args.args[0].arg
+    local_dicts: dict[str, Mapping[str, tuple[str, str]]] = dict(top_dicts)
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            parsed_local = _ast_extract_dict_literal(node.value, current_mod=current_mod, is_package=is_package)
+            if parsed_local:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for tgt in targets:
+                    if isinstance(tgt, ast.Name):
+                        local_dicts[tgt.id] = parsed_local
+    # Pattern A: any mapping table indexed or queried with param_name inside __getattr__.
+    for table_name in _ast_referenced_mapping_names(fn, param_name):
+        if loaded_mod is not None:
+            rt_table = loaded_mod.__dict__.get(table_name)
+            if isinstance(rt_table, Mapping) and attr_name in rt_table:
+                parsed = _parse_lazy_export_entry(
+                    attr_name, rt_table[attr_name], current_mod=current_mod, is_package=is_package
+                )
+                if parsed is not None:
+                    return parsed
+        if table_name in local_dicts and attr_name in local_dicts[table_name]:
+            return local_dicts[table_name][attr_name]
+    # Pattern B: conditional if/elif or match branches inside __getattr__.
+    _, resolved = _ast_eval_getattr_body(
+        fn.body,
+        param_name=param_name,
+        attr_name=attr_name,
+        current_mod=current_mod,
+        is_package=is_package,
+        sym_bindings=dict(sym_bindings),
+        mod_bindings=dict(mod_bindings),
+    )
+    return resolved
 
 
 def _ast_reexport_step(
@@ -1833,22 +2234,27 @@ def _ast_reexport_step(
     current_mod: str,
     is_package: bool,
     attr_path: str,
+    *,
+    loaded_mod: ModuleType | None = None,
 ) -> tuple[str, str] | None:
-    """Follow one top-level static re-export hop for *attr_path* in *source_path* without executing code."""
+    """Follow one static re-export or PEP 562 ``__getattr__`` hop for *attr_path* without running code."""
     try:
         tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
     except (OSError, UnicodeDecodeError, SyntaxError):
         return None
     sym_bindings: dict[str, tuple[str, str] | None] = {}
     mod_bindings: dict[str, str] = {}
-    lazy_exports: dict[str, tuple[str, str]] = {}
+    top_dicts: dict[str, dict[str, tuple[str, str]]] = {}
     local_classes: set[str] = set()
+    getattr_fn: ast.FunctionDef | None = None
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             local_classes.add(node.name)
             sym_bindings[node.name] = None
             mod_bindings.pop(node.name, None)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+                getattr_fn = node
             local_classes.discard(node.name)
             sym_bindings[node.name] = None
             mod_bindings.pop(node.name, None)
@@ -1880,10 +2286,13 @@ def _ast_reexport_step(
                 sym_bindings[bound] = (src_mod, alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if isinstance(node.value, ast.Dict) and any(
-                isinstance(tgt, ast.Name) and tgt.id in _LAZY_EXPORT_DICT_NAMES for tgt in targets
-            ):
-                lazy_exports.update(_ast_lazy_exports(node.value))
+            parsed_dict = _ast_extract_dict_literal(node.value, current_mod=current_mod, is_package=is_package)
+            for tgt in targets:
+                if isinstance(tgt, ast.Name):
+                    if parsed_dict:
+                        top_dicts[tgt.id] = parsed_dict
+                    else:
+                        top_dicts.pop(tgt.id, None)
             rhs: tuple[str, str] | None = None
             if node.value is not None and (parts := _ast_dotted_name(node.value)) is not None:
                 root = parts[0]
@@ -1917,13 +2326,35 @@ def _ast_reexport_step(
     if dot:
         if head in mod_bindings:
             return (mod_bindings[head], tail)
-        resolved_head = sym_bindings.get(head) or lazy_exports.get(head)
+        resolved_head = sym_bindings.get(head)
+        if resolved_head is None and head not in sym_bindings and getattr_fn is not None:
+            resolved_head = _ast_getattr_reexport(
+                getattr_fn,
+                head,
+                current_mod=current_mod,
+                is_package=is_package,
+                top_dicts=top_dicts,
+                sym_bindings=sym_bindings,
+                mod_bindings=mod_bindings,
+                loaded_mod=loaded_mod,
+            )
         if resolved_head is not None:
             return (resolved_head[0], f"{resolved_head[1]}.{tail}")
         return None
     if head in sym_bindings:
         return sym_bindings[head]
-    return lazy_exports.get(head)
+    if getattr_fn is not None:
+        return _ast_getattr_reexport(
+            getattr_fn,
+            head,
+            current_mod=current_mod,
+            is_package=is_package,
+            top_dicts=top_dicts,
+            sym_bindings=sym_bindings,
+            mod_bindings=mod_bindings,
+            loaded_mod=loaded_mod,
+        )
+    return None
 
 
 def _canonical_target_coords(target: object) -> tuple[str, str] | None:
@@ -1943,7 +2374,16 @@ def _canonical_target_coords(target: object) -> tuple[str, str] | None:
             return (loaded.__module__, loaded.__qualname__)
         loaded_mod = sys.modules.get(mod_name)
         if loaded_mod is not None:
-            step = _lookup_loaded_lazy_export(loaded_mod, attr_path) if isinstance(loaded_mod, ModuleType) else None
+            if not isinstance(loaded_mod, ModuleType):
+                break
+            raw_file = loaded_mod.__dict__.get("__file__")
+            if not isinstance(raw_file, (str, os.PathLike)):
+                break
+            source_path = pathlib.Path(raw_file)
+            if source_path.suffix != ".py" or not source_path.is_file():
+                break
+            is_pkg = "__path__" in loaded_mod.__dict__ or source_path.name == "__init__.py"
+            step = _ast_reexport_step(source_path, mod_name, is_pkg, attr_path, loaded_mod=loaded_mod)
             if step is None:
                 break
             mod_name, attr_path = step
