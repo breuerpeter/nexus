@@ -129,13 +129,18 @@ class GpsSample:
 
 @wp.struct
 class RangeSample:
-    """A range sensor's sample (meters, MAVLink ``MAV_SENSOR_ORIENTATION``); signal ``rangefinder`` of shape ``(1,)``."""
+    """A range sensor's sample. The signal ``rangefinder`` carries it, of shape ``(1,)``."""
 
     time: wp.float64
+    """The sim time of the sample, seconds."""
     distance: wp.float32
+    """The measured range, meters."""
     min_range: wp.float32
+    """The sensor's minimum valid range, meters."""
     max_range: wp.float32
+    """The sensor's maximum valid range, meters."""
     orientation: wp.int32
+    """The sensor orientation, a MAVLink ``MAV_SENSOR_ORIENTATION`` value (25 is downward)."""
 
 
 @cache
@@ -208,6 +213,7 @@ class PointCloud:
 _OBSTACLE_BINS = 72
 _OBSTACLE_INCREMENT_DEG = 5.0
 _OBSTACLE_MAX_DISTANCE_CM = 65533  # reserve max_distance_cm + 1 <= 65534 for clear sectors and 65535 for unknown
+_OBSTACLE_UNKNOWN_CM = 65535
 _MAV_FRAME_BODY_FRD = 12
 
 
@@ -216,12 +222,19 @@ class ObstacleDistance:
     """Horizontal 360-degree obstacle distance array for MAVLink ``OBSTACLE_DISTANCE``."""
 
     time: float
+    """The sim time of the scan, seconds."""
     distances_cm: np.ndarray
+    """Per-sector obstacle distances, ``(72,)`` uint16 cm; ``max_distance_cm + 1`` is clear and ``65535`` unknown."""
     min_distance_cm: int
+    """The minimum valid range, centimeters."""
     max_distance_cm: int
+    """The maximum valid range, centimeters."""
     increment_deg: float = _OBSTACLE_INCREMENT_DEG
+    """Angular width of each sector, degrees."""
     angle_offset_deg: float = 0.0
+    """Bearing of sector 0 relative to the frame forward axis, degrees."""
     frame: int = _MAV_FRAME_BODY_FRD
+    """Coordinate frame of the bearings, a MAVLink ``MAV_FRAME`` value (12 is body FRD)."""
 
 
 _FLU_TO_FRD_QUAT = (1.0, 0.0, 0.0, 0.0)
@@ -252,8 +265,8 @@ def lidar_scan_to_obstacle_distance(
     mount_quat_xyzw: tuple[float, float, float, float] | None = None,
 ) -> ObstacleDistance:
     """Project a sensor-frame :class:`LidarScan` onto 72 body Forward Right Down (FRD) ``OBSTACLE_DISTANCE`` bins."""
-    if isinstance(frame, bool) or not isinstance(frame, int) or not (0 <= frame <= 255):
-        raise ValueError(f"frame must be an integer in 0..255, got {frame!r}")
+    if isinstance(frame, bool) or frame != _MAV_FRAME_BODY_FRD:
+        raise ValueError(f"frame must be MAV_FRAME_BODY_FRD ({_MAV_FRAME_BODY_FRD}), got {frame!r}")
     raw_min = min_distance_m if min_distance_m is not None else (0.2 if scan.min_range_m is None else scan.min_range_m)
     raw_max = (
         max_distance_m if max_distance_m is not None else (100.0 if scan.max_range_m is None else scan.max_range_m)
@@ -270,9 +283,8 @@ def lidar_scan_to_obstacle_distance(
     min_cm, max_cm = round(min_m * 100.0), round(max_m * 100.0)
     if not (0 <= min_cm < max_cm <= _OBSTACLE_MAX_DISTANCE_CM):
         raise ValueError(f"centimeter bounds must satisfy 0 <= min < max <= {_OBSTACLE_MAX_DISTANCE_CM}")
-    rot = _quat_xyzw_to_rot(
-        mount_quat_xyzw if mount_quat_xyzw is not None else (scan.mount_quat_xyzw or _FLU_TO_FRD_QUAT)
-    )
+    q = mount_quat_xyzw if mount_quat_xyzw is not None else (scan.mount_quat_xyzw or _FLU_TO_FRD_QUAT)
+    rot = _quat_xyzw_to_rot(q)
     ranges = np.asarray(scan.ranges_m, dtype=np.float64)
     el_deg, az_deg = np.asarray(scan.elevation_deg, dtype=np.float64), np.asarray(scan.azimuth_deg, dtype=np.float64)
     if ranges.ndim != 2 or el_deg.shape != (ranges.shape[0],) or az_deg.shape != (ranges.shape[1],):
@@ -282,22 +294,33 @@ def lidar_scan_to_obstacle_distance(
         raise ValueError(f"scan.azimuth_offset_deg shape {az_off.shape} != ({ranges.shape[0]},)")
     col_ts = np.asarray(scan.col_timestamps_ns, dtype=np.int64)
     sample_time = float(time) if time is not None else (float(col_ts.max()) * 1e-9 if col_ts.size > 0 else 0.0)
-    distances_cm = np.full(_OBSTACLE_BINS, max_cm + 1, dtype=np.uint16)
+    distances_cm = np.full(_OBSTACLE_BINS, _OBSTACLE_UNKNOWN_CM, dtype=np.uint16)
     if ranges.size > 0:
         el_r = np.broadcast_to(np.deg2rad(el_deg)[:, None], ranges.shape)
         az_r = np.deg2rad(np.broadcast_to(az_deg[None, :], ranges.shape) + (0.0 if az_off is None else az_off[:, None]))
-        ok = np.isfinite(ranges) & (ranges > 0.0) & np.isfinite(el_r) & np.isfinite(az_r)
+        ok = np.isfinite(ranges) & (ranges >= 0.0) & np.isfinite(el_r) & np.isfinite(az_r)
         if np.any(ok):
             r_ok, el_ok, az_ok = ranges[ok], el_r[ok], az_r[ok]
             ce = np.cos(el_ok)
             d_b = np.stack((ce * np.cos(az_ok), ce * np.sin(az_ok), np.sin(el_ok)), axis=-1) @ rot.T
-            z_up, horiz = -r_ok * d_b[:, 2], r_ok * np.hypot(d_b[:, 0], d_b[:, 1])
-            keep = (z_up >= z_lo) & (z_up <= z_hi) & (horiz >= min_m) & (horiz <= max_m)
-            if np.any(keep):
-                cm = np.clip(np.rint(horiz[keep] * 100.0).astype(np.int64), min_cm, max_cm).astype(np.uint16)
-                az_cw = np.rad2deg(np.arctan2(d_b[keep, 1], d_b[keep, 0])) % 360.0
+            h_dir = np.hypot(d_b[:, 0], d_b[:, 1])
+            has_az = h_dir > 1e-6
+            if np.any(has_az):
+                r_az, d_az, h_az = r_ok[has_az], d_b[has_az], h_dir[has_az]
+                u_az = -d_az[:, 2]
+                az_cw = np.rad2deg(np.arctan2(d_az[:, 1], d_az[:, 0])) % 360.0
                 bins = np.floor(((az_cw + 2.5) % 360.0) / 5.0).astype(np.intp) % _OBSTACLE_BINS
-                np.minimum.at(distances_cm, bins, cm)
+                slope = u_az / h_az
+                z_a, z_b = min_m * slope, max_m * slope
+                in_band = (np.maximum(z_a, z_b) >= z_lo) & (np.minimum(z_a, z_b) <= z_hi)
+                horiz, z_up = r_az * h_az, r_az * u_az
+                clear = in_band & ((r_az == 0.0) | (horiz > max_m))
+                if np.any(clear):
+                    np.minimum.at(distances_cm, bins[clear], np.uint16(max_cm + 1))
+                keep = (r_az > 0.0) & (z_up >= z_lo) & (z_up <= z_hi) & (horiz >= min_m) & (horiz <= max_m)
+                if np.any(keep):
+                    cm = np.clip(np.rint(horiz[keep] * 100.0).astype(np.int64), min_cm, max_cm).astype(np.uint16)
+                    np.minimum.at(distances_cm, bins[keep], cm)
     return ObstacleDistance(sample_time, distances_cm, min_cm, max_cm, _OBSTACLE_INCREMENT_DEG, 0.0, frame)
 
 

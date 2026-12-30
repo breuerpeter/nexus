@@ -211,36 +211,6 @@ def _is_unset_range(s) -> bool:
     return (float(s.time), float(s.distance), float(s.min_range), float(s.max_range), int(s.orientation)) == (0,) * 5
 
 
-def _stage_lidar_metadata(stage, model) -> dict[str, tuple | None]:
-    """Read rigid base-body mount rotations and authored range bounds for ``NexusLidarAPI`` prims."""
-    if stage is None or model is None:
-        return {}
-    from pxr import Usd, UsdGeom
-
-    labels = getattr(model, "body_label", None)
-    base_body = str(labels[0]) if labels else None
-    meta: dict[str, tuple | None] = {}
-    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
-        if "NexusLidarAPI" not in prim.GetAppliedSchemas():
-            continue
-        parent = str(prim.GetParent().GetPath())
-        if base_body is not None and parent != base_body and not base_body.endswith(parent):
-            continue
-        xform = UsdGeom.Xformable(prim).GetLocalTransformation()
-        m3 = np.array([[float(xform[i][j]) for j in range(3)] for i in range(3)], dtype=np.float64)
-        if not np.allclose(m3 @ m3.T, np.eye(3), atol=1e-4) or float(np.linalg.det(m3)) <= 0.0:
-            continue
-        q = xform.ExtractRotationQuat()
-        im = q.GetImaginary()
-        near, far = prim.GetAttribute("omni:sensor:Core:nearRangeM"), prim.GetAttribute("omni:sensor:Core:farRangeM")
-        near_m = float(near.Get()) if near and near.HasAuthoredValueOpinion() else None
-        far_m = float(far.Get()) if far and far.HasAuthoredValueOpinion() else None
-        key = prim.GetName().lower()
-        q4 = (float(im[0]), float(im[1]), float(im[2]), float(q.GetReal()))
-        meta[key] = None if key in meta else (q4, near_m, far_m)
-    return meta
-
-
 def _encode_battery_voltages(
     voltage_v: float,
     *,
@@ -296,10 +266,7 @@ class Px4MavlinkController(Component):
         gravity_arr = getattr(ctx.model, "gravity", None)
         geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0]) if origin_arr is not None else None
         gravity = tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81)
-        meta = _stage_lidar_metadata(ctx.stage, ctx.model)
-        return cls(
-            instance=ctx.run_instance, geodetic_origin=geodetic_origin, gravity=gravity, _lidar_meta=meta, **attrs
-        )
+        return cls(instance=ctx.run_instance, geodetic_origin=geodetic_origin, gravity=gravity, **attrs)
 
     def __init__(
         self,
@@ -316,7 +283,6 @@ class Px4MavlinkController(Component):
         obstacle_distance: bool = False,
         obstacle_host: str | None = None,
         obstacle_port: int | None = None,
-        _lidar_meta: dict[str, tuple | None] | None = None,
     ):
         """Configure the HIL link; nothing listens until ``connect``.
 
@@ -375,7 +341,6 @@ class Px4MavlinkController(Component):
         ):
             raise ValueError(f"Px4MavlinkController: obstacle_port must be an int in 1..65535, got {obstacle_port!r}")
         self.obstacle_port = PAYLOAD_PORT + instance if obstacle_port is None else obstacle_port
-        self._lidar_meta = dict(_lidar_meta or ())
         self.gps_fix_type = 3
         self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
         self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
@@ -420,6 +385,7 @@ class Px4MavlinkController(Component):
         # The time of the last sample of each sensor the exchange sent; a sample with another time is new.
         self._sent = dict.fromkeys(("imu", "mag", "baro", "gps"), math.nan)
         self._range_sent: dict[int, float] = {}
+        self._range_pending: list[tuple[int, float, tuple[int, ...]]] = []
         self._obs_sent: dict[tuple[str, int], float] = {}
 
     @property
@@ -500,6 +466,7 @@ class Px4MavlinkController(Component):
             self._obs_mav = mavutil.mavlink.MAVLink(
                 None, srcSystem=self.target_system, srcComponent=mavutil.mavlink.MAV_COMP_ID_OBSTACLE_AVOIDANCE
             )
+        self._range_pending.clear()
         for buf in self.rangefinder.buffer or ():
             if _is_unset_range(buf.list()[0]):
                 buf.assign(np.asarray([(math.nan, 0.0, 0.0, 0.0, 0)], dtype=_sc.RangeSample.numpy_dtype()))
@@ -549,8 +516,7 @@ class Px4MavlinkController(Component):
             self._bat_start = None
             self._bat_sent = 0
             self._bat_cells.clear()
-            self._range_sent.clear()
-            self._obs_sent.clear()
+            self._range_pending.clear()
 
     def _truth(self, tick) -> None:
         """Copy the base body's true pose, rates, velocity, and specific force to the host in PX4's frames
@@ -623,16 +589,29 @@ class Px4MavlinkController(Component):
         """Whether writes on the HIL link reach a connected peer (always true for portless test doubles)."""
         return self.mav is not None and (not hasattr(self.mav, "port") or self.mav.port is not None)
 
-    def _rangefinder_messages(self, time_usec: int, owner: str) -> tuple[list[tuple[int, ...]], dict[int, float]]:
+    def _last_range_time(self, idx: int) -> float | None:
+        for p_idx, st, _ in reversed(self._range_pending):
+            if p_idx == idx:
+                return st
+        return self._range_sent.get(idx)
+
+    def _flush_pending_ranges(self) -> None:
+        if self._range_pending and self._hil_ready():
+            for idx, st, args in self._range_pending:
+                self.proto.distance_sensor_send(*args)
+                self._range_sent[idx] = st
+            self._range_pending.clear()
+
+    def _rangefinder_messages(self, time_usec: int, owner: str) -> list[tuple[int, float, tuple[int, ...]]]:
         """Build checked ``DISTANCE_SENSOR`` wire tuples for every fresh wired rangefinder sample."""
         if not self.rangefinder.writers:
-            return [], {}
+            return []
         t_ms = _clamp_int(time_usec // 1000, 0, _UINT32_MAX, field="time_boot_ms", owner=owner)
         laser = mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER
-        sends, updated = [], {}
+        items: list[tuple[int, float, tuple[int, ...]]] = []
         for idx, s in enumerate(self.rangefinder.read()):
             st = float(s.time)
-            if math.isnan(st) or _is_unset_range(s) or st == self._range_sent.get(idx):
+            if math.isnan(st) or _is_unset_range(s) or st == self._last_range_time(idx):
                 continue
             if not math.isfinite(st):
                 raise RunError(f"{owner}: non-finite wire value for rangefinder.time")
@@ -642,9 +621,8 @@ class Px4MavlinkController(Component):
                 for f, v in vals
             )
             ori = _clamp_int(int(s.orientation), 0, _UINT8_MAX, field="rangefinder.orientation", owner=owner)
-            sends.append((t_ms, min_cm, max_cm, dist_cm, laser, min(idx, _UINT8_MAX), ori, _UINT8_MAX))
-            updated[idx] = st
-        return sends, updated
+            items.append((idx, st, (t_ms, min_cm, max_cm, dist_cm, laser, min(idx, _UINT8_MAX), ori, _UINT8_MAX)))
+        return items
 
     def _obstacle_packets(self, time_usec: int, owner: str) -> tuple[list[bytes], dict, int] | None:
         """Build checked ``OBSTACLE_DISTANCE`` UDP datagrams for fresh obstacle or lidar scan signals."""
@@ -667,15 +645,12 @@ class Px4MavlinkController(Component):
             if cloud is None or cloud.scan is None or (ct := _take(("lidar", i), cloud.time)) is None:
                 continue
             w, scan = self.lidar.writers[i], cloud.scan
-            m_q, m_min, m_max = self._lidar_meta.get(w) or (None, None, None)
-            mq = m_q if scan.mount_quat_xyzw is None else scan.mount_quat_xyzw
-            min_m = m_min if scan.min_range_m is None else scan.min_range_m
-            max_m = m_max if scan.max_range_m is None else scan.max_range_m
-            if mq is None or max_m is None:
-                raise RunError(f"{owner}: lidar {w!r} lacks {'mount rotation' if mq is None else 'max range'} for {p}")
+            if scan.mount_quat_xyzw is None or scan.max_range_m is None:
+                missing = "mount rotation" if scan.mount_quat_xyzw is None else "max range"
+                raise RunError(f"{owner}: lidar {w!r} scan lacks {missing} for {p}")
             try:
                 proj = _sc.lidar_scan_to_obstacle_distance(
-                    scan, time=ct, min_distance_m=min_m, max_distance_m=max_m, mount_quat_xyzw=mq
+                    scan, time=ct, min_distance_m=scan.min_range_m, max_distance_m=scan.max_range_m
                 )
             except ValueError as exc:
                 raise RunError(f"{owner}: invalid lidar obstacle projection: {exc}") from exc
@@ -891,13 +866,11 @@ class Px4MavlinkController(Component):
             )
             updated["gps"] = gps_t
 
-        range_sends, updated_range = self._rangefinder_messages(time_usec, owner)
+        range_items = self._rangefinder_messages(time_usec, owner)
         obstacle_batch = self._obstacle_packets(time_usec, owner)
         battery_batch = self._battery_packets(t, owner)
-        hil_ready = self._hil_ready()
         self._sent.update(updated)
-        if hil_ready:
-            self._range_sent.update(updated_range)
+        self._range_pending.extend(range_items)
         # HIL_SENSOR every tick, which marks a sensor's fields updated only on a new sample of it, as PX4's Gazebo
         # Classic bridge does: PX4 publishes a sensor only on a message that marks its fields, so at its rate.
         self.proto.hil_sensor_send(
@@ -916,12 +889,11 @@ class Px4MavlinkController(Component):
         if gps_args is not None:
             self.proto.hil_gps_send(*gps_args, id=0, yaw=gps_yaw)
             self.proto.hil_state_quaternion_send(*state_args)
-        if hil_ready:
-            for range_args in range_sends:
-                self.proto.distance_sensor_send(*range_args)
+        self._flush_pending_ranges()
 
         # Block for actuator controls, the lockstep. None on timeout or stop -> run ends.
         msg = self._recv_controls(timeout, should_stop)
+        self._flush_pending_ranges()
         if msg is None:
             return None
         # Send UDP telemetry once the HIL peer connects so remote autopilots receive datagrams on their IP.

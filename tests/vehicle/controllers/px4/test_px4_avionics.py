@@ -14,6 +14,7 @@ import threading
 import time
 import types
 from contextlib import suppress
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -21,7 +22,6 @@ import warp as wp
 
 from nexus_uav._src.core import schema as sc
 from nexus_uav._src.core.clock import DeviceClock
-from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal, wire
@@ -163,9 +163,9 @@ def test_distance_sensor_cadence_delayed_first_and_preroll_attach():
     assert d0.covariance == 255 and d1.orientation == 25
     assert (d1.time_boot_ms, d1.id, d1.min_distance, d1.max_distance, d1.current_distance) == (4, 0, 20, 5000, 235)
     assert (d2.time_boot_ms, d2.min_distance, d2.max_distance, d2.current_distance) == (12, 0, 65535, 65535)
-    p0 = _Producer("rangefinder", sc.RangeSample, [(0.0, 3.1, 0.2, 50.0, 25)], shape=(1,))
+    p0 = _Producer("rangefinder", sc.RangeSample, [(0.0, 3.1, 0.2, 50.0, 25), (0.004, 2.9, 0.2, 50.0, 25)], shape=(1,))
     pr, _ = _run_wire(p0, ticks=2, kind="DISTANCE_SENSOR", pre_attach=False)
-    assert len(pr) == 1 and pr[0].current_distance == 310
+    assert [(m.time_boot_ms, m.current_distance) for m in pr] == [(0, 310), (4, 290)]
 
 
 def test_lidar_scan_projection_mounts_and_validation():
@@ -175,7 +175,10 @@ def test_lidar_scan_projection_mounts_and_validation():
     out = proj(empty, min_distance_m=0.2, max_distance_m=50.0)
     assert out.time == pytest.approx(0.25) and out.distances_cm.dtype == np.uint16 and np.all(out.distances_cm == 5001)
     assert (out.min_distance_cm, out.max_distance_cm, out.increment_deg, out.frame) == (20, 5000, 5.0, 12)
-    assert np.all(proj(_scan(np.zeros((0, 0)), [], []), max_distance_m=20.0).distances_cm == 2001)
+    assert np.all(proj(_scan(np.zeros((0, 0)), [], []), max_distance_m=20.0).distances_cm == 65535)
+
+    coarse = proj(_scan(np.zeros((1, 36)), [0.0], np.linspace(0.0, 360.0, 36, endpoint=False)), max_distance_m=50.0)
+    assert np.all(coarse.distances_cm[0::2] == 5001) and np.all(coarse.distances_cm[1::2] == 65535)
 
     r = np.zeros((3, 5), np.float32)
     r[0, 0], r[0, 4], r[0, 1], r[0, 2], r[0, 3] = 4.5, 2.0, 3.0, 6.0, 5.0
@@ -183,10 +186,11 @@ def test_lidar_scan_projection_mounts_and_validation():
     obs = proj(_scan(r, [0.0, 30.0, -45.0], [0.0, 90.0, 180.0, 270.0, 1.0]))
     want = [200, round(160.0 * math.cos(math.radians(30.0))), 600, 300]
     assert [int(obs.distances_cm[i]) for i in (0, 18, 36, 54)] == want
-    assert np.all(np.delete(obs.distances_cm, [0, 18, 36, 54]) == 10001)
+    assert np.all(np.delete(obs.distances_cm, [0, 18, 36, 54]) == 65535)
     id_obs = proj(_scan([[3.0]], [0.0], [90.0], max_range_m=40.0), mount_quat_xyzw=(0.0, 0.0, 0.0, 1.0))
-    assert id_obs.distances_cm[18] == 300 and id_obs.distances_cm[54] == 4001
-    for key, val in (("max_distance_m", 700.0), ("z_min_m", 2.0), ("frame", 300), ("mount_quat_xyzw", (0,) * 4)):
+    assert id_obs.distances_cm[18] == 300 and id_obs.distances_cm[54] == 65535
+    bad_kw = (("max_distance_m", 700.0), ("z_min_m", 2.0), ("frame", 0), ("frame", 300), ("mount_quat_xyzw", (0,) * 4))
+    for key, val in bad_kw:
         with pytest.raises(ValueError):
             proj(empty, **{key: val})
     with pytest.raises(ValueError, match="exceeds"):
@@ -198,31 +202,26 @@ def test_obstacle_distance_udp_mounted_warp_lidar_and_seq_increment():
     newton, pxr = pytest.importorskip("newton"), pytest.importorskip("pxr")
     from nexus_uav._src.vehicle.sensors.warp_lidar import WarpLidarSensor
 
-    def _run_mounted(yaw_deg: float, max_range: float, rx_port: int) -> bool:
-        mb = newton.ModelBuilder()
-        boxes = [
-            ("/v/body", wp.vec3(0, 0, 1.5), wp.quat(1, 0, 0, 0), 1.0, (0.05, 0.05, 0.05)),
-            ("/w/r", wp.vec3(0, -3.0, 1.5), wp.quat_identity(), 0.0, (4.0, 0.05, 2.0)),
-            ("/w/f", wp.vec3(45.0, 0, 1.5), wp.quat_identity(), 0.0, (0.05, 8.0, 2.0)),
-        ]
-        for label, pos, quat, mass, (hx, hy, hz) in boxes:
-            b = mb.add_body(xform=wp.transform(pos, quat), mass=mass, label=label)
-            mb.add_shape_box(body=b, hx=hx, hy=hy, hz=hz)
-        model = mb.finalize()
-        state = model.state()
-        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
-        stage = pxr.Usd.Stage.CreateInMemory()
-        lp = pxr.UsdGeom.Xform.Define(stage, "/v/body/Lidar").GetPrim()
-        lp.ApplyAPI("NexusLidarAPI")
-        pxr.UsdGeom.Xformable(lp).AddTranslateOp().Set(pxr.Gf.Vec3d(0.0, 0.0, -0.1))
-        if yaw_deg:
-            pxr.UsdGeom.Xformable(lp).AddRotateZOp().Set(yaw_deg)
-        lp.CreateAttribute("omni:sensor:Core:farRangeM", pxr.Sdf.ValueTypeNames.Float).Set(max_range)
-        kw = {"stage": stage, "channels": 1, "azimuth_steps": 72, "fov_v": (0.0, 0.0), "min_range": 0.2}
-        lidar = WarpLidarSensor(model, "/v/body/Lidar", max_range=max_range, rate=0.0, acquisition_time=False, **kw)
-        attrs = {"ip": "127.0.0.1", "obstacle_distance": True, "obstacle_port": rx_port}
-        c = ctrl.Px4MavlinkController.from_usd(BuildContext(stage=stage, model=model), attrs)
-        return _run_wire(lidar, ticks=2, controller=c, state=state)[1]
+    class _TaggedLidar(WarpLidarSensor):
+        def sample(self, state, t) -> None:
+            super().sample(state, t)
+            if (pc := self.out.buffer.value) is not None and pc.scan is not None:
+                q = wp.transform_get_rotation(self._mount_xform)
+                q4 = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+                s = replace(pc.scan, min_range_m=self.min_range, max_range_m=self.max_range, mount_quat_xyzw=q4)
+                self.out.write(sc.PointCloud(pc.time, pc.points, scan=s))
+
+    mb = newton.ModelBuilder()
+    for label, pos, quat, mass, (hx, hy, hz) in (
+        ("/v/body", wp.vec3(0, 0, 1.5), wp.quat(1, 0, 0, 0), 1.0, (0.05, 0.05, 0.05)),
+        ("/w/r", wp.vec3(0, -3.0, 1.5), wp.quat_identity(), 0.0, (4.0, 0.05, 2.0)),
+        ("/w/f", wp.vec3(45.0, 0, 1.5), wp.quat_identity(), 0.0, (0.05, 8.0, 2.0)),
+    ):
+        b = mb.add_body(xform=wp.transform(pos, quat), mass=mass, label=label)
+        mb.add_shape_box(body=b, hx=hx, hy=hy, hz=hz)
+    model = mb.finalize()
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
         rx.bind(("127.0.0.1", 0))
@@ -236,14 +235,21 @@ def test_obstacle_distance_udp_mounted_warp_lidar_and_seq_increment():
         p_dir = _Producer("obstacle_distance", sc.ObstacleDistance, [obs0, obs0])
         _, had_dir = _run_wire(p_dir, ticks=2, controller=_ctrl(obstacle_port=rx_port))
         (md,) = _drain_udp(rx)
-        assert had_dir and md.distances[18] == 350 and md.distances[0] == 4001 and md.get_srcComponent() == 196
+        assert had_dir and md.distances[18] == 350 and md.distances[0] == 65535 and md.get_srcComponent() == 196
 
         for mount_yaw in (0.0, 90.0):
-            assert _run_mounted(mount_yaw, 40.0, rx_port) is True
+            stage = pxr.Usd.Stage.CreateInMemory()
+            lp = pxr.UsdGeom.Xform.Define(stage, "/v/body/Lidar").GetPrim()
+            pxr.UsdGeom.Xformable(lp).AddTranslateOp().Set(pxr.Gf.Vec3d(0.0, 0.0, -0.1))
+            if mount_yaw:
+                pxr.UsdGeom.Xformable(lp).AddRotateZOp().Set(mount_yaw)
+            kw = {"stage": stage, "channels": 1, "azimuth_steps": 72, "fov_v": (0.0, 0.0), "min_range": 0.2}
+            lidar = _TaggedLidar(model, "/v/body/Lidar", max_range=40.0, rate=0.0, acquisition_time=False, **kw)
+            c_obs = _ctrl(obstacle_distance=True, obstacle_port=rx_port)
+            assert _run_wire(lidar, ticks=2, controller=c_obs, state=state)[1]
             m0, m1 = _drain_udp(rx)
-            assert (m0.get_seq(), m1.get_seq()) == (0, 1) and m0.get_srcComponent() == 196
-            assert (m0.max_distance, m0.distances[0], m0.distances[54]) == (4000, 4001, 4001)
-            assert 285 <= m0.distances[18] <= 305
+            assert (m0.get_seq(), m1.get_seq(), m0.get_srcComponent(), m0.max_distance) == (0, 1, 196, 4000)
+            assert (m0.distances[0], m0.distances[54]) == (4001, 4001) and 285 <= m0.distances[18] <= 305
 
 
 def test_atomic_failures_missing_lidar_metadata_and_reset():
@@ -253,14 +259,8 @@ def test_atomic_failures_missing_lidar_metadata_and_reset():
     def _no_recv(**kw):
         raise AssertionError("must fail before recv_match")
 
-    ns = types.SimpleNamespace(
-        target_system=0,
-        target_component=0,
-        recv_match=_no_recv,
-        hil_sensor_send=lambda *a: sent.append("HIL"),
-        distance_sensor_send=lambda *a: sent.append("DIST"),
-    )
-    ns.mav = ns
+    ns = types.SimpleNamespace(target_system=0, target_component=0, recv_match=_no_recv)
+    ns.hil_sensor_send, ns.distance_sensor_send, ns.mav = lambda *a: sent.append("H"), lambda *a: sent.append("D"), ns
     obs_bad = sc.ObstacleDistance(0.0, np.zeros(10, np.uint16), 20, 4000)
     bad_r = _Producer("rangefinder", sc.RangeSample, [(0.0, math.nan, 0.2, 50.0, 25)], shape=(1,))
     bad_o = _Producer("obstacle_distance", sc.ObstacleDistance, [obs_bad])
@@ -282,9 +282,12 @@ def test_atomic_failures_missing_lidar_metadata_and_reset():
             setup()
             with pytest.raises(RunError, match=pat):
                 c.exchange(t0, timeout=0.1)
-        assert sent == [] and c._range_sent == {} and c._obs_sent == {} and c._obs_mav.seq == 0
-        c._range_sent[0], c._obs_sent[("obs", 0)] = 0.0, 0.0
+        assert (
+            sent == [] and c._range_sent == {} and c._range_pending == [] and c._obs_sent == {} and c._obs_mav.seq == 0
+        )
+        c._range_pending.append((0, 0.0, (0, 20, 5000, 310, 0, 0, 25, 255)))
+        c._range_sent[0], c._obs_sent[("obs", 0)] = 3.2, 3.2
         c.on_reset([0])
-        assert c._range_sent == {} and c._obs_sent == {}
+        assert c._range_pending == [] and c._range_sent[0] == 3.2 and c._obs_sent[("obs", 0)] == 3.2
     finally:
         c.close()
