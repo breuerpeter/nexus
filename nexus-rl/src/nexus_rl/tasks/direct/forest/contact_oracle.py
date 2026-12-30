@@ -44,6 +44,14 @@ class ContactOracle:
         self.airframe_half_height = _nonneg(airframe_half_height, "airframe_half_height")
         self.centers_xy, self.radii, self.heights = self._check(centers_xy, radii, heights)
         self.num_envs, self.num_trees = int(self.centers_xy.shape[0]), int(self.centers_xy.shape[1])
+        self.active_mask = torch.ones((self.num_envs, self.num_trees), dtype=torch.bool, device=self.centers_xy.device)
+
+    def set_active_mask(self, active_mask: torch.Tensor) -> None:
+        """Replace per-environment active trunk mask ``(N, M)`` in place."""
+        mask = torch.as_tensor(active_mask, dtype=torch.bool, device=self.centers_xy.device)
+        if mask.shape != (self.num_envs, self.num_trees):
+            raise ValueError(f"active_mask must have shape {(self.num_envs, self.num_trees)}, got {tuple(mask.shape)}")
+        self.active_mask.copy_(mask)
 
     @staticmethod
     def _check(centers_xy, radii, heights) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -78,7 +86,8 @@ class ContactOracle:
         d_xy = torch.linalg.vector_norm(pos[:, None, :2] - self.centers_xy, dim=-1) - (self.radii + self.airframe_radius)  # fmt: skip
         z, hh = pos[:, None, 2], self.airframe_half_height
         d_z = torch.maximum(z - (self.heights + hh), -(z + hh))
-        return torch.hypot(d_xy.clamp_min(0.0), d_z.clamp_min(0.0)) + torch.maximum(d_xy, d_z).clamp_max(0.0)
+        clr = torch.hypot(d_xy.clamp_min(0.0), d_z.clamp_min(0.0)) + torch.maximum(d_xy, d_z).clamp_max(0.0)
+        return torch.where(self.active_mask, clr, torch.full_like(clr, float("inf")))
 
     def signed_clearance(self, pos_xyz: torch.Tensor) -> torch.Tensor:
         """Return exact 3D Euclidean signed clearance ``(N,)`` to the nearest trunk (``<= 0`` collides)."""
@@ -98,9 +107,12 @@ class ContactOracle:
             return out
         k_eff = min(k, self.num_trees)
         vals, idx = torch.topk(self._per_tree_clearance(pos), k_eff, dim=1, largest=False, sorted=True)
-        out[:, :k_eff, 0] = self.centers_xy[..., 0].gather(1, idx) - pos[:, :1]
-        out[:, :k_eff, 1] = self.centers_xy[..., 1].gather(1, idx) - pos[:, 1:2]
-        out[:, :k_eff, 2] = vals
+        valid = torch.isfinite(vals)
+        dx = self.centers_xy[..., 0].gather(1, idx) - pos[:, :1]
+        dy = self.centers_xy[..., 1].gather(1, idx) - pos[:, 1:2]
+        out[:, :k_eff, 0] = torch.where(valid, dx, torch.zeros_like(dx))
+        out[:, :k_eff, 1] = torch.where(valid, dy, torch.zeros_like(dy))
+        out[:, :k_eff, 2] = torch.where(valid, vals, torch.full_like(vals, float(pad_distance)))
         return out
 
     def swept_collision(self, prev_pos_xyz: torch.Tensor, curr_pos_xyz: torch.Tensor) -> torch.Tensor:
@@ -120,7 +132,8 @@ class ContactOracle:
         a, b = (d_xy * d_xy).sum(dim=-1), (rel0 * d_xy).sum(dim=-1)
         t_raw = torch.where(a > 1e-12, -b / torch.where(a > 1e-12, a, torch.ones_like(a)), lo)
         closest = rel0 + torch.minimum(torch.maximum(t_raw, lo), hi).unsqueeze(-1) * d_xy
-        return ((lo <= hi) & ((closest * closest).sum(dim=-1) <= (self.radii + self.airframe_radius).square())).any(dim=1)  # fmt: skip
+        hit = self.active_mask & (lo <= hi) & ((closest * closest).sum(dim=-1) <= (self.radii + self.airframe_radius).square())  # fmt: skip
+        return hit.any(dim=1)
 
 
 def sample_forest_layout(

@@ -15,7 +15,7 @@ from nexus_uav import SimTime, WarpCameraSensor
 from nexus_uav.examples._lib.observation import OBS_DIM, POLICY_OBS_DIM
 
 from ..goto.goto_env import GoToEnv, GoToEnvCfg
-from ..goto.quadcopter_newton import PRIVILEGED_OBS_EXTRA_DIM, QuadcopterSceneCfg
+from ..goto.quadcopter_newton import QuadcopterSceneCfg
 from .contact_oracle import ContactOracle, sample_forest_layout
 
 
@@ -88,7 +88,7 @@ class ForestAvoidanceEnvCfg(GoToEnvCfg):
             raise ValueError("depth_width, depth_height, and depth_max_range_m must be positive")
         self.scene.forest.spawn.num_trees = self.num_trees
         base_dim = POLICY_OBS_DIM if self.prev_action_obs else OBS_DIM
-        dr_extra = PRIVILEGED_OBS_EXTRA_DIM if self.domain_randomization.privileged_critic else 0
+        dr_extra = self.domain_randomization.privileged_extra_dim()
         self.observation_space = base_dim + (self.depth_height * self.depth_width if self.use_depth_obs else 0)
         self.state_space = base_dim + dr_extra + 3 * self.privileged_nearest_k
 
@@ -138,10 +138,21 @@ class ForestAvoidanceEnv(GoToEnv):
             min_spacing=cfg.min_spacing, clear_zones=zones, generator=gen, device=dev,
         )  # fmt: skip
         self._oracle = ContactOracle(centers, radii, heights, cfg.airframe_radius, cfg.airframe_half_height)
+        self._full_centers = centers.clone()
+        self._full_radii = radii.clone()
+        self._full_heights = heights.clone()
+        self._env_active_trees = torch.full((n,), cfg.num_trees, dtype=torch.long, device=dev)
+        self._env_forest_level = torch.full((n,), self._curriculum.level, dtype=torch.float64, device=dev)
         self._depth_cam: WarpCameraSensor | None = None
         self._depth_torch: torch.Tensor | None = None
+        self._depth_hold = (
+            torch.ones((n, cfg.depth_height * cfg.depth_width), device=dev) if cfg.use_depth_obs else None
+        )
+        self._depth_valid = torch.zeros(n, dtype=torch.bool, device=dev)
         self._render_tick = 0
         self.set_forest_layout(centers, radii, heights)
+        if self._curriculum.enabled:
+            self._apply_obstacle_curriculum(torch.arange(n, dtype=torch.long, device=dev))
         self._prev_pos_local = self._local_pos().clone()
         self._last_clearance = torch.full((n,), float("inf"), device=dev)
         self._last_collision = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -184,22 +195,93 @@ class ForestAvoidanceEnv(GoToEnv):
         cam.out_depth.buffer = wp.zeros(cam.out_depth.shape, dtype=cam.out_depth.type, device=model.device)
         return cam, wp.to_torch(cam.out_depth.buffer)
 
-    def set_forest_layout(self, centers_xy: torch.Tensor, radii: torch.Tensor, heights: torch.Tensor) -> None:
-        """Update both :class:`ContactOracle` and Newton cylinder shapes to match a per-environment layout."""
-        self._oracle.update(centers_xy, radii, heights)
+    def _sync_forest_shapes(self, env_ids: torch.Tensor | None = None) -> None:
+        """Write Newton cylinder transforms and scales from ``_full_*`` respecting ``_oracle.active_mask``."""
         if self.cfg.num_trees == 0:
             return
         model, origins = self._backend.model, self.scene.env_origins.cpu().numpy()
-        c_np, r_np = self._oracle.centers_xy.cpu().numpy(), self._oracle.radii.cpu().numpy()
-        half_h, idx = 0.5 * self._oracle.heights.cpu().numpy(), self._tree_shape_indices.ravel()
+        active_np = self._oracle.active_mask.cpu().numpy()
+        c_np = self._full_centers.cpu().numpy().copy()
+        c_np[~active_np] = 1.0e4
+        r_np, half_h = self._full_radii.cpu().numpy(), 0.5 * self._full_heights.cpu().numpy()
         xfs, scs = model.shape_transform.numpy().copy(), model.shape_scale.numpy().copy()
-        xfs[idx, :3] = (origins[:, None, :] + np.concatenate([c_np, half_h[..., None]], axis=-1)).reshape(-1, 3)
-        xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
-        scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np.ravel(), half_h.ravel(), 0.0
+        if env_ids is None:
+            idx = self._tree_shape_indices.ravel()
+            xfs[idx, :3] = (origins[:, None, :] + np.concatenate([c_np, half_h[..., None]], axis=-1)).reshape(-1, 3)
+            xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
+            scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np.ravel(), half_h.ravel(), 0.0
+        else:
+            e_np = env_ids.detach().cpu().numpy().astype(np.int64)
+            idx = self._tree_shape_indices[e_np].ravel()
+            pos3 = origins[e_np, None, :] + np.concatenate([c_np[e_np], half_h[e_np, ..., None]], axis=-1)
+            xfs[idx, :3] = pos3.reshape(-1, 3)
+            xfs[idx, 3:6], xfs[idx, 6] = 0.0, 1.0
+            scs[idx, 0], scs[idx, 1], scs[idx, 2] = r_np[e_np].ravel(), half_h[e_np].ravel(), 0.0
         model.shape_transform.assign(xfs)
         model.shape_scale.assign(scs)
         if self._depth_cam is not None:
-            self._depth_cam.on_reset()
+            self._depth_cam.on_reset(env_ids)
+
+    def _compute_active_mask(self, idx: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
+        """Compute per-environment active obstacle masks from each environment's episode difficulty level."""
+        sx = float(self.cfg.scene.robot.init_state.pos[0])
+        lo_x, hi_x = self.cfg.goal_bounds[0]
+        gy_lo, gy_hi = self.cfg.goal_bounds[1]
+        c, r = self._full_centers[idx], self._full_radii[idx]
+        lvl_list = levels.detach().cpu().tolist()
+        t_scales = torch.tensor(
+            [self._curriculum.target_distance_scale_at(lv) for lv in lvl_list], dtype=c.dtype, device=self.device
+        )
+        k_env = torch.tensor(
+            [self._curriculum.active_count_at(self.cfg.num_trees, lv) for lv in lvl_list],
+            dtype=torch.long,
+            device=self.device,
+        )
+        gx_lo = (sx + (lo_x - sx) * t_scales).unsqueeze(-1)
+        gx_hi = (sx + (hi_x - sx) * t_scales).unsqueeze(-1)
+        dx = (gx_lo - c[..., 0]).clamp_min(0.0) + (c[..., 0] - gx_hi).clamp_min(0.0)
+        dy = (gy_lo - c[..., 1]).clamp_min(0.0) + (c[..., 1] - gy_hi).clamp_min(0.0)
+        min_clear = max(float(self.cfg.clear_radius), float(self.cfg.airframe_radius) + 1.0e-3)
+        clear_of_goal = torch.hypot(dx, dy) >= (r + min_clear)
+        rank = torch.cumsum(clear_of_goal.to(torch.long), dim=1)
+        return clear_of_goal & (rank <= k_env.unsqueeze(-1))
+
+    def set_forest_layout(self, centers_xy: torch.Tensor, radii: torch.Tensor, heights: torch.Tensor) -> None:
+        """Update both :class:`ContactOracle` and Newton cylinder shapes to match a per-environment layout."""
+        self._oracle.update(centers_xy, radii, heights)
+        self._full_centers.copy_(self._oracle.centers_xy)
+        self._full_radii.copy_(self._oracle.radii)
+        self._full_heights.copy_(self._oracle.heights)
+        if self._curriculum.enabled and self.cfg.num_trees > 0:
+            all_ids = torch.arange(self.num_envs, dtype=torch.long, device=self.device)
+            mask = self._compute_active_mask(all_ids, self._env_forest_level)
+            self._env_active_trees.copy_(mask.sum(dim=1))
+            self._oracle.set_active_mask(mask)
+        self._sync_forest_shapes(None)
+
+    def _scaled_goal_x_range(self) -> tuple[float, float]:
+        """Goal X bounds scaled from the start X position by the active curriculum target distance scale."""
+        sx = float(self.cfg.scene.robot.init_state.pos[0])
+        lo, hi = self.cfg.goal_bounds[0]
+        scale = self._curriculum.target_distance_scale if self._curriculum.enabled else 1.0
+        return (sx + (lo - sx) * scale, sx + (hi - sx) * scale)
+
+    def _apply_obstacle_curriculum(self, env_ids: torch.Tensor) -> None:
+        """Apply the curriculum active obstacle mask to resetting environments while keeping the scaled goal clear."""
+        idx = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
+        if idx.numel() == 0 or self.cfg.num_trees == 0:
+            return
+        self._env_forest_level[idx] = self._curriculum.level
+        new_mask = self._compute_active_mask(idx, self._env_forest_level[idx])
+        mask = self._oracle.active_mask.clone()
+        changed = (new_mask != mask[idx]).any(dim=1)
+        if not bool(changed.any()):
+            return
+        upd = idx[changed]
+        mask[upd] = new_mask[changed]
+        self._env_active_trees[upd] = mask[upd].sum(dim=1)
+        self._oracle.set_active_mask(mask)
+        self._sync_forest_shapes(upd)
 
     def _local_pos(self) -> torch.Tensor:
         return self._robot.data.root_pos_w.torch - self._terrain.env_origins
@@ -249,7 +331,13 @@ class ForestAvoidanceEnv(GoToEnv):
             raw = self._depth_torch
             norm = (raw / self.cfg.depth_max_range_m).clamp(0.0, 1.0)
             depth = torch.where(torch.isfinite(raw) & (raw > 0.0), norm, torch.ones_like(raw))
-            policy = torch.cat([base, depth.reshape(self.num_envs, -1)], dim=-1)
+            flat_depth = depth.reshape(self.num_envs, -1)
+            if self._depth_hold is not None:
+                drop_d = self._last_obs_drop & self._depth_valid
+                flat_depth = torch.where(drop_d.unsqueeze(-1), self._depth_hold, flat_depth)
+                self._depth_hold.copy_(flat_depth)
+                self._depth_valid.fill_(True)
+            policy = torch.cat([base, flat_depth], dim=-1)
         if self.cfg.privileged_nearest_k > 0:
             near = self._oracle.nearest_obstacles(self._local_pos(), self.cfg.privileged_nearest_k)
             critic = torch.cat([critic_base, near.reshape(self.num_envs, -1)], dim=-1)
@@ -262,16 +350,24 @@ class ForestAvoidanceEnv(GoToEnv):
         coll_count = int(torch.count_nonzero(self._last_collision[ids]).item())
         finite_clear = self._min_clearance[ids][torch.isfinite(self._min_clearance[ids])]
         super()._reset_idx(ids)
+        if self._curriculum.enabled:
+            self._apply_obstacle_curriculum(ids)
+            self.extras["log"]["Curriculum/active_trees"] = float(self._env_active_trees.float().mean().item())
         self.extras["log"]["Episode_Termination/collision"] = coll_count
         if finite_clear.numel() > 0:
             self.extras["log"]["Metrics/min_clearance"] = float(finite_clear.amin().item())
+        gx_lo, gx_hi = self._scaled_goal_x_range()
         goal = torch.empty((len(ids), 3), device=self.device)
-        for ax, rng in enumerate(self.cfg.goal_bounds):
-            goal[:, ax].uniform_(*rng)
+        goal[:, 0].uniform_(gx_lo, gx_hi)
+        goal[:, 1].uniform_(*self.cfg.goal_bounds[1])
+        goal[:, 2].uniform_(*self.cfg.goal_bounds[2])
         self._desired_pos_w[ids] = goal + self._terrain.env_origins[ids]
         self._prev_pos_local[ids] = self._local_pos()[ids]
         self._last_collision[ids] = False
         self._last_clearance[ids] = float("inf")
         self._min_clearance[ids] = float("inf")
+        self._depth_valid[ids] = False
+        if self._depth_hold is not None:
+            self._depth_hold[ids] = 1.0
         if self._depth_cam is not None:
             self._depth_cam.on_reset(ids)
