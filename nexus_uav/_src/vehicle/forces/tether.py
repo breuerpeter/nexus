@@ -99,11 +99,10 @@ def _tether_wrench_kernel(
 ):
     env = wp.tid()
     bi = bodies[env]
-    tf = body_q[bi]
+    tf, qd = body_q[bi], body_qd[bi]
     q = wp.transform_get_rotation(tf)
     p_attach = wp.transform_get_translation(tf) + wp.quat_rotate(q, attach_body)
     r_com = wp.quat_rotate(q, attach_body - body_com[bi])
-    qd = body_qd[bi]
     v_attach = wp.spatial_top(qd) + wp.cross(wp.spatial_bottom(qd), r_com)
     res = _eval_tether(p_attach, v_attach, anchors[env], cfg, gravity)
     force_world = wp.vec3(res[0], res[1], res[2])
@@ -155,10 +154,8 @@ class TetherForce(Component):
         b_kw = {"owner": "TetherForce", "num_envs": num_envs, "body_indices": body_indices}
         bodies = _resolve_body_indices(model, self.path, **b_kw)
         n, dev = len(bodies), getattr(model, "device", None)
-        self.num_envs = n
-        self._bodies = wp.array(bodies, dtype=wp.int32, device=dev)
-        pts = _parse_anchors(self.path, anchor_world, n, env_origins)
-        self.anchors = wp.array(pts, dtype=wp.vec3, device=dev)
+        self.num_envs, self._bodies = n, wp.array(bodies, dtype=wp.int32, device=dev)
+        self.anchors = wp.array(_parse_anchors(self.path, anchor_world, n, env_origins), dtype=wp.vec3, device=dev)
         bcom = getattr(model, "body_com", None)
         self._body_com = bcom if bcom is not None else wp.zeros(len(model.body_label), dtype=wp.vec3, device=dev)
         self._attach_wp = wp.vec3(*self.attach_body)

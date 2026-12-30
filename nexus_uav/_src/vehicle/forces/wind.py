@@ -130,10 +130,14 @@ def _wind_step_kernel(
     body_f: wp.array(dtype=wp.spatial_vector),
 ):
     env = wp.tid()
-    k = step_count[env]
-    s, sub = wp.int64(k % substeps), wp.int64(substeps)
-    next_ns = elapsed_ns[env] + (((s + wp.int64(1)) * period_ns) // sub - (s * period_ns) // sub)
-    t_ns = explicit_t_ns if use_explicit_t != 0 else next_ns
+    k, cur_ns = step_count[env], elapsed_ns[env]
+    dt_ns = period_ns
+    if period_ns > wp.int64(0) and substeps > 1:
+        sub, rem = wp.int64(substeps), cur_ns % period_ns
+        s = wp.int64(wp.rint(wp.float64(rem) * wp.float64(sub) / wp.float64(period_ns))) % sub
+        end_ns = wp.int64(wp.rint(wp.float64((s + wp.int64(1)) * period_ns) / wp.float64(sub)))
+        dt_ns = end_ns - wp.int64(wp.rint(wp.float64(s * period_ns) / wp.float64(sub)))
+    t_ns = explicit_t_ns if use_explicit_t != 0 else (cur_ns + dt_ns)
     turb = turb_state[env]
     if dt_f > 0.0:
         if wp.dot(p.turb_sigma, p.turb_sigma) > 0.0:
@@ -148,14 +152,13 @@ def _wind_step_kernel(
             turb_state[env] = turb
         step_count[env] = k + 1
         elapsed_ns[env] = t_ns
-    alpha = _gust_envelope_ns(t_ns, p.gust_start_ns, p.gust_duration_ns, p.gust_ramp_ns)
-    v_wind = p.steady + p.gust_vel * alpha + turb
+    v_wind = p.steady + p.gust_vel * _gust_envelope_ns(t_ns, p.gust_start_ns, p.gust_duration_ns, p.gust_ramp_ns) + turb
     wind_out[env] = v_wind
     bi = bodies[env]
     q = wp.transform_get_rotation(body_q[bi])
-    v_rel_body = wp.quat_rotate_inv(q, wp.spatial_top(body_qd[bi]) - v_wind)
-    force_world = wp.quat_rotate(q, airframe_drag_force(v_rel_body, p.linear_drag, p.drag_area, p.air_density))
-    wp.atomic_add(body_f, bi, wp.spatial_vector(w=force_world, v=wp.vec3(0.0, 0.0, 0.0)))
+    v_rel = wp.quat_rotate_inv(q, wp.spatial_top(body_qd[bi]) - v_wind)
+    f_w = wp.quat_rotate(q, airframe_drag_force(v_rel, p.linear_drag, p.drag_area, p.air_density))
+    wp.atomic_add(body_f, bi, wp.spatial_vector(w=f_w, v=wp.vec3(0.0, 0.0, 0.0)))
 
 
 @wp.kernel
@@ -227,8 +230,7 @@ class WindField(Component):
         b_kw = {"owner": "WindField", "num_envs": num_envs, "body_indices": body_indices}
         bodies = _resolve_body_indices(model, self.path, **b_kw)
         n, dev = len(bodies), getattr(model, "device", None)
-        self.num_envs = n
-        self._bodies = wp.array(bodies, dtype=wp.int32, device=dev)
+        self.num_envs, self._bodies = n, wp.array(bodies, dtype=wp.int32, device=dev)
         self._elapsed_ns = wp.zeros(n, dtype=wp.int64, device=dev)
         self._turb, self._step = wp.zeros(n, dtype=wp.vec3, device=dev), wp.zeros(n, dtype=wp.int32, device=dev)
         s_ns, d_ns = round(self.gust_start_s * 1e9), round(self.gust_duration_s * 1e9)
@@ -258,7 +260,7 @@ class WindField(Component):
                 if substeps < 1 or not math.isclose(p_s, substeps * step_dt, rel_tol=1e-5, abs_tol=1e-9):
                     raise ValueError(f"{self.path}: period={p_s:g} must be a positive multiple of dt={step_dt:g}")
                 p_ns = wp.int64(round(p_s * 1.0e9))
-        exp_ns = wp.int64(0 if t is None else round(_check_scalar(self.path, "t", t) * 1.0e9))
+        exp_ns = wp.int64(0 if t is None else round(_check_scalar(self.path, "t", t, non_negative=True) * 1.0e9))
         ins = (self._bodies, self._params, p_ns, substeps, float(step_dt), int(t is not None), exp_ns)
         outs = (self._elapsed_ns, self._turb, self._step, self.wind.buffer, state.body_f)
         dev = self._bodies.device

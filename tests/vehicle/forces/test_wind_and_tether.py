@@ -44,8 +44,9 @@ def _build_free_bodies(num_envs: int = 1, *, mass: float = 2.0, gravity=(0.0, 0.
     root = newton.ModelBuilder()
     proto = root if num_envs == 1 else newton.ModelBuilder()
     root.gravity = proto.gravity = gravity
-    b = proto.add_link(mass=mass, inertia=wp.mat33(np.eye(3) * 0.05), label="/Vehicle/body")
-    proto.add_articulation([proto.add_joint_free(b)])
+    proto.add_articulation(
+        [proto.add_joint_free(proto.add_link(mass=mass, inertia=wp.mat33(np.eye(3) * 0.05), label="/Vehicle/body"))]
+    )
     if num_envs > 1:
         root.replicate(proto, num_envs, spacing=(0.0, 0.0, 0.0))
     return root.finalize(device=device)
@@ -96,22 +97,25 @@ def test_wind_steady_drag_and_gust_boundaries():
         gust.add(state, dt=0.0, t=t_val)
         np.testing.assert_allclose(gust.wind.read(), [1.0, gy, 0.0], rtol=1e-5, atol=1e-5)
 
-    # Integer-ns boundaries, explicit-to-implicit handoff, 1024 Hz half-ns rounding, and 3-substep TickEngine period.
+    # Integer-ns boundaries, 3-substep explicit->implicit handoff, negative-t guard, 1024 Hz rounding, and TickEngine.
     step = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=0.1, gust_duration_s=0.2)
     vals = [float((step.add(state, dt=0.005), step.wind.read())[1][0]) for _ in range(62)]
-    assert vals[18] == 0.0 and vals[19] == 4.0 and vals[58] == 4.0 and vals[59] == 0.0 and vals[60] == 0.0
-    sw = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=0.02, gust_duration_s=0.02)
-    sw.add(state, dt=0.01, t=0.01)
-    v_a = float(sw.wind.read()[0])
-    sw.add(state, dt=0.01)
-    assert (v_a, float(sw.wind.read()[0])) == (0.0, 4.0)
+    assert (vals[18], vals[19], vals[58], vals[59], vals[60]) == (0.0, 4.0, 4.0, 0.0, 0.0)
+    p3, dt3 = 0.005, 0.005 / 3.0
+    sw = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=dt3, gust_duration_s=dt3)
+    sw.add(state, dt=dt3, t=dt3, period=p3)
+    with pytest.raises(ValueError):
+        sw.add(state, dt=dt3, t=-0.01)
+    assert (int(sw._step.numpy()[0]), int(sw._elapsed_ns.numpy()[0]), float(sw.wind.read()[0])) == (1, 1_666_667, 4.0)
+    rest = [float((sw.add(state, dt=dt3, period=p3), sw.wind.read())[1][0]) for _ in range(2)]
+    assert (*rest, int(sw._elapsed_ns.numpy()[0])) == (4.0, 0.0, 5_000_000)
     dt_h = 1.0 / 1024.0
     half_ns = WindField(model, "/Vehicle/body", gust_velocity=(3, 0, 0), gust_start_s=dt_h, gust_duration_s=dt_h)
     half_ns.add(state, dt=dt_h)
     assert float(half_ns.wind.read()[0]) == 3.0
     m_sub = _build_free_bodies(1)
-    sub_wind = WindField(m_sub, "/Vehicle/body", gust_velocity=(5, 0, 0), gust_start_s=0.004, gust_duration_s=0.004)
-    rec = _run_engine(m_sub, [sub_wind], 0.004, 2, substeps=3)
+    sub_w = WindField(m_sub, "/Vehicle/body", gust_velocity=(5, 0, 0), gust_start_s=0.004, gust_duration_s=0.004)
+    rec = _run_engine(m_sub, [sub_w], 0.004, 2, substeps=3)
     np.testing.assert_allclose(rec.histories["vehicle/forces/wind/wind"].arrays()["wind"][:, 0], [0.0, 5.0, 0.0])
 
 
@@ -144,18 +148,14 @@ def test_tether_slack_taut_unilateral_smooth_weight_and_torque():
     kw = {"attach_body": attach, "rest_length": 5.0, "stiffness": 100.0, "damping": 20.0, "linear_density": 0.04}
     tether = TetherForce(model, "/Vehicle/body", **kw)
 
-    # Smooth cable weight change across z = anchor.z at 4 m horizontal separation (no step jump).
+    # Smooth cable weight across anchor height, slack vertically, taut with damping/torque, and unilateral clamp.
     _set_state(state, [[3.8, 0.0, 0.3 + 1.0e-5, 0.0, 0.0, 0.0, 1.0]])
     tether.add(state)
     assert tether.tension.read() == 0.0 and abs(float(state.body_f.numpy()[0, 2])) < 1.0e-5
-
-    # Slack vertically higher than anchor: zero tension, exact half-catenary weight.
     _set_state(state, [[-0.2, 0.0, 3.3, 0.0, 0.0, 0.0, 1.0]])
     tether.add(state)
     f_grav = np.array([0.0, 0.0, -0.5 * 0.04 * 3.0 * DEFAULT_GRAVITY])
     np.testing.assert_allclose(state.body_f.numpy()[0], np.r_[f_grav, np.cross(attach, f_grav)], rtol=1e-5, atol=1e-5)
-
-    # Taut and extending: spring plus damping tension along -u, elevation-weighted cable gravity, and torque.
     _set_state(state, [[3.8, 0.0, 5.3, 0.0, 0.0, 0.0, 1.0]], [[1.0, 0.0, 2.0, 0.0, 1.0, 0.0]])
     tether.add(state)
     p_a, v_a = np.array([4.0, 0.0, 5.0]), np.array([1.0, 0.0, 2.0]) + np.cross([0.0, 1.0, 0.0], attach)
@@ -169,8 +169,6 @@ def test_tether_slack_taut_unilateral_smooth_weight_and_torque():
     wp.launch(_eval_helpers, 1, (wp.vec3(*p_a), wp.vec3(*v_a), wp.vec4(5.0, 100.0, 20.0, 0.04)), (out, g_out))
     np.testing.assert_allclose(out.numpy()[0], state.body_f.numpy()[0, :3], rtol=1e-6, atol=1e-6)
     assert g_out.numpy().tolist() == [0.0, 1.0]
-
-    # Unilateral clamp when retracting fast; exact zero at anchor point.
     _set_state(state, [[-0.2, 0.0, 5.35, 0.0, 0.0, 0.0, 1.0]], [[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]])
     tether.add(state)
     assert tether.tension.read() == pytest.approx(0.0, abs=1e-7)
@@ -188,26 +186,28 @@ def test_tether_arrests_free_fall_and_validates_params():
     wind = WindField(model, "/Vehicle/body", steady=(2.0, 0.0, 0.0), linear_drag=(0.5, 0.5, 0.5))
     rec = _run_engine(model, [wind, tether], 0.002, 1500, spawn_z=anchor_z)
 
-    pos = rec.histories["vehicle/body/body"].arrays()["position"]
-    tension = rec.histories["vehicle/forces/tether/tension"].arrays()["tension"]
-    wind_hist = rec.histories["vehicle/forces/wind/wind"].arrays()["wind"]
+    h = rec.histories
+    pos, tension = h["vehicle/body/body"].arrays()["position"], h["vehicle/forces/tether/tension"].arrays()["tension"]
+    wh = h["vehicle/forces/wind/wind"].arrays()["wind"]
     assert np.all(np.isfinite(pos)) and np.all(np.isfinite(tension))
-    np.testing.assert_allclose(wind_hist[[0, -1]], [[2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], atol=1e-6)
+    np.testing.assert_allclose(wh[[0, -1]], [[2, 0, 0], [2, 0, 0]], atol=1e-6)
     assert float(pos[-1, 2]) == pytest.approx(anchor_z - rest_length - (mass * DEFAULT_GRAVITY) / stiffness, abs=0.05)
     assert float(pos[-1, 0]) > 0.01 and float(tension[-1]) == pytest.approx(mass * DEFAULT_GRAVITY, rel=0.05)
 
-    bad_w = [("steady", (math.nan, 0, 0)), ("gust_duration_s", -1.0), ("turbulence_tau", 0.0), ("seed", True)]
-    for k, v in [*bad_w, ("body_indices", 3)]:
-        with pytest.raises(ValueError):
-            WindField(model, "/Vehicle/body", **{k: v})
+    z2 = np.zeros((2, 3))
+    w_bad = (("steady", (math.nan, 0, 0)), ("gust_duration_s", -1.0), ("turbulence_tau", 0.0), ("seed", True))
+    t_bad = (("rest_length", 0.0), ("stiffness", -1.0), ("anchor_world", (0, 0)), ("anchor_world", (math.nan, 0, 0)))
+    t_bad = (*t_bad, ("anchor_world", z2), ("env_origins", z2), ("attach_body", 5.0))
+    for cls, items in ((WindField, (*w_bad, ("body_indices", 3))), (TetherForce, t_bad)):
+        for k, v in items:
+            with pytest.raises(ValueError):
+                cls(model, "/Vehicle/body", **{k: v})
     with pytest.raises(ValueError, match="multiple"):
         wind.add(model.state(), dt=0.004, period=0.005)
-    bad_t = [("rest_length", 0.0, None), ("stiffness", -1.0, None), ("body_indices", [0, 0], "duplicates")]
-    for k, v, msg in [*bad_t, ("body_indices", [99], "out of range")]:
+    m1 = (("/Vehicle/body", [0, 0], "duplicates"), ("/Vehicle/body", [99], "out of range"))
+    for path, bi, msg in (*m1, ("/Vehicle/missing", None, "TetherForce")):
         with pytest.raises(ValueError, match=msg):
-            TetherForce(model, "/Vehicle/body", **{k: v})
-    with pytest.raises(ValueError, match="TetherForce"):
-        TetherForce(model, "/Vehicle/missing")
+            TetherForce(model, path, body_indices=bi)
 
 
 @pytest.mark.gpu
