@@ -294,11 +294,8 @@ def lidar_scan_to_obstacle_distance(
     clear_mask: np.ndarray | None = None,
 ) -> ObstacleDistance:
     """Project a sensor-frame :class:`LidarScan` onto 72 body Forward Right Down (FRD) ``OBSTACLE_DISTANCE`` bins."""
-    if (
-        isinstance(frame, (bool, np.bool_))
-        or not isinstance(frame, numbers.Integral)
-        or int(frame) != _MAV_FRAME_BODY_FRD
-    ):
+    bad_f = isinstance(frame, (bool, np.bool_)) or not isinstance(frame, numbers.Integral)
+    if bad_f or int(frame) != _MAV_FRAME_BODY_FRD:
         raise ValueError(f"frame must be MAV_FRAME_BODY_FRD ({_MAV_FRAME_BODY_FRD}), got {frame!r}")
     frame = int(frame)
     raw_min = min_distance_m if min_distance_m is not None else (0.2 if scan.min_range_m is None else scan.min_range_m)
