@@ -443,7 +443,7 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu.reset_terminated[nxt], gu.reset_time_outs[nxt] = True, False
             gu._reset_idx(idx_nxt)
             assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2
-            # Manual full reset preserves reserved cohort [2, 3] instead of repeating [0, 1].
+            # Manual full reset preserves reserved cohort [2, 3] and any completed outcomes inside that cohort.
             gu.cfg.init_randomize = False
             gu._cohort_target = 2
             gu._cohort_completed_counts[:] = torch.tensor([1, 1, 0, 0], dtype=torch.long, device=dev)
@@ -452,29 +452,55 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             all4 = torch.arange(4, dtype=torch.int32, device=dev)
             gu._reset_idx(all4)
             assert gu._in_cohort.tolist() == [False, False, True, True]
+            # Env 2 crashes, then manual full reset runs while env 3 is still flying: env 2 stays done and can't retry.
+            gu._episode_steps[2], gu._success_step_count[2] = 5, 0
+            gu.reset_terminated[2], gu.reset_time_outs[2] = True, False
+            gu._reset_idx(torch.tensor([2], dtype=torch.int32, device=dev))
+            assert gu._cohort_done == 1 and gu._cohort_success == 0 and bool(gu._cohort_done_mask[2])
             gu._episode_steps[:] = 1
             gu.reset_terminated[:], gu.reset_time_outs[:] = False, False
             gu._reset_idx(all4)
-            assert gu._in_cohort.tolist() == [False, False, True, True]
-            # Async offset-pair regression: [0, 1] and [2, 3] reset on alternating ticks, yet pre-reservation mixes across pairs.
-            gu._cohort_completed_counts.zero_()
-            gu._reserve_cohort()
+            assert gu._in_cohort.tolist() == [False, False, False, True]
+            assert gu._cohort_done == 1 and bool(gu._cohort_done_mask[2])
+            # Next full successes for both 2 and 3 score only env 3 (1/2 = 50%), so curriculum level stays at 0.0.
+            gen_before = gu._curriculum.generation
+            gu._episode_steps[:] = 20
+            gu._success_step_count[:] = gu.max_episode_length
+            gu.reset_terminated[:], gu.reset_time_outs[:] = False, True
+            gu._reset_idx(all4)
+            assert gu._cohort_completed_counts.tolist() == [1, 1, 1, 1]
+            assert gu._curriculum.generation == gen_before and gu._curriculum.level == 0.0
+            assert gu._curriculum.metrics()["Curriculum/success_ema"] == pytest.approx(0.5)
+            # Async offset-pair regression: [0, 1] and [2, 3] time out on alternating ticks while cohorts mix and rotate.
             pair_a = torch.tensor([0, 1], dtype=torch.int32, device=dev)
             pair_b = torch.tensor([2, 3], dtype=torch.int32, device=dev)
-            mixed = False
-            for _ in range(16):
-                gu._episode_steps[:] = 0
-                gu._reset_idx(pair_a)
-                gu._reset_idx(pair_b)
-                chosen = tuple(torch.nonzero(gu._cohort_reserved, as_tuple=False).squeeze(-1).tolist())
-                if chosen not in ((0, 1), (2, 3)):
-                    mixed = True
+            draws = iter([[0, 2, 1, 3], [0, 1], [0, 3, 1, 2], [0, 1], [0, 1, 2, 3]])
+            with monkeypatch.context() as mp:
+                mp.setattr(torch, "randperm", lambda n, device=None, **k: torch.tensor(next(draws), dtype=torch.long, device=device))  # fmt: skip
+                gu._cohort_completed_counts.zero_()
+                gu._reserve_cohort()
                 for pair in (pair_a, pair_b):
+                    gu._episode_steps[pair] = 0
+                    gu.reset_terminated[pair], gu.reset_time_outs[pair] = False, False
+                    gu._reset_idx(pair)
+                seen_cohorts: list[list[int]] = [
+                    torch.nonzero(gu._cohort_reserved, as_tuple=False).squeeze(-1).tolist()
+                ]
+                seen_counts: list[list[int]] = []
+                for tick in range(11):
+                    pair = pair_a if tick % 2 == 0 else pair_b
+                    prev_counts = gu._cohort_completed_counts.tolist()
                     gu._episode_steps[pair] = 20
                     gu._success_step_count[pair] = gu.max_episode_length
                     gu.reset_terminated[pair], gu.reset_time_outs[pair] = False, True
                     gu._reset_idx(pair)
-            assert mixed
+                    now_counts = gu._cohort_completed_counts.tolist()
+                    if now_counts != prev_counts:
+                        seen_counts.append(now_counts)
+                        if len(seen_counts) < 4:
+                            seen_cohorts.append(torch.nonzero(gu._cohort_reserved, as_tuple=False).squeeze(-1).tolist())
+                assert seen_cohorts == [[0, 2], [1, 3], [0, 3], [1, 2]]
+                assert seen_counts == [[1, 0, 1, 0], [1, 1, 1, 1], [2, 1, 1, 2], [2, 2, 2, 2]]
         finally:
             genv.close()
 

@@ -421,30 +421,22 @@ class QuadcopterNewtonEnv(DirectRLEnv):
                 max(1, int(attainable * self.cfg.success_step_ratio)) if self.cfg.success_step_ratio > 0.0 else 0
             )
             # Score only completed full-horizon episodes enrolled in the active pre-reserved cohort.
-            if len(env_ids) == self.num_envs and not bool(completed.any()):
-                # Clear interrupted progress while preserving _cohort_reserved and _cohort_completed_counts.
-                self._in_cohort.fill_(False)
-                self._cohort_done_mask.fill_(False)
-                self._cohort_done = self._cohort_success = 0
-            else:
-                in_c = self._in_cohort[env_ids]
-                if bool(in_c.any()):
-                    c_ids = env_ids[in_c]
-                    c_comp = completed[in_c]
-                    if bool(c_comp.any()):
-                        s_ids = c_ids[c_comp]
-                        # Termination takes precedence: crashed episodes count as failures regardless of step count.
-                        succ = (~self.reset_terminated[s_ids]) & (
-                            self._success_step_count[s_ids] >= curriculum_threshold
-                        )
-                        self._cohort_done_mask[s_ids] = True
-                        self._cohort_done += int(s_ids.numel())
-                        self._cohort_success += int(torch.count_nonzero(succ).item())
-                    self._in_cohort[c_ids] = False
-                if self._cohort_target > 0 and self._cohort_done == self._cohort_target:
-                    self._cohort_completed_counts[self._cohort_reserved] += 1
-                    self._curriculum.update(self._cohort_success / self._cohort_done, self._cohort_done)
-                    self._reserve_cohort()
+            in_c = self._in_cohort[env_ids]
+            if bool(in_c.any()):
+                c_ids = env_ids[in_c]
+                c_comp = completed[in_c]
+                if bool(c_comp.any()):
+                    s_ids = c_ids[c_comp]
+                    # Termination takes precedence: crashed episodes count as failures regardless of step count.
+                    succ = (~self.reset_terminated[s_ids]) & (self._success_step_count[s_ids] >= curriculum_threshold)
+                    self._cohort_done_mask[s_ids] = True
+                    self._cohort_done += int(s_ids.numel())
+                    self._cohort_success += int(torch.count_nonzero(succ).item())
+                self._in_cohort[c_ids] = False
+            if self._cohort_target > 0 and self._cohort_done == self._cohort_target:
+                self._cohort_completed_counts[self._cohort_reserved] += 1
+                self._curriculum.update(self._cohort_success / self._cohort_done, self._cohort_done)
+                self._reserve_cohort()
             self.extras["log"].update(self._curriculum.metrics())
         self._episode_steps[env_ids] = 0
         self._success_step_count[env_ids] = 0
