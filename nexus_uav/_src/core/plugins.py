@@ -74,9 +74,14 @@ def load_import_target(target: str) -> Any:
     """Resolve a ``module:Symbol`` import string lazily."""
     _check_import_path(target, "target")
     module_name, _, attr_path = target.partition(":")
-    obj: Any = importlib.import_module(module_name)
-    for part in attr_path.split("."):
-        obj = getattr(obj, part)
+    try:
+        obj: Any = importlib.import_module(module_name)
+        for part in attr_path.split("."):
+            obj = getattr(obj, part)
+    except PluginImportError:
+        raise
+    except (ImportError, AttributeError) as exc:
+        raise PluginImportError(f"failed to load plugin target {target!r}: {exc}") from exc
     return obj
 
 
@@ -105,7 +110,7 @@ def resolve_auth_callable(auth: AuthConfig, scheme: str) -> Callable[[], Any] | 
         def _lazy_call() -> Any:
             fn = load_import_target(target)
             if not callable(fn):
-                raise TypeError(f"auth provider {target!r} is not callable")
+                raise PluginTypeError(f"auth provider {target!r} is not callable")
             return fn()
 
         return _lazy_call

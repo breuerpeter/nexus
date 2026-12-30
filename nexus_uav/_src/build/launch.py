@@ -244,16 +244,28 @@ def build_from_launch(
         preset_name = resolved.tested_config.preset or ""
         schema_peers = peer_schemas()
         check_plugin_peer_aliases(schema_peers)
+        launch_override_canonicals = {canonical_peer_name(k, schema_peers) for k in launch_overrides} | set(
+            launch_overrides
+        )
+        explicit_enabled = {
+            canonical_peer_name(k, schema_peers) for k, ref in launch_overrides.items() if ref is not None
+        } | {k for k, ref in launch_overrides.items() if ref is not None}
         preset_disabled = (
             {
                 canonical_peer_name(name, schema_peers)
                 for name, val in preset_spec.peers.items()
-                if val is None and canonical_peer_name(name, schema_peers) not in launch_overrides
+                if val is None
+                and name not in launch_overrides
+                and canonical_peer_name(name, schema_peers) not in launch_override_canonicals
             }
             if preset_spec is not None
             else set()
         )
-        requested_disabled = {name for name, ref in launch_overrides.items() if ref is None} | preset_disabled
+        requested_disabled = (
+            {canonical_peer_name(name, schema_peers) for name, ref in launch_overrides.items() if ref is None}
+            | {name for name, ref in launch_overrides.items() if ref is None}
+            | preset_disabled
+        )
         skipped_prims: dict[tuple[str, str], str] = {}
         skip_schemas: set[str] = set()
         if requested_disabled:
@@ -290,6 +302,7 @@ def build_from_launch(
                 requested_disabled,
                 skipped_prims,
                 deactivated_schemas=deactivated_schemas,
+                explicit_enabled=explicit_enabled,
             )
         preset_peer_keys = set(preset_kwarg_keys) | {
             (s.prim, s.schema) for s in all_declared if (s.prim, s.schema) not in pre_preset_peer_keys
@@ -952,16 +965,25 @@ def _run_required(
     else:
         pin_layers = catalog_sources()
 
+    launch_override_canonicals = {canonical_peer_name(k, schema_peers) for k in launch_overrides} | set(
+        launch_overrides
+    )
     preset_disabled = (
         {
             canonical_peer_name(name, schema_peers)
             for name, val in preset_spec.peers.items()
-            if val is None and canonical_peer_name(name, schema_peers) not in launch_overrides
+            if val is None
+            and name not in launch_overrides
+            and canonical_peer_name(name, schema_peers) not in launch_override_canonicals
         }
         if preset_spec is not None
         else set()
     )
-    requested_disabled = {name for name, ref in launch_overrides.items() if ref is None} | preset_disabled
+    requested_disabled = (
+        {canonical_peer_name(name, schema_peers) for name, ref in launch_overrides.items() if ref is None}
+        | {name for name, ref in launch_overrides.items() if ref is None}
+        | preset_disabled
+    )
 
     # Match active USD peer declarations for required peers without importing unrelated declared peers.
     req_classes = set(req_peers.values())
@@ -969,6 +991,7 @@ def _run_required(
     required_declared: dict[str, PeerSpec] = {}
     usd_declared_order: list[type] = []
     usd_declared_peer_names: set[str] = set()
+    other_peer_schemas_by_prim: dict[str, set[str]] = {}
     for prim, schema, kwargs in read_declarations(data):
         if schema_roles(schema):
             continue
@@ -976,13 +999,16 @@ def _run_required(
         if canonical != schema:
             usd_declared_peer_names.add(canonical)
         if canonical not in req_canonicals or canonical in requested_disabled:
+            other_peer_schemas_by_prim.setdefault(prim, set()).add(schema)
             continue
         best_key = _best_peer_registry_key(schema, registry, schema_peers)
         if best_key is None:
+            other_peer_schemas_by_prim.setdefault(prim, set()).add(schema)
             continue
         raw_target = registry.peek_target(best_key)
         matched_req_cls = next((c for c in req_classes if _targets_match(raw_target, c)), None)
         if matched_req_cls is None:
+            other_peer_schemas_by_prim.setdefault(prim, set()).add(schema)
             continue
         spec = PeerSpec(prim, schema, matched_req_cls, kwargs)
         for req_key, req_cls in req_peers.items():
@@ -1139,6 +1165,7 @@ def _run_required(
     claim = instance.claim_instance(probes) if probes else None
     run_instance = claim.instance if claim is not None else 0
     started: list = []
+    links: list = []
     needed: dict[str, Any] = {}
     built_sensors: list = []
     try:
@@ -1146,6 +1173,7 @@ def _run_required(
         effective_device = _effective_device(cfg)
         base_ctx = BuildContext(
             stage=data.stage,
+            model=physics.model if physics is not None else None,
             run_instance=run_instance,
             run_dir=run_folder(),
             cache_dir=effective_cache,
@@ -1160,6 +1188,21 @@ def _run_required(
         for cls in req_peers.values():
             if cls not in ordered_classes:
                 ordered_classes.append(cls)
+        usd_req_specs = [req_specs_by_cls[cls] for cls in ordered_classes if req_has_usd_prim[cls]]
+        links, ends = _serial_links(
+            usd_req_specs,
+            read_serial_lines(data),
+            disabled_schemas_by_prim=other_peer_schemas_by_prim,
+        )
+        active_schemas_by_prim: dict[str, set[str]] = {}
+        for spec in (*specs, *usd_req_specs):
+            active_schemas_by_prim.setdefault(spec.prim, set()).add(spec.schema)
+        connections = _filter_active_connections(
+            read_connections(data),
+            disabled_prims=set(),
+            disabled_schemas_by_prim=other_peer_schemas_by_prim,
+            active_schemas_by_prim=active_schemas_by_prim,
+        )
         made_by_cls: dict[type, Any] = {}
         made_specs: list[PeerSpec] = []
         made_peers: list[Any] = []
@@ -1167,12 +1210,15 @@ def _run_required(
         for cls in ordered_classes:
             req_spec = req_specs_by_cls[cls]
             spec_key = (req_spec.prim, req_spec.schema)
-            prim_arg = req_spec.prim if req_has_usd_prim[cls] else None
+            has_usd_prim = req_has_usd_prim[cls]
+            prim_arg = req_spec.prim if has_usd_prim else None
             peer = _make_peer(
                 cls,
                 base_ctx.for_prim(
                     prim_arg,
                     instance_name=cls.name,
+                    inputs=connections.get(req_spec.prim, {}) if has_usd_prim else {},
+                    serial=ends.get(spec_key, {}) if has_usd_prim else {},
                     pin=resolved_pins[cls],
                     preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                 ),
@@ -1241,10 +1287,11 @@ def _run_required(
             live_ids.add(id(peer))
             _check_ports_checked(live_ids)
     except BaseException:
-        _stop_all([*started, *([claim] if claim is not None else [])])
+        _stop_all([*started, *links, *([claim] if claim is not None else [])])
         raise
+    started.extend(links)
     if claim is not None:
-        # Append the instance claim last so forward teardown stops every peer before releasing the lock.
+        # Append the instance claim last so forward teardown stops every peer and serial link before releasing the lock.
         started.append(claim)
     return built_sensors, needed, started
 
@@ -1969,6 +2016,7 @@ def _resolve_preset_peers(
     skipped_prims: dict[tuple[str, str], str],
     *,
     deactivated_schemas: set[str] | None = None,
+    explicit_enabled: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[PeerSpec], dict[tuple[str, str], frozenset[str]]]:
     """Resolve ``preset_spec.peers`` without duplicating USD-declared peers and forwarding ``kwargs``.
 
@@ -1984,9 +2032,9 @@ def _resolve_preset_peers(
     preset_kwarg_keys: dict[tuple[str, str], frozenset[str]] = {}
     deactivated = _deactivated_peer_schemas(stage, schema_peers) if deactivated_schemas is None else deactivated_schemas
     for peer_name, peer_val in preset_spec.peers.items():
-        if peer_val is None:
-            continue
         canonical = canonical_peer_name(peer_name, schema_peers)
+        if peer_val is None and canonical not in explicit_enabled and peer_name not in explicit_enabled:
+            continue
         if canonical in requested_disabled or peer_name in requested_disabled:
             prim = f"{root}/PresetPeer_{canonical}" if root else f"/PresetPeer_{canonical}"
             skipped_prims.setdefault((prim, canonical), canonical)

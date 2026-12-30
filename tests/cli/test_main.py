@@ -931,3 +931,61 @@ def test_cli_invalid_catalog_vehicle_metadata_exits_cleanly_without_tracebacks(t
             run_dir=tmp_path / "run_bad_usd",
         )
     assert not isinstance(usd_exc.value, CatalogValueError)
+
+
+def test_cli_exits_cleanly_on_lazy_plugin_target_import_or_attr_error(tmp_path, monkeypatch):
+    """A missing module or attribute in a lazy plugin target raises ``PluginImportError`` and exits cleanly."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.errors import PluginError, PluginImportError
+    from nexus_uav._src.core.plugins import load_import_target
+    from tests.usd import sensor_vehicle as sv
+
+    # Direct load_import_target wraps both ModuleNotFoundError and AttributeError into PluginImportError.
+    with pytest.raises(PluginImportError, match="acme_missing_optional:Controller") as mod_exc:
+        load_import_target("acme_missing_optional:Controller")
+    assert isinstance(mod_exc.value, (PluginError, ImportError))
+
+    with pytest.raises(PluginImportError, match="math:NoSuchController") as attr_exc:
+        load_import_target("math:NoSuchController")
+    assert isinstance(attr_exc.value, (PluginError, ImportError))
+
+    class _LazyTargetEP:
+        name = "acme_opt"
+        value = "acme_opt.plugin:PLUGIN"
+        module = "acme_opt.plugin"
+
+        class dist:
+            name = "acme-opt-pkg"
+
+        def load(self):
+            return NexusPlugin(
+                name="acme_opt",
+                components={
+                    "OptCtrl": "acme_missing_optional:Controller",
+                    "MissingAttrCtrl": "math:NoSuchController",
+                },
+                presets={
+                    "use_opt": {"controllers": ["OptCtrl"]},
+                    "use_missing_attr": {"controllers": ["MissingAttrCtrl"]},
+                },
+            )
+
+    veh = sv.vehicle(tmp_path, px4=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_LazyTargetEP()])
+    try:
+        for preset, expected_target in (
+            ("use_opt", "acme_missing_optional:Controller"),
+            ("use_missing_attr", "math:NoSuchController"),
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", preset, "--device", "cpu"])
+            msg = str(exc.value.code)
+            assert msg.startswith("nexus: "), msg
+            assert expected_target in msg, msg
+            assert exc.value.__cause__ is None
+    finally:
+        plugins_mod.clear_plugin_cache()

@@ -4232,3 +4232,301 @@ def test_required_preserves_usd_declaration_order_for_declared_required_peers(tm
     finally:
         for item in started2:
             item.stop()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_launch_peer_override_reenables_preset_null_disabled_peer(tmp_path, monkeypatch):
+    """Explicit ``launch.peers`` ref re-enables a peer turned off with ``null`` in a preset, in both
+    ``build_from_launch()`` and ``required()``.
+    """
+    from types import MappingProxyType
+
+    from nexus_uav._src.config import CatalogValueError
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    seen_px4: list[tuple[str | None, str | None]] = []
+
+    class _RecordingPx4Peer(Peer):
+        name = "px4_sitl"
+        clock = "stepped"
+        vehicle_metadata_kwargs = MappingProxyType({"px4_airframe": "airframe"})
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(pin=ctx.pin, airframe=attrs.get("airframe"))
+
+        def __init__(self, *, pin=None, airframe=None) -> None:
+            self.pin = pin
+            self.airframe = airframe
+
+        def start(self) -> None:
+            seen_px4.append((self.pin.ref if self.pin else None, self.airframe))
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    seen_worker: list[str | None] = []
+
+    class _PinnableWorker(Peer):
+        name = "worker"
+        clock = "stepped"
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            return cls(pin=ctx.pin)
+
+        def __init__(self, *, pin=None) -> None:
+            self.pin = pin
+
+        def start(self) -> None:
+            seen_worker.append(self.pin.ref if self.pin else None)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _WorkerSensor(sv.StandInSensor):
+        requires = ("worker",)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_no_px4 = sv.vehicle(proj, body=sv.prim("S1", "NexusImuAPI"), px4=False)
+    (proj / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n"
+        f"  bare_quad:\n"
+        f"    usd: {{ path: {veh_no_px4} }}\n"
+        f"    px4_airframe: quad_hil\n"
+        f"presets:\n"
+        f"  hil_only:\n"
+        f"    controllers:\n"
+        f"      - NexusPx4API_1\n"
+        f"    peers:\n"
+        f"      px4_sitl: null\n"
+        f"  no_worker:\n"
+        f"    peers:\n"
+        f"      worker: null\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(
+        NexusPx4API_1=sv.Controller,
+        NexusPx4SitlAPI=_RecordingPx4Peer,
+        px4_sitl=_RecordingPx4Peer,
+        NexusImuAPI=_WorkerSensor,
+        worker=_PinnableWorker,
+    )
+
+    # 1) Without launch.peers, preset px4_sitl: null keeps PX4 off on the pure physical vehicle.
+    L.build_from_launch(
+        LaunchConfig(vehicle="bare_quad", scene=sv.SCENE, preset="hil_only", runtime={"device": "cpu"}),
+        components=reg,
+        run_dir=tmp_path / "run_disabled",
+    ).close()
+    assert seen_px4 == []
+
+    # 2) Explicit launch.peers={"px4_sitl": "/explicit/px4"} re-enables PX4 with the caller pin and vehicle airframe.
+    L.build_from_launch(
+        LaunchConfig(
+            vehicle="bare_quad",
+            scene=sv.SCENE,
+            preset="hil_only",
+            peers={"px4_sitl": "/explicit/px4"},
+            runtime={"device": "cpu"},
+        ),
+        components=reg,
+        run_dir=tmp_path / "run_reenabled",
+    ).close()
+    assert seen_px4 == [("/explicit/px4", "quad_hil")]
+
+    # 3) In required(), preset worker: null fails without launch.peers and succeeds when caller overrides worker pin.
+    seen_worker.clear()
+    vusd_off, _, cfg_off = L.resolve_scenario(
+        LaunchConfig(vehicle="bare_quad", scene=sv.SCENE, preset="no_worker", runtime={"device": "cpu"})
+    )
+    with pytest.raises(CatalogValueError, match=r"cannot turn off required peer 'worker'"):
+        L.required(vusd_off, cfg_off, components=reg)
+
+    vusd_on, _, cfg_on = L.resolve_scenario(
+        LaunchConfig(
+            vehicle="bare_quad",
+            scene=sv.SCENE,
+            preset="no_worker",
+            peers={"worker": "worker@override"},
+            runtime={"device": "cpu"},
+        )
+    )
+    _, started = L.required(vusd_on, cfg_on, components=reg)
+    try:
+        assert seen_worker == ["worker@override"]
+    finally:
+        for item in started:
+            item.stop()
+
+
+def test_required_forwards_usd_inputs_and_serial_links_to_declared_required_peers(tmp_path, monkeypatch):
+    """``required()`` and ``required_sensors()`` forward authored ``nexus:inputs:*`` connections and
+    ``nexus:serial:*`` links to Universal Scene Description (USD)-declared required peers.
+    """
+    from pathlib import Path
+
+    from nexus_uav._src.physics import VehicleUsd
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    seen_ouster: list[tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]], object]] = []
+    seen_serial: dict[str, dict[str, str]] = {}
+
+    class _FakeOusterPeer(Peer):
+        name = "ouster_udp"
+        clock = "stepped"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            seen_ouster.append((dict(ctx.inputs), dict(ctx.input_names), ctx.model))
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _FakeCompanionPeer(Peer):
+        name = "companion"
+        clock = "stepped"
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            seen_serial["companion"] = dict(ctx.serial)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _FakePx4Peer(Peer):
+        name = "px4_sitl"
+        clock = "stepped"
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            seen_serial["px4_sitl"] = dict(ctx.serial)
+            return cls()
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _OusterSensor(sv.StandInSensor):
+        requires = ("ouster_udp",)
+
+    class _CompSensor(sv.StandInSensor):
+        requires = ("companion", "px4_sitl")
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    scopes = (
+        '    def Scope "Ouster" (\n'
+        '        prepend apiSchemas = ["NexusOusterUdpAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        rel nexus:inputs:lidar = </vehicle/body/Lidar0>\n"
+        "    }\n"
+        '    def Scope "Companion" (\n'
+        '        prepend apiSchemas = ["NexusCompanionAPI"]\n'
+        "    )\n"
+        "    {\n"
+        "        rel nexus:serial:autopilot = </vehicle/Px4Sitl>\n"
+        "    }\n"
+        '    def Scope "Px4Sitl" (\n'
+        '        prepend apiSchemas = ["NexusPx4SitlAPI"]\n'
+        "    ) {}\n"
+    )
+    veh_dir = tmp_path / "wired_req"
+    veh_dir.mkdir()
+    body = sv.prim("Lidar0", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI")
+    veh = sv.vehicle(veh_dir, root=scopes, body=body, px4=False)
+    vusd = VehicleUsd({"usd_path": veh, "cache_dir": str(tmp_path / "cache")})
+    cfg = {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache")}
+    reg = sv.components(
+        NexusImuAPI=_OusterSensor,
+        NexusBaroAPI=_CompSensor,
+        NexusOusterUdpAPI=_FakeOusterPeer,
+        NexusCompanionAPI=_FakeCompanionPeer,
+        NexusPx4SitlAPI=_FakePx4Peer,
+    )
+
+    _, started = L.required(vusd, cfg, components=reg)
+    try:
+        assert seen_ouster[-1][0] == {"lidar": ("/vehicle/body/Lidar0",)}
+        assert seen_ouster[-1][1] == {"lidar": ("lidar0",)}
+        assert "autopilot" in seen_serial["companion"]
+        assert "Companion" in seen_serial["px4_sitl"]
+        assert Path(seen_serial["companion"]["autopilot"]).exists()
+        assert Path(seen_serial["px4_sitl"]["Companion"]).exists()
+    finally:
+        for item in started:
+            item.stop()
+
+    seen_ouster.clear()
+    seen_serial.clear()
+    phys = _FakePhysics()
+    _, _, started2 = L.required_sensors(phys, vusd, cfg, components=reg)
+    try:
+        assert seen_ouster[-1] == (
+            {"lidar": ("/vehicle/body/Lidar0",)},
+            {"lidar": ("lidar0",)},
+            phys.model,
+        )
+        assert "autopilot" in seen_serial["companion"]
+        assert "Companion" in seen_serial["px4_sitl"]
+    finally:
+        for item in started2:
+            item.stop()
