@@ -223,23 +223,21 @@ class ForestAvoidanceEnv(GoToEnv):
         sx = float(self.cfg.scene.robot.init_state.pos[0])
         lo_x, hi_x = self.cfg.goal_bounds[0]
         gy_lo, gy_hi = self.cfg.goal_bounds[1]
-        ts0, ts1 = self.cfg.curriculum.target_distance_scale_range
-        od0, od1 = self.cfg.curriculum.obstacle_density_range
-        lvl = levels.to(torch.float64)
-        t_scale = float(ts0) + (float(ts1) - float(ts0)) * lvl
         c, r = self._full_centers[idx], self._full_radii[idx]
-        gx_lo = (sx + (lo_x - sx) * t_scale).to(c.dtype).unsqueeze(-1)
-        gx_hi = (sx + (hi_x - sx) * t_scale).to(c.dtype).unsqueeze(-1)
+        lvl_list = levels.detach().cpu().tolist()
+        t_scales = torch.tensor(
+            [self._curriculum.target_distance_scale_at(lv) for lv in lvl_list], dtype=c.dtype, device=self.device
+        )
+        k_env = torch.tensor(
+            [self._curriculum.active_count_at(self.cfg.num_trees, lv) for lv in lvl_list],
+            dtype=torch.long,
+            device=self.device,
+        )
+        gx_lo = (sx + (lo_x - sx) * t_scales).unsqueeze(-1)
+        gx_hi = (sx + (hi_x - sx) * t_scales).unsqueeze(-1)
         dx = (gx_lo - c[..., 0]).clamp_min(0.0) + (c[..., 0] - gx_hi).clamp_min(0.0)
         dy = (gy_lo - c[..., 1]).clamp_min(0.0) + (c[..., 1] - gy_hi).clamp_min(0.0)
         clear_of_goal = torch.hypot(dx, dy) >= (r + float(self.cfg.clear_radius))
-        dens = float(od0) + (float(od1) - float(od0)) * lvl
-        m = self.cfg.num_trees
-        k_env = torch.where(
-            dens <= 1.0e-9,
-            torch.zeros_like(lvl, dtype=torch.long),
-            torch.ceil(dens * float(m) - 1.0e-9).to(torch.long).clamp(1, m),
-        )
         rank = torch.cumsum(clear_of_goal.to(torch.long), dim=1)
         return clear_of_goal & (rank <= k_env.unsqueeze(-1))
 

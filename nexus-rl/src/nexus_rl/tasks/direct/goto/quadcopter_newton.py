@@ -434,7 +434,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
             # Enroll unseen full-horizon episodes in rotation so no subset of environments dominates progression.
             for _ in range(2):
                 if bool(self._cohort_seen.all()):
-                    self._cohort_seen.copy_(self._in_cohort)
+                    self._cohort_seen.fill_(False)
                 fresh = env_ids[
                     (self.episode_length_buf[env_ids] == 0)
                     & (~self._in_cohort[env_ids])

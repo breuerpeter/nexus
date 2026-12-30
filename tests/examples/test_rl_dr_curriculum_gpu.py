@@ -322,16 +322,22 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 _, _, _, trunc, _ = senv.step(torch.zeros((1, 4), device=dev))
             assert bool(trunc[0]) and int(su.episode_length_buf[0]) == 0 and bool(su._in_cohort[0])
             # Configured base linear drag opposes forward velocity and scales with airframe_drag_scale on quad.
+            # Each rollout starts from a fresh reset with equal initial state and never terminates or truncates.
             vels = []
+            idx0 = torch.tensor([0], dtype=torch.int32, device=dev)
             for scale in (0.2, 3.0):
+                senv.reset()
                 su._airframe_drag_scale.fill_(scale)
                 su._wind_force.zero_()
+                pose0 = su._robot.data.default_root_pose.torch.clone()
+                pose0[:, :3] += su._terrain.env_origins
+                su._robot.write_root_pose_to_sim_index(root_pose=pose0, env_ids=idx0)
                 su._robot.write_root_velocity_to_sim_index(
-                    root_velocity=torch.tensor([[6.0, 0.0, 0.0, 0.0, 0.0, 0.0]], device=dev),
-                    env_ids=torch.tensor([0], dtype=torch.int32, device=dev),
+                    root_velocity=torch.tensor([[6.0, 0.0, 0.0, 0.0, 0.0, 0.0]], device=dev), env_ids=idx0
                 )
                 for _ in range(3):
-                    senv.step(torch.zeros((1, 4), device=dev))
+                    _, _, term, trunc, _ = senv.step(torch.zeros((1, 4), device=dev))
+                    assert not bool(term[0]) and not bool(trunc[0])
                 vels.append(float(su._robot.data.root_lin_vel_w.torch[0, 0]))
             assert vels[0] - vels[1] > 0.2 and vels[1] < 5.0
         finally:
@@ -455,5 +461,24 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             fu.set_forest_layout(custom_c, torch.full((3, 6), 0.25, device=dev), torch.full((3, 6), 5.0, device=dev))
             assert bool(fu._oracle.active_mask[0, 0]) and int(fu._env_active_trees[0]) == 6
             assert not bool(fu._oracle.active_mask[1, 0]) and int(fu._env_active_trees[1]) == 2
+            # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts.
+            fu._cohort_target = 2
+            fu._in_cohort.fill_(False)
+            fu._cohort_seen.fill_(False)
+            fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
+            fu._episode_steps[:] = 0
+            all3 = torch.arange(3, dtype=torch.int32, device=dev)
+            counts = [0, 0, 0]
+            fu._reset_idx(all3)
+            for _ in range(3):
+                enrolled = torch.nonzero(fu._in_cohort, as_tuple=False).squeeze(-1).tolist()
+                assert len(enrolled) == 2
+                for e in enrolled:
+                    counts[e] += 1
+                fu._episode_steps[:] = 20
+                fu._success_step_count[:] = fu.max_episode_length
+                fu.reset_terminated[:], fu.reset_time_outs[:] = False, True
+                fu._reset_idx(all3)
+            assert counts == [2, 2, 2]
         finally:
             fenv.close()

@@ -103,9 +103,22 @@ class CurriculumManager:
     def success_ema(self) -> float | None:
         return self._success_ema
 
+    def target_distance_scale_at(self, level: float) -> float:
+        """Return target-distance scale for an arbitrary difficulty ``level``."""
+        return _lerp(self.cfg.target_distance_scale_range, float(level)) if self.cfg.enabled else 1.0
+
+    def active_count_at(self, total: int, level: float) -> int:
+        """Return active obstacle count out of ``total`` at an arbitrary difficulty ``level``."""
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise ValueError(f"total must be a non-negative integer, got {total!r}")
+        if not self.cfg.enabled or total == 0:
+            return total
+        density = _lerp(self.cfg.obstacle_density_range, float(level))
+        return 0 if density <= _LEVEL_TOL else max(1, min(total, math.ceil(density * total - _LEVEL_TOL)))
+
     @property
     def target_distance_scale(self) -> float:
-        return _lerp(self.cfg.target_distance_scale_range, self._level) if self.cfg.enabled else 1.0
+        return self.target_distance_scale_at(self._level)
 
     @property
     def disturbance_scale(self) -> float:
@@ -117,12 +130,7 @@ class CurriculumManager:
 
     def active_count(self, total: int) -> int:
         """Return the number of active obstacles out of ``total`` at the current difficulty level."""
-        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
-            raise ValueError(f"total must be a non-negative integer, got {total!r}")
-        if not self.cfg.enabled or total == 0:
-            return total
-        density = self.obstacle_density
-        return 0 if density <= _LEVEL_TOL else max(1, min(total, math.ceil(density * total - _LEVEL_TOL)))
+        return self.active_count_at(total, self._level)
 
     def update(self, success_rate: float, num_episodes: int) -> bool:
         """Record a completed batch from the current level and return whether the difficulty level changed."""
