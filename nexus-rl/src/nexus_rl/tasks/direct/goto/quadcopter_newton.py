@@ -262,12 +262,10 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         super().__init__(cfg, render_mode, **kwargs)
         self._curriculum = CurriculumManager(cfg.curriculum)
         self._episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        self._env_curriculum_gen = torch.full(
-            (self.num_envs,), self._curriculum.generation, dtype=torch.long, device=self.device
-        )
-        # Unbiased per-generation cohort tracking: enrolls full-horizon envs and waits until all enrolled finish.
+        # Unbiased per-generation cohort tracking: enrolls full-horizon envs in round-robin cycles.
         self._cohort_target = min(self.num_envs, self._curriculum.cfg.min_episodes) if self._curriculum.enabled else 0
         self._in_cohort = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._cohort_seen = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._cohort_enrolled = 0
         self._cohort_done = 0
         self._cohort_success = 0
@@ -392,26 +390,26 @@ class QuadcopterNewtonEnv(DirectRLEnv):
                 "Metrics/success_rate": batch_success_rate,
             }
         )
+        completed = (self._episode_steps[env_ids] > 0) & (
+            self.reset_terminated[env_ids] | self.reset_time_outs[env_ids]
+        )
         if self._curriculum.enabled:
             # Score only completed full-horizon episodes enrolled in the active generation's unbiased cohort.
-            completed = (self._episode_steps[env_ids] > 0) & (
-                self.reset_terminated[env_ids] | self.reset_time_outs[env_ids]
-            )
             if len(env_ids) == self.num_envs and not bool(completed.any()):
                 self._in_cohort.fill_(False)
+                self._cohort_seen.fill_(False)
                 self._cohort_enrolled = self._cohort_done = self._cohort_success = 0
             else:
                 in_c = self._in_cohort[env_ids]
                 if bool(in_c.any()):
                     c_ids = env_ids[in_c]
                     c_comp = completed[in_c]
-                    same_gen = self._env_curriculum_gen[c_ids] == self._curriculum.generation
-                    scored = c_comp & same_gen
-                    dropped = int(torch.count_nonzero(~scored).item())
+                    dropped = int(torch.count_nonzero(~c_comp).item())
                     if dropped > 0:
                         self._cohort_enrolled = max(self._cohort_done, self._cohort_enrolled - dropped)
-                    if bool(scored.any()):
-                        s_ids = c_ids[scored]
+                        self._cohort_seen[c_ids[~c_comp]] = False
+                    if bool(c_comp.any()):
+                        s_ids = c_ids[c_comp]
                         # Termination takes precedence: crashed episodes count as failures regardless of step count.
                         succ = (~self.reset_terminated[s_ids]) & (
                             self._success_step_count[s_ids] >= success_step_threshold
@@ -423,24 +421,34 @@ class QuadcopterNewtonEnv(DirectRLEnv):
                     self._curriculum.update(self._cohort_success / self._cohort_done, self._cohort_done)
                     self._in_cohort.fill_(False)
                     self._cohort_enrolled = self._cohort_done = self._cohort_success = 0
-            self._env_curriculum_gen[env_ids] = self._curriculum.generation
             self.extras["log"].update(self._curriculum.metrics())
         self._episode_steps[env_ids] = 0
         self._success_step_count[env_ids] = 0
 
         self._robot.reset(env_ids)
         super()._reset_idx(env_ids)
-        if self.cfg.init_randomize and len(env_ids) == self.num_envs:
-            # Spread out the resets to avoid spikes in training when many environments reset at a similar time
+        if self.cfg.init_randomize and self.num_envs > 1 and len(env_ids) == self.num_envs and not bool(completed.any()):  # fmt: skip
+            # Spread out initial resets across many environments; automatic episode resets start at step 0.
             self.episode_length_buf = torch.randint_like(self.episode_length_buf, high=int(self.max_episode_length))
         if self._curriculum.enabled and self._cohort_enrolled < self._cohort_target:
-            # Enroll only non-staggered full-horizon episodes (episode_length_buf == 0) into the active cohort.
-            fresh = env_ids[(self.episode_length_buf[env_ids] == 0) & (~self._in_cohort[env_ids])]
-            slots = self._cohort_target - self._cohort_enrolled
-            if int(fresh.numel()) > 0 and slots > 0:
+            # Enroll unseen full-horizon episodes in rotation so no subset of environments dominates progression.
+            for _ in range(2):
+                if bool(self._cohort_seen.all()):
+                    self._cohort_seen.copy_(self._in_cohort)
+                fresh = env_ids[
+                    (self.episode_length_buf[env_ids] == 0)
+                    & (~self._in_cohort[env_ids])
+                    & (~self._cohort_seen[env_ids])
+                ]
+                slots = self._cohort_target - self._cohort_enrolled
+                if int(fresh.numel()) == 0 or slots <= 0:
+                    break
                 chosen = fresh[:slots]
                 self._in_cohort[chosen] = True
+                self._cohort_seen[chosen] = True
                 self._cohort_enrolled += int(chosen.numel())
+                if self._cohort_enrolled >= self._cohort_target:
+                    break
 
         self._actions[env_ids] = 0.0
         self._prev_actions[env_ids] = 0.0

@@ -225,8 +225,7 @@ class GoToEnv(QuadcopterNewtonEnv):
         self._airframe_drag_scale_wp = wp.from_torch(self._airframe_drag_scale, dtype=wp.float32)
         self._nominal_body_mass = self._robot.data.body_mass.torch.clone()
         self._nominal_body_inertia = self._robot.data.body_inertia.torch.reshape(n, -1, 9).clone()
-        scale_usd_drag = self._dr_enabled and tuple(self._dr.airframe_drag_scale_range) != (1.0, 1.0)
-        self._usd_drag_terms = _usd_drag_terms_from_chain(self._chain) if scale_usd_drag else ()
+        self._usd_drag_terms = _usd_drag_terms_from_chain(self._chain) if self._dr_enabled else ()
         self._cfg_linear_drag = wp.vec3(*(float(x) for x in self._dr.airframe_linear_drag))
         self._cfg_drag_area = wp.vec3(*(float(x) for x in self._dr.airframe_drag_area))
         self._env_disturbance_scale = torch.full(

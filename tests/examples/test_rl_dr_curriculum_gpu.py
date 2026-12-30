@@ -177,13 +177,14 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
                 env.step(act)
             assert u._backend.graphs  # confirm CUDA graph capture before partial resets
 
-            # Post-capture partial resets sample nonzero mass, inertia, torque, and vertical wind through _reset_idx.
+            # Post-capture partial resets independently isolate mass, inertia, disturbance torque, and vertical wind.
             idx0 = torch.tensor([0], dtype=torch.int32, device=dev)
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
+            idx3 = torch.tensor([3], dtype=torch.int32, device=dev)
             _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.8, wind_z=0.0)
             u._reset_idx(idx0)
-            _set_fixed_dr(mass_s=1.8, inertia_s=1.0, torque=0.8, wind_z=-3.0)
+            _set_fixed_dr(mass_s=1.8, inertia_s=1.0, torque=0.8, wind_z=0.0)
             u._reset_idx(idx1)
             _set_fixed_dr(mass_s=1.0, inertia_s=2.0, torque=0.8, wind_z=0.0)
             u._reset_idx(idx2)
@@ -191,29 +192,54 @@ def test_extended_dr_mass_inertia_drag_torque_and_obs_dropout(tmp_path):
             assert u._mass_scale[:, 0].tolist() == pytest.approx([1.0, 1.8, 1.0, 1.0], rel=1e-5)
             assert u._inertia_scale[:, 0].tolist() == pytest.approx([1.0, 1.0, 2.0, 1.0], rel=1e-5)
             assert u._disturbance_torque[:, 2].tolist() == pytest.approx([0.8, 0.8, 0.8, 0.0], abs=1e-6)
-            assert u._wind_force[:, 2].tolist() == pytest.approx([0.0, -3.0, 0.0, 0.0], abs=1e-6)
-            # Re-align kinematics across all 4 envs without touching mass, inertia, wind, or torque.
-            pose = u._robot.data.default_root_pose.torch.clone()
-            pose[:, :3] += u._terrain.env_origins
-            u._robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=idx_all)
-            u._robot.write_root_velocity_to_sim_index(root_velocity=torch.zeros((4, 6), device=dev), env_ids=idx_all)
-            u._robot.write_joint_position_to_sim_index(position=u._robot.data.default_joint_pos.torch, env_ids=idx_all)
-            u._robot.write_joint_velocity_to_sim_index(velocity=u._robot.data.default_joint_vel.torch, env_ids=idx_all)
-            u._chain.on_reset(None)
+            assert u._wind_force[:, 2].tolist() == pytest.approx([0.0, 0.0, 0.0, 0.0], abs=1e-6)
+
+            def _sync_kinematics() -> None:
+                pose = u._robot.data.default_root_pose.torch.clone()
+                pose[:, :3] += u._terrain.env_origins
+                u._robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=idx_all)
+                u._robot.write_root_velocity_to_sim_index(
+                    root_velocity=torch.zeros((4, 6), device=dev), env_ids=idx_all
+                )
+                u._robot.write_joint_position_to_sim_index(
+                    position=u._robot.data.default_joint_pos.torch, env_ids=idx_all
+                )
+                u._robot.write_joint_velocity_to_sim_index(
+                    velocity=u._robot.data.default_joint_vel.torch, env_ids=idx_all
+                )
+                u._chain.on_reset(None)
+
+            _sync_kinematics()
             for _ in range(6):
                 env.step(act)
             vz, wz = u._robot.data.root_lin_vel_w.torch[:, 2], u._robot.data.root_ang_vel_w.torch[:, 2]
             assert abs(float(vz[0] - vz[3])) < 5e-3 and abs(float(wz[0])) > 0.15 and abs(float(wz[3])) < 1e-2
-            assert float(vz[0] - vz[1]) > 0.6  # heavier mass + downward wind_z sampled in _reset_idx
+            assert float(vz[0] - vz[1]) > 0.5  # isolated 1.8x mass sampled via _reset_idx
             assert abs(float(vz[2] - vz[0])) < 0.05  # env 2 kept nominal mass
             assert (
                 abs(float(wz[0])) > abs(float(wz[2])) * 1.25
-            )  # 2x base inertia on env 2 spins slower under same torque
-            # Restoring identity ranges on partial reset reverts env 1 mass back to nominal in both buffer and model.
+            )  # isolated 2x base inertia spins slower under same torque
+            # Isolate vertical wind_z: partial-reset env 3 with nominal mass and -8 N vertical wind compared to env 0.
+            _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.0, wind_z=-8.0)
+            u._reset_idx(idx3)
+            _set_fixed_dr(mass_s=1.0, inertia_s=1.0, torque=0.0, wind_z=0.0)
+            u._reset_idx(idx0)
+            _sync_kinematics()
+            for _ in range(6):
+                env.step(act)
+            vz_w = u._robot.data.root_lin_vel_w.torch[:, 2]
+            assert float(vz_w[0] - vz_w[3]) > 0.15  # pure downward wind_z slowdown at nominal mass
+            # Identity-range partial reset restores mass and base inertia in the model while leaving env 3 intact.
+            _set_fixed_dr(mass_s=1.0, inertia_s=1.5)
+            u._reset_idx(idx3)
             _set_fixed_dr()
             u._reset_idx(idx1)
-            assert float(u._mass_scale[1, 0]) == 1.0
+            u._reset_idx(idx2)
+            assert float(u._mass_scale[1, 0]) == 1.0 and float(u._inertia_scale[2, 0]) == 1.0
             torch.testing.assert_close(u._robot.data.body_mass.torch[1], u._nominal_body_mass[1], atol=1e-6, rtol=0.0)
+            bi = u._robot.data.body_inertia.torch.reshape(4, -1, 9)[:, u._body_id]
+            torch.testing.assert_close(bi[2], u._nominal_body_inertia[2, u._body_id], atol=1e-6, rtol=0.0)
+            torch.testing.assert_close(bi[3], u._nominal_body_inertia[3, u._body_id] * 1.5, atol=1e-5, rtol=1e-5)
             # Airframe drag scaling slows higher-drag env 1 relative to low-drag env 0.
             vel = torch.zeros((4, 6), device=dev)
             vel[:, 0] = 6.0
@@ -258,14 +284,16 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
                 renv.step(hover)
             assert ru._curriculum.level == pytest.approx(0.5) and ru._curriculum.generation == 1
-            # Crash 1 cohort env (env 0) and all 3 non-cohort envs (3, 4, 5) early while cohort envs 1, 2 fly to timeout.
-            crash_ids = torch.tensor([0, 3, 4, 5], dtype=torch.int32, device=dev)
+            # Cohort 2 rotated to unseen envs [3, 4, 5].
+            assert ru._in_cohort.tolist() == [False, False, False, True, True, True]
+            # Crash 1 cohort env (env 3) and all 3 non-cohort envs (0, 1, 2) early while cohort envs 4, 5 fly to timeout.
+            crash_ids = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=dev)
             crash_pose = ru._robot.data.root_pose_w.torch[crash_ids].clone()
             crash_pose[:, 2] = 0.01  # triggers real out-of-bounds termination (reset_terminated=True)
             ru._robot.write_root_pose_to_sim_index(root_pose=crash_pose, env_ids=crash_ids)
-            ru._success_step_count[0] = ru.max_episode_length  # termination must still count as failure
+            ru._success_step_count[3] = ru.max_episode_length  # termination must still count as failure
             renv.step(hover)
-            # Even after 4 early crashes (> min_episodes=3), cohort waits for envs 1 and 2 and never demotes.
+            # Even after 4 early crashes (> min_episodes=3), cohort waits for envs 4 and 5 and never demotes.
             assert ru._curriculum.level == pytest.approx(0.5) and ru._cohort_done == 1 and ru._cohort_success == 0
             for _ in range(ru.max_episode_length):
                 ru._desired_pos_w.copy_(ru._robot.data.root_pos_w.torch)
@@ -275,7 +303,41 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
         finally:
             renv.close()
 
-    # 2. Per-episode disturbance isolation, first-obs post-reset dropout isolation, and generation gating.
+    # 2. Single-env init_randomize=True starts full-horizon episodes and configured base drag scales cleanly.
+    scfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
+    scfg.scene.num_envs, scfg.init_randomize, scfg.sim.device = 1, True, "cuda:0"
+    scfg.episode_length_s = 0.1
+    scfg.curriculum.enabled, scfg.curriculum.min_episodes = True, 1
+    scfg.domain_randomization.enabled = True
+    scfg.domain_randomization.airframe_linear_drag = (3.0, 0.0, 0.0)
+    validate_launch(scfg, LAUNCHER)
+    with launch_simulation(scfg, LAUNCHER):
+        senv = gym.make("Nexus-Quad-GoTo-Direct-v0", cfg=scfg, render_mode=None)
+        try:
+            senv.reset()
+            su, dev = senv.unwrapped, senv.unwrapped.device
+            assert int(su.episode_length_buf[0]) == 0 and bool(su._in_cohort[0])
+            # Automatic timeout reset on num_envs=1 restarts at step 0 and re-enrolls without re-staggering.
+            for _ in range(su.max_episode_length - 1):
+                _, _, _, trunc, _ = senv.step(torch.zeros((1, 4), device=dev))
+            assert bool(trunc[0]) and int(su.episode_length_buf[0]) == 0 and bool(su._in_cohort[0])
+            # Configured base linear drag opposes forward velocity and scales with airframe_drag_scale on quad.
+            vels = []
+            for scale in (0.2, 3.0):
+                su._airframe_drag_scale.fill_(scale)
+                su._wind_force.zero_()
+                su._robot.write_root_velocity_to_sim_index(
+                    root_velocity=torch.tensor([[6.0, 0.0, 0.0, 0.0, 0.0, 0.0]], device=dev),
+                    env_ids=torch.tensor([0], dtype=torch.int32, device=dev),
+                )
+                for _ in range(3):
+                    senv.step(torch.zeros((1, 4), device=dev))
+                vels.append(float(su._robot.data.root_lin_vel_w.torch[0, 0]))
+            assert vels[0] - vels[1] > 0.2 and vels[1] < 5.0
+        finally:
+            senv.close()
+
+    # 3. Per-episode disturbance isolation, first-obs post-reset dropout isolation, and fair cohort rotation.
     gcfg = load_cfg_from_registry("Nexus-Quad-GoTo-Direct-v0", "env_cfg_entry_point")
     gcfg.scene.num_envs, gcfg.init_randomize, gcfg.sim.device = 4, True, "cuda:0"
     gcfg.domain_randomization.enabled = gcfg.domain_randomization.privileged_critic = True
@@ -291,7 +353,6 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
         try:
             genv.reset()
             gu, dev = genv.unwrapped, genv.unwrapped.device
-            assert gu._usd_drag_terms == ()
             assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
             assert float((gu._desired_pos_w - gu._terrain.env_origins)[:, :2].abs().max().item()) <= 2.0 * 0.2 + 1e-5
             assert torch.allclose(gu._env_disturbance_scale, torch.zeros(4, device=dev))
@@ -306,8 +367,9 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             # Enroll env 1 with a clean episode and seed stale velocity into _obs_hold[1].
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
             gu._in_cohort.fill_(False)
-            gu._in_cohort[1], gu._cohort_enrolled, gu._cohort_done, gu._cohort_success = True, 1, 0, 0
-            gu._env_curriculum_gen[1] = gu._curriculum.generation
+            gu._cohort_seen.fill_(False)
+            gu._in_cohort[1], gu._cohort_seen[1] = True, True
+            gu._cohort_enrolled, gu._cohort_done, gu._cohort_success = 1, 0, 0
             v_stale = torch.zeros((4, 6), device=dev)
             v_stale[1, 0] = 5.0
             gu._robot.write_root_velocity_to_sim_index(root_velocity=v_stale, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
@@ -318,6 +380,7 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu.reset_terminated[1], gu.reset_time_outs[1] = False, True
             gu._reset_idx(idx1)
             assert gu._curriculum.level == pytest.approx(0.5) and gu._curriculum.generation == 1
+            assert not bool(gu._in_cohort[1])  # fair cohort rotation prevents env 1 from re-enrolling immediately
             assert float(gu._env_disturbance_scale[0]) == 0.0 and float(gu._env_disturbance_scale[1]) == pytest.approx(0.5)  # fmt: skip
             assert float(gu._wind_force[0, 0]) == 0.0 and float(gu._wind_force[1, 0]) == pytest.approx(1.0)
             # Force dropout on the first observation after env 1's partial reset: must not leak old_hold1.
@@ -337,21 +400,21 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             torch.testing.assert_close(o2["policy"][0, :12], o2["critic"][0, :12], atol=1e-6, rtol=0.0)
             assert not torch.allclose(o2["policy"][0, :3], o1["policy"][0, :3])
             torch.testing.assert_close(o2["policy"][1, :12], hold1, atol=0.0, rtol=0.0)
-            # Demote env 1 back to level 0 (gen=2); stale env 2 from gen=0 must not re-promote.
-            gu._episode_steps[1], gu._success_step_count[1] = 20, 0
-            gu.reset_terminated[1], gu.reset_time_outs[1] = True, False
-            gu._reset_idx(idx1)
+            # Resetting unseen env 2 enrolls env 2 into the next cohort; crashing it demotes 0.5 -> 0.0.
+            idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
+            gu._episode_steps[2] = 0
+            gu._reset_idx(idx2)
+            assert bool(gu._in_cohort[2])
+            gu._episode_steps[2], gu._success_step_count[2] = 20, 0
+            gu.reset_terminated[2], gu.reset_time_outs[2] = True, False
+            gu._reset_idx(idx2)
             assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2
-            gu._episode_steps[2], gu._success_step_count[2] = 20, gu.max_episode_length
-            gu.reset_terminated[2], gu.reset_time_outs[2] = False, True
-            gu._reset_idx(torch.tensor([2], dtype=torch.int32, device=dev))
-            assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2 and gu._curriculum.success_ema is None
         finally:
             genv.close()
 
-    # 3. Forest scaled goals stay clear of active trees, and set_forest_layout recomputes masks immediately per env.
+    # 4. Forest scaled goals stay clear of active trees, and set_forest_layout recomputes masks immediately per env.
     fcfg = load_cfg_from_registry("Nexus-Quad-Forest-Direct-v0", "env_cfg_entry_point")
-    fcfg.scene.num_envs, fcfg.num_trees, fcfg.init_randomize, fcfg.sim.device = 2, 6, False, "cuda:0"
+    fcfg.scene.num_envs, fcfg.num_trees, fcfg.init_randomize, fcfg.sim.device = 3, 6, False, "cuda:0"
     fcfg.use_depth_obs = False
     fcfg.curriculum.enabled, fcfg.curriculum.initial_level = True, 0.0
     fcfg.curriculum.step_size, fcfg.curriculum.min_episodes = 0.5, 1
@@ -366,21 +429,30 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             g0 = fu._desired_pos_w - fu._terrain.env_origins
             assert float(g0[:, 0].min()) >= 4.6 - 1e-5 and float(g0[:, 0].max()) <= 5.2 + 1e-5
             assert float(fu._oracle.signed_clearance(g0).min()) >= fcfg.clear_radius - fcfg.airframe_radius - 1e-4
-            near = obs["critic"][:, 16:].reshape(2, 4, 3)
-            torch.testing.assert_close(near[:, 2:, :2], torch.zeros((2, 2, 2), device=dev), atol=1e-5, rtol=0.0)
-            torch.testing.assert_close(near[:, 2:, 2], torch.full((2, 2), 100.0, device=dev), atol=1e-5, rtol=0.0)
-            # Promote env 0 to level 1.0 while env 1 stays at level 0.0.
-            for lvl_step in range(2):
-                fu._episode_steps[0], fu._success_step_count[0] = 20, fu.max_episode_length
-                fu.reset_terminated[0], fu.reset_time_outs[0] = False, True
-                fu._reset_idx(torch.tensor([0], dtype=torch.int32, device=dev))
-                assert fu._curriculum.level == pytest.approx(0.5 * (lvl_step + 1))
+            near = obs["critic"][:, 16:].reshape(3, 4, 3)
+            torch.testing.assert_close(near[:, 2:, :2], torch.zeros((3, 2, 2), device=dev), atol=1e-5, rtol=0.0)
+            torch.testing.assert_close(near[:, 2:, 2], torch.full((3, 2), 100.0, device=dev), atol=1e-5, rtol=0.0)
+            # Fair cohort rotation: env 0 promotes 0.0 -> 0.5, unseen env 2 enrolls and promotes 0.5 -> 1.0;
+            # env 0 then resets at level 1.0 while env 1 stays untouched at level 0.0.
+            fu._episode_steps[0], fu._success_step_count[0] = 20, fu.max_episode_length
+            fu.reset_terminated[0], fu.reset_time_outs[0] = False, True
+            fu._reset_idx(torch.tensor([0], dtype=torch.int32, device=dev))
+            assert fu._curriculum.level == pytest.approx(0.5) and not bool(fu._in_cohort[0])
+            fu._episode_steps[2] = 0
+            fu._reset_idx(torch.tensor([2], dtype=torch.int32, device=dev))
+            assert bool(fu._in_cohort[2])
+            fu._episode_steps[2], fu._success_step_count[2] = 20, fu.max_episode_length
+            fu.reset_terminated[2], fu.reset_time_outs[2] = False, True
+            fu._reset_idx(torch.tensor([2], dtype=torch.int32, device=dev))
+            assert fu._curriculum.level == pytest.approx(1.0)
+            fu._episode_steps[0] = 0
+            fu._reset_idx(torch.tensor([0], dtype=torch.int32, device=dev))
             g_after = fu._desired_pos_w - fu._terrain.env_origins
             assert float(g_after[0, 0]) >= 11.5 - 1e-5 and float(g_after[0, 0]) <= 13.0 + 1e-5
             # set_forest_layout immediately recomputes active_mask per env's current level with no reset needed:
             # tree 0 at (4.9, 0) sits inside env 1's level-0 goal (masked) yet clear of env 0's level-1 goal (active).
-            custom_c = torch.tensor([[[4.9, 0.0], [2.5, 0.0], [7.5, 0.0], [8.5, 0.0], [9.2, 0.0], [9.6, 0.0]]] * 2, device=dev)  # fmt: skip
-            fu.set_forest_layout(custom_c, torch.full((2, 6), 0.25, device=dev), torch.full((2, 6), 5.0, device=dev))
+            custom_c = torch.tensor([[[4.9, 0.0], [2.5, 0.0], [7.5, 0.0], [8.5, 0.0], [9.2, 0.0], [9.6, 0.0]]] * 3, device=dev)  # fmt: skip
+            fu.set_forest_layout(custom_c, torch.full((3, 6), 0.25, device=dev), torch.full((3, 6), 5.0, device=dev))
             assert bool(fu._oracle.active_mask[0, 0]) and int(fu._env_active_trees[0]) == 6
             assert not bool(fu._oracle.active_mask[1, 0]) and int(fu._env_active_trees[1]) == 2
         finally:

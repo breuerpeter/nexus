@@ -143,7 +143,6 @@ class ForestAvoidanceEnv(GoToEnv):
         self._full_heights = heights.clone()
         self._env_active_trees = torch.full((n,), cfg.num_trees, dtype=torch.long, device=dev)
         self._env_forest_level = torch.full((n,), self._curriculum.level, dtype=torch.float64, device=dev)
-        self._active_trees = cfg.num_trees
         self._depth_cam: WarpCameraSensor | None = None
         self._depth_torch: torch.Tensor | None = None
         self._render_tick = 0
@@ -266,7 +265,6 @@ class ForestAvoidanceEnv(GoToEnv):
 
     def _apply_obstacle_curriculum(self, env_ids: torch.Tensor) -> None:
         """Apply the curriculum active obstacle mask to resetting environments while keeping the scaled goal clear."""
-        self._active_trees = self._curriculum.active_count(self.cfg.num_trees)
         idx = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
         if idx.numel() == 0 or self.cfg.num_trees == 0:
             return
