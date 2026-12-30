@@ -63,19 +63,17 @@ def author(
                 px, py, pz = cx, cy, cz
             else:
                 u, phi = rng.uniform(-1.0, 1.0), rng.uniform(0.0, 2.0 * math.pi)
-                rad = float(cloud_radius) * (rng.random() ** (1.0 / 3.0))
-                s = math.sqrt(max(0.0, 1.0 - u * u))
+                rad, s = float(cloud_radius) * (rng.random() ** (1.0 / 3.0)), math.sqrt(max(0.0, 1.0 - u * u))
                 px, py, pz = cx + rad * s * math.cos(phi), cy + rad * s * math.sin(phi), cz + rad * u * 0.5
             positions.append(Gf.Vec3f(px, py, pz))
             q = [rng.gauss(0.0, 1.0) for _ in range(4)]
             qn = math.sqrt(sum(c * c for c in q)) or 1.0
-            orientations.append(Gf.Quatf(q[0] / qn, q[1] / qn, q[2] / qn, q[3] / qn))
+            orientations.append(Gf.Quatf(*(c / qn for c in q)))
             sx, sy, sz = (rng.uniform(0.18, 0.30) for _ in range(3))
             max_scale = max(max_scale, sx, sy, sz)
             scales.append(Gf.Vec3f(sx, sy, sz))
             opacities.append(0.95)
             sh0.append(Gf.Vec3f(3.5, -1.5, -1.5))
-
         splat = UsdVol.ParticleField3DGaussianSplat.Define(stage, "/World/SplatCloud")
         splat.CreatePositionsAttr(Vt.Vec3fArray(positions))
         splat.CreateOrientationsAttr(Vt.QuatfArray(orientations))
@@ -98,8 +96,8 @@ def author(
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Author a deterministic 3DGS USD scene.")
     p.add_argument("--out", default="/tmp/splat.usdz", help="Output .usdz, .usda, or .usdc path.")
-    p.add_argument("--seed", type=int, default=42, help="Deterministic random seed.")
-    p.add_argument("--count", type=int, default=64, help="Number of 3D Gaussians.")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--count", type=int, default=64)
     a = p.parse_args(argv)
     print(author(a.out, seed=a.seed, count=a.count))
 

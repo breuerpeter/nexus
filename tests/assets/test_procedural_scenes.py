@@ -22,8 +22,7 @@ _DROP_BOX_USDA = (
     '#usda 1.0\n(upAxis = "Z"\nmetersPerUnit = 1\ndefaultPrim = "veh")\n'
     'def Xform "veh" {\n  def Cube "body" (prepend apiSchemas = ['
     '"PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI"]) {\n'
-    "    double size = 0.2\n    float physics:mass = 2\n"
-    '    double3 xformOp:translate = (0, 0, 0.75)\n    uniform token[] xformOpOrder = ["xformOp:translate"]\n  }\n}\n'
+    "    double size = 0.2\n    float physics:mass = 2\n  }\n}\n"
 )
 
 
@@ -58,17 +57,18 @@ def test_forest_scene_thin_branches_clearing_and_warp_lidar_hits(tmp_path: Path)
     assert str(world.GetPath()) == "/World" and not UsdGeom.Xformable(world).GetOrderedXformOps()
     assert stage.GetPrimAtPath("/World/PhysicsScene").GetAttribute("nexus:geodeticOrigin").HasAuthoredValueOpinion()
     assert not stage.GetPrimAtPath("/World/Ground").HasAPI(UsdPhysics.CollisionAPI)
-
     xc, trunks, branches = UsdGeom.XformCache(), [], []
     for prim in stage.Traverse():
         if not prim.IsA(UsdGeom.Capsule):
             continue
         assert prim.HasAPI(UsdPhysics.CollisionAPI)
         cap = UsdGeom.Capsule(prim)
-        r, h = float(cap.GetRadiusAttr().Get()), float(cap.GetHeightAttr().Get())
-        mat = xc.GetLocalToWorldTransform(prim)
-        p0 = np.array(mat.Transform(Gf.Vec3d(0.0, 0.0, -0.5 * h)), dtype=np.float64)
-        p1 = np.array(mat.Transform(Gf.Vec3d(0.0, 0.0, 0.5 * h)), dtype=np.float64)
+        r, h, mat = (
+            float(cap.GetRadiusAttr().Get()),
+            float(cap.GetHeightAttr().Get()),
+            xc.GetLocalToWorldTransform(prim),
+        )
+        p0, p1 = (np.array(mat.Transform(Gf.Vec3d(0.0, 0.0, s * h)), dtype=np.float64) for s in (-0.5, 0.5))
         for frac in (0.0, 0.5, 1.0):
             pt = p0 + frac * (p1 - p0)
             assert math.hypot(pt[0], pt[1]) >= 3.5 + r - 1.0e-3
@@ -87,8 +87,7 @@ def test_forest_scene_thin_branches_clearing_and_warp_lidar_hits(tmp_path: Path)
         np.testing.assert_allclose(mb_x.Transform(Gf.Vec3d(0.0, 0.0, -0.5 * hb)), p0, atol=1e-5)
         np.testing.assert_allclose(mb_x.Transform(Gf.Vec3d(0.0, 0.0, 0.5 * hb)), p1, atol=1e-5)
 
-    # Load alongside Newton's built-in ground plane (visual-only scene ground) and scan with WarpLidarSensor.
-    mb = newton.ModelBuilder()
+    mb, state = newton.ModelBuilder(), None
     mb.add_ground_plane()
     assert len(add_scene(mb, {"scene_usd_path": str(out_a)})) == len(trunks) + len(branches) + 1
     drone = mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 2.5), wp.quat_identity()), mass=1.0, label="/vehicle/body")
@@ -128,10 +127,15 @@ def test_terrain_scenes_sloped_normal_and_soft_ground_newton_load(
             terrain.author(sloped_path, kind="sloped", slope_deg=12.0)
     assert Path(custom_sloped).read_bytes() == orig_usda and Path(sloped_path).read_bytes() == orig_usdz
 
+    box_usd = tmp_path / "drop_box.usda"
+    box_usd.write_text(_DROP_BOX_USDA, encoding="utf-8")
+    vusd = VehicleUsd({"usd_path": str(box_usd)})
+    base_p = {"dt": 0.002, "solver": "mujoco", "use_mujoco_cpu": True, "use_mujoco_contacts": True, "contacts": True}
     for path, expected_deg in ((sloped_path, 12.0), (custom_sloped, 15.0)):
         stage, rad = Usd.Stage.Open(path), math.radians(expected_deg)
         pad = stage.GetPrimAtPath("/World/SlopedPad")
         assert pad.IsValid() and pad.HasAPI(UsdPhysics.CollisionAPI)
+        assert not stage.GetPrimAtPath("/World/LaunchApron").HasAPI(UsdPhysics.CollisionAPI)
         mat = UsdGeom.XformCache().GetLocalToWorldTransform(pad)
         n_raw = np.array(mat.TransformDir(Gf.Vec3d(0.0, 0.0, 1.0)), dtype=np.float64)
         exp_n = np.array([-math.sin(rad), 0.0, math.cos(rad)], dtype=np.float64)
@@ -142,31 +146,32 @@ def test_terrain_scenes_sloped_normal_and_soft_ground_newton_load(
         assert len(add_scene(mb, {"scene_usd_path": path})) == 2
         sm_s = mb.finalize(device="cpu")
         xf = {lbl: sm_s.shape_transform.numpy()[i] for i, lbl in enumerate(sm_s.shape_label)}
+        fl_s = {lbl: int(sm_s.shape_flags.numpy()[i]) for i, lbl in enumerate(sm_s.shape_label)}
         np.testing.assert_allclose(_quat_z_axis(xf["/World/SlopedPad"][3:7]), exp_n, atol=1e-4)
-        np.testing.assert_allclose(_quat_z_axis(xf["/World/LaunchApron"][3:7]), [0.0, 0.0, 1.0], atol=1e-4)
-        assert float(xf["/World/LaunchApron"][2]) == pytest.approx(0.5 * terrain.SLAB_THICKNESS, abs=1e-5)
+        assert (fl_s["/World/LaunchApron"] & int(newton.ShapeFlags.COLLIDE_SHAPES)) == 0
 
-    # Verify soft_ground through production NewtonPhysics (which adds the z=0 ground plane).
-    box_usd = tmp_path / "drop_box.usda"
-    box_usd.write_text(_DROP_BOX_USDA, encoding="utf-8")
-    p_cfg = {"dt": 0.002, "solver": "mujoco", "use_mujoco_cpu": True, "use_mujoco_contacts": True, "contacts": True}
-    p_cfg["spawn"] = {"pos": [0.0, 0.0, 0.75], "attitude": "none"}
-    vusd = VehicleUsd({"usd_path": str(box_usd)})
-    sim = NewtonPhysics(vehicle_usd=vusd, cfg={"physics": p_cfg, "scene_usd_path": soft_path}, use_mujoco_cpu=True)
+    # Ordinary local launch (default settle at origin) rests cleanly on ground_plane without pad overlap.
+    for scene_p in (sloped_path, soft_path):
+        s0 = NewtonPhysics(vehicle_usd=vusd, cfg={"physics": base_p, "scene_usd_path": scene_p}, use_mujoco_cpu=True)
+        s0.reset()
+        nm0, d0 = [s0.solver.mj_model.geom(i).name for i in range(s0.solver.mj_model.ngeom)], s0.solver.mj_data
+        c0 = [(nm0[d0.contact[i].geom1], nm0[d0.contact[i].geom2]) for i in range(int(d0.ncon))]
+        assert c0 and all(any("ground_plane" in n for n in p) and any("body" in n for n in p) for p in c0)
+        np.testing.assert_allclose(s0.state0.body_q.numpy()[0, :3], [0.0, 0.0, 0.1], atol=0.02)
+
+    # Touchdown onto /World/SoftGround contacts only the compliant pad (zero ground_plane contacts).
+    p_drop = {**base_p, "spawn": {"pos": [terrain.SOFT_PAD_CENTER_X, 0.0, 0.75], "attitude": "none"}}
+    sim = NewtonPhysics(vehicle_usd=vusd, cfg={"physics": p_drop, "scene_usd_path": soft_path}, use_mujoco_cpu=True)
     sim.reset()
     soft_i = list(sim.model.shape_label).index("/World/SoftGround")
     exp_m = {"mu": 1.15, "mu_static": 1.35, "restitution": 0.02, "ke": 800.0, "kd": 350.0}
-    exp_m |= {"mu_torsional": 0.5, "mu_rolling": 0.2}
-    for key, val in exp_m.items():
-        got = float(getattr(sim.model, f"shape_material_{key}").numpy()[soft_i])
-        assert got == pytest.approx(val, rel=1e-5, abs=1e-5)
-    names = [sim.solver.mj_model.geom(i).name for i in range(sim.solver.mj_model.ngeom)]
-    seen, active = set(), set()
+    for key, val in (exp_m | {"mu_torsional": 0.5, "mu_rolling": 0.2}).items():
+        assert float(getattr(sim.model, f"shape_material_{key}").numpy()[soft_i]) == pytest.approx(val, rel=1e-5)
+    names, seen, active = [sim.solver.mj_model.geom(i).name for i in range(sim.solver.mj_model.ngeom)], set(), set()
     for _ in range(250):
         sim.clear_forces(sim.state0)
         sim.step(sim.state0, 0.002)
-        for ci in range(int(sim.solver.mj_data.ncon)):
-            c = sim.solver.mj_data.contact[ci]
+        for c in (sim.solver.mj_data.contact[ci] for ci in range(int(sim.solver.mj_data.ncon))):
             pair = tuple(sorted((names[c.geom1], names[c.geom2])))
             seen.add(pair)
             if c.dist <= c.includemargin:
@@ -210,11 +215,9 @@ def test_splat_scene_usd_schema_and_newton_load(tmp_path: Path) -> None:
     np.testing.assert_array_equal(pos_a, np.asarray(gs_b.GetPositionsAttr().Get(), dtype=np.float32))
     assert int(gs_a.GetRadianceSphericalHarmonicsDegreeAttr().Get()) == 0
     assert len(gs_a.GetRadianceSphericalHarmonicsCoefficientsAttr().Get()) == 32
-    extent = np.asarray(gs_a.GetExtentAttr().Get(), dtype=np.float32)
-    g_prim = stage_a.GetPrimAtPath("/World/Ground")
+    extent, g_prim = np.asarray(gs_a.GetExtentAttr().Get(), dtype=np.float32), stage_a.GetPrimAtPath("/World/Ground")
     assert extent.shape == (2, 3) and np.all(extent[1] > extent[0]) and g_prim.IsValid()
     assert not g_prim.HasAPI(UsdPhysics.CollisionAPI)
-
     mb = newton.ModelBuilder()
     mb.add_ground_plane()
     add_scene(mb, {"scene_usd_path": out_a})
@@ -236,14 +239,12 @@ def test_splat_scene_renders_in_ovrtx(tmp_path: Path) -> None:
     from tests.usd import sensor_vehicle as sv
 
     splat_mod, sr = importlib.import_module("author_splat_scene"), importlib.import_module("scene_root")
-    splat_scene, plain_scene = (
-        splat_mod.author(tmp_path / "splat.usdz", seed=42, count=64),
-        str(tmp_path / "plain.usdz"),
-    )
+    splat_scene = splat_mod.author(tmp_path / "splat.usdz", seed=42, count=64)
+    plain_scene = str(tmp_path / "plain.usdz")
     with sr.authored_scene(plain_scene) as stage:
         sr.add_box_slab(stage, "/World/Ground", (20.0, 20.0, 0.2), (0.0, 0.0, -0.1), (0.25, 0.25, 0.25), collide=False)
-    look_down = 'float xformOp:rotateX = 180\nuniform token[] xformOpOrder = ["xformOp:rotateX"]'
-    attrs = f"int nexus:width = 128\nint nexus:height = 128\nfloat nexus:rate = 25\n{look_down}"
+    look = 'float xformOp:rotateX = 180\nuniform token[] xformOpOrder = ["xformOp:rotateX"]'
+    attrs = f"int nexus:width = 128\nint nexus:height = 128\nfloat nexus:rate = 25\n{look}"
     veh = sv.vehicle(tmp_path, sv.prim("Cam", "NexusCameraAPI", attrs, kind="Camera"))
 
     def _capture(scene_path: str) -> np.ndarray:

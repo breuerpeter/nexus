@@ -148,16 +148,7 @@ def authored_scene(out_path: str | Path):
             os.replace(stage_path, out)
 
 
-def add_box_slab(
-    stage,
-    path: str,
-    size: tuple[float, float, float],
-    pos: tuple[float, float, float],
-    color: tuple[float, float, float],
-    *,
-    rot_y: float = 0.0,
-    collide: bool = True,
-):
+def add_box_slab(stage, path: str, size, pos, color, *, rot_y: float = 0.0, collide: bool = True):
     """Define a scaled ``UsdGeom.Cube`` slab at ``path`` with optional ``UsdPhysics.CollisionAPI``."""
     from pxr import Gf, UsdGeom, UsdPhysics
 

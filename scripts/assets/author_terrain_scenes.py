@@ -2,13 +2,13 @@
 
 Generates deterministic terrain scenes for touchdown and ground-contact testing:
 
-* ``sloped``: a raised flat launch apron (top at ``z = 0.25 m``) hinged flush to an adjacent
-  sloped landing pad (default 12 deg tilt) with ``UsdPhysics.CollisionAPI`` and bound friction
-  materials, elevated over Newton's default ``z = 0`` ground plane so contact uses the pad alone.
-* ``soft``: a raised compliant, high-damping ground pad (top at ``z = 0.25 m``, clear of Newton's
-  default ``z = 0`` plane) binding ``UsdPhysics.MaterialAPI`` (high friction, low restitution) and
-  ``NewtonMaterialAPI`` contact stiffness and damping attributes that Newton's
-  ``ModelBuilder.add_usd`` loads natively.
+* ``sloped``: a visual launch apron at the origin (``z = 0`` for default ``ground_plane`` settle)
+  beside an adjacent raised sloped landing pad starting at ``x = 4 m`` (default 12 deg tilt,
+  front top edge at ``z = 0.25 m``) with ``UsdPhysics.CollisionAPI`` and bound friction material.
+* ``soft``: a visual launch apron at the origin beside a raised compliant, high-damping landing
+  pad (``x in [4, 24] m``, top at ``z = 0.25 m``, clear of both default origin placement and
+  Newton's ``z = 0`` plane) binding ``UsdPhysics.MaterialAPI`` (high friction, low restitution)
+  and ``NewtonMaterialAPI`` attributes that Newton's ``ModelBuilder.add_usd`` loads natively.
 
     uv run python scripts/assets/author_terrain_scenes.py --kind all --out /tmp/terrain_scenes
 """
@@ -20,12 +20,12 @@ import math
 from pathlib import Path
 
 APRON_SIZE, PAD_SIZE, SLAB_THICKNESS = 8.0, 6.0, 0.25
-SOFT_GROUND_SIZE, DEFAULT_SLOPE_DEG, _DEFAULT_OUT_DIR = 30.0, 12.0, Path("/tmp")
+SOFT_GROUND_SIZE, DEFAULT_SLOPE_DEG, _DEFAULT_OUT_DIR = 20.0, 12.0, Path("/tmp")
+SOFT_PAD_CENTER_X = 0.5 * (APRON_SIZE + SOFT_GROUND_SIZE)
 
 
 def _default_out(kind: str) -> Path:
-    names = {"sloped": "sloped_pad.usdz", "soft": "soft_ground.usdz"}
-    return _DEFAULT_OUT_DIR / names.get(kind, "terrain_scenes")
+    return _DEFAULT_OUT_DIR / {"sloped": "sloped_pad.usdz", "soft": "soft_ground.usdz"}.get(kind, "terrain_scenes")
 
 
 def _check_finite(name: str, value: float, *, low: float | None = None, high: float | None = None) -> float:
@@ -56,22 +56,25 @@ def _bind_physics_material(
     UsdShade.MaterialBindingAPI.Apply(prim).Bind(mat, materialPurpose="physics")
 
 
+def _add_launch_apron(stage) -> None:
+    from scene_root import add_box_slab
+
+    sz = (APRON_SIZE, APRON_SIZE, SLAB_THICKNESS)
+    add_box_slab(stage, "/World/LaunchApron", sz, (0.0, 0.0, -0.5 * SLAB_THICKNESS), (0.35, 0.37, 0.39), collide=False)
+
+
 def author_sloped_pad(out_path: str | Path, *, slope_deg: float = DEFAULT_SLOPE_DEG) -> str:
-    """Author a flat launch apron plus an adjacent tilted landing pad (``0 < slope_deg < 45``)."""
+    """Author a visual launch apron plus an adjacent tilted landing pad (``0 < slope_deg < 45``)."""
     from pxr import UsdGeom
     from scene_root import add_box_slab, authored_scene
 
     angle_deg = _check_finite("slope_deg", slope_deg)
     if not (0.0 < angle_deg < 45.0):
         raise ValueError(f"slope_deg must lie in (0, 45), got {angle_deg:g}")
-
     with authored_scene(out_path) as stage:
         UsdGeom.Scope.Define(stage, "/World/Materials")
-        apron_sz, z_mid = (APRON_SIZE, APRON_SIZE, SLAB_THICKNESS), 0.5 * SLAB_THICKNESS
-        apron = add_box_slab(stage, "/World/LaunchApron", apron_sz, (0.0, 0.0, z_mid), (0.35, 0.37, 0.39))
-        _bind_physics_material(stage, apron, "/World/Materials/ApronPhysics", mu_s=0.9, mu_d=0.8, restitution=0.05)
-
-        # Rotate -slope_deg about +Y so local +X climbs upward from (4, 0, SLAB_THICKNESS) with normal (-sin(a), 0, cos(a)).
+        _add_launch_apron(stage)
+        # Rotate -slope_deg about +Y: local +X climbs from (4, 0, SLAB_THICKNESS), normal (-sin(a), 0, cos(a)).
         rad, half_len, half_t = math.radians(angle_deg), 0.5 * PAD_SIZE, 0.5 * SLAB_THICKNESS
         cx = 0.5 * APRON_SIZE + half_len * math.cos(rad) + half_t * math.sin(rad)
         cz = SLAB_THICKNESS + half_len * math.sin(rad) - half_t * math.cos(rad)
@@ -107,7 +110,8 @@ def author_soft_ground(
     }
     with authored_scene(out_path) as stage:
         UsdGeom.Scope.Define(stage, "/World/Materials")
-        sz, pos = (SOFT_GROUND_SIZE, SOFT_GROUND_SIZE, SLAB_THICKNESS), (0.0, 0.0, 0.5 * SLAB_THICKNESS)
+        _add_launch_apron(stage)
+        sz, pos = (SOFT_GROUND_SIZE, SOFT_GROUND_SIZE, SLAB_THICKNESS), (SOFT_PAD_CENTER_X, 0.0, 0.5 * SLAB_THICKNESS)
         slab = add_box_slab(stage, "/World/SoftGround", sz, pos, (0.32, 0.27, 0.20))
         mat = "/World/Materials/SoftGroundPhysics"
         _bind_physics_material(stage, slab, mat, mu_s=mu_s, mu_d=mu_d, restitution=rest, newton_attrs=n_attrs)
