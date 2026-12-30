@@ -10,8 +10,9 @@ name: nightly-deps
 #     isolated temp venvs so neither `uv.lock` nor `nexus-rl/uv.lock` is mutated.
 #   - Flies one GPU vehicle trajectory (`tests/build/test_stages.py -m gpu --require gpu`) under
 #     `--resolution highest` on an ephemeral GPU runner to catch CUDA-only solver regressions.
-#   - Dry-runs `nexus-rl/` highest resolution and resolves the newest released `isaaclab` candidate
-#     stack together in isolation to report ADR 0001 upgrade signals without downloading GPU wheels.
+#   - Dry-runs `nexus-rl/` highest resolution and resolves the newest released `isaaclab` version
+#     (pinned after independent discovery so `uv` cannot backtrack) together with `nexus-uav`'s
+#     non-physics direct ranges and `nexus-rl`'s requested extras to report ADR 0001 upgrade signals.
 
 on:
   schedule:
@@ -48,6 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           BASE_VENV="$RUNNER_TEMP/base-$RESOLUTION"
+          trap 'rm -rf "$BASE_VENV"' EXIT
           uv venv --python 3.12 "$BASE_VENV"
           # `--only-binary :all:` prevents `--resolution lowest-direct` from falling back to
           # pre-Python-3.12 source distributions (for example unpinned `numpy` or `pydantic-core` sdists).
@@ -189,7 +191,7 @@ jobs:
 
           # Install non-project dev tools constrained to the resolved dependency set so test
           # tooling never silently upgrades a lowest-direct package.
-          DEV_TOOLS="$DEV_TOOLS" python3 - <<'PY'
+          DEV_TOOLS="$DEV_TOOLS" "$TEST_VENV/bin/python" - <<'PY'
           import os, pathlib, tomllib
 
           dev = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]["dev"]
@@ -206,8 +208,11 @@ jobs:
           CUDA_VISIBLE_DEVICES: ""
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/test-$RESOLUTION/bin/pytest" \
-            -m "not gpu and not px4_sitl" -rfEp --durations=25
+          TEST_VENV="$RUNNER_TEMP/test-$RESOLUTION"
+          # Put the test venv on PATH so console-script tests (`shutil.which("nexus")`) resolve it.
+          export VIRTUAL_ENV="$TEST_VENV"
+          export PATH="$TEST_VENV/bin:$PATH"
+          pytest -m "not gpu and not px4_sitl" -rfEp --durations=25
 
   gpu-highest:
     name: gpu-highest
@@ -237,12 +242,14 @@ jobs:
         s = os.environ.get("GITHUB_STEP_SUMMARY");
         open(s, "a", encoding="utf-8").write(txt) if s else None';
         uv pip install --python "$V/bin/python" --no-deps --no-sources -e .;
-        DEV_TOOLS="$D" python3 -c 'import os, pathlib, tomllib;
+        DEV_TOOLS="$D" "$V/bin/python" -c 'import os, pathlib, tomllib;
         dev = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]["dev"];
         pathlib.Path(os.environ["DEV_TOOLS"]).write_text("\n".join(r for r in dev if not r.lower().startswith("nexus-uav")) + "\n", encoding="utf-8")';
         uv pip install --python "$V/bin/python" --resolution highest --only-binary :all: -c "$C" -r "$D";
         git diff --exit-code uv.lock nexus-rl/uv.lock;
-        "$V/bin/pytest" tests/build/test_stages.py -m gpu --require gpu -n 0 -rfEp
+        export VIRTUAL_ENV="$V";
+        export PATH="$V/bin:$PATH";
+        pytest tests/build/test_stages.py -m gpu --require gpu -n 0 -rfEp
     secrets: inherit
 
   nexus-rl-highest:
@@ -261,6 +268,8 @@ jobs:
         run: |
           set -euo pipefail
           RL_DIFF="$RUNNER_TEMP/nexus-rl-highest.log"
+          LATEST_IN="$RUNNER_TEMP/adr0001-latest-isaaclab.in"
+          LATEST_OUT="$RUNNER_TEMP/adr0001-latest-isaaclab.txt"
           CAND_IN="$RUNNER_TEMP/adr0001-candidate.in"
           CAND_OUT="$RUNNER_TEMP/adr0001-candidate.txt"
 
@@ -268,22 +277,65 @@ jobs:
           uv lock --project nexus-rl --dry-run --resolution highest --upgrade 2>&1 | tee "$RL_DIFF"
           git diff --exit-code uv.lock nexus-rl/uv.lock
 
-          # 2. Resolve the newest released `isaaclab` stack TOGETHER with nexus-uav's non-physics
-          # direct ranges in isolation so ADR 0001's upgrade signal checks mutual compatibility.
-          CAND_IN="$CAND_IN" python3 - <<'PY'
+          # 2. Discover the newest released `isaaclab` independently first, then pin that exact
+          # version in the joint solve with `nexus-uav`'s non-physics direct ranges and all extras
+          # requested by `nexus-rl/pyproject.toml` (e.g. `rerun`), so `uv` cannot backtrack past a
+          # conflicting new release.
+          LATEST_IN="$LATEST_IN" python3 - <<'PY'
           import os, pathlib, re, tomllib
 
-          root = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
           rl = tomllib.loads(pathlib.Path("nexus-rl/pyproject.toml").read_text(encoding="utf-8"))
           reqs = ["isaaclab"]
           for dep in rl["project"]["dependencies"]:
               name = re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower()
               if name not in {"isaaclab", "nexus-uav"}:
                   reqs.append(dep)
+          pathlib.Path(os.environ["LATEST_IN"]).write_text("\n".join(reqs) + "\n", encoding="utf-8")
+          PY
+
+          uv pip compile --python-version 3.12 --resolution highest "$LATEST_IN" --output-file "$LATEST_OUT"
+          LATEST_ISAACLAB=$(awk -F'==' '$1 == "isaaclab" {print $2; exit}' "$LATEST_OUT")
+          test -n "$LATEST_ISAACLAB"
+
+          CAND_IN="$CAND_IN" LATEST_ISAACLAB="$LATEST_ISAACLAB" python3 - <<'PY'
+          import os, pathlib, re, tomllib
+
+          root = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          rl = tomllib.loads(pathlib.Path("nexus-rl/pyproject.toml").read_text(encoding="utf-8"))
+          opt = root["project"].get("optional-dependencies", {})
+
+          reqs = [f"isaaclab=={os.environ['LATEST_ISAACLAB']}"]
+          requested_extras: list[str] = []
+          for dep in rl["project"]["dependencies"]:
+              m = re.match(r"^nexus-uav\[([^\]]+)\]", dep.strip(), flags=re.IGNORECASE)
+              if m:
+                  requested_extras.extend(x.strip() for x in m.group(1).split(",") if x.strip())
+                  continue
+              name = re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower()
+              if name not in {"isaaclab", "nexus-uav"}:
+                  reqs.append(dep)
+
+          # Include core non-physics direct dependencies (excluding `usd-core` per nexus-rl/pyproject.toml)
+          # and recursively expand every extra requested by `nexus-rl` (such as `rerun`).
           for dep in root["project"]["dependencies"]:
               name = re.split(r"[<>=!~;\[\s]", dep, maxsplit=1)[0].lower()
               if name not in {"newton", "warp-lang", "usd-core"}:
                   reqs.append(dep)
+
+          seen_extras: set[str] = set()
+          queue = list(requested_extras)
+          while queue:
+              extra = queue.pop(0)
+              if extra in seen_extras:
+                  continue
+              seen_extras.add(extra)
+              for dep in opt.get(extra, ()):
+                  m = re.match(r"^nexus-uav\[([^\]]+)\]", dep.strip(), flags=re.IGNORECASE)
+                  if m:
+                      queue.extend(x.strip() for x in m.group(1).split(",") if x.strip())
+                  else:
+                      reqs.append(dep)
+
           pathlib.Path(os.environ["CAND_IN"]).write_text("\n".join(reqs) + "\n", encoding="utf-8")
           PY
 
@@ -292,7 +344,7 @@ jobs:
             CAND_OK="false"
           fi
 
-          RL_DIFF="$RL_DIFF" CAND_OUT="$CAND_OUT" CAND_OK="$CAND_OK" python3 - <<'PY'
+          RL_DIFF="$RL_DIFF" CAND_OUT="$CAND_OUT" CAND_OK="$CAND_OK" LATEST_ISAACLAB="$LATEST_ISAACLAB" python3 - <<'PY'
           import os, pathlib, re, tomllib
 
           def norm(name: str) -> str:
@@ -302,6 +354,25 @@ jobs:
               data = tomllib.loads(pathlib.Path(path).read_text(encoding="utf-8"))
               return {norm(p["name"]): p["version"] for p in data.get("package", []) if "version" in p}
 
+          def ver_key(v: str) -> tuple[int, ...]:
+              return tuple(int(p) for p in re.findall(r"\d+", v))
+
+          def classify(locked: str, resolved: str, ok: bool) -> str:
+              if not ok:
+                  return "incompatible"
+              if resolved == locked:
+                  return "current"
+              if resolved == "<absent>":
+                  return "removed"
+              if locked == "<absent>":
+                  return "added"
+              lk, rk = ver_key(locked), ver_key(resolved)
+              if rk > lk:
+                  return "upgrade available"
+              if rk < lk:
+                  return "downgrade"
+              return "changed"
+
           root_lock = read_lock("uv.lock")
           rl_lock = read_lock("nexus-rl/uv.lock")
           updates = [
@@ -310,6 +381,7 @@ jobs:
               if line.lstrip().startswith(("Add ", "Update ", "Remove "))
           ]
           cand_ok = os.environ["CAND_OK"] == "true"
+          latest_isaaclab = os.environ["LATEST_ISAACLAB"]
           cand: dict[str, str] = {}
           if cand_ok:
               for line in pathlib.Path(os.environ["CAND_OUT"]).read_text(encoding="utf-8").splitlines():
@@ -321,7 +393,8 @@ jobs:
               "### nexus-rl (`--resolution highest` dry-run) & ADR 0001 candidate stack",
               "",
               f"- Pinned `nexus-rl` dry-run: {len(updates)} package change(s) vs `nexus-rl/uv.lock`.",
-              f"- Joint candidate solve (`isaaclab` + non-physics `nexus-uav` ranges): {'compatible' if cand_ok else 'FAILED (incompatible)'}.",
+              f"- Newest released `isaaclab` candidate: `{latest_isaaclab}`.",
+              f"- Joint candidate solve (`isaaclab=={latest_isaaclab}` + non-physics `nexus-uav` ranges + `nexus-rl` extras): {'compatible' if cand_ok else 'FAILED (incompatible)'}.",
               "",
               "| Stack package | Locked | Candidate stack | Status |",
               "|---|---|---|---|",
@@ -333,10 +406,12 @@ jobs:
               ("mujoco-warp", root_lock),
               ("newton-usd-schemas", rl_lock),
               ("usd-exchange", rl_lock),
+              ("rerun-sdk", rl_lock),
+              ("ulog-rrd", rl_lock),
           ):
               locked = lock_map.get(pkg, "<absent>")
               resolved = cand.get(pkg, "<unsolved>" if not cand_ok else "<absent>")
-              status = "upgrade available" if cand_ok and resolved != locked else ("current" if cand_ok else "incompatible")
+              status = classify(locked, resolved, cand_ok)
               lines.append(f"| `{pkg}` | `{locked}` | `{resolved}` | {status} |")
 
           report = "\n".join(lines) + "\n"
@@ -345,5 +420,5 @@ jobs:
           if summary:
               with open(summary, "a", encoding="utf-8") as fh:
                   fh.write(report)
-          assert cand_ok, "ADR 0001 joint candidate stack failed to resolve"
+          assert cand_ok, f"ADR 0001 joint candidate stack failed to resolve for isaaclab=={latest_isaaclab}"
           PY
