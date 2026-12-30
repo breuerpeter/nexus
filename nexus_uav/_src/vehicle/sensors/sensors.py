@@ -471,8 +471,10 @@ def gps_kernel(
         if heading_noise > 0.0:
             yaw = yaw + _noise(_env_seed(seed, env), taken[env], 0, heading_noise)
         s.yaw = yaw
+        s.yaw_valid = 1
     else:
         s.yaw = wp.nan
+        s.yaw_valid = 0
     sample[env] = s
 
 

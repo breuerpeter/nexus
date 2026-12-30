@@ -245,16 +245,9 @@ class _BaroReadings(Component):
 class _GpsReadings(Component):
     """A stand-in Global Positioning System (GPS) receiver writing one fixed sample each tick."""
 
-    def __init__(
-        self, *, lat=47.6, lon=-122.3, alt=5.0, velocity=(0.0, 0.0, 0.0), ground_speed=0.0, fix_type=3, yaw=math.nan
-    ):
-        self.lat = lat
-        self.lon = lon
-        self.alt = alt
-        self.velocity = velocity
-        self.ground_speed = ground_speed
-        self.fix_type = fix_type
-        self.yaw = yaw
+    def __init__(self, *, lat=47.6, lon=-122.3, alt=5.0, velocity=(0.0, 0.0, 0.0), ground_speed=0.0, fix_type=3):
+        self.lat, self.lon, self.alt = lat, lon, alt
+        self.velocity, self.ground_speed, self.fix_type = velocity, ground_speed, fix_type
         self.out = Signal("gps", GpsSample, shape=(1,))
 
     def stages(self):
@@ -262,7 +255,7 @@ class _GpsReadings(Component):
 
     def sample_wp(self, state, t):
         self.out.write(
-            [(t.sim_time, self.lat, self.lon, self.alt, self.velocity, self.ground_speed, self.fix_type, self.yaw)]
+            [(t.sim_time, self.lat, self.lon, self.alt, self.velocity, self.ground_speed, self.fix_type, math.nan, 0)]
         )
 
 
@@ -871,7 +864,9 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
                 Stage(
                     "sample",
                     "device",
-                    lambda tk: self.out.write([(tk.t.sim_time, 47.6, -122.3, 5.0, (0.0, 0.0, 0.0), 0.0, 3, math.nan)]),
+                    lambda tk: self.out.write(
+                        [(tk.t.sim_time, 47.6, -122.3, 5.0, (0.0, 0.0, 0.0), 0.0, 3, math.nan, 0)]
+                    ),
                     writes=(self.out,),
                 )
             ]

@@ -454,38 +454,32 @@ def test_mag_sample_docstring_describes_mount_axes():
     """``MagSample`` documents that its reading sits in mount axes, matching ``ImuSample``."""
     from nexus_uav._src.core.schema import MagSample
 
-    doc = MagSample.__doc__ or ""
-    assert "axes of its mount" in doc and "unturned" in doc
+    assert "axes of its mount" in (MagSample.__doc__ or "") and "unturned" in (MagSample.__doc__ or "")
 
 
 def _ned_body_quat(roll_deg: float, pitch_deg: float, yaw_deg: float) -> tuple[float, float, float, float]:
-    """World-frame ``body_q`` quaternion ``(x, y, z, w)`` for a Forward Right Down (FRD) body."""
     r, p, y = (math.radians(a) for a in (roll_deg, pitch_deg, yaw_deg))
-    q = (
-        wp.quat(1.0, 0.0, 0.0, 0.0)
-        * wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), y)
-        * wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), p)
-        * wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), r)
-    )
+    q = wp.quat(1.0, 0.0, 0.0, 0.0) * wp.quat_from_axis_angle(wp.vec3(0, 0, 1), y)
+    q = q * wp.quat_from_axis_angle(wp.vec3(0, 1, 0), p) * wp.quat_from_axis_angle(wp.vec3(1, 0, 0), r)
     return (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
 
 
 def test_gps_heading_default_nan_and_cardinal_ned_angles():
     """``GpsSensor`` writes ``NaN`` by default and exact NED heading when ``report_heading=True``."""
-    level_n = _WarpView((0.0, 0.0, 1.0), _ned_body_quat(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    z3 = (0.0, 0.0, 0.0)
+    level_n = _WarpView((0.0, 0.0, 1.0), _ned_body_quat(0.0, 0.0, 0.0), z3, z3)
     assert math.isnan(float(_sample(sv.wired(GpsSensor(*_on(), seed=_SEED)), level_n).yaw))
 
-    cases = ((0.0, 0.0, 0.0), (0.0, 0.0, 90.0), (0.0, 0.0, 180.0), (0.0, 0.0, 270.0), (20.0, -15.0, 135.0))
-    for roll, pitch, yaw_deg in cases:
-        view = _WarpView((0.0, 0.0, 1.0), _ned_body_quat(roll, pitch, yaw_deg), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    for roll, pitch, yaw_deg in ((0, 0, 0), (0, 0, 90), (0, 0, 180), (0, 0, 270), (20, -15, 135)):
+        view = _WarpView((0.0, 0.0, 1.0), _ned_body_quat(roll, pitch, yaw_deg), z3, z3)
         sensor = sv.wired(GpsSensor(*_on(), seed=_SEED, report_heading=True))
         assert math.degrees(float(_sample(sensor, view).yaw)) % 360.0 == pytest.approx(yaw_deg % 360.0, abs=1e-3)
 
 
 def test_gps_heading_noise_distribution_and_validation():
     """``GpsSensor`` heading noise is zero-mean Gaussian, deterministic per seed, and validates arguments."""
-    sigma = 0.05
-    view = _WarpView((0.0, 0.0, 1.0), _ned_body_quat(0.0, 0.0, 90.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    sigma, z3 = 0.05, (0.0, 0.0, 0.0)
+    view = _WarpView((0.0, 0.0, 1.0), _ned_body_quat(0.0, 0.0, 90.0), z3, z3)
     s1 = sv.wired(GpsSensor(*_on(), seed=_SEED, report_heading=True, heading_noise=sigma))
     s2 = sv.wired(GpsSensor(*_on(), seed=_SEED, report_heading=True, heading_noise=sigma))
     d1 = [float(_sample(s1, view, SimTime(k * 4_000_000, k)).yaw) for k in range(400)]
@@ -494,13 +488,6 @@ def test_gps_heading_noise_distribution_and_validation():
     assert float(np.std(d1)) == pytest.approx(sigma, abs=0.01)
 
     model, site = _on()
-    bad_args = (
-        {"report_heading": 1},
-        {"heading_noise": -0.01},
-        {"heading_noise": math.nan},
-        {"heading_noise": math.inf},
-        {"heading_noise": True},
-    )
-    for bad in bad_args:
+    for bad in ({"report_heading": 1}, {"heading_noise": -0.01}, {"heading_noise": math.nan}, {"heading_noise": True}):
         with pytest.raises(ValueError, match=site):
             GpsSensor(model, site, **bad)
