@@ -1376,3 +1376,87 @@ def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypa
         run_dir=tmp_path / "run_env_pin",
     )
     assert recorded_sources == ["NEXUS_PX4_SITL_REF"]
+
+
+def test_replay_validates_string_boolean_overrides_consistently_with_sim(tmp_path, monkeypatch):
+    """``replay()`` parses string boolean flags through Pydantic so output flags and source-log recording match ``Sim``."""
+    pytest.importorskip("pxr")
+    from pydantic import ValidationError
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj, px4=True)
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  recorded_cap:\n"
+        "    runtime: { max_steps: 25 }\n"
+        "    output: { log: true }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    real_sim_cls = api.Sim
+    seen: dict = {}
+
+    class _FakeSink:
+        def record_peers(self, records):
+            seen["recorded_peers"] = records
+
+    class _FakeOrch:
+        sink = _FakeSink()
+
+    class _ValidatingStubSim(real_sim_cls):
+        """Runs real ``Sim.__init__`` validation without launching Newton or PX4."""
+
+        def __enter__(self):
+            self._orch = _FakeOrch()
+            seen["launch_output"] = (self._launch.output.log, self._launch.output.view, self._launch.output.debug)
+            seen["launch_clean"] = self._launch.runtime.clean
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self, *args, **kwargs):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _ValidatingStubSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: seen.update(fly_kw=kw))
+
+    # 1) view="false" with a log=true preset leaves effective_log True and attaches SourceLogRecord.
+    seen.clear()
+    replay(ulog, "px4_quad", scene="flat", px4=str(px4), preset="recorded_cap", view="false", clean="0")
+    assert seen["launch_output"] == (False, False, False)
+    assert seen["launch_clean"] is False
+    assert len(seen.get("recorded_peers", [])) == 1
+
+    # 2) log="false", view=True parses without a spurious mutual-exclusion error and omits SourceLogRecord.
+    seen.clear()
+    replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="false", view=True)
+    assert seen["launch_output"] == (False, True, False)
+    assert "recorded_peers" not in seen
+
+    # 3) Mutually exclusive truthy string booleans fail loudly, and invalid strings raise ValidationError.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="true", view="1")
+    with pytest.raises(ValidationError):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), view="not-a-bool")
+    with pytest.raises(ValidationError):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="not-a-bool")
+    with pytest.raises(ValidationError):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), clean="not-a-bool")

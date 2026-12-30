@@ -50,6 +50,28 @@ class _Unset:
 _UNSET: Any = _Unset()
 
 
+def apply_output_overrides(
+    output: Output,
+    *,
+    log: Any = _UNSET,
+    view: Any = _UNSET,
+    debug: Any = _UNSET,
+    sink: Any = None,
+    caller: str = "Sim",
+) -> None:
+    """Apply explicit recording flags onto ``output`` with Pydantic boolean validation."""
+    if log is not _UNSET:
+        output.log = log
+    if view is not _UNSET:
+        if output.log and Output.model_validate({"view": view}).view:
+            raise ValueError(f"{caller}(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
+        output.view = view
+    if debug is not _UNSET:
+        output.debug = debug  # axes-only scene: coordinate triads, no meshes → a small .rrd
+    if sink is not None and (output.log or output.view):
+        raise ValueError(f"{caller}(sink=, log=, view=): pass a custom sink or log/view, not both")
+
+
 def _check_timeout(value: float, name: str) -> float:
     """Return ``value`` as a finite positive ``float``, raising ``ValueError`` otherwise."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
@@ -233,16 +255,7 @@ class Sim:
             self._launch.runtime.clean = (os.environ.get("NEXUS_CLEAN") == "1") if clean is None else clean
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
         # builds no recording sink at all: no recording, no rerun import, max headless speed.
-        if log is not _UNSET:
-            self._launch.output.log = log
-        if view is not _UNSET:
-            if self._launch.output.log and Output.model_validate({"view": view}).view:
-                raise ValueError("Sim(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
-            self._launch.output.view = view
-        if debug is not _UNSET:
-            self._launch.output.debug = debug  # axes-only scene: coordinate triads, no meshes → a small .rrd
-        if sink is not None and (self._launch.output.log or self._launch.output.view):
-            raise ValueError("Sim(sink=, log=, view=): pass a custom sink or log/view, not both")
+        apply_output_overrides(self._launch.output, log=log, view=view, debug=debug, sink=sink, caller="Sim")
         self._cache_dir = cache_dir
         # Absolute now, so a relative folder is the working folder's at construction, and a container's mount
         # gets the absolute path docker requires.

@@ -888,6 +888,24 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
     if not specs:
         return {}, []
     sources = catalog_sources()
+    req_peers = _required(specs, registry)
+    # Resolve, check, and trust-gate every required peer's pin before creating run folders or starting any peer.
+    resolved_pins: dict[type, Any] = {}
+    for cls in req_peers.values():
+        if cls in resolved_pins:
+            continue
+        pin = pins.resolve(cls.name, sources)
+        if pin is not None:
+            if not callable(getattr(cls, "check_pin", None)):
+                raise ValueError(f"peer {cls.name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
+            checked = cls.check_pin(pin)
+            if pin.from_project and hasattr(checked, "with_project_origin") and not checked.from_project:
+                checked = checked.with_project_origin(True)
+        else:
+            checked = None
+        if callable(check_trust := getattr(cls, "check_launch_trust", None)):
+            check_trust(checked, {})
+        resolved_pins[cls] = checked
     base_ctx = BuildContext(
         stage=data.stage,
         run_instance=0,
@@ -904,18 +922,9 @@ def required(vehicle_usd, cfg: dict, *, components: Registry | None = None, stag
     needed: dict[str, Any] = {}
     started_by_cls: dict[type, Any] = {}
     try:
-        for name, cls in _required(specs, registry).items():
+        for name, cls in req_peers.items():
             if cls not in started_by_cls:
-                pin = pins.resolve(cls.name, sources)
-                if pin is not None:
-                    if not callable(getattr(cls, "check_pin", None)):
-                        raise ValueError(
-                            f"peer {cls.name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
-                        )
-                    checked = cls.check_pin(pin)
-                else:
-                    checked = None
-                peer = _make_peer(cls, base_ctx.for_prim(None, instance_name=cls.name, pin=checked), {})
+                peer = _make_peer(cls, base_ctx.for_prim(None, instance_name=cls.name, pin=resolved_pins[cls]), {})
                 _start(peer, started)
                 started_by_cls[cls] = peer
             needed[name] = started_by_cls[cls]

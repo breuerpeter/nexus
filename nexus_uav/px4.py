@@ -157,7 +157,7 @@ def replay(
             an explicit ``NEXUS_PX4_BACKEND=native`` opt-in.
         nexus_uav.RunError: The run failed.
     """
-    from nexus_uav._src.api.sim import Sim
+    from nexus_uav._src.api.sim import _UNSET, Sim, apply_output_overrides
     from nexus_uav._src.config import LaunchConfig, resolve
     from nexus_uav._src.config.catalog import (
         CatalogError,
@@ -272,10 +272,16 @@ def replay(
         launch.set_preset(preset_name)
     if "max_steps" in sim:
         launch.runtime.max_steps = None if sim["max_steps"] is None else int(sim["max_steps"])
-    if "log" in sim:
-        launch.output.log = bool(sim["log"])
-    if "view" in sim:
-        launch.output.view = bool(sim["view"])
+    if "clean" in sim:
+        launch.runtime.clean = (os.environ.get("NEXUS_CLEAN") == "1") if sim["clean"] is None else sim["clean"]
+    apply_output_overrides(
+        launch.output,
+        log=sim["log"] if "log" in sim else _UNSET,
+        view=sim["view"] if "view" in sim else _UNSET,
+        debug=sim["debug"] if "debug" in sim else _UNSET,
+        sink=sim.get("sink"),
+        caller="replay",
+    )
     caller_peers[_checkout.NAME] = pin.ref
     cache_scope = _runner.isolate_build_cache(tree) if _replay.is_log_pin(pin) else nullcontext()
     with tempfile.TemporaryDirectory(prefix="nexus-replay-") as folder, cache_scope:
@@ -292,9 +298,7 @@ def replay(
         else:
             layer_kw = {"layers": [replay_layer, *caller_layers]}
         effective_capped = resolved.tested_config.runtime.max_steps is not None
-        effective_log = (
-            bool(resolved.effective_output.log) if resolved.effective_output is not None else bool(sim.get("log"))
-        )
+        effective_log = resolved.effective_output.log if resolved.effective_output is not None else launch.output.log
         run = Sim(vehicle, scene=scene, peers=caller_peers, **layer_kw, **sim)
         if pin.source and hasattr(run, "_launch"):
             run._launch.set_peer_pin_source(_checkout.NAME, pin.source)

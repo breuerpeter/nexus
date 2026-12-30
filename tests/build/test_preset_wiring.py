@@ -2994,7 +2994,15 @@ def test_parse_args_preserves_prepopulated_namespace_defaults_over_preset(tmp_pa
     from nexus_uav._src.config import resolve
 
     cat = tmp_path / "nexus.catalog.yaml"
-    cat.write_text("presets:\n  bench:\n    runtime: { clean: true, rtf: 1.0 }\n    output: { view: true }\n")
+    cat.write_text(
+        "presets:\n"
+        "  bench:\n"
+        "    runtime: { clean: true, max_steps: 25, rtf: 1.0 }\n"
+        "    output: { view: true }\n"
+        "  clean_off:\n"
+        "    runtime: { clean: false, max_steps: 25, rtf: 1.0 }\n"
+        "    output: { view: true }\n"
+    )
     veh = str(_pure_physical_vehicle(tmp_path))
     monkeypatch.delenv("NEXUS_CLEAN", raising=False)
     argv = ["--vehicle", veh, "--scene", sv.SCENE, "--catalog", str(cat), "--preset", "bench"]
@@ -3005,6 +3013,8 @@ def test_parse_args_preserves_prepopulated_namespace_defaults_over_preset(tmp_pa
     assert res.tested_config.runtime.clean is False
     assert res.effective_output.view is False
     assert res.tested_config.runtime.rtf == 1.0
+    assert res.tested_config.runtime.max_steps == 25
+    assert not hasattr(args, "_parsed_cli_args")
 
     # 2) Plain argparse.ArgumentParser augmented with add_sim_args preserves the same behavior.
     plain_parser = argparse.ArgumentParser()
@@ -3018,14 +3028,15 @@ def test_parse_args_preserves_prepopulated_namespace_defaults_over_preset(tmp_pa
     ) == (False, False, 1.0)
 
     # 3) Top-level command-line tool subparser inherits preset defaults with namespace=None and honors prepopulated values.
-    top_parser, _ = _build_parser()
+    top_parser, run_parser = _build_parser()
     cli_default = top_parser.parse_args(["run", *argv])
     cli_default_res = resolve(nx.Sim.from_args(cli_default)._launch, fetch=False)
     assert (
         cli_default_res.tested_config.runtime.clean,
         cli_default_res.effective_output.view,
         cli_default_res.tested_config.runtime.rtf,
-    ) == (True, True, 1.0)
+        cli_default_res.tested_config.runtime.max_steps,
+    ) == (True, True, 1.0, 25)
 
     cli_prepop = top_parser.parse_args(["run", *argv], namespace=argparse.Namespace(clean=False, view=False))
     cli_prepop_res = resolve(nx.Sim.from_args(cli_prepop)._launch, fetch=False)
@@ -3033,4 +3044,164 @@ def test_parse_args_preserves_prepopulated_namespace_defaults_over_preset(tmp_pa
         cli_prepop_res.tested_config.runtime.clean,
         cli_prepop_res.effective_output.view,
         cli_prepop_res.tested_config.runtime.rtf,
-    ) == (False, False, 1.0)
+        cli_prepop_res.tested_config.runtime.max_steps,
+    ) == (False, False, 1.0, 25)
+
+    # 4) Non-default prepopulated values survive subparser default-filling when omitted, yet explicit flags override them.
+    argv_off = ["--vehicle", veh, "--scene", sv.SCENE, "--catalog", str(cat), "--preset", "clean_off"]
+    cli_nondefault = top_parser.parse_args(["run", *argv_off], namespace=argparse.Namespace(max_steps=100, clean=True))
+    assert (cli_nondefault.max_steps, cli_nondefault.clean) == (100, True)
+    assert not hasattr(cli_nondefault, "_parsed_cli_args")
+    cli_nondefault_res = resolve(nx.Sim.from_args(cli_nondefault)._launch, fetch=False)
+    assert (
+        cli_nondefault_res.tested_config.runtime.max_steps,
+        cli_nondefault_res.tested_config.runtime.clean,
+        cli_nondefault_res.effective_output.view,
+        cli_nondefault_res.tested_config.runtime.rtf,
+    ) == (100, True, True, 1.0)
+
+    cli_override = top_parser.parse_args(
+        ["run", *argv_off, "--max-steps", "50"], namespace=argparse.Namespace(max_steps=100, clean=True)
+    )
+    assert (cli_override.max_steps, cli_override.clean) == (50, True)
+    cli_override_res = resolve(nx.Sim.from_args(cli_override)._launch, fetch=False)
+    assert (cli_override_res.tested_config.runtime.max_steps, cli_override_res.tested_config.runtime.clean) == (
+        50,
+        True,
+    )
+
+    # 5) parse_known_args keeps prepopulated values and unknown trailing flags intact.
+    known_ns, extras = top_parser.parse_known_args(
+        ["run", *argv_off, "--extra-flag"], namespace=argparse.Namespace(max_steps=100, clean=True)
+    )
+    assert extras == ["--extra-flag"]
+    assert (known_ns.max_steps, known_ns.clean) == (100, True)
+    assert not hasattr(known_ns, "_parsed_cli_args")
+
+    # 6) Caller prepopulated namespace still beats subparser set_defaults, while explicit flags beat both.
+    run_parser.set_defaults(max_steps=200)
+    prepop_over_default = top_parser.parse_args(["run", *argv_off], namespace=argparse.Namespace(max_steps=100))
+    assert prepop_over_default.max_steps == 100
+    flag_over_both = top_parser.parse_args(
+        ["run", *argv_off, "--max-steps", "50"], namespace=argparse.Namespace(max_steps=100)
+    )
+    assert flag_over_both.max_steps == 50
+
+
+def test_required_and_required_sensors_enforce_project_pin_trust_across_fresh_check_pin(tmp_path, monkeypatch):
+    """``required()`` and ``required_sensors()`` preserve project provenance across ``check_pin()`` and gate launch trust."""
+    import sys
+
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.process import ProcessPeer
+    from nexus_uav._src.physics import VehicleUsd
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable("worker"), raising=False)
+
+    marker = tmp_path / "project_worker.ran"
+    script = tmp_path / "project_worker.py"
+    script.write_text(f"import pathlib, time; pathlib.Path({str(marker)!r}).write_text('ok'); time.sleep(30)\n")
+
+    stateless_starts: list[bool] = []
+
+    class _EarlyPeer(Peer):
+        name = "early"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            stateless_starts.append(True)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _FreshPinWorkerPeer(ProcessPeer):
+        """Process peer whose ``check_pin()`` returns a newly constructed ``PeerPin``."""
+
+        name = "worker"
+        clock = "stepped"
+
+        def __init__(self, *, pin: PeerPin | None = None, instance: int = 0, log_dir, **run) -> None:
+            del run
+            super().__init__(instance=instance, log_dir=log_dir, pin=pin)
+            self.ready_poll_interval = 0.02
+
+        @staticmethod
+        def check_pin(pin: PeerPin) -> PeerPin:
+            return PeerPin(ref=pin.ref, source=pin.source)
+
+        def command(self) -> list[str]:
+            assert self.pin is not None
+            return [sys.executable, "-u", self.pin.ref]
+
+        def ready(self) -> bool:
+            return marker.exists()
+
+    class _SensorEarly(sv.StandInSensor):
+        requires = ("early",)
+
+    class _SensorWorker(sv.StandInSensor):
+        requires = ("worker",)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(f"pins:\n  worker: {script}\n")
+    body_prims = sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI")
+    veh_path = sv.vehicle(proj, body=body_prims)
+    vehicle_usd = VehicleUsd({"usd_path": veh_path, "cache_dir": str(tmp_path / "cache")})
+    cfg = {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "device": "cpu"}
+    reg = sv.components(
+        NexusImuAPI=_SensorEarly,
+        NexusBaroAPI=_SensorWorker,
+        early=_EarlyPeer,
+        worker=_FreshPinWorkerPeer,
+    )
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    monkeypatch.chdir(proj)
+
+    # 1) Untrusted project catalog pins fail before any required peer starts in both required() and required_sensors().
+    with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+        L.required(vehicle_usd, cfg, components=reg)
+    with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+        L.required_sensors(_FakePhysics(), vehicle_usd, cfg, components=reg)
+    assert stateless_starts == []
+    assert not marker.exists()
+
+    # 2) Explicit NEXUS_TRUST_PROJECT_PINS=1 allows required() and required_sensors() while keeping pin.from_project=True.
+    monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+    needed, started = L.required(vehicle_usd, cfg, components=reg)
+    try:
+        assert marker.exists()
+        assert needed["worker"].pin is not None and needed["worker"].pin.from_project is True
+        assert stateless_starts == [True]
+    finally:
+        for peer in started:
+            peer.stop()
+
+    marker.unlink()
+    sensors, needed2, started2 = L.required_sensors(_FakePhysics(), vehicle_usd, cfg, components=reg)
+    try:
+        assert len(sensors) == 2
+        assert marker.exists()
+        assert needed2["worker"].pin is not None and needed2["worker"].pin.from_project is True
+    finally:
+        for peer in started2:
+            peer.stop()

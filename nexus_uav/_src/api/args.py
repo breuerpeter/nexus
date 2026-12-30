@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import threading
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -31,22 +32,30 @@ TRACKED_SIM_DEFAULTS: dict[str, object] = {
 }
 
 
-_ACTIVE_PARSE_DEPTH: dict[int, int] = {}
+_PARSE_STATE = threading.local()
+
+
+def _active_parse_depths() -> dict[int, int]:
+    depths: dict[int, int] | None = getattr(_PARSE_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _PARSE_STATE.depths = depths
+    return depths
 
 
 class _TrackingNamespace(argparse.Namespace):
     """``argparse.Namespace`` subclass recording post-parse attribute mutations in ``_explicit_args``."""
 
     def __setattr__(self, name: str, value: object) -> None:
-        if name == "_explicit_args":
-            existing = self.__dict__.get("_explicit_args")
-            if isinstance(existing, set) and isinstance(value, set) and _ACTIVE_PARSE_DEPTH.get(id(self), 0) > 0:
+        if name in ("_explicit_args", "_parsed_cli_args"):
+            existing = self.__dict__.get(name)
+            if isinstance(existing, set) and isinstance(value, set) and _active_parse_depths().get(id(self), 0) > 0:
                 existing.update(value)
                 return
             super().__setattr__(name, value)
             return
         super().__setattr__(name, value)
-        if _ACTIVE_PARSE_DEPTH.get(id(self), 0) == 0:
+        if _active_parse_depths().get(id(self), 0) == 0:
             explicit = self.__dict__.get("_explicit_args")
             if isinstance(explicit, set):
                 explicit.add(name)
@@ -54,34 +63,56 @@ class _TrackingNamespace(argparse.Namespace):
 
 def _enter_tracked_parse(
     namespace: argparse.Namespace | None, explicit_defaults: set[str]
-) -> tuple[argparse.Namespace, set[str]]:
-    prepopulated: set[str] = set()
+) -> tuple[argparse.Namespace, set[str], dict[str, object], set[str]]:
     if namespace is None:
         namespace = _TrackingNamespace()
+    depths = _active_parse_depths()
     key = id(namespace)
-    depth = _ACTIVE_PARSE_DEPTH.get(key, 0)
-    if depth == 0 and not hasattr(namespace, "_explicit_args"):
-        prepopulated = {name for name in TRACKED_SIM_DEFAULTS if hasattr(namespace, name)}
-    _ACTIVE_PARSE_DEPTH[key] = depth + 1
-    if not hasattr(namespace, "_explicit_args"):
-        object.__setattr__(namespace, "_explicit_args", set())
-    namespace._explicit_args.update(explicit_defaults)
-    namespace._explicit_args.update(prepopulated)
-    return namespace, set(namespace._explicit_args)
+    depth = depths.get(key, 0)
+    existing_explicit = getattr(namespace, "_explicit_args", None)
+    prior_explicit = set(existing_explicit) if isinstance(existing_explicit, set) else set()
+    prepopulated_values: dict[str, object] = {}
+    if depth == 0:
+        if not hasattr(namespace, "_explicit_args"):
+            prepopulated_values = {
+                name: getattr(namespace, name) for name in TRACKED_SIM_DEFAULTS if hasattr(namespace, name)
+            }
+        elif isinstance(existing_explicit, set):
+            prepopulated_values = {
+                name: getattr(namespace, name)
+                for name in existing_explicit
+                if name in TRACKED_SIM_DEFAULTS and hasattr(namespace, name)
+            }
+    depths[key] = depth + 1
+    object.__setattr__(namespace, "_explicit_args", set())
+    object.__setattr__(namespace, "_parsed_cli_args", set())
+    return namespace, prior_explicit, prepopulated_values, set(explicit_defaults)
 
 
-def _leave_tracked_parse(namespace: argparse.Namespace, preserved_explicit: set[str]) -> None:
-    explicit = getattr(namespace, "_explicit_args", None)
-    if isinstance(explicit, set):
-        explicit.update(preserved_explicit)
-    else:
-        object.__setattr__(namespace, "_explicit_args", set(preserved_explicit))
+def _leave_tracked_parse(
+    namespace: argparse.Namespace,
+    prior_explicit: set[str],
+    prepopulated_values: dict[str, object],
+    explicit_defaults: set[str],
+) -> None:
+    parsed_cli_raw = getattr(namespace, "_parsed_cli_args", None)
+    parsed_cli = set(parsed_cli_raw) if isinstance(parsed_cli_raw, set) else set()
+    for name, value in prepopulated_values.items():
+        if name not in parsed_cli:
+            object.__setattr__(namespace, name, value)
+    parsed_explicit_raw = getattr(namespace, "_explicit_args", None)
+    parsed_explicit = set(parsed_explicit_raw) if isinstance(parsed_explicit_raw, set) else set()
+    final_explicit = parsed_explicit | prior_explicit | set(prepopulated_values) | explicit_defaults
+    object.__setattr__(namespace, "_explicit_args", final_explicit)
+    depths = _active_parse_depths()
     key = id(namespace)
-    remaining = _ACTIVE_PARSE_DEPTH.get(key, 1) - 1
+    remaining = depths.get(key, 1) - 1
     if remaining > 0:
-        _ACTIVE_PARSE_DEPTH[key] = remaining
+        depths[key] = remaining
     else:
-        _ACTIVE_PARSE_DEPTH.pop(key, None)
+        depths.pop(key, None)
+    if not depths and hasattr(namespace, "_parsed_cli_args"):
+        delattr(namespace, "_parsed_cli_args")
 
 
 class _TrackingArgumentParser(argparse.ArgumentParser):
@@ -96,11 +127,13 @@ class _TrackingArgumentParser(argparse.ArgumentParser):
         return super().set_defaults(**kwargs)
 
     def parse_known_args(self, args=None, namespace=None):
-        tracked, preserved = _enter_tracked_parse(namespace, getattr(self, "_explicit_defaults", set()))
+        tracked, prior, prepopulated, defaults = _enter_tracked_parse(
+            namespace, getattr(self, "_explicit_defaults", set())
+        )
         try:
             ns, extras = super().parse_known_args(args, tracked)
         finally:
-            _leave_tracked_parse(tracked, preserved)
+            _leave_tracked_parse(tracked, prior, prepopulated, defaults)
         return ns, extras
 
 
@@ -117,11 +150,11 @@ def _ensure_explicit_tracking(parser: argparse.ArgumentParser) -> None:
         return orig_set_defaults(**kwargs)
 
     def _tracked_parse_known_args(args=None, namespace=None):
-        tracked, preserved = _enter_tracked_parse(namespace, explicit_defaults)
+        tracked, prior, prepopulated, defaults = _enter_tracked_parse(namespace, explicit_defaults)
         try:
             ns, extras = orig_parse(args, tracked)
         finally:
-            _leave_tracked_parse(tracked, preserved)
+            _leave_tracked_parse(tracked, prior, prepopulated, defaults)
         return ns, extras
 
     parser.set_defaults = _tracked_set_defaults  # type: ignore[method-assign]
@@ -129,16 +162,23 @@ def _ensure_explicit_tracking(parser: argparse.ArgumentParser) -> None:
     parser._tracks_explicit_args = True  # type: ignore[attr-defined]
 
 
+def _record_parsed_dest(namespace: argparse.Namespace, dest: str) -> None:
+    explicit = getattr(namespace, "_explicit_args", None)
+    if explicit is None:
+        explicit = set()
+        object.__setattr__(namespace, "_explicit_args", explicit)
+    explicit.add(dest)
+    parsed_cli = getattr(namespace, "_parsed_cli_args", None)
+    if isinstance(parsed_cli, set):
+        parsed_cli.add(dest)
+
+
 class _TrackStoreAction(argparse._StoreAction):
     """Store option value and record its destination in ``namespace._explicit_args``."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         super().__call__(parser, namespace, values, option_string)
-        explicit = getattr(namespace, "_explicit_args", None)
-        if explicit is None:
-            explicit = set()
-            namespace._explicit_args = explicit
-        explicit.add(self.dest)
+        _record_parsed_dest(namespace, self.dest)
 
 
 class _TrackStoreTrueAction(argparse._StoreTrueAction):
@@ -146,11 +186,7 @@ class _TrackStoreTrueAction(argparse._StoreTrueAction):
 
     def __call__(self, parser, namespace, values, option_string=None):
         super().__call__(parser, namespace, values, option_string)
-        explicit = getattr(namespace, "_explicit_args", None)
-        if explicit is None:
-            explicit = set()
-            namespace._explicit_args = explicit
-        explicit.add(self.dest)
+        _record_parsed_dest(namespace, self.dest)
 
 
 def parse_exchange_timeout(raw: str) -> float | None:
