@@ -29,17 +29,19 @@ COMPONENT = mavlink.MAV_COMP_ID_GIMBAL
 """The device's MAVLink component id, 154."""
 
 _NAN = math.nan
-# What every status reports beside the yaw lock: roll and pitch hold against the horizon, and the attitude it
-# carries stands against North, a frame the device also takes a setpoint in.
+_MAX_NAME_BYTES = 32
+_MAX_FIRMWARE_VERSION = 0xFFFFFFFF
+_LOCK_STATUS_FLAGS = mavlink.GIMBAL_DEVICE_FLAGS_ROLL_LOCK | mavlink.GIMBAL_DEVICE_FLAGS_PITCH_LOCK
+# What every status reports beside the yaw lock: roll and pitch hold against the horizon, and when enabled,
+# the attitude it carries stands against North, a frame the device also takes a setpoint in.
 _STATUS_FLAGS = (
-    mavlink.GIMBAL_DEVICE_FLAGS_ROLL_LOCK
-    | mavlink.GIMBAL_DEVICE_FLAGS_PITCH_LOCK
+    _LOCK_STATUS_FLAGS
     | mavlink.GIMBAL_DEVICE_FLAGS_YAW_IN_EARTH_FRAME
     | mavlink.GIMBAL_DEVICE_FLAGS_ACCEPTS_YAW_IN_EARTH_FRAME
 )
 # What the gimbal can do: three axes, roll and pitch held against the horizon, and yaw against the vehicle's
-# heading or against North, in either frame.
-_CAPABILITIES = (
+# heading or against North, in either frame when earth-frame flags stay enabled.
+_BASE_CAPABILITIES = (
     mavlink.GIMBAL_DEVICE_CAP_FLAGS_HAS_ROLL_AXIS
     | mavlink.GIMBAL_DEVICE_CAP_FLAGS_HAS_ROLL_LOCK
     | mavlink.GIMBAL_DEVICE_CAP_FLAGS_HAS_PITCH_AXIS
@@ -47,8 +49,33 @@ _CAPABILITIES = (
     | mavlink.GIMBAL_DEVICE_CAP_FLAGS_HAS_YAW_AXIS
     | mavlink.GIMBAL_DEVICE_CAP_FLAGS_HAS_YAW_FOLLOW
     | mavlink.GIMBAL_DEVICE_CAP_FLAGS_HAS_YAW_LOCK
-    | mavlink.GIMBAL_DEVICE_CAP_FLAGS_SUPPORTS_YAW_IN_EARTH_FRAME
 )
+_CAPABILITIES = _BASE_CAPABILITIES | mavlink.GIMBAL_DEVICE_CAP_FLAGS_SUPPORTS_YAW_IN_EARTH_FRAME
+
+
+def _to_vehicle_frame(
+    attitude: tuple[float, float, float, float],
+    rate: tuple[float, float, float],
+    vehicle_yaw: float,
+    vehicle_yaw_rate: float,
+) -> tuple[tuple[float, float, float, float], tuple[float, float, float]]:
+    """Express an earth-frame camera quaternion ``(x, y, z, w)`` and body rate in the vehicle-heading frame."""
+    x, y, z, w = attitude
+    wx, wy, wz = rate
+    half = -0.5 * vehicle_yaw
+    c, s = math.cos(half), math.sin(half)
+    rel_q = (c * x - s * y, c * y + s * x, c * z + s * w, c * w - s * z)
+    if vehicle_yaw_rate == 0.0:
+        return rel_q, (wx, wy, wz)
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    if norm > 0.0:
+        nx, ny, nz, nw = x / norm, y / norm, z / norm, w / norm
+        zx = 2.0 * (nx * nz - nw * ny)
+        zy = 2.0 * (ny * nz + nw * nx)
+        zz = 1.0 - 2.0 * (nx * nx + ny * ny)
+    else:
+        zx, zy, zz = 0.0, 0.0, 1.0
+    return rel_q, (wx - vehicle_yaw_rate * zx, wy - vehicle_yaw_rate * zy, wz - vehicle_yaw_rate * zz)
 
 
 class Setpoint(NamedTuple):
@@ -64,6 +91,16 @@ class Setpoint(NamedTuple):
     """Whether the attitude's heading is against North, not the vehicle's heading."""
 
 
+def _validate_metadata_name(label: str, value: str) -> bytes:
+    """Check and encode a MAVLink 32-byte metadata string field."""
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{label} must be a non-empty string without null bytes, got {value!r}")
+    encoded = value.encode("utf-8")
+    if len(encoded) > _MAX_NAME_BYTES:
+        raise ValueError(f"{label} exceeds {_MAX_NAME_BYTES} bytes ({len(encoded)}): {value!r}")
+    return encoded
+
+
 class GimbalDevice:
     """A MAVLink gimbal device's side of its link.
 
@@ -71,6 +108,18 @@ class GimbalDevice:
         roll: The lowest and the highest roll angle the gimbal reaches [rad], NaN for an axis with no limit.
         pitch: The same for pitch.
         yaw: The same for yaw.
+        report_earth_frame_flags: Whether status and capability flags advertise earth-frame yaw support
+            (``YAW_IN_EARTH_FRAME``, ``ACCEPTS_YAW_IN_EARTH_FRAME``, and ``SUPPORTS_YAW_IN_EARTH_FRAME``). When
+            false, status reports only ``ROLL_LOCK | PITCH_LOCK`` (``0x0c``) in yaw-follow mode with attitude and
+            rate transformed into the vehicle-heading frame, and ``ROLL_LOCK | PITCH_LOCK | YAW_LOCK`` (``0x1c``)
+            in yaw-lock mode against North.
+        vendor_name: Non-empty UTF-8 vendor string (at most 32 bytes) reported in ``GIMBAL_DEVICE_INFORMATION``.
+        model_name: Non-empty UTF-8 model string (at most 32 bytes) reported in ``GIMBAL_DEVICE_INFORMATION``.
+        firmware_version: Unsigned 32-bit firmware version integer reported in ``GIMBAL_DEVICE_INFORMATION``.
+
+    Raises:
+        ValueError: ``report_earth_frame_flags`` isn't a boolean, ``vendor_name`` or ``model_name`` is empty,
+            has a null byte, or exceeds 32 bytes, or ``firmware_version`` is outside ``0..0xFFFFFFFF``.
 
     Attributes:
         system: The MAVLink system the device is a component of, its manager's: the system of the first known
@@ -82,7 +131,31 @@ class GimbalDevice:
         locked: The yaw lock bit in force, from the last setpoint, which the status reports.
     """
 
-    def __init__(self, *, roll=(_NAN, _NAN), pitch=(_NAN, _NAN), yaw=(_NAN, _NAN)):
+    def __init__(
+        self,
+        *,
+        roll=(_NAN, _NAN),
+        pitch=(_NAN, _NAN),
+        yaw=(_NAN, _NAN),
+        report_earth_frame_flags: bool = True,
+        vendor_name: str = "nexus",
+        model_name: str = "gimbal",
+        firmware_version: int = 0,
+    ):
+        if not isinstance(report_earth_frame_flags, bool):
+            raise ValueError(f"report_earth_frame_flags must be a bool, got {report_earth_frame_flags!r}")
+        if (
+            isinstance(firmware_version, bool)
+            or not isinstance(firmware_version, int)
+            or not 0 <= firmware_version <= _MAX_FIRMWARE_VERSION
+        ):
+            raise ValueError(
+                f"firmware_version must be an integer in 0..0x{_MAX_FIRMWARE_VERSION:X}, got {firmware_version!r}"
+            )
+        self._vendor_name = _validate_metadata_name("vendor_name", vendor_name)
+        self._model_name = _validate_metadata_name("model_name", model_name)
+        self._firmware_version = firmware_version
+        self._report_earth_frame_flags = report_earth_frame_flags
         self._limits = tuple(float(angle) for axis in (roll, pitch, yaw) for angle in axis)
         self._mav = mavlink.MAVLink(None, srcSystem=0, srcComponent=COMPONENT)
         self.system: int | None = None
@@ -138,7 +211,11 @@ class GimbalDevice:
         self.locked = bool(message.flags & mavlink.GIMBAL_DEVICE_FLAGS_YAW_LOCK)
         in_vehicle = bool(message.flags & mavlink.GIMBAL_DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME)
         in_earth = bool(message.flags & mavlink.GIMBAL_DEVICE_FLAGS_YAW_IN_EARTH_FRAME)
-        return Setpoint(attitude, rate, self.locked, in_earth if in_earth != in_vehicle else self.locked)
+        if self._report_earth_frame_flags:
+            earth = in_earth if in_earth != in_vehicle else self.locked
+        else:
+            earth = self.locked and not in_vehicle
+        return Setpoint(attitude, rate, self.locked, earth)
 
     def _answer(self, command, time_ms: int) -> list[bytes]:
         """The answer to one ``COMMAND_LONG``: the device's information behind an accepted ``COMMAND_ACK`` for a
@@ -166,11 +243,20 @@ class GimbalDevice:
 
     def _information(self, time_ms: int) -> bytes:
         """The device's ``GIMBAL_DEVICE_INFORMATION``: its limits and what it can do."""
-        capabilities = _CAPABILITIES
+        capabilities = _CAPABILITIES if self._report_earth_frame_flags else _BASE_CAPABILITIES
         if math.isnan(self._limits[4]) and math.isnan(self._limits[5]):  # no yaw limit: it turns without end
             capabilities |= mavlink.GIMBAL_DEVICE_CAP_FLAGS_SUPPORTS_INFINITE_YAW
         information = mavlink.MAVLink_gimbal_device_information_message(
-            time_ms, b"nexus", b"gimbal", b"", 0, 0, 0, capabilities, 0, *self._limits
+            time_ms,
+            self._vendor_name,
+            self._model_name,
+            b"",
+            self._firmware_version,
+            0,
+            0,
+            capabilities,
+            0,
+            *self._limits,
         )
         return information.pack(self._mav)
 
@@ -181,18 +267,41 @@ class GimbalDevice:
         )
         return heartbeat.pack(self._mav)
 
-    def status(self, time_ms: int, attitude, rate) -> bytes:
+    def status(
+        self,
+        time_ms: int,
+        attitude,
+        rate,
+        *,
+        vehicle_yaw: float = 0.0,
+        vehicle_yaw_rate: float = 0.0,
+    ) -> bytes:
         """The device's ``GIMBAL_DEVICE_ATTITUDE_STATUS``, as a datagram, for every component of every system.
 
         Args:
             time_ms: The sim time [ms].
             attitude: The camera's attitude against North, East, Down, ``(x, y, z, w)``.
             rate: The camera's rate in its own frame [rad/s].
+            vehicle_yaw: The vehicle's heading against North [rad], used to express yaw-follow status in the
+                vehicle-heading frame when ``report_earth_frame_flags`` is false.
+            vehicle_yaw_rate: The vehicle's yaw rate about Down [rad/s], subtracted from yaw-follow angular rate
+                when ``report_earth_frame_flags`` is false.
+
+        Raises:
+            ValueError: ``vehicle_yaw`` or ``vehicle_yaw_rate`` isn't a finite number.
         """
-        x, y, z, w = (float(v) for v in attitude)
-        flags = _STATUS_FLAGS | (mavlink.GIMBAL_DEVICE_FLAGS_YAW_LOCK if self.locked else 0)
+        for label, value in (("vehicle_yaw", vehicle_yaw), ("vehicle_yaw_rate", vehicle_yaw_rate)):
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"{label} must be finite, got {value!r}")
+        q = tuple(float(v) for v in attitude)
+        w = tuple(float(v) for v in rate)
+        if not self._report_earth_frame_flags and not self.locked:
+            q, w = _to_vehicle_frame(q, w, float(vehicle_yaw), float(vehicle_yaw_rate))
+        x, y, z, qw = q
+        base_flags = _STATUS_FLAGS if self._report_earth_frame_flags else _LOCK_STATUS_FLAGS
+        flags = base_flags | (mavlink.GIMBAL_DEVICE_FLAGS_YAW_LOCK if self.locked else 0)
         status = mavlink.MAVLink_gimbal_device_attitude_status_message(
-            0, 0, time_ms, flags, [w, x, y, z], *(float(v) for v in rate), 0, _NAN, _NAN
+            0, 0, time_ms, flags, [qw, x, y, z], *w, 0, _NAN, _NAN
         )
         return status.pack(self._mav)
 

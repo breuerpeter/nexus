@@ -408,3 +408,154 @@ def test_a_message_from_system_zero_does_not_latch_reply_or_move_the_manager():
         (1, first),
     )
     np.testing.assert_allclose(_row(_only(setpoints)), [*DOWN_30, *RATE, 1.0], atol=1e-6)
+
+
+def test_status_flags_and_frame_semantics_when_earth_frame_flags_disabled():
+    """With ``report_earth_frame_flags=False``, status reports ``0x0c`` with vehicle-relative attitude and rate in
+    yaw-follow mode and ``0x1c`` with earth-relative attitude and rate in yaw-lock mode; capability flags and
+    setpoint frame handling omit earth-frame support consistently.
+    """
+    default_device = GimbalDevice()
+    compat_device = GimbalDevice(report_earth_frame_flags=False)
+    # Vehicle faces East (90°), turning at 0.5 rad/s about Down; camera looks straight ahead pitched 30° down.
+    east_down_30 = (0.1830127, -0.1830127, 0.6830127, 0.6830127)
+    vehicle_yaw, vehicle_yaw_rate = math.pi / 2.0, 0.5
+    # A camera stationary against the turning vehicle experiences Down rotated into its 30°-down body frame.
+    earth_rate = (vehicle_yaw_rate * math.sin(math.pi / 6.0), 0.1, vehicle_yaw_rate * math.cos(math.pi / 6.0))
+
+    # Yaw-follow mode (unlocked): default keeps earth-frame flags and earth quaternion; compat emits 0x0c with
+    # vehicle-relative quaternion (DOWN_30_WXYZ) and vehicle-relative angular rate (0.0, 0.1, 0.0).
+    for dev in (default_device, compat_device):
+        dev.handle(_set_attitude((NAN,) * 4, (0.0, 0.0, 0.0), IN_VEHICLE))
+    st_def_follow = _decode(
+        [
+            default_device.status(
+                1000, east_down_30, earth_rate, vehicle_yaw=vehicle_yaw, vehicle_yaw_rate=vehicle_yaw_rate
+            )
+        ]
+    )[0]
+    st_cmp_follow = _decode(
+        [
+            compat_device.status(
+                1000, east_down_30, earth_rate, vehicle_yaw=vehicle_yaw, vehicle_yaw_rate=vehicle_yaw_rate
+            )
+        ]
+    )[0]
+    assert (st_def_follow.flags, st_cmp_follow.flags) == (0xCC, 0x0C)
+    np.testing.assert_allclose(st_def_follow.q, [0.6830127, 0.1830127, -0.1830127, 0.6830127], atol=1e-5)
+    np.testing.assert_allclose(st_cmp_follow.q, DOWN_30_WXYZ, atol=1e-5)
+    np.testing.assert_allclose(
+        [st_cmp_follow.angular_velocity_x, st_cmp_follow.angular_velocity_y, st_cmp_follow.angular_velocity_z],
+        [0.0, 0.1, 0.0],
+        atol=1e-5,
+    )
+
+    # Yaw-lock mode: compat emits 0x1c and keeps the earth-frame quaternion and angular rate unchanged.
+    for dev in (default_device, compat_device):
+        dev.handle(_set_attitude((NAN,) * 4, (0.0, 0.0, 0.0), YAW_LOCK | IN_EARTH))
+    st_def_lock = _decode(
+        [
+            default_device.status(
+                1100, east_down_30, earth_rate, vehicle_yaw=vehicle_yaw, vehicle_yaw_rate=vehicle_yaw_rate
+            )
+        ]
+    )[0]
+    st_cmp_lock = _decode(
+        [
+            compat_device.status(
+                1100, east_down_30, earth_rate, vehicle_yaw=vehicle_yaw, vehicle_yaw_rate=vehicle_yaw_rate
+            )
+        ]
+    )[0]
+    assert (st_def_lock.flags, st_cmp_lock.flags) == (0xDC, 0x1C)
+    np.testing.assert_allclose(st_cmp_lock.q, [0.6830127, 0.1830127, -0.1830127, 0.6830127], atol=1e-5)
+    np.testing.assert_allclose(
+        [st_cmp_lock.angular_velocity_x, st_cmp_lock.angular_velocity_y, st_cmp_lock.angular_velocity_z],
+        earth_rate,
+        atol=1e-5,
+    )
+
+    # Information capability flags and setpoint parsing omit earth-frame support consistently.
+    _, replies = compat_device.handle(_command(REQUEST_MESSAGE, INFORMATION), time_ms=1200)
+    info = _decode(replies)[1]
+    assert not (info.cap_flags & mavlink.GIMBAL_DEVICE_CAP_FLAGS_SUPPORTS_YAW_IN_EARTH_FRAME)
+    sp_unlocked_earth = _only(compat_device.handle(_set_attitude(DOWN_30_WXYZ, (0.0, 0.0, 0.0), IN_EARTH))[0])
+    assert sp_unlocked_earth is not None and (sp_unlocked_earth.locked, sp_unlocked_earth.earth) == (False, False)
+
+
+def test_information_reports_custom_vendor_model_and_firmware_version():
+    """``GIMBAL_DEVICE_INFORMATION`` carries the configured vendor, model, and firmware version, including UTF-8
+    wire bytes up to 32 bytes, with defaults intact.
+    """
+    default_device = GimbalDevice()
+    custom_device = GimbalDevice(vendor_name="Acme", model_name="Stabilizer-3", firmware_version=0x02010300)
+    max_len_device = GimbalDevice(vendor_name="V" * 32, model_name="M" * 32, firmware_version=0xFFFFFFFF)
+    utf8_device = GimbalDevice(vendor_name="Café", model_name="é" * 16, firmware_version=1)
+
+    def _info(device: GimbalDevice):
+        _, replies = device.handle(_command(REQUEST_MESSAGE, INFORMATION), time_ms=500)
+        return _decode(replies)[1]
+
+    default_info = _info(default_device)
+    custom_info = _info(custom_device)
+    max_info = _info(max_len_device)
+    utf8_info = _info(utf8_device)
+
+    assert (default_info.vendor_name, default_info.model_name, default_info.firmware_version) == ("nexus", "gimbal", 0)
+    assert (custom_info.vendor_name, custom_info.model_name, custom_info.firmware_version) == (
+        "Acme",
+        "Stabilizer-3",
+        0x02010300,
+    )
+    assert (max_info.vendor_name, max_info.model_name, max_info.firmware_version) == ("V" * 32, "M" * 32, 0xFFFFFFFF)
+    # pymavlink's str properties decode char[32] as 7-bit text; check the raw wire fields preserve UTF-8 bytes.
+    assert utf8_info._vendor_name_raw.split(b"\x00", 1)[0].decode("utf-8") == "Café"
+    assert utf8_info._model_name_raw.split(b"\x00", 1)[0].decode("utf-8") == "é" * 16
+    assert utf8_info.firmware_version == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"report_earth_frame_flags": 1},
+        {"report_earth_frame_flags": "false"},
+        {"vendor_name": ""},
+        {"vendor_name": "   "},
+        {"vendor_name": "bad\x00name"},
+        {"vendor_name": "v" * 33},
+        {"vendor_name": "é" * 17},  # 34 bytes in UTF-8
+        {"vendor_name": 123},
+        {"model_name": ""},
+        {"model_name": "   "},
+        {"model_name": "bad\x00model"},
+        {"model_name": "m" * 33},
+        {"model_name": "é" * 17},  # 34 bytes in UTF-8
+        {"model_name": 123},
+        {"firmware_version": -1},
+        {"firmware_version": 0x1_0000_0000},
+        {"firmware_version": True},
+        {"firmware_version": 1.5},
+    ],
+)
+def test_gimbal_device_rejects_invalid_configuration(kwargs):
+    """Invalid flag, metadata string, or firmware version arguments raise ``ValueError``."""
+    with pytest.raises(ValueError):
+        GimbalDevice(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "status_kwargs",
+    [
+        {"vehicle_yaw": NAN},
+        {"vehicle_yaw": math.inf},
+        {"vehicle_yaw": True},
+        {"vehicle_yaw_rate": NAN},
+        {"vehicle_yaw_rate": -math.inf},
+        {"vehicle_yaw_rate": False},
+    ],
+)
+def test_status_rejects_invalid_vehicle_yaw_arguments(status_kwargs):
+    """Non-finite or boolean ``vehicle_yaw`` or ``vehicle_yaw_rate`` values raise ``ValueError``."""
+    device = GimbalDevice(report_earth_frame_flags=False)
+    with pytest.raises(ValueError):
+        device.status(1000, (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), **status_kwargs)
