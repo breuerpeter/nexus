@@ -36,6 +36,8 @@ class _Idle(Component):
 def _eval_helpers(p: wp.vec3, v: wp.vec3, cfg: wp.vec4, f_out: wp.array(dtype=wp.vec3), g_out: wp.array(dtype=float)):
     f_out[0] = vf.tether_force_world(p, v, wp.vec3(0.0), cfg[0], cfg[1], cfg[2], cfg[3], DEFAULT_GRAVITY)
     g_out[0] = vf.gust_envelope(wp.float64(0.3), wp.float64(0.1), wp.float64(0.2), wp.float64(0.0))
+    dt = wp.float64(1.0 / 1024.0)
+    g_out[1] = vf.gust_envelope(wp.float64(976562.0e-9), dt, dt, wp.float64(0.0))
 
 
 def _build_free_bodies(num_envs: int = 1, *, mass: float = 2.0, gravity=(0.0, 0.0, 0.0), device: str = "cpu"):
@@ -72,21 +74,19 @@ def test_wind_steady_drag_and_gust_boundaries():
     model = _build_free_bodies(1)
     state = model.state()
     q = wp.normalize(wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.radians(30.0)))
+    pose = [[0.0, 0.0, 5.0, q[0], q[1], q[2], q[3]]]
     lin, area, steady = np.array([0.4, 0.6, 0.8]), np.array([0.2, 0.3, 0.5]), np.array([6.0, -4.0, 1.0])
     wind = WindField(model, "/Vehicle/body", steady=tuple(steady), linear_drag=tuple(lin), drag_area=tuple(area))
     np.testing.assert_allclose(wind.wind.read(), steady, rtol=1e-6)
-
-    _set_state(state, [[0.0, 0.0, 5.0, q[0], q[1], q[2], q[3]]])
+    _set_state(state, pose)
     wind.add(state, dt=0.004)
-    rot = quat_to_R([q[0], q[1], q[2], q[3]])
+    rot = quat_to_R(pose[0][3:])
     v_rel_b = rot.T @ (-steady)
     expected = rot @ (-lin * v_rel_b - 0.5 * STANDARD_AIR_DENSITY * area * np.abs(v_rel_b) * v_rel_b)
     got_f = state.body_f.numpy()[0]
-    np.testing.assert_allclose(got_f[:3], expected, rtol=1e-5, atol=1e-5)
-    np.testing.assert_array_equal(got_f[3:], np.zeros(3))
+    np.testing.assert_allclose(got_f, np.r_[expected, 0.0, 0.0, 0.0], rtol=1e-5, atol=1e-5)
     assert float(np.dot(got_f[:3], steady)) > 0.0
-
-    _set_state(state, [[0.0, 0.0, 5.0, q[0], q[1], q[2], q[3]]], [[*steady, 0.0, 0.0, 0.0]])
+    _set_state(state, pose, [[*steady, 0.0, 0.0, 0.0]])
     wind.add(state, dt=0.004)
     np.testing.assert_allclose(state.body_f.numpy()[0, :3], np.zeros(3), atol=1e-6)
 
@@ -96,12 +96,19 @@ def test_wind_steady_drag_and_gust_boundaries():
         gust.add(state, dt=0.0, t=t_val)
         np.testing.assert_allclose(gust.wind.read(), [1.0, gy, 0.0], rtol=1e-5, atol=1e-5)
 
-    # Integer-ns boundaries: unequal start/duration (0.1 s, 0.2 s) turns on at step 20 and off at step 60 (no ulp slip).
+    # Integer-ns boundaries, explicit-to-implicit handoff, 1024 Hz half-ns rounding, and 3-substep TickEngine period.
     step = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=0.1, gust_duration_s=0.2)
     vals = [float((step.add(state, dt=0.005), step.wind.read())[1][0]) for _ in range(62)]
     assert vals[18] == 0.0 and vals[19] == 4.0 and vals[58] == 4.0 and vals[59] == 0.0 and vals[60] == 0.0
-
-    # End-to-end TickEngine with 3 substeps per 0.004 s tick fires a 0.004 s gust on tick 1 and stops on tick 2.
+    sw = WindField(model, "/Vehicle/body", gust_velocity=(4, 0, 0), gust_start_s=0.02, gust_duration_s=0.02)
+    sw.add(state, dt=0.01, t=0.01)
+    v_a = float(sw.wind.read()[0])
+    sw.add(state, dt=0.01)
+    assert (v_a, float(sw.wind.read()[0])) == (0.0, 4.0)
+    dt_h = 1.0 / 1024.0
+    half_ns = WindField(model, "/Vehicle/body", gust_velocity=(3, 0, 0), gust_start_s=dt_h, gust_duration_s=dt_h)
+    half_ns.add(state, dt=dt_h)
+    assert float(half_ns.wind.read()[0]) == 3.0
     m_sub = _build_free_bodies(1)
     sub_wind = WindField(m_sub, "/Vehicle/body", gust_velocity=(5, 0, 0), gust_start_s=0.004, gust_duration_s=0.004)
     rec = _run_engine(m_sub, [sub_wind], 0.004, 2, substeps=3)
@@ -117,10 +124,8 @@ def test_wind_turbulence_seed_reset_and_batching():
     kw = {"steady": steady, "turbulence_sigma": 2.0, "turbulence_tau": 0.5, "seed": 123, "num_envs": 4}
     w1, w2 = WindField(model, "/Vehicle/body", **kw), WindField(model, "/Vehicle/body", **kw)
     arr1 = np.stack([(w1.add(state, dt=0.01), w1.wind.read())[1] for _ in range(15)])
-    arr2 = np.stack([(w2.add(state, dt=0.01), w2.wind.read())[1] for _ in range(15)])
-    np.testing.assert_array_equal(arr1, arr2)
+    np.testing.assert_array_equal(arr1, np.stack([(w2.add(state, dt=0.01), w2.wind.read())[1] for _ in range(15)]))
     assert np.std(arr1) > 0.2 and not np.allclose(arr1[-1, 0], arr1[-1, 1])
-
     w1.reset([0, 2])
     np.testing.assert_allclose(w1.wind.read(0), steady, atol=1e-6)
     np.testing.assert_array_equal(w1.wind.read(1), arr1[-1, 1])
@@ -148,8 +153,7 @@ def test_tether_slack_taut_unilateral_smooth_weight_and_torque():
     _set_state(state, [[-0.2, 0.0, 3.3, 0.0, 0.0, 0.0, 1.0]])
     tether.add(state)
     f_grav = np.array([0.0, 0.0, -0.5 * 0.04 * 3.0 * DEFAULT_GRAVITY])
-    np.testing.assert_allclose(state.body_f.numpy()[0, :3], f_grav, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(state.body_f.numpy()[0, 3:], np.cross(attach, f_grav), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(state.body_f.numpy()[0], np.r_[f_grav, np.cross(attach, f_grav)], rtol=1e-5, atol=1e-5)
 
     # Taut and extending: spring plus damping tension along -u, elevation-weighted cable gravity, and torque.
     _set_state(state, [[3.8, 0.0, 5.3, 0.0, 0.0, 0.0, 1.0]], [[1.0, 0.0, 2.0, 0.0, 1.0, 0.0]])
@@ -160,12 +164,11 @@ def test_tether_slack_taut_unilateral_smooth_weight_and_torque():
     t_exp = 100.0 * (length - 5.0) + 20.0 * float(np.dot(v_a, u))
     f_exp = -t_exp * u + np.array([0.0, 0.0, -0.5 * 0.04 * 5.0 * (5.0 / length) * DEFAULT_GRAVITY])
     assert tether.tension.read() == pytest.approx(t_exp, rel=1e-5)
-    np.testing.assert_allclose(state.body_f.numpy()[0, :3], f_exp, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(state.body_f.numpy()[0, 3:], np.cross(attach, f_exp), rtol=1e-5, atol=1e-5)
-    out, g_out = wp.zeros(1, dtype=wp.vec3), wp.zeros(1, dtype=float)
+    np.testing.assert_allclose(state.body_f.numpy()[0], np.r_[f_exp, np.cross(attach, f_exp)], rtol=1e-5, atol=1e-5)
+    out, g_out = wp.zeros(1, dtype=wp.vec3), wp.zeros(2, dtype=float)
     wp.launch(_eval_helpers, 1, (wp.vec3(*p_a), wp.vec3(*v_a), wp.vec4(5.0, 100.0, 20.0, 0.04)), (out, g_out))
     np.testing.assert_allclose(out.numpy()[0], state.body_f.numpy()[0, :3], rtol=1e-6, atol=1e-6)
-    assert float(g_out.numpy()[0]) == 0.0
+    assert g_out.numpy().tolist() == [0.0, 1.0]
 
     # Unilateral clamp when retracting fast; exact zero at anchor point.
     _set_state(state, [[-0.2, 0.0, 5.35, 0.0, 0.0, 0.0, 1.0]], [[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]])

@@ -108,8 +108,8 @@ def _gust_envelope_ns(t_ns: wp.int64, start_ns: wp.int64, duration_ns: wp.int64,
 def gust_envelope(t: wp.float64, start_s: wp.float64, duration_s: wp.float64, ramp_s: wp.float64) -> float:
     """Smooth raised-cosine gust envelope in ``[0, 1]`` at simulation time ``t``."""
     ns = wp.float64(1.0e9)
-    t_ns, s_ns = wp.int64(wp.round(t * ns)), wp.int64(wp.round(start_s * ns))
-    return _gust_envelope_ns(t_ns, s_ns, wp.int64(wp.round(duration_s * ns)), wp.int64(wp.round(ramp_s * ns)))
+    t_ns, s_ns = wp.int64(wp.rint(t * ns)), wp.int64(wp.rint(start_s * ns))
+    return _gust_envelope_ns(t_ns, s_ns, wp.int64(wp.rint(duration_s * ns)), wp.int64(wp.rint(ramp_s * ns)))
 
 
 @wp.kernel
@@ -147,8 +147,7 @@ def _wind_step_kernel(
             )
             turb_state[env] = turb
         step_count[env] = k + 1
-        if use_explicit_t == 0:
-            elapsed_ns[env] = next_ns
+        elapsed_ns[env] = t_ns
     alpha = _gust_envelope_ns(t_ns, p.gust_start_ns, p.gust_duration_ns, p.gust_ramp_ns)
     v_wind = p.steady + p.gust_vel * alpha + turb
     wind_out[env] = v_wind
