@@ -137,6 +137,7 @@ def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path, m
     class _StubRender:
         name = "stub_render"
         clock = "on_request"
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):

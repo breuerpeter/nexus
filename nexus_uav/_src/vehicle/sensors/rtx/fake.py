@@ -46,6 +46,7 @@ class RenderStageFake:
     name = NAME
     clock = "on_request"
     uses_instance = False
+    internal_service: ClassVar[bool] = True
     allowed_attrs: ClassVar[frozenset[str]] = frozenset({"points"})
 
     @classmethod

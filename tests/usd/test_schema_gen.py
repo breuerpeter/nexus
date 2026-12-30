@@ -154,6 +154,77 @@ class AcmeWinchAPI(Schema):
     }
 
 
+def _authored_api_schemas(stage) -> set[str]:
+    """Return every authored ``apiSchemas`` token across all composed prim specs, including unregistered schemas."""
+    from pxr import Usd
+
+    found: set[str] = set()
+    for prim in stage.TraverseAll():
+        for schema in prim.GetAppliedSchemas():
+            found.add(str(schema))
+        for spec in prim.GetPrimStack():
+            list_op = spec.GetInfo("apiSchemas")
+            if list_op is None:
+                continue
+            for items in (
+                list_op.explicitItems,
+                list_op.prependedItems,
+                list_op.appendedItems,
+                list_op.addedItems,
+                list_op.orderedItems,
+            ):
+                for token in items:
+                    found.add(str(token))
+    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+        for schema in prim.GetAppliedSchemas():
+            found.add(str(schema))
+    return found
+
+
+def test_schema_gen_preserves_round_trip_numbers_validates_fallbacks_and_rejects_crlf(tmp_path: Path):
+    """``nexus gen-schema`` preserves double/vector/array precision, validates fallback values, and catches line-ending drift."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class _PrecisionSensorAPI(Schema):
+        """High-precision test schema."""
+
+        schema_id = "PrecisionSensorAPI"
+        applies_to = ("Xformable",)
+        lat = Attr(47.397742, usd_type="double", doc="Geodetic latitude.")
+        origin = Attr((47.397742, 8.545594, 488.123456), usd_type="double3", doc="Geodetic origin.")
+        curve = Attr(((0.0, 21.125), (1.0, 25.875)), usd_type="float2[]", doc="Curve samples.")
+        bias = Attr(1.2345678, usd_type="float", doc="Float bias.")
+
+    out_dir = tmp_path / "prec_plugin"
+    plug_path, usda_path = generate_schema_files(
+        [_PrecisionSensorAPI],
+        out_dir,
+        plugin_name="prec_plugin",
+        validate=True,
+    )
+    usda_text = usda_path.read_text(encoding="utf-8")
+    assert "47.397742" in usda_text
+    assert "8.545594" in usda_text
+    assert "488.123456" in usda_text
+    assert b"\r\n" not in plug_path.read_bytes()
+    assert b"\r\n" not in usda_path.read_bytes()
+
+    # Exact byte-for-byte check passes initially.
+    generate_schema_files([_PrecisionSensorAPI], out_dir, plugin_name="prec_plugin", check=True, validate=True)
+
+    # Replacing line feeds with carriage-return line-feed bytes must fail --check (byte-for-byte comparison).
+    crlf_bytes = usda_path.read_bytes().replace(b"\n", b"\r\n")
+    usda_path.write_bytes(crlf_bytes)
+    with pytest.raises(ValueError, match="out of date"):
+        generate_schema_files([_PrecisionSensorAPI], out_dir, plugin_name="prec_plugin", check=True, validate=False)
+
+    # Tampering a fallback value in generatedSchema.usda must fail validate_schema_dir(..., schemas=...).
+    tampered = usda_text.replace("47.397742", "47.0", 1)
+    usda_path.write_bytes(tampered.encode("utf-8"))
+    with pytest.raises(ValueError, match="fallback"):
+        validate_schema_dir(out_dir, schemas=[_PrecisionSensorAPI])
+
+
 def test_bundled_catalog_vehicles_are_pure_plant():
     """Bundled catalog vehicles (``quad``, ``astro_max_base``, ``astro_max_fpv``) carry zero non-plant schemas."""
     from pxr import Usd
@@ -167,12 +238,34 @@ def test_bundled_catalog_vehicles_are_pure_plant():
     for vehicle_name in ("quad", "astro_max_base", "astro_max_fpv"):
         vehicle_usd, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle(vehicle_name).set_scene("empty"))
         stage = Usd.Stage.Open(vehicle_usd.cfg["usd_path"])
-        applied = {
-            schema for prim in stage.Traverse() for schema in prim.GetAppliedSchemas() if schema.startswith("Nexus")
-        }
-        assert applied <= allowed, f"{vehicle_name} has non-plant schemas: {applied - allowed}"
-        for prim in stage.Traverse():
+        authored_nexus = {schema for schema in _authored_api_schemas(stage) if schema.startswith("Nexus")}
+        assert authored_nexus <= allowed, f"{vehicle_name} has non-plant schemas: {authored_nexus - allowed}"
+        for prim in stage.TraverseAll():
             assert prim.GetName() not in ("Controller", "Px4Sitl"), f"{vehicle_name} still has {prim.GetPath()}"
             assert not prim.HasRelationship("nexus:controller"), (
                 f"{vehicle_name} still has nexus:controller on {prim.GetPath()}"
             )
+
+
+def test_pure_plant_schema_audit_catches_unregistered_retired_schemas_in_referenced_layers(tmp_path: Path):
+    """``_authored_api_schemas`` detects retired unregistered schemas even when composed through a reference."""
+    from pxr import Usd
+
+    from nexus_uav._src.usd import schema_names
+
+    ref_file = tmp_path / "payload.usda"
+    ref_file.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Payload"\n)\n'
+        'def Xform "Payload" (\n    prepend apiSchemas = ["NexusControllerRoleAPI", "NexusPx4API_1"]\n) {}\n',
+        encoding="utf-8",
+    )
+    root_file = tmp_path / "vehicle.usda"
+    root_file.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Veh"\n)\n'
+        f'def Xform "Veh" {{\n    def Xform "Mount" (prepend references = @{ref_file.name}@) {{}}\n}}\n',
+        encoding="utf-8",
+    )
+    stage = Usd.Stage.Open(str(root_file))
+    authored_nexus = {schema for schema in _authored_api_schemas(stage) if schema.startswith("Nexus")}
+    disallowed = authored_nexus - set(schema_names())
+    assert disallowed == {"NexusControllerRoleAPI", "NexusPx4API_1"}

@@ -202,10 +202,10 @@ with nx.Sim(
 ```
 
 A peer binds to physical sensors on the vehicle by name, such as `OusterUdpPeer(lidar="Lidar", imu="Imu")`
-or `Companion(cameras=("Cam0",))`. The builder matches those names to the vehicle's physical sensor
+or `Companion(cameras=("FpvCam",))`. The builder matches those names to the vehicle's physical sensor
 prims, checks that each target writes the expected signal, and adds a loop-side `link` stage calling
 `peer.take(signal, writer, value)`. When a peer links to another peer over a serial line, such as
-`SerialBridge(autopilot="px4_sitl")` or `Companion(autopilot="px4_sitl")`, the builder creates a
+`SerialBridge(target="px4_sitl")` or `Companion(autopilot="px4_sitl")`, the builder creates a
 connected pseudo-terminal pair before startup and hands each peer its end.
 
 Each peer states:

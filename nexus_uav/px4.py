@@ -219,7 +219,9 @@ def replay(
             if px4 is None:
                 pin_source = "launch"
             px4 = peer_ref
-    skip_xrce = _XRCE_NAME in caller_peers and caller_peers[_XRCE_NAME] is None
+    other_caller_peers = {k: v for k, v in caller_peers.items() if canonical_peer_name(k) != _checkout.NAME}
+    caller_xrce = next((v for k, v in other_caller_peers.items() if canonical_peer_name(k) == _XRCE_NAME), _UNSET)
+    skip_xrce = caller_xrce is None
 
     log = _replay.read(ulog)
     launch = LaunchConfig()
@@ -231,10 +233,18 @@ def replay(
     loaded_catalog = load_sources(sources)
     preset_pin = None
     preset_px4_kwargs: dict[str, Any] = {}
+    preset_has_xrce = False
+    preset_disables_xrce = False
     if preset_name is not None:
         if preset_name not in loaded_catalog.presets:
             raise CatalogError(f"unknown preset {preset_name!r}; catalog presets: {list(loaded_catalog.presets)}")
         preset_spec = loaded_catalog.presets[preset_name]
+        for key, val in preset_spec.peers.items():
+            if canonical_peer_name(key) == _XRCE_NAME:
+                if val is None:
+                    preset_disables_xrce = True
+                else:
+                    preset_has_xrce = True
         matched_preset_peers = [
             val for key, val in preset_spec.peers.items() if canonical_peer_name(key) == _checkout.NAME
         ]
@@ -342,12 +352,9 @@ def replay(
         **px4_kw,
     )
     replay_peers: list[Any] = [px4_peer]
-    if not skip_xrce:
-        xrce_pin_ref = caller_peers.get(_XRCE_NAME)
-        xrce_peer = (
-            XrceAgent(pin=PeerPin(ref=xrce_pin_ref, source="launch")) if isinstance(xrce_pin_ref, str) else XrceAgent()
-        )
-        replay_peers.append(xrce_peer)
+    should_skip_xrce = skip_xrce or (preset_disables_xrce and caller_xrce is _UNSET)
+    if not should_skip_xrce and not preset_has_xrce:
+        replay_peers.append(XrceAgent())
 
     effective_capped = resolved.tested_config.runtime.max_steps is not None
     effective_log = resolved.effective_output.log if resolved.effective_output is not None else launch.output.log
@@ -361,6 +368,8 @@ def replay(
             **layer_kw,
             **sim,
         )
+        if other_caller_peers and hasattr(run, "_launch"):
+            run._launch.peers = dict(other_caller_peers)
         if pin.source and hasattr(run, "_launch"):
             run._launch.set_peer_pin_source(_checkout.NAME, pin.source)
         try:

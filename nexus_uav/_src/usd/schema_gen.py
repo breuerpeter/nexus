@@ -15,6 +15,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import math
 import pathlib
 import subprocess
 import sys
@@ -274,7 +275,23 @@ def _format_number(value: int | float) -> str:
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
-    return f"{float(value):g}"
+    f = float(value)
+    if not math.isfinite(f):
+        raise ValueError(f"OpenUSD default number must be finite, got {value!r}")
+    if f == 0.0:
+        return "0"
+    if f.is_integer() and abs(f) < 1e16:
+        return str(int(f))
+    return repr(f)
+
+
+def _json_default(value: Any) -> Any:
+    """Serialize a Python Attr default into a JSON-safe scalar or nested list for fallback validation."""
+    if isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (tuple, list)):
+        return [_json_default(item) for item in value]
+    return str(value)
 
 
 def _format_usda_value(usd_type: str, value: Any) -> str:
@@ -528,14 +545,22 @@ def validate_schema_dir(
         raise ValueError(f"{plug_info_path}: no schema types defined")
 
     expected_props: dict[str, list[str]] = {}
+    expected_defaults: dict[str, dict[str, list[Any]]] = {}
     if schemas is not None:
         specs = _to_specs(schemas)
         expected_ids = [spec.schema_id for spec in specs]
         expected_props = {spec.schema_id: [prop.name for prop in spec.properties] for spec in specs}
+        for spec in specs:
+            prop_defaults: dict[str, list[Any]] = {}
+            for prop in spec.properties:
+                if isinstance(prop, AttrSpec) and prop.default is not NO_DEFAULT:
+                    prop_defaults[prop.name] = [prop.usd_type, _json_default(prop.default)]
+            if prop_defaults:
+                expected_defaults[spec.schema_id] = prop_defaults
 
     script = textwrap.dedent(
         """
-        import json, sys
+        import json, math, struct, sys
         from pathlib import Path
         try:
             import newton_usd_schemas  # noqa: F401
@@ -546,6 +571,33 @@ def validate_schema_dir(
         root = Path(sys.argv[1])
         expected_ids = json.loads(sys.argv[2])
         expected_props = json.loads(sys.argv[3])
+        expected_defaults = json.loads(sys.argv[4])
+
+        def _matches_value(usd_type, got, exp):
+            if usd_type == "bool":
+                return isinstance(got, bool) and got is bool(exp)
+            if usd_type in ("int", "uint", "int64", "uint64"):
+                return int(got) == int(exp)
+            if usd_type == "double":
+                return math.isclose(float(got), float(exp), rel_tol=1e-12, abs_tol=1e-15)
+            if usd_type == "float":
+                exp32 = struct.unpack("<f", struct.pack("<f", float(exp)))[0]
+                return math.isclose(float(got), exp32, rel_tol=1e-6, abs_tol=1e-7)
+            if usd_type == "half":
+                return math.isclose(float(got), float(exp), rel_tol=1e-3, abs_tol=1e-4)
+            if usd_type in ("string", "token"):
+                return str(got) == str(exp)
+            if usd_type == "asset":
+                return getattr(got, "path", str(got)) == str(exp)
+            if usd_type.endswith("[]"):
+                elem_type = usd_type[:-2]
+                got_list = list(got)
+                return len(got_list) == len(exp) and all(_matches_value(elem_type, g, e) for g, e in zip(got_list, exp))
+            if usd_type in ("float2", "float3", "float4", "double2", "double3", "double4", "int2", "int3", "int4"):
+                elem_type = "int" if usd_type.startswith("int") else ("double" if usd_type.startswith("double") else "float")
+                got_list = list(got)
+                return len(got_list) == len(exp) and all(_matches_value(elem_type, g, e) for g, e in zip(got_list, exp))
+            return got == exp
 
         layer = Sdf.Layer.FindOrOpen(str(root / "generatedSchema.usda"))
         if layer is None:
@@ -563,10 +615,11 @@ def validate_schema_dir(
                 missing = [p for p in expected_props[sid] if p not in prop_names]
                 if missing:
                     raise SystemExit(f"{sid}: missing properties in Usd.SchemaRegistry: {missing}")
-            # Verify every declared attribute Spec has a valid type and fallback lookup succeeds.
+            # Verify every declared attribute Spec has a valid type and fallback value matches declared default.
             spec = layer.GetPrimAtPath(f"/{sid}")
             if spec is None:
                 raise SystemExit(f"{sid}: missing class prim in generatedSchema.usda")
+            sid_defaults = expected_defaults.get(sid, {})
             for prop in spec.properties:
                 if isinstance(prop, Sdf.RelationshipSpec):
                     if not defn.GetRelationshipDefinition(prop.name):
@@ -579,12 +632,26 @@ def validate_schema_dir(
                         fb = defn.GetAttributeFallbackValue(prop.name)
                         if fb is None:
                             raise SystemExit(f"{sid}: attribute {prop.name} lost fallback value")
+                        if prop.name in sid_defaults:
+                            usd_type, exp_val = sid_defaults[prop.name]
+                            if not _matches_value(usd_type, fb, exp_val):
+                                raise SystemExit(
+                                    f"{sid}: attribute {prop.name} ({usd_type}) fallback {fb!r} != expected {exp_val!r}"
+                                )
             validated.append(sid)
         print(json.dumps(sorted(validated)))
         """
     )
     proc = subprocess.run(
-        [sys.executable, "-c", script, str(root), json.dumps(expected_ids), json.dumps(expected_props)],
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(root),
+            json.dumps(expected_ids),
+            json.dumps(expected_props),
+            json.dumps(expected_defaults),
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -644,7 +711,7 @@ def generate_schema_files(
         for path, expected in ((plug_path, plug_text), (usda_path, usda_text)):
             if not path.is_file():
                 drift.append(f"missing {path}")
-            elif path.read_text() != expected:
+            elif path.read_bytes() != expected.encode("utf-8"):
                 drift.append(f"out of date: {path}")
         if drift:
             raise ValueError(
@@ -652,8 +719,8 @@ def generate_schema_files(
             )
     else:
         target_dir.mkdir(parents=True, exist_ok=True)
-        plug_path.write_text(plug_text)
-        usda_path.write_text(usda_text)
+        plug_path.write_bytes(plug_text.encode("utf-8"))
+        usda_path.write_bytes(usda_text.encode("utf-8"))
 
     if validate:
         validate_schema_dir(target_dir, schemas=specs)

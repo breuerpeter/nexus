@@ -22,7 +22,7 @@ with nx.Sim(
     "quad",
     scene="empty",
     preset="sitl",
-    peers=[SerialBridge(port=5890, port_name="controller", autopilot="px4_sitl")],
+    peers=[SerialBridge(port=5890, port_name="controller", target="px4_sitl")],
 ) as sim:
     sim.start()
 
@@ -31,7 +31,7 @@ with nx.Sim(
     "quad",
     scene="empty",
     preset="sitl",
-    peers=[Px4Fake(), SerialBridgeFake(port=5890, port_name="controller", autopilot="px4_sitl")],
+    peers=[Px4Fake(), SerialBridgeFake(port=5890, port_name="controller", target="px4_sitl")],
 ) as sim:
     sim.start()
 ```

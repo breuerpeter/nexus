@@ -381,10 +381,11 @@ class Companion:
 
     def bind_run(self, ctx: Any) -> Companion:
         """Bind a Python-constructed :class:`Companion` to the run's pin, instance, log dir, serial link, and inputs."""
-        pin = self.pin if self.pin is not None else ctx.pin
-        serial = dict(ctx.serial) if ctx.serial else (dict(self._raw_serial) if self._raw_serial else None)
-        inputs = ctx.input_names or self._raw_inputs
-        device = self.device if self.device is not None else getattr(ctx, "device", None)
+        init_state = (self._init_pin, self._init_device, self._init_serial, self._init_inputs)
+        pin = self._init_pin if self._init_pin is not None else ctx.pin
+        serial = dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial else None)
+        inputs = ctx.input_names or self._init_inputs
+        device = self._init_device if self._init_device is not None else getattr(ctx, "device", None)
         self.__init__(
             pin=pin,
             instance=int(ctx.run_instance),
@@ -400,6 +401,7 @@ class Companion:
             overlay_clock=self._raw_overlay_clock,
             max_captures=self._max_captures,
         )
+        self._init_pin, self._init_device, self._init_serial, self._init_inputs = init_state
         return self
 
     def __init__(
@@ -431,6 +433,10 @@ class Companion:
         self.cameras: tuple[str, ...] = (cameras,) if isinstance(cameras, str) else tuple(str(c) for c in cameras)
         self.autopilot: str | None = None if autopilot is None else str(autopilot).strip() or None
         self.label: str | None = None if label is None else (str(label).strip() or None)
+        self._init_pin = pin
+        self._init_device = device
+        self._init_serial = dict(serial) if serial is not None else None
+        self._init_inputs = dict(inputs) if inputs is not None else None
         self._raw_serial = dict(serial) if serial is not None else None
         self._raw_inputs = dict(inputs) if inputs is not None else None
         self._raw_advertise_host = advertise_host

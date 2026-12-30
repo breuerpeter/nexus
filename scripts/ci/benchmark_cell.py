@@ -4,7 +4,7 @@ r"""One benchmark-matrix cell: a whole PX4 flight in one process, parameterized 
 flags. Every cell runs the same way; a vehicle with a camera renders it in the loop's process through
 the render stage:
 
-    uv run --extra rtx python scripts/ci/benchmark_cell.py --vehicle astro_max_fpv --scene powerline --device cuda \
+    uv run --extra rtx python scripts/ci/benchmark_cell.py --vehicle astro_max_fpv --scene powerline --preset sitl --device cuda \
         --mission inspection --log --stats-json .eval-artifacts/matrix/cell.json
 
 The sim owns PX4: it builds it, serves HIL on :4560, starts the container, and kills it on the way

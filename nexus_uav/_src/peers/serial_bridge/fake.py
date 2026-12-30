@@ -37,11 +37,13 @@ class SerialBridgeFake:
 
     def bind_run(self, ctx: Any) -> SerialBridgeFake:
         """Bind a Python-constructed :class:`SerialBridgeFake` to the run's instance and serial link."""
-        serial = dict(ctx.serial) if ctx.serial else self._raw_serial
+        serial = (
+            dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else None)
+        )
         self.instance = int(ctx.run_instance)
         self.port = _check_port(self.base_port, self.instance)
         self.line_name, self.serial_end = _check_serial(serial)
-        self.port_name = _check_port_name(self.port_name, line_name=self.line_name)
+        self.port_name = _check_port_name(self._init_port_name, line_name=self.line_name)
         self.serial = {self.line_name: self.serial_end}
         return self
 
@@ -54,14 +56,16 @@ class SerialBridgeFake:
         line: str = "link",
         label: str | None = None,
         instance: int = 0,
+        log_dir: Any = None,
         serial: Mapping[str, str] | None = None,
-        **run: Any,
+        pin: Any = None,
     ) -> None:
-        del run
+        del log_dir, pin
         self.target: str | None = None if target is None else (str(target).strip() or None)
         self._requested_line = str(line).strip() or "link"
         self.label: str | None = None if label is None else (str(label).strip() or None)
-        self._raw_serial = dict(serial) if serial is not None else None
+        self._init_serial = dict(serial) if serial is not None else None
+        self._init_port_name = port_name
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
         if serial is not None or self.target is None:
             self.line_name, self.serial_end = _check_serial(serial)

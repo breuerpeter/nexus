@@ -96,7 +96,7 @@ def _run_cell(cell: dict, work: pathlib.Path, budget_s: float, cell_timeout: flo
     # fmt: off
     cmd = [
         "uv", "run", *extra, "python", "scripts/ci/benchmark_cell.py",
-        "--vehicle", cell["vehicle"], "--scene", cell["scene"], "--device", cell["device"],
+        "--vehicle", cell["vehicle"], "--scene", cell["scene"], "--preset", "sitl", "--device", cell["device"],
         "--log", "--stats-json", str(stats_json),
         "--mission", MISSIONS.get(cell["scene"], "square"),
     ]

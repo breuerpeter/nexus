@@ -279,7 +279,8 @@ class AppContainerPeer(ContainerPeer):
 
     def bind_run(self, ctx: Any) -> AppContainerPeer:
         """Bind a Python-constructed :class:`AppContainerPeer` to the run's pin, instance, and log directory."""
-        pin = self.pin if self.pin is not None else ctx.pin
+        init_pin = self._init_pin
+        pin = init_pin if init_pin is not None else ctx.pin
         self.__init__(
             image=self._raw_image,
             command=self.command,
@@ -292,6 +293,7 @@ class AppContainerPeer(ContainerPeer):
             instance=int(ctx.run_instance),
             log_dir=ctx.run_dir,
         )
+        self._init_pin = init_pin
         return self
 
     def __init__(
@@ -310,6 +312,7 @@ class AppContainerPeer(ContainerPeer):
         **run: Any,
     ) -> None:
         del run
+        self._init_pin = pin
         self._raw_image = image
         self._raw_env = tuple(env)
         self._raw_image_base_dir = image_base_dir

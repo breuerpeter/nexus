@@ -95,11 +95,11 @@ class Px4Fake:
         """Bind a Python-constructed :class:`Px4Fake` to the run's instance, serial links, and vehicle metadata."""
         self.instance = int(ctx.run_instance)
         self.has_battery = has_declared_battery(ctx.stage)
-        if not self._raw_params and (meta_params := ctx.vehicle_metadata.get("px4_params")):
-            self.params = parse_params(meta_params)
-        if ctx.serial:
-            self.serial_slots = bind_serial_slots(dict(ctx.serial), self._serial_slots_spec)
-            self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
+        raw_params = self._init_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
+        self.params = parse_params(raw_params)
+        raw_serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
+        self.serial_slots = bind_serial_slots(raw_serial, self._init_serial_slots)
+        self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         return self
 
     def __init__(
@@ -115,8 +115,9 @@ class Px4Fake:
         if not isinstance(has_battery, bool):
             raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
         self.instance = instance
-        self._serial_slots_spec = tuple(serial_slots)
-        self._raw_params = tuple(params)
+        self._init_serial = dict(serial)
+        self._init_serial_slots = tuple(serial_slots)
+        self._init_params = tuple(params)
         self.serial_slots = bind_serial_slots(serial, serial_slots)
         self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.params = parse_params(params)

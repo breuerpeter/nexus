@@ -18,13 +18,13 @@ import nexus_uav as nx
 from nexus_uav.companion import Companion, CompanionFake
 from nexus_uav.px4 import Px4Fake
 
-# Live run with an explicit companion peer wired to PX4 and Cam0:
+# Live run with an explicit companion peer wired to PX4 and FpvCam:
 with nx.Sim(
     "astro_max_fpv",
     scene="empty",
     preset="sitl",
     rtf=1.0,
-    peers=[Companion(autopilot="px4_sitl", cameras=("Cam0",))],
+    peers=[Companion(autopilot="px4_sitl", cameras=("FpvCam",))],
 ) as sim:
     sim.start()
 
@@ -33,7 +33,7 @@ with nx.Sim(
     "astro_max_fpv",
     scene="empty",
     preset="sitl",
-    peers=[Px4Fake(), CompanionFake(autopilot="px4_sitl", cameras=("Cam0",))],
+    peers=[Px4Fake(), CompanionFake(autopilot="px4_sitl", cameras=("FpvCam",))],
 ) as sim:
     sim.start()
 ```

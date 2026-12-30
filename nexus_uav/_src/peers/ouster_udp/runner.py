@@ -698,14 +698,13 @@ class OusterUdpPeer:
 
     def bind_run(self, ctx: Any) -> OusterUdpPeer:
         """Bind a Python-constructed :class:`OusterUdpPeer` to the vehicle's lidar/IMU prims and run instance."""
+        explicit_line, explicit_sn = self._explicit_prod_line, self._explicit_prod_sn
         _check_inputs(ctx.inputs, require_lidar=True)
         lidar_prim = ctx.inputs[_SIGNAL_LIDAR][0]
         intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
         stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
-        prod_line = (
-            self._explicit_prod_line if self._explicit_prod_line is not None else (stage_line or DEFAULT_PROD_LINE)
-        )
-        prod_sn = self._explicit_prod_sn if self._explicit_prod_sn is not None else (stage_sn or DEFAULT_PROD_SN)
+        prod_line = explicit_line if explicit_line is not None else (stage_line or DEFAULT_PROD_LINE)
+        prod_sn = explicit_sn if explicit_sn is not None else (stage_sn or DEFAULT_PROD_SN)
         imu_rot: np.ndarray | None = None
         imu_xform: list[float] | None = None
         if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
@@ -729,6 +728,8 @@ class OusterUdpPeer:
             imu_mount_rotation=imu_rot,
             imu_to_sensor_transform=imu_xform,
         )
+        self._explicit_prod_line = explicit_line
+        self._explicit_prod_sn = explicit_sn
         return self
 
     def __init__(

@@ -812,6 +812,7 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         name = "telemetry_svc"
         clock = "on_request"
         static_ports = True
+        internal_service = True
         starts: ClassVar[int] = 0
 
         @classmethod

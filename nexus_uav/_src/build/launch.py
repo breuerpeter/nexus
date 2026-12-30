@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import pathlib
+import re
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
@@ -66,6 +67,67 @@ from .components import SCOPE_ROLES, scope_specs
 
 logger = logging.getLogger("nexus")
 _PRESET_FORBIDDEN_PEER_KWARGS = frozenset({"serial", "clean"})
+_SERIAL_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PEER_RECEIPT_ATTRS: frozenset[str] = frozenset(
+    {
+        "airframe",
+        "params",
+        "serial_slots",
+        "clean",
+        "backend",
+        "ptrace",
+        "port",
+        "port_name",
+        "target",
+        "line",
+        "label",
+        "autopilot",
+        "cameras",
+        "codec",
+        "advertise_host",
+        "overlay_clock",
+        "max_captures",
+        "udp_dest",
+        "lidar_port",
+        "imu_port",
+        "http_port",
+        "tcp_port",
+        "prod_line",
+        "prod_sn",
+        "lidar",
+        "imu",
+        "bind_host",
+        "image",
+        "command",
+        "platform",
+        "env",
+        "network",
+        "mount_run_dir",
+        "transport",
+    }
+)
+_PEER_RECEIPT_SKIP: frozenset[str] = frozenset(
+    {
+        "instance",
+        "dir",
+        "log_path",
+        "pin",
+        "serial",
+        "inputs",
+        "tree",
+        "received",
+        "last",
+        "heartbeats",
+        "peer_ports",
+        "serial_end",
+        "vehicle_stage",
+        "sensors",
+        "built",
+        "events",
+        "starts",
+        "seen",
+    }
+)
 
 
 def _stop_all(items) -> None:
@@ -333,6 +395,43 @@ def _resolve_component_inputs(by_prim: Mapping[str, list[Any]]) -> dict[str, dic
     return resolved
 
 
+def _plan_extra_replacements(
+    specs: list[ComponentSpec],
+    validated_extra: list[tuple[Component, str, str]],
+) -> tuple[list[ComponentSpec], dict[int, str]]:
+    """Match Python ``components=`` replacements against USD/preset specs before computing required peers.
+
+    Returns ``(effective_specs, replaced_prims_by_comp_id)`` omitting replaced specs from
+    ``effective_specs`` so their ``requires`` (such as ``ovrtx`` on a replaced RTX camera) never trigger.
+    """
+    replaced_indices: set[int] = set()
+    replaced_prims: dict[int, str] = {}
+    for comp, role, _key_name in validated_extra:
+        explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+        matched_idx: int | None = None
+        if isinstance(explicit_prim, str) and explicit_prim:
+            for idx, spec in enumerate(specs):
+                if idx not in replaced_indices and spec.role == role and spec.prim == explicit_prim:
+                    matched_idx = idx
+                    break
+        if matched_idx is None and comp.name is not None:
+            want = comp.name.lower()
+            for idx, spec in enumerate(specs):
+                if idx in replaced_indices or spec.role != role:
+                    continue
+                leaf = spec.prim.rsplit("/", 1)[-1].lower()
+                kw_name = str(spec.kwargs.get("name", "") or "").lower()
+                cls_name = str(getattr(spec.cls, "name", "") or "").lower()
+                if want in (leaf, kw_name) or (cls_name and want == cls_name):
+                    matched_idx = idx
+                    break
+        if matched_idx is not None:
+            replaced_indices.add(matched_idx)
+            replaced_prims[id(comp)] = specs[matched_idx].prim
+    effective_specs = [spec for idx, spec in enumerate(specs) if idx not in replaced_indices]
+    return effective_specs, replaced_prims
+
+
 def _apply_extra_components(
     extra: list[tuple[Component, str, str]],
     *,
@@ -341,7 +440,8 @@ def _apply_extra_components(
     assembled: Any,
     role_ctx: BuildContext,
     usd_controller_prims: frozenset[str] = frozenset(),
-) -> tuple[dict[str, list[Any]], dict[str, Any]]:
+    replaced_prims: Mapping[int, str] = (),
+) -> tuple[dict[str, list[Any]], dict[str, Any], list[tuple[str, str, Component]]]:
     """Bind Python-supplied components via ``bind(ctx)`` and merge them into role buckets (replace or add)."""
     by_prim: dict[str, list[Any]] = {prim: list(comps) for prim, comps in assembled.prims.items()}
     scope_prims: dict[str, Any] = {}
@@ -359,45 +459,50 @@ def _apply_extra_components(
         "estimator": role_buckets["estimator"],
         "guidance": role_buckets["guidance"],
     }
+    placed_extra: list[tuple[str, str, Component]] = []
 
     for comp, role, key_name in extra:
+        planned_prim = replaced_prims.get(id(comp))
+        explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
         comp_ctx = role_ctx.for_prim(
-            getattr(comp, "prim_path", None) or getattr(comp, "path", None),
+            explicit_prim if isinstance(explicit_prim, str) else None,
             instance_name=comp.name or key_name,
         )
         comp.bind(comp_ctx)
         target_list = role_lists[role]
-        explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
 
         replaced_idx: int | None = None
         replaced_prim: str | None = None
-        if isinstance(explicit_prim, str) and explicit_prim in by_prim:
-            for idx, existing in enumerate(target_list):
-                if existing in by_prim[explicit_prim]:
-                    replaced_idx = idx
-                    replaced_prim = explicit_prim
-                    break
-        if replaced_idx is None and comp.name is not None:
-            want = comp.name.lower()
-            for idx, existing in enumerate(target_list):
-                existing_name = (getattr(existing, "name", None) or "").lower()
-                if existing_name == want:
-                    replaced_idx = idx
-                    for prim, comps in by_prim.items():
-                        if existing in comps:
-                            replaced_prim = prim
-                            break
-                    break
+        if planned_prim is None:
+            if isinstance(explicit_prim, str) and explicit_prim in by_prim:
+                for idx, existing in enumerate(target_list):
+                    if existing in by_prim[explicit_prim]:
+                        replaced_idx = idx
+                        replaced_prim = explicit_prim
+                        break
+            if replaced_idx is None and comp.name is not None:
+                want = comp.name.lower()
+                for idx, existing in enumerate(target_list):
+                    existing_name = (getattr(existing, "name", None) or "").lower()
+                    if existing_name == want:
+                        replaced_idx = idx
+                        for prim, comps in by_prim.items():
+                            if existing in comps:
+                                replaced_prim = prim
+                                break
+                        break
 
         if replaced_idx is not None:
             old_comp = target_list[replaced_idx]
             target_list[replaced_idx] = comp
+            final_prim = replaced_prim or f"/Python/{role}/{key_name}"
             if replaced_prim is not None:
                 by_prim[replaced_prim] = [comp if c is old_comp else c for c in by_prim[replaced_prim]]
                 if replaced_prim in assembled.prims:
                     assembled.prims[replaced_prim] = list(by_prim[replaced_prim])
                 if replaced_prim in scope_prims and scope_prims[replaced_prim] is old_comp:
                     scope_prims[replaced_prim] = comp
+            placed_extra.append((final_prim, role, comp))
         else:
             if role == "controller" and usd_controller_prims:
                 insert_at = next(
@@ -419,9 +524,10 @@ def _apply_extra_components(
                 scope_prims[virtual_prim] = comp
             else:
                 assembled.prims.setdefault(virtual_prim, []).append(comp)
+            placed_extra.append((virtual_prim, role, comp))
 
     assembled.controllers = list(role_buckets["controller"])
-    return by_prim, scope_prims
+    return by_prim, scope_prims, placed_extra
 
 
 def build_from_launch(
@@ -486,6 +592,7 @@ def build_from_launch(
             else set()
         )
         explicit_peer_names = {spec.name for spec in explicit_peer_specs}
+        effective_preset_disabled = preset_disabled - explicit_peer_names
         requested_disabled = (
             {
                 canonical_peer_name(name)
@@ -497,7 +604,7 @@ def build_from_launch(
                 for name, ref in launch_overrides.items()
                 if ref is None and canonical_peer_name(name) not in explicit_peer_names
             }
-            | (preset_disabled - explicit_peer_names)
+            | effective_preset_disabled
         )
 
         specs = resolve_components(stage_data, registry)
@@ -529,20 +636,28 @@ def build_from_launch(
             (s.prim, s.schema) for s in added_preset_controllers
         }
         has_extra_controller = any(role == "controller" for _, role, _ in validated_extra)
+        effective_usd_specs, replaced_usd_prims = _plan_extra_replacements(specs, validated_extra)
+        remaining_extra = [item for item in validated_extra if id(item[0]) not in replaced_usd_prims]
+        effective_preset_controllers, replaced_preset_prims = _plan_extra_replacements(
+            added_preset_controllers, remaining_extra
+        )
+        replaced_extra_prims = {**replaced_usd_prims, **replaced_preset_prims}
         roles = {
             role: scope_specs(
                 stage_data,
                 role,
                 registry,
-                specs=specs,
-                allow_empty_controller=bool(added_preset_controllers) or has_extra_controller,
+                specs=effective_usd_specs,
+                allow_empty_controller=bool(effective_preset_controllers) or has_extra_controller,
             )
             for role in SCOPE_ROLES
         }
         usd_controller_prims = frozenset(spec.prim for spec in roles["controller"])
-        if added_preset_controllers:
-            roles["controller"] = [*added_preset_controllers, *roles["controller"]]
-            specs = [*specs, *added_preset_controllers]
+        if effective_preset_controllers:
+            roles["controller"] = [*effective_preset_controllers, *roles["controller"]]
+            specs = [*effective_usd_specs, *effective_preset_controllers]
+        else:
+            specs = effective_usd_specs
 
         # Launch ``--peer name`` / ``--peer name=ref`` entries add peers not already in preset or explicit instances.
         configured_peers = _apply_launch_peer_entries(
@@ -561,7 +676,12 @@ def build_from_launch(
         )
         catalog_peer_keys = preset_peer_keys | metadata_peer_keys
 
-        required_peers = _required(specs, [comp for comp, _, _ in validated_extra], registry)
+        required_peers = _required(
+            specs,
+            [comp for comp, _, _ in validated_extra],
+            registry,
+            explicit_peers=explicit_peer_specs,
+        )
         required_peer_names = {cls.name for cls in required_peers.values()} | set(required_peers)
         configured_peer_names = {s.name for s in configured_peers} | skipped_peer_names
 
@@ -575,7 +695,11 @@ def build_from_launch(
             )
 
         applied_overrides = {
-            **{name: None for name in preset_disabled if name in (configured_peer_names | required_peer_names)},
+            **{
+                name: None
+                for name in effective_preset_disabled
+                if name in (configured_peer_names | required_peer_names)
+            },
             **launch_overrides,
         }
         active_peers, disabled_names, peer_overrides = _apply_peer_overrides(
@@ -583,7 +707,7 @@ def build_from_launch(
             required_peers,
             applied_overrides,
             skipped_names=skipped_peer_names,
-            preset_only_overrides={name for name in preset_disabled if name not in launch_overrides},
+            preset_only_overrides={name for name in effective_preset_disabled if name not in launch_overrides},
         )
 
         # Merge configured peers that match component-required peers (such as preset-configured ovrtx).
@@ -601,6 +725,17 @@ def build_from_launch(
                     required_declared[req_key] = spec
             else:
                 standalone_peers.append(spec)
+
+        # Refuse quiet launches of managed external peers: only internal services (such as ovrtx) auto-start.
+        for req_name, req_cls in required_peers.items():
+            if req_name in required_declared:
+                continue
+            if not getattr(req_cls, "internal_service", False):
+                err_cls = CatalogValueError if preset_spec is not None else ValueError
+                raise err_cls(
+                    f"component requires external peer {req_cls.name!r}, which is not attached to this run; "
+                    f"attach it explicitly via --preset, --peer {req_cls.name}, or Sim(peers=[...])"
+                )
 
         pin_layers = resolved.pin_sources or resolved.tested_config.catalogs
         all_classes: list[type] = []
@@ -792,9 +927,6 @@ def build_from_launch(
         )
         resolved.tested_config.peers = {name: pin for name, pin in peer_pins.items() if pin is not None}
         resolved.tested_config.disabled_peers = disabled_names
-        resolved.tested_config.declarations = [
-            _declaration(spec) for spec in [*specs, *active_peers, *(req_spec for _, req_spec in pure_required_specs)]
-        ]
 
         started: list = []
         links: list = []
@@ -821,7 +953,6 @@ def build_from_launch(
                 for role, role_specs in roles.items()
             }
             prims_by_role = {role: [spec.prim for spec in role_specs] for role, role_specs in roles.items()}
-            settings = resolved.tested_config.model_dump(mode="json")
             if physics is not None:
                 assembled = assemble(
                     physics,
@@ -832,7 +963,7 @@ def build_from_launch(
                     viewer=effective_output.view,
                     debug=effective_output.debug,
                     components=registry,
-                    settings=settings,
+                    settings=None,
                     record_to_rrd=str(logs / "nexus.rrd"),
                     sink=sink,
                     instance=run_instance,
@@ -854,24 +985,34 @@ def build_from_launch(
                     sink=sink,
                     prims={},
                 )
-            by_prim, prims_map = _apply_extra_components(
+            by_prim, prims_map, placed_extra = _apply_extra_components(
                 validated_extra,
                 role_buckets=built,
                 prims_by_role=prims_by_role,
                 assembled=assembled,
                 role_ctx=role_ctx,
                 usd_controller_prims=usd_controller_prims,
+                replaced_prims=replaced_extra_prims,
             )
 
             # 2. Resolve explicit component inputs, peer serial links, and peer sensor inputs against built components.
             try:
                 links, serial_ends = _serial_links(active_peers)
             except ValueError as exc:
-                if (preset_disabled or preset_peer_keys) and not isinstance(exc, CatalogValueError):
+                if (effective_preset_disabled or preset_peer_keys or catalog_peer_keys) and not isinstance(
+                    exc, CatalogValueError
+                ):
                     raise CatalogValueError(str(exc)) from exc
                 raise
             comp_connections = _resolve_component_inputs(by_prim)
-            peer_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
+            try:
+                peer_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
+            except ValueError as exc:
+                if (preset_spec is not None or catalog_peer_keys or launch_overrides) and not isinstance(
+                    exc, CatalogValueError
+                ):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             all_connections: dict[str, dict[str, list[str]]] = {
                 prim: dict(sigs) for prim, sigs in usd_connections.items()
             }
@@ -924,6 +1065,17 @@ def build_from_launch(
                         pure_required_by_cls[cls] = peer
                         pure_required_entries.append((req_spec.prim, peer))
                     needed[name] = pure_required_by_cls[cls]
+
+            resolved.tested_config.declarations = [
+                *(_declaration(spec) for spec in specs),
+                *(_extra_component_declaration(prim, role, comp) for prim, role, comp in placed_extra),
+                *(_peer_declaration(spec, peers_by_key[spec.prim]) for spec in active_peers),
+                *(
+                    _peer_declaration(req_spec, pure_required_by_cls[req_spec.cls])
+                    for _, req_spec in pure_required_specs
+                ),
+            ]
+            settings = resolved.tested_config.model_dump(mode="json")
 
             peer_entries: list[tuple[str, object]] = [
                 *((spec.prim, peers_by_key[spec.prim]) for spec in active_peers),
@@ -1458,9 +1610,15 @@ def _apply_launch_peer_entries(
         peer_cls = registry.resolve(name)
         if peer_cls is None:
             known = ", ".join(sorted(merged_peer_names()))
-            raise ValueError(f"unknown peer {name!r} in peers; registered peers: {known}")
+            raise CatalogValueError(f"unknown peer {name!r} in peers; registered peers: {known}")
         if not is_peer(peer_cls):
-            raise ValueError(f"peer {name!r} resolves to {peer_cls.__name__}, expected a Peer class")
+            raise CatalogValueError(f"peer {name!r} resolves to {peer_cls.__name__}, expected a Peer class")
+        _check_direct_peer_key(
+            name,
+            peer_cls,
+            where=f"peer {raw_name!r}",
+            error_cls=CatalogValueError,
+        )
         peer_name = str(getattr(peer_cls, "name", None) or name)
         out.append(PeerSpec(prim=f"launch:{peer_name}", name=peer_name, cls=peer_cls, kwargs={}))
         existing_names.add(peer_name)
@@ -1534,7 +1692,7 @@ def _resolve_preset_controllers(
                 "expected a controller component"
             )
         role = getattr(cls, "role", None)
-        if role is not None and role != "controller":
+        if role != "controller":
             raise CatalogValueError(
                 f"preset {preset_name!r}: controller {ctrl.name!r} has role {role!r}, expected 'controller'"
             )
@@ -1814,36 +1972,47 @@ def _required(
     specs: list[ComponentSpec],
     extra_components: Sequence[Component],
     registry: Registry,
+    *,
+    explicit_peers: Sequence[PeerSpec] = (),
 ) -> dict[str, type]:
     """Each peer a component class requires (such as ``ovrtx``), mapped to its resolved class."""
+    explicit_by_name = {spec.name: spec.cls for spec in explicit_peers}
     required_map: dict[str, type] = {}
     for spec in specs:
         for name in getattr(spec.cls, "requires", ()):
             cls = registry.resolve(name)
+            from_registry = cls is not None
+            if cls is None:
+                cls = explicit_by_name.get(name)
             if cls is None:
                 raise ValueError(
                     f"{spec.prim}: {spec.cls.__name__} requires the peer {name!r}, and no class claims it; map it "
                     "with register or a NexusPlugin entry point"
                 )
-            _check_direct_peer_key(
-                name,
-                cls,
-                where=f"{spec.prim}: {spec.cls.__name__} requires peer {name!r}",
-            )
+            if from_registry:
+                _check_direct_peer_key(
+                    name,
+                    cls,
+                    where=f"{spec.prim}: {spec.cls.__name__} requires peer {name!r}",
+                )
             required_map[name] = cls
     for comp in extra_components:
         for name in getattr(comp, "requires", ()):
             cls = registry.resolve(name)
+            from_registry = cls is not None
+            if cls is None:
+                cls = explicit_by_name.get(name)
             if cls is None:
                 raise ValueError(
                     f"{type(comp).__name__} requires the peer {name!r}, and no class claims it; map it "
                     "with register or a NexusPlugin entry point"
                 )
-            _check_direct_peer_key(
-                name,
-                cls,
-                where=f"{type(comp).__name__} requires peer {name!r}",
-            )
+            if from_registry:
+                _check_direct_peer_key(
+                    name,
+                    cls,
+                    where=f"{type(comp).__name__} requires peer {name!r}",
+                )
             required_map[name] = cls
     return dict(sorted(required_map.items()))
 
@@ -1861,6 +2030,10 @@ def _serial_links(active_peers: list[PeerSpec]) -> tuple[list[SerialLink], dict[
         if not req:
             continue
         src_label = _peer_label(spec)
+        if not _SERIAL_LABEL_RE.fullmatch(src_label):
+            raise ValueError(
+                f"peer {src_label!r}: serial label is invalid; use only ASCII letters, digits, '_' and '-'"
+            )
         for line, target_name in sorted(req.items()):
             candidates = [
                 other
@@ -2180,6 +2353,72 @@ def _declaration(spec: ComponentSpec | PeerSpec) -> dict:
         "class": f"{cls.__module__}:{cls.__qualname__}",
         "values": {name: _plain(value) for name, value in spec.kwargs.items()},
     }
+
+
+def _is_plain_receipt_value(value: Any, *, depth: int = 0) -> bool:
+    """Return whether ``value`` is plain JSON-serializable config data safe for receipts."""
+    if value is None or isinstance(value, bool | int | float | str | pathlib.Path):
+        return True
+    if depth >= 3:
+        return False
+    if isinstance(value, Mapping):
+        return len(value) <= 64 and all(
+            isinstance(k, str | int) and _is_plain_receipt_value(v, depth=depth + 1) for k, v in value.items()
+        )
+    if isinstance(value, list | tuple | set | frozenset):
+        return len(value) <= 64 and all(_is_plain_receipt_value(v, depth=depth + 1) for v in value)
+    return False
+
+
+def _extra_component_declaration(prim: str, role: str, comp: Component) -> dict:
+    """Build the receipt record for a Python-supplied component attached via ``Sim(components=[...])``."""
+    cls = type(comp)
+    values: dict[str, Any] = {"role": role}
+    if comp.name:
+        values["name"] = str(comp.name)
+    for attr, val in sorted(getattr(comp, "__dict__", {}).items()):
+        if attr.startswith("_") or attr in values:
+            continue
+        if _is_plain_receipt_value(val):
+            values[attr] = _plain(val)
+    return {
+        "prim": prim,
+        "schema": f"python:{role}",
+        "class": f"{cls.__module__}:{cls.__qualname__}",
+        "values": values,
+    }
+
+
+def _peer_declaration(spec: PeerSpec, bound_peer: Any = None) -> dict:
+    """Build the receipt record for an active or required peer, capturing Python instance config too."""
+    record = _declaration(spec)
+    if bound_peer is None or spec.instance is None:
+        return record
+    values = dict(record["values"])
+    allowed = getattr(spec.cls, "allowed_attrs", frozenset()) or frozenset()
+    candidate_keys = set(allowed) | set(_PEER_RECEIPT_ATTRS)
+    for attr in sorted(candidate_keys):
+        if attr in values or attr in _PEER_RECEIPT_SKIP or not hasattr(bound_peer, attr):
+            continue
+        val = getattr(bound_peer, attr)
+        if callable(val) or val is None:
+            continue
+        if attr == "serial_slots" and isinstance(val, Mapping):
+            if val:
+                values[attr] = {
+                    str(slot): {"name": getattr(b, "name", str(b)), "forward": bool(getattr(b, "forward", True))}
+                    for slot, b in val.items()
+                }
+            continue
+        if _is_plain_receipt_value(val):
+            values[attr] = _plain(val)
+    for attr, val in sorted(getattr(bound_peer, "__dict__", {}).items()):
+        if attr.startswith("_") or attr in values or attr in _PEER_RECEIPT_SKIP:
+            continue
+        if _is_plain_receipt_value(val):
+            values[attr] = _plain(val)
+    record["values"] = values
+    return record
 
 
 def _plain(value):

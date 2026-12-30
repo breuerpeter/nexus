@@ -1367,6 +1367,7 @@ def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypa
 
     from nexus_uav._src.peers.px4_sitl import native
     from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav._src.peers.px4_sitl import replay as replay_mod
     from nexus_uav._src.peers.px4_sitl import runner as px4_runner
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
     from tests.usd import sensor_vehicle as sv
@@ -1396,7 +1397,7 @@ def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypa
     monkeypatch.setattr(module, "tree", lambda pin: env_tree)
     monkeypatch.setattr(px4_runner, "Px4Sitl", _PinAwarePx4Fake)
     monkeypatch.setattr(
-        module,
+        replay_mod,
         "fly",
         lambda run, log, tree, **kw: recorded_sources.append(run._orch.settings["peers"]["px4_sitl"]["source"]),
     )
@@ -1495,3 +1496,83 @@ def test_replay_validates_string_boolean_overrides_consistently_with_sim(tmp_pat
         replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="not-a-bool")
     with pytest.raises(ValidationError):
         replay(ulog, "px4_quad", scene="flat", px4=str(px4), clean="not-a-bool")
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_preserves_caller_peer_disable_override_against_real_preset(tmp_path, monkeypatch):
+    """``replay(..., preset='with_agent', peers={'xrce_agent': None})`` suppresses the preset's ``xrce_agent`` while running PX4."""
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.px4_sitl import replay as replay_mod
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.peers.xrce_agent.runner import XrceAgent
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n    px4_airframe: astro_max\n"
+        f"scenes:\n  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  with_agent:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+        "      xrce_agent: {}\n"
+    )
+    monkeypatch.chdir(proj)
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    xrce_started: list[bool] = []
+
+    class _NoStartXrce(XrceAgent):
+        def start(self) -> None:
+            xrce_started.append(True)
+            raise AssertionError("xrce_agent must not start when caller passes peers={'xrce_agent': None}")
+
+    seen_settings: list[dict] = []
+    seen_peers: list[list[type]] = []
+
+    class _FakePx4Sitl(Px4Fake):
+        name = "px4_sitl"
+        preset_forbidden_kwargs = Px4Sitl.preset_forbidden_kwargs
+        allowed_attrs = Px4Sitl.allowed_attrs
+
+        def __init__(self, *, airframe: str = "", params=(), pin=None, clean=None, **kw):
+            del airframe, pin, clean, kw
+            super().__init__(params=params)
+
+    monkeypatch.setattr("nexus_uav._src.peers.px4_sitl.runner.Px4Sitl", _FakePx4Sitl)
+    monkeypatch.setattr(
+        replay_mod,
+        "fly",
+        lambda run, log, tree, **kw: (
+            seen_settings.append(dict(run._orch.settings)),
+            seen_peers.append([type(p) for p in run._orch.peers]),
+        ),
+    )
+
+    replay(
+        ulog,
+        "px4_quad",
+        scene="flat",
+        px4=str(px4),
+        preset="with_agent",
+        peers={"xrce_agent": None},
+        device="cpu",
+        registry=Registry({"xrce_agent": _NoStartXrce}),
+        run_dir=tmp_path / "replay_run",
+    )
+
+    assert xrce_started == []
+    assert len(seen_settings) == 1
+    assert "xrce_agent" in seen_settings[0]["disabled_peers"]
+    assert any(cls is _FakePx4Sitl for cls in seen_peers[0])
+    assert not any(issubclass(cls, XrceAgent) for cls in seen_peers[0])

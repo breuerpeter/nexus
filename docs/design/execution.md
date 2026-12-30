@@ -6,7 +6,7 @@ description: "The execution model of nexus, a ring of device and host stages tha
 
 The same [components](concepts.md#component) and the same fixed-order [tick](concepts.md#tick) run on a
 CPU or a CUDA device. The one user-facing control is `--device {auto,cpu,cuda}`, as in
-`nexus run --vehicle astro_max_base --scene empty --device cpu`, with no separate execution-strategy knob.
+`nexus run --vehicle astro_max_base --scene empty --preset sitl --device cpu`, with no separate execution-strategy knob.
 The default, `auto`, takes the GPU when one is present. The [loop](concepts.md#loop) builds the tick from
 the stages each component states. The chosen device picks both the execution mode and the `mujoco` solver
 backend: captured CUDA graphs with float32 `mujoco-warp` on CUDA, or eager stage execution on CPU with

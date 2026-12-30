@@ -1226,6 +1226,8 @@ def test_component_required_peer_resolves_by_canonical_name_and_preserves_link_n
         "presets:\n"
         "  app_stack:\n"
         "    controllers: [AppClientCtrlAPI]\n"
+        "    peers:\n"
+        "      app_container: {}\n"
     )
     monkeypatch.chdir(proj)
     _AppPeerFake.built = []
@@ -1357,6 +1359,7 @@ def test_purely_required_peer_claims_instance_and_receives_vehicle_metadata(tmp_
     class _XrceFake(Peer):
         name = "xrce_agent"
         clock = "on_request"
+        internal_service = True
         check_pin = staticmethod(lambda pin: pin)
         seen_instances: ClassVar[list[int]] = []
 
@@ -1381,6 +1384,7 @@ def test_purely_required_peer_claims_instance_and_receives_vehicle_metadata(tmp_
     class _Px4MetaFake(Peer):
         name = "px4_sitl"
         clock = "stepped"
+        internal_service = True
         check_pin = staticmethod(lambda pin: pin)
         vehicle_metadata_kwargs: ClassVar[dict[str, str]] = {"px4_airframe": "airframe"}
         seen: ClassVar[list[tuple[int, dict]]] = []
@@ -1453,6 +1457,7 @@ def test_purely_required_peer_without_instance_free_claims_distinct_instances(tm
     class _LockOnlyPeer(Peer):
         name = "lock_only"
         clock = "on_request"
+        internal_service = True
         seen_instances: ClassVar[list[int]] = []
 
         @classmethod
@@ -1837,6 +1842,7 @@ def test_instance_independent_required_service_stays_at_instance_zero(tmp_path, 
         name = "ovrtx"
         clock = "on_request"
         uses_instance = False
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -1942,6 +1948,7 @@ def test_required_peer_doesnt_deduplicate_distinct_peer_implementation_sharing_c
     class _FreeRadio(Peer):
         name = "radio"
         clock = "free"
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -3790,6 +3797,7 @@ def test_launch_peer_override_reenables_preset_null_disabled_peer(tmp_path, monk
     class _PinnableWorker(Peer):
         name = "worker"
         clock = "stepped"
+        internal_service = True
 
         @staticmethod
         def check_pin(pin):
@@ -4095,3 +4103,431 @@ def test_required_matches_active_peers_by_runtime_class_identity_not_static_ast(
                 item.stop()
     finally:
         sys.modules.pop("app_shim", None)
+
+
+def test_serial_label_rejects_shell_metacharacters_and_spaces_in_preset_and_python(tmp_path, monkeypatch):
+    """Shell-unsafe serial labels fail loudly in Python, presets, and ``bind_serial_slots``, and ``_serial_mavlink_command`` quotes."""
+    from nexus_uav._src.config import CatalogValueError
+    from nexus_uav._src.peers.px4_sitl import bind_serial_slots
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import _serial_mavlink_command
+    from nexus_uav.serial_bridge import SerialBridgeFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    # Direct bind_serial_slots rejects unsafe labels in both serial keys and serial_slots specs.
+    with pytest.raises(ValueError, match="invalid"):
+        bind_serial_slots({"Front Radio; id": "/dev/pts/1"})
+    with pytest.raises(ValueError, match="invalid"):
+        bind_serial_slots({}, ["Front Radio; id=1"])
+    assert "'/dev/serial/a; id'" in _serial_mavlink_command("/dev/serial/a; id", 1, forward=True)
+
+    veh = _pure_physical_vehicle(tmp_path)
+    # Direct Python peer instance with unsafe label raises ValueError before startup.
+    with pytest.raises(ValueError, match="serial label is invalid"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller()],
+            peers=[Px4Fake(), SerialBridgeFake(target="px4_sitl", label="Front Radio; id")],
+            run_dir=tmp_path / "run_py_bad_label",
+        ):
+            pass
+
+    # Preset peer with unsafe label raises CatalogValueError for clean command-line tool exit.
+    proj = tmp_path / "proj_bad_label"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  bad_serial:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        '          target: "px4_sitl"\n'
+        '          label: "Front Radio; id"\n'
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(px4=sv.Controller, px4_sitl=Px4Fake, serial_bridge=SerialBridgeFake)
+    with pytest.raises(CatalogValueError, match="serial label is invalid"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            preset="bad_serial",
+            device="cpu",
+            registry=reg,
+            run_dir=tmp_path / "run_preset_bad_label",
+        ):
+            pass
+
+
+def test_peer_bind_run_preserves_constructor_inputs_across_reused_instances(tmp_path):
+    """Reusing one peer instance across runs never leaks prior ``clean``, ``airframe``, ``pin``, ``serial``, or ``params``."""
+    from nexus_uav._src.core import BuildContext
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+    from nexus_uav._src.peers.companion.fake import CompanionFake
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.peers.serial_bridge.fake import SerialBridgeFake
+    from nexus_uav._src.peers.xrce_agent.runner import XrceAgent
+
+    pin_a = PeerPin(ref="owner/px4@" + "a" * 40, commit="a" * 40, source="test-a")
+    pin_b = PeerPin(ref="owner/px4@" + "b" * 40, commit="b" * 40, source="test-b")
+
+    px4 = Px4Sitl()
+    ctx1 = BuildContext(
+        run_instance=0,
+        run_dir=tmp_path / "r1",
+        clean=True,
+        pin=pin_a,
+        serial={"Companion": "/dev/pts/1"},
+        vehicle_metadata={"px4_airframe": "astro_max", "px4_params": ["COM_ARM_WO_GPS=1"]},
+    )
+    px4.bind_run(ctx1)
+    assert (px4.airframe, px4.clean, px4.pin, px4.params, px4.serial) == (
+        "astro_max",
+        True,
+        pin_a,
+        {"COM_ARM_WO_GPS": "1"},
+        {"Companion": "/dev/pts/1"},
+    )
+
+    ctx2 = BuildContext(
+        run_instance=1,
+        run_dir=tmp_path / "r2",
+        clean=False,
+        pin=pin_b,
+        serial={},
+        vehicle_metadata={"px4_airframe": "iris"},
+    )
+    px4.bind_run(ctx2)
+    assert (px4.airframe, px4.clean, px4.pin, px4.params, px4.serial, px4.instance) == (
+        "iris",
+        False,
+        pin_b,
+        {},
+        {},
+        1,
+    )
+
+    # Audit sibling peers' bind_run rebinding isolation.
+    fake_px4 = Px4Fake()
+    fake_px4.bind_run(ctx1)
+    assert fake_px4.params == {"COM_ARM_WO_GPS": "1"} and fake_px4.serial == {"Companion": "/dev/pts/1"}
+    fake_px4.bind_run(ctx2)
+    assert fake_px4.params == {} and fake_px4.serial == {}
+
+    xrce = XrceAgent()
+    xrce.bind_run(ctx1)
+    assert xrce.pin == pin_a
+    xrce.bind_run(ctx2)
+    assert xrce.pin == pin_b
+
+    app = AppContainerFake(image="default:1")
+    app.bind_run(ctx1)
+    assert app.image == pin_a.ref
+    app.bind_run(BuildContext(run_instance=0, run_dir=tmp_path / "r3", pin=None))
+    assert app.pin is None and app.image == "default:1"
+
+    comp = CompanionFake()
+    comp.bind_run(BuildContext(run_instance=0, pin=pin_a, device="cuda", serial={"autopilot": "/dev/pts/9"}))
+    assert comp.pin == pin_a and comp.device == "cuda" and comp.serial_end == "/dev/pts/9"
+    comp.bind_run(BuildContext(run_instance=1, pin=None, device="cpu", serial={}))
+    assert comp.pin is None and comp.device == "cpu" and comp.serial_end is None
+
+    sb = SerialBridgeFake(port_name="controller", target="px4_sitl")
+    sb.bind_run(BuildContext(run_instance=0, serial={"radio_a": "/dev/pts/2"}))
+    assert (sb.line_name, sb.serial_end, sb.instance, sb.port) == ("radio_a", "/dev/pts/2", 0, 5890)
+    sb.bind_run(BuildContext(run_instance=1, serial={"radio_b": "/dev/pts/3"}))
+    assert (sb.line_name, sb.serial_end, sb.instance, sb.port) == ("radio_b", "/dev/pts/3", 1, 5891)
+
+
+def test_required_external_peer_never_starts_quietly_and_succeeds_when_attached_explicitly(tmp_path, monkeypatch):
+    """A component requiring a managed external peer fails fast unless attached via preset, ``--peer``, or ``peers=[...]``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    starts: list[str] = []
+
+    class _ExternalXrceFake(Peer):
+        name = "xrce_agent"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def start(self) -> None:
+            starts.append("xrce_agent")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _NeedsXrceController(sv.Controller):
+        requires = ("xrce_agent",)
+        seen_links: ClassVar[list[dict]] = []
+
+        def connect(self, links) -> None:
+            type(self).seen_links.append(dict(links))
+
+    veh = str(_pure_physical_vehicle(tmp_path))
+    reg = sv.components(xrce_agent=_ExternalXrceFake)
+
+    # 1) No explicit peer selection -> fails fast without starting xrce_agent.
+    with pytest.raises(ValueError, match=r"requires external peer 'xrce_agent'.*--peer xrce_agent"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_NeedsXrceController()],
+            registry=reg,
+            run_dir=tmp_path / "r_quiet_fail",
+        ):
+            pass
+    assert starts == []
+
+    # 2) Explicit --peer / peers={"xrce_agent": True} -> attaches and connects cleanly.
+    _NeedsXrceController.seen_links = []
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_NeedsXrceController()],
+        peers={"xrce_agent": True},
+        registry=reg,
+        run_dir=tmp_path / "r_explicit_map",
+    ) as sim:
+        sim.start()
+        assert len(starts) == 1
+        assert len(_NeedsXrceController.seen_links) == 1
+        assert isinstance(_NeedsXrceController.seen_links[0]["xrce_agent"], _ExternalXrceFake)
+
+    # 3) Explicit Python peer instance Sim(peers=[...]) -> attaches and connects cleanly.
+    _NeedsXrceController.seen_links = []
+    explicit_peer = _ExternalXrceFake()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_NeedsXrceController()],
+        peers=[explicit_peer],
+        registry=reg,
+        run_dir=tmp_path / "r_explicit_inst",
+    ) as sim:
+        sim.start()
+        assert len(starts) == 2
+        assert _NeedsXrceController.seen_links == [{"xrce_agent": explicit_peer}]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_explicit_python_peer_overrides_preset_null_disable(tmp_path, monkeypatch):
+    """Passing ``peers=[Px4Fake()]`` alongside a preset disabling ``px4_sitl: null`` keeps the explicit fake active."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_hil"
+    proj.mkdir()
+    veh = _pure_physical_vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n  hil_only:\n    controllers: [px4]\n    peers:\n      px4_sitl: null\n"
+    )
+    monkeypatch.chdir(proj)
+    fake = Px4Fake()
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        preset="hil_only",
+        peers=[fake],
+        device="cpu",
+        run_dir=tmp_path / "r_hil_override",
+    ) as sim:
+        sim.start(timeout=10.0)
+        assert sim.step() is True
+        assert sim._orch is not None
+        assert fake in sim._orch.peers
+        assert sim._orch.settings["disabled_peers"] == []
+
+
+def test_replacing_rtx_camera_with_python_sensor_drops_ovrtx_requirement(tmp_path, monkeypatch):
+    """Replacing ``FpvCam`` on ``astro_max_fpv`` with a non-RTX Python sensor never constructs or starts ``ovrtx``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    ovrtx_called = False
+
+    class _BoomRenderStage(Peer):
+        name = "ovrtx"
+        clock = "on_request"
+        uses_instance = False
+        internal_service = True
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            nonlocal ovrtx_called
+            ovrtx_called = True
+            raise AssertionError("ovrtx must not be constructed when FpvCam is replaced by a non-RTX sensor")
+
+        def start(self) -> None:
+            raise AssertionError("ovrtx must not start")
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return False
+
+    class _CustomFpvCam(Component):
+        role = "sensor"
+        name = "FpvCam"
+        requires: ClassVar[tuple[str, ...]] = ()
+
+        def __init__(self, rate: float = 30.0) -> None:
+            self.rate = rate
+            self.bound_prim: str | None = None
+
+        def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", lambda tick: None)]
+
+    replacement = _CustomFpvCam(rate=60.0)
+    with nx.Sim(
+        "astro_max_fpv",
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), replacement],
+        registry=Registry({"ovrtx": _BoomRenderStage}),
+        run_dir=tmp_path / "r_replace_fpv",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert ovrtx_called is False
+        assert replacement.bound_prim is not None and replacement.bound_prim.endswith("/FpvCam")
+        assert sim._orch is not None
+        decls = sim._orch.settings["declarations"]
+        fpv_decls = [d for d in decls if d["prim"].endswith("/FpvCam")]
+        assert len(fpv_decls) == 1
+        assert fpv_decls[0]["class"].endswith("._CustomFpvCam")
+        assert fpv_decls[0]["values"]["rate"] == 60.0
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_receipt_records_effective_python_components_and_peer_config(tmp_path, monkeypatch):
+    """Two runs with different Python controllers or Python peer kwargs produce distinct ``TestedConfig`` receipts."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    class _CtrlA(sv.Controller):
+        name = "ctrl_a"
+
+        def __init__(self, gain: float = 1.0) -> None:
+            super().__init__()
+            self.gain = gain
+
+    class _CtrlB(sv.Controller):
+        name = "ctrl_b"
+
+        def __init__(self, gain: float = 2.0) -> None:
+            super().__init__()
+            self.gain = gain
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_CtrlA(gain=1.5)],
+        peers=[Px4Fake(params=["MC_ROLL_P=6.5"])],
+        run_dir=tmp_path / "r_rec_a",
+    ) as sim_a:
+        assert sim_a._orch is not None
+        decls_a = sim_a._orch.settings["declarations"]
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_CtrlB(gain=3.0)],
+        peers=[Px4Fake(params=["MC_ROLL_P=8.0"])],
+        run_dir=tmp_path / "r_rec_b",
+    ) as sim_b:
+        assert sim_b._orch is not None
+        decls_b = sim_b._orch.settings["declarations"]
+
+    assert decls_a != decls_b
+    ctrl_a_decl = next(d for d in decls_a if d["schema"] == "python:controller")
+    ctrl_b_decl = next(d for d in decls_b if d["schema"] == "python:controller")
+    assert ctrl_a_decl["class"].endswith("._CtrlA") and ctrl_a_decl["values"]["gain"] == 1.5
+    assert ctrl_b_decl["class"].endswith("._CtrlB") and ctrl_b_decl["values"]["gain"] == 3.0
+    peer_a_decl = next(d for d in decls_a if d["schema"] == "px4_sitl")
+    peer_b_decl = next(d for d in decls_b if d["schema"] == "px4_sitl")
+    assert peer_a_decl["values"]["params"] == {"MC_ROLL_P": "6.5"}
+    assert peer_b_decl["values"]["params"] == {"MC_ROLL_P": "8.0"}
+
+
+def test_preset_controller_without_explicit_controller_role_fails_with_catalog_value_error(tmp_path, monkeypatch):
+    """Preset controllers must declare explicit ``role = 'controller'``; ``role = None`` fails with ``CatalogValueError``."""
+    from nexus_uav._src.config import CatalogValueError
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _UntypedController(Component):
+        role = None
+
+        def stages(self) -> list[Stage]:
+            return []
+
+    proj = tmp_path / "proj_no_role"
+    proj.mkdir()
+    veh = _pure_physical_vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text("presets:\n  bad_ctrl:\n    controllers: [UntypedCtrl]\n")
+    monkeypatch.chdir(proj)
+    with pytest.raises(CatalogValueError, match=r"has role None, expected 'controller'"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            preset="bad_ctrl",
+            device="cpu",
+            registry=Registry({"UntypedCtrl": _UntypedController}),
+            run_dir=tmp_path / "r_bad_role",
+        ):
+            pass
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_serial_bridge_accepts_target_and_rejects_unknown_autopilot_kwarg(tmp_path, monkeypatch):
+    """``SerialBridge`` and ``SerialBridgeFake`` wire via ``target='px4_sitl'`` and reject unknown ``autopilot=`` kwargs."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav.serial_bridge import SerialBridge, SerialBridgeFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    with pytest.raises(TypeError, match="autopilot"):
+        SerialBridge(port=5890, port_name="controller", autopilot="px4_sitl")  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="autopilot"):
+        SerialBridgeFake(port=5890, port_name="controller", autopilot="px4_sitl")  # type: ignore[call-arg]
+
+    fake_bridge = SerialBridgeFake(port=5890, port_name="controller", target="px4_sitl")
+    with nx.Sim(
+        "quad",
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        peers=[Px4Fake(), fake_bridge],
+        run_dir=tmp_path / "r_serial_target",
+    ) as sim:
+        sim.start(timeout=10.0)
+        assert sim.step() is True
+        assert fake_bridge.serial_end

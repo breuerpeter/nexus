@@ -35,12 +35,11 @@ PX4 sends a heartbeat.
 **2. The nexus sim:**
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty
+uv run nexus run --vehicle astro_max_base --scene empty --preset sitl
 ```
 
 Builds PX4 SITL, starts PX4 in a container on Linux or natively on macOS, then starts the physics sim, and stops PX4 again
-on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observability in Rerun](#observability-in-rerun). The `astro_max_base` vehicle's
-Universal Scene Description (USD) file declares PX4 and its airframe. Every file a run writes lands in one folder for the run,
+on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observability in Rerun](#observability-in-rerun). The `sitl` preset attaches `Px4MavlinkController` and launches managed `px4_sitl` using the `px4_airframe` metadata on `astro_max_base` in the catalog, keeping the vehicle Universal Scene Description (USD) file Pure Plant. Every file a run writes lands in one folder for the run,
 `logs/<stamp>-<pid>/` in the [cache root](#the-cache-root), or the folder a script names with `Sim(run_dir=)`. It holds the recording, `nexus.rrd`, and each peer's files under a folder named for it. PX4's console is `px4_sitl/console.log`, and its `.ulg` flight log lands beside it, `px4_sitl/<date>/<time>.ulg`.
 
 A run that never starts, or that loses PX4 before it ends, stops with an error
@@ -142,7 +141,7 @@ A vehicle whose USD declares RTX sensors, such as the `astro_max_fpv` variant's 
 catalog scene or from a local `.usdz` path:
 
 ```bash
-uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --view
+uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --preset sitl --view
 ```
 
 Every scene states where it sits on Earth. Its `PhysicsScene` prim, `/World/PhysicsScene` in each
@@ -166,7 +165,7 @@ over "World"
 ```
 
 ```bash
-uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --layer origin.usda --view
+uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --preset sitl --layer origin.usda --view
 ```
 
 [Benchmarking](../reference/benchmarking.md) tracks the measured real-time factor of each vehicle

@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+_SERIAL_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
 HIL_PORT = 4560
 """The TCP port of instance 0's HIL link: the sim listens, PX4 dials."""
 OFFBOARD_PORT = 14540
@@ -170,6 +172,10 @@ def bind_serial_slots(
         name, raw_spec = name.strip(), raw_spec.strip()
         if not (sep and name and raw_spec):
             raise ValueError(f"Px4Sitl serial_slots entry {entry!r} isn't NAME=SLOT[:noforward]")
+        if not _SERIAL_LABEL_RE.fullmatch(name):
+            raise ValueError(
+                f"Px4Sitl serial_slots label {name!r} is invalid; use only ASCII letters, digits, '_' and '-'"
+            )
         raw_slot, has_option, option = raw_spec.partition(":")
         if raw_slot not in ("0", "1", "2"):
             raise ValueError(f"Px4Sitl serial_slots entry {entry!r} has slot {raw_slot!r}, expected 0, 1, or 2")
@@ -186,6 +192,11 @@ def bind_serial_slots(
         names_by_slot[slot] = name
 
     wired = dict(serial)
+    for name in wired:
+        if not isinstance(name, str) or not _SERIAL_LABEL_RE.fullmatch(name):
+            raise ValueError(
+                f"Px4Sitl serial peer label {name!r} is invalid; use only ASCII letters, digits, '_' and '-'"
+            )
     if len(wired) > len(SERIAL_SLOTS):
         names = ", ".join(sorted(wired))
         raise ValueError(

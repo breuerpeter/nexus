@@ -241,11 +241,11 @@ The defined protocol between a component and a peer, or between two peers. The P
 PX4 SITL share the Hardware In The Loop (HIL) link. The offboard link leaves the run for a script. A
 serial link joins two peers as a serial line joins a companion computer or radio bridge to the flight
 controller. The caller peer states its serial target in Python or preset configuration, such as
-`SerialBridge(autopilot="px4_sitl")` or `Companion(autopilot="px4_sitl")`. The run creates each link,
+`SerialBridge(target="px4_sitl")` or `Companion(autopilot="px4_sitl")`. The run creates each link,
 two pseudo-terminals joined, before any peer starts, and hands each peer the path of its end. PX4 SITL
 starts a MAVLink instance on each of its ends, matching explicit `serial_slots` when two or more serial
 peers connect. A peer also binds to physical sensor outputs by sensor name, such as
-`OusterUdpPeer(lidar="Lidar", imu="Imu")` or `Companion(cameras=("Cam0",))`. The builder resolves those
+`OusterUdpPeer(lidar="Lidar", imu="Imu")` or `Companion(cameras=("FpvCam",))`. The builder resolves those
 named physical sensors and adds one host stage per wired peer in the `link` role after every writer of
 the tick. That stage hands each writer's value to the peer through `take(signal, writer, value)`.
 

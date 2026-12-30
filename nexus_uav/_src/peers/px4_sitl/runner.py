@@ -404,26 +404,46 @@ class Px4Sitl(ContainerPeer):
 
     def bind_run(self, ctx: Any) -> Px4Sitl:
         """Bind a Python-constructed :class:`Px4Sitl` to the run's pin, instance, log dir, serial links, and metadata."""
-        airframe = self.airframe or str(ctx.vehicle_metadata.get("px4_airframe") or "")
-        params = self._raw_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
-        pin = self.pin if self.pin is not None else ctx.pin
+        init_state = (
+            self._init_airframe,
+            self._init_pin,
+            self._init_serial,
+            self._init_serial_slots,
+            self._init_clean,
+            self._init_params,
+            self._init_backend,
+            self._init_ptrace,
+        )
+        airframe = self._init_airframe or str(ctx.vehicle_metadata.get("px4_airframe") or "")
+        params = self._init_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
+        pin = self._init_pin if self._init_pin is not None else ctx.pin
         if pin is None:
             raise ValueError("px4_sitl peer has no resolved pin")
-        clean = self.clean if self._explicit_clean else bool(ctx.clean)
-        serial = dict(ctx.serial) if ctx.serial else self._raw_serial
+        clean = self._init_clean if self._init_clean is not None else bool(ctx.clean)
+        serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
         self.__init__(
             airframe=airframe,
             pin=pin,
             instance=int(ctx.run_instance),
             log_dir=ctx.run_dir,
             serial=serial,
-            serial_slots=self._serial_slots_spec,
+            serial_slots=self._init_serial_slots,
             clean=clean,
             params=params,
             has_battery=has_declared_battery(ctx.stage),
-            backend=self._raw_backend,
-            ptrace=self._ptrace,
+            backend=self._init_backend,
+            ptrace=self._init_ptrace,
         )
+        (
+            self._init_airframe,
+            self._init_pin,
+            self._init_serial,
+            self._init_serial_slots,
+            self._init_clean,
+            self._init_params,
+            self._init_backend,
+            self._init_ptrace,
+        ) = init_state
         return self
 
     def __init__(
@@ -448,17 +468,21 @@ class Px4Sitl(ContainerPeer):
             raise ValueError(f"clean must be a bool or None, got {clean!r}")
         if not isinstance(has_battery, bool):
             raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
-        self._raw_params = (
+        self._init_airframe = airframe
+        self._init_pin = pin
+        self._init_params = (
             tuple(params) if not isinstance(params, (str, bytes, Mapping)) and isinstance(params, Sequence) else ()
         )
-        self._serial_slots_spec = (
+        self._init_serial_slots = (
             tuple(serial_slots)
             if not isinstance(serial_slots, (str, bytes, Mapping)) and isinstance(serial_slots, Sequence)
             else ()
         )
-        self._raw_serial = dict(serial)
+        self._init_serial = dict(serial)
+        self._init_clean = clean
+        self._init_backend = backend
+        self._init_ptrace = ptrace
         self._raw_backend = backend
-        self._explicit_clean = clean is not None
         if ptrace is not None and not isinstance(ptrace, bool):
             raise ValueError(f"ptrace must be a bool or None, got {ptrace!r}")
         backend_mode = native.backend_mode(backend)
@@ -551,7 +575,7 @@ class Px4Sitl(ContainerPeer):
             )
             post_name = f"{_airframe_file_in(build_dir, self.airframe).name}.post"
             overlays[Path("init.d-posix/airframes") / post_name] = "".join(
-                _serial_mavlink_command(shlex.quote(binding.path), slot, forward=binding.forward)
+                _serial_mavlink_command(binding.path, slot, forward=binding.forward)
                 for slot, binding in self.serial_slots.items()
             )
         staged_etc = native.stage_etc(source_etc, self.dir / "etc", overlays)
@@ -1053,7 +1077,7 @@ def append_ulog_to_rrd(
 def _serial_mavlink_command(device: str, slot: int, *, forward: bool) -> str:
     """Return one PX4 ``mavlink start`` command line for serial ``slot`` on ``device``."""
     flags = "-x -f" if forward else "-x"
-    return f"mavlink start -d {device} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE {flags}\n"
+    return f"mavlink start -d {shlex.quote(device)} -b 3000000 -m p:MAV_{slot}_MODE -r p:MAV_{slot}_RATE {flags}\n"
 
 
 def _logical_shell_commands(text: str) -> list[str]:

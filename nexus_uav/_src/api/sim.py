@@ -186,7 +186,7 @@ class Sim:
 
     Example:
         ```python
-        with Sim("astro_max_base", scene="empty") as sim:
+        with Sim("astro_max_base", scene="empty", preset="sitl") as sim:
             sim.start()
             body = f"vehicle/body/{sim.base_body}"
             sim.wait_until(lambda: sim.read(body).position[2] > 1.0, sim_timeout=30.0)

@@ -66,10 +66,10 @@ renderer, `replay` adds ULog replay into PX4, `s3` adds `s3://` catalog fetches,
 
 ## Quickstart
 
-Run the command-line tool with a vehicle and a scene using `nexus-uav[px4]`. `quad` declares PX4 as its controller, and `empty` is flat ground:
+Run the command-line tool with a vehicle, a scene, and the `sitl` preset using `nexus-uav[px4]`. `quad` is the openly licensed generic quadrotor, `empty` is flat ground, and `--preset sitl` attaches PX4 Software In The Loop (SITL):
 
 ```bash
-uv run nexus run --vehicle quad --scene empty
+uv run nexus run --vehicle quad --scene empty --preset sitl
 ```
 
 Run a self-contained example using `nexus-uav[examples]` or `nexus-uav[all]`. Every example records a Rerun `.rrd`, and `--list` names them:

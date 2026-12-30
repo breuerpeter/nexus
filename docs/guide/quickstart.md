@@ -45,10 +45,10 @@ uv sync                 # install the framework
 
 ## Run the simulator
 
-Run the command-line tool with a vehicle and a scene. `quad` is the openly licensed generic quadrotor declaring PX4 as its controller, and `empty` is flat ground:
+Run the command-line tool with a vehicle, a scene, and the `sitl` preset. `quad` is the openly licensed generic quadrotor, `empty` is flat ground, and `--preset sitl` attaches PX4 Software In The Loop (SITL):
 
 ```bash
-uv run nexus run --vehicle quad --scene empty
+uv run nexus run --vehicle quad --scene empty --preset sitl
 ```
 
 This starts PX4 Software In The Loop (SITL) and the physics simulation, and PX4

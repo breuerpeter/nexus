@@ -118,12 +118,18 @@ class SerialBridge:
 
     def bind_run(self, ctx: Any) -> SerialBridge:
         """Bind a Python-constructed :class:`SerialBridge` to the run's instance, log dir, and serial link."""
-        serial = dict(ctx.serial) if ctx.serial else self._raw_serial
+        serial = (
+            dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else None)
+        )
         self.instance = int(ctx.run_instance)
         self.port = _check_port(self.base_port, self.instance)
         self.line_name, self.serial_end = _check_serial(serial)
-        self.port_name = _check_port_name(self.port_name, line_name=self.line_name)
-        self.log_dir = Path(ctx.run_dir) if ctx.run_dir is not None else self.log_dir
+        self.port_name = _check_port_name(self._init_port_name, line_name=self.line_name)
+        self.log_dir = (
+            Path(self._init_log_dir)
+            if self._init_log_dir is not None
+            else (Path(ctx.run_dir) if ctx.run_dir is not None else None)
+        )
         return self
 
     def __init__(
@@ -138,13 +144,14 @@ class SerialBridge:
         log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
-        **run: Any,
     ) -> None:
-        del pin, run
+        del pin
         self.target: str | None = None if target is None else (str(target).strip() or None)
         self._requested_line = str(line).strip() or "link"
         self.label: str | None = None if label is None else (str(label).strip() or None)
-        self._raw_serial = dict(serial) if serial is not None else None
+        self._init_serial = dict(serial) if serial is not None else None
+        self._init_port_name = port_name
+        self._init_log_dir = log_dir
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
         if serial is not None or self.target is None:
             self.line_name, self.serial_end = _check_serial(serial)

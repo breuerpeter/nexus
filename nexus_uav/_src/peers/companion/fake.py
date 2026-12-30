@@ -107,15 +107,11 @@ class CompanionFake:
     def bind_run(self, ctx: Any) -> CompanionFake:
         """Bind a Python-constructed :class:`CompanionFake` to the run's instance, serial links, and sensor inputs."""
         self.instance = int(ctx.run_instance)
-        if ctx.pin is not None and self.pin is None:
-            self.pin = ctx.pin
-        if getattr(ctx, "device", None) is not None and self.device is None:
-            self.device = ctx.device
-        if ctx.serial:
-            self.serial = dict(ctx.serial)
-            self.serial_end = self.serial.get("autopilot")
-        if ctx.input_names:
-            self.inputs = dict(ctx.input_names)
+        self.pin = self._init_pin if self._init_pin is not None else ctx.pin
+        self.device = self._init_device if self._init_device is not None else getattr(ctx, "device", None)
+        self.serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
+        self.serial_end = self.serial.get("autopilot")
+        self.inputs = dict(ctx.input_names) if ctx.input_names else dict(self._init_inputs)
         return self
 
     @classmethod
@@ -149,6 +145,10 @@ class CompanionFake:
         self.cameras: tuple[str, ...] = (cameras,) if isinstance(cameras, str) else tuple(str(c) for c in cameras)
         self.autopilot: str | None = None if autopilot is None else str(autopilot).strip() or None
         self.label: str | None = None if label is None else (str(label).strip() or None)
+        self._init_pin = pin
+        self._init_device = device
+        self._init_serial = dict(serial or ())
+        self._init_inputs = dict(inputs or ())
         self.instance = instance
         self.pin = pin
         self.device = device

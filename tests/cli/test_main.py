@@ -957,3 +957,112 @@ def test_cli_exits_cleanly_on_lazy_plugin_target_import_or_attr_error(tmp_path, 
             assert exc.value.__cause__ is None
     finally:
         plugins_mod.clear_plugin_cache()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_unknown_peer_and_missing_ouster_lidar_exit_cleanly_without_tracebacks(tmp_path, monkeypatch):
+    """``--peer misspelled``, mismatched direct peer keys, and an Ouster preset on a lidar-less vehicle exit cleanly."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.peers import Peer
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+
+    # 1) --peer misspelled exits cleanly with no traceback.
+    with pytest.raises(SystemExit) as exc1:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "sitl",
+                "--peer",
+                "misspelled",
+                "--device",
+                "cpu",
+            ]
+        )
+    msg1 = str(exc1.value.code)
+    assert msg1.startswith("nexus: ") and "misspelled" in msg1 and exc1.value.__cause__ is None
+
+    # 2) Ouster preset on a vehicle with no lidar exits cleanly with no traceback.
+    proj = tmp_path / "proj_ouster"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n  ouster_only:\n    controllers: [px4]\n    peers:\n      px4_sitl: {}\n      ouster_udp: {}\n"
+    )
+    monkeypatch.chdir(proj)
+
+    class _MismatchedPeer(Peer):
+        name = "actual_name"
+        clock = "on_request"
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _BadPeerKeyEP:
+        name = "bad_key_plug"
+        value = "bad_key_plug.plugin:PLUGIN"
+        module = "bad_key_plug.plugin"
+
+        class dist:
+            name = "bad-key-plug"
+
+        def load(self):
+            return NexusPlugin(name="bad_key_plug", peers={"px4_sitl": Px4Fake, "wrong_key": _MismatchedPeer})
+
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_BadPeerKeyEP()])
+    try:
+        with pytest.raises(SystemExit) as exc2:
+            cli.main(
+                [
+                    "run",
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "ouster_only",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        msg2 = str(exc2.value.code)
+        assert msg2.startswith("nexus: ") and "lidar" in msg2.lower() and exc2.value.__cause__ is None
+
+        # 3) Direct --peer wrong_key enforces _check_direct_peer_key and exits cleanly.
+        with pytest.raises(SystemExit) as exc3:
+            cli.main(
+                [
+                    "run",
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "sitl",
+                    "--peer",
+                    "wrong_key",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        msg3 = str(exc3.value.code)
+        assert msg3.startswith("nexus: ") and "wrong_key" in msg3 and "actual_name" in msg3
+        assert exc3.value.__cause__ is None
+    finally:
+        plugins_mod.clear_plugin_cache()

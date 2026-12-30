@@ -29,8 +29,8 @@ A run loads its catalogs in order, each over the ones before it:
 2. the catalog of each installed plugin, see
    [A plugin that adds a catalog](#a-plugin-that-adds-a-catalog)
 3. a project catalog of your own, the first hit of:
-    1. the path a run names: `nexus run --vehicle <name> --scene <name> --catalog <path>`, or
-       `Sim("<name>", scene="<name>", catalog=<path>)` in a script
+    1. the path a run names: `nexus run --vehicle <name> --scene <name> --preset sitl --catalog <path>`, or
+       `Sim("<name>", scene="<name>", preset="sitl", catalog=<path>)` in a script
     2. the nearest **`nexus.catalog.yaml`** in the working directory or a directory over it, the same
        walk up that `uv`, `ruff` and `pytest` do for their own files
 
@@ -39,8 +39,8 @@ bundled vehicle and scene. A name that two catalogs define takes the later one's
 warning with the name and both hashes. That's how you pin a bundled asset to another version on
 purpose, and how a stale copy of an entry shows up. Two installed plugins that define one name fail
 the load, since no order between them means anything. A catalog
-holds no defaults: every run names its vehicle and its scene, `nexus run --vehicle my_quad --scene empty` or
-`Sim("my_quad", scene="empty")`, and a catalog that still carries a `defaults` block fails to load.
+holds no defaults: every run names its vehicle, its scene, and its controller or preset, `nexus run --vehicle my_quad --scene empty --preset sitl` or
+`Sim("my_quad", scene="empty", preset="sitl")`, and a catalog that still carries a `defaults` block fails to load.
 Every run names the catalogs it loaded in its first log line. Its tested-config receipt lists them, in load order, under
 `catalogs`: each one's kind, `bundled`, `plugin` or `project`, its owner, such as the plugin name, and its file. A recording then says whose entries produced it.
 

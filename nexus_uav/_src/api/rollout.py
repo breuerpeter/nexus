@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import numbers
 import os
+import pathlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -21,13 +22,41 @@ import newton
 import numpy as np
 import warp as wp
 
+from nexus_uav._src.assets.resolver import default_cache
 from nexus_uav._src.build import assembly
-from nexus_uav._src.build.launch import resolve_scenario
+from nexus_uav._src.build.launch import (
+    _apply_launch_peer_entries,
+    _apply_peer_overrides,
+    _apply_vehicle_metadata,
+    _check_catalog_pins,
+    _check_clocks,
+    _check_deferred_hooks,
+    _check_peer_ports,
+    _check_unique_peers,
+    _freeze_sibling_ports,
+    _instance_probe,
+    _make_or_bind_peer,
+    _merge_checked_pins,
+    _plan_extra_replacements,
+    _required,
+    _resolve_component_inputs,
+    _resolve_peer_pin,
+    _resolve_peer_sensor_inputs,
+    _serial_links,
+    _start,
+    _stop_all,
+    _validate_peer_instances,
+    resolve_scenario,
+)
 from nexus_uav._src.config import Catalog, LaunchConfig
-from nexus_uav._src.core import BuildContext, Clock, TickEngine
-from nexus_uav._src.core.components import ComponentSpec, is_peer, resolve_components
+from nexus_uav._src.core import BuildContext, Clock, SeedTree, TickEngine
+from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_components
 from nexus_uav._src.core.interfaces import TICK_ROLES, Component, Stage, component_role
+from nexus_uav._src.core.registry import Registry
+from nexus_uav._src.core.run_folder import run_folder
 from nexus_uav._src.core.signals import Signal
+from nexus_uav._src.peers import instance as peer_instance
+from nexus_uav._src.peers.files import run_files
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage
@@ -255,20 +284,101 @@ def _build_rollout_elements(
     stage_data: StageData,
     declared: list[Rotor],
     *,
+    specs: list[ComponentSpec],
     use_battery: bool,
     has_bus_override: bool,
     soc_overrides: dict[str, float],
-) -> tuple[list[Component], list[Component], list[Component], list[tuple], np.ndarray]:
-    """Build rollout command, actuator, and force elements plus links and rotor velocity indices."""
-    specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
+    extra_components: Sequence[tuple[Component, str, str]] = (),
+    replaced_prims: Mapping[int, str] | None = None,
+    rollout_ctx: BuildContext | None = None,
+) -> tuple[
+    list[Component],
+    list[Component],
+    list[Component],
+    list[Component],
+    list[Component],
+    list[Component],
+    dict[str, list[Any]],
+    list[tuple],
+    np.ndarray,
+]:
+    """Build rollout command, actuator, force, and Python extra elements, merging replacements before link resolution."""
+    extra_sensors: list[Component] = []
+    extra_estimators: list[Component] = []
+    extra_guidances: list[Component] = []
+
+    def _merge_extra(
+        cmd_els: list[Component],
+        act_els: list[Component],
+        force_els: list[Component],
+        by_prim: dict[str, list[Any]],
+    ) -> set[str]:
+        replaced_prim_set: set[str] = set()
+        if not extra_components or rollout_ctx is None:
+            return replaced_prim_set
+        buckets: dict[str, list[Component]] = {
+            "sensor": extra_sensors,
+            "estimator": extra_estimators,
+            "guidance": extra_guidances,
+            "command": cmd_els,
+            "actuator": act_els,
+            "force": force_els,
+        }
+        for comp, role, key_name in extra_components:
+            planned_prim = (replaced_prims or {}).get(id(comp))
+            explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+            comp.bind(
+                rollout_ctx.for_prim(
+                    explicit_prim if isinstance(explicit_prim, str) else None,
+                    instance_name=comp.name or key_name,
+                )
+            )
+            bucket = buckets[role]
+            replaced = False
+            if planned_prim is not None:
+                bucket.append(comp)
+                by_prim.setdefault(planned_prim, []).append(comp)
+                replaced_prim_set.add(planned_prim)
+                replaced = True
+            else:
+                if isinstance(explicit_prim, str) and explicit_prim in by_prim:
+                    for idx, existing in enumerate(bucket):
+                        if existing in by_prim[explicit_prim]:
+                            bucket[idx] = comp
+                            by_prim[explicit_prim] = [comp if c is existing else c for c in by_prim[explicit_prim]]
+                            replaced_prim_set.add(explicit_prim)
+                            replaced = True
+                            break
+                if not replaced and comp.name is not None:
+                    want = comp.name.lower()
+                    for idx, existing in enumerate(bucket):
+                        if (getattr(existing, "name", None) or "").lower() == want:
+                            bucket[idx] = comp
+                            for prim, comps in by_prim.items():
+                                if existing in comps:
+                                    by_prim[prim] = [comp if c is existing else c for c in comps]
+                                    replaced_prim_set.add(prim)
+                                    break
+                            replaced = True
+                            break
+                if not replaced:
+                    bucket.append(comp)
+                    virtual_prim = (
+                        explicit_prim
+                        if isinstance(explicit_prim, str) and explicit_prim
+                        else f"/Python/{role}/{key_name}"
+                    )
+                    by_prim.setdefault(virtual_prim, []).append(comp)
+        return replaced_prim_set
+
     if use_battery:
-        specs = [
+        bat_specs = [
             ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
             if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
             else s
             for s in specs
         ]
-        built = assembly.declared_elements(physics, stage_data, None, 0, specs=specs)
+        built = assembly.declared_elements(physics, stage_data, None, 0, specs=bat_specs)
         for role in assembly.ELEMENT_ROLES:
             items = [(s, c) for s, c in built if s.role == role]
             counts: dict[str, int] = {}
@@ -285,13 +395,36 @@ def _build_rollout_elements(
                     used.add(cand)
         cmd_els, act_els, force_els = ([c for s, c in built if s.role == role] for role in assembly.ELEMENT_ROLES)
         by_prim = assembly._by_prim((s.prim, c) for s, c in built)
-        conns = {
-            p: kept
-            for p, ins in stage_data.connections.items()
-            if p in by_prim and (kept := {k: t for k, t in ins.items() if k != "controls"})
-        }
+        replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim)
+        conns: dict[str, dict[str, list[str]]] = {}
+        for p, ins in stage_data.connections.items():
+            if p not in by_prim:
+                continue
+            kept: dict[str, list[str]] = {}
+            for sig, targets in ins.items():
+                if sig == "controls":
+                    continue
+                # Skip authored inputs on a replaced prim when the replacement component doesn't read them.
+                if p in replaced_prim_set and not any(assembly._reads(c, sig) for c in by_prim[p]):
+                    continue
+                kept[sig] = targets
+            if kept:
+                conns[p] = kept
+        comp_conns = _resolve_component_inputs(by_prim)
+        for p, sigs in comp_conns.items():
+            conns.setdefault(p, {}).update(sigs)
         links = assembly.same_prim_links(by_prim, conns) + assembly._resolve_authored_links(by_prim, conns, physics)
-        return cmd_els, act_els, force_els, links, vehicle_rotors(physics.model, [r.joint for r in declared])[0]
+        return (
+            cmd_els,
+            act_els,
+            force_els,
+            extra_sensors,
+            extra_estimators,
+            extra_guidances,
+            by_prim,
+            links,
+            vehicle_rotors(physics.model, [r.joint for r in declared])[0],
+        )
 
     for r in declared:
         v_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
@@ -301,8 +434,25 @@ def _build_rollout_elements(
             raise ValueError(f"{r.body}: nexus:inputs:bus_voltage targets {bv}, which declares no battery")
     prop = RotorPropulsion(physics.model, declared)
     drag_specs = [s for s in specs if s.schema == "NexusDragAPI"]
-    drags = [c for _, c in assembly.declared_elements(physics, stage_data, None, 0, specs=drag_specs)] if drag_specs else []  # fmt: skip
-    return [], [prop], drags, [], prop.rotor_dofs
+    built_drags = assembly.declared_elements(physics, stage_data, None, 0, specs=drag_specs) if drag_specs else []
+    cmd_els: list[Component] = []
+    act_els: list[Component] = [prop]
+    force_els = [c for _, c in built_drags]
+    by_prim = assembly._by_prim([(s.prim, c) for s, c in built_drags])
+    _merge_extra(cmd_els, act_els, force_els, by_prim)
+    comp_conns = _resolve_component_inputs(by_prim)
+    links = assembly._resolve_authored_links(by_prim, comp_conns, physics) if comp_conns else []
+    return (
+        cmd_els,
+        act_els,
+        force_els,
+        extra_sensors,
+        extra_estimators,
+        extra_guidances,
+        by_prim,
+        links,
+        prop.rotor_dofs,
+    )
 
 
 def rollout_open_loop(
@@ -324,6 +474,7 @@ def rollout_open_loop(
     bus_voltage: float | np.ndarray | None = None,
     initial_soc: float | Mapping[str, float] | None = None,
     components: Sequence[Component] | None = None,
+    peers: Sequence[Any] | Mapping[str, str | bool | None] | None = None,
 ) -> RolloutResult:
     """Roll ``N >= 1`` initial vehicle states forward under recorded actuator commands with no controller.
 
@@ -360,9 +511,15 @@ def rollout_open_loop(
             battery prim path or case-insensitive leaf name. Defaults to each pack's authored
             ``nexus:initialCharge``. Mutually exclusive with ``bus_voltage``.
         components: Optional sequence of Python :class:`~nexus_uav.Component` instances (such as a
-            custom aerodynamic force model in the ``"force"`` role) bound via :meth:`Component.bind`
-            and attached to the rollout tick engine. Rollouts reject controller components because
+            custom aerodynamic force model in the ``"force"`` role or a custom battery pack in the
+            ``"command"`` role) bound via :meth:`Component.bind` and attached to the rollout tick
+            engine. Replacements matching a declared USD component by prim path or name take effect
+            before signal link resolution. Rollouts reject controller components because
             ``rollout_open_loop`` replays open-loop command traces.
+        peers: Optional explicit sequence of :class:`~nexus_uav.Peer` instances or mapping of
+            ``{peer_name: True | ref | None}`` overrides bound via ``bind_run`` / ``from_usd``,
+            started before stepping, delivered to components via :meth:`Component.connect`, and
+            stopped on exit or error.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
@@ -406,6 +563,17 @@ def rollout_open_loop(
                 )
             seen_extra.add((role, key_name))
             extra_components.append((comp, role, key_name))
+    explicit_peer_specs: list[PeerSpec] = []
+    launch_peer_overrides: dict[str, str | bool | None] = {}
+    if peers is not None:
+        if isinstance(peers, Mapping):
+            launch_peer_overrides = LaunchConfig._check_peers(dict(peers))
+        elif isinstance(peers, Sequence) and not isinstance(peers, (str, bytes)):
+            explicit_peer_specs = _validate_peer_instances(peers)
+        else:
+            raise TypeError(
+                f"rollout_open_loop(peers=): expected a sequence of Peer instances or a mapping, got {type(peers).__name__}"
+            )
     pos, quat, lin, ang, omega = _validate_state(initial)
     num_envs = pos.shape[0]
     cmd = _normalize_commands(commands, num_envs)
@@ -487,32 +655,134 @@ def rollout_open_loop(
     soc_overrides = _resolve_initial_soc(initial_soc, battery_prims, has_bus_voltage=bus_v is not None)
     use_battery = bool(battery_prims) and bus_v is None
 
-    with wp.ScopedDevice(target_device):
-        physics = NewtonPhysics(
-            vehicle_usd=vehicle_usd,
-            cfg=cfg,
-            use_mujoco_cpu=use_mujoco_cpu,
-            deterministic=True,
-            num_envs=num_envs,
-            env_spacing=(0.0, 0.0, 0.0),
-        )
-        physics.set_base_index(base_body_index(physics.model, stage_data))
-        cmd_els, act_els, force_els, links, rotor_dofs = _build_rollout_elements(
-            physics,
-            stage_data,
-            declared,
-            use_battery=use_battery,
-            has_bus_override=bus_v is not None,
-            soc_overrides=soc_overrides,
-        )
-        extra_sensors: list[Component] = []
-        extra_estimators: list[Component] = []
-        extra_guidances: list[Component] = []
-        if extra_components:
+    elem_specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
+    effective_elem_specs, replaced_extra_prims = _plan_extra_replacements(elem_specs, extra_components)
+    registry = Registry()
+    explicit_peer_names = {spec.name for spec in explicit_peer_specs}
+    configured_peers = _apply_launch_peer_entries([], launch_peer_overrides, registry, explicit_peer_names)
+    configured_peers = [spec for spec in configured_peers if spec.name not in explicit_peer_names]
+    configured_peers.extend(explicit_peer_specs)
+    configured_peers, _ = _apply_vehicle_metadata(configured_peers, resolved.tested_config.vehicle_metadata)
+    required_peers = _required(
+        effective_elem_specs,
+        [comp for comp, _, _ in extra_components],
+        registry,
+        explicit_peers=explicit_peer_specs,
+    )
+    active_peers, _, _ = _apply_peer_overrides(configured_peers, required_peers, launch_peer_overrides)
+    required_declared: dict[str, PeerSpec] = {}
+    standalone_peers: list[PeerSpec] = []
+    for spec in active_peers:
+        matched_req_keys = [
+            req_key for req_key, req_cls in required_peers.items() if spec.cls is req_cls or spec.name == req_key
+        ]
+        if matched_req_keys:
+            for req_key in matched_req_keys:
+                if req_key in required_declared:
+                    raise ValueError(
+                        f"{spec.prim}: duplicate {req_key!r} peer declaration, "
+                        f"already declared by {required_declared[req_key].prim}"
+                    )
+                required_declared[req_key] = spec
+        else:
+            standalone_peers.append(spec)
+    for req_name, req_cls in required_peers.items():
+        if req_name in required_declared:
+            continue
+        if not getattr(req_cls, "internal_service", False):
+            raise ValueError(
+                f"component requires external peer {req_cls.name!r}, which is not attached to this rollout; "
+                f"pass it in rollout_open_loop(..., peers=[...]) or peers={{{req_cls.name!r}: True}}"
+            )
+
+    pure_required_specs: list[tuple[str, PeerSpec]] = []
+    seen_pure_cls: dict[type, PeerSpec] = {}
+    for req_name, req_cls in required_peers.items():
+        if req_name in required_declared:
+            continue
+        if req_cls not in seen_pure_cls:
+            raw_spec = PeerSpec(f"required:{req_name}", req_cls.name, req_cls, {})
+            (enriched_spec,), _ = _apply_vehicle_metadata([raw_spec], resolved.tested_config.vehicle_metadata)
+            seen_pure_cls[req_cls] = enriched_spec
+            pure_required_specs.append((req_name, enriched_spec))
+
+    all_peer_classes: list[type] = []
+    seen_peer_classes: set[type] = set()
+    for spec in (*active_peers, *(req_spec for _, req_spec in pure_required_specs)):
+        if spec.cls not in seen_peer_classes:
+            seen_peer_classes.add(spec.cls)
+            all_peer_classes.append(spec.cls)
+    peer_pins: dict[str, Any] = {}
+    peer_pins_by_cls: dict[type, Any] = {}
+    if all_peer_classes:
+        pin_layers = resolved.pin_sources or resolved.tested_config.catalogs
+        classes_by_name: dict[str, list[type]] = {}
+        for cls in all_peer_classes:
+            classes_by_name.setdefault(cls.name, []).append(cls)
+        _check_catalog_pins(pin_layers, extra_known=tuple(classes_by_name))
+        for name, clss in classes_by_name.items():
+            pin = _resolve_peer_pin(name, pin_layers, launch_peer_overrides)
+            if pin is None:
+                for cls in clss:
+                    peer_pins_by_cls[cls] = None
+                peer_pins[name] = None
+            else:
+                checked_list = []
+                for cls in clss:
+                    if not callable(getattr(cls, "check_pin", None)):
+                        raise ValueError(
+                            f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
+                        )
+                    checked = cls.check_pin(pin)
+                    if pin.from_project and hasattr(checked, "with_project_origin") and not checked.from_project:
+                        checked = checked.with_project_origin(True)
+                    peer_pins_by_cls[cls] = checked
+                    checked_list.append(checked)
+                peer_pins[name] = _merge_checked_pins(name, checked_list)
+        _check_clocks(all_peer_classes, 0.0)
+        for spec in (*active_peers, *(req_spec for _, req_spec in pure_required_specs)):
+            if callable(check_trust := getattr(spec.cls, "check_launch_trust", None)):
+                trust_attrs = dict(spec.kwargs)
+                if spec.instance is not None and "backend" not in trust_attrs:
+                    inst_backend = getattr(spec.instance, "_raw_backend", None)
+                    if inst_backend is not None:
+                        trust_attrs["backend"] = inst_backend
+                check_trust(peer_pins_by_cls.get(spec.cls), trust_attrs)
+
+    probes = [
+        _instance_probe(spec)
+        for spec in (*active_peers, *(req_spec for _, req_spec in pure_required_specs))
+        if getattr(spec.cls, "uses_instance", True)
+    ]
+    claim = peer_instance.claim_instance(probes) if probes else None
+    run_instance = claim.instance if claim is not None else 0
+    peer_run_dir = run_folder() if all_peer_classes else None
+    effective_cache = pathlib.Path(resolved_cache) if resolved_cache is not None else default_cache()
+    started_peers: list[Any] = []
+    serial_links: list[Any] = []
+    connected_components: list[Component] = []
+    engine: TickEngine | None = None
+
+    try:
+        with wp.ScopedDevice(target_device):
+            physics = NewtonPhysics(
+                vehicle_usd=vehicle_usd,
+                cfg=cfg,
+                use_mujoco_cpu=use_mujoco_cpu,
+                deterministic=True,
+                num_envs=num_envs,
+                env_spacing=(0.0, 0.0, 0.0),
+            )
+            physics.set_base_index(base_body_index(physics.model, stage_data))
             rollout_ctx = BuildContext(
                 stage=stage_data.stage,
                 model=physics.model,
                 physics=physics,
+                run_instance=run_instance,
+                run_dir=peer_run_dir,
+                cache_dir=effective_cache,
+                pins=dict(peer_pins),
+                files=tuple(run_files(resolved.vehicle_usd_path, resolved.scene_usd_path)) if all_peer_classes else (),
                 num_envs=num_envs,
                 dt=float(dt),
                 vehicle_file=resolved.vehicle_usd_path,
@@ -520,53 +790,147 @@ def rollout_open_loop(
                 scene_start=resolved.tested_config.scene_start,
                 device=target_device,
                 vehicle_metadata=resolved.tested_config.vehicle_metadata,
+                peers=tuple(sorted({spec.name for spec in (*active_peers, *(r for _, r in pure_required_specs))})),
                 rotors=tuple(declared),
             )
-            buckets: dict[str, list[Component]] = {
-                "sensor": extra_sensors,
-                "estimator": extra_estimators,
-                "guidance": extra_guidances,
-                "command": cmd_els,
-                "actuator": act_els,
-                "force": force_els,
-            }
-            for comp, role, key_name in extra_components:
-                comp.bind(
-                    rollout_ctx.for_prim(
-                        getattr(comp, "prim_path", None) or getattr(comp, "path", None),
-                        instance_name=comp.name or key_name,
-                    )
-                )
-                bucket = buckets[role]
-                replaced = False
-                if comp.name is not None:
-                    want = comp.name.lower()
-                    for idx, existing in enumerate(bucket):
-                        if (getattr(existing, "name", None) or "").lower() == want:
-                            bucket[idx] = comp
-                            replaced = True
-                            break
-                if not replaced:
-                    bucket.append(comp)
+            (
+                cmd_els,
+                act_els,
+                force_els,
+                extra_sensors,
+                extra_estimators,
+                extra_guidances,
+                by_prim,
+                links,
+                rotor_dofs,
+            ) = _build_rollout_elements(
+                physics,
+                stage_data,
+                declared,
+                specs=effective_elem_specs,
+                use_battery=use_battery,
+                has_bus_override=bus_v is not None,
+                soc_overrides=soc_overrides,
+                extra_components=extra_components,
+                replaced_prims=replaced_extra_prims,
+                rollout_ctx=rollout_ctx,
+            )
 
-        controller = _TraceController(cmd, bus_v)
-        recorder = Recorder(staging=min(steps + 1, 1024))
-        engine = TickEngine(
-            clock=Clock(float(dt)),
-            physics=physics,
-            commands=cmd_els,
-            actuators=act_els,
-            forces=force_els,
-            sensors=extra_sensors,
-            estimators=extra_estimators,
-            guidances=extra_guidances,
-            controllers=[controller],
-            connections=links,
-            recorder=recorder,
-            physics_substeps=substeps,
-            num_envs=num_envs,
-        )
-        try:
+            peer_input_components: list[Component] = []
+            needed_links: dict[str, Any] = {}
+            pass2_peers: list[Any] = []
+            all_peer_objs: list[Any] = []
+            if all_peer_classes:
+                seedtree = SeedTree(cfg.get("seed", 42))
+                serial_links, serial_ends = _serial_links(active_peers)
+                peer_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
+                peers_by_key: dict[str, Any] = {}
+                for spec in standalone_peers:
+                    peer_ctx = rollout_ctx.for_prim(
+                        spec.prim,
+                        instance_name=spec.name,
+                        seed=seedtree.seed_for(spec.prim),
+                        inputs=peer_connections.get(spec.prim, {}),
+                        serial=serial_ends.get(spec.prim, {}),
+                        pin=peer_pins_by_cls[spec.cls],
+                    )
+                    peers_by_key[spec.prim] = _make_or_bind_peer(spec, peer_ctx)
+                pure_required_entries: list[tuple[str, Any]] = []
+                pure_required_by_cls: dict[type, Any] = {}
+                for req_name, req_cls in required_peers.items():
+                    if req_name in required_declared:
+                        spec = required_declared[req_name]
+                        if spec.prim not in peers_by_key:
+                            peer_ctx = rollout_ctx.for_prim(
+                                spec.prim,
+                                instance_name=spec.name,
+                                seed=seedtree.seed_for(spec.prim),
+                                inputs=peer_connections.get(spec.prim, {}),
+                                serial=serial_ends.get(spec.prim, {}),
+                                pin=peer_pins_by_cls[spec.cls],
+                            )
+                            peers_by_key[spec.prim] = _make_or_bind_peer(spec, peer_ctx)
+                        needed_links[req_name] = peers_by_key[spec.prim]
+                    else:
+                        if req_cls not in pure_required_by_cls:
+                            req_spec = seen_pure_cls[req_cls]
+                            req_ctx = rollout_ctx.for_prim(
+                                None,
+                                instance_name=req_spec.name,
+                                pin=peer_pins_by_cls[req_spec.cls],
+                            )
+                            peer_obj = _make_or_bind_peer(req_spec, req_ctx)
+                            pure_required_by_cls[req_cls] = peer_obj
+                            pure_required_entries.append((req_spec.prim, peer_obj))
+                        needed_links[req_name] = pure_required_by_cls[req_cls]
+
+                peer_entries = [
+                    *((spec.prim, peers_by_key[spec.prim]) for spec in active_peers),
+                    *pure_required_entries,
+                ]
+                all_peer_specs = [*active_peers, *(req_spec for _, req_spec in pure_required_specs)]
+                all_peer_objs = [peer_obj for _, peer_obj in peer_entries]
+                _check_unique_peers(all_peer_specs, all_peer_objs)
+                _check_deferred_hooks(peer_entries)
+                comp_entries = [(prim, comp) for prim, comps in by_prim.items() for comp in comps]
+                _check_peer_ports(peer_entries, components=comp_entries)
+                if peer_connections:
+                    peer_input_components = list(assembly._link_ends(peers_by_key, peer_connections, by_prim).values())
+
+                started_ids: set[int] = set()
+                for peer_obj in needed_links.values():
+                    if not callable(getattr(peer_obj, "set_peer_ports", None)) and id(peer_obj) not in started_ids:
+                        started_ids.add(id(peer_obj))
+                        _start(peer_obj, started_peers)
+                for spec in standalone_peers:
+                    peer_obj = peers_by_key[spec.prim]
+                    if not callable(getattr(peer_obj, "set_peer_ports", None)) and id(peer_obj) not in started_ids:
+                        started_ids.add(id(peer_obj))
+                        _start(peer_obj, started_peers)
+                pass2_ids: set[int] = set()
+                for _, peer_obj in peer_entries:
+                    if callable(getattr(peer_obj, "set_peer_ports", None)) and id(peer_obj) not in pass2_ids:
+                        pass2_ids.add(id(peer_obj))
+                        pass2_peers.append(peer_obj)
+
+            all_rollout_comps = [
+                *cmd_els,
+                *act_els,
+                *force_els,
+                *extra_sensors,
+                *extra_estimators,
+                *extra_guidances,
+            ]
+            for comp in all_rollout_comps:
+                comp_links = {
+                    name: needed_links[name] for name in getattr(comp, "requires", ()) if name in needed_links
+                }
+                comp.connect(comp_links)
+                connected_components.append(comp)
+
+            for peer_obj in pass2_peers:
+                snapshot = _freeze_sibling_ports(started_peers, components=all_rollout_comps)
+                peer_obj.set_peer_ports(snapshot)
+                _start(peer_obj, started_peers)
+
+            controller = _TraceController(cmd, bus_v)
+            recorder = Recorder(staging=min(steps + 1, 1024))
+            engine = TickEngine(
+                clock=Clock(float(dt)),
+                physics=physics,
+                commands=cmd_els,
+                actuators=act_els,
+                forces=force_els,
+                sensors=extra_sensors,
+                estimators=extra_estimators,
+                guidances=extra_guidances,
+                controllers=[controller],
+                peer_inputs=peer_input_components,
+                connections=links,
+                recorder=recorder,
+                physics_substeps=substeps,
+                num_envs=num_envs,
+            )
             engine.build()
             base_indices = physics._base_indices()
             free_roots = physics._base_free_joints()
@@ -621,8 +985,15 @@ def rollout_open_loop(
                 qd_hist = recorder.histories[f"vehicle/{sig.name}"].arrays()["qd"]
                 rotor_series.append(_batch_first(qd_hist, num_envs)[..., 0])
             rec_rotors = np.stack(rotor_series, axis=-1).astype(np.float32)
-        finally:
+    finally:
+        for comp in reversed(connected_components):
+            try:
+                comp.disconnect()
+            except Exception:
+                pass
+        if engine is not None:
             engine.release()
+        _stop_all([*reversed(started_peers), *serial_links, *([claim] if claim is not None else [])])
 
     return RolloutResult(
         time=times,

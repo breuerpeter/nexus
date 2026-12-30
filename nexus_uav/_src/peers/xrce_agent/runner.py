@@ -114,13 +114,16 @@ class XrceAgent(ContainerPeer):
             self.log_path = None
             self._container = None
             self._log_file = None
+        self._init_pin = pin
         self.pin = pin
         self.transport = transport
 
     def bind_run(self, ctx) -> XrceAgent:
         """Bind a Python-constructed :class:`XrceAgent` to the run's pin, instance, and log directory."""
-        pin = self.pin if self.pin is not None else ctx.pin
+        init_pin = self._init_pin
+        pin = init_pin if init_pin is not None else ctx.pin
         self.__init__(transport=self.transport, pin=pin, instance=int(ctx.run_instance), log_dir=ctx.run_dir)
+        self._init_pin = init_pin
         return self
 
     def reserved_ports(self) -> dict[str, dict[str, object]]:
