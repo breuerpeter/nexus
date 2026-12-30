@@ -235,10 +235,21 @@ def replay(
     preset_px4_kwargs: dict[str, Any] = {}
     preset_has_xrce = False
     preset_disables_xrce = False
+    preset_has_px4_controller = False
     if preset_name is not None:
         if preset_name not in loaded_catalog.presets:
             raise CatalogError(f"unknown preset {preset_name!r}; catalog presets: {list(loaded_catalog.presets)}")
         preset_spec = loaded_catalog.presets[preset_name]
+        from nexus_uav._src.core.registry import Registry
+
+        raw_reg = sim.get("registry")
+        reg = raw_reg if isinstance(raw_reg, Registry) else Registry(raw_reg if isinstance(raw_reg, Mapping) else None)
+        for ctrl_entry in preset_spec.controllers:
+            ctrl_name = ctrl_entry if isinstance(ctrl_entry, str) else ctrl_entry.name
+            ctrl_cls = reg.resolve(ctrl_name)
+            if isinstance(ctrl_cls, type) and issubclass(ctrl_cls, Px4MavlinkController):
+                preset_has_px4_controller = True
+                break
         for key, val in preset_spec.peers.items():
             if canonical_peer_name(key) == _XRCE_NAME:
                 if val is None:
@@ -326,12 +337,8 @@ def replay(
     )
 
     resolved = resolve(launch, catalog=loaded_catalog, cache_dir=sim.get("cache_dir"))
-    effective_airframe = (
-        airframe
-        or preset_px4_kwargs.get("airframe")
-        or resolved.tested_config.vehicle_metadata.get("px4_airframe")
-        or ""
-    )
+    raw_meta = resolved.raw_vehicle_metadata or resolved.tested_config.vehicle_metadata
+    effective_airframe = airframe or preset_px4_kwargs.get("airframe") or raw_meta.get("px4_airframe") or ""
     if not effective_airframe:
         raise ValueError(
             f"{vehicle!r} has no px4_airframe metadata for replay; set px4_airframe in catalog or pass airframe=..."
@@ -340,7 +347,7 @@ def replay(
     param_entries = tuple(f"{name}={value}" for name, value in boot_params.items())
 
     caller_components = list(sim.pop("components", ()) or ())
-    if not any(isinstance(c, Px4MavlinkController) for c in caller_components):
+    if not preset_has_px4_controller and not any(isinstance(c, Px4MavlinkController) for c in caller_components):
         caller_components = [Px4MavlinkController(), *caller_components]
 
     px4_kw = {k: v for k, v in preset_px4_kwargs.items() if k not in ("airframe", "params")}
@@ -363,7 +370,7 @@ def replay(
         run = Sim(
             vehicle,
             scene=scene,
-            components=caller_components,
+            components=caller_components or None,
             peers=replay_peers,
             **layer_kw,
             **sim,

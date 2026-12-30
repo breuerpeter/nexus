@@ -39,6 +39,10 @@ class MissionGuidance(Guidance):
         # Mission telemetry, which post-run evaluation reads: the sim time the vehicle reached each goal.
         self.arrival_times: list[float] = []
 
+    def receipt_config(self) -> dict[str, float]:
+        """Return non-sensitive mission guidance settings for ``TestedConfig`` receipts."""
+        return {"reached_m": self._reached_m, "final_hold_s": self._final_hold_s}
+
     def goto(self, setpoint: Setpoint) -> None:
         """Issue one setpoint, a single-goal mission.
 

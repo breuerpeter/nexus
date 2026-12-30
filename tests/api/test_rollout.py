@@ -1120,3 +1120,93 @@ def test_rollout_open_loop_adds_python_battery_to_battery_free_vehicle(tmp_path)
     high_v = _roll(usd_no_bat, init, cmds, components=[_FixedBusVoltage(30.0)])
     assert float(high_v.rotor_speeds[0, -1].mean()) > float(low_v.rotor_speeds[0, -1].mean()) + 150.0
     assert float(high_v.position[0, -1, 2]) > float(low_v.position[0, -1, 2]) + 0.15
+
+
+def test_rollout_open_loop_rejects_ambiguous_short_name_replacement_and_allows_prim_path(tmp_path) -> None:
+    """Short-name replacement fails on duplicate prim leaf names in ``rollout_open_loop`` while ``prim_path`` succeeds."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    bats = [
+        {"name": "Left/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [0, 1]},
+        {"name": "Right/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [2, 3]},
+    ]
+    dual_usd = _quad_usd(tmp_path, "dual_bat_ambig.usda", batteries=bats)
+    init = _state([[0, 0, 10]])
+    cmds = np.full((10, 4), 0.6, dtype=np.float32)
+
+    class _ReplBattery(Component):
+        role = "command"
+        name = "Battery"
+
+        def __init__(self, *, prim_path: str | None = None) -> None:
+            self.prim_path = prim_path
+            self.bound_prim: str | None = None
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
+            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("supply", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    with pytest.raises(ValueError, match=r"ambiguous replacement.*Left/Battery.*Right/Battery"):
+        _roll(dual_usd, init, cmds, components=[_ReplBattery()])
+
+    left_path = f"{quad.ROOT}/Left/Battery"
+    repl = _ReplBattery(prim_path=left_path)
+    res = _roll(dual_usd, init, cmds, components=[repl])
+    assert res.position.shape == (1, 11, 3)
+    assert repl.bound_prim == left_path
+
+
+def test_rollout_open_loop_rejects_initial_soc_for_replaced_battery(tmp_path) -> None:
+    """``initial_soc`` targeting a battery pack replaced by a Python component raises ``ValueError``."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8}
+    single_usd = _quad_usd(tmp_path, "bat_soc_repl.usda", batteries=[bat])
+    bats = [
+        {"name": "Left/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [0, 1]},
+        {"name": "Right/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [2, 3]},
+    ]
+    dual_usd = _quad_usd(tmp_path, "dual_bat_soc_repl.usda", batteries=bats)
+    init = _state([[0, 0, 10]])
+    cmds = np.full((6, 4), 0.6, dtype=np.float32)
+
+    class _ReplBattery(Component):
+        role = "command"
+        name = "Battery"
+
+        def __init__(self, *, prim_path: str | None = None) -> None:
+            self.prim_path = prim_path
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("supply", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
+        _roll(single_usd, init, cmds, initial_soc=0.0, components=[_ReplBattery()])
+    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
+        _roll(single_usd, init, cmds, initial_soc={"Battery": 0.0}, components=[_ReplBattery()])
+
+    left_path = f"{quad.ROOT}/Left/Battery"
+    right_path = f"{quad.ROOT}/Right/Battery"
+    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
+        _roll(dual_usd, init, cmds, initial_soc=0.0, components=[_ReplBattery(prim_path=left_path)])
+    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
+        _roll(dual_usd, init, cmds, initial_soc={left_path: 0.0}, components=[_ReplBattery(prim_path=left_path)])
+    # Targeting only the surviving pack succeeds cleanly.
+    res = _roll(dual_usd, init, cmds, initial_soc={right_path: 0.4}, components=[_ReplBattery(prim_path=left_path)])
+    assert res.position.shape == (1, 7, 3)

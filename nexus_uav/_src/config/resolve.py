@@ -39,7 +39,7 @@ from .catalog import (
     load_sources,
 )
 from .models import AssetRef, LaunchConfig, LayerRef, Output, Runtime
-from .receipt import ResolvedLaunch, TestedConfig, installed_packages
+from .receipt import ResolvedLaunch, TestedConfig, installed_packages, sanitize_receipt_value
 
 
 def _local_usd(name: str | None, kind: str) -> pathlib.Path | None:
@@ -414,7 +414,7 @@ def resolve(
         catalogs=sources,
         vehicle_usd=vehicle_usd,
         vehicle_layers=vehicle_layers,
-        vehicle_metadata=vehicle_metadata,
+        vehicle_metadata=sanitize_receipt_value(vehicle_metadata),
         layer=single_layer,
         layers=override_layers,
         scene=scene_id,
@@ -435,4 +435,5 @@ def resolve(
         preset_peer_pins=preset_peer_pins,
         peer_pin_sources=launch.peer_pin_sources,
         pin_sources=pin_sources,
+        raw_vehicle_metadata=dict(vehicle_metadata),
     )

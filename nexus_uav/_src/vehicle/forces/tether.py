@@ -164,6 +164,18 @@ class TetherForce(Component):
         self.tension = Signal("tension", wp.float32, shape=(n,))
         self.tension.buffer = wp.zeros(n, dtype=wp.float32, device=dev)
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive tether parameters for ``TestedConfig`` receipts."""
+        return {
+            "path": self.path,
+            "attach_body": list(self.attach_body),
+            "rest_length": self.rest_length,
+            "stiffness": self.stiffness,
+            "damping": self.damping,
+            "linear_density": self.linear_density,
+            "gravity": self.gravity,
+        }
+
     def add(self, state: Any) -> None:
         """Compute tether force and attachment torque across environments and add into ``state.body_f``."""
         ins = (self._bodies, self.anchors, self._attach_wp, self._cfg_wp, float(self.gravity), self._body_com)

@@ -242,17 +242,33 @@ def _check_soc(name: str, value: Any) -> float:
 
 
 def _resolve_initial_soc(
-    initial_soc: float | Mapping[str, float] | None, battery_prims: list[str], *, has_bus_voltage: bool
+    initial_soc: float | Mapping[str, float] | None,
+    battery_prims: list[str],
+    *,
+    has_bus_voltage: bool,
+    replaced_battery_prims: Sequence[str] = (),
 ) -> dict[str, float]:
     """Resolve an optional ``initial_soc`` override into a ``{battery_prim: charge}`` mapping."""
     if initial_soc is None:
         return {}
     if has_bus_voltage:
         raise ValueError("initial_soc and bus_voltage are mutually exclusive: bus_voltage bypasses battery packs")
-    if not battery_prims:
-        raise ValueError("initial_soc requires a vehicle declaring NexusBatteryAPI")
     if not isinstance(initial_soc, Mapping):
+        if replaced_battery_prims:
+            names = ", ".join(replaced_battery_prims)
+            raise ValueError(
+                f"initial_soc cannot target battery pack(s) replaced by Python components ({names}); "
+                "configure the replacement component directly or pass a mapping for surviving packs"
+            )
+        if not battery_prims:
+            raise ValueError("initial_soc requires a vehicle declaring NexusBatteryAPI")
         return dict.fromkeys(battery_prims, _check_soc("initial_soc", initial_soc))
+    if not battery_prims and not replaced_battery_prims:
+        raise ValueError("initial_soc requires a vehicle declaring NexusBatteryAPI")
+    replaced_exact = set(replaced_battery_prims)
+    replaced_by_leaf: dict[str, list[str]] = {}
+    for prim in replaced_battery_prims:
+        replaced_by_leaf.setdefault(prim.rsplit("/", 1)[-1].lower(), []).append(prim)
     by_leaf: dict[str, list[str]] = {}
     for prim in battery_prims:
         by_leaf.setdefault(prim.rsplit("/", 1)[-1].lower(), []).append(prim)
@@ -260,7 +276,19 @@ def _resolve_initial_soc(
     for key, raw_val in initial_soc.items():
         if not isinstance(key, str):
             raise ValueError(f"initial_soc keys must be strings, got {key!r}")
+        if key in replaced_exact:
+            raise ValueError(
+                f"initial_soc[{key!r}] targets battery pack {key!r} replaced by a Python component; "
+                "configure the replacement component directly"
+            )
         matches = [key] if key in exact else by_leaf.get(key.lower(), [])
+        replaced_matches = replaced_by_leaf.get(key.lower(), []) if key not in exact else []
+        if replaced_matches:
+            names = ", ".join(replaced_matches)
+            raise ValueError(
+                f"initial_soc[{key!r}] targets battery pack(s) replaced by Python components ({names}); "
+                "configure the replacement component directly"
+            )
         if len(matches) != 1:
             why = f"multiple packs ({matches}); pass full path" if matches else f"no pack (available: {battery_prims})"
             raise ValueError(f"initial_soc key {key!r} matches {why}")
@@ -363,14 +391,23 @@ def _build_rollout_elements(
                             break
                 if replaced_idx is None and comp.name is not None:
                     want = comp.name.lower()
-                    for idx, existing in enumerate(bucket):
-                        if (getattr(existing, "name", None) or "").lower() == want:
-                            replaced_idx = idx
-                            for prim, comps in by_prim.items():
-                                if existing in comps:
-                                    matched_prim = prim
-                                    break
-                            break
+                    name_matches = [
+                        idx
+                        for idx, existing in enumerate(bucket)
+                        if (getattr(existing, "name", None) or "").lower() == want
+                    ]
+                    if len(name_matches) > 1:
+                        raise ValueError(
+                            f"ambiguous replacement for {role!r} component name {comp.name!r}: "
+                            f"matches {len(name_matches)} components; set prim_path on {type(comp).__name__} to select one"
+                        )
+                    if len(name_matches) == 1:
+                        replaced_idx = name_matches[0]
+                        existing = bucket[replaced_idx]
+                        for prim, comps in by_prim.items():
+                            if existing in comps:
+                                matched_prim = prim
+                                break
             effective_prim = bound_extra_prims.get(
                 id(comp),
                 planned_prim or matched_prim or f"/Python/{role}/{comp.name or key_name}",
@@ -666,13 +703,20 @@ def rollout_open_loop(
     if omega is not None and omega.shape[1] != num_rotors:
         raise ValueError(f"initial.rotor_speeds has {omega.shape[1]} columns, expected {num_rotors} declared rotors")
 
-    battery_prims = [prim for prim, schema, _ in stage_data.declarations if schema == "NexusBatteryAPI"]
-    bus_v = None if bus_voltage is None else _normalize_bus_voltage(bus_voltage, num_envs, steps, num_rotors)
-    soc_overrides = _resolve_initial_soc(initial_soc, battery_prims, has_bus_voltage=bus_v is not None)
-    use_battery = bool(battery_prims) and bus_v is None
-
     elem_specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
     effective_elem_specs, replaced_extra_prims = _plan_extra_replacements(elem_specs, extra_components)
+    all_battery_prims = [s.prim for s in elem_specs if s.schema == "NexusBatteryAPI"]
+    surviving_battery_prims = [s.prim for s in effective_elem_specs if s.schema == "NexusBatteryAPI"]
+    surviving_set = set(surviving_battery_prims)
+    replaced_battery_prims = [p for p in all_battery_prims if p not in surviving_set]
+    bus_v = None if bus_voltage is None else _normalize_bus_voltage(bus_voltage, num_envs, steps, num_rotors)
+    soc_overrides = _resolve_initial_soc(
+        initial_soc,
+        surviving_battery_prims,
+        has_bus_voltage=bus_v is not None,
+        replaced_battery_prims=replaced_battery_prims,
+    )
+    use_battery = bool(all_battery_prims) and bus_v is None
     propulsion_replaced = sum(1 for s in effective_elem_specs if s.schema in _PROPULSION_SCHEMAS) < sum(
         1 for s in elem_specs if s.schema in _PROPULSION_SCHEMAS
     )
@@ -701,7 +745,7 @@ def rollout_open_loop(
                 scene_file=resolved.scene_usd_path,
                 scene_start=resolved.tested_config.scene_start,
                 device=target_device,
-                vehicle_metadata=resolved.tested_config.vehicle_metadata,
+                vehicle_metadata=resolved.raw_vehicle_metadata or resolved.tested_config.vehicle_metadata,
                 rotors=tuple(declared),
             )
             seedtree = SeedTree(cfg.get("seed", 42))

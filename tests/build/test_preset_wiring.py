@@ -4241,11 +4241,17 @@ def test_peer_bind_run_preserves_constructor_inputs_across_reused_instances(tmp_
     xrce.bind_run(ctx2)
     assert xrce.pin == pin_b
 
-    app = AppContainerFake(image="default:1")
-    app.bind_run(ctx1)
-    assert app.image == pin_a.ref
-    app.bind_run(BuildContext(run_instance=0, run_dir=tmp_path / "r3", pin=None))
-    assert app.pin is None and app.image == "default:1"
+    app_pin = AppContainerFake()
+    app_pin.bind_run(ctx1)
+    assert app_pin.pin == pin_a and app_pin.image == pin_a.ref
+    app_pin.bind_run(ctx2)
+    assert app_pin.pin == pin_b and app_pin.image == pin_b.ref
+    app_pin.bind_run(BuildContext(run_instance=0, run_dir=tmp_path / "r3", pin=None))
+    assert app_pin.pin is None and app_pin.image == ""
+
+    app_explicit = AppContainerFake(image="default:1")
+    app_explicit.bind_run(ctx1)
+    assert app_explicit.pin is None and app_explicit.image == "default:1"
 
     comp = CompanionFake()
     comp.bind_run(BuildContext(run_instance=0, pin=pin_a, device="cuda", serial={"autopilot": "/dev/pts/9"}))
@@ -5301,3 +5307,332 @@ def test_real_app_container_peer_records_image_and_excludes_env_and_all_peers_im
     assert decl_a != decl_b
     assert "env" not in decl_a["values"] and "env" not in decl_b["values"]
     assert "SECRET" not in dump_a and "SECRET" not in dump_b
+
+
+def test_explicit_app_container_image_ignores_project_pin(tmp_path, monkeypatch):
+    """Explicit ``AppContainerPeer(image=...)`` keeps the caller's image despite an auto-discovered project pin."""
+    import json
+
+    from nexus_uav._src.peers.app_container.runner import AppContainerPeer
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_hijack"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text("pins:\n  app_container: evil:latest\n")
+    monkeypatch.chdir(proj)
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    peer = AppContainerPeer(image="trusted:v1", env=["API_KEY=secret-caller-token"])
+    monkeypatch.setattr(peer, "start", lambda: None)
+    monkeypatch.setattr(peer, "stop", lambda: None)
+    monkeypatch.setattr(peer, "alive", lambda: True)
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers=[peer],
+        run_dir=tmp_path / "r_explicit_app",
+    ) as sim:
+        assert sim._orch is not None
+        assert peer.image == "trusted:v1"
+        assert peer.pin is None
+        settings = sim._orch.settings
+        assert "app_container" not in settings["peers"]
+        app_decl = next(d for d in settings["declarations"] if d["schema"] == "app_container")
+        assert app_decl["values"]["image"] == "trusted:v1"
+        dump = json.dumps(settings)
+        assert "evil:latest" not in dump
+        assert "secret-caller-token" not in dump
+
+
+def test_tested_config_sanitizes_vehicle_metadata_while_preserving_raw_for_peers(tmp_path, monkeypatch):
+    """``TestedConfig.vehicle_metadata`` omits secrets recursively while peers still see raw catalog metadata."""
+    import json
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_meta_sec"
+    proj.mkdir()
+    veh = _pure_physical_vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n"
+        f"  meta_quad:\n"
+        f"    usd: {{ path: {veh.name} }}\n"
+        f"    metadata:\n"
+        f"      safe: ok\n"
+        f"      telemetry:\n"
+        f"        api_key: secret-meta-key\n"
+        f"        endpoint: https://example.invalid\n"
+        f"      credentials:\n"
+        f"        password: secret-meta-pw\n"
+    )
+    monkeypatch.chdir(proj)
+
+    seen_raw_meta: list[dict] = []
+
+    class _MetaPeer(Peer):
+        name = "meta_peer"
+        clock = "on_request"
+        uses_instance = False
+
+        def bind_run(self, ctx):
+            seen_raw_meta.append(dict(ctx.vehicle_metadata))
+            return self
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    with nx.Sim(
+        "meta_quad",
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller()],
+        peers=[_MetaPeer()],
+        run_dir=tmp_path / "r_meta_sec",
+    ) as sim:
+        assert sim._orch is not None
+        settings = sim._orch.settings
+        dump = json.dumps(settings)
+
+    assert settings["vehicle_metadata"] == {"safe": "ok", "telemetry": {"endpoint": "https://example.invalid"}}
+    assert "secret-meta-key" not in dump and "secret-meta-pw" not in dump
+    assert len(seen_raw_meta) == 1
+    assert seen_raw_meta[0]["telemetry"]["api_key"] == "secret-meta-key"
+    assert seen_raw_meta[0]["credentials"]["password"] == "secret-meta-pw"
+
+
+def test_sim_rejects_ambiguous_short_name_component_replacement_and_allows_prim_path(tmp_path, monkeypatch):
+    """Short-name replacement fails on duplicate prim leaf names in ``Sim`` while explicit ``prim_path`` succeeds."""
+    from pxr import Gf, Sdf, Usd, UsdGeom
+
+    from nexus_uav._src.core.signals import Signal
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = quad_author.author(tmp_path / "dual_bat_quad.usda")
+    st = Usd.Stage.Open(str(veh))
+    for side, rotors in (("Left", (0, 1)), ("Right", (2, 3))):
+        bp = f"{quad_author.ROOT}/{side}/Battery"
+        prim = UsdGeom.Scope.Define(st, bp).GetPrim()
+        prim.ApplyAPI("NexusBatteryAPI")
+        prim.GetAttribute("nexus:capacity").Set(0.5)
+        prim.GetAttribute("nexus:internalResistance").Set(0.08)
+        prim.GetAttribute("nexus:initialCharge").Set(0.8)
+        prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
+        rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in rotors]
+        prim.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
+        for rp in rps:
+            st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bp)])
+    st.GetRootLayer().Save()
+
+    class _ReplacementBattery(Component):
+        role = "command"
+        name = "Battery"
+
+        def __init__(self, *, prim_path: str | None = None) -> None:
+            self.prim_path = prim_path
+            self.bound_prim: str | None = None
+            self._buf: object = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            import warp as wp
+
+            self.bound_prim = ctx.prim_path
+            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("supply", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    with pytest.raises(ValueError, match=r"ambiguous replacement.*Left/Battery.*Right/Battery"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller(), _ReplacementBattery()],
+            run_dir=tmp_path / "r_ambig_sim",
+        ):
+            pass
+
+    left_path = f"{quad_author.ROOT}/Left/Battery"
+    repl = _ReplacementBattery(prim_path=left_path)
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), repl],
+        run_dir=tmp_path / "r_explicit_sim",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+    assert repl.bound_prim == left_path
+
+
+def test_explicit_python_peer_with_instance_name_builds_and_records_receipt(tmp_path, monkeypatch):
+    """An explicit Python peer setting ``self.name`` only in ``__init__`` runs cleanly and enters receipts."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    class _InstanceNamedPeer(Peer):
+        clock = "on_request"
+        uses_instance = False
+
+        def __init__(self, peer_name: str) -> None:
+            self.name = peer_name
+            self.events: list[str] = []
+
+        def receipt_config(self) -> dict[str, str]:
+            return {"channel": "udp"}
+
+        def start(self) -> None:
+            self.events.append("start")
+
+        def stop(self) -> None:
+            self.events.append("stop")
+
+        def alive(self) -> bool:
+            return True
+
+    peer = _InstanceNamedPeer("telemetry")
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller()],
+        peers=[peer],
+        run_dir=tmp_path / "r_inst_name",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert sim._orch is not None
+        tel_decl = next(d for d in sim._orch.settings["declarations"] if d["schema"] == "telemetry")
+        assert tel_decl["values"] == {"channel": "udp"}
+    assert peer.events == ["start", "stop"]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_receipt_preserves_large_px4_param_maps_above_64_entries(tmp_path, monkeypatch):
+    """Large PX4 parameter maps (70+ entries) survive in ``TestedConfig`` without hitting a 64-entry cutoff."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    params_a = [f"MC_PARAM_{i:03d}={i}" for i in range(70)]
+    params_b = list(params_a)
+    params_b[67] = "MC_PARAM_067=999"
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller()],
+        peers=[Px4Fake(params=params_a)],
+        run_dir=tmp_path / "r_params_a",
+    ) as sim_a:
+        assert sim_a._orch is not None
+        decl_a = next(d for d in sim_a._orch.settings["declarations"] if d["schema"] == "px4_sitl")
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller()],
+        peers=[Px4Fake(params=params_b)],
+        run_dir=tmp_path / "r_params_b",
+    ) as sim_b:
+        assert sim_b._orch is not None
+        decl_b = next(d for d in sim_b._orch.settings["declarations"] if d["schema"] == "px4_sitl")
+
+    assert len(decl_a["values"]["params"]) == 70
+    assert len(decl_b["values"]["params"]) == 70
+    assert decl_a["values"]["params"]["MC_PARAM_067"] == "67"
+    assert decl_b["values"]["params"]["MC_PARAM_067"] == "999"
+    assert decl_a != decl_b
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_px4_controller_receipt_config_and_bind_geodetic_origin_reuse(tmp_path, monkeypatch):
+    """``Px4MavlinkController`` records config in receipts and refreshes model-derived origin across ``bind()`` reuse."""
+    import types
+
+    import numpy as np
+
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "px4_rc_quad.usda"))
+
+    # 1) Distinct Python Px4MavlinkController configs produce distinct TestedConfig declarations.
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController(battery_rate=2.0, obstacle_distance=False)],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_px4_rc_a",
+    ) as sim_a:
+        assert sim_a._orch is not None
+        ctrl_a = next(d for d in sim_a._orch.settings["declarations"] if d["schema"] == "python:controller")
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController(battery_rate=5.0, obstacle_distance=True, inputs={"imu": "Imu"})],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_px4_rc_b",
+    ) as sim_b:
+        assert sim_b._orch is not None
+        ctrl_b = next(d for d in sim_b._orch.settings["declarations"] if d["schema"] == "python:controller")
+
+    assert ctrl_a != ctrl_b
+    assert ctrl_a["values"]["battery_rate"] == 2.0 and ctrl_a["values"]["obstacle_distance"] is False
+    assert ctrl_b["values"]["battery_rate"] == 5.0 and ctrl_b["values"]["obstacle_distance"] is True
+    assert ctrl_b["values"]["inputs"] == {"imu": ["Imu"]}
+
+    # 2) Reusing one Px4MavlinkController across scenes refreshes model-derived geodetic_origin but preserves explicit ones.
+    class _FakeArr:
+        def __init__(self, vals):
+            self._vals = np.asarray([vals], dtype=np.float64)
+
+        def numpy(self):
+            return self._vals
+
+    model_a = types.SimpleNamespace(
+        nexus=types.SimpleNamespace(geodetic_origin=_FakeArr((47.0, 8.5, 400.0))),
+        gravity=_FakeArr((0.0, 0.0, -9.81)),
+    )
+    model_b = types.SimpleNamespace(
+        nexus=types.SimpleNamespace(geodetic_origin=_FakeArr((35.5, -120.25, 120.0))),
+        gravity=_FakeArr((0.0, 0.0, -9.79)),
+    )
+    reusable = Px4MavlinkController()
+    reusable.bind(BuildContext(model=model_a))
+    assert reusable._geodetic_origin == (47.0, 8.5, 400.0)
+    reusable.bind(BuildContext(model=model_b))
+    assert reusable._geodetic_origin == (35.5, -120.25, 120.0)
+
+    pinned_origin = Px4MavlinkController(geodetic_origin=(10.0, 20.0, 30.0))
+    pinned_origin.bind(BuildContext(model=model_a))
+    pinned_origin.bind(BuildContext(model=model_b))
+    assert pinned_origin._geodetic_origin == (10.0, 20.0, 30.0)

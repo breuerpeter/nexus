@@ -98,6 +98,16 @@ class TestCameraSensor(Component):
         self._seed_rgb = rng.integers(32, 224, size=3, dtype=np.uint8)
         logger.info(f"TestCameraSensor: {self.path} @{self.rate:.0f}Hz -> sensors/{self.name}")
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive test camera parameters for ``TestedConfig`` receipts."""
+        return {
+            "path": self.path,
+            "width": self.width,
+            "height": self.height,
+            "rate": self.rate,
+            "seed": self.seed,
+        }
+
     def due(self, now_ns: int) -> bool:
         """Return whether a frame is due at ``now_ns`` nanoseconds and advance the sample count."""
         elapsed = 0 if self._start is None else now_ns - self._start

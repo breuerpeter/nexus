@@ -334,3 +334,28 @@ def test_generate_schema_files_resolves_postponed_type_aliases_from_file_and_mod
     assert plug_file.read_bytes() == plug_mod.read_bytes()
     assert usda_file.read_bytes() == usda_mod.read_bytes()
     assert "float3 nexus:axis = (0, 0, 1)" in usda_file.read_text(encoding="utf-8")
+
+
+def test_schema_gen_rejects_incompatible_and_lossy_typed_defaults():
+    """``Schema`` rejects mismatched or lossy defaults such as string bools or float ints before emitting files."""
+    from nexus_uav.sdk import Attr, Schema
+
+    bad_cases = [
+        ("bool", "false"),
+        ("bool", 1),
+        ("int", 1.5),
+        ("int", True),
+        ("uint", -1),
+        ("float", "1.0"),
+        ("float", True),
+        ("double", float("nan")),
+        ("string", 123),
+        ("float3", (1.0, "bad", 3.0)),
+        ("float3", (1.0, 2.0)),
+        ("int[]", (1, 2.5)),
+    ]
+    for usd_type, bad_default in bad_cases:
+        with pytest.raises(ValueError):
+
+            class _BadSchema(Schema):
+                val = Attr(bad_default, usd_type=usd_type, doc="Bad default.")

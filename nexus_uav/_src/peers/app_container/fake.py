@@ -34,7 +34,12 @@ class AppContainerFake:
     def bind_run(self, ctx: Any) -> AppContainerFake:
         """Bind a Python-constructed :class:`AppContainerFake` to the run's pin and instance."""
         self.instance = int(ctx.run_instance)
-        self.pin = self._init_pin if self._init_pin is not None else ctx.pin
+        if self._init_pin is not None:
+            self.pin = self._init_pin
+        elif self._init_image:
+            self.pin = None
+        else:
+            self.pin = ctx.pin
         self.image = self.pin.ref if self.pin is not None else self._init_image
         return self
 

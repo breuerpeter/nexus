@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from importlib import metadata as _metadata
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from nexus_uav._src.peers.pins import PeerPin
 
@@ -69,32 +69,42 @@ def is_sensitive_key(key: str) -> bool:
     )
 
 
-def sanitize_receipt_value(value: Any) -> Any:
+def sanitize_receipt_value(value: Any, *, _seen: frozenset[int] = frozenset()) -> Any:
     """Convert ``value`` to plain receipt data while recursively omitting sensitive keys at every depth."""
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, pathlib.Path):
         return str(value)
+    obj_id = id(value)
+    if obj_id in _seen:
+        raise ValueError("cyclic container in receipt value")
+    next_seen = _seen | {obj_id}
     if isinstance(value, Mapping):
-        return {str(k): sanitize_receipt_value(v) for k, v in value.items() if not is_sensitive_key(str(k))}
+        return {
+            str(k): sanitize_receipt_value(v, _seen=next_seen) for k, v in value.items() if not is_sensitive_key(str(k))
+        }
     try:
-        return [sanitize_receipt_value(v) for v in value]
+        return [sanitize_receipt_value(v, _seen=next_seen) for v in value]
     except TypeError:
         return str(value)
 
 
-def redact_sensitive_value(value: Any) -> Any:
+def redact_sensitive_value(value: Any, *, _seen: frozenset[int] = frozenset()) -> Any:
     """Return a copy of ``value`` with sensitive mapping entries replaced recursively by ``'<redacted>'``."""
+    if not isinstance(value, Mapping | list | tuple):
+        return value
+    obj_id = id(value)
+    if obj_id in _seen:
+        return "<cycle>"
+    next_seen = _seen | {obj_id}
     if isinstance(value, Mapping):
         return {
-            k: "<redacted>" if is_sensitive_key(str(k)) else redact_sensitive_value(v)
+            k: "<redacted>" if is_sensitive_key(str(k)) else redact_sensitive_value(v, _seen=next_seen)
             for k, v in sorted(value.items(), key=lambda item: str(item[0]))
         }
     if isinstance(value, tuple):
-        return tuple(redact_sensitive_value(v) for v in value)
-    if isinstance(value, list):
-        return [redact_sensitive_value(v) for v in value]
-    return value
+        return tuple(redact_sensitive_value(v, _seen=next_seen) for v in value)
+    return [redact_sensitive_value(v, _seen=next_seen) for v in value]
 
 
 def installed_packages() -> dict[str, str]:
@@ -132,6 +142,14 @@ class TestedConfig(_Base):
     vehicle_layers: list[LayerRef] = Field(default_factory=list)
     # Non-USD per-vehicle catalog metadata merged down the vehicle base chain (such as px4_airframe).
     vehicle_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("vehicle_metadata", mode="before")
+    @classmethod
+    def _sanitize_vehicle_metadata(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return sanitize_receipt_value(value)
+        return value
+
     layer: AssetRef | None = None  # single override layer when the run composes one launch override layer
     # All launch and preset override layers composed over the vehicle, strongest first (each with runtime sha256).
     layers: list[LayerRef] = Field(default_factory=list)
@@ -173,3 +191,4 @@ class ResolvedLaunch(_Base):
     preset_peer_pins: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     peer_pin_sources: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     pin_sources: list[CatalogSource] = Field(default_factory=list, exclude=True, repr=False)
+    raw_vehicle_metadata: dict[str, Any] = Field(default_factory=dict, exclude=True, repr=False)

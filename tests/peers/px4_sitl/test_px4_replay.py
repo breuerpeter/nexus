@@ -1576,3 +1576,73 @@ def test_replay_preserves_caller_peer_disable_override_against_real_preset(tmp_p
     assert "xrce_agent" in seen_settings[0]["disabled_peers"]
     assert any(cls is _FakePx4Sitl for cls in seen_peers[0])
     assert not any(issubclass(cls, XrceAgent) for cls in seen_peers[0])
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_preserves_preset_configured_px4_controller(tmp_path, monkeypatch):
+    """``replay(..., preset=...)`` keeps the preset's configured ``Px4MavlinkController`` instead of replacing it."""
+    from nexus_uav._src.peers.px4_sitl import replay as replay_mod
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_ctrl_preset"
+    proj.mkdir()
+    veh = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n    px4_airframe: astro_max\n"
+        f"scenes:\n  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  px4_custom:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          obstacle_distance: true\n"
+        "          battery_rate: 5.0\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+    )
+    monkeypatch.chdir(proj)
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    seen_ctrls: list[Px4MavlinkController] = []
+
+    class _FakePx4Sitl(Px4Fake):
+        name = "px4_sitl"
+        preset_forbidden_kwargs = Px4Sitl.preset_forbidden_kwargs
+        allowed_attrs = Px4Sitl.allowed_attrs
+
+        def __init__(self, *, airframe: str = "", params=(), pin=None, clean=None, **kw):
+            del airframe, pin, clean, kw
+            super().__init__(params=params)
+
+    monkeypatch.setattr("nexus_uav._src.peers.px4_sitl.runner.Px4Sitl", _FakePx4Sitl)
+    monkeypatch.setattr(
+        replay_mod,
+        "fly",
+        lambda run, log, tree, **kw: seen_ctrls.extend(
+            c for c in run._orch.engine.controllers if isinstance(c, Px4MavlinkController)
+        ),
+    )
+
+    replay(
+        ulog,
+        "px4_quad",
+        scene="flat",
+        px4=str(px4),
+        preset="px4_custom",
+        peers={"xrce_agent": None},
+        device="cpu",
+        run_dir=tmp_path / "replay_ctrl_run",
+    )
+
+    assert len(seen_ctrls) == 1
+    assert seen_ctrls[0].lidar_obstacle_distance is True
+    assert seen_ctrls[0].battery_rate == 5.0

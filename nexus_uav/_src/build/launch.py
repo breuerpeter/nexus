@@ -81,6 +81,13 @@ def _constructor_pin(inst: Any) -> Any:
     return getattr(inst, "pin", None)
 
 
+def _instance_has_explicit_image(inst: Any) -> bool:
+    """Return whether an explicit Python peer instance selected its own container image via ``image=``."""
+    if inst is None:
+        return False
+    return bool(getattr(inst, "_raw_image", "") or getattr(inst, "_init_image", ""))
+
+
 def _stop_all(items) -> None:
     """Stop each started peer, serial link, or instance claim independently on failed build cleanup so one timeout
     or error never skips remaining cleanups or masks the original build failure.
@@ -335,7 +342,11 @@ def _resolve_peer_input_names(
     return out
 
 
-def _resolve_component_inputs(by_prim: Mapping[str, list[Any]]) -> dict[str, dict[str, list[str]]]:
+def _resolve_component_inputs(
+    by_prim: Mapping[str, list[Any]],
+    *,
+    preset_prims: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, dict[str, list[str]]]:
     """Resolve Python-configured ``component_inputs()`` mappings against built components in ``by_prim``."""
     resolved: dict[str, dict[str, list[str]]] = {}
     for prim, comps in by_prim.items():
@@ -355,10 +366,17 @@ def _resolve_component_inputs(by_prim: Mapping[str, list[Any]]) -> dict[str, dic
                     for w_comp in w_comps
                     if w_comp is not comp and _output(w_comp, signal) is not None
                 ]
-                chosen = [
-                    _match_signal_target(owner_label, signal, str(target), writers, kind="component")
-                    for target in targets
-                ]
+                try:
+                    if not _reads(comp, str(signal)):
+                        raise ValueError(f"{owner_label} requests {signal!r} input, which it does not read")
+                    chosen = [
+                        _match_signal_target(owner_label, signal, str(target), writers, kind="component")
+                        for target in targets
+                    ]
+                except ValueError as exc:
+                    if prim in preset_prims and not isinstance(exc, CatalogValueError):
+                        raise CatalogValueError(str(exc)) from exc
+                    raise
                 if chosen:
                     comp_inputs[str(signal)] = chosen
             if comp_inputs:
@@ -389,6 +407,7 @@ def _plan_extra_replacements(
                     break
         if matched_idx is None and comp.name is not None:
             want = comp.name.lower()
+            matches: list[int] = []
             for idx, spec in enumerate(specs):
                 if idx in replaced_indices or spec.role != role:
                     continue
@@ -396,8 +415,15 @@ def _plan_extra_replacements(
                 kw_name = str(spec.kwargs.get("name", "") or "").lower()
                 cls_name = str(getattr(spec.cls, "name", "") or "").lower()
                 if want in (leaf, kw_name) or (cls_name and want == cls_name):
-                    matched_idx = idx
-                    break
+                    matches.append(idx)
+            if len(matches) > 1:
+                prims = ", ".join(specs[i].prim for i in matches)
+                raise ValueError(
+                    f"ambiguous replacement for {role!r} component name {comp.name!r}: "
+                    f"matches multiple prims ({prims}); set prim_path on {type(comp).__name__} to select one"
+                )
+            if len(matches) == 1:
+                matched_idx = matches[0]
         if matched_idx is not None:
             replaced_indices.add(matched_idx)
             replaced_prims[id(comp)] = specs[matched_idx].prim
@@ -453,15 +479,23 @@ def _apply_extra_components(
                         break
             if replaced_idx is None and comp.name is not None:
                 want = comp.name.lower()
-                for idx, existing in enumerate(target_list):
-                    existing_name = (getattr(existing, "name", None) or "").lower()
-                    if existing_name == want:
-                        replaced_idx = idx
-                        for prim, comps in by_prim.items():
-                            if existing in comps:
-                                replaced_prim = prim
-                                break
-                        break
+                name_matches = [
+                    idx
+                    for idx, existing in enumerate(target_list)
+                    if (getattr(existing, "name", None) or "").lower() == want
+                ]
+                if len(name_matches) > 1:
+                    raise ValueError(
+                        f"ambiguous replacement for {role!r} component name {comp.name!r}: "
+                        f"matches {len(name_matches)} components; set prim_path on {type(comp).__name__} to select one"
+                    )
+                if len(name_matches) == 1:
+                    replaced_idx = name_matches[0]
+                    existing = target_list[replaced_idx]
+                    for prim, comps in by_prim.items():
+                        if existing in comps:
+                            replaced_prim = prim
+                            break
 
         effective_prim = (
             planned_prim
@@ -667,9 +701,8 @@ def build_from_launch(
         configured_peers = [spec for spec in configured_peers if spec.name not in explicit_peer_names]
         configured_peers.extend(explicit_peer_specs)
 
-        configured_peers, metadata_peer_keys = _apply_vehicle_metadata(
-            configured_peers, resolved.tested_config.vehicle_metadata
-        )
+        raw_vehicle_metadata = resolved.raw_vehicle_metadata or resolved.tested_config.vehicle_metadata
+        configured_peers, metadata_peer_keys = _apply_vehicle_metadata(configured_peers, raw_vehicle_metadata)
         catalog_peer_keys = preset_peer_keys | metadata_peer_keys
 
         required_peers = _required(
@@ -748,26 +781,28 @@ def build_from_launch(
         all_classes: list[type] = []
         seen_classes: set[type] = set()
         instance_by_name: dict[str, Any] = {}
+        classes_by_name: dict[str, list[type]] = {}
         for spec in standalone_peers:
             if spec.cls not in seen_classes:
                 seen_classes.add(spec.cls)
                 all_classes.append(spec.cls)
+            if spec.cls not in classes_by_name.setdefault(spec.name, []):
+                classes_by_name[spec.name].append(spec.cls)
             if spec.instance is not None:
                 instance_by_name.setdefault(spec.name, spec.instance)
         for req_name, req_cls in required_peers.items():
             if req_name in required_declared:
                 eff = required_declared[req_name]
-                eff_cls = eff.cls
+                peer_key, eff_cls = eff.name, eff.cls
                 if eff.instance is not None:
                     instance_by_name.setdefault(eff.name, eff.instance)
             else:
-                eff_cls = req_cls
+                peer_key, eff_cls = getattr(req_cls, "name", None) or req_name, req_cls
             if eff_cls not in seen_classes:
                 seen_classes.add(eff_cls)
                 all_classes.append(eff_cls)
-        classes_by_name: dict[str, list[type]] = {}
-        for cls in all_classes:
-            classes_by_name.setdefault(cls.name, []).append(cls)
+            if eff_cls not in classes_by_name.setdefault(peer_key, []):
+                classes_by_name[peer_key].append(eff_cls)
         normalized_preset_pins = _check_catalog_pins(
             pin_layers,
             extra_known=(
@@ -780,7 +815,7 @@ def build_from_launch(
             preset_origin_name=resolved.preset_origin_name,
         )
         peer_pins: dict[str, PeerPin | None] = {}
-        peer_pins_by_cls: dict[type, PeerPin | None] = {}
+        peer_pins_by_key: dict[tuple[str, type], PeerPin | None] = {}
         for name, impls in classes_by_name.items():
             inst = instance_by_name.get(name)
             inst_pin = _constructor_pin(inst)
@@ -797,9 +832,14 @@ def build_from_launch(
                         and not checked_inst.from_project
                     ):
                         checked_inst = checked_inst.with_project_origin(True)
-                    peer_pins_by_cls[cls] = checked_inst
+                    peer_pins_by_key[(name, cls)] = checked_inst
                     checked_inst_list.append(checked_inst)
                 peer_pins[name] = _merge_checked_pins(name, checked_inst_list)
+                continue
+            if inst is not None and _instance_has_explicit_image(inst):
+                peer_pins[name] = None
+                for cls in impls:
+                    peer_pins_by_key[(name, cls)] = None
                 continue
             preset_pin = None
             if name in normalized_preset_pins and resolved.preset_origin_kind is not None:
@@ -829,7 +869,7 @@ def build_from_launch(
             if pin is None:
                 peer_pins[name] = None
                 for cls in impls:
-                    peer_pins_by_cls[cls] = None
+                    peer_pins_by_key[(name, cls)] = None
             else:
                 checked_list: list[PeerPin] = []
                 for cls in impls:
@@ -845,7 +885,7 @@ def build_from_launch(
                         raise
                     if pin.from_project and hasattr(checked, "with_project_origin") and not checked.from_project:
                         checked = checked.with_project_origin(True)
-                    peer_pins_by_cls[cls] = checked
+                    peer_pins_by_key[(name, cls)] = checked
                     checked_list.append(checked)
                 peer_pins[name] = _merge_checked_pins(name, checked_list)
         try:
@@ -871,9 +911,7 @@ def build_from_launch(
                 continue
             if req_cls not in seen_pure_cls:
                 raw_spec = PeerSpec(f"required:{req_name}", req_cls.name, req_cls, {})
-                (enriched_spec,), req_meta_keys = _apply_vehicle_metadata(
-                    [raw_spec], resolved.tested_config.vehicle_metadata
-                )
+                (enriched_spec,), req_meta_keys = _apply_vehicle_metadata([raw_spec], raw_vehicle_metadata)
                 catalog_peer_keys |= req_meta_keys
                 seen_pure_cls[req_cls] = enriched_spec
                 pure_required_specs.append((req_name, enriched_spec))
@@ -886,7 +924,7 @@ def build_from_launch(
                     inst_backend = getattr(spec.instance, "_raw_backend", None)
                     if inst_backend is not None:
                         trust_attrs["backend"] = inst_backend
-                check_trust(peer_pins_by_cls.get(spec.cls), trust_attrs)
+                check_trust(peer_pins_by_key.get((spec.name, spec.cls)), trust_attrs)
         # Build instance-availability probes before creating run folders so invalid authored ports fail first.
         probes = [
             _instance_probe(spec, from_catalog=spec.prim in catalog_peer_keys)
@@ -928,7 +966,7 @@ def build_from_launch(
             scene_start=resolved.tested_config.scene_start,
             device=effective_device,
             dt=float(effective_runtime.dt),
-            vehicle_metadata=resolved.tested_config.vehicle_metadata,
+            vehicle_metadata=raw_vehicle_metadata,
             peers=active_peer_names_tuple,
             rotors=stage_rotors,
         )
@@ -1013,7 +1051,8 @@ def build_from_launch(
                 ):
                     raise CatalogValueError(str(exc)) from exc
                 raise
-            comp_connections = _resolve_component_inputs(by_prim)
+            preset_comp_prims = {prim for prim, _ in preset_controller_keys}
+            comp_connections = _resolve_component_inputs(by_prim, preset_prims=preset_comp_prims)
             try:
                 peer_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
             except ValueError as exc:
@@ -1051,7 +1090,7 @@ def build_from_launch(
                     inputs=peer_connections.get(spec.prim, {}),
                     input_names=peer_input_names.get(spec.prim, {}),
                     serial=serial_ends.get(spec.prim, {}),
-                    pin=peer_pins_by_cls[spec.cls],
+                    pin=peer_pins_by_key[(spec.name, spec.cls)],
                     preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
                 )
                 peers_by_key[spec.prim] = _make_or_bind_peer(
@@ -1072,7 +1111,7 @@ def build_from_launch(
                             inputs=peer_connections.get(spec.prim, {}),
                             input_names=peer_input_names.get(spec.prim, {}),
                             serial=serial_ends.get(spec.prim, {}),
-                            pin=peer_pins_by_cls[spec.cls],
+                            pin=peer_pins_by_key[(spec.name, spec.cls)],
                             preset_kwargs=preset_kwarg_keys.get(spec.prim, frozenset()),
                         )
                         peers_by_key[spec.prim] = _make_or_bind_peer(
@@ -1083,7 +1122,7 @@ def build_from_launch(
                     if cls not in pure_required_by_cls:
                         req_spec = seen_pure_cls[cls]
                         req_ctx = role_ctx.for_prim(
-                            None, instance_name=req_spec.name, pin=peer_pins_by_cls[req_spec.cls]
+                            None, instance_name=req_spec.name, pin=peer_pins_by_key[(req_spec.name, req_spec.cls)]
                         )
                         peer = _make_or_bind_peer(req_spec, req_ctx, from_catalog=req_spec.prim in catalog_peer_keys)
                         pure_required_by_cls[cls] = peer
@@ -1299,7 +1338,7 @@ def _run_required(
         preset_origin_kind = resolved_launch.preset_origin_kind
         preset_origin_name = resolved_launch.preset_origin_name
         pin_sources_override = resolved_launch.peer_pin_sources
-        vehicle_metadata = resolved_launch.tested_config.vehicle_metadata
+        vehicle_metadata = resolved_launch.raw_vehicle_metadata or resolved_launch.tested_config.vehicle_metadata
         clean = resolved_launch.tested_config.runtime.clean
     else:
         pin_layers = catalog_sources()
@@ -2156,15 +2195,16 @@ def _check_direct_peer_key(
 def _check_clocks(classes: list[type], rtf: float) -> None:
     """Fail a run that can't keep a peer's time, before any peer starts."""
     for cls in classes:
+        peer_label = getattr(cls, "name", None) or cls.__name__
         clock = getattr(cls, "clock", None)
         if clock not in CLOCKS:
             stated = "no clock" if clock is None else f"the clock {clock!r}"
             raise RunError(
-                f"the {cls.name} peer states {stated}; a peer class states how it keeps time in `clock`, one of {CLOCKS}"
+                f"the {peer_label} peer states {stated}; a peer class states how it keeps time in `clock`, one of {CLOCKS}"
             )
         if clock == "free" and rtf != 1:
             raise RunError(
-                f"the {cls.name} peer runs free on its own clock, and this run paces at a real-time factor of "
+                f"the {peer_label} peer runs free on its own clock, and this run paces at a real-time factor of "
                 f"{rtf:g}; pass --rtf 1 to fly it"
             )
 
@@ -2421,18 +2461,18 @@ def _declaration(spec: ComponentSpec | PeerSpec) -> dict:
     }
 
 
-def _is_plain_receipt_value(value: Any, *, depth: int = 0) -> bool:
-    """Return whether ``value`` is plain JSON-serializable config data safe for receipts."""
+def _is_plain_receipt_value(value: Any, *, _seen: frozenset[int] = frozenset()) -> bool:
+    """Return whether ``value`` is acyclic plain JSON-serializable config data safe for receipts."""
     if value is None or isinstance(value, bool | int | float | str | pathlib.Path):
         return True
-    if depth >= 3:
+    obj_id = id(value)
+    if obj_id in _seen or len(_seen) >= 32:
         return False
+    next_seen = _seen | {obj_id}
     if isinstance(value, Mapping):
-        return len(value) <= 64 and all(
-            isinstance(k, str | int) and _is_plain_receipt_value(v, depth=depth + 1) for k, v in value.items()
-        )
+        return all(isinstance(k, str | int) and _is_plain_receipt_value(v, _seen=next_seen) for k, v in value.items())
     if isinstance(value, list | tuple | set | frozenset):
-        return len(value) <= 64 and all(_is_plain_receipt_value(v, depth=depth + 1) for v in value)
+        return all(_is_plain_receipt_value(v, _seen=next_seen) for v in value)
     return False
 
 

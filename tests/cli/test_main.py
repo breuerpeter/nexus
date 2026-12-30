@@ -1104,3 +1104,64 @@ def test_cli_unknown_no_peer_exits_cleanly_without_traceback(tmp_path, monkeypat
     assert msg.startswith("nexus: "), msg
     assert "px4_sitl_typo" in msg
     assert exc.value.__cause__ is None
+
+
+def test_cli_preset_component_missing_input_target_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """A preset controller referencing a missing sensor in ``kwargs.inputs`` exits cleanly with no traceback."""
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import NexusPlugin
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_bad_input"
+    proj.mkdir()
+    veh = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  bad_inputs:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          inputs:\n"
+        "            imu: MissingImu\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+    )
+    monkeypatch.chdir(proj)
+
+    class _FakePx4EP:
+        name = "fake_px4"
+        value = "fake_px4.plugin:PLUGIN"
+        module = "fake_px4.plugin"
+
+        class dist:
+            name = "fake-px4"
+
+        def load(self):
+            return NexusPlugin(name="fake_px4", peers={"px4_sitl": Px4Fake})
+
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_FakePx4EP()])
+    try:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "run",
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "bad_inputs",
+                    "--device",
+                    "cpu",
+                ]
+            )
+    finally:
+        plugins_mod.clear_plugin_cache()
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "MissingImu" in msg
+    assert exc.value.__cause__ is None

@@ -42,6 +42,82 @@ _PY_TYPE_TO_USD: dict[Any, str] = {
     str: "string",
     pathlib.Path: "asset",
 }
+_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "int": (-(2**31), 2**31 - 1),
+    "int64": (-(2**63), 2**63 - 1),
+    "uint": (0, 2**32 - 1),
+    "uint64": (0, 2**64 - 1),
+}
+_VECTOR_TYPES: dict[str, tuple[str, int]] = {
+    "float2": ("float", 2),
+    "float3": ("float", 3),
+    "float4": ("float", 4),
+    "double2": ("double", 2),
+    "double3": ("double", 3),
+    "double4": ("double", 4),
+    "half2": ("half", 2),
+    "half3": ("half", 3),
+    "half4": ("half", 4),
+    "int2": ("int", 2),
+    "int3": ("int", 3),
+    "int4": ("int", 4),
+    "quatf": ("float", 4),
+    "quatd": ("double", 4),
+    "quath": ("half", 4),
+}
+
+
+def _validate_default_value(usd_type: str, value: Any, *, owner: str = "") -> None:
+    """Validate that *value* strictly matches *usd_type* without silent or lossy coercion."""
+    prefix = f"{owner}: " if owner else ""
+    if usd_type == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{prefix}default for {usd_type!r} must be a bool, got {type(value).__name__} ({value!r})")
+        return
+    if usd_type in _INT_BOUNDS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"{prefix}default for {usd_type!r} must be an int (not bool or float), got {type(value).__name__} ({value!r})"
+            )
+        lo, hi = _INT_BOUNDS[usd_type]
+        if not (lo <= value <= hi):
+            raise ValueError(f"{prefix}default for {usd_type!r} out of range [{lo}, {hi}]: {value!r}")
+        return
+    if usd_type in ("float", "double", "half"):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"{prefix}default for {usd_type!r} must be a finite int or float, got {type(value).__name__} ({value!r})"
+            )
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{prefix}default for {usd_type!r} must be finite, got {value!r}")
+        return
+    if usd_type in ("string", "token"):
+        if not isinstance(value, str):
+            raise ValueError(f"{prefix}default for {usd_type!r} must be a str, got {type(value).__name__} ({value!r})")
+        return
+    if usd_type == "asset":
+        if not isinstance(value, (str, pathlib.Path)):
+            raise ValueError(
+                f"{prefix}default for {usd_type!r} must be a str or Path, got {type(value).__name__} ({value!r})"
+            )
+        return
+    if usd_type.endswith("[]"):
+        if not isinstance(value, (tuple, list)):
+            raise ValueError(
+                f"{prefix}default for {usd_type!r} must be a list or tuple, got {type(value).__name__} ({value!r})"
+            )
+        elem_type = usd_type[:-2]
+        for idx, item in enumerate(value):
+            _validate_default_value(elem_type, item, owner=f"{owner}[{idx}]" if owner else f"[{idx}]")
+        return
+    if usd_type in _VECTOR_TYPES:
+        elem_type, arity = _VECTOR_TYPES[usd_type]
+        if not isinstance(value, (tuple, list)) or len(value) != arity:
+            raise ValueError(f"{prefix}default for {usd_type!r} must be a {arity}-element tuple or list, got {value!r}")
+        for idx, item in enumerate(value):
+            _validate_default_value(elem_type, item, owner=f"{owner}[{idx}]" if owner else f"[{idx}]")
+        return
+    raise ValueError(f"{prefix}unsupported OpenUSD default value type {usd_type!r}: {value!r}")
 
 
 def _snake_to_camel(name: str) -> str:
@@ -208,6 +284,8 @@ class Schema:
                     raise ValueError(
                         f"{cls.__name__}.{field_name}: specify usd_type or a supported Python type annotation"
                     )
+                if value.default is not NO_DEFAULT:
+                    _validate_default_value(usd_type, value.default, owner=f"{cls.__name__}.{field_name}")
                 props.append(
                     AttrSpec(
                         name=prop_name,
@@ -295,23 +373,24 @@ def _json_default(value: Any) -> Any:
 
 
 def _format_usda_value(usd_type: str, value: Any) -> str:
+    _validate_default_value(usd_type, value)
     if usd_type == "bool":
         return "true" if value else "false"
-    if usd_type in ("int", "uint", "int64", "uint64"):
-        return str(int(value))
+    if usd_type in _INT_BOUNDS:
+        return str(value)
     if usd_type in ("float", "double", "half"):
         return _format_number(float(value))
     if usd_type in ("string", "token"):
-        return json.dumps(str(value))
+        return json.dumps(value)
     if usd_type == "asset":
         return f"@{value}@"
     if usd_type.endswith("[]"):
         elem_type = usd_type[:-2]
         items = [_format_usda_value(elem_type, item) for item in value]
         return f"[{', '.join(items)}]"
-    if usd_type in ("float2", "float3", "float4", "double2", "double3", "double4", "int2", "int3", "int4"):
-        is_int = usd_type.startswith("int")
-        items = [str(int(v)) if is_int else _format_number(float(v)) for v in value]
+    if usd_type in _VECTOR_TYPES:
+        elem_type, _ = _VECTOR_TYPES[usd_type]
+        items = [str(v) if elem_type == "int" else _format_number(float(v)) for v in value]
         return f"({', '.join(items)})"
     raise ValueError(f"unsupported OpenUSD default value formatting for type {usd_type!r}: {value!r}")
 
@@ -593,30 +672,58 @@ def validate_schema_dir(
         expected_types = json.loads(sys.argv[4])
         expected_defaults = json.loads(sys.argv[5])
 
+        _VEC = {
+            "float2": ("float", 2), "float3": ("float", 3), "float4": ("float", 4),
+            "double2": ("double", 2), "double3": ("double", 3), "double4": ("double", 4),
+            "half2": ("half", 2), "half3": ("half", 3), "half4": ("half", 4),
+            "int2": ("int", 2), "int3": ("int", 3), "int4": ("int", 4),
+            "quatf": ("float", 4), "quatd": ("double", 4), "quath": ("half", 4),
+        }
+
         def _matches_value(usd_type, got, exp):
             if usd_type == "bool":
-                return isinstance(got, bool) and got is bool(exp)
+                return isinstance(got, bool) and isinstance(exp, bool) and got is exp
             if usd_type in ("int", "uint", "int64", "uint64"):
-                return int(got) == int(exp)
+                return (
+                    isinstance(got, int) and not isinstance(got, bool)
+                    and isinstance(exp, int) and not isinstance(exp, bool)
+                    and got == exp
+                )
             if usd_type == "double":
-                return math.isclose(float(got), float(exp), rel_tol=1e-12, abs_tol=1e-15)
+                return (
+                    isinstance(exp, (int, float)) and not isinstance(exp, bool)
+                    and math.isclose(float(got), float(exp), rel_tol=1e-12, abs_tol=1e-15)
+                )
             if usd_type == "float":
+                if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+                    return False
                 exp32 = struct.unpack("<f", struct.pack("<f", float(exp)))[0]
                 return math.isclose(float(got), exp32, rel_tol=1e-6, abs_tol=1e-7)
             if usd_type == "half":
-                return math.isclose(float(got), float(exp), rel_tol=1e-3, abs_tol=1e-4)
+                return (
+                    isinstance(exp, (int, float)) and not isinstance(exp, bool)
+                    and math.isclose(float(got), float(exp), rel_tol=1e-3, abs_tol=1e-4)
+                )
             if usd_type in ("string", "token"):
-                return str(got) == str(exp)
+                return isinstance(got, str) and isinstance(exp, str) and got == exp
             if usd_type == "asset":
-                return getattr(got, "path", str(got)) == str(exp)
+                return isinstance(exp, str) and getattr(got, "path", str(got)) == exp
             if usd_type.endswith("[]"):
                 elem_type = usd_type[:-2]
                 got_list = list(got)
-                return len(got_list) == len(exp) and all(_matches_value(elem_type, g, e) for g, e in zip(got_list, exp))
-            if usd_type in ("float2", "float3", "float4", "double2", "double3", "double4", "int2", "int3", "int4"):
-                elem_type = "int" if usd_type.startswith("int") else ("double" if usd_type.startswith("double") else "float")
-                got_list = list(got)
-                return len(got_list) == len(exp) and all(_matches_value(elem_type, g, e) for g, e in zip(got_list, exp))
+                return isinstance(exp, list) and len(got_list) == len(exp) and all(
+                    _matches_value(elem_type, g, e) for g, e in zip(got_list, exp)
+                )
+            if usd_type in _VEC:
+                elem_type, arity = _VEC[usd_type]
+                if usd_type.startswith("quat"):
+                    got_list = [got.GetReal(), *list(got.GetImaginary())]
+                else:
+                    got_list = list(got)
+                return (
+                    isinstance(exp, list) and len(got_list) == arity and len(exp) == arity
+                    and all(_matches_value(elem_type, g, e) for g, e in zip(got_list, exp))
+                )
             return got == exp
 
         layer = Sdf.Layer.FindOrOpen(str(root / "generatedSchema.usda"))

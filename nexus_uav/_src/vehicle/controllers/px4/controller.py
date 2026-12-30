@@ -31,7 +31,7 @@ import socket
 import struct
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
@@ -307,15 +307,44 @@ class Px4MavlinkController(Component):
                 self.battery_port = PAYLOAD_PORT + self.instance
             if not self._explicit_obstacle_port:
                 self.obstacle_port = PAYLOAD_PORT + self.instance
-        if self._geodetic_origin is None and ctx.model is not None:
-            origin_arr = getattr(getattr(ctx.model, "nexus", None), "geodetic_origin", None)
-            if origin_arr is not None:
-                self._geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0])
-        if not self._explicit_gravity and ctx.model is not None:
-            gravity_arr = getattr(ctx.model, "gravity", None)
-            if gravity_arr is not None:
-                self._gravity = np.asarray(tuple(float(x) for x in gravity_arr.numpy()[0]), dtype=np.float64)
+        if not self._explicit_geodetic_origin:
+            origin_arr = (
+                getattr(getattr(ctx.model, "nexus", None), "geodetic_origin", None) if ctx.model is not None else None
+            )
+            self._geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0]) if origin_arr is not None else None
+        if not self._explicit_gravity:
+            gravity_arr = getattr(ctx.model, "gravity", None) if ctx.model is not None else None
+            self._gravity = np.asarray(
+                tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81),
+                dtype=np.float64,
+            )
         self._has_px4_peer = "px4_sitl" in getattr(ctx, "peers", ())
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive controller configuration for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "ip": self.ip,
+            "sysid": self.sysid,
+            "compid": self.compid,
+            "battery_rate": self.battery_rate,
+            "obstacle_distance": self.lidar_obstacle_distance,
+            "esc_connection_type": self.esc_connection_type,
+        }
+        if self._inputs:
+            out["inputs"] = {sig: list(targets) for sig, targets in sorted(self._inputs.items())}
+        if self._explicit_geodetic_origin and self._geodetic_origin is not None:
+            out["geodetic_origin"] = list(self._geodetic_origin)
+        if self._explicit_gravity:
+            out["gravity"] = [float(x) for x in self._gravity]
+        if self.battery_host is not None:
+            out["battery_host"] = self.battery_host
+        if self._explicit_battery_port:
+            out["battery_port"] = self.battery_port
+        if self.obstacle_host is not None:
+            out["obstacle_host"] = self.obstacle_host
+        if self._explicit_obstacle_port:
+            out["obstacle_port"] = self.obstacle_port
+        return out
 
     def __init__(
         self,
@@ -367,6 +396,7 @@ class Px4MavlinkController(Component):
         resolved_instance = 0 if instance is None else int(instance)
         self._explicit_battery_port = battery_port is not None
         self._explicit_obstacle_port = obstacle_port is not None
+        self._explicit_geodetic_origin = geodetic_origin is not None
         self._explicit_gravity = gravity is not None
         self._has_px4_peer = False
         self.instance = resolved_instance
