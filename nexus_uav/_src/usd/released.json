@@ -1,37 +1,4 @@
 {
-  "NexusActuatorRoleAPI": {},
-  "NexusAppContainerAPI": {
-    "nexus:command": {
-      "fallback": "[]",
-      "type": "string[]",
-      "units": "none"
-    },
-    "nexus:env": {
-      "fallback": "[]",
-      "type": "string[]",
-      "units": "none"
-    },
-    "nexus:image": {
-      "fallback": "",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:mountRunDir": {
-      "fallback": "True",
-      "type": "bool",
-      "units": "none"
-    },
-    "nexus:network": {
-      "fallback": "host",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:platform": {
-      "fallback": "",
-      "type": "string",
-      "units": "none"
-    }
-  },
   "NexusBaroAPI": {
     "nexus:noise": {
       "fallback": "0.02",
@@ -93,25 +60,6 @@
       "units": "pixels"
     }
   },
-  "NexusCommandRoleAPI": {},
-  "NexusCompanionAPI": {
-    "nexus:inputs:camera": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:overlayClock": {
-      "fallback": "False",
-      "type": "bool",
-      "units": "none"
-    },
-    "nexus:serial:autopilot": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    }
-  },
-  "NexusControllerRoleAPI": {},
   "NexusDragAPI": {
     "nexus:dragArea": {
       "fallback": "(0, 0, 0)",
@@ -176,8 +124,6 @@
       "units": "none"
     }
   },
-  "NexusEstimatorRoleAPI": {},
-  "NexusForceRoleAPI": {},
   "NexusGimbalControllerAPI": {
     "nexus:attitudeGain": {
       "fallback": "0",
@@ -222,7 +168,6 @@
       "units": "hertz"
     }
   },
-  "NexusGuidanceRoleAPI": {},
   "NexusImuAPI": {
     "nexus:accNoise": {
       "fallback": "0.02",
@@ -246,6 +191,16 @@
     }
   },
   "NexusLidarAPI": {
+    "nexus:prodLine": {
+      "fallback": "",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:prodSn": {
+      "fallback": "",
+      "type": "string",
+      "units": "none"
+    },
     "nexus:rate": {
       "fallback": "10",
       "type": "float",
@@ -291,53 +246,6 @@
       "units": "\u03a9"
     }
   },
-  "NexusOusterUdpAPI": {
-    "nexus:httpPort": {
-      "fallback": "7580",
-      "type": "int",
-      "units": "none"
-    },
-    "nexus:imuPort": {
-      "fallback": "7503",
-      "type": "int",
-      "units": "none"
-    },
-    "nexus:inputs:imu": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:lidar": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:lidarPort": {
-      "fallback": "7502",
-      "type": "int",
-      "units": "none"
-    },
-    "nexus:prodLine": {
-      "fallback": "OS-1-64",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:prodSn": {
-      "fallback": "992200000001",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:tcpPort": {
-      "fallback": "7501",
-      "type": "int",
-      "units": "none"
-    },
-    "nexus:udpDest": {
-      "fallback": "127.0.0.1",
-      "type": "string",
-      "units": "none"
-    }
-  },
   "NexusPropellerAPI": {
     "nexus:aeroH": {
       "fallback": "0",
@@ -370,92 +278,6 @@
       "units": "kilograms per radian"
     }
   },
-  "NexusPx4API": {
-    "nexus:airframe": {
-      "fallback": "",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:inputs:baro": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:gps": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:imu": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:mag": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    }
-  },
-  "NexusPx4API_1": {
-    "nexus:inputs:baro": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:bus_voltage": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:discharged_mah": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:gps": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:imu": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:mag": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:pack_current": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    },
-    "nexus:inputs:state_of_charge": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
-    }
-  },
-  "NexusPx4SitlAPI": {
-    "nexus:airframe": {
-      "fallback": "",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:params": {
-      "fallback": "[]",
-      "type": "string[]",
-      "units": "none"
-    },
-    "nexus:serialSlots": {
-      "fallback": "[]",
-      "type": "string[]",
-      "units": "none"
-    }
-  },
   "NexusSceneAPI": {
     "nexus:geodeticOrigin": {
       "fallback": null,
@@ -476,24 +298,6 @@
       "fallback": "25",
       "type": "float",
       "units": "degrees Celsius"
-    }
-  },
-  "NexusSensorRoleAPI": {},
-  "NexusSerialBridgeAPI": {
-    "nexus:port": {
-      "fallback": "5890",
-      "type": "int",
-      "units": "none"
-    },
-    "nexus:portName": {
-      "fallback": "controller",
-      "type": "string",
-      "units": "none"
-    },
-    "nexus:serial:link": {
-      "fallback": null,
-      "type": "relationship",
-      "units": ""
     }
   },
   "NexusThermalCameraAPI": {
@@ -533,13 +337,6 @@
       "fallback": "0",
       "type": "float",
       "units": "N\u00b7m/A"
-    }
-  },
-  "NexusXrceAgentAPI": {
-    "nexus:transport": {
-      "fallback": "udp4",
-      "type": "string",
-      "units": "none"
     }
   }
 }

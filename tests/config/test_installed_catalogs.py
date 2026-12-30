@@ -1,6 +1,6 @@
-"""A package installed beside the framework adds a catalog layer: the `nexus.catalog.yaml` in the folder of
-the package a `nexus.catalog` entry point names. The layers go: the bundled catalog, then the installed
-packages, then the project's.
+"""A plugin installed beside the framework adds a catalog source: the file named by
+`NexusPlugin.catalog` from a `nexus.plugins` entry point. Precedence is uniform: bundled, then
+installed plugins, then the project catalog.
 """
 
 import importlib.resources
@@ -13,7 +13,7 @@ import pytest
 from nexus_uav import LaunchConfig
 from nexus_uav._src.config import CatalogError, NoMatchError, load_catalog, resolve
 
-BUNDLED_ASTRO_SHA = "bee2591ccbf52c8395802b1cbbe7f8d97db2865f8ac6a9a7e0f75cffaa3b0540"
+BUNDLED_ASTRO_SHA = "5b02095101c68559147d72ce1d5301c0d480bdf1fbc00193d6bd6003092fe5e8"
 PACKAGE_SHA = "1111111111111111111111111111111111111111111111111111111111111111"
 PROJECT_SHA = "2222222222222222222222222222222222222222222222222222222222222222"
 
@@ -50,7 +50,7 @@ def test_a_vehicle_an_installed_package_names_flies_with_no_catalog_path_from_an
     """A vehicle an installed package's catalog names flies with no catalog path, from a directory with no
     project catalog.
 
-    Given a package installed with a `nexus.catalog` entry point whose `nexus.catalog.yaml` names vehicle
+    Given a plugin installed with a `nexus.plugins` entry point whose `nexus.catalog.yaml` names vehicle
     `pkg_quad`, when a run in an empty directory names `pkg_quad`, then it resolves to the package's
     Universal Scene Description (USD) file.
     """
@@ -174,13 +174,13 @@ def test_a_packages_compact_entry_completes_against_the_packages_own_base(tmp_pa
 def test_an_entry_point_whose_package_holds_no_catalog_fails_the_load_naming_both(
     tmp_path, monkeypatch, install_package
 ):
-    """A `nexus.catalog` entry point whose package holds no `nexus.catalog.yaml` fails the load, and the
-    message names the entry point and the package.
+    """A `nexus.plugins` entry point whose plugin declares a missing catalog file fails the load, and
+    the message names the entry point and the package.
 
-    Given an entry point naming a package folder with pin files and no catalog file, when the catalog
-    loads, then it fails with that message.
+    Given a plugin naming a missing `nexus.catalog.yaml`, when the catalog loads, then it fails with
+    that message.
     """
-    install_package("acme_pins", {"nexus.px4_sitl.ref": "example/px4@" + "a" * 40 + "\n"}, entry="drones")
+    install_package("acme_pins", {}, entry="drones")
     _empty_folder(tmp_path, monkeypatch)
 
     with pytest.raises(CatalogError) as caught:
@@ -213,6 +213,6 @@ def test_the_receipt_names_each_catalog_layer_the_run_loaded_in_order(tmp_path, 
 
     assert receipt.get("catalogs") == [
         {"kind": "bundled", "name": "bundled", "path": str(bundled)},
-        {"kind": "package", "name": "acme-drones", "path": str(package / "nexus.catalog.yaml")},
+        {"kind": "plugin", "name": "acme-drones", "path": str(package / "nexus.catalog.yaml")},
         {"kind": "project", "name": "project", "path": str(project / "nexus.catalog.yaml")},
     ]

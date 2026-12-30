@@ -20,13 +20,19 @@ TICKS = 5
 
 
 class _Named(sv.Controller):
-    """The stand-in controller on the scope `Controller`, so its rows land under `vehicle/controllers/controller`."""
+    """The stand-in controller named ``controller``, so its rows land under ``vehicle/controllers/controller``."""
+
+    name = "controller"
 
 
-def _build(tmp_path):
+def _sim(tmp_path) -> nx.Sim:
     """A run of the fixture with an IMU on its base body, flown by the named stand-in controller."""
-    registry = sv.components(NexusPx4API_1=_Named)
-    return sv.build(sv.vehicle(tmp_path, sv.prim("Imu", "NexusImuAPI")), components=registry)
+    return nx.Sim(
+        sv.vehicle(tmp_path, sv.prim("Imu", "NexusImuAPI")),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_Named()],
+    )
 
 
 def test_a_script_reads_any_history_by_indexing_the_run_with_its_path(tmp_path):
@@ -38,7 +44,7 @@ def test_a_script_reads_any_history_by_indexing_the_run_with_its_path(tmp_path):
     body's, each read by its newest row and by all its rows: the IMU's newest row is the last tick's, and the controls and
     the body each hold the start's row and one row per tick.
     """
-    with nx.Sim._from_loop(_build(tmp_path)) as sim:
+    with _sim(tmp_path) as sim:
         for _ in range(TICKS):
             sim.step()
         imu, controls, body = (
@@ -61,7 +67,7 @@ def test_sim_gives_no_role_and_no_fixed_part_an_accessor_of_its_own(tmp_path):
     Given a run on the fixture vehicle, when a script looks for `sensors`, `physics` and `guidance` on `Sim`,
     then none is an attribute of it, so a read of any raises `AttributeError`.
     """
-    with nx.Sim._from_loop(_build(tmp_path)) as sim:
+    with _sim(tmp_path) as sim:
         present = [name for name in ("sensors", "physics", "guidance") if hasattr(type(sim), name)]
 
     assert present == []

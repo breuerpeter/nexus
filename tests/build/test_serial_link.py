@@ -19,7 +19,6 @@ from typing import ClassVar
 
 import nexus_uav._src.build.launch as L
 from nexus_uav._src.config import LaunchConfig
-from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
@@ -45,16 +44,17 @@ def _open_tty(path) -> bool:
         os.close(fd)
 
 
-def _companion() -> type:
-    """A stand-in class of a project's companion peer, whose prim wires its serial line `autopilot` to the PX4 SITL
-    peer.
-
-    The class keeps, in `ttys`, whether the path the build handed it for that line was an open terminal when its
-    `start` ran. Each call makes a class of its own, for one run.
-    """
+def _companion(*, autopilot: str | None = "px4_sitl", label: str = "Companion") -> type:
+    """A stand-in class of a project's companion peer wiring its serial line ``autopilot`` to ``autopilot``."""
 
     class Companion(sv.radio()):
         ttys: ClassVar[list] = []
+
+        def __init__(self, **run) -> None:
+            super().__init__(label=label, autopilot=autopilot, **run)
+
+        def peer_serial_links(self) -> dict[str, str]:
+            return {"autopilot": self._autopilot} if self._autopilot else {}
 
         def start(self) -> None:
             type(self).ttys.append(_open_tty(self.path()))
@@ -67,19 +67,16 @@ def _companion() -> type:
 
 
 def _fake() -> type:
-    """A fake PX4 peer class that keeps the serial paths the build handed each fake, by the name of the prim that
-    wires each, in `handed`, and in `ttys` whether the path from `Companion` was an open terminal when its `start`
-    ran. Each call makes a class of its own, for one run.
-    """
+    """A fake PX4 peer class keeping serial paths handed via ``bind_run(ctx)`` and checking tty readiness on start."""
 
     class Fake(Px4Fake):
         handed: ClassVar[list] = []
         ttys: ClassVar[list] = []
 
-        def __init__(self, **run) -> None:
-            super().__init__(**run)
-            self.serial = dict(run.get("serial") or {})
-            type(self).handed.append(self.serial)
+        def bind_run(self, ctx):
+            out = super().bind_run(ctx)
+            type(self).handed.append(dict(ctx.serial))
+            return out
 
         def start(self) -> None:
             type(self).ttys.append(_open_tty(self.serial.get("Companion")))
@@ -88,13 +85,16 @@ def _fake() -> type:
     return Fake
 
 
-def _built(path: str, registry: Registry, during=lambda loop: None) -> dict:
-    """Build the vehicle at `path` in the fixture scene with `registry`, call `during` on the built run, and close
-    it. Returns what `during` returned, or the error the build raised.
-    """
+def _built(path: str, *, peers=(), during=lambda loop: None) -> dict:
+    """Build the Pure Plant vehicle at `path` with explicit ``peers``, call `during` on the built run, and close it."""
     launch = LaunchConfig.from_dict({"vehicle": path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
     try:
-        loop = L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
+        loop = L.build_from_launch(
+            launch,
+            preroll_timeout=10.0,
+            extra_components=[sv.Controller()],
+            peer_instances=peers,
+        )
     except Exception as exc:
         return {"during": None, "error": exc}
     try:
@@ -121,31 +121,22 @@ def _survivors(before: set) -> list:
 
 
 def test_both_ends_of_the_serial_link_exist_before_either_peer_starts(daemon, tmp_path):
-    """Both ends of the serial link exist before either peer starts.
-
-    Given a stand-in declared peer whose prim wires its serial line to the PX4 SITL peer's prim, and PX4 on its
-    fake, when the run builds, then each peer's `start` found the path the build handed it, the stand-in by its
-    line's name and the fake by the stand-in prim's name, an open terminal, whichever started first.
-    """
+    """Both ends of the serial link exist before either peer starts."""
     companion, fake = _companion(), _fake()
-    path = sv.vehicle(tmp_path, root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInPeerAPI=companion))
+    outcome = _built(path, peers=[fake(), companion()])
 
     assert (companion.ttys, fake.ttys) == ([True], [True]), (outcome["error"], companion.built, fake.handed)
 
 
 def test_a_runs_end_closes_the_serial_link(daemon, tmp_path):
-    """A run's end closes the serial link.
-
-    Given a run that joined a stand-in declared peer and the PX4 fake over a serial line, when the run closes, then
-    neither path the build handed out is an open terminal, and no thread the run started survives.
-    """
+    """A run's end closes the serial link."""
     companion, fake = _companion(), _fake()
-    path = sv.vehicle(tmp_path, root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+    path = sv.vehicle(tmp_path)
     before = set(threading.enumerate())
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInPeerAPI=companion))
+    outcome = _built(path, peers=[fake(), companion()])
 
     ends = [companion.built[0].get("serial", {}).get("autopilot") if companion.built else None]
     ends.append(fake.handed[0].get("Companion") if fake.handed else None)
@@ -154,34 +145,26 @@ def test_a_runs_end_closes_the_serial_link(daemon, tmp_path):
 
 
 def test_a_vehicle_that_wires_no_serial_line_flies_px4_on_its_udp_links_alone(daemon, tmp_path):
-    """A vehicle that wires no serial line flies PX4 on its UDP links alone.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and wires no serial line to it, with PX4 on its fake,
-    when the run steps 5 ticks, then the build handed the fake no serial path and the run flew all 5.
-    """
+    """A run that wires no serial line flies PX4 on its UDP links alone."""
     fake = _fake()
-    path = sv.vehicle(tmp_path, px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake), during=_steps(5))
+    outcome = _built(path, peers=[fake()], during=_steps(5))
 
     assert (fake.handed, outcome["during"]) == ([{}], 5), outcome["error"]
 
 
-def test_a_serial_line_to_a_prim_that_declares_no_peer_fails_the_build_before_any_link_or_peer_exists(daemon, tmp_path):
-    """A serial line to a prim that declares no peer fails the build before any link or peer exists.
-
-    Given two stand-in peers, `Companion` wiring its line to the PX4 SITL peer's prim and `Second` wiring its line
-    to the base body, with PX4 on its fake, when the run builds, then it fails naming `Second`'s prim and its line,
-    the build made and started no peer, and no relay thread survives: the build checks every line before it makes any.
-    """
-    companion, fake = _companion(), _fake()
-    root = sv.companion(autopilot=sv.PX4_PRIM) + sv.companion(name="Second", autopilot=sv.BODY)
-    path = sv.vehicle(tmp_path, root=root, px4=True)
+def test_a_serial_line_to_an_inactive_peer_fails_the_build_before_any_link_or_peer_exists(daemon, tmp_path):
+    """A serial line targeting an inactive peer fails the build before any link or peer exists."""
+    first = _companion(autopilot="px4_sitl", label="Companion")
+    second = _companion(autopilot="no_such_peer", label="Second")
+    fake = _fake()
+    path = sv.vehicle(tmp_path)
     before = set(threading.enumerate())
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInPeerAPI=companion))
+    outcome = _built(path, peers=[fake(), first(), second()])
 
     error = str(outcome["error"])
-    seen = (type(outcome["error"]), f"{sv.ROOT}/Second" in error, "nexus:serial:autopilot" in error)
-    assert seen == (ValueError, True, True), error
-    assert (companion.built, companion.ttys, fake.handed, _survivors(before)) == ([], [], [], [])
+    seen = (type(outcome["error"]), "Second" in error, "autopilot" in error, "no_such_peer" in error)
+    assert seen == (ValueError, True, True, True), error
+    assert (first.ttys, second.ttys, fake.handed, _survivors(before)) == ([], [], [], [])

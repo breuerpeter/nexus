@@ -149,6 +149,8 @@ class Battery(Component):
         ValueError: Any pack parameter or open-circuit voltage curve entry is out of range.
     """
 
+    role = "command"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the battery component from its :class:`~nexus_uav.BuildContext` and schema attributes."""

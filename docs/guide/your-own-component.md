@@ -1,221 +1,244 @@
 ---
-description: "Ship a component of your own: its schema plugin, its class on the one contract, its registration, its peer and its peer's fake, with PX4 as the worked example."
+description: "Extend nexus in two tiers: pass Python components and peers straight to Sim with zero Universal Scene Description (USD) schemas, or generate physical hardware schemas with nexus gen-schema."
 ---
 
 # Bringing your own component
 
-A project beside nexus adds a component the way the framework adds its own. It ships three things. A
-schema declares the component in a vehicle's Universal Scene Description (USD) file. A class fills
-the one component contract. An entry maps the schema to the class. Nothing in nexus changes,
-and the project patches nothing. PX4 is the worked example throughout. It's the flight controller nexus
-ships, and it lives in its own folders as a project's component would.
+Projects extend nexus in two tiers, depending on whether the extension provides **run-time software** or
+**physical hardware on the vehicle**:
 
-## The schema
+- **Tier 1, Python-first with zero Universal Scene Description (USD) schemas:** controllers, estimators,
+  guidance components, force models, sensors without asset-authored attributes, and external peers.
+  Subclass [`Component`](../reference/api/components.md) with `role = ...`, or subclass
+  [`Peer`](../reference/api/components.md), and pass instances directly to
+  `Sim(components=[...], peers=[...])` or `rollout_open_loop(..., components=[...])`.
+- **Tier 2, authored physical hardware in USD:** new physical sensors, actuators, or forces whose
+  per-vehicle parameters belong in the `.usdz` file, such as a custom wind sensor, rangefinder, or
+  aerodynamic force model. Define a typed `Schema` subclass in Python, run `nexus gen-schema` to generate
+  standard OpenUSD `plugInfo.json` and `generatedSchema.usda`, and register it through `NexusPlugin`.
 
-A component is one applied API schema on the prim it belongs to. The schema comes from a USD schema
-plugin with no compiled code: a `plugInfo.json` and a `generatedSchema.usda` at the root of your
-package, as [Newton's schema package](https://github.com/newton-physics/newton) ships its own. The
-attributes of the schema, in the `nexus:` namespace, are the keyword arguments of your class. The
-schema includes its [role](../design/concepts.md#role) schema as a built-in, `NexusControllerRoleAPI`
-for a controller, so the builder places the component by its role and never by the methods of its
-class. The [schema reference](../reference/schemas.md) lists the shipped schemas and their
-attributes, and `nexus_uav/_src/usd/generatedSchema.usda` is the file to copy from.
+Nothing in nexus changes in either tier, and no project patches the core package.
 
-`NexusPx4API_1` is PX4's. It applies to a `Scope` under the vehicle's root prim, states the controller
-role, and authors no attribute. The airframe PX4 boots belongs to its peer's schema,
-`NexusPx4SitlAPI`, on a `Scope` of its own.
+## Tier 1: Python-first components
 
-## The class
+Every role fills one contract: [`Component`](../reference/api/components.md). Declare the component's
+tick-ring [role](../design/concepts.md#role) on the class: `"controller"`, `"estimator"`, `"guidance"`,
+`"sensor"`, `"command"`, `"actuator"`, or `"force"`. State per-tick work in `stages()` as a list of
+`Stage`. Override `bind(ctx)` when you need the finalized Newton model, stage, rotor specs, or active
+peers before signal wiring runs.
 
-Every role fills the same contract, [`Component`](../reference/api/components.md). Subclass it, state
-your per-tick work in `stages()` as a list of `Stage`, and override the lifecycle members you have.
 Each stage declares the `Signal`s it reads and writes. A device stage joins the captured CUDA graph,
-and a host stage runs between replays. The loop wires the signals before any stage runs, so a reader
-takes what a writer of the same name writes. A pair that disagrees on the type or the shape stops the
-run before it starts.
+and a host stage runs between replays. The loop wires signals before any stage runs, so a reader takes
+what a writer of the same name writes. A pair that disagrees on type or shape stops the run before it
+starts.
 
 ```python
 import numpy as np
 import warp as wp
 
+import nexus_uav as nx
 from nexus_uav import Component, ImuSample, Signal, Stage
 
 
 class HoverController(Component):
     """Reads the IMU and writes one command per rotor on the host."""
 
+    role = "controller"
+
     def __init__(self, *, throttle: float = 0.5):
         self.throttle = throttle
         self.imu = Signal("imu", ImuSample, shape=(1,))
         self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+    def bind(self, ctx) -> None:
+        # Optional: inspect ctx.model, ctx.rotors, ctx.stage, ctx.run_instance, or ctx.peers.
+        pass
 
     def stages(self) -> list[Stage]:
         return [Stage("act", "host", self._act, reads=(self.imu,), writes=(self.controls,))]
 
     def _act(self, tick) -> None:
         self.controls.write(np.full((1, 4), self.throttle, dtype=np.float32))
+
+
+with nx.Sim("quad", scene="empty", components=[HoverController(throttle=0.55)]) as sim:
+    sim.run()
 ```
 
-The keyword arguments are the attributes of the schema, `nexus:throttle` here. A component reads
-only the attributes of its own schema. What it needs from another component arrives at run time as a
-signal, the way the controller's `controls` reach the ESCs and each ESC's `voltage` reaches the motor on
-its body. No component takes a value from a schema applied beside it, and the build fails a class that
-tries. A signal one component writes reaches every reader by its name. A signal more than one
-component writes, as four ESCs write `voltage`, reaches a reader through the relationship its schema
-declares, `nexus:inputs:<signal>`. When the file leaves that relationship empty, the input takes the
-writer on the reader's own prim. So a rotor's motor finds its ESC with nothing in the file, and the
-vehicle authors the relationship only where the pairing isn't the prim. A vehicle declares one or more
-components of each role, each controller, estimator and guidance on a `Scope` of its own. A vehicle with
-two controllers, a flight controller and a gimbal controller, has two writers of `controls`. It authors
-`nexus:inputs:controls` on every ESC and actuator that reads them, and the relationship targets the
-controller's `Scope`. The `controls` signal of a controller is as wide as its actuators,
-and the command elements read the leading part of it.
+Passing a component directly to `Sim(..., components=[...])` requires zero USD schemas and zero entry
+points. Open rotor electronic speed controllers on Pure Plant vehicles bind automatically to the
+run's attached flight controller. You can also pass extra non-controller components, such as custom force
+elements with `role = "force"`, directly into `rollout_open_loop(..., components=[...])` for open-loop
+calibration and differentiable rollouts.
 
-The contract has nine more members. `from_usd(ctx, attrs)` constructs the component from a
-[`BuildContext`](../reference/api/components.md) carrying the single opened USD stage, finalized
-model, prim path, seed, run instance, and `nexus:inputs:*` targets, plus the snake-case schema
-attributes. The default forwards `**attrs`. A prim's path is its label in the model, so a
-controller finds a joint by the path its connection names, as the gimbal controller does. `connect`
-opens what the component needs for the run, a port or
-a model, and takes the link of each peer the class requires, keyed by the peer's name. `close`
-releases what `connect` opened. `attached` reads false until the peer the component waits on has
-dialed in, so the loop connects it after the capture and holds the sim clock until then. `requires`
-names the peers the class needs, which the builder starts. `ports` names
-the links the component knows of that leave the run, which `sim.ports` lists. `artifacts` names the
-files the component leaves for a reader. `set_logger` takes the `ScopedLogger` view a recording sink
-hands over, or `None`, for live overlays such as guidance markers or a controller horizon.
-`recording_metadata` returns a static descriptor mapping after `connect`, such as camera mount and
-pinhole optics, so a recording sink can configure its views before frames arrive. The
-Recorder keeps every fixed-width
-signal itself, and a script reads it by path, `sim["vehicle/controllers/<name>/controls"]`, where
-`<name>` is the name of the controller's prim in lower case.
+Passing a component whose `prim_path` or `(role, name)` matches an existing component replaces it cleanly,
+so you can swap a single sensor or force element without editing the vehicle's USD.
 
-`Px4MavlinkController`, PX4's controller, is the shape to copy for a component with a peer. It binds
-the Hardware In The Loop (HIL) port in `connect` and reads `attached` from the link. One host stage
-per tick exchanges the samples of the sensors for the controls of PX4. It names its `ULog` in
-`artifacts` and closes the socket in `close`.
+### Component lifecycle members
 
-A sensor's class overrides `from_usd(ctx, attrs)` to take `ctx.model`, its
-[site](../design/concepts.md#site) at `ctx.prim_path`, and its deterministic noise seed at `ctx.seed`
-alongside the snake-case attributes of its schema in `attrs`. It reads the body it rides, its mount
-and the world's values from the model, as Newton's own sensors do. A sensor whose class requires a
-peer or in-process service, as the RTX cameras require the render stage, takes it in `connect`.
+Beyond `role`, `bind(ctx)`, and `stages()`, [`Component`](../reference/api/components.md) provides nine
+optional lifecycle members:
+
+- `from_usd(ctx, attrs)` builds a Tier 2 component from a [`BuildContext`](../reference/api/components.md)
+  carrying the opened USD stage, finalized model, prim path, seed, run instance, and `nexus:inputs:*`
+  targets, plus the snake-case schema attributes. The default forwards `**attrs`.
+- `connect` opens what the component needs for the run, such as a socket or renderer handle, and
+  receives each required peer or service keyed by name.
+- `close` releases what `connect` opened.
+- `attached` reads `False` until an external peer has dialed in, so the loop holds the sim clock until
+  lockstep establishes.
+- `requires` names the services or peers the class needs, such as `("ovrtx",)` on RTX cameras.
+- `ports` names outbound endpoints the component opens, which `sim.ports` publishes.
+- `artifacts` names files the component writes into the run directory.
+- `set_logger` takes a `ScopedLogger` view from the recording sink, or `None`, for live overlays.
+- `recording_metadata` returns a static descriptor mapping after `connect`, such as camera mount and
+  pinhole optics.
+
+The Recorder keeps every fixed-width device signal automatically, indexed by
+`sim["vehicle/<role-folder>/<name>/<signal>"]`.
+
+`Px4MavlinkController` in `nexus_uav.px4` is the reference controller with a peer. It declares
+`role = "controller"`, binds its Hardware In The Loop (HIL) port in `connect`, and exchanges sensor
+samples for actuator controls in one host stage. When the run starts no managed `px4_sitl` peer, it logs
+a hint pointing to `--preset sitl`, and it closes its socket in `close`.
+
+## Tier 2: physical hardware schemas with `nexus gen-schema`
+
+When a new physical sensor, actuator, or force element belongs in a vehicle's USD file, define a typed
+Python [`Schema`](../reference/api/sdk.md) subclass with [`Attr`](../reference/api/sdk.md) and
+[`Rel`](../reference/api/sdk.md) fields:
 
 ```python
+from nexus_uav.sdk import Attr, Rel, Schema
+
+
+class RangeSensorAPI(Schema):
+    """Single-beam rangefinder mounted under a rigid body."""
+
+    applies_to = ("Xformable",)
+    noise = Attr(0.01, doc="Range noise standard deviation.", value_range="[0, inf)", units="meters")
+    rate = Attr(50.0, doc="Sampling rate.", value_range="[0, inf)", units="hertz")
+    target_body = Rel(doc="Optional target body relationship.")
+```
+
+Generate OpenUSD's no-code `plugInfo.json` and `generatedSchema.usda` deterministically with the
+command-line tool:
+
+```bash
+uv run nexus gen-schema my_project.schemas --output src/my_project
+```
+
+The generated schema defines only attributes and relationships, with no role markers in USD. Your
+`Component` subclass declares `role = "sensor"` in Python and implements `from_usd(ctx, attrs)`:
+
+```python
+from nexus_uav import Component, Stage
+
+
 class RangeSensor(Component):
+    role = "sensor"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         return cls(ctx.model, ctx.prim_path, seed=ctx.seed, **attrs)
 
-    def __init__(self, model, site: str, *, seed: int = 0, noise: float = 0.01, rate: float = 0.0): ...
+    def __init__(self, model, site: str, *, seed: int = 0, noise: float = 0.01, rate: float = 50.0): ...
 ```
 
-## The registration
+### Registering a plugin
 
-Installing your package registers it. One entry per schema in the `nexus.registry` group of your
-`pyproject.toml` names the class by import path. `import nexus_uav` then registers your schema plugin
-with OpenUSD, and the [registry](../design/concepts.md#registry) resolves the schema to your class:
+A package installed beside the framework registers its schema plugin, components, peers, pins, presets,
+and catalog through one `nexus.plugins` entry point returning a `NexusPlugin` manifest:
 
 ```toml
-[project.entry-points."nexus.registry"]
-HoverAPI = "my_project.hover:HoverController"
+[project.entry-points."nexus.plugins"]
+my_project = "my_project.plugin:PLUGIN"
 ```
 
-A class a script defines rather than installs goes in through `register("HoverAPI", HoverController)`.
-A test maps a schema to a stand-in without touching the table of the install. It hands the run a
-registry of its own, `Sim("my_quad", scene="empty", registry=Registry({"HoverAPI": StandIn}))`. The
-rows of that registry answer first, and the install answers the rest.
+```python
+from nexus_uav import NexusPlugin
 
-## The peer and its fake
+PLUGIN = NexusPlugin(
+    name="my_project",
+    components={"RangeSensorAPI": "my_project.range_sensor:RangeSensor"},
+)
+```
 
-A [peer](../design/concepts.md#peer) is a service or process the run starts and stops: a container,
-a virtual machine, a bare process, or a pure-Python in-process bridge such as `SerialBridge`. It
-fills the [`Peer`](../reference/api/components.md) contract. `start` blocks until the peer runs, or
-raises naming why. `stop` is idempotent. `alive` says whether the peer still runs, and `artifacts`
-names the files it leaves. The loop calls `alive` during setup and on every steady tick, so `alive` must be
-non-blocking. Optional `confirm_alive` runs one bounded fresh check during setup before warm-up, on
-terminal ticks, or when a host stage reports loss. Optional `lost_reason` separates lost monitoring
-from a clean exit, and optional `warm_up(state)` runs once against the settled initial state after
-graph capture and before waiting components connect. The run
-owns every address a peer uses and hands the peer its ports, so two runs
-on one machine never collide. A link that leaves the run shows in `sim.ports`, and the death of a
-peer reaches the loop through `alive` or its link.
+`import nexus_uav` registers your package's `plugInfo.json` with OpenUSD without importing heavy runtime
+code, and the [registry](../design/concepts.md#registry) resolves each schema lazily. A script that
+defines a schema class without installing a package can call `register("RangeSensorAPI", RangeSensor)`,
+or pass a scoped `Registry({"RangeSensorAPI": StandIn})` into `Sim(..., registry=...)` in tests.
 
-A vehicle declares a peer with a schema of its own, on a `Scope` of its own under the root prim.
-The registry maps the schema to the peer's class, as it maps a component's. The schema states no
-role: its class is a peer, and so the build sorts it from a component. Every peer defines
-`from_usd(ctx, attrs)` on the [`Peer`](../reference/api/components.md) contract, taking the
-per-prim [`BuildContext`](../reference/api/components.md) and the snake-case attributes of its
-schema in `attrs`. That context carries `ctx.pin`, `ctx.run_instance`, `ctx.run_dir`, `ctx.files`,
-`ctx.vehicle_file`, `ctx.scene_file`, `ctx.scene_start`, `ctx.cache_dir`, `ctx.clean`,
-`ctx.serial`, `ctx.inputs`, and `ctx.input_names`. `ContainerPeer` defines `from_usd` for container
-peers by forwarding those fields as `pin`, `instance`, `log_dir`, `files`, `cache_dir`, and `clean`,
-plus `serial` and `inputs` when wired. A peer that keeps a store across runs, as a
-companion computer keeps its disk, keeps it under `<name>/` in the [cache root](running.md#the-cache-root) and empties it first when
-`clean` is true. A peer or service a class requires, as an RTX camera requires `ovrtx`, the registry maps by that
-name. The class states its `name`, the folder name its pin file takes, and `check_pin`, which fails
-a pin not in its form and returns the pin it checked. It states `clock`, how it keeps time: `stepped`,
-`on_request` or `free`, per [Peer](../design/concepts.md#peer). A run that declares a free-running
-peer needs `--rtf 1`, and fails before any peer starts without it. It can state `instance_free`, which says whether an instance is free for it, or the optional
-class method `instance_free_for(attrs)`, which returns an instance check honoring authored schema
-attributes such as a custom port. It can also state `ports`, the links it knows of that leave the
-run. Setting `static_ports = True` marks `ports()` safe to call before `start()`, so the builder
-rejects duplicate live port names or overlapping listener ports on the same protocol before any peer
-starts. Optional `reserved_ports()` on a peer or component declares internal or fake-mirrored listener
-ports checked alongside `static_ports` before any peer starts. Dynamic peers that bind ephemeral ports
-in `start()` omit `static_ports`, and the loop checks their ports after `start()`. Two peers can't publish the same live port name or overlapping
-listener addresses. Optional `set_peer_ports(ports)` opts a peer into second-pass startup after components connect and
-fault proxies bind. Pass-two peers start in USD declaration order. Each receives a frozen snapshot
-of live post-proxy and non-suppressed reserved ports from components, pass-one peers, and earlier
-pass-two peers before `start()`. The run then binds fault proxies for any new ports it publishes.
-Pass-two peers can't define `warm_up(state)` and can't override or suppress any port key owned by
-a component or another peer. Setting `unique_per_run = True` rejects duplicate declarations of
-the same peer kind on one vehicle before
-any peer starts. A peer that talks to another peer over a serial line, as a companion computer
-talks to PX4, declares the line in its schema as a relationship `nexus:serial:<line>`. Setting
-`"nexusOpenSerial": true` on the schema type in `plugInfo.json` lets a peer accept any
-`nexus:serial:<name>` relationship instead of one fixed line name. The vehicle targets the prim of
-the peer at the other end. The run then hands it the path of its end in `ctx.serial`, or `serial` on `ContainerPeer`,
-by the line's name, per [Link](../design/concepts.md#link). A peer that takes a component's output,
-as a companion computer takes a camera's frames over a USB cable, declares each input in its schema as
-a relationship `nexus:inputs:<signal>`. The vehicle targets one or more prims whose components write
-that signal. The loop hands the peer each writer's value once per tick, after the writers, through
-`take(signal, writer, value)`, with the writer's instance name. The run passes the peer
-`ctx.input_names`, forwarded as `inputs` on `ContainerPeer`: each input's signal to its writers'
-instance names, in the order the relationship targets them. So the peer knows its writers before any
-of them writes. The peer's `take` is its end of the
-link, and the peer decides what it makes of a value and how it carries it. The loop hands a host value
-once, on the write that produced it, so the peer takes each frame once at the camera's rate. It hands a
-device value every tick, since a kernel writes it every tick. A `take` that raises fails the run naming
-the peer. A run's override layer drops a declared peer by deactivating its scope, `active = false`.
+## Explicit peers and peer fakes
 
-Every peer ships a fake: a class on the same contract that speaks the links of the peer in-process
-and starts no process. A test flies the component against it in seconds. PX4's is `Px4Fake`,
-which answers the HIL link with a fixed command. A fake of a peer with an input offers the same `take`
-and drops what it takes. A test hands the row of the fake to the run through the registry, as it hands
-a stand-in component.
+A [peer](../design/concepts.md#peer) is a service or process the run starts and stops: a container, a
+virtual machine, a bare process, or a pure-Python in-process bridge such as `SerialBridge`. Peers fill
+the [`Peer`](../reference/api/components.md) contract: `start`, `stop`, `alive`, and `artifacts`, plus
+optional `confirm_alive`, `lost_reason`, `warm_up`, `ports`, `reserved_ports`, `set_peer_ports`, and
+`take`.
 
-Peers with external binaries, checkouts, or images pin what they run in `pin.ref` in their own
-folder, with the pin on line one, while pure-Python in-process peers need none. A project overrides
-a pin with `nexus.<peer>.ref` beside its catalog, in the same form, and the variable
-`NEXUS_<PEER>_REF` overrides both, where `<peer>` is the folder name of the peer. The run's
-receipt records each pin and where it came from. A peer of your own follows the same rule: its
-package ships `nexus.<peer>.ref` beside its catalog. A peer that no source pins runs with none.
-Every run fails on a pin file that names no peer the install knows, so a typo can't go unseen. The
-install knows a peer by its schema: its type in `plugInfo.json` names it, `"nexusPeer": "radio"`, as
-`NexusPx4SitlAPI` names `px4_sitl`, and its `nexus.registry` entry maps the schema. A run that doesn't start your peer then accepts its pin file and
-imports nothing of its class.
+**No peer starts implicitly from USD.** Every peer enters a run explicitly through one of three paths:
 
-A peer whose process is one container subclasses
-[`ContainerPeer`](../reference/api/components.md), as the shipped peers do. The subclass states
-its `name`, the peer's kind, and `run_options`, what its container runs: the image, the command and
-the other keywords of the docker SDK's `containers.run`. The class does the rest. It removes a
-leftover container of the peer's name, then runs the container under that name with the label
-`nexus.peer=<name>`. It streams the console into `<name>/console.log` in the run's folder. It
-removes the container at `stop`, and watches container liveness on a background thread so per-tick
-`alive` never blocks the loop. A peer that ships its own build
-context builds its image with `ensure_image`. That tags the image by a hash of the folder, so it
-builds once per machine and again when the folder changes.
+1. A named catalog preset via `--preset sitl` or `Sim(..., preset="sitl")`.
+2. Command-line flags via `--peer px4_sitl` or `--peer px4_sitl=<ref>`, turned off with `--no-peer`.
+3. Python peer instances passed directly to `Sim(..., peers=[...])`.
+
+Passing peer instances directly to `Sim(peers=[...])` configures serial links, sensor bindings, ports,
+and test fakes with zero USD schemas and zero `Registry` overrides:
+
+```python
+import nexus_uav as nx
+from nexus_uav.ouster_udp import OusterUdpPeer
+from nexus_uav.px4 import Px4Fake, Px4MavlinkController
+
+with nx.Sim(
+    "quad",
+    scene="empty",
+    components=[Px4MavlinkController()],
+    peers=[Px4Fake()],
+) as sim:
+    sim.start()
+    sim.step()
+```
+
+A peer binds to physical sensors on the vehicle by name, such as `OusterUdpPeer(lidar="Lidar", imu="Imu")`
+or `Companion(cameras=("Cam0",))`. The builder matches those names to the vehicle's physical sensor
+prims, checks that each target writes the expected signal, and adds a loop-side `link` stage calling
+`peer.take(signal, writer, value)`. When a peer links to another peer over a serial line, such as
+`SerialBridge(autopilot="px4_sitl")` or `Companion(autopilot="px4_sitl")`, the builder creates a
+connected pseudo-terminal pair before startup and hands each peer its end.
+
+Each peer states:
+
+- `name`: the peer key used by `pins:`, `--peer`, `--no-peer`, and `run_dir/<name>/`.
+- `clock`: `"stepped"`, `"on_request"`, or `"free"`. A run with a `"free"` peer requires `--rtf 1` and
+  fails before any peer starts otherwise.
+- Optional `check_pin(pin)`: checks pin overrides from `pin.ref`, `NexusPlugin.pins`,
+  `nexus.catalog.yaml` `pins:`, `NEXUS_<PEER>_REF`, or `--peer <name>=<ref>`. Project catalog and
+  project preset pins that run code on the host require `NEXUS_TRUST_PROJECT_PINS=1`,
+  `NEXUS_PX4_BACKEND=docker` or `NEXUS_PX4_BACKEND=native`, or an override via `NEXUS_<PEER>_REF` or
+  `--peer`. Project presets that enable `runtime.clean: true` also require `--clean`, `NEXUS_CLEAN=1`,
+  or `NEXUS_TRUST_PROJECT_PINS=1`.
+- Optional `instance_free` / `instance_free_for(attrs)`: checks host port availability for instance
+  claiming.
+- Optional `static_ports = True` and `reserved_ports()`: enables pre-start port-collision validation.
+- Optional `set_peer_ports(ports)`: opts into pass-two startup after components connect and fault
+  proxies bind. `AppContainerPeer` uses this hook to inject live `NEXUS_PORTS_JSON` and
+  `NEXUS_PORT_<name>` environment variables.
+- Optional `unique_per_run = True`: rejects duplicate peers of the same kind in one run.
+
+Every peer ships an in-process fake, such as `Px4Fake`, `CompanionFake`, `SerialBridgeFake`,
+`OusterUdpFake`, and `AppContainerFake`, implementing the same `Peer` contract without external processes.
+Pass a fake directly in `Sim(..., preset="sitl", peers=[Px4Fake()])` to replace the real preset peer in
+tests. Use `registry=Registry({"ovrtx": RenderStageFake})` only when substituting an in-process required
+service such as the RTX renderer.
+
+### Container peers
+
+A peer whose process runs in one container subclasses [`ContainerPeer`](../reference/api/components.md),
+declaring `name` and `run_options()`. `ContainerPeer` manages container lifecycle, `nexus.peer=<name>`
+labels, console streaming into `<name>/console.log`, background liveness monitoring, and cached image
+builds via `ensure_image`:
 
 ```python
 from pathlib import Path
@@ -227,24 +250,21 @@ IMAGE_DIR = Path(__file__).with_name("image")
 
 class Radio(ContainerPeer):
     name = "radio"
+    clock = "free"
 
-    def __init__(self, *, instance, log_dir, **run):
+    def __init__(self, *, instance=0, log_dir=None, **run):
         super().__init__(instance=instance, log_dir=log_dir)
 
     def run_options(self):
         return {"image": ensure_image(IMAGE_DIR, "radio"), "command": ["radio", "--serve"]}
 ```
 
-Every peer's files live under a folder named for it in the run's folder, its console as
-`console.log` there. PX4's are under `px4_sitl/`, its `ULog` beside the console, and the render
-stage's console is under `ovrtx/`.
+Every peer's files live under a folder named for it in the run directory, with its console log at
+`<name>/console.log`.
 
 ## What an integration exports
 
-A project that ships a component also ships the names a script needs to command it, in a namespace
-of its own. PX4's is `nexus_uav.px4`. It holds `OffboardClient`, the client a script opens on the
-offboard link, and `Plan`, `MissionItem` and `read_plan`, the mission a script uploads, with the
-`NAV_*` and `FRAME_*` constants a mission item names. Each lives in PX4's own folder, and the
-namespace only re-exports them, so the generic surface, `nexus_uav`, names nothing of PX4. That list
-is the whole of what an integration exposes. Its classes stay where they live, and a script imports
-the few names it spells.
+A project that ships an autopilot or external integration puts the names scripts need to command it in a
+namespace of its own. PX4's namespace is `nexus_uav.px4`, exporting `Px4MavlinkController`, `Px4Sitl`,
+`Px4Fake`, `XrceAgent`, `OffboardClient`, `Plan`, `MissionItem`, `read_plan`, `px4_command`, and
+`replay`. Generic modules in `nexus_uav` stay free of PX4 imports, enforced by `.importlinter`.

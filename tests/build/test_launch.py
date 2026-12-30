@@ -10,6 +10,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -82,28 +83,26 @@ def daemon(monkeypatch, tmp_path):
     return runs
 
 
-# A vehicle that declares PX4 and the PX4 SITL peer on its controller's scope, and nothing else.
-PX4_VEHICLE = (
-    b'#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-    b'def Xform "vehicle"\n{\n'
-    b'    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
-    b'    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-    b'    {\n        string nexus:airframe = "80001"\n    }\n}\n'
-)
+# Pure Plant USD vehicle with no controller or peer prims.
+PURE_PLANT_VEHICLE = b'#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\ndef Xform "vehicle"\n{\n}\n'
 
 
-def _astro_catalog(usd_ref: dict) -> Catalog:
+def _astro_catalog(usd_ref: dict, *, airframe: str | None = "80001") -> Catalog:
+    vehicle_entry: dict = {"usd": usd_ref}
+    if airframe is not None:
+        vehicle_entry["px4_airframe"] = airframe
     return Catalog.from_dict(
         {
-            "vehicles": {"astro": {"usd": usd_ref}},
+            "vehicles": {"astro": vehicle_entry},
             "scenes": {"empty": {"usd": sv.SCENE_REF}},
+            "presets": {"sitl": {"controllers": ["px4"], "peers": {"px4_sitl": {}}}},
         }
     )
 
 
 def _usd_ref(tmp_path) -> dict:
     blob = tmp_path / "vehicle.usda"
-    blob.write_bytes(PX4_VEHICLE)
+    blob.write_bytes(PURE_PLANT_VEHICLE)
     return {"url": blob.as_uri(), "sha256": hashlib.sha256(blob.read_bytes()).hexdigest(), "filename": "vehicle.usda"}
 
 
@@ -116,7 +115,7 @@ def test_resolve_vehicle_usd_uses_resolved_usd(tmp_path):
         LaunchConfig().set_vehicle("astro").set_scene("empty"), reg, cache_dir=tmp_path / "cache"
     )
     # the vehicle's USD points at the verified, content-addressed local copy of the asset
-    assert Path(vehicle_usd.cfg["usd_path"]).read_bytes() == PX4_VEHICLE
+    assert Path(vehicle_usd.cfg["usd_path"]).read_bytes() == PURE_PLANT_VEHICLE
     assert ref["sha256"] in str(vehicle_usd.cfg["usd_path"])  # content-addressed cache path
 
 
@@ -155,10 +154,11 @@ def test_scene_threads_uniformly_and_anchors_at_its_origin(tmp_path, monkeypatch
     )
     reg = Catalog.from_dict(
         {
-            "vehicles": {"astro": {"usd": _usd_ref(tmp_path)}},
+            "vehicles": {"astro": {"usd": _usd_ref(tmp_path), "px4_airframe": "80001"}},
             "scenes": {
                 "geo-scene": {"usd": _scene_usd(tmp_path, "scene.usda", scene), "start": [10.0, -94.0, -8.5]},
             },
+            "presets": {"sitl": {"controllers": ["px4"], "peers": {"px4_sitl": {}}}},
         }
     )
     captured = {}
@@ -170,7 +170,7 @@ def test_scene_threads_uniformly_and_anchors_at_its_origin(tmp_path, monkeypatch
 
     monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", fake_build)
-    lc = LaunchConfig().set_vehicle("astro").set_scene("geo-scene")
+    lc = LaunchConfig().set_vehicle("astro").set_scene("geo-scene").set_preset("sitl")
     assert L.build_from_launch(lc, catalog=reg, cache_dir=tmp_path / "cache") == "ORCH"
 
     cfg = captured["cfg"]
@@ -178,18 +178,15 @@ def test_scene_threads_uniformly_and_anchors_at_its_origin(tmp_path, monkeypatch
 
 
 def test_build_from_launch_starts_the_px4_peer_before_the_assembly(tmp_path, monkeypatch, daemon):
-    """This is the path *both* runtimes share, so the PX4 lifecycle hangs off it: the catalog's
-    airframe reaches the peer, and the peer *starts*, its incremental build first, before the
-    loop exists: the build has to stay outside the sim's 30 s preroll window, see GH #39.
-    """
+    """The catalog's airframe reaches ``Px4Sitl`` under ``preset="sitl"`` and starts before the loop builds."""
     import nexus_uav._src.build.launch as L
 
     order = []
     monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: order.append("loop") or kw)
 
-    reg = _astro_catalog(_usd_ref(tmp_path))
-    lc = LaunchConfig().set_vehicle("astro").set_scene("empty")
+    reg = _astro_catalog(_usd_ref(tmp_path), airframe="80001")
+    lc = LaunchConfig().set_vehicle("astro").set_scene("empty").set_preset("sitl")
     kw = L.build_from_launch(lc, catalog=reg, cache_dir=tmp_path / "cache")
 
     started = [r["environment"].get("PX4_SIM_MODEL") for r in daemon if r.get("detach", True)]
@@ -197,45 +194,24 @@ def test_build_from_launch_starts_the_px4_peer_before_the_assembly(tmp_path, mon
     assert [p.airframe for p in kw["peers"] if hasattr(p, "airframe")] == ["80001"], "the airframe reaches the peer"
 
 
-# --- the controller a vehicle Universal Scene Description (USD) file declares ------------------------
+# --- scope components and explicit presets/peers on Pure Plant vehicles -----------------------------
 
-# A vehicle that declares PX4 on its controller's scope, and nothing else.
-PX4_SCOPED = """\
+CTRL_SCOPED = """\
 def Xform "vehicle"
 {
     def Scope "Controller" (
-        prepend apiSchemas = ["NexusPx4API_1"]
+        prepend apiSchemas = ["StandInControllerAPI"]
     )
     {
     }
 }
 """
 
-# PX4 on the vehicle's root prim, an Xform, which the PX4 schema doesn't apply to.
-PX4_ROOT = """\
+CTRL_ROOT = """\
 def Xform "vehicle" (
-    prepend apiSchemas = ["NexusPx4API_1"]
+    prepend apiSchemas = ["StandInControllerAPI"]
 )
 {
-}
-"""
-
-# A vehicle that declares PX4 on its controller's scope and the PX4 SITL peer, on airframe `foo`, on its own.
-PX4_SITL_SCOPED = """\
-def Xform "vehicle"
-{
-    def Scope "Controller" (
-        prepend apiSchemas = ["NexusPx4API_1"]
-    )
-    {
-    }
-
-    def Scope "Px4Sitl" (
-        prepend apiSchemas = ["NexusPx4SitlAPI"]
-    )
-    {
-        string nexus:airframe = "foo"
-    }
 }
 """
 
@@ -247,46 +223,37 @@ def _local_vehicle(tmp_path, prims: str) -> str:
     return str(path)
 
 
-def _catalog(tmp_path) -> Catalog:
-    """A catalog with one vehicle and no PX4 entry: the airframe lives in the vehicle's USD."""
-    return Catalog.from_dict(
-        {
-            "vehicles": {"astro": {"usd": _usd_ref(tmp_path)}},
-            "scenes": {"empty": {"usd": sv.SCENE_REF}},
-        }
-    )
+def _catalog(tmp_path, *, airframe: str | None = "foo") -> Catalog:
+    return _astro_catalog(_usd_ref(tmp_path), airframe=airframe)
 
 
-def _build(tmp_path, prims: str, **kw):
+def _build(tmp_path, prims: str, *, preset: str | None = None, airframe: str | None = "foo", **kw):
     """Build a run of a local vehicle defined by `prims`."""
     import nexus_uav._src.build.launch as L
 
     lc = LaunchConfig().set_vehicle(_local_vehicle(tmp_path, prims)).set_scene("empty")
-    return L.build_from_launch(lc, catalog=_catalog(tmp_path), cache_dir=tmp_path / "cache", **kw)
+    if preset is not None:
+        lc = lc.set_preset(preset)
+    return L.build_from_launch(lc, catalog=_catalog(tmp_path, airframe=airframe), cache_dir=tmp_path / "cache", **kw)
 
 
-def test_the_receipt_records_the_airframe_the_vehicle_usd_declares(tmp_path, monkeypatch):
-    """The run's receipt records the airframe the vehicle USD declares.
-
-    Given the local vehicle USD whose PX4 SITL peer authors airframe `foo`, when the run builds, then the
-    receipt's declaration of that peer records airframe `foo`.
-    """
+def test_the_receipt_records_the_airframe_the_catalog_supplies_for_sitl(tmp_path, monkeypatch):
+    """The run's receipt records the ``px4_sitl`` declaration and catalog airframe under ``preset="sitl"``."""
     import nexus_uav._src.build.launch as L
 
     monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
-    receipt = _build(tmp_path, PX4_SITL_SCOPED)["settings"]
+    lc = LaunchConfig().set_vehicle("astro").set_scene("empty").set_preset("sitl")
+    receipt = L.build_from_launch(lc, catalog=_catalog(tmp_path, airframe="foo"), cache_dir=tmp_path / "cache")[
+        "settings"
+    ]
 
-    (peer,) = [d for d in receipt["declarations"] if d["schema"] == "NexusPx4SitlAPI"]
-    assert peer["values"] == {"airframe": "foo", "params": [], "serial_slots": []}
+    (peer,) = [d for d in receipt["declarations"] if d["schema"] == "px4_sitl"]
+    assert peer["values"] == {"airframe": "foo"}
 
 
 def test_a_vehicle_that_declares_no_controller_fails_the_build(tmp_path, daemon):
-    """A vehicle that declares no controller fails the build.
-
-    Given a vehicle USD with no controller schema, when a run builds, then it raises before any peer
-    starts, and the error names the vehicle's root prim.
-    """
+    """A Pure Plant vehicle with no preset or Python controller fails the build loudly before any peer starts."""
     with pytest.raises(ValueError) as err:
         _build(tmp_path, 'def Xform "vehicle"\n{\n}\n')
 
@@ -295,6 +262,8 @@ def test_a_vehicle_that_declares_no_controller_fails_the_build(tmp_path, daemon)
 
 class _StandInController(Component):
     """A second controller: the controller role and nothing more."""
+
+    role = "controller"
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -310,74 +279,49 @@ class _StandInController(Component):
 
 
 def test_two_schemas_of_one_role_on_one_scope_fail_the_build(tmp_path, daemon):
-    """Two schemas of one role on one `Scope` fail the build.
-
-    Given a vehicle whose one `Scope` applies PX4's schema and the stand-in controller schema, when the run
-    builds, then it raises `ValueError` before any peer starts, and the error names the prim and both schemas.
-    """
-    from nexus_uav._src.core.registry import Registry
-
-    px4 = Registry().resolve("NexusPx4API_1")
-    components = Registry({"NexusPx4API_1": px4, "StandInControllerAPI": _StandInController})
-    both = PX4_SCOPED.replace('["NexusPx4API_1"]', '["NexusPx4API_1", "StandInControllerAPI"]')
+    """Two schemas of one role on one ``Scope`` fail the build before any peer starts."""
+    components = Registry({"StandInControllerAPI": _StandInController})
+    both = CTRL_SCOPED.replace('["StandInControllerAPI"]', '["NexusGimbalControllerAPI", "StandInControllerAPI"]')
 
     with pytest.raises(ValueError) as err:
         _build(tmp_path, both, components=components)
 
-    named = [s in str(err.value) for s in ("/vehicle/Controller", "NexusPx4API_1", "StandInControllerAPI")]
+    named = [s in str(err.value) for s in ("/vehicle/Controller", "NexusGimbalControllerAPI", "StandInControllerAPI")]
     assert (named, daemon) == ([True, True, True], [])
 
 
-def test_a_px4_sitl_peer_with_no_airframe_authored_fails_the_build(tmp_path, daemon):
-    """A PX4 SITL peer with no airframe authored fails the build.
+def test_a_px4_sitl_peer_with_no_airframe_authored_fails_the_build(tmp_path, monkeypatch, daemon):
+    """A ``px4_sitl`` preset run with no airframe configured fails the build before any peer starts."""
+    import nexus_uav._src.build.launch as L
 
-    Given a vehicle USD whose PX4 SITL peer's schema authors no airframe, when a run builds, then it raises
-    before any peer starts and names the prim, with no fallback to `astro_max`.
-    """
-    bare = PX4_SITL_SCOPED.replace('        string nexus:airframe = "foo"\n', "")
-
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
+    monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
     with pytest.raises(ValueError) as err:
-        _build(tmp_path, bare)
+        _build(tmp_path, 'def Xform "vehicle"\n{\n}\n', preset="sitl", airframe=None)
 
-    assert ("/vehicle" in str(err.value), daemon) == (True, [])
+    assert ("airframe" in str(err.value).lower(), daemon) == (True, [])
 
 
 @pytest.mark.parametrize("airframe", ["../..", "/tmp/elsewhere", "a/b", "."])
-def test_a_px4_sitl_peer_whose_airframe_is_no_plain_name_fails_the_build(tmp_path, daemon, airframe):
-    """A PX4 SITL peer whose airframe is no plain name fails the build, so no store lies outside PX4's cache folder.
+def test_a_px4_sitl_peer_whose_airframe_is_no_plain_name_fails_the_build(tmp_path, monkeypatch, daemon, airframe):
+    """A ``px4_sitl`` run whose airframe is no plain name fails the build before any peer starts."""
+    import nexus_uav._src.build.launch as L
 
-    Given a vehicle USD whose PX4 SITL peer's schema authors the airframe `../..`, when a run builds, then it raises
-    before any peer starts, names the prim and the airframe; and once each with `/tmp/elsewhere`, `a/b` and `.`.
-    """
-    odd = PX4_SITL_SCOPED.replace('nexus:airframe = "foo"', f'nexus:airframe = "{airframe}"')
-
+    monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
+    monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
+    lc = LaunchConfig().set_vehicle("astro").set_scene("empty").set_preset("sitl")
     with pytest.raises(ValueError) as err:
-        _build(tmp_path, odd)
+        L.build_from_launch(lc, catalog=_catalog(tmp_path, airframe=airframe), cache_dir=tmp_path / "cache")
 
-    assert ("/vehicle" in str(err.value), repr(airframe) in str(err.value), daemon) == (True, True, [])
-
-
-# --- the controller's scope: a prim of its own, of type Scope, under the root -----------------------
-
-
-def _scoped(scopes: dict[str, str]) -> str:
-    """A vehicle root `/vehicle`, an `Xform`, holding one `Scope` per entry of `scopes`, each applying the
-    schemas its value lists, and the PX4 SITL peer's airframe, `foo`, on the scope that applies its schema.
-    """
-    body = ""
-    for name, schemas in scopes.items():
-        airframe = '        string nexus:airframe = "foo"\n' if "NexusPx4SitlAPI" in schemas else ""
-        body += f'    def Scope "{name}" (\n        prepend apiSchemas = [{schemas}]\n    )\n    {{\n{airframe}    }}\n'
-    return f'def Xform "vehicle"\n{{\n{body}}}\n'
+    assert (repr(airframe) in str(err.value), daemon) == (True, [])
 
 
 class _Px4Peer:
-    """The PX4 SITL peer a row of the registry sends the run to: it keeps the airframe the build hands it and starts no
-    process.
-    """
+    """Stand-in ``px4_sitl`` peer recording the airframe passed to it."""
 
     name = "px4_sitl"
     clock = "stepped"
+    vehicle_metadata_kwargs: ClassVar[dict[str, str]] = {"px4_airframe": "airframe"}
 
     @staticmethod
     def check_pin(pin):
@@ -400,37 +344,33 @@ class _Px4Peer:
         return True
 
 
-def _build_message(tmp_path, monkeypatch, prims: str) -> str:
-    """The error a run of a local vehicle defined by `prims` fails with, or `no error`; the assembly
-    step returns at once, so the vehicle needs no physics.
-    """
+def _build_message(tmp_path, monkeypatch, prims: str, *, components: Registry | None = None) -> str:
+    """The error a run of a local vehicle defined by `prims` fails with, or `no error`."""
     import nexus_uav._src.build.launch as L
 
     monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
     try:
-        _build(tmp_path, prims)
+        _build(tmp_path, prims, components=components)
     except ValueError as exc:
         return str(exc)
     return "no error"
 
 
-@pytest.mark.parametrize("scope", ["Controller", "Autopilot"])
-def test_a_vehicle_that_declares_px4_on_a_scope_flies_px4_and_starts_the_peer(tmp_path, monkeypatch, daemon, scope):
-    """A vehicle that declares PX4 on a `Scope` and the PX4 SITL peer on its own flies PX4 and starts the peer.
-
-    Given a local vehicle whose `Scope` `/vehicle/Controller` applies `NexusPx4API_1`, whose `Scope`
-    `/vehicle/Px4Sitl` applies `NexusPx4SitlAPI` with airframe `foo`, its root `Xform` applying neither, and a
-    stand-in PX4 SITL peer mapped, when the run builds, then it flies PX4 and starts the peer once, on airframe
-    `foo`; and once with the controller's scope named `/vehicle/Autopilot`.
-    """
+def test_a_pure_plant_vehicle_with_sitl_preset_flies_px4_and_starts_the_peer(tmp_path, monkeypatch, daemon):
+    """A Pure Plant vehicle under ``preset="sitl"`` attaches ``Px4MavlinkController`` and starts ``px4_sitl``."""
     import nexus_uav._src.build.launch as L
 
     monkeypatch.setattr(L, "build_physics", lambda label, cfg, vehicle_usd: None)
     monkeypatch.setattr(L, "build_loop", lambda label, cfg, **kw: kw)
-    vehicle = _scoped({scope: '"NexusPx4API_1"', "Px4Sitl": '"NexusPx4SitlAPI"'})
+    lc = LaunchConfig().set_vehicle("astro").set_scene("empty").set_preset("sitl")
 
-    kw = _build(tmp_path, vehicle, components=Registry({"NexusPx4SitlAPI": _Px4Peer}))
+    kw = L.build_from_launch(
+        lc,
+        catalog=_catalog(tmp_path, airframe="foo"),
+        cache_dir=tmp_path / "cache",
+        components=Registry({"px4_sitl": _Px4Peer}),
+    )
 
     peers = [p.airframe for p in kw["peers"] if isinstance(p, _Px4Peer)]
     assert (type(kw["controllers"][0]).__name__, peers) == ("Px4MavlinkController", ["foo"])
@@ -439,37 +379,30 @@ def test_a_vehicle_that_declares_px4_on_a_scope_flies_px4_and_starts_the_peer(tm
 @pytest.mark.parametrize(
     "prims, prim",
     [
-        ('def Xform "vehicle"\n{\n' + PX4_ROOT.replace('"vehicle"', '"Controller"') + "}\n", "/vehicle/Controller"),
-        (PX4_ROOT, "/vehicle"),
+        ('def Xform "vehicle"\n{\n' + CTRL_ROOT.replace('"vehicle"', '"Controller"') + "}\n", "/vehicle/Controller"),
+        (CTRL_ROOT, "/vehicle"),
     ],
     ids=["xform-child", "root"],
 )
-def test_the_px4_schema_on_a_prim_that_is_not_a_scope_fails_the_build(tmp_path, monkeypatch, daemon, prims, prim):
-    """`NexusPx4API_1` on a prim that isn't a `Scope` fails the build and says it applies to a `Scope`.
+def test_a_scope_component_schema_on_a_prim_that_is_not_a_scope_fails_the_build(
+    tmp_path, monkeypatch, daemon, prims, prim
+):
+    """A scope-role component schema on a prim that isn't a ``Scope`` fails the build and says ``Scope``."""
+    message = _build_message(
+        tmp_path, monkeypatch, prims, components=Registry({"StandInControllerAPI": _StandInController})
+    )
 
-    Given a local vehicle whose `Xform` `/vehicle/Controller` applies `NexusPx4API_1` with airframe `foo`,
-    when the run builds, then it fails before any peer starts, and the error names the prim and
-    `NexusPx4API_1` and says the schema applies to a `Scope`; and once with the schema on the root `Xform`
-    `/vehicle`.
-    """
-    message = _build_message(tmp_path, monkeypatch, prims)
-
-    named = [f"{prim}:" in message, "NexusPx4API_1" in message, "Scope" in message]
+    named = [f"{prim}:" in message, "StandInControllerAPI" in message, "Scope" in message]
     assert (named, daemon) == ([True, True, True], []), message
 
 
 def test_a_controller_scope_outside_the_vehicles_root_prim_fails_the_build(tmp_path, monkeypatch, daemon):
-    """A controller's scope outside the vehicle's root prim fails the build and names the prim and the root.
+    """A controller's scope outside the vehicle's root prim fails the build and names the prim and the root."""
+    sibling = 'def Xform "vehicle"\n{\n}\n\ndef Scope "Controller" (\n    prepend apiSchemas = ["StandInControllerAPI"]\n)\n{\n}\n'
 
-    Given a local vehicle whose root `Xform` `/vehicle` applies nothing and a `Scope` `/Controller`, a
-    sibling of the root, that applies `NexusPx4API_1`, when the run builds, then it fails before any peer
-    starts, and the error names `/Controller` and `/vehicle`.
-    """
-    sibling = (
-        'def Xform "vehicle"\n{\n}\n\ndef Scope "Controller" (\n    prepend apiSchemas = ["NexusPx4API_1"]\n)\n{\n}\n'
+    message = _build_message(
+        tmp_path, monkeypatch, sibling, components=Registry({"StandInControllerAPI": _StandInController})
     )
-
-    message = _build_message(tmp_path, monkeypatch, sibling)
 
     named = ["/Controller:" in message, "/vehicle" in message]
     assert (named, daemon) == ([True, True], []), message
@@ -477,8 +410,7 @@ def test_a_controller_scope_outside_the_vehicles_root_prim_fails_the_build(tmp_p
 
 # --- the override layer a run composes over its vehicle --------------------------------------------
 
-# A layer that sets the PX4 SITL peer's airframe to `bar` on its scope.
-_AIRFRAME_BAR = 'over "vehicle"\n{\n    over "Px4Sitl"\n    {\n        string nexus:airframe = "bar"\n    }\n}\n'
+_IMU_RATE_500 = 'over "vehicle"\n{\n    over "body"\n    {\n        over "Imu"\n        {\n            float nexus:rate = 500\n        }\n    }\n}\n'
 
 
 def _layer(tmp_path, body: str, name: str = "override.usda") -> Path:
@@ -493,86 +425,61 @@ def _layered(tmp_path, vehicle: str, layer: Path | str) -> LaunchConfig:
     return LaunchConfig.from_dict({"vehicle": vehicle, "scene": "empty", "layer": str(layer)})
 
 
-class _Handed(Px4Fake):
-    """The fake PX4 a row of the registry sends the run to, which keeps the airframe the build hands it."""
-
-    def __init__(self, *, airframe: str, **run):
-        super().__init__(**run)
-        self.airframe = airframe
-
-
-def _referenced(tmp_path, metadata: str = "", contents: str = "", airframe: str | None = "astro_max") -> str:
-    """A local vehicle whose root prim `/vehicle` references the local fixture vehicle of
-    ``tests/usd/sensor_vehicle.py`` and declares the PX4 SITL peer on its scope `Px4Sitl`, on `airframe`, or
-    authoring none there for `None`, with `metadata` and `contents` of the root prim's own.
-    """
-    authored = f'        string nexus:airframe = "{airframe}"\n' if airframe is not None else ""
-    peer = f'    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n    {{\n{authored}    }}\n'
+def _referenced_imu(tmp_path, metadata: str = "", contents: str = "", rate: float | None = 250.0) -> str:
+    """A local Pure Plant vehicle referencing the base fixture with an Inertial Measurement Unit (IMU) on ``/vehicle/body/Imu``."""
+    authored = f"            float nexus:rate = {rate:g}\n" if rate is not None else ""
+    body_imu = (
+        '    over "body"\n    {\n'
+        '        def Sphere "Imu" (\n            prepend apiSchemas = ["NexusImuAPI"]\n        )\n'
+        f"        {{\n            double radius = 0.01\n{authored}        }}\n"
+        "    }\n"
+    )
     path = tmp_path / "referencing_vehicle.usda"
     path.write_text(
         f'#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-        f'def Xform "vehicle" (\n    references = @{sv.BASE}@\n{metadata})\n{{\n{peer}{contents}}}\n'
+        f'def Xform "vehicle" (\n    references = @{sv.BASE}@\n{metadata})\n{{\n{body_imu}{contents}}}\n'
     )
     return str(path)
 
 
-def _handed_airframe(tmp_path, vehicle: str, layer: Path) -> list[str]:
-    """Build `vehicle` over `layer` for real, the PX4 SITL peer sent to a fake that keeps its airframe,
-    and return the airframe the build handed each PX4 peer of the run.
-    """
+def _built_imu_rates(tmp_path, vehicle: str, layer: Path) -> list[float]:
+    """Build Pure Plant `vehicle` over `layer` and return the configured ``rate`` of each Inertial Measurement Unit (IMU) sensor."""
     import nexus_uav._src.build.launch as L
 
     launch = LaunchConfig.from_dict(
         {"vehicle": vehicle, "scene": sv.SCENE, "layer": str(layer), "runtime": {"device": "cpu"}}
     )
-    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": _Handed}))
-    handed = [peer.airframe for peer in loop.peers if isinstance(peer, _Handed)]
+    loop = L.build_from_launch(launch, preroll_timeout=10.0, extra_components=[sv.Controller()])
+    rates = [float(s.rate) for s in loop.sensors if hasattr(s, "rate")]
     loop.close()
-    return handed
+    return rates
 
 
 def test_a_layer_that_changes_a_declared_value_changes_what_the_run_builds(tmp_path, warp_cpu):
-    """A layer that changes a declared value changes what the run builds.
+    """A layer that changes a declared physical sensor value changes what the run builds."""
+    layer = _layer(tmp_path, _IMU_RATE_500)
 
-    Given a vehicle that references the local fixture vehicle and declares the PX4 SITL peer on airframe
-    `astro_max`, and a layer that sets `nexus:airframe` to `bar` on the peer's scope, when the run
-    builds    with the PX4 SITL peer sent to a fake, then the build hands the fake airframe `bar`.
-    """
-    layer = _layer(tmp_path, _AIRFRAME_BAR)
-
-    assert _handed_airframe(tmp_path, _referenced(tmp_path), layer) == ["bar"]
+    assert _built_imu_rates(tmp_path, _referenced_imu(tmp_path), layer) == [500.0]
 
 
 def test_a_layer_that_selects_a_variant_builds_that_variant(tmp_path, warp_cpu):
-    """A layer that selects a variant builds that variant.
-
-    Given a vehicle that references the local fixture vehicle and adds an `airframe` variant set whose
-    selection is `a`, and a layer that selects its second variant, `b`, when the run builds with the
-    PX4 SITL peer sent to a fake, then the build hands the fake variant `b`'s airframe, `b`.
-    """
-    metadata = '    variants = {\n        string airframe = "a"\n    }\n    prepend variantSets = "airframe"\n'
+    """A layer that selects a variant builds that variant."""
+    metadata = '    variants = {\n        string imu_mode = "slow"\n    }\n    prepend variantSets = "imu_mode"\n'
     contents = (
-        '    variantSet "airframe" = {\n'
-        '        "a" {\n            over "Px4Sitl"\n            {\n                string nexus:airframe = "a"\n'
-        "            }\n        }\n"
-        '        "b" {\n            over "Px4Sitl"\n            {\n                string nexus:airframe = "b"\n'
-        "            }\n        }\n    }\n"
+        '    variantSet "imu_mode" = {\n'
+        '        "slow" {\n            over "body" {\n                over "Imu" {\n                    float nexus:rate = 100\n                }\n            }\n        }\n'
+        '        "fast" {\n            over "body" {\n                over "Imu" {\n                    float nexus:rate = 400\n                }\n            }\n        }\n'
+        "    }\n"
     )
-    layer = _layer(tmp_path, 'over "vehicle" (\n    variants = {\n        string airframe = "b"\n    }\n)\n{\n}\n')
+    layer = _layer(tmp_path, 'over "vehicle" (\n    variants = {\n        string imu_mode = "fast"\n    }\n)\n{\n}\n')
 
-    vehicle = _referenced(tmp_path, metadata, contents, airframe=None)
+    vehicle = _referenced_imu(tmp_path, metadata, contents, rate=None)
 
-    assert _handed_airframe(tmp_path, vehicle, layer) == ["b"]
+    assert _built_imu_rates(tmp_path, vehicle, layer) == [400.0]
 
 
 def test_a_layer_that_deactivates_a_declaration_builds_nothing_for_it(tmp_path, warp_cpu):
-    """A layer that deactivates a declaration builds nothing for it.
-
-    Given the local fixture vehicle with an Inertial Measurement Unit (IMU), a magnetometer, a barometer
-    and a Global Positioning System (GPS) receiver, and a layer that deactivates the magnetometer's
-    prim, when the run builds with the PX4 SITL peer sent to its fake, then it builds the IMU, the
-    barometer and the GPS receiver, and no magnetometer.
-    """
+    """A layer that deactivates a declaration builds nothing for it."""
     import nexus_uav._src.build.launch as L
 
     sensors = "".join(
@@ -584,7 +491,7 @@ def test_a_layer_that_deactivates_a_declaration_builds_nothing_for_it(tmp_path, 
             ("Gps", "NexusGpsAPI"),
         )
     )
-    vehicle = sv.vehicle(tmp_path, sensors, px4=True)
+    vehicle = sv.vehicle(tmp_path, sensors)
     layer = _layer(
         tmp_path,
         'over "vehicle"\n{\n    over "body"\n    {\n'
@@ -592,10 +499,10 @@ def test_a_layer_that_deactivates_a_declaration_builds_nothing_for_it(tmp_path, 
         "    }\n}\n",
     )
     launch = LaunchConfig.from_dict(
-        {"vehicle": vehicle, "scene": sv.SCENE, "layer": str(layer), "runtime": {"device": "cpu"}}
+        {"vehicle": vehicle, "scene": sv.SCENE, "layer": str(layer), "preset": "sitl", "runtime": {"device": "cpu"}}
     )
 
-    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": Px4Fake}))
+    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"px4_sitl": Px4Fake}))
     built = [type(s).__name__ for s in loop.sensors]
     loop.close()
 
@@ -603,18 +510,14 @@ def test_a_layer_that_deactivates_a_declaration_builds_nothing_for_it(tmp_path, 
 
 
 def test_the_receipt_records_the_layers_hash_beside_the_vehicle_assets(tmp_path):
-    """The receipt records the layer's hash beside the vehicle asset's.
-
-    Given a run with a layer, when it resolves, then its receipt holds the layer's sha256; and after a
-    one-byte change to the layer, the receipt holds the new sha256 instead.
-    """
+    """The receipt records the layer's hash beside the vehicle asset's."""
     from nexus_uav._src.config import resolve
 
-    vehicle = _local_vehicle(tmp_path, PX4_SITL_SCOPED)
-    layer = _layer(tmp_path, _AIRFRAME_BAR)
+    vehicle = _local_vehicle(tmp_path, 'def Xform "vehicle"\n{\n}\n')
+    layer = _layer(tmp_path, _IMU_RATE_500)
     before = hashlib.sha256(layer.read_bytes()).hexdigest()
     first = resolve(_layered(tmp_path, vehicle, layer), _catalog(tmp_path), cache_dir=tmp_path / "cache")
-    layer.write_text(layer.read_text().replace('"bar"', '"baz"'))
+    layer.write_text(layer.read_text().replace("500", "750"))
     after = hashlib.sha256(layer.read_bytes()).hexdigest()
     second = resolve(_layered(tmp_path, vehicle, layer), _catalog(tmp_path), cache_dir=tmp_path / "cache")
 
@@ -623,20 +526,16 @@ def test_the_receipt_records_the_layers_hash_beside_the_vehicle_assets(tmp_path)
 
 
 def test_a_run_with_no_layer_builds_and_records_as_today(tmp_path, monkeypatch, warp_cpu):
-    """A run with no layer builds and records as today.
-
-    Given the catalog vehicle `astro_max_base` and no layer, when the run builds with the PX4 SITL peer
-    sent to its fake, then it builds the PX4 controller, its IMU, magnetometer, barometer and Global
-    Positioning System (GPS) sensors, and one PX4 peer; and its receipt names the vehicle and the scene, no
-    layer or geodetic origin, and the airframe `astro_max` the PX4 SITL peer's declaration authors.
-    """
+    """A run of ``astro_max_base`` with ``preset="sitl"`` builds PX4, all four sensors, and ``Px4Fake``."""
     import nexus_uav._src.build.launch as L
 
     monkeypatch.delenv("NEXUS_ASSET_CACHE", raising=False)  # the shipped vehicle comes from the checkout's own cache
     monkeypatch.chdir(tmp_path)  # no project catalog: only the bundled one
-    launch = LaunchConfig.from_dict({"vehicle": "astro_max_base", "scene": "empty", "runtime": {"device": "cpu"}})
+    launch = LaunchConfig.from_dict(
+        {"vehicle": "astro_max_base", "scene": "empty", "preset": "sitl", "runtime": {"device": "cpu"}}
+    )
 
-    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": Px4Fake}))
+    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"px4_sitl": Px4Fake}))
     built = (
         type(loop.controllers[0]).__name__,
         [type(s).__name__ for s in loop.sensors],
@@ -645,25 +544,23 @@ def test_a_run_with_no_layer_builds_and_records_as_today(tmp_path, monkeypatch, 
     loop.close()
     receipt = loop.settings
     recorded = {k: receipt[k] for k in ("vehicle", "layer", "scene", "scene_start")}
-    (peer,) = [d for d in receipt["declarations"] if d["schema"] == "NexusPx4SitlAPI"]
+    (peer,) = [d for d in receipt["declarations"] if d["schema"] == "px4_sitl"]
 
     assert (built, recorded, peer["values"]) == (
         ("Px4MavlinkController", ["ImuSensor", "MagSensor", "BaroSensor", "GpsSensor"], ["Px4Fake"]),
         {"vehicle": "astro_max_base", "layer": None, "scene": "empty", "scene_start": None},
-        {"airframe": "astro_max", "params": [], "serial_slots": []},
+        {"airframe": "astro_max"},
     )
 
 
 def _px4_run(tmp_path, device: str):
-    """Build the local fixture vehicle, which declares PX4 and its SITL peer, in the fixture scene on the PX4 fake,
-    and return the loop and the receipt it carries, the one the build handed it, as JSON.
-    """
+    """Build the Pure Plant fixture vehicle with ``preset="sitl"`` and ``Px4Fake``."""
     import nexus_uav._src.build.launch as L
 
     launch = LaunchConfig.from_dict(
-        {"vehicle": sv.vehicle(tmp_path, px4=True), "scene": sv.SCENE, "runtime": {"device": device}}
+        {"vehicle": sv.vehicle(tmp_path), "scene": sv.SCENE, "preset": "sitl", "runtime": {"device": device}}
     )
-    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": Px4Fake}))
+    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=Registry({"px4_sitl": Px4Fake}))
     return loop, loop.settings
 
 
@@ -758,7 +655,7 @@ def test_a_layer_path_that_does_not_exist_fails_before_any_peer_starts(tmp_path,
     import nexus_uav._src.build.launch as L
 
     missing = tmp_path / "no_such_layer.usda"
-    launch = _layered(tmp_path, _local_vehicle(tmp_path, PX4_SITL_SCOPED), missing)
+    launch = _layered(tmp_path, _local_vehicle(tmp_path, 'def Xform "vehicle"\n{\n}\n'), missing).set_preset("sitl")
 
     with pytest.raises(FileNotFoundError) as err:
         L.build_from_launch(launch, catalog=_catalog(tmp_path), cache_dir=tmp_path / "cache")
@@ -771,7 +668,12 @@ def test_build_from_launch_rejects_custom_sink_combined_with_log_or_view(tmp_pat
     """Passing a custom sink together with output.log or output.view fails before any peer starts."""
     import nexus_uav._src.build.launch as L
 
-    lc = LaunchConfig().set_vehicle(_local_vehicle(tmp_path, PX4_SITL_SCOPED)).set_scene("empty")
+    lc = (
+        LaunchConfig()
+        .set_vehicle(_local_vehicle(tmp_path, 'def Xform "vehicle"\n{\n}\n'))
+        .set_scene("empty")
+        .set_preset("sitl")
+    )
     setattr(lc.output, flag, True)
 
     with pytest.raises(ValueError, match="sink"):
@@ -796,10 +698,9 @@ def test_build_context_device_resolves_auto_cfg_override_and_required(tmp_path, 
         name = "radio"
         clock = "on_request"
 
-        @classmethod
-        def from_usd(cls, ctx, attrs):
+        def bind_run(self, ctx):
             seen.append(ctx.device)
-            return cls()
+            return self
 
         def start(self) -> None:
             pass
@@ -812,9 +713,11 @@ def test_build_context_device_resolves_auto_cfg_override_and_required(tmp_path, 
 
     # Case 1: launch.runtime.device="auto" without CUDA resolves to "cpu" (never "auto").
     monkeypatch.setattr(wp, "is_cuda_available", lambda: False)
-    veh = sv.vehicle(tmp_path, root=sv.companion())
+    veh = sv.vehicle(tmp_path)
     lc = LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "auto"}})
-    loop = L.build_from_launch(lc, components=sv.components(StandInPeerAPI=_SpyPeer), run_dir=tmp_path / "run_auto")
+    loop = L.build_from_launch(
+        lc, extra_components=[sv.Controller()], peer_instances=[_SpyPeer()], run_dir=tmp_path / "run_auto"
+    )
     loop.close()
 
     # Case 2: explicit cfg force_cpu=True overrides CUDA detection to "cpu" in context and receipt.
@@ -822,7 +725,11 @@ def test_build_context_device_resolves_auto_cfg_override_and_required(tmp_path, 
     cfg_cpu = build_scenario()
     cfg_cpu["physics"]["force_cpu"] = True
     loop = L.build_from_launch(
-        lc, cfg=cfg_cpu, components=sv.components(StandInPeerAPI=_SpyPeer), run_dir=tmp_path / "run_cfg"
+        lc,
+        cfg=cfg_cpu,
+        extra_components=[sv.Controller()],
+        peer_instances=[_SpyPeer()],
+        run_dir=tmp_path / "run_cfg",
     )
     receipt_device = loop.settings["runtime"]["device"]
     loop.close()

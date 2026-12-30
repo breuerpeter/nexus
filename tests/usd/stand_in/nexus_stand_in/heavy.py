@@ -4,5 +4,7 @@
 class StandIn:
     """A component that records its keyword arguments."""
 
+    role = "controller"
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs

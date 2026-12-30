@@ -28,10 +28,12 @@ kernels on its own tape, so the gains stay the differentiable leaf.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import numpy as np
 import warp as wp
 
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.signals import Signal
 from nexus_uav.examples._lib.mixer import Controls
 from nexus_uav.examples._lib.observation import OBS_DIM
@@ -57,16 +59,19 @@ class PidController(Component):
         body_index: articulation body whose state drives the observation; 0 = base.
     """
 
+    role: ClassVar[Role] = "controller"
+
     def __init__(
         self,
         *,
         gains=DEFAULT_GAINS,
         goal_w=(0.0, 0.0, 1.0),
-        thrust_to_weight: float,  # required: the action scale; pass the plant's USD-derived T/W, mixer.thrust_to_weight
+        thrust_to_weight: float | None = None,
         mixer=None,
         weight: float = 0.0,
         moment_scale: float = 0.01,
-        body_index: int = 0,
+        body_index: int | None = None,
+        pre_spin_hover: bool = True,
     ):
         self.gains = np.asarray(gains, dtype=np.float32)
         # Owned goal on the host: obs_from_state and the exchange fallback read it.
@@ -77,11 +82,14 @@ class PidController(Component):
         # The 12-D observation the law reads, which the observation sensor writes, until #40 folds the sensor
         # into PID's stage.
         self.observation = Signal("observation", wp.float32, shape=(1, OBS_DIM))
-        self.thrust_to_weight = float(thrust_to_weight)
-        self.hover = hover_action(thrust_to_weight)
-        self.body_index = int(body_index)
+        self.thrust_to_weight = None if thrust_to_weight is None else float(thrust_to_weight)
+        self.hover = hover_action(self.thrust_to_weight) if self.thrust_to_weight is not None else 0.0
+        self._explicit_body_index = body_index
+        self.body_index = 0 if body_index is None else int(body_index)
+        self._pre_spin_hover = bool(pre_spin_hover)
         # The airframe moment mixer, B⁻¹ → per-rotor command, built lazily on first device use from the
-        # supplied RotorMixer. None ⇒ law-only; design-opt composes the mixer itself.
+        # supplied RotorMixer (or bound from the vehicle plant in bind()). None ⇒ law-only; design-opt
+        # composes the mixer itself.
         self._rotor_mixer = mixer
         self.weight = float(weight)
         self.moment_scale = float(moment_scale)
@@ -93,6 +101,31 @@ class PidController(Component):
         # and can replace; ``_action_wp`` is a persistent moment buffer, static address -> graph-safe.
         self.gains_wp = None
         self._action_wp = None
+
+    def bind(self, ctx) -> None:
+        """Bind airframe mixer, weight, thrust-to-weight, and optional hover pre-spin from the build context."""
+        from nexus_uav._src.core import logger
+        from nexus_uav._src.vehicle.rotors import hover_joint_velocities, single_controller_rotors
+        from nexus_uav.examples._lib import build_rotor_mixer_from_model
+
+        if self._explicit_body_index is None and ctx.physics is not None:
+            self.body_index = int(ctx.physics.base_index)
+        if self._rotor_mixer is not None or ctx.model is None or ctx.stage is None:
+            return
+        declared_rotors = single_controller_rotors(ctx.stage, consumer="PidController")
+        if self._pre_spin_hover and ctx.physics is not None:
+            ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
+        robot_mass = float(np.sum(ctx.model.body_mass.numpy()))
+        body_q = ctx.physics.state0.body_q.numpy() if ctx.physics is not None else ctx.model.state().body_q.numpy()
+        self._rotor_mixer = build_rotor_mixer_from_model(ctx.model, declared_rotors, body_q)
+        self.weight = robot_mass * 9.81
+        if self.thrust_to_weight is None:
+            self.thrust_to_weight = self._rotor_mixer.thrust_to_weight(robot_mass)
+        self.hover = hover_action(self.thrust_to_weight)
+        self.controls = Signal("controls", wp.float32, shape=(1, self._rotor_mixer.nr))
+        logger.info(
+            f"pid-loop: robot_mass={robot_mass:.4f} kg, goal={tuple(self.goal_w)}, t2w={self.thrust_to_weight:.3f}"
+        )
 
     # -- lifecycle; no I/O: a controller with no peer has nothing to connect to --
     def connect(self, links) -> None:

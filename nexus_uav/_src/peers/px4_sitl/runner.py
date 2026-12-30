@@ -49,11 +49,12 @@ import threading
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import Any, ClassVar
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.peers import LABEL, containers
+from nexus_uav._src.peers import LABEL, check_peer_attrs, containers, pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_container
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
@@ -274,6 +275,13 @@ def build(tree: Path, *, backend: str | None = None, ccache: bool = True) -> Non
         print(out.decode(errors="replace"), flush=True)
 
 
+def _is_untrusted_pin(pin: PeerPin | None) -> bool:
+    """Return whether ``pin`` comes from a flight log or untrusted project source and stays off shared ``ccache``."""
+    if pin is None:
+        return False
+    return replay.is_log_pin(pin) or (pin.from_project and not pins.project_pins_trusted())
+
+
 def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
     """Resolve the PX4 tree and build it, the way a run's first use does, and return the tree.
 
@@ -285,7 +293,7 @@ def prepare(pin: PeerPin | None = None, *, backend: str | None = None) -> Path:
     tree = checkout.tree(pin)
     if tree is None:
         raise RuntimeError("PX4 pin resolved to no checkout directory")
-    build(tree, backend=backend, ccache=not (pin is not None and replay.is_log_pin(pin)))
+    build(tree, backend=backend, ccache=not _is_untrusted_pin(pin))
     return tree
 
 
@@ -320,8 +328,8 @@ class Px4Sitl(ContainerPeer):
     """One PX4 SITL autopilot for one run, running in a container or natively on the host.
 
     Args:
-        airframe: The airframe's make target without PX4's ``none_`` prefix, ``astro_max``: the
-            ``nexus:airframe`` of the vehicle's ``NexusPx4SitlAPI``.
+        airframe: The airframe's make target without PX4's ``none_`` prefix, such as ``astro_max``;
+            defaults to the vehicle catalog's ``px4_airframe`` metadata when omitted.
         pin: The peer's pin, checked by :meth:`check_pin`; the start resolves the PX4 tree from it
             through :func:`checkout.tree`.
         instance: The run's instance, which numbers PX4's ports and its system id.
@@ -342,12 +350,10 @@ class Px4Sitl(ContainerPeer):
             PX4's stock User Datagram Protocol (UDP) ground-station link to port 14550, so PX4 never opens it. The
             offboard link stays active, and ``OffboardClient`` on it still sends ``MAV_TYPE_GCS`` heartbeats at 1 Hz.
         serial_slots: Explicit slot bindings for wired serial peers, each ``name=slot`` or ``name=slot:noforward``
-            with slot ``0``, ``1``, or ``2``: the ``nexus:serialSlots`` of the vehicle's ``NexusPx4SitlAPI``. Required
-            when two or three serial lines wire to PX4 so stacking or deactivating Universal Scene Description (USD)
-            layers never moves a peer between ``MAV_0``, ``MAV_1``, and ``MAV_2``. The peer skips entries for inactive
-            or not-wired peers.
-        params: The PX4 parameters the peer sets at PX4's boot, each ``name=value``: the ``nexus:params`` of the
-            vehicle's ``NexusPx4SitlAPI``.
+            with slot ``0``, ``1``, or ``2``. Required when two or three serial lines wire to PX4 so enabling or
+            disabling peers keeps each peer on its assigned ``MAV_0``, ``MAV_1``, or ``MAV_2`` slot. The peer skips
+            entries for inactive or unwired peers.
+        params: Optional PX4 parameters set at boot, each formatted as ``name=value``.
         has_battery: Whether the vehicle declares an active ``NexusBatteryAPI`` pack. When true and ``params``
             doesn't override ``SIM_BAT_DRAIN``, the run overlays a filtered ``rcS`` that omits
             ``battery_simulator start`` for this run alone without persisting any parameter change to the store.
@@ -369,55 +375,124 @@ class Px4Sitl(ContainerPeer):
     static_ports = True
     stop_grace = STOP_GRACE_S
     recording_file_only = True
+    vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe", "px4_params": "params"}
+    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial", "clean"})
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
+
+    @classmethod
+    def check_launch_trust(cls, pin: PeerPin | None, attrs: Mapping[str, Any] | None = None) -> None:
+        """Refuse unapproved log-selected or project-selected native PX4 builds before any peer starts."""
+        if pin is None:
+            return
+        backend = (attrs or {}).get("backend")
+        try:
+            replay.check_backend_for_pin(pin, backend=backend)
+        except ValueError as exc:
+            raise RunError(str(exc)) from exc
+
+    @classmethod
+    def instance_free_for(cls, attrs: Mapping[str, Any]):
+        """Return an instance-availability check honoring ``attrs['backend']`` so native presets avoid Docker."""
+        resolved = resolve_backend(attrs.get("backend"))
+        return lambda instance: _px4_instance_free(instance, backend=resolved)
 
     @classmethod
     def from_usd(cls, ctx, attrs):
-        """Construct the PX4 SITL peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the PX4 SITL peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
         return super().from_usd(ctx, {**attrs, "has_battery": has_declared_battery(ctx.stage)})
+
+    def bind_run(self, ctx: Any) -> Px4Sitl:
+        """Bind a Python-constructed :class:`Px4Sitl` to the run's pin, instance, log dir, serial links, and metadata."""
+        airframe = self.airframe or str(ctx.vehicle_metadata.get("px4_airframe") or "")
+        params = self._raw_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
+        pin = self.pin if self.pin is not None else ctx.pin
+        if pin is None:
+            raise ValueError("px4_sitl peer has no resolved pin")
+        clean = self.clean if self._explicit_clean else bool(ctx.clean)
+        serial = dict(ctx.serial) if ctx.serial else self._raw_serial
+        self.__init__(
+            airframe=airframe,
+            pin=pin,
+            instance=int(ctx.run_instance),
+            log_dir=ctx.run_dir,
+            serial=serial,
+            serial_slots=self._serial_slots_spec,
+            clean=clean,
+            params=params,
+            has_battery=has_declared_battery(ctx.stage),
+            backend=self._raw_backend,
+            ptrace=self._ptrace,
+        )
+        return self
 
     def __init__(
         self,
         *,
         airframe: str = "",
-        pin: PeerPin,
-        instance: int,
-        log_dir: Path,
+        pin: PeerPin | None = None,
+        instance: int = 0,
+        log_dir: Path | None = None,
         serial: Mapping[str, str] = (),
         serial_slots: Sequence[str] = (),
-        clean: bool = False,
+        clean: bool | None = None,
         params: Sequence[str] = (),
         has_battery: bool = False,
         backend: str | None = None,
         ptrace: bool | None = None,
-        **run,
+        **run: Any,
     ) -> None:
-        if not airframe:
-            raise ValueError(
-                "NexusPx4SitlAPI authors no nexus:airframe; name the PX4 SITL airframe the peer boots, such as astro_max"
-            )
-        # The airframe names a folder of the store, so a path in it would move the store, and what a clean start
-        # empties, out of the peer's cache folder.
-        if "/" in airframe or airframe in (".", ".."):
-            raise ValueError(
-                f"NexusPx4SitlAPI authors the nexus:airframe {airframe!r}, which is no airframe's name; name the PX4 "
-                "SITL airframe the peer boots, such as astro_max"
-            )
+        if not isinstance(airframe, str):
+            raise ValueError(f"px4_sitl airframe must be a string, got {airframe!r}")
+        if clean is not None and not isinstance(clean, bool):
+            raise ValueError(f"clean must be a bool or None, got {clean!r}")
+        if not isinstance(has_battery, bool):
+            raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
+        self._raw_params = (
+            tuple(params) if not isinstance(params, (str, bytes, Mapping)) and isinstance(params, Sequence) else ()
+        )
+        self._serial_slots_spec = (
+            tuple(serial_slots)
+            if not isinstance(serial_slots, (str, bytes, Mapping)) and isinstance(serial_slots, Sequence)
+            else ()
+        )
+        self._raw_serial = dict(serial)
+        self._raw_backend = backend
+        self._explicit_clean = clean is not None
         if ptrace is not None and not isinstance(ptrace, bool):
             raise ValueError(f"ptrace must be a bool or None, got {ptrace!r}")
         backend_mode = native.backend_mode(backend)
         resolved_backend = resolve_backend(backend_mode)
-        super().__init__(instance=instance, log_dir=log_dir)
+        if airframe and ("/" in airframe or airframe in (".", "..")):
+            raise ValueError(
+                f"px4_sitl airframe {airframe!r} is not a valid airframe name; name the PX4 SITL airframe to boot, "
+                "such as astro_max"
+            )
+        parsed_params = parse_params(params)
+        bound_slots = bind_serial_slots(serial, serial_slots)
+        if log_dir is not None:
+            if not airframe:
+                raise ValueError(
+                    "px4_sitl has no airframe; set px4_airframe in catalog metadata or pass airframe=... to Px4Sitl"
+                )
+            super().__init__(instance=instance, log_dir=log_dir)
+        else:
+            self.instance = int(instance)
+            self.dir = None
+            self.log_path = None
+            self._container = None
+            self._log_file = None
         self.pin = pin
         self._backend_mode = backend_mode
         self.backend = resolved_backend
         self._ptrace = ptrace
         self.tree: Path | None = None  # resolved at start, which can fetch it
         self.airframe = airframe
-        self.serial_slots = bind_serial_slots(serial, serial_slots)
+        self.serial_slots = bound_slots
         self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
-        self.clean = clean
-        self.params = parse_params(params)
-        self.has_battery = bool(has_battery)
+        self.clean = clean if clean is not None else False
+        self.params = parsed_params
+        self.has_battery = has_battery
         self._process: native.NativePx4Process | None = None
         self._native_build_dir: Path | None = None
         self._native_work_dir: Path | None = None
@@ -442,7 +517,7 @@ class Px4Sitl(ContainerPeer):
         self.tree = checkout.tree(self.pin)
         if self.tree is None:
             raise RuntimeError("PX4 pin resolved to no checkout directory")
-        build(self.tree, backend="docker", ccache=not replay.is_log_pin(self.pin))
+        build(self.tree, backend="docker", ccache=not _is_untrusted_pin(self.pin))
         logger.info(
             f"launching PX4 SITL {self.container} (none_{self.airframe}, instance {self.instance}) -> {self.log_path}"
         )

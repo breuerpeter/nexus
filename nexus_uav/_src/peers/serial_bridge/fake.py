@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers import check_peer_attrs
 
 from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, HOST, NAME, _check_port, _check_port_name, _check_serial
 
@@ -14,26 +15,61 @@ class SerialBridgeFake:
     """In-process stand-in for :class:`~nexus_uav._src.peers.serial_bridge.runner.SerialBridge`."""
 
     name, clock, static_ports = NAME, "on_request", True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"port", "port_name", "target", "line", "label"})
+
+    @classmethod
+    def default_serial_links(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, str]:
+        """Return requested serial link for a preset or command-line fake serial bridge."""
+        cfg = dict(attrs or {})
+        target = cfg.get("target", "px4_sitl")
+        line = str(cfg.get("line", "link")).strip() or "link"
+        return {line: str(target)} if target else {}
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridgeFake:
-        """Construct the fake serial bridge from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the fake serial bridge from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
+
+    def peer_serial_links(self) -> dict[str, str]:
+        """Return the serial link requested by this fake serial bridge."""
+        return {self._requested_line: self.target} if self.target else {}
+
+    def bind_run(self, ctx: Any) -> SerialBridgeFake:
+        """Bind a Python-constructed :class:`SerialBridgeFake` to the run's instance and serial link."""
+        serial = dict(ctx.serial) if ctx.serial else self._raw_serial
+        self.instance = int(ctx.run_instance)
+        self.port = _check_port(self.base_port, self.instance)
+        self.line_name, self.serial_end = _check_serial(serial)
+        self.port_name = _check_port_name(self.port_name, line_name=self.line_name)
+        self.serial = {self.line_name: self.serial_end}
+        return self
 
     def __init__(
         self,
         *,
         port: int = DEFAULT_PORT,
         port_name: str = DEFAULT_PORT_NAME,
+        target: str | None = None,
+        line: str = "link",
+        label: str | None = None,
         instance: int = 0,
         serial: Mapping[str, str] | None = None,
         **run: Any,
     ) -> None:
         del run
+        self.target: str | None = None if target is None else (str(target).strip() or None)
+        self._requested_line = str(line).strip() or "link"
+        self.label: str | None = None if label is None else (str(label).strip() or None)
+        self._raw_serial = dict(serial) if serial is not None else None
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
-        self.line_name, self.serial_end = _check_serial(serial)
+        if serial is not None or self.target is None:
+            self.line_name, self.serial_end = _check_serial(serial)
+            self.serial: dict[str, str] = {self.line_name: self.serial_end}
+        else:
+            self.line_name, self.serial_end = self._requested_line, ""
+            self.serial = {}
         self.port_name = _check_port_name(port_name, line_name=self.line_name)
-        self.serial: dict[str, str] = {self.line_name: self.serial_end}
         self._up = False
 
     def ports(self) -> PortMap:

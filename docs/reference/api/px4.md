@@ -18,7 +18,7 @@ and `timeout` counts sim seconds, defaulting to `sim.wait_timeout`. When no hear
 import nexus_uav as nx
 from nexus_uav.px4 import OffboardClient
 
-with nx.Sim("astro_max_base", scene="empty") as sim:
+with nx.Sim("astro_max_base", scene="empty", preset="sitl") as sim:
     sim.start()
     with OffboardClient.connect(sim, 10.0) as op:  # binds sim.ports["offboard"]["port"] (proxied from 14540 + instance)
         op.takeoff(2.0)
@@ -43,8 +43,12 @@ from nexus_uav.px4 import MissionItem, Plan, read_plan
 ::: nexus_uav.px4.geofence_circle
 ::: nexus_uav.px4.rally_point
 
-`Px4Fake` stands in for the PX4 SITL peer in tests without Docker or a PX4 checkout.
+`Px4MavlinkController`, `Px4Sitl`, `XrceAgent`, and `Px4Fake` compose PX4 runs explicitly on Pure Plant
+vehicles via `Sim(..., preset="sitl")` or `Sim(..., components=[...], peers=[...])`.
 
+::: nexus_uav.px4.Px4MavlinkController
+::: nexus_uav.px4.Px4Sitl
+::: nexus_uav.px4.XrceAgent
 ::: nexus_uav.px4.Px4Fake
 
 `px4_command` runs PX4 shell applets such as `listener`, `param`, `commander`, `perf`, `uorb`, and

@@ -8,8 +8,8 @@ loads the exported ``policy.pt`` and flies it on the articulated vehicle, its ro
 motors the policy trained against, closing the loop: train on Isaac-Lab-on-Newton →
 deploy on the core.
 
-**The shape.** A zero-arg, self-contained script: it assembles its own loop, the
-example-owned :mod:`assembly`, and hosts it via ``Sim._from_loop``, holding its guidance. The
+**The shape.** A zero-arg, self-contained script: it constructs :class:`TrainedPolicyController`
+and :class:`GeofenceGuidance` and flies them directly through ``nx.Sim(..., components=[...])``. The
 controller builds its observation from the estimate the passthrough estimator writes, the single
 train↔deploy obs source, and runs its TorchScript inference in a host stage; everything else runs CUDA-graph
 captured. A geofence guidance sequences the waypoints, advancing on arrival, since the policy is
@@ -34,10 +34,10 @@ import time
 import numpy as np
 
 import nexus_uav as nx
-from nexus_uav._src.build.launch import resolve_scenario
-from nexus_uav._src.config import LaunchConfig
+from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
 from nexus_uav.examples._lib import dump_run
-from nexus_uav.examples.controllers.policy.assembly import build_policy_loop
+from nexus_uav.examples.controllers.policy.assembly import POLICY_DT
+from nexus_uav.examples.controllers.policy.controller import TrainedPolicyController
 from nexus_uav.examples.controllers.policy.goto.geofence import GeofenceGuidance
 
 # Everything this demo is, in one place: zero required args, the configuration IS the example;
@@ -88,18 +88,16 @@ def main() -> None:
     args, _ = ap.parse_known_args()
     policy = _resolve_policy(args.policy)
     nx.logger.info(f"[policy] policy={policy}  {len(WAYPOINTS)} waypoints")
-    launch = LaunchConfig().set_vehicle(VEHICLE).set_scene(SCENE)
-    launch.runtime.device = "cuda"  # prefer CUDA; resolve_device falls back to CPU when there is none
-    vehicle_usd, _resolved, cfg = resolve_scenario(launch)
-    orch = build_policy_loop(
-        cfg,
-        policy_path=policy,
-        vehicle_usd=vehicle_usd,
-        max_steps=MAX_STEPS,
-        rerun=True,  # the .rrd is the demo's artifact
-    )
+    controller = TrainedPolicyController(policy_path=policy, policy_dt=POLICY_DT)
     guidance = GeofenceGuidance(bounds=FENCE)
-    with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+    with nx.Sim(
+        VEHICLE,
+        scene=SCENE,
+        device="cuda",
+        components=[GroundTruthEstimator(), guidance, controller],
+        max_steps=MAX_STEPS,
+        log=True,
+    ) as sim:
         guidance.set_mission(WAYPOINTS)  # the guidance sequences these, advances on arrival, ends the run
         t0 = time.time()
         sim.run()  # blocks until the mission completes, or the safety cap

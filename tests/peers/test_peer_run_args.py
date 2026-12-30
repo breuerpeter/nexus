@@ -48,11 +48,23 @@ def _launch(
     root: str = "",
     body: str = "",
     px4: bool = True,
-    peers: dict[str, str | None] | None = None,
+    peers: dict[str, str | bool | None] | None = None,
     rtf: float = 0.0,
 ):
-    vehicle = sv.vehicle(tmp_path, body=body, root=root, px4=px4)
-    cfg = LaunchConfig().set_vehicle(str(vehicle)).set_scene(sv.SCENE)
+    vehicle = sv.vehicle(tmp_path, body=body, root=root)
+    cat_path = tmp_path / "fixture.catalog.yaml"
+    cat_path.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"fixture": {"usd": {"path": str(vehicle)}, "px4_airframe": "astro_max"}},
+                "scenes": {"flat": {"usd": {"path": sv.SCENE}}},
+            }
+        )
+    )
+    cfg = LaunchConfig().set_vehicle("fixture").set_scene("flat")
+    cfg.catalog = str(cat_path)
+    if px4:
+        cfg.set_preset("sitl")
     cfg.runtime.device = "cpu"
     cfg.runtime.rtf = rtf
     if peers:
@@ -61,7 +73,7 @@ def _launch(
     return cfg
 
 
-def test_disabling_declared_px4_peer_skips_launch_without_temp_usd_layer(isolated_daemon, tmp_path):
+def test_disabling_preset_px4_peer_skips_launch_without_temp_usd_layer(isolated_daemon, tmp_path):
     """``peers={"px4_sitl": None}`` skips PX4 Software In The Loop (SITL), leaves instance 0, and stamps receipt."""
     launch = _launch(tmp_path, peers={"px4_sitl": None})
     loop = L.build_from_launch(launch, run_dir=tmp_path / "run")
@@ -70,7 +82,7 @@ def test_disabling_declared_px4_peer_skips_launch_without_temp_usd_layer(isolate
         assert loop.peers == []
         assert loop.settings["disabled_peers"] == ["px4_sitl"]
         assert "px4_sitl" not in loop.settings["peers"]
-        assert all(d["schema"] != "NexusPx4SitlAPI" for d in loop.settings["declarations"])
+        assert all(d["schema"] != "px4_sitl" for d in loop.settings["declarations"])
     finally:
         loop.stop()
 
@@ -116,18 +128,15 @@ def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path, m
     """Turning off a peer that a component requires raises ``ValueError``."""
 
     class _SensorNeedingRenderer(Component):
+        role = "sensor"
         requires = ("stub_render",)
-
-        @classmethod
-        def from_usd(cls, ctx, attrs):
-            return cls()
 
         def stages(self) -> list[Stage]:
             return [Stage("sense", "host", lambda tick: None)]
 
     class _StubRender:
         name = "stub_render"
-        clock = "in-process"
+        clock = "on_request"
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -145,68 +154,89 @@ def test_disabling_required_peer_raises_value_error(isolated_daemon, tmp_path, m
         def artifacts(self):
             return {}
 
-    registry = sv.components(
-        NexusPx4SitlAPI=Px4Fake,
-        StandInSensorAPI=_SensorNeedingRenderer,
-        stub_render=_StubRender,
-    )
-    launch = _launch(tmp_path, body=sv.prim("Eye", "StandInSensorAPI"), peers={"stub_render": None})
+    registry = sv.components(px4_sitl=Px4Fake, stub_render=_StubRender)
+    launch = _launch(tmp_path, peers={"stub_render": None})
 
     with pytest.raises(ValueError, match="cannot disable required peer 'stub_render'"):
-        L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
-
-    # Even if a peer is both declared on a prim and required by a component, disabling it fails.
-    both_registry = sv.components(
-        NexusPx4SitlAPI=Px4Fake,
-        StandInSensorAPI=_SensorNeedingRenderer,
-        StandInPeerAPI=_StubRender,
-        stub_render=_StubRender,
-    )
-    both_dir = tmp_path / "both"
-    both_dir.mkdir()
-    both_launch = _launch(
-        both_dir,
-        body=sv.prim("Eye", "StandInSensorAPI"),
-        root=sv.prim("StubPeer", "StandInPeerAPI"),
-        peers={"stub_render": None},
-    )
-    with pytest.raises(ValueError, match="cannot disable required peer 'stub_render'"):
-        L.build_from_launch(both_launch, components=both_registry, run_dir=tmp_path / "run_both")
+        L.build_from_launch(
+            launch,
+            components=registry,
+            extra_components=[_SensorNeedingRenderer()],
+            run_dir=tmp_path / "run",
+        )
 
     # Passing a pin override for a peer that defines no check_pin raises ValueError rather than AttributeError,
     # both via launch.peers and via an environment variable.
     pin_dir = tmp_path / "unpinnable"
     pin_dir.mkdir()
-    pin_launch = _launch(pin_dir, body=sv.prim("Eye", "StandInSensorAPI"), peers={"stub_render": "/tmp/custom"})
+    pin_launch = _launch(pin_dir, peers={"stub_render": "/tmp/custom"})
     with pytest.raises(ValueError, match="does not accept pin overrides"):
-        L.build_from_launch(pin_launch, components=registry, run_dir=tmp_path / "run_pin")
+        L.build_from_launch(
+            pin_launch,
+            components=registry,
+            extra_components=[_SensorNeedingRenderer()],
+            run_dir=tmp_path / "run_pin",
+        )
 
     env_dir = tmp_path / "unpinnable_env"
     env_dir.mkdir()
     monkeypatch.setenv("NEXUS_STUB_RENDER_REF", "bogus")
-    env_launch = _launch(env_dir, body=sv.prim("Eye", "StandInSensorAPI"))
+    env_launch = _launch(env_dir)
     with pytest.raises(ValueError, match="does not accept pin overrides"):
-        L.build_from_launch(env_launch, components=registry, run_dir=tmp_path / "run_env_pin")
+        L.build_from_launch(
+            env_launch,
+            components=registry,
+            extra_components=[_SensorNeedingRenderer()],
+            run_dir=tmp_path / "run_env_pin",
+        )
 
 
-def test_disabling_wired_companion_peer_drops_its_connections_and_serial_requirement(isolated_daemon, tmp_path):
-    """Disabling a companion peer with serial and input connections lets PX4 run unthrottled without error."""
+def test_disabling_preset_companion_peer_drops_its_connections_and_serial_requirement(isolated_daemon, tmp_path):
+    """Disabling a preset peer with serial and input connections lets PX4 run unthrottled without error."""
     radio = sv.radio()
     radio.clock = "free"  # skipping it must drop the rtf == 1 check
+    radio.default_serial_links = classmethod(lambda cls, attrs=(): {"autopilot": "px4_sitl"})
+    radio.default_sensor_inputs = classmethod(lambda cls, attrs=(): {"camera": ("Eye",)})
 
     class _DummySensor(Component):
-        @classmethod
-        def from_usd(cls, ctx, attrs):
-            return cls()
+        role = "sensor"
 
         def stages(self) -> list[Stage]:
             return [Stage("sense", "host", lambda tick: None)]
 
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=radio, StandInSensorAPI=_DummySensor)
-    root = sv.companion(autopilot=sv.PX4_PRIM, inputs={"camera": f"{sv.BODY}/Eye"})
-    launch = _launch(tmp_path, body=sv.prim("Eye", "StandInSensorAPI"), root=root, peers={"radio": None}, rtf=0.0)
-
-    loop = L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+    vehicle = sv.vehicle(tmp_path)
+    cat_path = tmp_path / "preset_radio.catalog.yaml"
+    cat_path.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"fixture": {"usd": {"path": str(vehicle)}, "px4_airframe": "astro_max"}},
+                "scenes": {"flat": {"usd": {"path": sv.SCENE}}},
+                "presets": {
+                    "with_radio": {
+                        "controllers": [{"name": "px4"}],
+                        "peers": {"px4_sitl": {}, "radio": {}},
+                    }
+                },
+            }
+        )
+    )
+    launch = LaunchConfig.from_dict(
+        {
+            "vehicle": "fixture",
+            "scene": "flat",
+            "preset": "with_radio",
+            "catalog": str(cat_path),
+            "peers": {"radio": None},
+            "runtime": {"device": "cpu", "rtf": 0.0},
+        }
+    )
+    registry = sv.components(px4_sitl=Px4Fake, radio=radio)
+    loop = L.build_from_launch(
+        launch,
+        components=registry,
+        extra_components=[_DummySensor()],
+        run_dir=tmp_path / "run",
+    )
     try:
         assert radio.events == []
         assert loop.settings["disabled_peers"] == ["radio"]
@@ -215,13 +245,16 @@ def test_disabling_wired_companion_peer_drops_its_connections_and_serial_require
 
 
 def test_disabling_serial_target_while_caller_peer_enabled_raises(isolated_daemon, tmp_path):
-    """Disabling PX4 while a companion peer still wires a serial line to it raises ``ValueError`` before launch."""
+    """Disabling PX4 while a sibling peer still wires a serial line to it raises ``ValueError`` before launch."""
     radio = sv.radio()
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=radio)
-    launch = _launch(tmp_path, root=sv.companion(autopilot=sv.PX4_PRIM), peers={"px4_sitl": None}, rtf=1.0)
+    launch = _launch(tmp_path, peers={"px4_sitl": None}, rtf=1.0)
 
-    with pytest.raises(ValueError, match="declares no other peer this run starts"):
-        L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+    with pytest.raises(ValueError, match="not active in this run"):
+        L.build_from_launch(
+            launch,
+            peer_instances=[radio(label="Companion", autopilot="px4_sitl")],
+            run_dir=tmp_path / "run",
+        )
     assert radio.events == []
 
 
@@ -235,19 +268,22 @@ def test_cli_peer_and_no_peer_flags_flow_through_sim_from_args():
             "empty",
             "--peer",
             "px4_sitl=/tmp/my-px4",
+            "--peer",
+            "xrce_agent",
             "--no-peer",
             "companion",
         ]
     )
     sim = Sim.from_args(args)
     assert sim._launch is not None
-    assert sim._launch.peers == {"px4_sitl": "/tmp/my-px4", "companion": None}
+    assert sim._launch.peers == {"px4_sitl": "/tmp/my-px4", "xrce_agent": True, "companion": None}
 
-    with pytest.raises(ValueError, match="expected NAME=REF"):
-        parse_peer_args(peers=["missing-equals"])
-    with pytest.raises(ValueError, match="expected NAME=REF"):
+    assert parse_peer_args(peers=["px4_sitl"]) == {"px4_sitl": True}
+    with pytest.raises(ValueError, match="expected NAME or NAME=REF"):
         parse_peer_args(peers=["px4_sitl="])
-    with pytest.raises(ValueError, match="expected single-line NAME=REF"):
+    with pytest.raises(ValueError, match="expected NAME or NAME=REF"):
+        parse_peer_args(peers=["=/tmp/only-ref"])
+    with pytest.raises(ValueError, match="expected single-line NAME or NAME=REF"):
         parse_peer_args(peers=["px4_sitl=line1\nline2"])
     with pytest.raises(ValueError, match="conflicting or duplicate"):
         parse_peer_args(peers=["px4_sitl=/x"], no_peers=["px4_sitl"])
@@ -329,7 +365,7 @@ def test_from_yaml_rejects_duplicate_peer_keys_and_build_revalidates_mutated_pee
 
     saved_argv = sys.argv
     try:
-        sys.argv = ["nexus", "run", "--vehicle", "astro_max_base", "--scene", "empty", "--peer", "px4_sitl"]
+        sys.argv = ["nexus", "run", "--vehicle", "astro_max_base", "--scene", "empty", "--peer", "px4_sitl="]
         with pytest.raises(SystemExit) as exc_info:
             cli_main()
         assert exc_info.value.code == 2
@@ -347,19 +383,26 @@ def test_px4_replay_passes_effective_peer_override_without_mutating_env(tmp_path
     """``replay()`` passes a single effective ``px4_sitl`` override through ``Sim(peers=...)`` without env mutation."""
     import nexus_uav._src.api.sim as sim_mod
     import nexus_uav._src.peers.px4_sitl.replay as replay_mod
-    from nexus_uav.px4 import replay
+    from nexus_uav.px4 import Px4Sitl, XrceAgent, replay
     from tests.peers.px4_sitl import ulog_file
 
     tree = tmp_path / "px4-tree"
     _checkout(tree)
     ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "a" * 40})
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
 
     with pytest.raises(ValueError, match="cannot disable"):
-        replay(ulog, str(vehicle), scene=sv.SCENE, peers={"px4_sitl": None})
+        replay(ulog, str(vehicle), scene=sv.SCENE, airframe="astro_max", peers={"px4_sitl": None})
     with pytest.raises(ValueError, match="conflicting PX4 overrides"):
-        replay(ulog, str(vehicle), scene=sv.SCENE, px4=str(tree), peers={"px4_sitl": str(tmp_path / "other")})
+        replay(
+            ulog,
+            str(vehicle),
+            scene=sv.SCENE,
+            airframe="astro_max",
+            px4=str(tree),
+            peers={"px4_sitl": str(tmp_path / "other")},
+        )
 
     seen: dict[str, object] = {}
 
@@ -385,9 +428,11 @@ def test_px4_replay_passes_effective_peer_override_without_mutating_env(tmp_path
 
     # An invalid default env var must not block an explicit peers={"px4_sitl": ...} override.
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tmp_path / "missing-default-px4"))
-    out = replay(ulog, str(vehicle), scene=sv.SCENE, peers={"px4_sitl": str(tree), "companion": None})
+    out = replay(ulog, str(vehicle), scene=sv.SCENE, airframe="astro_max", peers={"px4_sitl": str(tree)})
     assert out == {"ulog": "ok.ulg"}
-    assert seen["peers"] == {"px4_sitl": str(tree), "companion": None}
+    px4_peer = next(p for p in seen["peers"] if isinstance(p, Px4Sitl))
+    assert px4_peer.pin is not None and px4_peer.pin.ref == str(tree)
+    assert any(isinstance(p, XrceAgent) for p in seen["peers"])
     assert seen["tree"] == tree
     assert seen["env_during_sim"] == str(tmp_path / "missing-default-px4")
     assert os.environ.get("NEXUS_PX4_SITL_REF") == str(tmp_path / "missing-default-px4")

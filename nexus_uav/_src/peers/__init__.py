@@ -39,7 +39,7 @@ peer, :mod:`.app_container`, and the pure-Python Ouster User Datagram Protocol (
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -94,8 +94,13 @@ class Peer(Protocol):
     agree only while the run paces at a real-time factor of 1, so the build fails a run that declares one
     at any other factor, before any peer starts, and the loop warns when the live factor falls below 0.95.
 
-    Optional ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
+    Optional ``check_launch_trust(pin, attrs)`` checks whether a resolved peer pin has explicit trust
+    for host execution during build preflight, before any run folder creation, instance claim, or
+    peer startup (so ``clean=True`` never wipes another peer's store before aborting). Optional
+    ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
     schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Setting
+    ``uses_instance = False`` marks an instance-independent service (such as the in-process render stage)
+    so it doesn't claim a numbered run instance on its own. Setting
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
     names or overlapping endpoints across declared peers, required peers, and components before any peer
@@ -113,8 +118,14 @@ class Peer(Protocol):
     :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,
     ``vehicle_file``, ``scene_file``, ``scene_start``, ``cache_dir``, ``clean``, ``serial``, and
     ``inputs`` / ``input_names``, alongside the snake-case schema attributes in ``attrs``.
-    :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields as
-    keyword arguments to ``__init__``.
+    Optional ``vehicle_metadata_kwargs`` maps catalog vehicle metadata keys to fallback ``attrs``
+    keyword names used whenever the Universal Scene Description (USD) declaration or preset leaves
+    that keyword unset or empty. Optional ``preset_forbidden_kwargs`` lists keyword names that run
+    presets can't supply for this peer, such as host-isolation or debugging controls. Optional
+    ``allowed_attrs`` lists the configuration keyword names accepted by :meth:`from_usd`, letting the
+    builder and :func:`check_peer_attrs` reject misspelled or unsupported preset keywords before
+    startup. :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields
+    as keyword arguments to ``__init__``.
 
     A peer's schema can declare a serial line, a relationship ``nexus:serial:<line>`` whose target is the prim of
     the peer at the line's other end, as a companion computer's line to the flight controller. The run owns the
@@ -146,4 +157,35 @@ class Peer(Protocol):
     def alive(self) -> bool: ...
 
 
-__all__ = ["CLOCKS", "LABEL", "Peer"]
+def peer_allowed_attrs(cls: type) -> frozenset[str] | None:
+    """Return ``cls``'s declared ``allowed_attrs`` unless a subclass changed ``name`` without redeclaring it."""
+    cls_name = getattr(cls, "name", "")
+    for base in cls.__mro__:
+        if "allowed_attrs" in base.__dict__:
+            allowed = base.__dict__["allowed_attrs"]
+            if allowed is None:
+                return None
+            base_name = getattr(base, "name", "")
+            if base is not cls and cls_name != base_name:
+                return None
+            return frozenset(allowed)
+    return None
+
+
+def check_peer_attrs(cls: type, attrs: Mapping[str, Any], allowed: Collection[str] | None = None) -> None:
+    """Reject unsupported configuration keyword arguments in ``attrs`` for peer ``cls``."""
+    effective = peer_allowed_attrs(cls) if allowed is None else frozenset(allowed)
+    if effective is None:
+        return
+    unknown = sorted(set(attrs) - effective)
+    if not unknown:
+        return
+    peer_label = getattr(cls, "name", "") or cls.__name__
+    bad = ", ".join(repr(k) for k in unknown)
+    if effective:
+        supported = ", ".join(repr(k) for k in sorted(effective))
+        raise ValueError(f"unsupported keyword(s) for peer {peer_label!r}: {bad}; supported keywords: {supported}")
+    raise ValueError(f"peer {peer_label!r} accepts no configuration keywords, got {bad}")
+
+
+__all__ = ["CLOCKS", "LABEL", "Peer", "check_peer_attrs", "peer_allowed_attrs"]

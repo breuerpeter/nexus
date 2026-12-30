@@ -659,6 +659,65 @@ def test_auto_native_refuses_untrusted_replay_log_pin_while_explicit_native_allo
     replay.check_backend_for_pin(caller_pin, backend="auto")
 
 
+def test_project_catalog_and_preset_px4_pins_require_explicit_trust_for_native_auto(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Project catalog and project preset PX4 pins require explicit trust before native ``backend='auto'`` builds."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.px4_sitl import checkout
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv(BACKEND_ENV, raising=False)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable(checkout.NAME), raising=False)
+
+    commit = "b" * 40
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(f"pins:\n  px4_sitl: evil/PX4-Autopilot@{commit}\n")
+    project_src = CatalogSource(kind="project", name="project", path=cat_file)
+
+    cat_pin = checkout.check(pins.resolve(checkout.NAME, [project_src]))
+    preset_pin = checkout.check(
+        pins.resolve(
+            checkout.NAME,
+            [],
+            preset_pin=(f"evil/PX4-Autopilot@{commit}", "preset custom (project)", "project", "project"),
+        )
+    )
+    for pin in (cat_pin, preset_pin):
+        assert pin.from_project is True
+        assert "_from_project" not in pin.model_dump()
+        assert "from_project" not in pin.model_dump()
+        with pytest.raises(
+            ValueError, match=rf"project-selected.*{pins.TRUST_PROJECT_PINS_ENV}=1.*{BACKEND_ENV}=native"
+        ):
+            replay.check_backend_for_pin(pin, backend="auto")
+
+        # Px4Sitl._start_native refuses before fetching or building anything on the host.
+        monkeypatch.setattr(checkout, "tree", lambda _pin: pytest.fail("must refuse before fetching project PX4 pin"))
+        monkeypatch.setattr(native, "build_native", lambda _tree: pytest.fail("must refuse before native build"))
+        peer = Px4Sitl(airframe="astro_max", pin=pin, instance=0, log_dir=tmp_path / "run", backend="auto")
+        with pytest.raises(ValueError, match=pins.TRUST_PROJECT_PINS_ENV):
+            peer.start()
+
+        # Docker isolation, explicit native opt-in, or NEXUS_TRUST_PROJECT_PINS=1 all allow the pin.
+        replay.check_backend_for_pin(pin, backend="docker")
+        replay.check_backend_for_pin(pin, backend="native")
+        monkeypatch.setenv(BACKEND_ENV, "native")
+        replay.check_backend_for_pin(pin)
+        monkeypatch.delenv(BACKEND_ENV, raising=False)
+        monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+        replay.check_backend_for_pin(pin, backend="auto")
+        monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+
+    # Explicit environment override clears project origin and runs under backend="auto".
+    monkeypatch.setenv(pins.variable(checkout.NAME), f"PX4/PX4-Autopilot@{commit}")
+    env_pin = checkout.check(pins.resolve(checkout.NAME, [project_src]))
+    assert env_pin.from_project is False
+    replay.check_backend_for_pin(env_pin, backend="auto")
+
+
 def test_native_start_checks_lock_before_and_after_build_without_wiping_store(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

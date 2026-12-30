@@ -1,51 +1,58 @@
-# catalog.yaml — the checked-in vehicle/scene catalog.
+# catalog.yaml — the checked-in vehicle, layer, scene, and preset catalog.
 #
-# S3 holds only content-addressed blobs; this file is the semantic <-> content binding. Every
-# vehicle variant is a name, its key, plus its USD, which declares its controller, or a `base`, another
-# entry's key, plus the `layers` stacked over it, the first listed strongest. A launch names the variant it flies,
-# `--vehicle astro_max_fpv`, and the scene it flies in, `--scene empty`. The name is what the run's
-# receipt records.
+# Content-addressed blobs sit under assets.base; this file binds semantic names to content hashes.
+# Every vehicle variant is either a flat `usd` entry or a `base` entry plus strongest-first `layers`.
+# Named `layers:` can be stacked as sublayers or mounted onto named vehicle mount prims via OpenUSD
+# References (`mount:`). Named `presets:` bundle controllers, peers, layers, and runtime parameters
+# orthogonally to physical vehicles (`--preset <name>` or `Sim(preset=...)`).
 #
-# Assets are referenced by `{name, sha256}`, completed against `assets.base` below into a
-# self-contained `.usdz` at <base>/assets/usd/{vehicles,scenes,layers}/<name>-<sha256>.usdz; see
-# nexus_uav/_src/assets/resolver.py, which also places an example's hosted policy at
-# <base>/assets/policies/<name>-<sha256>.pt. An entry may carry a full `url` instead, which is how a catalog
-# names a blob hosted somewhere else, or a local file. Each vehicle USD declares its rotors: a
-# `NexusEscAPI` ESC, a `NexusMotorAPI` motor and a `NexusPropellerAPI` propeller on each rotor
-# body, and `astro_max_base` also declares airframe drag with `NexusDragAPI` on its body. The
-# fpv_camera layer adds the FpvCam the render stage renders under the body.
-#
-# Each vehicle USD declares PX4 with `NexusPx4API_1` on its controller scope and the PX4 SITL peer,
-# which the run starts, with `NexusPx4SitlAPI` on a Scope of its own: `/quad/Controller` and
-# `/quad/Px4Sitl` (`iris`, running `make px4_sitl none_iris`) for `quad`, and `/astro_max/Controller`
-# and `/astro_max/Px4Sitl` (`astro_max`, running `make px4_sitl none_astro_max`) for the Astro Max
-# variants. The peer's `nexus:airframe` is the SITL airframe make target minus PX4's `none_` prefix.
-# A run's override layer deactivates the vehicle's `Px4Sitl` scope (`/quad/Px4Sitl` or
-# `/astro_max/Px4Sitl`) to fly an autopilot started elsewhere.
+# Assets referenced by `{name, sha256}` complete against `assets.base` into
+# `<base>/assets/usd/{vehicles,scenes,layers}/<name>-<sha256>.usdz` (or `<base>/<name>-<sha256>.usdz`
+# for `github://owner/repo/releases/<tag>` bases). Local plain-text `.usda` files use relative `path:`.
 
-# Where this catalog's blobs live. A project with its own catalog names its own base here.
 assets:
   base: https://d2msnygk1eldx3.cloudfront.net/public
 
 vehicles:
   quad:
-    usd: { name: quad, sha256: 410736e306d50e9c02970f5af88542d671ca4bd0495e8a1156ad3fe99f93b04e }
+    usd: { name: quad, sha256: 6457fea2c89fe049d7141fdab55dc0f30d337def62976c1a005f8fbb03c5eecd }
+    px4_airframe: iris
+    metadata:
+      px4_params:
+        - CA_ROTOR0_PX=0.20
+        - CA_ROTOR0_PY=0.20
+        - CA_ROTOR0_KM=0.05
+        - CA_ROTOR1_PX=-0.20
+        - CA_ROTOR1_PY=-0.20
+        - CA_ROTOR1_KM=0.05
+        - CA_ROTOR2_PX=0.20
+        - CA_ROTOR2_PY=-0.20
+        - CA_ROTOR2_KM=-0.05
+        - CA_ROTOR3_PX=-0.20
+        - CA_ROTOR3_PY=0.20
+        - CA_ROTOR3_KM=-0.05
+        - EKF2_MAG_TYPE=6
 
   astro_max_base:
-    usd: { name: astro_max_base, sha256: bee2591ccbf52c8395802b1cbbe7f8d97db2865f8ac6a9a7e0f75cffaa3b0540 }
+    usd: { name: astro_max_base, sha256: 5b02095101c68559147d72ce1d5301c0d480bdf1fbc00193d6bd6003092fe5e8 }
+    px4_airframe: astro_max
 
   astro_max_fpv:
     base: astro_max_base
     layers:
       - { name: fpv_camera, sha256: 5cc47d56dea67f04fc3018fd8c73cc367798ec55849257603dec186eac3a6180 }
 
+layers:
+  fpv_camera:
+    name: fpv_camera
+    sha256: 5cc47d56dea67f04fc3018fd8c73cc367798ec55849257603dec186eac3a6180
+
 # The scene USD is the single authority on what it is: authored UsdPhysics collision schemas ->
-# simulation geometry (ModelBuilder); no physics schemas -> visual-only; and since the stage-5
-# round every scene usdz also carries its own SKY (dome+sun) and optional root-layer
-# customLayerData.renderSettings metadata preserved on the resolved USD stage. Its PhysicsScene
-# prim authors where it sits on Earth, nexus:geodeticOrigin on NexusSceneAPI, and an override layer
-# moves it. Conventions: ONE root prim (defaultPrim, plain Xform, no root xformOps) so the runtime
-# places `start` with a single session-layer translate. See scripts/assets/scene_root.py.
+# simulation geometry (ModelBuilder); no physics schemas -> visual-only; and every scene usdz carries
+# its own SKY (dome+sun) and optional root-layer customLayerData.renderSettings metadata preserved on
+# the resolved USD stage. Its PhysicsScene prim authors where it sits on Earth via nexus:geodeticOrigin
+# on NexusSceneAPI, and an override layer moves it. Conventions: ONE root prim (defaultPrim, plain
+# Xform, no root xformOps) so the runtime places `start` with a single session-layer translate.
 scenes:
   empty:                              # flat ground; sky-only usdz, no static geometry
     usd: { name: empty, sha256: 6048870409ba031040676d24e56e152ae6c205807e4c1880e8b84b67e98b5947 }
@@ -61,3 +68,33 @@ scenes:
                                       # flight of the benchmark matrix takes off.
     usd: { name: powerline, sha256: bbca409406f2137e92d71979b6488d517301d45b0bc71dd0b0bf01c0aa2f1353 }
     start: [14.5, 24.0, 0.06]
+
+presets:
+  sitl:
+    description: PX4 Software In The Loop flight stack
+    controllers:
+      - px4
+    peers:
+      px4_sitl: {}
+    runtime:
+      rtf: 0.0
+
+  px4_sitl:
+    description: PX4 Software In The Loop flight stack
+    controllers:
+      - px4
+    peers:
+      px4_sitl: {}
+    runtime:
+      rtf: 0.0
+
+  px4_interactive:
+    description: Real-time PX4 Software In The Loop with live Rerun viewer
+    controllers:
+      - px4
+    peers:
+      px4_sitl: {}
+    runtime:
+      rtf: 1.0
+    output:
+      view: true

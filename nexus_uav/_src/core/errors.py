@@ -24,3 +24,23 @@ class RunError(RuntimeError):
 
 class MissingExtraError(RuntimeError):
     """A requested feature needs an optional ``nexus-uav[...]`` extra that isn't installed."""
+
+
+class AssetError(RunError):
+    """Fetching or authenticating a remote asset failed."""
+
+
+class AssetValueError(AssetError, ValueError):
+    """Asset digest or stage-composition check failed; both an :class:`AssetError` and a ``ValueError``."""
+
+
+class PluginError(RunError, ValueError):
+    """Plugin discovery or registration conflict; both a :class:`RunError` and a ``ValueError``."""
+
+
+class PluginImportError(PluginError, ImportError):
+    """Plugin entry-point import failure; a :class:`PluginError`, :class:`RunError`, and ``ImportError``."""
+
+
+class PluginTypeError(PluginError, TypeError):
+    """Plugin entry point returned an invalid object; a :class:`PluginError`, :class:`RunError`, and ``TypeError``."""

@@ -15,7 +15,7 @@ pytest.importorskip("rerun")
 pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
-import nexus_uav as nx
+from tests.conftest import sim_from_loop
 from tests.recording import _flight
 from tests.recording._flight import POSITION, rows
 
@@ -72,7 +72,7 @@ def test_a_python_exception_in_a_stage_still_writes_the_recording(tmp_path):
             raise ValueError("the controller's stage failed")
 
     orch, rrd = _flight.build(tmp_path, staging=None, controller=_flight.Controller(act))
-    with nx.Sim._from_loop(orch) as sim, pytest.raises(ValueError, match="stage failed"):
+    with sim_from_loop(orch) as sim, pytest.raises(ValueError, match="stage failed"):
         sim.run()
 
     assert rows(rrd, POSITION) == 20

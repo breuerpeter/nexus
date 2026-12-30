@@ -10,7 +10,6 @@ import time
 import pytest
 import warp as wp
 
-import nexus_uav as nx
 from nexus_uav._src.core import Component, Loop
 from nexus_uav._src.core.clock import Clock
 from nexus_uav._src.core.interfaces import Stage
@@ -19,6 +18,7 @@ from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.peers.relay import LinkFaultRelay
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.recording import Recorder
+from tests.conftest import sim_from_loop
 
 
 @wp.kernel
@@ -126,7 +126,7 @@ def test_sim_inject_cuts_degrades_and_restores_serial_link_and_records_history()
             peers=[serial],
             recorder=Recorder(),
         )
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.start()
             assert "faults/links" not in sim
             sim.step()
@@ -189,7 +189,7 @@ def test_sim_inject_degrades_udp_link_with_loss_and_rejects_mismatched_args() ->
                 fault_links={"video": relay},
                 recorder=Recorder(),
             )
-            with nx.Sim._from_loop(loop) as sim:
+            with sim_from_loop(loop) as sim:
                 sim.start()
                 assert relay.local_addr is not None
                 cli.sendto(b"ok1", relay.local_addr)
@@ -261,7 +261,7 @@ def test_sim_inject_pre_start_leaves_relay_untouched_and_disambiguates_duplicate
         peers=[s1, s2],
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         with pytest.raises(RuntimeError, match="started"):
             sim.inject("/vehicle/CompA.nexus:serial:uart", "off")
         assert s1.relay.is_cut is False
@@ -291,7 +291,7 @@ def test_sim_inject_link_fault_recaptures_cuda_record_segment_cleanly() -> None:
             peers=[serial],
             recorder=Recorder(),
         )
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.start()
             assert sim._orch.engine.captured
             sim.step()
@@ -401,7 +401,7 @@ def test_link_faults_rate_decrease_serial_loss_order_stability_disambiguated_ali
         recorder=Recorder(),
     )
     try:
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.start()
             with pytest.raises(ValueError, match="uart#0"):
                 sim.inject("uart", "off")

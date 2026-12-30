@@ -27,7 +27,7 @@ def test_a_run_made_in_the_test_suite_starts_clean_without_asking(px4_store):  #
     """
     vehicle, store = px4_store
 
-    with Sim(vehicle, scene=sv.SCENE, device="cpu"):
+    with Sim(vehicle, scene=sv.SCENE, preset="sitl", device="cpu"):
         pass
 
     assert sorted(p.name for p in store.iterdir()) == ["log"]

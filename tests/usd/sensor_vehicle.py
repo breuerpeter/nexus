@@ -20,7 +20,7 @@ import warp as wp
 
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.core.clock import DeviceClock
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.signals import Signal, wire
 from nexus_uav._src.core.stages import Bound
@@ -71,14 +71,6 @@ _MAST_JOINT = f"""
 """
 
 
-# The PX4 peer on its own scope under the root prim, on airframe `astro_max`.
-PX4_PRIM = f"{ROOT}/Px4Sitl"
-PX4_SITL = (
-    '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-    '    {\n        string nexus:airframe = "astro_max"\n    }\n'
-)
-
-
 def prim(name: str, schema: str | None, attrs: str = "", *, kind: str = "Sphere", translate=None) -> str:
     """The text of one prim named `name` of type `kind` that applies `schema`, or none, and authors `attrs`.
 
@@ -109,18 +101,14 @@ def vehicle(
     controller: str = "",
     estimator: str | None = None,
 ) -> str:
-    """Write the fixture vehicle under `tmp_path` and return its path.
+    """Write the Pure Plant fixture vehicle under ``tmp_path`` and return its path.
 
-    `body` is the text of the prims under the base body, and `root` the text of more prims under the root prim. `mast`, when given, adds the second body and
-    is the text of the prims under it. `px4` declares the PX4 Software In The Loop (SITL) peer on its scope
-    `Px4Sitl`, on airframe `astro_max`, for a run that maps it to its fake. `controller` is more text the controller's scope authors, such as a
-    connection. `estimator`, when given, declares the stand-in estimator with `StandInEstimatorAPI` on the
-    scope `Estimator`, and is the text that scope authors, such as a connection.
+    ``body`` is the text of the prims under the base body, and ``root`` the text of more prims under the root prim.
+    ``mast``, when given, adds the second body and is the text of the prims under it. ``estimator``, when given,
+    declares the stand-in estimator with ``StandInEstimatorAPI`` on the scope ``Estimator``.
     """
+    del px4, controller
     geometry = "" if mast is None else _MAST.replace("__MAST_PRIMS__", mast)
-    peer = f'    over "Controller"\n    {{\n        {controller}\n    }}\n' if controller else ""
-    if px4:
-        peer += PX4_SITL
     if estimator is not None:
         root += prim("Estimator", "StandInEstimatorAPI", estimator, kind="Scope")
     joint = "" if mast is None else _MAST_JOINT
@@ -138,7 +126,7 @@ def vehicle(
 
 over "vehicle"
 {{
-{peer}{root}{geometry}
+{root}{geometry}
     over "body"
     {{
 {body}
@@ -159,6 +147,7 @@ class HostController(Component):
     stand-in subclasses it and overrides :meth:`exchange`, and ``reads`` for the signals the exchange reads.
     """
 
+    role: ClassVar[Role] = "controller"
     width = 4
     reads: tuple = ()
 
@@ -193,6 +182,8 @@ class StandInSensor(Component):
     """A stand-in sensor: it keeps the model, its prim's path and its keyword arguments, and its one host stage does
     nothing.
     """
+
+    role: ClassVar[Role] = "sensor"
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -251,6 +242,7 @@ def estimator(*reads: Signal) -> type:
     """
 
     class StandInEstimator(Component):
+        role: ClassVar[Role] = "estimator"
         kept: ClassVar[list] = []
         runs = 0
 
@@ -329,10 +321,42 @@ def radio() -> type:
                 run["inputs"] = ctx.input_names
             return cls(**attrs, **run)
 
-        def __init__(self, **run):
-            self.run = run
+        def __init__(
+            self, *, label: str | None = None, autopilot: str | None = None, sensor_inputs: dict | None = None, **run
+        ):
+            self.label = label
+            self._autopilot = autopilot
+            self._sensor_inputs = {
+                k: (v,) if isinstance(v, str) else tuple(v) for k, v in (sensor_inputs or {}).items()
+            }
+            self.run = {"instance": 0, **run}
             self._port_index = len(type(self).built)
-            type(self).built.append(run)
+            type(self).built.append(self.run)
+
+        def peer_serial_links(self) -> dict[str, str]:
+            return {"autopilot": self._autopilot} if self._autopilot else {}
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return dict(self._sensor_inputs)
+
+        def bind_run(self, ctx) -> None:
+            self.run.update(
+                {
+                    "pin": ctx.pin,
+                    "instance": ctx.run_instance,
+                    "log_dir": ctx.run_dir,
+                    "files": list(ctx.files),
+                    "vehicle_file": ctx.vehicle_file,
+                    "scene_file": ctx.scene_file,
+                    "scene_start": ctx.scene_start,
+                    "cache_dir": ctx.cache_dir,
+                    "clean": ctx.clean,
+                }
+            )
+            if ctx.serial:
+                self.run["serial"] = dict(ctx.serial)
+            if ctx.inputs:
+                self.run["inputs"] = ctx.input_names
 
         @staticmethod
         def check_pin(pin):
@@ -369,8 +393,8 @@ def wired(sensor, time: float = 0.0):
 
 
 def components(**entries) -> Registry:
-    """A registry of the test's own: the stand-in controller for PX4, then `entries`; the install answers the rest."""
-    return Registry({"NexusPx4API_1": Controller, **entries})
+    """A registry of the test's own: ``entries`` over the install's."""
+    return Registry(dict(entries))
 
 
 def scenario() -> dict:
@@ -447,36 +471,67 @@ def build(
     catalog=None,
     device: str = "cpu",
     fall_from=None,
-    peers: dict | None = None,
+    peers: dict | list | tuple | None = None,
+    controller: Component | None = None,
+    extra_components: list | tuple = (),
+    preset: str | None = None,
     **kw,
 ):
-    """Build a run of the vehicle at `vehicle_path` on `device`, `cpu` or `cuda`, flown by the stand-in controller.
+    """Build a run of the Pure Plant vehicle at ``vehicle_path`` on ``device`` (``cpu`` or ``cuda``).
 
-    `catalog` is the catalog, for a scene of the test's own. `fall_from`, a position, places the vehicle there
-    in free flight, where it falls, in place of resting on the ground. `peers` maps a shipped peer's name to the
-    class a test sends it to, its fake, which joins the registry as a row: the PX4 SITL peer's under its schema,
-    the render stage's under its name. The rest goes to the build: `components` replaces the registry of
-    :func:`components`.
+    When a caller omits ``preset`` and neither ``controller`` nor ``extra_components`` supplies a controller,
+    attaches the stand-in :class:`Controller` automatically so sensor and recording tests fly cleanly.
+    ``peers`` accepts either a list/tuple of explicit :class:`Peer` instances or a mapping ``{peer_name: peer_cls}``
+    that registers ``peer_cls`` under ``peer_name`` and enables that peer (for ``ovrtx``, registers it as the required
+    render peer without forcing it into ``launch.peers``).
     """
     import nexus_uav._src.build.launch as launch_mod
+    from nexus_uav._src.core.interfaces import component_role
 
-    launch = LaunchConfig.from_dict(
-        {"vehicle": vehicle_path, "scene": scene, "runtime": {"device": device, "seed": seed}}
-    )
+    launch_dict: dict = {"vehicle": vehicle_path, "scene": scene, "runtime": {"device": device, "seed": seed}}
+    if preset is not None:
+        launch_dict["preset"] = preset
+    registry = kw.get("components") or components()
+    peer_instances = list(kw.pop("peer_instances", ()))
+    launch_peers: dict = {}
+    if isinstance(peers, (list, tuple)):
+        peer_instances.extend(peers)
+    elif isinstance(peers, dict):
+        for name, val in peers.items():
+            if isinstance(val, type):
+                registry.add(name, val)
+                if name != "ovrtx":
+                    launch_peers[name] = True
+            else:
+                launch_peers[name] = val
+    if launch_peers:
+        launch_dict["peers"] = launch_peers
+    launch = LaunchConfig.from_dict(launch_dict)
     if fall_from is not None:
         _, _, cfg = launch_mod.resolve_scenario(launch, catalog=catalog)
         cfg["physics"]["spawn"] = {"pos": tuple(float(v) for v in fall_from)}
         kw["cfg"] = cfg
-    registry = kw.get("components") or components()
-    for name, cls in (peers or {}).items():
-        registry.add(PEER_ROWS.get(name, name), cls)
+    extras = list(extra_components)
+    if controller is not None:
+        extras.append(controller)
+    has_ctrl = any(component_role(c) == "controller" for c in extras)
+    if not has_ctrl and preset is None:
+        from nexus_uav._src.core.components import resolve_components
+
+        try:
+            has_usd_ctrl = any(s.role == "controller" for s in resolve_components(vehicle_path, registry))
+        except Exception:
+            has_usd_ctrl = True
+        if not has_usd_ctrl:
+            extras.append(Controller())
     kw["components"] = registry
+    kw["extra_components"] = extras
+    if peer_instances:
+        kw["peer_instances"] = peer_instances
     return launch_mod.build_from_launch(launch, catalog=catalog, preroll_timeout=10.0, **kw)
 
 
-# The row of the registry each shipped peer answers: the PX4 SITL peer's schema, which a vehicle declares it with, and
-# the render stage's name, which an RTX sensor's class requires it by.
-PEER_ROWS = {"px4_sitl": "NexusPx4SitlAPI", "ovrtx": "ovrtx"}
+PEER_ROWS = {"px4_sitl": "px4_sitl", "ovrtx": "ovrtx"}
 
 
 def steps(loop, ticks: int) -> int:

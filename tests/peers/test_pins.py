@@ -1,6 +1,7 @@
-"""Every peer resolves its pin the same way: the file the peer ships in its folder, a project's
-``nexus.<peer>.ref`` beside its catalog over it, and the peer's variable, such as ``NEXUS_PX4_SITL_REF``, over both.
-The run's receipt records each peer's pin and where it came from.
+"""Every peer resolves its pin uniformly: ``bundled (peers/<name>/pin.ref) < installed plugin
+(NexusPlugin.pins / plugin catalog pins:) < project catalog (nexus.catalog.yaml pins:) <
+NEXUS_<peer>_REF < command-line flags or Sim``. The run's receipt records each peer's pin and where
+it came from.
 
 The docker daemon and the network are the system boundaries. A stand-in daemon records what a run asks
 of it, a git repository in the test's folder stands in for a PX4-Autopilot fork on GitHub, and every
@@ -12,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from docker.errors import NotFound
 
 import nexus_uav._src.build.launch as L
@@ -147,34 +149,54 @@ def _shipped(peer: str) -> Path:
     return Path(str(importlib.resources.files(f"nexus_uav._src.peers.{peer}").joinpath("pin.ref")))
 
 
-def _project(tmp_path, monkeypatch, **pins: str) -> Path:
-    """A project folder with a catalog and the pin files ``pins`` names, filename to content, as the
-    working folder. Returns the folder.
-    """
+def _project(tmp_path, monkeypatch, **pins: object) -> Path:
+    """A project folder with a ``nexus.catalog.yaml`` holding ``pins`` as the working folder."""
     project = tmp_path / "project"
     project.mkdir()
-    (project / "nexus.catalog.yaml").write_text("vehicles: {}\nscenes: {}\n")
-    for name, text in pins.items():
-        (project / name).write_text(text)
+    doc: dict[str, object] = {"vehicles": {}, "scenes": {}}
+    if pins:
+        doc["pins"] = pins
+    (project / "nexus.catalog.yaml").write_text(yaml.safe_dump(doc))
     monkeypatch.chdir(project)
     return project
 
 
 def _run(
-    tmp_path, body: str = "", *, px4: bool = True, peers: dict | None = None, root: str = "", registry=None
+    tmp_path,
+    body: str = "",
+    *,
+    px4: bool = True,
+    peers: dict | None = None,
+    peer_instances: list | tuple = (),
+    root: str = "",
+    registry=None,
 ) -> dict:
-    """Build the fixture vehicle, with ``body`` under its base body, ``root`` under its root prim and with the PX4
-    Software In The Loop (SITL) peer declared when ``px4``, in the fixture scene, with ``registry`` when given.
-    Returns what the run left: its receipt as JSON, or the error the build raised, which ends a run as well.
+    """Build the Pure Plant fixture vehicle with ``preset='sitl'`` when ``px4`` (or explicit ``peer_instances``).
+    Returns what the run left: its receipt as JSON, or the error the build raised.
     """
-    launch = LaunchConfig.from_dict(
-        {"vehicle": sv.vehicle(tmp_path, body, root=root, px4=px4), "scene": sv.SCENE, "runtime": {"device": "cpu"}}
-    )
+    from nexus_uav.px4 import Px4MavlinkController, Px4Sitl
+
+    veh_path = sv.vehicle(tmp_path, body, root=root)
+    launch = LaunchConfig.from_dict({"vehicle": veh_path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
     registry = registry if registry is not None else Registry()
+    instances = list(peer_instances)
+    if px4:
+        px4_cls = (peers or {}).get("px4_sitl", Px4Sitl)
+        if px4_cls is Px4Sitl:
+            instances.insert(0, Px4Sitl(airframe="astro_max"))
+        else:
+            instances.insert(0, px4_cls())
     for name, cls in (peers or {}).items():
-        registry.add(sv.PEER_ROWS[name], cls)
+        if name != "px4_sitl":
+            registry.add(sv.PEER_ROWS.get(name, name), cls)
     try:
-        loop = L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
+        loop = L.build_from_launch(
+            launch,
+            preroll_timeout=10.0,
+            components=registry,
+            extra_components=[Px4MavlinkController()],
+            peer_instances=instances,
+        )
     except Exception as exc:
         return {"receipt": {}, "error": exc}
     loop.close()
@@ -213,35 +235,33 @@ def test_a_px4_run_with_no_project_pin_flies_the_shipped_pin_and_records_it(daem
     ), outcome["error"]
 
 
-def test_a_projects_px4_pin_file_overrides_the_shipped_pin_and_the_receipt_names_it(daemon, tmp_path, monkeypatch):
-    """A `nexus.px4_sitl.ref` beside a project catalog overrides the shipped PX4 pin, and the receipt
-    names that file.
+def test_a_projects_px4_pin_overrides_the_shipped_pin_and_the_receipt_names_it(daemon, tmp_path, monkeypatch):
+    """A ``pins.px4_sitl`` entry in a project catalog overrides the shipped PX4 pin, and the receipt
+    names that catalog file.
 
-    Given a project catalog with `nexus.px4_sitl.ref` naming a commit of another fork, when a PX4 run
-    builds, then the run fetches that commit and flies it, and the receipt records it with the project file as
-    its source.
+    Given a project catalog with ``pins.px4_sitl`` naming a commit of another fork, when a PX4 run
+    builds, then the run fetches that commit and flies it, and the receipt records it with the project
+    catalog as its source.
     """
     sha = _fork(tmp_path, monkeypatch)
-    project = _project(tmp_path, monkeypatch, **{"nexus.px4_sitl.ref": f"example/px4@{sha}\n"})
+    project = _project(tmp_path, monkeypatch, px4_sitl=f"example/px4@{sha}")
 
     outcome = _run(tmp_path)
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None, "artifacts": {}},
+        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.catalog.yaml"), "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
-def test_the_px4_variable_beats_a_projects_pin_file_and_the_receipt_names_it(daemon, tmp_path, monkeypatch):
-    """`NEXUS_PX4_SITL_REF` set to a `repo@sha` beats a project `nexus.px4_sitl.ref`, and the receipt
-    names the variable.
+def test_the_px4_variable_beats_a_projects_pin_and_the_receipt_names_it(daemon, tmp_path, monkeypatch):
+    """`NEXUS_PX4_SITL_REF` set to a `repo@sha` beats a project catalog pin, and the receipt names the variable.
 
-    Given a project `nexus.px4_sitl.ref` naming one commit and the variable naming another, when a PX4
-    run builds, then the run fetches the variable's commit and flies it, and the receipt's source is the
-    variable.
+    Given a project catalog pinning one commit and the variable naming another, when a PX4 run builds,
+    then the run fetches the variable's commit and flies it, and the receipt's source is the variable.
     """
     sha = _fork(tmp_path, monkeypatch)
-    _project(tmp_path, monkeypatch, **{"nexus.px4_sitl.ref": "example/px4@" + "c" * 40 + "\n"})
+    _project(tmp_path, monkeypatch, px4_sitl="example/px4@" + "c" * 40)
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", f"example/px4@{sha}")
 
     outcome = _run(tmp_path)
@@ -271,41 +291,41 @@ def test_the_px4_variable_naming_a_checkout_flies_it_and_records_its_head(daemon
     ), outcome["error"]
 
 
-def test_a_pin_file_that_names_no_peer_fails_the_run_before_any_peer_starts(daemon, tmp_path, monkeypatch):
-    """A `nexus.<name>.ref` beside the catalog that names no peer fails the run before any peer starts,
-    naming the file and the peer names it accepts.
+def test_a_pin_that_names_no_peer_fails_the_run_before_any_peer_starts(daemon, tmp_path, monkeypatch):
+    """A catalog ``pins:`` entry that names no peer fails the run before any peer starts, naming the
+    source, the unknown peer, and the peer names it accepts.
 
-    Given a project catalog with `nexus.px4.ref` beside it, when a PX4 run builds, then it raises naming
-    `nexus.px4.ref`, `companion`, `px4_sitl` and `xrce_agent`, and no container starts.
+    Given a project catalog pinning `px4`, when a PX4 run builds, then it raises naming `px4`,
+    `companion`, `px4_sitl` and `xrce_agent`, and no container starts.
     """
-    _project(tmp_path, monkeypatch, **{"nexus.px4.ref": "example/px4@" + "a" * 40 + "\n"})
+    project = _project(tmp_path, monkeypatch, px4="example/px4@" + "a" * 40)
 
     outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
     message = str(outcome["error"] or "")
-    assert ([s in message for s in ("nexus.px4.ref", "companion", "px4_sitl", "xrce_agent")], daemon.runs) == (
-        [True, True, True, True],
-        [],
-    )
+    assert (
+        [s in message for s in (str(project / "nexus.catalog.yaml"), "'px4'", "companion", "px4_sitl", "xrce_agent")],
+        daemon.runs,
+    ) == ([True, True, True, True, True], [])
 
 
 @pytest.mark.parametrize(
     ("source", "text"),
-    [("file", "example/px4\n"), ("file", ""), ("variable", "")],
+    [("catalog", "example/px4"), ("catalog", ""), ("variable", "")],
     ids=["no-at", "empty", "empty-variable"],
 )
 def test_a_pin_not_in_its_peers_form_fails_the_run_naming_the_source_and_the_form(
     daemon, tmp_path, monkeypatch, source, text
 ):
-    """A pin file or variable not in its peer's form fails the run, naming the source and the form it
+    """A pin entry or variable not in its peer's form fails the run, naming the source and the form it
     expects.
 
-    Given a `nexus.px4_sitl.ref` with no `@`, separately an empty one, and separately an empty
-    `NEXUS_PX4_SITL_REF`, when a PX4 run builds, then it raises a `ValueError` naming the file or the
+    Given a project catalog `pins.px4_sitl` with no `@`, separately an empty one, and separately an empty
+    `NEXUS_PX4_SITL_REF`, when a PX4 run builds, then it raises a `ValueError` naming the catalog or the
     variable, and `repo@sha`.
     """
-    if source == "file":
-        named = str(_project(tmp_path, monkeypatch, **{"nexus.px4_sitl.ref": text}) / "nexus.px4_sitl.ref")
+    if source == "catalog":
+        named = str(_project(tmp_path, monkeypatch, px4_sitl=text) / "nexus.catalog.yaml")
     else:
         monkeypatch.setenv("NEXUS_PX4_SITL_REF", text)
         named = "NEXUS_PX4_SITL_REF"
@@ -343,59 +363,55 @@ def test_a_px4_pin_naming_a_path_with_no_folder_fails_the_run_before_any_peer_st
     assert (isinstance(error, ValueError), named, daemon.runs) == (True, [True, True], []), error
 
 
-EMPTY_CATALOG = "vehicles: {}\nscenes: {}\n"  # a package's catalog that adds no entry, beside its pin files
+EMPTY_CATALOG = "vehicles: {}\nscenes: {}\n"
 
 
-def test_an_installed_packages_pin_file_is_the_pin_the_peer_runs(daemon, tmp_path, monkeypatch, install_package):
-    """A package's pin file is the pin a peer flies when no project pin file or variable sets it.
+def test_an_installed_plugins_pin_is_the_pin_the_peer_runs(daemon, tmp_path, monkeypatch, install_package):
+    """A plugin's ``NexusPlugin.pins`` entry is the pin a peer flies when no project pin or variable sets it.
 
-    Given a package shipping `nexus.px4_sitl.ref` naming a commit of another fork, when a PX4 run with no
-    project builds, then the run fetches and flies that commit, and the receipt records it with the package's
-    file as its source.
+    Given a plugin declaring ``pins={"px4_sitl": "example/px4@<sha>"}``, when a PX4 run with no project
+    builds, then the run fetches and flies that commit, and the receipt records the plugin as its source.
     """
     sha = _fork(tmp_path, monkeypatch)
-    package = install_package(
-        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": f"example/px4@{sha}\n"}
-    )
+    install_package("acme_drones", catalog=None, pins={"px4_sitl": f"example/px4@{sha}"})
 
     outcome = _run(tmp_path)
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": str(package / "nexus.px4_sitl.ref"), "commit": None, "artifacts": {}},
+        {"ref": f"example/px4@{sha}", "source": "plugin acme_drones", "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
-def test_a_projects_pin_file_overrides_an_installed_packages(daemon, tmp_path, monkeypatch, install_package):
-    """A project's pin file overrides a package's pin file for the same peer.
+def test_a_projects_pin_overrides_an_installed_plugins(daemon, tmp_path, monkeypatch, install_package):
+    """A project catalog's ``pins:`` entry overrides an installed plugin's pin for the same peer.
 
-    Given a package and a project each shipping `nexus.px4_sitl.ref`, when a PX4 run in the project builds,
-    then it flies the project's commit, and the receipt names the project's file.
+    Given a plugin and a project each pinning `px4_sitl`, when a PX4 run in the project builds,
+    then it flies the project's commit, and the receipt names the project catalog.
     """
     sha = _fork(tmp_path, monkeypatch)
     install_package(
-        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": "example/px4@" + "c" * 40 + "\n"}
+        "acme_drones",
+        {"nexus.catalog.yaml": f"vehicles: {{}}\nscenes: {{}}\npins:\n  px4_sitl: example/px4@{'c' * 40}\n"},
     )
-    project = _project(tmp_path, monkeypatch, **{"nexus.px4_sitl.ref": f"example/px4@{sha}\n"})
+    project = _project(tmp_path, monkeypatch, px4_sitl=f"example/px4@{sha}")
 
     outcome = _run(tmp_path)
 
     assert (_px4_tree(daemon), _pin(outcome, "px4_sitl")) == (
         str(tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / sha),
-        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.px4_sitl.ref"), "commit": None, "artifacts": {}},
+        {"ref": f"example/px4@{sha}", "source": str(project / "nexus.catalog.yaml"), "commit": None, "artifacts": {}},
     ), outcome["error"]
 
 
-def test_the_peer_variable_overrides_an_installed_packages_pin_file(daemon, tmp_path, monkeypatch, install_package):
-    """The peer's variable overrides a package's pin file.
+def test_the_peer_variable_overrides_an_installed_plugins_pin(daemon, tmp_path, monkeypatch, install_package):
+    """The peer's variable overrides an installed plugin's pin.
 
-    Given a package shipping `nexus.px4_sitl.ref` and `NEXUS_PX4_SITL_REF` set, when a PX4 run builds, then
+    Given a plugin pinning `px4_sitl` and `NEXUS_PX4_SITL_REF` set, when a PX4 run builds, then
     it flies the variable's commit, and the receipt names the variable.
     """
     sha = _fork(tmp_path, monkeypatch)
-    install_package(
-        "acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": "example/px4@" + "c" * 40 + "\n"}
-    )
+    install_package("acme_drones", catalog=None, pins={"px4_sitl": "example/px4@" + "c" * 40})
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", f"example/px4@{sha}")
 
     outcome = _run(tmp_path)
@@ -406,17 +422,14 @@ def test_the_peer_variable_overrides_an_installed_packages_pin_file(daemon, tmp_
     ), outcome["error"]
 
 
-def test_two_installed_packages_that_pin_one_peer_fail_the_run_naming_it_and_both(daemon, tmp_path, install_package):
-    """Two installed packages that ship a pin file for one peer fail the run, and the message names the peer
-    and both packages.
+def test_two_installed_plugins_that_pin_one_peer_fail_the_run_naming_it_and_both(daemon, tmp_path, install_package):
+    """Two installed plugins that pin the same peer fail the run, and the message names the peer and both plugins.
 
-    Given two packages each shipping `nexus.px4_sitl.ref` and no project file or variable, when a PX4 run
-    builds, then it fails and the message names `px4_sitl` and both packages.
+    Given two plugins each pinning `px4_sitl` and no project entry or variable, when a PX4 run builds,
+    then it fails and the message names `px4_sitl` and both plugins.
     """
     for name in ("acme_drones", "bravo_drones"):
-        install_package(
-            name, {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.px4_sitl.ref": "example/px4@" + "a" * 40 + "\n"}
-        )
+        install_package(name, catalog=None, pins={"px4_sitl": "example/px4@" + "a" * 40})
 
     outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
@@ -424,90 +437,82 @@ def test_two_installed_packages_that_pin_one_peer_fail_the_run_naming_it_and_bot
     assert [s in message for s in ("px4_sitl", "acme_drones", "bravo_drones")] == [True, True, True], message
 
 
-def test_an_installed_packages_pin_file_that_names_no_peer_fails_the_run(daemon, tmp_path, install_package):
-    """A package's pin file that names no peer fails the run, and the message names the file.
+def test_an_installed_plugins_pin_that_names_no_peer_fails_the_run(daemon, tmp_path, install_package):
+    """A plugin pin that names no peer fails the run, and the message names the unknown peer and accepted peers.
 
-    Given a package shipping `nexus.nosuch.ref`, when a run builds, then it fails naming that file and the
-    accepted pin file names, and no container starts.
+    Given a plugin pinning `nosuch`, when a run builds, then it fails naming `nosuch`, `companion`,
+    `px4_sitl`, and `xrce_agent`, and no container starts.
     """
-    package = install_package("acme_drones", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.nosuch.ref": "x\n"})
+    install_package("acme_drones", catalog=None, pins={"nosuch": "x"})
 
     outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake})
 
     message = str(outcome["error"] or "")
-    named = [
-        s in message
-        for s in (
-            str(package / "nexus.nosuch.ref"),
-            "nexus.companion.ref",
-            "nexus.px4_sitl.ref",
-            "nexus.xrce_agent.ref",
-        )
-    ]
-    assert (named, daemon.runs) == ([True, True, True, True], [])
+    named = [s in message for s in ("plugin acme_drones", "'nosuch'", "companion", "px4_sitl", "xrce_agent")]
+    assert (named, daemon.runs) == ([True, True, True, True, True], []), message
 
 
-def test_a_peer_a_project_declares_flies_the_pin_its_package_ships(daemon, tmp_path, install_package):
-    """A peer a project declares flies the pin its package ships.
+def test_a_peer_a_project_declares_flies_the_pin_its_plugin_ships(daemon, tmp_path, install_package):
+    """A peer a project declares flies the pin its plugin ships.
 
-    Given an installed package whose catalog layer holds `nexus.radio.ref` for its own peer `radio`, and the
-    fixture vehicle that declares that peer, when a run builds, then the peer receives that pin and the receipt
-    records it with the package's file as its source.
+    Given an installed plugin whose catalog pins its own peer `radio`, and the fixture vehicle that
+    declares that peer, when a run builds, then the peer receives that pin and the receipt records it
+    with the plugin catalog as its source.
     """
-    package = install_package("acme_radio", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.radio.ref": "radio@1.2\n"})
+    package = install_package(
+        "acme_radio",
+        {"nexus.catalog.yaml": "vehicles: {}\nscenes: {}\npins:\n  radio: radio@1.2\n"},
+    )
     peer = sv.radio()
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=peer)
 
-    outcome = _run(tmp_path, root=sv.companion(), registry=registry)
+    outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake}, peer_instances=[peer()])
 
-    pin = {"ref": "radio@1.2", "source": str(package / "nexus.radio.ref"), "commit": None, "artifacts": {}}
+    pin = {"ref": "radio@1.2", "source": str(package / "nexus.catalog.yaml"), "commit": None, "artifacts": {}}
     given = peer.built[0].get("pin") if peer.built else None
     given = given.model_dump() if hasattr(given, "model_dump") else given
     assert (given, _pin(outcome, "radio")) == (pin, pin), outcome["error"]
 
 
-def test_a_projects_peer_pin_not_in_the_form_its_peer_states_fails_before_any_peer_starts(
+def test_a_plugins_peer_pin_not_in_the_form_its_peer_states_fails_before_any_peer_starts(
     daemon, tmp_path, install_package
 ):
-    """A project's peer pin not in the form its peer states fails the run before any peer starts.
+    """A plugin's peer pin not in the form its peer states fails the run before any peer starts.
 
-    Given an installed package whose `nexus.radio.ref` reads `radio`, not the `name@version` its peer states,
-    and the fixture vehicle that declares that peer, when a run builds, then it raises naming the pin file and
-    the form, and no peer started.
+    Given an installed plugin whose pin for `radio` reads `radio`, not the `name@version` its peer states,
+    when a run starts that peer, then it raises naming the source and the form, and no peer started.
     """
-    package = install_package("acme_radio", {"nexus.catalog.yaml": EMPTY_CATALOG, "nexus.radio.ref": "radio\n"})
+    install_package("acme_radio", catalog=None, pins={"radio": "radio"})
     peer = sv.radio()
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=peer)
 
-    outcome = _run(tmp_path, root=sv.companion(), registry=registry)
+    outcome = _run(tmp_path, peers={"px4_sitl": Px4Fake}, peer_instances=[peer()])
 
     message = str(outcome["error"] or "")
-    named = [s in message for s in (str(package / "nexus.radio.ref"), "name@version")]
+    named = [s in message for s in ("plugin acme_radio", "name@version")]
     assert (named, peer.events, daemon.runs) == ([True, True], [], []), outcome["error"]
 
 
-def test_multi_artifact_pin_file_populates_artifacts_and_skips_comments_and_track(tmp_path, monkeypatch):
-    """Lines after line 1 with ``key = value`` populate ``PeerPin.artifacts``, skipping ``track`` and comments."""
+def test_multi_artifact_pin_in_catalog_and_bundled_pin_file_populate_artifacts(tmp_path, monkeypatch):
+    """Catalog ``pins:`` mappings and bundled ``pin.ref`` files populate ``PeerPin.artifacts`` cleanly."""
     from nexus_uav._src.config.catalog import CatalogSource
-    from nexus_uav._src.peers.pins import PeerPin, resolve
+    from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file, resolve
 
     monkeypatch.delenv("NEXUS_RELAY_REF", raising=False)
-    pin_file = tmp_path / "nexus.relay.ref"
-    pin_file.write_text(
-        "https://example.invalid/main.tar.gz@aaa111\n"
-        "track=main\n"
-        "\n"
-        "# secondary helper binary\n"
-        "media_server = https://example.invalid/media.tar.gz@bbb222\n"
-        "firmware=https://example.invalid/fw.bin@ccc333\n"
+    catalog_path = tmp_path / "nexus.catalog.yaml"
+    catalog_path.write_text(
+        "pins:\n"
+        "  relay:\n"
+        "    ref: https://example.invalid/main.tar.gz@aaa111\n"
+        "    artifacts:\n"
+        "      media_server: https://example.invalid/media.tar.gz@bbb222\n"
+        "      firmware: https://example.invalid/fw.bin@ccc333\n"
     )
-    source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
+    source = CatalogSource(kind="project", name="project", path=catalog_path)
 
     pin = resolve("relay", [source])
 
     assert pin == PeerPin(
         ref="https://example.invalid/main.tar.gz@aaa111",
-        source=str(pin_file),
+        source=str(catalog_path),
         commit=None,
         artifacts={
             "media_server": "https://example.invalid/media.tar.gz@bbb222",
@@ -515,16 +520,38 @@ def test_multi_artifact_pin_file_populates_artifacts_and_skips_comments_and_trac
         },
     )
 
+    ref, artifacts = _parse_pin_file(
+        "https://example.invalid/main.tar.gz@aaa111\n"
+        "track=main\n"
+        "\n"
+        "# secondary helper binary\n"
+        "media_server = https://example.invalid/media.tar.gz@bbb222\n"
+        "firmware=https://example.invalid/fw.bin@ccc333\n",
+        tmp_path / "pin.ref",
+    )
+    assert (ref, artifacts) == (
+        "https://example.invalid/main.tar.gz@aaa111",
+        {
+            "media_server": "https://example.invalid/media.tar.gz@bbb222",
+            "firmware": "https://example.invalid/fw.bin@ccc333",
+        },
+    )
 
-def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
-    """The peer environment variable overrides a multi-artifact pin file cleanly."""
+
+def test_multi_artifact_pin_env_var_overrides_catalog_pin(tmp_path, monkeypatch):
+    """The peer environment variable overrides a multi-artifact catalog pin cleanly."""
     from nexus_uav._src.config.catalog import CatalogSource
     from nexus_uav._src.peers.pins import PeerPin, resolve
 
-    (tmp_path / "nexus.relay.ref").write_text(
-        "https://example.invalid/main.tar.gz@aaa111\nhelper = https://example.invalid/helper.bin@bbb222\n"
+    catalog_path = tmp_path / "nexus.catalog.yaml"
+    catalog_path.write_text(
+        "pins:\n"
+        "  relay:\n"
+        "    ref: https://example.invalid/main.tar.gz@aaa111\n"
+        "    artifacts:\n"
+        "      helper: https://example.invalid/helper.bin@bbb222\n"
     )
-    source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
+    source = CatalogSource(kind="project", name="project", path=catalog_path)
     monkeypatch.setenv("NEXUS_RELAY_REF", "/local/override/bin")
 
     pin = resolve("relay", [source])
@@ -535,7 +562,7 @@ def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("body", "match"),
     [
-        ("https://example.invalid/main.tar.gz@aaa111\nnot-a-key-value-line\n", r"nexus\.relay\.ref"),
+        ("https://example.invalid/main.tar.gz@aaa111\nnot-a-key-value-line\n", r"pin\.ref"),
         ("https://example.invalid/main.tar.gz@aaa111\nhelper =\n", r"invalid pin entry"),
         (
             "https://example.invalid/main.tar.gz@aaa111\nhelper = a@1\nhelper = b@2\n",
@@ -543,14 +570,111 @@ def test_multi_artifact_pin_env_var_overrides_pin_file(tmp_path, monkeypatch):
         ),
     ],
 )
-def test_invalid_or_duplicate_artifact_line_in_pin_file_raises_value_error(tmp_path, monkeypatch, body, match):
-    """Malformed, empty-value, or duplicate entries after line 1 raise ``ValueError``."""
+def test_invalid_or_duplicate_artifact_line_in_bundled_pin_file_raises_value_error(tmp_path, body, match):
+    """Malformed, empty-value, or duplicate entries after line 1 of a bundled ``pin.ref`` raise ``ValueError``."""
+    from nexus_uav._src.peers.pins import _parse_pin_file
+
+    with pytest.raises(ValueError, match=match):
+        _parse_pin_file(body, tmp_path / "pin.ref")
+
+
+def test_catalog_pin_loader_rejects_duplicate_yaml_keys_in_nested_artifacts(tmp_path):
+    """Reading pins directly from a catalog YAML file rejects duplicate peer keys and nested ``artifacts`` keys."""
+    import yaml
+
     from nexus_uav._src.config.catalog import CatalogSource
     from nexus_uav._src.peers.pins import resolve
 
-    monkeypatch.delenv("NEXUS_RELAY_REF", raising=False)
-    (tmp_path / "nexus.relay.ref").write_text(body)
-    source = CatalogSource(kind="project", name="project", path=tmp_path / "nexus.catalog.yaml")
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "pins:\n"
+        "  companion:\n"
+        "    ref: https://example.invalid/main@1\n"
+        "    artifacts:\n"
+        "      mediamtx: https://example.invalid/a@1\n"
+        "      mediamtx: https://example.invalid/b@2\n"
+    )
+    with pytest.raises(yaml.YAMLError, match="duplicate key 'mediamtx'"):
+        resolve("companion", [CatalogSource(kind="project", name="project", path=cat)])
 
-    with pytest.raises(ValueError, match=match):
-        resolve("relay", [source])
+
+def test_env_var_override_still_rejects_competing_plugin_pin_owners(monkeypatch):
+    """``NEXUS_<peer>_REF`` still fails when two installed plugins compete for the same peer pin."""
+    from nexus_uav import sdk
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers.pins import PeerPin, resolve
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", "example/px4@" + "9" * 40)
+    src_a = CatalogSource(kind="plugin", name="acme_drones").with_runtime(
+        pins={"px4_sitl": PeerPin(ref="example/px4@" + "a" * 40, source="plugin acme_drones")}
+    )
+    src_b = CatalogSource(kind="plugin", name="bravo_drones").with_runtime(
+        pins={"px4_sitl": PeerPin(ref="example/px4@" + "b" * 40, source="plugin bravo_drones")}
+    )
+
+    with pytest.raises(ValueError, match=r"acme_drones.*bravo_drones"):
+        sdk.resolve_pin("px4_sitl", [src_a, src_b])
+
+    with pytest.raises(ValueError, match=r"acme_drones.*bravo_drones"):
+        resolve(
+            "px4_sitl",
+            [src_a],
+            preset_pin=("example/px4@" + "a" * 40, "preset p (plugin bravo_drones)", "plugin", "bravo_drones"),
+        )
+
+    # Same plugin owning both pin and preset ref remains valid and yields the environment override.
+    resolved = resolve(
+        "px4_sitl",
+        [src_a],
+        preset_pin=("example/px4@" + "c" * 40, "preset p (plugin acme_drones)", "plugin", "acme_drones"),
+    )
+    assert resolved == PeerPin(ref="example/px4@" + "9" * 40, source="NEXUS_PX4_SITL_REF")
+
+
+def test_pin_and_artifact_loaders_reject_trimmed_duplicate_keys(tmp_path):
+    """Trimmed-duplicate peer pin and artifact keys raise validation errors in ``Catalog``, ``PinSpec``, and ``pins.resolve``."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import Catalog, CatalogSource, PinSpec
+    from nexus_uav._src.peers.pins import resolve
+
+    with pytest.raises(ValidationError, match="duplicate peer pin 'px4_sitl'"):
+        Catalog.from_dict({"pins": {"px4_sitl": "first", " px4_sitl": "second"}})
+
+    with pytest.raises(ValidationError, match="duplicate pin artifact key 'mediamtx'"):
+        PinSpec.model_validate(
+            {
+                "ref": "https://example.invalid/main@1",
+                "artifacts": {"mediamtx": "https://example.invalid/a@1", "mediamtx ": "https://example.invalid/b@2"},
+            }
+        )
+
+    cat_pins = tmp_path / "dup_pins.yaml"
+    cat_pins.write_text("pins:\n  px4_sitl: first\n  ' px4_sitl': second\n")
+    with pytest.raises(ValueError, match="duplicate peer pin 'px4_sitl'"):
+        resolve("px4_sitl", [CatalogSource(kind="project", name="project", path=cat_pins)])
+
+    cat_arts = tmp_path / "dup_arts.yaml"
+    cat_arts.write_text(
+        "pins:\n"
+        "  companion:\n"
+        "    ref: https://example.invalid/main@1\n"
+        "    artifacts:\n"
+        "      mediamtx: https://example.invalid/a@1\n"
+        "      'mediamtx ': https://example.invalid/b@2\n"
+    )
+    with pytest.raises(ValueError, match="duplicate pin artifact key 'mediamtx'"):
+        resolve("companion", [CatalogSource(kind="project", name="project", path=cat_arts)])
+
+    # In-memory loaded_pins and plugin pins also reject trimmed duplicates.
+    src_loaded = CatalogSource(kind="project", name="project").with_loaded_pins(
+        {"px4_sitl": ({"ref": "first"}, "mem"), " px4_sitl": ({"ref": "second"}, "mem")}
+    )
+    with pytest.raises(ValueError, match="duplicate peer pin 'px4_sitl'"):
+        resolve("px4_sitl", [src_loaded])
+
+    src_plugin = CatalogSource(kind="plugin", name="acme").with_runtime(
+        pins={"px4_sitl": "first", " px4_sitl": "second"}
+    )
+    with pytest.raises(ValueError, match="duplicate peer pin 'px4_sitl'"):
+        resolve("px4_sitl", [src_plugin])

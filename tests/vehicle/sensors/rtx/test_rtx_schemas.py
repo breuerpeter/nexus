@@ -168,8 +168,8 @@ def test_a_vehicle_with_no_rtx_sensor_schema_starts_no_render_stage(tmp_path):
     )
     stage, started = _stage()
 
-    path = sv.vehicle(tmp_path, analytic, px4=True)
-    sv.build(path, components=Registry(), peers={"px4_sitl": Px4Fake, "ovrtx": stage}).close()
+    path = sv.vehicle(tmp_path, analytic)
+    sv.build(path, preset="sitl", peers=[Px4Fake()], components=Registry({"ovrtx": stage})).close()
 
     assert started == []
 

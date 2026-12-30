@@ -22,9 +22,13 @@ ACC_NOISE = "float nexus:accNoise = 0.02"
 class First:
     """A stand-in class for the first version of a family."""
 
+    role = "force"
+
 
 class Second:
     """A stand-in class for the second version of a family."""
+
+    role = "force"
 
 
 def _vehicle(tmp_path, body: str) -> Path:
@@ -77,25 +81,25 @@ def test_two_versions_of_one_family_build_side_by_side_each_its_own_class(tmp_pa
 def test_an_undefined_version_of_a_defined_family_fails_the_build(tmp_path):
     """A prim that applies an undefined version of a family a plugin defines fails the build, naming the prim, the version it applies and the framework version.
 
-    Given the fixture's controller scope applying `NexusPx4SitlAPI_9` and authoring no `nexus:` attribute, when
-    resolved, then the build fails and the message carries the prim path, `NexusPx4SitlAPI_9` and the
+    Given the fixture's battery scope applying ``NexusBatteryAPI_9`` and authoring no ``nexus:`` attribute, when
+    resolved, then the build fails and the message carries the prim path, ``NexusBatteryAPI_9`` and the
     version of the installed framework.
     """
-    vehicle = _fixture_with(tmp_path, '"NexusPx4SitlAPI"', '"NexusPx4SitlAPI_9"')
+    vehicle = _vehicle(tmp_path, '    def Scope "Battery" (prepend apiSchemas = ["NexusBatteryAPI_9"])\n    {\n    }')
     with pytest.raises(ValueError) as e:
-        resolve_components(vehicle, Registry({"NexusImuAPI": First, "NexusPx4API_1": First}))
-    assert all(text in str(e.value) for text in ("/Vehicle", "NexusPx4SitlAPI_9", version("nexus-uav")))
+        resolve_components(vehicle, Registry({"NexusImuAPI": First}))
+    assert all(text in str(e.value) for text in ("/Vehicle/Battery", "NexusBatteryAPI_9", version("nexus-uav")))
 
 
 def test_an_undefined_version_with_its_attributes_authored_fails_naming_the_version(tmp_path):
     """The same failure names the version when the prim also authors the schema's attributes.
 
-    Given a prim applying `NexusImuAPI_9` with `nexus:accNoise` authored, when resolved, then the build
-    fails naming the prim, `NexusImuAPI_9` and the framework version, not an undefined attribute.
+    Given a prim applying ``NexusImuAPI_9`` with ``nexus:accNoise`` authored, when resolved, then the build
+    fails naming the prim, ``NexusImuAPI_9`` and the framework version, not an undefined attribute.
     """
     vehicle = _fixture_with(tmp_path, '"NexusImuAPI"', '"NexusImuAPI_9"')
     with pytest.raises(ValueError) as e:
-        resolve_components(vehicle, Registry({"NexusPx4API_1": First}))
+        resolve_components(vehicle, Registry({}))
     assert all(text in str(e.value) for text in (IMU, "NexusImuAPI_9", version("nexus-uav")))
 
 
@@ -171,13 +175,13 @@ def test_a_connection_that_joins_a_released_version_passes_the_check(tmp_path):
 def test_a_released_connection_that_goes_fails_the_check(tmp_path):
     """A released connection that goes fails the check, which names the schema version and the relationship.
 
-    Given the committed record and a copy of the plugin whose PX4 schema no longer declares its connection
-    `nexus:inputs:imu`, when the check runs, then it fails naming `NexusPx4API_1` and the relationship.
+    Given the committed record and a copy of the plugin whose battery schema no longer declares its connection
+    ``nexus:inputs:bus_current``, when the check runs, then it fails naming ``NexusBatteryAPI`` and the relationship.
     """
     from nexus_uav._src.usd.released import in_place_changes
 
-    changes = in_place_changes(_plugin_with(tmp_path, "rel nexus:inputs:imu (", "rel nexus:inputs:accel ("))
-    assert [change for change in changes if "NexusPx4API_1" in change and "nexus:inputs:imu" in change]
+    changes = in_place_changes(_plugin_with(tmp_path, "rel nexus:inputs:bus_current (", "rel nexus:inputs:current ("))
+    assert [change for change in changes if "NexusBatteryAPI" in change and "nexus:inputs:bus_current" in change]
 
 
 def test_a_released_attribute_given_another_fallback_fails_the_check(tmp_path):
@@ -201,17 +205,23 @@ def test_a_released_version_removed_without_being_retired_fails_the_check(tmp_pa
     """A released version the plugin no longer defines and doesn't list as retired fails the check, which names it."""
     from nexus_uav._src.usd.released import in_place_changes
 
-    changes = in_place_changes(_plugin_with(tmp_path, 'class "NexusPx4SitlAPI"', 'class "NexusOtherAPI"'))
-    assert [change for change in changes if "NexusPx4SitlAPI" in change]
+    changes = in_place_changes(_plugin_with(tmp_path, 'class "NexusBatteryAPI"', 'class "NexusOtherAPI"'))
+    assert [change for change in changes if "NexusBatteryAPI" in change]
 
 
 def test_a_released_version_the_plugin_lists_as_retired_passes_the_check(tmp_path):
     """A released version the plugin no longer defines passes the check when the plugin lists it as retired."""
+    import json
+
     from nexus_uav._src.usd.released import in_place_changes
 
-    plugin = _plugin_with(tmp_path, 'class "NexusPx4SitlAPI"', 'class "NexusOtherAPI"')
+    plugin = _plugin_with(tmp_path, 'class "NexusBatteryAPI"', 'class "NexusOtherAPI"')
     info = plugin / "plugInfo.json"
-    info.write_text(info.read_text().replace('"NexusRetiredSchemas": [', '"NexusRetiredSchemas": ["NexusPx4SitlAPI", '))
+    data = json.loads(info.read_text())
+    retired = list(data["Plugins"][0]["Info"].get("NexusRetiredSchemas", []))
+    retired.append("NexusBatteryAPI")
+    data["Plugins"][0]["Info"]["NexusRetiredSchemas"] = retired
+    info.write_text(json.dumps(data, indent=2) + "\n")
     assert in_place_changes(plugin) == []
 
 

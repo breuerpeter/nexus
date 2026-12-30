@@ -19,11 +19,14 @@ from __future__ import annotations
 import os
 import shutil
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
+from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.usd.snapshot import open_isolated_stage
 
 NAME = "ovrtx"
 RENDER_MODE = "RealTimePathTracing"
@@ -156,6 +159,31 @@ def Scope "{scope}"
 """
 
 
+def _inspect_scene_stage(
+    scene_file: str,
+    vehicle_root: str,
+    vehicle_top: set[str],
+    *,
+    cache_dir: str | Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Read *scene_file* from an isolated on-disk snapshot and return ``(scene_root, scene_mount)``."""
+    from pxr import Usd
+
+    scene_stage = open_isolated_stage(scene_file, load_set=Usd.Stage.LoadNone, cache_dir=cache_dir)
+    top_predicate = Usd.PrimIsActive & Usd.PrimIsDefined & ~Usd.PrimIsAbstract
+    scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetFilteredChildren(top_predicate)}
+    scene_default = scene_stage.GetDefaultPrim()
+    scene_root = str(scene_default.GetPath()) if scene_default and scene_default.IsValid() else None
+    scene_mount = None
+    if vehicle_root in scene_top:
+        if scene_root is None:
+            raise ValueError(
+                f"{scene_file}: collides with vehicle defaultPrim {vehicle_root} and holds no defaultPrim to reference"
+            )
+        scene_mount = _unique_root(vehicle_top)
+    return scene_root, scene_mount
+
+
 class RenderStage:
     """One run's render stage: the stage the RTX sensors render on and the renderer that draws it.
 
@@ -179,16 +207,20 @@ class RenderStage:
 
     name = NAME
     clock = "on_request"
+    uses_instance = False
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the render stage from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(
             list(ctx.files),
             vehicle_file=ctx.vehicle_file,
             scene_file=ctx.scene_file,
             scene_start=ctx.scene_start,
             log_dir=ctx.run_dir,
+            cache_dir=ctx.cache_dir,
             stage=ctx.stage,
             **attrs,
         )
@@ -201,6 +233,7 @@ class RenderStage:
         scene_file: str | None = None,
         scene_start=None,
         log_dir=None,
+        cache_dir=None,
         stage=None,
         **run,
     ) -> None:
@@ -208,6 +241,7 @@ class RenderStage:
         self.log_path = Path(log_dir) / NAME / "console.log" if log_dir is not None else None
         self.scene_file = str(scene_file) if scene_file else None
         self.scene_start = tuple(float(v) for v in (scene_start or (0.0, 0.0, 0.0)))
+        self._cache_dir = cache_dir
         self._stage_hint = stage
         self.vehicle_stage = None  # the vehicle's own stage, which a sensor reads its prim from at connect
         self._ovnewton = self._ovrtx = self._ovstage = None
@@ -232,11 +266,11 @@ class RenderStage:
                 or file.
             ImportError: ovnewton, ovrtx or ovstage doesn't import; the message names the extra that brings them.
         """
-        from pxr import Usd
-
         hint = self._stage_hint
         self._stage_hint = None
-        self.vehicle_stage = hint if hint is not None else Usd.Stage.Open(self.vehicle_file)
+        self.vehicle_stage = (
+            hint if hint is not None else open_isolated_stage(self.vehicle_file, cache_dir=self._cache_dir)
+        )
         for prim in self.vehicle_stage.Traverse():
             names = applied(prim)
             if LIDAR_SCHEMA in names and SCAN_SCHEMA not in names:
@@ -244,26 +278,21 @@ class RenderStage:
                     f"{prim.GetPath()}: the lidar's prim lacks {SCAN_SCHEMA}, which the renderer needs to scan it; "
                     "apply it on the prim"
                 )
+        from pxr import Usd
+
         vehicle_default = self.vehicle_stage.GetDefaultPrim()
         if not vehicle_default or not vehicle_default.IsValid():
             raise ValueError(f"{self.vehicle_file}: the vehicle's stage holds no defaultPrim")
         vehicle_root = str(vehicle_default.GetPath())
-        vehicle_top = {str(prim.GetPath()) for prim in self.vehicle_stage.GetPseudoRoot().GetChildren()}
-        scene_root = None
-        scene_mount = None
-        if self.scene_file:
-            scene_stage = Usd.Stage.Open(self.scene_file)
-            scene_top = {str(prim.GetPath()) for prim in scene_stage.GetPseudoRoot().GetChildren()}
-            scene_default = scene_stage.GetDefaultPrim()
-            if scene_default and scene_default.IsValid():
-                scene_root = str(scene_default.GetPath())
-            if vehicle_root in scene_top:
-                if scene_root is None:
-                    raise ValueError(
-                        f"{self.scene_file}: collides with vehicle defaultPrim {vehicle_root} and holds no "
-                        "defaultPrim to reference"
-                    )
-                scene_mount = _unique_root(vehicle_top)
+        top_predicate = Usd.PrimIsActive & Usd.PrimIsDefined & ~Usd.PrimIsAbstract
+        vehicle_top = {
+            str(prim.GetPath()) for prim in self.vehicle_stage.GetPseudoRoot().GetFilteredChildren(top_predicate)
+        }
+        scene_root, scene_mount = (
+            _inspect_scene_stage(self.scene_file, vehicle_root, vehicle_top, cache_dir=self._cache_dir)
+            if self.scene_file
+            else (None, None)
+        )
         os.environ.setdefault("OVRTX_SKIP_USD_CHECK", "1")  # ovrtx links its own USD, and this process holds usd-core
         try:
             import ovnewton
@@ -416,17 +445,22 @@ class RenderStage:
                 self._write(
                     [sensor.path], f"omni:sensor:Core:{attr}", token, semantic=ovstage.AttributeSemantic.TOKEN_ID
                 )
-            # Align ovrtx's camera-convention sensor frame with the prim's own Z-up axes while keeping the authored mount.
-            mount = np.asarray(sensor.mount, dtype=np.float64)
+            # Align ovrtx's camera-convention sensor frame with the prim's own Z-up axes while keeping its local xform.
+            prim = self.vehicle_stage.GetPrimAtPath(sensor.path) if self.vehicle_stage is not None else None
+            if prim and prim.IsValid():
+                from pxr import UsdGeom
+
+                local_xform = np.array(UsdGeom.Xformable(prim).GetLocalTransformation(), dtype=np.float64)
+            else:
+                local_xform = np.asarray(sensor.mount, dtype=np.float64)
             self._write(
                 [sensor.path],
                 "omni:xform",
-                self._matrices((_LIDAR_LOCAL_ALIGN @ mount)[None]),
+                self._matrices((_LIDAR_LOCAL_ALIGN @ local_xform)[None]),
                 semantic=ovstage.AttributeSemantic.MATRIX,
             )
             # Counter-rotate the first inheriting Xformable descendants (including through scopes/instances)
             # so child geometry keeps its authored world pose.
-            prim = self.vehicle_stage.GetPrimAtPath(sensor.path) if self.vehicle_stage is not None else None
             if prim and prim.IsValid():
                 for child_path, child_local in _inheriting_xform_descendants(prim):
                     self._write(

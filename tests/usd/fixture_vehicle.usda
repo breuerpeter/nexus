@@ -7,12 +7,6 @@
 
 def Xform "vehicle"
 {
-    def Scope "Controller" (
-        prepend apiSchemas = ["NexusPx4API_1"]
-    )
-    {
-    }
-
     def Xform "body" (
         prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsArticulationRootAPI", "PhysicsMassAPI"]
     )

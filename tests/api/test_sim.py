@@ -209,31 +209,41 @@ class _SetpointOrch:
         self._stop = True
 
 
-def test_sim_hands_the_flights_guidance_to_the_loop_and_runs():
+def test_sim_passes_guidance_and_components_to_build_from_launch_and_runs(monkeypatch):
     from nexus_uav._src.guidance import MissionGuidance
 
     fake = _SetpointOrch()
     guidance = MissionGuidance()
+    captured = {}
 
-    # A self-assembled loop enters via _from_loop, the examples' entry, with its guidance.
-    with sim_mod.Sim._from_loop(fake, guidance=guidance) as sim:
-        assert fake.guidances == [guidance]  # the guidance joins the loop
-        assert fake.on_tick is None  # the hook stays the caller's: the guidance rides a stage
+    def _build(launch, **kw):
+        captured["extra_components"] = kw.get("extra_components")
+        fake.guidances.extend(c for c in kw.get("extra_components", ()) if getattr(c, "role", None) == "guidance")
+        return fake
+
+    monkeypatch.setattr(sim_mod, "build_from_launch", _build)
+    assert not hasattr(sim_mod.Sim, "_from_loop")
+
+    with sim_mod.Sim("astro_max_base", scene="empty", components=[guidance]) as sim:
+        assert captured["extra_components"] == (guidance,)
+        assert fake.guidances == [guidance]
+        assert fake.on_tick is None
         guidance.set_mission([(0.0, 0.0, 4.0)])
-        assert tuple(guidance.active_setpoint.pos) == (0.0, 0.0, 4.0)  # its stage writes it, not Sim
+        assert tuple(guidance.active_setpoint.pos) == (0.0, 0.0, 4.0)
         sim.run()
-        assert fake.ran  # ran synchronously, no thread
+        assert fake.ran
         assert sim.results() == {"control_steps": 1, "rtf": 1.0}
-    assert fake._stop  # __exit__ -> stop()
+    assert fake._stop
 
 
-def test_sim_step_drives_a_self_assembled_run_tick_by_tick():
+def test_sim_step_drives_run_tick_by_tick(monkeypatch):
     fake = _SetpointOrch()
-    with sim_mod.Sim._from_loop(fake) as sim:
-        assert sim.step() is True  # advances one tick, delegating to orch.step()
+    monkeypatch.setattr(sim_mod, "build_from_launch", lambda launch, **kw: fake)
+    with sim_mod.Sim("astro_max_base", scene="empty") as sim:
         assert sim.step() is True
-        assert sim.step() is False  # the run ended, where the generator would StopIteration
-    assert fake._stop  # __exit__ -> stop(), which closes the tick generator
+        assert sim.step() is True
+        assert sim.step() is False
+    assert fake._stop
 
 
 def test_sim_step_drives_px4_on_the_calling_thread(monkeypatch):
@@ -298,7 +308,7 @@ def test_a_sim_that_names_no_scene_fails_at_construction():
         sim_mod.Sim(vehicle="astro_max_base")
 
 
-def test_sim_read_forwards_env():
+def test_sim_read_forwards_env(monkeypatch):
     """``Sim.read(path, env=...)`` forwards the optional environment selector to the underlying signal."""
 
     class _RecordingSignal:
@@ -312,8 +322,185 @@ def test_sim_read_forwards_env():
     sig = _RecordingSignal()
     fake = _FakeOrch()
     fake.signals = {"vehicle/body/body": sig}
-    with sim_mod.Sim._from_loop(fake) as sim:
+    monkeypatch.setattr(sim_mod, "build_from_launch", lambda launch, **kw: fake)
+    with sim_mod.Sim("astro_max_base", scene="empty") as sim:
         assert sim.read("vehicle/body/body") == "env=None"
         assert sim.read("vehicle/body/body", env=2) == "env=2"
         assert sim.read("vehicle/body/body", 1) == "env=1"
     assert sig.calls == [None, 2, 1]
+
+
+@wp.kernel
+def _add_upward_boost(
+    bodies: wp.array(dtype=wp.int32),
+    force_z: float,
+    body_f: wp.array(dtype=wp.spatial_vector),
+):
+    bi = bodies[wp.tid()]
+    wp.atomic_add(body_f, bi, wp.spatial_vector(w=wp.vec3(0.0, 0.0, force_z), v=wp.vec3(0.0, 0.0, 0.0)))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_sim_tier1_python_components_bind_and_modify_physics(tmp_path):
+    """Tier 1 Python-first ``Sim(components=[...])`` binds custom components with zero USD schemas."""
+    from nexus_uav import Component, Signal, Stage
+
+    class _ZeroController(Component):
+        role = "controller"
+        name = "zero_ctrl"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+            self.bound_rotors = 0
+
+        def bind(self, ctx) -> None:
+            self.bound_rotors = len(ctx.rotors)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act", "host", self._act, writes=(self.controls,))]
+
+        def _act(self, _tick) -> None:
+            self.controls.write(np.zeros((1, 4), dtype=np.float32))
+
+    class _UpwardBoost(Component):
+        role = "force"
+        name = "upward_boost"
+
+        def __init__(self, force_z: float) -> None:
+            self.force_z = float(force_z)
+            self._bodies: wp.array | None = None
+            self.bound_stage = None
+
+        def bind(self, ctx) -> None:
+            self.bound_stage = ctx.stage
+            body_idx = next(
+                i for i, lbl in enumerate(ctx.model.body_label) if lbl.endswith(f"/{ctx.physics.base_body}")
+            )
+            self._bodies = wp.array([body_idx], dtype=wp.int32, device=ctx.model.device)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("boost", "device", self._apply)]
+
+        def _apply(self, tick) -> None:
+            assert self._bodies is not None
+            wp.launch(
+                _add_upward_boost,
+                dim=1,
+                inputs=(self._bodies, self.force_z, tick.state.body_f),
+                device=self._bodies.device,
+            )
+
+    base_ctrl = _ZeroController()
+    with sim_mod.Sim(
+        "quad",
+        scene="empty",
+        device="cpu",
+        spawn=(0.0, 0.0, 2.0),
+        max_steps=15,
+        components=[base_ctrl],
+        run_dir=tmp_path / "base",
+    ) as sim:
+        sim.run()
+        z_base = float(sim[f"vehicle/body/{sim.base_body}"].history()[-1]["position"][2])
+    assert base_ctrl.bound_rotors == 4
+
+    boost = _UpwardBoost(force_z=80.0)
+    with sim_mod.Sim(
+        "quad",
+        scene="empty",
+        device="cpu",
+        spawn=(0.0, 0.0, 2.0),
+        max_steps=15,
+        components=[_ZeroController(), boost],
+        run_dir=tmp_path / "boost",
+    ) as sim:
+        sim.run()
+        z_boost = float(sim[f"vehicle/body/{sim.base_body}"].history()[-1]["position"][2])
+    assert boost.bound_stage is not None
+    assert z_boost > z_base + 0.05
+
+
+def test_sim_components_and_peers_validation_and_from_loop_retired(tmp_path):
+    """Retiring ``Sim._from_loop`` removes it, and invalid ``components=`` or ``peers=`` fail loudly."""
+    from nexus_uav import Component, Stage
+    from nexus_uav.px4 import Px4Fake
+
+    assert not hasattr(sim_mod.Sim, "_from_loop")
+
+    class _NoRole(Component):
+        def stages(self) -> list[Stage]:
+            return []
+
+    class _DupForce(Component):
+        role = "force"
+        name = "dup"
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda _t: None)]
+
+    with pytest.raises(TypeError):
+        sim_mod.Sim("quad", scene="empty", components=[_DupForce])
+    with pytest.raises(TypeError):
+        sim_mod.Sim("quad", scene="empty", components=[Px4Fake()])
+    with pytest.raises(TypeError):
+        sim_mod.Sim("quad", scene="empty", peers=[_DupForce()])
+    with pytest.raises(ValueError, match="role"):
+        with sim_mod.Sim("quad", scene="empty", device="cpu", components=[_NoRole()], run_dir=tmp_path / "r1"):
+            pass
+    with pytest.raises(ValueError, match="duplicate"):
+        with sim_mod.Sim(
+            "quad",
+            scene="empty",
+            device="cpu",
+            components=[_DupForce(), _DupForce()],
+            run_dir=tmp_path / "r2",
+        ):
+            pass
+
+
+@pytest.mark.xdist_group("px4_ports")
+@pytest.mark.usefixtures("warp_cpu")
+def test_sim_explicit_px4_peers_without_registry_and_external_hint(tmp_path, caplog):
+    """``Px4Fake`` works directly via ``peers=[Px4Fake()]`` with no registry, and omitted peer logs ``--preset sitl``."""
+    import logging
+
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav.px4 import Px4Fake, Px4MavlinkController
+
+    # 1. Explicit controller + Px4Fake without preset or Registry override.
+    with sim_mod.Sim(
+        "quad",
+        scene="empty",
+        device="cpu",
+        components=[Px4MavlinkController()],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "explicit",
+    ) as sim:
+        sim.start(timeout=5.0)
+        assert sim.step()
+
+    # 2. Bundled sitl preset with Px4Fake replacing managed Px4Sitl without Registry override.
+    with sim_mod.Sim(
+        "quad",
+        scene="empty",
+        device="cpu",
+        preset="sitl",
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "preset_fake",
+    ) as sim:
+        sim.start(timeout=5.0)
+        assert sim.step()
+
+    # 3. Px4MavlinkController with no px4_sitl peer starts zero peers implicitly and logs --preset sitl hint.
+    caplog.set_level(logging.INFO, logger="nexus")
+    with sim_mod.Sim(
+        "quad",
+        scene="empty",
+        device="cpu",
+        components=[Px4MavlinkController()],
+        run_dir=tmp_path / "external_hint",
+    ) as sim:
+        assert sim._orch.peers == []
+        with pytest.raises(RunError):
+            sim.start(timeout=0.15)
+    assert "--preset sitl" in caplog.text

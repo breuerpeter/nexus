@@ -15,9 +15,27 @@ same peer contract in-process without external binaries.
 
 ```python
 import nexus_uav as nx
-from nexus_uav.companion import CompanionFake
+from nexus_uav.companion import Companion, CompanionFake
+from nexus_uav.px4 import Px4Fake
 
-registry = nx.Registry({"NexusCompanionAPI": CompanionFake})
+# Live run with an explicit companion peer wired to PX4 and Cam0:
+with nx.Sim(
+    "astro_max_fpv",
+    scene="empty",
+    preset="sitl",
+    rtf=1.0,
+    peers=[Companion(autopilot="px4_sitl", cameras=("Cam0",))],
+) as sim:
+    sim.start()
+
+# Fast test run using in-process fakes with zero external binaries:
+with nx.Sim(
+    "astro_max_fpv",
+    scene="empty",
+    preset="sitl",
+    peers=[Px4Fake(), CompanionFake(autopilot="px4_sitl", cameras=("Cam0",))],
+) as sim:
+    sim.start()
 ```
 
 ::: nexus_uav.companion.Companion

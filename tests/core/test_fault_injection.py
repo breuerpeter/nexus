@@ -14,6 +14,7 @@ from nexus_uav._src.core.interfaces import Stage
 from nexus_uav._src.core.schema import GpsSample, Image, ImuSample, PoseTwist
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.recording import Recorder
+from tests.conftest import sim_from_loop
 
 
 @wp.kernel
@@ -207,7 +208,7 @@ def _make_sim(
         recorder=Recorder() if staging is None else Recorder(staging=staging),
         sink=sink,
     )
-    return nx.Sim._from_loop(loop)
+    return sim_from_loop(loop)
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -634,11 +635,18 @@ def test_host_identity_preserved_unhashable_stage_capture_rollback_and_sink_pref
 def test_px4_fake_gps_altitude_drift_preserves_hil_state_quaternion_and_plant_truth(tmp_path) -> None:
     """Issue #465 first case: GPS altitude drift moves HIL_GPS while HIL_STATE_QUATERNION and plant truth stay clean."""
     pytest.importorskip("pymavlink")
-    from nexus_uav import Registry, Sim
+    from nexus_uav import Sim
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
-    reg = Registry({"NexusPx4SitlAPI": Px4Fake})
-    with Sim("astro_max_base", scene="empty", device="cpu", log=False, registry=reg, run_dir=tmp_path / "run") as sim:
+    with Sim(
+        "astro_max_base",
+        scene="empty",
+        preset="sitl",
+        device="cpu",
+        log=False,
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "run",
+    ) as sim:
         sim.start()
         px4 = next(p for p in sim._orch.peers if isinstance(p, Px4Fake))
         for _ in range(15):
@@ -700,19 +708,19 @@ def test_cuda_mid_run_recapture_beside_rtx_camera_and_live_viewer(tmp_path) -> N
         pytest.skip("ovrtx is not installed")
     pytest.importorskip("pymavlink")
     pytest.importorskip("rerun")
-    from nexus_uav import Registry, Sim
+    from nexus_uav import Sim
     from nexus_uav._src.logging.rerun_logging import RerunRecordingSink
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
-    reg = Registry({"NexusPx4SitlAPI": Px4Fake})
     sink = RerunRecordingSink(serve=True)
     with Sim(
         "astro_max_fpv",
         scene="empty",
+        preset="sitl",
         device="cuda",
         log=False,
         sink=sink,
-        registry=reg,
+        peers=[Px4Fake()],
         run_dir=tmp_path / "rtx_run",
     ) as sim:
         sim.start()

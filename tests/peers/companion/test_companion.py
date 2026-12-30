@@ -1,6 +1,6 @@
 """Tests for the generic host companion peer: schema, pin resolution, camera advertiser, encoder, and live routing.
 
-Unit tests cover ``NexusCompanionAPI`` registration, multi-artifact ``pin.ref`` validation, port allocation,
+Unit tests cover companion peer registration, multi-artifact ``pin.ref`` validation, port allocation,
 ``clock = "free"`` enforcement, MAVLink camera discovery, and ``Encoder`` newest-wins frame delivery. Live
 integration tests run real ``mavp2p`` and ``mediamtx`` processes on CPU against local fixture Universal Scene
 Description (USD) files with a stand-in autopilot peer and synthetic cameras, verifying direct and proxied
@@ -47,6 +47,7 @@ import nexus_uav._src.build.launch as launch_builder
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.locks import is_push_port_claimed, try_claim_push_port
+from nexus_uav._src.core.plugins import merged_peer_names
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.peers import pins
 from nexus_uav._src.peers.companion import GCS_PORT, HTTP_PORT, RTSP_PORT, CompanionFake, runner
@@ -72,7 +73,6 @@ from nexus_uav._src.peers.companion.media import TlogWriter, burn_clock, format_
 from nexus_uav._src.peers.companion.runner import Companion
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.serial import SerialLink
-from nexus_uav._src.usd import peer_names
 from tests.usd import sensor_vehicle as sv
 
 GCS_SYSID = 255  # MAVLink system id used by ground stations
@@ -95,6 +95,8 @@ _RTSP_SDP = (
 class _StandInController(nx.Component):
     """Stand-in controller emitting zero rotor commands on each tick."""
 
+    role = "controller"
+
     def __init__(self, *args, **kwargs):
         super().__init__()
         self.controls = nx.Signal("controls", wp.float32, shape=(1, 4))
@@ -109,6 +111,8 @@ class _StandInController(nx.Component):
 
 class _StandInCamera(nx.Component):
     """Synthetic CPU camera writing blank color frames at its configured rate without a renderer."""
+
+    role = "sensor"
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -167,8 +171,12 @@ class _StandInAutopilot:
     def check_pin(pin):
         return pin
 
+    def bind_run(self, ctx):
+        self.serial = dict(ctx.serial)
+        return self
+
     def start(self) -> None:
-        path = self.serial.get("Companion")
+        path = self.serial.get("Companion") or self.serial.get("companion") or next(iter(self.serial.values()), None)
         if path:
             self._thread = threading.Thread(target=self._serve, args=(path,), daemon=True)
             self._thread.start()
@@ -199,18 +207,6 @@ class _StandInAutopilot:
             os.close(fd)
 
 
-def _companion_scope(*camera_prims: str, overlay_clock: bool = False) -> str:
-    """Author a ``Companion`` scope wired to ``Px4Sitl`` and any given camera prim paths."""
-    rels = [f"        rel nexus:serial:autopilot = <{sv.PX4_PRIM}>"]
-    if overlay_clock:
-        rels.append("        bool nexus:overlayClock = true")
-    if camera_prims:
-        targets = ", ".join(f"<{path}>" for path in camera_prims)
-        rels.append(f"        rel nexus:inputs:camera = [{targets}]")
-    body = "\n".join(rels)
-    return f'    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n    {{\n{body}\n    }}\n'
-
-
 def _clear_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear companion environment overrides so unit tests start from a clean environment."""
     for var in ("NEXUS_COMPANION_REF", "NEXUS_COMPANION_ENCODER", "NEXUS_COMPANION_HOST", "NEXUS_COMPANION_CLOCK"):
@@ -228,10 +224,8 @@ def _prepare_live_companion_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("NEXUS_COMPANION_REF", raising=False)
 
 
-def _vehicle_with_companion(
-    tmp_path: Path, cameras: tuple[str, ...] = (), *, rate: float = 24.0, overlay_clock: bool = False
-) -> str:
-    """Write a local fixture vehicle declaring ``Px4Sitl``, ``Companion``, and optional cameras."""
+def _vehicle_with_cameras(tmp_path: Path, cameras: tuple[str, ...] = (), *, rate: float = 24.0) -> str:
+    """Write a Pure Plant fixture vehicle with optional cameras (zero USD peer or controller declarations)."""
     body_prims = "".join(
         sv.prim(
             name,
@@ -241,10 +235,7 @@ def _vehicle_with_companion(
         )
         for name in cameras
     )
-    camera_paths = tuple(f"{sv.BODY}/{name}" for name in cameras)
-    return sv.vehicle(
-        tmp_path, body=body_prims, root=_companion_scope(*camera_paths, overlay_clock=overlay_clock), px4=True
-    )
+    return sv.vehicle(tmp_path, body=body_prims)
 
 
 def _listening(port: int) -> bool:
@@ -422,17 +413,10 @@ def fake_ffmpeg(tmp_path, monkeypatch):
 
 
 def test_companion_schema_and_entry_point_register_peer():
-    """``NexusCompanionAPI`` registers its attributes, relationships, peer name, and ``nexus.registry`` class."""
-    definition = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("NexusCompanionAPI")
-    assert definition is not None
-    assert sorted(definition.GetPropertyNames()) == [
-        "nexus:inputs:camera",
-        "nexus:overlayClock",
-        "nexus:serial:autopilot",
-    ]
-    assert definition.GetAttributeFallbackValue("nexus:overlayClock") is False
-    assert peer_names()["NexusCompanionAPI"] == "companion"
-    assert Registry().resolve("NexusCompanionAPI") is Companion
+    """``companion`` registers through the bundled plugin entry point with no USD peer schema."""
+    assert Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("NexusCompanionAPI") is None
+    assert "companion" in merged_peer_names()
+    assert Registry().resolve("companion") is Companion
 
 
 def test_shipped_pin_resolves_mavp2p_and_mediamtx_and_passes_check(monkeypatch):
@@ -499,16 +483,14 @@ def test_check_pin_and_receipt_record_shipped_mediamtx_when_env_overrides_mavp2p
 
     monkeypatch.setenv("NEXUS_COMPANION_REF", LOCAL_EXEC)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    vehicle = _vehicle_with_companion(tmp_path)
+    vehicle = _vehicle_with_cameras(tmp_path)
     launch = LaunchConfig.from_dict({"vehicle": vehicle, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": 1.0}})
-    registry = nx.Registry(
-        {
-            "NexusPx4SitlAPI": _StandInAutopilot,
-            "NexusPx4API_1": _StandInController,
-            "NexusCompanionAPI": _NoStartCompanion,
-        }
+    loop = launch_builder.build_from_launch(
+        launch,
+        extra_components=[_StandInController()],
+        peer_instances=[_StandInAutopilot(), _NoStartCompanion()],
+        run_dir=tmp_path / "run",
     )
-    loop = launch_builder.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
     try:
         recorded = loop.settings["peers"]["companion"]
     finally:
@@ -674,7 +656,7 @@ def test_companion_ports_artifacts_command_and_validation(tmp_path):
 
     with pytest.raises(ValueError, match="no source pins"):
         Companion(pin=None, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"})
-    with pytest.raises(ValueError, match="nexus:serial:autopilot"):
+    with pytest.raises(ValueError, match="no wired serial line 'autopilot'"):
         Companion(pin=pin, instance=0, log_dir=tmp_path, serial={})
 
 
@@ -683,11 +665,16 @@ def test_companion_ports_artifacts_command_and_validation(tmp_path):
 def test_free_clock_rejects_non_unit_rtf_before_starting_peers(tmp_path, monkeypatch, rtf):
     """Because ``Companion.clock == "free"``, builds at any real-time factor other than 1 fail before starting."""
     monkeypatch.setenv("NEXUS_COMPANION_REF", LOCAL_EXEC)
-    vehicle = _vehicle_with_companion(tmp_path)
-    registry = nx.Registry({"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController})
+    vehicle = _vehicle_with_cameras(tmp_path)
     with pytest.raises(RunError, match="--rtf 1"):
         with nx.Sim(
-            vehicle, scene=sv.SCENE, device="cpu", rtf=rtf, registry=registry, run_dir=str(tmp_path / "run")
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=rtf,
+            components=[_StandInController()],
+            peers=[_StandInAutopilot(), Companion()],
+            run_dir=str(tmp_path / "run"),
         ) as sim:
             sim.start()
 
@@ -1454,22 +1441,32 @@ def test_companion_validates_codec_and_ffmpeg_eagerly_for_wired_cameras_only(tmp
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     launch = LaunchConfig.from_dict(
         {
-            "vehicle": _vehicle_with_companion(tmp_path, cameras=("Cam0",)),
+            "vehicle": _vehicle_with_cameras(tmp_path, cameras=("Cam0",)),
             "scene": sv.SCENE,
             "runtime": {"device": "cpu", "rtf": 1.0, "clean": True},
         }
     )
-    reg = nx.Registry(
-        {"NexusPx4SitlAPI": _GuardedAutopilot, "NexusPx4API_1": _StandInController, "NexusCameraAPI": _StandInCamera}
-    )
+    reg = nx.Registry({"NexusCameraAPI": _StandInCamera})
     with pytest.raises(RunError, match="h264_videotoolbox"):
-        launch_builder.build_from_launch(launch, components=reg, run_dir=tmp_path / "run")
+        launch_builder.build_from_launch(
+            launch,
+            components=reg,
+            extra_components=[_StandInController()],
+            peer_instances=[_GuardedAutopilot(), Companion(cameras=("Cam0",))],
+            run_dir=tmp_path / "run",
+        )
     assert started == []
     # Oversize NEXUS_COMPANION_HOST also fails eagerly with RunError before any peer starts or cleans state.
     monkeypatch.delenv("NEXUS_COMPANION_ENCODER")
     monkeypatch.setenv("NEXUS_COMPANION_HOST", "a" * 160)
     with pytest.raises(RunError, match="160-byte"):
-        launch_builder.build_from_launch(launch, components=reg, run_dir=tmp_path / "run_host")
+        launch_builder.build_from_launch(
+            launch,
+            components=reg,
+            extra_components=[_StandInController()],
+            peer_instances=[_GuardedAutopilot(), Companion(cameras=("Cam0",))],
+            run_dir=tmp_path / "run_host",
+        )
     assert started == []
 
 
@@ -1692,16 +1689,18 @@ def test_companion_fake_wires_into_sim_without_external_binaries(tmp_path, monke
             super().__init__(**kwargs)
             created.append(self)
 
-    reg = nx.Registry(
-        {
-            "NexusPx4SitlAPI": _StandInAutopilot,
-            "NexusPx4API_1": _StandInController,
-            "NexusCameraAPI": _StandInCamera,
-            "NexusCompanionAPI": _RecordingFake.configured(heartbeat=True),
-        }
-    )
-    vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0",), rate=25.0)
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", rtf=0.0, registry=reg, run_dir=str(tmp_path / "run")) as sim:
+    reg = nx.Registry({"NexusCameraAPI": _StandInCamera})
+    vehicle = _vehicle_with_cameras(tmp_path, cameras=("Cam0",), rate=25.0)
+    with nx.Sim(
+        vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=0.0,
+        registry=reg,
+        components=[_StandInController()],
+        peers=[_StandInAutopilot(), _RecordingFake(autopilot="px4_sitl", cameras=("Cam0",), heartbeat=True)],
+        run_dir=str(tmp_path / "run"),
+    ) as sim:
         sim.start()
         assert "gcs" not in sim.ports and "rtsp" not in sim.ports
         with pytest.raises(KeyError, match="CompanionFake"):
@@ -1870,20 +1869,14 @@ def test_darwin_local_addresses_parses_lsof_and_falls_back_when_missing(monkeypa
 @pytest.mark.xdist_group("companion_ports")
 @pytest.mark.usefixtures("warp_cpu")
 def test_live_companion_bridges_gcs_faults_udp_push_cameras_and_unproxied_rtsp(tmp_path, monkeypatch, fake_ffmpeg):
-    """A CPU run with ``NexusCompanionAPI`` routes GCS TCP, link faults, UDP push, two cameras, and RTSP cleanly."""
+    """A CPU run with ``Companion`` routes GCS TCP, link faults, UDP push, two cameras, and RTSP cleanly."""
     if _listening(GCS_PORT) or _listening(RTSP_PORT) or _listening(HTTP_PORT):
         pytest.skip(f"another process holds {GCS_PORT}, {RTSP_PORT}, or {HTTP_PORT} on this machine")
 
     _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0", "Cam1"))
-    registry = nx.Registry(
-        {
-            "NexusPx4SitlAPI": _StandInAutopilot,
-            "NexusPx4API_1": _StandInController,
-            "NexusCameraAPI": _DelayedCam0,
-        }
-    )
+    vehicle = _vehicle_with_cameras(tmp_path, cameras=("Cam0", "Cam1"))
+    registry = nx.Registry({"NexusCameraAPI": _DelayedCam0})
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener:
         udp_listener.bind(("127.0.0.1", 0))
@@ -1895,6 +1888,8 @@ def test_live_companion_bridges_gcs_faults_udp_push_cameras_and_unproxied_rtsp(t
             device="cpu",
             rtf=1.0,
             registry=registry,
+            components=[_StandInController()],
+            peers=[_StandInAutopilot(), Companion(cameras=("Cam0", "Cam1"))],
             run_dir=str(tmp_path / "run"),
         ) as sim:
             sim.start()
@@ -1975,8 +1970,7 @@ def test_live_companion_bumps_instance_when_base_port_is_busy(tmp_path, monkeypa
 
     _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    vehicle = _vehicle_with_companion(tmp_path)
-    registry = nx.Registry({"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController})
+    vehicle = _vehicle_with_cameras(tmp_path)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_listener:
         udp_listener.bind(("127.0.0.1", 0))
@@ -1987,7 +1981,8 @@ def test_live_companion_bumps_instance_when_base_port_is_busy(tmp_path, monkeypa
                 scene=sv.SCENE,
                 device="cpu",
                 rtf=1.0,
-                registry=registry,
+                components=[_StandInController()],
+                peers=[_StandInAutopilot(), Companion()],
                 run_dir=str(tmp_path / "run"),
             ) as sim:
                 sim.start()
@@ -2045,14 +2040,8 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
     assert hd_proc.returncode == 0, hd_err.decode(errors="replace")
 
     width, height = 320, 240
-    vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0",), rate=30.0)
-    registry = nx.Registry(
-        {
-            "NexusPx4SitlAPI": _StandInAutopilot,
-            "NexusPx4API_1": _StandInController,
-            "NexusCameraAPI": _GreenCamera,
-        }
-    )
+    vehicle = _vehicle_with_cameras(tmp_path, cameras=("Cam0",), rate=30.0)
+    registry = nx.Registry({"NexusCameraAPI": _GreenCamera})
 
     clip = tmp_path / "captured.mkv"
     discovered: list[str | None] = []
@@ -2067,6 +2056,8 @@ def test_live_rtsp_software_stream_delivers_playable_30hz_video_and_encodes_1080
             device="cpu",
             rtf=1.0,
             registry=registry,
+            components=[_StandInController()],
+            peers=[_StandInAutopilot(), Companion(cameras=("Cam0",))],
             run_dir=str(tmp_path / "run"),
         ) as sim:
             sim.start()
@@ -2266,15 +2257,8 @@ def test_clock_overlay_stamps_copy_without_mutating_caller_and_honors_usd_and_en
         Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"})
     monkeypatch.delenv("NEXUS_COMPANION_CLOCK")
 
-    usd_dir = tmp_path / "usd_clock"
-    usd_dir.mkdir()
-    from nexus_uav._src.usd.reader import read_declarations
-
-    (kwargs,) = [
-        kw for _, sc, kw in read_declarations(_vehicle_with_companion(usd_dir, overlay_clock=True))
-        if sc == "NexusCompanionAPI"
-    ]  # fmt: skip
-    assert kwargs == {"overlay_clock": True}
+    comp_clock = Companion(pin=pin, instance=0, log_dir=tmp_path, serial={"autopilot": "/dev/null"}, overlay_clock=True)
+    assert comp_clock._overlay_clock is True
 
 
 def test_advertiser_records_valid_tlog_and_answers_camera_protocol_v2_and_capture(tmp_path, monkeypatch):
@@ -2615,10 +2599,8 @@ def test_live_companion_tlog_and_camera_protocol_v2_capture(tmp_path, monkeypatc
         pytest.skip(f"another process holds {GCS_PORT}, {RTSP_PORT}, or {HTTP_PORT} on this machine")
     _prepare_live_companion_env(monkeypatch)
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    vehicle = _vehicle_with_companion(tmp_path, cameras=("Cam0",), rate=25.0)
-    registry = nx.Registry(
-        {"NexusPx4SitlAPI": _StandInAutopilot, "NexusPx4API_1": _StandInController, "NexusCameraAPI": _GreenCamera}
-    )
+    vehicle = _vehicle_with_cameras(tmp_path, cameras=("Cam0",), rate=25.0)
+    registry = nx.Registry({"NexusCameraAPI": _GreenCamera})
     want = {
         "CAMERA_SETTINGS", "STORAGE_INFORMATION", "CAMERA_CAPTURE_STATUS",
         "VIDEO_STREAM_STATUS", "CAMERA_IMAGE_CAPTURED",
@@ -2627,7 +2609,14 @@ def test_live_companion_tlog_and_camera_protocol_v2_capture(tmp_path, monkeypatc
         udp_listener.bind(("127.0.0.1", 0))
         monkeypatch.setattr(runner, "PUSH_PORT", udp_listener.getsockname()[1])
         with nx.Sim(
-            vehicle, scene=sv.SCENE, device="cpu", rtf=1.0, registry=registry, run_dir=str(tmp_path / "run")
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=1.0,
+            registry=registry,
+            components=[_StandInController()],
+            peers=[_StandInAutopilot(), Companion(cameras=("Cam0",))],
+            run_dir=str(tmp_path / "run"),
         ) as sim:
             sim.start()
             sim.sleep(0.2)
@@ -3420,3 +3409,82 @@ def test_http_server_failed_thread_start_and_camera_edge_cases(tmp_path, monkeyp
             assert cam_retry.image_count == 1
         finally:
             adv_retry.stop()
+
+
+def test_project_catalog_and_preset_companion_pins_require_explicit_trust(tmp_path, monkeypatch):
+    """Project catalog and project preset companion pins fail before downloading or executing until trusted."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.companion import runner as companion_runner
+
+    _clear_companion_env(monkeypatch)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.delenv(pins.variable(companion_runner.NAME), raising=False)
+
+    sha = "a" * 64
+    archive_ref = f"https://example.invalid/mavp2p_v1.tar.gz@{sha}"
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(f"pins:\n  companion: {archive_ref}\n")
+    project_src = CatalogSource(kind="project", name="project", path=cat_file)
+
+    cat_pin = companion_runner.check_pin(pins.resolve(companion_runner.NAME, [project_src]))
+    preset_pin = companion_runner.check_pin(
+        pins.resolve(
+            companion_runner.NAME,
+            [],
+            preset_pin=(archive_ref, "preset custom (project)", "project", "project"),
+        )
+    )
+
+    monkeypatch.setattr(companion_runner, "binary", lambda _pin: pytest.fail("must refuse before binary fetch"))
+    monkeypatch.setattr(
+        companion_runner, "mediamtx_binary", lambda _pin: pytest.fail("must refuse before mediamtx fetch")
+    )
+
+    for idx, pin in enumerate((cat_pin, preset_pin)):
+        assert pin.from_project is True
+        peer = Companion(
+            pin=pin,
+            instance=idx,
+            log_dir=tmp_path / f"run_{idx}",
+            serial={"autopilot": "/dev/null"},
+        )
+        with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
+            peer.start()
+
+    # Setting NEXUS_TRUST_PROJECT_PINS=1 allows reaching binary resolution.
+    reached: list[PeerPin] = []
+
+    class _StopAfterTrust(Exception):
+        pass
+
+    def _record_binary(p: PeerPin) -> Path:
+        reached.append(p)
+        raise _StopAfterTrust
+
+    monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+    monkeypatch.setattr(companion_runner, "binary", _record_binary)
+    trusted_peer = Companion(
+        pin=cat_pin,
+        instance=0,
+        log_dir=tmp_path / "run_trusted",
+        serial={"autopilot": "/dev/null"},
+    )
+    with pytest.raises(_StopAfterTrust):
+        trusted_peer.start()
+    assert reached == [cat_pin]
+
+    # Explicit NEXUS_COMPANION_REF override clears project origin and runs without NEXUS_TRUST_PROJECT_PINS.
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+    monkeypatch.setenv(pins.variable(companion_runner.NAME), archive_ref)
+    env_pin = companion_runner.check_pin(pins.resolve(companion_runner.NAME, [project_src]))
+    assert env_pin.from_project is False
+    env_peer = Companion(
+        pin=env_pin,
+        instance=0,
+        log_dir=tmp_path / "run_env",
+        serial={"autopilot": "/dev/null"},
+    )
+    with pytest.raises(_StopAfterTrust):
+        env_peer.start()
+    assert reached[-1] == env_pin

@@ -14,17 +14,20 @@ import argparse
 import math
 import numbers
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from nexus_uav._src.api.args import (  # noqa: F401  # re-export; defs are import-light
+    TRACKED_SIM_DEFAULTS,
     parse_peer_args,
     save_run_artifacts,
     sim_argparser,
 )
-from nexus_uav._src.build.launch import build_from_launch
-from nexus_uav._src.config import LaunchConfig
+from nexus_uav._src.build.launch import build_from_launch, normalize_spawn
+from nexus_uav._src.config import LaunchConfig, Output
 from nexus_uav._src.core import logger
+from nexus_uav._src.core.components import is_peer
+from nexus_uav._src.core.interfaces import Component
 from nexus_uav._src.core.outcome import log_run_exception, register_active_sim, unregister_active_sim
 from nexus_uav._src.recording import History, Recorder
 
@@ -34,9 +37,42 @@ if TYPE_CHECKING:
     from nexus_uav._src.core import Loop
     from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.core.sink import RecordingSink
+    from nexus_uav._src.peers import Peer
 
 
 _DEFAULT_WAIT_TIMEOUT: float = 30.0
+
+
+class _Unset:
+    """Sentinel distinguishing omitted ``Sim`` keyword arguments from explicit defaults."""
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_UNSET: Any = _Unset()
+
+
+def apply_output_overrides(
+    output: Output,
+    *,
+    log: Any = _UNSET,
+    view: Any = _UNSET,
+    debug: Any = _UNSET,
+    sink: Any = None,
+    caller: str = "Sim",
+) -> None:
+    """Apply explicit recording flags onto ``output`` with Pydantic boolean validation."""
+    if log is not _UNSET:
+        output.log = log
+    if view is not _UNSET:
+        if output.log and Output.model_validate({"view": view}).view:
+            raise ValueError(f"{caller}(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
+        output.view = view
+    if debug is not _UNSET:
+        output.debug = debug  # axes-only scene: coordinate triads, no meshes → a small .rrd
+    if sink is not None and (output.log or output.view):
+        raise ValueError(f"{caller}(sink=, log=, view=): pass a custom sink or log/view, not both")
 
 
 def _check_timeout(value: float, name: str) -> float:
@@ -89,6 +125,9 @@ class Sim:
             a directory over it, and only the bundled and installed catalogs when no directory holds one.
         scene: Catalog scene *name* to fly in, for example ``"empty"`` for flat ground or the
             ``"slalom"`` obstacle pillars, or a local scene .usd path.
+        preset: Optional named run preset from the merged catalog bundling controllers, peers, layers,
+            and runtime parameters orthogonally to the vehicle. Explicit ``Sim`` arguments always win
+            over preset values.
         device: Compute device for the runtime: ``"auto"``, the default, which picks CUDA when
             present, or an explicit ``"cpu"``, for bit-exact determinism, or ``"cuda"``.
         log: Record the run to a ``.rrd``; ``False`` writes no recording, at max speed.
@@ -102,15 +141,25 @@ class Sim:
             flying: 1:1 stick feel, and sim-time protocol timeouts align with wall-clock peers. A
             vehicle that declares a free-running peer, one on its own wall clock, needs ``1.0``, and
             the build fails at any other value before a peer starts.
-        layer: Path to an override layer, a local Universal Scene Description (USD) file the run
-            composes over the vehicle and the scene: it changes a declared value, such as the scene's
-            geodetic origin on its ``PhysicsScene`` prim, selects a variant, or drops a declaration.
-        peers: Per-run peer overrides keyed by peer name. Pass a string to override a peer's pin for
-            this run (winning over environment variables and pin files), or ``None`` to skip launching
-            that declared peer so an externally started process stands behind it.
-        registry: The :class:`~nexus_uav.Registry` the build resolves each schema with, its own rows first
-            and the install's for the rest, so a test maps a schema to a stand-in or a peer to its fake;
-            ``None`` takes the install alone.
+        layer: Single override layer: a named layer from the catalog or a local Universal Scene
+            Description (USD) path. Mutually exclusive with ``layers``.
+        layers: Ordered override layers or mountable physical payloads (named layers from the catalog
+            or local USD paths), strongest first. Mutually exclusive with ``layer``.
+        components: Optional sequence of Python :class:`~nexus_uav.Component` instances attached
+            directly to this run (such as custom controllers, sensors, estimators, guidances, or
+            forces). Each component's :meth:`~nexus_uav.Component.bind` hook receives the finalized
+            :class:`~nexus_uav.BuildContext` before signal wiring; components matching an existing
+            prim or ``(role, name)`` replace it, and new ones join their tick-ring role cleanly.
+        peers: Explicit peer configuration for this run: either a sequence of :class:`~nexus_uav.Peer`
+            instances (such as ``[Px4Fake()]`` or ``[OusterUdpPeer(lidar="Lidar")]``) which launch
+            explicitly and replace any same-name preset peer, or a mapping keyed by peer name where
+            ``True`` launches the peer with its default pin, a string launches and overrides its pin,
+            and ``None`` skips launching a preset peer.
+        spawn: Optional initial vehicle pose override: a 3-float ``(x, y, z)`` position or a pose
+            mapping such as ``{"pos": (0.0, 0.0, 1.0), "attitude": "native"}``.
+        registry: The :class:`~nexus_uav.Registry` the build resolves Universal Scene Description
+            (USD) hardware schemas with, its own rows first and the install's for the rest; ``None``
+            takes the install alone.
         run_dir: The folder the run writes its files to: the recording, ``nexus.rrd``, and each peer's
             files under a folder named for the peer, such as PX4's console, ``px4_sitl/console.log``, and
             its ULog beside it. The run creates it when missing and refuses it when it holds files. A
@@ -150,111 +199,109 @@ class Sim:
         *,
         scene: str,
         catalog: str | None = None,
-        device: str = "auto",
+        preset: str | None = None,
+        device: str = _UNSET,
         sink: RecordingSink | None = None,
-        log: bool = False,
-        view: bool = False,
-        debug: bool = False,
+        log: bool = _UNSET,
+        view: bool = _UNSET,
+        debug: bool = _UNSET,
         cache_dir: str | None = None,
-        solver: str | None = None,
-        max_steps: int | None = None,
-        rtf: float = 0.0,
-        layer: str | None = None,
-        peers: Mapping[str, str | None] | None = None,
+        solver: str | None = _UNSET,
+        max_steps: int | None = _UNSET,
+        rtf: float = _UNSET,
+        layer: str | os.PathLike[str] | None = None,
+        layers: Sequence[str | os.PathLike[str]] | None = None,
+        components: Sequence[Component] | None = None,
+        peers: Sequence[Peer] | Mapping[str, str | bool | None] | None = None,
+        spawn: Sequence[float] | Mapping[str, Any] | None = None,
         registry: Registry | None = None,
         run_dir: str | os.PathLike | None = None,
-        clean: bool | None = None,
+        clean: bool | None = _UNSET,
         wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
-        exchange_timeout: float | None = 2.0,
+        exchange_timeout: float | None = _UNSET,
     ):
         self._wait_timeout = _check_timeout(wait_timeout, "wait_timeout")
         self._registry = registry  # the registry the build resolves each schema with, or None for the default
         self._sink = sink
+        self._spawn = normalize_spawn(spawn)
+        if components is not None:
+            if isinstance(components, (str, bytes)) or not isinstance(components, Sequence):
+                raise TypeError(
+                    f"Sim(components=): expected a sequence of Component instances, got {type(components).__name__}"
+                )
+            for item in components:
+                if isinstance(item, type) or is_peer(type(item)) or not isinstance(item, Component):
+                    raise TypeError(f"Sim(components=): expected Component instances, got {type(item).__name__}")
+            self._extra_components: tuple[Component, ...] = tuple(components)
+        else:
+            self._extra_components = ()
+        self._peer_instances: tuple[Any, ...] = ()
         self._launch = LaunchConfig()
         self._launch.set_vehicle(vehicle)  # a catalog *name* or a local .usd path
-        self._launch.layer = layer  # an override layer the run composes over the vehicle and the scene, or None
+        if layers is not None and isinstance(layers, (str, bytes, os.PathLike)):
+            raise TypeError(
+                "Sim(layers=): expected a sequence of layer names or paths, not a single string or path; "
+                "use layer= for one layer"
+            )
+        if layer is not None and layers:
+            raise ValueError("Sim(layer=, layers=): pass `layer` or `layers`, not both")
+        if layer is not None:
+            self._launch.layer = (
+                os.path.abspath(os.path.expanduser(os.fspath(layer))) if isinstance(layer, os.PathLike) else layer
+            )
+        elif layers is not None:
+            self._launch.layers = [
+                os.path.abspath(os.path.expanduser(os.fspath(item))) if isinstance(item, os.PathLike) else item
+                for item in layers
+            ]
+        if preset is not None:
+            self._launch.set_preset(preset)
         if peers is not None:
-            self._launch.peers = dict(peers)
+            if isinstance(peers, Mapping):
+                self._launch.peers = dict(peers)
+            elif isinstance(peers, Sequence) and not isinstance(peers, (str, bytes)):
+                for item in peers:
+                    if isinstance(item, type) or not is_peer(type(item)):
+                        raise TypeError(
+                            f"Sim(peers=): expected Peer instances (with start, stop, alive), got {type(item).__name__}"
+                        )
+                self._peer_instances = tuple(peers)
+            else:
+                raise TypeError(
+                    f"Sim(peers=): expected a sequence of Peer instances or a mapping, got {type(peers).__name__}"
+                )
         self._launch.catalog = catalog  # None: the run finds its own catalog, see load_catalog
-        if solver is not None:  # physics integrator override: mujoco | semi_implicit | featherstone
+        if solver is not _UNSET and solver is not None:
             self._launch.runtime.solver = solver
         self._launch.set_scene(scene)  # catalog scene, for example the 'slalom' obstacle pillars for sampling-mpc
         # 'gpu' is an alias of 'cuda'. The launch takes 'auto', 'cpu' or 'cuda', and the resolve picks the
         # device: CUDA when a CUDA device is present, else the CPU. The receipt records the pick.
-        if device == "gpu":
-            import warp as wp
+        if device is not _UNSET:
+            if device == "gpu":
+                import warp as wp
 
-            if not wp.is_cuda_available():
-                logger.warning("device=gpu requested but no CUDA device found, falling back to CPU")
-            device = "cuda"
-        self._launch.runtime.device = device
-        if max_steps is not None:
-            self._launch.runtime.max_steps = int(max_steps)
-        self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
-        self._launch.runtime.exchange_timeout = exchange_timeout
-        if clean is not None:  # None keeps the launch's default, $NEXUS_CLEAN
-            self._launch.runtime.clean = clean
+                if not wp.is_cuda_available():
+                    logger.warning("device=gpu requested but no CUDA device found, falling back to CPU")
+                device = "cuda"
+            self._launch.runtime.device = device
+        if max_steps is not _UNSET:
+            self._launch.runtime.max_steps = None if max_steps is None else int(max_steps)
+        if rtf is not _UNSET:
+            self._launch.runtime.rtf = float(rtf)  # 0 = unthrottled; 1.0 = wall-clock pacing
+        if exchange_timeout is not _UNSET:
+            self._launch.runtime.exchange_timeout = exchange_timeout
+        if clean is not _UNSET:
+            self._launch.runtime.clean = (os.environ.get("NEXUS_CLEAN") == "1") if clean is None else clean
         # Rerun, serve or file but not both: view serves live on :9876; log writes the .rrd. Omitting *both*
         # builds no recording sink at all: no recording, no rerun import, max headless speed.
-        if sink is not None and (log or view):
-            raise ValueError("Sim(sink=, log=, view=): pass a custom sink or log/view, not both")
-        if log and view:
-            raise ValueError("Sim(log=, view=): write-.rrd and serve-viewer are mutually exclusive: pick one")
-        self._launch.output.log = log
-        self._launch.output.view = view
-        self._launch.output.debug = debug  # axes-only scene: coordinate triads, no meshes → a small .rrd
+        apply_output_overrides(self._launch.output, log=log, view=view, debug=debug, sink=sink, caller="Sim")
         self._cache_dir = cache_dir
         # Absolute now, so a relative folder is the working folder's at construction, and a container's mount
         # gets the absolute path docker requires.
         self._run_dir = None if run_dir is None else os.path.abspath(run_dir)
         self._orch = None
-        self._guidance = None  # a launch-built run has none: a flight hands one to _from_loop
         self._ran = False
         self._stopped = False
-        self._prebuilt_orch = None  # set by _from_loop, the self-assembled-example entry
-
-    @classmethod
-    def _from_loop(
-        cls,
-        orch: Loop,
-        *,
-        guidance: object | None = None,
-        wait_timeout: float = _DEFAULT_WAIT_TIMEOUT,
-    ) -> Sim:
-        """Host a self-assembled :class:`~nexus_uav._src.core.Loop`: the examples' entry.
-
-        An example builds its own loop, its controller plus actuator plus sensors around
-        the core components, see ``nexus_uav/examples/controllers/*/assembly.py``, and hands it
-        over; the ``Sim`` adds what a script reads and drives: the ``Recorder``, when the loop has
-        none, the histories by path; the guidance the flight constructed, which joins the loop; and
-        the run lifecycle, ``run``, ``step``, ``stop``, ``results`` and ``artifacts``. Internal: the
-        examples' way in until they build through the one builder.
-
-        Args:
-            orch: The built loop; its components already carry the renderer and logger.
-            guidance: The guidance the flight constructed, for example
-                ``MissionGuidance(reached_m=0.3)``. Its stage runs each tick before the controller's
-                and writes the setpoint the controller reads. ``None`` flies the controller to the
-                setpoint's default. The flight keeps the object it built and sets the mission on it.
-            wait_timeout: Default sim-time budget in seconds for :meth:`wait_until` and clients
-                taking this run; defaults to ``30.0``.
-
-        Returns:
-            The ``Sim`` handle: use as a context manager, then ``sim.run()``.
-        """
-        timeout = _check_timeout(wait_timeout, "wait_timeout")
-        sim = cls.__new__(cls)
-        sim._wait_timeout = timeout
-        sim._launch = None
-        sim._sink = None
-        sim._cache_dir = None
-        sim._run_dir = None
-        sim._orch = None
-        sim._prebuilt_orch = orch
-        sim._guidance = guidance
-        sim._ran = False
-        sim._stopped = False
-        return sim
 
     @classmethod
     def from_args(cls, args: argparse.Namespace, **overrides) -> Sim:
@@ -266,52 +313,61 @@ class Sim:
         from nexus_uav._src.diagnostics import diagnostics
 
         diagnostics.configure(args)  # the shared --profile and --trace flags, process-wide
-        kw = {
+        kw: dict[str, Any] = {
             "vehicle": args.vehicle,
             "catalog": getattr(args, "catalog", None),
-            "device": getattr(args, "device", "auto"),
             "scene": args.scene,
-            "solver": getattr(args, "solver", None),
-            "log": getattr(args, "log", False),
-            "view": getattr(args, "view", False),
-            "debug": getattr(args, "debug", False),
-            "max_steps": getattr(args, "max_steps", None),
-            "rtf": getattr(args, "rtf", 0.0),
-            "exchange_timeout": getattr(args, "exchange_timeout", 2.0),
-            "layer": getattr(args, "layer", None),
-            "clean": True if getattr(args, "clean", False) else None,
         }
+        if (preset := getattr(args, "preset", None)) is not None:
+            kw["preset"] = preset
+        explicit = getattr(args, "_explicit_args", None)
+        if explicit is not None:
+            post_parse = getattr(args, "_tracked_post_parse", None)
+            for key, default in TRACKED_SIM_DEFAULTS.items():
+                changed_post_parse = (
+                    isinstance(post_parse, dict)
+                    and hasattr(args, key)
+                    and (key not in post_parse or getattr(args, key) != post_parse[key])
+                )
+                if key in explicit or changed_post_parse or (hasattr(args, key) and getattr(args, key) != default):
+                    kw[key] = getattr(args, key, default)
+        else:
+            # Hand-built argparse.Namespace without sim_argparser: forward every populated attribute,
+            # mapping stock False on ``clean`` to ``None`` so ``$NEXUS_CLEAN=1`` still applies when
+            # set while unset ``$NEXUS_CLEAN`` explicitly overrides presets with ``clean=False``.
+            for key, default in TRACKED_SIM_DEFAULTS.items():
+                if hasattr(args, key):
+                    val = getattr(args, key, default)
+                    kw[key] = None if (key == "clean" and val is False) else val
+        raw_layer = getattr(args, "layer", None)
+        if isinstance(raw_layer, str | os.PathLike):
+            kw["layer"] = raw_layer
+        elif raw_layer:
+            kw["layers"] = list(raw_layer)
         parsed_peers = parse_peer_args(getattr(args, "peer", ()) or (), getattr(args, "no_peer", ()) or ())
         if parsed_peers:
             kw["peers"] = parsed_peers
+        if "layer" in overrides and "layers" not in overrides:
+            kw.pop("layers", None)
+        elif "layers" in overrides and "layer" not in overrides:
+            kw.pop("layer", None)
         kw.update(overrides)
         return cls(**kw)
 
     # -- context manager: build only; start()/step()/run() drive the run on the caller's thread --
     def __enter__(self) -> Sim:
-        if self._prebuilt_orch is not None:
-            self._orch = self._prebuilt_orch  # a self-assembled example's loop, via _from_loop
-            if self._guidance is not None:
-                # The flight's guidance joins the loop's ring: its stage runs before the controller's.
-                # The loop builds its ring at the first step, so handing it over here is in time.
-                if not any(g is self._guidance for g in self._orch.guidances):
-                    self._orch.guidances.append(self._guidance)
-        else:
-            # A vehicle that authors RTX sensors makes its render stage here, in this process.
-            self._orch = build_from_launch(
-                self._launch,
-                cache_dir=self._cache_dir,
-                components=self._registry,
-                run_dir=self._run_dir,
-                sink=self._sink,
-            )
+        self._orch = build_from_launch(
+            self._launch,
+            cache_dir=self._cache_dir,
+            components=self._registry,
+            extra_components=self._extra_components,
+            peer_instances=self._peer_instances,
+            spawn=self._spawn,
+            run_dir=self._run_dir,
+            sink=self._sink,
+        )
         if self._orch.recorder is None:
-            # A self-assembled loop that brought no Recorder gets one: the loop hands it the plant and
-            # each sensor at its first step.
             self._orch.recorder = Recorder()
-        # A run whose controller takes no setpoint, as PX4's does, wires nothing here: a script opens
-        # its own client on the offboard link, from sim.ports, after start(), and the run is
-        # step-driven the same way as any other.
         if getattr(self._orch, "sink", None) is not None:
             register_active_sim(self, self._orch)
         return self

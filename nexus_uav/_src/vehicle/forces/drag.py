@@ -201,6 +201,8 @@ class AirframeDrag(Component):
                     "(physics:rigidBodyEnabled is false)"
                 )
 
+    role = "force"
+
     @classmethod
     def from_usd(
         cls,

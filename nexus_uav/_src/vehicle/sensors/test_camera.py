@@ -17,6 +17,7 @@ from nexus_uav._src.core.schema import Image
 from nexus_uav._src.core.signals import Signal
 
 from . import rate as due_rule
+from .declared import resolve_enclosing_body
 
 # Eight vertical color bars (white, yellow, cyan, green, magenta, red, blue, black).
 _COLOR_BARS = np.array(
@@ -57,6 +58,8 @@ class TestCameraSensor(Component):
     KIND = "cameras"
     requires: tuple[str, ...] = ()
 
+    role = "sensor"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the CPU test camera from its :class:`~nexus_uav.BuildContext` and schema attributes."""
@@ -73,13 +76,14 @@ class TestCameraSensor(Component):
         self.body: int | None = None
         if model is not None:
             bodies = [str(label) for label in model.body_label]
-            parent = _parent_path(self.path)
-            if parent not in bodies:
+            body_path, matched = resolve_enclosing_body(self.path, bodies)
+            if body_path is None or not matched:
+                parent = _parent_path(self.path)
                 raise ValueError(
                     f"{self.path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
                     "put the sensor prim under the body it rides"
                 )
-            self.body = bodies.index(parent)
+            self.body = matched[0]
         self.model = model
         self.seed = int(seed)
         self.name = self.path.rsplit("/", 1)[-1].lower()

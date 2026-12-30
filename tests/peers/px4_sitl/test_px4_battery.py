@@ -61,9 +61,17 @@ def battery_hover_flight(tmp_path_factory, px4_tree) -> SimpleNamespace:
             "float nexus:minVoltage = 0.0\n",
             kind="Scope",
         )
-        veh = sv.vehicle(tmp_path_factory.mktemp("px4_battery"), sensors, root=battery, px4=True)
+        veh = sv.vehicle(tmp_path_factory.mktemp("px4_battery"), sensors, root=battery)
 
-        with nx.Sim(veh, scene=sv.SCENE, clean=True) as sim:
+        from nexus_uav.px4 import Px4MavlinkController, Px4Sitl
+
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            components=[Px4MavlinkController()],
+            peers=[Px4Sitl(airframe="astro_max")],
+            clean=True,
+        ) as sim:
             sim.start(timeout=120.0)
             with OffboardClient.connect(sim, 30.0) as op:
                 sim.wait_until(

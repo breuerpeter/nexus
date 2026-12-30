@@ -41,10 +41,10 @@ def px4_tree() -> Path:
 
 @pytest.fixture(scope="module")
 def px4_vehicle(tmp_path_factory) -> str:
-    """The fixture vehicle a real PX4 flies, written once for the module: PX4 declared on airframe `astro_max`, and
-    the four sensors it reads at the shipped vehicle's rates, the Inertial Measurement Unit (IMU) each tick, the
-    magnetometer at 100 Hz, the barometer at 50 Hz and the Global Positioning System (GPS) at 30 Hz, so PX4's
-    estimator converges and it arms. A run flies it in the fixture scene.
+    """The Pure Plant fixture vehicle a real PX4 flies, written once for the module: the four sensors PX4 reads
+    at the shipped vehicle's rates, with Inertial Measurement Unit (IMU) each tick, magnetometer at 100 Hz,
+    barometer at 50 Hz, and Global Positioning System (GPS) at 30 Hz, so PX4's estimator converges and it arms
+    when flown with ``preset="sitl"`` or explicit ``Px4Sitl``.
     """
     pytest.importorskip("pxr")
     from tests.usd import sensor_vehicle as sv
@@ -55,4 +55,4 @@ def px4_vehicle(tmp_path_factory) -> str:
         + sv.prim("Baro", "NexusBaroAPI", "float nexus:rate = 50")
         + sv.prim("Gps", "NexusGpsAPI", "float nexus:rate = 30")
     )
-    return sv.vehicle(tmp_path_factory.mktemp("px4_vehicle"), sensors, px4=True)
+    return sv.vehicle(tmp_path_factory.mktemp("px4_vehicle"), sensors)

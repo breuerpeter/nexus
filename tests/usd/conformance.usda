@@ -7,49 +7,6 @@
 
 def Xform "Vehicle"
 {
-    def Scope "Controller" (
-        prepend apiSchemas = ["NexusPx4API_1"]
-    )
-    {
-    }
-
-    def Scope "Px4Sitl" (
-        prepend apiSchemas = ["NexusPx4SitlAPI"]
-    )
-    {
-        string nexus:airframe = "astro_max"
-    }
-
-    def Scope "XrceAgent" (
-        prepend apiSchemas = ["NexusXrceAgentAPI"]
-    )
-    {
-    }
-
-    def Scope "Companion" (
-        prepend apiSchemas = ["NexusCompanionAPI"]
-    )
-    {
-    }
-
-    def Scope "Radio" (
-        prepend apiSchemas = ["NexusSerialBridgeAPI"]
-    )
-    {
-    }
-
-    def Scope "AppContainer" (
-        prepend apiSchemas = ["NexusAppContainerAPI"]
-    )
-    {
-    }
-
-    def Scope "OusterUdp" (
-        prepend apiSchemas = ["NexusOusterUdpAPI"]
-    )
-    {
-    }
-
     def Xform "body" (
         prepend apiSchemas = ["NexusDragAPI"]
     )

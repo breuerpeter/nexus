@@ -9,11 +9,12 @@ from pxr import Gf, Sdf, Usd, UsdGeom
 
 import nexus_uav as nx
 from nexus_uav._src.build.assembly import elements as build_elements
-from nexus_uav._src.core import Clock, Loop, Registry
+from nexus_uav._src.core import Clock, Loop
 from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY
 from nexus_uav._src.vehicle.rotors import rotors, vehicle_rotors
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 from tests.vehicle import quad
 
@@ -467,8 +468,13 @@ def _sim_traj(sim: nx.Sim) -> dict[str, np.ndarray]:
 def _sim_ref(usd, trace: np.ndarray, init: nx.RolloutState | None = None, *, dt=0.004, substeps=1, use_cpu=True):
     with wp.ScopedDevice("cpu"):
         if init is None:
-            reg = Registry({"NexusPx4API_1": _replay_cls(trace)})
-            with nx.Sim(str(usd), scene=sv.SCENE, device="cpu", max_steps=len(trace), registry=reg) as sim:
+            with nx.Sim(
+                str(usd),
+                scene=sv.SCENE,
+                device="cpu",
+                max_steps=len(trace),
+                components=[_replay_cls(trace)()],
+            ) as sim:
                 sim.start()
                 tr0 = _sim_traj(sim)
                 sim.run()
@@ -491,7 +497,7 @@ def _sim_ref(usd, trace: np.ndarray, init: nx.RolloutState | None = None, *, dt=
             clock=Clock(dt), physics=phys, commands=c, actuators=a, forces=f, sensors=[],
             controllers=[_replay_cls(trace)()], connections=links, recorder=Recorder(), max_steps=len(trace), physics_substeps=substeps,
         )  # fmt: skip
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.run()
             return init, _sim_traj(sim)
 
@@ -666,3 +672,214 @@ def test_rollout_open_loop_bus_voltage_override_and_validation(tmp_path) -> None
     )  # fmt: skip
     with pytest.raises(ValueError, match="aero_hforce"):
         _roll(bad_prop, init, cmds)
+
+
+@wp.kernel
+def _rollout_upward_boost(
+    bodies: wp.array(dtype=wp.int32),
+    force_z: float,
+    body_f: wp.array(dtype=wp.spatial_vector),
+):
+    bi = bodies[wp.tid()]
+    wp.atomic_add(body_f, bi, wp.spatial_vector(w=wp.vec3(0.0, 0.0, force_z), v=wp.vec3(0.0, 0.0, 0.0)))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_tier1_python_force_component_and_role_guard(tmp_path) -> None:
+    """``rollout_open_loop(..., components=[...])`` binds custom Python force models and rejects controllers."""
+
+    class _RolloutBoost(nx.Component):
+        role = "force"
+        name = "rollout_boost"
+
+        def __init__(self, force_z: float) -> None:
+            self.force_z = float(force_z)
+            self._bodies: wp.array | None = None
+
+        def bind(self, ctx) -> None:
+            indices = [i for i, lbl in enumerate(ctx.model.body_label) if lbl.endswith("/body")]
+            self._bodies = wp.array(indices, dtype=wp.int32, device=ctx.model.device)
+
+        def stages(self) -> list[nx.Stage]:
+            return [nx.Stage("boost", "device", self._apply)]
+
+        def _apply(self, tick) -> None:
+            assert self._bodies is not None
+            wp.launch(
+                _rollout_upward_boost,
+                dim=len(self._bodies),
+                inputs=(self._bodies, self.force_z, tick.state.body_f),
+                device=self._bodies.device,
+            )
+
+    class _BadController(nx.Component):
+        role = "controller"
+
+        def stages(self) -> list[nx.Stage]:
+            return [nx.Stage("act", "host", lambda _t: None)]
+
+    vehicle_path = sv.vehicle(tmp_path)
+    init = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 5.0], [1.0, 0.0, 5.0]], dtype=np.float32),
+        orientation=np.stack([_frd_upright_quat(0.0), _frd_upright_quat(0.0)]),
+        linear_velocity=np.zeros((2, 3), dtype=np.float32),
+        angular_velocity=np.zeros((2, 3), dtype=np.float32),
+        rotor_speeds=np.full((2, 4), 200.0, dtype=np.float32),
+    )
+    cmds = np.full((15, 4), 0.2, dtype=np.float32)
+
+    base = nx.rollout_open_loop(vehicle_path, init, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+    boosted = nx.rollout_open_loop(
+        vehicle_path,
+        init,
+        cmds,
+        dt=0.004,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_RolloutBoost(force_z=200.0)],
+    )
+    assert np.all(boosted.position[:, -1, 2] > base.position[:, -1, 2] + 0.02)
+
+    with pytest.raises(ValueError, match="controller"):
+        nx.rollout_open_loop(
+            vehicle_path,
+            init,
+            cmds,
+            dt=0.004,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_BadController()],
+        )
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_pathlike_layer_prefers_local_file_over_named_catalog_entry(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` treats ``Path`` layer arguments as local files even when a named layer matches."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from pathlib import Path
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    _quad_usd(proj, "quad.usda")
+    cat_layer = proj / "cat_cal.usda"
+    cat_layer.write_text(
+        '#usda 1.0\nover "Vehicle"\n{\n    over "rotor_0"\n    {\n        float nexus:aeroHforce = -0.5\n    }\n}\n'
+    )
+    local_target = proj / "local_cal.usda"
+    local_target.write_text(
+        '#usda 1.0\nover "Vehicle"\n{\n    over "rotor_0"\n    {\n        float nexus:busVoltage = 30.0\n    }\n}\n'
+    )
+    local_cal = proj / "calibration"
+    local_cal.symlink_to(local_target)
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  q:\n    usd: { path: quad.usda }\n"
+        "layers:\n"
+        "  calibration:\n    usd: { path: cat_cal.usda }\n"
+        "scenes:\n"
+        f"  s:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+    monkeypatch.chdir(proj)
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.6, dtype=np.float32)
+
+    # Named entry 'calibration' authors invalid negative aeroHforce and fails; Path('calibration') uses local file.
+    with pytest.raises(ValueError, match="aero_hforce"):
+        nx.rollout_open_loop("q", init, cmds, scene="s", catalog=str(cat), layers=["calibration"], device="cpu")
+
+    res_base = nx.rollout_open_loop("q", init, cmds, scene="s", catalog=str(cat), device="cpu")
+    res_plural = nx.rollout_open_loop(
+        "q", init, cmds, scene="s", catalog=str(cat), layers=[Path("calibration")], device="cpu"
+    )
+    res_singular = nx.rollout_open_loop(
+        "q", init, cmds, scene="s", catalog=str(cat), layer=Path("calibration"), device="cpu"
+    )
+    np.testing.assert_array_equal(res_plural.rotor_speeds, res_singular.rotor_speeds)
+    assert float(res_plural.rotor_speeds[0, -1, 0]) > float(res_base.rotor_speeds[0, -1, 0]) + 5.0
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_usdz_cache_dir_propagation_stays_inside_explicit_cache_with_readonly_home(tmp_path, monkeypatch) -> None:
+    """``read_stage``, ``rollout_open_loop``, and ``build_from_launch`` honor ``cache_dir`` and hash each ``.usdz`` once."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import zipfile
+    from pathlib import Path
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.usd import snapshot as snap_mod
+    from nexus_uav._src.usd.reader import read_stage
+
+    ro_home = tmp_path / "ro_home"
+    ro_xdg = tmp_path / "ro_xdg"
+    ro_home.mkdir()
+    ro_xdg.mkdir()
+    ro_home.chmod(0o555)
+    ro_xdg.chmod(0o555)
+    monkeypatch.setenv("HOME", str(ro_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(ro_xdg))
+    monkeypatch.delenv("NEXUS_ASSET_CACHE", raising=False)
+
+    try:
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        veh_usda = _quad_usd(src_dir, "quad.usda")
+        veh_usdz = src_dir / "quad.usdz"
+        with zipfile.ZipFile(veh_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(veh_usda, arcname="quad.usda")
+
+        scene_usdz = src_dir / "scene.usdz"
+        with zipfile.ZipFile(scene_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(Path(sv.SCENE), arcname="scene.usda")
+
+        no_origin_usdz = src_dir / "no_origin_scene.usdz"
+        with zipfile.ZipFile(no_origin_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "scene.usda",
+                '#usda 1.0\n(\n    defaultPrim = "World"\n    upAxis = "Z"\n    metersPerUnit = 1\n)\n'
+                'def Xform "World" {}\n',
+            )
+
+        explicit_cache = tmp_path / "writable_cache"
+        stage_data = read_stage(veh_usdz, cache_dir=explicit_cache)
+        assert stage_data.declarations
+
+        # A content-addressed cache archive (<cache>/<sha256>/<file>.usdz) hashes once and skips duplicate copies.
+        veh_sha = snap_mod._sha256_file(veh_usdz)
+        cached_usdz = explicit_cache / veh_sha / "quad.usdz"
+        cached_usdz.parent.mkdir(parents=True, exist_ok=True)
+        cached_usdz.write_bytes(veh_usdz.read_bytes())
+        hash_calls = 0
+        real_hash = snap_mod._sha256_file
+
+        def _count_hash(path: Path) -> str:
+            nonlocal hash_calls
+            hash_calls += 1
+            return real_hash(path)
+
+        monkeypatch.setattr(snap_mod, "_sha256_file", _count_hash)
+        snap = snap_mod.snapshot_usdz(cached_usdz, cache_dir=explicit_cache)
+        assert snap == cached_usdz.resolve()
+        assert hash_calls == 1
+        monkeypatch.setattr(snap_mod, "_sha256_file", real_hash)
+
+        init = _state([[0, 0, 10]])
+        cmds = np.full((3, 4), 0.4, dtype=np.float32)
+        res = nx.rollout_open_loop(veh_usdz, init, cmds, scene=scene_usdz, device="cpu", cache_dir=explicit_cache)
+        assert res.position.shape == (1, 4, 3)
+
+        # Scene .usdz missing PhysicsScene triggers world.missing_origin() strictly within explicit_cache.
+        with pytest.raises(ValueError, match="PhysicsScene"):
+            build_from_launch(
+                LaunchConfig(vehicle=str(veh_usdz), scene=str(no_origin_usdz), runtime={"device": "cpu"}),
+                cache_dir=explicit_cache,
+                components=sv.components(),
+                extra_components=[sv.Controller()],
+                run_dir=tmp_path / "run_no_origin",
+            )
+    finally:
+        ro_home.chmod(0o755)
+        ro_xdg.chmod(0o755)

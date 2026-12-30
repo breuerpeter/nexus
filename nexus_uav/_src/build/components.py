@@ -13,6 +13,7 @@ from typing import Any
 from nexus_uav._src.core.components import ComponentSpec, resolve_components
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.usd.reader import StageData, read_stage
+from nexus_uav._src.usd.snapshot import layer_real_path
 
 __all__ = ["SCOPE_ROLES", "ComponentSpec", "resolve_components", "scope_specs"]
 
@@ -26,6 +27,7 @@ def scope_specs(
     registry: Registry | None = None,
     *,
     specs: list[ComponentSpec] | None = None,
+    allow_empty_controller: bool = False,
 ) -> list[ComponentSpec]:
     """Each component the vehicle stage `source` declares in `role`, one of :data:`SCOPE_ROLES`, in the order
     of their prims, which is the order their stages run in.
@@ -43,7 +45,7 @@ def scope_specs(
     data = read_stage(source)
     stage = data.stage
     default = stage.GetDefaultPrim().GetPath()  # empty with no default prim
-    root = str(default) or stage.GetRootLayer().identifier or str(source)
+    root = str(default) or layer_real_path(stage.GetRootLayer()) or stage.GetRootLayer().identifier or str(source)
     all_specs = specs if specs is not None else resolve_components(data, registry)
     role_specs = [spec for spec in all_specs if spec.role == role]
     on: dict[str, str] = {}  # the schema of `role` each prim applies
@@ -61,8 +63,9 @@ def scope_specs(
                 f"a Scope of its own under the vehicle's root prim {root}; give one a Scope of its own"
             )
         on[spec.prim] = spec.schema
-    if role == "controller" and not role_specs:
+    if role == "controller" and not role_specs and not allow_empty_controller:
         raise ValueError(
-            f"{root}: the vehicle declares no controller; apply one, such as NexusPx4API_1, to a Scope under this prim"
+            f"{root}: no controller is attached to this run; pass --preset sitl, Sim(..., preset='sitl'), "
+            "or Sim(..., components=[...])"
         )
     return role_specs

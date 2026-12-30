@@ -164,6 +164,8 @@ class DeviceSensor(Component):
             the message names the site.
     """
 
+    role = "sensor"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the device sensor from its :class:`~nexus_uav.BuildContext` and schema attributes."""

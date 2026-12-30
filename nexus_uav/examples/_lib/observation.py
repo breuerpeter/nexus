@@ -23,10 +23,12 @@ against each other in tests/examples:
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import numpy as np
 import warp as wp
 
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.signals import Signal
 
 OBS_DIM = 12  # kinematic observation; the PID determinism gate / WarpObservationSensor use this dim
@@ -185,15 +187,25 @@ class WarpObservationSensor(Component):
             any stage runs, and a guidance writes it in place, so the next captured replay reads it.
     """
 
-    def __init__(self, goal_w=(0.0, 0.0, 1.0), body_index: int = 0, setpoint=None):
+    role: ClassVar[Role] = "sensor"
+
+    def __init__(self, goal_w=(0.0, 0.0, 1.0), body_index: int | None = None, setpoint=None):
         # Persistent length-1 device goal buffer with a static address: the kernel reads goal[0], so a
         # new goal .assign()-ed in place reaches the next captured replay with zero re-capture.
-        self.goal = wp.array(np.asarray([goal_w], dtype=np.float32), dtype=wp.vec3)
-        self.body_index = int(body_index)
+        self._goal_init = np.asarray([goal_w], dtype=np.float32)
+        self.goal = wp.array(self._goal_init, dtype=wp.vec3)
+        self._explicit_body_index = body_index
+        self.body_index = 0 if body_index is None else int(body_index)
         self._setpoint = setpoint
         # The observation each tick, the signal PID's stage reads: one persistent buffer, the same address
         # every replay, whose leading axis of one a read drops.
         self.out = Signal("observation", wp.float32, shape=(1, OBS_DIM))
+
+    def bind(self, ctx) -> None:
+        if self._explicit_body_index is None and ctx.physics is not None:
+            self.body_index = int(ctx.physics.base_index)
+        if self.goal.device != wp.get_device():
+            self.goal = wp.array(self.goal.numpy(), dtype=wp.vec3)
 
     def set_goal(self, pos) -> None:
         """Update the goal in place via ``.assign``: static address, capture-safe."""

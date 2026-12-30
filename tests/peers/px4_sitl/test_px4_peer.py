@@ -47,6 +47,7 @@ from nexus_uav._src.core.schema import PoseTwist, SimTime
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.peers.px4_sitl import HIL_PORT
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
 from nexus_uav._src.vehicle.controllers.px4 import controller as ctrl
 from tests.usd import sensor_vehicle as sv
 
@@ -274,32 +275,34 @@ def assembly(monkeypatch):
 
 def _vehicle(tmp_path) -> dict:
     blob = tmp_path / "vehicle.usda"
-    blob.write_text(
-        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-        'def Xform "vehicle"\n{\n'
-        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
-        '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-        '    {\n        string nexus:airframe = "astro_max"\n    }\n}\n'
-    )
+    blob.write_text('#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\ndef Xform "vehicle"\n{\n}\n')
     sha = hashlib.sha256(blob.read_bytes()).hexdigest()
-    return {"astro": {"usd": {"url": blob.as_uri(), "sha256": sha, "filename": "vehicle.usda"}}}
+    return {
+        "astro": {
+            "usd": {"url": blob.as_uri(), "sha256": sha, "filename": "vehicle.usda"},
+            "px4_airframe": "astro_max",
+        }
+    }
+
+
+_SITL_PRESET = {"sitl": {"controllers": [{"name": "px4"}], "peers": {"px4_sitl": {}}}}
 
 
 @pytest.fixture
 def catalog(tmp_path) -> Catalog:
-    return Catalog.from_dict({"vehicles": _vehicle(tmp_path), "scenes": {"empty": {"usd": sv.SCENE_REF}}})
+    return Catalog.from_dict(
+        {"vehicles": _vehicle(tmp_path), "scenes": {"empty": {"usd": sv.SCENE_REF}}, "presets": _SITL_PRESET}
+    )
 
 
 @pytest.fixture
 def run(daemon, assembly, catalog, tmp_path):
-    """Build a PX4 run of the catalog's vehicle, over the override layer given, if one is, and return its loop."""
+    """Build a PX4 run of the catalog's vehicle, managed by default or external when ``external=True``."""
 
-    def _run(layer: str | None = None) -> Loop:
-        spec = {"vehicle": "astro", "scene": "empty"}
-        if layer is not None:
-            path = tmp_path / "override.usda"
-            path.write_text(layer)
-            spec["layer"] = str(path)
+    def _run(*, external: bool = False) -> Loop:
+        spec: dict = {"vehicle": "astro", "scene": "empty", "preset": "sitl"}
+        if external:
+            spec["peers"] = {"px4_sitl": None}
         launch = LaunchConfig.from_dict(spec)
         return launch_mod.build_from_launch(launch, catalog=catalog, cache_dir=tmp_path / "cache", preroll_timeout=1.0)
 
@@ -459,7 +462,7 @@ def test_a_peer_that_dies_fails_the_run_with_an_error_naming_the_controller(daem
     after = loop.step()
     autopilot.join(timeout=5.0)
 
-    named = message is not None and "Px4MavlinkController lost its peer" in message
+    named = message is not None and "Px4MavlinkController" in message and "lost its peer" in message
     assert (named, autopilot.answered, after) == (True, 5, False), message
 
 
@@ -493,7 +496,7 @@ def test_px4s_console_and_ulog_land_under_px4_sitl_in_the_runs_folder(daemon, as
     project.write_text(yaml.safe_dump({"vehicles": _vehicle(tmp_path)}))
     run_dir = tmp_path / "run"
 
-    with Sim("astro", scene="empty", catalog=str(project), device="cpu", run_dir=run_dir) as sim:
+    with Sim("astro", scene="empty", preset="sitl", catalog=str(project), device="cpu", run_dir=run_dir) as sim:
         pass
 
     launches = [r for r in daemon.runs if r.get("detach", True)]  # PX4's own run, not the build's
@@ -526,7 +529,7 @@ def test_a_run_whose_px4_wrote_no_ulog_reports_none_though_the_tree_holds_an_ear
     project = tmp_path / "nexus.catalog.yaml"
     project.write_text(yaml.safe_dump({"vehicles": _vehicle(tmp_path)}))
 
-    with Sim("astro", scene="empty", catalog=str(project), device="cpu") as sim:
+    with Sim("astro", scene="empty", preset="sitl", catalog=str(project), device="cpu") as sim:
         pass
 
     assert sim.artifacts()["ulog"] is None
@@ -535,15 +538,15 @@ def test_a_run_whose_px4_wrote_no_ulog_reports_none_though_the_tree_holds_an_ear
 def test_a_run_whose_px4_the_sim_did_not_start_has_no_ulog_entry(daemon, assembly, tmp_path):
     """A run whose PX4 the sim didn't start has no `ulog` entry, as it has no `px4_log`.
 
-    Given a vehicle layer that drops the PX4 peer, when the run enters and closes, then `sim.artifacts()`
+    Given a run that skips launching `px4_sitl`, when the run enters and closes, then `sim.artifacts()`
     holds neither `ulog` nor `px4_log`.
     """
     project = tmp_path / "nexus.catalog.yaml"
     project.write_text(yaml.safe_dump({"vehicles": _vehicle(tmp_path)}))
-    layer = tmp_path / "override.usda"
-    layer.write_text(_DROP_PX4_SITL)
 
-    with Sim("astro", scene="empty", catalog=str(project), layer=str(layer), device="cpu") as sim:
+    with Sim(
+        "astro", scene="empty", preset="sitl", peers={"px4_sitl": None}, catalog=str(project), device="cpu"
+    ) as sim:
         pass
 
     assert {"ulog", "px4_log"} & sim.artifacts().keys() == set(), sim.artifacts()
@@ -585,40 +588,37 @@ def test_a_shipped_vehicle_flies_px4_sitl_on_its_own_airframe_with_no_control_fl
     monkeypatch.delenv("NEXUS_ASSET_CACHE")  # the shipped vehicle comes from the checkout's own cache
     monkeypatch.chdir(tmp_path)  # no project catalog: only the bundled one
 
-    with Sim("astro_max_base", scene="empty", device="cpu"):
+    with Sim("astro_max_base", scene="empty", preset="sitl", device="cpu"):
         pass
 
     assert _started_models(daemon) == ["none_astro_max"]
 
 
-def test_a_local_vehicle_usd_flies_the_airframe_its_px4_schema_declares(daemon, assembly, catalog, tmp_path):
-    """A local vehicle USD flies the airframe its PX4 schema declares.
-
-    Given a local vehicle USD whose PX4 schema declares airframe `foo` and a catalog whose default
-    vehicle is another, when a managed run builds, then PX4 SITL starts with `PX4_SIM_MODEL=none_foo`.
-    """
+def test_a_local_vehicle_usd_flies_the_airframe_passed_to_px4_sitl(daemon, assembly, catalog, tmp_path):
+    """A local Pure Plant vehicle USD flies the airframe passed to explicit ``Px4Sitl(airframe=...)``."""
     usd = tmp_path / "local_vehicle.usda"
-    usd.write_text(
-        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-        'def Xform "vehicle"\n{\n'
-        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
-        '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-        '    {\n        string nexus:airframe = "foo"\n    }\n}\n'
-    )
+    usd.write_text('#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\ndef Xform "vehicle"\n{\n}\n')
     launch = LaunchConfig.from_dict({"vehicle": str(usd), "scene": "empty"})
 
-    launch_mod.build_from_launch(launch, catalog=catalog, cache_dir=tmp_path / "cache", preroll_timeout=1.0).close()
+    launch_mod.build_from_launch(
+        launch,
+        catalog=catalog,
+        cache_dir=tmp_path / "cache",
+        preroll_timeout=1.0,
+        extra_components=[ctrl.Px4MavlinkController()],
+        peer_instances=[Px4Sitl(airframe="foo")],
+    ).close()
 
     assert _started_models(daemon) == ["none_foo"]
 
 
-# --- the fake PX4: the class a row of the registry sends the PX4 SITL peer to -----------------------
-
-_FAKE_PX4 = Registry({"NexusPx4SitlAPI": Px4Fake})
+# --- the fake PX4: passed explicitly via peers=[Px4Fake()] with zero Registry overrides -------------
 
 
 class _Commands(Component):
     """An actuator that keeps the controls it reads each tick, the commands the controller received."""
+
+    role = "actuator"
 
     def __init__(self):
         self.seen: list[tuple[float, ...]] = []
@@ -643,10 +643,10 @@ def _step(loop, ticks: int) -> list[bool]:
 
 
 def _faked(catalog, tmp_path) -> Loop:
-    """Build the catalog's vehicle with the PX4 SITL peer sent to its fake."""
-    launch = LaunchConfig.from_dict({"vehicle": "astro", "scene": "empty"})
+    """Build the catalog's vehicle with ``preset='sitl'`` and explicit ``Px4Fake()``."""
+    launch = LaunchConfig.from_dict({"vehicle": "astro", "scene": "empty", "preset": "sitl"})
     return launch_mod.build_from_launch(
-        launch, catalog=catalog, cache_dir=tmp_path / "cache", preroll_timeout=1.0, components=_FAKE_PX4
+        launch, catalog=catalog, cache_dir=tmp_path / "cache", preroll_timeout=1.0, peer_instances=[Px4Fake()]
     )
 
 
@@ -687,10 +687,13 @@ def test_the_fake_px4_receives_a_hil_sensor_each_tick_and_the_state_with_each_gp
             ("Gps", "NexusGpsAPI"),
         )
     )
-    vehicle = sv.vehicle(tmp_path, sensors, px4=True)
+    vehicle = sv.vehicle(tmp_path, sensors)
     launch = LaunchConfig.from_dict({"vehicle": vehicle, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
     loop = launch_mod.build_from_launch(
-        launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": sv.KeepingFake})
+        launch,
+        preroll_timeout=10.0,
+        extra_components=[ctrl.Px4MavlinkController()],
+        peer_instances=[sv.KeepingFake()],
     )
 
     _step(loop, 500)
@@ -704,12 +707,12 @@ def test_the_fake_px4_receives_a_hil_sensor_each_tick_and_the_state_with_each_gp
 
 
 def _shipped(monkeypatch) -> Loop:
-    """Build a run of `astro_max_base` on the CPU with the PX4 SITL peer sent to the fake that keeps every message."""
+    """Build a run of `astro_max_base` on the CPU with ``preset='sitl'`` and explicit ``KeepingFake()``."""
     monkeypatch.delenv("NEXUS_ASSET_CACHE")  # the shipped vehicle comes from the checkout's own cache
-    launch = LaunchConfig.from_dict({"vehicle": "astro_max_base", "scene": "empty", "runtime": {"device": "cpu"}})
-    return launch_mod.build_from_launch(
-        launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": sv.KeepingFake})
+    launch = LaunchConfig.from_dict(
+        {"vehicle": "astro_max_base", "scene": "empty", "preset": "sitl", "runtime": {"device": "cpu"}}
     )
+    return launch_mod.build_from_launch(launch, preroll_timeout=10.0, peer_instances=[sv.KeepingFake()])
 
 
 def test_px4_receives_each_sensor_of_a_shipped_vehicle_at_its_declared_rate(daemon, monkeypatch, warp_cpu):
@@ -796,7 +799,7 @@ def test_the_px4_controller_is_built_the_same_way_whichever_process_answers(
         return flew, lines
 
     flew, fake = plan(_faked(catalog, tmp_path))
-    _, external = plan(run(_DROP_PX4_SITL))
+    _, external = plan(run(external=True))
 
     assert (flew, len(fake), fake) == (True, 1, external)
 
@@ -824,53 +827,37 @@ def test_a_fake_px4_whose_link_dies_fails_the_run_as_a_real_peers_death_does(dae
     assert (answered, named, after) == (100, True, False), message
 
 
-# --- the PX4 SITL peer the vehicle declares, and a layer that drops it -----------------------------
+# --- explicit sitl preset compared to external autopilot (peers={"px4_sitl": None}) ----------------
 
 
-# A vehicle that declares the PX4 controller and the PX4 SITL peer on its controller's scope.
-_SCOPED = (
-    '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-    'def Xform "vehicle"\n{\n'
-    '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
-    '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-    '    {\n        string nexus:airframe = "astro_max"\n    }\n}\n'
-)
-
-# A layer that deactivates the PX4 SITL peer's scope, so the run attaches to an autopilot started elsewhere.
-_DROP_PX4_SITL = (
-    '#usda 1.0\n\nover "vehicle"\n{\n    over "Px4Sitl" (\n        active = false\n    )\n    {\n    }\n}\n'
-)
-
-
-def _declared_run(tmp_path, layer: str | None = None, vehicle: str = _SCOPED) -> Loop:
-    """Build a run of a catalog vehicle that declares the PX4 SITL peer, `vehicle`, over `layer` when the
-    caller passes one.
-    """
-    blob = tmp_path / "declared.usda"
-    blob.write_text(vehicle)
+def _declared_run(tmp_path, *, external: bool = False) -> Loop:
+    """Build a run of a Pure Plant catalog vehicle under ``preset='sitl'`` (or external when ``external=True``)."""
+    blob = tmp_path / "plant.usda"
+    blob.write_text('#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\ndef Xform "vehicle"\n{\n}\n')
     sha = hashlib.sha256(blob.read_bytes()).hexdigest()
     catalog = Catalog.from_dict(
         {
-            "vehicles": {"astro": {"usd": {"url": blob.as_uri(), "sha256": sha, "filename": blob.name}}},
+            "vehicles": {
+                "astro": {
+                    "usd": {"url": blob.as_uri(), "sha256": sha, "filename": blob.name},
+                    "px4_airframe": "astro_max",
+                }
+            },
             "scenes": {"empty": {"usd": sv.SCENE_REF}},
+            "presets": _SITL_PRESET,
         }
     )
-    spec = {"vehicle": "astro", "scene": "empty"}
-    if layer is not None:
-        path = tmp_path / "override.usda"
-        path.write_text(layer)
-        spec["layer"] = str(path)
+    spec: dict = {"vehicle": "astro", "scene": "empty", "preset": "sitl"}
+    if external:
+        spec["peers"] = {"px4_sitl": None}
     launch = LaunchConfig.from_dict(spec)
     return launch_mod.build_from_launch(launch, catalog=catalog, cache_dir=tmp_path / "cache", preroll_timeout=5.0)
 
 
-def test_a_vehicle_that_declares_the_px4_sitl_peer_starts_it(daemon, monkeypatch, tmp_path, warp_cpu, cut_network):
-    """A vehicle that declares the PX4 SITL peer starts it.
-
-    Given each vehicle of the bundled catalog and no layer, when the run builds with the PX4 SITL peer
-    sent to its fake, and the render stage to its own, then one fake PX4 starts and receives `HIL_SENSOR`
-    over the HIL link as the run steps.
-    """
+def test_every_bundled_vehicle_flies_with_sitl_preset_and_px4_fake(
+    daemon, monkeypatch, tmp_path, warp_cpu, cut_network
+):
+    """Every bundled Pure Plant vehicle flies under ``preset='sitl'`` with ``peers=[Px4Fake()]``."""
     from nexus_uav._src.config.catalog import load_catalog
     from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 
@@ -878,7 +865,8 @@ def test_a_vehicle_that_declares_the_px4_sitl_peer_starts_it(daemon, monkeypatch
     monkeypatch.chdir(tmp_path)  # no project catalog: only the bundled one
     names = list(load_catalog().vehicles)
     launches = {
-        n: LaunchConfig.from_dict({"vehicle": n, "scene": "empty", "runtime": {"device": "cpu"}}) for n in names
+        n: LaunchConfig.from_dict({"vehicle": n, "scene": "empty", "preset": "sitl", "runtime": {"device": "cpu"}})
+        for n in names
     }
     for launch in launches.values():
         launch_mod.resolve_vehicle_usd(launch)  # each hosted vehicle and the scene, fetched before the cut
@@ -888,7 +876,10 @@ def test_a_vehicle_that_declares_the_px4_sitl_peer_starts_it(daemon, monkeypatch
     flown = {}
     for name, launch in launches.items():
         loop = launch_mod.build_from_launch(
-            launch, preroll_timeout=10.0, components=Registry({"NexusPx4SitlAPI": Px4Fake, "ovrtx": RenderStageFake})
+            launch,
+            preroll_timeout=10.0,
+            components=Registry({"ovrtx": RenderStageFake}),
+            peer_instances=[Px4Fake()],
         )
         _step(loop, 10)
         fakes = [p for p in loop.peers if isinstance(p, Px4Fake)]
@@ -898,17 +889,9 @@ def test_a_vehicle_that_declares_the_px4_sitl_peer_starts_it(daemon, monkeypatch
     assert flown == dict.fromkeys(names, (1, True))
 
 
-def test_a_layer_that_deactivates_the_px4_sitl_peers_scope_flies_an_autopilot_started_elsewhere(
-    daemon, assembly, tmp_path
-):
-    """A layer that deactivates the PX4 SITL peer's scope flies an autopilot started elsewhere.
-
-    Given a vehicle whose `Scope` `/vehicle/Controller` declares PX4 and whose `Scope` `/vehicle/Px4Sitl`
-    declares the PX4 SITL peer, and a layer that deactivates `/vehicle/Px4Sitl`, when the run builds, then no
-    peer starts and PX4 dials instance 0's HIL port, 4560: the daemon records no container, and the run
-    steps against a fake PX4 the test starts there.
-    """
-    loop = _declared_run(tmp_path, _DROP_PX4_SITL, vehicle=_SCOPED)
+def test_disabling_px4_sitl_peer_flies_an_autopilot_started_elsewhere(daemon, assembly, tmp_path):
+    """Skipping ``px4_sitl`` flies an autopilot started elsewhere on instance 0's HIL port (4560)."""
+    loop = _declared_run(tmp_path, external=True)
     autopilot = Px4Fake(instance=0)
     autopilot.start()
 
@@ -922,8 +905,8 @@ def test_a_layer_that_deactivates_the_px4_sitl_peers_scope_flies_an_autopilot_st
 def test_a_second_external_run_on_one_machine_fails_and_names_the_holder(daemon, assembly, tmp_path, caplog):
     """A second external run on one machine fails and names the holder.
 
-    Given a process that holds instance 0's HIL port, 4560, as a first run does, when a run whose
-    layer drops the PX4 SITL peer enters, then it fails and names the process that holds the port.
+    Given a process that holds instance 0's HIL port, 4560, as a first run does, when an external
+    run enters, then it fails and names the process that holds the port.
     """
     caplog.set_level(logging.INFO, logger="nexus")
     holder = socket.socket()
@@ -933,7 +916,7 @@ def test_a_second_external_run_on_one_machine_fails_and_names_the_holder(daemon,
 
     failed, said = False, ""
     try:
-        loop = _declared_run(tmp_path, _DROP_PX4_SITL)
+        loop = _declared_run(tmp_path, external=True)
         failed = not loop.step()
         loop.close()
     except Exception as exc:
@@ -1061,15 +1044,30 @@ class _StartedAutopilot(_Autopilot):
             sock.close()
 
 
+def _cli_catalog(tmp_path: Path) -> str:
+    """Write a project catalog pairing the Pure Plant fixture vehicle with ``px4_airframe: astro_max``."""
+    vehicle = sv.vehicle(tmp_path)
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"fixture": {"usd": {"path": vehicle}, "px4_airframe": "astro_max"}},
+                "scenes": {"flat": {"usd": {"path": sv.SCENE}}},
+            }
+        )
+    )
+    return str(cat)
+
+
 def test_a_run_whose_px4_never_dials_in_exits_non_zero(daemon, brief_preroll, monkeypatch, tmp_path, warp_cpu):
     """A run whose peer never dials in exits non-zero.
 
-    Given `nexus run` on a PX4 vehicle whose PX4 peer is a stand-in that never dials the HIL port,
+    Given `nexus run --preset sitl` on a PX4 vehicle whose PX4 peer is a stand-in that never dials the HIL port,
     preroll timeout 1 s, when it runs, then it exits non-zero.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    cat = _cli_catalog(tmp_path)
 
-    code, _ = _nexus_run(monkeypatch, "--vehicle", vehicle, "--scene", sv.SCENE)
+    code, _ = _nexus_run(monkeypatch, "--vehicle", "fixture", "--scene", "flat", "--preset", "sitl", "--catalog", cat)
 
     assert code != 0
 
@@ -1079,14 +1077,14 @@ def test_a_run_whose_px4_dials_in_but_never_answers_exits_non_zero(
 ):
     """A run whose peer dials in but never answers exits non-zero.
 
-    Given `nexus run` on a PX4 vehicle whose PX4 stand-in dials in and never answers, preroll timeout
+    Given `nexus run --preset sitl` on a PX4 vehicle whose PX4 stand-in dials in and never answers, preroll timeout
     1 s, when it runs, then it exits non-zero.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    cat = _cli_catalog(tmp_path)
     autopilot = _StartedAutopilot(daemon, silent=True)
     autopilot.start()
 
-    code, _ = _nexus_run(monkeypatch, "--vehicle", vehicle, "--scene", sv.SCENE)
+    code, _ = _nexus_run(monkeypatch, "--vehicle", "fixture", "--scene", "flat", "--preset", "sitl", "--catalog", cat)
     autopilot.done.set()
     autopilot.join(timeout=5.0)
 
@@ -1098,15 +1096,27 @@ def test_a_run_whose_hil_port_another_process_holds_exits_non_zero_and_names_the
 ):
     """A run whose HIL port another process holds exits non-zero.
 
-    Given a socket bound on the run's HIL port, when `nexus run` flies an autopilot started elsewhere,
-    then it exits non-zero and its message names the holder.
+    Given a socket bound on the run's HIL port, when `nexus run --preset sitl --no-peer px4_sitl` flies an
+    autopilot started elsewhere, then it exits non-zero and its message names the holder.
     """
-    vehicle = sv.vehicle(tmp_path)  # declares PX4 and no PX4 SITL peer: an autopilot started elsewhere
+    cat = _cli_catalog(tmp_path)
     with socket.socket() as holder:
         holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         holder.bind(("0.0.0.0", HIL_PORT))
         holder.listen()
-        code, said = _nexus_run(monkeypatch, "--vehicle", vehicle, "--scene", sv.SCENE)
+        code, said = _nexus_run(
+            monkeypatch,
+            "--vehicle",
+            "fixture",
+            "--scene",
+            "flat",
+            "--preset",
+            "sitl",
+            "--no-peer",
+            "px4_sitl",
+            "--catalog",
+            cat,
+        )
 
     assert (code != 0, f"process {os.getpid()}" in said) == (True, True), said
 
@@ -1117,9 +1127,11 @@ def test_a_run_whose_px4_never_answers_names_the_px4_log(daemon, brief_preroll, 
     Given a PX4 run whose PX4 stand-in never dials in, when it fails, then its last line names the
     PX4 peer and its `px4_log` path, `~/.cache/nexus/logs/<run>/px4_sitl/console.log`.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    cat = _cli_catalog(tmp_path)
 
-    code, said = _nexus_run(monkeypatch, "--vehicle", vehicle, "--scene", sv.SCENE)
+    code, said = _nexus_run(
+        monkeypatch, "--vehicle", "fixture", "--scene", "flat", "--preset", "sitl", "--catalog", cat
+    )
 
     assert (code != 0, bool(_PX4_PEER_LOG.search(said))) == (True, True), said
 
@@ -1130,9 +1142,18 @@ def test_a_scripts_run_raises_when_its_px4_never_dials_in(daemon, brief_preroll,
     Given a `Sim` on the never-dialling PX4 stand-in, when the script calls `run()`, then it raises
     the error that names the peer's log.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
 
-    with pytest.raises(Exception, match=_PX4_LOG), Sim(vehicle, scene=sv.SCENE, device="cpu") as sim:
+    with (
+        pytest.raises(Exception, match=_PX4_LOG),
+        Sim(
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[ctrl.Px4MavlinkController()],
+            peers=[Px4Sitl(airframe="astro_max")],
+        ) as sim,
+    ):
         sim.run()
 
 
@@ -1142,9 +1163,18 @@ def test_a_scripts_step_raises_when_its_px4_never_dials_in(daemon, brief_preroll
     Given a `Sim` on the never-dialling PX4 stand-in, when the script calls `step()`, then it raises
     the error that names the peer's log.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
 
-    with pytest.raises(Exception, match=_PX4_LOG), Sim(vehicle, scene=sv.SCENE, device="cpu") as sim:
+    with (
+        pytest.raises(Exception, match=_PX4_LOG),
+        Sim(
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[ctrl.Px4MavlinkController()],
+            peers=[Px4Sitl(airframe="astro_max")],
+        ) as sim,
+    ):
         sim.step()
 
 
@@ -1153,14 +1183,16 @@ def test_a_run_whose_px4_stops_answering_after_lockstep_exits_non_zero_naming_th
 ):
     """A run whose peer stops answering after lockstep exits non-zero and says so, #321.
 
-    Given `nexus run` on a PX4 stand-in that answers ten ticks and then stops, when it runs, then it
+    Given `nexus run --preset sitl` on a PX4 stand-in that answers ten ticks and then stops, when it runs, then it
     exits non-zero and its message says the PX4 controller lost its peer.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    cat = _cli_catalog(tmp_path)
     autopilot = _StartedAutopilot(daemon, ticks=10)
     autopilot.start()
 
-    code, said = _nexus_run(monkeypatch, "--vehicle", vehicle, "--scene", sv.SCENE)
+    code, said = _nexus_run(
+        monkeypatch, "--vehicle", "fixture", "--scene", "flat", "--preset", "sitl", "--catalog", cat
+    )
     autopilot.join(timeout=5.0)
 
     assert (code != 0, "controller (Px4MavlinkController) lost its peer" in said) == (True, True), said
@@ -1169,14 +1201,14 @@ def test_a_run_whose_px4_stops_answering_after_lockstep_exits_non_zero_naming_th
 def test_a_failed_start_closes_the_recording_and_stops_px4(daemon, brief_preroll, monkeypatch, tmp_path, warp_cpu):
     """A failed start still closes the recording and stops the peer.
 
-    Given `nexus run --log` on the never-dialling PX4 stand-in, when it fails, then the `.rrd` is
+    Given `nexus run --log --preset sitl` on the never-dialling PX4 stand-in, when it fails, then the `.rrd` is
     complete, holding the base body's row at the start, and the stand-in's container stopped.
     """
     from tests.recording._flight import POSITION, rows
 
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    cat = _cli_catalog(tmp_path)
 
-    _nexus_run(monkeypatch, "--log", "--vehicle", vehicle, "--scene", sv.SCENE)
+    _nexus_run(monkeypatch, "--log", "--vehicle", "fixture", "--scene", "flat", "--preset", "sitl", "--catalog", cat)
 
     rrds = list((tmp_path / "home" / ".cache" / "nexus" / "logs").glob("*/nexus.rrd"))
     started = [r["name"] for r in daemon.runs if r.get("detach", True)]

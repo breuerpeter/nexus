@@ -37,6 +37,8 @@ ESTIMATOR = sv.prim("Estimator", "StandInEstimatorAPI", "float3 nexus:position =
 class _EstimateGuidance(Component):
     """A guidance whose host stage keeps the estimate it reads on each tick, and writes no new setpoint."""
 
+    role = "guidance"
+
     def __init__(self):
         self.estimate = Signal("estimate", PoseTwist, shape=(1,))
         self.setpoint = Signal("setpoint", wp.vec3, shape=(1,))
@@ -65,6 +67,8 @@ class _ConnectingSensor(Component):
     """A sensor whose class also states `connect` and `close`, as a controller's does. Its host stage writes
     its gain to the signal `gain`.
     """
+
+    role = "sensor"
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -123,8 +127,8 @@ def test_an_estimator_the_vehicle_declares_runs_in_the_estimators_place_and_the_
     wrote just before.
     """
     path = sv.vehicle(tmp_path, root=ESTIMATOR)
-    registry = sv.components(NexusPx4API_1=_SetpointController, StandInEstimatorAPI=StandInEstimator)
-    loop = sv.build(path, components=registry)
+    registry = sv.components(StandInEstimatorAPI=StandInEstimator)
+    loop = sv.build(path, components=registry, controller=_SetpointController())
     guidance = _EstimateGuidance()
     loop.guidances.append(guidance)
     sv.steps(loop, 3)
@@ -132,14 +136,14 @@ def test_an_estimator_the_vehicle_declares_runs_in_the_estimators_place_and_the_
     assert guidance.seen == [pose, pose, pose, pose]
 
 
-def test_a_component_builds_in_the_role_its_schema_states_whatever_methods_its_class_has(tmp_path):
-    """A component builds in the role its schema states, whatever methods its class has.
+def test_a_component_builds_in_the_role_its_class_states_whatever_methods_it_has(tmp_path):
+    """A component builds in the role its class states, whatever methods its class has.
 
-    Given the fixture vehicle with a stand-in schema that states the sensor role, on a mount prim under a body,
-    whose class states `connect`, `close` and `stages`, and a stand-in estimator that reads its gain, when the
-    run steps 2 ticks, then the component runs in the sensors' place in the tick, before the estimator, and
-    the vehicle's PX4 controller still builds as its one controller. The estimator reads 0 in the start, which
-    leaves a sensor's host stage out.
+    Given the fixture vehicle with a stand-in sensor schema on a mount prim under a body whose class declares
+    ``role = "sensor"`` alongside ``connect``, ``close``, and ``stages``, and a stand-in estimator that reads
+    its gain, when the run steps 2 ticks, then the component runs in the sensors' place in the tick, before the
+    estimator, and the run's controller still runs as its one controller. The estimator reads 0 in the start,
+    which leaves a sensor's host stage out.
     """
     reader = sv.estimator(Signal("gain", Gain, shape=(1,)))
     path = sv.vehicle(tmp_path, sv.prim("Own", "StandInSensorAPI", "float nexus:gain = 2.5"), estimator="")
@@ -150,30 +154,44 @@ def test_a_component_builds_in_the_role_its_schema_states_whatever_methods_its_c
     assert (gains, type(controller)) == ([0.0, 2.5, 2.5], sv.Controller)
 
 
-def test_a_component_schema_that_states_no_role_fails_the_build_and_names_the_schema(tmp_path):
-    """A component schema that states no role fails the build and names the schema.
+def test_a_component_class_that_states_no_role_fails_the_build_and_names_the_class(tmp_path):
+    """A component class that states no ``role`` fails the build and names the class and schema.
 
-    Given the fixture vehicle with a stand-in component schema that states no role, applied to a prim under a
-    body, when the vehicle builds, then it fails before any stage runs, and the error names the schema and the
-    prim and says the schema states no role.
+    Given a component subclass omitting ``role``, applied via a USD schema on a prim under a body, when the
+    vehicle builds, then it fails before any stage runs, and the error names the class, schema, and prim.
     """
-    path = sv.vehicle(tmp_path, sv.prim("Own", "StandInNoRoleAPI"))
+
+    class _NoRole(Component):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def stages(self):
+            return []
+
+    path = sv.vehicle(tmp_path, sv.prim("Own", "StandInSensorAPI"))
     with pytest.raises(ValueError) as e:
-        sv.build(path, components=sv.components(StandInNoRoleAPI=sv.StandInSensor))
-    assert [s in str(e.value) for s in ("StandInNoRoleAPI", "/vehicle/body/Own", "no role")] == [True] * 3
+        sv.build(path, components=sv.components(StandInSensorAPI=_NoRole))
+    assert [s in str(e.value) for s in ("_NoRole", "StandInSensorAPI", "/vehicle/body/Own", "role")] == [True] * 4
 
 
-def test_a_component_schema_that_states_two_roles_fails_the_build_and_names_both(tmp_path):
-    """A component schema that states two roles fails the build and names the schema and both roles.
+def test_a_component_class_with_an_invalid_role_fails_the_build_and_names_the_role(tmp_path):
+    """A component class declaring an unknown ``role`` fails the build and names the class and invalid role."""
 
-    Given the fixture vehicle with a stand-in schema that states the sensor role and the estimator role, when
-    the vehicle builds, then it fails before any stage runs, and the error names the schema, the prim and both
-    roles.
-    """
-    path = sv.vehicle(tmp_path, sv.prim("Both", "StandInTwoRolesAPI"))
+    class _BadRole(Component):
+        role = "bogus"  # type: ignore[assignment]
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls()
+
+        def stages(self):
+            return []
+
+    path = sv.vehicle(tmp_path, sv.prim("Bad", "StandInSensorAPI"))
     with pytest.raises(ValueError) as e:
-        sv.build(path, components=sv.components(StandInTwoRolesAPI=sv.StandInSensor))
-    named = [s in str(e.value) for s in ("StandInTwoRolesAPI", "/vehicle/body/Both", "sensor", "estimator")]
+        sv.build(path, components=sv.components(StandInSensorAPI=_BadRole))
+    named = [s in str(e.value) for s in ("_BadRole", "StandInSensorAPI", "/vehicle/body/Bad", "bogus")]
     assert named == [True] * 4
 
 
@@ -241,6 +259,8 @@ class _DeclaredServo(Component):
     radians per unit, with a torque of its own into the joint's effort.
     """
 
+    role = "actuator"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         return cls(ctx.model, ctx.prim_path, **attrs)
@@ -280,6 +300,8 @@ def _lift(body: int, fz: float, body_f: wp.array(dtype=wp.spatial_vector)):
 class _DeclaredLift(Component):
     """A force element its body's prim declares: an upward world force of `weights` times the vehicle's weight."""
 
+    role = "force"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         return cls(ctx.model, ctx.prim_path, **attrs)
@@ -297,6 +319,8 @@ class _DeclaredLift(Component):
 
 class _FixedGuidance(Component):
     """A guidance its scope declares: its host stage writes its setpoint on every tick."""
+
+    role = "guidance"
 
     def __init__(self, *, setpoint=(0.0, 0.0, 0.0)):
         self.value = [tuple(float(x) for x in setpoint)]
@@ -326,13 +350,12 @@ def _setpoint_reader() -> type:
     return Reader
 
 
-def _declare(path, *, controller: str = "NexusPx4API_1", applied: dict | None = None) -> str:
-    """Declare on the quad at `path` its controller, `controller` on the `Scope` `Controller`, and on each prim of
-    `applied`, a path to `(schema, attributes)`, that schema with those attributes. Returns the path.
-    """
+def _declare(path, *, controller: str | None = None, applied: dict | None = None) -> str:
+    """Optionally declare `controller` on the quad's `Controller` scope and apply `applied` schemas."""
     stage = Usd.Stage.Open(str(path))
-    scope = UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim()
-    scope.AddAppliedSchema(controller)
+    if controller is not None:
+        scope = UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim()
+        scope.AddAppliedSchema(controller)
     for prim_path, (schema, attrs) in (applied or {}).items():
         prim = stage.GetPrimAtPath(prim_path)
         prim.AddAppliedSchema(schema)
@@ -342,13 +365,12 @@ def _declare(path, *, controller: str = "NexusPx4API_1", applied: dict | None = 
     return str(path)
 
 
-def _fly(path, registry: Registry, ticks: int = quad.FLIGHT_STEPS) -> dict:
-    """Fly the vehicle at `path` through `Sim` with `registry` for `ticks` ticks on the CPU device. Returns the
-    airframe's climb [m], the gimbal joint's last angle [rad] and rate [rad/s] when it has one, and the error the
-    run raised.
-    """
+def _fly(path, registry: Registry | None = None, ticks: int = quad.FLIGHT_STEPS, *, components=None) -> dict:
+    """Fly the vehicle at `path` through `Sim` with `registry` and `components` for `ticks` ticks on the CPU device."""
     try:
-        with Sim(str(path), scene=sv.SCENE, device="cpu", max_steps=ticks, registry=registry) as sim:
+        with Sim(
+            str(path), scene=sv.SCENE, device="cpu", max_steps=ticks, registry=registry, components=components
+        ) as sim:
             sim.run()
             rows = sim["vehicle/body/body"].history_arrays()["position"]
             gimbal = sim["vehicle/joints/gimbal_joint"] if "vehicle/joints/gimbal_joint" in sim else None
@@ -385,9 +407,9 @@ def test_a_guidance_the_vehicle_declares_builds_in_its_role_and_runs_before_the_
     guidance = sv.prim("Guidance", "StandInGuidanceAPI", "float3 nexus:setpoint = (1, 2, 3)", kind="Scope")
     path = sv.vehicle(tmp_path, root=guidance)
     reader = _setpoint_reader()
-    registry = sv.components(NexusPx4API_1=reader, StandInGuidanceAPI=_FixedGuidance)
+    registry = sv.components(StandInGuidanceAPI=_FixedGuidance)
 
-    outcome = _fly(path, registry, ticks=3)
+    outcome = _fly(path, registry, ticks=3, components=[reader()])
 
     assert reader.seen[-3:] == [(1.0, 2.0, 3.0)] * 3, outcome["error"]
 
@@ -403,9 +425,9 @@ def test_an_actuator_the_vehicle_declares_builds_through_the_registry(tmp_path):
     path = _declare(
         quad.author(tmp_path / "quad.usda", gimbal=True), applied={quad.GIMBAL_JOINT: ("StandInServoAPI", servo)}
     )
-    registry = Registry({"NexusPx4API_1": _commanding((*FULL, 0.5)), "StandInServoAPI": _DeclaredServo})
+    registry = Registry({"StandInServoAPI": _DeclaredServo})
 
-    outcome = _fly(path, registry)
+    outcome = _fly(path, registry, components=[_commanding((*FULL, 0.5))()])
 
     settled = outcome["angle"] is not None and abs(outcome["angle"] - 0.5) < 0.02
     assert settled, outcome
@@ -434,7 +456,7 @@ def test_a_joint_that_declares_the_motor_turns_at_the_rate_the_motors_torque_giv
         applied={quad.GIMBAL_JOINT: ("NexusTorqueMotorAPI", TORQUE_MOTOR)},
     )
 
-    outcome = _fly(path, Registry({"NexusPx4API_1": _commanding((*FULL, 0.2))}))
+    outcome = _fly(path, components=[_commanding((*FULL, 0.2))()])
 
     assert outcome["rate"] is not None and abs(outcome["rate"] - 10.0) < 0.2, outcome
 
@@ -451,13 +473,13 @@ def test_a_torque_motor_on_a_prim_that_is_no_joint_of_one_degree_of_freedom_fail
         quad.author(tmp_path / "quad.usda", gimbal=True), applied={body: ("NexusTorqueMotorAPI", TORQUE_MOTOR)}
     )
 
-    outcome = _fly(path, Registry({"NexusPx4API_1": _commanding((*FULL, 0.2))}), ticks=1)
+    outcome = _fly(path, ticks=1, components=[_commanding((*FULL, 0.2))()])
 
     message = str(outcome["error"])
     assert [s in message for s in (f"{body}:", "NexusTorqueMotorAPI", "Joint")] == [True] * 3, message
 
 
-def _plan(path, registry: Registry, caplog) -> str:
+def _plan(path, caplog, *, components=None) -> str:
     """The stage plan the run of the vehicle at `path` logs at its start, or, for a run that fails to build, a plan
     of one host stage that holds the error.
     """
@@ -467,7 +489,7 @@ def _plan(path, registry: Registry, caplog) -> str:
     try:
         with (
             caplog.at_level(logging.INFO, logger="nexus"),
-            Sim(str(path), scene=sv.SCENE, device="cpu", max_steps=2, registry=registry) as sim,
+            Sim(str(path), scene=sv.SCENE, device="cpu", max_steps=2, components=components) as sim,
         ):
             sim.run()
     except ValueError as exc:
@@ -484,7 +506,7 @@ def test_the_torque_motors_stage_adds_no_host_stage_and_no_segment_to_the_tick(t
     the motor's stage, `torque_motor`, and the two plans hold the same segments in the same order, each host stage
     by its name.
     """
-    registry = Registry({"NexusPx4API_1": _commanding((*FULL, 0.2))})
+    ctrl_cls = _commanding((*FULL, 0.2))
     plain = _declare(quad.author(tmp_path / "plain.usda", gimbal=True))
     motor = _declare(
         quad.author(tmp_path / "motor.usda", gimbal=True),
@@ -496,7 +518,8 @@ def test_the_torque_motors_stage_adds_no_host_stage_and_no_segment_to_the_tick(t
         parts = [part.rstrip(")") for part in plan.removeprefix("stage plan: ").split(") ")]
         return [part if part.startswith("host(") else part.split("(")[0] for part in parts]
 
-    with_motor, without = _plan(motor, registry, caplog), _plan(plain, registry, caplog)
+    with_motor = _plan(motor, caplog, components=[ctrl_cls()])
+    without = _plan(plain, caplog, components=[ctrl_cls()])
 
     assert ("torque_motor" in with_motor, segments(with_motor)) == (True, segments(without)), with_motor
 
@@ -510,9 +533,9 @@ def test_a_force_element_the_vehicle_declares_builds_through_the_registry(tmp_pa
     """
     lift = {"nexus:weights": (Sdf.ValueTypeNames.Float, 2.0)}
     path = _declare(quad.author(tmp_path / "quad.usda"), applied={f"{quad.ROOT}/body": ("StandInLiftAPI", lift)})
-    registry = Registry({"NexusPx4API_1": _commanding((0.0,) * 4), "StandInLiftAPI": _DeclaredLift})
+    registry = Registry({"StandInLiftAPI": _DeclaredLift})
 
-    outcome = _fly(path, registry)
+    outcome = _fly(path, registry, components=[_commanding((0.0,) * 4)()])
 
     assert outcome["climb"] is not None and outcome["climb"] > 0.5, outcome
 
@@ -522,6 +545,7 @@ class _Numbered(Component):
     the build hands each one in `given`.
     """
 
+    role = "force"
     given: ClassVar[list] = []
 
     @classmethod
@@ -539,23 +563,23 @@ class _Numbered(Component):
 def test_a_declared_force_element_that_needs_the_instance_takes_the_runs(tmp_path, warp_cpu):
     """A declared force element whose class needs the instance takes the run's, the one the run's peer takes.
 
-    Given the fixture vehicle that declares the PX4 Software In The Loop (SITL) peer, sent to a fake that keeps
-    its instance, and a stand-in force element on a prim under its body that reads `ctx.run_instance`, when
-    the run builds, then the build hands the element the instance it hands the fake.
+    Given the fixture vehicle flown with an explicit fake PX4 peer that keeps its instance, and a stand-in force
+    element on a prim under its body that reads ``ctx.run_instance``, when the run builds, then the build hands
+    the element the instance it hands the fake.
     """
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
     kept: list = []
 
     class Kept(Px4Fake):
-        def __init__(self, **run):
-            kept.append(run["instance"])
-            super().__init__(**run)
+        def bind_run(self, ctx):
+            kept.append(ctx.run_instance)
+            return super().bind_run(ctx)
 
     numbered = type("Numbered", (_Numbered,), {"given": []})
-    path = sv.vehicle(tmp_path, sv.prim("Lift", "StandInLiftAPI", kind="Xform"), px4=True)
+    path = sv.vehicle(tmp_path, sv.prim("Lift", "StandInLiftAPI", kind="Xform"))
 
-    sv.build(path, components=sv.components(NexusPx4SitlAPI=Kept, StandInLiftAPI=numbered)).close()
+    sv.build(path, components=sv.components(StandInLiftAPI=numbered), peers=[Kept()]).close()
 
     assert (numbered.given, len(kept)) == (kept, 1)
 
@@ -565,6 +589,7 @@ class _StandInEsc(Component):
     writes nothing; the class counts in `ticks` how often each instance's stage ran, by its prim.
     """
 
+    role = "command"
     ticks: ClassVar[dict] = {}
 
     @classmethod
@@ -587,6 +612,7 @@ class _StandInMotor(Component):
     writes and writes nothing; the class counts in `ticks` how often each instance's stage ran, by its prim.
     """
 
+    role = "command"
     ticks: ClassVar[dict] = {}
 
     @classmethod
@@ -609,6 +635,7 @@ class _StandInPropeller(Component):
     counts in `ticks` how often each instance's stage ran, by its prim.
     """
 
+    role = "force"
     ticks: ClassVar[dict] = {}
 
     @classmethod
@@ -686,27 +713,27 @@ def test_every_class_a_run_flies_comes_from_the_registry_and_the_builder_names_n
     import logging
 
     sensor = sv.prim("Own", "StandInSensorAPI", "float nexus:gain = 2.5")
+    controller = sv.prim("Controller", "StandInControllerAPI", kind="Scope")
     guidance = sv.prim("Guidance", "StandInGuidanceAPI", "float3 nexus:setpoint = (1, 2, 3)", kind="Scope")
-    path = sv.vehicle(tmp_path, sensor + ROTOR_COMMANDS, root=ESTIMATOR + guidance, px4=True)
+    path = sv.vehicle(tmp_path, sensor + ROTOR_COMMANDS, root=controller + ESTIMATOR + guidance)
     esc = type("Esc", (_StandInEsc,), {"ticks": {}})
     motor = type("Motor", (_StandInMotor,), {"ticks": {}})
     propeller = type("Propeller", (_StandInPropeller,), {"ticks": {}})
     registry = Registry(
         {
-            "NexusPx4API_1": _setpoint_reader(),
+            "StandInControllerAPI": _setpoint_reader(),
             "NexusPropellerAPI": propeller,
             "NexusEscAPI": esc,
             "NexusMotorAPI": motor,
             "StandInSensorAPI": _ConnectingSensor,
             "StandInEstimatorAPI": StandInEstimator,
             "StandInGuidanceAPI": _FixedGuidance,
-            "NexusPx4SitlAPI": sv.KeepingFake,
         }
     )
 
     try:
         with caplog.at_level(logging.INFO, logger="nexus"):
-            loop = sv.build(path, components=registry)
+            loop = sv.build(path, components=registry, peers={"px4_sitl": sv.KeepingFake})
             receipt = loop.settings
             ticks = sv.steps(loop, 5)
         plan = next(m for m in (r.getMessage() for r in caplog.records) if m.startswith("stage plan:"))
@@ -718,11 +745,11 @@ def test_every_class_a_run_flies_comes_from_the_registry_and_the_builder_names_n
         (d["prim"], d["schema"]): d["class"].rsplit(":", 1)[-1].rsplit(".", 1)[-1] for d in receipt["declarations"]
     }
     expected = {
-        ("/vehicle/Controller", "NexusPx4API_1"): "Reader",
+        ("/vehicle/Controller", "StandInControllerAPI"): "Reader",
         ("/vehicle/body/Own", "StandInSensorAPI"): "_ConnectingSensor",
         ("/vehicle/Estimator", "StandInEstimatorAPI"): "StandInEstimator",
         ("/vehicle/Guidance", "StandInGuidanceAPI"): "_FixedGuidance",
-        ("/vehicle/Px4Sitl", "NexusPx4SitlAPI"): "KeepingFake",
+        ("launch:px4_sitl", "px4_sitl"): "KeepingFake",
         **{(prim, "NexusPropellerAPI"): "Propeller" for prim in rotors},
         **{(prim, "NexusEscAPI"): "Esc" for prim in rotors},
         **{(prim, "NexusMotorAPI"): "Motor" for prim in rotors},
@@ -769,8 +796,8 @@ def _escs_read(target: str) -> str:
     return "".join(f'over "rotor_{i}"\n{{\n    rel nexus:inputs:controls = <{target}>\n}}\n' for i in (1, 2, 3, 4))
 
 
-def _ordered(key: str, output: tuple) -> type:
-    """A stand-in class of any role, told apart by its schema's attribute `key`, 1 on the first prim and 2 on the
+def _ordered(role_name: str, key: str, output: tuple) -> type:
+    """A stand-in class of ``role_name``, told apart by its schema's attribute `key`, 1 on the first prim and 2 on the
     second: its host stage writes the signal `output` and keeps, in the class's `ran`, the tick's number and
     `first` or `second`.
 
@@ -779,6 +806,7 @@ def _ordered(key: str, output: tuple) -> type:
     name, kind, shape = output
 
     class Ordered(Component):
+        role = role_name
         ran: ClassVar[list] = []
 
         def __init__(self, **kwargs):
@@ -824,14 +852,14 @@ def test_a_vehicle_declares_two_components_of_one_role_and_each_ones_stages_run_
     two = "".join(
         sv.prim(name, schema, attribute.format(n=n), kind="Scope") for n, name in ((1, "First"), (2, "Second"))
     )
-    ordered = _ordered(key, output)
+    ordered = _ordered(role, key, output)
     if role == "controller":
-        path = sv.vehicle(tmp_path, _escs_read("/vehicle/First"), root=NO_CONTROLLER + two)
+        path = sv.vehicle(tmp_path, _escs_read("/vehicle/First"), root=two)
         registry = sv.components(StandInControllerAPI=ordered)
     else:
         connection = f"rel nexus:inputs:{output[0]} = </vehicle/First>"
         reader = sv.prim("Reader", "StandInControllerAPI", connection, kind="Scope")
-        path = sv.vehicle(tmp_path, root=NO_CONTROLLER + two + reader)
+        path = sv.vehicle(tmp_path, root=two + reader)
         registry = sv.components(**{schema: ordered, "StandInControllerAPI": _reading(output)})
 
     try:
@@ -848,17 +876,17 @@ def test_a_vehicle_declares_two_components_of_one_role_and_each_ones_stages_run_
 def _two_controllers(
     path, *, order=("Autopilot", "GimbalController"), connect: bool = True, servo: bool = True, wired: bool = True
 ):
-    """Declare on the quad at `path` two controllers, `NexusPx4API_1` on the `Scope` `Autopilot` and
-    `StandInControllerAPI` on the other `Scope` `order` names, `GimbalController`, defined in `order`. With
-    `connect`, each rotor's ESC reads the controls of `Autopilot`. With `servo`, the gimbal joint applies the
-    stand-in actuator on the first controls value, at 1 rad per unit, and with `wired` its connection names the
-    other `Scope`. Returns the path.
+    """Declare on the quad at `path` two controllers, each using `StandInControllerAPI` (distinguished by
+    `nexus:gain`), defined in `order`. With `connect`, each rotor's ESC reads the controls of `Autopilot`. With
+    `servo`, the gimbal joint applies `StandInServoAPI` on the first controls value, at 1 rad per unit, and with
+    `wired` its connection names the other `Scope`. Returns the path.
     """
     stage = Usd.Stage.Open(str(path))
     (other,) = (name for name in order if name != "Autopilot")
-    schemas = {"Autopilot": "NexusPx4API_1", other: "StandInControllerAPI"}
     for name in order:
-        UsdGeom.Scope.Define(stage, f"{quad.ROOT}/{name}").GetPrim().AddAppliedSchema(schemas[name])
+        prim = UsdGeom.Scope.Define(stage, f"{quad.ROOT}/{name}").GetPrim()
+        prim.AddAppliedSchema("StandInControllerAPI")
+        prim.CreateAttribute("nexus:gain", Sdf.ValueTypeNames.Float).Set(1.0 if name == "Autopilot" else 0.5)
     if connect:
         for i in range(4):
             rotor = stage.GetPrimAtPath(f"{quad.ROOT}/rotor_{i}")
@@ -874,6 +902,22 @@ def _two_controllers(
     return str(path)
 
 
+def _gain_commanding() -> type:
+    """Stand-in controller reading `gain` from its schema: 1.0 -> full 4-rotor command, else `(gain,)`."""
+
+    class GainCommanding(quad.Commands):
+        ticks = 0
+
+        def __init__(self, *, gain: float = 1.0, **kwargs):
+            super().__init__(FULL if abs(float(gain) - 1.0) < 1e-6 else (float(gain),))
+
+        def exchange(self, t, timeout=None):
+            type(self).ticks += 1
+            return super().exchange(t, timeout)
+
+    return GainCommanding
+
+
 @pytest.mark.parametrize("order", [("Autopilot", "GimbalController"), ("GimbalController", "Autopilot")])
 def test_each_reader_of_the_controls_reads_the_controller_its_connection_names(tmp_path, order):
     """Each reader of the controls reads the controller its `nexus:inputs:controls` names.
@@ -884,13 +928,7 @@ def test_each_reader_of_the_controls_reads_the_controller_its_connection_names(t
     0.5 rad; and once with the two scopes in the other order in the file, the same.
     """
     path = _two_controllers(quad.author(tmp_path / "quad.usda", gimbal=True), order=order)
-    registry = Registry(
-        {
-            "NexusPx4API_1": _commanding(FULL),
-            "StandInControllerAPI": _commanding((0.5,)),
-            "StandInServoAPI": _DeclaredServo,
-        }
-    )
+    registry = Registry({"StandInControllerAPI": _gain_commanding(), "StandInServoAPI": _DeclaredServo})
 
     outcome = _fly(path, registry)
 
@@ -906,13 +944,13 @@ def test_with_two_controllers_a_reader_of_the_controls_that_names_neither_fails_
     then it raises `ValueError` that names both controllers, the reader and `nexus:inputs:controls`.
     """
     path = _two_controllers(quad.author(tmp_path / "quad.usda"), connect=False, servo=False)
-    autopilot, gimbal = _commanding(FULL), _commanding((0.5,))
+    ctrl_cls = _gain_commanding()
 
-    outcome = _fly(path, Registry({"NexusPx4API_1": autopilot, "StandInControllerAPI": gimbal}), ticks=5)
+    outcome = _fly(path, Registry({"StandInControllerAPI": ctrl_cls}), ticks=5)
 
     message = str(outcome["error"])
     named = [s in message for s in ("autopilot", "gimbalcontroller", "rotor_", "nexus:inputs:controls")]
-    assert (type(outcome["error"]), named, autopilot.ticks, gimbal.ticks) == (ValueError, [True] * 4, 0, 0), message
+    assert (type(outcome["error"]), named, ctrl_cls.ticks) == (ValueError, [True] * 4, 0), message
 
 
 def test_every_shipped_schema_whose_class_reads_the_controls_declares_the_connection(tmp_path):
@@ -924,8 +962,8 @@ def test_every_shipped_schema_whose_class_reads_the_controls_declares_the_connec
     `nexus:inputs:controls`, and the vehicle leaves out no schema of those roles.
     """
     from nexus_uav._src.core.components import resolve_components
+    from nexus_uav._src.core.interfaces import component_role
     from nexus_uav._src.usd import schema_names
-    from nexus_uav._src.usd.reader import ROLES, roles
 
     path = _declare(
         quad.author(tmp_path / "quad.usda", gimbal=True),
@@ -956,8 +994,10 @@ def test_every_shipped_schema_whose_class_reads_the_controls_declares_the_connec
             if spec.cls in reading and "nexus:inputs:controls" not in defined(spec.schema).GetPropertyNames()
         }
     )
-    # A role schema states its own role, and no vehicle applies one by itself.
-    of_chain = {name for name in schema_names() if name not in ROLES and chain & set(roles(name))}
+    reg = Registry()
+    of_chain = {
+        name for name in schema_names() if (cls := reg.resolve(name)) is not None and component_role(cls) in chain
+    }
     left_out = sorted(of_chain - {spec.schema for spec in specs})
 
     assert (sorted(c.__name__ for c in reading), undeclared, left_out) == (["Esc", "TorqueMotor"], [], [])
@@ -975,14 +1015,14 @@ def test_a_reader_takes_no_controller_for_sharing_the_name_of_its_prim(tmp_path)
     path = _two_controllers(
         quad.author(tmp_path / "quad.usda", gimbal=True), order=("Autopilot", "Gimbal_Joint"), wired=False
     )
-    autopilot, gimbal = _commanding(FULL), _commanding((0.5,))
-    registry = Registry({"NexusPx4API_1": autopilot, "StandInControllerAPI": gimbal, "StandInServoAPI": _DeclaredServo})
+    ctrl_cls = _gain_commanding()
+    registry = Registry({"StandInControllerAPI": ctrl_cls, "StandInServoAPI": _DeclaredServo})
 
     outcome = _fly(path, registry, ticks=5)
 
     message = str(outcome["error"])
     named = [s in message for s in ("autopilot", "gimbal_joint", "nexus:inputs:controls")]
-    assert (type(outcome["error"]), named, autopilot.ticks, gimbal.ticks) == (ValueError, [True] * 3, 0, 0), outcome
+    assert (type(outcome["error"]), named, ctrl_cls.ticks) == (ValueError, [True] * 3, 0), outcome
 
 
 def _modelled() -> type:
@@ -1012,7 +1052,7 @@ def test_a_scope_component_receives_the_model_its_prim_and_its_connections_targe
     and the prims its connections target via :class:`~nexus_uav.BuildContext`.
     """
     scope = sv.prim("Modelled", "StandInControllerAPI", f"rel nexus:inputs:estimate = <{sv.BODY}>", kind="Scope")
-    path = sv.vehicle(tmp_path, root=NO_CONTROLLER + scope)
+    path = sv.vehicle(tmp_path, root=scope)
     modelled = _modelled()
 
     try:
@@ -1027,6 +1067,8 @@ def test_a_scope_component_receives_the_model_its_prim_and_its_connections_targe
 class _DeviceLaw(Component):
     """A controller of one device stage, which launches nothing and writes a controls signal one wide."""
 
+    role = "controller"
+
     def __init__(self, **kwargs):
         self.controls = Signal("controls", wp.float32, shape=(1, 1))
 
@@ -1034,7 +1076,7 @@ class _DeviceLaw(Component):
         return [Stage("law", "device", lambda tick: None, writes=(self.controls,))]
 
 
-def _segments(caplog, path, registry: Registry) -> int:
+def _segments(caplog, path, registry: Registry, *, extra_components=()) -> int:
     """How many segments the stage plan of the run of the vehicle at `path` has, or 0 when the run fails."""
     import logging
     import re
@@ -1042,7 +1084,7 @@ def _segments(caplog, path, registry: Registry) -> int:
     caplog.clear()
     try:
         with caplog.at_level(logging.INFO, logger="nexus"):
-            sv.steps(sv.build(path, components=registry), 1)
+            sv.steps(sv.build(path, components=registry, extra_components=extra_components), 1)
     except Exception:
         return 0
     plan = next(m for m in (r.getMessage() for r in caplog.records) if m.startswith("stage plan:"))
@@ -1055,19 +1097,29 @@ def test_a_second_controller_whose_stages_are_device_stages_adds_no_segment_to_t
 
     Given the fixture vehicle with a host-stage controller and a second stand-in controller of one device stage,
     when the run starts, then the plan has as many segments as the same run with one controller, three; once with
-    the second's scope before the first's and once after.
+    the second before the first and once after.
     """
     (tmp_path / "one").mkdir()
     (tmp_path / "two").mkdir()
     one = _segments(caplog, sv.vehicle(tmp_path / "one"), sv.components())
-    # The fixture's `Controller` scope comes first in the file: the device law sits on it, or on the scope after.
-    host = "/vehicle/Second" if device_first else "/vehicle/Controller"
-    second = sv.prim("Second", "StandInControllerAPI", kind="Scope")
-    path = sv.vehicle(tmp_path / "two", _escs_read(host), root=second)
-    classes = (_DeviceLaw, sv.Controller) if device_first else (sv.Controller, _DeviceLaw)
-    registry = Registry({"NexusPx4API_1": classes[0], "StandInControllerAPI": classes[1]})
-
-    two = _segments(caplog, path, registry)
+    if device_first:
+        second = sv.prim("Second", "StandInControllerAPI", kind="Scope")
+        path = sv.vehicle(tmp_path / "two", _escs_read("/vehicle/Second"), root=second)
+        two = _segments(
+            caplog,
+            path,
+            Registry({"StandInControllerAPI": sv.Controller}),
+            extra_components=[_DeviceLaw()],
+        )
+    else:
+        first = sv.prim("Controller", "StandInControllerAPI", kind="Scope")
+        path = sv.vehicle(tmp_path / "two", _escs_read("/vehicle/Controller"), root=first)
+        two = _segments(
+            caplog,
+            path,
+            Registry({"StandInControllerAPI": sv.Controller}),
+            extra_components=[_DeviceLaw()],
+        )
 
     assert (two, one) == (3, 3)
 
@@ -1085,20 +1137,23 @@ def test_a_declared_controller_estimator_or_guidance_records_under_the_name_of_i
     """A declared controller, estimator or guidance records under the name of its prim, in lower case, as a
     sensor does.
 
-    Given the fixture vehicle with controllers on the `Scope`s `Controller` and `GimbalController`, a stand-in
-    estimator on `Estimator` and a stand-in guidance on `Guidance`, when the run steps 5 ticks, then it holds the
-    histories `vehicle/controllers/controller/controls`, `vehicle/controllers/gimbalcontroller/controls`,
-    `vehicle/estimators/estimator/estimate` and `guidance/guidance/setpoint`, each with its writer's values.
+    Given the fixture vehicle with controllers on the `Scope`s `GimbalController` (and an attached flight
+    controller `controller`), a stand-in estimator on `Estimator` and a stand-in guidance on `Guidance`, when the
+    run steps 5 ticks, then it holds the histories `vehicle/controllers/controller/controls`,
+    `vehicle/controllers/gimbalcontroller/controls`, `vehicle/estimators/estimator/estimate` and
+    `guidance/guidance/setpoint`, each with its writer's values.
     """
     scopes = (
-        sv.prim("GimbalController", "StandInControllerAPI", kind="Scope")
+        sv.prim("Controller", "StandInControllerAPI", kind="Scope")
         + ESTIMATOR
         + sv.prim("Guidance", "StandInGuidanceAPI", "float3 nexus:setpoint = (4, 5, 6)", kind="Scope")
     )
     path = sv.vehicle(tmp_path, _escs_read("/vehicle/Controller"), root=scopes)
     registry = sv.components(
-        StandInControllerAPI=_HalfSetpoint, StandInEstimatorAPI=StandInEstimator, StandInGuidanceAPI=_FixedGuidance
+        StandInControllerAPI=sv.Controller, StandInEstimatorAPI=StandInEstimator, StandInGuidanceAPI=_FixedGuidance
     )
+    gimbal_ctrl = _HalfSetpoint()
+    gimbal_ctrl.name = "gimbalcontroller"
     fields = {
         "vehicle/controllers/controller/controls": "controls",
         "vehicle/controllers/gimbalcontroller/controls": "controls",
@@ -1107,7 +1162,7 @@ def test_a_declared_controller_estimator_or_guidance_records_under_the_name_of_i
     }
 
     try:
-        with Sim(path, scene=sv.SCENE, device="cpu", max_steps=5, registry=registry) as sim:
+        with Sim(path, scene=sv.SCENE, device="cpu", max_steps=5, registry=registry, components=[gimbal_ctrl]) as sim:
             sim.run()
             newest = {
                 key: [float(x) for x in np.ravel(sim[key].history()[-1][field])] if key in sim else None

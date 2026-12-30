@@ -16,7 +16,7 @@ pytest.importorskip("pxr")
 
 import warp as wp
 
-import nexus_uav as nx
+from tests.conftest import sim_from_loop
 from tests.vehicle import quad
 
 pytestmark = pytest.mark.usefixtures("warp_cpu")
@@ -40,7 +40,7 @@ def _flown(path, ticks: int, controller=None):
     """A run of the quad at `path` under `controller`, full throttle by default, stepped `ticks` ticks on the
     CPU device and open for a test to read, then closed.
     """
-    with wp.ScopedDevice("cpu"), nx.Sim._from_loop(quad.build(path, steps=ticks + 1, controller=controller)) as sim:
+    with wp.ScopedDevice("cpu"), sim_from_loop(quad.build(path, steps=ticks + 1, controller=controller)) as sim:
         for _ in range(ticks):
             assert sim.step()
         yield sim

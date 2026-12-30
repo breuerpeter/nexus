@@ -109,6 +109,10 @@ def test_missing_rerun_names_rerun_extra(monkeypatch, tmp_path):
             name = "radio"
             clock = "stepped"
 
+            @classmethod
+            def from_usd(cls, ctx, attrs):
+                return cls(clean=ctx.clean)
+
             def __init__(self, *, clean: bool = False, **_kwargs) -> None:
                 self._clean = clean
                 events.append("init")
@@ -124,18 +128,24 @@ def test_missing_rerun_names_rerun_extra(monkeypatch, tmp_path):
             def alive(self) -> bool:
                 return True
 
-        vehicle = sv.vehicle(tmp_path, root=sv.companion())
+        vehicle = sv.vehicle(tmp_path)
         launch = LaunchConfig.from_dict(
             {
                 "vehicle": str(vehicle),
                 "scene": sv.SCENE,
+                "peers": {"radio": True},
                 "runtime": {"device": "cpu", "clean": True},
                 "output": {"log": True},
             }
         )
-        registry = sv.components(StandInPeerAPI=_GuardedPeer)
+        registry = sv.components(radio=_GuardedPeer)
         with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
-            L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+            L.build_from_launch(
+                launch,
+                components=registry,
+                extra_components=[sv.Controller()],
+                run_dir=tmp_path / "run",
+            )
         assert events == []
         assert store_sentinel.read_text() == "saved-mission"
         assert not (tmp_path / "run").exists()
@@ -185,7 +195,7 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
 
     px4_dir = tmp_path / "px4"
     px4_dir.mkdir()
-    px4_vehicle = sv.vehicle(px4_dir, px4=True)
+    px4_vehicle = sv.vehicle(px4_dir)
     element_specs = resolve_components(px4_vehicle, only_roles=frozenset(ELEMENT_ROLES))
     assert element_specs
     assert all(spec.role in ELEMENT_ROLES for spec in element_specs)
@@ -199,7 +209,7 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
             return []
 
     bad_vehicle = sv.vehicle(tmp_path, body=sv.prim("Bad", "StandInNoRoleAPI"))
-    with pytest.raises(ValueError, match="states no role"):
+    with pytest.raises(ValueError, match="declares invalid role None"):
         sensor_specs(bad_vehicle, Registry({"StandInNoRoleAPI": _NoRoleComp}))
 
 
@@ -217,13 +227,15 @@ def test_missing_ulog_rrd_fails_before_px4_peer_starts(monkeypatch, tmp_path):
         def start(self) -> None:
             started.append(True)
 
+    from nexus_uav.px4 import Px4MavlinkController
+
     monkeypatch.setitem(sys.modules, "ulog_rrd", None)
     px4_tree = tmp_path / "px4"
     px4_tree.mkdir()
     (px4_tree / "Makefile").write_text("px4_sitl:\n")
     veh_dir = tmp_path / "veh"
     veh_dir.mkdir()
-    vehicle = sv.vehicle(veh_dir, px4=True)
+    vehicle = sv.vehicle(veh_dir)
     launch = LaunchConfig.from_dict(
         {
             "vehicle": str(vehicle),
@@ -233,9 +245,13 @@ def test_missing_ulog_rrd_fails_before_px4_peer_starts(monkeypatch, tmp_path):
             "output": {"log": True},
         }
     )
-    registry = sv.components(NexusPx4SitlAPI=_NoStartPx4)
     with pytest.raises(RuntimeError, match=r"nexus-uav\[rerun\]"):
-        L.build_from_launch(launch, components=registry, run_dir=tmp_path / "run")
+        L.build_from_launch(
+            launch,
+            extra_components=[Px4MavlinkController()],
+            peer_instances=[_NoStartPx4(airframe="astro_max")],
+            run_dir=tmp_path / "run",
+        )
     assert started == []
     assert not (tmp_path / "run").exists()
 

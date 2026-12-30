@@ -560,7 +560,7 @@ def test_timed_estimator_fault_off_trips_stale_estimate_in_real_sim(tmp_path: Pa
     veh_dir = tmp_path / "veh"
     veh_dir.mkdir()
     vehicle = sv.vehicle(veh_dir)
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, registry=sv.components()) as sim:
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, components=[sv.Controller()]) as sim:
         pf.attach_default_estimator(sim)
         sim.start(timeout=30.0)
         est_path = pf._find_estimate_path(sim, None)

@@ -205,6 +205,8 @@ class Motor(Component):
             the prim.
     """
 
+    role = "actuator"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the rotor motor from its :class:`~nexus_uav.BuildContext` and schema attributes."""

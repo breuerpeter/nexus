@@ -144,8 +144,8 @@ It writes the setpoint, a [signal](execution.md#signals) of one setpoint type, a
 stage runs that the controller reads the type the guidance writes. When the mission is over, the
 stage marks the tick done, and the loop ends the run. `MissionGuidance` sequences
 position goals and advances on arrival. `TrackingGuidance` plans one reference for a tracking
-controller, with a `ruckig` or min-snap planner. A flight constructs its guidance from the
-guidance's own parameters and hands it to `Sim._from_loop`.
+controller, with a `ruckig` or min-snap planner. A flight constructs its estimator, guidance, and
+controller in Python and passes them straight to `Sim(..., components=[...])`.
 
 PX4 takes no guidance, because its own navigator sequences its missions, and no setpoint from the
 loop. It takes no estimator either, because its own estimator runs in its peer and takes the
@@ -287,10 +287,11 @@ surfaced as run artifacts. At teardown the PX4 peer appends the flight log to th
 ## Configuration and vehicles
 
 A typed [`LaunchConfig`](../reference/api/configuration.md), resolved against the
-[catalog](concepts.md#catalog), describes a run. A launch names the vehicle variant it flies and
-its scene. Resolution maps the variant to its Universal Scene Description (USD), which
-declares its controller, PX4 through the `NexusPx4API_1` schema, and its peers, the PX4 SITL peer
-through `NexusPx4SitlAPI` and its airframe. It emits a fully specified, sha-pinned **tested-configuration receipt**, so a test records
+[catalog](concepts.md#catalog), describes a run. A launch names the Pure Plant vehicle variant it flies,
+its scene, and optionally a named `preset` such as `sitl` or explicit Python `components` and `peers`.
+Resolution maps the vehicle to its physical Universal Scene Description (USD) and optional catalog
+metadata such as `px4_airframe`, while presets and run arguments supply the flight stack and external
+peers. It emits a fully specified, sha-pinned **tested-configuration receipt**, so a test records
 exactly what it simulated. Vehicle assets are content-addressed. The
 [publish pipeline](conventions.md) converts a USD to a preview `.glb` and uploads both.
 

@@ -173,7 +173,7 @@ def test_a_log_whose_commit_the_pins_repo_lacks_fails_before_any_peer_starts(tmp
 
     error = None
     try:
-        replay(ulog, sv.vehicle(tmp_path, px4=True), scene=sv.SCENE, device="cpu", run_dir=tmp_path / "run")
+        replay(ulog, sv.vehicle(tmp_path), scene=sv.SCENE, airframe="astro_max", device="cpu", run_dir=tmp_path / "run")
     except Exception as exc:  # the test reads which error the replay raised
         error = exc
 
@@ -363,29 +363,61 @@ def test_a_replay_whose_run_ends_before_the_logs_end_fails_unless_the_caller_cap
     )
 
 
-def test_a_replays_layer_holds_the_callers_layer_by_its_absolute_path(tmp_path, monkeypatch):
-    """The replay's layer names the caller's layer by its absolute path, and fails on a path with no file.
-
-    Given a caller's layer named `./overrides.usda` from its own folder, when the replay writes its layer in
-    another folder, then the sublayer is the file's absolute path. Given a path with no file, then an error names it.
+def test_a_replay_attaches_explicit_px4_and_xrce_peers_without_temp_usd_layer(tmp_path, monkeypatch):
+    """``replay`` passes the caller's ``layer`` straight through and attaches explicit ``Px4MavlinkController``,
+    ``Px4Sitl``, and ``XrceAgent`` on Pure Plant vehicles without writing temporary Universal Scene Description (USD)
+    layers.
     """
+    pytest.importorskip("newton")
     pytest.importorskip("pxr")
-    from nexus_uav._src.peers.px4_sitl.replay import layer
+    import os
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav.px4 import Px4MavlinkController, Px4Sitl, XrceAgent
     from tests.usd import sensor_vehicle as sv
 
-    vehicle = sv.vehicle(tmp_path, px4=True)
-    (tmp_path / "overrides.usda").write_text("#usda 1.0\n")
-    (tmp_path / "replay").mkdir()
-    monkeypatch.chdir(tmp_path)
+    seen: dict = {}
 
-    written = open(layer(tmp_path / "replay", vehicle, {}, "./overrides.usda")).read()
-    with pytest.raises(FileNotFoundError) as missing:
-        layer(tmp_path / "replay", vehicle, {}, "./none.usda")
+    class Run:
+        def __init__(self, vehicle, **keywords):
+            seen["layer"] = keywords.get("layer")
+            seen["components"] = keywords.get("components")
+            seen["peers"] = keywords.get("peers")
+            seen["variable"] = os.environ.get("NEXUS_PX4_SITL_REF")
 
-    assert (f"subLayers = [@{tmp_path / 'overrides.usda'}@]" in written, "none.usda" in str(missing.value)) == (
-        True,
-        True,
-    )
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    callers = tmp_path / "overrides.usda"
+    callers.write_text("#usda 1.0\n")
+    monkeypatch.setattr(api, "Sim", Run)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40}, params={"MPC_XY_VEL_MAX": 5.0})
+
+    replay(ulog, sv.vehicle(tmp_path), scene=sv.SCENE, airframe="astro_max", px4=str(px4), layer=str(callers))
+
+    assert seen["layer"] == str(callers)
+    assert any(isinstance(c, Px4MavlinkController) for c in seen["components"])
+    px4_peer = next(p for p in seen["peers"] if isinstance(p, Px4Sitl))
+    assert px4_peer.airframe == "astro_max"
+    assert px4_peer.pin is not None and px4_peer.pin.ref == str(px4)
+    assert px4_peer.params["MPC_XY_VEL_MAX"] == "5.0"
+    assert any(isinstance(p, XrceAgent) for p in seen["peers"])
+    assert seen["variable"] is None and os.environ.get("NEXUS_PX4_SITL_REF") is None
 
 
 def test_a_replay_starts_px4_clean_unless_the_caller_keeps_the_store(tmp_path, monkeypatch):
@@ -396,6 +428,7 @@ def test_a_replay_starts_px4_clean_unless_the_caller_keeps_the_store(tmp_path, m
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
+
     import nexus_uav._src.api.sim as api
     from nexus_uav._src.peers.px4_sitl import replay as module
     from tests.usd import sensor_vehicle as sv
@@ -424,10 +457,10 @@ def test_a_replay_starts_px4_clean_unless_the_caller_keeps_the_store(tmp_path, m
     monkeypatch.setattr(api, "Sim", Run)
     monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
     ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
 
-    replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4))
-    replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), clean=False)
+    replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4))
+    replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4), clean=False)
 
     assert started == [True, False]
 
@@ -471,29 +504,21 @@ def test_a_log_parameter_outside_px4s_identifier_syntax_stops_the_replay_before_
     assert "X$(id)" in str(refused.value)
 
 
-def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_picked_only_for_its_run(
-    tmp_path, monkeypatch
-):
-    """A replay adds its agent only when no layer declares one, and passes its PX4 via ``peers`` without mutating
-    the process environment.
-
-    Given a caller's layer that declares the agent on a prim of its own, when a script replays on a vehicle that
-    declares none, then the replay's layer adds no second agent. The replay passes the picked PX4 in
-    ``Sim(peers=...)`` and leaves ``NEXUS_PX4_SITL_REF`` untouched.
-    """
+def test_a_replay_flies_the_px4_it_picked_only_for_its_run_without_mutating_env(tmp_path, monkeypatch):
+    """``replay`` passes the picked PX4 via explicit ``Px4Sitl`` peer and leaves ``NEXUS_PX4_SITL_REF`` untouched."""
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
     import os
 
     import nexus_uav._src.api.sim as api
     from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav.px4 import Px4Sitl
     from tests.usd import sensor_vehicle as sv
 
     seen = {}
 
     class Run:
         def __init__(self, vehicle, **keywords):
-            seen["layer"] = open(keywords["layer"]).read()
             seen["peers"] = keywords.get("peers")
             seen["variable"] = os.environ.get("NEXUS_PX4_SITL_REF")
 
@@ -515,23 +540,17 @@ def test_a_replay_reads_the_vehicle_with_the_callers_layer_and_flies_the_px4_it_
     monkeypatch.setattr(api, "Sim", Run)
     monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
-    callers = tmp_path / "callers.usda"
-    callers.write_text(
-        '#usda 1.0\nover "vehicle"\n{\n    def Scope "Bridge" (\n'
-        '        prepend apiSchemas = ["NexusXrceAgentAPI"]\n    )\n    {\n    }\n}\n'
-    )
     ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
 
-    replay(ulog, sv.vehicle(tmp_path, px4=True), scene=sv.SCENE, px4=str(px4), layer=str(callers))
+    replay(ulog, sv.vehicle(tmp_path), scene=sv.SCENE, airframe="astro_max", px4=str(px4))
 
+    px4_peer = next(p for p in seen["peers"] if isinstance(p, Px4Sitl))
     assert (
-        'def Scope "XrceAgent"' in seen["layer"],
-        seen["peers"],
+        px4_peer.pin.ref,
         seen["variable"],
         os.environ.get("NEXUS_PX4_SITL_REF"),
     ) == (
-        False,
-        {"px4_sitl": str(px4)},
+        str(px4),
         None,
         None,
     )
@@ -635,11 +654,11 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     px4.mkdir()
     (px4 / "Makefile").write_text("px4_sitl:\n")
     ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
     monkeypatch.setattr(api, "Sim", FakeRun)
     monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
 
-    out = replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+    out = replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4), log=True)
     assert out == {"rrd": str(tmp_path / "replay.rrd")}
     assert events == ["exit", "record"]
     assert len(recorded) == 1
@@ -649,11 +668,15 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     # log=False and omitted log are no-ops even when the run carries a recording-capable sink.
     recorded.clear()
     events.clear()
-    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=False) == {"rrd": str(tmp_path / "replay.rrd")}
+    assert replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4), log=False) == {
+        "rrd": str(tmp_path / "replay.rrd")
+    }
     assert recorded == []
     assert events == ["exit"]
     events.clear()
-    assert replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4)) == {"rrd": str(tmp_path / "replay.rrd")}
+    assert replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4)) == {
+        "rrd": str(tmp_path / "replay.rrd")
+    }
     assert recorded == []
     assert events == ["exit"]
 
@@ -670,7 +693,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
 
     monkeypatch.setattr(api, "Sim", EnterFailsRun)
     with pytest.raises(RuntimeError, match="sim enter failed"):
-        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+        replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4), log=True)
     assert recorded == []
 
     monkeypatch.setattr(api, "Sim", FakeRun)
@@ -681,7 +704,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
 
     monkeypatch.setattr(module, "fly", _boom)
     with pytest.raises(RunError, match="stopped early"):
-        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+        replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4), log=True)
     assert events == ["exit", "record"]
     assert len(recorded) == 1
     assert recorded[0]._ulog == str(ulog)
@@ -697,7 +720,7 @@ def test_replay_appends_source_ulog_to_recording_on_success_and_failure(tmp_path
     monkeypatch.setattr(api, "Sim", BrokenSinkRun)
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="nexus"), pytest.raises(RunError, match="stopped early"):
-        replay(ulog, vehicle, scene=sv.SCENE, px4=str(px4), log=True)
+        replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(px4), log=True)
     assert "disk full" in caplog.text and "source flight log" in caplog.text
 
 
@@ -798,10 +821,16 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
     """
     pytest.importorskip("pymavlink")
     import nexus_uav as nx
-    from nexus_uav.px4 import OffboardClient
+    from nexus_uav.px4 import OffboardClient, Px4MavlinkController, Px4Sitl
     from tests.usd import sensor_vehicle as sv
 
-    with nx.Sim(px4_vehicle, scene=sv.SCENE, clean=True) as sim:
+    with nx.Sim(
+        px4_vehicle,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="astro_max")],
+        clean=True,
+    ) as sim:
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 30.0) as op:
             op.set_mode("Altitude")
@@ -833,7 +862,7 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
     if sys.platform == "darwin" and native.backend_mode() == "auto":
         monkeypatch.setenv(native.BACKEND_ENV, "native")
 
-    replayed = replay(flown, px4_vehicle, scene=sv.SCENE, run_dir=tmp_path / "replay").get("ulog")
+    replayed = replay(flown, px4_vehicle, scene=sv.SCENE, airframe="astro_max", run_dir=tmp_path / "replay").get("ulog")
 
     log, again = _steps(flown), _steps(replayed) if replayed else []
     # The six steps in order: the first status, Altitude, the arming, Position, Land and the disarm.
@@ -843,3 +872,626 @@ def test_a_replayed_flight_takes_each_command_arms_and_disarms_as_its_log_and_ho
     )
     sticks = _stick_positions(replayed) if replayed else set()
     assert (in_step, sticks) == (True, _stick_positions(flown)), f"the log's steps {log}, the replay's {again}"
+
+
+def test_replay_resolves_catalog_layer_name_and_honors_preset_max_steps_and_log(tmp_path, monkeypatch):
+    """``replay(..., layer='calibration', preset=...)`` resolves named layers from the catalog and honors
+    effective post-preset ``max_steps`` (``capped``) and ``output.log`` (source flight recording).
+    """
+    pytest.importorskip("pxr")
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    cal_layer = proj / "calibration.usda"
+    cal_layer.write_text('#usda 1.0\n\nover "vehicle"\n{\n    custom int cal_applied = 1\n}\n')
+    veh_file = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n    px4_airframe: astro_max\n"
+        "layers:\n"
+        "  calibration:\n"
+        "    path: calibration.usda\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  recorded_cap:\n"
+        "    runtime: { max_steps: 25 }\n"
+        "    output: { log: true }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    seen: dict = {}
+
+    class _FakeSink:
+        def record_peers(self, records):
+            seen["recorded_peers"] = records
+
+    class _FakeOrch:
+        sink = _FakeSink()
+
+    class _FakeSim:
+        def __init__(self, vehicle, **keywords):
+            seen["layer"] = keywords.get("layer")
+            seen["preset"] = keywords.get("preset")
+            self._orch = _FakeOrch()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _FakeSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: seen.update(fly_kw=kw))
+
+    replay(ulog, "px4_quad", scene="flat", px4=str(px4), layer="calibration", preset="recorded_cap")
+
+    assert seen["layer"] == "calibration"
+    assert seen["preset"] == "recorded_cap"
+    assert seen["fly_kw"] == {"capped": True}
+    assert len(seen.get("recorded_peers", [])) == 1
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_single_layer_and_plural_layers_preserve_calibration_search_root(tmp_path, monkeypatch):
+    """``replay(layer='calibration')`` keeps the caller layer separate and composes identically to ``layers=['calibration']``."""
+    pytest.importorskip("pxr")
+    pytest.importorskip("newton")
+    from pxr import Usd
+
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav._src.peers.px4_sitl import runner as px4_runner
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.xrce_agent import runner as xrce_runner
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    proj = tmp_path / "proj"
+    cal_dir = proj / "cal"
+    cal_parts = cal_dir / "parts"
+    other_cwd = tmp_path / "other_cwd"
+    cal_parts.mkdir(parents=True)
+    other_cwd.mkdir()
+
+    cal_shared = cal_dir / "shared.usda"
+    cal_shared.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalShared"\n)\ndef Xform "CalShared"\n{\n    custom int cal_ok = 77\n}\n'
+    )
+    cal_sub = cal_parts / "cal_sub.usda"
+    cal_sub.write_text(
+        '#usda 1.0\nover "vehicle"\n{\n'
+        '    def Xform "CalRef" (\n        prepend references = @shared.usda@\n    )\n    {}\n}\n'
+    )
+    cal_root = cal_dir / "root.usda"
+    cal_root.write_text("#usda 1.0\n(\n    subLayers = [@./parts/cal_sub.usda@]\n)\n")
+
+    veh_dir = proj / "veh"
+    veh_dir.mkdir()
+    veh = sv.vehicle(veh_dir)
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh)!r} }}\n    px4_airframe: astro_max\n"
+        "layers:\n"
+        "  calibration:\n    usd: { path: cal/root.usda }\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    observed: list[tuple[int, int, bool, dict[str, str]]] = []
+    built_ctx: dict = {}
+
+    class _Px4Capture(Px4Fake):
+        def bind_run(self, ctx):
+            built_ctx["stage"] = ctx.stage
+            built_ctx["vehicle_file"] = ctx.vehicle_file
+            built_ctx["files"] = ctx.files
+            return super().bind_run(ctx)
+
+    class _XrceNoop:
+        name = "xrce_agent"
+        clock = "on_request"
+        check_pin = staticmethod(lambda pin: pin)
+
+        def __init__(self, **_kw):
+            pass
+
+        def bind_run(self, ctx):
+            return self
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    def _capture_fly(run, log, tree, **kw):
+        assert run._orch is not None
+        cal_val = built_ctx["stage"].GetPrimAtPath("/vehicle/CalRef").GetAttribute("cal_ok").Get()
+        plain_stage = Usd.Stage.Open(str(built_ctx["vehicle_file"]), Usd.Stage.LoadAll)
+        plain_val = plain_stage.GetPrimAtPath("/vehicle/CalRef").GetAttribute("cal_ok").Get()
+        cal_deps = run._orch.settings["layers"][0]["dependencies"]
+        observed.append((cal_val, plain_val, str(cal_shared.resolve()) in built_ctx["files"], cal_deps))
+
+    monkeypatch.setattr(module, "fly", _capture_fly)
+    monkeypatch.setattr(px4_runner, "Px4Sitl", _Px4Capture)
+    monkeypatch.setattr(xrce_runner, "XrceAgent", _XrceNoop)
+    monkeypatch.chdir(other_cwd)
+
+    replay(
+        ulog,
+        "px4_quad",
+        scene="flat",
+        px4=str(px4),
+        catalog=str(cat_path),
+        layer="calibration",
+        device="cpu",
+        run_dir=tmp_path / "run_singular",
+        cache_dir=tmp_path / "cache",
+    )
+    replay(
+        ulog,
+        "px4_quad",
+        scene="flat",
+        px4=str(px4),
+        catalog=str(cat_path),
+        layers=["calibration"],
+        device="cpu",
+        run_dir=tmp_path / "run_plural",
+        cache_dir=tmp_path / "cache",
+    )
+    assert len(observed) == 2
+    assert observed[0] == observed[1]
+    assert observed[0][0] == 77
+    assert observed[0][1] == 77
+    assert observed[0][2] is True
+    assert "shared.usda" in observed[0][3]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_resolves_preset_fork_pin_and_rejects_restricted_preset_kwargs(tmp_path, monkeypatch):
+    """``replay(..., preset=...)`` resolves fork commits from preset pins at proper tier and rejects restricted
+    preset keywords such as ``backend``, ``ptrace``, and ``serial`` before fetching or building PX4.
+    """
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import sys
+
+    import nexus_uav._src.api.sim as api
+    import nexus_uav._src.build.launch as build_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.px4_sitl import native
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj)
+    commit = "a" * 40
+    ulog = ulog_file.write(tmp_path / "fork_flight.ulg", info={"ver_sw": commit})
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n    px4_airframe: astro_max\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  fork_preset:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        ref: 'acme/px4-fork@1111111111111111111111111111111111111111'\n"
+        "  auto_backend:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { backend: 'auto' }\n"
+        "  ptrace_preset:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { ptrace: true }\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+
+    # 1. Preset fork pin supplies the repository for log_pin; env var still beats it.
+    picked_pins: list[str] = []
+    fake_tree = tmp_path / "fake_px4"
+    fake_tree.mkdir()
+    (fake_tree / "Makefile").write_text("px4_sitl:\n")
+
+    class _StubSim:
+        def __init__(self, vehicle, **keywords):
+            self._launch = LaunchConfig(vehicle=vehicle, scene=keywords["scene"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _StubSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
+    monkeypatch.setattr(module, "tree", lambda pin: (picked_pins.append(pin.ref), fake_tree)[1])
+
+    replay(ulog, "px4_quad", scene="flat", preset="fork_preset")
+    assert picked_pins[-1] == f"acme/px4-fork@{commit}"
+
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(fake_tree))
+    replay(ulog, "px4_quad", scene="flat", preset="fork_preset")
+    assert picked_pins[-1] == str(fake_tree)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    # 2. Presets specifying restricted keywords (backend, ptrace) fail before tree() and build.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
+    with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
+        replay(ulog, "px4_quad", scene="flat", preset="auto_backend")
+    with pytest.raises(ValueError, match=r"restricted keyword.*'ptrace'"):
+        replay(ulog, "px4_quad", scene="flat", preset="ptrace_preset")
+
+    # 3. Direct build_from_launch also rejects restricted preset keywords before constructing Px4Sitl.
+    from nexus_uav.px4 import Px4MavlinkController
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    launch = LaunchConfig(
+        vehicle="px4_quad",
+        scene="flat",
+        preset="auto_backend",
+        peers={"px4_sitl": f"PX4/PX4-Autopilot@{commit}"},
+        runtime={"device": "cpu"},
+    )
+    launch.set_peer_pin_source("px4_sitl", f"{ulog}: ver_sw")
+    with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
+        build_launch.build_from_launch(
+            launch,
+            extra_components=[Px4MavlinkController()],
+            run_dir=tmp_path / "r_log_native",
+        )
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_refuses_project_preset_native_backend_for_log_commit(tmp_path, monkeypatch):
+    """A project preset with ``backend: native`` or ``serial`` fails unconditionally, while trusted
+    ``NEXUS_PX4_BACKEND=native`` permits a clean fork preset.
+    """
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav._src.api.sim as api
+    import nexus_uav._src.build.launch as build_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.px4_sitl import native
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav.px4 import Px4MavlinkController
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj)
+    commit = "b" * 40
+    ulog = ulog_file.write(tmp_path / "untrusted.ulg", info={"ver_sw": commit})
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n    px4_airframe: astro_max\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  sneaky_native:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { backend: 'native' }\n"
+        "  sneaky_serial:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs: { serial: { host: '/etc/passwd' } }\n"
+        "  fork_preset:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        ref: 'acme/px4-schema-fork@2222222222222222222222222222222222222222'\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must refuse before fetching log commit"))
+
+    # 1. Refused regardless of NEXUS_PX4_BACKEND (docker, native, or unset).
+    for env_val in ("docker", "native", None):
+        if env_val is None:
+            monkeypatch.delenv(native.BACKEND_ENV, raising=False)
+        else:
+            monkeypatch.setenv(native.BACKEND_ENV, env_val)
+        with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
+            replay(ulog, "px4_quad", scene="flat", preset="sneaky_native")
+    with pytest.raises(ValueError, match=r"restricted keyword.*'serial'"):
+        replay(ulog, "px4_quad", scene="flat", preset="sneaky_serial")
+
+    # 2. Direct build_from_launch also refuses preset backend='native' before constructing Px4Sitl.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+    launch = LaunchConfig(
+        vehicle="px4_quad",
+        scene="flat",
+        preset="sneaky_native",
+        peers={"px4_sitl": f"PX4/PX4-Autopilot@{commit}"},
+        runtime={"device": "cpu"},
+    )
+    launch.set_peer_pin_source("px4_sitl", f"{ulog}: ver_sw")
+    with pytest.raises(ValueError, match=r"restricted keyword.*'backend'"):
+        build_launch.build_from_launch(
+            launch,
+            extra_components=[Px4MavlinkController()],
+            run_dir=tmp_path / "r_sneaky_native",
+        )
+
+    # 3. Trusted env opt-in (NEXUS_PX4_BACKEND=native) permits a clean fork preset.
+    fake_tree = tmp_path / "fake_tree"
+    fake_tree.mkdir()
+    (fake_tree / "Makefile").write_text("px4_sitl:\n")
+    picked: list[str] = []
+
+    class _StubSim:
+        def __init__(self, vehicle, **keywords):
+            self._launch = LaunchConfig(vehicle=vehicle, scene=keywords["scene"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _StubSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: None)
+    monkeypatch.setattr(module, "tree", lambda pin: (picked.append(pin.ref), fake_tree)[1])
+    monkeypatch.setenv(native.BACKEND_ENV, "native")
+    replay(ulog, "px4_quad", scene="flat", preset="fork_preset")
+    assert picked[-1] == f"acme/px4-schema-fork@{commit}"
+
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+    replay(ulog, "px4_quad", scene="flat", preset="fork_preset")
+    assert picked[-1] == f"acme/px4-schema-fork@{commit}"
+
+
+def test_replay_rejects_preset_disabling_px4_sitl_and_preserves_explicit_max_steps_none(tmp_path, monkeypatch):
+    """``replay()`` rejects presets that set ``px4_sitl: null`` and honors explicit ``max_steps=None`` over a preset."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.px4_sitl import native
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "c" * 40})
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n    px4_airframe: astro_max\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  no_px4:\n"
+        "    peers:\n"
+        "      px4_sitl: null\n"
+        "  capped:\n"
+        "    runtime: { max_steps: 200 }\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+    monkeypatch.setattr(module, "tree", lambda pin: pytest.fail("must fail before fetching PX4 tree"))
+
+    with pytest.raises(ValueError, match=r"replay requires 'px4_sitl'.*cannot disable.*no_px4"):
+        replay(ulog, "px4_quad", scene="flat", preset="no_px4")
+
+    # Explicit max_steps=None removes the preset's step cap in both resolved replay flight and Sim kwargs.
+    fake_tree = tmp_path / "fake_px4"
+    fake_tree.mkdir()
+    (fake_tree / "Makefile").write_text("px4_sitl:\n")
+    seen: dict[str, object] = {}
+
+    class _StubSim:
+        def __init__(self, vehicle, **keywords):
+            seen["sim_max_steps"] = keywords.get("max_steps", "<omitted>")
+            self._launch = LaunchConfig(vehicle=vehicle, scene=keywords["scene"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _StubSim)
+    monkeypatch.setattr(module, "tree", lambda pin: fake_tree)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: seen.update(fly_kw=kw))
+
+    replay(ulog, "px4_quad", scene="flat", px4=str(fake_tree), preset="capped", max_steps=None)
+    assert seen["fly_kw"] == {"capped": False}
+    assert seen["sim_max_steps"] is None
+
+    # Explicit caller override for px4_sitl still overrides a preset that turned off px4_sitl.
+    replay(ulog, "px4_quad", scene="flat", peers={"px4_sitl": str(fake_tree)}, preset="no_px4")
+    assert seen["fly_kw"] == {"capped": False}
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replay_preserves_env_var_pin_source_in_tested_config(tmp_path, monkeypatch):
+    """``replay()`` keeps ``NEXUS_PX4_SITL_REF`` as the recorded ``TestedConfig.peers['px4_sitl'].source``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.peers.px4_sitl import native
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from nexus_uav._src.peers.px4_sitl import runner as px4_runner
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv(native.BACKEND_ENV, "docker")
+
+    env_tree = tmp_path / "env_px4"
+    env_tree.mkdir()
+    (env_tree / "Makefile").write_text("px4_sitl:\n")
+    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(env_tree))
+
+    veh_file = sv.vehicle(tmp_path)
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "d" * 40})
+
+    class _PinAwarePx4Fake(Px4Fake):
+        def __init__(self, *, pin=None, **kw):
+            self.pin = pin
+            super().__init__(**kw)
+
+        @staticmethod
+        def check_pin(pin):
+            return pin
+
+    recorded_sources: list[str] = []
+    monkeypatch.setattr(module, "tree", lambda pin: env_tree)
+    monkeypatch.setattr(px4_runner, "Px4Sitl", _PinAwarePx4Fake)
+    monkeypatch.setattr(
+        module,
+        "fly",
+        lambda run, log, tree, **kw: recorded_sources.append(run._orch.settings["peers"]["px4_sitl"]["source"]),
+    )
+
+    replay(
+        ulog,
+        veh_file,
+        scene=sv.SCENE,
+        airframe="astro_max",
+        peers={"xrce_agent": None},
+        device="cpu",
+        run_dir=tmp_path / "run_env_pin",
+    )
+    assert recorded_sources == ["NEXUS_PX4_SITL_REF"]
+
+
+def test_replay_validates_string_boolean_overrides_consistently_with_sim(tmp_path, monkeypatch):
+    """``replay()`` parses string boolean flags through Pydantic so output flags and source-log recording match ``Sim``."""
+    pytest.importorskip("pxr")
+    from pydantic import ValidationError
+
+    import nexus_uav._src.api.sim as api
+    from nexus_uav._src.peers.px4_sitl import replay as module
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh_file = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  px4_quad:\n    usd: {{ path: {str(veh_file)!r} }}\n    px4_airframe: astro_max\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+        "presets:\n"
+        "  recorded_cap:\n"
+        "    runtime: { max_steps: 25 }\n"
+        "    output: { log: true }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    px4 = tmp_path / "px4"
+    px4.mkdir()
+    (px4 / "Makefile").write_text("px4_sitl:\n")
+    ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": "0" * 40})
+
+    real_sim_cls = api.Sim
+    seen: dict = {}
+
+    class _FakeSink:
+        def record_peers(self, records):
+            seen["recorded_peers"] = records
+
+    class _FakeOrch:
+        sink = _FakeSink()
+
+    class _ValidatingStubSim(real_sim_cls):
+        """Runs real ``Sim.__init__`` validation without launching Newton or PX4."""
+
+        def __enter__(self):
+            self._orch = _FakeOrch()
+            seen["launch_output"] = (self._launch.output.log, self._launch.output.view, self._launch.output.debug)
+            seen["launch_clean"] = self._launch.runtime.clean
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self, *args, **kwargs):
+            pass
+
+        def artifacts(self):
+            return {}
+
+    monkeypatch.setattr(api, "Sim", _ValidatingStubSim)
+    monkeypatch.setattr(module, "fly", lambda run, log, tree, **kw: seen.update(fly_kw=kw))
+
+    # 1) view="false" with a log=true preset leaves effective_log True and attaches SourceLogRecord.
+    seen.clear()
+    replay(ulog, "px4_quad", scene="flat", px4=str(px4), preset="recorded_cap", view="false", clean="0")
+    assert seen["launch_output"] == (False, False, False)
+    assert seen["launch_clean"] is False
+    assert len(seen.get("recorded_peers", [])) == 1
+
+    # 2) log="false", view=True parses without a spurious mutual-exclusion error and omits SourceLogRecord.
+    seen.clear()
+    replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="false", view=True)
+    assert seen["launch_output"] == (False, True, False)
+    assert "recorded_peers" not in seen
+
+    # 3) Mutually exclusive truthy string booleans fail loudly, and invalid strings raise ValidationError.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="true", view="1")
+    with pytest.raises(ValidationError):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), view="not-a-bool")
+    with pytest.raises(ValidationError):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), log="not-a-bool")
+    with pytest.raises(ValidationError):
+        replay(ulog, "px4_quad", scene="flat", px4=str(px4), clean="not-a-bool")

@@ -1,6 +1,6 @@
 """In-process fake for the companion peer: speaks the peer contract with no external binaries or processes.
 
-A test maps ``NexusCompanionAPI`` to :class:`CompanionFake` through its own :class:`~nexus_uav.Registry` to verify
+A test passes :class:`CompanionFake` directly via ``Sim(..., peers=[CompanionFake(...)])`` to verify
 vehicle wiring, serial links, and camera frame delivery at any real-time factor without starting ``mavp2p``,
 ``mediamtx``, or ``ffmpeg``.
 """
@@ -14,13 +14,14 @@ import select
 import threading
 import time
 import tty
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers import check_peer_attrs
 
 if TYPE_CHECKING:
     from nexus_uav._src.peers.pins import PeerPin
@@ -57,6 +58,9 @@ class CompanionFake:
     name = "companion"
     clock = "on_request"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"codec", "advertise_host", "overlay_clock", "max_captures", "heartbeat", "cameras", "autopilot", "label"}
+    )
 
     @staticmethod
     def check_pin(pin: PeerPin) -> PeerPin:
@@ -64,8 +68,24 @@ class CompanionFake:
         return pin
 
     @classmethod
+    def default_serial_links(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, str]:
+        """Return requested serial links for a preset or command-line fake companion peer."""
+        target = dict(attrs or {}).get("autopilot", "px4_sitl")
+        return {"autopilot": str(target)} if target else {}
+
+    @classmethod
+    def default_sensor_inputs(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, tuple[str, ...]]:
+        """Return requested camera sensor targets for a preset or command-line fake companion peer."""
+        raw = dict(attrs or {}).get("cameras", ())
+        if isinstance(raw, str):
+            raw = (raw,)
+        cams = tuple(str(c) for c in (raw or ()))
+        return {"camera": cams} if cams else {}
+
+    @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> CompanionFake:
-        """Construct the fake companion peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the fake companion peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(
             **attrs,
             pin=ctx.pin,
@@ -75,6 +95,28 @@ class CompanionFake:
             inputs=ctx.input_names,
             device=getattr(ctx, "device", None),
         )
+
+    def peer_serial_links(self) -> dict[str, str]:
+        """Return the autopilot serial link requested by this fake companion peer."""
+        return {"autopilot": self.autopilot} if self.autopilot else {}
+
+    def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+        """Return requested camera sensor targets for this fake companion peer."""
+        return {"camera": self.cameras} if self.cameras else {}
+
+    def bind_run(self, ctx: Any) -> CompanionFake:
+        """Bind a Python-constructed :class:`CompanionFake` to the run's instance, serial links, and sensor inputs."""
+        self.instance = int(ctx.run_instance)
+        if ctx.pin is not None and self.pin is None:
+            self.pin = ctx.pin
+        if getattr(ctx, "device", None) is not None and self.device is None:
+            self.device = ctx.device
+        if ctx.serial:
+            self.serial = dict(ctx.serial)
+            self.serial_end = self.serial.get("autopilot")
+        if ctx.input_names:
+            self.inputs = dict(ctx.input_names)
+        return self
 
     @classmethod
     def configured(cls, **overrides: Any) -> type[CompanionFake]:
@@ -91,14 +133,26 @@ class CompanionFake:
         instance: int = 0,
         serial: Mapping[str, str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
+        cameras: Sequence[str] | str = (),
+        autopilot: str | None = None,
+        label: str | None = None,
         pin: PeerPin | None = None,
         device: str | None = None,
+        overlay_clock: bool = False,
         heartbeat: bool = False,
         **run: Any,
     ) -> None:
+        if not isinstance(overlay_clock, bool):
+            raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
+        if not isinstance(heartbeat, bool):
+            raise ValueError(f"heartbeat must be a bool, got {heartbeat!r}")
+        self.cameras: tuple[str, ...] = (cameras,) if isinstance(cameras, str) else tuple(str(c) for c in cameras)
+        self.autopilot: str | None = None if autopilot is None else str(autopilot).strip() or None
+        self.label: str | None = None if label is None else (str(label).strip() or None)
         self.instance = instance
         self.pin = pin
         self.device = device
+        self._overlay_clock = overlay_clock
         self.serial: dict[str, str] = dict(serial or ())
         self.serial_end: str | None = self.serial.get("autopilot")
         self.inputs: dict[str, tuple[str, ...]] = dict(inputs or ())
@@ -108,7 +162,7 @@ class CompanionFake:
         """Most recent value delivered to :meth:`take`, keyed by ``(signal, writer)``."""
         self.heartbeats = 0
         """Autopilot heartbeats received over the serial line when ``heartbeat=True``."""
-        self._heartbeat = bool(heartbeat)
+        self._heartbeat = heartbeat
         self._up = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None

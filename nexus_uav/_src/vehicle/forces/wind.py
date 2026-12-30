@@ -187,6 +187,7 @@ class WindField(Component):
     Raises ``ValueError`` on malformed, negative, or non-finite parameters.
     """
 
+    role = "force"
     name: str | None = "wind"
 
     def __init__(

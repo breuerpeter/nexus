@@ -125,6 +125,7 @@ class TetherForce(Component):
     ``ValueError`` on malformed, negative, or non-finite parameters.
     """
 
+    role = "force"
     name: str | None = "tether"
 
     def __init__(

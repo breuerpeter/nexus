@@ -1,23 +1,23 @@
 """The tested-config receipt.
 
-The fully specified config a run *actually* simulated: the vehicle it flew + asset shas + each
-declaration and the class it resolved to + each peer's pin + runtime. Re-running this reproduces the run's inputs byte-for-byte. It sits
-next to the run's ``.rrd``/``.ulg``. The *where* is the runtime's call;
-this module owns the *what*.
+The fully specified config a run *actually* simulated: the vehicle it flew, asset shas, layers,
+preset, vehicle metadata, each declaration and the class it resolved to, each peer's pin, and
+runtime settings. Re-running this reproduces the run's inputs byte-for-byte. It sits next to the
+run's ``.rrd`` or ``.ulg``. The *where* is the runtime's call; this module owns the *what*.
 """
 
 from __future__ import annotations
 
 import pathlib
 from importlib import metadata as _metadata
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
 from nexus_uav._src.peers.pins import PeerPin
 
-from .catalog import CatalogSource
-from .models import AssetRef, Runtime, _Base
+from .catalog import CatalogSource, PresetSpec
+from .models import AssetRef, LayerRef, Output, Runtime, _Base
 
 _RECEIPT_PACKAGES = ("mujoco-warp", "newton", "nexus-uav", "warp-lang")
 
@@ -47,14 +47,19 @@ class TestedConfig(_Base):
     __test__ = False  # not a pytest test class despite the name
 
     vehicle: str  # the variant's key in the catalog, or the local ``.usd`` path a run flew
-    # Each catalog the run loaded itself, in load order, with its kind, its owner and its file: the bundled
-    # one, each installed package's, the project's. Empty for a run handed its catalog.
+    preset: str | None = None  # named run preset resolved from the catalog, if any
+    # Each catalog the run loaded itself, in load order, with its kind, owner, and file: bundled,
+    # each installed plugin, and the project. Empty for a run handed its catalog.
     catalogs: list[CatalogSource] = Field(default_factory=list)
     vehicle_usd: AssetRef  # the vehicle's file: a flat entry's, or the one a composed entry's chain rests on
     # A composed entry's layers over that file, strongest first: the entry's own, then its base's down the
     # chain. Empty for a flat entry and for a local path.
-    vehicle_layers: list[AssetRef] = Field(default_factory=list)
-    layer: AssetRef | None = None  # the override layer the run composed over the vehicle and the scene
+    vehicle_layers: list[LayerRef] = Field(default_factory=list)
+    # Non-USD per-vehicle catalog metadata merged down the vehicle base chain (such as px4_airframe).
+    vehicle_metadata: dict[str, Any] = Field(default_factory=dict)
+    layer: AssetRef | None = None  # single override layer when the run composes one launch override layer
+    # All launch and preset override layers composed over the vehicle, strongest first (each with runtime sha256).
+    layers: list[LayerRef] = Field(default_factory=list)
     # Each component and peer the run built: its prim, its schema, the class it resolved to, `module:Class`,
     # and its attributes' values, so a recording says it flew a fake or a stand-in.
     declarations: list[dict[str, Any]] = Field(default_factory=list)
@@ -79,8 +84,16 @@ class TestedConfig(_Base):
 
 
 class ResolvedLaunch(_Base):
-    """``resolve()`` output: the receipt plus the verified local asset paths, ready to build a sim."""
+    """``resolve()`` output: the receipt plus verified local asset paths and merged preset settings."""
 
     tested_config: TestedConfig
     vehicle_usd_path: str | None = None
     scene_usd_path: str | None = None
+    effective_peers: dict[str, str | bool | None] = Field(default_factory=dict, exclude=True, repr=False)
+    effective_output: Output | None = Field(default=None, exclude=True, repr=False)
+    preset_spec: PresetSpec | None = Field(default=None, exclude=True, repr=False)
+    preset_origin_kind: Literal["bundled", "plugin", "project"] | None = Field(default=None, exclude=True, repr=False)
+    preset_origin_name: str | None = Field(default=None, exclude=True, repr=False)
+    preset_peer_pins: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
+    peer_pin_sources: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
+    pin_sources: list[CatalogSource] = Field(default_factory=list, exclude=True, repr=False)

@@ -216,11 +216,11 @@ def _stopped(tmp_path, controller, *, sensors=(), guidance=None) -> tuple[str, i
     """
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
-    from nexus_uav._src.api.sim import Sim
     from nexus_uav._src.build.assembly import assemble, resolve_device
     from nexus_uav._src.physics import NewtonPhysics
     from nexus_uav._src.physics.vehicle import VehicleUsd
     from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+    from tests.conftest import sim_from_loop
     from tests.usd.sensor_vehicle import scenario
     from tests.vehicle import quad
 
@@ -240,7 +240,7 @@ def _stopped(tmp_path, controller, *, sensors=(), guidance=None) -> tuple[str, i
         controllers=[a.controllers[0]],
         max_steps=quad.FLIGHT_STEPS,
     )
-    with Sim._from_loop(orch, guidance=guidance) as sim:
+    with sim_from_loop(orch, guidance=guidance) as sim:
         with pytest.raises(ValueError) as e:
             sim.run()
         return str(e.value), len(sim)

@@ -38,6 +38,8 @@ class Guidance(Component):
         setpoint: The signal ``setpoint`` the guidance writes, of the setpoint type its controller reads.
     """
 
+    role = "guidance"
+
     def __init__(self, *, setpoint: Signal):
         self.setpoint = setpoint
         # The vehicle's estimate, the base body's pose and twist an estimator writes: the stage reads the

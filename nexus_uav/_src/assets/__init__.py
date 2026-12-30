@@ -1,11 +1,29 @@
-"""Content-addressed asset hosting/resolution, with an S3 + CloudFront backend.
+"""Content-addressed asset fetching + hash verification.
 
-The runtime resolver is stdlib-only, with no Amazon Web Services (AWS) deps. The only thing in this
-package is fetching a ``{name, sha256}`` asset to a verified local cache. Publishing, meaning the sha,
-the upload target and the glb, is a prep step done out of band by
-``scripts/assets/prepare_asset_upload.py``; uploads are manual.
+Assets are immutable blobs keyed by sha256 in the URL. The resolver fetches them on demand to a local
+cache and verifies the hash; offline and idempotent after the first run.
 """
 
-from .resolver import default_cache, fetch, resolve, sha256_file, stack_layers, stage_hash
+from __future__ import annotations
 
-__all__ = ["default_cache", "fetch", "resolve", "sha256_file", "stack_layers", "stage_hash"]
+from .resolver import (
+    StageLayer,
+    default_cache,
+    fetch,
+    local_usd_dependencies,
+    resolve,
+    sha256_file,
+    stack_layers,
+    stage_hash,
+)
+
+__all__ = [
+    "StageLayer",
+    "default_cache",
+    "fetch",
+    "local_usd_dependencies",
+    "resolve",
+    "sha256_file",
+    "stack_layers",
+    "stage_hash",
+]

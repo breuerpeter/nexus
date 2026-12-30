@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import numbers
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,13 +24,13 @@ import warp as wp
 from nexus_uav._src.build import assembly
 from nexus_uav._src.build.launch import resolve_scenario
 from nexus_uav._src.config import Catalog, LaunchConfig
-from nexus_uav._src.core import Clock, TickEngine
-from nexus_uav._src.core.components import ComponentSpec, resolve_components
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core import BuildContext, Clock, TickEngine
+from nexus_uav._src.core.components import ComponentSpec, is_peer, resolve_components
+from nexus_uav._src.core.interfaces import TICK_ROLES, Component, Stage, component_role
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
-from nexus_uav._src.usd.reader import StageData, read_stage, roles
+from nexus_uav._src.usd.reader import StageData, read_stage
 from nexus_uav._src.vehicle.commands.esc import check_esc_throttle_mode
 from nexus_uav._src.vehicle.forces.propellers import check_propeller_coeffs
 from nexus_uav._src.vehicle.propulsion import RotorPropulsion
@@ -92,6 +92,7 @@ class RolloutResult:
 class _TraceController(Component):
     """Host controller replaying ``(N, T, C)`` actuator commands and optional ``(N, T, K)`` bus voltages."""
 
+    role = "controller"
     name = "trace"
 
     def __init__(self, commands: np.ndarray, bus_voltage: np.ndarray | None = None) -> None:
@@ -315,12 +316,14 @@ def rollout_open_loop(
     catalog: str | Catalog | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     layer: str | os.PathLike[str] | None = None,
+    layers: Sequence[str | os.PathLike[str]] | None = None,
     device: str = "auto",
     solver: str = "mujoco",
     contacts: bool = False,
     use_mujoco_cpu: bool = False,
     bus_voltage: float | np.ndarray | None = None,
     initial_soc: float | Mapping[str, float] | None = None,
+    components: Sequence[Component] | None = None,
 ) -> RolloutResult:
     """Roll ``N >= 1`` initial vehicle states forward under recorded actuator commands with no controller.
 
@@ -338,7 +341,8 @@ def rollout_open_loop(
         scene: Scene name from ``catalog`` or local scene USD path, defaulting to ``"empty"``.
         catalog: Optional :class:`~nexus_uav.Catalog` or catalog YAML path.
         cache_dir: Optional asset cache directory.
-        layer: Optional local USD override layer path.
+        layer: Optional override layer: a named layer from the catalog or a local USD path.
+        layers: Optional ordered list of override layers or mountable payloads, strongest first.
         device: Warp device selector: ``"auto"``, ``"cpu"``, or ``"cuda"``.
         solver: Newton solver name; ``rollout_open_loop`` accepts only ``"mujoco"`` because it integrates
             articulated rotor joint velocities directly.
@@ -355,6 +359,10 @@ def rollout_open_loop(
             declaring ``NexusBatteryAPI``: a single float applied to every pack, or a mapping keyed by
             battery prim path or case-insensitive leaf name. Defaults to each pack's authored
             ``nexus:initialCharge``. Mutually exclusive with ``bus_voltage``.
+        components: Optional sequence of Python :class:`~nexus_uav.Component` instances (such as a
+            custom aerodynamic force model in the ``"force"`` role) bound via :meth:`Component.bind`
+            and attached to the rollout tick engine. Rollouts reject controller components because
+            ``rollout_open_loop`` replays open-loop command traces.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
@@ -372,6 +380,32 @@ def rollout_open_loop(
         raise ValueError(f"substeps must be an integer >= 1, got {substeps!r}")
     if solver != "mujoco":
         raise ValueError(f"rollout_open_loop supports only solver='mujoco', got {solver!r}")
+    extra_components: list[tuple[Component, str, str]] = []
+    if components is not None:
+        if isinstance(components, (str, bytes)) or not isinstance(components, Sequence):
+            raise TypeError(
+                f"rollout_open_loop(components=): expected a sequence of Component instances, got {type(components).__name__}"
+            )
+        seen_extra: set[tuple[str, str]] = set()
+        for comp in components:
+            if isinstance(comp, type) or is_peer(type(comp)) or not isinstance(comp, Component):
+                raise TypeError(
+                    f"rollout_open_loop(components=): expected a Component instance, got {type(comp).__name__}"
+                )
+            role = component_role(comp)
+            if role == "controller":
+                raise ValueError(
+                    "rollout_open_loop is open-loop and rejects controller components; use Sim(...) for closed-loop runs"
+                )
+            if role not in TICK_ROLES:
+                raise ValueError(f"rollout_open_loop(components=): unsupported role {role!r} on {type(comp).__name__}")
+            key_name = (comp.name or type(comp).__name__).lower()
+            if (role, key_name) in seen_extra:
+                raise ValueError(
+                    f"rollout_open_loop(components=): duplicate component for role {role!r} and name {key_name!r}"
+                )
+            seen_extra.add((role, key_name))
+            extra_components.append((comp, role, key_name))
     pos, quat, lin, ang, omega = _validate_state(initial)
     num_envs = pos.shape[0]
     cmd = _normalize_commands(commands, num_envs)
@@ -383,7 +417,22 @@ def rollout_open_loop(
     launch.set_scene(os.fspath(scene))
     if catalog is not None and not isinstance(catalog, Catalog):
         launch.catalog = os.fspath(catalog)
-    launch.layer = None if layer is None else os.fspath(layer)
+    if layers is not None and isinstance(layers, (str, bytes, os.PathLike)):
+        raise TypeError(
+            "rollout_open_loop(layers=): expected a sequence of layer names or paths, not a single string or path; "
+            "use layer= for one layer"
+        )
+    if layer is not None and layers:
+        raise ValueError("rollout_open_loop: pass `layer` or `layers`, not both")
+    if layer is not None:
+        launch.layer = (
+            os.path.abspath(os.path.expanduser(os.fspath(layer))) if isinstance(layer, os.PathLike) else layer
+        )
+    elif layers is not None:
+        launch.layers = [
+            os.path.abspath(os.path.expanduser(os.fspath(item))) if isinstance(item, os.PathLike) else item
+            for item in layers
+        ]
     launch.runtime.device = device
     launch.runtime.dt = float(dt)
     launch.runtime.solver = solver
@@ -392,11 +441,13 @@ def rollout_open_loop(
     cfg["physics"]["contacts"] = bool(contacts)
     cfg["physics"]["spawn"] = {"pos": [0.0, 0.0, 1.0]}
     target_device = "cpu" if resolved.tested_config.runtime.device == "cpu" else "cuda:0"
-    stage_data = read_stage(vehicle_usd.stage_source())
+    stage_data = read_stage(vehicle_usd.stage_source(), cache_dir=resolved_cache)
+    vehicle_usd.stage = stage_data.stage
+    vehicle_usd.stage_data = stage_data
     unsupported = [
-        f"{prim} ({schema})"
-        for prim, schema, _ in stage_data.declarations
-        if schema not in _SUPPORTED_SCHEMAS and any(r in ("command", "actuator", "force") for r in roles(schema))
+        f"{spec.prim} ({spec.schema})"
+        for spec in resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
+        if spec.schema not in _SUPPORTED_SCHEMAS
     ]
     if unsupported:
         raise ValueError(
@@ -454,6 +505,49 @@ def rollout_open_loop(
             has_bus_override=bus_v is not None,
             soc_overrides=soc_overrides,
         )
+        extra_sensors: list[Component] = []
+        extra_estimators: list[Component] = []
+        extra_guidances: list[Component] = []
+        if extra_components:
+            rollout_ctx = BuildContext(
+                stage=stage_data.stage,
+                model=physics.model,
+                physics=physics,
+                num_envs=num_envs,
+                dt=float(dt),
+                vehicle_file=resolved.vehicle_usd_path,
+                scene_file=resolved.scene_usd_path,
+                scene_start=resolved.tested_config.scene_start,
+                device=target_device,
+                vehicle_metadata=resolved.tested_config.vehicle_metadata,
+                rotors=tuple(declared),
+            )
+            buckets: dict[str, list[Component]] = {
+                "sensor": extra_sensors,
+                "estimator": extra_estimators,
+                "guidance": extra_guidances,
+                "command": cmd_els,
+                "actuator": act_els,
+                "force": force_els,
+            }
+            for comp, role, key_name in extra_components:
+                comp.bind(
+                    rollout_ctx.for_prim(
+                        getattr(comp, "prim_path", None) or getattr(comp, "path", None),
+                        instance_name=comp.name or key_name,
+                    )
+                )
+                bucket = buckets[role]
+                replaced = False
+                if comp.name is not None:
+                    want = comp.name.lower()
+                    for idx, existing in enumerate(bucket):
+                        if (getattr(existing, "name", None) or "").lower() == want:
+                            bucket[idx] = comp
+                            replaced = True
+                            break
+                if not replaced:
+                    bucket.append(comp)
 
         controller = _TraceController(cmd, bus_v)
         recorder = Recorder(staging=min(steps + 1, 1024))
@@ -463,6 +557,9 @@ def rollout_open_loop(
             commands=cmd_els,
             actuators=act_els,
             forces=force_els,
+            sensors=extra_sensors,
+            estimators=extra_estimators,
+            guidances=extra_guidances,
             controllers=[controller],
             connections=links,
             recorder=recorder,

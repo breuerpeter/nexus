@@ -1,5 +1,5 @@
 ---
-description: "Fly your own vehicles and scenes: what the shipped catalog holds, how a run finds a catalog, contributing an asset, and keeping a catalog and a host of your own."
+description: "Fly your own Pure Plant vehicles and scenes: what the shipped catalog holds, how a run finds a catalog, contributing an asset, and keeping a catalog and a host of your own."
 ---
 
 # Bringing your own assets
@@ -9,13 +9,25 @@ the Astro Max variants, and the [scenes](../reference/assets/scenes.md) the proj
 point, not the boundary. A project of your own flies your vehicles in your scenes by keeping a
 catalog beside it, with no fork of this one and no patch on top of it.
 
+## Pure-plant vehicle files
+
+Every vehicle Universal Scene Description (USD) file describes only the physical machine. It holds rigid
+bodies, joints, collision and visual geometry, physical sensors, batteries, electronic speed controllers,
+motors, torque motors, propellers, aerodynamic drag, and hardware gimbal controllers. No autopilot, controller `Scope`, peer `Scope`, or networking configuration lives in USD.
+
+Flight controllers, estimators, guidance components, and external peers compose orthogonally at run time.
+Runs attach them through catalog `presets:`, command-line flags such as `--preset`, `--peer`, and
+`--no-peer`, or Python arguments such as `Sim(..., preset=..., components=[...], peers=[...])`. That
+keeps one physical `.usdz` reusable across PX4 Software In The Loop (SITL), reinforcement learning
+rollouts, and custom Python controllers without editing or layering the vehicle file.
+
 ## How a run finds its catalog
 
 A run loads its catalogs in order, each over the ones before it:
 
 1. the catalog bundled in the package
-2. the catalog of each installed package that adds one, see
-   [A package that adds a catalog](#a-package-that-adds-a-catalog)
+2. the catalog of each installed plugin, see
+   [A plugin that adds a catalog](#a-plugin-that-adds-a-catalog)
 3. a project catalog of your own, the first hit of:
     1. the path a run names: `nexus run --vehicle <name> --scene <name> --catalog <path>`, or
        `Sim("<name>", scene="<name>", catalog=<path>)` in a script
@@ -25,42 +37,45 @@ A run loads its catalogs in order, each over the ones before it:
 Each catalog extends the ones before it, so it lists only what it adds, and a run can still fly every
 bundled vehicle and scene. A name that two catalogs define takes the later one's entry, and the load logs a
 warning with the name and both hashes. That's how you pin a bundled asset to another version on
-purpose, and how a stale copy of an entry shows up. Two installed packages that define one name fail
+purpose, and how a stale copy of an entry shows up. Two installed plugins that define one name fail
 the load, since no order between them means anything. A catalog
 holds no defaults: every run names its vehicle and its scene, `nexus run --vehicle my_quad --scene empty` or
 `Sim("my_quad", scene="empty")`, and a catalog that still carries a `defaults` block fails to load.
 Every run names the catalogs it loaded in its first log line. Its tested-config receipt lists them, in load order, under
-`catalogs`: each one's kind, `bundled`, `package` or `project`, its owner, such as the package's distribution name, and its file. A recording then says whose entries produced it.
+`catalogs`: each one's kind, `bundled`, `plugin` or `project`, its owner, such as the plugin name, and its file. A recording then says whose entries produced it.
 
-Run `uv run nexus list` to print the vehicles, with each composed entry's base and layers, and the
-scenes from the merged catalog without starting a simulation or fetching assets. Pass
-`--catalog <path>` to inspect a specific project catalog file.
+Run `uv run nexus list` to print the vehicles, layers, scenes, and presets from the merged catalog
+with their sources without starting a simulation or fetching assets. Pass `--catalog <path>` to
+inspect a specific project catalog file.
 
-## A package that adds a catalog
+## A plugin that adds a catalog
 
-A package installed beside the framework adds its catalog on install, the way it adds its
-[components](your-own-component.md#the-registration). One entry in the `nexus.catalog` group of its
-`pyproject.toml` names the package, and the framework reads `nexus.catalog.yaml` from that package's
-folder:
+A package installed beside the framework registers everything through one `nexus.plugins` entry point
+returning a `NexusPlugin` manifest in its `pyproject.toml`:
 
 ```toml
-[project.entry-points."nexus.catalog"]
-my_drones = "my_drones"
+[project.entry-points."nexus.plugins"]
+my_drones = "my_drones.plugin:PLUGIN"
 ```
 
-```text
-my_drones/
-├── __init__.py
-├── nexus.catalog.yaml     # the vehicles and scenes the package adds
-└── nexus.px4_sitl.ref     # optional: the PX4 tree its vehicles fly
+```python
+from pathlib import Path
+
+from nexus_uav import NexusPlugin
+
+PLUGIN = NexusPlugin(
+    name="my_drones",
+    catalog=Path(__file__).with_name("nexus.catalog.yaml"),
+    pins={"px4_sitl": "owner/PX4-Autopilot@<commit>"},
+    components={"MySensorAPI": "my_drones.sensor:MySensor"},
+)
 ```
 
-Once installed, a script names a vehicle of the package from any directory, with no catalog path. An
-entry point whose package holds no `nexus.catalog.yaml` fails the load. The package ships the catalog
-file in its wheel as package data. A pin file beside it, such as `nexus.px4_sitl.ref`, pins a peer as a
-project's does, and a project's own pin file overrides it, see [PX4 as a peer](running.md#px4-as-a-peer).
-Two installed packages that pin one peer fail the run unless a project's file or the peer's variable
-picks the pin.
+Once installed, a script names a vehicle, layer, scene, or preset of the plugin from any directory
+with no catalog path. A plugin whose `catalog` points at a missing file fails the load. Two installed
+plugins defining the same vehicle, layer, scene, preset, pin, component, peer, or sink fail loudly.
+Project entries in `nexus.catalog.yaml` override bundled and plugin entries with uniform precedence:
+`bundled < installed plugin < project catalog < command-line flags or Sim`.
 
 ## What a catalog looks like
 
@@ -71,6 +86,7 @@ assets:
 vehicles:
   my_quad:
     usd: { name: my_quad, sha256: 3f1c…d92 }             # completed against the base
+    px4_airframe: quad_x                                 # optional PX4 SITL airframe metadata
   borrowed:
     usd: { url: "https://cdn.example/x-3f1c…d92.usdz", sha256: 3f1c…d92 }   # hosted elsewhere
   in_progress:
@@ -79,43 +95,73 @@ vehicles:
     base: my_quad                                        # another entry, by its key
     layers:
       - { name: lidar_payload, sha256: 7c0e…1a3 }        # strongest first, each completed against the base
+
+layers:
+  calibration:
+    path: layers/calibration.usda                        # local overlay, hashed at load time
+  thermal_pod:
+    path: layers/thermal_pod.usda
+    mount: PayloadMount                                  # OpenUSD AddReference onto any vehicle mount prim
+
+presets:
+  sitl_bench:
+    description: PX4 flight stack on CPU
+    controllers: [px4]
+    peers:
+      px4_sitl: {}
+    layers: [calibration]
+    runtime: { device: cpu, rtf: 0.0 }
 ```
+
+Vehicle definitions, presets, repeatable `--layer` flags, and `Sim(layers=...)` can all reference named
+entries under `layers:`. Entries without `mount` stack as OpenUSD sublayer overlays, while entries with
+`mount` attach reusable physical payloads onto named vehicle mount prims via OpenUSD `AddReference` links
+across distinct airframes. Named entries under `presets:` bundle controllers, peers, layers, and runtime
+flags orthogonally to physical vehicles, selected with `--preset <name>` or `Sim(preset=...)`.
+
+Vehicle entries can also store optional non-USD metadata outside `.usdz` archives using `px4_airframe`
+and `metadata:`, inherited down `base:` chains with child entries overriding base entries. Explicit preset
+keyword arguments and Python peer arguments always win. Catalog metadata fills unset or empty peer
+keywords automatically through each peer class's optional `vehicle_metadata_kwargs` map, such as mapping
+`px4_airframe` to `airframe` on PX4 SITL.
 
 A vehicle entry is flat or composed. A flat entry carries `usd`, the vehicle's file. A composed entry
 names its `base`, another vehicle entry by its key, and its `layers`, the first listed strongest. Each
-layer is a small Universal Scene Description (USD) file, hosted as any other asset is, that the run
-stacks over the base. A layer adds a
-prim under the vehicle's body, such as a payload camera with its API schema or a companion's scope,
-or overrides a declared value. So a change to one layer touches no other file. A base can itself be a
+layer is a small USD file, hosted as any other asset is, that the run stacks over the base. A layer adds a
+physical prim under the vehicle's body, such as a payload camera or lidar with its physical schema, or
+overrides a physical parameter. So a change to one layer touches no other file. A base can itself be a
 composed entry: an entry that names `astro_max_fpv` as its base gets its camera layer with it, and stacks its
 own layers over both. The base can sit in another catalog, so a project's entry stacks its payload over
 a bundled vehicle. The run's receipt records the file at the bottom of the chain and each layer, and a
 launch's `--layer` composes over them all. The bundled `astro_max_fpv` is `astro_max_base` plus one
 camera layer.
 
-A vehicle entry names no controller: the vehicle's USD file declares
-it. PX4 flies a vehicle whose controller's scope applies `NexusPx4API_1`. The scope of its PX4 Software
-In The Loop peer applies `NexusPx4SitlAPI` and names the airframe in `nexus:airframe`, the make target
-without PX4's `none_` prefix. Each scope is a `Scope` prim under the vehicle's root prim, named
-`Controller` and `Px4Sitl` by convention. Each rotor
-declares its propeller with `NexusPropellerAPI`, its ESC with `NexusEscAPI` and its motor with
-`NexusMotorAPI` on its rigid body: the ESC's `nexus:channel` is the entry of the controls it reads,
-its `nexus:idleDuty`, `nexus:maxDuty` and `nexus:busVoltage` the duty map and the bus it switches, and
-the motor's `nexus:kv`, `nexus:resistance` and `nexus:currentLimit` the sheet's constants. No
-`NewtonActuator` prim drives a rotor's joint. Each rotor carries its own values, so two propeller
-sizes can fly on one vehicle. A joint that a controller of its own moves, such as a gimbal joint,
-declares a torque motor with `NexusTorqueMotorAPI` on the joint's prim. Its `nexus:torqueConstant` is
-the torque per ampere, its `nexus:currentLimit` the current at a command of 1, and its `nexus:channel`
-the entry of the controls it reads. A camera gimbal declares its controller with
-`NexusGimbalControllerAPI` on a `Scope` of its own under the root prim. Its `nexus:inputs:camera`
-targets the camera's rigid body, and its `nexus:inputs:joints` the three joints in order from the
-vehicle to the camera. Each joint's torque motor then reads the controls entry of its joint's place in
-that order, which is 0, 1, or 2. It names the controller's `Scope` in its `nexus:inputs:controls`, as each
-rotor's ESC names the flight controller's. Define the gimbal controller's `Scope` after the flight
-controller's. The gimbal controller is a MAVLink gimbal device, which PX4's gimbal manager commands. It
-listens on port 13280 of the User Datagram Protocol (UDP) plus the run's instance, and a vehicle carries
-one. The
-[schema reference](../reference/schemas.md) lists the attributes.
+## Authoring physical plant schemas
+
+Author only physical hardware schemas in the vehicle's USD:
+
+- **Propulsion:** each rotor declares its propeller with `NexusPropellerAPI`, its ESC with `NexusEscAPI`,
+  and its motor with `NexusMotorAPI` on its rigid body. The ESC's `nexus:channel` selects the entry of
+  `controls` it reads, its `nexus:idleDuty`, `nexus:maxDuty`, and `nexus:busVoltage` define the duty map
+  and bus voltage, and the motor's `nexus:kv`, `nexus:resistance`, and `nexus:currentLimit` define the
+  motor constants. No `NewtonActuator` prim drives a rotor's joint. Leave `nexus:inputs:controls` unset on
+  rotor ESCs. The builder automatically binds open rotor ESCs to whichever flight controller the run
+  attaches.
+- **Sensors:** mount each physical sensor, such as `NexusImuAPI`, `NexusMagAPI`, `NexusBaroAPI`,
+  `NexusGpsAPI`, `NexusCameraAPI`, `NexusThermalCameraAPI`, or `NexusLidarAPI`, on a geometry prim under
+  the body it rides, which Newton loads as a site. Hardware identity attributes such as `nexus:prodLine`
+  and `nexus:prodSn` on `NexusLidarAPI` stay on the physical sensor prim so peers such as `OusterUdpPeer`
+  read them directly when bound to that lidar.
+- **Torque motors and gimbals:** a joint driven by an onboard hardware controller, such as a camera gimbal
+  joint, declares `NexusTorqueMotorAPI` on the joint prim with `nexus:torqueConstant`,
+  `nexus:currentLimit`, and `nexus:channel`. A camera gimbal declares its onboard hardware controller with
+  `NexusGimbalControllerAPI` on a `Scope` under the vehicle root, targeting the camera rigid body in
+  `nexus:inputs:camera` and the three joints in order in `nexus:inputs:joints`. Each gimbal joint's torque
+  motor targets that gimbal `Scope` in `nexus:inputs:controls`, while rotor ESCs stay open so they bind
+  automatically to the run's flight controller. The gimbal controller listens on
+  User Datagram Protocol (UDP) port `13280 + instance`, and a vehicle carries one.
+
+The [schema reference](../reference/schemas.md) lists all 15 physical schemas and their attributes.
 
 An entry's `usd`, and each of a composed entry's layers, either carries a full `url` or a compact
 `{name, sha256}` that its own catalog's `assets.base` completes into
@@ -124,31 +170,44 @@ policy the `goto_policy` example flies sits beside them at `<base>/assets/polici
 The sha256 is the version pin: the resolver verifies it on fetch, and because it sits in the key the object
 never changes and caches forever.
 
-The scheme of the URL decides how a run reads it. `https://` is an anonymous GET with no
-credentials. `file://` reads from disk. `s3://` goes through boto3, so the ordinary credential
-chain applies: the environment, a profile named by `AWS_PROFILE`, an instance profile or
-`aws sso login`. That's how a catalog keeps blobs nobody else can read. boto3 comes with the `s3`
-extra, so a package whose catalog lists `s3://` assets depends on `nexus-uav[s3]`, and a plain
-`nexus-uav` install carries no Amazon Web Services (AWS) package.
+The scheme of the URL decides how a run reads it. `https://` is an anonymous GET with no credentials.
+`file://` reads from disk. Relative `path:` entries resolve against the catalog YAML folder and hash
+at load time, so plain-text `.usda` overlays need no `.usdz` packaging or remote upload.
+`github://owner/repo/releases/<tag>/<filename>` fetches authenticated private GitHub Release assets
+through `NEXUS_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `gh auth token`, or `git credential fill`
+with zero Amazon Web Services (AWS) setup. `s3://` goes through boto3 and the AWS credential chain,
+installed with `nexus-uav[s3]`.
 
-A package whose bucket hands out credentials another way, such as a token exchange, supplies them
-itself. The module its `nexus.catalog` entry point names defines `s3_credentials`, a function with no
-arguments that returns the keyword arguments of a boto3 session:
+A plugin whose private bucket or GitHub host issues credentials through custom logic supplies an
+`auth` callback or scheme mapping on `NexusPlugin`:
 
 ```python
-def s3_credentials() -> dict[str, str]:
-    token = exchange_token()  # the package's own way to get them
+from nexus_uav import NexusPlugin
+
+
+def aws_credentials() -> dict[str, str]:
+    token = exchange_token()  # custom credential exchange
     return {
         "aws_access_key_id": token.key_id,
         "aws_secret_access_key": token.secret,
         "aws_session_token": token.session,
     }
+
+
+PLUGIN = NexusPlugin(
+    name="my_drones",
+    catalog="nexus.catalog.yaml",
+    auth={"s3": aws_credentials},
+)
 ```
 
-The framework calls it at each download of an `s3://` asset that the package's catalog lists. It never
-calls it at import, on a cache hit, or for another catalog's assets. An error it raises fails the fetch,
-and the message names the asset's URL. A package that defines no `s3_credentials` fetches through the
-ordinary credential chain.
+The framework calls the auth callback only on a cache-miss download of an asset from that plugin's
+catalog. It never runs at import, on a cache hit, or for another catalog's assets. For `s3://`, return a
+dict of AWS credential keyword arguments. For `github://`, return a non-empty token string, a mapping
+`{"token": "..."}`, or `None` to fall back to ambient credentials. Any other non-`None` return value fails
+loudly. An error it raises fails the fetch and names the asset URL. A plugin with no `auth` callback uses
+the standard credential
+chain.
 
 ## Hosting your own
 
@@ -156,7 +215,7 @@ Any host that serves bytes over HTTPS works. This project uses a bucket behind a
 Content Delivery Network (CDN), with objects at
 `<prefix>/assets/usd/{vehicles,scenes,layers}/<name>-<sha256>.usdz`. The sha256 sits in the key, so nothing
 ever overwrites anything. `scripts/assets/prepare_asset_upload.py` prepares an asset: it hashes the
-Universal Scene Description (USD) file, prints the key to put it at and the catalog snippet to
+USD file, prints the key to put it at and the catalog snippet to
 paste, and for a vehicle converts a `.glb` preview. `--layer` prepares a layer the same way.
 `--composed <entry>` converts a composed entry's `.glb` once the layers are up and the entry is in
 the catalog. Its key is the entry's name and the hash of its composed stage, which the docs preview

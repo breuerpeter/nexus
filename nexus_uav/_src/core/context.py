@@ -27,7 +27,7 @@ class BuildContext:
 
     The builder creates one run-level :class:`BuildContext` after opening the composed vehicle
     Universal Scene Description (USD) stage and derives a per-prim context via :meth:`for_prim`
-    for every declared component, declared peer, or required peer.
+    for every physical hardware component, explicit peer, or required peer.
 
     Attributes:
         stage: The single opened ``pxr.Usd.Stage`` for the vehicle, or ``None`` outside a USD stage.
@@ -55,6 +55,12 @@ class BuildContext:
         scene_file: Resolved root USD path for the scene, or ``None``.
         scene_start: Scene-frame origin offset ``(x, y, z)``, or ``None``.
         device: Runtime compute device chosen for this run (``"cpu"`` or ``"cuda"``), or ``None``.
+        preset_kwargs: Keyword argument names supplied by a run preset rather than authored USD or caller overrides.
+        physics: The run's :class:`~nexus_uav._src.physics.NewtonPhysics` instance when available, or ``None``.
+        dt: Control tick period in seconds.
+        vehicle_metadata: Read-only non-USD vehicle metadata from the catalog (such as ``px4_airframe``).
+        peers: Names of active peers configured for this run.
+        rotors: Physical rotor definitions read from the vehicle USD stage, in ascending channel order.
     """
 
     stage: Any = None
@@ -76,11 +82,18 @@ class BuildContext:
     scene_file: str | None = None
     scene_start: tuple[float, float, float] | None = None
     device: str | None = None
+    preset_kwargs: frozenset[str] = field(default_factory=frozenset)
+    physics: Any = None
+    dt: float = 0.004
+    vehicle_metadata: Mapping[str, Any] = field(default_factory=dict)
+    peers: tuple[str, ...] = ()
+    rotors: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "num_envs", int(self.num_envs))
         object.__setattr__(self, "run_instance", int(self.run_instance))
         object.__setattr__(self, "seed", int(self.seed))
+        object.__setattr__(self, "dt", float(self.dt))
         object.__setattr__(
             self,
             "inputs",
@@ -89,6 +102,10 @@ class BuildContext:
         object.__setattr__(self, "serial", MappingProxyType({str(k): str(v) for k, v in self.serial.items()}))
         object.__setattr__(self, "pins", MappingProxyType(dict(self.pins)))
         object.__setattr__(self, "files", tuple(str(p) for p in self.files))
+        object.__setattr__(self, "preset_kwargs", frozenset(str(k) for k in self.preset_kwargs))
+        object.__setattr__(self, "vehicle_metadata", MappingProxyType(dict(self.vehicle_metadata)))
+        object.__setattr__(self, "peers", tuple(str(p) for p in self.peers))
+        object.__setattr__(self, "rotors", tuple(self.rotors))
         if self.scene_start is not None:
             object.__setattr__(self, "scene_start", tuple(float(v) for v in self.scene_start))
 
@@ -99,12 +116,13 @@ class BuildContext:
             signal: tuple(_prim_instance_name(target) for target in targets) for signal, targets in self.inputs.items()
         }
 
-    def with_model(self, model: Any, *, num_envs: int | None = None) -> BuildContext:
-        """Return a copy carrying the finalized ``newton.Model`` and optional environment count."""
+    def with_model(self, model: Any, *, num_envs: int | None = None, physics: Any = _UNSET) -> BuildContext:
+        """Return a copy carrying the finalized ``newton.Model`` and optional environment count / physics handle."""
         return replace(
             self,
             model=model,
             num_envs=self.num_envs if num_envs is None else int(num_envs),
+            physics=self.physics if physics is _UNSET else physics,
         )
 
     def for_prim(
@@ -117,6 +135,7 @@ class BuildContext:
         inputs: Mapping[str, Sequence[str]] | None = None,
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
+        preset_kwargs: Sequence[str] | set[str] | frozenset[str] | None = None,
     ) -> BuildContext:
         """Derive a per-prim :class:`BuildContext` for one declared component or peer.
 
@@ -129,6 +148,7 @@ class BuildContext:
             inputs: Authored ``nexus:inputs:*`` target prim paths for this prim.
             serial: Serial link endpoints for this peer.
             pin: Resolved and validated pin for this peer, or ``None``.
+            preset_kwargs: Keyword argument names supplied by a run preset rather than authored USD or caller overrides.
 
         Returns:
             A frozen :class:`BuildContext` scoped to ``prim_path``.
@@ -148,6 +168,7 @@ class BuildContext:
             inputs=frozen_inputs,
             serial=dict(serial or {}),
             pin=pin,
+            preset_kwargs=frozenset(preset_kwargs) if preset_kwargs is not None else frozenset(),
         )
 
 

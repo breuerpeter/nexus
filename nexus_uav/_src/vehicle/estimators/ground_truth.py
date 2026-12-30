@@ -30,6 +30,8 @@ class GroundTruthEstimator(Component):
         num_envs: Leading batch axis size, defaulting to ``1``.
     """
 
+    role = "estimator"
+
     def __init__(self, *, num_envs: int = 1):
         if isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1:
             raise ValueError(f"num_envs must be an integer >= 1, got {num_envs!r}")

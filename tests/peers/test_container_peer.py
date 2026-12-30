@@ -20,6 +20,7 @@ from urllib3.exceptions import ReadTimeoutError
 
 import nexus_uav._src.peers.containers as containers
 from nexus_uav import ContainerPeer, RunError, Sim, ensure_image
+from nexus_uav._src.core.interfaces import Component, Stage
 
 pytest.importorskip("newton")
 pytest.importorskip("pxr")
@@ -134,9 +135,19 @@ def _radio(image_dir: Path | None = None) -> type:
         clock = "stepped"
         made: ClassVar[list] = []
 
-        def __init__(self, *, instance: int, log_dir, **run):
-            super().__init__(instance=instance, log_dir=log_dir)
-            type(self).made.append(self)
+        def __init__(self, *, instance: int = 0, log_dir=None, **run):
+            self._made = False
+            if log_dir is not None:
+                super().__init__(instance=instance, log_dir=log_dir)
+                type(self).made.append(self)
+                self._made = True
+
+        def bind_run(self, ctx):
+            super().__init__(instance=ctx.run_instance, log_dir=ctx.run_dir)
+            if not self._made:
+                type(self).made.append(self)
+                self._made = True
+            return self
 
         def run_options(self) -> dict:
             image = "example.invalid/radio:1" if image_dir is None else ensure_image(image_dir, "radio")
@@ -160,10 +171,16 @@ def _console(path: Path, timeout: float = 5.0) -> str:
 
 
 def _run(tmp_path: Path, radio: type, controller: type = sv.Controller) -> Sim:
-    """A run of the fixture vehicle that declares the stand-in peer on its scope `Companion`, mapped to `radio`."""
-    registry = sv.components(StandInPeerAPI=radio, NexusPx4API_1=controller)
-    vehicle = sv.vehicle(tmp_path, root=sv.companion())
-    return Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry, run_dir=tmp_path / "run")
+    """A run of the Pure Plant fixture vehicle with explicit ``radio`` peer and stand-in controller."""
+    vehicle = sv.vehicle(tmp_path)
+    return Sim(
+        vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[controller()],
+        peers=[radio()],
+        run_dir=tmp_path / "run",
+    )
 
 
 def test_a_projects_container_peer_subclasses_the_public_container_peer_and_starts_through_it_alone(daemon, tmp_path):
@@ -564,7 +581,6 @@ def test_container_peer_fails_after_outage_timeout_and_survives_brief_hiccup(dae
         return orig_errors()
 
     peer.errors = counted_errors
-    from nexus_uav._src.core.interfaces import Component, Stage
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.core.schema import SimTime
 
@@ -741,7 +757,6 @@ def test_container_peer_confirm_alive_is_conclusive_and_catches_delayed_wait(dae
     retries brief daemon errors within its deadline, and fails conclusively as monitoring lost if it can't confirm
     running by the deadline (even when `WATCH_ERROR_TIMEOUT` is much longer).
     """
-    from nexus_uav._src.core.interfaces import Component, Stage
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.core.schema import SimTime
 
@@ -893,7 +908,6 @@ def test_container_peer_final_tick_crash_during_backoff_fails_run_via_confirm_al
     """A container crash during degraded watcher backoff on the final tick still fails the run with `RunError`
     rather than declaring clean completion.
     """
-    from nexus_uav._src.core.interfaces import Component, Stage
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.core.schema import SimTime
 
@@ -1122,7 +1136,6 @@ def test_loop_confirms_peer_once_on_terminal_tick_without_duplicate_post_loop_ch
     """A completed `max_steps=1` run calls `confirm_alive()` once on the terminal tick and doesn't re-check on the
     final `step()` that returns `False`.
     """
-    from nexus_uav._src.core.interfaces import Component, Stage
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.core.schema import SimTime
 
@@ -1470,7 +1483,6 @@ def test_real_docker_container_kill_mid_run_detected_within_two_seconds(tmp_path
     """Against the real Docker daemon, killing a `ContainerPeer`'s container mid-run flips `alive()` to `False`
     within 2 s and fails a `Loop` run with `exited mid-run`.
     """
-    from nexus_uav._src.core.interfaces import Component, Stage
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.core.schema import SimTime
 

@@ -22,10 +22,10 @@ from nexus_uav._src.core import logger
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import LidarScan, PointCloud
 from nexus_uav._src.core.signals import Signal, as_env_ids
-from nexus_uav._src.vehicle.rotors import _match_labels
 
 from . import rate as due_rule
 from ._warp_bvh import DEFAULT_OPTIX_EXTENT, checked_optix_extent, invalidate_model_bvh, sync_model_bvh
+from .declared import relative_mount_transform, resolve_enclosing_body
 
 _BACKENDS = ("warp", "optix")
 _DEFAULT_CHANNELS = 64
@@ -244,6 +244,7 @@ class WarpLidarSensor(Component):
             matching the parent of ``path``.
     """
 
+    role = "sensor"
     KIND = "lidar"
     requires: tuple[str, ...] = ()
     _DEFAULT_BACKEND: ClassVar[Literal["warp", "optix"]] = "warp"
@@ -261,6 +262,8 @@ class WarpLidarSensor(Component):
         stage: Any = None,
         seed: int = 0,
         rate: float = 10.0,
+        prod_line: str = "",
+        prod_sn: str = "",
         channels: int | None = None,
         azimuth_steps: int | None = None,
         fov_v: tuple[float, float] | None = None,
@@ -276,16 +279,19 @@ class WarpLidarSensor(Component):
         if model is None:
             raise ValueError(f"{path}: {type(self).__name__} requires a finalized Newton model")
         self.path = str(path)
+        self.prod_line = str(prod_line or "")
+        self.prod_sn = str(prod_sn or "")
         self._local = None
         self._mount_xform = wp.transform_identity()
         usd_pattern: dict[str, Any] = {}
+        bodies = [str(label) for label in model.body_label]
+        body_path, matched_bodies = resolve_enclosing_body(self.path, bodies)
         if stage is not None:
             prim = stage.GetPrimAtPath(self.path)
             if not prim:
                 raise ValueError(f"{self.path}: prim not found on stage")
-            from pxr import UsdGeom
 
-            self._local = UsdGeom.Xformable(prim).GetLocalTransformation()
+            self._local = relative_mount_transform(stage, self.path, body_path)
             trans = self._local.ExtractTranslation()
             quat = self._local.ExtractRotationQuat()
             imag = quat.GetImaginary()
@@ -363,18 +369,13 @@ class WarpLidarSensor(Component):
             raise ValueError(f"{self.path}: backend must be one of {_BACKENDS}, got {backend!r}")
         self.optix_extent = checked_optix_extent(optix_extent, self.path)
 
-        bodies = [str(label) for label in model.body_label]
-        parent = _parent_path(self.path)
-        if parent in bodies:
-            self.body = bodies.index(parent)
-        else:
-            matched = _match_labels(bodies, parent)
-            if not matched:
-                raise ValueError(
-                    f"{self.path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
-                    "put the sensor prim under the body it rides"
-                )
-            self.body = matched[0]
+        if body_path is None or not matched_bodies:
+            parent = _parent_path(self.path)
+            raise ValueError(
+                f"{self.path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
+                "put the sensor prim under the body it rides"
+            )
+        self.body = matched_bodies[0]
         self.model = model
         self.seed = int(seed)
         self.backend = backend

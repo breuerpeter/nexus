@@ -177,7 +177,10 @@ def assemble(
     data = (
         stage_data
         if stage_data is not None
-        else read_stage(getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd_path)
+        else read_stage(
+            getattr(vehicle_usd, "stage_data", None) or getattr(vehicle_usd, "stage", None) or usd_path,
+            cache_dir=cfg.get("cache_dir") or vehicle_usd.cfg.get("cache_dir"),
+        )
     )
     num_envs = int(getattr(physics, "num_envs", 1))
     model_ctx = (
@@ -385,7 +388,8 @@ def build_physics(vehicle: str, cfg: dict, vehicle_usd):
     if vehicle_usd is None:
         raise ValueError(f"vehicle_usd is required for {vehicle!r} (resolve it with resolve_vehicle_usd)")
     physics = NewtonPhysics(vehicle_usd=vehicle_usd, cfg=cfg)
-    physics.set_base_index(base_body_index(physics.model, vehicle_usd))
+    rotor_source = vehicle_usd.rotors if getattr(vehicle_usd, "rotors", None) is not None else vehicle_usd
+    physics.set_base_index(base_body_index(physics.model, rotor_source))
     return physics
 
 
@@ -450,12 +454,30 @@ def resolve_wiring(
     connections: dict | None = None,
     physics: Any = None,
 ) -> tuple[dict, list[tuple]]:
-    """Resolve peer input ends, same-prim links, and authored ``nexus:inputs:*`` connections."""
+    """Resolve peer input ends, same-prim links, authored ``nexus:inputs:*`` connections, and flight-controller defaults."""
     by_prim = {**assembly.prims, **{prim: [component] for prim, component in (prims or {}).items()}}
     ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
     by_prim.update({prim: [end] for prim, end in ends.items()})
     links = same_prim_links(by_prim, connections)
     links.extend(_resolve_authored_links(by_prim, connections, physics))
+    # Auto-bind unwired command elements reading ``controls`` (such as Pure Plant rotor ESCs with no
+    # authored ``nexus:inputs:controls``) to the run's attached flight controller, excluding controllers
+    # already targeted by explicit actuator links (such as a camera gimbal controller).
+    wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
+    unwired_cmds = [cmd for cmd in assembly.commands if _reads(cmd, "controls") and id(cmd) not in wired_controls]
+    if unwired_cmds and assembly.controllers:
+        targeted_ctrl_ids = {id(writer) for _reader, signal, writer, _ws in links if signal == "controls"}
+        controls_writers = [c for c in assembly.controllers if _output(c, "controls") is not None]
+        flight_ctrls = [c for c in controls_writers if id(c) not in targeted_ctrl_ids]
+        if len(flight_ctrls) == 1:
+            target_ctrl = flight_ctrls[0]
+            for cmd in unwired_cmds:
+                links.append((cmd, "controls", target_ctrl, "controls"))
+        elif len(flight_ctrls) == 0 and targeted_ctrl_ids:
+            raise ValueError(
+                "unwired rotor ESCs have no flight controller (only explicitly targeted controllers such as a gimbal "
+                "are present); pass --preset sitl or Sim(..., components=[...])"
+            )
     return ends, links
 
 
@@ -549,21 +571,28 @@ def build_loop(
             build_ctx=build_ctx, connections=connections, seedtree=seedtree,
         )
     )  # fmt: skip
-    ends, links = (
-        wiring
-        if wiring is not None
-        else resolve_wiring(a, prims=prims_map, peer_inputs=peer_inputs, connections=connections, physics=physics)
-    )
-    wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
     cmd_ids = {id(c) for c in a.commands if _reads(c, "controls")}
-    if (cmd_ids - wired_controls) and (stage_data is not None or vehicle_usd is not None):
+    explicitly_wired_prims = {
+        prim
+        for prim, sigs in (connections or {}).items()
+        if sigs.get("controls") and all(t in prims_map for t in sigs["controls"])
+    }
+    unmatched_cmds = {
+        id(c)
+        for prim, comps in a.prims.items()
+        if prim not in explicitly_wired_prims
+        for c in comps
+        if id(c) in cmd_ids
+    }
+    if unmatched_cmds and (stage_data is not None or vehicle_usd is not None):
         data = (
             stage_data
             if stage_data is not None
             else read_stage(
                 getattr(vehicle_usd, "stage_data", None)
                 or getattr(vehicle_usd, "stage", None)
-                or vehicle_usd.cfg["usd_path"]
+                or vehicle_usd.cfg["usd_path"],
+                cache_dir=vehicle_usd.cfg.get("cache_dir"),
             )
         )
         authored_controllers = sorted(
@@ -579,6 +608,11 @@ def build_loop(
                 f"build_loop does not support rotors driven by multiple controllers ({authored_controllers}); "
                 "fly the vehicle through Sim with its declared controllers"
             )
+    ends, links = (
+        wiring
+        if wiring is not None
+        else resolve_wiring(a, prims=prims_map, peer_inputs=peer_inputs, connections=connections, physics=physics)
+    )
     active_sink = a.sink
     owned_sink = False
     if active_sink is None and rerun:

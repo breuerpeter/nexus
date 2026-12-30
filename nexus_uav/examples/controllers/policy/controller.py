@@ -28,10 +28,12 @@ train↔deploy parity surface. The rate loop needs only the body-frame rate ``ω
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import numpy as np
 import warp as wp
 
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.schema import PoseTwist
 from nexus_uav._src.core.signals import Signal
 from nexus_uav.examples._lib.mixer import Controls
@@ -57,6 +59,8 @@ class TrainedPolicyController(Component):
             runs every ``policy_period`` ticks and holds its action between, and the mixer runs every tick.
     """
 
+    role: ClassVar[Role] = "controller"
+
     def __init__(
         self,
         *,
@@ -66,8 +70,13 @@ class TrainedPolicyController(Component):
         device: str = "cpu",
         mixer=None,
         ctbr_params=None,
-        body_index: int = 0,
+        body_index: int | None = None,
         policy_period: int = 1,
+        policy_dt: float | None = None,
+        thrust_to_weight: float = 1.9,
+        omega_max: float = 6.0,
+        rate_gain: float = 3.0,
+        thrust_sign: float = -1.0,
     ):
         self.policy_path = str(policy_path)
         # The goal the goal-relative observation reads, an owned, mutable buffer: `np.array`, not asarray.
@@ -79,11 +88,17 @@ class TrainedPolicyController(Component):
         self.estimate = Signal("estimate", PoseTwist, shape=(1,))
         self.action_clip = float(action_clip)
         self.device = device
-        self.body_index = int(body_index)
+        self._explicit_body_index = body_index
+        self.body_index = 0 if body_index is None else int(body_index)
         self.policy_period = int(policy_period)
+        self._policy_dt = None if policy_dt is None else float(policy_dt)
+        self._thrust_to_weight = float(thrust_to_weight)
+        self._omega_max = float(omega_max)
+        self._rate_gain = float(rate_gain)
+        self._thrust_sign = float(thrust_sign)
         self._tick = 0  # the ticks since connect: the policy runs on every period-th tick
         # The airframe CTBR mixer, rate loop + B⁻¹ → per-rotor command, built on connect from the supplied
-        # RotorMixer + CtbrParams. None ⇒ emit the raw CTBR action, for a legacy/raw-action consumer.
+        # RotorMixer + CtbrParams (or bound from the vehicle plant in bind()). None ⇒ emit the raw CTBR action.
         self._rotor_mixer = mixer
         self._ctbr_params = ctbr_params
         self._mixer = None
@@ -100,6 +115,40 @@ class TrainedPolicyController(Component):
         width = int(mixer.nr) if mixer is not None else ACTION_DIM
         self.controls = Signal("controls", wp.float32, shape=(1, width))
         self._cmd = np.zeros((1, width), dtype=np.float32)
+
+    def bind(self, ctx) -> None:
+        """Bind the airframe CTBR mixer, inertia parameters, and inference period from the build context."""
+        from nexus_uav._src.core import logger
+        from nexus_uav._src.vehicle.rotors import single_controller_rotors
+        from nexus_uav.examples._lib import CtbrParams, build_rotor_mixer_from_model
+
+        if self._explicit_body_index is None and ctx.physics is not None:
+            self.body_index = int(ctx.physics.base_index)
+        if self._policy_dt is not None and ctx.dt > 0:
+            self.policy_period = max(1, round(self._policy_dt / ctx.dt))
+        if self._rotor_mixer is not None or ctx.model is None or ctx.stage is None:
+            return
+        declared_rotors = single_controller_rotors(ctx.stage, consumer="TrainedPolicyController")
+        robot_mass = float(np.sum(ctx.model.body_mass.numpy()))
+        base_idx = ctx.physics.base_index if ctx.physics is not None else self.body_index
+        base_inertia = np.asarray(ctx.model.body_inertia.numpy()[base_idx]).reshape(3, 3)
+        inertia_diag = (float(base_inertia[0, 0]), float(base_inertia[1, 1]), float(base_inertia[2, 2]))
+        logger.info(
+            f"policy-loop: robot_mass={robot_mass:.4f} kg, inertia_diag={inertia_diag}, goal={tuple(self.goal_w)}"
+        )
+        body_q = ctx.physics.state0.body_q.numpy() if ctx.physics is not None else ctx.model.state().body_q.numpy()
+        self._rotor_mixer = build_rotor_mixer_from_model(ctx.model, declared_rotors, body_q)
+        ctbr_params = CtbrParams()
+        ctbr_params.thrust_to_weight = self._thrust_to_weight
+        ctbr_params.weight = float(robot_mass) * 9.81
+        ctbr_params.thrust_sign = self._thrust_sign
+        ctbr_params.omega_max = self._omega_max
+        ctbr_params.rate_gain = self._rate_gain
+        ctbr_params.inertia = wp.vec3(*inertia_diag)
+        ctbr_params.gyro_ff = 0.0
+        self._ctbr_params = ctbr_params
+        self.controls = Signal("controls", wp.float32, shape=(1, self._rotor_mixer.nr))
+        self._cmd = np.zeros((1, self._rotor_mixer.nr), dtype=np.float32)
 
     # -- lifecycle ---------------------------------------------------------------
     def connect(self, links) -> None:

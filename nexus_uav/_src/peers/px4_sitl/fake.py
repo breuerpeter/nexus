@@ -9,7 +9,8 @@ hands it, it opens its end and answers a ``HEARTBEAT`` with its own, as PX4's MA
 that device does. It proves nothing about PX4 itself, and it answers no other link: a run against it
 has no offboard link, and its port map lists none.
 
-A test sends the PX4 SITL peer to this class with a row of its own registry, `NexusPx4SitlAPI`.
+A test passes ``Px4Fake()`` directly via ``Sim(..., preset="sitl", peers=[Px4Fake()])`` or
+``Sim(..., components=[Px4MavlinkController()], peers=[Px4Fake()])`` with no registry overrides.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import socket
 import threading
 import tty
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core.errors import MissingExtraError
 
@@ -35,6 +36,7 @@ except ImportError as exc:
     raise MissingExtraError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
 
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers import check_peer_attrs
 
 from . import HIL_PORT, bind_serial_slots, checkout, has_declared_battery, parse_params
 from .instance import hil_free, payload_free
@@ -64,6 +66,9 @@ class Px4Fake:
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
     static_ports = True
+    vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe", "px4_params": "params"}
+    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial", "clean"})
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
 
     @staticmethod
     def instance_free(instance: int) -> bool:
@@ -72,7 +77,8 @@ class Px4Fake:
 
     @classmethod
     def from_usd(cls, ctx, attrs):
-        """Construct the fake PX4 peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the fake PX4 peer from its :class:`~nexus_uav.BuildContext` and attributes."""
+        check_peer_attrs(cls, attrs)
         extra: dict[str, object] = {
             "pin": ctx.pin,
             "instance": ctx.run_instance,
@@ -85,21 +91,36 @@ class Px4Fake:
             extra["serial"] = dict(ctx.serial)
         return cls(**attrs, **extra)
 
+    def bind_run(self, ctx: Any) -> Px4Fake:
+        """Bind a Python-constructed :class:`Px4Fake` to the run's instance, serial links, and vehicle metadata."""
+        self.instance = int(ctx.run_instance)
+        self.has_battery = has_declared_battery(ctx.stage)
+        if not self._raw_params and (meta_params := ctx.vehicle_metadata.get("px4_params")):
+            self.params = parse_params(meta_params)
+        if ctx.serial:
+            self.serial_slots = bind_serial_slots(dict(ctx.serial), self._serial_slots_spec)
+            self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
+        return self
+
     def __init__(
         self,
         *,
-        instance: int,
+        instance: int = 0,
         serial: Mapping[str, str] = (),
         serial_slots: Sequence[str] = (),
         params: Sequence[str] = (),
         has_battery: bool = False,
         **run: Any,
     ) -> None:
+        if not isinstance(has_battery, bool):
+            raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
         self.instance = instance
+        self._serial_slots_spec = tuple(serial_slots)
+        self._raw_params = tuple(params)
         self.serial_slots = bind_serial_slots(serial, serial_slots)
         self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.params = parse_params(params)
-        self.has_battery = bool(has_battery)
+        self.has_battery = has_battery
         self.received: collections.Counter[str] = collections.Counter()
         """How many of each MAVLink message the fake received, by type."""
         self.last: dict[str, object] = {}

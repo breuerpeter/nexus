@@ -35,7 +35,18 @@ class RtxLidarSensor(RtxMountedSensor):
     output = "points"
     width = height = 128  # the render product's size; the scan pattern is the prim's own
 
-    def __init__(self, model, path: str, *, seed: int = 0, rate: float = 10.0):
+    def __init__(
+        self,
+        model,
+        path: str,
+        *,
+        seed: int = 0,
+        rate: float = 10.0,
+        prod_line: str = "",
+        prod_sn: str = "",
+    ):
+        self.prod_line = str(prod_line or "")
+        self.prod_sn = str(prod_sn or "")
         super().__init__(model, path, seed=seed, rate=rate, out=Signal("lidar", PointCloud))
 
     def emit(self, arrays: dict, t_shown: float) -> None:

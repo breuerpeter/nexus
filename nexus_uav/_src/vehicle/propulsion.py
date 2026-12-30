@@ -272,6 +272,8 @@ class RotorPropulsion(Component):
 
     name = "propulsion"
 
+    role = "force"
+
     def __init__(
         self,
         model: Any,

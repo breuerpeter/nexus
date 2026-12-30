@@ -13,12 +13,12 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.peers import Peer
+from nexus_uav._src.peers import Peer, pins
 from nexus_uav._src.peers.pins import PeerPin
 
 _ACTIVE_LOGS_LOCK = threading.Lock()
@@ -61,15 +61,37 @@ class ProcessPeer(Peer):
     stop_grace: float = 5.0
     """Seconds :meth:`stop` waits after signaling the child before forcing an immediate stop."""
 
-    def __init__(self, *, instance: int, log_dir: str | os.PathLike) -> None:
+    def __init__(
+        self,
+        *,
+        instance: int = 0,
+        log_dir: str | os.PathLike | None = None,
+        pin: PeerPin | None = None,
+    ) -> None:
         self.instance = instance
-        self.dir = Path(log_dir) / self.name if self.name else Path(log_dir)
-        self.log_path = self.dir / "console.log"
+        self.pin: PeerPin | None = pin
+        self._explicit_log_dir = log_dir is not None
+        self.dir: Path | None = None
+        self.log_path: Path | None = None
+        if log_dir is not None:
+            self._set_log_dir(log_dir)
         self._proc: subprocess.Popen[Any] | None = None
         self._claimed_log: Path | None = None
         self._starting = False
         self._stop_requested = False
         self._stop_lock = threading.Lock()
+
+    def _set_log_dir(self, log_dir: str | os.PathLike) -> None:
+        self.dir = Path(log_dir) / self.name if self.name else Path(log_dir)
+        self.log_path = self.dir / "console.log"
+
+    def bind_run(self, ctx: Any) -> None:
+        """Bind the run's instance index, pin, and log directory when passed directly to ``Sim(peers=[...])``."""
+        self.instance = ctx.run_instance
+        if self.pin is None and getattr(ctx, "pin", None) is not None:
+            self.pin = ctx.pin
+        if not self._explicit_log_dir and ctx.run_dir is not None:
+            self._set_log_dir(ctx.run_dir)
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -89,12 +111,27 @@ class ProcessPeer(Peer):
             extra["serial"] = dict(ctx.serial)
         if ctx.inputs:
             extra["inputs"] = ctx.input_names
-        return cls(**attrs, **extra)
+        peer = cls(**attrs, **extra)
+        if ctx.pin is not None and getattr(peer, "pin", None) is None:
+            peer.pin = ctx.pin
+        return peer
 
     @staticmethod
     def check_pin(pin: PeerPin) -> PeerPin:
         """Check ``pin``; subclasses override this to enforce a peer-specific pin format."""
         return pin
+
+    @classmethod
+    def check_launch_trust(cls, pin: PeerPin | None, attrs: Mapping[str, Any] | None = None) -> None:
+        """Refuse untrusted project-selected host subprocess pins before any peer starts."""
+        del attrs
+        if pin is not None and pin.from_project and not pins.project_pins_trusted():
+            label = cls.name or cls.__name__
+            override = f"{pins.variable(cls.name)} or --peer {cls.name}=..." if cls.name else "--peer"
+            raise RunError(
+                f"refusing to run project-selected {label} peer from {pin.source}: "
+                f"set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly for trusted projects, or override via {override}"
+            )
 
     def command(self) -> Sequence[str]:
         """Return the argument vector passed to :class:`subprocess.Popen`."""
@@ -115,10 +152,14 @@ class ProcessPeer(Peer):
             RuntimeError: The peer is already running.
             TypeError: :meth:`command` returned a string or bytes instead of an argument sequence.
             ValueError: :meth:`command` returned an empty sequence, or timing attributes aren't valid finite numbers.
-            RunError: Another running peer already owns ``log_path``, the process exited before becoming ready,
-                or readiness exceeded :attr:`start_timeout`. The error message names ``log_path``.
+            RunError: A project-selected pin isn't explicitly trusted, another running peer already owns
+                ``log_path``, the process exited before becoming ready, or readiness exceeded :attr:`start_timeout`.
+                The error message names ``log_path`` on startup failures.
         """
+        self.check_launch_trust(getattr(self, "pin", None))
         label = self.name or type(self).__name__
+        if self.dir is None or self.log_path is None:
+            raise ValueError(f"{label} requires log_dir before start() (pass log_dir=... or bind via Sim(peers=[...]))")
         start_timeout = _check_timing("start_timeout", self.start_timeout)
         poll_interval = _check_timing("ready_poll_interval", self.ready_poll_interval, strictly_positive=True)
         _check_timing("stop_grace", self.stop_grace)
@@ -261,6 +302,8 @@ class ProcessPeer(Peer):
 
     def artifacts(self) -> dict[str, str]:
         """Expose the peer's console log path in the run's artifacts."""
+        if self.log_path is None:
+            return {}
         key = f"{self.name}_log" if self.name else "console_log"
         return {key: str(self.log_path)}
 

@@ -20,6 +20,8 @@ IMU = "/Vehicle/body/Imu"
 class StandIn:
     """A stand-in component class."""
 
+    role = "sensor"
+
 
 def _imu(specs: list) -> list:
     """The specs the fixture's Inertial Measurement Unit (IMU) prim declares."""
@@ -70,10 +72,8 @@ def test_the_reader_fails_on_a_nexus_attribute_on_a_prim_with_no_nexus_schema_an
 
 
 def _component_schemas() -> list[str]:
-    """Every component schema the nexus plugin defines: each that states a role, not a peer's."""
-    from nexus_uav._src.usd.reader import roles
-
-    return [name for name in schema_names() if roles(name)]
+    """Every physical vehicle component schema the nexus plugin defines (all schemas except ``NexusSceneAPI``)."""
+    return [name for name in schema_names() if name != "NexusSceneAPI"]
 
 
 def test_each_attribute_the_schema_defines_reaches_the_class_as_the_snake_case_keyword():
@@ -191,74 +191,73 @@ def test_a_connection_the_schema_declares_reads_as_its_signal_and_the_prim_it_na
     )
 
 
-def test_a_connection_on_a_peers_scope_reads_every_prim_it_targets_in_authored_order(tmp_path):
-    """A connection on a peer's scope reads every prim it targets, in the authored order, since a peer's input
-    takes each writer the vehicle plugs into it.
-
-    Given a scope applying the stand-in peer schema, which declares the relationship `nexus:inputs:camera`,
-    authored to target the prims `/Vehicle/body/Cam` and `/Vehicle/body/Cam2`, when the reader reads the file,
-    then the scope's connections map `camera` to both prims in that order.
-    """
+def test_a_connection_with_multiple_targets_reads_every_prim_in_authored_order(tmp_path):
+    """A connection reads every prim it targets, in the authored order."""
     from nexus_uav._src.usd.reader import read_connections
 
     vehicle = tmp_path / "vehicle.usda"
     stage = Usd.Stage.CreateNew(str(vehicle))
-    prim = UsdGeom.Scope.Define(stage, "/Vehicle/Companion").GetPrim()
-    prim.ApplyAPI("StandInPeerAPI")
-    prim.GetRelationship("nexus:inputs:camera").SetTargets(
-        [Sdf.Path("/Vehicle/body/Cam"), Sdf.Path("/Vehicle/body/Cam2")]
+    prim = UsdGeom.Scope.Define(stage, "/Vehicle/Battery").GetPrim()
+    prim.ApplyAPI("NexusBatteryAPI")
+    prim.GetRelationship("nexus:inputs:bus_current").SetTargets(
+        [Sdf.Path("/Vehicle/rotor_1"), Sdf.Path("/Vehicle/rotor_2")]
     )
     stage.GetRootLayer().Save()
 
-    assert read_connections(vehicle) == {"/Vehicle/Companion": {"camera": ["/Vehicle/body/Cam", "/Vehicle/body/Cam2"]}}
+    assert read_connections(vehicle) == {"/Vehicle/Battery": {"bus_current": ["/Vehicle/rotor_1", "/Vehicle/rotor_2"]}}
 
 
-def test_a_serial_line_the_schema_declares_reads_as_its_name_and_the_prim_it_targets(tmp_path):
-    """A serial line the schema declares reads as its name and the prim it targets, not as a keyword argument.
-
-    Given a scope applying the stand-in peer schema, which declares the relationship `nexus:serial:autopilot`,
-    authored to target the prim `/Vehicle/Px4Sitl`, when the reader reads the file, then the scope's serial lines
-    map `autopilot` to that prim, its connections are none, and its keyword arguments name no line.
-    """
-    from nexus_uav._src.usd.reader import read_connections, read_declarations, read_serial_lines
+def test_unknown_nexus_relationship_is_rejected_by_reader(tmp_path):
+    """An undeclared ``nexus:`` relationship on a prim fails reading."""
+    from nexus_uav._src.usd.reader import read_declarations
 
     vehicle = tmp_path / "vehicle.usda"
     stage = Usd.Stage.CreateNew(str(vehicle))
-    prim = UsdGeom.Scope.Define(stage, "/Vehicle/Companion").GetPrim()
-    prim.ApplyAPI("StandInPeerAPI")
-    prim.GetRelationship("nexus:serial:autopilot").SetTargets([Sdf.Path("/Vehicle/Px4Sitl")])
+    prim = UsdGeom.Scope.Define(stage, "/Vehicle/Battery").GetPrim()
+    prim.ApplyAPI("NexusBatteryAPI")
+    prim.CreateRelationship("nexus:serial:radio").SetTargets([Sdf.Path("/Vehicle/body")])
     stage.GetRootLayer().Save()
-    (kwargs,) = [kw for path, _, kw in read_declarations(vehicle) if path == "/Vehicle/Companion"]
-
-    assert (read_serial_lines(vehicle), read_connections(vehicle), sorted(kwargs)) == (
-        {"/Vehicle/Companion": {"autopilot": "/Vehicle/Px4Sitl"}},
-        {},
-        ["greeting"],
-    )
-
-
-def test_open_serial_schema_accepts_custom_serial_relationship_and_still_rejects_bad_properties(tmp_path):
-    """``NexusSerialBridgeAPI`` accepts custom ``nexus:serial:<name>`` relationships while rejecting unknown attributes."""
-    from nexus_uav._src.usd.reader import read_declarations, read_serial_lines
-
-    vehicle = tmp_path / "radio.usda"
-    stage = Usd.Stage.CreateNew(str(vehicle))
-    prim = UsdGeom.Scope.Define(stage, "/Vehicle/Radio").GetPrim()
-    prim.ApplyAPI("NexusSerialBridgeAPI")
-    prim.CreateRelationship("nexus:serial:radio").SetTargets([Sdf.Path("/Vehicle/Px4Sitl")])
-    stage.GetRootLayer().Save()
-    assert read_serial_lines(vehicle) == {"/Vehicle/Radio": {"radio": "/Vehicle/Px4Sitl"}}
-
-    prim.CreateAttribute("nexus:serial:badAttr", Sdf.ValueTypeNames.String, custom=True).Set("x")
-    stage.GetRootLayer().Save()
-    with pytest.raises(ValueError, match="nexus:serial:badAttr"):
+    with pytest.raises(ValueError, match="nexus:serial:radio"):
         read_declarations(vehicle)
 
-    comp_path = tmp_path / "comp.usda"
-    comp_stage = Usd.Stage.CreateNew(str(comp_path))
-    comp = UsdGeom.Scope.Define(comp_stage, "/Vehicle/Companion").GetPrim()
-    comp.ApplyAPI("NexusCompanionAPI")
-    comp.CreateRelationship("nexus:serial:radio").SetTargets([Sdf.Path("/Vehicle/Px4Sitl")])
-    comp_stage.GetRootLayer().Save()
-    with pytest.raises(ValueError, match="nexus:serial:radio"):
-        read_declarations(comp_path)
+
+def test_resolve_enclosing_body_prefers_prefixed_clone_ancestor_over_root_replaced_child():
+    """Prefixed clone matches on a higher ancestor beat root-replaced suffix matches on a lower ancestor."""
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+
+    bodies = ["/World/env_0/Other/body/Pod", "/World/env_0/quad/body"]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", bodies) == ("/quad/body", [1])
+
+    multi_env = [
+        "/World/env_0/Other/body/Pod",
+        "/World/env_1/Other/body/Pod",
+        "/World/env_0/quad/body",
+        "/World/env_1/quad/body",
+    ]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", multi_env, world_count=2) == ("/quad/body", [2, 3])
+
+    cloned_root = ["/World/env_0/Other/body/Pod", "/World/env_0/quad_1/body"]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", cloned_root) == ("/quad/body", [1])
+
+    # Root-replaced fallback still works when no exact, prefixed, or clone match exists anywhere in the hierarchy.
+    root_replaced_only = ["/World/env_0/Other/body"]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", root_replaced_only) == ("/quad/body", [0])
+
+
+def test_resolve_enclosing_body_ignores_unrelated_descendant_matching_root_prefix():
+    """Unrelated descendants beneath another parent never masquerade as single-segment root clones."""
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+
+    # Non-numeric suffix beneath a sibling robot can't steal /quad/body from the root-replaced /Robot/body match.
+    bodies_word = ["/World/env_0/Robot/body", "/World/env_0/Robot/quad_motor"]
+    assert resolve_enclosing_body("/quad/body/Pod/Camera", bodies_word) == ("/quad/body", [0])
+
+    # Numeric suffix beneath an unrelated non-env parent also can't steal /quad/body from /Robot/body.
+    bodies_num = ["/World/env_0/Robot/body", "/World/env_0/Robot/quad_1"]
+    assert resolve_enclosing_body("/quad/body/Pod/Camera", bodies_num) == ("/quad/body", [0])
+
+    # Genuine single-segment numeric clones at root or direct env_N level still match single-body vehicles.
+    assert resolve_enclosing_body("/quad/Imu", ["/quad_0", "/quad_1"]) == ("/quad", [0, 1])
+    assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/quad_1", "/World/env_1/quad_1"]) == ("/quad", [0, 1])
+    # Non-env parent with numeric single-segment child never matches /quad.
+    assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/Robot/quad_1"]) == (None, [])

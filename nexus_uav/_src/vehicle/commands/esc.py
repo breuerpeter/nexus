@@ -265,6 +265,8 @@ class Esc(Component):
             the message names the prim and the attribute.
     """
 
+    role = "command"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the ESC from its :class:`~nexus_uav.BuildContext` and schema attributes."""

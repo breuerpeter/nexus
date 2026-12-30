@@ -6,7 +6,6 @@ the same core components as the PX4 assembly: ``NewtonPhysics`` and the rotor ch
 device-native observation sensor, the passthrough estimator, whose estimate the guidance reads, and the
 core ``Loop``. The rotors' motors and propellers come from the vehicle's Universal Scene Description (USD)
 file.
-``Sim._from_loop`` hosts the built loop.
 
 This is also the **determinism authority**: a deterministic controller over the
 bit-exact Newton CPU physics gives the bit-reproducible CI gate that real PX4, with its

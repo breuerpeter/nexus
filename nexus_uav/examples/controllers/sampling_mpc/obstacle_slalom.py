@@ -9,9 +9,8 @@ port of NVIDIA's ``example_diffsim_drone``, and the counterpart to ``waypoint_tr
     the landscape is non-convex, go left *or* right around the pillar, so a single analytic solve
     gets trapped in it.
 
-**The shape.** A zero-arg, self-contained script: it assembles its own loop, the
-example-owned :mod:`assembly` that wraps controller + actuator + physics around the core components,
-and hosts it via ``Sim._from_loop``, holding its guidance. The vehicle is the catalog
+**The shape.** A zero-arg, self-contained script: it constructs :class:`SamplingMPCController`
+and :class:`MissionGuidance` and flies them directly through ``nx.Sim(..., components=[...])``. The vehicle is the catalog
 ``astro-max`` and the obstacle pillars ride in the catalog ``slalom`` scene, a
 Universal Scene Description (USD) file of cost-only capsules. The guidance sequences the waypoints:
 ``set_mission`` → advance on arrival → the next goal on the tick; the controller logs its MPC horizon to
@@ -31,11 +30,10 @@ import itertools
 import numpy as np
 
 import nexus_uav as nx
-from nexus_uav._src.build.launch import resolve_scenario
-from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.guidance import MissionGuidance
+from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
 from nexus_uav.examples._lib import dump_run
-from nexus_uav.examples.controllers.sampling_mpc.assembly import build_sampling_mpc_loop
+from nexus_uav.examples.controllers.sampling_mpc.controller import SamplingMPCController
 
 # Everything this demo is, in one place: zero args by design, the configuration IS the example.
 VEHICLE = "astro_max_base"
@@ -49,19 +47,19 @@ PILLAR_RADIUS = 0.4  # must match the slalom scene's authored pillars, see scrip
 
 
 def main() -> None:
-    launch = LaunchConfig().set_vehicle(VEHICLE).set_scene(SCENE)
-    launch.runtime.device = "cuda"  # prefer CUDA; resolve_device falls back to CPU when there is none
-    vehicle_usd, _resolved, cfg = resolve_scenario(launch)
-    orch = build_sampling_mpc_loop(
-        cfg,
-        vehicle_usd=vehicle_usd,
-        max_steps=MAX_STEPS,
-        rerun=True,  # the .rrd is the demo's artifact
-    )
+    controller = SamplingMPCController(goal_w=SPAWN)
     # reached_m=0.5 matches the demo's leg spacing: the guidance advances to the next waypoint this close;
     # final_hold_s lets the stochastic MPC settle on the final waypoint before the guidance ends the run.
     guidance = MissionGuidance(reached_m=0.5, final_hold_s=4.0)
-    with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+    with nx.Sim(
+        VEHICLE,
+        scene=SCENE,
+        device="cuda",
+        spawn={"pos": SPAWN, "attitude": "native"},
+        components=[GroundTruthEstimator(), guidance, controller],
+        max_steps=MAX_STEPS,
+        log=True,
+    ) as sim:
         guidance.set_mission(WAYPOINTS)  # the guidance sequences these; the planner avoids the pillars
         sim.run()
 

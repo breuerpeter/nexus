@@ -23,6 +23,7 @@ from rerun.chunk import ChunkStore, RrdReader
 
 import nexus_uav as nx
 from nexus_uav._src.logging import RerunRecordingSink
+from tests.conftest import sim_from_loop
 from tests.recording import _flight
 from tests.usd import sensor_vehicle as sv
 
@@ -89,7 +90,9 @@ def _snapshot_rrd(rrd: str) -> tuple[dict[str, list], dict[str, list]]:
 def test_script_exceptions_land_in_recording_at_last_tick_time(tmp_path, exc_type, exc_factory, expected):
     """An exception leaving ``with Sim(...)`` logs at error level at the last tick's sim time."""
     vehicle, expected_time, rrd = sv.vehicle(tmp_path), 0.0, ""
-    sim = nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=sv.components(), log=True, run_dir=tmp_path / "run")
+    sim = nx.Sim(
+        vehicle, scene=sv.SCENE, device="cpu", components=[sv.Controller()], log=True, run_dir=tmp_path / "run"
+    )
     with pytest.raises(exc_type), sim:
         sim.start()
         for _ in range(4):
@@ -145,7 +148,7 @@ def test_post_completion_stop_and_chdir_preserve_all_chunks_properties_and_layou
     t_end = 0.0
     before_recs: dict[str, list] = {}
     before_bps: dict[str, list] = {}
-    with pytest.raises(AssertionError), nx.Sim._from_loop(orch1) as sim:
+    with pytest.raises(AssertionError), sim_from_loop(orch1) as sim:
         sim.run()
         t_end = sim.time
         before_recs, before_bps = _snapshot_rrd(rrd1)
@@ -159,7 +162,7 @@ def test_post_completion_stop_and_chdir_preserve_all_chunks_properties_and_layou
     assert _outcome_logs(rrd1) == [(pytest.approx(t_end, abs=1e-6), "ERROR", "Failed: never climbed")]
 
     orch2, rrd2 = _flight.build(tmp_path / "wait_end", max_steps=5)
-    with pytest.raises(TimeoutError), nx.Sim._from_loop(orch2) as sim:
+    with pytest.raises(TimeoutError), sim_from_loop(orch2) as sim:
         sim.wait_until(lambda: False, sim_timeout=60.0)
     assert _outcome_logs(rrd2) == [
         (
@@ -177,7 +180,7 @@ def test_post_completion_stop_and_chdir_preserve_all_chunks_properties_and_layou
     orch3, _ = _flight.build(dir_a, max_steps=10)
     orch3.sink.close()
     orch3.sink = RerunRecordingSink(model=None, serve=False, record_to_rrd="bare.rrd")
-    with pytest.raises(AssertionError), nx.Sim._from_loop(orch3) as sim:
+    with pytest.raises(AssertionError), sim_from_loop(orch3) as sim:
         assert sim.step()
         assert sim.step()
         t_stop = sim.time
@@ -194,7 +197,7 @@ def test_worker_thread_stepping_stamps_main_thread_exception_at_last_tick_time(t
     """Stepping on a worker thread and failing on the main thread stamps the outcome at the worker's last tick."""
     orch, rrd = _flight.build(tmp_path, max_steps=20)
     expected_time = 0.0
-    with pytest.raises(AssertionError), nx.Sim._from_loop(orch) as sim:
+    with pytest.raises(AssertionError), sim_from_loop(orch) as sim:
 
         def _step_worker() -> None:
             for _ in range(4):
@@ -214,14 +217,17 @@ def test_reused_exception_logs_once_per_recorded_run_and_standalone_loop_release
     shared = nx.RunError("reused peer failure")
     vehicle = sv.vehicle(tmp_path)
     with caplog.at_level(logging.ERROR, logger="nexus"):
-        with pytest.raises(nx.RunError), nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=sv.components()) as sim:
+        with (
+            pytest.raises(nx.RunError),
+            nx.Sim(vehicle, scene=sv.SCENE, device="cpu", components=[sv.Controller()]) as sim,
+        ):
             sim.start()
             raise shared
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
     for name in ("run1", "run2"):
         orch, rrd = _flight.build(tmp_path / name, max_steps=10)
-        with pytest.raises(nx.RunError), nx.Sim._from_loop(orch) as sim:
+        with pytest.raises(nx.RunError), sim_from_loop(orch) as sim:
             assert sim.step()
             raise shared
         assert _outcome_logs(rrd) == [(pytest.approx(_flight.DT, abs=1e-6), "ERROR", "No verdict: reused peer failure")]
@@ -269,7 +275,7 @@ def test_loop_exception_lands_once_before_teardown_closes_recording(tmp_path, ex
 
     # Propagated out of both Loop._run() and Sim.__exit__: call 1 is run_start() at t=0, call 4 is tick 3.
     orch, rrd = _flight.build(tmp_path / "prop", controller=_flight.Controller(act=fail_on_fourth), max_steps=10)
-    with pytest.raises(exc_type), nx.Sim._from_loop(orch) as sim:
+    with pytest.raises(exc_type), sim_from_loop(orch) as sim:
         while sim.step():
             pass
     logs = _outcome_logs(rrd)
@@ -279,7 +285,7 @@ def test_loop_exception_lands_once_before_teardown_closes_recording(tmp_path, ex
     # Caught inside the with block: the closed recording still holds the outcome.
     ticks = 0
     orch2, rrd2 = _flight.build(tmp_path / "caught", controller=_flight.Controller(act=fail_on_fourth), max_steps=10)
-    with nx.Sim._from_loop(orch2) as sim, pytest.raises(exc_type):
+    with sim_from_loop(orch2) as sim, pytest.raises(exc_type):
         while sim.step():
             pass
     assert [(lv, tx) for _, lv, tx in _outcome_logs(rrd2)] == [("ERROR", expected)]
@@ -321,6 +327,7 @@ _SUITE = """\
 import contextlib, json, threading
 from pathlib import Path
 import pytest, warp as wp, nexus_uav as nx
+from tests.conftest import sim_from_loop
 from tests.recording import _flight
 from tests.usd import sensor_vehicle as sv
 REC = Path({records!r})
@@ -330,7 +337,7 @@ def _save(name, rrd, t):
 def _stepped(tmp_path, name, *, controller=None, max_steps=20, steps=3):
     with wp.ScopedDevice("cpu"):
         orch, rrd = _flight.build(tmp_path, controller=controller, max_steps=max_steps)
-        with nx.Sim._from_loop(orch) as sim:
+        with sim_from_loop(orch) as sim:
             for _ in range(steps): assert sim.step()
             _save(name, rrd, sim.time)
             yield sim
@@ -385,7 +392,7 @@ def test_mark_xfail_loop(loop_fail_sim):
 def test_mod_pass(mod_sim): assert mod_sim.time > 0
 def test_mod_unrelated_fail(): assert False, "unrelated module failure"
 def test_mod_unrelated_custom_sink_no_leak(tmp_path):
-    with wp.ScopedDevice("cpu"), nx.Sim(sv.vehicle(tmp_path), scene=sv.SCENE, device="cpu", registry=sv.components(), sink=_MemorySink()) as s:
+    with wp.ScopedDevice("cpu"), nx.Sim(sv.vehicle(tmp_path), scene=sv.SCENE, device="cpu", components=[sv.Controller()], sink=_MemorySink()) as s:
         s.start(); assert False, "custom sink failure"
 @pytest.mark.use_mod
 def test_maybe_sim_uses_mod(maybe_sim): assert maybe_sim.time > 0
@@ -398,6 +405,7 @@ _BG_XFAIL_SUITE = """\
 import json, threading
 from pathlib import Path
 import pytest, warp as wp, nexus_uav as nx
+from tests.conftest import sim_from_loop
 from tests.recording import _flight
 REC = Path({records!r})
 GATE = threading.Event()
@@ -410,7 +418,7 @@ def bg_sim(tmp_path_factory):
         if ticks == 2: raise nx.RunError("bg worker lost peer")
     with wp.ScopedDevice("cpu"):
         orch, rrd = _flight.build(tmp_path_factory.mktemp("bg"), controller=_flight.Controller(act=boom), max_steps=10)
-        with nx.Sim._from_loop(orch) as sim:
+        with sim_from_loop(orch) as sim:
             REC.write_text(json.dumps({{"rrd": rrd}}))
             def _worker():
                 GATE.wait(timeout=10.0)

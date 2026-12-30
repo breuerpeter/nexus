@@ -85,12 +85,12 @@ def test_every_sensor_schema_shares_one_rate_attribute():
     assert rates == {("float", "Units: hertz")}
 
 
-def test_the_conformance_fixture_applies_every_component_and_peer_schema_the_plugin_defines():
-    """The conformance fixture applies every component and peer schema the plugin defines.
+def test_the_conformance_fixture_applies_every_vehicle_physical_schema_the_plugin_defines():
+    """The Pure Plant conformance fixture applies every vehicle physical schema the plugin defines.
 
     Given the plugin and the fixture, when a test lists the schemas each defines and applies, leaving out
-    the built-ins a component schema includes, the role schemas and Newton's site schema, then the two sets
-    are equal.
+    Newton's site schema and ``NexusSceneAPI`` (which belongs on scenes, not vehicles), then the two sets
+    are equal and contain exactly the 14 vehicle physical schemas.
     """
     from pxr import Usd
 
@@ -98,26 +98,32 @@ def test_the_conformance_fixture_applies_every_component_and_peer_schema_the_plu
     from nexus_uav._src.usd import schema_names
 
     stage = Usd.Stage.Open(str(FIXTURE))
-    roles = {
-        f"Nexus{name}RoleAPI"
-        for name in ("Sensor", "Estimator", "Guidance", "Controller", "Command", "Actuator", "Force")
-    }
-    built_ins = roles | {"NewtonSiteAPI"}
-    applied = {name for prim in stage.Traverse() for name in prim.GetAppliedSchemas()} - built_ins
+    applied = {name for prim in stage.Traverse() for name in prim.GetAppliedSchemas()} - {"NewtonSiteAPI"}
     sensors = {f"Nexus{name}API" for name in ("Imu", "Mag", "Baro", "Gps", "Camera", "ThermalCamera", "Lidar")}
     # The scene schema sits on a scene's PhysicsScene, never on a vehicle such as the fixture.
-    components = set(schema_names()) - roles - {"NexusSceneAPI"}
+    all_schemas = set(schema_names())
+    assert len(all_schemas) == 15
+    vehicle_schemas = all_schemas - {"NexusSceneAPI"}
     rotor = {"NexusPropellerAPI", "NexusEscAPI", "NexusMotorAPI", "NexusBatteryAPI"}
-    controllers = {"NexusPx4API_1", "NexusGimbalControllerAPI"}
-    peers = {
-        "NexusPx4SitlAPI",
-        "NexusXrceAgentAPI",
-        "NexusCompanionAPI",
-        "NexusSerialBridgeAPI",
-        "NexusAppContainerAPI",
-        "NexusOusterUdpAPI",
-    }
-    assert applied == components == sensors | rotor | controllers | peers | {"NexusTorqueMotorAPI", "NexusDragAPI"}
+    assert (
+        applied
+        == vehicle_schemas
+        == sensors | rotor | {"NexusGimbalControllerAPI", "NexusTorqueMotorAPI", "NexusDragAPI"}
+    )
+
+
+def test_lidar_schema_defines_hardware_identity_attributes():
+    """``NexusLidarAPI`` defines optional hardware identity attributes ``nexus:prodLine`` and ``nexus:prodSn``."""
+    from pxr import Usd
+
+    import nexus_uav  # noqa: F401  # registers the plugin
+
+    definition = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("NexusLidarAPI")
+    for attr_name in ("nexus:prodLine", "nexus:prodSn"):
+        prop = definition.GetAttributeDefinition(attr_name)
+        assert prop is not None, f"missing {attr_name}"
+        assert str(prop.GetTypeName()) == "string"
+        assert definition.GetAttributeFallbackValue(attr_name) == ""
 
 
 def test_the_script_beside_the_fixture_reproduces_it(tmp_path):

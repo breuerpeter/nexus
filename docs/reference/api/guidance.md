@@ -22,7 +22,7 @@ role an accessor of its own. The classes are **internal**: an example imports th
 ```python
 guidance = MissionGuidance(reached_m=0.3, final_hold_s=2.0)
 guidance.set_mission([(3.0, 0.0, 2.0), (3.0, 3.0, 2.5)])
-with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+with nx.Sim("quad", scene="empty", components=[estimator, guidance, controller]) as sim:
     sim.run()
 ```
 

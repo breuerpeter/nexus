@@ -61,16 +61,36 @@ class _RadarSensor(sv.StandInSensor):
 
 
 def _built(
-    path: str, registry: Registry, during=lambda loop: None, rtf: float | None = None, dt: float | None = None
+    path: str,
+    registry: Registry,
+    during=lambda loop: None,
+    rtf: float | None = None,
+    dt: float | None = None,
+    *,
+    preset: str | None = None,
+    peers: dict | None = None,
+    peer_instances=(),
+    extra_components=None,
 ) -> dict:
-    """Build the vehicle at `path` in the fixture scene with `registry`, call `during` on the built run, and close
-    it. Returns what `during` returned, the run's receipt and its port map, or the error the build raised. `rtf`
-    is the run's real-time factor and `dt` its tick, the default ones when `None`.
+    """Build the Pure Plant vehicle at `path` in the fixture scene with `registry`, call `during` on the built run,
+    and close it. Returns what `during` returned, the run's receipt and its port map, or the error the build raised.
     """
     runtime = {"device": "cpu", **({} if rtf is None else {"rtf": rtf}), **({} if dt is None else {"dt": dt})}
-    launch = LaunchConfig.from_dict({"vehicle": path, "scene": sv.SCENE, "runtime": runtime})
+    spec: dict = {"vehicle": path, "scene": sv.SCENE, "runtime": runtime}
+    if preset is not None:
+        spec["preset"] = preset
+    if peers:
+        spec["peers"] = dict(peers)
+    launch = LaunchConfig.from_dict(spec)
+    comps = [sv.Controller()] if (extra_components is None and preset is None) else list(extra_components or ())
     try:
-        loop = L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
+        loop = L.build_from_launch(
+            launch,
+            preroll_timeout=10.0,
+            components=registry,
+            extra_components=comps,
+            peer_instances=peer_instances,
+        )
     except Exception as exc:
         return {"during": None, "receipt": {}, "ports": {}, "error": exc}
     try:
@@ -101,128 +121,114 @@ def _steps(ticks: int):
     return step
 
 
-def test_a_peer_a_project_declares_starts_with_its_schemas_and_the_runs_values_and_stops_at_the_runs_end(
-    daemon, tmp_path
-):
-    """A peer a project declares on the vehicle starts with its schema's values and the run's values, and stops
-    at the run's end.
+def test_a_peer_a_project_passes_starts_with_the_runs_values_and_stops_at_the_runs_end(daemon, tmp_path):
+    """An explicit peer starts with its config and the run's values, and stops at the run's end."""
+    peer_cls = sv.radio()
+    path = sv.vehicle(tmp_path)
+    registry = sv.components()
 
-    Given the fixture vehicle that declares the PX4 SITL peer and, on its scope `Companion`, the stand-in peer
-    schema with the greeting `hello`, and a `Registry` that maps both to stand-ins, when the run builds and
-    closes, then the build gave the stand-in peer `hello`, its instance and the run's folder, the peer started
-    before the first tick, and it stopped at close.
-    """
-    peer = sv.radio()
-    path = sv.vehicle(tmp_path, root=sv.companion("hello"), px4=True)
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=peer)
+    outcome = _built(
+        path,
+        registry,
+        peer_instances=[Px4Fake(), peer_cls(greeting="hello")],
+        during=lambda loop: list(peer_cls.events),
+    )
 
-    outcome = _built(path, registry, during=lambda loop: list(peer.events))
-
-    run = peer.built[0] if peer.built else {}
+    run = peer_cls.built[0] if peer_cls.built else {}
     seen = (
         run.get("greeting"),
         isinstance(run.get("instance"), int),
         Path(run.get("log_dir") or tmp_path / "none").is_dir(),
         outcome["during"],
-        peer.events,
+        peer_cls.events,
     )
     assert seen == ("hello", True, True, ["start"], ["start", "stop"]), outcome["error"]
 
 
 def test_a_test_sends_each_shipped_peer_to_its_fake_through_the_registry_alone(daemon, tmp_path):
-    """A test sends each shipped peer to its fake through the registry alone.
+    """A test sends each shipped peer to its fake through the registry alone under ``preset="sitl"``."""
+    path = sv.vehicle(tmp_path, pins.CAMERA)
+    registry = Registry({"px4_sitl": Px4Fake, "ovrtx": RenderStageFake})
 
-    Given the fixture vehicle with a camera that declares the PX4 SITL peer, and a `Registry` that maps the PX4
-    SITL peer's schema to `Px4Fake` and `ovrtx` to `RenderStageFake`, when the run steps 5 ticks, then it flies all 5
-    against both fakes and the stand-in docker daemon ran no container.
-    """
-    path = sv.vehicle(tmp_path, pins.CAMERA, px4=True)
-    registry = Registry({"NexusPx4SitlAPI": Px4Fake, "ovrtx": RenderStageFake})
-
-    outcome = _built(path, registry, during=_steps(5))
+    outcome = _built(path, registry, preset="sitl", during=_steps(5))
 
     assert (outcome["during"], daemon.runs) == (5, []), outcome["error"]
 
 
 def test_the_receipt_records_the_class_each_declaration_resolved_to(daemon, tmp_path):
-    """The receipt records the class each declaration resolved to.
-
-    Given a run whose `Registry` maps the PX4 SITL peer's schema to `Px4Fake` and the PX4 schema to the stand-in
-    controller, when the run builds, then the receipt names `Px4Fake` for the PX4 SITL peer's prim and the
-    stand-in controller for the controller's; and given a run with no row for the PX4 SITL peer, on the stand-in
-    daemon with the shipped pin's tree on this machine, it names `Px4Sitl`.
-    """
+    """The receipt records the class each preset/launch declaration resolved to."""
     ref = pins._shipped("px4_sitl").read_text().splitlines()[0].strip()
     tree = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / ref.split("@", 1)[1]
     tree.mkdir(parents=True)
     (tree / "Makefile").write_text("px4_sitl:\n\ttrue\n")
-    path = sv.vehicle(tmp_path, px4=True)
+    path = sv.vehicle(tmp_path)
 
-    faked = _built(path, sv.components(NexusPx4SitlAPI=Px4Fake))
-    real = _built(path, sv.components())
+    faked = _built(path, sv.components(px4=sv.Controller, px4_sitl=Px4Fake), preset="sitl")
+    # Pass an airframe via catalog metadata so real Px4Sitl constructs cleanly on the stand-in daemon.
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {str(path)!r} }}\n    px4_airframe: astro_max\n"
+        f"scenes:\n  s:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+    from nexus_uav._src.config import load_catalog
+
+    loop_real = L.build_from_launch(
+        LaunchConfig.from_dict({"vehicle": "v", "scene": "s", "preset": "sitl", "runtime": {"device": "cpu"}}),
+        catalog=load_catalog(proj / "nexus.catalog.yaml"),
+        preroll_timeout=10.0,
+        components=sv.components(px4=sv.Controller),
+    )
+    real_receipt = loop_real.settings
+    loop_real.close()
 
     seen = (
-        _resolved(faked["receipt"], "NexusPx4SitlAPI"),
-        _resolved(faked["receipt"], "NexusPx4API_1"),
-        _resolved(real["receipt"], "NexusPx4SitlAPI"),
+        _resolved(faked["receipt"], "px4_sitl"),
+        _resolved(faked["receipt"], "px4"),
+        _resolved(real_receipt, "px4_sitl"),
     )
     expected = (
-        ("/vehicle/Px4Sitl", "Px4Fake"),
+        ("/vehicle/PresetPeer_px4_sitl", "Px4Fake"),
         ("/vehicle/Controller", "Controller"),
-        ("/vehicle/Px4Sitl", "Px4Sitl"),
+        ("/vehicle/PresetPeer_px4_sitl", "Px4Sitl"),
     )
-    assert seen == expected, (faked["error"], real["error"])
+    assert seen == expected, faked["error"]
 
 
 def test_a_link_a_projects_peer_states_as_leaving_the_run_is_in_the_runs_port_map(daemon, tmp_path):
-    """A link a project's peer states as leaving the run is in the run's port map.
+    """A link a project's peer states as leaving the run is in the run's port map."""
+    peer_cls = sv.radio()
+    path = sv.vehicle(tmp_path)
 
-    Given the fixture vehicle that declares the stand-in peer, which states one link that leaves the run,
-    `radio`, on UDP port 50000 plus its instance, when the run builds, then the run's port map names `radio`
-    with that port.
-    """
-    peer = sv.radio()
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+    outcome = _built(path, sv.components(), peer_instances=[Px4Fake(), peer_cls()])
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=peer))
-
-    instance = peer.built[0]["instance"] if peer.built else None
+    instance = peer_cls.built[0]["instance"] if peer_cls.built else None
     expected = {"protocol": "udp", "port": 50000 + instance} if instance is not None else "a radio peer that ran"
     assert outcome["ports"].get("radio") == expected, outcome["error"]
 
 
 def test_a_class_that_requires_a_peer_the_registry_maps_nothing_to_fails_before_any_peer_starts(daemon, tmp_path):
-    """A class that requires a peer the registry maps nothing to fails the build before any peer starts.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and a stand-in sensor whose class requires a peer
-    named `radar`, and a `Registry` that maps nothing to `radar`, when the run builds, then it raises naming the class
-    and `radar`, and no peer started.
-    """
+    """A class that requires a peer the registry maps nothing to fails the build before any peer starts."""
     fake = _counting()
-    path = sv.vehicle(tmp_path, sv.prim("Radar", "StandInSensorAPI"), px4=True)
+    path = sv.vehicle(tmp_path, sv.prim("Radar", "StandInSensorAPI"))
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInSensorAPI=_RadarSensor))
+    outcome = _built(path, sv.components(StandInSensorAPI=_RadarSensor), peer_instances=[fake()])
 
     message = str(outcome["error"] or "")
     seen = ("_RadarSensor" in message, "radar" in message, fake.starts, daemon.started())
     assert seen == (True, True, [], []), outcome["error"]
 
 
-def test_a_peer_schema_no_class_claims_fails_before_any_peer_starts(daemon, tmp_path):
-    """A peer schema no class claims fails the build before any peer starts.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and, on its scope `Companion`, the stand-in peer
-    schema, and a `Registry` that maps nothing to that schema, when the run builds, then it raises naming the
-    prim and the schema and saying no class claims it, and no peer started.
-    """
+def test_an_unknown_launch_peer_name_fails_before_any_peer_starts(daemon, tmp_path):
+    """A ``--peer`` name no class claims fails the build before any peer starts."""
     fake = _counting()
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake))
+    outcome = _built(path, sv.components(px4_sitl=fake), peers={"px4_sitl": True, "no_such_peer": True})
 
     message = str(outcome["error"] or "")
-    named = [s in message for s in ("/vehicle/Companion", "StandInPeerAPI", "no class claims")]
-    assert (named, fake.starts, daemon.started()) == ([True] * 3, [], []), outcome["error"]
+    named = [s in message for s in ("no_such_peer", "unknown peer")]
+    assert (named, fake.starts, daemon.started()) == ([True, True], [], []), outcome["error"]
 
 
 # --- how a peer keeps time ------------------------------------------------------------------------------------
@@ -305,16 +311,12 @@ def _pace_warnings(caplog) -> list[str]:
 
 
 def test_a_peer_class_whose_clock_is_none_of_the_three_fails_the_build_before_any_peer_starts(daemon, tmp_path):
-    """A peer class whose clock is none of the three fails the build before any peer starts.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and a stand-in peer, `radio`, whose class states the
-    clock `wall`, when the run builds, then it raises `RunError` naming `radio` and `wall`, and no peer's `start` ran.
-    """
+    """A peer class whose clock is none of the three fails the build before any peer starts."""
     fake, typo = _counting(), _free()
     typo.clock = "wall"
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInPeerAPI=typo), rtf=1.0)
+    outcome = _built(path, sv.components(), peer_instances=[fake(), typo()], rtf=1.0)
 
     message = str(outcome["error"] or "")
     seen = (type(outcome["error"]).__name__, "radio" in message, "wall" in message, fake.starts, typo.events)
@@ -324,17 +326,11 @@ def test_a_peer_class_whose_clock_is_none_of_the_three_fails_the_build_before_an
 def test_a_run_that_declares_a_free_running_peer_fails_at_the_default_real_time_factor_before_any_peer_starts(
     daemon, tmp_path
 ):
-    """A run that declares a free-running peer fails at the default real-time factor, before any peer starts,
-    naming the peer and the factor.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and a free-running stand-in peer, `radio`, when the
-    run builds with no real-time factor set, then it raises `RunError` naming `radio` and `0`, and no peer's
-    `start` ran.
-    """
+    """A run with a free-running peer fails at the default real-time factor, before any peer starts."""
     fake, free = _counting(), _free()
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInPeerAPI=free))
+    outcome = _built(path, sv.components(), peer_instances=[fake(), free()])
 
     message = str(outcome["error"] or "")
     seen = (type(outcome["error"]).__name__, "radio" in message, "0" in message, fake.starts, free.events)
@@ -343,16 +339,11 @@ def test_a_run_that_declares_a_free_running_peer_fails_at_the_default_real_time_
 
 @pytest.mark.parametrize("rtf", [0.5, 2.0])
 def test_a_run_that_declares_a_free_running_peer_fails_at_any_factor_but_1(daemon, tmp_path, rtf):
-    """A run that declares a free-running peer fails at any factor but 1, slower or faster.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and a free-running stand-in peer, `radio`, when the
-    run builds at a real-time factor of 0.5 and at 2, then each raises `RunError` naming `radio` and its factor,
-    and no peer's `start` ran.
-    """
+    """A run with a free-running peer fails at any factor but 1, slower or faster."""
     fake, free = _counting(), _free()
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=fake, StandInPeerAPI=free), rtf=rtf)
+    outcome = _built(path, sv.components(), peer_instances=[fake(), free()], rtf=rtf)
 
     message = str(outcome["error"] or "")
     seen = (type(outcome["error"]).__name__, "radio" in message, f"{rtf:g}" in message, fake.starts, free.events)
@@ -360,15 +351,11 @@ def test_a_run_that_declares_a_free_running_peer_fails_at_any_factor_but_1(daemo
 
 
 def test_a_run_that_declares_a_free_running_peer_starts_it_and_flies_at_a_real_time_factor_of_1(daemon, tmp_path):
-    """A run that declares a free-running peer starts it and flies at a real-time factor of 1.
-
-    Given the fixture vehicle that declares the PX4 SITL peer and a free-running stand-in peer, `radio`, when the
-    run builds at a real-time factor of 1 and steps 5 ticks, then `radio` started and the run flew all 5.
-    """
+    """A run with a free-running peer starts it and flies at a real-time factor of 1."""
     free = _free()
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path)
 
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=free), during=_steps(5), rtf=1.0)
+    outcome = _built(path, sv.components(), peer_instances=[Px4Fake(), free()], during=_steps(5), rtf=1.0)
 
     assert (free.events[:1], outcome["during"]) == (["start"], 5), outcome["error"]
 
@@ -376,20 +363,16 @@ def test_a_run_that_declares_a_free_running_peer_starts_it_and_flies_at_a_real_t
 def test_a_run_at_a_factor_of_1_with_a_free_running_peer_warns_once_when_its_live_factor_falls_below_0_95(
     daemon, tmp_path, caplog, wall_clock
 ):
-    """A run at a factor of 1 with a free-running peer warns once when its live real-time factor falls below 0.95.
-
-    Given the fixture vehicle that declares the PX4 SITL peer, a free-running stand-in peer, `radio`, and a stand-in
-    sensor whose host stage holds each tick for 50 ms of a wall clock the test drives, past its 20 ms budget, when
-    the run steps at a real-time factor of 1 past two live readings, then the log holds one warning naming `radio`
-    and a measured factor below 0.95.
-    """
+    """A run at a factor of 1 with a free-running peer warns once when its live real-time factor falls below 0.95."""
     free = _free()
-    path = sv.vehicle(tmp_path, sv.prim("Slow", "StandInSensorAPI"), root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path, sv.prim("Slow", "StandInSensorAPI"))
     slow = _holding(wall_clock, 0.05)
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=free, StandInSensorAPI=slow)
+    registry = sv.components(StandInSensorAPI=slow)
 
     with caplog.at_level(logging.WARNING, logger="nexus"):
-        outcome = _built(path, registry, during=_steps_for(wall_clock, 2.5), rtf=1.0, dt=PACED_DT)
+        outcome = _built(
+            path, registry, peer_instances=[Px4Fake(), free()], during=_steps_for(wall_clock, 2.5), rtf=1.0, dt=PACED_DT
+        )
 
     warnings = _pace_warnings(caplog)
     factors = [float(m.group()) for w in warnings for m in [re.search(r"\d+\.\d+", w)] if m]
@@ -400,56 +383,46 @@ def test_a_run_at_a_factor_of_1_with_a_free_running_peer_warns_once_when_its_liv
 def test_a_run_at_a_factor_of_1_with_a_free_running_peer_that_keeps_pace_logs_no_warning(
     daemon, tmp_path, caplog, wall_clock
 ):
-    """A run at a factor of 1 with a free-running peer that keeps pace logs no falling-behind warning.
-
-    Given the fixture vehicle that declares the PX4 SITL peer, a free-running stand-in peer, `radio`, and a stand-in
-    sensor whose host stage holds each tick for 5 ms of a wall clock the test drives, inside its 20 ms budget, when
-    the run steps at a real-time factor of 1 past two live readings, then the log holds no warning about its
-    real-time factor, on a loaded box too.
-    """
+    """A run at a factor of 1 with a free-running peer that keeps pace logs no falling-behind warning."""
     free = _free()
-    path = sv.vehicle(tmp_path, sv.prim("Quick", "StandInSensorAPI"), root=sv.companion(), px4=True)
+    path = sv.vehicle(tmp_path, sv.prim("Quick", "StandInSensorAPI"))
     quick = _holding(wall_clock, 0.005)
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=free, StandInSensorAPI=quick)
+    registry = sv.components(StandInSensorAPI=quick)
 
     with caplog.at_level(logging.WARNING, logger="nexus"):
-        outcome = _built(path, registry, during=_steps_for(wall_clock, 2.5), rtf=1.0, dt=PACED_DT)
+        outcome = _built(
+            path, registry, peer_instances=[Px4Fake(), free()], during=_steps_for(wall_clock, 2.5), rtf=1.0, dt=PACED_DT
+        )
 
     assert (_pace_warnings(caplog), outcome["error"]) == ([], None)
 
 
 @pytest.mark.parametrize("rtf", [None, 1.0])
 def test_a_run_with_no_free_running_peer_keeps_any_factor_and_warns_of_nothing(daemon, tmp_path, caplog, rtf):
-    """A run with no free-running peer keeps any factor and warns of nothing.
-
-    Given the fixture vehicle with a camera that declares the PX4 SITL peer, so the run starts the stepped PX4 peer
-    and the on-request render stage, each on its fake, when the run builds at the default real-time factor and at 1 and
-    steps past two live readings, then neither raises and neither logs a warning about its real-time factor.
-    """
-    path = sv.vehicle(tmp_path, pins.CAMERA, px4=True)
-    registry = Registry({"NexusPx4SitlAPI": Px4Fake, "ovrtx": RenderStageFake})
+    """A run with no free-running peer keeps any factor and warns of nothing."""
+    path = sv.vehicle(tmp_path, pins.CAMERA)
+    registry = Registry({"px4_sitl": Px4Fake, "ovrtx": RenderStageFake})
 
     with caplog.at_level(logging.WARNING, logger="nexus"):
-        outcome = _built(path, registry, during=_steps_for(time, 2.5), rtf=rtf, dt=PACED_DT)
+        outcome = _built(path, registry, preset="sitl", during=_steps_for(time, 2.5), rtf=rtf, dt=PACED_DT)
 
     assert (_pace_warnings(caplog), outcome["error"]) == ([], None)
 
 
 def test_a_peer_of_a_projects_own_reads_whether_the_run_starts_clean(daemon, tmp_path, monkeypatch):
-    """A peer of a project's own reads whether the run starts clean.
-
-    Given the fixture vehicle that declares the stand-in peer, outside the test suite's own default, when one run
-    builds asked to start clean and another builds with no choice, then the build gave the peer clean in the first
-    and kept in the second.
-    """
+    """A peer of a project's own reads whether the run starts clean."""
     monkeypatch.delenv("NEXUS_CLEAN", raising=False)
-    path = sv.vehicle(tmp_path, root=sv.companion("hello"), px4=True)
+    path = sv.vehicle(tmp_path)
     peer = sv.radio()
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=peer)
 
     for runtime in ({"device": "cpu", "clean": True}, {"device": "cpu"}):
         launch = LaunchConfig.from_dict({"vehicle": path, "scene": sv.SCENE, "runtime": runtime})
-        L.build_from_launch(launch, preroll_timeout=10.0, components=registry).close()
+        L.build_from_launch(
+            launch,
+            preroll_timeout=10.0,
+            extra_components=[sv.Controller()],
+            peer_instances=[Px4Fake(), peer(greeting="hello")],
+        ).close()
 
     assert [run.get("clean") for run in peer.built] == [True, False]
 
@@ -478,65 +451,45 @@ def test_failed_build_cleanup_stops_every_peer_and_preserves_original_error_on_s
             events.append("ovrtx_stop")
             super().stop()
 
-    path = sv.vehicle(tmp_path, pins.CAMERA, root=sv.companion("hello"), px4=True)
-    registry = sv.components(
-        NexusPx4SitlAPI=_SlowStopFirst,
-        StandInPeerAPI=_FailingCompanion,
-        ovrtx=_TrackedRender,
-    )
+    path = sv.vehicle(tmp_path, pins.CAMERA)
+    registry = sv.components(ovrtx=_TrackedRender)
     launch = LaunchConfig.from_dict({"vehicle": path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
 
     with pytest.raises(RunError, match="companion failed to boot"):
-        L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
+        L.build_from_launch(
+            launch,
+            preroll_timeout=10.0,
+            components=registry,
+            extra_components=[sv.Controller()],
+            peer_instances=[_SlowStopFirst(), _FailingCompanion(greeting="hello")],
+        )
 
     assert "ovrtx_stop" in events and "px4_stop" in events
 
 
-@pytest.mark.parametrize("bad_name", ["px4_other", None], ids=["wrong-name", "missing-name"])
-def test_a_peer_whose_class_name_differs_from_its_schemas_nexus_peer_fails_before_any_peer_starts(
-    daemon, tmp_path, bad_name
-):
-    """A declared peer whose class ``name`` disagrees with its schema's ``nexusPeer`` fails before any peer starts."""
-    starts: list[int] = []
-    attrs = {
-        "clock": "stepped",
-        "from_usd": classmethod(lambda cls, ctx, a: cls()),
-        "start": lambda self: starts.append(0),
-        "stop": lambda self: None,
-        "alive": lambda self: True,
-        **({} if bad_name is None else {"name": bad_name}),
-    }
-    sibling = sv.radio()
-    path = sv.vehicle(tmp_path, root=sv.companion(), px4=True)
-
-    outcome = _built(path, sv.components(NexusPx4SitlAPI=type("_BadPx4", (), attrs), StandInPeerAPI=sibling))
-
-    error = outcome["error"]
-    message = str(error or "")
-    expected_tokens = ("NexusPx4SitlAPI", "px4_sitl", repr(bad_name), "plugin 'nexus'")
-    assert (
-        isinstance(error, ValueError),
-        [token in message for token in expected_tokens],
-        starts,
-        sibling.events,
-        daemon.started(),
-    ) == (True, [True] * len(expected_tokens), [], [], []), message
+def test_pure_plant_usd_starts_zero_peers_quietly(daemon, tmp_path):
+    """Building a Pure Plant vehicle without explicit peers or a preset starts zero peers."""
+    path = sv.vehicle(tmp_path)
+    outcome = _built(path, sv.components(), during=lambda loop: list(loop.peers))
+    assert outcome["error"] is None
+    assert outcome["during"] == []
+    assert daemon.started() == []
 
 
-def test_every_shipped_peer_schema_agrees_with_its_registered_class_name():
-    """Every shipped peer schema in the nexus plugin agrees with its default registry class's ``name``."""
-    from nexus_uav._src.usd import peer_schemas
+def test_every_shipped_peer_in_bundled_plugin_agrees_with_its_registered_class_name():
+    """Every shipped peer in the bundled plugin resolves cleanly in ``Registry()`` and agrees with its class ``name``."""
+    from nexus_uav._src.core.plugins import BUNDLED_PLUGIN
 
-    shipped = {schema: peer for schema, (peer, plugin) in peer_schemas().items() if plugin == "nexus"}
-    assert shipped == {
-        "NexusAppContainerAPI": "app_container",
-        "NexusCompanionAPI": "companion",
-        "NexusOusterUdpAPI": "ouster_udp",
-        "NexusPx4SitlAPI": "px4_sitl",
-        "NexusSerialBridgeAPI": "serial_bridge",
-        "NexusXrceAgentAPI": "xrce_agent",
-    }
+    assert sorted(BUNDLED_PLUGIN.peers) == [
+        "app_container",
+        "companion",
+        "ouster_udp",
+        "ovrtx",
+        "px4_sitl",
+        "serial_bridge",
+        "xrce_agent",
+    ]
     registry = Registry()
-    for schema, expected in shipped.items():
-        cls = registry.resolve(schema)
-        assert cls is not None and getattr(cls, "name", None) == expected, f"{schema} -> {cls}"
+    for name in BUNDLED_PLUGIN.peers:
+        cls = registry.resolve(name)
+        assert cls is not None and getattr(cls, "name", None) == name, f"{name} -> {cls}"

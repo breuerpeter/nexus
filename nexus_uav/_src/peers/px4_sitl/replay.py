@@ -55,8 +55,6 @@ _INPUTS = {
     "telemetry_status": ("telemetry_status", "TelemetryStatus"),
 }
 _MESSAGES = dict(_INPUTS.values())
-_PEER_SCHEMA = "NexusPx4SitlAPI"
-_AGENT_SCHEMA = "NexusXrceAgentAPI"
 _FROM_LOG = "ver_sw"  # the end of the source of a pin the log names
 _MATCH_HOLD_S = 2.0  # wall seconds the run holds for a due sample whose writer no reader has matched
 _DRAIN_S = 0.5  # seconds of the run's time it steps on after the last send, so PX4 takes the final samples
@@ -205,16 +203,29 @@ def is_log_pin(pin: PeerPin) -> bool:
     return pin.source.endswith(f": {_FROM_LOG}")
 
 
-def check_backend_for_pin(pin: PeerPin, *, backend: str | None = None) -> None:
-    """Refuse implicit native host builds for a PX4 commit read from an input flight log."""
-    if not is_log_pin(pin):
+def check_backend_for_pin(
+    pin: PeerPin,
+    *,
+    backend: str | None = None,
+) -> None:
+    """Refuse unapproved native host builds for log-selected or project-selected PX4 pins."""
+    if native.resolve_backend(backend) != "native":
         return
-    if native.backend_mode(backend) == "auto" and native.resolve_backend(backend) == "native":
+    if is_log_pin(pin):
+        if native.backend_mode(backend) == "auto":
+            raise ValueError(
+                f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
+                f"commits from {pin.source} stay container-isolated; set {native.BACKEND_ENV}=docker to run in a "
+                f"container, set {native.BACKEND_ENV}=native explicitly for trusted local logs, or pass a trusted PX4 "
+                "via px4="
+            )
+        return
+    if pin.from_project and not pins.project_pins_trusted() and native.backend_mode(backend) == "auto":
         raise ValueError(
-            f"refusing to build log-selected PX4 commit {pin.ref} natively under backend='auto': "
-            f"commits from {pin.source} stay container-isolated; set {native.BACKEND_ENV}=docker to run in a "
-            f"container, set {native.BACKEND_ENV}=native explicitly for trusted local logs, or pass a trusted PX4 "
-            "via px4="
+            f"refusing to build project-selected PX4 pin {pin.ref} natively under backend='auto': "
+            f"pins from {pin.source} stay container-isolated until trusted; set {native.BACKEND_ENV}=docker to run "
+            f"in a container, set {pins.TRUST_PROJECT_PINS_ENV}=1 or {native.BACKEND_ENV}=native explicitly for "
+            f"trusted projects, or override via {pins.variable(checkout.NAME)} or --peer"
         )
 
 
@@ -293,44 +304,6 @@ def tree(pin: PeerPin) -> Path:
             f"the log's PX4 commit {commit} couldn't be fetched from {repo}; name the PX4 to fly with px4, "
             "a repo@sha or the path of a checkout"
         ) from exc
-
-
-def layer(folder: Path, vehicle_file: str, params: Mapping[str, float], under: str | os.PathLike | None) -> str:
-    """Write the replay's override layer in ``folder`` and return its path: the boot parameters on the
-    vehicle's PX4 peer, and the agent peer on a scope of its own when the vehicle declares none. The caller's
-    layer ``under`` goes below it by its absolute path, since a relative one would resolve against ``folder``.
-
-    Raises:
-        ValueError: The vehicle declares no PX4 peer.
-        FileNotFoundError: No file is at ``under``; the message names it.
-    """
-    from nexus_uav._src.usd.reader import read_declarations
-
-    if under is not None:
-        under = Path(under).expanduser()
-        if not under.is_file():
-            raise FileNotFoundError(f"override layer not found: {under}")
-        under = under.resolve()
-
-    declared = {schema: prim for prim, schema, _ in read_declarations(vehicle_file)}
-    if _PEER_SCHEMA not in declared:
-        raise ValueError(f"{vehicle_file} declares no PX4 SITL peer, {_PEER_SCHEMA}, for the replay to fly")
-    root, _, peer = declared[_PEER_SCHEMA].strip("/").partition("/")
-    entries = ", ".join(f'"{name}={value}"' for name, value in params.items())
-    agent = ""
-    if _AGENT_SCHEMA not in declared:
-        agent = (
-            f'    def Scope "XrceAgent" (\n        prepend apiSchemas = ["{_AGENT_SCHEMA}"]\n    )\n    {{\n    }}\n'
-        )
-    sublayers = f"(\n    subLayers = [@{under}@]\n)\n" if under else ""
-    opened = "".join(
-        f'{"    " * (depth + 1)}over "{name}"\n{"    " * (depth + 1)}{{\n' for depth, name in enumerate(peer.split("/"))
-    )
-    closed = "".join(f"{'    ' * (depth + 1)}}}\n" for depth in reversed(range(len(peer.split("/")))))
-    attribute = f"{'    ' * (len(peer.split('/')) + 1)}string[] nexus:params = [{entries}]\n"
-    path = folder / "replay.usda"
-    path.write_text(f'#usda 1.0\n{sublayers}\nover "{root}"\n{{\n{opened}{attribute}{closed}{agent}}}\n')
-    return str(path)
 
 
 def _definition(px4_tree: Path, name: str) -> str:

@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
+from nexus_uav._src.peers import check_peer_attrs
 
 from .protocol import DEFAULT_PROD_LINE, DEFAULT_PROD_SN, parse_prod_sn
 from .runner import (
@@ -25,6 +26,7 @@ from .runner import (
     _check_inputs,
     _check_instance_port,
     _read_imu_mount_from_stage,
+    _read_lidar_identity_from_stage,
     _read_lidar_intrinsics_from_stage,
 )
 from .server import validate_port, validate_udp_dest
@@ -41,16 +43,84 @@ class OusterUdpFake:
     name = NAME
     clock = "on_request"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {
+            "udp_dest",
+            "lidar_port",
+            "imu_port",
+            "http_port",
+            "tcp_port",
+            "prod_line",
+            "prod_sn",
+            "bind_host",
+            "lidar",
+            "imu",
+        }
+    )
+
+    @classmethod
+    def default_sensor_inputs(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, tuple[str, ...]]:
+        """Return requested sensor inputs for a preset or command-line fake Ouster User Datagram Protocol (UDP) peer."""
+        cfg = dict(attrs or {})
+        lidar = cfg.get("lidar")
+        imu = cfg.get("imu")
+        out: dict[str, tuple[str, ...]] = {"lidar": (str(lidar),) if lidar else ("*",)}
+        if imu:
+            out["imu"] = (str(imu),)
+        return out
+
+    def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+        """Return requested lidar (explicit or sole) and optional IMU sensor targets."""
+        out: dict[str, tuple[str, ...]] = {"lidar": (self.lidar,) if self.lidar else ("*",)}
+        if self.imu:
+            out["imu"] = (self.imu,)
+        return out
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> OusterUdpFake:
         """Construct the fake Ouster User Datagram Protocol (UDP) peer from its build context and attributes."""
+        check_peer_attrs(cls, attrs)
         _check_inputs(ctx.inputs, require_lidar=True)
         lidar_prim = ctx.inputs["lidar"][0]
         _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
+        merged = dict(attrs)
+        if merged.get("prod_line") is None and stage_line is not None:
+            merged["prod_line"] = stage_line
+        if merged.get("prod_sn") is None and stage_sn is not None:
+            merged["prod_sn"] = stage_sn
         if (imu_targets := ctx.inputs.get("imu", ())) and ctx.stage is not None:
-            _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0])
-        return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
+            _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
+        return cls(**merged, instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
+
+    def bind_run(self, ctx: Any) -> OusterUdpFake:
+        """Bind a Python-constructed :class:`OusterUdpFake` to the vehicle's lidar/IMU prims and run instance."""
+        _check_inputs(ctx.inputs, require_lidar=True)
+        lidar_prim = ctx.inputs["lidar"][0]
+        _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
+        if (imu_targets := ctx.inputs.get("imu", ())) and ctx.stage is not None:
+            _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
+        prod_line = (
+            self._explicit_prod_line if self._explicit_prod_line is not None else (stage_line or DEFAULT_PROD_LINE)
+        )
+        prod_sn = self._explicit_prod_sn if self._explicit_prod_sn is not None else (stage_sn or DEFAULT_PROD_SN)
+        self.instance = int(ctx.run_instance)
+        self.lidar_port = _check_instance_port(
+            self._base_lidar_port, self.instance, name="lidar_port", stride=UDP_PORT_STRIDE
+        )
+        self.imu_port = _check_instance_port(
+            self._base_imu_port, self.instance, name="imu_port", stride=UDP_PORT_STRIDE
+        )
+        self.http_port = _check_instance_port(self._base_http_port, self.instance, name="http_port")
+        self.tcp_port = _check_instance_port(self._base_tcp_port, self.instance, name="tcp_port", allow_zero=True)
+        if not isinstance(prod_line, str) or not prod_line.strip():
+            raise ValueError(f"prod_line must be a non-empty string, got {prod_line!r}")
+        self.prod_line = prod_line.strip()
+        self.prod_sn = prod_sn.strip() if isinstance(prod_sn, str) else ""
+        parse_prod_sn(self.prod_sn)
+        self.inputs = _check_inputs(ctx.input_names, require_lidar=True)
+        return self
 
     def __init__(
         self,
@@ -60,25 +130,35 @@ class OusterUdpFake:
         imu_port: int = DEFAULT_IMU_PORT,
         http_port: int = DEFAULT_HTTP_PORT,
         tcp_port: int = DEFAULT_TCP_PORT,
-        prod_line: str = DEFAULT_PROD_LINE,
-        prod_sn: str = DEFAULT_PROD_SN,
+        prod_line: str | None = None,
+        prod_sn: str | None = None,
+        lidar: str | None = None,
+        imu: str | None = None,
         bind_host: str = DEFAULT_BIND_HOST,
         instance: int = 0,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
         **run: Any,
     ) -> None:
         del run
+        self.lidar: str | None = None if lidar is None else (str(lidar).strip() or None)
+        self.imu: str | None = None if imu is None else (str(imu).strip() or None)
+        self._explicit_prod_line = prod_line
+        self._explicit_prod_sn = prod_sn
+        eff_prod_line = DEFAULT_PROD_LINE if prod_line is None else prod_line
+        eff_prod_sn = DEFAULT_PROD_SN if prod_sn is None else prod_sn
+        self._base_lidar_port = validate_port(lidar_port, name="lidar_port")
+        self._base_imu_port = validate_port(imu_port, name="imu_port")
+        self._base_http_port = validate_port(http_port, name="http_port")
+        self._base_tcp_port = validate_port(tcp_port, name="tcp_port", allow_zero=True)
         self.udp_dest = validate_udp_dest(udp_dest)
         self.bind_host = validate_udp_dest(bind_host)
         self.lidar_port = _check_instance_port(
-            validate_port(lidar_port, name="lidar_port"), instance, name="lidar_port", stride=UDP_PORT_STRIDE
+            self._base_lidar_port, instance, name="lidar_port", stride=UDP_PORT_STRIDE
         )
-        self.imu_port = _check_instance_port(
-            validate_port(imu_port, name="imu_port"), instance, name="imu_port", stride=UDP_PORT_STRIDE
-        )
-        self.http_port = _check_instance_port(validate_port(http_port, name="http_port"), instance, name="http_port")
+        self.imu_port = _check_instance_port(self._base_imu_port, instance, name="imu_port", stride=UDP_PORT_STRIDE)
+        self.http_port = _check_instance_port(self._base_http_port, instance, name="http_port")
         self.tcp_port = _check_instance_port(
-            validate_port(tcp_port, name="tcp_port", allow_zero=True),
+            self._base_tcp_port,
             instance,
             name="tcp_port",
             allow_zero=True,
@@ -88,10 +168,10 @@ class OusterUdpFake:
             raise ValueError(f"lidar_port and imu_port must differ, both resolved to {self.lidar_port}")
         if self.tcp_port > 0 and self.tcp_port == self.http_port:
             raise ValueError(f"http_port and tcp_port must differ, both resolved to {self.http_port}")
-        if not isinstance(prod_line, str) or not prod_line.strip():
-            raise ValueError(f"prod_line must be a non-empty string, got {prod_line!r}")
-        self.prod_line = prod_line.strip()
-        self.prod_sn = prod_sn.strip() if isinstance(prod_sn, str) else ""
+        if not isinstance(eff_prod_line, str) or not eff_prod_line.strip():
+            raise ValueError(f"prod_line must be a non-empty string, got {eff_prod_line!r}")
+        self.prod_line = eff_prod_line.strip()
+        self.prod_sn = eff_prod_sn.strip() if isinstance(eff_prod_sn, str) else ""
         parse_prod_sn(self.prod_sn)
         self.inputs = _check_inputs(inputs, require_lidar=inputs is not None)
         self.received: collections.Counter[tuple[str, str]] = collections.Counter()

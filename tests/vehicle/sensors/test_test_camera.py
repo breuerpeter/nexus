@@ -148,8 +148,8 @@ class _Sink:
     def on_stop(self, *, stats=None, sim_time=None): pass
     def artifacts(self): return {}
 sink = _Sink()
-reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": TestCameraSensor})
-with Sim("astro_max_fpv", scene="empty", device="cpu", log=False, sink=sink, registry=reg, run_dir=sys.argv[1], max_steps=25) as sim:
+reg = Registry({"NexusCameraAPI": TestCameraSensor})
+with Sim("astro_max_fpv", scene="empty", device="cpu", log=False, sink=sink, preset="sitl", peers=[Px4Fake()], registry=reg, run_dir=sys.argv[1], max_steps=25) as sim:
     sim.run()
     latest = sim.read("vehicle/sensors/fpvcam/camera")
 forbidden = ("ovnewton", "ovrtx", "ovstage", "rerun", "nexus_uav._src.vehicle.sensors.rtx")
@@ -170,9 +170,17 @@ def test_sim_flies_camera_vehicle_on_cpu_with_test_camera_and_zero_rtx_or_rerun(
 
     sink = _FrameSink()
     assert isinstance(sink, RecordingSink)
-    reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": TestCameraSensor})
+    reg = Registry({"NexusCameraAPI": TestCameraSensor})
     with Sim(
-        "astro_max_fpv", scene="empty", device="cpu", sink=sink, registry=reg, run_dir=tmp_path / "run", max_steps=25
+        "astro_max_fpv",
+        scene="empty",
+        device="cpu",
+        sink=sink,
+        preset="sitl",
+        peers=[Px4Fake()],
+        registry=reg,
+        run_dir=tmp_path / "run",
+        max_steps=25,
     ) as sim:
         sim.run()
         latest = sim.read("vehicle/sensors/fpvcam/camera")

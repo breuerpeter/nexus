@@ -336,7 +336,6 @@ def test_sim_with_draining_battery_holds_rpm_in_voltage_compensated_mode(tmp_pat
     pytest.importorskip("newton")
     pxr = pytest.importorskip("pxr")
     from nexus_uav._src.api.sim import Sim
-    from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.vehicle.rotors import RPM_PER_RADS
     from tests.usd import sensor_vehicle as sv
     from tests.vehicle import quad
@@ -344,7 +343,6 @@ def test_sim_with_draining_battery_holds_rpm_in_voltage_compensated_mode(tmp_pat
     def _fly_with_battery(name: str, esc_attrs: dict) -> tuple[np.ndarray, np.ndarray]:
         path = quad.author(tmp_path / name, esc=esc_attrs)
         stage = pxr.Usd.Stage.Open(str(path))
-        pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
         bat = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Battery").GetPrim()
         bat.ApplyAPI("NexusBatteryAPI")
         bat.GetAttribute("nexus:capacity").Set(0.0008)
@@ -353,12 +351,8 @@ def test_sim_with_draining_battery_holds_rpm_in_voltage_compensated_mode(tmp_pat
         bat.GetAttribute("nexus:initialCharge").Set(1.0)
         stage.GetRootLayer().Save()
 
-        class _FixedCtrl(quad.Commands):
-            def __init__(self, **_kwargs):
-                super().__init__((0.7, 0.7, 0.7, 0.7))
-
         with Sim(
-            str(path), scene=sv.SCENE, device="cpu", max_steps=180, registry=Registry({"NexusPx4API_1": _FixedCtrl})
+            str(path), scene=sv.SCENE, device="cpu", max_steps=180, components=[quad.Commands((0.7, 0.7, 0.7, 0.7))]
         ) as sim:
             sim.run()
             v_bus = sim["vehicle/commands/battery/bus_voltage"].history()["bus_voltage"].copy()

@@ -33,12 +33,13 @@ the caller sets no ``LD_LIBRARY_PATH``, whichever way it builds the controller.
 from __future__ import annotations
 
 import os
+from typing import ClassVar
 
 import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.cache_root import cache_root
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.schema import PoseTwist, ReferenceTrajectory
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY
@@ -163,15 +164,17 @@ class AcadosNMPCController(Component):
     tick, the controller holds hover.
     """
 
+    role: ClassVar[Role] = "controller"
+
     def __init__(
         self,
         *,
-        mass,
-        inertia,
-        rotor_offsets,
-        turning_dirs,
-        rotors,
-        dt,
+        mass=None,
+        inertia=None,
+        rotor_offsets=None,
+        turning_dirs=None,
+        rotors=None,
+        dt=None,
         horizon=20,  # N=20 shooting nodes
         tf=1.0,  # horizon length [s] → node dt = tf/N = 50 ms
         reaction_k=0.05,
@@ -185,24 +188,20 @@ class AcadosNMPCController(Component):
         r_thrust=(6.0, 6.0, 6.0, 6.0),
         snapshot_every=6,  # log the predicted horizon every Nth tick, viz only
         codegen_dir=None,  # where acados writes the generated C solver; None takes the cache root's, out of the repo
+        pre_spin_hover: bool = True,
     ):
-        self.n = len(turning_dirs)
-        self.dt = float(dt)
         self.N = int(horizon)
-        self.node_dt = float(tf) / self.N
-        # Each rotor's thrust map, in channel order: kf [N·s²], the loaded speed at full command [rad/s] and the
-        # command line, u = a·Ω + b·Ω² − c, the throttle that holds a speed.
-        self.kf = np.array([rotor.propeller["ct"] for rotor in rotors], dtype=np.float64) * RPM_PER_RADS**2
-        self.omega_max = rotor_speeds(rotors) / RPM_PER_RADS
-        self.lines = command_lines(rotors)
-        self.t_max = self.kf * self.omega_max**2  # each rotor's max thrust [N] = its clamp at throttle 1
-        self.hover = float(mass) * GRAVITY / self.n
+        self._tf = float(tf)
+        self.node_dt = self._tf / self.N
+        self._reaction_k = float(reaction_k)
+        self._linear_drag = linear_drag
+        self._drag_area = drag_area
+        self._air_density = float(air_density)
+        self._weights = np.array([*q_pos, *q_att, *q_vel, *q_omega, *r_thrust], dtype=np.float64)
+        self._pre_spin_hover = bool(pre_spin_hover)
         # The setpoint the guidance writes, a ReferenceTrajectory on the host, and the one this controller
         # last read, so it notices a new reference by its identity.
         self.setpoint = Signal("setpoint", ReferenceTrajectory)
-        # The controls this controller writes: one throttle per rotor.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.n))
-        self._cmd = np.zeros((1, self.n), dtype=np.float32)
         # The vehicle's estimate, the base body's pose and twist an estimator writes: each solve starts there.
         self.estimate = Signal("estimate", PoseTwist, shape=(1,))
         self._read = None
@@ -215,12 +214,113 @@ class AcadosNMPCController(Component):
         self._step = 0
         self._first = True
         self.solve_time_total = 0.0  # accumulated acados solve time → mean per-tick, the realtime metric
+        self.mass = None if mass is None else float(mass)
+        self.n = 0
+        self.dt = 0.0 if dt is None else float(dt)
+        self.controls = None
+        self._cmd = None
+        self._solver = None
 
+        if (
+            mass is not None
+            and inertia is not None
+            and rotor_offsets is not None
+            and turning_dirs is not None
+            and rotors is not None
+            and dt is not None
+        ):
+            self._init_plant(
+                mass=mass,
+                inertia=inertia,
+                rotor_offsets=rotor_offsets,
+                turning_dirs=turning_dirs,
+                rotors=rotors,
+                dt=dt,
+                linear_drag=linear_drag,
+                drag_area=drag_area,
+            )
+
+    def _init_plant(
+        self,
+        *,
+        mass,
+        inertia,
+        rotor_offsets,
+        turning_dirs,
+        rotors,
+        dt,
+        linear_drag,
+        drag_area,
+    ) -> None:
+        self.mass = float(mass)
+        self.n = len(turning_dirs)
+        self.dt = float(dt)
+        # Each rotor's thrust map, in channel order: kf [N·s²], the loaded speed at full command [rad/s] and the
+        # command line, u = a·Ω + b·Ω² − c, the throttle that holds a speed.
+        self.kf = np.array([rotor.propeller["ct"] for rotor in rotors], dtype=np.float64) * RPM_PER_RADS**2
+        self.omega_max = rotor_speeds(rotors) / RPM_PER_RADS
+        self.lines = command_lines(rotors)
+        self.t_max = self.kf * self.omega_max**2  # each rotor's max thrust [N] = its clamp at throttle 1
+        self.hover = self.mass * GRAVITY / self.n
+        # The controls this controller writes: one throttle per rotor.
+        self.controls = Signal("controls", wp.float32, shape=(1, self.n))
+        self._cmd = np.zeros((1, self.n), dtype=np.float32)
         self._solver = self._build_solver(
-            mass=mass, inertia=inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs,
-            reaction_k=reaction_k, linear_drag=linear_drag, drag_area=drag_area, air_density=air_density, tf=tf,
-            weights=np.array([*q_pos, *q_att, *q_vel, *q_omega, *r_thrust], dtype=np.float64),
-        )  # fmt: skip
+            mass=self.mass,
+            inertia=inertia,
+            rotor_offsets=rotor_offsets,
+            turning_dirs=turning_dirs,
+            reaction_k=self._reaction_k,
+            linear_drag=linear_drag,
+            drag_area=drag_area,
+            air_density=self._air_density,
+            tf=self._tf,
+            weights=self._weights,
+        )
+
+    def bind(self, ctx) -> None:
+        """Bind vehicle inertia, rotor geometry, drag, and optional hover pre-spin from the build context."""
+        if self._solver is not None or ctx.model is None or ctx.stage is None:
+            return
+        import newton
+
+        from nexus_uav._src.core import logger
+        from nexus_uav._src.usd.reader import read_stage
+        from nexus_uav._src.vehicle.rotors import hover_joint_velocities, rotor_of, single_controller_rotors
+
+        declared_rotors = single_controller_rotors(ctx.stage, consumer="AcadosNMPCController")
+        if self._pre_spin_hover and ctx.physics is not None:
+            ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
+        found = [rotor_of(ctx.model, rotor.body) for rotor in declared_rotors]
+        bodies, base = [body for _dof, _coord, body, _base in found], found[0][3]
+        rest = ctx.model.state()
+        newton.eval_fk(ctx.model, ctx.model.joint_q, ctx.model.joint_qd, rest)
+        bq = rest.body_q.numpy()
+        mass = float(ctx.model.body_mass.numpy().sum())
+        base_inertia = np.asarray(ctx.model.body_inertia.numpy()[base]).reshape(3, 3)
+        rotor_offsets = (bq[bodies, :3] - bq[base, :3]).astype(np.float32)
+        rotor_zz = 1.0 - 2.0 * (bq[bodies, 3] ** 2 + bq[bodies, 4] ** 2)
+        turning_dirs = (-np.sign(rotor_zz)).astype(np.float32)
+        airframe_path = declared_rotors[0].parent
+        stage_data = read_stage(ctx.stage)
+        drags = [
+            attrs
+            for prim, schema, attrs in stage_data.declarations
+            if prim == airframe_path and schema == "NexusDragAPI"
+        ]
+        linear_drag = tuple(float(sum(d.get("linear_drag", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        drag_area = tuple(float(sum(d.get("drag_area", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        logger.info(f"acados-loop: mass={mass:.4f} kg")
+        self._init_plant(
+            mass=mass,
+            inertia=base_inertia,
+            rotor_offsets=rotor_offsets,
+            turning_dirs=turning_dirs,
+            rotors=declared_rotors,
+            dt=ctx.dt,
+            linear_drag=linear_drag,
+            drag_area=drag_area,
+        )
 
     def _build_solver(
         self,

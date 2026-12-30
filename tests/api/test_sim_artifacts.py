@@ -24,9 +24,9 @@ def test_a_run_with_a_peer_that_names_no_artifacts_still_names_its_recording(tmp
     and closes, then `sim.artifacts()` holds the one key `rrd`, the run's `nexus.rrd`.
     """
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    registry = sv.components(StandInPeerAPI=sv.radio())
-    vehicle = sv.vehicle(tmp_path, root=sv.companion())
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", log=True, registry=registry) as sim:
+    vehicle = sv.vehicle(tmp_path)
+    peer = sv.radio()()
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", log=True, components=[sv.Controller()], peers=[peer]) as sim:
         sim.start(timeout=5.0)
     artifacts = sim.artifacts()
 

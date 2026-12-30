@@ -1,16 +1,19 @@
 """``nexus`` command-line tool parsing/validation: the command surface only, no run starts."""
 
 import importlib
+from pathlib import Path
 
 import pytest
 
 cli = importlib.import_module("nexus_uav._src.cli.main")
 
-# A vehicle that declares PX4 on its controller's scope and authors no camera.
+# A minimal Pure Plant vehicle with no cameras or peers.
 PLAIN_USD = (
     '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
-    'def Xform "vehicle"\n{\n    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n'
-    "    {\n    }\n}\n"
+    'def Xform "vehicle"\n{\n    def Xform "body"\n    {\n'
+    '        def Sphere "Imu" (\n            prepend apiSchemas = ["NexusImuAPI"]\n        )\n'
+    "        {\n            double radius = 0.01\n            float nexus:accNoise = 0.02\n        }\n"
+    "    }\n}\n"
 )
 
 
@@ -209,58 +212,41 @@ class _Daemon:
 
 @pytest.mark.xdist_group("px4_ports")  # binds or dials PX4's ports, with the other tests that do
 def test_the_command_line_takes_the_layer(monkeypatch, tmp_path, warp_cpu):
-    """The command line takes the layer.
+    """The command line takes ``--layer`` and composes it identically to ``Sim(layer=...)``."""
+    from pxr import Usd
 
-    Given a local vehicle whose PX4 SITL peer declares airframe `foo`, a layer that sets it to `bar`, and a
-    stand-in docker daemon, when `nexus run --vehicle … --scene empty --layer <layer>` runs, then PX4 Software
-    In The Loop (SITL) starts on the layer's airframe, `PX4_SIM_MODEL=none_bar`, as the same run through `Sim` does.
-    """
     import nexus_uav._src.build.launch as launch_mod
-    import nexus_uav._src.peers.containers as containers
     from nexus_uav._src.api.sim import Sim
 
-    daemon = _Daemon()
-    monkeypatch.setattr(containers, "client", lambda: daemon)
-    monkeypatch.setattr(containers, "_pump_logs", lambda container, log_path: None)
-    # Skip pre-start physics for this bare scope-only vehicle so the test exercises layer routing.
-    monkeypatch.setattr(launch_mod, "build_physics", lambda *a, **kw: None)
-    px4 = tmp_path / "px4"
-    px4.mkdir()
-    (px4 / "Makefile").write_text("px4_sitl:\n")  # what marks a folder as a PX4 tree
-    monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(px4))
-    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
+    seen_acc_noise: list[float] = []
+    real_resolve = launch_mod.resolve_vehicle_usd
+
+    def _capture(launch, catalog=None, *, cache_dir=None):
+        _vusd, resolved = real_resolve(launch, catalog, cache_dir=cache_dir)
+        stage = Usd.Stage.Open(resolved.vehicle_usd_path)
+        seen_acc_noise.append(float(stage.GetPrimAtPath("/vehicle/body/Imu").GetAttribute("nexus:accNoise").Get()))
+        raise RuntimeError("stop after layer check")
+
+    monkeypatch.setattr(launch_mod, "resolve_vehicle_usd", _capture)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
     vehicle = tmp_path / "vehicle.usda"
-    vehicle.write_text(
-        PLAIN_USD.removesuffix("}\n")
-        + '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-        + '    {\n        string nexus:airframe = "foo"\n    }\n}\n'
-    )
+    vehicle.write_text(PLAIN_USD)
     layer = tmp_path / "override.usda"
     layer.write_text(
-        '#usda 1.0\n\nover "vehicle"\n{\n    over "Px4Sitl"\n    {\n        string nexus:airframe = "bar"\n    }\n}\n'
+        '#usda 1.0\n\nover "vehicle"\n{\n    over "body"\n    {\n'
+        '        over "Imu"\n        {\n            float nexus:accNoise = 0.25\n        }\n    }\n}\n'
     )
-
-    def started(run) -> list[str]:
-        daemon.runs.clear()
-        try:
-            run()
-        except BaseException:  # the bare vehicle has no bodies, so the run stops after its peer starts
-            pass
-        return [r["environment"].get("PX4_SIM_MODEL") for r in daemon.runs if r.get("detach", True)]
 
     argv = ["nexus", "run", "--vehicle", str(vehicle), "--scene", "empty", "--device", "cpu", "--layer", str(layer)]
     monkeypatch.setattr("sys.argv", argv)
-    by_cli = started(cli.main)
-
-    def through_sim():
+    with pytest.raises(RuntimeError, match="stop after layer check"):
+        cli.main()
+    with pytest.raises(RuntimeError, match="stop after layer check"):
         with Sim(str(vehicle), scene="empty", device="cpu", layer=str(layer)):
             pass
 
-    by_sim = started(through_sim)
-
-    assert (by_cli, by_sim) == (["none_bar"], ["none_bar"])
+    assert seen_acc_noise == [pytest.approx(0.25), pytest.approx(0.25)]
 
 
 def test_the_px4_flags_are_gone(monkeypatch, tmp_path, capsys):
@@ -296,3 +282,678 @@ def test_the_px4_flags_are_gone(monkeypatch, tmp_path, capsys):
     flags = (rejected("--px4", "external"), rejected("--px4-instance", "1"))
     kwargs = (refused(px4="external"), refused(px4_instance=1))
     assert (flags, kwargs) == ((True, True), (True, True))
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_run_handles_preset_validation_errors_without_traceback(monkeypatch, tmp_path):
+    """Preset controller and restricted peer keyword errors exit through ``SystemExit`` with a ``nexus:`` message."""
+    import nexus_uav._src.peers.containers as containers
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "docker")
+    monkeypatch.setattr(containers, "client", lambda: _Daemon())
+
+    veh = sv.vehicle(tmp_path)
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  bad_ctrl:\n"
+        "    controllers: [UnknownControllerAPI]\n"
+        "  bad_kwarg:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          backend: native\n"
+        "  bad_pin:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl: not-a-pin\n"
+        "  bad_bridge_port:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        "          port: 70000\n"
+        "  bad_app_net:\n"
+        "    controllers: [px4]\n"
+        "    runtime:\n"
+        "      rtf: 1.0\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        "          image: alpine:latest\n"
+        "          network: bridge\n"
+        "  bad_px4_params:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          params:\n"
+        "            - { SYS_AUTOSTART: 4001 }\n"
+        "  bad_px4_slots:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          serial_slots:\n"
+        "            - 123\n"
+        "  bad_px4_camel:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          serialSlots: ['Radio=0:noforward']\n"
+        "  bad_px4_unknown:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: astro_max\n"
+        "          bogus_opt: 1\n"
+        "  bad_app_mount:\n"
+        "    controllers: [px4]\n"
+        "    runtime:\n"
+        "      rtf: 1.0\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        "          image: alpine:latest\n"
+        "          mount_run_dir: 'false'\n"
+    )
+
+    for preset_name, needle in (
+        ("bad_ctrl", "UnknownControllerAPI"),
+        ("bad_kwarg", "backend"),
+        ("bad_pin", "not-a-pin"),
+        ("bad_bridge_port", "70000"),
+        ("bad_app_net", "bridge"),
+        ("bad_px4_params", "SYS_AUTOSTART"),
+        ("bad_px4_slots", "123"),
+        ("bad_px4_camel", "serialSlots"),
+        ("bad_px4_unknown", "bogus_opt"),
+        ("bad_app_mount", "mount_run_dir"),
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(cat),
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    preset_name,
+                    "--device",
+                    "cpu",
+                ]
+            )
+        msg = str(exc_info.value.code)
+        assert msg.startswith("nexus: "), msg
+        assert needle in msg, msg
+
+    # Top-level catalog pins (outside preset.peers) also exit cleanly through CatalogValueError without a traceback.
+    bad_pin_cat = tmp_path / "bad_pins.catalog.yaml"
+    bad_pin_cat.write_text("pins:\n  px4_sitl: not-a-pin\n")
+    with pytest.raises(SystemExit) as cat_pin_exc:
+        cli.main(
+            [
+                "run",
+                "--catalog",
+                str(bad_pin_cat),
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "px4_sitl",
+                "--device",
+                "cpu",
+            ]
+        )
+    cat_pin_msg = str(cat_pin_exc.value.code)
+    assert cat_pin_msg.startswith("nexus: ") and "not-a-pin" in cat_pin_msg, cat_pin_msg
+
+
+def test_cli_run_handles_plugin_pin_vs_plugin_preset_collision_without_traceback(monkeypatch, tmp_path):
+    """A plugin pin colliding with another plugin's preset ref exits cleanly with a ``nexus:`` message."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+
+    veh = tmp_path / "vehicle.usda"
+    veh.write_text(PLAIN_USD)
+    fake_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_a",
+                pins={"px4_sitl": "acme/a@1111111111111111111111111111111111111111"},
+            ),
+            entry_name="plugin_a",
+            distribution="plugin-a",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_b",
+                presets={
+                    "b_preset": {
+                        "controllers": ["px4"],
+                        "peers": {"px4_sitl": {"ref": "acme/b_preset@3333333333333333333333333333333333333333"}},
+                    }
+                },
+            ),
+            entry_name="plugin_b",
+            distribution="plugin-b",
+            module_dir=tmp_path,
+        ),
+    )
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: fake_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: fake_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: fake_plugins)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "b_preset",
+                "--device",
+                "cpu",
+            ]
+        )
+    msg = str(exc_info.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "plugin_a" in msg and "plugin_b" in msg, msg
+
+
+def test_cli_run_handles_plugin_collisions_and_missing_layer_without_traceback(monkeypatch, tmp_path):
+    """Plugin alias/name/registry collisions and missing ``--layer`` files exit cleanly with ``nexus:`` messages."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    veh = tmp_path / "vehicle.usda"
+    veh.write_text(PLAIN_USD)
+
+    # 1) Missing local --layer file exits via CatalogFileNotFoundError (no traceback).
+    with pytest.raises(SystemExit) as missing_exc:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                str(veh),
+                "--scene",
+                sv.SCENE,
+                "--layer",
+                str(tmp_path / "missing.usda"),
+                "--device",
+                "cpu",
+            ]
+        )
+    missing_msg = str(missing_exc.value.code)
+    assert missing_msg.startswith("nexus: ") and "missing.usda" in missing_msg, missing_msg
+
+    # 2) Peer key collision: plugin_a and plugin_b both register px4_sitl.
+    peer_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(name="plugin_a", peers={"px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}),
+            entry_name="plugin_a",
+            distribution="plugin-a",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(name="plugin_b", peers={"px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}),
+            entry_name="plugin_b",
+            distribution="plugin-b",
+            module_dir=tmp_path,
+        ),
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: peer_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: peer_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: peer_plugins)
+    with pytest.raises(SystemExit) as peer_exc:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "px4_sitl", "--device", "cpu"])
+    peer_msg = str(peer_exc.value.code)
+    assert peer_msg.startswith("nexus: ") and "plugin_a" in peer_msg and "plugin_b" in peer_msg, peer_msg
+
+    # 2b) Cross-namespace collision on peer key 'px4_sitl' across components and peers.
+    cross_ns_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(
+                name="plugin_comp", components={"px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}
+            ),
+            entry_name="plugin_comp",
+            distribution="plugin-comp",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(name="plugin_peer", peers={"px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl"}),
+            entry_name="plugin_peer",
+            distribution="plugin-peer",
+            module_dir=tmp_path,
+        ),
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: cross_ns_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: cross_ns_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: cross_ns_plugins)
+    with pytest.raises(SystemExit) as cross_exc:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "px4_sitl", "--device", "cpu"])
+    cross_msg = str(cross_exc.value.code)
+    assert cross_msg.startswith("nexus: ") and "plugin_comp" in cross_msg and "plugin_peer" in cross_msg, cross_msg
+
+    # 3) Merged plugin registry collision on a component key.
+    comp_plugins = (
+        LoadedPlugin(
+            plugin=NexusPlugin(name="comp_a", components={"NexusImuAPI": "nexus_uav._src.vehicle.sensors:ImuSensor"}),
+            entry_name="comp_a",
+            distribution="comp-a",
+            module_dir=tmp_path,
+        ),
+        LoadedPlugin(
+            plugin=NexusPlugin(name="comp_b", components={"NexusImuAPI": "nexus_uav._src.vehicle.sensors:ImuSensor"}),
+            entry_name="comp_b",
+            distribution="comp-b",
+            module_dir=tmp_path,
+        ),
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: comp_plugins)
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: comp_plugins)
+    monkeypatch.setattr("nexus_uav._src.build.launch.discover_plugins", lambda: comp_plugins)
+    with pytest.raises(SystemExit) as comp_exc:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+    comp_msg = str(comp_exc.value.code)
+    assert comp_msg.startswith("nexus: ") and "NexusImuAPI" in comp_msg, comp_msg
+
+    # 4) Duplicate plugin names during entry-point discovery.
+    class _FakeEP:
+        def __init__(self, name: str, dist: str) -> None:
+            self.name = name
+            self.value = f"{dist}:PLUGIN"
+            self.module = dist
+            self.dist = type("_Dist", (), {"name": dist})()
+
+        def load(self):
+            return NexusPlugin(name="dup_plugin")
+
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+    monkeypatch.setattr(
+        plugins_mod, "entry_points", lambda *, group: [_FakeEP("ep1", "pkg_a"), _FakeEP("ep2", "pkg_b")]
+    )
+    try:
+        with pytest.raises(SystemExit) as dup_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        dup_msg = str(dup_exc.value.code)
+        assert dup_msg.startswith("nexus: ") and "dup_plugin" in dup_msg, dup_msg
+
+        # 5) Broken plugin entry-point import exits via PluginImportError (no traceback).
+        class _ImportFailEP(_FakeEP):
+            def load(self):
+                raise ModuleNotFoundError("no module named missing_plugin_mod")
+
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_ImportFailEP("broken_ep", "broken_pkg")])
+        with pytest.raises(SystemExit) as imp_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        imp_msg = str(imp_exc.value.code)
+        assert imp_msg.startswith("nexus: ") and "broken_ep" in imp_msg, imp_msg
+
+        # 6) Plugin entry point returning a non-NexusPlugin object exits via PluginTypeError (no traceback).
+        class _WrongTypeEP(_FakeEP):
+            def load(self):
+                return object()
+
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_WrongTypeEP("bad_type_ep", "bad_pkg")])
+        with pytest.raises(SystemExit) as type_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        type_msg = str(type_exc.value.code)
+        assert type_msg.startswith("nexus: ") and "bad_type_ep" in type_msg, type_msg
+
+        # 6b) Plugin entry point raising ValueError on malformed NexusPlugin manifest exits cleanly via PluginError.
+        class _BadManifestEP(_FakeEP):
+            def load(self):
+                return lambda: NexusPlugin(name="bad_manifest", components={"BadAPI": "not-an-import-path"})
+
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(
+            plugins_mod, "entry_points", lambda *, group: [_BadManifestEP("bad_manifest_ep", "bad_manifest_pkg")]
+        )
+        with pytest.raises(SystemExit) as man_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+        man_msg = str(man_exc.value.code)
+        assert man_msg.startswith("nexus: ") and "bad_manifest_ep" in man_msg and "bad_manifest_pkg" in man_msg, man_msg
+
+        # 7) Malformed github:// asset URL exits via AssetValueError (no traceback).
+        plugins_mod.clear_plugin_cache()
+        monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [])
+        bad_cat = tmp_path / "bad_github.catalog.yaml"
+        bad_cat.write_text(f"vehicles:\n  bad_gh:\n    usd:\n      url: github://bad\n      sha256: {'a' * 64}\n")
+        with pytest.raises(SystemExit) as gh_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(bad_cat),
+                    "--vehicle",
+                    "bad_gh",
+                    "--scene",
+                    sv.SCENE,
+                    "--device",
+                    "cpu",
+                ]
+            )
+        gh_msg = str(gh_exc.value.code)
+        assert gh_msg.startswith("nexus: ") and "github://bad" in gh_msg, gh_msg
+
+        # 8) Malformed local .usda overlay exits cleanly through AssetError (no traceback).
+        bad_cal = tmp_path / "calibration.usda"
+        bad_cal.write_text('#usda 1.0\nover "veh" {\n')
+        bad_layer_cat = tmp_path / "bad_layer.catalog.yaml"
+        bad_layer_cat.write_text("layers:\n  bad_cal:\n    path: calibration.usda\n")
+        with pytest.raises(SystemExit) as parse_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(bad_layer_cat),
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--layer",
+                    "bad_cal",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        parse_msg = str(parse_exc.value.code)
+        assert parse_msg.startswith("nexus: ") and "calibration.usda" in parse_msg, parse_msg
+
+        # 9) Preset disabling a peer targeted by an enabled companion's serial link exits cleanly (no traceback).
+        wired_dir = tmp_path / "wired"
+        wired_dir.mkdir()
+        wired_veh = sv.vehicle(wired_dir)
+        drop_px4_cat = tmp_path / "drop_px4.catalog.yaml"
+        drop_px4_cat.write_text(
+            "presets:\n"
+            "  drop_px4:\n"
+            "    controllers: [px4]\n"
+            "    runtime: { rtf: 1.0 }\n"
+            "    peers:\n"
+            "      companion: {}\n"
+            "      px4_sitl: null\n"
+            "  bad_rtf:\n"
+            "    controllers: [px4]\n"
+            "    runtime: { rtf: 0.0 }\n"
+            "    peers:\n"
+            "      companion: {}\n"
+            "      px4_sitl: null\n"
+        )
+        monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances_serial"))
+        with pytest.raises(SystemExit) as serial_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(drop_px4_cat),
+                    "--vehicle",
+                    str(wired_veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "drop_px4",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        serial_msg = str(serial_exc.value.code)
+        assert serial_msg.startswith("nexus: ") and "px4_sitl" in serial_msg, serial_msg
+
+        # 10) Preset forcing rtf=0.0 with a free-clock peer exits cleanly via CatalogValueError (no traceback).
+        with pytest.raises(SystemExit) as rtf_exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(drop_px4_cat),
+                    "--vehicle",
+                    str(wired_veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "bad_rtf",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        rtf_msg = str(rtf_exc.value.code)
+        assert rtf_msg.startswith("nexus: ") and "rtf" in rtf_msg.lower(), rtf_msg
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_preset_port_conflicts_exit_cleanly_without_tracebacks(tmp_path, monkeypatch):
+    """Preset-induced peer-to-peer and component-to-peer port conflicts exit cleanly with ``nexus: ...``."""
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances_ports"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "native")
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    veh = sv.vehicle(tmp_path)
+    cat = tmp_path / "ports.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  collide_peer:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: quad\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        "          port: 4560\n"
+        "  collide_comp:\n"
+        "    controllers: [px4]\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      companion:\n"
+        "        kwargs:\n"
+        "          autopilot: serial_bridge\n"
+        "      serial_bridge:\n"
+        "        kwargs:\n"
+        "          target: null\n"
+        "          port: 4560\n"
+    )
+
+    for preset_name in ("collide_peer", "collide_comp"):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "run",
+                    "--catalog",
+                    str(cat),
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    preset_name,
+                    "--device",
+                    "cpu",
+                ]
+            )
+        msg = str(exc.value.code)
+        assert msg.startswith("nexus: ") and "conflicts with" in msg and "tcp 456" in msg, msg
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_invalid_catalog_vehicle_metadata_exits_cleanly_without_tracebacks(tmp_path, monkeypatch):
+    """Invalid catalog ``px4_airframe`` metadata wraps into ``CatalogValueError`` and exits cleanly in the command-line tool."""
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import CatalogValueError, LaunchConfig
+    from nexus_uav.px4 import Px4MavlinkController, Px4Sitl
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances_meta"))
+    monkeypatch.setenv("NEXUS_PX4_BACKEND", "native")
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-daemon.sock'}")
+
+    veh = Path(sv.vehicle(tmp_path))
+    cat = tmp_path / "bad_meta.catalog.yaml"
+    cat.write_text(f"vehicles:\n  bad_meta_quad:\n    usd: {{ path: {veh.name} }}\n    px4_airframe: airframes/iris\n")
+
+    # 1) Preset launch with invalid catalog px4_airframe metadata raises CatalogValueError and exits cleanly via the command-line tool.
+    with pytest.raises(CatalogValueError, match="airframe"):
+        L.build_from_launch(
+            LaunchConfig(
+                vehicle="bad_meta_quad",
+                scene=sv.SCENE,
+                catalog=str(cat),
+                preset="px4_sitl",
+                runtime={"device": "cpu"},
+            ),
+            run_dir=tmp_path / "run_preset",
+        )
+    with pytest.raises(SystemExit) as exc:
+        cli.main(
+            [
+                "run",
+                "--catalog",
+                str(cat),
+                "--vehicle",
+                "bad_meta_quad",
+                "--scene",
+                sv.SCENE,
+                "--preset",
+                "px4_sitl",
+                "--device",
+                "cpu",
+            ]
+        )
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: ") and "airframe" in msg.lower(), msg
+
+    # 2) Direct --peer px4_sitl / Python Px4Sitl() without a preset also wraps invalid catalog metadata into CatalogValueError.
+    with pytest.raises(CatalogValueError, match="airframe"):
+        L.build_from_launch(
+            LaunchConfig(
+                vehicle="bad_meta_quad",
+                scene=sv.SCENE,
+                catalog=str(cat),
+                peers={"px4_sitl": True},
+                runtime={"device": "cpu"},
+            ),
+            extra_components=[Px4MavlinkController()],
+            run_dir=tmp_path / "run_direct_peer",
+        )
+    with pytest.raises(CatalogValueError, match="airframe"):
+        L.build_from_launch(
+            LaunchConfig(
+                vehicle="bad_meta_quad",
+                scene=sv.SCENE,
+                catalog=str(cat),
+                runtime={"device": "cpu"},
+            ),
+            extra_components=[Px4MavlinkController()],
+            peer_instances=[Px4Sitl()],
+            run_dir=tmp_path / "run_python_peer",
+        )
+
+    # 3) Direct Python invalid airframe without catalog metadata or preset still raises plain ValueError.
+    with pytest.raises(ValueError, match="airframe") as direct_exc:
+        Px4Sitl(airframe="airframes/iris")
+    assert not isinstance(direct_exc.value, CatalogValueError)
+
+
+def test_cli_exits_cleanly_on_lazy_plugin_target_import_or_attr_error(tmp_path, monkeypatch):
+    """A missing module or attribute in a lazy plugin target raises ``PluginImportError`` and exits cleanly."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.errors import PluginError, PluginImportError
+    from nexus_uav._src.core.plugins import load_import_target
+    from tests.usd import sensor_vehicle as sv
+
+    # Direct load_import_target wraps both ModuleNotFoundError and AttributeError into PluginImportError.
+    with pytest.raises(PluginImportError, match="acme_missing_optional:Controller") as mod_exc:
+        load_import_target("acme_missing_optional:Controller")
+    assert isinstance(mod_exc.value, (PluginError, ImportError))
+
+    with pytest.raises(PluginImportError, match="math:NoSuchController") as attr_exc:
+        load_import_target("math:NoSuchController")
+    assert isinstance(attr_exc.value, (PluginError, ImportError))
+
+    class _LazyTargetEP:
+        name = "acme_opt"
+        value = "acme_opt.plugin:PLUGIN"
+        module = "acme_opt.plugin"
+
+        class dist:
+            name = "acme-opt-pkg"
+
+        def load(self):
+            return NexusPlugin(
+                name="acme_opt",
+                components={
+                    "OptCtrl": "acme_missing_optional:Controller",
+                    "MissingAttrCtrl": "math:NoSuchController",
+                },
+                presets={
+                    "use_opt": {"controllers": ["OptCtrl"]},
+                    "use_missing_attr": {"controllers": ["MissingAttrCtrl"]},
+                },
+            )
+
+    veh = sv.vehicle(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_LazyTargetEP()])
+    try:
+        for preset, expected_target in (
+            ("use_opt", "acme_missing_optional:Controller"),
+            ("use_missing_attr", "math:NoSuchController"),
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", preset, "--device", "cpu"])
+            msg = str(exc.value.code)
+            assert msg.startswith("nexus: "), msg
+            assert expected_target in msg, msg
+            assert exc.value.__cause__ is None
+    finally:
+        plugins_mod.clear_plugin_cache()

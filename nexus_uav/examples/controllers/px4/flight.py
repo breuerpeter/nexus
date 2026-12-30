@@ -38,7 +38,7 @@ from nexus_uav.examples._lib import dump_run
 from nexus_uav.examples.controllers.px4.log_warnings import px4_warnings
 from nexus_uav.px4 import OffboardClient
 
-VEHICLE = "astro_max_base"  # the catalog vehicle flown, which declares PX4
+VEHICLE = "astro_max_base"  # Pure Plant catalog vehicle flown under the sitl preset
 SCENE = "empty"  # flat ground
 TAKEOFF_ALT = 5.0  # takeoff altitude [m]; sets MIS_TAKEOFF_ALT, authoritative for Takeoff mode
 YAW_SWEEP = (90.0, 180.0, 270.0, 0.0)  # yaw headings [deg] flown at the hold position, compass/NED
@@ -78,7 +78,7 @@ def main() -> int:
         # 1. The sim, in-process: it builds PX4, serves the HIL link on :4560, starts the PX4
         #    container against it, and records the run.
         nx.logger.info("[sitl] Newton starting in-process (actuator from USD); serving :4560 …")
-        with nx.Sim(VEHICLE, scene=SCENE, device="cuda", log=True, clean=True) as sim:
+        with nx.Sim(VEHICLE, scene=SCENE, preset="sitl", device="cuda", log=True, clean=True) as sim:
             sim.start(timeout=timeout)  # drive setup as far as PX4 lockstep
             link = sim.ports["offboard"]  # the run owns the address of the link this script opens
             nx.logger.info(f"[sitl] PX4 lockstep established: flying the profile over :{link['port']}")

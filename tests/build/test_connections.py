@@ -18,11 +18,11 @@ import warp as wp
 pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
-import nexus_uav as nx
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.schema import ImuSample, MagSample
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 
 pytestmark = pytest.mark.usefixtures("warp_cpu")
@@ -196,7 +196,7 @@ def _pose_rows(folder, estimator_text: str) -> tuple:
     """
     path = sv.vehicle(folder, estimator=estimator_text)
     loop = sv.build(path, components=sv.components(StandInEstimatorAPI=_Passthrough))
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         for _ in range(POSE_TICKS):
             assert sim.step()
         estimate = next(sim[key] for key in sim if key.endswith("/estimate")).history()
@@ -273,6 +273,8 @@ class _Writer(Component):
     the signal `voltage`, so its value names each rotor's writer.
     """
 
+    role = "command"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         return cls(ctx.model, ctx.prim_path, **attrs)
@@ -290,6 +292,7 @@ class _Tap(Component):
     prim, in the class's `seen`.
     """
 
+    role = "force"
     seen: ClassVar[dict] = {}
 
     @classmethod

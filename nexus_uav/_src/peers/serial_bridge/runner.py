@@ -12,9 +12,10 @@ import time
 import tty
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core import logger
+from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.instance import port_free
 
 NAME, DEFAULT_PORT, DEFAULT_PORT_NAME, HOST = "serial_bridge", 5890, "controller", "0.0.0.0"
@@ -58,9 +59,9 @@ def _check_serial(serial: Mapping[str, str] | None) -> tuple[str, str]:
     ends = dict(serial or ())
     if len(ends) != 1:
         msg = (
-            "NexusSerialBridgeAPI wires no serial line; author one nexus:serial:<name> relationship"
+            "serial_bridge has no wired serial line; set target=<peer> or pass one serial endpoint"
             if not ends
-            else f"NexusSerialBridgeAPI supports one wired serial line, got {len(ends)}: {', '.join(sorted(ends))}"
+            else f"serial_bridge supports one wired serial line, got {len(ends)}: {', '.join(sorted(ends))}"
         )
         raise ValueError(msg)
     ((line_name, serial_end),) = ends.items()
@@ -88,6 +89,7 @@ class SerialBridge:
     """Pure-Python Transmission Control Protocol (TCP) to serial byte bridge on the ``Peer`` contract."""
 
     name, clock, static_ports = NAME, "on_request", True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"port", "port_name", "target", "line", "label"})
     instance_free = _InstanceFreeDescriptor()
 
     @classmethod
@@ -97,15 +99,41 @@ class SerialBridge:
         return _make_instance_probe(port)
 
     @classmethod
+    def default_serial_links(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, str]:
+        """Return requested serial link for a preset or command-line serial bridge peer."""
+        cfg = dict(attrs or {})
+        target = cfg.get("target", "px4_sitl")
+        line = str(cfg.get("line", "link")).strip() or "link"
+        return {line: str(target)} if target else {}
+
+    @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridge:
-        """Construct the serial bridge peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the serial bridge peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
         return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
+
+    def peer_serial_links(self) -> dict[str, str]:
+        """Return the serial link requested by this serial bridge peer."""
+        return {self._requested_line: self.target} if self.target else {}
+
+    def bind_run(self, ctx: Any) -> SerialBridge:
+        """Bind a Python-constructed :class:`SerialBridge` to the run's instance, log dir, and serial link."""
+        serial = dict(ctx.serial) if ctx.serial else self._raw_serial
+        self.instance = int(ctx.run_instance)
+        self.port = _check_port(self.base_port, self.instance)
+        self.line_name, self.serial_end = _check_serial(serial)
+        self.port_name = _check_port_name(self.port_name, line_name=self.line_name)
+        self.log_dir = Path(ctx.run_dir) if ctx.run_dir is not None else self.log_dir
+        return self
 
     def __init__(
         self,
         *,
         port: int = DEFAULT_PORT,
         port_name: str = DEFAULT_PORT_NAME,
+        target: str | None = None,
+        line: str = "link",
+        label: str | None = None,
         instance: int = 0,
         log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
@@ -113,8 +141,15 @@ class SerialBridge:
         **run: Any,
     ) -> None:
         del pin, run
+        self.target: str | None = None if target is None else (str(target).strip() or None)
+        self._requested_line = str(line).strip() or "link"
+        self.label: str | None = None if label is None else (str(label).strip() or None)
+        self._raw_serial = dict(serial) if serial is not None else None
         self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
-        self.line_name, self.serial_end = _check_serial(serial)
+        if serial is not None or self.target is None:
+            self.line_name, self.serial_end = _check_serial(serial)
+        else:
+            self.line_name, self.serial_end = self._requested_line, ""
         self.port_name = _check_port_name(port_name, line_name=self.line_name)
         self.log_dir = Path(log_dir) if log_dir is not None else None
         self._server: socket.socket | None = None
