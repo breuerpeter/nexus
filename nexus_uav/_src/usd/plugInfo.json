@@ -2,6 +2,23 @@
   "Plugins": [
     {
       "Info": {
+        "NexusRetiredSchemas": [
+          "NexusPx4API",
+          "NexusPx4API_1",
+          "NexusPx4SitlAPI",
+          "NexusCompanionAPI",
+          "NexusXrceAgentAPI",
+          "NexusSerialBridgeAPI",
+          "NexusAppContainerAPI",
+          "NexusOusterUdpAPI",
+          "NexusSensorRoleAPI",
+          "NexusEstimatorRoleAPI",
+          "NexusControllerRoleAPI",
+          "NexusGuidanceRoleAPI",
+          "NexusActuatorRoleAPI",
+          "NexusForceRoleAPI",
+          "NexusCommandRoleAPI"
+        ],
         "Types": {
           "NexusSchemaImuAPI": {
             "alias": {

@@ -545,16 +545,23 @@ def validate_schema_dir(
         raise ValueError(f"{plug_info_path}: no schema types defined")
 
     expected_props: dict[str, list[str]] = {}
+    expected_types: dict[str, dict[str, str]] = {}
     expected_defaults: dict[str, dict[str, list[Any]]] = {}
     if schemas is not None:
         specs = _to_specs(schemas)
         expected_ids = [spec.schema_id for spec in specs]
         expected_props = {spec.schema_id: [prop.name for prop in spec.properties] for spec in specs}
         for spec in specs:
+            prop_types: dict[str, str] = {}
             prop_defaults: dict[str, list[Any]] = {}
             for prop in spec.properties:
-                if isinstance(prop, AttrSpec) and prop.default is not NO_DEFAULT:
-                    prop_defaults[prop.name] = [prop.usd_type, _json_default(prop.default)]
+                if isinstance(prop, AttrSpec):
+                    prop_types[prop.name] = prop.usd_type
+                    if prop.default is not NO_DEFAULT:
+                        prop_defaults[prop.name] = [prop.usd_type, _json_default(prop.default)]
+                else:
+                    prop_types[prop.name] = "relationship"
+            expected_types[spec.schema_id] = prop_types
             if prop_defaults:
                 expected_defaults[spec.schema_id] = prop_defaults
 
@@ -571,7 +578,8 @@ def validate_schema_dir(
         root = Path(sys.argv[1])
         expected_ids = json.loads(sys.argv[2])
         expected_props = json.loads(sys.argv[3])
-        expected_defaults = json.loads(sys.argv[4])
+        expected_types = json.loads(sys.argv[4])
+        expected_defaults = json.loads(sys.argv[5])
 
         def _matches_value(usd_type, got, exp):
             if usd_type == "bool":
@@ -619,6 +627,7 @@ def validate_schema_dir(
             spec = layer.GetPrimAtPath(f"/{sid}")
             if spec is None:
                 raise SystemExit(f"{sid}: missing class prim in generatedSchema.usda")
+            sid_types = expected_types.get(sid, {})
             sid_defaults = expected_defaults.get(sid, {})
             for prop in spec.properties:
                 if isinstance(prop, Sdf.RelationshipSpec):
@@ -628,16 +637,31 @@ def validate_schema_dir(
                     attr_def = defn.GetAttributeDefinition(prop.name)
                     if not attr_def:
                         raise SystemExit(f"{sid}: attribute {prop.name} missing in SchemaRegistry")
-                    if prop.default is not None:
-                        fb = defn.GetAttributeFallbackValue(prop.name)
-                        if fb is None:
-                            raise SystemExit(f"{sid}: attribute {prop.name} lost fallback value")
-                        if prop.name in sid_defaults:
-                            usd_type, exp_val = sid_defaults[prop.name]
-                            if not _matches_value(usd_type, fb, exp_val):
-                                raise SystemExit(
-                                    f"{sid}: attribute {prop.name} ({usd_type}) fallback {fb!r} != expected {exp_val!r}"
-                                )
+                    if prop.default is not None and defn.GetAttributeFallbackValue(prop.name) is None:
+                        raise SystemExit(f"{sid}: attribute {prop.name} lost fallback value")
+            for prop_name, exp_type in sid_types.items():
+                if exp_type == "relationship":
+                    if not defn.GetRelationshipDefinition(prop_name):
+                        raise SystemExit(f"{sid}: relationship {prop_name} missing in SchemaRegistry")
+                else:
+                    attr_def = defn.GetAttributeDefinition(prop_name)
+                    if not attr_def:
+                        raise SystemExit(f"{sid}: attribute {prop_name} missing in SchemaRegistry")
+                    got_type = str(attr_def.GetTypeName())
+                    if got_type != exp_type:
+                        raise SystemExit(
+                            f"{sid}: attribute {prop_name} registered type {got_type!r} != expected {exp_type!r}"
+                        )
+            for prop_name, (usd_type, exp_val) in sid_defaults.items():
+                fb = defn.GetAttributeFallbackValue(prop_name)
+                if fb is None:
+                    raise SystemExit(
+                        f"{sid}: attribute {prop_name} ({usd_type}) missing expected fallback {exp_val!r}"
+                    )
+                if not _matches_value(usd_type, fb, exp_val):
+                    raise SystemExit(
+                        f"{sid}: attribute {prop_name} ({usd_type}) fallback {fb!r} != expected {exp_val!r}"
+                    )
             validated.append(sid)
         print(json.dumps(sorted(validated)))
         """
@@ -650,6 +674,7 @@ def validate_schema_dir(
             str(root),
             json.dumps(expected_ids),
             json.dumps(expected_props),
+            json.dumps(expected_types),
             json.dumps(expected_defaults),
         ],
         check=False,

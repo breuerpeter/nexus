@@ -414,7 +414,6 @@ def _state(pos, yaws=None, lin=None, ang=None, w=None) -> nx.RolloutState:
 def _quad_usd(tmp_path, name: str, *, drag=None, batteries=None, esc=None, edit=None):
     path = quad.author(tmp_path / name, esc=esc)
     st = Usd.Stage.Open(str(path))
-    UsdGeom.Scope.Define(st, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
     if drag is not None:
         b = st.GetPrimAtPath(f"{quad.ROOT}/body")
         b.ApplyAPI("NexusDragAPI")
@@ -1003,3 +1002,190 @@ def test_rollout_open_loop_peers_lifecycle_binding_link_delivery_and_error_clean
     # 3) Missing required external peer fails fast without quiet startup.
     with pytest.raises(ValueError, match="requires the peer 'telemetry_peer'"):
         _roll(usd, init, cmds, components=[_ConsumingSensor()])
+
+
+def test_rollout_open_loop_replaces_propeller_on_both_battery_and_bus_voltage_paths(tmp_path) -> None:
+    """Replacing ``NexusPropellerAPI`` on ``rotor_0`` disables its thrust on battery, no-battery, and ``bus_voltage`` paths."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8}
+    usd_with_bat = _quad_usd(tmp_path, "prop_bat.usda", batteries=[bat], esc={"nexus:efficiency": 0.85})
+    usd_no_bat = _quad_usd(tmp_path, "prop_nobat.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((100, 4), 0.7, dtype=np.float32)
+
+    class _ZeroThrustRotor0(Component):
+        role = "force"
+        name = "rotor_0"
+
+        def __init__(self) -> None:
+            self.bound_prim: str | None = None
+
+        def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("zero_thrust", "host", lambda _tick: None)]
+
+    # 1) Battery path (use_battery=True).
+    base_bat = _roll(usd_with_bat, init, cmds)
+    repl_bat_comp = _ZeroThrustRotor0()
+    cut_bat = _roll(usd_with_bat, init, cmds, components=[repl_bat_comp])
+    assert repl_bat_comp.bound_prim == f"{quad.ROOT}/rotor_0"
+    assert float(cut_bat.position[0, -1, 2]) < float(base_bat.position[0, -1, 2]) - 0.1
+    assert float(np.linalg.norm(cut_bat.angular_velocity[0, -1, :2])) > 0.5
+
+    # 2) No-battery path (use_battery=False, bus_voltage=None).
+    base_nobat = _roll(usd_no_bat, init, cmds)
+    repl_nobat_comp = _ZeroThrustRotor0()
+    cut_nobat = _roll(usd_no_bat, init, cmds, components=[repl_nobat_comp])
+    assert repl_nobat_comp.bound_prim == f"{quad.ROOT}/rotor_0"
+    assert float(cut_nobat.position[0, -1, 2]) < float(base_nobat.position[0, -1, 2]) - 0.1
+    assert float(np.linalg.norm(cut_nobat.angular_velocity[0, -1, :2])) > 0.5
+
+    # 3) Explicit bus_voltage override path (use_battery=False, bus_voltage=24.0).
+    base_bv = _roll(usd_with_bat, init, cmds, bus_voltage=24.0)
+    repl_bv_comp = _ZeroThrustRotor0()
+    cut_bv = _roll(usd_with_bat, init, cmds, bus_voltage=24.0, components=[repl_bv_comp])
+    assert repl_bv_comp.bound_prim == f"{quad.ROOT}/rotor_0"
+    assert float(cut_bv.position[0, -1, 2]) < float(base_bv.position[0, -1, 2]) - 0.1
+    assert float(np.linalg.norm(cut_bv.angular_velocity[0, -1, :2])) > 0.5
+
+
+def test_rollout_open_loop_wires_named_peer_sensor_inputs_via_engine_connections(tmp_path, monkeypatch) -> None:
+    """Named peer sensor inputs in ``rollout_open_loop`` connect only the requested sensor when two share a signal."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers import Peer
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    usd = _quad_usd(tmp_path, "peer_inputs.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.5, dtype=np.float32)
+
+    class _NamedSensor(Component):
+        role = "sensor"
+
+        def __init__(self, sensor_name: str, value: float) -> None:
+            self.name = sensor_name
+            self._value = value
+            self._sig = Signal("sample", dict)
+
+        def _sense(self, _tick) -> None:
+            self._sig.write({"v": self._value})
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", self._sense, writes=(self._sig,))]
+
+    class _LeftOnlyPeer(Peer):
+        name = "left_sink"
+        clock = "on_request"
+        uses_instance = False
+
+        def __init__(self) -> None:
+            self.received: list[tuple[str, str, float]] = []
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"sample": ("left_sensor",)}
+
+        def bind_run(self, ctx):
+            del ctx
+            return self
+
+        def take(self, signal: str, writer: str, value: dict[str, float]) -> None:
+            self.received.append((signal, writer, float(value["v"])))
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    peer = _LeftOnlyPeer()
+    _roll(
+        usd,
+        init,
+        cmds,
+        components=[_NamedSensor("left_sensor", 11.0), _NamedSensor("right_sensor", 99.0)],
+        peers=[peer],
+    )
+    assert len(peer.received) >= 5
+    assert all(sig == "sample" and writer == "left_sensor" and val == 11.0 for sig, writer, val in peer.received)
+
+
+def test_rollout_open_loop_calls_component_close_and_populates_seed_and_inputs(tmp_path) -> None:
+    """``rollout_open_loop`` invokes ``Component.close()`` on normal and error exits and sets ``ctx.seed`` and ``ctx.inputs``."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [0, 1, 2, 3]}
+    usd = _quad_usd(tmp_path, "close_seed.usda", batteries=[bat])
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.5, dtype=np.float32)
+    closed: list[str] = []
+
+    class _SeedProbe(Component):
+        role = "sensor"
+
+        def __init__(self, label: str, *, fail_on_step: int | None = None, fail_close: bool = False) -> None:
+            self.name = label
+            self.bound_seed: int = 0
+            self._fail_on_step = fail_on_step
+            self._fail_close = fail_close
+            self._step = 0
+
+        def bind(self, ctx) -> None:
+            self.bound_seed = ctx.seed
+
+        def _sense(self, _tick) -> None:
+            self._step += 1
+            if self._fail_on_step is not None and self._step >= self._fail_on_step:
+                raise RuntimeError("injected close test error")
+
+        def close(self) -> None:
+            closed.append(self.name)
+            if self._fail_close:
+                raise RuntimeError("close failure")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", self._sense)]
+
+    class _BatteryReplacement(Component):
+        role = "command"
+        name = "Battery"
+
+        def __init__(self) -> None:
+            self.bound_inputs: dict[str, tuple[str, ...]] = {}
+            self.bound_seed: int = 0
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self.bound_inputs = dict(ctx.inputs)
+            self.bound_seed = ctx.seed
+            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def close(self) -> None:
+            closed.append("Battery")
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("supply", "host", lambda _tick: self._sig.write(self._buf), writes=(self._sig,))]
+
+    s_a, s_b, repl = _SeedProbe("probe_a"), _SeedProbe("probe_b", fail_close=True), _BatteryReplacement()
+    _roll(usd, init, cmds, components=[s_a, s_b, repl])
+    assert s_a.bound_seed != 0 and s_b.bound_seed != 0 and s_a.bound_seed != s_b.bound_seed
+    assert repl.bound_seed != 0
+    assert "bus_current" in repl.bound_inputs and len(repl.bound_inputs["bus_current"]) == 4
+    # Raising inside one close() still lets remaining components close cleanly.
+    assert set(closed) == {"probe_a", "probe_b", "Battery"}
+
+    closed.clear()
+    with pytest.raises(RuntimeError, match="injected close test error"):
+        _roll(usd, init, cmds, components=[_SeedProbe("ok_probe"), _SeedProbe("boom_probe", fail_on_step=2)])
+    assert set(closed) == {"ok_probe", "boom_probe"}

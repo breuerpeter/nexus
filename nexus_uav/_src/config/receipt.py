@@ -69,6 +69,7 @@ class TestedConfig(_Base):
     scene: str
     scene_usd: AssetRef
     scene_start: tuple[float, float, float] | None = None  # scene-frame point placed at the world origin
+    spawn: dict[str, Any] | None = None  # explicit initial vehicle pose override, if any
     runtime: Runtime
     # Installed distribution versions of the simulation stack recorded when resolve built this receipt;
     # defaults to empty so deserializing an older receipt never fabricates the reader's versions.

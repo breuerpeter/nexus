@@ -2137,6 +2137,7 @@ def test_required_helper_deduplicates_peer_by_resolved_class(tmp_path, monkeypat
     class _CountedAppContainer(Peer):
         name = "app_container"
         clock = "stepped"
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -2819,7 +2820,6 @@ def test_required_and_required_sensors_enforce_project_pin_trust_across_fresh_ch
     from nexus_uav._src.peers import pins
     from nexus_uav._src.peers.pins import PeerPin
     from nexus_uav._src.peers.process import ProcessPeer
-    from nexus_uav._src.physics import VehicleUsd
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
@@ -2834,6 +2834,7 @@ def test_required_and_required_sensors_enforce_project_pin_trust_across_fresh_ch
     class _EarlyPeer(Peer):
         name = "early"
         clock = "on_request"
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -2879,10 +2880,18 @@ def test_required_and_required_sensors_enforce_project_pin_trust_across_fresh_ch
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "nexus.catalog.yaml").write_text(f"pins:\n  worker: {script}\n")
+    monkeypatch.chdir(proj)
     body_prims = sv.prim("S1", "NexusImuAPI") + sv.prim("S2", "NexusBaroAPI")
     veh_path = sv.vehicle(proj, body=body_prims)
-    vehicle_usd = VehicleUsd({"usd_path": veh_path, "cache_dir": str(tmp_path / "cache")})
-    cfg = {"scene_usd_path": sv.SCENE, "cache_dir": str(tmp_path / "cache"), "device": "cpu"}
+    vehicle_usd, _, cfg = L.resolve_scenario(
+        LaunchConfig(
+            vehicle=veh_path,
+            scene=sv.SCENE,
+            peers={"early": True, "worker": True},
+            runtime={"device": "cpu"},
+        ),
+        cache_dir=tmp_path / "cache",
+    )
     reg = sv.components(
         NexusImuAPI=_SensorEarly,
         NexusBaroAPI=_SensorWorker,
@@ -2897,8 +2906,6 @@ def test_required_and_required_sensors_enforce_project_pin_trust_across_fresh_ch
 
     class _FakePhysics:
         model = _FakeModel()
-
-    monkeypatch.chdir(proj)
 
     # 1) Untrusted project catalog pins fail before any required peer starts in both required() and required_sensors().
     with pytest.raises(RunError, match=pins.TRUST_PROJECT_PINS_ENV):
@@ -3141,7 +3148,7 @@ def test_required_and_required_sensors_honor_preset_peer_refs_and_preloaded_cata
         preloaded = Catalog.from_dict({"pins": {"worker": catalog_script}})
         monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
         vusd_cat, _, cfg_cat = L.resolve_scenario(
-            LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, peers={"worker": True}, runtime={"device": "cpu"}),
             catalog=preloaded,
         )
         needed_cat, started_cat = L.required(vusd_cat, cfg_cat, components=reg)
@@ -3197,6 +3204,7 @@ def test_required_and_required_sensors_enforce_preset_disables_kwargs_and_pin_co
     class _EarlyPeer(Peer):
         name = "early"
         clock = "on_request"
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -3371,6 +3379,7 @@ def test_required_claims_free_instance_and_runs_two_pass_deferred_peer_lifecycle
         name = "provider"
         clock = "stepped"
         static_ports = True
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -3400,6 +3409,7 @@ def test_required_claims_free_instance_and_runs_two_pass_deferred_peer_lifecycle
     class _DeferredPeer(Peer):
         name = "consumer"
         clock = "free"
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -3607,6 +3617,7 @@ def test_required_deferred_dynamic_ports_checked_only_after_start_and_cleaned_up
         name = "pass1"
         clock = "stepped"
         static_ports = False
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -3635,6 +3646,7 @@ def test_required_deferred_dynamic_ports_checked_only_after_start_and_cleaned_up
         name = "dyn_ok"
         clock = "stepped"
         static_ports = False
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -3668,6 +3680,7 @@ def test_required_deferred_dynamic_ports_checked_only_after_start_and_cleaned_up
         name = "dyn_conflict"
         clock = "stepped"
         static_ports = False
+        internal_service = True
 
         @classmethod
         def from_usd(cls, ctx, attrs):
@@ -4074,6 +4087,7 @@ def test_required_matches_active_peers_by_runtime_class_identity_not_static_ast(
             "    runtime:\n"
             "      rtf: 1.0\n"
             "    peers:\n"
+            "      app_container: {}\n"
             "      app_alt:\n"
             "        kwargs:\n"
             '          command: ["wrong", "cmd"]\n'
@@ -4395,6 +4409,9 @@ def test_replacing_rtx_camera_with_python_sensor_drops_ovrtx_requirement(tmp_pat
         def bind(self, ctx) -> None:
             self.bound_prim = ctx.prim_path
 
+        def receipt_config(self) -> dict[str, float]:
+            return {"rate": self.rate}
+
         def stages(self) -> list[Stage]:
             return [Stage("sense", "host", lambda tick: None)]
 
@@ -4435,12 +4452,18 @@ def test_receipt_records_effective_python_components_and_peer_config(tmp_path, m
             super().__init__()
             self.gain = gain
 
+        def receipt_config(self) -> dict[str, float]:
+            return {"gain": self.gain}
+
     class _CtrlB(sv.Controller):
         name = "ctrl_b"
 
         def __init__(self, gain: float = 2.0) -> None:
             super().__init__()
             self.gain = gain
+
+        def receipt_config(self) -> dict[str, float]:
+            return {"gain": self.gain}
 
     with nx.Sim(
         veh,
@@ -4531,3 +4554,450 @@ def test_serial_bridge_accepts_target_and_rejects_unknown_autopilot_kwarg(tmp_pa
         sim.start(timeout=10.0)
         assert sim.step() is True
         assert fake_bridge.serial_end
+
+
+def test_receipt_excludes_credentials_and_env_while_distinguishing_safe_config(tmp_path, monkeypatch):
+    """``TestedConfig`` receipts exclude ``AppContainerPeer.env`` and credential attributes while distinguishing safe config."""
+    import json
+
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    class _SecretComponent(sv.Controller):
+        name = "secret_ctrl"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_key = "comp-secret-key"
+            self.password = "comp-password"
+
+    class _SecretPeer(Peer):
+        name = "custom_auth_peer"
+        clock = "on_request"
+        uses_instance = False
+        receipt_attrs = ("endpoint",)
+
+        def __init__(self, endpoint: str) -> None:
+            self.endpoint = endpoint
+            self.token = "peer-secret-token"
+            self.secret = "peer-raw-secret"
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[_SecretComponent()],
+        peers=[
+            AppContainerFake(image="alpine:3.19", env=["API_KEY=env-super-secret", "TOKEN=tok-123"]),
+            _SecretPeer("https://example.invalid/a"),
+        ],
+        run_dir=tmp_path / "r_sec_a",
+    ) as sim_a:
+        assert sim_a._orch is not None
+        dump_a = json.dumps(sim_a._orch.settings)
+        decls_a = sim_a._orch.settings["declarations"]
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[_SecretComponent()],
+        peers=[
+            AppContainerFake(image="alpine:3.20", env=["API_KEY=other-secret"]),
+            _SecretPeer("https://example.invalid/b"),
+        ],
+        run_dir=tmp_path / "r_sec_b",
+    ) as sim_b:
+        assert sim_b._orch is not None
+        decls_b = sim_b._orch.settings["declarations"]
+
+    for leaked in (
+        "comp-secret-key",
+        "comp-password",
+        "peer-secret-token",
+        "peer-raw-secret",
+        "env-super-secret",
+        "tok-123",
+    ):
+        assert leaked not in dump_a
+    app_decl = next(d for d in decls_a if d["schema"] == "app_container")
+    assert "env" not in app_decl["values"]
+    assert app_decl["values"]["image"] == "alpine:3.19"
+    assert decls_a != decls_b
+
+
+def test_required_and_required_sensors_reject_unselected_external_peers_even_with_clean(tmp_path, monkeypatch):
+    """``required()`` and ``required_sensors()`` never quietly launch unselected external peers, even when ``clean=True``."""
+    from nexus_uav._src.config import CatalogValueError
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
+    store_marker = tmp_path / "persisted_store.txt"
+    store_marker.write_text("keep-me")
+    starts: list[bool] = []
+
+    class _ExternalStorePeer(Peer):
+        name = "ext_store"
+        clock = "on_request"
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            return cls(clean=ctx.clean)
+
+        def __init__(self, *, clean: bool = False) -> None:
+            self.clean = clean
+
+        def start(self) -> None:
+            if self.clean and store_marker.exists():
+                store_marker.unlink()
+            starts.append(True)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _SensorNeedingExt(sv.StandInSensor):
+        requires = ("ext_store",)
+
+    class _FakeModel:
+        body_label = ("/vehicle/body",)
+        shape_label: tuple[str, ...] = ()
+        world_count = 1
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    proj = tmp_path / "proj_req_ext"
+    proj.mkdir()
+    veh = sv.vehicle(proj, body=sv.prim("S1", "NexusImuAPI"))
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n  clean_only:\n    runtime: { clean: true }\n  with_ext:\n    peers:\n      ext_store: {}\n"
+    )
+    monkeypatch.chdir(proj)
+    reg = sv.components(NexusImuAPI=_SensorNeedingExt, ext_store=_ExternalStorePeer)
+
+    # 1) Omitted external peer with clean=True fails before startup and leaves store intact.
+    vusd_clean, _, cfg_clean = L.resolve_scenario(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="clean_only", runtime={"device": "cpu"})
+    )
+    with pytest.raises(CatalogValueError, match=r"requires external peer 'ext_store'.*--peer ext_store"):
+        L.required(vusd_clean, cfg_clean, components=reg)
+    with pytest.raises(CatalogValueError, match=r"requires external peer 'ext_store'.*--peer ext_store"):
+        L.required_sensors(_FakePhysics(), vusd_clean, cfg_clean, components=reg)
+    assert starts == []
+    assert store_marker.exists()
+
+    # 2) Explicit selection via preset or launch.peers starts the peer cleanly.
+    vusd_ok, _, cfg_ok = L.resolve_scenario(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="with_ext", runtime={"device": "cpu"})
+    )
+    _, needed, started = L.required_sensors(_FakePhysics(), vusd_ok, cfg_ok, components=reg)
+    try:
+        assert isinstance(needed["ext_store"], _ExternalStorePeer)
+        assert len(starts) == 1
+    finally:
+        for item in started:
+            item.stop()
+
+
+def test_sim_replaces_wired_usd_battery_on_scope_without_connection_target_error(tmp_path, monkeypatch):
+    """Replacing a wired ``NexusBatteryAPI`` on a ``Battery`` Scope via ``Sim(components=[...])`` passes target checks."""
+    import warp as wp
+    from pxr import Gf, Sdf, Usd, UsdGeom
+
+    from nexus_uav._src.core.signals import Signal
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = quad_author.author(tmp_path / "bat_quad.usda")
+    st = Usd.Stage.Open(str(veh))
+    bp = f"{quad_author.ROOT}/Battery"
+    bat_prim = UsdGeom.Scope.Define(st, bp).GetPrim()
+    bat_prim.ApplyAPI("NexusBatteryAPI")
+    bat_prim.GetAttribute("nexus:capacity").Set(0.5)
+    bat_prim.GetAttribute("nexus:internalResistance").Set(0.08)
+    bat_prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
+    bat_prim.GetAttribute("nexus:initialCharge").Set(0.8)
+    rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in range(4)]
+    bat_prim.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
+    for rp in rps:
+        st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bp)])
+    st.GetRootLayer().Save()
+
+    class _CustomBattery(Component):
+        role = "command"
+        name = "Battery"
+
+        def __init__(self) -> None:
+            self.bound_inputs: dict[str, tuple[str, ...]] = {}
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self.bound_inputs = dict(ctx.inputs)
+            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("supply", "host", lambda _tick: self._sig.write(self._buf), writes=(self._sig,))]
+
+    repl = _CustomBattery()
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), repl],
+        run_dir=tmp_path / "r_bat_replace",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+    assert "bus_current" in repl.bound_inputs and len(repl.bound_inputs["bus_current"]) == 4
+
+
+def test_reused_xrce_agent_instance_tracks_env_ref_across_two_build_from_launch_calls(tmp_path, monkeypatch):
+    """Reusing one ``XrceAgent()`` across two ``build_from_launch`` calls picks up updated ``NEXUS_XRCE_AGENT_REF``."""
+    from nexus_uav._src.peers.xrce_agent.runner import XrceAgent
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+
+    xrce = XrceAgent()
+    monkeypatch.setattr(xrce, "start", lambda: None)
+    monkeypatch.setattr(xrce, "stop", lambda: None)
+    monkeypatch.setattr(xrce, "alive", lambda: True)
+    monkeypatch.setattr(XrceAgent, "instance_free", staticmethod(lambda _i: True))
+
+    ref_a = "eProsima/Micro-XRCE-DDS-Agent@" + "a" * 40
+    ref_b = "eProsima/Micro-XRCE-DDS-Agent@" + "b" * 40
+
+    monkeypatch.setenv("NEXUS_XRCE_AGENT_REF", ref_a)
+    loop_a = L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+        extra_components=[sv.Controller()],
+        peer_instances=[xrce],
+        run_dir=tmp_path / "r_xrce_a",
+    )
+    try:
+        assert xrce.pin is not None and xrce.pin.ref == ref_a
+        assert loop_a.settings["peers"]["xrce_agent"]["ref"] == ref_a
+    finally:
+        loop_a.close()
+
+    monkeypatch.setenv("NEXUS_XRCE_AGENT_REF", ref_b)
+    loop_b = L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu"}),
+        extra_components=[sv.Controller()],
+        peer_instances=[xrce],
+        run_dir=tmp_path / "r_xrce_b",
+    )
+    try:
+        assert xrce.pin is not None and xrce.pin.ref == ref_b
+        assert loop_b.settings["peers"]["xrce_agent"]["ref"] == ref_b
+    finally:
+        loop_b.close()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_explicit_px4_fake_satisfies_required_px4_sitl_without_registry_override(tmp_path, monkeypatch):
+    """A controller with ``requires=('px4_sitl',)`` connects to ``peers=[Px4Fake()]`` with no registry override."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(_pure_physical_vehicle(tmp_path))
+    linked: list[object] = []
+
+    class _NeedsPx4Ctrl(sv.Controller):
+        requires = ("px4_sitl",)
+
+        def connect(self, links) -> None:
+            linked.append(links["px4_sitl"])
+
+    fake = Px4Fake()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_NeedsPx4Ctrl()],
+        peers=[fake],
+        run_dir=tmp_path / "r_px4_req_no_reg",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+    assert linked == [fake]
+
+
+def test_passive_monitor_reading_controls_preserves_esc_autowiring_while_gimbal_only_still_fails(tmp_path, monkeypatch):
+    """Passive consumers of ``controls`` keep ESC auto-wiring intact, while gimbal-only runs still fail loudly."""
+    import numpy as np
+    import warp as wp
+
+    from nexus_uav._src.core.signals import Signal
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = quad_author.author(tmp_path / "mon_quad.usda")
+
+    class _ConstFlightCtrl(Component):
+        role = "controller"
+        name = "flight_ctrl"
+
+        def __init__(self) -> None:
+            self._sig = Signal("controls", wp.float32, shape=(1, 4))
+            self._vals = np.full((1, 4), 0.7, dtype=np.float32)
+
+        def _write(self, _tick) -> None:
+            self._sig.write(self._vals)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctrl", "host", self._write, writes=(self._sig,))]
+
+    class _ControlsMonitor(Component):
+        role = "sensor"
+        name = "ctrl_monitor"
+
+        def __init__(self) -> None:
+            self._in = Signal("controls", wp.float32, shape=(1, 4))
+            self.seen_max: float = 0.0
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"controls": ("flight_ctrl",)}
+
+        def _observe(self, _tick) -> None:
+            arr = self._in.read()
+            if arr is not None:
+                self.seen_max = max(self.seen_max, float(np.asarray(arr).max()))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("monitor", "host", self._observe, reads=(self._in,))]
+
+    mon = _ControlsMonitor()
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_ConstFlightCtrl(), mon],
+        run_dir=tmp_path / "r_mon_esc",
+    ) as sim:
+        sim.start()
+        for _ in range(15):
+            assert sim.step() is True
+        assert sim._orch is not None
+        # Both the observer received controls and the rotor ESCs stayed auto-wired to flight_ctrl.
+        assert mon.seen_max == pytest.approx(0.7, abs=1e-4)
+        esc_links = [(r, sig, w) for r, sig, w, _ in sim._orch.engine.connections if sig == "controls" and r is not mon]
+        assert len(esc_links) == 4
+
+    # A controller targeted only by an actuator-role consumer still triggers the missing flight-controller error.
+    class _GimbalOnlyCtrl(Component):
+        role = "controller"
+        name = "gimbal_ctrl"
+
+        def __init__(self) -> None:
+            self._sig = Signal("controls", wp.float32, shape=(1, 3))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("gimbal", "host", lambda _t: None, writes=(self._sig,))]
+
+    class _DummyGimbalActuator(Component):
+        role = "actuator"
+        name = "gimbal_motor"
+
+        def __init__(self) -> None:
+            self._in = Signal("controls", wp.float32, shape=(1, 3))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"controls": ("gimbal_ctrl",)}
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act", "host", lambda _t: None, reads=(self._in,))]
+
+    with pytest.raises(ValueError, match="unwired rotor ESCs have no flight controller"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_GimbalOnlyCtrl(), _DummyGimbalActuator()],
+            run_dir=tmp_path / "r_gimbal_only",
+        ):
+            pass
+
+
+def test_python_components_receive_distinct_seedtree_seeds_and_spawn_recorded_in_receipt(tmp_path, monkeypatch):
+    """Python components receive distinct ``SeedTree`` seeds and initial vehicle pose overrides enter ``TestedConfig``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_seed"
+    proj.mkdir()
+    veh = str(_pure_physical_vehicle(proj))
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n  seed_a:\n    runtime: { seed: 101 }\n  seed_b:\n    runtime: { seed: 202 }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    class _SeedSensor(Component):
+        role = "sensor"
+
+        def __init__(self, label: str) -> None:
+            self.name = label
+            self.bound_seed: int = 0
+
+        def bind(self, ctx) -> None:
+            self.bound_seed = ctx.seed
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", lambda _t: None)]
+
+    s1_a, s2_a = _SeedSensor("noise_a"), _SeedSensor("noise_b")
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        preset="seed_a",
+        device="cpu",
+        spawn=(0.0, 0.0, 1.0),
+        components=[sv.Controller(), s1_a, s2_a],
+        run_dir=tmp_path / "r_seed_a",
+    ) as sim_a:
+        assert sim_a._orch is not None
+        settings_a = dict(sim_a._orch.settings)
+
+    s1_b, s2_b = _SeedSensor("noise_a"), _SeedSensor("noise_b")
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        preset="seed_b",
+        device="cpu",
+        spawn=(0.0, 0.0, 10.0),
+        components=[sv.Controller(), s1_b, s2_b],
+        run_dir=tmp_path / "r_seed_b",
+    ) as sim_b:
+        assert sim_b._orch is not None
+        settings_b = dict(sim_b._orch.settings)
+
+    assert s1_a.bound_seed != 0 and s2_a.bound_seed != 0 and s1_a.bound_seed != s2_a.bound_seed
+    assert s1_a.bound_seed != s1_b.bound_seed and s2_a.bound_seed != s2_b.bound_seed
+    assert settings_a["spawn"] == {"pos": [0.0, 0.0, 1.0]}
+    assert settings_b["spawn"] == {"pos": [0.0, 0.0, 10.0]}
+    assert settings_a != settings_b

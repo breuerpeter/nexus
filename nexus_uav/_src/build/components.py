@@ -64,7 +64,9 @@ def scope_specs(
             )
         on[spec.prim] = spec.schema
     if role == "controller" and not role_specs and not allow_empty_controller:
-        raise ValueError(
+        from nexus_uav._src.config.catalog import CatalogValueError
+
+        raise CatalogValueError(
             f"{root}: no controller is attached to this run; pass --preset sitl, Sim(..., preset='sitl'), "
             "or Sim(..., components=[...])"
         )

@@ -237,3 +237,13 @@ def test_the_released_record_is_what_its_command_writes_from_the_nexus_plugin():
     from nexus_uav._src.usd.released import RECORD, record_text
 
     assert RECORD.read_text() == record_text(PLUGIN)
+
+
+@pytest.mark.parametrize("retired_schema", ["NexusPx4API_1", "NexusPx4SitlAPI", "NexusSensorRoleAPI"])
+def test_retired_non_plant_schemas_fail_loudly_in_reader(tmp_path, retired_schema):
+    """Opening a legacy stage that applies a retired non-plant schema fails loudly naming the schema version."""
+    vehicle = _vehicle(tmp_path, f'    def Scope "Legacy" (prepend apiSchemas = ["{retired_schema}"])\n    {{\n    }}')
+    with pytest.raises(ValueError) as exc:
+        resolve_components(vehicle, Registry({}))
+    msg = str(exc.value)
+    assert all(text in msg for text in ("/Vehicle/Legacy", retired_schema, version("nexus-uav"))), msg

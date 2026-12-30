@@ -1066,3 +1066,15 @@ def test_cli_unknown_peer_and_missing_ouster_lidar_exit_cleanly_without_tracebac
         assert exc3.value.__cause__ is None
     finally:
         plugins_mod.clear_plugin_cache()
+
+
+def test_cli_missing_controller_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """Running a Pure Plant vehicle without a controller or preset exits cleanly with the ``--preset sitl`` hint."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--vehicle", "quad", "--scene", "empty", "--device", "cpu"])
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "no controller is attached" in msg and "--preset sitl" in msg, msg
+    assert exc.value.__cause__ is None

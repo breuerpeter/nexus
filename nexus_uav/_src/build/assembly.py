@@ -462,11 +462,17 @@ def resolve_wiring(
     links.extend(_resolve_authored_links(by_prim, connections, physics))
     # Auto-bind unwired command elements reading ``controls`` (such as Pure Plant rotor ESCs with no
     # authored ``nexus:inputs:controls``) to the run's attached flight controller, excluding controllers
-    # already targeted by explicit actuator links (such as a camera gimbal controller).
+    # already targeted by explicit command/actuator links (such as a camera gimbal controller driving
+    # torque motors) while allowing passive monitors or sensors to observe the flight controller's controls.
     wired_controls = {id(reader) for reader, signal, *_ in links if signal == "controls"}
     unwired_cmds = [cmd for cmd in assembly.commands if _reads(cmd, "controls") and id(cmd) not in wired_controls]
     if unwired_cmds and assembly.controllers:
-        targeted_ctrl_ids = {id(writer) for _reader, signal, writer, _ws in links if signal == "controls"}
+        actuator_consumer_ids = {id(c) for c in (*assembly.commands, *assembly.actuators)}
+        targeted_ctrl_ids = {
+            id(writer)
+            for reader, signal, writer, _ws in links
+            if signal == "controls" and id(reader) in actuator_consumer_ids
+        }
         controls_writers = [c for c in assembly.controllers if _output(c, "controls") is not None]
         flight_ctrls = [c for c in controls_writers if id(c) not in targeted_ctrl_ids]
         if len(flight_ctrls) == 1:

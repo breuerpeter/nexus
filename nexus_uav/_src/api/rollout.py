@@ -33,6 +33,7 @@ from nexus_uav._src.build.launch import (
     _check_deferred_hooks,
     _check_peer_ports,
     _check_unique_peers,
+    _constructor_pin,
     _freeze_sibling_ports,
     _instance_probe,
     _make_or_bind_peer,
@@ -52,6 +53,7 @@ from nexus_uav._src.config import Catalog, LaunchConfig
 from nexus_uav._src.core import BuildContext, Clock, SeedTree, TickEngine
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_components
 from nexus_uav._src.core.interfaces import TICK_ROLES, Component, Stage, component_role
+from nexus_uav._src.core.plugins import canonical_peer_name
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
 from nexus_uav._src.core.signals import Signal
@@ -66,6 +68,7 @@ from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import Rotor, base_body_index, single_controller_rotors, vehicle_rotors
 
 _SUPPORTED_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI", "NexusDragAPI", "NexusBatteryAPI"})
+_PROPULSION_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI"})
 
 
 @dataclass(frozen=True)
@@ -124,29 +127,48 @@ class _TraceController(Component):
     role = "controller"
     name = "trace"
 
-    def __init__(self, commands: np.ndarray, bus_voltage: np.ndarray | None = None) -> None:
+    def __init__(
+        self,
+        commands: np.ndarray,
+        bus_voltage: np.ndarray | None = None,
+        *,
+        per_rotor_bus: bool = False,
+    ) -> None:
         self._commands = np.ascontiguousarray(commands, dtype=np.float32)
         self._bus_voltage = None if bus_voltage is None else np.ascontiguousarray(bus_voltage, dtype=np.float32)
         self.num_envs = int(self._commands.shape[0])
         self._steps = int(self._commands.shape[1])
         self._cursor = 0
         self.controls = Signal("controls", wp.float32, shape=(self.num_envs, int(self._commands.shape[2])))
-        self.bus_voltage = (
-            None
-            if self._bus_voltage is None
-            else Signal("bus_voltage", wp.float32, shape=(self.num_envs, int(self._bus_voltage.shape[2])))
-        )
+        if self._bus_voltage is None:
+            self.bus_voltage: Signal | None = None
+            self._rotor_bus_voltages: tuple[Signal, ...] = ()
+        elif per_rotor_bus:
+            self.bus_voltage = None
+            self._rotor_bus_voltages = tuple(
+                Signal(f"bus_voltage_{k}", wp.float32, shape=(self.num_envs,))
+                for k in range(int(self._bus_voltage.shape[2]))
+            )
+        else:
+            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(self.num_envs, int(self._bus_voltage.shape[2])))
+            self._rotor_bus_voltages = ()
 
     def _write_next(self, tick: Any) -> None:
         if self._cursor < self._steps:
             self.controls.write(self._commands[:, self._cursor, :])
-            if self.bus_voltage is not None and self._bus_voltage is not None:
-                self.bus_voltage.write(self._bus_voltage[:, self._cursor, :])
+            if self._bus_voltage is not None:
+                if self.bus_voltage is not None:
+                    self.bus_voltage.write(self._bus_voltage[:, self._cursor, :])
+                for k, sig in enumerate(self._rotor_bus_voltages):
+                    sig.write(self._bus_voltage[:, self._cursor, k])
             self._cursor += 1
 
     def stages(self) -> list[Stage]:
-        writes = (self.controls,) if self.bus_voltage is None else (self.controls, self.bus_voltage)
-        return [Stage("trace", "host", self._write_next, writes=writes)]
+        writes: list[Signal] = [self.controls]
+        if self.bus_voltage is not None:
+            writes.append(self.bus_voltage)
+        writes.extend(self._rotor_bus_voltages)
+        return [Stage("trace", "host", self._write_next, writes=tuple(writes))]
 
 
 def _validate_state(initial: RolloutState) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
@@ -286,11 +308,13 @@ def _build_rollout_elements(
     *,
     specs: list[ComponentSpec],
     use_battery: bool,
+    propulsion_replaced: bool = False,
     has_bus_override: bool,
     soc_overrides: dict[str, float],
     extra_components: Sequence[tuple[Component, str, str]] = (),
     replaced_prims: Mapping[int, str] | None = None,
     rollout_ctx: BuildContext | None = None,
+    seedtree: SeedTree | None = None,
 ) -> tuple[
     list[Component],
     list[Component],
@@ -327,58 +351,70 @@ def _build_rollout_elements(
         for comp, role, key_name in extra_components:
             planned_prim = (replaced_prims or {}).get(id(comp))
             explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+            bucket = buckets[role]
+            replaced_idx: int | None = None
+            matched_prim: str | None = None
+            if planned_prim is None:
+                if isinstance(explicit_prim, str) and explicit_prim in by_prim:
+                    for idx, existing in enumerate(bucket):
+                        if existing in by_prim[explicit_prim]:
+                            replaced_idx = idx
+                            matched_prim = explicit_prim
+                            break
+                if replaced_idx is None and comp.name is not None:
+                    want = comp.name.lower()
+                    for idx, existing in enumerate(bucket):
+                        if (getattr(existing, "name", None) or "").lower() == want:
+                            replaced_idx = idx
+                            for prim, comps in by_prim.items():
+                                if existing in comps:
+                                    matched_prim = prim
+                                    break
+                            break
+            effective_prim = (
+                planned_prim
+                or matched_prim
+                or (explicit_prim if isinstance(explicit_prim, str) and explicit_prim else f"/Python/{role}/{key_name}")
+            )
+            ctx_prim = (
+                planned_prim
+                or matched_prim
+                or (explicit_prim if isinstance(explicit_prim, str) and explicit_prim else None)
+            )
+            comp_seed = seedtree.seed_for(effective_prim) if seedtree is not None else None
+            comp_inputs = stage_data.connections.get(effective_prim, {})
             comp.bind(
                 rollout_ctx.for_prim(
-                    explicit_prim if isinstance(explicit_prim, str) else None,
+                    ctx_prim,
                     instance_name=comp.name or key_name,
+                    seed=comp_seed,
+                    inputs=comp_inputs,
                 )
             )
-            bucket = buckets[role]
-            replaced = False
             if planned_prim is not None:
                 bucket.append(comp)
                 by_prim.setdefault(planned_prim, []).append(comp)
                 replaced_prim_set.add(planned_prim)
-                replaced = True
+            elif replaced_idx is not None:
+                existing = bucket[replaced_idx]
+                bucket[replaced_idx] = comp
+                if matched_prim is not None:
+                    by_prim[matched_prim] = [comp if c is existing else c for c in by_prim[matched_prim]]
+                    replaced_prim_set.add(matched_prim)
             else:
-                if isinstance(explicit_prim, str) and explicit_prim in by_prim:
-                    for idx, existing in enumerate(bucket):
-                        if existing in by_prim[explicit_prim]:
-                            bucket[idx] = comp
-                            by_prim[explicit_prim] = [comp if c is existing else c for c in by_prim[explicit_prim]]
-                            replaced_prim_set.add(explicit_prim)
-                            replaced = True
-                            break
-                if not replaced and comp.name is not None:
-                    want = comp.name.lower()
-                    for idx, existing in enumerate(bucket):
-                        if (getattr(existing, "name", None) or "").lower() == want:
-                            bucket[idx] = comp
-                            for prim, comps in by_prim.items():
-                                if existing in comps:
-                                    by_prim[prim] = [comp if c is existing else c for c in comps]
-                                    replaced_prim_set.add(prim)
-                                    break
-                            replaced = True
-                            break
-                if not replaced:
-                    bucket.append(comp)
-                    virtual_prim = (
-                        explicit_prim
-                        if isinstance(explicit_prim, str) and explicit_prim
-                        else f"/Python/{role}/{key_name}"
-                    )
-                    by_prim.setdefault(virtual_prim, []).append(comp)
+                bucket.append(comp)
+                by_prim.setdefault(effective_prim, []).append(comp)
         return replaced_prim_set
 
-    if use_battery:
-        bat_specs = [
+    if use_battery or propulsion_replaced:
+        mod_specs = [
             ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
             if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
             else s
             for s in specs
+            if not (has_bus_override and s.schema == "NexusBatteryAPI")
         ]
-        built = assembly.declared_elements(physics, stage_data, None, 0, specs=bat_specs)
+        built = assembly.declared_elements(physics, stage_data, None, 0, specs=mod_specs)
         for role in assembly.ELEMENT_ROLES:
             items = [(s, c) for s, c in built if s.role == role]
             counts: dict[str, int] = {}
@@ -403,6 +439,8 @@ def _build_rollout_elements(
             kept: dict[str, list[str]] = {}
             for sig, targets in ins.items():
                 if sig == "controls":
+                    continue
+                if has_bus_override and sig in ("bus_voltage", "bus_current"):
                     continue
                 # Skip authored inputs on a replaced prim when the replacement component doesn't read them.
                 if p in replaced_prim_set and not any(assembly._reads(c, sig) for c in by_prim[p]):
@@ -657,6 +695,9 @@ def rollout_open_loop(
 
     elem_specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
     effective_elem_specs, replaced_extra_prims = _plan_extra_replacements(elem_specs, extra_components)
+    propulsion_replaced = sum(1 for s in effective_elem_specs if s.schema in _PROPULSION_SCHEMAS) < sum(
+        1 for s in elem_specs if s.schema in _PROPULSION_SCHEMAS
+    )
     registry = Registry()
     explicit_peer_names = {spec.name for spec in explicit_peer_specs}
     configured_peers = _apply_launch_peer_entries([], launch_peer_overrides, registry, explicit_peer_names)
@@ -674,7 +715,14 @@ def rollout_open_loop(
     standalone_peers: list[PeerSpec] = []
     for spec in active_peers:
         matched_req_keys = [
-            req_key for req_key, req_cls in required_peers.items() if spec.cls is req_cls or spec.name == req_key
+            req_key
+            for req_key, req_cls in required_peers.items()
+            if spec.cls is req_cls
+            or (
+                spec.instance is not None
+                and spec.name in (req_key, req_cls.name, canonical_peer_name(req_key))
+                and (not getattr(req_cls, "internal_service", False) or getattr(spec.cls, "internal_service", False))
+            )
         ]
         if matched_req_keys:
             for req_key in matched_req_keys:
@@ -708,10 +756,13 @@ def rollout_open_loop(
 
     all_peer_classes: list[type] = []
     seen_peer_classes: set[type] = set()
+    instance_by_name: dict[str, Any] = {}
     for spec in (*active_peers, *(req_spec for _, req_spec in pure_required_specs)):
         if spec.cls not in seen_peer_classes:
             seen_peer_classes.add(spec.cls)
             all_peer_classes.append(spec.cls)
+        if spec.instance is not None:
+            instance_by_name.setdefault(spec.name, spec.instance)
     peer_pins: dict[str, Any] = {}
     peer_pins_by_cls: dict[type, Any] = {}
     if all_peer_classes:
@@ -721,6 +772,21 @@ def rollout_open_loop(
             classes_by_name.setdefault(cls.name, []).append(cls)
         _check_catalog_pins(pin_layers, extra_known=tuple(classes_by_name))
         for name, clss in classes_by_name.items():
+            inst_pin = _constructor_pin(instance_by_name.get(name))
+            if inst_pin is not None:
+                checked_inst_list = []
+                for cls in clss:
+                    checked_inst = cls.check_pin(inst_pin) if callable(getattr(cls, "check_pin", None)) else inst_pin
+                    if (
+                        getattr(inst_pin, "from_project", False)
+                        and hasattr(checked_inst, "with_project_origin")
+                        and not checked_inst.from_project
+                    ):
+                        checked_inst = checked_inst.with_project_origin(True)
+                    peer_pins_by_cls[cls] = checked_inst
+                    checked_inst_list.append(checked_inst)
+                peer_pins[name] = _merge_checked_pins(name, checked_inst_list)
+                continue
             pin = _resolve_peer_pin(name, pin_layers, launch_peer_overrides)
             if pin is None:
                 for cls in clss:
@@ -793,6 +859,7 @@ def rollout_open_loop(
                 peers=tuple(sorted({spec.name for spec in (*active_peers, *(r for _, r in pure_required_specs))})),
                 rotors=tuple(declared),
             )
+            seedtree = SeedTree(cfg.get("seed", 42))
             (
                 cmd_els,
                 act_els,
@@ -809,11 +876,13 @@ def rollout_open_loop(
                 declared,
                 specs=effective_elem_specs,
                 use_battery=use_battery,
+                propulsion_replaced=propulsion_replaced,
                 has_bus_override=bus_v is not None,
                 soc_overrides=soc_overrides,
                 extra_components=extra_components,
                 replaced_prims=replaced_extra_prims,
                 rollout_ctx=rollout_ctx,
+                seedtree=seedtree,
             )
 
             peer_input_components: list[Component] = []
@@ -821,7 +890,6 @@ def rollout_open_loop(
             pass2_peers: list[Any] = []
             all_peer_objs: list[Any] = []
             if all_peer_classes:
-                seedtree = SeedTree(cfg.get("seed", 42))
                 serial_links, serial_ends = _serial_links(active_peers)
                 peer_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
                 peers_by_key: dict[str, Any] = {}
@@ -875,7 +943,10 @@ def rollout_open_loop(
                 comp_entries = [(prim, comp) for prim, comps in by_prim.items() for comp in comps]
                 _check_peer_ports(peer_entries, components=comp_entries)
                 if peer_connections:
-                    peer_input_components = list(assembly._link_ends(peers_by_key, peer_connections, by_prim).values())
+                    peer_ends = assembly._link_ends(peers_by_key, peer_connections, by_prim)
+                    peer_input_components = list(peer_ends.values())
+                    by_prim_with_peers = {**by_prim, **{prim: [end] for prim, end in peer_ends.items()}}
+                    links = [*links, *assembly._resolve_authored_links(by_prim_with_peers, peer_connections, physics)]
 
                 started_ids: set[int] = set()
                 for peer_obj in needed_links.values():
@@ -913,7 +984,18 @@ def rollout_open_loop(
                 peer_obj.set_peer_ports(snapshot)
                 _start(peer_obj, started_peers)
 
-            controller = _TraceController(cmd, bus_v)
+            use_per_rotor_bus = bus_v is not None and propulsion_replaced
+            controller = _TraceController(cmd, bus_v, per_rotor_bus=use_per_rotor_bus)
+            if use_per_rotor_bus:
+                channel_to_idx = {r.channel: idx for idx, r in enumerate(declared)}
+                bus_links = [
+                    (comp, "bus_voltage", controller, f"bus_voltage_{channel_to_idx[int(comp.channel)]}")
+                    for comp in cmd_els
+                    if assembly._reads(comp, "bus_voltage")
+                    and hasattr(comp, "channel")
+                    and int(comp.channel) in channel_to_idx
+                ]
+                links = [*links, *bus_links]
             recorder = Recorder(staging=min(steps + 1, 1024))
             engine = TickEngine(
                 clock=Clock(float(dt)),
@@ -988,7 +1070,7 @@ def rollout_open_loop(
     finally:
         for comp in reversed(connected_components):
             try:
-                comp.disconnect()
+                comp.close()
             except Exception:
                 pass
         if engine is not None:

@@ -269,3 +269,32 @@ def test_pure_plant_schema_audit_catches_unregistered_retired_schemas_in_referen
     authored_nexus = {schema for schema in _authored_api_schemas(stage) if schema.startswith("Nexus")}
     disallowed = authored_nexus - set(schema_names())
     assert disallowed == {"NexusControllerRoleAPI", "NexusPx4API_1"}
+
+
+def test_validate_schema_dir_rejects_missing_declared_default_and_mismatched_usd_type(tmp_path: Path):
+    """``validate_schema_dir`` fails if a declared default disappears or a registered attribute changes type."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class PrecisionGeoAPI(Schema):
+        """Precision geographic coordinates."""
+
+        applies_to = ("Gprim",)
+        lat: float = Attr(47.397742, usd_type="double", doc="Latitude.", value_range="[-90, 90]", units="deg")
+        count: int = Attr(3, doc="Count.", value_range="[0, inf)", units="none")
+
+    out_dir = tmp_path / "strict_val"
+    _, usda_path = generate_schema_files([PrecisionGeoAPI], out_dir, plugin_name="strict_val", validate=True)
+    orig_text = usda_path.read_text(encoding="utf-8")
+
+    # 1) Removing a declared attribute default fails validation even when prop.default is None.
+    assert "double nexus:lat = 47.397742" in orig_text
+    usda_path.write_bytes(orig_text.replace("double nexus:lat = 47.397742", "double nexus:lat").encode("utf-8"))
+    with pytest.raises(ValueError, match="missing expected fallback"):
+        validate_schema_dir(out_dir, schemas=[PrecisionGeoAPI])
+
+    # 2) Changing the registered attribute type (double -> float) fails validation.
+    usda_path.write_bytes(
+        orig_text.replace("double nexus:lat = 47.397742", "float nexus:lat = 47.397742").encode("utf-8")
+    )
+    with pytest.raises(ValueError, match=r"registered type 'float' != expected 'double'"):
+        validate_schema_dir(out_dir, schemas=[PrecisionGeoAPI])
