@@ -480,10 +480,16 @@ class ControlServer:
             with self._lock:
                 if self._state != "running":
                     return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"simulation is {self._state}"})
-            if call() is False and path == "/step":
+            res = call()
+            if path == "/step" and res is False:
                 with self._lock:
                     code = HTTPStatus.SERVICE_UNAVAILABLE if self._state != "running" else HTTPStatus.CONFLICT
                 return _reply(code, {"error": "step did not complete all requested ticks"})
+            if path == "/pause":
+                with self._lock:
+                    stopping = self._state != "running"
+                if stopping or (not isinstance(controls, Mapping) and getattr(controls, "paused", True) is False):
+                    return _reply(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "simulation stopped before pausing"})
         except (ValueError, TypeError) as exc:
             return _reply(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except NotImplementedError as exc:
@@ -492,7 +498,12 @@ class ControlServer:
             with self._lock:
                 stopping = self._state != "running"
             is_pause_err = isinstance(exc, NotPausedError) or (path == "/step" and "paused" in str(exc).lower())
-            code = HTTPStatus.CONFLICT if is_pause_err else (HTTPStatus.SERVICE_UNAVAILABLE if (stopping or "ended" in str(exc).lower()) else HTTPStatus.CONFLICT)  # fmt: skip
+            if is_pause_err:
+                code = HTTPStatus.CONFLICT
+            elif stopping or "ended" in str(exc).lower():
+                code = HTTPStatus.SERVICE_UNAVAILABLE
+            else:
+                code = HTTPStatus.CONFLICT
             return _reply(code, {"error": str(exc)})
         except Exception as exc:
             logger.warning(f"control POST {path} failed: {exc}")

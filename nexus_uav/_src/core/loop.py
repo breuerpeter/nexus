@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import signal
 import socket
 import threading
 import time
@@ -35,7 +36,7 @@ from nexus_uav._src.diagnostics import diagnostics
 
 from .engine import ROLE_FOLDERS, TickEngine, _check_exchange_timeout, instance_label
 from .errors import RunError
-from .interrupts import hold_interrupts, stop_signals
+from .interrupts import STOP_SIGNALS, hold_interrupts
 from .locks import PushPortClaim, try_claim_push_port
 from .logging import logger
 from .outcome import log_run_exception
@@ -69,6 +70,7 @@ def _peer_name(peer) -> str:
 
 
 _PUSH_PORT_MAX_ATTEMPTS = 1024
+_BOUNDARY_CANCEL = object()
 
 
 class NotPausedError(RuntimeError):
@@ -331,9 +333,17 @@ class SessionRunner:
         self._terminal = False
         self._ticks_iter = None
         self._ended = False  # set once the run completes, fails, or closes so step() never restarts it
-        self._ctrl_cond, self._loop_tid, self._pace_gen = threading.Condition(), None, 0
-        self._paused = self._pause_waiting = self._in_run = self._stepping = self._direct_busy = False
+        self._ctrl_cond = threading.Condition()
+        self._loop_tid: int | None = None
+        self._pace_gen = 0
+        self._paused = False
+        self._pause_waiting = False
+        self._in_run = False
+        self._stepping = False
+        self._direct_busy = False
         self._active_step: _LoopReq | None = None
+        self._stepping_req: _LoopReq | None = None
+        self._saved_signals: dict[int, Any] | None = None
         self._pending_actions: deque[_LoopReq] = deque()
         self._pending_steps: deque[_LoopReq] = deque()
         self.preroll_timeout = preroll_timeout
@@ -541,6 +551,24 @@ class SessionRunner:
         )
         return prof
 
+    def _install_stop_signals(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        with self._ctrl_cond:
+            if self._saved_signals is not None:
+                return
+            self._saved_signals = {sig: signal.signal(sig, signal.default_int_handler) for sig in STOP_SIGNALS}
+
+    def _restore_stop_signals(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        with self._ctrl_cond:
+            previous = self._saved_signals
+            self._saved_signals = None
+        if previous is not None:
+            for sig, handler in previous.items():
+                signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
     @property
     def paused(self) -> bool:
         """Whether interactive pause is active."""
@@ -551,29 +579,48 @@ class SessionRunner:
         """Pause cleanly at the next tick boundary without tearing down peers."""
         tid = threading.get_ident()
         with self._ctrl_cond:
-            if not (self._ended or self._stop):
-                self._paused = True
-                self._ctrl_cond.notify_all()
-                while (self._in_run or self._stepping) and tid != self._loop_tid and self._paused and not self._pause_waiting and not self._ended and not self._stop:  # fmt: skip
-                    self._ctrl_cond.wait(timeout=0.05)
+            if self._ended or self._stop:
+                return
+            self._paused = True
+            self._ctrl_cond.notify_all()
+            while (
+                (self._in_run or self._stepping)
+                and tid != self._loop_tid
+                and self._paused
+                and not self._pause_waiting
+                and not self._ended
+                and not self._stop
+            ):
+                self._ctrl_cond.wait(timeout=0.05)
+            if self._ended or self._stop:
+                self._paused = False
 
     def resume(self) -> None:
         """Resume a paused loop and re-anchor pacing without catch-up burst."""
         with self._ctrl_cond:
             if self._paused:
-                self._paused, self._pace_gen = False, self._pace_gen + 1
+                self._paused = False
+                self._pace_gen += 1
                 while self._pending_steps:
                     req = self._pending_steps.popleft()
                     req.remaining = 0
-                    req.done.set() if req is not self._active_step else None
+                    if req is not self._active_step:
+                        req.done.set()
                 self._ctrl_cond.notify_all()
 
     def set_rtf(self, rtf: float | None) -> None:
         """Update live Real-Time Factor (RTF) pacing (``None`` = unpaced, finite ``> 0`` = target) and re-anchor."""
-        if rtf is not None and (isinstance(rtf, bool) or not isinstance(rtf, numbers.Real) or not math.isfinite(float(rtf)) or float(rtf) <= 0.0):  # fmt: skip
+        if rtf is not None and (
+            isinstance(rtf, bool)
+            or not isinstance(rtf, numbers.Real)
+            or not math.isfinite(float(rtf))
+            or float(rtf) <= 0.0
+        ):
             raise ValueError(f"rtf must be a finite positive number or None, got {rtf!r}")
         if self._free_peers and (rtf is None or float(rtf) != 1.0):
-            raise ValueError(f"{' and '.join(self._free_peers)} runs free on its own clock and requires rtf=1, got {rtf!r}")  # fmt: skip
+            raise ValueError(
+                f"{' and '.join(self._free_peers)} runs free on its own clock and requires rtf=1, got {rtf!r}"
+            )
         clk: Any = self.clock
         if not hasattr(clk, "rtf"):
             raise NotImplementedError("clock does not support live RTF updates")
@@ -599,7 +646,8 @@ class SessionRunner:
     def _submit_physics(self, attr: str, *args: Any, **kwargs: Any) -> None:
         if not callable(fn := getattr(self.physics, attr, None)):
             raise NotImplementedError(f"physics backend does not support {attr}")
-        tid, req = threading.get_ident(), None
+        tid = threading.get_ident()
+        req: _LoopReq | None = None
         with self._ctrl_cond:
             while True:
                 if self._ended or (self.engine.tick is None and not self._in_run and not self._stepping):
@@ -626,9 +674,15 @@ class SessionRunner:
             raise req.error
 
     def _fail_pending_controls(self, message: str) -> None:
-        self._pause_waiting, active, self._active_step = False, self._active_step, None
-        for req in (*self._pending_steps, *self._pending_actions, *([active] if active else ())):
-            req.error = RuntimeError(message) if req.ran == 0 else req.error
+        self._pause_waiting = False
+        active = self._active_step
+        self._active_step = None
+        reqs = [*self._pending_steps, *self._pending_actions]
+        if active is not None and active not in reqs:
+            reqs.append(active)
+        for req in reqs:
+            if req.ran == 0:
+                req.error = RuntimeError(message)
             req.done.set()
         self._pending_steps.clear()
         self._pending_actions.clear()
@@ -645,51 +699,78 @@ class SessionRunner:
                 req.done.set()
                 self._ctrl_cond.notify_all()
 
-    def _wait_at_tick_boundary(self) -> _LoopReq | None:
+    def _wait_at_tick_boundary(self) -> _LoopReq | object | None:
         while True:
             act: _LoopReq | None = None
             with self._ctrl_cond:
-                if self._stop or (not self._pending_actions and not self._paused):
+                if self._stop:
                     self._pause_waiting = False
                     self._ctrl_cond.notify_all()
                     return None
                 if self._pending_actions:
                     act = self._pending_actions.popleft()
+                elif not self._in_run and self._stepping_req is not None and self._stepping_req.done.is_set():
+                    self._pause_waiting = False
+                    self._ctrl_cond.notify_all()
+                    return _BOUNDARY_CANCEL
+                elif not self._paused:
+                    self._pause_waiting = False
+                    self._ctrl_cond.notify_all()
+                    return None
                 elif self._pending_steps and self._pending_steps[0].remaining > 0:
                     sreq = self._pending_steps[0]
                     sreq.remaining -= 1
                     if sreq.remaining <= 0:
                         self._pending_steps.popleft()
-                    self._active_step, self._pause_waiting = sreq, False
+                    self._active_step = sreq
+                    self._pause_waiting = False
                     return sreq
                 else:
                     self._pause_waiting = True
                     self._ctrl_cond.notify_all()
                     self._ctrl_cond.wait(timeout=0.05)
-            self._run_action(act) if act is not None else (self._check_peers_alive() if not self._stop and self.peers else None)  # fmt: skip
+            if act is not None:
+                self._run_action(act)
+            elif not self._stop and self.peers:
+                self._check_peers_alive()
 
     def _pace_tick(self, seen: int) -> int:
         clk: Any = self.clock
-        if getattr(time, "__name__", None) != "time" or not (hasattr(clk, "rtf") and hasattr(clk, "_deadline")):
+        if not (hasattr(clk, "rtf") and hasattr(clk, "_deadline")):
             self.clock.throttle()
             with self._ctrl_cond:
                 if self._pace_gen != seen:
-                    seen, self._rtf_wall_prev = self._pace_gen, None
+                    seen = self._pace_gen
+                    self._rtf_wall_prev = None
             return seen
         with self._ctrl_cond:
             if self._pace_gen != seen:
-                seen, self._rtf_wall_prev, clk._deadline = self._pace_gen, None, None
+                seen = self._pace_gen
+                self._rtf_wall_prev = None
+                clk._deadline = None
             if clk.rtf <= 0:
                 return seen
             now = time.time()
             dl = (now if clk._deadline is None else clk._deadline) + clk.dt / clk.rtf
             clk._deadline = now - 0.25 if now - dl > 0.25 else dl
+            deadline = clk._deadline
+        if getattr(time, "__name__", None) != "time":
+            if (rem := deadline - now) > 0.0:
+                time.sleep(rem)
+            with self._ctrl_cond:
+                if self._pace_gen != seen:
+                    seen = self._pace_gen
+                    self._rtf_wall_prev = None
+                    clk._deadline = None
+            return seen
         while True:
             act: _LoopReq | None = None
             with self._ctrl_cond:
                 if self._stop or self._paused or self._pace_gen != seen:
                     if self._pace_gen != seen:
-                        seen, self._rtf_wall_prev, clk._deadline = self._pace_gen, None, None
+                        seen = self._pace_gen
+                        self._rtf_wall_prev = None
+                        clk._deadline = None
                     return seen
                 if self._pending_actions:
                     act = self._pending_actions.popleft()
@@ -702,11 +783,33 @@ class SessionRunner:
             if act is not None:
                 self._run_action(act)
 
-    def reset_state(self, position: Sequence[float], orientation: Sequence[float] | None = None, linear_velocity: Sequence[float] = (0.0, 0.0, 0.0), angular_velocity: Sequence[float] = (0.0, 0.0, 0.0), *, env_id: int = 0) -> None:  # fmt: skip
+    def reset_state(
+        self,
+        position: Sequence[float],
+        orientation: Sequence[float] | None = None,
+        linear_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+        angular_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        env_id: int = 0,
+    ) -> None:
         """Schedule a world-frame base pose and twist reset on the loop thread and wait for completion."""
-        self._submit_physics("set_base_pose_twist", position, orientation, linear_velocity, angular_velocity, env_id=env_id)  # fmt: skip
+        self._submit_physics(
+            "set_base_pose_twist",
+            position,
+            orientation,
+            linear_velocity,
+            angular_velocity,
+            env_id=env_id,
+        )
 
-    def apply_wrench(self, force: Sequence[float], torque: Sequence[float] = (0.0, 0.0, 0.0), *, duration_s: float = 0.05, env_id: int = 0) -> None:  # fmt: skip
+    def apply_wrench(
+        self,
+        force: Sequence[float],
+        torque: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        duration_s: float = 0.05,
+        env_id: int = 0,
+    ) -> None:
         """Schedule a transient world-frame base-body disturbance wrench for ``duration_s`` of sim time."""
         self._submit_physics("apply_wrench", force, torque, duration_s=duration_s, env_id=env_id)
 
@@ -719,6 +822,8 @@ class SessionRunner:
         with self._ctrl_cond:
             self._stop = True
             self._ctrl_cond.notify_all()
+        if self._ended:
+            self._restore_stop_signals()
 
     def _should_cancel_wait(self) -> bool:
         """Return whether a blocking host stage should cancel its wait because the run stopped or a peer exited."""
@@ -739,7 +844,11 @@ class SessionRunner:
         The live RTF lands in ``run_stats``. For the span of the run SIGTERM and SIGHUP end it as
         Ctrl-C does, so each reaches this teardown.
         """
-        yield from self._run()
+        self._install_stop_signals()
+        try:
+            yield from self._run()
+        finally:
+            self._restore_stop_signals()
 
     def _run(self):
         run_failed = False
@@ -1546,7 +1655,11 @@ class SessionRunner:
         try:
             while not self._stop and not tick.done and (self.max_steps is None or count < self.max_steps):
                 was_prerolling = prerolling
-                active_step = None if prerolling else self._wait_at_tick_boundary()
+                boundary = None if prerolling else self._wait_at_tick_boundary()
+                if boundary is _BOUNDARY_CANCEL:
+                    yield
+                    continue
+                active_step = boundary if isinstance(boundary, _LoopReq) else None
                 if self._stop:
                     break
                 if not prerolling and self.peers:
@@ -1895,10 +2008,15 @@ class SessionRunner:
         tid = threading.get_ident()
         with self._ctrl_cond:
             if n is None and self._ended:
-                return False
-            if n is None and not (self._in_run and tid != self._loop_tid):
-                req, steps = None, 1
+                ended_zero_arg = True
+                req = None
+                steps = 1
+            elif n is None and not (self._in_run and tid != self._loop_tid):
+                ended_zero_arg = False
+                req = None
+                steps = 1
             else:
+                ended_zero_arg = False
                 steps = 1 if n is None else n
                 if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
                     raise ValueError(f"steps must be a positive integer, got {n!r}")
@@ -1911,10 +2029,15 @@ class SessionRunner:
                 req = _LoopReq(remaining=steps)
                 self._pending_steps.append(req)
                 self._ctrl_cond.notify_all()
+        if ended_zero_arg:
+            self._restore_stop_signals()
+            return False
         if req is None:
             return self._step_one()
         while not req.done.is_set() and self._step_one(stop_if=req):
             pass
+        if self._ended:
+            self._restore_stop_signals()
         if req.error is not None:
             raise req.error
         return req.ran == steps
@@ -1928,14 +2051,16 @@ class SessionRunner:
                 self._ctrl_cond.wait(timeout=0.05)
             if self._ended or (stop_if is not None and stop_if.done.is_set()):
                 return False
-            self._stepping, prev_tid, self._loop_tid = True, self._loop_tid, tid
+            self._stepping = True
+            prev_tid = self._loop_tid
+            self._loop_tid = tid
+            self._stepping_req = stop_if
             if self._ticks_iter is None:
                 self._ticks_iter = self._ticks()
             it = self._ticks_iter
         ended = False
         try:
-            with stop_signals():
-                next(it)
+            next(it)
             return True
         except BaseException as exc:
             ended = True
@@ -1950,10 +2075,13 @@ class SessionRunner:
                         if not ended and not self._in_run and not self._stop and self._pending_actions:
                             act = self._pending_actions.popleft()
                         else:
-                            self._stepping, self._loop_tid = False, prev_tid if self._in_run else None
+                            self._stepping = False
+                            self._stepping_req = None
+                            self._loop_tid = prev_tid if self._in_run else None
                             if ended or self._stop:
                                 if ended:
-                                    self._ticks_iter, self._ended = None, True
+                                    self._ticks_iter = None
+                                    self._ended = True
                                 self._fail_pending_controls("simulation ended before control request completed")
                             self._ctrl_cond.notify_all()
                             released = True
@@ -1962,7 +2090,9 @@ class SessionRunner:
             finally:
                 if not released:
                     with self._ctrl_cond:
-                        self._stepping, self._loop_tid = False, prev_tid if self._in_run else None
+                        self._stepping = False
+                        self._stepping_req = None
+                        self._loop_tid = prev_tid if self._in_run else None
                         self._fail_pending_controls("simulation interrupted before control request completed")
 
     def run(self) -> None:
@@ -1984,19 +2114,22 @@ class SessionRunner:
                 self._ctrl_cond.wait(timeout=0.05)
             if self._ended:
                 return
-            self._in_run, self._loop_tid = True, tid
+            self._in_run = True
+            self._loop_tid = tid
+        self._install_stop_signals()
         try:
-            with stop_signals():
-                while self._step_one():
-                    pass
+            while self._step_one():
+                pass
         except BaseException:
             if self._ticks_iter is not None:
                 self.close(suppress_sink_errors=True)
             raise
         finally:
             with self._ctrl_cond:
-                self._in_run, self._loop_tid = False, None
+                self._in_run = False
+                self._loop_tid = None
                 self._fail_pending_controls("simulation ended before control request completed")
+            self._restore_stop_signals()
 
     def close(self, *, suppress_sink_errors: bool = False) -> None:
         """Tear down the run, ``Sim.stop()``. A partially stepped run closes its tick generator, running
@@ -2022,13 +2155,18 @@ class SessionRunner:
                 if not busy:
                     self._suppress_sink_errors = False
                     with self._ctrl_cond:
-                        self._ticks_iter, self._ended = None, True
+                        self._ticks_iter = None
+                        self._ended = True
                         self._ctrl_cond.notify_all()
+                    self._restore_stop_signals()
         elif not self._ended:
             with self._ctrl_cond:
                 self._ended = True  # torn down: a later close() or step() is a no-op
                 self._ctrl_cond.notify_all()
             self._teardown(suppress_errors=suppress_sink_errors)
+            self._restore_stop_signals()
+        else:
+            self._restore_stop_signals()
 
 
 def _freeze_port_value(value: Any) -> Any:
