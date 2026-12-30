@@ -396,11 +396,12 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 assert gu._curriculum.level == 0.0 and gu._curriculum.success_ema is None
             # Enroll env 1 with a clean episode and seed stale velocity into _obs_hold[1].
             idx1 = torch.tensor([1], dtype=torch.int32, device=dev)
+            gu._cohort_reserved.fill_(False)
             gu._in_cohort.fill_(False)
-            gu._cohort_members.fill_(False)
+            gu._cohort_done_mask.fill_(False)
             gu._cohort_completed_counts.zero_()
-            gu._in_cohort[1] = gu._cohort_members[1] = True
-            gu._cohort_enrolled, gu._cohort_done, gu._cohort_success = 1, 0, 0
+            gu._cohort_reserved[1] = gu._in_cohort[1] = True
+            gu._cohort_done = gu._cohort_success = 0
             v_stale = torch.zeros((4, 6), device=dev)
             v_stale[1, 0] = 5.0
             gu._robot.write_root_velocity_to_sim_index(root_velocity=v_stale, env_ids=torch.arange(4, dtype=torch.int32, device=dev))  # fmt: skip
@@ -411,7 +412,7 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu.reset_terminated[1], gu.reset_time_outs[1] = False, True
             gu._reset_idx(idx1)
             assert gu._curriculum.level == pytest.approx(0.5) and gu._curriculum.generation == 1
-            assert not bool(gu._in_cohort[1])  # fair cohort rotation prevents env 1 from re-enrolling immediately
+            assert not bool(gu._in_cohort[1]) and not bool(gu._cohort_reserved[1])
             assert float(gu._env_disturbance_scale[0]) == 0.0 and float(gu._env_disturbance_scale[1]) == pytest.approx(0.5)  # fmt: skip
             assert float(gu._wind_force[0, 0]) == 0.0 and float(gu._wind_force[1, 0]) == pytest.approx(1.0)
             # Force dropout on the first observation after env 1's partial reset: must not leak old_hold1.
@@ -431,22 +432,22 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             torch.testing.assert_close(o2["policy"][0, :12], o2["critic"][0, :12], atol=1e-6, rtol=0.0)
             assert not torch.allclose(o2["policy"][0, :3], o1["policy"][0, :3])
             torch.testing.assert_close(o2["policy"][1, :12], hold1, atol=0.0, rtol=0.0)
-            # Resetting unseen env 2 enrolls env 2 into the next cohort; crashing it demotes 0.5 -> 0.0.
-            idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
-            gu._episode_steps[2] = 0
-            gu._reset_idx(idx2)
-            assert bool(gu._in_cohort[2])
-            gu._episode_steps[2], gu._success_step_count[2] = 20, 0
-            gu.reset_terminated[2], gu.reset_time_outs[2] = True, False
-            gu._reset_idx(idx2)
+            # Resetting the pre-reserved unseen env enrolls it; crashing it demotes 0.5 -> 0.0.
+            nxt = int(torch.nonzero(gu._cohort_reserved, as_tuple=False).item())
+            assert nxt != 1
+            idx_nxt = torch.tensor([nxt], dtype=torch.int32, device=dev)
+            gu._episode_steps[nxt] = 0
+            gu._reset_idx(idx_nxt)
+            assert bool(gu._in_cohort[nxt])
+            gu._episode_steps[nxt], gu._success_step_count[nxt] = 20, 0
+            gu.reset_terminated[nxt], gu.reset_time_outs[nxt] = True, False
+            gu._reset_idx(idx_nxt)
             assert gu._curriculum.level == 0.0 and gu._curriculum.generation == 2
-            # Manual full reset preserves completed rotation history so [2, 3] enroll instead of repeating [0, 1].
+            # Manual full reset preserves reserved cohort [2, 3] instead of repeating [0, 1].
             gu.cfg.init_randomize = False
             gu._cohort_target = 2
-            gu._in_cohort.fill_(False)
-            gu._cohort_members.fill_(False)
             gu._cohort_completed_counts[:] = torch.tensor([1, 1, 0, 0], dtype=torch.long, device=dev)
-            gu._cohort_enrolled = gu._cohort_done = gu._cohort_success = 0
+            gu._reserve_cohort()
             gu._episode_steps[:] = 0
             all4 = torch.arange(4, dtype=torch.int32, device=dev)
             gu._reset_idx(all4)
@@ -455,17 +456,25 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             gu.reset_terminated[:], gu.reset_time_outs[:] = False, False
             gu._reset_idx(all4)
             assert gu._in_cohort.tolist() == [False, False, True, True]
-            # Tied completed counts break randomly across resets rather than always choosing [0, 1].
-            seen_pairs = set()
+            # Async offset-pair regression: [0, 1] and [2, 3] reset on alternating ticks, yet pre-reservation mixes across pairs.
+            gu._cohort_completed_counts.zero_()
+            gu._reserve_cohort()
+            pair_a = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+            pair_b = torch.tensor([2, 3], dtype=torch.int32, device=dev)
+            mixed = False
             for _ in range(16):
-                gu._cohort_completed_counts.zero_()
-                gu._in_cohort.fill_(False)
-                gu._cohort_members.fill_(False)
-                gu._cohort_enrolled = gu._cohort_done = gu._cohort_success = 0
                 gu._episode_steps[:] = 0
-                gu._reset_idx(all4)
-                seen_pairs.add(tuple(torch.nonzero(gu._in_cohort, as_tuple=False).squeeze(-1).tolist()))
-            assert len(seen_pairs) > 1
+                gu._reset_idx(pair_a)
+                gu._reset_idx(pair_b)
+                chosen = tuple(torch.nonzero(gu._cohort_reserved, as_tuple=False).squeeze(-1).tolist())
+                if chosen not in ((0, 1), (2, 3)):
+                    mixed = True
+                for pair in (pair_a, pair_b):
+                    gu._episode_steps[pair] = 20
+                    gu._success_step_count[pair] = gu.max_episode_length
+                    gu.reset_terminated[pair], gu.reset_time_outs[pair] = False, True
+                    gu._reset_idx(pair)
+            assert mixed
         finally:
             genv.close()
 
@@ -493,14 +502,15 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             near = obs["critic"][:, 16:].reshape(3, 4, 3)
             torch.testing.assert_close(near[:, 2:, :2], torch.zeros((3, 2, 2), device=dev), atol=1e-5, rtol=0.0)
             torch.testing.assert_close(near[:, 2:, 2], torch.full((3, 2), 100.0, device=dev), atol=1e-5, rtol=0.0)
-            # Rotating cohorts: initial enrolled env e0 promotes 0.0 -> 0.5, unseen e2 enrolls and promotes 0.5 -> 1.0;
-            # e0 then resets at level 1.0 while e1 stays untouched at level 0.0.
+            # Rotating cohorts: initial reserved env e0 promotes 0.0 -> 0.5, next reserved unseen e2 promotes 0.5 -> 1.0;
+            # e0 then resets at level 1.0 while the third env e1 stays untouched at level 0.0.
             e0 = int(torch.nonzero(fu._in_cohort, as_tuple=False).item())
-            e1, e2 = (e0 + 1) % 3, (e0 + 2) % 3
             fu._episode_steps[e0], fu._success_step_count[e0] = 20, fu.max_episode_length
             fu.reset_terminated[e0], fu.reset_time_outs[e0] = False, True
             fu._reset_idx(torch.tensor([e0], dtype=torch.int32, device=dev))
             assert fu._curriculum.level == pytest.approx(0.5) and not bool(fu._in_cohort[e0])
+            e2 = int(torch.nonzero(fu._cohort_reserved, as_tuple=False).item())
+            e1 = next(i for i in range(3) if i not in (e0, e2))
             fu._episode_steps[e2] = 0
             fu._reset_idx(torch.tensor([e2], dtype=torch.int32, device=dev))
             assert bool(fu._in_cohort[e2])
@@ -543,10 +553,8 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             # Non-divisible cohort rotation (3 envs, cohort_target=2): every env enrolls equally across 3 cohorts,
             # manual reset across a wrap keeps env 2 queued, and async crash can't count env 2 twice in one cohort.
             fu._cohort_target = 2
-            fu._in_cohort.fill_(False)
-            fu._cohort_members.fill_(False)
             fu._cohort_completed_counts.zero_()
-            fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
+            fu._reserve_cohort()
             fu._episode_steps[:] = 0
             all3 = torch.arange(3, dtype=torch.int32, device=dev)
             counts = [0, 0, 0]
@@ -561,11 +569,9 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
                 fu.reset_terminated[:], fu.reset_time_outs[:] = False, True
                 fu._reset_idx(all3)
             assert counts == [2, 2, 2]
-            # Wrap + manual full reset: after [0, 1] finishes (counts=[1, 1, 0]), env 2 enrolls; interrupting keeps env 2 enrolled.
-            fu._in_cohort.fill_(False)
-            fu._cohort_members.fill_(False)
+            # Wrap + manual full reset: after [0, 1] finishes (counts=[1, 1, 0]), reservation selects env 2; interrupting keeps it.
             fu._cohort_completed_counts[:] = torch.tensor([1, 1, 0], dtype=torch.long, device=dev)
-            fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
+            fu._reserve_cohort()
             fu._episode_steps[:] = 0
             fu._reset_idx(all3)
             assert bool(fu._in_cohort[2]) and int(fu._in_cohort.sum()) == 2
@@ -574,19 +580,17 @@ def test_goto_and_forest_curriculum_progression_and_isolation_on_gpu(monkeypatch
             fu._reset_idx(all3)
             assert bool(fu._in_cohort[2]) and int(fu._in_cohort.sum()) == 2
             # Async wrap check: after [0, 1] finishes, env 2 resets alone and crashes twice; must not double-count.
-            fu._in_cohort.fill_(False)
-            fu._cohort_members.fill_(False)
             fu._cohort_completed_counts[:] = torch.tensor([1, 1, 0], dtype=torch.long, device=dev)
-            fu._cohort_enrolled = fu._cohort_done = fu._cohort_success = 0
+            fu._reserve_cohort()
             idx2 = torch.tensor([2], dtype=torch.int32, device=dev)
             fu._episode_steps[2] = 0
             fu._reset_idx(idx2)
-            assert fu._cohort_enrolled == 1 and bool(fu._in_cohort[2])
+            assert bool(fu._in_cohort[2]) and fu._cohort_done == 0
             for _ in range(2):
                 fu._episode_steps[2], fu._success_step_count[2] = 10, 0
                 fu.reset_terminated[2], fu.reset_time_outs[2] = True, False
                 fu._reset_idx(idx2)
-            assert fu._cohort_enrolled == 1 and fu._cohort_done == 1 and not bool(fu._in_cohort[2])
+            assert fu._cohort_done == 1 and bool(fu._cohort_done_mask[2]) and not bool(fu._in_cohort[2])
             # Mask enforces positive airframe clearance even when clear_radius < airframe_radius.
             fu.cfg.clear_radius = 0.2
             fu._env_forest_level[1] = 0.0
