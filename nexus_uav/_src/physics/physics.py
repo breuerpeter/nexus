@@ -75,10 +75,14 @@ def _check_finite_vec(name: str, value: object, length: int) -> tuple[float, ...
 def _apply_external_wrench_kernel(bodies: wp.array(dtype=wp.int32), wrench: wp.array(dtype=wp.spatial_vector), rem_ns: wp.array(dtype=wp.int64), dt_ns: wp.int64, body_f: wp.array(dtype=wp.spatial_vector)):  # fmt: skip
     e, rem = wp.tid(), rem_ns[wp.tid()]
     if rem > wp.int64(0) and dt_ns > wp.int64(0):
-        s, w = wp.float32(1.0) if rem >= dt_ns else wp.float32(wp.float64(rem) / wp.float64(dt_ns)), wrench[e]
+        s, w = wp.float32(1.0), wrench[e]
+        if rem < dt_ns:
+            s = wp.float32(wp.float64(rem) / wp.float64(dt_ns))
         wp.atomic_add(body_f, bodies[e], wp.spatial_vector(w=wp.spatial_top(w) * s, v=wp.spatial_bottom(w) * s))
-        rem_ns[e] = rem - dt_ns if rem > dt_ns else wp.int64(0)
-        if rem <= dt_ns:
+        if rem > dt_ns:
+            rem_ns[e] = rem - dt_ns
+        else:
+            rem_ns[e] = wp.int64(0)
             wrench[e] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
@@ -331,11 +335,11 @@ class NewtonPhysics:
         if env_ids is None:
             self._ext_wrench.zero_()
             self._ext_wrench_rem_ns.zero_()
-            return
-        w_h, rem_h = self._ext_wrench.numpy().copy(), self._ext_wrench_rem_ns.numpy().copy()
-        w_h[list(env_ids)], rem_h[list(env_ids)] = 0.0, 0
-        self._ext_wrench.assign(w_h)
-        self._ext_wrench_rem_ns.assign(rem_h)
+        else:
+            w_h, rem_h = self._ext_wrench.numpy().copy(), self._ext_wrench_rem_ns.numpy().copy()
+            w_h[list(env_ids)], rem_h[list(env_ids)] = 0.0, 0
+            self._ext_wrench.assign(w_h)
+            self._ext_wrench_rem_ns.assign(rem_h)
 
     def _sync_env(self, env_id: int):
         if isinstance(env_id, (bool, np.bool_)) or not isinstance(env_id, (int, np.integer)) or not (0 <= int(env_id) < self.num_envs):  # fmt: skip
@@ -352,25 +356,37 @@ class NewtonPhysics:
             raise ValueError(f"orientation quaternion must have non-zero norm, got {orientation!r}")
         idx, dev = self._sync_env(env_id)
         quat, base_b, free_roots = tuple(c / norm for c in q), self._base_indices()[idx], self._base_free_joints()
-        root_j = free_roots[idx] if len(free_roots) == self.num_envs else None
-        if root_j is not None and getattr(self.state0, "joint_q", None) is not None:
-            jq, jqd = self.state0.joint_q.numpy().copy(), self.state0.joint_qd.numpy().copy()
-            q0, qd0 = int(self.model.joint_q_start.numpy()[root_j]), int(self.model.joint_qd_start.numpy()[root_j])
-            jq[q0 : q0 + 7], jqd[qd0 : qd0 + 6] = (*pos, *quat), (*lin, *ang)
-            self.state0.joint_q.assign(jq)
-            self.state0.joint_qd.assign(jqd)
-            with wp.ScopedDevice(dev):
-                newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
-        else:
-            bq, bqd = self.state0.body_q.numpy().copy(), self.state0.body_qd.numpy().copy()
-            bq[base_b, 0:7], bqd[base_b, 0:6] = (*pos, *quat), (*lin, *ang)
-            self.state0.body_q.assign(bq)
-            self.state0.body_qd.assign(bqd)
-        bf = self.state0.body_f.numpy().copy()
+        root_j, bf = free_roots[idx] if len(free_roots) == self.num_envs else None, self.state0.body_f.numpy().copy()
         bf[base_b] = 0.0
-        self.state0.body_f.assign(bf)
-        self._clear_external_wrench((idx,))
         with wp.ScopedDevice(dev):
+            if root_j is not None and getattr(self.state0, "joint_q", None) is not None:
+                jq, jqd = self.state0.joint_q.numpy().copy(), self.state0.joint_qd.numpy().copy()
+                q0, qd0, root_b = int(self.model.joint_q_start.numpy()[root_j]), int(self.model.joint_qd_start.numpy()[root_j]), int(self.model.joint_child.numpy()[root_j])  # fmt: skip
+                bf[root_b] = 0.0
+                if root_b != base_b:
+                    newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
+                    bq = self.state0.body_q.numpy()
+                    t_r = wp.transform_multiply(wp.transform(pos, wp.quat(*quat)), wp.transform_multiply(wp.transform_inverse(wp.transform(bq[base_b, :3], wp.quat(*bq[base_b, 3:7]))), wp.transform(bq[root_b, :3], wp.quat(*bq[root_b, 3:7]))))  # fmt: skip
+                    jq[q0 : q0 + 7], jqd[qd0 : qd0 + 6] = (*t_r.p, *wp.normalize(t_r.q)), 0.0
+                    self.state0.joint_q.assign(jq)
+                    self.state0.joint_qd.assign(jqd)
+                    newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
+                    rel = self.state0.body_qd.numpy()[base_b].astype(np.float64)
+                    p_r = self.state0.body_q.numpy()[root_b, :3].astype(np.float64)
+                    w_r = np.asarray(ang, dtype=np.float64) - rel[3:6]
+                    jqd[qd0 : qd0 + 6] = (*(np.asarray(lin, dtype=np.float64) - rel[:3] - np.cross(w_r, np.asarray(pos) - p_r)), *w_r)  # fmt: skip
+                else:
+                    jq[q0 : q0 + 7], jqd[qd0 : qd0 + 6] = (*pos, *quat), (*lin, *ang)
+                    self.state0.joint_q.assign(jq)
+                self.state0.joint_qd.assign(jqd)
+                newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
+            else:
+                bq, bqd = self.state0.body_q.numpy().copy(), self.state0.body_qd.numpy().copy()
+                bq[base_b, 0:7], bqd[base_b, 0:6] = (*pos, *quat), (*lin, *ang)
+                self.state0.body_q.assign(bq)
+                self.state0.body_qd.assign(bqd)
+            self.state0.body_f.assign(bf)
+            self._clear_external_wrench((idx,))
             self._refresh_wired_outputs()
 
     def apply_wrench(self, force: Sequence[float], torque: Sequence[float] = (0.0, 0.0, 0.0), *, duration_s: float = 0.05, env_id: int = 0) -> None:  # fmt: skip

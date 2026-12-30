@@ -16,8 +16,7 @@ from tests.peers.px4_sitl.test_px4_offboard_protocol import _FakeMavlinkAutopilo
 
 
 class _TtyIO(io.StringIO):
-    def isatty(self) -> bool:
-        return True
+    isatty = lambda self: True  # noqa: E731
 
 
 def test_shell_single_command_and_interactive_repl() -> None:
@@ -30,16 +29,12 @@ def test_shell_single_command_and_interactive_repl() -> None:
         assert not sh.connected
         with pytest.raises(RuntimeError, match="closed"):
             sh.run_command("ver")
-
         sh2, out2 = Px4ShellSession.connect(f"udpin:127.0.0.1:{port}", connect_timeout=3.0, command_timeout=2.0), io.StringIO()  # fmt: skip
-        assert sh2.interactive(stdin=io.StringIO("ver\n\nparam show A\n"), stdout=out2) == 0
-        assert out2.getvalue() == "ok:ver\nok:param show A\n" and not sh2.connected
+        assert sh2.interactive(stdin=io.StringIO("ver\n\nparam show A\n"), stdout=out2) == 0 and out2.getvalue() == "ok:ver\nok:param show A\n" and not sh2.connected  # fmt: skip
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not (ap.shell_packets_seen and ap.shell_packets_seen[-1][1] == 0):
             time.sleep(0.01)
         assert ap.shell_packets_seen[-1][:3] == (mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL, 0, 0)
-
         for stream, expected in ((_TtyIO("first\nexit\nignored\n"), "pxh> ok:first\npxh> "), (_TtyIO("\x04\n"), "pxh> \n")):  # fmt: skip
-            buf = io.StringIO()
-            sh_tty = Px4ShellSession.connect(f"udpin:127.0.0.1:{port}", connect_timeout=3.0, command_timeout=2.0)
+            buf, sh_tty = io.StringIO(), Px4ShellSession.connect(f"udpin:127.0.0.1:{port}", connect_timeout=3.0, command_timeout=2.0)  # fmt: skip
             assert sh_tty.interactive(stdin=stream, stdout=buf) == 0 and buf.getvalue() == expected and not sh_tty.connected  # fmt: skip

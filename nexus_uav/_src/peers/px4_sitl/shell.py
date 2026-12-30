@@ -40,8 +40,7 @@ class Px4ShellSession:
         """Run one PX4 shell command over ``SERIAL_CONTROL`` and return its cleaned output."""
         if self._closed:
             raise RuntimeError("Px4ShellSession is closed")
-        t = self._command_timeout if timeout is None else _check_timeout(timeout, "timeout")
-        return self._client.shell_command(command, timeout=t, echo=self._echo)
+        return self._client.shell_command(command, timeout=self._command_timeout if timeout is None else _check_timeout(timeout, "timeout"), echo=self._echo)  # fmt: skip
 
     def interactive(self, stdin: TextIO | None = None, stdout: TextIO | None = None, stderr: TextIO | None = None, *, timeout: float | None = None) -> int:  # fmt: skip
         """Stream commands from ``stdin`` to PX4 until end of input, Ctrl-D, or ``exit``."""
@@ -80,8 +79,7 @@ class Px4ShellSession:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            if self._owns_client:
-                self._client.close()
+            self._client.close() if self._owns_client else None
 
     def __enter__(self) -> Px4ShellSession:
         return self
