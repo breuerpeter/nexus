@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
 from typing import TextIO
 
+from pymavlink import mavutil
+
 from . import OFFBOARD_PORT
-from .offboard import OffboardClient, _check_timeout
+from .offboard import _SERIAL_CONTROL_MAX_BYTES, OffboardClient, _check_timeout
 
 
 class Px4ShellSession:
@@ -15,7 +18,7 @@ class Px4ShellSession:
 
     def __init__(self, client: OffboardClient, *, owns_client: bool = True, prompt: str = "pxh> ", command_timeout: float = 5.0, echo: bool = True) -> None:  # fmt: skip
         self._client, self._owns_client, self._prompt = client, bool(owns_client), str(prompt)
-        self._command_timeout, self._echo, self._closed = _check_timeout(command_timeout, "command_timeout"), bool(echo), False  # fmt: skip
+        self._command_timeout, self._echo, self._closed, self._used = _check_timeout(command_timeout, "command_timeout"), bool(echo), False, False  # fmt: skip
 
     @classmethod
     def connect(cls, conn: str = f"udpin:0.0.0.0:{OFFBOARD_PORT}", *, system_id: int = 1, connect_timeout: float = 10.0, command_timeout: float = 5.0, prompt: str = "pxh> ", echo: bool = True) -> Px4ShellSession:  # fmt: skip
@@ -40,7 +43,9 @@ class Px4ShellSession:
         """Run one PX4 shell command over ``SERIAL_CONTROL`` and return its cleaned output."""
         if self._closed:
             raise RuntimeError("Px4ShellSession is closed")
-        return self._client.shell_command(command, timeout=self._command_timeout if timeout is None else _check_timeout(timeout, "timeout"), echo=self._echo)  # fmt: skip
+        t = self._command_timeout if timeout is None else _check_timeout(timeout, "timeout")
+        self._used = True
+        return self._client.shell_command(command, timeout=t, echo=self._echo)
 
     def interactive(self, stdin: TextIO | None = None, stdout: TextIO | None = None, stderr: TextIO | None = None, *, timeout: float | None = None) -> int:  # fmt: skip
         """Stream commands from ``stdin`` to PX4 until end of input, Ctrl-D, or ``exit``."""
@@ -77,9 +82,18 @@ class Px4ShellSession:
             self.close()
 
     def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._client.close() if self._owns_client else None
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_client:
+            self._client.close()
+        elif self._used:
+            with self._client._lock:
+                if self._client._mav is not None and self._client._sysid is not None and mavutil.mavlink is not None:
+                    with contextlib.suppress(Exception):
+                        self._client._mav.mav.serial_control_send(mavutil.mavlink.SERIAL_CONTROL_DEV_SHELL, 0, 0, 0, 0, [0] * _SERIAL_CONTROL_MAX_BYTES)  # fmt: skip
+                    self._client._shell_synced = False
+                    self._client._shell_used = False
 
     def __enter__(self) -> Px4ShellSession:
         return self

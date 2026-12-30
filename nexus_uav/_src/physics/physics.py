@@ -372,9 +372,11 @@ class NewtonPhysics:
                     self.state0.joint_qd.assign(jqd)
                     newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
                     rel = self.state0.body_qd.numpy()[base_b].astype(np.float64)
-                    p_r = self.state0.body_q.numpy()[root_b, :3].astype(np.float64)
+                    com, bq_new = self.model.body_com.numpy(), self.state0.body_q.numpy()
+                    p_r_com = bq_new[root_b, :3].astype(np.float64) + np.asarray(wp.quat_rotate(wp.quat(*bq_new[root_b, 3:7]), wp.vec3(*com[root_b])), dtype=np.float64)  # fmt: skip
+                    p_b_com = bq_new[base_b, :3].astype(np.float64) + np.asarray(wp.quat_rotate(wp.quat(*bq_new[base_b, 3:7]), wp.vec3(*com[base_b])), dtype=np.float64)  # fmt: skip
                     w_r = np.asarray(ang, dtype=np.float64) - rel[3:6]
-                    jqd[qd0 : qd0 + 6] = (*(np.asarray(lin, dtype=np.float64) - rel[:3] - np.cross(w_r, np.asarray(pos) - p_r)), *w_r)  # fmt: skip
+                    jqd[qd0 : qd0 + 6] = (*(np.asarray(lin, dtype=np.float64) - rel[:3] - np.cross(w_r, p_b_com - p_r_com)), *w_r)  # fmt: skip
                 else:
                     jq[q0 : q0 + 7], jqd[qd0 : qd0 + 6] = (*pos, *quat), (*lin, *ang)
                     self.state0.joint_q.assign(jq)
