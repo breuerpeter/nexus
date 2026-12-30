@@ -114,7 +114,10 @@ def _srt_to_cmd_batched(
     n, i = wp.tid()
     thr = (wp.clamp(action[n, i], -1.0, 1.0) + 1.0) * 0.5
     f = wp.max(thr * max_thrust[i], 0.0)
-    out_cmd[n, i] = command_of_speed(wp.sqrt(f / kf[i]), lines[i])
+    if f <= 0.0:
+        out_cmd[n, i] = wp.nan
+    else:
+        out_cmd[n, i] = command_of_speed(wp.sqrt(f / kf[i]), lines[i])
 
 
 @wp.kernel
@@ -205,6 +208,8 @@ def _max_rotor_thrust(kf: np.ndarray, rpm_max: np.ndarray) -> np.ndarray:
 
 def _default_torque_limits(B_inv: np.ndarray, max_thrust: np.ndarray, weight: float) -> tuple[float, float]:
     """Derive symmetric hover torque authority ``(max_torque_xy, max_torque_z)`` from ``B_inv`` and rotor ceilings."""
+    if np.linalg.matrix_rank(B_inv) < 4:
+        return 0.0, 0.0
     f_hover = B_inv[:, 0] * weight
     margin = np.maximum(np.minimum(f_hover, max_thrust - f_hover), 0.0)
 

@@ -37,6 +37,11 @@ def test_quad_goto_selectable_action_modes_climb_and_respond_physically(mode: st
         try:
             obs, _ = env.reset()
             u = env.unwrapped
+            if mode == "srt":
+                # Action -1.0 cuts motor voltage to 0 V even with the shipped quad's nonzero idle duty.
+                env.step(torch.full((2, 4), -1.0, dtype=torch.float32, device=u.device))
+                assert float(abs(u._chain.voltage.numpy()).max()) == 0.0
+                env.reset()
             z0 = float(u._robot.data.root_pos_w.torch[0, 2].item())
             act = torch.tensor([climb_action, climb_action], dtype=torch.float32, device=u.device)
             for _ in range(25):

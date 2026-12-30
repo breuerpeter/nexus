@@ -17,6 +17,7 @@ if RL_SRC not in sys.path:
 
 from nexus_rl.action_adapters import ACTION_MODES, ActionAdapter, ActionModeCfg  # noqa: E402
 
+from nexus_uav._src.vehicle.commands.esc import Escs  # noqa: E402
 from nexus_uav.examples._lib import CtbrParams  # noqa: E402
 
 
@@ -97,16 +98,29 @@ def test_action_adapters_match_hand_calculated_physics_and_limits() -> None:
         with pytest.raises(ValueError):
             ActionModeCfg(**kw)
 
-    # 1. Single-Rotor Thrust (SRT) uses achievable rpm_max ceiling (for example current-limited below u=1.0).
+    # 1. Single-Rotor Thrust (SRT) uses achievable rpm_max ceiling and emits NaN (motor off) at action -1.0.
     srt, _ = _make_adapter("srt")
     assert srt.max_rotor_thrust_host.tolist() == pytest.approx([20.0] * 4, rel=1e-5)
     cmd_srt = _eval_cmd(srt, [[-1.0, 0.0, 1.0, 2.0], [0.0, 0.0, 0.0, 0.0]])
-    np.testing.assert_allclose(cmd_srt[0], [0.0, math.sqrt(0.5), 1.0, 1.0], atol=1e-5)
+    assert math.isnan(float(cmd_srt[0, 0]))
+    np.testing.assert_allclose(cmd_srt[0, 1:], [math.sqrt(0.5), 1.0, 1.0], atol=1e-5)
+    # Nonzero ESC idle duty (0.05 on 16 V bus): action -1.0 switches 0.0 V via Escs.write rather than spinning at idle.
+    escs = Escs(channels=[0, 1, 2, 3], idle_duty=[0.05] * 4, max_duty=[1.0] * 4, device="cpu")
+    bus_wp = wp.array(np.full((2, 4), 16.0, dtype=np.float32), dtype=float, device="cpu")
+    volt_wp = wp.zeros((2, 4), dtype=float, device="cpu")
+    escs.write(wp.array(cmd_srt.astype(np.float32), dtype=float, device="cpu"), bus_wp, volt_wp)
+    v_out = volt_wp.numpy()
+    assert (
+        float(v_out[0, 0]) == 0.0 and float(v_out[0, 1]) > 0.0 and float(v_out[0, 2]) == pytest.approx(16.0, abs=1e-4)
+    )
     # Current-limited ceiling at 800 rad/s (12.8 N) keeps midpoint command at 6.4 N rather than curve-inverted 10 N.
     srt_lim, _ = _make_adapter("srt", rpm_max_host=np.full(4, 800.0 * 60.0 / (2.0 * math.pi)))
     assert srt_lim.max_rotor_thrust_host.tolist() == pytest.approx([12.8] * 4, rel=1e-5)
     cmd_lim = _eval_cmd(srt_lim, [[0.0, 1.0, -1.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
-    np.testing.assert_allclose(cmd_lim[0], [math.sqrt(6.4 / 2e-5) * 1e-3, 0.8, 0.0, math.sqrt(6.4 / 2e-5) * 1e-3], atol=1e-5)  # fmt: skip
+    assert math.isnan(float(cmd_lim[0, 2]))
+    np.testing.assert_allclose(
+        cmd_lim[0, [0, 1, 3]], [math.sqrt(6.4 / 2e-5) * 1e-3, 0.8, math.sqrt(6.4 / 2e-5) * 1e-3], atol=1e-5
+    )
 
     # 2. Force-torque: collective=0 -> 20 N total; pure +tau_x rolls via B_inv; pure +tau_z yaws.
     ft, B = _make_adapter("force_torque", max_torque_xy=0.8, max_torque_z=0.2)
@@ -173,6 +187,31 @@ def test_action_adapters_match_hand_calculated_physics_and_limits() -> None:
             gravity=9.81,
             device="cpu",
         )
+    # Rank-deficient allocation (yaw row = 0.25 * roll row) rejects auto force_torque even with positive hover margins.
+    B_coupled = B.copy()
+    B_coupled[3, :] = 0.25 * B_coupled[1, :]
+    B_coupled_inv = np.linalg.pinv(B_coupled)
+    kf_c = np.full(4, 2.0e-5, dtype=np.float64)
+    lines_c = np.tile(np.array([1.0e-3, 0.0, 0.0], dtype=np.float64), (4, 1))
+    rpm_c = np.full(4, 1000.0 * 60.0 / (2.0 * math.pi), dtype=np.float64)
+    pc = CtbrParams()
+    pc.thrust_to_weight, pc.weight, pc.thrust_sign = 2.0, 20.0, -1.0
+    pc.omega_max, pc.rate_gain, pc.inertia, pc.gyro_ff = 6.0, 10.0, wp.vec3(0.02, 0.02, 0.04), 0.0
+    with pytest.raises(ValueError, match="hover torque authority"):
+        ActionAdapter(
+            ActionModeCfg(mode="force_torque"),
+            num_envs=1,
+            num_rotors=4,
+            B_inv=wp.array(B_coupled_inv.astype(np.float32), dtype=float, device="cpu"),
+            B_inv_host=B_coupled_inv,
+            kf=wp.array(kf_c.astype(np.float32), dtype=float, device="cpu"),
+            lines=wp.array(lines_c.astype(np.float32), dtype=wp.vec3, device="cpu"),
+            kf_host=kf_c,
+            rpm_max_host=rpm_c,
+            ctbr_params=pc,
+            gravity=9.81,
+            device="cpu",
+        )
 
     # 3. Collective Thrust and Body Rates (CTBR) zero rates at rest matches collective hover thrust 20 N.
     ctbr, _ = _make_adapter("ctbr")
@@ -232,8 +271,9 @@ def test_action_adapters_match_hand_calculated_physics_and_limits() -> None:
     assert hex_srt.action_dim == 6 and hex_srt.max_rotor_thrust_host.tolist() == pytest.approx([20.0] * 6, rel=1e-5)
     hex_act = np.array([[-1.0, -0.6, -0.2, 0.2, 0.6, 1.0]], dtype=np.float32)
     hex_cmd = _eval_cmd(hex_srt, hex_act)
-    # With quadratic line (0, 1e-6, 0), u = 1e-6 * omega^2 = 1e-6 * (f / 2e-5) = f / 20.0 = (a + 1) / 2.
-    np.testing.assert_allclose(hex_cmd[0], (hex_act[0] + 1.0) * 0.5, atol=1e-5)
+    # With quadratic line (0, 1e-6, 0), action -1.0 emits NaN (motor off) and positive actions yield (a + 1) / 2.
+    assert math.isnan(float(hex_cmd[0, 0]))
+    np.testing.assert_allclose(hex_cmd[0, 1:], (hex_act[0, 1:] + 1.0) * 0.5, atol=1e-5)
     # Runtime ActionModeCfg snapshot rejects post-construction mutation and checks host array shapes/bounds.
     src_cfg = ActionModeCfg(mode="velocity", max_vel_xy=4.0)
     _, B4_inv = _quad_allocation(-1.0)
